@@ -147,6 +147,7 @@ set(TEST_SOURCES
     TestCanonicalBrowsingContextGroup.cpp
     TestCookieJar.cpp
     TestContentBlockingCatalog.cpp
+    TestBookmarkStackPlan.cpp
     TestCrashReportDiagnostics.cpp
     TestCustomizationStore.cpp
     TestDownloadSegmentation.cpp

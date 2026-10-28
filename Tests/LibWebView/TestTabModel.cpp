@@ -39,6 +39,169 @@ TEST_CASE(large_order_and_cached_counts)
     EXPECT_EQ(notifications, 1u);
 }
 
+TEST_CASE(insert_tree_preserves_preorder_and_updates_existing_ancestors_once)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 1 }, .window_id = 1, .name = "existing"_string }));
+    size_t events = 0;
+    TabModelDelta delivered;
+    model.set_change_callback([&](auto const& delta) {
+        ++events;
+        delivered = delta;
+    });
+
+    Vector<Variant<TabModelStack, TabModelRecord>> items;
+    items.append(TabModelStack { .id = { 10 }, .window_id = 1, .parent_stack = StackId { 1 }, .name = "outer"_string, .descendant_count = 999 });
+    items.append(TabModelRecord { .id = 20, .window_id = 1, .parent_stack = StackId { 10 }, .title = "First"_string, .url = url("https://same.test/"sv) });
+    items.append(TabModelStack { .id = { 11 }, .window_id = 1, .parent_stack = StackId { 10 }, .name = "nested"_string, .last_active_tab = 20 });
+    items.append(TabModelRecord { .id = 21, .window_id = 1, .parent_stack = StackId { 11 }, .title = "Duplicate"_string, .url = url("https://same.test/"sv) });
+    items.append(TabModelRecord { .id = 22, .window_id = 1, .parent_stack = StackId { 1 }, .title = "Last"_string, .url = url("https://last.test/"sv) });
+    MUST(model.insert_tree(move(items)));
+
+    EXPECT_EQ(events, 1u);
+    EXPECT_EQ(delivered.inserted.size(), 5u);
+    EXPECT_EQ(delivered.updated.size(), 1u);
+    EXPECT_EQ(delivered.updated[0], ModelItemId::stack({ 1 }));
+    EXPECT_EQ(model.children(1, StackId { 1 }), (Vector<ModelItemId> { ModelItemId::stack({ 10 }), ModelItemId::tab(22) }));
+    EXPECT_EQ(model.children(1, StackId { 10 }), (Vector<ModelItemId> { ModelItemId::tab(20), ModelItemId::stack({ 11 }) }));
+    EXPECT_EQ(model.children(1, StackId { 11 }), (Vector<ModelItemId> { ModelItemId::tab(21) }));
+    EXPECT_EQ(model.descendant_count({ 1 }), 3u);
+    EXPECT_EQ(model.descendant_count({ 10 }), 2u);
+    EXPECT_EQ(model.descendant_count({ 11 }), 1u);
+    EXPECT(!model.stack({ 10 })->last_active_tab.has_value());
+    EXPECT_EQ(model.tab(20)->url, model.tab(21)->url);
+    EXPECT(!model.selected_tab(1).has_value());
+    EXPECT(!model.active_tab(1).has_value());
+}
+
+TEST_CASE(insert_tree_batches_three_thousand_leaves_without_activation)
+{
+    TabModel model;
+    size_t events = 0;
+    size_t inserted_count = 0;
+    model.set_change_callback([&](auto const& delta) {
+        ++events;
+        inserted_count = delta.inserted.size();
+    });
+    Vector<Variant<TabModelStack, TabModelRecord>> items;
+    items.ensure_capacity(3001);
+    items.append(TabModelStack { .id = { 100 }, .window_id = 1, .name = "bulk"_string });
+    for (i64 id = 1; id <= 3000; ++id)
+        items.append(TabModelRecord { .id = id, .window_id = 1, .parent_stack = StackId { 100 }, .url = url("https://duplicate.test/"sv) });
+    MUST(model.insert_tree(move(items)));
+    EXPECT_EQ(events, 1u);
+    EXPECT_EQ(inserted_count, 3001u);
+    EXPECT_EQ(model.tab_count(), 3000u);
+    EXPECT_EQ(model.descendant_count({ 100 }), 3000u);
+    EXPECT_EQ(model.tab(1)->url, model.tab(3000)->url);
+    EXPECT(!model.selected_tab(1).has_value());
+    EXPECT(!model.active_tab(1).has_value());
+}
+
+TEST_CASE(insert_tree_invalid_late_input_leaves_entire_model_unchanged)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 5 }, .window_id = 1 }));
+    MUST(model.insert_tab({ .id = 7, .window_id = 1, .parent_stack = StackId { 5 }, .url = url("https://existing.test/"sv) }));
+    MUST(model.select_tab(7));
+    MUST(model.activate_tab(7));
+    size_t events = 0;
+    model.set_change_callback([&](auto const&) { ++events; });
+    auto revision = model.revision();
+    auto before_root = model.children(1);
+    auto before_children = model.children(1, StackId { 5 });
+
+    Vector<Variant<TabModelStack, TabModelRecord>> late_missing_parent;
+    late_missing_parent.append(TabModelStack { .id = { 10 }, .window_id = 1, .parent_stack = StackId { 5 } });
+    late_missing_parent.append(TabModelRecord { .id = 11, .window_id = 1, .parent_stack = StackId { 10 } });
+    late_missing_parent.append(TabModelRecord { .id = 12, .window_id = 1, .parent_stack = StackId { 99 } });
+    EXPECT(model.insert_tree(move(late_missing_parent)).is_error());
+
+    Vector<Variant<TabModelStack, TabModelRecord>> later_parent_cycle;
+    later_parent_cycle.append(TabModelStack { .id = { 40 }, .window_id = 1, .parent_stack = StackId { 41 } });
+    later_parent_cycle.append(TabModelStack { .id = { 41 }, .window_id = 1, .parent_stack = StackId { 40 } });
+    EXPECT(model.insert_tree(move(later_parent_cycle)).is_error());
+
+    Vector<Variant<TabModelStack, TabModelRecord>> duplicate;
+    duplicate.append(TabModelStack { .id = { 20 }, .window_id = 1 });
+    duplicate.append(TabModelStack { .id = { 20 }, .window_id = 1 });
+    EXPECT(model.insert_tree(move(duplicate)).is_error());
+
+    Vector<Variant<TabModelStack, TabModelRecord>> cross_window;
+    cross_window.append(TabModelStack { .id = { 30 }, .window_id = 2, .parent_stack = StackId { 5 } });
+    EXPECT(model.insert_tree(move(cross_window)).is_error());
+
+    Vector<Variant<TabModelStack, TabModelRecord>> invalid_lifecycle;
+    invalid_lifecycle.append(TabModelRecord { .id = 31, .window_id = 1, .lifecycle = static_cast<TabLifecycle>(255) });
+    EXPECT(model.insert_tree(move(invalid_lifecycle)).is_error());
+
+    EXPECT_EQ(events, 0u);
+    EXPECT_EQ(model.revision(), revision);
+    EXPECT_EQ(model.tab_count(), 1u);
+    EXPECT_EQ(model.stack_count(), 1u);
+    EXPECT_EQ(model.children(1), before_root);
+    EXPECT_EQ(model.children(1, StackId { 5 }), before_children);
+    EXPECT_EQ(model.selected_tab(1).value(), 7);
+    EXPECT_EQ(model.active_tab(1).value(), 7);
+}
+
+TEST_CASE(insert_tree_rejects_depth_over_sixty_four_without_mutation)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 1 }, .window_id = 1 }));
+    auto revision = model.revision();
+    Vector<Variant<TabModelStack, TabModelRecord>> items;
+    Optional<StackId> parent = StackId { 1 };
+    for (i64 id = 10; id < 75; ++id) {
+        items.append(TabModelStack { .id = { id }, .window_id = 1, .parent_stack = parent });
+        parent = StackId { id };
+    }
+    EXPECT(model.insert_tree(move(items)).is_error());
+    EXPECT_EQ(model.revision(), revision);
+    EXPECT_EQ(model.stack_count(), 1u);
+    EXPECT_EQ(model.descendant_count({ 1 }), 0u);
+}
+
+TEST_CASE(insert_tree_enforces_sixty_four_edges_for_stacks_and_leaves)
+{
+    TabModel leaf_at_limit;
+    Vector<Variant<TabModelStack, TabModelRecord>> items;
+    items.append(TabModelStack { .id = { 1 }, .window_id = 1 });
+    Optional<StackId> parent = StackId { 1 };
+    for (i64 id = 2; id <= 64; ++id) {
+        items.append(TabModelStack { .id = { id }, .window_id = 1, .parent_stack = parent });
+        parent = StackId { id };
+    }
+    items.append(TabModelRecord { .id = 100, .window_id = 1, .parent_stack = parent, .url = url("https://deep.test/"sv) });
+    MUST(leaf_at_limit.insert_tree(move(items)));
+    EXPECT_EQ(leaf_at_limit.stack_count(), 64u);
+    EXPECT_EQ(leaf_at_limit.tab_count(), 1u);
+    EXPECT_EQ(leaf_at_limit.descendant_count({ 1 }), 1u);
+
+    TabModel empty_at_limit;
+    Vector<Variant<TabModelStack, TabModelRecord>> empty_tree;
+    empty_tree.append(TabModelStack { .id = { 1 }, .window_id = 1 });
+    parent = StackId { 1 };
+    for (i64 id = 2; id <= 65; ++id) {
+        empty_tree.append(TabModelStack { .id = { id }, .window_id = 1, .parent_stack = parent });
+        parent = StackId { id };
+    }
+    MUST(empty_at_limit.insert_tree(move(empty_tree)));
+    EXPECT_EQ(empty_at_limit.stack_count(), 65u);
+    auto revision = empty_at_limit.revision();
+
+    Vector<Variant<TabModelStack, TabModelRecord>> too_deep_leaf;
+    too_deep_leaf.append(TabModelRecord { .id = 100, .window_id = 1, .parent_stack = parent, .url = url("https://too-deep.test/"sv) });
+    EXPECT(empty_at_limit.insert_tree(move(too_deep_leaf)).is_error());
+
+    Vector<Variant<TabModelStack, TabModelRecord>> too_deep_stack;
+    too_deep_stack.append(TabModelStack { .id = { 200 }, .window_id = 1, .parent_stack = parent });
+    EXPECT(empty_at_limit.insert_tree(move(too_deep_stack)).is_error());
+    EXPECT_EQ(empty_at_limit.revision(), revision);
+    EXPECT_EQ(empty_at_limit.stack_count(), 65u);
+    EXPECT_EQ(empty_at_limit.descendant_count({ 1 }), 0u);
+}
+
 TEST_CASE(invalid_mutations_are_atomic)
 {
     TabModel model;

@@ -9,6 +9,7 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
+#include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/SessionStore.h>
@@ -80,6 +81,7 @@ public:
 
     ErrorOr<void> insert_tab(TabModelRecord);
     ErrorOr<void> insert_tabs(Vector<TabModelRecord>);
+    ErrorOr<void> insert_tree(Vector<Variant<TabModelStack, TabModelRecord>>);
     ErrorOr<void> create_stack(TabModelStack);
     ErrorOr<void> set_tab_metadata(SessionTabId, String title, URL::URL);
     ErrorOr<void> set_pinned(SessionTabId, bool);

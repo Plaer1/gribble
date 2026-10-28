@@ -171,6 +171,126 @@ ErrorOr<void> TabModel::insert_tabs(Vector<TabModelRecord> records)
     return {};
 }
 
+ErrorOr<void> TabModel::insert_tree(Vector<Variant<TabModelStack, TabModelRecord>> items)
+{
+    constexpr size_t maximum_batch_size = 100'000;
+    constexpr size_t maximum_depth = 64;
+    if (items.size() > maximum_batch_size)
+        return invalid_input();
+    if (items.is_empty())
+        return {};
+
+    HashMap<i64, bool> seen_tabs;
+    HashMap<i64, bool> seen_stacks;
+    HashMap<i64, size_t> batch_stack_depths;
+    HashMap<i64, SessionWindowId> batch_stack_windows;
+
+    auto existing_stack_depth = [&](StackId parent) -> Optional<size_t> {
+        auto* current = stack(parent);
+        if (!current)
+            return {};
+        size_t depth = 0;
+        while (current->parent_stack.has_value()) {
+            if (depth >= maximum_depth)
+                return {};
+            current = stack(current->parent_stack.value());
+            if (!current)
+                return {};
+            ++depth;
+        }
+        return depth;
+    };
+
+    auto parent_info = [&](SessionWindowId window, Optional<StackId> parent) -> Optional<size_t> {
+        if (window <= 0)
+            return {};
+        if (!parent.has_value())
+            return 0;
+        if (batch_stack_depths.contains(parent->value)) {
+            auto window_it = batch_stack_windows.find(parent->value);
+            if (window_it == batch_stack_windows.end() || window_it->value != window)
+                return {};
+            auto depth_it = batch_stack_depths.find(parent->value);
+            VERIFY(depth_it != batch_stack_depths.end());
+            return depth_it->value;
+        }
+        auto* existing = stack(parent.value());
+        if (!existing || existing->window_id != window)
+            return {};
+        return existing_stack_depth(parent.value());
+    };
+
+    // Preflight in input order. Only already-present stacks or earlier batch stacks may be parents.
+    for (auto const& item : items) {
+        if (item.has<TabModelStack>()) {
+            auto const& record = item.get<TabModelStack>();
+            if (record.id.value <= 0 || record.window_id <= 0 || m_stacks.contains(record.id.value) || seen_stacks.contains(record.id.value))
+                return invalid_input();
+            auto parent_depth = parent_info(record.window_id, record.parent_stack);
+            if (!parent_depth.has_value())
+                return invalid_input();
+            auto item_depth = record.parent_stack.has_value() ? parent_depth.value() + 1 : 0;
+            if (item_depth > maximum_depth)
+                return invalid_input();
+            seen_stacks.set(record.id.value, true);
+            batch_stack_depths.set(record.id.value, item_depth);
+            batch_stack_windows.set(record.id.value, record.window_id);
+            continue;
+        }
+
+        auto const& record = item.get<TabModelRecord>();
+        auto lifecycle = static_cast<u8>(record.lifecycle);
+        if (record.id <= 0 || record.window_id <= 0 || lifecycle > static_cast<u8>(TabLifecycle::Failed)
+            || m_tabs.contains(record.id) || seen_tabs.contains(record.id))
+            return invalid_input();
+        auto parent_depth = parent_info(record.window_id, record.parent_stack);
+        if (!parent_depth.has_value())
+            return invalid_input();
+        auto item_depth = record.parent_stack.has_value() ? parent_depth.value() + 1 : 0;
+        if (item_depth > maximum_depth)
+            return invalid_input();
+        seen_tabs.set(record.id, true);
+    }
+
+    TabModelDelta delta;
+    HashMap<i64, bool> new_stack_ids;
+    HashMap<i64, bool> updated_existing_stacks;
+    for (auto& item : items) {
+        if (item.has<TabModelStack>()) {
+            auto& record = item.get<TabModelStack>();
+            auto id = record.id;
+            auto window = record.window_id;
+            auto parent = record.parent_stack;
+            record.descendant_count = 0;
+            record.last_active_tab = {};
+            m_stacks.set(id.value, move(record));
+            m_children_by_stack.set(id.value, {});
+            mutable_children(window, parent).append(ModelItemId::stack(id));
+            new_stack_ids.set(id.value, true);
+            delta.inserted.append(ModelItemId::stack(id));
+            continue;
+        }
+
+        auto& record = item.get<TabModelRecord>();
+        auto id = record.id;
+        auto window = record.window_id;
+        auto parent = record.parent_stack;
+        m_tabs.set(id, move(record));
+        mutable_children(window, parent).append(ModelItemId::tab(id));
+        adjust_ancestor_counts(parent, 1);
+        for (auto ancestor : ancestors(parent)) {
+            if (new_stack_ids.contains(ancestor.value) || updated_existing_stacks.contains(ancestor.value))
+                continue;
+            updated_existing_stacks.set(ancestor.value, true);
+            delta.updated.append(ModelItemId::stack(ancestor));
+        }
+        delta.inserted.append(ModelItemId::tab(id));
+    }
+
+    notify_change(move(delta));
+    return {};
+}
+
 ErrorOr<void> TabModel::create_stack(TabModelStack record)
 {
     if (record.id.value <= 0 || m_stacks.contains(record.id.value) || !parent_is_valid(record.window_id, record.parent_stack))
