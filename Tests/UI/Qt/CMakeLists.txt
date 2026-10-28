@@ -71,6 +71,9 @@ function(deploy_qt_offscreen_platform_plugin target)
     )
 endfunction()
 
+ladybird_test("TestGestureRecognizer.cpp" UI/Qt LIBS Qt::Core)
+target_sources(TestGestureRecognizer PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureRecognizer.cpp")
+
 # Crash reports are only saved on macOS and Linux.
 if (APPLE OR LINUX)
     ladybird_test("TestCrashReportReviewWidget.cpp" UI/Qt
