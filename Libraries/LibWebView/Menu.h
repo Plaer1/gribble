@@ -83,6 +83,7 @@ enum class ActionID {
     DownloadLinkedFile,
     DownloadLinkedFileAs,
     CopyURL,
+    CopyPageURL,
 
     OpenImage,
     SaveImage,

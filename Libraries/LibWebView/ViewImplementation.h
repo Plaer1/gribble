@@ -864,6 +864,7 @@ protected:
     RefPtr<Action> m_download_linked_file_action;
     RefPtr<Action> m_download_linked_file_as_action;
     RefPtr<Action> m_copy_url_action;
+    RefPtr<Action> m_copy_page_url_action;
     URL::URL m_context_menu_url;
     Optional<Web::HTML::PreparedNavigationDescriptor> m_context_menu_navigation;
 

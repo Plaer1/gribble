@@ -4463,6 +4463,10 @@ void ViewImplementation::initialize_context_menus()
     m_copy_url_action = Action::create("Copy URL"sv, ActionID::CopyURL, [this]() {
         Application::the().insert_clipboard_entry({ "text/plain"_string, url_text_to_copy(m_context_menu_url) });
     });
+    m_copy_page_url_action = Action::create("Copy Page URL"sv, ActionID::CopyPageURL, [this]() {
+        // The view owns the top-level committed URL, even when the context menu came from a child frame.
+        Application::the().insert_clipboard_entry({ "text/plain"_string, url_text_to_copy(url()) });
+    });
 
     m_open_image_action = Action::create("Open Image"sv, ActionID::OpenImage, [this]() {
         load(*m_context_menu_navigation);
@@ -4571,6 +4575,7 @@ void ViewImplementation::initialize_context_menus()
     m_page_context_menu->add_action(application.reload_action());
     m_page_context_menu->add_separator();
     add_text_edit_actions(*m_page_context_menu);
+    m_page_context_menu->add_action(*m_copy_page_url_action);
     m_page_context_menu->add_separator();
     m_page_context_menu->add_action(*m_search_selected_text_action);
     m_page_context_menu->add_action(*m_copy_link_to_highlight_action);
@@ -4584,6 +4589,7 @@ void ViewImplementation::initialize_context_menus()
     add_open_url_actions(*m_link_context_menu);
     m_link_context_menu->add_separator();
     m_link_context_menu->add_action(*m_copy_url_action);
+    m_link_context_menu->add_action(*m_copy_page_url_action);
     m_link_context_menu->add_action(*m_download_linked_file_action);
     m_link_context_menu->add_action(*m_download_linked_file_as_action);
     m_link_context_menu->add_action(*m_copy_link_to_highlight_action);
@@ -4593,6 +4599,7 @@ void ViewImplementation::initialize_context_menus()
     add_open_url_actions(*m_selected_text_link_context_menu);
     m_selected_text_link_context_menu->add_separator();
     add_text_edit_actions(*m_selected_text_link_context_menu);
+    m_selected_text_link_context_menu->add_action(*m_copy_page_url_action);
     m_selected_text_link_context_menu->add_separator();
     m_selected_text_link_context_menu->add_action(*m_search_selected_text_action);
     m_selected_text_link_context_menu->add_action(*m_copy_link_to_highlight_action);
@@ -4603,6 +4610,7 @@ void ViewImplementation::initialize_context_menus()
     m_image_context_menu->add_separator();
     m_image_context_menu->add_action(*m_copy_image_action);
     m_image_context_menu->add_action(*m_copy_url_action);
+    m_image_context_menu->add_action(*m_copy_page_url_action);
     m_image_context_menu->add_action(*m_save_image_action);
 
     m_media_context_menu = Menu::create("Media Context Menu"sv);
@@ -4623,6 +4631,7 @@ void ViewImplementation::initialize_context_menus()
     m_media_context_menu->add_action(*m_open_audio_action);
     m_media_context_menu->add_action(*m_open_video_action);
     m_media_context_menu->add_action(*m_copy_url_action);
+    m_media_context_menu->add_action(*m_copy_page_url_action);
 
     auto add_bookmark_action = Action::create("Add Bookmark…"sv, ActionID::AddBookmark, []() {
         auto& application = Application::the();
