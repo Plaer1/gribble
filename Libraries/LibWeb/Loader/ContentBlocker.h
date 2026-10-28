@@ -41,14 +41,27 @@ public:
         XMLHttpRequest,
     };
 
+    struct NetworkDecision {
+        bool valid { false };
+        bool should_block { false };
+        bool important { false };
+        String redirect_data_url {};
+        String rewritten_url {};
+        String matched_filter {};
+        String matched_exception {};
+        u64 generation { 0 };
+    };
+
     static ContentBlocker& the();
 
     bool has_rules() const { return m_engine != nullptr; }
     bool has_cosmetic_rules() const { return m_has_cosmetic_rules; }
 
     bool is_filtered(URL::URL const&) const;
-    bool is_filtered(URL::URL const&, URL::URL const& source_url, ResourceType) const;
-    bool is_filtered(URL::URL const&, URL::URL const& source_url, Optional<Fetch::Infrastructure::Request::Destination> const&, Optional<Fetch::Infrastructure::Request::InitiatorType> const&, Fetch::Infrastructure::Request::Mode) const;
+    bool is_filtered(URL::URL const&, URL::URL const& source_url, ResourceType, StringView method = {}) const;
+    bool is_filtered(URL::URL const&, URL::URL const& source_url, Optional<Fetch::Infrastructure::Request::Destination> const&, Optional<Fetch::Infrastructure::Request::InitiatorType> const&, Fetch::Infrastructure::Request::Mode, StringView method = {}) const;
+    NetworkDecision query(URL::URL const&, URL::URL const& source_url, ResourceType, StringView method) const;
+    u64 generation() const { return m_generation; }
     ErrorOr<void> set_patterns(ReadonlySpan<String>);
     ErrorOr<void> set_rules_from_bytes(ReadonlyBytes);
 
@@ -65,6 +78,7 @@ private:
 
     bool m_has_cosmetic_rules { false };
     void* m_engine { nullptr };
+    u64 m_generation { 0 };
 };
 
 }

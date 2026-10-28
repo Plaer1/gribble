@@ -316,7 +316,7 @@ static bool should_block_request(LoadRequest const& request)
 
     if (auto page = request.page(); !page || page->content_blocking_enabled_for_url(request.top_level_creation_url())) {
         auto source_url = request.source_url().value_or(url);
-        if (ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode())) {
+        if (ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode(), request.method().view())) {
             log_filtered_request(request);
             if (page)
                 page->client().page_did_block_resource(url, blocked_resource_kind(request));

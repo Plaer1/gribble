@@ -82,6 +82,46 @@ TEST_CASE(invalid_filter_bytes_keep_previous_rules)
     EXPECT(blocker.is_filtered(url("https://ads.example.com/script.js"sv), source_url, ContentBlocker::ResourceType::Script));
 }
 
+TEST_CASE(method_aware_decisions_match_the_fast_boolean_path)
+{
+    auto& blocker = make_blocker({ "||ads.example^$script,method=post"_string });
+    auto destination = url("https://ads.example/ad.js"sv);
+    auto source = url("https://page.example/"sv);
+
+    auto post = blocker.query(destination, source, ContentBlocker::ResourceType::Script, "POST"sv);
+    EXPECT(post.valid);
+    EXPECT(post.should_block);
+    EXPECT(post.matched_filter.is_empty()); // Attribution storage is opt-in.
+    EXPECT(blocker.is_filtered(destination, source, ContentBlocker::ResourceType::Script, "POST"sv));
+    EXPECT(!blocker.is_filtered(destination, source, ContentBlocker::ResourceType::Script, "GET"sv));
+    EXPECT(!blocker.is_filtered(destination, source, ContentBlocker::ResourceType::Script));
+    EXPECT_EQ(post.generation, blocker.generation());
+}
+
+TEST_CASE(typed_rewrite_and_engine_generation_survive_rejected_updates)
+{
+    auto& blocker = make_blocker({ "||track.example^$removeparam=utm_source"_string });
+    auto destination = url("https://track.example/p?utm_source=x&id=1"sv);
+    auto source = url("https://page.example/"sv);
+    auto generation = blocker.generation();
+
+    auto decision = blocker.query(destination, source, ContentBlocker::ResourceType::XMLHttpRequest, "GET"sv);
+    EXPECT(decision.valid);
+    EXPECT(!decision.should_block);
+    EXPECT_EQ(decision.rewritten_url, "https://track.example/p?id=1"sv);
+
+    Array<u8, 1> invalid_utf8 { 0xff };
+    EXPECT(blocker.set_rules_from_bytes(invalid_utf8.span()).is_error());
+    EXPECT_EQ(blocker.generation(), generation);
+    EXPECT_EQ(blocker.query(destination, source, ContentBlocker::ResourceType::XMLHttpRequest, "GET"sv).rewritten_url, decision.rewritten_url);
+
+    MUST(blocker.set_patterns({}));
+    EXPECT_EQ(blocker.generation(), generation + 1);
+    MUST(blocker.set_patterns({}));
+    EXPECT_EQ(blocker.generation(), generation + 1);
+    EXPECT(!blocker.is_filtered(destination, source, ContentBlocker::ResourceType::XMLHttpRequest, "GET"sv));
+}
+
 TEST_CASE(empty_rules_clear_previous_rules)
 {
     Vector<String> rules = {

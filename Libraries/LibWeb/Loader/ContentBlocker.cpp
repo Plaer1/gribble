@@ -155,9 +155,12 @@ ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
     //               rules to put in it, and every caller already treats a missing engine as "nothing is blocked".
     //               Drop the engine instead of rebuilding an empty one.
     if (rules_bytes.is_empty()) {
+        if (!m_engine)
+            return {};
         ContentBlocking::FFI::rust_content_blocker_free(m_engine);
         m_engine = nullptr;
         m_has_cosmetic_rules = false;
+        ++m_generation;
         return {};
     }
 
@@ -170,6 +173,7 @@ ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
     ContentBlocking::FFI::rust_content_blocker_free(m_engine);
     m_engine = engine;
     m_has_cosmetic_rules = has_cosmetic_rules;
+    ++m_generation;
     return {};
 }
 
@@ -178,12 +182,54 @@ bool ContentBlocker::is_filtered(URL::URL const& url) const
     return is_filtered(url, url, ResourceType::Other);
 }
 
-bool ContentBlocker::is_filtered(URL::URL const& url, URL::URL const& source_url, Optional<Fetch::Infrastructure::Request::Destination> const& destination, Optional<Fetch::Infrastructure::Request::InitiatorType> const& initiator_type, Fetch::Infrastructure::Request::Mode mode) const
+bool ContentBlocker::is_filtered(URL::URL const& url, URL::URL const& source_url, Optional<Fetch::Infrastructure::Request::Destination> const& destination, Optional<Fetch::Infrastructure::Request::InitiatorType> const& initiator_type, Fetch::Infrastructure::Request::Mode mode, StringView method) const
 {
-    return is_filtered(url, source_url_for_matching(source_url), resource_type_from_fetch_metadata(destination, initiator_type, mode));
+    return is_filtered(url, source_url_for_matching(source_url), resource_type_from_fetch_metadata(destination, initiator_type, mode), method);
 }
 
-bool ContentBlocker::is_filtered(URL::URL const& url, URL::URL const& source_url, ResourceType resource_type) const
+ContentBlocker::NetworkDecision ContentBlocker::query(URL::URL const& url, URL::URL const& source_url, ResourceType resource_type, StringView method) const
+{
+    NetworkDecision network_decision;
+    network_decision.generation = m_generation;
+
+    if (!m_engine)
+        return network_decision;
+
+    if (url.scheme() == "data"sv)
+        return { .valid = true, .generation = m_generation };
+
+    auto url_string = serialized_url_for_matching(url);
+    auto normalized_source_url = source_url_for_matching(source_url);
+    auto source_url_string = serialized_url_for_matching(normalized_source_url);
+    auto request_type = resource_type_to_adblock_request_type(resource_type);
+    auto rust_decision = ContentBlocking::FFI::rust_content_blocker_check(
+        m_engine,
+        url_string.bytes(),
+        source_url_string.bytes(),
+        request_type.bytes(),
+        method.bytes());
+
+    ArmedScopeGuard free_decision = [&] {
+        ContentBlocking::FFI::rust_content_blocker_free_decision(rust_decision);
+    };
+
+    auto copy_string = [](ContentBlocking::FFI::ContentBlockerString const& rust_string) {
+        if (!rust_string.data)
+            return String {};
+        return String::from_utf8_without_validation({ rust_string.data, rust_string.length });
+    };
+
+    network_decision.valid = rust_decision.valid != 0;
+    network_decision.should_block = rust_decision.should_block != 0;
+    network_decision.important = rust_decision.important != 0;
+    network_decision.redirect_data_url = copy_string(rust_decision.redirect);
+    network_decision.rewritten_url = copy_string(rust_decision.rewritten_url);
+    network_decision.matched_filter = copy_string(rust_decision.filter);
+    network_decision.matched_exception = copy_string(rust_decision.exception);
+    return network_decision;
+}
+
+bool ContentBlocker::is_filtered(URL::URL const& url, URL::URL const& source_url, ResourceType resource_type, StringView method) const
 {
     if (!m_engine)
         return false;
@@ -196,11 +242,12 @@ bool ContentBlocker::is_filtered(URL::URL const& url, URL::URL const& source_url
     auto source_url_string = serialized_url_for_matching(normalized_source_url);
     auto request_type = resource_type_to_adblock_request_type(resource_type);
 
-    return ContentBlocking::FFI::rust_content_blocker_matches(
+    return ContentBlocking::FFI::rust_content_blocker_matches_with_method(
         m_engine,
         url_string.bytes(),
         source_url_string.bytes(),
-        request_type.bytes());
+        request_type.bytes(),
+        method.bytes());
 }
 
 Utf16String ContentBlocker::cosmetic_style_sheet_for_url(URL::URL const& url) const

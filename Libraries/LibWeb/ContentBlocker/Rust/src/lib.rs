@@ -19,13 +19,41 @@ use std::collections::HashSet;
 
 #[repr(C)]
 pub struct ContentBlockerString {
-    data: *mut u8,
-    length: usize,
+    pub data: *mut u8,
+    pub length: usize,
+}
+
+/// An owned result of a network request check. Release all returned strings together with
+/// `rust_content_blocker_free_decision`; do not free individual fields or call it twice.
+#[repr(C)]
+pub struct ContentBlockerDecision {
+    pub valid: u8,
+    pub should_block: u8,
+    pub important: u8,
+    pub redirect: ContentBlockerString,
+    pub rewritten_url: ContentBlockerString,
+    pub filter: ContentBlockerString,
+    pub exception: ContentBlockerString,
+}
+
+impl ContentBlockerDecision {
+    fn invalid() -> Self {
+        Self {
+            valid: 0,
+            should_block: 0,
+            important: 0,
+            redirect: string_to_ffi(String::new()),
+            rewritten_url: string_to_ffi(String::new()),
+            filter: string_to_ffi(String::new()),
+            exception: string_to_ffi(String::new()),
+        }
+    }
 }
 
 pub struct ContentBlockerEngine {
     engine: adblock::engine::Engine,
     generic_selector_list_rules: GenericSelectorListRules,
+    debug: bool,
 }
 
 #[derive(Default)]
@@ -342,21 +370,129 @@ fn has_generic_cosmetic_selectors_for_url(
 /// An engine for `rules`, which C++ frees with `rust_content_blocker_free`, or null where the rules are not UTF-8.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_content_blocker_create(rules: ak::Span<'_, u8>) -> *mut ContentBlockerEngine {
+    rust_content_blocker_create_with_debug(rules, false)
+}
+
+/// Like `rust_content_blocker_create`, with optional rule-attribution storage. Debug storage
+/// increases engine memory use and is disabled by default.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_create_with_debug(
+    rules: ak::Span<'_, u8>,
+    debug: bool,
+) -> *mut ContentBlockerEngine {
     abort_on_panic(|| {
         let Some(rules) = as_str(rules) else {
             return std::ptr::null_mut();
         };
 
-        let mut filter_set = adblock::lists::FilterSet::new(false);
+        let mut filter_set = adblock::lists::FilterSet::new(debug);
         filter_set.add_filter_list(rules.to_string(), adblock::lists::ParseOptions::default());
         let engine = adblock::engine::Engine::new_with_filter_set(filter_set);
         let generic_selector_list_rules = GenericSelectorListRules::from_rules(rules);
         let engine = ContentBlockerEngine {
             engine,
             generic_selector_list_rules,
+            debug,
         };
         Box::into_raw(Box::new(engine))
     })
+}
+
+fn make_request(
+    url: ak::Span<'_, u8>,
+    source_url: ak::Span<'_, u8>,
+    request_type: ak::Span<'_, u8>,
+    method: ak::Span<'_, u8>,
+) -> Option<adblock::request::Request> {
+    let (Some(url), Some(source_url), Some(request_type), Some(method)) =
+        (as_str(url), as_str(source_url), as_str(request_type), as_str(method))
+    else {
+        return None;
+    };
+    adblock::request::Request::new(url, source_url, request_type, method).ok()
+}
+
+fn check_network_request(
+    engine: Option<&ContentBlockerEngine>,
+    url: ak::Span<'_, u8>,
+    source_url: ak::Span<'_, u8>,
+    request_type: ak::Span<'_, u8>,
+    method: ak::Span<'_, u8>,
+) -> Option<adblock::blocker::BlockerResult> {
+    let engine = engine?;
+    let request = make_request(url, source_url, request_type, method)?;
+    Some(engine.engine.check_network_request(&request))
+}
+
+fn check_request(
+    engine: Option<&ContentBlockerEngine>,
+    url: ak::Span<'_, u8>,
+    source_url: ak::Span<'_, u8>,
+    request_type: ak::Span<'_, u8>,
+    method: ak::Span<'_, u8>,
+) -> ContentBlockerDecision {
+    let Some(result) = check_network_request(engine, url, source_url, request_type, method) else {
+        return ContentBlockerDecision::invalid();
+    };
+    let engine = engine.expect("successful request check requires an engine");
+
+    let should_block = result.should_block();
+    ContentBlockerDecision {
+        valid: 1,
+        should_block: u8::from(should_block),
+        important: u8::from(result.important),
+        redirect: string_to_ffi(result.redirect.unwrap_or_default()),
+        // Rewrites are applicable only when the request remains allowed.
+        rewritten_url: string_to_ffi(if should_block {
+            String::new()
+        } else {
+            result.rewritten_url.unwrap_or_default()
+        }),
+        filter: string_to_ffi(if engine.debug {
+            result.filter.map(|filter| filter.to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        }),
+        exception: string_to_ffi(if engine.debug {
+            result
+                .exception
+                .map(|exception| exception.to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }),
+    }
+}
+
+/// Check a request with its actual method. Rule diagnostics are populated only when the engine
+/// was created with `rust_content_blocker_create_with_debug(..., true)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_check(
+    engine: Option<&ContentBlockerEngine>,
+    url: ak::Span<'_, u8>,
+    source_url: ak::Span<'_, u8>,
+    request_type: ak::Span<'_, u8>,
+    method: ak::Span<'_, u8>,
+) -> ContentBlockerDecision {
+    abort_on_panic(|| check_request(engine, url, source_url, request_type, method))
+}
+
+/// # Safety
+/// The decision must be a value returned by `rust_content_blocker_check` and must be freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_content_blocker_free_decision(decision: ContentBlockerDecision) {
+    abort_on_panic(|| {
+        for string in [
+            decision.redirect,
+            decision.rewritten_url,
+            decision.filter,
+            decision.exception,
+        ] {
+            if !string.data.is_null() {
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(string.data, string.length)) });
+            }
+        }
+    });
 }
 
 /// # Safety
@@ -377,26 +513,19 @@ pub extern "C" fn rust_content_blocker_matches(
     source_url: ak::Span<'_, u8>,
     request_type: ak::Span<'_, u8>,
 ) -> bool {
+    rust_content_blocker_matches_with_method(engine, url, source_url, request_type, ak::Span::default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_matches_with_method(
+    engine: Option<&ContentBlockerEngine>,
+    url: ak::Span<'_, u8>,
+    source_url: ak::Span<'_, u8>,
+    request_type: ak::Span<'_, u8>,
+    method: ak::Span<'_, u8>,
+) -> bool {
     abort_on_panic(|| {
-        let Some(engine) = engine else {
-            return false;
-        };
-        let Some(url) = as_str(url) else {
-            return false;
-        };
-        let Some(source_url) = as_str(source_url) else {
-            return false;
-        };
-        let Some(request_type) = as_str(request_type) else {
-            return false;
-        };
-
-        // The content blocker interface does not currently provide the request method.
-        let Ok(request) = adblock::request::Request::new(url, source_url, request_type, "") else {
-            return false;
-        };
-
-        engine.engine.check_network_request(&request).should_block()
+        check_network_request(engine, url, source_url, request_type, method).is_some_and(|result| result.should_block())
     })
 }
 
@@ -464,4 +593,257 @@ pub unsafe extern "C" fn rust_content_blocker_free_string(data: *mut u8, length:
             drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, length)) });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine(rules: &str, debug: bool) -> ContentBlockerEngine {
+        let mut filter_set = adblock::lists::FilterSet::new(debug);
+        filter_set.add_filter_list(rules.to_string(), Default::default());
+        ContentBlockerEngine {
+            engine: adblock::engine::Engine::new_with_filter_set(filter_set),
+            generic_selector_list_rules: GenericSelectorListRules::from_rules(rules),
+            debug,
+        }
+    }
+
+    fn bytes(value: &[u8]) -> ak::Span<'_, u8> {
+        ak::Span::new(value)
+    }
+
+    fn check(
+        engine: &ContentBlockerEngine,
+        url: &str,
+        source: &str,
+        kind: &str,
+        method: &str,
+    ) -> ContentBlockerDecision {
+        check_request(
+            Some(engine),
+            bytes(url.as_bytes()),
+            bytes(source.as_bytes()),
+            bytes(kind.as_bytes()),
+            bytes(method.as_bytes()),
+        )
+    }
+
+    fn ffi_string(value: &ContentBlockerString) -> String {
+        if value.data.is_null() || value.length == 0 {
+            return String::new();
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(value.data, value.length) };
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn ordinary_exception_and_important_precedence() {
+        let ordinary = engine("||ads.example^$script\n@@||ads.example^$script", false);
+        let decision = check(
+            &ordinary,
+            "https://ads.example/ad.js",
+            "https://page.example/",
+            "script",
+            "GET",
+        );
+        assert_eq!(decision.valid, 1);
+        assert_eq!(decision.should_block, 0);
+        assert!(ffi_string(&decision.filter).is_empty());
+        assert!(ffi_string(&decision.exception).is_empty());
+        unsafe { rust_content_blocker_free_decision(decision) };
+
+        assert!(!rust_content_blocker_matches(
+            Some(&ordinary),
+            bytes(b"https://ads.example/ad.js"),
+            bytes(b"https://page.example/"),
+            bytes(b"script"),
+        ));
+
+        let important = engine("||ads.example^$script,important\n@@||ads.example^$script", false);
+        let decision = check(
+            &important,
+            "https://ads.example/ad.js",
+            "https://page.example/",
+            "script",
+            "GET",
+        );
+        assert_eq!(decision.should_block, 1);
+        assert_eq!(decision.important, 1);
+        unsafe { rust_content_blocker_free_decision(decision) };
+        assert!(rust_content_blocker_matches(
+            Some(&important),
+            bytes(b"https://ads.example/ad.js"),
+            bytes(b"https://page.example/"),
+            bytes(b"script"),
+        ));
+    }
+
+    #[test]
+    fn method_type_and_domain_constraints_are_applied() {
+        let method_engine = engine("||ads.example^$script,method=post", false);
+        let blocked = check(
+            &method_engine,
+            "https://ads.example/ad.js",
+            "https://site.example/",
+            "script",
+            "POST",
+        );
+        assert_eq!(blocked.should_block, 1);
+        unsafe { rust_content_blocker_free_decision(blocked) };
+        let url = bytes(b"https://ads.example/ad.js");
+        let source = bytes(b"https://site.example/");
+        let kind = bytes(b"script");
+        assert!(rust_content_blocker_matches_with_method(
+            Some(&method_engine),
+            url,
+            source,
+            kind,
+            bytes(b"POST"),
+        ));
+        assert!(!rust_content_blocker_matches_with_method(
+            Some(&method_engine),
+            url,
+            source,
+            kind,
+            bytes(b"GET"),
+        ));
+        assert!(!rust_content_blocker_matches(Some(&method_engine), url, source, kind));
+        for (source, kind, method) in [
+            ("https://site.example/", "image", "POST"),
+            ("https://site.example/", "script", "GET"),
+        ] {
+            let allowed = check(&method_engine, "https://ads.example/ad.js", source, kind, method);
+            assert_eq!(allowed.should_block, 0);
+            unsafe { rust_content_blocker_free_decision(allowed) };
+        }
+
+        let domain_engine = engine("||ads.example^$script,domain=site.example", false);
+        let in_scope = check(
+            &domain_engine,
+            "https://ads.example/ad.js",
+            "https://site.example/",
+            "script",
+            "GET",
+        );
+        assert_eq!(in_scope.should_block, 1);
+        unsafe { rust_content_blocker_free_decision(in_scope) };
+        let out_of_scope = check(
+            &domain_engine,
+            "https://ads.example/ad.js",
+            "https://other.example/",
+            "script",
+            "GET",
+        );
+        assert_eq!(out_of_scope.should_block, 0);
+        unsafe { rust_content_blocker_free_decision(out_of_scope) };
+    }
+
+    #[test]
+    fn rewrite_applies_to_allowed_requests_and_redirect_rule_does_not_block() {
+        let rewrite = engine("||track.example^$removeparam=utm_source", false);
+        let decision = check(
+            &rewrite,
+            "https://track.example/p?utm_source=x&id=1",
+            "https://site.example/",
+            "xmlhttprequest",
+            "GET",
+        );
+        assert_eq!(decision.should_block, 0);
+        assert_eq!(ffi_string(&decision.rewritten_url), "https://track.example/p?id=1");
+        unsafe { rust_content_blocker_free_decision(decision) };
+
+        let blocked_rewrite = engine(
+            "||track.example^$removeparam=utm_source\n||track.example^$xmlhttprequest",
+            false,
+        );
+        let decision = check(
+            &blocked_rewrite,
+            "https://track.example/p?utm_source=x&id=1",
+            "https://site.example/",
+            "xmlhttprequest",
+            "GET",
+        );
+        assert_eq!(decision.should_block, 1);
+        assert!(ffi_string(&decision.rewritten_url).is_empty());
+        unsafe { rust_content_blocker_free_decision(decision) };
+
+        let resource = || adblock::resources::Resource {
+            name: "1x1.gif".to_string(),
+            aliases: vec![],
+            kind: adblock::resources::ResourceType::Mime(adblock::resources::MimeType::ImageGif),
+            content: "cmVkaXJlY3QtYm9keQ==".to_string(),
+            dependencies: vec![],
+            permission: Default::default(),
+        };
+        let mut redirect_rule = engine("||ads.example^$script,redirect-rule=1x1.gif", false);
+        redirect_rule.engine.use_resources([resource()]);
+        let decision = check(
+            &redirect_rule,
+            "https://ads.example/ad.js",
+            "https://site.example/",
+            "script",
+            "GET",
+        );
+        assert_eq!(decision.should_block, 0);
+        assert_eq!(
+            ffi_string(&decision.redirect),
+            "data:image/gif;base64,cmVkaXJlY3QtYm9keQ=="
+        );
+        unsafe { rust_content_blocker_free_decision(decision) };
+
+        let mut redirect = engine("||ads.example^$script,redirect=1x1.gif", false);
+        redirect.engine.use_resources([resource()]);
+        let decision = check(
+            &redirect,
+            "https://ads.example/ad.js",
+            "https://site.example/",
+            "script",
+            "GET",
+        );
+        assert_eq!(decision.should_block, 1);
+        assert_eq!(
+            ffi_string(&decision.redirect),
+            "data:image/gif;base64,cmVkaXJlY3QtYm9keQ=="
+        );
+        unsafe { rust_content_blocker_free_decision(decision) };
+    }
+
+    #[test]
+    fn invalid_inputs_return_empty_safe_results_and_debug_is_opt_in() {
+        let plain_engine = engine("||ads.example^", false);
+        let invalid_utf8 = bytes(&[0xff]);
+        let invalid = check_request(
+            Some(&plain_engine),
+            invalid_utf8,
+            bytes(b"https://site.example/"),
+            bytes(b"script"),
+            bytes(b"GET"),
+        );
+        assert_eq!(invalid.valid, 0);
+        assert!(invalid.redirect.data.is_null());
+        unsafe { rust_content_blocker_free_decision(invalid) };
+
+        let missing = check_request(
+            None,
+            bytes(b"https://ads.example/"),
+            bytes(b"https://site.example/"),
+            bytes(b"script"),
+            bytes(b"GET"),
+        );
+        assert_eq!(missing.valid, 0);
+        unsafe { rust_content_blocker_free_decision(missing) };
+
+        let debug_engine = engine("||ads.example^", true);
+        let debug = check(
+            &debug_engine,
+            "https://ads.example/ad.js",
+            "https://site.example/",
+            "script",
+            "GET",
+        );
+        assert_eq!(debug.should_block, 1);
+        assert!(ffi_string(&debug.filter).contains("||ads.example^"));
+        unsafe { rust_content_blocker_free_decision(debug) };
+    }
 }
