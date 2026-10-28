@@ -5,6 +5,7 @@
  */
 
 #include <AK/Array.h>
+#include <AK/StringBuilder.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
@@ -120,6 +121,89 @@ TEST_CASE(typed_rewrite_and_engine_generation_survive_rejected_updates)
     MUST(blocker.set_patterns({}));
     EXPECT_EQ(blocker.generation(), generation + 1);
     EXPECT(!blocker.is_filtered(destination, source, ContentBlocker::ResourceType::XMLHttpRequest, "GET"sv));
+}
+
+TEST_CASE(redirect_resource_pack_alias_replacement_and_rule_retention)
+{
+    auto& blocker = make_blocker({});
+    auto initial_generation = blocker.generation();
+    auto resource_pack = R"({"version":1,"resources":[{"name":"pixel.png","aliases":["tracking-pixel"],"kind":{"mime":"image/png"},"content":"aGVsbG8="}]})"sv;
+    auto rules = "||ads.example^$image,redirect=tracking-pixel"sv;
+    MUST(blocker.set_rules_and_resource_pack_from_bytes(rules.bytes(), resource_pack.bytes()));
+    EXPECT_EQ(blocker.generation(), initial_generation + 1);
+
+    auto destination = url("https://ads.example/pixel"sv);
+    auto source = url("https://page.example/"sv);
+    auto decision = blocker.query(destination, source, ContentBlocker::ResourceType::Image, "GET"sv);
+    EXPECT(decision.valid);
+    EXPECT(decision.should_block);
+    EXPECT_EQ(decision.redirect_data_url, "data:image/png;base64,aGVsbG8="_string);
+
+    auto generation = blocker.generation();
+    auto replacement_rules = "||ads.example^$image,redirect=tracking-pixel\n||other.example^$script"sv;
+    MUST(blocker.set_rules_from_bytes(replacement_rules.bytes()));
+    EXPECT_EQ(blocker.generation(), generation + 1);
+    EXPECT_EQ(blocker.query(destination, source, ContentBlocker::ResourceType::Image, "GET"sv).redirect_data_url, decision.redirect_data_url);
+
+    Array<u8, 1> invalid_rule_bytes { 0xff };
+    EXPECT(blocker.set_rules_from_bytes(invalid_rule_bytes.span()).is_error());
+    EXPECT_EQ(blocker.query(destination, source, ContentBlocker::ResourceType::Image, "GET"sv).redirect_data_url, decision.redirect_data_url);
+
+    MUST(blocker.set_rules_from_bytes({}));
+    MUST(blocker.set_rules_from_bytes(rules.bytes()));
+    EXPECT_EQ(blocker.query(destination, source, ContentBlocker::ResourceType::Image, "GET"sv).redirect_data_url, decision.redirect_data_url);
+}
+
+TEST_CASE(invalid_resource_packs_preserve_engine_resources_and_generation)
+{
+    auto& blocker = make_blocker({});
+    auto valid_pack = R"({"version":1,"resources":[{"name":"pixel.png","aliases":["tracking-pixel"],"kind":{"mime":"image/png"},"content":"aGVsbG8="}]})"sv;
+    auto rules = "||ads.example^$image,redirect=tracking-pixel"sv;
+    MUST(blocker.set_rules_and_resource_pack_from_bytes(rules.bytes(), valid_pack.bytes()));
+    auto destination = url("https://ads.example/pixel"sv);
+    auto source = url("https://page.example/"sv);
+    auto before = blocker.query(destination, source, ContentBlocker::ResourceType::Image, "GET"sv);
+    auto generation = blocker.generation();
+
+    auto replacement_pack = R"({"version":1,"resources":[{"name":"pixel.png","aliases":["tracking-pixel"],"kind":{"mime":"image/png"},"content":"d29ybGQ="}]})"sv;
+    MUST(blocker.set_resource_pack_from_bytes(replacement_pack.bytes()));
+    EXPECT_EQ(blocker.generation(), generation + 1);
+    before = blocker.query(destination, source, ContentBlocker::ResourceType::Image, "GET"sv);
+    generation = blocker.generation();
+
+    Vector<String> invalid_packs {
+        R"({"version":1,"resources":[{"name":"pixel.png","aliases":["same"],"kind":{"mime":"image/png"},"content":"aGVsbG8="},{"name":"same","kind":{"mime":"image/png"},"content":"aGVsbG8="}]})"_string,
+        R"({"version":1,"resources":[{"name":"pixel.png","kind":{"mime":"image/png"},"content":"!!!!"}]})"_string,
+        R"({"version":1,"resources":[{"name":"pixel.png","kind":{"mime":"image/png"},"content":"aGVsbG8=","permission":1}]})"_string,
+        R"({"version":1,"resources":[{"name":"function.js","kind":{"mime":"fn/javascript"},"content":"Y29uc3QgZm9vID0gMSA="}]})"_string,
+        R"({"version":1,"resources":[{"name":"template.js","kind":"template","content":"dGVtcGxhdGU="}]})"_string,
+    };
+    StringBuilder oversized_pack;
+    oversized_pack.append(R"({"version":1,"resources":[{"name":"pixel.png","kind":{"mime":"image/png"},"content":")"sv);
+    for (size_t i = 0; i < 1'400'004; ++i)
+        oversized_pack.append('A');
+    oversized_pack.append(R"("}]})"sv);
+    invalid_packs.append(MUST(oversized_pack.to_string()));
+
+    for (auto const& invalid_pack : invalid_packs) {
+        EXPECT(blocker.set_resource_pack_from_bytes(invalid_pack.bytes_as_string_view().bytes()).is_error());
+        EXPECT_EQ(blocker.generation(), generation);
+        EXPECT_EQ(blocker.query(destination, source, ContentBlocker::ResourceType::Image, "GET"sv).redirect_data_url, before.redirect_data_url);
+    }
+}
+
+TEST_CASE(document_csp_accessor_is_document_scoped_and_honors_exception)
+{
+    auto& blocker = make_blocker({
+        "||csp.example^$csp=script-src 'none'"_string,
+        "@@||safe.csp.example^$csp"_string,
+    });
+    auto source = url("https://page.example/"sv);
+    auto document = url("https://csp.example/page"sv);
+    auto directives = blocker.query_document_csp(document, source, "GET"sv, ContentBlocker::ResourceType::Document);
+    EXPECT(!directives.is_empty());
+    EXPECT(blocker.query_document_csp(document, source, "GET"sv, ContentBlocker::ResourceType::Script).is_empty());
+    EXPECT(blocker.query_document_csp(url("https://safe.csp.example/page"sv), source, "GET"sv, ContentBlocker::ResourceType::Document).is_empty());
 }
 
 TEST_CASE(empty_rules_clear_previous_rules)

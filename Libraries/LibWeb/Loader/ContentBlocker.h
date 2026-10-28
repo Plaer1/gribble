@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <AK/ByteBuffer.h>
 #include <AK/Error.h>
 #include <AK/Noncopyable.h>
 #include <AK/String.h>
@@ -61,9 +62,12 @@ public:
     bool is_filtered(URL::URL const&, URL::URL const& source_url, ResourceType, StringView method = {}) const;
     bool is_filtered(URL::URL const&, URL::URL const& source_url, Optional<Fetch::Infrastructure::Request::Destination> const&, Optional<Fetch::Infrastructure::Request::InitiatorType> const&, Fetch::Infrastructure::Request::Mode, StringView method = {}) const;
     NetworkDecision query(URL::URL const&, URL::URL const& source_url, ResourceType, StringView method) const;
+    String query_document_csp(URL::URL const&, URL::URL const& source_url, StringView method, ResourceType) const;
     u64 generation() const { return m_generation; }
     ErrorOr<void> set_patterns(ReadonlySpan<String>);
     ErrorOr<void> set_rules_from_bytes(ReadonlyBytes);
+    ErrorOr<void> set_resource_pack_from_bytes(ReadonlyBytes);
+    ErrorOr<void> set_rules_and_resource_pack_from_bytes(ReadonlyBytes rules, ReadonlyBytes resource_pack);
 
     Utf16String cosmetic_style_sheet_for_url(URL::URL const&) const;
     Utf16String cosmetic_style_sheet_for_url(URL::URL const&, ReadonlySpan<Utf16FlyString> classes, ReadonlySpan<Utf16FlyString> ids) const;
@@ -79,6 +83,7 @@ private:
     bool m_has_cosmetic_rules { false };
     void* m_engine { nullptr };
     u64 m_generation { 0 };
+    ByteBuffer m_resource_pack;
 };
 
 }

@@ -13,6 +13,9 @@
 
 namespace Web {
 
+static constexpr auto empty_resource_pack_json = R"({"version":1,"resources":[]})"sv;
+static constexpr size_t maximum_content_blocker_resource_pack_size = 16 * MiB;
+
 ContentBlocker& ContentBlocker::the()
 {
     static ContentBlocker& blocker = *new ContentBlocker;
@@ -164,15 +167,57 @@ ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
         return {};
     }
 
-    auto* engine = ContentBlocking::FFI::rust_content_blocker_create(rules_bytes);
+    auto pack_bytes = m_resource_pack.is_empty() ? empty_resource_pack_json.bytes() : m_resource_pack.bytes();
+    return set_rules_and_resource_pack_from_bytes(rules_bytes, pack_bytes);
+}
+
+ErrorOr<void> ContentBlocker::set_resource_pack_from_bytes(ReadonlyBytes resource_pack)
+{
+    if (resource_pack.size() > maximum_content_blocker_resource_pack_size)
+        return Error::from_string_literal("Content blocker resource pack exceeds 16 MiB");
+    auto staged_resource_pack = TRY(ByteBuffer::copy(resource_pack));
+    if (!m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack)
+        return {};
+
+    if (m_engine) {
+        if (!ContentBlocking::FFI::rust_content_blocker_replace_resource_pack(m_engine, resource_pack))
+            return Error::from_string_literal("Failed to validate content blocker resource pack");
+    } else {
+        auto* validation_engine = ContentBlocking::FFI::rust_content_blocker_create_with_resource_pack({}, resource_pack);
+        if (!validation_engine)
+            return Error::from_string_literal("Failed to validate content blocker resource pack");
+        ContentBlocking::FFI::rust_content_blocker_free(validation_engine);
+    }
+
+    m_resource_pack = move(staged_resource_pack);
+    ++m_generation;
+    return {};
+}
+
+ErrorOr<void> ContentBlocker::set_rules_and_resource_pack_from_bytes(ReadonlyBytes rules_bytes, ReadonlyBytes resource_pack)
+{
+    if (resource_pack.size() > maximum_content_blocker_resource_pack_size)
+        return Error::from_string_literal("Content blocker resource pack exceeds 16 MiB");
+    auto staged_resource_pack = TRY(ByteBuffer::copy(resource_pack));
+    if (rules_bytes.is_empty() && !m_engine && !m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack)
+        return {};
+
+    auto* engine = ContentBlocking::FFI::rust_content_blocker_create_with_resource_pack(rules_bytes, resource_pack);
     if (!engine)
-        return Error::from_string_literal("Failed to create content blocker");
+        return Error::from_string_literal("Failed to create content blocker or validate resource pack");
 
     auto has_cosmetic_rules = rules_contain_cosmetic_rules(rules_bytes);
+
+    if (rules_bytes.is_empty()) {
+        ContentBlocking::FFI::rust_content_blocker_free(engine);
+        engine = nullptr;
+        has_cosmetic_rules = false;
+    }
 
     ContentBlocking::FFI::rust_content_blocker_free(m_engine);
     m_engine = engine;
     m_has_cosmetic_rules = has_cosmetic_rules;
+    m_resource_pack = move(staged_resource_pack);
     ++m_generation;
     return {};
 }
@@ -227,6 +272,33 @@ ContentBlocker::NetworkDecision ContentBlocker::query(URL::URL const& url, URL::
     network_decision.matched_filter = copy_string(rust_decision.filter);
     network_decision.matched_exception = copy_string(rust_decision.exception);
     return network_decision;
+}
+
+String ContentBlocker::query_document_csp(URL::URL const& url, URL::URL const& source_url, StringView method, ResourceType resource_type) const
+{
+    if (!m_engine || (resource_type != ResourceType::Document && resource_type != ResourceType::Subdocument))
+        return {};
+
+    auto url_string = serialized_url_for_matching(url);
+    auto normalized_source_url = source_url_for_matching(source_url);
+    auto source_url_string = serialized_url_for_matching(normalized_source_url);
+    auto request_type = resource_type_to_adblock_request_type(resource_type);
+    auto rust_string = ContentBlocking::FFI::rust_content_blocker_get_csp_directives(
+        m_engine,
+        url_string.bytes(),
+        source_url_string.bytes(),
+        request_type.bytes(),
+        method.bytes());
+    if (!rust_string.data)
+        return {};
+
+    ArmedScopeGuard free_string = [&] {
+        ContentBlocking::FFI::rust_content_blocker_free_string(rust_string.data, rust_string.length);
+    };
+    auto result = String::from_utf8({ reinterpret_cast<char const*>(rust_string.data), rust_string.length });
+    if (result.is_error())
+        return {};
+    return result.release_value();
 }
 
 bool ContentBlocker::is_filtered(URL::URL const& url, URL::URL const& source_url, ResourceType resource_type, StringView method) const

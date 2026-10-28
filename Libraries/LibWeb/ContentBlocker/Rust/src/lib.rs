@@ -14,8 +14,16 @@ mod rust_demangle;
 mod rust_panic;
 
 use crate::rust_panic::abort_on_panic;
+use adblock::resources::{InMemoryResourceStorage, MimeType, Resource, ResourceType};
 use std::collections::HashMap;
 use std::collections::HashSet;
+
+const MAX_RESOURCE_PACK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESOURCES: usize = 2048;
+const MAX_RESOURCE_BYTES: usize = 1024 * 1024;
+const MAX_TOTAL_RESOURCE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RESOURCE_NAME_BYTES: usize = 255;
+const MAX_RESOURCE_ALIASES: usize = 64;
 
 #[repr(C)]
 pub struct ContentBlockerString {
@@ -71,6 +79,108 @@ enum SelectorKey {
 /// The bytes as a string, or none where they are not UTF-8.
 fn as_str(bytes: ak::Span<'_, u8>) -> Option<&str> {
     std::str::from_utf8(bytes.as_slice()).ok()
+}
+
+fn standard_base64_decoded_length(encoded: &str) -> Option<usize> {
+    let bytes = encoded.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let padding = bytes.iter().rev().take_while(|byte| **byte == b'=').count();
+    if padding > 2 {
+        return None;
+    }
+    let data_length = bytes.len().checked_sub(padding)?;
+    if bytes[..data_length]
+        .iter()
+        .any(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'+' | b'/'))
+        || bytes[data_length..].iter().any(|byte| *byte != b'=')
+    {
+        return None;
+    }
+    if padding == 1 && (base64_value(bytes[data_length - 1])? & 0b11) != 0 {
+        return None;
+    }
+    if padding == 2 && (base64_value(bytes[data_length - 1])? & 0b1111) != 0 {
+        return None;
+    }
+    (bytes.len() / 4).checked_mul(3)?.checked_sub(padding)
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn is_safe_resource_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_RESOURCE_NAME_BYTES
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn validated_resource_storage(bytes: &[u8]) -> Option<InMemoryResourceStorage> {
+    if bytes.len() > MAX_RESOURCE_PACK_BYTES {
+        return None;
+    }
+    let pack: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let pack_object = pack.as_object()?;
+    if pack_object.len() != 2 || pack_object.get("version")?.as_u64()? != 1 {
+        return None;
+    }
+    let resources = pack_object.get("resources")?.as_array()?;
+    if resources.len() > MAX_RESOURCES {
+        return None;
+    }
+
+    let mut storage = InMemoryResourceStorage::default();
+    let mut total_decoded_bytes = 0usize;
+    for value in resources.iter().cloned() {
+        let object = value.as_object()?;
+        if object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "name" | "aliases" | "kind" | "content" | "dependencies" | "permission"
+            )
+        }) {
+            return None;
+        }
+        let resource: Resource = serde_json::from_value(value).ok()?;
+        if !is_safe_resource_name(&resource.name)
+            || resource.aliases.len() > MAX_RESOURCE_ALIASES
+            || resource.aliases.iter().any(|alias| !is_safe_resource_name(alias))
+            || !resource.dependencies.is_empty()
+            || resource.permission.to_bits() != 0
+            || !resource.kind.supports_redirect()
+        {
+            return None;
+        }
+        if let ResourceType::Mime(mime_type) = &resource.kind {
+            if matches!(mime_type, MimeType::Unknown | MimeType::FnJavascript) {
+                return None;
+            }
+        } else {
+            // Template resources are scriptlets, not redirect payloads.
+            return None;
+        }
+        let decoded_length = standard_base64_decoded_length(&resource.content)?;
+        if decoded_length > MAX_RESOURCE_BYTES {
+            return None;
+        }
+        total_decoded_bytes = total_decoded_bytes.checked_add(decoded_length)?;
+        if total_decoded_bytes > MAX_TOTAL_RESOURCE_BYTES {
+            return None;
+        }
+        storage.add_resource(resource).ok()?;
+    }
+    Some(storage)
 }
 
 fn string_to_ffi(string: String) -> ContentBlockerString {
@@ -398,6 +508,48 @@ pub extern "C" fn rust_content_blocker_create_with_debug(
     })
 }
 
+/// Create an engine with a bounded, validated redirect-resource pack. Returns null without
+/// exposing a partially initialized engine if either input is invalid.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_create_with_resource_pack(
+    rules: ak::Span<'_, u8>,
+    resource_pack: ak::Span<'_, u8>,
+) -> *mut ContentBlockerEngine {
+    abort_on_panic(|| {
+        let Some(rules) = as_str(rules) else {
+            return std::ptr::null_mut();
+        };
+        let Some(storage) = validated_resource_storage(resource_pack.as_slice()) else {
+            return std::ptr::null_mut();
+        };
+
+        let mut filter_set = adblock::lists::FilterSet::new(false);
+        filter_set.add_filter_list(rules.to_string(), adblock::lists::ParseOptions::default());
+        let mut engine = adblock::engine::Engine::new_with_filter_set(filter_set);
+        engine.use_resource_storage(storage);
+        Box::into_raw(Box::new(ContentBlockerEngine {
+            engine,
+            generic_selector_list_rules: GenericSelectorListRules::from_rules(rules),
+            debug: false,
+        }))
+    })
+}
+
+/// Replace only the resource storage after validating the full candidate pack.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_replace_resource_pack(
+    engine: Option<&mut ContentBlockerEngine>,
+    resource_pack: ak::Span<'_, u8>,
+) -> bool {
+    abort_on_panic(|| {
+        let (Some(engine), Some(storage)) = (engine, validated_resource_storage(resource_pack.as_slice())) else {
+            return false;
+        };
+        engine.engine.use_resource_storage(storage);
+        true
+    })
+}
+
 fn make_request(
     url: ak::Span<'_, u8>,
     source_url: ak::Span<'_, u8>,
@@ -475,6 +627,33 @@ pub extern "C" fn rust_content_blocker_check(
     method: ak::Span<'_, u8>,
 ) -> ContentBlockerDecision {
     abort_on_panic(|| check_request(engine, url, source_url, request_type, method))
+}
+
+/// Return CSP directives for document and subdocument requests only. C++ owns the returned
+/// UTF-8 string and releases it with `rust_content_blocker_free_string`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_get_csp_directives(
+    engine: Option<&ContentBlockerEngine>,
+    url: ak::Span<'_, u8>,
+    source_url: ak::Span<'_, u8>,
+    request_type: ak::Span<'_, u8>,
+    method: ak::Span<'_, u8>,
+) -> ContentBlockerString {
+    abort_on_panic(|| {
+        let Some(engine) = engine else {
+            return string_to_ffi(String::new());
+        };
+        let Some(request_type_text) = as_str(request_type) else {
+            return string_to_ffi(String::new());
+        };
+        if request_type_text != "document" && request_type_text != "subdocument" {
+            return string_to_ffi(String::new());
+        }
+        let Some(request) = make_request(url, source_url, request_type, method) else {
+            return string_to_ffi(String::new());
+        };
+        string_to_ffi(engine.engine.get_csp_directives(&request).unwrap_or_default())
+    })
 }
 
 /// # Safety
@@ -611,6 +790,34 @@ mod tests {
 
     fn bytes(value: &[u8]) -> ak::Span<'_, u8> {
         ak::Span::new(value)
+    }
+
+    fn redirect_resource(name: &str, aliases: Vec<String>, encoded_content: &str) -> Resource {
+        Resource {
+            name: name.to_string(),
+            aliases,
+            kind: ResourceType::Mime(MimeType::ImagePng),
+            content: encoded_content.to_string(),
+            dependencies: vec![],
+            permission: Default::default(),
+        }
+    }
+
+    fn resource_pack(resources: Vec<Resource>) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "version": 1, "resources": resources })).unwrap()
+    }
+
+    fn engine_with_resource_pack(rules: &str, pack: &[u8]) -> ContentBlockerEngine {
+        let storage = validated_resource_storage(pack).expect("valid resource pack");
+        let mut filter_set = adblock::lists::FilterSet::new(false);
+        filter_set.add_filter_list(rules.to_string(), Default::default());
+        let mut engine = adblock::engine::Engine::new_with_filter_set(filter_set);
+        engine.use_resource_storage(storage);
+        ContentBlockerEngine {
+            engine,
+            generic_selector_list_rules: GenericSelectorListRules::from_rules(rules),
+            debug: false,
+        }
     }
 
     fn check(
@@ -807,6 +1014,122 @@ mod tests {
             "data:image/gif;base64,cmVkaXJlY3QtYm9keQ=="
         );
         unsafe { rust_content_blocker_free_decision(decision) };
+    }
+
+    #[test]
+    fn redirect_pack_resource_and_alias_are_available() {
+        let pack = resource_pack(vec![redirect_resource(
+            "pixel.png",
+            vec!["tracking-pixel".to_string()],
+            "aGVsbG8=",
+        )]);
+        let rules = b"||ads.example^$image,redirect=tracking-pixel";
+        let engine_ptr = rust_content_blocker_create_with_resource_pack(bytes(rules), bytes(&pack));
+        assert!(!engine_ptr.is_null());
+        let engine = unsafe { &*engine_ptr };
+        let decision = check(
+            engine,
+            "https://ads.example/pixel",
+            "https://page.example/",
+            "image",
+            "GET",
+        );
+        assert_eq!(decision.should_block, 1);
+        assert_eq!(ffi_string(&decision.redirect), "data:image/png;base64,aGVsbG8=");
+        unsafe {
+            rust_content_blocker_free_decision(decision);
+            rust_content_blocker_free(engine_ptr);
+        }
+    }
+
+    #[test]
+    fn invalid_resource_packs_reject_without_replacing_previous_resources() {
+        let good_pack = resource_pack(vec![redirect_resource(
+            "pixel.png",
+            vec!["tracking-pixel".to_string()],
+            "aGVsbG8=",
+        )]);
+        let mut engine = engine_with_resource_pack("||ads.example^$image,redirect=tracking-pixel", &good_pack);
+
+        let duplicate = resource_pack(vec![
+            redirect_resource("pixel.png", vec!["collision".to_string()], "aGVsbG8="),
+            redirect_resource("collision", vec![], "aGVsbG8="),
+        ]);
+        let invalid_base64 = resource_pack(vec![redirect_resource("pixel.png", vec![], "!!!!")]);
+        let too_large = resource_pack(vec![redirect_resource("pixel.png", vec![], &"A".repeat(1_400_004))]);
+        let oversized_total = resource_pack(
+            (0..9)
+                .map(|index| redirect_resource(&format!("pixel-{index}.png"), vec![], &"A".repeat(1_333_336)))
+                .collect(),
+        );
+        let too_many = resource_pack(
+            (0..=MAX_RESOURCES)
+                .map(|index| redirect_resource(&format!("resource-{index}"), vec![], ""))
+                .collect(),
+        );
+        let permissioned = resource_pack(vec![Resource {
+            permission: adblock::resources::PermissionMask::from_bits(1),
+            ..redirect_resource("pixel.png", vec![], "aGVsbG8=")
+        }]);
+        let function_resource = resource_pack(vec![Resource {
+            kind: ResourceType::Mime(MimeType::FnJavascript),
+            ..redirect_resource("functions.js", vec![], "Y29uc3QgZm9vID0gMSA=")
+        }]);
+        let template_resource = resource_pack(vec![Resource {
+            kind: ResourceType::Template,
+            ..redirect_resource("template.js", vec![], "dGVtcGxhdGU=")
+        }]);
+
+        for invalid_pack in [
+            duplicate,
+            invalid_base64,
+            too_large,
+            oversized_total,
+            too_many,
+            permissioned,
+            function_resource,
+            template_resource,
+        ] {
+            assert!(validated_resource_storage(&invalid_pack).is_none());
+            assert!(!rust_content_blocker_replace_resource_pack(
+                Some(&mut engine),
+                bytes(&invalid_pack),
+            ));
+            let decision = check(
+                &engine,
+                "https://ads.example/pixel",
+                "https://page.example/",
+                "image",
+                "GET",
+            );
+            assert_eq!(ffi_string(&decision.redirect), "data:image/png;base64,aGVsbG8=");
+            unsafe { rust_content_blocker_free_decision(decision) };
+        }
+    }
+
+    #[test]
+    fn csp_accessor_is_owned_and_document_scoped_with_exceptions() {
+        let engine = engine("||csp.example^$csp=script-src 'none'\n@@||safe.csp.example^$csp", false);
+        let request = |url: &[u8], kind: &[u8]| {
+            rust_content_blocker_get_csp_directives(
+                Some(&engine),
+                bytes(url),
+                bytes(b"https://page.example/"),
+                bytes(kind),
+                bytes(b"GET"),
+            )
+        };
+        let directives = request(b"https://csp.example/page", b"document");
+        assert!(!ffi_string(&directives).is_empty());
+        unsafe { rust_content_blocker_free_string(directives.data, directives.length) };
+
+        let exception = request(b"https://safe.csp.example/page", b"document");
+        assert!(ffi_string(&exception).is_empty());
+        unsafe { rust_content_blocker_free_string(exception.data, exception.length) };
+
+        let non_document = request(b"https://csp.example/script.js", b"script");
+        assert!(ffi_string(&non_document).is_empty());
+        unsafe { rust_content_blocker_free_string(non_document.data, non_document.length) };
     }
 
     #[test]
