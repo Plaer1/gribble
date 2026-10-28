@@ -1,0 +1,156 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <LibTest/TestCase.h>
+#include <LibURL/Parser.h>
+#include <LibWebView/TabModel.h>
+
+using namespace WebView;
+
+static URL::URL url(StringView value)
+{
+    auto parsed = URL::Parser::basic_parse(value);
+    VERIFY(parsed.has_value());
+    return parsed.release_value();
+}
+
+TEST_CASE(large_order_and_cached_counts)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 10 }, .window_id = 1, .name = "outer"_string }));
+    MUST(model.create_stack({ .id = { 11 }, .window_id = 1, .parent_stack = StackId { 10 }, .name = "inner"_string }));
+    Vector<TabModelRecord> records;
+    for (i64 id = 1; id <= 3000; ++id)
+        records.append({ .id = id, .window_id = 1, .parent_stack = StackId { id % 2 ? 11 : 10 }, .url = url("https://example.com/same"sv) });
+    size_t notifications = 0;
+    model.set_change_callback([&](auto const&) { ++notifications; });
+    MUST(model.insert_tabs(move(records)));
+    EXPECT_EQ(model.tab_count(), 3000u);
+    EXPECT_EQ(model.descendant_count({ 10 }), 3000u);
+    EXPECT_EQ(model.descendant_count({ 11 }), 1500u);
+    auto odd_tabs = model.children(1, StackId { 11 });
+    EXPECT_EQ(odd_tabs.size(), 1500u);
+    EXPECT_EQ(odd_tabs[0], ModelItemId::tab(1));
+    EXPECT_EQ(odd_tabs[1], ModelItemId::tab(3));
+    EXPECT_EQ(model.tab(1)->url, model.tab(3)->url);
+    EXPECT_EQ(notifications, 1u);
+}
+
+TEST_CASE(invalid_mutations_are_atomic)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 5 }, .window_id = 1 }));
+    MUST(model.create_stack({ .id = { 6 }, .window_id = 1, .parent_stack = StackId { 5 } }));
+    MUST(model.insert_tab({ .id = 7, .window_id = 1, .parent_stack = StackId { 6 }, .url = url("https://a.test/"sv) }));
+    auto revision = model.revision();
+    EXPECT(model.create_stack({ .id = { 6 }, .window_id = 1 }).is_error());
+    Vector<ModelItemId> cycle;
+    cycle.append(ModelItemId::stack({ 5 }));
+    EXPECT(model.move_items(cycle, 1, StackId { 6 }, 0).is_error());
+    EXPECT_EQ(model.revision(), revision);
+    EXPECT_EQ(model.stack({ 5 })->parent_stack.has_value(), false);
+    EXPECT_EQ(model.tab(7)->parent_stack.value(), StackId { 6 });
+}
+
+TEST_CASE(metadata_and_pin_changes_update_without_reordering)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1 },
+        { .id = 2, .window_id = 1 },
+    }));
+    auto before = model.children(1);
+    MUST(model.set_tab_metadata(1, "updated title"_string, url("https://updated.test/"sv)));
+    MUST(model.set_pinned(1, true));
+    EXPECT_EQ(model.tab(1)->title, "updated title"_string);
+    EXPECT_EQ(model.tab(1)->url, url("https://updated.test/"sv));
+    EXPECT(model.tab(1)->pinned);
+    EXPECT_EQ(model.children(1), before);
+}
+
+TEST_CASE(nesting_pinning_selection_and_batched_events)
+{
+    TabModel model;
+    size_t events = 0;
+    model.set_change_callback([&](auto const&) { ++events; });
+    MUST(model.create_stack({ .id = { 1 }, .window_id = 1, .name = "group"_string }));
+    MUST(model.insert_tab({ .id = 10, .window_id = 1, .parent_stack = StackId { 1 }, .url = url("https://same.test/"sv), .pinned = true }));
+    MUST(model.insert_tab({ .id = 11, .window_id = 1, .parent_stack = StackId { 1 }, .url = url("https://same.test/"sv) }));
+    MUST(model.select_tab(11));
+    MUST(model.activate_tab(11));
+    MUST(model.update_lifecycle(11, TabLifecycle::Loading, 0, 1));
+    EXPECT_EQ(model.selected_tab(1).value(), 11);
+    EXPECT_EQ(model.active_tab(1).value(), 11);
+    EXPECT(model.move_items({ ModelItemId::tab(10) }, 1, {}, 0).is_error());
+    MUST(model.move_items({ ModelItemId::tab(10) }, 1, {}, 0, true));
+    MUST(model.ungroup_stack({ 1 }));
+    auto closed = MUST(model.close_snapshot({ 10, 11 }));
+    EXPECT_EQ(closed.size(), 2u);
+    EXPECT_EQ(model.tab_count(), 0u);
+    EXPECT_EQ(events, 9u);
+}
+
+TEST_CASE(ungroup_splices_children_between_existing_siblings)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1 },
+        { .id = 2, .window_id = 1 },
+        { .id = 3, .window_id = 1 },
+        { .id = 4, .window_id = 1 },
+    }));
+    MUST(model.create_stack({ .id = { 20 }, .window_id = 1 }));
+    MUST(model.move_items({ ModelItemId::tab(2), ModelItemId::tab(3) }, 1, StackId { 20 }, 0));
+    MUST(model.move_items({ ModelItemId::tab(1), ModelItemId::stack({ 20 }), ModelItemId::tab(4) }, 1, {}, 0, true));
+    MUST(model.ungroup_stack({ 20 }));
+    auto ordered = model.children(1);
+    EXPECT_EQ(ordered.size(), 4u);
+    EXPECT_EQ(ordered[0], ModelItemId::tab(1));
+    EXPECT_EQ(ordered[1], ModelItemId::tab(2));
+    EXPECT_EQ(ordered[2], ModelItemId::tab(3));
+    EXPECT_EQ(ordered[3], ModelItemId::tab(4));
+}
+
+TEST_CASE(cross_window_nested_move_and_ambiguous_selection)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 30 }, .window_id = 1 }));
+    MUST(model.create_stack({ .id = { 31 }, .window_id = 1, .parent_stack = StackId { 30 } }));
+    MUST(model.insert_tab({ .id = 32, .window_id = 1, .parent_stack = StackId { 31 } }));
+    MUST(model.activate_tab(32));
+    MUST(model.select_tab(32));
+    auto revision = model.revision();
+    EXPECT(model.move_items({ ModelItemId::stack({ 30 }), ModelItemId::stack({ 31 }) }, 2, {}, 0).is_error());
+    EXPECT_EQ(model.revision(), revision);
+    MUST(model.move_items({ ModelItemId::stack({ 30 }) }, 2, {}, 0));
+    EXPECT_EQ(model.stack({ 30 })->window_id, 2);
+    EXPECT_EQ(model.stack({ 31 })->window_id, 2);
+    EXPECT_EQ(model.tab(32)->window_id, 2);
+    EXPECT_EQ(model.active_tab(1).has_value(), false);
+    EXPECT_EQ(model.active_tab(2).has_value(), false);
+    EXPECT_EQ(model.selected_tab(1).has_value(), false);
+}
+
+TEST_CASE(close_repairs_last_active_and_lifecycle_rejects_stale_and_overflow)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 40 }, .window_id = 1 }));
+    MUST(model.insert_tab({ .id = 41, .window_id = 1, .parent_stack = StackId { 40 } }));
+    MUST(model.insert_tab({ .id = 42, .window_id = 1, .parent_stack = StackId { 40 } }));
+    MUST(model.activate_tab(41));
+    MUST(model.close_snapshot({ 41 }));
+    EXPECT_EQ(model.stack({ 40 })->last_active_tab.value(), 42);
+    MUST(model.activate_tab(42));
+    MUST(model.move_items({ ModelItemId::tab(42) }, 1, {}, 0));
+    EXPECT_EQ(model.stack({ 40 })->last_active_tab.has_value(), false);
+    MUST(model.update_lifecycle(42, TabLifecycle::Loading, 0, 1));
+    auto revision = model.revision();
+    EXPECT(model.update_lifecycle(42, TabLifecycle::Live, 0, 1).is_error());
+    EXPECT(model.update_lifecycle(42, TabLifecycle::Live, 1, NumericLimits<u64>::max()).is_error());
+    EXPECT_EQ(model.revision(), revision);
+    MUST(model.insert_tab({ .id = 43, .window_id = 1, .generation = NumericLimits<u64>::max() }));
+    EXPECT(model.update_lifecycle(43, TabLifecycle::Loading, NumericLimits<u64>::max(), 0).is_error());
+}

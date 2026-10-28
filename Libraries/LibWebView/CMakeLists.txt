@@ -29,6 +29,7 @@ set(SOURCES
     CrashReportReview.cpp
     CrashReportStore.cpp
     CrashReportSubmission.cpp
+    Customization/Store.cpp
     DownloadPresentation.cpp
     DownloadSegmentation.cpp
     DownloadStore.cpp
@@ -53,6 +54,7 @@ set(SOURCES
     ProcessManager.cpp
     ProcessSnapshot.cpp
     TabPerformanceStats.cpp
+    TabModel.cpp
     TabPerformanceMonitor.cpp
     ProcessMonitor.cpp
     Profile.cpp

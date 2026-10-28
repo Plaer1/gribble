@@ -147,6 +147,7 @@ set(TEST_SOURCES
     TestCanonicalBrowsingContextGroup.cpp
     TestCookieJar.cpp
     TestCrashReportDiagnostics.cpp
+    TestCustomizationStore.cpp
     TestDownloadSegmentation.cpp
     TestDownloadStore.cpp
     TestExternalURLHandler.cpp
@@ -167,6 +168,7 @@ set(TEST_SOURCES
     TestStorageAreaRegistry.cpp
     TestStorageJar.cpp
     TestTabPerformanceStats.cpp
+    TestTabModel.cpp
     TestWebDriverBiDiNetwork.cpp
     TestWebViewURL.cpp
 )

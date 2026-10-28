@@ -1,0 +1,125 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Function.h>
+#include <AK/HashMap.h>
+#include <AK/Optional.h>
+#include <AK/Vector.h>
+#include <LibWebView/Export.h>
+#include <LibWebView/SessionStore.h>
+
+namespace WebView {
+
+struct StackId {
+    i64 value { 0 };
+    bool operator==(StackId const&) const = default;
+};
+
+struct ModelItemId {
+    enum class Kind : u8 { Tab,
+        Stack };
+    Kind kind { Kind::Tab };
+    i64 value { 0 };
+
+    static ModelItemId tab(SessionTabId id) { return { Kind::Tab, id }; }
+    static ModelItemId stack(StackId id) { return { Kind::Stack, id.value }; }
+    bool operator==(ModelItemId const&) const = default;
+};
+
+enum class TabLifecycle : u8 { Dormant,
+    Loading,
+    Live,
+    Hibernating,
+    Hibernated,
+    Failed };
+
+struct TabModelRecord {
+    SessionTabId id { 0 };
+    SessionWindowId window_id { 0 };
+    Optional<StackId> parent_stack {};
+    String title {};
+    URL::URL url {};
+    bool pinned { false };
+    TabLifecycle lifecycle { TabLifecycle::Dormant };
+    u64 generation { 0 };
+    UnixDateTime last_active {};
+};
+
+struct TabModelStack {
+    StackId id {};
+    SessionWindowId window_id { 0 };
+    Optional<StackId> parent_stack {};
+    String name {};
+    String color {};
+    bool collapsed { false };
+    Optional<SessionTabId> last_active_tab {};
+    size_t descendant_count { 0 };
+};
+
+struct TabModelDelta {
+    u64 revision { 0 };
+    Vector<ModelItemId> inserted;
+    Vector<ModelItemId> removed;
+    Vector<ModelItemId> moved;
+    Vector<ModelItemId> updated;
+};
+
+class WEBVIEW_API TabModel {
+public:
+    using ChangeCallback = Function<void(TabModelDelta const&)>;
+
+    TabModel() = default;
+    void set_change_callback(ChangeCallback callback) { m_on_change = move(callback); }
+
+    ErrorOr<void> insert_tab(TabModelRecord);
+    ErrorOr<void> insert_tabs(Vector<TabModelRecord>);
+    ErrorOr<void> create_stack(TabModelStack);
+    ErrorOr<void> set_tab_metadata(SessionTabId, String title, URL::URL);
+    ErrorOr<void> set_pinned(SessionTabId, bool);
+    ErrorOr<void> move_items(Vector<ModelItemId> const&, SessionWindowId, Optional<StackId>, size_t index, bool include_pinned = false);
+    ErrorOr<void> reorder(ModelItemId, size_t index);
+    ErrorOr<void> rename_stack(StackId, String name, String color);
+    ErrorOr<void> set_collapsed(StackId, bool);
+    ErrorOr<void> ungroup_stack(StackId);
+    ErrorOr<Vector<TabModelRecord>> close_snapshot(Vector<SessionTabId> const&);
+    ErrorOr<void> select_tab(SessionTabId);
+    ErrorOr<void> activate_tab(SessionTabId);
+    ErrorOr<void> update_lifecycle(SessionTabId, TabLifecycle, u64 expected_generation, u64 new_generation);
+
+    TabModelRecord const* tab(SessionTabId) const;
+    TabModelStack const* stack(StackId) const;
+    Vector<ModelItemId> children(SessionWindowId, Optional<StackId> = {}) const;
+    Optional<SessionTabId> selected_tab(SessionWindowId) const;
+    Optional<SessionTabId> active_tab(SessionWindowId) const;
+    size_t tab_count() const { return m_tabs.size(); }
+    size_t stack_count() const { return m_stacks.size(); }
+    u64 revision() const { return m_revision; }
+    size_t descendant_count(StackId) const;
+
+private:
+    bool parent_is_valid(SessionWindowId, Optional<StackId>, Optional<StackId> ignored = {}) const;
+    bool is_descendant_stack(StackId candidate, StackId ancestor) const;
+    Vector<StackId> ancestors(Optional<StackId>) const;
+    Vector<ModelItemId>& mutable_children(SessionWindowId, Optional<StackId>);
+    void adjust_ancestor_counts(Optional<StackId>, i64 delta);
+    void set_subtree_window(ModelItemId, SessionWindowId);
+    void repair_last_active(SessionTabId);
+    void notify_change(TabModelDelta&&);
+    static Error invalid_input();
+
+    HashMap<SessionTabId, TabModelRecord> m_tabs;
+    HashMap<i64, TabModelStack> m_stacks;
+    HashMap<SessionWindowId, Vector<ModelItemId>> m_windows;
+    HashMap<i64, Vector<ModelItemId>> m_children_by_stack;
+    HashMap<SessionWindowId, SessionTabId> m_selected_tabs;
+    HashMap<SessionWindowId, SessionTabId> m_active_tabs;
+    u64 m_revision { 0 };
+    ChangeCallback m_on_change;
+};
+
+}
