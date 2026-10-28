@@ -47,6 +47,7 @@ set(SOURCES
     HistoryDebug.cpp
     HistoryStore.cpp
     HSTSStore.cpp
+    Identity/Profile.cpp
     Menu.cpp
     NavigationLoader.cpp
     Omnibox.cpp

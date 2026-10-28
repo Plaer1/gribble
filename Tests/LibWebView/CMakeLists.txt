@@ -157,6 +157,7 @@ set(TEST_SOURCES
     TestHistoryStore.cpp
     TestHelperProcessEnvironment.cpp
     TestHSTSStore.cpp
+    TestIdentityProfile.cpp
     TestNavigationLoader.cpp
     TestOmnibox.cpp
     TestPictureInPictureWindow.cpp
