@@ -23,6 +23,7 @@ set(SOURCES
     BrowserProcess.cpp
     CompositorClient.cpp
     CompositorPresentationClient.cpp
+    ContentBlockingCatalog.cpp
     CookieJar.cpp
     CrashReport.cpp
     CrashReportDiagnostics.cpp
@@ -30,6 +31,7 @@ set(SOURCES
     CrashReportStore.cpp
     CrashReportSubmission.cpp
     Customization/Store.cpp
+    Customization/UserscriptMetadata.cpp
     DownloadPresentation.cpp
     DownloadSegmentation.cpp
     DownloadStore.cpp
@@ -55,6 +57,7 @@ set(SOURCES
     ProcessSnapshot.cpp
     TabPerformanceStats.cpp
     TabModel.cpp
+    TabModelSnapshot.cpp
     TabPerformanceMonitor.cpp
     ProcessMonitor.cpp
     Profile.cpp

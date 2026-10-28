@@ -146,6 +146,7 @@ set(TEST_SOURCES
     TestAutocompleteRanker.cpp
     TestCanonicalBrowsingContextGroup.cpp
     TestCookieJar.cpp
+    TestContentBlockingCatalog.cpp
     TestCrashReportDiagnostics.cpp
     TestCustomizationStore.cpp
     TestDownloadSegmentation.cpp
@@ -169,6 +170,8 @@ set(TEST_SOURCES
     TestStorageJar.cpp
     TestTabPerformanceStats.cpp
     TestTabModel.cpp
+    TestTabModelSnapshot.cpp
+    TestUserscriptMetadata.cpp
     TestWebDriverBiDiNetwork.cpp
     TestWebViewURL.cpp
 )

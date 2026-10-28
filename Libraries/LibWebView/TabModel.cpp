@@ -218,6 +218,96 @@ ErrorOr<void> TabModel::set_pinned(SessionTabId id, bool pinned)
     return {};
 }
 
+ErrorOr<void> TabModel::set_keep_awake(ModelItemId item, bool keep_awake)
+{
+    if (item.kind != ModelItemId::Kind::Tab && item.kind != ModelItemId::Kind::Stack)
+        return invalid_input();
+    if (item.kind == ModelItemId::Kind::Tab) {
+        auto it = m_tabs.find(item.value);
+        if (it == m_tabs.end())
+            return invalid_input();
+        if (it->value.keep_awake == keep_awake)
+            return {};
+        it->value.keep_awake = keep_awake;
+    } else {
+        auto it = m_stacks.find(item.value);
+        if (it == m_stacks.end())
+            return invalid_input();
+        if (it->value.keep_awake == keep_awake)
+            return {};
+        it->value.keep_awake = keep_awake;
+    }
+    TabModelDelta delta;
+    delta.updated.append(item);
+    notify_change(move(delta));
+    return {};
+}
+
+ErrorOr<void> TabModel::restore_window_state(SessionWindowId window, Optional<SessionTabId> selected, Optional<SessionTabId> active)
+{
+    if (window <= 0)
+        return invalid_input();
+    if (selected.has_value()) {
+        auto* record = tab(selected.value());
+        if (!record || record->window_id != window)
+            return invalid_input();
+    }
+    if (active.has_value()) {
+        auto* record = tab(active.value());
+        if (!record || record->window_id != window)
+            return invalid_input();
+    }
+    if (selected.has_value())
+        m_selected_tabs.set(window, selected.value());
+    else
+        m_selected_tabs.remove(window);
+    if (active.has_value())
+        m_active_tabs.set(window, active.value());
+    else
+        m_active_tabs.remove(window);
+    TabModelDelta delta;
+    if (selected.has_value())
+        delta.updated.append(ModelItemId::tab(selected.value()));
+    if (active.has_value() && active != selected)
+        delta.updated.append(ModelItemId::tab(active.value()));
+    if (!delta.updated.is_empty())
+        notify_change(move(delta));
+    return {};
+}
+
+ErrorOr<void> TabModel::restore_stack_last_active(StackId id, Optional<SessionTabId> last_active)
+{
+    auto stack_it = m_stacks.find(id.value);
+    if (stack_it == m_stacks.end())
+        return invalid_input();
+    if (last_active.has_value()) {
+        auto* tab_record = tab(last_active.value());
+        if (!tab_record || tab_record->window_id != stack_it->value.window_id)
+            return invalid_input();
+        bool descendant = false;
+        auto parent = tab_record->parent_stack;
+        for (size_t depth = 0; parent.has_value() && depth < 64; ++depth) {
+            if (parent.value() == id) {
+                descendant = true;
+                break;
+            }
+            auto* parent_stack = stack(parent.value());
+            if (!parent_stack)
+                return invalid_input();
+            parent = parent_stack->parent_stack;
+        }
+        if (!descendant)
+            return invalid_input();
+    }
+    if (stack_it->value.last_active_tab == last_active)
+        return {};
+    stack_it->value.last_active_tab = last_active;
+    TabModelDelta delta;
+    delta.updated.append(ModelItemId::stack(id));
+    notify_change(move(delta));
+    return {};
+}
+
 ErrorOr<void> TabModel::move_items(Vector<ModelItemId> const& items, SessionWindowId target_window, Optional<StackId> target_parent, size_t index, bool include_pinned)
 {
     if (items.is_empty() || !parent_is_valid(target_window, target_parent))
@@ -225,6 +315,8 @@ ErrorOr<void> TabModel::move_items(Vector<ModelItemId> const& items, SessionWind
     HashMap<i64, bool> selected_tabs;
     HashMap<i64, bool> selected_stacks;
     for (auto item : items) {
+        if (item.kind != ModelItemId::Kind::Tab && item.kind != ModelItemId::Kind::Stack)
+            return invalid_input();
         if (item.kind == ModelItemId::Kind::Tab) {
             auto* record = tab(item.value);
             if (!record || (record->pinned && !include_pinned) || selected_tabs.contains(item.value))
@@ -375,6 +467,8 @@ ErrorOr<void> TabModel::move_items(Vector<ModelItemId> const& items, SessionWind
 
 ErrorOr<void> TabModel::reorder(ModelItemId item, size_t index)
 {
+    if (item.kind != ModelItemId::Kind::Tab && item.kind != ModelItemId::Kind::Stack)
+        return invalid_input();
     SessionWindowId window;
     Optional<StackId> parent;
     if (item.kind == ModelItemId::Kind::Tab) {

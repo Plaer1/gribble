@@ -45,6 +45,7 @@ struct TabModelRecord {
     String title {};
     URL::URL url {};
     bool pinned { false };
+    bool keep_awake { false };
     TabLifecycle lifecycle { TabLifecycle::Dormant };
     u64 generation { 0 };
     UnixDateTime last_active {};
@@ -57,6 +58,7 @@ struct TabModelStack {
     String name {};
     String color {};
     bool collapsed { false };
+    bool keep_awake { false };
     Optional<SessionTabId> last_active_tab {};
     size_t descendant_count { 0 };
 };
@@ -81,6 +83,9 @@ public:
     ErrorOr<void> create_stack(TabModelStack);
     ErrorOr<void> set_tab_metadata(SessionTabId, String title, URL::URL);
     ErrorOr<void> set_pinned(SessionTabId, bool);
+    ErrorOr<void> set_keep_awake(ModelItemId, bool);
+    ErrorOr<void> restore_window_state(SessionWindowId, Optional<SessionTabId> selected, Optional<SessionTabId> active);
+    ErrorOr<void> restore_stack_last_active(StackId, Optional<SessionTabId>);
     ErrorOr<void> move_items(Vector<ModelItemId> const&, SessionWindowId, Optional<StackId>, size_t index, bool include_pinned = false);
     ErrorOr<void> reorder(ModelItemId, size_t index);
     ErrorOr<void> rename_stack(StackId, String name, String color);
