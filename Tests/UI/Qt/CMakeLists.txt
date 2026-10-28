@@ -74,6 +74,16 @@ endfunction()
 ladybird_test("TestGestureRecognizer.cpp" UI/Qt LIBS Qt::Core)
 target_sources(TestGestureRecognizer PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureRecognizer.cpp")
 
+ladybird_test("TestGestureInputFilter.cpp" UI/Qt
+    CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
+    LIBS LibURL Qt::Core Qt::Gui Qt::Widgets
+)
+target_sources(TestGestureInputFilter PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureRecognizer.cpp"
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureInputFilter.cpp"
+)
+deploy_qt_offscreen_platform_plugin(TestGestureInputFilter)
+
 # Crash reports are only saved on macOS and Linux.
 if (APPLE OR LINUX)
     ladybird_test("TestCrashReportReviewWidget.cpp" UI/Qt
