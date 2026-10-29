@@ -19,6 +19,7 @@ set(TEST_SOURCES
     TestContentBlocker.cpp
     TestDynamicContentBlockingIntegration.cpp
     TestCustomizationScriptWorld.cpp
+    TestCustomizationDocumentScriptRuntime.cpp
     TestCustomizationTimers.cpp
     TestControlMessageQueue.cpp
     TestCSSIDSpeed.cpp
@@ -88,6 +89,11 @@ target_link_libraries(TestBlobBytes PRIVATE LibCore LibGC LibJS)
 target_link_libraries(TestContentBlocker PRIVATE LibURL)
 target_link_libraries(TestDynamicContentBlockingIntegration PRIVATE LibURL LibWebCommon)
 target_link_libraries(TestCustomizationScriptWorld PRIVATE LibCore LibGC LibJS LibURL)
+target_link_libraries(TestCustomizationDocumentScriptRuntime PRIVATE LibCore LibGC LibJS LibURL LibWebCommon)
+target_sources(TestCustomizationDocumentScriptRuntime PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/DOM/IDLEventListener.cpp"
+    "${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp"
+)
 target_link_libraries(TestCustomizationTimers PRIVATE LibCore LibGC LibJS LibURL)
 target_sources(TestCustomizationTimers PRIVATE
     "${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/DOM/IDLEventListener.cpp"
