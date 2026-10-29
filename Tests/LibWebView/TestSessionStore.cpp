@@ -2767,3 +2767,31 @@ TEST_CASE(exhausted_id_close_queues_the_discard_when_the_write_fails)
     store->flush_dirty_state();
     EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE id = {};", tab))), 0);
 }
+
+TEST_CASE(untracked_identity_reservations_never_create_session_rows_or_collide)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto tracked_window = MUST(store->window_opened());
+    auto tracked_tab = open_tab(*store, tracked_window, "https://tracked.example/"sv);
+    auto untracked_window = MUST(store->reserve_untracked_window_id());
+    auto untracked_tab = MUST(store->reserve_untracked_tab_id());
+    EXPECT(untracked_window > tracked_window);
+    EXPECT(untracked_tab > tracked_tab);
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions;"_string), 1);
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM SessionTabs;"_string), 1);
+    EXPECT(!store->load_tab_history(untracked_tab).has_value());
+
+    // A failed persistent creation also consumes its attempted ID. A fallback
+    // reservation and later successful creation share the same allocator.
+    MUST(database->execute_raw("CREATE TRIGGER fail_new_session_tab BEFORE INSERT ON SessionTabs BEGIN SELECT RAISE(ABORT, 'simulated save failure'); END;"sv));
+    EXPECT(store->tab_opened({ .window_id = tracked_window, .initial_url = parse_url("https://failed.example/"sv), .insertion_index = {} }).is_error());
+    auto fallback_tab = MUST(store->reserve_untracked_tab_id());
+    EXPECT(fallback_tab > untracked_tab + 1);
+    MUST(database->execute_raw("DROP TRIGGER fail_new_session_tab;"sv));
+    auto later_tab = open_tab(*store, tracked_window, "https://later.example/"sv);
+    auto later_window = MUST(store->window_opened());
+    EXPECT(later_tab > fallback_tab);
+    EXPECT(later_window > untracked_window);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE id IN ({}, {});", untracked_tab, fallback_tab))), 0);
+}

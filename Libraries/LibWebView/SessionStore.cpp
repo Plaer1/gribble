@@ -1761,6 +1761,20 @@ ErrorOr<SessionWindowId> SessionStore::window_opened()
     return window_id;
 }
 
+ErrorOr<SessionWindowId> SessionStore::reserve_untracked_window_id()
+{
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
+    return m_session_id_allocator.allocate();
+}
+
+ErrorOr<SessionTabId> SessionStore::reserve_untracked_tab_id()
+{
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
+    return m_tab_id_allocator.allocate();
+}
+
 void SessionStore::window_detached(SessionWindowId window_id)
 {
     if (reject_mutation_during_snapshot_builder())

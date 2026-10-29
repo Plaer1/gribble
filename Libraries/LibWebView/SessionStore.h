@@ -161,6 +161,10 @@ public:
     ~SessionStore();
 
     ErrorOr<SessionWindowId> window_opened();
+    // Reserve collision-free logical identities when a frontend cannot persist a
+    // new item. These do not register a session row or promise crash recovery.
+    ErrorOr<SessionWindowId> reserve_untracked_window_id();
+    ErrorOr<SessionTabId> reserve_untracked_tab_id();
     ErrorOr<void> window_closing(WindowClosing);
     void window_detached(SessionWindowId);
     void window_activated(SessionWindowId);
