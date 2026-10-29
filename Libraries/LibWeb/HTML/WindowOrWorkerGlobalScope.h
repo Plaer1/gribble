@@ -51,6 +51,7 @@ public:
     void clear_timeout(i32);
     void clear_interval(i32);
     void clear_map_of_active_timers();
+    void clear_timers_for_world(Bindings::WrapperWorld const&);
     size_t active_timer_count(Badge<Internals::Internals>) const { return m_timers.size(); }
 
     void queue_microtask(WebIDL::CallbackType&);
@@ -157,7 +158,7 @@ private:
         No,
     };
     WebIDL::ExceptionOr<i32> run_timer_initialization_steps(TimerHandler handler, i32 timeout, GC::RootVector<JS::Value> arguments, Repeat repeat, Optional<i32> previous_id = {}, GC::Ptr<JS::Realm> initiating_realm = {});
-    void run_steps_after_a_timeout_impl(i32 timeout, TimerThrottlingClass, Function<void()> completion_step, Optional<i32> timer_key, Repeat repeat = Repeat::No);
+    void run_steps_after_a_timeout_impl(i32 timeout, TimerThrottlingClass, Function<void()> completion_step, Optional<i32> timer_key, Repeat repeat = Repeat::No, GC::Ptr<Bindings::WrapperWorld> initiating_world = {}, GC::Ptr<Bindings::WrapperWorld> callback_world = {});
     bool document_is_hidden() const;
     bool timers_are_throttled() const;
     Optional<i32> throttled_timer_delay(TimerThrottlingClass, double deadline) const;

@@ -778,6 +778,17 @@ void WindowOrWorkerGlobalScopeMixin::clear_map_of_active_timers()
     m_timers.clear();
 }
 
+void WindowOrWorkerGlobalScopeMixin::clear_timers_for_world(Bindings::WrapperWorld const& world)
+{
+    Vector<i32> timer_ids;
+    for (auto const& [id, timer] : m_timers) {
+        if (timer->is_owned_by_world(world))
+            timer_ids.append(id);
+    }
+    for (auto id : timer_ids)
+        clear_timeout(id);
+}
+
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
 WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initialization_steps(TimerHandler handler, i32 timeout, GC::RootVector<JS::Value> arguments, Repeat repeat, Optional<i32> previous_id, GC::Ptr<JS::Realm> initiating_realm)
 {
@@ -853,6 +864,12 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
             return false;
         return Bindings::host_defined_wrapper_world(*callback_realm).is_detached();
     };
+    GC::Ptr<Bindings::WrapperWorld> initiating_world;
+    if (is_isolated_timer_realm(*initiating_realm))
+        initiating_world = &Bindings::host_defined_wrapper_world(*initiating_realm);
+    GC::Ptr<Bindings::WrapperWorld> callback_world;
+    if (callback_realm && is_isolated_timer_realm(*callback_realm))
+        callback_world = &Bindings::host_defined_wrapper_world(*callback_realm);
 
     // 2. Let thisArg be global if that is a WorkerGlobalScope object; otherwise let thisArg be the WindowProxy that corresponds to global.
 
@@ -898,9 +915,9 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
         if (!m_timers.contains(id))
             return;
 
-        // Detaching an isolated realm does not need to cancel a possibly long pending
-        // timer eagerly. Refuse it when it becomes runnable, and remove the ID so an
-        // interval cannot keep rearming itself.
+        // Detach eagerly removes timers from the global map, but a firing task may
+        // already be queued. Refuse it here and remove the ID so an interval cannot
+        // rearm itself after a callback-side detach.
         if (initiating_world_is_detached() || callback_world_is_detached()) {
             clear_timeout(id);
             return;
@@ -1045,7 +1062,7 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
     // 14. Set uniqueHandle to the result of running steps after a timeout given global, "setTimeout/setInterval",
     //     timeout, and completionStep.
     //     FIXME: run_steps_after_a_timeout() needs to be updated to return a unique internal value that can be used here.
-    run_steps_after_a_timeout_impl(timeout, throttling_class, move(completion_step), id, repeat);
+    run_steps_after_a_timeout_impl(timeout, throttling_class, move(completion_step), id, repeat, initiating_world, callback_world);
 
     // FIXME: 15. Set global's map of setTimeout and setInterval IDs[id] to uniqueHandle.
 
@@ -1480,7 +1497,7 @@ i32 WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout(i32 timeout, Funct
     return timer_key;
 }
 
-void WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout_impl(i32 timeout, TimerThrottlingClass throttling_class, Function<void()> completion_step, Optional<i32> timer_key, Repeat repeat)
+void WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout_impl(i32 timeout, TimerThrottlingClass throttling_class, Function<void()> completion_step, Optional<i32> timer_key, Repeat repeat, GC::Ptr<Bindings::WrapperWorld> initiating_world, GC::Ptr<Bindings::WrapperWorld> callback_world)
 {
     // 1. Assert: if timerKey is given, then the caller of this algorithm is the timer initialization steps. (Other specifications must not pass timerKey.)
     // Note: This is enforced by the caller.
@@ -1543,6 +1560,7 @@ void WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout_impl(i32 timeout,
     auto timer = existing_timer ? GC::Ref { *existing_timer } : Timer::create(throttled_delay.value_or(timeout), move(completion_step), timer_key.value(), repeating, throttling_class, deadline);
 
     // FIXME: 4. Set global's map of active timers[timerKey] to startTime plus milliseconds.
+    timer->set_script_worlds(initiating_world, callback_world);
     m_timers.set(timer_key.value(), timer);
 
     // FIXME: 5. Run the following steps in parallel:

@@ -6,6 +6,7 @@
 
 #include <LibCore/Timer.h>
 #include <LibGC/Heap.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/HTML/Timer.h>
 
 namespace Web::HTML {
@@ -33,6 +34,8 @@ void Timer::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit_possible_values(m_timer->on_timeout.raw_capture_range());
+    visitor.visit(m_initiating_world);
+    visitor.visit(m_callback_world);
 }
 
 void Timer::finalize()
@@ -77,6 +80,17 @@ bool Timer::is_active() const
 void Timer::set_callback(Function<void()> callback)
 {
     m_timer->on_timeout = move(callback);
+}
+
+void Timer::set_script_worlds(GC::Ptr<Bindings::WrapperWorld> initiating_world, GC::Ptr<Bindings::WrapperWorld> callback_world)
+{
+    m_initiating_world = initiating_world;
+    m_callback_world = callback_world;
+}
+
+bool Timer::is_owned_by_world(Bindings::WrapperWorld const& world) const
+{
+    return m_initiating_world.ptr() == &world || m_callback_world.ptr() == &world;
 }
 
 void Timer::set_interval(i32 milliseconds)

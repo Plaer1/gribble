@@ -47,6 +47,9 @@ public:
     void set_callback(Function<void()>);
     void set_interval(i32 milliseconds);
 
+    void set_script_worlds(GC::Ptr<Bindings::WrapperWorld> initiating_world, GC::Ptr<Bindings::WrapperWorld> callback_world);
+    bool is_owned_by_world(Bindings::WrapperWorld const&) const;
+
     TimerThrottlingClass throttling_class() const { return m_throttling_class; }
     void set_throttling_class(TimerThrottlingClass throttling_class) { m_throttling_class = throttling_class; }
 
@@ -72,6 +75,8 @@ private:
     double m_deadline { 0 };
     MonotonicTime m_earliest_firing;
     bool m_has_queued_firing { false };
+    GC::Ptr<Bindings::WrapperWorld> m_initiating_world;
+    GC::Ptr<Bindings::WrapperWorld> m_callback_world;
 };
 
 }

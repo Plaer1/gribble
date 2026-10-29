@@ -101,8 +101,10 @@ ErrorOr<JS::Completion> ScriptWorld::run(Utf16View source)
 
 void ScriptWorld::detach()
 {
-    if (!m_wrapper_world->is_detached())
+    if (!m_wrapper_world->is_detached()) {
+        m_window->clear_timers_for_world(*m_wrapper_world);
         m_wrapper_world->detach();
+    }
 }
 
 }

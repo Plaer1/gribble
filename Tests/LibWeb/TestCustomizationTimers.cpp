@@ -93,6 +93,9 @@ TEST_CASE(isolated_timer_strings_functions_and_detachment)
     Core::EventLoop loop;
     Web::Platform::FontPlugin font_plugin(false);
     Web::Platform::FontPlugin::install(font_plugin);
+    auto internals_were_exposed = Web::HTML::Window::is_internals_object_exposed();
+    Web::HTML::Window::set_internals_object_exposed(true);
+    auto reset_internals_exposure = ScopeGuard([&] { Web::HTML::Window::set_internals_object_exposed(internals_were_exposed); });
     auto bootstrap_realm = Web::Bindings::create_a_principal_javascript_realm();
     auto& vm = Web::Bindings::main_thread_vm();
     auto client = vm.heap().allocate<TestPageClient>();
@@ -146,15 +149,43 @@ TEST_CASE(isolated_timer_strings_functions_and_detachment)
     EXPECT(initial_interval_value.has_value());
     if (initial_interval_value.has_value())
         EXPECT_EQ(initial_interval_value.value(), "1"_utf16);
-    interval_world->detach();
+    auto page_timer_setup = Web::HTML::ClassicScript::create(ByteString { "principal-long-timer.js"sv },
+        "window.__timerCountBeforeDetachedWorld = internals.activeTimerCount(window); window.__survivingPageTimer = window.setTimeout(() => {}, 60000); window.__timerCountBeforeDetachedWorld = internals.activeTimerCount(window);"_utf16,
+        document->relevant_settings_object(), document->base_url());
+    auto page_timer_setup_completion = page_timer_setup->run();
+    EXPECT(page_timer_setup_completion.type() != JS::Completion::Type::Throw);
 
     auto detached_world_result = Web::Customization::ScriptWorld::create(*document);
     VERIFY(!detached_world_result.is_exception());
     auto detached_world = detached_world_result.release_value();
-    auto pending_timers = detached_world->run("setTimeout(() => document.documentElement.setAttribute('data-detached-function', 'ran'), 50); setTimeout(\"document.documentElement.setAttribute('data-detached-string', 'ran')\", 50);"_utf16);
+    auto pending_timers = detached_world->run("setTimeout(() => document.documentElement.setAttribute('data-detached-function', 'ran'), 60000); setInterval(\"document.documentElement.setAttribute('data-detached-string', 'ran')\", 60000);"_utf16);
     VERIFY(!pending_timers.is_error());
     VERIFY(pending_timers.value().type() != JS::Completion::Type::Throw);
+    auto pending_world_timers_count = Web::HTML::ClassicScript::create(ByteString { "inspect-pending-world-timers.js"sv },
+        "document.documentElement.setAttribute('data-world-timers-pending', String(internals.activeTimerCount(window) === window.__timerCountBeforeDetachedWorld + 2));"_utf16,
+        document->relevant_settings_object(), document->base_url());
+    auto pending_world_timers_count_completion = pending_world_timers_count->run();
+    EXPECT(pending_world_timers_count_completion.type() != JS::Completion::Type::Throw);
+    auto pending_world_timer_count_value = root->get_attribute("data-world-timers-pending"_utf16_fly_string);
+    EXPECT(pending_world_timer_count_value.has_value());
+    if (pending_world_timer_count_value.has_value())
+        EXPECT_EQ(pending_world_timer_count_value.value(), "true"_utf16);
+
     detached_world->detach();
+    auto removed_world_timers_count = Web::HTML::ClassicScript::create(ByteString { "inspect-removed-world-timers.js"sv },
+        "document.documentElement.setAttribute('data-world-timers-removed', String(internals.activeTimerCount(window) === window.__timerCountBeforeDetachedWorld));"_utf16,
+        document->relevant_settings_object(), document->base_url());
+    auto removed_world_timers_count_completion = removed_world_timers_count->run();
+    EXPECT(removed_world_timers_count_completion.type() != JS::Completion::Type::Throw);
+    auto removed_world_timer_count_value = root->get_attribute("data-world-timers-removed"_utf16_fly_string);
+    EXPECT(removed_world_timer_count_value.has_value());
+    if (removed_world_timer_count_value.has_value())
+        EXPECT_EQ(removed_world_timer_count_value.value(), "true"_utf16);
+
+    EXPECT(wait_until(loop, [&] {
+        auto value = root->get_attribute("data-interval-runs"_utf16_fly_string);
+        return value.has_value() && value.value() != "1"_utf16;
+    }));
 
     bool let_timers_elapse = false;
     auto elapsed = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(160), [&] { let_timers_elapse = true; });
@@ -165,7 +196,12 @@ TEST_CASE(isolated_timer_strings_functions_and_detachment)
     auto post_detach_interval_value = root->get_attribute("data-interval-runs"_utf16_fly_string);
     EXPECT(post_detach_interval_value.has_value());
     if (post_detach_interval_value.has_value())
-        EXPECT_EQ(post_detach_interval_value.value(), "1"_utf16);
+        EXPECT(post_detach_interval_value.value() != "1"_utf16);
+    interval_world->detach();
+    auto cleanup_page_timer = Web::HTML::ClassicScript::create(ByteString { "clear-principal-long-timer.js"sv },
+        "clearTimeout(window.__survivingPageTimer);"_utf16,
+        document->relevant_settings_object(), document->base_url());
+    EXPECT(cleanup_page_timer->run().type() != JS::Completion::Type::Throw);
 
     auto self_detaching_world_result = Web::Customization::ScriptWorld::create(*document);
     VERIFY(!self_detaching_world_result.is_exception());
