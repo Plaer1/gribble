@@ -17,6 +17,7 @@ set(TEST_SOURCES
     TestAudioWorkletPipe.cpp
     TestBlobBytes.cpp
     TestContentBlocker.cpp
+    TestContentBlockerSelectorCandidate.cpp
     TestDynamicContentBlockingIntegration.cpp
     TestCustomizationScriptWorld.cpp
     TestCustomizationDocumentScriptRuntime.cpp
