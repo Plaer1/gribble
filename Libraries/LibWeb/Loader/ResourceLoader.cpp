@@ -14,6 +14,7 @@
 #include <LibGC/Function.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/HSTSPreloadData.h>
+#include <LibHTTP/Header.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
 #include <LibURL/Parser.h>
@@ -549,17 +550,42 @@ RefPtr<Requests::Request> ResourceLoader::load(LoadRequest& request, GC::Root<On
         return nullptr;
     }
 
+    Optional<String> document_csp;
+    auto resource_type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.request_mode());
+    auto page = request.page();
+    if ((!page || page->content_blocking_enabled_for_url(request.top_level_creation_url()))
+        && (resource_type == ContentBlocker::ResourceType::Document || resource_type == ContentBlocker::ResourceType::Subdocument)) {
+        auto source_url = request.source_url().value_or(url);
+        auto directives = ContentBlocker::the().query_document_csp(url, source_url, request.method().view(), resource_type);
+        if (!directives.is_empty()) {
+            if (directives.bytes().size() > 64 * KiB || !HTTP::is_header_value(directives.bytes())) {
+                warnln("Ignoring invalid or oversized content-blocker CSP directives for {}", url);
+            } else {
+                document_csp = move(directives);
+            }
+        }
+    }
+
     auto protocol_request = start_network_request(request, transfer_lease);
     if (!protocol_request) {
         on_complete->function()(false, {}, "Failed to start network request"sv);
         return nullptr;
     }
 
-    auto protocol_headers_received = [on_headers_received = move(on_headers_received), request, &protocol_request = *protocol_request](auto const& response_headers, auto status_code, auto const& reason_phrase, auto javascript_bytecode, auto javascript_bytecode_cache_vary_key, auto cache_state) {
+    auto protocol_headers_received = [on_headers_received = move(on_headers_received), request, document_csp = move(document_csp), &protocol_request = *protocol_request](auto const& response_headers, auto status_code, auto const& reason_phrase, auto javascript_bytecode, auto javascript_bytecode_cache_vary_key, auto cache_state) {
         if (auto page = request.page())
             page->client().page_did_receive_network_response_headers(protocol_request.id(), status_code.value_or(0), reason_phrase, response_headers->headers(), cache_state);
 
-        on_headers_received->function()(&protocol_request, response_headers, move(status_code), reason_phrase, move(javascript_bytecode), javascript_bytecode_cache_vary_key, cache_state);
+        if (!document_csp.has_value()) {
+            on_headers_received->function()(&protocol_request, response_headers, move(status_code), reason_phrase, move(javascript_bytecode), javascript_bytecode_cache_vary_key, cache_state);
+            return;
+        }
+
+        auto response_headers_with_filter_policy = HTTP::HeaderList::create();
+        for (auto const& header : response_headers->headers())
+            response_headers_with_filter_policy->append_with_normalized_name(header);
+        response_headers_with_filter_policy->append(HTTP::Header::isomorphic_encode("Content-Security-Policy"sv, document_csp->bytes()));
+        on_headers_received->function()(&protocol_request, response_headers_with_filter_policy, move(status_code), reason_phrase, move(javascript_bytecode), javascript_bytecode_cache_vary_key, cache_state);
     };
 
     auto protocol_data_received = [on_data_received = move(on_data_received), request, request_id = protocol_request->id()](auto data) {
