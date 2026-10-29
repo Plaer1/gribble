@@ -13,6 +13,38 @@ Error TabModel::invalid_input()
     return Error::from_string_literal("Invalid tab model operation");
 }
 
+void TabModel::set_change_callback(ChangeCallback callback)
+{
+    if (callback)
+        m_on_change = adopt_ref(*new ChangeObserverEntry(move(callback)));
+    else
+        m_on_change.clear();
+}
+
+ErrorOr<TabModel::ChangeObserverId> TabModel::add_change_observer(ChangeCallback callback)
+{
+    if (!callback || m_next_change_observer_id == 0)
+        return Error::from_string_literal("Invalid tab model observer");
+
+    auto observer_id = m_next_change_observer_id;
+    if (m_next_change_observer_id == NumericLimits<ChangeObserverId>::max())
+        m_next_change_observer_id = 0;
+    else
+        ++m_next_change_observer_id;
+
+    m_change_observers.set(observer_id, adopt_ref(*new ChangeObserverEntry(move(callback))));
+    m_change_observer_order.append(observer_id);
+    return observer_id;
+}
+
+void TabModel::remove_change_observer(ChangeObserverId observer_id)
+{
+    if (!m_change_observers.contains(observer_id))
+        return;
+    m_change_observers.remove(observer_id);
+    m_change_observer_order.remove_first_matching([&](auto current_id) { return current_id == observer_id; });
+}
+
 bool TabModel::parent_is_valid(SessionWindowId window, Optional<StackId> parent, Optional<StackId> ignored) const
 {
     if (window <= 0)
@@ -130,8 +162,32 @@ void TabModel::repair_last_active(SessionTabId id)
 void TabModel::notify_change(TabModelDelta&& delta)
 {
     delta.revision = ++m_revision;
-    if (m_on_change)
-        m_on_change(delta);
+    m_pending_deltas.append(move(delta));
+    if (m_is_dispatching_changes)
+        return;
+
+    m_is_dispatching_changes = true;
+    while (m_next_pending_delta_index < m_pending_deltas.size()) {
+        auto current_delta = move(m_pending_deltas[m_next_pending_delta_index++]);
+        auto observer_ids = m_change_observer_order;
+
+        // Keep the active callback alive if it replaces itself or is cleared while running.
+        auto primary_callback = m_on_change;
+        if (primary_callback)
+            primary_callback->callback(current_delta);
+
+        for (auto observer_id : observer_ids) {
+            // An observer removed during this delta is skipped when its turn arrives.
+            auto observer_it = m_change_observers.find(observer_id);
+            if (observer_it == m_change_observers.end())
+                continue;
+            auto observer = observer_it->value;
+            observer->callback(current_delta);
+        }
+    }
+    m_pending_deltas.clear();
+    m_next_pending_delta_index = 0;
+    m_is_dispatching_changes = false;
 }
 
 ErrorOr<void> TabModel::insert_tab(TabModelRecord record)

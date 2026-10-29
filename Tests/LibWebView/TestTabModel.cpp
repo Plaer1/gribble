@@ -6,6 +6,7 @@
 
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/TabModel.h>
 
 using namespace WebView;
@@ -316,4 +317,67 @@ TEST_CASE(close_repairs_last_active_and_lifecycle_rejects_stale_and_overflow)
     EXPECT_EQ(model.revision(), revision);
     MUST(model.insert_tab({ .id = 43, .window_id = 1, .generation = NumericLimits<u64>::max() }));
     EXPECT(model.update_lifecycle(43, TabLifecycle::Loading, NumericLimits<u64>::max(), 0).is_error());
+}
+
+TEST_CASE(change_observers_are_ordered_safe_to_mutate_and_queue_reentrant_deltas)
+{
+    TabModel model;
+    Vector<u64> delivered;
+    model.set_change_callback([&](auto const& delta) { delivered.append(100 + delta.revision); });
+
+    TabModel::ChangeObserverId first_observer_id { 0 };
+    TabModel::ChangeObserverId second_observer_id { 0 };
+    TabModel::ChangeObserverId added_observer_id { 0 };
+    u64 revision_seen_after_nested_mutation { 0 };
+    first_observer_id = MUST(model.add_change_observer([&](auto const& delta) {
+        delivered.append(10 + delta.revision);
+        if (delta.revision != 1)
+            return;
+
+        model.remove_change_observer(first_observer_id);
+        model.remove_change_observer(second_observer_id);
+        auto added = model.add_change_observer([&](auto const& next_delta) { delivered.append(30 + next_delta.revision); });
+        VERIFY(!added.is_error());
+        added_observer_id = added.release_value();
+        auto nested = model.insert_tab({ .id = 2, .window_id = 1 });
+        VERIFY(!nested.is_error());
+        revision_seen_after_nested_mutation = model.revision();
+    }));
+    second_observer_id = MUST(model.add_change_observer([&](auto const& delta) { delivered.append(20 + delta.revision); }));
+
+    MUST(model.insert_tab({ .id = 1, .window_id = 1 }));
+    EXPECT_EQ(model.revision(), 2u);
+    EXPECT_EQ(revision_seen_after_nested_mutation, 2u);
+    EXPECT_EQ(added_observer_id > second_observer_id, true);
+    EXPECT_EQ(delivered, (Vector<u64> { 101, 11, 102, 32 }));
+}
+
+TEST_CASE(primary_callback_can_replace_itself_during_reentrant_delivery)
+{
+    TabModel model;
+    Vector<u64> delivered;
+    model.set_change_callback([&](auto const& delta) {
+        delivered.append(10 + delta.revision);
+        if (delta.revision != 1)
+            return;
+        model.set_change_callback([&](auto const& next_delta) { delivered.append(20 + next_delta.revision); });
+        auto nested = model.insert_tab({ .id = 2, .window_id = 1 });
+        VERIFY(!nested.is_error());
+    });
+    MUST(model.insert_tab({ .id = 1, .window_id = 1 }));
+    EXPECT_EQ(delivered, (Vector<u64> { 11, 22 }));
+}
+
+TEST_CASE(browsing_sessions_own_independent_models_and_registries)
+{
+    auto ordinary = BrowsingSession::create(IsPrivate::No);
+    auto private_session = BrowsingSession::create(IsPrivate::Yes);
+    EXPECT_EQ(ordinary->is_private(), IsPrivate::No);
+    EXPECT_EQ(private_session->is_private(), IsPrivate::Yes);
+    EXPECT(&ordinary->tab_model() != &private_session->tab_model());
+    EXPECT(&ordinary->tab_host_registry() != &private_session->tab_host_registry());
+
+    MUST(ordinary->tab_model().insert_tab({ .id = 1, .window_id = 1 }));
+    EXPECT_EQ(ordinary->tab_model().tab_count(), 1u);
+    EXPECT_EQ(private_session->tab_model().tab_count(), 0u);
 }

@@ -9,6 +9,8 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
+#include <AK/RefCounted.h>
+#include <AK/RefPtr.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <LibWebView/Export.h>
@@ -75,9 +77,16 @@ struct TabModelDelta {
 class WEBVIEW_API TabModel {
 public:
     using ChangeCallback = Function<void(TabModelDelta const&)>;
+    using ChangeObserverId = u64;
 
     TabModel() = default;
-    void set_change_callback(ChangeCallback callback) { m_on_change = move(callback); }
+    TabModel(TabModel const&) = delete;
+    TabModel& operator=(TabModel const&) = delete;
+    TabModel(TabModel&&) = default;
+    TabModel& operator=(TabModel&&) = default;
+    void set_change_callback(ChangeCallback callback);
+    ErrorOr<ChangeObserverId> add_change_observer(ChangeCallback);
+    void remove_change_observer(ChangeObserverId);
 
     ErrorOr<void> insert_tab(TabModelRecord);
     ErrorOr<void> insert_tabs(Vector<TabModelRecord>);
@@ -109,6 +118,14 @@ public:
     size_t descendant_count(StackId) const;
 
 private:
+    struct ChangeObserverEntry : RefCounted<ChangeObserverEntry> {
+        explicit ChangeObserverEntry(ChangeCallback callback)
+            : callback(move(callback))
+        {
+        }
+        ChangeCallback callback;
+    };
+
     bool parent_is_valid(SessionWindowId, Optional<StackId>, Optional<StackId> ignored = {}) const;
     bool is_descendant_stack(StackId candidate, StackId ancestor) const;
     Vector<StackId> ancestors(Optional<StackId>) const;
@@ -126,7 +143,13 @@ private:
     HashMap<SessionWindowId, SessionTabId> m_selected_tabs;
     HashMap<SessionWindowId, SessionTabId> m_active_tabs;
     u64 m_revision { 0 };
-    ChangeCallback m_on_change;
+    RefPtr<ChangeObserverEntry> m_on_change;
+    HashMap<ChangeObserverId, NonnullRefPtr<ChangeObserverEntry>> m_change_observers;
+    Vector<ChangeObserverId> m_change_observer_order;
+    Vector<TabModelDelta> m_pending_deltas;
+    size_t m_next_pending_delta_index { 0 };
+    ChangeObserverId m_next_change_observer_id { 1 };
+    bool m_is_dispatching_changes { false };
 };
 
 }

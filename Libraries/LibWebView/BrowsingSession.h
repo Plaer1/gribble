@@ -13,6 +13,8 @@
 #include <AK/Weakable.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/TabHostRegistry.h>
+#include <LibWebView/TabModel.h>
 
 namespace WebView {
 
@@ -31,6 +33,9 @@ public:
     ~BrowsingSession();
 
     IsPrivate is_private() const { return m_is_private; }
+    TabModel& tab_model() { return m_tab_model; }
+    TabModel const& tab_model() const { return m_tab_model; }
+    TabHostRegistry& tab_host_registry() { return m_tab_host_registry; }
 
     // NB: Null for the ordinary session until Application fills these in during startup.
     OwnPtr<CookieJar> cookie_jar;
@@ -46,6 +51,8 @@ private:
     explicit BrowsingSession(IsPrivate);
 
     IsPrivate m_is_private { IsPrivate::No };
+    TabModel m_tab_model;
+    TabHostRegistry m_tab_host_registry;
 };
 
 }
