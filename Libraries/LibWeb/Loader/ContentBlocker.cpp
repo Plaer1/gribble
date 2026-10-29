@@ -72,6 +72,38 @@ static ByteString serialized_url_for_matching(URL::URL const& url)
     return serialized_url(url);
 }
 
+static StringView dynamic_request_type(ContentBlocker::ResourceType type)
+{
+    using ResourceType = ContentBlocker::ResourceType;
+    switch (type) {
+    case ResourceType::Document:
+        return "document"sv;
+    case ResourceType::Font:
+        return "font"sv;
+    case ResourceType::Image:
+        return "image"sv;
+    case ResourceType::Media:
+        return "media"sv;
+    case ResourceType::Object:
+        return "object"sv;
+    case ResourceType::Other:
+        return "other"sv;
+    case ResourceType::Ping:
+        return "ping"sv;
+    case ResourceType::Script:
+        return "script"sv;
+    case ResourceType::Stylesheet:
+        return "stylesheet"sv;
+    case ResourceType::Subdocument:
+        return "frame"sv;
+    case ResourceType::WebSocket:
+        return "websocket"sv;
+    case ResourceType::XMLHttpRequest:
+        return "xmlhttprequest"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 static Utf16String take_rust_utf16_string(ContentBlocking::FFI::ContentBlockerString rust_string)
 {
     if (!rust_string.data)
@@ -158,13 +190,8 @@ ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
     //               rules to put in it, and every caller already treats a missing engine as "nothing is blocked".
     //               Drop the engine instead of rebuilding an empty one.
     if (rules_bytes.is_empty()) {
-        if (!m_engine)
+        if (!m_engine && m_dynamic_rules.rule_count() == 0)
             return {};
-        ContentBlocking::FFI::rust_content_blocker_free(m_engine);
-        m_engine = nullptr;
-        m_has_cosmetic_rules = false;
-        ++m_generation;
-        return {};
     }
 
     auto pack_bytes = m_resource_pack.is_empty() ? empty_resource_pack_json.bytes() : m_resource_pack.bytes();
@@ -196,10 +223,26 @@ ErrorOr<void> ContentBlocker::set_resource_pack_from_bytes(ReadonlyBytes resourc
 
 ErrorOr<void> ContentBlocker::set_rules_and_resource_pack_from_bytes(ReadonlyBytes rules_bytes, ReadonlyBytes resource_pack)
 {
+    // This legacy static-only update deliberately clears dynamic policy. Call set_policy_from_bytes()
+    // when publishing a complete snapshot that includes dynamic rules.
+    return set_policy_from_bytes(rules_bytes, resource_pack, {});
+}
+
+ErrorOr<void> ContentBlocker::set_policy_from_bytes(ReadonlyBytes rules_bytes, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes)
+{
     if (resource_pack.size() > maximum_content_blocker_resource_pack_size)
         return Error::from_string_literal("Content blocker resource pack exceeds 16 MiB");
+    if (dynamic_rule_bytes.size() > DynamicContentBlockingRules::maximum_import_bytes)
+        return Error::from_string_literal("Dynamic content-blocking rules exceed 1 MiB");
+
+    auto dynamic_rule_text = TRY(String::from_utf8(StringView { dynamic_rule_bytes }));
+    DynamicContentBlockingRules staged_dynamic_rules;
+    auto dynamic_import = TRY(staged_dynamic_rules.replace_rules(dynamic_rule_text));
+    if (!dynamic_import.diagnostics.is_empty())
+        return Error::from_string_literal("Invalid dynamic content-blocking rules");
+
     auto staged_resource_pack = TRY(ByteBuffer::copy(resource_pack));
-    if (rules_bytes.is_empty() && !m_engine && !m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack)
+    if (rules_bytes.is_empty() && !m_engine && m_dynamic_rules.rule_count() == 0 && staged_dynamic_rules.rule_count() == 0 && !m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack)
         return {};
 
     auto* engine = ContentBlocking::FFI::rust_content_blocker_create_with_resource_pack(rules_bytes, resource_pack);
@@ -218,6 +261,7 @@ ErrorOr<void> ContentBlocker::set_rules_and_resource_pack_from_bytes(ReadonlyByt
     m_engine = engine;
     m_has_cosmetic_rules = has_cosmetic_rules;
     m_resource_pack = move(staged_resource_pack);
+    m_dynamic_rules = move(staged_dynamic_rules);
     ++m_generation;
     return {};
 }
@@ -237,14 +281,32 @@ ContentBlocker::NetworkDecision ContentBlocker::query(URL::URL const& url, URL::
     NetworkDecision network_decision;
     network_decision.generation = m_generation;
 
-    if (!m_engine)
+    auto normalized_source_url = source_url_for_matching(source_url);
+    auto destination_string = serialized_url_for_matching(url);
+    auto source_string = serialized_url_for_matching(normalized_source_url);
+    auto dynamic_decision = m_dynamic_rules.evaluate(source_string, destination_string, dynamic_request_type(resource_type));
+    network_decision.dynamic_action = dynamic_decision.action;
+    network_decision.matched_dynamic_rule = dynamic_decision.matched_rule;
+
+    if (dynamic_decision.action == DynamicBlockingAction::Allow) {
+        network_decision.valid = true;
         return network_decision;
+    }
+    if (dynamic_decision.action == DynamicBlockingAction::Block) {
+        network_decision.valid = true;
+        network_decision.should_block = true;
+        return network_decision;
+    }
 
     if (url.scheme() == "data"sv)
-        return { .valid = true, .generation = m_generation };
+        return { .valid = true, .dynamic_action = dynamic_decision.action, .matched_dynamic_rule = dynamic_decision.matched_rule, .generation = m_generation };
+
+    if (!m_engine) {
+        network_decision.valid = dynamic_decision.matched_rule.has_value();
+        return network_decision;
+    }
 
     auto url_string = serialized_url_for_matching(url);
-    auto normalized_source_url = source_url_for_matching(source_url);
     auto source_url_string = serialized_url_for_matching(normalized_source_url);
     auto request_type = resource_type_to_adblock_request_type(resource_type);
     auto rust_decision = ContentBlocking::FFI::rust_content_blocker_check(
@@ -276,11 +338,18 @@ ContentBlocker::NetworkDecision ContentBlocker::query(URL::URL const& url, URL::
 
 String ContentBlocker::query_document_csp(URL::URL const& url, URL::URL const& source_url, StringView method, ResourceType resource_type) const
 {
-    if (!m_engine || (resource_type != ResourceType::Document && resource_type != ResourceType::Subdocument))
+    if (resource_type != ResourceType::Document && resource_type != ResourceType::Subdocument)
+        return {};
+
+    auto normalized_source_url = source_url_for_matching(source_url);
+    auto dynamic_decision = m_dynamic_rules.evaluate(
+        serialized_url_for_matching(normalized_source_url),
+        serialized_url_for_matching(url),
+        dynamic_request_type(resource_type));
+    if (dynamic_decision.action != DynamicBlockingAction::Noop || !m_engine)
         return {};
 
     auto url_string = serialized_url_for_matching(url);
-    auto normalized_source_url = source_url_for_matching(source_url);
     auto source_url_string = serialized_url_for_matching(normalized_source_url);
     auto request_type = resource_type_to_adblock_request_type(resource_type);
     auto rust_string = ContentBlocking::FFI::rust_content_blocker_get_csp_directives(
@@ -303,23 +372,8 @@ String ContentBlocker::query_document_csp(URL::URL const& url, URL::URL const& s
 
 bool ContentBlocker::is_filtered(URL::URL const& url, URL::URL const& source_url, ResourceType resource_type, StringView method) const
 {
-    if (!m_engine)
-        return false;
-
-    if (url.scheme() == "data"sv)
-        return false;
-
-    auto url_string = serialized_url_for_matching(url);
-    auto normalized_source_url = source_url_for_matching(source_url);
-    auto source_url_string = serialized_url_for_matching(normalized_source_url);
-    auto request_type = resource_type_to_adblock_request_type(resource_type);
-
-    return ContentBlocking::FFI::rust_content_blocker_matches_with_method(
-        m_engine,
-        url_string.bytes(),
-        source_url_string.bytes(),
-        request_type.bytes(),
-        method.bytes());
+    auto decision = query(url, source_url, resource_type, method);
+    return decision.valid && decision.should_block;
 }
 
 Utf16String ContentBlocker::cosmetic_style_sheet_for_url(URL::URL const& url) const

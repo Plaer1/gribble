@@ -17,6 +17,7 @@ set(TEST_SOURCES
     TestAudioWorkletPipe.cpp
     TestBlobBytes.cpp
     TestContentBlocker.cpp
+    TestDynamicContentBlockingIntegration.cpp
     TestCustomizationScriptWorld.cpp
     TestCustomizationTimers.cpp
     TestControlMessageQueue.cpp
@@ -85,6 +86,7 @@ target_link_libraries(BenchmarkDisplayListRecording PRIVATE LibGC LibGfx LibIPC 
 target_link_libraries(TestAudioWorkletPipe PRIVATE LibCore LibThreading)
 target_link_libraries(TestBlobBytes PRIVATE LibCore LibGC LibJS)
 target_link_libraries(TestContentBlocker PRIVATE LibURL)
+target_link_libraries(TestDynamicContentBlockingIntegration PRIVATE LibURL LibWebCommon)
 target_link_libraries(TestCustomizationScriptWorld PRIVATE LibCore LibGC LibJS LibURL)
 target_link_libraries(TestCustomizationTimers PRIVATE LibCore LibGC LibJS LibURL)
 target_sources(TestCustomizationTimers PRIVATE

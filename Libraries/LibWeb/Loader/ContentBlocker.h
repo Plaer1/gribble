@@ -17,6 +17,7 @@
 #include <LibURL/URL.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibWebCommon/Loader/DynamicContentBlockingRules.h>
 
 namespace Web {
 
@@ -46,6 +47,8 @@ public:
         bool valid { false };
         bool should_block { false };
         bool important { false };
+        DynamicBlockingAction dynamic_action { DynamicBlockingAction::Noop };
+        Optional<DynamicBlockingRule> matched_dynamic_rule;
         String redirect_data_url {};
         String rewritten_url {};
         String matched_filter {};
@@ -55,7 +58,7 @@ public:
 
     static ContentBlocker& the();
 
-    bool has_rules() const { return m_engine != nullptr; }
+    bool has_rules() const { return m_engine != nullptr || m_dynamic_rules.rule_count() > 0; }
     bool has_cosmetic_rules() const { return m_has_cosmetic_rules; }
 
     bool is_filtered(URL::URL const&) const;
@@ -68,6 +71,9 @@ public:
     ErrorOr<void> set_rules_from_bytes(ReadonlyBytes);
     ErrorOr<void> set_resource_pack_from_bytes(ReadonlyBytes);
     ErrorOr<void> set_rules_and_resource_pack_from_bytes(ReadonlyBytes rules, ReadonlyBytes resource_pack);
+    // Replaces the static engine, redirect-resource pack, and dynamic rules as one snapshot.
+    // Invalid input preserves the currently published snapshot and generation.
+    ErrorOr<void> set_policy_from_bytes(ReadonlyBytes rules, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules);
 
     Utf16String cosmetic_style_sheet_for_url(URL::URL const&) const;
     Utf16String cosmetic_style_sheet_for_url(URL::URL const&, ReadonlySpan<Utf16FlyString> classes, ReadonlySpan<Utf16FlyString> ids) const;
@@ -84,6 +90,7 @@ private:
     void* m_engine { nullptr };
     u64 m_generation { 0 };
     ByteBuffer m_resource_pack;
+    DynamicContentBlockingRules m_dynamic_rules;
 };
 
 }
