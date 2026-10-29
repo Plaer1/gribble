@@ -24,8 +24,10 @@
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Runtime/TypedArray.h>
+#include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/MessagePort.h>
+#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Compositor/CompositorHost.h>
@@ -36,6 +38,7 @@
 #include <LibWeb/Fetch/BindingsGlue.h>
 #include <LibWeb/Fetch/FetchMethod.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
+#include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/Canvas/PredefinedColorSpace.h>
 #include <LibWeb/HTML/CanvasRenderingContext2D.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -776,7 +779,7 @@ void WindowOrWorkerGlobalScopeMixin::clear_map_of_active_timers()
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
-WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initialization_steps(TimerHandler handler, i32 timeout, GC::RootVector<JS::Value> arguments, Repeat repeat, Optional<i32> previous_id)
+WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initialization_steps(TimerHandler handler, i32 timeout, GC::RootVector<JS::Value> arguments, Repeat repeat, Optional<i32> previous_id, GC::Ptr<JS::Realm> initiating_realm)
 {
     // 1. If handler is not a Function and previousId was not given:
     if (!handler.has<GC::Ref<WebIDL::CallbackType>>() && !previous_id.has_value()) {
@@ -806,6 +809,50 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
             return 0;
     }
     auto function_or_string = move(handler).downcast<GC::Ref<WebIDL::CallbackType>, Utf16String>();
+
+    // Capture the realm of the script which registered the timer. Intervals pass this
+    // through each re-arm because the timer task itself runs with the principal settings.
+    if (!initiating_realm)
+        initiating_realm = this_impl().vm().current_realm();
+    if (!initiating_realm)
+        initiating_realm = &relevant_realm(*this);
+
+    auto is_isolated_timer_realm = [](JS::Realm& realm) {
+        if (!realm.host_defined())
+            return false;
+        return !Bindings::host_defined_wrapper_world(realm).is_main_world();
+    };
+
+    GC::Ptr<JS::Realm> callback_realm;
+    if (function_or_string.has<GC::Ref<WebIDL::CallbackType>>())
+        callback_realm = &function_or_string.get<GC::Ref<WebIDL::CallbackType>>()->callback->shape().realm();
+
+    auto realm_matches_timer_global = [&](JS::Realm& realm) {
+        if (!is_isolated_timer_realm(realm))
+            return true;
+        auto& host_defined = Bindings::host_defined_of(realm);
+        auto& settings = relevant_settings_object(*this);
+        return !host_defined.wrapper_world->is_detached()
+            && host_defined.principal_realm.ptr() == &settings.realm()
+            && &Bindings::principal_host_defined_environment_settings_object(realm) == &settings;
+    };
+
+    // A non-main realm may register a timer only for the principal global/settings it
+    // was created from. Reject a stale or mismatched host realm rather than compiling
+    // timer source under a different page's principal.
+    if (!realm_matches_timer_global(*initiating_realm) || (callback_realm && !realm_matches_timer_global(*callback_realm)))
+        return 0;
+
+    auto initiating_world_is_detached = [initiating_realm, is_isolated_timer_realm] {
+        if (!initiating_realm || !is_isolated_timer_realm(*initiating_realm))
+            return false;
+        return Bindings::host_defined_wrapper_world(*initiating_realm).is_detached();
+    };
+    auto callback_world_is_detached = [callback_realm, is_isolated_timer_realm] {
+        if (!callback_realm || !is_isolated_timer_realm(*callback_realm))
+            return false;
+        return Bindings::host_defined_wrapper_world(*callback_realm).is_detached();
+    };
 
     // 2. Let thisArg be global if that is a WorkerGlobalScope object; otherwise let thisArg be the WindowProxy that corresponds to global.
 
@@ -844,12 +891,20 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
     // FIXME: 8. Let uniqueHandle be null.
 
     // 9. Let task be a task that runs the following substeps:
-    auto task = GC::create_function(GC::Heap::the(), Function<void()>([this, handler = move(function_or_string), timeout, arguments = move(arguments), repeat, id, initiating_script]() {
+    auto task = GC::create_function(GC::Heap::the(), Function<void()>([this, handler = move(function_or_string), timeout, arguments = move(arguments), repeat, id, initiating_script, initiating_realm, callback_realm, is_isolated_timer_realm, initiating_world_is_detached, callback_world_is_detached]() {
         // FIXME: 1. Assert: uniqueHandle is a unique internal value, not null.
 
         // 2. If id does not exist in global's map of setTimeout and setInterval IDs, then abort these steps.
         if (!m_timers.contains(id))
             return;
+
+        // Detaching an isolated realm does not need to cancel a possibly long pending
+        // timer eagerly. Refuse it when it becomes runnable, and remove the ID so an
+        // interval cannot keep rearming itself.
+        if (initiating_world_is_detached() || callback_world_is_detached()) {
+            clear_timeout(id);
+            return;
+        }
 
         // FIXME: 3. If global's map of setTimeout and setInterval IDs[id] does not equal uniqueHandle, then abort these steps.
         // FIXME: 4. Record timing info for timer handler given handler, global's relevant settings object, and repeat.
@@ -857,12 +912,25 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
         handler.visit(
             // 5. If handler is a Function, then invoke handler given arguments and "report", and with callback this value set to thisArg.
             [&](GC::Root<WebIDL::CallbackType> const& callback) {
+                auto& callback_function_realm = callback->callback->shape().realm();
                 auto this_value = [&]() -> JS::Value {
-                    if (auto* window = as_if<Window>(this_impl()))
+                    if (auto* window = as_if<Window>(this_impl())) {
+                        if (is_isolated_timer_realm(callback_function_realm)) {
+                            auto& wrapper_world = Bindings::host_defined_wrapper_world(callback_function_realm);
+                            if (auto browsing_context = window->associated_document().browsing_context()) {
+                                if (auto* window_proxy = browsing_context->window_proxy_for(wrapper_world, callback_function_realm))
+                                    return &window_proxy->object();
+                            }
+                            clear_timeout(id);
+                            return JS::js_undefined();
+                        }
                         return &window->window()->object();
-                    auto& realm = relevant_realm(*this);
-                    return Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { this_impl() });
+                    }
+                    auto& callback_world = Bindings::host_defined_wrapper_world(callback_function_realm);
+                    return Bindings::wrap(callback_world, callback_function_realm, GC::Ref { this_impl() });
                 }();
+                if (!m_timers.contains(id))
+                    return;
                 (void)WebIDL::invoke_callback(*callback, this_value, WebIDL::ExceptionBehavior::Report, arguments);
             },
             // 6. Otherwise:
@@ -902,23 +970,40 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
 
                 // 6. Let script be the result of creating a classic script given handler, settings object, base URL, and fetch options.
                 auto filename = initiating_script ? initiating_script->filename() : base_url.to_byte_string();
-                auto script = ClassicScript::create(move(filename), source, settings_object, move(base_url));
-                script->set_fetch_options(move(options));
+                Optional<GC::Ref<ClassicScript>> script;
+                if (initiating_realm && is_isolated_timer_realm(*initiating_realm)) {
+                    auto isolated_script = ClassicScript::create_in_isolated_world(move(filename), source, settings_object, *initiating_realm, move(base_url));
+                    if (isolated_script.is_error()) {
+                        clear_timeout(id);
+                        return;
+                    }
+                    script = isolated_script.release_value();
+                } else {
+                    script = ClassicScript::create(move(filename), source, settings_object, move(base_url));
+                }
+                script.value()->set_fetch_options(move(options));
 
                 // 7. Run the classic script script.
-                (void)script->run();
+                (void)script.value()->run();
             });
 
         // 7. If id does not exist in global's map of setTimeout and setInterval IDs, then abort these steps.
         if (!m_timers.contains(id))
             return;
 
+        // A callback can detach its own world. Stop an interval immediately after it
+        // returns instead of preserving it through the normal re-arm path.
+        if (initiating_world_is_detached() || callback_world_is_detached()) {
+            clear_timeout(id);
+            return;
+        }
+
         // FIXME: 8. If global's map of setTimeout and setInterval IDs[id] does not equal uniqueHandle, then abort these steps.
 
         switch (repeat) {
         // 9. If repeat is true, then perform the timer initialization steps again, given global, handler, timeout, arguments, true, and id.
         case Repeat::Yes:
-            MUST(run_timer_initialization_steps(handler, timeout, move(arguments), repeat, id));
+            MUST(run_timer_initialization_steps(handler, timeout, move(arguments), repeat, id, initiating_realm));
             break;
 
         // 10. Otherwise, remove global's map of active timers[id].
