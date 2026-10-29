@@ -1,0 +1,227 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <LibTest/TestCase.h>
+#include <LibWebView/Identity/Policy.h>
+
+using namespace WebView;
+
+static IdentityProfile make_profile(StringView id)
+{
+    IdentityProfile profile;
+    profile.id = MUST(String::from_utf8(id));
+    profile.label = MUST(String::from_utf8(id));
+    profile.group = "Test"_string;
+    profile.mode = IdentityProfileMode::Replace;
+    profile.user_agent = MUST(String::formatted("Agent/{}", id));
+    return profile;
+}
+
+static IdentityOverride profile_override(i64 id, StringView profile_id)
+{
+    return { .context_id = id, .action = IdentityPolicyAction::Profile, .profile_id = MUST(String::from_utf8(profile_id)) };
+}
+
+static IdentitySiteRule profile_rule(StringView id, u32 order, StringView host, StringView profile_id)
+{
+    IdentitySiteRule rule;
+    rule.id = MUST(String::from_utf8(id));
+    rule.order = order;
+    rule.host_pattern = MUST(String::from_utf8(host));
+    rule.action = IdentityPolicyAction::Profile;
+    rule.profile_id = MUST(String::from_utf8(profile_id));
+    return rule;
+}
+
+static IdentityPolicyConfiguration base_configuration()
+{
+    IdentityPolicyConfiguration configuration;
+    configuration.profiles.append(make_profile("default"sv));
+    configuration.profiles.append(make_profile("window"sv));
+    configuration.profiles.append(make_profile("tab"sv));
+    configuration.profiles.append(make_profile("site"sv));
+    configuration.default_profile_id = "default"_string;
+    return configuration;
+}
+
+static IdentityPolicy make_policy(IdentityPolicyConfiguration configuration)
+{
+    return MUST(IdentityPolicy::create(move(configuration)));
+}
+
+TEST_CASE(identity_policy_precedence_and_explicit_native)
+{
+    auto configuration = base_configuration();
+    configuration.window_overrides.append(profile_override(11, "window"sv));
+    configuration.tab_overrides.append(profile_override(22, "tab"sv));
+    configuration.site_rules.append(profile_rule("site-example"sv, 0, "example.com"sv, "site"sv));
+    auto policy = make_policy(move(configuration));
+
+    auto tab = policy.resolve("https://example.com/page"sv, 11, 22);
+    EXPECT_EQ(tab.profile.id, "tab"_string);
+    EXPECT_EQ(tab.provenance, IdentityProvenance::TabOverride);
+    auto window = policy.resolve("https://example.com/page"sv, 11, 99);
+    EXPECT_EQ(window.profile.id, "window"_string);
+    EXPECT_EQ(window.provenance, IdentityProvenance::WindowOverride);
+    auto site = policy.resolve("https://example.com/page"sv);
+    EXPECT_EQ(site.profile.id, "site"_string);
+    EXPECT_EQ(site.provenance, IdentityProvenance::SiteRule);
+    EXPECT_EQ(site.matched_rule_id.value(), "site-example"_string);
+    EXPECT_EQ(policy.resolve("https://elsewhere.test/"sv).profile.id, "default"_string);
+
+    auto native_configuration = base_configuration();
+    native_configuration.tab_overrides.append({ .context_id = 22, .action = IdentityPolicyAction::Native, .profile_id = {} });
+    native_configuration.site_rules.append(profile_rule("site-example"sv, 0, "example.com"sv, "site"sv));
+    auto native_policy = make_policy(move(native_configuration));
+    auto explicit_native = native_policy.resolve("https://example.com/"sv, {}, 22);
+    EXPECT_EQ(explicit_native.profile.mode, IdentityProfileMode::Native);
+    EXPECT_EQ(explicit_native.provenance, IdentityProvenance::TabOverride);
+}
+
+TEST_CASE(identity_policy_exclusion_and_google_precedence)
+{
+    auto configuration = base_configuration();
+    configuration.tab_overrides.append(profile_override(22, "tab"sv));
+    auto exclusion = profile_rule("exclude-example"sv, 0, "example.com"sv, "site"sv);
+    exclusion.action = IdentityPolicyAction::Exclude;
+    exclusion.profile_id.clear();
+    configuration.site_rules.append(move(exclusion));
+    auto policy = make_policy(move(configuration));
+    auto excluded = policy.resolve("https://example.com/"sv, {}, 22);
+    EXPECT_EQ(excluded.profile.mode, IdentityProfileMode::Native);
+    EXPECT_EQ(excluded.provenance, IdentityProvenance::SiteExclusion);
+    EXPECT_EQ(excluded.matched_rule_id.value(), "exclude-example"_string);
+
+    auto always_excluded = base_configuration();
+    always_excluded.site_rules.append(profile_rule("specific-site-profile"sv, 0, "shop.example.com"sv, "site"sv));
+    auto broad_exclusion = profile_rule("broad-exclusion"sv, 1, "*.example.com"sv, "site"sv);
+    broad_exclusion.action = IdentityPolicyAction::Exclude;
+    broad_exclusion.profile_id.clear();
+    always_excluded.site_rules.append(move(broad_exclusion));
+    auto exclusion_policy = make_policy(move(always_excluded));
+    EXPECT_EQ(exclusion_policy.resolve("https://shop.example.com/"sv).profile.mode, IdentityProfileMode::Native);
+
+    auto compatible = base_configuration();
+    compatible.google_site_rules_override_context = true;
+    compatible.window_overrides.append(profile_override(11, "window"sv));
+    compatible.tab_overrides.append(profile_override(22, "tab"sv));
+    compatible.site_rules.append(profile_rule("site-example"sv, 0, "example.com"sv, "site"sv));
+    auto compatible_policy = make_policy(move(compatible));
+    auto result = compatible_policy.resolve("https://example.com/"sv, 11, 22);
+    EXPECT_EQ(result.profile.id, "site"_string);
+    EXPECT_EQ(result.provenance, IdentityProvenance::SiteRule);
+}
+
+TEST_CASE(identity_policy_host_case_boundary_scheme_ports_and_path_glob)
+{
+    auto configuration = base_configuration();
+    configuration.profiles.append(make_profile("suffix"sv));
+    configuration.profiles.append(make_profile("exact"sv));
+    configuration.profiles.append(make_profile("port-path"sv));
+    configuration.site_rules.append(profile_rule("suffix-rule"sv, 4, "*.example.com"sv, "suffix"sv));
+    configuration.site_rules.append(profile_rule("exact-rule"sv, 5, "SHOP.Example.COM"sv, "exact"sv));
+    auto port_rule = profile_rule("port-path-rule"sv, 6, "port.test"sv, "port-path"sv);
+    port_rule.scheme = "https"_string;
+    port_rule.port = 8443;
+    port_rule.path_glob = "/admin/*"_string;
+    configuration.site_rules.append(move(port_rule));
+    auto policy = make_policy(move(configuration));
+
+    EXPECT_EQ(policy.resolve("https://shop.example.com/"sv).profile.id, "exact"_string);
+    EXPECT_EQ(policy.resolve("https://deep.shop.example.com/"sv).profile.id, "suffix"_string);
+    EXPECT_EQ(policy.resolve("https://example.com/"sv).profile.id, "suffix"_string);
+    EXPECT_EQ(policy.resolve("https://badexample.com/"sv).profile.id, "default"_string);
+    EXPECT_EQ(policy.resolve("https://port.test:8443/admin/users"sv).profile.id, "port-path"_string);
+    EXPECT_EQ(policy.resolve("https://port.test:8443/public/users"sv).profile.id, "default"_string);
+    EXPECT_EQ(policy.resolve("http://port.test:8443/admin/users"sv).profile.id, "default"_string);
+    EXPECT_EQ(policy.resolve("https://port.test/admin/users"sv).profile.id, "default"_string);
+}
+
+TEST_CASE(identity_policy_specificity_ties_and_non_web_urls)
+{
+    auto configuration = base_configuration();
+    configuration.profiles.append(make_profile("first"sv));
+    configuration.profiles.append(make_profile("second"sv));
+    configuration.site_rules.append(profile_rule("later-saved"sv, 9, "*.example.test"sv, "second"sv));
+    configuration.site_rules.append(profile_rule("earlier-saved"sv, 2, "*.example.test"sv, "first"sv));
+    auto policy = make_policy(move(configuration));
+    auto matched = policy.resolve("https://sub.example.test/"sv);
+    EXPECT_EQ(matched.profile.id, "first"_string);
+    EXPECT_EQ(matched.matched_rule_id.value(), "earlier-saved"_string);
+    for (auto url : { "about:blank"sv, "resource://ladybird/newtab.html"sv, "file:///tmp/page.html"sv, "wss://example.test/socket"sv })
+        EXPECT_EQ(policy.resolve(url).profile.mode, IdentityProfileMode::Native);
+}
+
+TEST_CASE(identity_policy_rejects_invalid_batches_without_changing_existing_instance)
+{
+    auto valid = base_configuration();
+    valid.site_rules.append(profile_rule("test"sv, 1, "example.test"sv, "site"sv));
+    auto policy = make_policy(move(valid));
+    auto baseline = policy.resolve("https://example.test/"sv);
+    EXPECT_EQ(baseline.profile.id, "site"_string);
+
+    auto dangling = base_configuration();
+    dangling.default_profile_id = "missing"_string;
+    EXPECT(IdentityPolicy::create(move(dangling)).is_error());
+    auto duplicate_rules = base_configuration();
+    duplicate_rules.site_rules.append(profile_rule("same"sv, 1, "a.test"sv, "site"sv));
+    duplicate_rules.site_rules.append(profile_rule("same"sv, 2, "b.test"sv, "site"sv));
+    EXPECT(IdentityPolicy::create(move(duplicate_rules)).is_error());
+    auto invalid_pattern = base_configuration();
+    invalid_pattern.site_rules.append(profile_rule("bad"sv, 1, "bad*host"sv, "site"sv));
+    EXPECT(IdentityPolicy::create(move(invalid_pattern)).is_error());
+    for (auto host : { "*."sv, "*.bad*host.test"sv, "bad%2Ahost.test"sv, "bad%0Ahost.test"sv, "example.test:8080"sv }) {
+        auto malformed_host = base_configuration();
+        malformed_host.site_rules.append(profile_rule("bad-host"sv, 1, host, "site"sv));
+        EXPECT(IdentityPolicy::create(move(malformed_host)).is_error());
+    }
+    EXPECT_EQ(policy.resolve("https://example.test/"sv).profile.id, "site"_string);
+}
+
+TEST_CASE(identity_policy_bounds_aggregate_glob_comparisons)
+{
+    auto configuration = base_configuration();
+    StringBuilder pattern_builder;
+    pattern_builder.append('/');
+    pattern_builder.append_repeated('a', 64);
+    pattern_builder.append('*');
+    pattern_builder.append_repeated('a', 64);
+    pattern_builder.append('b');
+    auto pattern = MUST(pattern_builder.to_string());
+    for (u32 index = 0; index < 12; ++index) {
+        auto id = MUST(String::formatted("budget-{}", index));
+        auto rule = profile_rule(id, index, "budget.test"sv, "site"sv);
+        rule.path_glob = pattern;
+        configuration.site_rules.append(move(rule));
+    }
+    auto policy = make_policy(move(configuration));
+
+    StringBuilder url_builder;
+    url_builder.append("https://budget.test/"sv);
+    url_builder.append_repeated('a', 8000);
+    url_builder.append('c');
+    auto url = MUST(url_builder.to_string());
+    auto result = policy.resolve(url);
+    EXPECT_EQ(result.provenance, IdentityProvenance::EvaluationLimit);
+    EXPECT_EQ(result.profile.mode, IdentityProfileMode::Native);
+    EXPECT(result.diagnostic.has_value());
+}
+
+TEST_CASE(identity_policy_resolution_owns_its_profile_snapshot)
+{
+    IdentityResolution snapshot;
+    {
+        auto configuration = base_configuration();
+        configuration.default_profile_id = "site"_string;
+        configuration.revision = 42;
+        auto policy = make_policy(move(configuration));
+        snapshot = policy.resolve("https://site.test/"sv);
+    }
+    EXPECT_EQ(snapshot.profile.id, "site"_string);
+    EXPECT_EQ(snapshot.profile.user_agent.value(), "Agent/site"_string);
+    EXPECT_EQ(snapshot.revision, 42u);
+    EXPECT_EQ(snapshot.provenance, IdentityProvenance::ProfileDefault);
+}
