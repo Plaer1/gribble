@@ -13,6 +13,7 @@ set(SOURCES
     BrowsingSession.cpp
     BookmarkStore.cpp
     BookmarkStackPlan.cpp
+    BookmarkStackImport.cpp
     CanonicalBrowsingContext.cpp
     CanonicalBrowsingContextGroup.cpp
     CanonicalDocument.cpp

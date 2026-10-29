@@ -160,6 +160,7 @@ set(TEST_SOURCES
     TestCookieJar.cpp
     TestContentBlockingCatalog.cpp
     TestBookmarkStackPlan.cpp
+    TestBookmarkStackImport.cpp
     TestContentBlockingSettings.cpp
     TestDashboardStore.cpp
     TestCrashReportDiagnostics.cpp
