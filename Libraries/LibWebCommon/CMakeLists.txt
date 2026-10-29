@@ -1,4 +1,5 @@
 set(SOURCES
+    Customization/UserCSSMetadata.cpp
     Clipboard/SystemClipboard.cpp
     ContentSecurityPolicy/Directives/SerializedDirective.cpp
     ContentSecurityPolicy/SerializedPolicy.cpp

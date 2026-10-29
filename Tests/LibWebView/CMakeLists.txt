@@ -158,6 +158,7 @@ set(TEST_SOURCES
     TestHistoryStore.cpp
     TestHelperProcessEnvironment.cpp
     TestHSTSStore.cpp
+    TestUserCSSMetadata.cpp
     TestIdentityProfile.cpp
     TestIdentityPolicy.cpp
     TestNavigationLoader.cpp
@@ -208,7 +209,7 @@ endif()
 
 foreach(source IN LISTS TEST_SOURCES)
     set(test_libraries LibDatabase LibWebView LibURL)
-    if (source STREQUAL "TestDynamicContentBlockingRules.cpp")
+    if (source STREQUAL "TestDynamicContentBlockingRules.cpp" OR source STREQUAL "TestUserCSSMetadata.cpp")
         list(APPEND test_libraries LibWebCommon)
     endif()
     if (source STREQUAL "TestProfile.cpp" OR source STREQUAL "TestDownloadSegmentation.cpp")
