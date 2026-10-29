@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Customizations</title>
+    <link rel="stylesheet" href="resource://ladybird/about-pages/customization.css">
+    <script type="module" src="resource://ladybird/about-pages/customization.js"></script>
+</head>
+<body>
+    <header>
+        <div>
+            <p class="eyebrow">Ladybird</p>
+            <h1>Customizations</h1>
+            <p class="intro">Manage userscripts and user styles saved in this profile.</p>
+        </div>
+        <div class="header-actions">
+            <button id="import-source" type="button">Import file</button>
+            <input id="source-file" type="file" accept=".user.js,.user.css,.js,.css,.json,text/javascript,text/css,application/json" hidden>
+            <button id="new-script" type="button">New script</button>
+            <button id="new-style" type="button">New style</button>
+        </div>
+    </header>
+
+    <p id="global-status" role="status" aria-live="polite">Loading saved customizations…</p>
+
+    <main>
+        <section class="panel list-panel" aria-labelledby="list-heading">
+            <div class="section-heading">
+                <div>
+                    <h2 id="list-heading">Saved items</h2>
+                    <p>Execution integration is not available yet. Saving or enabling an item does not run it.</p>
+                </div>
+                <button id="previous-page" type="button" aria-label="Previous page" disabled>Previous</button>
+                <button id="next-page" type="button" aria-label="Next page" disabled>Next</button>
+            </div>
+            <ul id="customization-list" aria-label="Saved customizations"></ul>
+        </section>
+
+        <section class="panel editor-panel" aria-labelledby="editor-heading">
+            <div class="section-heading">
+                <div>
+                    <h2 id="editor-heading">Source editor</h2>
+                    <p id="editor-context">Choose a saved item or start a new script/style. Source is previewed as metadata only.</p>
+                </div>
+                <span id="kind-label" class="kind-label">Script</span>
+            </div>
+            <label class="source-label" for="source-editor">Source</label>
+            <textarea id="source-editor" spellcheck="false" aria-label="Customization source" autocomplete="off" autocapitalize="off"></textarea>
+            <div class="editor-actions">
+                <button id="preview-source" type="button">Check metadata</button>
+                <button id="stage-source" type="button" class="primary">Review changes</button>
+                <button id="export-source" type="button" disabled>Export</button>
+            </div>
+            <section id="preview-panel" class="review-panel" aria-labelledby="preview-heading" hidden>
+                <h3 id="preview-heading">Metadata preview</h3>
+                <p id="preview-summary"></p>
+                <ul id="preview-details"></ul>
+            </section>
+            <section id="review-panel" class="review-panel" aria-labelledby="review-heading" hidden>
+                <h3 id="review-heading">Review before saving</h3>
+                <p id="review-summary"></p>
+                <fieldset id="grant-acknowledgements">
+                    <legend>Newly requested metadata grants</legend>
+                    <div id="grant-options"></div>
+                </fieldset>
+                <label id="overwrite-row" class="check-row" hidden>
+                    <input id="overwrite-local-edits" type="checkbox">
+                    <span>Replace my locally edited active source</span>
+                </label>
+                <div class="editor-actions">
+                    <button id="cancel-review" type="button">Cancel review</button>
+                    <button id="confirm-save" type="button" class="primary">Save reviewed version</button>
+                </div>
+            </section>
+            <section id="selected-actions" class="selected-actions" hidden aria-label="Selected customization actions">
+                <label class="check-row">
+                    <input id="enabled-toggle" type="checkbox">
+                    <span>Enabled in storage</span>
+                </label>
+                <button id="rollback-source" type="button">Restore previous source</button>
+                <button id="remove-source" type="button" class="danger">Remove item</button>
+            </section>
+        </section>
+    </main>
+    <footer>
+        <p>Source is stored without being executed here. Dependencies are recorded but are not downloaded.</p>
+    </footer>
+</body>
+</html>

@@ -451,6 +451,43 @@ ErrorOr<Optional<Value>> Store::get_value(StringView id, StringView key)
     return result;
 }
 
+ErrorOr<ValueKeyPage> Store::list_value_keys(StringView id, size_t offset, size_t limit)
+{
+    if (!valid_id(id) || limit == 0 || limit > maximum_value_page_size || offset > MAX_VALUES_PER_INSTALLATION)
+        return invalid_input();
+    auto id_string = TRY(String::from_utf8(id));
+    auto statement = TRY(m_database->prepare_statement(R"#(
+        SELECT key FROM CustomizationValues
+        WHERE id = :id ORDER BY key LIMIT :limit OFFSET :offset;
+    )#"sv));
+    auto page = TRY(m_database->try_collect_bound_statement<String>(statement, limit + 1, [&](auto& bind) -> ErrorOr<void> {
+        TRY(bind("id"sv, id_string));
+        TRY(bind("limit"sv, static_cast<i64>(limit + 1)));
+        return bind("offset"sv, static_cast<i64>(offset));
+    }, [](Database::ResultRow& row) -> ErrorOr<String> {
+        return row.read_text("key"sv, MAX_VALUE_KEY_BYTES);
+    }));
+    ValueKeyPage result;
+    result.has_more = page.size() > limit;
+    if (result.has_more)
+        page.take_last();
+    result.keys = move(page);
+    return result;
+}
+
+ErrorOr<void> Store::remove_value(StringView id, StringView key)
+{
+    if (!valid_id(id) || key.is_empty() || key.bytes().size() > MAX_VALUE_KEY_BYTES)
+        return invalid_input();
+    auto id_string = TRY(String::from_utf8(id));
+    auto key_string = TRY(String::from_utf8(key));
+    auto statement = TRY(m_database->prepare_statement("DELETE FROM CustomizationValues WHERE id = :id AND key = :key;"sv));
+    return m_database->try_execute_bound_statement(statement, [&](auto& bind) -> ErrorOr<void> {
+        TRY(bind("id"sv, id_string));
+        return bind("key"sv, key_string);
+    });
+}
+
 ErrorOr<void> Store::stage_import(Vector<Installation> const& installations)
 {
     if (installations.is_empty() || installations.size() > MAX_INSTALLATIONS)

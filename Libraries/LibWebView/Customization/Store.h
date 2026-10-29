@@ -59,6 +59,11 @@ struct WEBVIEW_API RevisionedInstallation {
     bool is_active { false };
 };
 
+struct WEBVIEW_API ValueKeyPage {
+    Vector<String> keys;
+    bool has_more { false };
+};
+
 class WEBVIEW_API Store {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -78,8 +83,12 @@ public:
     ErrorOr<Optional<Installation>> active_installation(StringView installation_id);
     ErrorOr<Optional<Installation>> export_installation(StringView installation_id);
 
+    static constexpr size_t maximum_value_page_size = 100;
+
     ErrorOr<void> set_value(StringView installation_id, StringView key, StringView data);
     ErrorOr<Optional<Value>> get_value(StringView installation_id, StringView key);
+    ErrorOr<ValueKeyPage> list_value_keys(StringView installation_id, size_t offset, size_t limit);
+    ErrorOr<void> remove_value(StringView installation_id, StringView key);
 
     // Validates an in-memory structured bundle and writes its installation rows to staging.
     // No filesystem paths are accepted or resolved by this store.

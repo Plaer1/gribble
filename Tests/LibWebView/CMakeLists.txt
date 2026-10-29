@@ -164,6 +164,8 @@ set(TEST_SOURCES
     TestDashboardStore.cpp
     TestCrashReportDiagnostics.cpp
     TestCustomizationExecutionRegistry.cpp
+    TestCustomizationManager.cpp
+    TestCustomizationValueBroker.cpp
     TestCustomizationStore.cpp
     TestCustomizationURLMatcher.cpp
     TestDownloadSegmentation.cpp

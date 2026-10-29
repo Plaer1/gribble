@@ -5,9 +5,11 @@
  */
 
 #include <AK/Format.h>
+#include <LibDatabase/Database.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/Customization/Manager.h>
 #include <LibWebView/DashboardStore.h>
 #include <LibWebView/FaviconStore.h>
 #include <LibWebView/HSTSStore.h>
@@ -49,6 +51,18 @@ NonnullRefPtr<BrowsingSession> BrowsingSession::create(IsPrivate is_private)
     }
 
     return session;
+}
+
+ErrorOr<Customization::Manager*> BrowsingSession::ensure_customization_manager(ByteString const& profile_data_directory)
+{
+    if (m_customization_manager)
+        return m_customization_manager.ptr();
+
+    auto database = m_is_private == IsPrivate::Yes
+        ? TRY(Database::Database::create_memory_backed({ .foreign_keys = Database::Database::ForeignKeys::Yes }))
+        : TRY(Database::Database::create(profile_data_directory, "Customization"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
+    m_customization_manager = TRY(Customization::Manager::create(move(database)));
+    return m_customization_manager.ptr();
 }
 
 }

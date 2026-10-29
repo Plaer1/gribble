@@ -32,7 +32,9 @@ set(SOURCES
     CrashReportStore.cpp
     CrashReportSubmission.cpp
     Customization/ExecutionRegistry.cpp
+    Customization/Manager.cpp
     Customization/Store.cpp
+    Customization/ValueBroker.cpp
     DashboardStore.cpp
     Customization/UserscriptMetadata.cpp
     DownloadPresentation.cpp
@@ -96,6 +98,7 @@ set(SOURCES
     WebDriverBrowserConnection.cpp
     WebUI.cpp
     WebUI/BookmarksUI.cpp
+    WebUI/CustomizationUI.cpp
     WebUI/DownloadsUI.cpp
     WebUI/HistoryUI.cpp
     WebUI/SettingsUI.cpp

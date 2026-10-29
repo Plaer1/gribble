@@ -14,6 +14,10 @@
 namespace WebView {
 class DashboardStore;
 
+namespace Customization {
+class Manager;
+}
+
 class Action;
 class Application;
 class ApplyHistoryStep;

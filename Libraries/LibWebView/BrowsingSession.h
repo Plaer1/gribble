@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <AK/ByteString.h>
+#include <AK/Error.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
@@ -17,6 +19,10 @@
 #include <LibWebView/TabModel.h>
 
 namespace WebView {
+
+namespace Customization {
+class Manager;
+}
 
 enum class IsPrivate : u8 {
     No,
@@ -37,6 +43,8 @@ public:
     TabModel const& tab_model() const { return m_tab_model; }
     TabHostRegistry& tab_host_registry() { return m_tab_host_registry; }
 
+    ErrorOr<Customization::Manager*> ensure_customization_manager(ByteString const& profile_data_directory);
+
     // NB: Null for the ordinary session until Application fills these in during startup.
     OwnPtr<CookieJar> cookie_jar;
     OwnPtr<StorageJar> storage_jar;
@@ -53,6 +61,7 @@ private:
     IsPrivate m_is_private { IsPrivate::No };
     TabModel m_tab_model;
     TabHostRegistry m_tab_host_registry;
+    OwnPtr<Customization::Manager> m_customization_manager;
 };
 
 }

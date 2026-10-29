@@ -57,6 +57,9 @@ set(ABOUT_PAGES
     downloads.html
     history.html
     newtab.html
+    customization.html
+    customization.js
+    customization.css
     settings.html
     services.html
     version.html
