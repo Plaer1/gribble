@@ -150,6 +150,7 @@ set(TEST_SOURCES
     TestBookmarkStackPlan.cpp
     TestCrashReportDiagnostics.cpp
     TestCustomizationStore.cpp
+    TestCustomizationURLMatcher.cpp
     TestDownloadSegmentation.cpp
     TestDownloadStore.cpp
     TestDynamicContentBlockingRules.cpp
@@ -210,7 +211,7 @@ endif()
 
 foreach(source IN LISTS TEST_SOURCES)
     set(test_libraries LibDatabase LibWebView LibURL)
-    if (source STREQUAL "TestDynamicContentBlockingRules.cpp" OR source STREQUAL "TestUserCSSMetadata.cpp")
+    if (source STREQUAL "TestDynamicContentBlockingRules.cpp" OR source STREQUAL "TestUserCSSMetadata.cpp" OR source STREQUAL "TestCustomizationURLMatcher.cpp")
         list(APPEND test_libraries LibWebCommon)
     endif()
     if (source STREQUAL "TestProfile.cpp" OR source STREQUAL "TestDownloadSegmentation.cpp")
