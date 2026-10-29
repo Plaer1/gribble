@@ -128,6 +128,43 @@
                 flex: 1;
             }
 
+            #gesture-binding-list {
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+                margin: 12px 0;
+            }
+
+            .gesture-binding-row {
+                display: grid;
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+                align-items: end;
+                gap: 10px;
+                padding: 12px;
+                border: 1px solid var(--border-color);
+                border-radius: 8px;
+            }
+
+            .gesture-binding-row label {
+                min-width: 0;
+            }
+
+            .gesture-binding-row input[type="text"],
+            .gesture-binding-row select {
+                box-sizing: border-box;
+                width: 100%;
+            }
+
+            .gesture-inactive-command {
+                grid-column: span 2;
+            }
+
+            @media (max-width: 600px) {
+                .gesture-binding-row {
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                }
+            }
+
             label {
                 display: block;
                 margin-bottom: 8px;
@@ -918,6 +955,60 @@
                             <label for="default-zoom-level">Default page zoom</label>
                             <select id="default-zoom-level"></select>
                         </div>
+                        <h3>Mouse gestures</h3>
+                        <p class="description">
+                            Configure right-button strokes, optional Alt-left strokes, rocker gestures, and wheel bindings.
+                            Rewind and fast-forward bindings are retained but are not active yet.
+                        </p>
+                        <div class="card" id="gesture-settings">
+                            <div class="card-body">
+                                <div class="card-group inline-container">
+                                    <label for="gesture-enabled">Enable gestures</label>
+                                    <input id="gesture-enabled" type="checkbox" switch />
+                                </div>
+                                <div class="card-group inline-container">
+                                    <label for="gesture-right-enabled">Right-button strokes</label>
+                                    <input id="gesture-right-enabled" type="checkbox" switch />
+                                </div>
+                                <div class="card-group inline-container">
+                                    <label for="gesture-alt-left-enabled">Alt-left strokes</label>
+                                    <input id="gesture-alt-left-enabled" type="checkbox" switch />
+                                </div>
+                                <div class="card-group inline-container">
+                                    <label for="gesture-rocker-enabled">Left/right rocker gestures</label>
+                                    <input id="gesture-rocker-enabled" type="checkbox" switch />
+                                </div>
+                                <div class="card-group inline-container">
+                                    <label for="gesture-threshold">Movement threshold (logical pixels)</label>
+                                    <input id="gesture-threshold" type="number" min="1" max="256" step="1" />
+                                </div>
+                                <div class="card-group inline-container">
+                                    <label for="gesture-timeout">Gesture timeout (milliseconds)</label>
+                                    <input id="gesture-timeout" type="number" min="1" max="10000" step="1" />
+                                </div>
+
+                                <h4>Bindings</h4>
+                                <div id="gesture-binding-list" aria-label="Gesture bindings"></div>
+                                <button id="gesture-add-binding" class="secondary-button" type="button">Add binding</button>
+
+                                <div class="card-group">
+                                    <label for="gesture-json">Import or export gesture settings JSON</label>
+                                    <textarea id="gesture-json" rows="8" spellcheck="false" aria-describedby="gesture-json-help"></textarea>
+                                    <p id="gesture-json-help" class="description">
+                                        Paste JSON to import. Export fills this field; copy it to save a file. Imports are limited to 64 KiB.
+                                    </p>
+                                    <div class="button-container">
+                                        <input id="gesture-import-file" type="file" accept="application/json,.json" class="visually-hidden" aria-label="Choose gesture settings JSON file" />
+                                        <button id="gesture-select-file" class="secondary-button" type="button">Choose JSON file</button>
+                                        <button id="gesture-import" class="secondary-button" type="button">Import JSON</button>
+                                        <button id="gesture-export" class="secondary-button" type="button">Export JSON</button>
+                                        <button id="gesture-reset" class="secondary-button" type="button">Reset defaults</button>
+                                        <button id="gesture-apply" class="primary-button" type="button">Apply</button>
+                                    </div>
+                                </div>
+                                <p id="gesture-status" role="status" aria-live="polite"></p>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -1387,6 +1478,7 @@
         <script src="resource://ladybird/about-pages/settings/services.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/startup.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/tabs.js" type="module"></script>
+        <script src="resource://ladybird/about-pages/settings/gestures.js" type="module"></script>
 
         <script type="module">
             import { tabForDeepLink } from "resource://ladybird/about-pages/settings/dialog-deep-link.js";

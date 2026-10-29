@@ -9,6 +9,7 @@
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Function.h>
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
@@ -175,6 +176,7 @@ public:
     ErrorOr<void> import_local_content_blocker_list(String name, String contents);
     void remove_content_blocker_list(Badge<SettingsUI>, StringView identifier);
     Optional<UnixDateTime> content_blocker_list_last_updated_at(StringView identifier) const;
+    Optional<String> content_blocker_list_update_error(StringView identifier) const;
 
     struct BookmarkID {
         String id;
@@ -473,9 +475,12 @@ private:
     };
     void start_content_blocker_list_update(ContentBlockerListUpdateTrigger, Optional<StringView> requested_identifier = {});
     void start_next_content_blocker_list_update();
-    void did_receive_content_blocker_list_update_data(ReadonlyBytes);
-    void stop_current_content_blocker_list_update_and_continue();
-    void finish_current_content_blocker_list_update();
+    void start_content_blocker_list_update_attempt();
+    bool is_current_content_blocker_list_update_attempt(u64 generation) const;
+    void did_receive_content_blocker_list_update_data(u64 generation, ReadonlyBytes);
+    void retry_content_blocker_list_update_attempt(u64 generation, String reason);
+    void cancel_current_content_blocker_list_update();
+    void finish_current_content_blocker_list_update(u64 generation);
     ErrorOr<NonnullRawPtr<Core::GeolocationProvider>> ensure_geolocation_provider();
 
     void initialize_actions();
@@ -605,14 +610,21 @@ private:
     OwnPtr<FontServiceHost> m_font_service_host;
     JsonValue m_site_compatibility_data;
     Optional<Core::AnonymousBuffer> m_content_blocker_list_buffer;
+    Optional<Core::AnonymousBuffer> m_content_blocker_resource_pack_buffer;
     RefPtr<Core::Timer> m_content_blocker_list_update_timer;
     struct PendingContentBlockerListUpdate {
         String identifier;
         String name;
+        URL::URL primary_url;
+        Vector<URL::URL> candidate_urls;
+        size_t candidate_index { 0 };
         URL::URL url;
         ByteString path;
         ContentBlockerListUpdateTrigger trigger;
         u8 redirect_count { 0 };
+        u64 generation { 0 };
+        String last_error;
+        bool finishing { false };
     };
     Vector<ByteString> m_explicit_content_blocker_list_paths;
     ByteString m_content_blocker_lists_directory;
@@ -620,9 +632,11 @@ private:
     Optional<PendingContentBlockerListUpdate> m_active_content_blocker_list_update;
     ByteBuffer m_content_blocker_list_update_payload;
     bool m_content_blocker_list_update_response_ok { false };
+    bool m_content_blocker_list_update_is_html { false };
+    u64 m_content_blocker_list_update_generation { 0 };
     RefPtr<Requests::Request> m_content_blocker_list_update_request;
-    bool m_content_blocker_list_update_cancelled { false };
     bool m_content_blocker_list_update_had_success { false };
+    HashMap<String, String> m_content_blocker_list_update_errors;
 
     RefPtr<WebDriverBrowserConnection> m_webdriver_browser_connection;
     bool m_webdriver_browser_connection_failed { false };

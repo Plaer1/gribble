@@ -246,7 +246,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     find_in_page_end(Web::PageId page_id) =|
 
     set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites) =|
-    set_content_blockers(Core::AnonymousBuffer patterns) =|
+    set_content_blockers(Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack) =|
 
     set_autoplay_settings(Web::PageId page_id, Web::HTML::AutoplayPolicy policy, Vector<Utf16String> allowlist) =|
     set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme color_scheme) =|

@@ -73,6 +73,18 @@ namespace Ladybird {
 static constexpr auto WINDOW_DRAG_REGION_PROPERTY = "LadybirdWindowDragRegion";
 static constexpr int BOOKMARKS_BAR_HOVER_COLLAPSE_POLL_INTERVAL_MS = 250;
 
+static GestureRecognizer::Configuration runtime_gesture_configuration()
+{
+    auto configuration = WebView::Application::settings().gesture_settings();
+    configuration.bindings.remove_all_matching([](auto const& binding) {
+        return !binding.command.is_one_of("COMMAND_PAGE_BACK"sv, "COMMAND_PAGE_FORWARD"sv, "COMMAND_PAGE_REFRESH"sv,
+            "COMMAND_STOP_PAGE"sv, "COMMAND_CLOSE_TAB"sv, "COMMAND_TAB_REOPEN_RECENTLY_CLOSED"sv,
+            "COMMAND_NEW_TAB"sv, "COMMAND_NEW_BACKGROUND_TAB"sv, "COMMAND_NEW_TAB_LINK"sv,
+            "COMMAND_NEW_BACKGROUND_TAB_LINK"sv);
+    });
+    return configuration;
+}
+
 class ToolbarButton : public QToolButton {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -1179,6 +1191,68 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     QObject::connect(m_stop_action, &QAction::triggered, this, [this] {
         view().stop_loading();
     });
+
+    auto gesture_configuration = runtime_gesture_configuration();
+    GestureInputFilter::Callbacks gesture_callbacks;
+    auto weak_tab = QPointer<Tab>(this);
+    gesture_callbacks.on_command = [weak_tab](String command, Optional<URL::URL> captured_link) {
+        auto* tab = weak_tab.data();
+        if (!tab || !tab->m_window || !tab->m_view || !tab->isVisible() || tab->m_window->current_tab() != tab || !tab->m_window->isActiveWindow() || Application::the().active_tab() != tab)
+            return;
+
+        if (command == "COMMAND_PAGE_BACK"sv) {
+            tab->m_navigate_back_action->trigger();
+            return;
+        }
+        if (command == "COMMAND_PAGE_FORWARD"sv) {
+            tab->m_navigate_forward_action->trigger();
+            return;
+        }
+        if (command == "COMMAND_PAGE_REFRESH"sv) {
+            tab->m_reload_action->trigger();
+            return;
+        }
+        if (command == "COMMAND_STOP_PAGE"sv) {
+            tab->m_stop_action->trigger();
+            return;
+        }
+        if (command == "COMMAND_CLOSE_TAB"sv) {
+            tab->request_close();
+            return;
+        }
+        if (command == "COMMAND_TAB_REOPEN_RECENTLY_CLOSED"sv) {
+            Application::the().reopen_recently_closed_tab(tab->m_window);
+            return;
+        }
+
+        auto is_link_command = command == "COMMAND_NEW_TAB_LINK"sv || command == "COMMAND_NEW_BACKGROUND_TAB_LINK"sv;
+        if (!command.is_one_of("COMMAND_NEW_TAB"sv, "COMMAND_NEW_BACKGROUND_TAB"sv, "COMMAND_NEW_TAB_LINK"sv, "COMMAND_NEW_BACKGROUND_TAB_LINK"sv))
+            return;
+        if (is_link_command) {
+            if (!captured_link.has_value() || !captured_link->scheme().is_one_of("http"sv, "https"sv, "file"sv, "ftp"sv))
+                return;
+        }
+        auto url = is_link_command ? captured_link.release_value() : WebView::Application::settings().new_tab_page_url();
+        auto activate_tab = command == "COMMAND_NEW_TAB"sv || command == "COMMAND_NEW_TAB_LINK"sv
+            ? Web::HTML::ActivateTab::Yes
+            : Web::HTML::ActivateTab::No;
+        tab->m_window->new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::after_tab(*tab));
+    };
+    gesture_callbacks.hovered_link = [weak_tab] {
+        if (!weak_tab)
+            return Optional<URL::URL> {};
+        return weak_tab->m_gesture_hovered_link;
+    };
+    gesture_callbacks.can_handle = [weak_tab] {
+        auto* tab = weak_tab.data();
+        return tab && tab->m_view && tab->m_window && tab->isVisible() && tab->m_window->isActiveWindow() && tab->m_window->current_tab() == tab && Application::the().active_tab() == tab;
+    };
+    gesture_callbacks.cancel_page_press = [weak_tab] {
+        if (weak_tab && weak_tab->m_view)
+            weak_tab->m_view->cancel_mouse_press();
+    };
+    m_gesture_input_filter = new GestureInputFilter(*m_view, AK::move(gesture_configuration), AK::move(gesture_callbacks));
+
     m_open_downloads_page_action = create_application_action(*this, application.open_downloads_page_action());
 
     // NB: A page can block many requests in a burst while it loads, so the open popover catches up with them at most
@@ -1351,6 +1425,7 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     };
 
     view().on_link_hover = [this](auto const& url) {
+        m_gesture_hovered_link = url;
         m_hover_label->setText(qstring_from_ak_string(url.to_byte_string()));
         update_hover_label();
         m_hover_label->setCursor(view().cursor());
@@ -1358,6 +1433,7 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     };
 
     view().on_link_unhover = [this]() {
+        m_gesture_hovered_link.clear();
         m_hover_label->hide();
     };
 
@@ -1365,6 +1441,9 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
         set_loading(is_loading);
     };
     view().on_load_start = [this] {
+        if (m_gesture_input_filter)
+            m_gesture_input_filter->cancel();
+        m_gesture_hovered_link.clear();
         m_window->on_tab_load_start(*this);
     };
     set_loading(view().is_loading());
@@ -1374,6 +1453,7 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     };
 
     view().on_top_level_navigation_commit = [this] {
+        m_gesture_hovered_link.clear();
         m_is_waiting_for_response = false;
         m_suppress_javascript_dialogs_until_navigation = false;
         m_javascript_dialogs_shown_by_document = 0;
@@ -1387,6 +1467,7 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     };
 
     view().on_url_change = [this](auto const& url) {
+        m_gesture_hovered_link.clear();
         m_location_edit->set_url(url);
     };
 
@@ -1848,9 +1929,10 @@ void Tab::create_tab_context_menu()
     m_context_menu->addAction(move_to_new_window_action);
     m_context_menu->addAction(copy_link_action);
     m_context_menu->addSeparator();
-    m_context_menu->addAction(close_tab_action);
-    m_context_menu->addAction(close_other_tabs_action);
-    m_context_menu->addAction(close_tabs_to_right_action);
+    auto* close_menu = m_context_menu->addMenu("&Close");
+    close_menu->addAction(close_tab_action);
+    close_menu->addAction(close_other_tabs_action);
+    close_menu->addAction(close_tabs_to_right_action);
     m_context_menu->addSeparator();
     m_context_menu->addAction(Application::the().reopen_recently_closed_tab_action());
 
@@ -1862,7 +1944,11 @@ void Tab::create_tab_context_menu()
     });
 }
 
-Tab::~Tab() = default;
+Tab::~Tab()
+{
+    if (m_gesture_input_filter)
+        m_gesture_input_filter->cancel();
+}
 
 void Tab::park_location_editing()
 {
@@ -2171,6 +2257,17 @@ void Tab::tab_settings_changed()
     recreate_toolbar_icons();
 }
 
+void Tab::gesture_settings_changed()
+{
+    update_gesture_input_filter();
+}
+
+void Tab::update_gesture_input_filter()
+{
+    if (m_gesture_input_filter)
+        m_gesture_input_filter->reconfigure(runtime_gesture_configuration());
+}
+
 void Tab::config_variable_changed(WebView::ConfigVariableID variable)
 {
     if (!is_loaded())
@@ -2266,6 +2363,8 @@ void Tab::resizeEvent(QResizeEvent* event)
 
 void Tab::hideEvent(QHideEvent* event)
 {
+    if (m_gesture_input_filter)
+        m_gesture_input_filter->cancel();
     QWidget::hideEvent(event);
     if (!is_loaded())
         return;

@@ -3150,11 +3150,11 @@ void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool
         page->page().set_content_blocking_policy(enabled, disabled_sites);
 }
 
-void ConnectionFromClient::set_content_blockers(Core::AnonymousBuffer patterns_buffer)
+void ConnectionFromClient::set_content_blockers(Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer)
 {
     auto& blocker = Web::ContentBlocker::the();
     auto had_cosmetic_rules = blocker.has_cosmetic_rules();
-    auto result = blocker.set_rules_from_bytes(patterns_buffer.bytes());
+    auto result = blocker.set_rules_and_resource_pack_from_bytes(patterns_buffer.bytes(), resource_pack_buffer.bytes());
     if (result.is_error()) {
         dbgln("Failed to set content blockers: {}", result.error());
         return;

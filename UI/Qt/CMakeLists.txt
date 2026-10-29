@@ -39,6 +39,8 @@ target_sources(ladybird PRIVATE
     EventLoopImplementationQt.cpp
     EventLoopImplementationQtEventTarget.cpp
     FindInPageWidget.cpp
+    GestureInputFilter.cpp
+    GestureRecognizer.cpp
     Icon.cpp
     HiddenPageSizing.cpp
     InputMethodUtils.cpp

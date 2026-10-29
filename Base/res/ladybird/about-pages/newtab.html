@@ -1,13 +1,50 @@
 <!doctype html>
+<!--
+Copyright (c) 2026-present, the Ladybird developers.
+SPDX-License-Identifier: BSD-2-Clause
+-->
 <html lang="en">
     <head>
         <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="color-scheme" content="light dark" />
         <title>New Tab</title>
         <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
-        <style>
-            html {
-                color-scheme: light dark;
-            }
-        </style>
+        <link rel="stylesheet" href="resource://ladybird/about-pages/newtab/newtab.css" />
+        <script type="module" src="resource://ladybird/about-pages/newtab/newtab.js"></script>
     </head>
+    <body>
+        <main>
+            <header class="page-heading">
+                <div>
+                    <p class="eyebrow">Ladybird</p>
+                    <h1>New tab</h1>
+                </div>
+                <button id="reset-dashboard" type="button">Restore defaults</button>
+            </header>
+
+            <section class="favorites-section" aria-labelledby="favorites-title">
+                <div class="section-heading">
+                    <div>
+                        <h2 id="favorites-title">Favorites</h2>
+                        <p id="favorites-summary" class="muted"></p>
+                    </div>
+                    <label class="folder-picker">
+                        <span>Folder</span>
+                        <select id="favorites-folder" aria-label="Favorites folder"></select>
+                    </label>
+                </div>
+                <nav id="favorites-strip" class="favorites-strip" aria-label="Favorite sites"></nav>
+            </section>
+
+            <section class="layout-tools" aria-labelledby="layout-title">
+                <h2 id="layout-title">Dashboard widgets</h2>
+                <p class="muted">The favorites strip stays at the top. Choose other widgets, then move or resize them with the keyboard-friendly controls.</p>
+                <div id="widget-visibility" class="widget-visibility"></div>
+                <p id="dashboard-status" class="status" role="status" aria-live="polite"></p>
+            </section>
+
+            <section id="widget-grid" class="widget-grid" aria-label="Dashboard widgets"></section>
+        </main>
+    </body>
 </html>

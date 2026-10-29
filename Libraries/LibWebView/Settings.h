@@ -18,6 +18,7 @@
 #include <LibHTTP/Cache/DiskCacheSettings.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
+#include <LibWebCommon/Interaction/GestureConfiguration.h>
 #include <LibWebCommon/WebView/BrowsingBehavior.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/Options.h>
@@ -104,7 +105,12 @@ struct ContentBlockerList {
     bool built_in { false };
     bool language_specific { false };
     String description {};
+    Vector<String> catalog_sources {};
+    Vector<URL::URL> mirrors {};
+    bool recommended_by_upstream { false };
 };
+
+class ContentBlockingCatalog;
 
 enum class ConfigVariableID : u8 {
     ShowWebContentProcessIDInTabTitle,
@@ -144,6 +150,7 @@ public:
     virtual void appearance_changed() { }
     virtual void content_settings_changed() { }
     virtual void tab_settings_changed() { }
+    virtual void gesture_settings_changed() { }
     virtual void browsing_behavior_changed() { }
     virtual void search_engine_settings_changed() { }
     virtual void autoplay_settings_changed() { }
@@ -201,6 +208,9 @@ public:
     TabSettings const& tab_settings() const { return m_tab_settings; }
     void set_tab_settings(TabSettings);
 
+    Web::Interaction::GestureConfiguration const& gesture_settings() const { return m_gesture_settings; }
+    ErrorOr<void> set_gesture_settings(Web::Interaction::GestureConfiguration);
+
     static BrowsingBehavior parse_browsing_behavior(JsonValue const&);
     BrowsingBehavior browsing_behavior() const;
     void set_browsing_behavior(BrowsingBehavior);
@@ -243,6 +253,8 @@ public:
     ErrorOr<void> set_content_blocker_enabled_for_site(StringView, bool enabled);
 
     Vector<ContentBlockerList> const& content_blocker_lists() const { return m_content_blocker_lists; }
+    // Merge data-only catalog entries before reading saved enabled states. Existing identifiers remain stable.
+    void merge_content_blocking_catalog(ContentBlockingCatalog const&);
     Optional<ContentBlockerList const&> content_blocker_list(StringView identifier) const;
     String add_content_blocker_list(String name, Optional<URL::URL> = {});
     void set_content_blocker_list_enabled(StringView identifier, bool);
@@ -289,6 +301,7 @@ private:
     Appearance m_appearance;
     ContentSettings m_content_settings;
     TabSettings m_tab_settings;
+    Web::Interaction::GestureConfiguration m_gesture_settings { Web::Interaction::default_gesture_configuration() };
     BrowsingBehavior m_browsing_behavior;
 
     SearchEngineSettings m_search_engine_settings;

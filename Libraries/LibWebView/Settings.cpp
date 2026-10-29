@@ -6,19 +6,23 @@
 
 #include <AK/ByteString.h>
 #include <AK/CharacterTypes.h>
+#include <AK/Hex.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/Random.h>
 #include <AK/Utf16String.h>
 #include <LibCore/GeolocationProvider.h>
+#include <LibCore/Resource.h>
 #include <LibCore/StandardPaths.h>
+#include <LibCrypto/Hash/SHA2.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibUnicode/Locale.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/ContentBlockingCatalog.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/Utilities.h>
 
@@ -51,6 +55,7 @@ static constexpr auto ZOOM_PER_HOST_KEY = "zoomPerHost"sv;
 static constexpr auto ENABLE_FORCE_DARK_KEY = "enableForceDark"sv;
 
 static constexpr auto TAB_SETTINGS_KEY = "tabs"sv;
+static constexpr auto GESTURE_SETTINGS_KEY = "gestures"sv;
 static constexpr auto VERTICAL_TABS_ENABLED_KEY = "verticalTabsEnabled"sv;
 static constexpr auto VERTICAL_TABS_EXPANDED_KEY = "verticalTabsExpanded"sv;
 static constexpr auto VERTICAL_TABS_EXPAND_ON_HOVER_KEY = "verticalTabsExpandOnHover"sv;
@@ -365,6 +370,16 @@ Settings Settings::create(ByteString settings_path, Vector<String> platform_lang
     if (auto tab_settings = settings_json.value().get(TAB_SETTINGS_KEY); tab_settings.has_value())
         settings.m_tab_settings = parse_tab_settings(*tab_settings);
 
+    if (auto gesture_settings = settings_json.value().get(GESTURE_SETTINGS_KEY); gesture_settings.has_value()) {
+        auto serialized_gesture_settings = gesture_settings->serialized();
+        auto parsed_gesture_settings = Web::Interaction::decode_gesture_configuration(serialized_gesture_settings);
+        if (parsed_gesture_settings.is_error()) {
+            warnln("Invalid stored gesture settings; using defaults: {}", parsed_gesture_settings.error());
+        } else {
+            settings.m_gesture_settings = parsed_gesture_settings.release_value();
+        }
+    }
+
     if (auto browsing_behavior = settings_json.value().get(BROWSING_BEHAVIOR_KEY); browsing_behavior.has_value())
         settings.m_browsing_behavior = parse_browsing_behavior(*browsing_behavior);
 
@@ -545,6 +560,56 @@ Settings::Settings(ByteString settings_path)
     add_list("listeFR"sv, "Liste FR"sv, "Blocks advertising on French websites."sv, "https://easylist-downloads.adblockplus.org/liste_fr.txt"sv, ListCategory::Language);
     add_list("roList"sv, "ROList"sv, "Blocks advertising on Romanian websites."sv, "https://zoso.ro/pages/rolist.txt"sv, ListCategory::Language);
     add_list("ruAdList"sv, "RU AdList"sv, "Blocks advertising on Russian and Ukrainian websites."sv, "https://easylist-downloads.adblockplus.org/ruadlist.txt"sv, ListCategory::Language);
+
+    auto brave_catalog = Core::Resource::load_from_uri("resource://ladybird/content-blocking/brave-catalog.json"sv);
+    auto ublock_catalog = Core::Resource::load_from_uri("resource://ladybird/content-blocking/ublock-assets.json"sv);
+    if (!brave_catalog.is_error() && !ublock_catalog.is_error() && brave_catalog.value()->is_file() && ublock_catalog.value()->is_file()) {
+        auto catalog = ContentBlockingCatalog::from_upstream_json(brave_catalog.value()->data(), ublock_catalog.value()->data());
+        if (!catalog.is_error())
+            merge_content_blocking_catalog(catalog.value());
+        else
+            warnln("Unable to read the packaged content blocking catalogs: {}", catalog.error());
+    }
+}
+
+void Settings::merge_content_blocking_catalog(ContentBlockingCatalog const& catalog)
+{
+    for (auto const& entry : catalog.entries()) {
+        auto matches_url = [&](URL::URL const& url) {
+            if (url == entry.url)
+                return true;
+            return any_of(entry.mirrors, [&](auto const& mirror) { return url == mirror; });
+        };
+        auto existing = m_content_blocker_lists.find_if([&](auto const& list) {
+            return (list.url.has_value() && matches_url(*list.url))
+                || any_of(list.mirrors, matches_url);
+        });
+        if (existing == m_content_blocker_lists.end()) {
+            // Catalog URLs are not safe filenames. Keep identifiers opaque and compatible with saved settings.
+            auto digest = encode_hex(Crypto::Hash::SHA256::hash(entry.stable_id.bytes()).bytes());
+            auto identifier = MUST(String::formatted("catalog-{}", digest));
+            m_content_blocker_lists.append({ move(identifier), entry.title, entry.url, false, true,
+                entry.category == ContentBlockingCategory::Language });
+            existing = m_content_blocker_lists.end() - 1;
+        }
+        // Do not replace the original URL/identifier or the user's enabled choice when adding provenance.
+        existing->recommended_by_upstream |= entry.recommended_by_upstream;
+        auto add_mirror = [&](URL::URL const& url) {
+            if ((!existing->url.has_value() || url != *existing->url) && !existing->mirrors.contains_slow(url))
+                existing->mirrors.append(url);
+        };
+        add_mirror(entry.url);
+        for (auto const& mirror : entry.mirrors)
+            add_mirror(mirror);
+        for (auto const& source : entry.provenance) {
+            auto label = source.ecosystem == ContentBlockingEcosystem::Brave ? "Brave"sv
+                : source.ecosystem == ContentBlockingEcosystem::UBlockOrigin ? "uBlock Origin"sv
+                                                                             : "Custom"sv;
+            auto name = MUST(String::from_utf8(label));
+            if (!existing->catalog_sources.contains_slow(name))
+                existing->catalog_sources.append(move(name));
+        }
+    }
 }
 
 JsonValue Settings::serialize_json() const
@@ -600,6 +665,9 @@ JsonValue Settings::serialize_json() const
     if (m_tab_settings.vertical_tabs_expanded_width.has_value())
         tab_settings.set(VERTICAL_TABS_EXPANDED_WIDTH_KEY, *m_tab_settings.vertical_tabs_expanded_width);
     settings.set(TAB_SETTINGS_KEY, move(tab_settings));
+
+    auto gesture_settings = MUST(Web::Interaction::encode_gesture_configuration(m_gesture_settings));
+    settings.set(GESTURE_SETTINGS_KEY, MUST(JsonValue::from_string(gesture_settings)));
 
     JsonObject browsing_behavior;
     browsing_behavior.set(ENABLE_AUTOSCROLL_KEY, m_browsing_behavior.enable_autoscroll);
@@ -958,6 +1026,22 @@ void Settings::set_tab_settings(TabSettings tab_settings)
 
     for (auto& observer : m_observers)
         observer.tab_settings_changed();
+}
+
+ErrorOr<void> Settings::set_gesture_settings(Web::Interaction::GestureConfiguration gesture_settings)
+{
+    TRY(Web::Interaction::validate_gesture_configuration(gesture_settings));
+    auto serialized_gesture_settings = TRY(Web::Interaction::encode_gesture_configuration(gesture_settings));
+    auto gesture_settings_json = TRY(JsonValue::from_string(serialized_gesture_settings));
+
+    auto settings_json = serialize_json();
+    settings_json.as_object().set(GESTURE_SETTINGS_KEY, move(gesture_settings_json));
+    TRY(write_json_file(m_settings_path, settings_json));
+
+    m_gesture_settings = move(gesture_settings);
+    for (auto& observer : m_observers)
+        observer.gesture_settings_changed();
+    return {};
 }
 
 BrowsingBehavior Settings::parse_browsing_behavior(JsonValue const& settings)

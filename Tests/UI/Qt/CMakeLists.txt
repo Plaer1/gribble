@@ -71,12 +71,12 @@ function(deploy_qt_offscreen_platform_plugin target)
     )
 endfunction()
 
-ladybird_test("TestGestureRecognizer.cpp" UI/Qt LIBS Qt::Core)
+ladybird_test("TestGestureRecognizer.cpp" UI/Qt LIBS LibWebCommon Qt::Core)
 target_sources(TestGestureRecognizer PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureRecognizer.cpp")
 
 ladybird_test("TestGestureInputFilter.cpp" UI/Qt
     CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
-    LIBS LibURL Qt::Core Qt::Gui Qt::Widgets
+    LIBS LibURL LibWebCommon Qt::Core Qt::Gui Qt::Widgets
 )
 target_sources(TestGestureInputFilter PRIVATE
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureRecognizer.cpp"

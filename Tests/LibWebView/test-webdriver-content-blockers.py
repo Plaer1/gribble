@@ -20,6 +20,8 @@ request = helpers["request"]
 hits = []
 release_downloads = threading.Event()
 release_stall = threading.Event()
+payload_overrides = {}
+status_overrides = {}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -44,6 +46,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
             release_stall.wait()
             return
+        if self.path in ("/mutable", "/empty", "/partial"):
+            payload = payload_overrides.get(self.path, b"!list")
+            self.send_response(status_overrides.get(self.path, 200))
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         status = int(self.path.rsplit("/", 1)[1]) if self.path.startswith("/redirect/") else 302
         self.send_response(200 if self.path in ("/list", "/before-stall", "/after-stall") else status)
         if self.path != "/missing":
@@ -51,6 +61,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "Location",
                 "file:///not-a-filter-list"
                 if self.path == "/unsafe"
+                else f"http://user:pass@127.0.0.1:{self.server.server_port}/list"
+                if self.path == "/credentials"
                 else "../list"
                 if self.path.startswith("/redirect/")
                 else "/loop",
@@ -227,7 +239,7 @@ with tempfile.TemporaryDirectory() as directory:
         )
         assert settings()["contentBlockers"]["customFilters"] == "unsaved rules"
 
-        for path in [f"/redirect/{status}" for status in (301, 302, 303, 307, 308)] + ["/loop", "/unsafe", "/missing"]:
+        for path in [f"/redirect/{status}" for status in (301, 302, 303, 307, 308)] + ["/loop", "/unsafe", "/credentials", "/missing"]:
             url = f"http://127.0.0.1:{server.server_port}{path}"
             state = settings("addCustomContentBlockerSubscription", url)
             identifier = next(item["identifier"] for item in state["contentBlockerLists"] if item["url"] == url)
@@ -257,6 +269,27 @@ with tempfile.TemporaryDirectory() as directory:
             if item["url"] and item["url"].endswith(("/before-stall", "/stall", "/after-stall")):
                 cached = profile / "data" / "ContentBlocking" / "Lists" / f"{item['identifier']}.txt"
                 assert cached.exists() == (not item["url"].endswith("/stall"))
+
+        mutable_ids = {}
+        for path in ("/mutable", "/empty", "/partial"):
+            url = f"http://127.0.0.1:{server.server_port}{path}"
+            state = settings("addCustomContentBlockerSubscription", url)
+            identifier = next(item["identifier"] for item in state["contentBlockerLists"] if item["url"] == url)
+            mutable_ids[path] = identifier
+            cached = profile / "data" / "ContentBlocking" / "Lists" / f"{identifier}.txt"
+            assert cached.read_bytes() == b"!list"
+
+        payload_overrides["/mutable"] = b"\xef\xbb\xbf  <!DOCTYPE html><html>error</html>"
+        payload_overrides["/empty"] = b""
+        payload_overrides["/partial"] = b"!incomplete"
+        status_overrides["/partial"] = 206
+        settings("updateContentBlockerLists")
+        failed_state = settings()
+        for path, identifier in mutable_ids.items():
+            cached = profile / "data" / "ContentBlocking" / "Lists" / f"{identifier}.txt"
+            assert cached.read_bytes() == b"!list", path
+            item = next(item for item in failed_state["contentBlockerLists"] if item["identifier"] == identifier)
+            assert item["lastUpdateError"], path
 
         for character, count in (
             ("a", 64 * 1024 * 1024),

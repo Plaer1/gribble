@@ -29,6 +29,20 @@ set(INTERNAL_RESOURCES
 )
 list(TRANSFORM INTERNAL_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/")
 
+set(CONTENT_BLOCKING_RESOURCES
+    brave-catalog.json
+    ublock-assets.json
+    provenance.json
+    brave-adblock-resources-LICENSE.txt
+    ublock-origin-LICENSE.txt
+    README.txt
+    redirect-resources.json
+    redirect-resources-provenance.json
+    redirect-resources-README.txt
+    redirect-resources-ublock-origin-LICENSE.txt
+)
+list(TRANSFORM CONTENT_BLOCKING_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/content-blocking/")
+
 set(SITE_COMPATIBILITY_RESOURCES
     aljazeera.com.json
     cnn.com.json
@@ -53,6 +67,12 @@ set(ABOUT_PAGES
 )
 list(TRANSFORM ABOUT_PAGES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/")
 
+set(ABOUT_NEWTAB_RESOURCES
+    newtab.js
+    newtab.css
+)
+list(TRANSFORM ABOUT_NEWTAB_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/newtab/")
+
 set(ABOUT_SETTINGS_RESOURCES
     advanced.js
     appearance.js
@@ -61,6 +81,7 @@ set(ABOUT_SETTINGS_RESOURCES
     content.js
     dialog-deep-link.js
     geolocation.js
+    gestures.js
     languages.js
     network.js
     permissions.js
@@ -177,11 +198,19 @@ function(copy_resources_to_build base_directory bundle_target)
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
 
+    copy_resource_set(ladybird/content-blocking RESOURCES ${CONTENT_BLOCKING_RESOURCES}
+        DESTINATION ${base_directory} TARGET ${bundle_target}
+    )
+
     copy_resource_set(ladybird/about-pages RESOURCES ${ABOUT_PAGES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
 
     copy_resource_set(ladybird/about-pages/settings RESOURCES ${ABOUT_SETTINGS_RESOURCES}
+        DESTINATION ${base_directory} TARGET ${bundle_target}
+    )
+
+    copy_resource_set(ladybird/about-pages/newtab RESOURCES ${ABOUT_NEWTAB_RESOURCES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
 
@@ -219,8 +248,10 @@ function(install_ladybird_resources destination component)
     install(FILES ${THEMES} DESTINATION "${destination}/themes" COMPONENT ${component})
     install(FILES ${INTERNAL_RESOURCES} DESTINATION "${destination}/ladybird" COMPONENT ${component})
     install(FILES ${SITE_COMPATIBILITY_RESOURCES} DESTINATION "${destination}/ladybird/site-compatibility" COMPONENT ${component})
+    install(FILES ${CONTENT_BLOCKING_RESOURCES} DESTINATION "${destination}/ladybird/content-blocking" COMPONENT ${component})
     install(FILES ${ABOUT_PAGES} DESTINATION "${destination}/ladybird/about-pages" COMPONENT ${component})
     install(FILES ${ABOUT_SETTINGS_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/settings" COMPONENT ${component})
+    install(FILES ${ABOUT_NEWTAB_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/newtab" COMPONENT ${component})
     install(FILES ${WEB_TEMPLATES} DESTINATION "${destination}/ladybird/templates" COMPONENT ${component})
     if (PDFJS_BUILD_FILES)
         install(FILES ${PDFJS_BUILD_FILES} DESTINATION "${destination}/ladybird/pdfjs/build" COMPONENT ${component})

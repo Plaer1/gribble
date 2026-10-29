@@ -142,8 +142,38 @@ TEST_CASE(escape_drops_buffered_right_press_and_release)
     QKeyEvent escape { QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier };
     EXPECT(QApplication::sendEvent(&fixture.target, &escape));
     send_release(fixture.target, Qt::RightButton);
+    QContextMenuEvent context_menu { QContextMenuEvent::Mouse, QPoint { 5, 7 }, QPoint { 5, 7 } };
+    QApplication::sendEvent(&fixture.target, &context_menu);
     EXPECT_EQ(fixture.target.presses, 0);
     EXPECT_EQ(fixture.target.releases, 0);
+    EXPECT_EQ(fixture.target.context_menus, 0);
+    EXPECT_EQ(fixture.commands, 0);
+}
+
+TEST_CASE(explicit_cancel_drops_buffered_press)
+{
+    Fixture fixture;
+    send_press(fixture.target, Qt::RightButton, Qt::RightButton);
+    fixture.filter->cancel();
+    send_release(fixture.target, Qt::RightButton);
+    EXPECT_EQ(fixture.target.presses, 0);
+    EXPECT_EQ(fixture.target.releases, 0);
+    EXPECT_EQ(fixture.commands, 0);
+}
+
+TEST_CASE(reconfigure_during_stroke_consumes_original_release)
+{
+    Fixture fixture;
+    send_press(fixture.target, Qt::RightButton, Qt::RightButton);
+    auto disabled_configuration = Recognizer::default_configuration();
+    disabled_configuration.enabled = false;
+    fixture.filter->reconfigure(move(disabled_configuration));
+    send_release(fixture.target, Qt::RightButton);
+    QContextMenuEvent context_menu { QContextMenuEvent::Mouse, QPoint { 5, 7 }, QPoint { 5, 7 } };
+    QApplication::sendEvent(&fixture.target, &context_menu);
+    EXPECT_EQ(fixture.target.presses, 0);
+    EXPECT_EQ(fixture.target.releases, 0);
+    EXPECT_EQ(fixture.target.context_menus, 0);
     EXPECT_EQ(fixture.commands, 0);
 }
 
@@ -229,6 +259,25 @@ TEST_CASE(command_callback_can_delete_filter)
     send_release(target, Qt::RightButton, Qt::NoButton, 0, QPointF { 40, 7 });
     EXPECT(filter == nullptr);
     EXPECT_EQ(target.presses, 0);
+    EXPECT_EQ(target.releases, 0);
+}
+
+TEST_CASE(reconfigure_survives_filter_deletion_from_cancel_callback)
+{
+    Target target;
+    Filter* filter { nullptr };
+    Filter::Callbacks callbacks;
+    callbacks.can_handle = [] { return true; };
+    callbacks.cancel_page_press = [&] {
+        delete filter;
+        filter = nullptr;
+    };
+    filter = new Filter(target, Recognizer::default_configuration(), move(callbacks));
+    send_press(target, Qt::LeftButton, Qt::LeftButton);
+    auto configuration = Recognizer::default_configuration();
+    filter->reconfigure(move(configuration));
+    EXPECT(filter == nullptr);
+    EXPECT_EQ(target.presses, 1);
     EXPECT_EQ(target.releases, 0);
 }
 

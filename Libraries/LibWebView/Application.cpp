@@ -13,6 +13,7 @@
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <AK/Time.h>
+#include <AK/Utf8View.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/Directory.h>
@@ -20,6 +21,7 @@
 #include <LibCore/File.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/StatsLog.h>
+#include <LibCore/Resource.h>
 #include <LibCore/System.h>
 #include <LibCore/TimeZoneWatcher.h>
 #include <LibCore/Timer.h>
@@ -101,6 +103,7 @@ namespace WebView {
 
 static constexpr size_t maximum_content_blocker_list_size = 64 * MiB;
 static constexpr size_t maximum_combined_content_blocker_list_size = 256 * MiB;
+static constexpr size_t maximum_content_blocker_list_update_attempts = 8;
 
 Application* Application::s_the = nullptr;
 
@@ -682,6 +685,24 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
 
     set_site_isolation_mode(m_web_content_options.site_isolation_mode);
 
+    // Retain the packaged redirect resource pack after platform_init has installed the resource root.
+    // A missing or oversized pack is non-fatal: the empty v1 pack keeps ordinary rule matching available.
+    static constexpr auto empty_resource_pack = R"({"version":1,"resources":[]})"sv;
+    auto resource = Core::Resource::load_from_uri("resource://ladybird/content-blocking/redirect-resources.json"sv);
+    ReadonlyBytes resource_bytes = empty_resource_pack.bytes();
+    if (resource.is_error()) {
+        warnln("Unable to load packaged content blocker redirect resources; using an empty pack: {}", resource.error());
+    } else if (!resource.value()->is_file()) {
+        warnln("Packaged content blocker redirect resource is not a file; using an empty pack");
+    } else if (resource.value()->data().size() > 16 * MiB) {
+        warnln("Packaged content blocker redirect resources exceed 16 MiB; using an empty pack");
+    } else {
+        resource_bytes = resource.value()->data();
+    }
+    auto resource_pack_buffer = TRY(Core::AnonymousBuffer::create_with_size(resource_bytes.size()));
+    resource_bytes.copy_to(Bytes { resource_pack_buffer.data<u8>(), resource_pack_buffer.size() });
+    m_content_blocker_resource_pack_buffer = move(resource_pack_buffer);
+
     if (auto result = load_content_blocker_lists(); result.is_error()) {
         warnln("\033[31;1mUnable to load all content blocker lists:\033[0m {}", result.error());
         warnln("    Configured lists: {}", m_browser_options.content_blocker_list_paths);
@@ -805,6 +826,14 @@ Optional<UnixDateTime> Application::content_blocker_list_last_updated_at(StringV
     return {};
 }
 
+Optional<String> Application::content_blocker_list_update_error(StringView identifier) const
+{
+    auto it = m_content_blocker_list_update_errors.find(identifier);
+    if (it == m_content_blocker_list_update_errors.end())
+        return {};
+    return it->value;
+}
+
 void Application::rebuild_content_blocker_list_paths()
 {
     m_browser_options.content_blocker_list_paths = m_explicit_content_blocker_list_paths;
@@ -878,7 +907,40 @@ void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrig
         auto updated_at = content_blocker_list_last_updated_at(list.identifier);
         if (trigger == ContentBlockerListUpdateTrigger::Automatic && updated_at.has_value() && UnixDateTime::now() - *updated_at < AK::Duration::from_seconds(24 * 60 * 60))
             continue;
-        m_pending_content_blocker_list_updates.append({ list.identifier, list.name, *list.url, content_blocker_list_path(list.identifier), trigger });
+
+        Vector<URL::URL> candidate_urls;
+        auto add_candidate = [&](URL::URL const& url) {
+            if ((url.scheme() != "http"sv && url.scheme() != "https"sv) || !url.username().is_empty() || !url.password().is_empty())
+                return;
+            if (list.url->scheme() == "https"sv && url.scheme() != "https"sv)
+                return;
+            if (any_of(candidate_urls, [&](auto const& candidate) { return candidate.equals(url, URL::ExcludeFragment::Yes); }))
+                return;
+            if (candidate_urls.size() < maximum_content_blocker_list_update_attempts)
+                candidate_urls.append(url);
+        };
+        add_candidate(*list.url);
+        for (auto const& mirror : list.mirrors)
+            add_candidate(mirror);
+        if (candidate_urls.is_empty()) {
+            m_content_blocker_list_update_errors.set(list.identifier, "No safe HTTP(S) list URL is available"_string);
+            continue;
+        }
+        auto primary_url = *list.url;
+        auto initial_url = candidate_urls.first();
+        m_pending_content_blocker_list_updates.append({
+            .identifier = list.identifier,
+            .name = list.name,
+            .primary_url = primary_url,
+            .candidate_urls = move(candidate_urls),
+            .url = move(initial_url),
+            .path = content_blocker_list_path(list.identifier),
+            .trigger = trigger,
+            .redirect_count = 0,
+            .generation = 0,
+            .last_error = {},
+            .finishing = false,
+        });
     }
 
     if (!m_active_content_blocker_list_update.has_value())
@@ -898,23 +960,42 @@ void Application::start_next_content_blocker_list_update()
     }
 
     m_active_content_blocker_list_update = m_pending_content_blocker_list_updates.take_first();
+    start_content_blocker_list_update_attempt();
+}
+
+bool Application::is_current_content_blocker_list_update_attempt(u64 generation) const
+{
+    return m_active_content_blocker_list_update.has_value()
+        && !m_active_content_blocker_list_update->finishing
+        && m_active_content_blocker_list_update->generation == generation
+        && m_content_blocker_list_update_generation == generation;
+}
+
+void Application::start_content_blocker_list_update_attempt()
+{
+    VERIFY(m_active_content_blocker_list_update.has_value());
+    VERIFY(m_content_blocker_list_update_generation < NumericLimits<u64>::max());
     auto& update = *m_active_content_blocker_list_update;
+    update.generation = ++m_content_blocker_list_update_generation;
+    update.finishing = false;
+    auto generation = update.generation;
+    m_content_blocker_list_update_payload.clear();
+    m_content_blocker_list_update_response_ok = false;
+    m_content_blocker_list_update_is_html = false;
 
     auto request_headers = HTTP::HeaderList::create();
     request_headers->set({ "User-Agent"sv, Web::default_user_agent });
 
     auto client = request_server_client();
     if (client.is_error()) {
-        warnln("Unable to launch RequestServer: {}", client.error());
-        finish_current_content_blocker_list_update();
+        retry_content_blocker_list_update_attempt(generation, MUST(String::formatted("Unable to launch RequestServer: {}", client.error())));
         return;
     }
     m_content_blocker_list_update_request = client.value()->start_request(
         "GET"sv, update.url, *request_headers, {}, HTTP::CacheMode::NoStore,
         HTTP::Cookie::IncludeCredentials::No);
     if (!m_content_blocker_list_update_request) {
-        warnln("Unable to start update request for {}", update.name);
-        finish_current_content_blocker_list_update();
+        retry_content_blocker_list_update_attempt(generation, MUST(String::formatted("Unable to start update request for {}", update.name)));
         return;
     }
 
@@ -927,94 +1008,198 @@ void Application::start_next_content_blocker_list_update()
         return 30 * 1000;
     }();
 
-    auto timeout = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(timeout_ms), [this] {
-        warnln("Content blocker list download timed out");
-        stop_current_content_blocker_list_update_and_continue();
+    auto timeout = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(timeout_ms), [this, generation] {
+        retry_content_blocker_list_update_attempt(generation, "Content blocker list download timed out"_string);
     });
-    m_content_blocker_list_update_request->set_stop_callback([timeout] { timeout->stop(); });
+    m_content_blocker_list_update_request->set_stop_callback([this, timeout, generation] {
+        if (!is_current_content_blocker_list_update_attempt(generation)) {
+            timeout->stop();
+            return;
+        }
+        timeout->stop();
+    });
     timeout->start();
 
     m_content_blocker_list_update_request->set_unbuffered_request_callbacks(
-        [this](NonnullRefPtr<HTTP::HeaderList> headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes>, Optional<u64>, Requests::CacheState) {
-            if (m_content_blocker_list_update_cancelled)
+        [this, generation](NonnullRefPtr<HTTP::HeaderList> headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes>, Optional<u64>, Requests::CacheState) {
+            if (!is_current_content_blocker_list_update_attempt(generation))
                 return;
             if (response_code.has_value() && Web::Fetch::Infrastructure::is_redirect_status(*response_code)) {
                 auto update = *m_active_content_blocker_list_update;
                 auto location = headers->get("Location"sv);
                 auto url = location.has_value() ? URL::Parser::basic_parse(*location, update.url) : Optional<URL::URL> {};
-                if (url.has_value() && (url->scheme() == "https"sv || (url->scheme() == "http"sv && update.url.scheme() == "http"sv)) && update.redirect_count < 20) {
+                if (url.has_value() && url->username().is_empty() && url->password().is_empty()
+                    && (url->scheme() == "https"sv || (url->scheme() == "http"sv && update.url.scheme() == "http"sv && update.primary_url.scheme() != "https"sv))
+                    && update.redirect_count < 20) {
                     update.url = url.release_value();
                     ++update.redirect_count;
-                    m_pending_content_blocker_list_updates.prepend(move(update));
-                    stop_current_content_blocker_list_update_and_continue();
+                    m_active_content_blocker_list_update = move(update);
+                    auto request = m_content_blocker_list_update_request;
+                    VERIFY(m_content_blocker_list_update_generation < NumericLimits<u64>::max());
+                    m_active_content_blocker_list_update->generation = ++m_content_blocker_list_update_generation;
+                    request->stop();
+                    m_content_blocker_list_update_request = nullptr;
+                    start_content_blocker_list_update_attempt();
                     return;
                 }
+                retry_content_blocker_list_update_attempt(generation, "Content blocker list redirect was unsafe or exceeded the limit"_string);
+                return;
             }
-            m_content_blocker_list_update_response_ok = response_code.has_value() && *response_code >= 200 && *response_code < 300;
+            // This is a full GET, so a partial response must not replace a complete cached list.
+            m_content_blocker_list_update_response_ok = response_code == 200u;
             if (!m_content_blocker_list_update_response_ok) {
-                warnln("Unable to update content blocker list: received HTTP status {} {}", response_code.value_or(0), reason_phrase.value_or(String {}));
-                stop_current_content_blocker_list_update_and_continue();
+                retry_content_blocker_list_update_attempt(generation, MUST(String::formatted("HTTP status {} {}", response_code.value_or(0), reason_phrase.value_or(String {}))));
+                return;
+            }
+            if (auto content_type = headers->get("Content-Type"sv); content_type.has_value()) {
+                auto essence = content_type->view().trim_whitespace();
+                if (auto semicolon = essence.find(';'); semicolon.has_value())
+                    essence = essence.substring_view(0, semicolon.value()).trim_whitespace();
+                m_content_blocker_list_update_is_html = essence.equals_ignoring_ascii_case("text/html"sv);
             }
         },
-        [this](Requests::ResponseData data) {
-            did_receive_content_blocker_list_update_data(data.bytes());
+        [this, generation](Requests::ResponseData data) {
+            did_receive_content_blocker_list_update_data(generation, data.bytes());
         },
-        [this](Core::ImmutableBytes data) {
-            did_receive_content_blocker_list_update_data(data.bytes());
+        [this, generation](Core::ImmutableBytes data) {
+            did_receive_content_blocker_list_update_data(generation, data.bytes());
         },
-        [this, timeout](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> network_error) {
+        [this, timeout, generation](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> network_error) {
+            if (!is_current_content_blocker_list_update_attempt(generation))
+                return;
             timeout->stop();
-            VERIFY(m_active_content_blocker_list_update.has_value());
             if (network_error.has_value()) {
-                warnln("Unable to update content blocker list: {}", Requests::network_error_to_string(*network_error));
-            } else if (!m_content_blocker_list_update_cancelled && m_content_blocker_list_update_response_ok) {
-                if (auto result = save_content_blocker_list(m_active_content_blocker_list_update->path, m_content_blocker_list_update_payload.bytes()); result.is_error())
-                    warnln("Unable to save content blocker list update: {}", result.error());
-                else
+                retry_content_blocker_list_update_attempt(generation, MUST(String::formatted("Network error: {}", Requests::network_error_to_string(*network_error))));
+            } else if (m_content_blocker_list_update_response_ok) {
+                auto payload = m_content_blocker_list_update_payload.bytes();
+                Optional<String> validation_error;
+                if (payload.is_empty()) {
+                    validation_error = "Downloaded list is empty"_string;
+                } else if (m_content_blocker_list_update_is_html) {
+                    validation_error = "Downloaded list has an HTML content type"_string;
+                } else {
+                    StringView content { reinterpret_cast<char const*>(payload.data()), payload.size() };
+                    if (any_of(payload, [](u8 byte) { return byte == 0; }))
+                        validation_error = "Downloaded list contains NUL bytes"_string;
+                    else if (!Utf8View(content).validate(AllowLonelySurrogates::No))
+                        validation_error = "Downloaded list is not valid UTF-8"_string;
+                    else {
+                        if (content.starts_with("\xef\xbb\xbf"sv))
+                            content = content.substring_view(3);
+                        content = content.trim_whitespace();
+                        if (content.starts_with("<!doctype html"sv, CaseSensitivity::CaseInsensitive) || content.starts_with("<html"sv, CaseSensitivity::CaseInsensitive))
+                            validation_error = "Downloaded list looks like an HTML document"_string;
+                    }
+                }
+                if (validation_error.has_value()) {
+                    retry_content_blocker_list_update_attempt(generation, validation_error.release_value());
+                    return;
+                }
+                auto identifier = m_active_content_blocker_list_update->identifier;
+                if (auto result = save_content_blocker_list(m_active_content_blocker_list_update->path, payload); result.is_error()) {
+                    m_content_blocker_list_update_errors.set(identifier, MUST(String::formatted("Unable to save downloaded list: {}", result.error())));
+                } else {
+                    m_content_blocker_list_update_errors.remove(identifier);
                     m_content_blocker_list_update_had_success = true;
+                }
+                finish_current_content_blocker_list_update(generation);
+            } else {
+                retry_content_blocker_list_update_attempt(generation, "Download completed without a successful response"_string);
             }
-            finish_current_content_blocker_list_update();
         });
 }
 
-void Application::did_receive_content_blocker_list_update_data(ReadonlyBytes data)
+void Application::did_receive_content_blocker_list_update_data(u64 generation, ReadonlyBytes data)
 {
-    if (m_content_blocker_list_update_cancelled)
+    if (!is_current_content_blocker_list_update_attempt(generation))
         return;
 
     VERIFY(m_content_blocker_list_update_payload.size() <= maximum_content_blocker_list_size);
     if (data.size() > maximum_content_blocker_list_size - m_content_blocker_list_update_payload.size()) {
-        warnln("Unable to update content blocker list: response exceeds {} bytes", maximum_content_blocker_list_size);
-        stop_current_content_blocker_list_update_and_continue();
+        retry_content_blocker_list_update_attempt(generation, "Downloaded list exceeds 64 MiB"_string);
         return;
     }
 
     if (auto result = m_content_blocker_list_update_payload.try_append(data); result.is_error()) {
-        warnln("Unable to update content blocker list: {}", result.error());
-        stop_current_content_blocker_list_update_and_continue();
+        retry_content_blocker_list_update_attempt(generation, MUST(String::formatted("Unable to buffer downloaded list: {}", result.error())));
     }
 }
 
-void Application::stop_current_content_blocker_list_update_and_continue()
+void Application::retry_content_blocker_list_update_attempt(u64 generation, String reason)
 {
-    if (!m_content_blocker_list_update_request || m_content_blocker_list_update_cancelled)
+    if (!is_current_content_blocker_list_update_attempt(generation))
         return;
-
-    m_content_blocker_list_update_cancelled = true;
-    m_content_blocker_list_update_request->stop();
-    finish_current_content_blocker_list_update();
+    VERIFY(m_active_content_blocker_list_update.has_value());
+    auto& update = *m_active_content_blocker_list_update;
+    update.last_error = move(reason);
+    VERIFY(m_content_blocker_list_update_generation < NumericLimits<u64>::max());
+    update.generation = ++m_content_blocker_list_update_generation;
+    if (m_content_blocker_list_update_request) {
+        auto request = m_content_blocker_list_update_request;
+        m_content_blocker_list_update_request = nullptr;
+        request->stop();
+    }
+    auto configured_list = m_settings->content_blocker_list(update.identifier);
+    if (!configured_list.has_value() || !configured_list->enabled) {
+        finish_current_content_blocker_list_update(update.generation);
+        return;
+    }
+    if (update.candidate_index + 1 < update.candidate_urls.size()) {
+        ++update.candidate_index;
+        update.url = update.candidate_urls[update.candidate_index];
+        update.redirect_count = 0;
+        start_content_blocker_list_update_attempt();
+        return;
+    }
+    m_content_blocker_list_update_errors.set(update.identifier, update.last_error);
+    finish_current_content_blocker_list_update(update.generation);
 }
 
-void Application::finish_current_content_blocker_list_update()
+void Application::cancel_current_content_blocker_list_update()
 {
-    Core::deferred_invoke([this, request = m_content_blocker_list_update_request] {
-        if (m_content_blocker_list_update_request != request)
+    if (!m_active_content_blocker_list_update.has_value() || m_active_content_blocker_list_update->finishing)
+        return;
+    auto request = m_content_blocker_list_update_request;
+    VERIFY(m_content_blocker_list_update_generation < NumericLimits<u64>::max());
+    auto cancellation_generation = ++m_content_blocker_list_update_generation;
+    m_active_content_blocker_list_update->generation = cancellation_generation;
+    m_active_content_blocker_list_update->finishing = true;
+    m_content_blocker_list_update_request = nullptr;
+    if (request)
+        request->stop();
+    Core::deferred_invoke([this, cancellation_generation] {
+        if (!m_active_content_blocker_list_update.has_value()
+            || m_active_content_blocker_list_update->generation != cancellation_generation
+            || m_content_blocker_list_update_generation != cancellation_generation
+            || !m_active_content_blocker_list_update->finishing)
             return;
         m_content_blocker_list_update_request = nullptr;
         m_active_content_blocker_list_update.clear();
         m_content_blocker_list_update_payload.clear();
         m_content_blocker_list_update_response_ok = false;
-        m_content_blocker_list_update_cancelled = false;
+        m_content_blocker_list_update_is_html = false;
+        start_next_content_blocker_list_update();
+    });
+}
+
+void Application::finish_current_content_blocker_list_update(u64 generation)
+{
+    if (!is_current_content_blocker_list_update_attempt(generation))
+        return;
+    m_active_content_blocker_list_update->finishing = true;
+    auto request = m_content_blocker_list_update_request;
+    Core::deferred_invoke([this, generation, request] {
+        if (!m_active_content_blocker_list_update.has_value()
+            || m_active_content_blocker_list_update->generation != generation
+            || m_content_blocker_list_update_generation != generation
+            || !m_active_content_blocker_list_update->finishing
+            || m_content_blocker_list_update_request != request)
+            return;
+        m_content_blocker_list_update_request = nullptr;
+        m_active_content_blocker_list_update.clear();
+        m_content_blocker_list_update_payload.clear();
+        m_content_blocker_list_update_response_ok = false;
+        m_content_blocker_list_update_is_html = false;
         start_next_content_blocker_list_update();
     });
 }
@@ -1052,7 +1237,8 @@ void Application::remove_content_blocker_list(Badge<SettingsUI>, StringView iden
         return;
     m_pending_content_blocker_list_updates.remove_all_matching([&](auto const& update) { return update.identifier == identifier; });
     if (m_active_content_blocker_list_update.has_value() && m_active_content_blocker_list_update->identifier == identifier)
-        stop_current_content_blocker_list_update_and_continue();
+        cancel_current_content_blocker_list_update();
+    m_content_blocker_list_update_errors.remove(identifier);
     (void)FileSystem::remove(content_blocker_list_path(identifier), FileSystem::RecursionMode::Disallowed);
 }
 
@@ -1179,8 +1365,8 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
     if (auto* webdriver_bidi = WebDriverBiDi::the(); webdriver_bidi && webdriver_bidi->session_state().is_active)
         webdriver_bidi->push_session_state_for_client(*client);
 
-    if (m_content_blocker_list_buffer.has_value())
-        client->async_set_content_blockers(*m_content_blocker_list_buffer);
+    if (m_content_blocker_list_buffer.has_value() && m_content_blocker_resource_pack_buffer.has_value())
+        client->async_set_content_blockers(*m_content_blocker_list_buffer, *m_content_blocker_resource_pack_buffer);
 
     m_web_content_clients.set(client);
     return client;
@@ -3015,7 +3201,7 @@ void Application::background_networking_settings_changed(Badge<ApplicationSettin
     if (!m_settings->automatic_filter_list_updates_allowed()) {
         m_pending_content_blocker_list_updates.remove_all_matching([](auto const& update) { return update.trigger == ContentBlockerListUpdateTrigger::Automatic; });
         if (m_active_content_blocker_list_update.has_value() && m_active_content_blocker_list_update->trigger == ContentBlockerListUpdateTrigger::Automatic)
-            stop_current_content_blocker_list_update_and_continue();
+            cancel_current_content_blocker_list_update();
         return;
     }
 
@@ -3040,6 +3226,15 @@ void Application::apply_content_blocking_policy(WebContentPage& page)
 
 void Application::content_blocker_settings_changed(Badge<ApplicationSettingsObserver>)
 {
+    if (m_active_content_blocker_list_update.has_value()) {
+        auto list = m_settings->content_blocker_list(m_active_content_blocker_list_update->identifier);
+        if (!list.has_value() || !list->enabled)
+            cancel_current_content_blocker_list_update();
+    }
+    m_pending_content_blocker_list_updates.remove_all_matching([&](auto const& update) {
+        auto list = m_settings->content_blocker_list(update.identifier);
+        return !list.has_value() || !list->enabled;
+    });
     apply_content_blocker_settings();
 }
 
@@ -3061,8 +3256,8 @@ void Application::apply_content_blocker_settings()
             client.async_set_content_blocking_policy(page.id(), enabled, disabled_sites);
             return IterationDecision::Continue;
         });
-        if (rules_changed)
-            client.async_set_content_blockers(*m_content_blocker_list_buffer);
+        if (rules_changed && m_content_blocker_resource_pack_buffer.has_value())
+            client.async_set_content_blockers(*m_content_blocker_list_buffer, *m_content_blocker_resource_pack_buffer);
         return IterationDecision::Continue;
     });
     ViewImplementation::for_each_view([](ViewImplementation& view) {

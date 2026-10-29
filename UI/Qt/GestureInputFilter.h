@@ -39,6 +39,9 @@ public:
     GestureInputFilter(QWidget&, GestureRecognizer::Configuration, Callbacks);
     virtual ~GestureInputFilter() override;
 
+    void cancel();
+    void reconfigure(GestureRecognizer::Configuration);
+
 private:
     virtual bool eventFilter(QObject*, QEvent*) override;
 

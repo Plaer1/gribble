@@ -37,6 +37,12 @@ function createListRow(list, removable = false) {
 
     // A list added by the user has no description of its own, so it is described by where it comes from.
     details.textContent = list.description || (list.url ? new URL(list.url).host : "Local file");
+    if (list.catalogSources?.length) {
+        details.textContent += ` · Sources: ${list.catalogSources.join(", ")}`;
+    }
+    if (list.lastUpdateError) {
+        details.textContent += ` · Update failed: ${list.lastUpdateError}`;
+    }
 
     toggle.checked = list.enabled;
     toggle.addEventListener("change", () => {

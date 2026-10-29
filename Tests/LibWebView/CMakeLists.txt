@@ -85,6 +85,18 @@ if (BUILD_TESTING AND NOT WIN32)
     set_tests_properties(TestWebDriverContentBlockers PROPERTIES TIMEOUT 180)
 
     add_test(
+        NAME TestWebDriverDashboard
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-dashboard.py $<TARGET_FILE:WebDriver>
+    )
+    set_tests_properties(TestWebDriverDashboard PROPERTIES TIMEOUT 120)
+
+    add_test(
+        NAME TestWebDriverGestureSettings
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-gesture-settings.py $<TARGET_FILE:WebDriver>
+    )
+    set_tests_properties(TestWebDriverGestureSettings PROPERTIES TIMEOUT 120)
+
+    add_test(
         NAME TestWebDriverSearchEngineSettings
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-search-engine-settings.py $<TARGET_FILE:WebDriver>
     )
@@ -148,6 +160,8 @@ set(TEST_SOURCES
     TestCookieJar.cpp
     TestContentBlockingCatalog.cpp
     TestBookmarkStackPlan.cpp
+    TestContentBlockingSettings.cpp
+    TestDashboardStore.cpp
     TestCrashReportDiagnostics.cpp
     TestCustomizationStore.cpp
     TestCustomizationURLMatcher.cpp
@@ -159,10 +173,11 @@ set(TEST_SOURCES
     TestHistoryStore.cpp
     TestHelperProcessEnvironment.cpp
     TestHSTSStore.cpp
-    TestUserCSSMetadata.cpp
     TestIdentityProfile.cpp
     TestIdentityPolicy.cpp
     TestGoogleIdentityConfiguration.cpp
+    TestUserCSSMetadata.cpp
+    TestGestureSettings.cpp
     TestNavigationLoader.cpp
     TestOmnibox.cpp
     TestPictureInPictureWindow.cpp
@@ -212,7 +227,7 @@ endif()
 
 foreach(source IN LISTS TEST_SOURCES)
     set(test_libraries LibDatabase LibWebView LibURL)
-    if (source STREQUAL "TestDynamicContentBlockingRules.cpp" OR source STREQUAL "TestUserCSSMetadata.cpp" OR source STREQUAL "TestCustomizationURLMatcher.cpp")
+    if (source STREQUAL "TestDynamicContentBlockingRules.cpp" OR source STREQUAL "TestCustomizationURLMatcher.cpp" OR source STREQUAL "TestUserCSSMetadata.cpp")
         list(APPEND test_libraries LibWebCommon)
     endif()
     if (source STREQUAL "TestProfile.cpp" OR source STREQUAL "TestDownloadSegmentation.cpp")
@@ -229,6 +244,8 @@ foreach(source IN LISTS TEST_SOURCES)
     endif()
     ladybird_test("${source}" LibWebView LIBS ${test_libraries})
 endforeach()
+
+target_compile_definitions(TestContentBlockingSettings PRIVATE TEST_RESOURCE_ROOT="${LADYBIRD_SOURCE_DIR}/Base/res")
 
 if (TARGET TestProcessReaper)
     add_dependencies(TestProcessReaper ProcessReaper)

@@ -12,6 +12,7 @@
 #include <LibWebView/Export.h>
 
 namespace WebView {
+class DashboardStore;
 
 class Action;
 class Application;

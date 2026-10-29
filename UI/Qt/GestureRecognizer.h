@@ -10,6 +10,7 @@
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
+#include <LibWebCommon/Interaction/GestureConfiguration.h>
 
 #include <QPointF>
 
@@ -24,11 +25,7 @@ public:
         Other,
     };
 
-    enum class Trigger : u8 {
-        Stroke,
-        Rocker,
-        Wheel,
-    };
+    using Trigger = Web::Interaction::GestureTrigger;
 
     enum class WheelDirection : u8 {
         Up,
@@ -45,22 +42,8 @@ public:
         Timeout,
     };
 
-    struct Binding {
-        Trigger trigger { Trigger::Stroke };
-        String sequence {};
-        bool over_link { false };
-        String command {};
-    };
-
-    struct Configuration {
-        bool enabled { true };
-        bool right_button_enabled { true };
-        bool alt_left_enabled { false };
-        bool rocker_enabled { true };
-        double threshold { 20.0 };
-        u64 timeout_ms { 10000 };
-        Vector<Binding> bindings;
-    };
+    using Binding = Web::Interaction::GestureBinding;
+    using Configuration = Web::Interaction::GestureConfiguration;
 
     struct Result {
         Optional<String> command {};
@@ -99,8 +82,6 @@ private:
     Optional<String> find_command(Trigger, StringView, bool over_link) const;
     void reset_gesture();
     bool gesture_is_active() const;
-    static ErrorOr<void> validate_configuration(Configuration const&);
-
     Configuration m_configuration;
     Optional<u64> m_last_timestamp_ms;
     Optional<u64> m_gesture_started_ms;

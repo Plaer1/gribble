@@ -22,6 +22,7 @@
 #include <LibWebView/Settings.h>
 #include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/FindInPageWidget.h>
+#include <UI/Qt/GestureInputFilter.h>
 #include <UI/Qt/LocationEdit.h>
 #include <UI/Qt/WebContentView.h>
 
@@ -221,9 +222,11 @@ private:
     virtual bool eventFilter(QObject*, QEvent*) override;
 
     virtual void tab_settings_changed() override;
+    virtual void gesture_settings_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
     void recreate_toolbar_icons();
+    void update_gesture_input_filter();
     QToolButton* create_navigation_history_toolbar_button(QWidget& parent, QAction&, int direction);
     void update_chrome_style();
     void update_tab_title();
@@ -306,6 +309,8 @@ private:
     QAction* m_reload_action { nullptr };
     QAction* m_reload_bypassing_cache_action { nullptr };
     QAction* m_stop_action { nullptr };
+    GestureInputFilter* m_gesture_input_filter { nullptr };
+    Optional<URL::URL> m_gesture_hovered_link;
     ReloadButton* m_reload_button { nullptr };
     QAction* m_open_downloads_page_action { nullptr };
     QAction* m_pin_tab_action { nullptr };

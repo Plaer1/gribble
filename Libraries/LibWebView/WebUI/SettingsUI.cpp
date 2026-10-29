@@ -67,6 +67,9 @@ void SettingsUI::register_interfaces()
     register_interface("setTabSettings"sv, [this](auto const& data) {
         set_tab_settings(data);
     });
+    register_interface("setGestureSettings"sv, [this](auto const& data) {
+        set_gesture_settings(data);
+    });
     register_interface("setSearchEngineSettings"sv, [this](auto const& data) {
         set_search_engine_settings(data);
     });
@@ -231,8 +234,15 @@ JsonObject SettingsUI::serialize_settings() const
         object.set("builtIn"sv, list.built_in);
         object.set("languageSpecific"sv, list.language_specific);
         object.set("enabled"sv, list.enabled);
+        JsonArray catalog_sources;
+        for (auto const& source : list.catalog_sources)
+            catalog_sources.must_append(source);
+        object.set("catalogSources"sv, move(catalog_sources));
+        object.set("recommendedByUpstream"sv, list.recommended_by_upstream);
         auto updated = Application::the().content_blocker_list_last_updated_at(list.identifier);
         object.set("lastUpdatedAt"sv, updated.has_value() ? JsonValue(updated->milliseconds_since_epoch()) : JsonValue {});
+        auto update_error = Application::the().content_blocker_list_update_error(list.identifier);
+        object.set("lastUpdateError"sv, update_error.has_value() ? JsonValue(update_error.value()) : JsonValue {});
         lists.must_append(move(object));
     }
     settings.as_object().set("contentBlockerLists"sv, move(lists));
@@ -347,6 +357,60 @@ void SettingsUI::set_tab_settings(JsonValue const& tab_settings)
     parsed_tab_settings.vertical_tabs_expanded_width = current_tab_settings.vertical_tabs_expanded_width;
 
     settings.set_tab_settings(parsed_tab_settings);
+}
+
+void SettingsUI::set_gesture_settings(JsonValue const& payload)
+{
+    JsonValue revision;
+    if (!payload.is_object()) {
+        JsonObject result;
+        result.set("revision"sv, move(revision));
+        result.set("success"sv, false);
+        result.set("message"sv, "Invalid gesture settings request."sv);
+        async_send_message("gestureSettingsResult"sv, result);
+        return;
+    }
+
+    auto const& object = payload.as_object();
+    if (auto caller_revision = object.get("revision"sv); caller_revision.has_value())
+        revision = *caller_revision;
+
+    auto send_result = [&](bool success, StringView message) {
+        JsonObject result;
+        result.set("revision"sv, revision);
+        result.set("success"sv, success);
+        result.set("message"sv, message);
+        async_send_message("gestureSettingsResult"sv, result);
+    };
+
+    if (!object.get_integer<i64>("revision"sv).has_value()) {
+        send_result(false, "Invalid gesture settings revision."sv);
+        return;
+    }
+
+    auto settings_value = object.get("settings"sv);
+    if (!settings_value.has_value() || !settings_value->is_object()) {
+        send_result(false, "Invalid gesture settings format."sv);
+        return;
+    }
+
+    auto serialized_settings = settings_value->serialized();
+    if (serialized_settings.byte_count() > 64 * KiB) {
+        send_result(false, "Gesture settings exceed the 64 KiB limit."sv);
+        return;
+    }
+
+    auto decoded_settings = Web::Interaction::decode_gesture_configuration(serialized_settings);
+    if (decoded_settings.is_error()) {
+        send_result(false, "Gesture settings are invalid. Check versions, bindings, and conflicts."sv);
+        return;
+    }
+
+    if (auto result = Application::settings().set_gesture_settings(decoded_settings.release_value()); result.is_error()) {
+        send_result(false, "Could not save gesture settings."sv);
+        return;
+    }
+    send_result(true, "Gesture settings applied."sv);
 }
 
 void SettingsUI::set_browsing_behavior(JsonValue const& browsing_behavior)

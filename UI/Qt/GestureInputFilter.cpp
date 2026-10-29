@@ -37,6 +37,21 @@ GestureInputFilter::GestureInputFilter(QWidget& target, GestureRecognizer::Confi
 
 GestureInputFilter::~GestureInputFilter() = default;
 
+void GestureInputFilter::cancel()
+{
+    if (has_capture_state())
+        cancel_active_gesture(GestureRecognizer::CancelReason::Explicit, true);
+}
+
+void GestureInputFilter::reconfigure(GestureRecognizer::Configuration configuration)
+{
+    QPointer<GestureInputFilter> self(this);
+    cancel();
+    if (!self)
+        return;
+    self->m_recognizer = GestureRecognizer(AK::move(configuration));
+}
+
 u64 GestureInputFilter::monotonic_time_ms() const
 {
     auto elapsed_nanoseconds = m_clock.nsecsElapsed();
@@ -152,7 +167,10 @@ void GestureInputFilter::stop_timeout_if_idle()
 bool GestureInputFilter::cancel_active_gesture(GestureRecognizer::CancelReason reason, bool cancel_forwarded_press)
 {
     m_recognizer.cancel(reason, monotonic_time_ms());
+    auto was_buffering_right_press = m_buffered_button == GestureRecognizer::Button::Right;
     discard_buffered_press_and_suppress_release();
+    if (was_buffering_right_press)
+        suppress_next_mouse_context_menu();
 
     auto should_cancel_page_press = cancel_forwarded_press && m_forwarded_left_press;
     m_forwarded_left_press = false;

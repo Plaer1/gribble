@@ -32,6 +32,7 @@ set(SOURCES
     CrashReportStore.cpp
     CrashReportSubmission.cpp
     Customization/Store.cpp
+    DashboardStore.cpp
     Customization/UserscriptMetadata.cpp
     DownloadPresentation.cpp
     DownloadSegmentation.cpp
@@ -98,6 +99,7 @@ set(SOURCES
     WebUI/HistoryUI.cpp
     WebUI/SettingsUI.cpp
     WebUI/VersionUI.cpp
+    WebUI/NewTabUI.cpp
     WebWorkerClient.cpp
     WorkerProcessManager.cpp
 )

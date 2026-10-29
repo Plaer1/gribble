@@ -1,4 +1,5 @@
 set(SOURCES
+    Interaction/GestureConfiguration.cpp
     Customization/URLMatcher.cpp
     Customization/UserCSSMetadata.cpp
     Clipboard/SystemClipboard.cpp

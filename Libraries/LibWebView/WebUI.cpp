@@ -12,6 +12,7 @@
 #include <LibWebView/WebUI/BookmarksUI.h>
 #include <LibWebView/WebUI/DownloadsUI.h>
 #include <LibWebView/WebUI/HistoryUI.h>
+#include <LibWebView/WebUI/NewTabUI.h>
 #include <LibWebView/WebUI/SettingsUI.h>
 #include <LibWebView/WebUI/VersionUI.h>
 
@@ -23,7 +24,7 @@ static constexpr auto s_pages = to_array<WebUI::Page>({
     { "bookmarks"sv, "Bookmarks"sv, WebUI::PageType::Dynamic },
     { "downloads"sv, "Downloads"sv, WebUI::PageType::Dynamic },
     { "history"sv, "History"sv, WebUI::PageType::Dynamic },
-    { "newtab"sv, "New Tab"sv, WebUI::PageType::Static },
+    { "newtab"sv, "New Tab"sv, WebUI::PageType::Dynamic },
     { "settings"sv, "Settings"sv, WebUI::PageType::Dynamic },
     { "services"sv, "Services"sv, WebUI::PageType::Static },
     { "version"sv, "Version"sv, WebUI::PageType::Dynamic },
@@ -76,6 +77,8 @@ ErrorOr<RefPtr<WebUI>> WebUI::create(WebContentClient& client, Web::PageId page_
         web_ui = TRY(create_web_ui<SettingsUI>(client, page_id, move(host)));
     else if (page->host == "version"sv)
         web_ui = TRY(create_web_ui<VersionUI>(client, page_id, move(host)));
+    else if (page->host == "newtab"sv)
+        web_ui = TRY(create_web_ui<NewTabUI>(client, page_id, move(host)));
 
     VERIFY(web_ui);
     web_ui->register_interfaces();
