@@ -731,6 +731,9 @@ public:
     virtual void set_manual_rendering_opportunities([[maybe_unused]] bool enabled) { }
     virtual void inject_rendering_opportunity([[maybe_unused]] double frame_time) { }
     virtual void page_did_change_title(Utf16String const&) { }
+    // Called once per parser before tokenization begins for a fully active HTML document with scripting enabled.
+    // Consumers should make this idempotent per Document because document.open() can replace its parser.
+    virtual void page_will_parse_document([[maybe_unused]] DOM::Document&) { }
     virtual void page_did_update_editing_history_state(bool, bool) { }
     virtual void page_did_set_text_fragment_indication_visibility(bool) { }
     virtual void page_did_request_refresh() { }

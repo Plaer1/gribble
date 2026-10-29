@@ -8,6 +8,9 @@
 #include <LibCore/ElapsedTimer.h>
 #include <LibGC/Heap.h>
 #include <LibJS/ScriptCompilation.h>
+#include <LibWeb/Bindings/HostDefined.h>
+#include <LibWeb/Bindings/PrincipalHostDefined.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/ExceptionReporter.h>
@@ -33,6 +36,26 @@ static void register_source(ClassicScript& script, ScriptRegistry::IsInlineSourc
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
 GC::Ref<ClassicScript> ClassicScript::create(ByteString filename, Utf16View source, EnvironmentSettingsObject& settings, URL::URL base_url, size_t source_line_number, MutedErrors muted_errors, ScriptRegistry::IsInlineSource is_inline_source)
+{
+    return create_with_realm(move(filename), source, settings, settings.realm(), move(base_url), source_line_number, muted_errors, is_inline_source);
+}
+
+ErrorOr<GC::Ref<ClassicScript>, String> ClassicScript::create_in_isolated_world(ByteString filename, Utf16View source, EnvironmentSettingsObject& settings, JS::Realm& isolated_realm, URL::URL base_url, size_t source_line_number, MutedErrors muted_errors, ScriptRegistry::IsInlineSource is_inline_source)
+{
+    if (&isolated_realm == &settings.realm() || !isolated_realm.host_defined())
+        return "Isolated script realm is invalid"_string;
+
+    auto& host_defined = Bindings::host_defined_of(isolated_realm);
+    if (host_defined.principal_realm.ptr() != &settings.realm()
+        || &Bindings::principal_host_defined_environment_settings_object(isolated_realm) != &settings
+        || host_defined.wrapper_world->is_main_world()
+        || host_defined.wrapper_world->is_detached())
+        return "Isolated script realm does not belong to the supplied principal settings"_string;
+
+    return create_with_realm(move(filename), source, settings, isolated_realm, move(base_url), source_line_number, muted_errors, is_inline_source);
+}
+
+GC::Ref<ClassicScript> ClassicScript::create_with_realm(ByteString filename, Utf16View source, EnvironmentSettingsObject& settings, JS::Realm& realm, URL::URL base_url, size_t source_line_number, MutedErrors muted_errors, ScriptRegistry::IsInlineSource is_inline_source)
 {
     // 1. If muted errors is true, then set baseURL to about:blank.
     if (muted_errors == MutedErrors::Yes)
@@ -61,7 +84,7 @@ GC::Ref<ClassicScript> ClassicScript::create(ByteString filename, Utf16View sour
 
     // 10. Let result be ParseScript(source, settings's realm, script).
     auto parse_timer = Core::ElapsedTimer::start_new();
-    auto result = JS::Script::parse(source, settings.realm(), script->filename(), script->display_filename(), script.ptr(), source_line_number);
+    auto result = JS::Script::parse(source, realm, script->filename(), script->display_filename(), script.ptr(), source_line_number);
     dbgln_if(HTML_SCRIPT_DEBUG, "ClassicScript: Parsed {} in {}ms", script->filename(), parse_timer.elapsed_milliseconds());
 
     // 11. If result is a list of errors, then:
@@ -70,7 +93,7 @@ GC::Ref<ClassicScript> ClassicScript::create(ByteString filename, Utf16View sour
         dbgln_if(HTML_SCRIPT_DEBUG, "ClassicScript: Failed to parse: {}", parse_error.to_utf16_string());
 
         // 1. Set script's parse error and its error to rethrow to result[0].
-        script->set_parse_error(JS::SyntaxError::create(settings.realm(), parse_error.to_utf16_string()), parse_error.position);
+        script->set_parse_error(JS::SyntaxError::create(realm, parse_error.to_utf16_string()), parse_error.position);
         script->set_error_to_rethrow(script->parse_error());
 
         // 2. Return script.

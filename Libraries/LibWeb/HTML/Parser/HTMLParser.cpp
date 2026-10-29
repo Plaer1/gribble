@@ -284,6 +284,19 @@ void HTMLParser::run(HTMLTokenizer::StopAtInsertionPoint stop_at_insertion_point
 {
     m_stop_parsing = false;
 
+    if (m_document_start_hook_aborted)
+        return;
+
+    if (!m_document_start_hook_called && !m_parsing_fragment && m_scripting_mode != ParserScriptingMode::Disabled && m_document->is_fully_active()) {
+        m_document_start_hook_called = true;
+        auto parser_generation = m_document->parser_generation();
+        m_document->page().client().page_will_parse_document(*m_document);
+        if (m_stop_parsing || m_document->parser().ptr() != this || m_document->parser_generation() != parser_generation || !m_document->is_fully_active()) {
+            m_document_start_hook_aborted = true;
+            return;
+        }
+    }
+
     for (;;) {
         if (m_parser_pause_flag)
             break;
@@ -621,6 +634,8 @@ void HTMLParser::run_until_completion(HTMLTokenizer::StopAtInsertionPoint stop_a
 {
     m_post_parse_action = [this] { the_end(*m_document, this); };
     run(stop_at_insertion_point);
+    if (m_document_start_hook_aborted)
+        return;
     if (!m_parser_pause_flag)
         invoke_post_parse_action();
 }

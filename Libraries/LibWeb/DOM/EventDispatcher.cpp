@@ -8,6 +8,8 @@
 #include <AK/Assertions.h>
 #include <AK/Optional.h>
 #include <AK/TypeCasts.h>
+#include <LibWeb/Bindings/HostDefined.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/AbortSignal.h>
 #include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/DOM/Document.h>
@@ -32,8 +34,18 @@
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/UIEvents/TouchEvent.h>
+#include <LibWeb/WebIDL/CallbackType.h>
 
 namespace Web::DOM {
+
+static bool listener_belongs_to_detached_world(WebIDL::CallbackType const& callback)
+{
+    auto const& realm = callback.callback->shape().realm();
+    if (!realm.host_defined())
+        return false;
+    auto const& wrapper_world = Bindings::host_defined_wrapper_world(realm);
+    return !wrapper_world.is_main_world() && wrapper_world.is_detached();
+}
 
 // https://dom.spec.whatwg.org/#concept-event-listener-invoke
 static Optional<Utf16FlyString> legacy_event_type_for_event_type(Utf16FlyString const& event_type)
@@ -84,6 +96,12 @@ bool EventDispatcher::inner_invoke(Event& event, EventTarget::ClonedEventListene
             event.current_target()->remove_an_event_listener(*listener);
 
         auto& callback = listener->callback->callback();
+
+        if (listener_belongs_to_detached_world(callback)) {
+            // `listeners` is a clone; removal marks this listener removed without invalidating the iteration.
+            event.current_target()->remove_an_event_listener(*listener);
+            continue;
+        }
 
         // 6. Let targetGlobal be event's currentTarget's node document's relevant global object if event's currentTarget
         //    is a node; otherwise event's currentTarget's relevant global object.

@@ -1,6 +1,7 @@
 include(libweb_generators)
 
 set(SOURCES
+    Customization/ScriptWorld.cpp
     Animations/Animatable.cpp
     Animations/Animation.cpp
     Animations/AnimationEffect.cpp

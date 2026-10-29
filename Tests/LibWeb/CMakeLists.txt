@@ -17,6 +17,7 @@ set(TEST_SOURCES
     TestAudioWorkletPipe.cpp
     TestBlobBytes.cpp
     TestContentBlocker.cpp
+    TestCustomizationScriptWorld.cpp
     TestControlMessageQueue.cpp
     TestCSSIDSpeed.cpp
     TestCSSInheritedProperty.cpp
@@ -83,6 +84,7 @@ target_link_libraries(BenchmarkDisplayListRecording PRIVATE LibGC LibGfx LibIPC 
 target_link_libraries(TestAudioWorkletPipe PRIVATE LibCore LibThreading)
 target_link_libraries(TestBlobBytes PRIVATE LibCore LibGC LibJS)
 target_link_libraries(TestContentBlocker PRIVATE LibURL)
+target_link_libraries(TestCustomizationScriptWorld PRIVATE LibCore LibGC LibJS LibURL)
 target_link_libraries(TestStorageAreaMirror PRIVATE LibURL LibWebCommon)
 target_link_libraries(TestFetchEngineMessages PRIVATE LibCore LibIPC LibRequests)
 target_link_libraries(TestFetchExecutor PRIVATE LibCore LibIPC LibThreading)

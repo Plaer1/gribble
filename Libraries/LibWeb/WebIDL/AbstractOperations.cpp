@@ -17,6 +17,8 @@
 #include <LibJS/Runtime/FunctionObject.h>
 #include <LibJS/Runtime/TypedArray.h>
 #include <LibJS/Runtime/ValueInlines.h>
+#include <LibWeb/Bindings/HostDefined.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/CrossOrigin/AbstractOperations.h>
@@ -177,6 +179,21 @@ static bool is_settings_object_of_inactive_window(HTML::EnvironmentSettingsObjec
     return document && !document->is_fully_active();
 }
 
+static bool is_callback_realm_in_detached_world(JS::Realm const& realm)
+{
+    if (!realm.host_defined())
+        return false;
+    auto const& wrapper_world = Bindings::host_defined_wrapper_world(realm);
+    return !wrapper_world.is_main_world() && wrapper_world.is_detached();
+}
+
+static JS::Completion refuse_callback_from_detached_world(JS::Realm& realm)
+{
+    auto& principal_realm = *Bindings::host_defined_of(realm).principal_realm;
+    auto error = JS::TypeError::create(principal_realm, "Cannot run a callback from a detached world"_utf16);
+    return JS::throw_completion(error);
+}
+
 static JS::Completion refuse_callback_from_inactive_window(JS::Realm& realm)
 {
     return throw_completion(realm, NotSupportedError::create(realm, "Cannot run a callback from a window whose document is not fully active"_utf16));
@@ -209,6 +226,15 @@ JS::Completion call_user_object_operation(CallbackType& callback, Utf16FlyString
     if (HTML::is_cross_origin_platform_object(object)) {
         auto& caller_realm = *object->vm().current_realm();
         return throw_completion(caller_realm, WebIDL::SecurityError::create(caller_realm, "Cannot invoke a callback on a cross-origin object"_utf16));
+    }
+
+    if (is_callback_realm_in_detached_world(realm)) {
+        auto refusal = refuse_callback_from_detached_world(realm);
+        if (callback.operation_returns_promise == OperationReturnsPromise::Yes) {
+            auto rejected_promise = create_rejected_promise(relevant_settings.realm(), refusal.value());
+            return JS::Value { rejected_promise->promise() };
+        }
+        return refusal;
     }
 
     // AD-HOC: See is_settings_object_of_inactive_window().
@@ -315,6 +341,11 @@ static auto invoke_callback_impl(CallbackType& callback, Optional<JS::Value> thi
 
     // 6. Let relevant settings be realm’s settings object.
     auto& relevant_settings = HTML::principal_realm_settings_object(realm);
+
+    if (is_callback_realm_in_detached_world(realm)) {
+        auto& principal_realm = *Bindings::host_defined_of(realm).principal_realm;
+        return return_steps(principal_realm, refuse_callback_from_detached_world(realm));
+    }
 
     // 4. If ! IsCallable(F) is false:
     if (!function_object->is_function()) {
@@ -444,6 +475,8 @@ JS::Completion construct(CallbackType& callable, ReadonlySpan<JS::Value> args)
     // 3. If IsConstructor(F) is false, throw a TypeError exception.
     // 4. Let realm be F’s associated realm.
     auto& realm = function_object->shape().realm();
+    if (is_callback_realm_in_detached_world(realm))
+        return refuse_callback_from_detached_world(realm);
     if (!JS::Value(function_object).is_constructor())
         return realm.vm().template throw_completion<JS::TypeError>(JS::ErrorType::NotAConstructor, JS::Value(function_object));
 

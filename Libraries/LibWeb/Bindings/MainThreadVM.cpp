@@ -336,6 +336,7 @@ void initialize_main_thread_vm(HTML::AgentType type)
         auto script_or_module = vm.get_active_script_or_module();
 
         // 1. If realm is not null, then let job settings be the settings object for realm. Otherwise, let job settings be null.
+        auto job_realm = realm;
         GC::Ptr<HTML::EnvironmentSettingsObject> job_settings;
         if (realm)
             job_settings = &HTML::principal_realm_settings_object(*realm);
@@ -345,7 +346,15 @@ void initialize_main_thread_vm(HTML::AgentType type)
         // Do note that "implied document" from the spec is handwavy and the spec authors are trying to get rid of it: https://github.com/whatwg/html/issues/4980
         auto* script = active_script();
 
-        HTML::queue_a_microtask(script ? script->settings_object().responsible_document().ptr() : nullptr, GC::create_function(GC::Heap::the(), [&vm, job_settings, job = move(job), script_or_module = move(script_or_module)] {
+        HTML::queue_a_microtask(script ? script->settings_object().responsible_document().ptr() : nullptr, GC::create_function(GC::Heap::the(), [&vm, job_realm, job_settings, job = move(job), script_or_module = move(script_or_module)] {
+            // A promise job retains the realm supplied by the host. Its principal settings object can remain
+            // active after an isolated world has been detached, so check the actual job realm before setup.
+            if (job_realm && job_realm->host_defined()) {
+                auto const& wrapper_world = host_defined_wrapper_world(*job_realm);
+                if (!wrapper_world.is_main_world() && wrapper_world.is_detached())
+                    return;
+            }
+
             // The dummy execution context has to be kept up here to keep it alive for the duration of the function.
             OwnPtr<JS::ExecutionContext> dummy_execution_context;
 

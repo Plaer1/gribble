@@ -161,6 +161,8 @@ private:
     RustFfiHtmlParserHandle* m_rust_parser { nullptr };
 
     bool m_parsing_fragment { false };
+    bool m_document_start_hook_called { false };
+    bool m_document_start_hook_aborted { false };
 
     // https://html.spec.whatwg.org/multipage/parsing.html#scripting-mode
     ParserScriptingMode m_scripting_mode {};
