@@ -319,6 +319,48 @@ TEST_CASE(close_repairs_last_active_and_lifecycle_rejects_stale_and_overflow)
     EXPECT(model.update_lifecycle(43, TabLifecycle::Loading, NumericLimits<u64>::max(), 0).is_error());
 }
 
+TEST_CASE(lifecycle_counts_distinguish_dormant_and_hibernated_tabs)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .lifecycle = TabLifecycle::Dormant },
+        { .id = 2, .window_id = 1, .lifecycle = TabLifecycle::Dormant },
+        { .id = 3, .window_id = 1, .lifecycle = TabLifecycle::Dormant },
+        { .id = 4, .window_id = 1, .lifecycle = TabLifecycle::Dormant },
+        { .id = 5, .window_id = 1, .lifecycle = TabLifecycle::Dormant },
+        { .id = 6, .window_id = 1, .lifecycle = TabLifecycle::Dormant },
+    }));
+    MUST(model.create_stack({ .id = { 10 }, .window_id = 1 }));
+
+    MUST(model.update_lifecycle(2, TabLifecycle::Loading, 0, 1));
+    MUST(model.update_lifecycle(3, TabLifecycle::Loading, 0, 1));
+    MUST(model.update_lifecycle(3, TabLifecycle::Failed, 1, 2));
+    MUST(model.update_lifecycle(4, TabLifecycle::Loading, 0, 1));
+    MUST(model.update_lifecycle(4, TabLifecycle::Live, 1, 2));
+    MUST(model.update_lifecycle(4, TabLifecycle::Hibernating, 2, 3));
+    MUST(model.update_lifecycle(4, TabLifecycle::Hibernated, 3, 4));
+    MUST(model.update_lifecycle(5, TabLifecycle::Loading, 0, 1));
+    MUST(model.update_lifecycle(5, TabLifecycle::Live, 1, 2));
+    MUST(model.update_lifecycle(6, TabLifecycle::Loading, 0, 1));
+    MUST(model.update_lifecycle(6, TabLifecycle::Live, 1, 2));
+    MUST(model.update_lifecycle(6, TabLifecycle::Hibernating, 2, 3));
+
+    auto counts = model.lifecycle_counts();
+    EXPECT_EQ(counts.logical_tab_count, 6u);
+    EXPECT_EQ(counts.dormant_tab_count, 1u);
+    EXPECT_EQ(counts.loading_tab_count, 1u);
+    EXPECT_EQ(counts.live_tab_count, 1u);
+    EXPECT_EQ(counts.hibernating_tab_count, 1u);
+    EXPECT_EQ(counts.hibernated_tab_count, 1u);
+    EXPECT_EQ(counts.failed_tab_count, 1u);
+    EXPECT_EQ(counts.stack_count, 1u);
+
+    TabModel other_profile;
+    auto isolated_counts = other_profile.lifecycle_counts();
+    EXPECT_EQ(isolated_counts.logical_tab_count, 0u);
+    EXPECT_EQ(isolated_counts.stack_count, 0u);
+}
+
 TEST_CASE(change_observers_are_ordered_safe_to_mutate_and_queue_reentrant_deltas)
 {
     TabModel model;

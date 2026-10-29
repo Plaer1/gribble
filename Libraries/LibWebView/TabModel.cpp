@@ -860,4 +860,34 @@ size_t TabModel::descendant_count(StackId id) const
     return record ? record->descendant_count : 0;
 }
 
+TabLifecycleCounts TabModel::lifecycle_counts() const
+{
+    TabLifecycleCounts counts;
+    counts.logical_tab_count = m_tabs.size();
+    counts.stack_count = m_stacks.size();
+    for (auto const& [_, record] : m_tabs) {
+        switch (record.lifecycle) {
+        case TabLifecycle::Dormant:
+            ++counts.dormant_tab_count;
+            break;
+        case TabLifecycle::Loading:
+            ++counts.loading_tab_count;
+            break;
+        case TabLifecycle::Live:
+            ++counts.live_tab_count;
+            break;
+        case TabLifecycle::Hibernating:
+            ++counts.hibernating_tab_count;
+            break;
+        case TabLifecycle::Hibernated:
+            ++counts.hibernated_tab_count;
+            break;
+        case TabLifecycle::Failed:
+            ++counts.failed_tab_count;
+            break;
+        }
+    }
+    return counts;
+}
+
 }

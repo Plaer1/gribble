@@ -241,11 +241,21 @@ function appendStats(content) {
     if (!stats) return;
     const list = document.createElement("dl");
     list.className = "stat-list";
+    const count = value => (Number.isInteger(value) ? String(value) : "Not available");
     const entries = [
         ["CPU", Number.isFinite(stats.cpuPercent) ? `${stats.cpuPercent.toFixed(1)}%` : "Unavailable"],
         ["Process memory", formatBytes(stats.memoryBytes)],
         ["Live views", Number.isInteger(stats.liveViewCount) ? String(stats.liveViewCount) : "Unavailable"],
-        ["Hibernated tabs", stats.hibernatedTabCount == null ? "Not available" : String(stats.hibernatedTabCount)],
+        ["Logical tabs", count(stats.logicalTabCount)],
+        ["Dormant tabs", count(stats.dormantTabCount)],
+        ["Loading tabs", count(stats.loadingTabCount)],
+        ["Live tabs", count(stats.liveTabCount)],
+        ["Hibernating tabs", count(stats.hibernatingTabCount)],
+        ["Hibernated tabs", count(stats.hibernatedTabCount)],
+        ["Failed tabs", count(stats.failedTabCount)],
+        ["Stacks", count(stats.stackCount)],
+        ["Materialized tab hosts", count(stats.materializedHostCount)],
+        ["Pending host loads", count(stats.pendingHostCount)],
     ];
     for (const [name, value] of entries) {
         const term = document.createElement("dt");

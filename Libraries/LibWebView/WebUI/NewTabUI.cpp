@@ -236,7 +236,8 @@ void NewTabUI::load_dashboard()
     auto* page = client().page(page_id());
     if (!page)
         return;
-    bool private_session = page->view().session().is_private() == IsPrivate::Yes;
+    auto& session = page->view().session();
+    auto private_session = session.is_private() == IsPrivate::Yes;
     JsonObject result;
     result.set("settings"sv, settings.value());
     result.set("private"sv, private_session);
@@ -343,7 +344,7 @@ void NewTabUI::get_dashboard_stats()
     auto* page = client().page(page_id());
     if (!page)
         return;
-    bool private_session = page->view().session().is_private() == IsPrivate::Yes;
+    auto& session = page->view().session();
 
     static Optional<MonotonicTime> last_process_sample;
     static double cached_cpu_percent = 0;
@@ -372,10 +373,15 @@ void NewTabUI::get_dashboard_stats()
 
     size_t live_view_count = 0;
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        if ((view.is_private() == IsPrivate::Yes) == private_session)
+        if (&view.session() == &session)
             ++live_view_count;
         return IterationDecision::Continue;
     });
+
+    auto const& tab_model = session.tab_model();
+    auto lifecycle_counts = tab_model.lifecycle_counts();
+    bool lifecycle_data_available = tab_model.revision() > 0;
+    auto const& host_registry = session.tab_host_registry();
 
     size_t enabled_lists = 0;
     for (auto const& list : Application::settings().content_blocker_lists()) {
@@ -388,10 +394,18 @@ void NewTabUI::get_dashboard_stats()
     stats.set("cpuPercent"sv, cached_cpu_percent);
     stats.set("memoryBytes"sv, cached_memory_bytes);
     stats.set("liveViewCount"sv, live_view_count);
+    stats.set("logicalTabCount"sv, lifecycle_data_available ? JsonValue(lifecycle_counts.logical_tab_count) : JsonValue {});
+    stats.set("dormantTabCount"sv, lifecycle_data_available ? JsonValue(lifecycle_counts.dormant_tab_count) : JsonValue {});
+    stats.set("loadingTabCount"sv, lifecycle_data_available ? JsonValue(lifecycle_counts.loading_tab_count) : JsonValue {});
+    stats.set("liveTabCount"sv, lifecycle_data_available ? JsonValue(lifecycle_counts.live_tab_count) : JsonValue {});
+    stats.set("hibernatingTabCount"sv, lifecycle_data_available ? JsonValue(lifecycle_counts.hibernating_tab_count) : JsonValue {});
+    stats.set("hibernatedTabCount"sv, lifecycle_data_available ? JsonValue(lifecycle_counts.hibernated_tab_count) : JsonValue {});
+    stats.set("failedTabCount"sv, lifecycle_data_available ? JsonValue(lifecycle_counts.failed_tab_count) : JsonValue {});
+    stats.set("stackCount"sv, lifecycle_data_available ? JsonValue(lifecycle_counts.stack_count) : JsonValue {});
+    stats.set("materializedHostCount"sv, host_registry.host_count());
+    stats.set("pendingHostCount"sv, host_registry.pending_load_count());
     stats.set("contentBlockingEnabled"sv, Application::settings().content_blocker_enabled());
     stats.set("enabledSubscriptionCount"sv, enabled_lists);
-    stats.set("stackCount"sv, JsonValue {});
-    stats.set("hibernatedTabCount"sv, JsonValue {});
     stats.set("blockedRequestCount"sv, JsonValue {});
     async_send_message("dashboardStats"sv, move(stats));
 }

@@ -74,6 +74,17 @@ struct TabModelDelta {
     Vector<ModelItemId> updated;
 };
 
+struct TabLifecycleCounts {
+    size_t logical_tab_count { 0 };
+    size_t dormant_tab_count { 0 };
+    size_t loading_tab_count { 0 };
+    size_t live_tab_count { 0 };
+    size_t hibernating_tab_count { 0 };
+    size_t hibernated_tab_count { 0 };
+    size_t failed_tab_count { 0 };
+    size_t stack_count { 0 };
+};
+
 class WEBVIEW_API TabModel {
 public:
     using ChangeCallback = Function<void(TabModelDelta const&)>;
@@ -114,6 +125,7 @@ public:
     Optional<SessionTabId> active_tab(SessionWindowId) const;
     size_t tab_count() const { return m_tabs.size(); }
     size_t stack_count() const { return m_stacks.size(); }
+    TabLifecycleCounts lifecycle_counts() const;
     u64 revision() const { return m_revision; }
     size_t descendant_count(StackId) const;
 
