@@ -152,6 +152,7 @@ set(TEST_SOURCES
     TestCustomizationStore.cpp
     TestDownloadSegmentation.cpp
     TestDownloadStore.cpp
+    TestDynamicContentBlockingRules.cpp
     TestExternalURLHandler.cpp
     TestFaviconStore.cpp
     TestHistoryStore.cpp
@@ -206,6 +207,9 @@ endif()
 
 foreach(source IN LISTS TEST_SOURCES)
     set(test_libraries LibDatabase LibWebView LibURL)
+    if (source STREQUAL "TestDynamicContentBlockingRules.cpp")
+        list(APPEND test_libraries LibWebCommon)
+    endif()
     if (source STREQUAL "TestProfile.cpp" OR source STREQUAL "TestDownloadSegmentation.cpp")
         list(APPEND test_libraries LibHTTP)
     endif()
