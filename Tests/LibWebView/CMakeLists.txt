@@ -181,6 +181,7 @@ set(TEST_SOURCES
     TestIdentityPolicy.cpp
     TestGoogleIdentityConfiguration.cpp
     TestUserCSSMetadata.cpp
+    TestUserCSSSections.cpp
     TestGestureSettings.cpp
     TestNavigationLoader.cpp
     TestOmnibox.cpp
@@ -231,7 +232,7 @@ endif()
 
 foreach(source IN LISTS TEST_SOURCES)
     set(test_libraries LibDatabase LibWebView LibURL)
-    if (source STREQUAL "TestDynamicContentBlockingRules.cpp" OR source STREQUAL "TestCustomizationURLMatcher.cpp" OR source STREQUAL "TestUserCSSMetadata.cpp")
+    if (source STREQUAL "TestDynamicContentBlockingRules.cpp" OR source STREQUAL "TestCustomizationURLMatcher.cpp" OR source STREQUAL "TestUserCSSMetadata.cpp" OR source STREQUAL "TestUserCSSSections.cpp")
         list(APPEND test_libraries LibWebCommon)
     endif()
     if (source STREQUAL "TestProfile.cpp" OR source STREQUAL "TestDownloadSegmentation.cpp")
