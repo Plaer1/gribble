@@ -51,6 +51,7 @@ set(SOURCES
     Infra/Strings.cpp
     Loader/ContentBlocking.cpp
     Loader/DynamicContentBlockingRules.cpp
+    Loader/DocumentIdentity.cpp
     Loader/DownloadFilename.cpp
     Loader/LoaderConfigSnapshot.cpp
     Loader/SiteCompatibility.cpp
