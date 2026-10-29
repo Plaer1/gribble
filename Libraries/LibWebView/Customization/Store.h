@@ -53,6 +53,12 @@ struct WEBVIEW_API Value {
     u64 revision { 0 };
 };
 
+struct WEBVIEW_API RevisionedInstallation {
+    Installation installation;
+    u32 revision { 0 };
+    bool is_active { false };
+};
+
 class WEBVIEW_API Store {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -60,12 +66,15 @@ public:
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
     static ErrorOr<NonnullOwnPtr<Store>> create(NonnullRefPtr<Database::Database>);
 
-    ErrorOr<void> stage_install(Installation const&);
-    ErrorOr<void> promote_staged(StringView installation_id, bool allow_overwrite_local_edits = false);
+    ErrorOr<u32> stage_install(Installation const&);
+    ErrorOr<void> promote_staged(StringView installation_id, u32 expected_staged_revision, Optional<u32> expected_active_revision, bool allow_overwrite_local_edits = false);
     ErrorOr<void> rollback(StringView installation_id);
+    ErrorOr<void> remove_installation(StringView installation_id);
     ErrorOr<void> set_enabled(StringView installation_id, bool);
 
     ErrorOr<Vector<Summary>> list_installations(size_t offset, size_t limit);
+    ErrorOr<Optional<RevisionedInstallation>> active_revisioned_installation(StringView installation_id);
+    ErrorOr<Optional<RevisionedInstallation>> pending_installation(StringView installation_id);
     ErrorOr<Optional<Installation>> active_installation(StringView installation_id);
     ErrorOr<Optional<Installation>> export_installation(StringView installation_id);
 
@@ -78,6 +87,7 @@ public:
 
 private:
     explicit Store(NonnullRefPtr<Database::Database>);
+    ErrorOr<Optional<RevisionedInstallation>> revisioned_installation(StringView installation_id, bool pending);
 
     NonnullRefPtr<Database::Database> m_database;
 };

@@ -14,7 +14,7 @@
 
 namespace WebView::Customization {
 
-static constexpr u32 SCHEMA_VERSION = 2;
+static constexpr u32 SCHEMA_VERSION = 3;
 static constexpr size_t MAX_INSTALLATIONS = 10'000;
 static constexpr size_t MAX_PAGE_SIZE = 500;
 static constexpr size_t MAX_ID_BYTES = 128;
@@ -27,6 +27,7 @@ static constexpr size_t MAX_VALUE_BYTES = 1024 * 1024;
 static constexpr size_t MAX_VALUES_PER_INSTALLATION = 10'000;
 static constexpr size_t MAX_VALUE_BYTES_PER_INSTALLATION = 16 * 1024 * 1024;
 static constexpr i64 MAX_VALUE_REVISION = NumericLimits<i64>::max();
+static constexpr i64 MAX_INSTALLATION_REVISION = NumericLimits<u32>::max();
 
 static Error invalid_input()
 {
@@ -139,6 +140,21 @@ ErrorOr<Database::MigrationOutcome> Store::migrate_schema(Database::Database& da
             .version = 2,
             .sql = "ALTER TABLE CustomizationRevisions ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{}'"sv,
         },
+        {
+            .version = 3,
+            .sql = R"#(
+                ALTER TABLE CustomizationInstallations ADD COLUMN next_revision INTEGER NOT NULL DEFAULT 1;
+                UPDATE CustomizationInstallations
+                SET next_revision = COALESCE((
+                    SELECT CASE
+                        WHEN MAX(revision) >= 4294967295 THEN 4294967296
+                        ELSE COALESCE(MAX(revision), 0) + 1
+                    END
+                    FROM CustomizationRevisions
+                    WHERE CustomizationRevisions.id = CustomizationInstallations.id
+                ), 1);
+            )#"sv,
+        },
     });
     return database.migrate("Customization"sv, migrations, mode);
 }
@@ -154,7 +170,7 @@ Store::Store(NonnullRefPtr<Database::Database> database)
 {
 }
 
-static ErrorOr<void> stage_install_in_transaction(Database::Database& database, Installation const& installation)
+static ErrorOr<u32> stage_install_in_transaction(Database::Database& database, Installation const& installation)
 {
     auto grants = TRY(serialize_string_list(installation.grants));
     auto dependencies = TRY(serialize_string_list(installation.dependencies));
@@ -180,10 +196,14 @@ static ErrorOr<void> stage_install_in_transaction(Database::Database& database, 
         return {}; }));
     if (active_kind.has_value() && *active_kind != static_cast<i64>(installation.kind))
         return Error::from_string_literal("Installation kind cannot change");
+    auto next_revision = TRY(database.prepare_statement("SELECT next_revision FROM CustomizationInstallations WHERE id = :id;"sv));
+    auto revision = TRY(database.try_execute_bound_statement_one<i64>(next_revision, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, installation.id); }, [](Database::ResultRow& row) { return row.read_integer<i64>("next_revision"sv); }));
+    if (revision <= 0 || revision > MAX_INSTALLATION_REVISION)
+        return Error::from_string_literal("Customization installation revision limit reached");
+    auto reserve_revision = TRY(database.prepare_statement("UPDATE CustomizationInstallations SET next_revision = :next_revision WHERE id = :id;"sv));
+    TRY(database.try_execute_bound_statement(reserve_revision, [&](auto& bind) -> ErrorOr<void> { TRY(bind("next_revision"sv, revision + 1)); return bind("id"sv, installation.id); }));
     auto delete_pending = TRY(database.prepare_statement("DELETE FROM CustomizationRevisions WHERE id = :id AND staged = 1;"sv));
     TRY(database.try_execute_bound_statement(delete_pending, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, installation.id); }));
-    auto next_revision = TRY(database.prepare_statement("SELECT COALESCE(MAX(revision), 0) + 1 AS next_revision FROM CustomizationRevisions WHERE id = :id;"sv));
-    auto revision = TRY(database.try_execute_bound_statement_one<i64>(next_revision, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, installation.id); }, [](Database::ResultRow& row) { return row.read_integer<i64>("next_revision"sv); }));
     auto insert = TRY(database.prepare_statement(R"#(
             INSERT INTO CustomizationRevisions (id, revision, kind, name, version, source, grants_json, dependencies_json, item_order, enabled, local_edits, staged, provenance_json)
             VALUES (:id, :revision, :kind, :name, :version, :source, :grants, :dependencies, :item_order, :enabled, :local_edits, 1, :provenance);
@@ -203,18 +223,23 @@ static ErrorOr<void> stage_install_in_transaction(Database::Database& database, 
         TRY(bind("local_edits"sv, installation.has_local_edits));
         return {};
     }));
-    return {};
+    return static_cast<u32>(revision);
 }
 
-ErrorOr<void> Store::stage_install(Installation const& installation)
+ErrorOr<u32> Store::stage_install(Installation const& installation)
 {
     TRY(validate(installation));
-    return m_database->transaction([&] { return stage_install_in_transaction(*m_database, installation); });
+    u32 staged_revision = 0;
+    TRY(m_database->transaction([&]() -> ErrorOr<void> {
+        staged_revision = TRY(stage_install_in_transaction(*m_database, installation));
+        return {};
+    }));
+    return staged_revision;
 }
 
-ErrorOr<void> Store::promote_staged(StringView id, bool allow_overwrite_local_edits)
+ErrorOr<void> Store::promote_staged(StringView id, u32 expected_staged_revision, Optional<u32> expected_active_revision, bool allow_overwrite_local_edits)
 {
-    if (!valid_id(id))
+    if (!valid_id(id) || expected_staged_revision == 0 || (expected_active_revision.has_value() && *expected_active_revision == 0))
         return invalid_input();
     auto id_string = TRY(String::from_utf8(id));
     return m_database->transaction([&]() -> ErrorOr<void> {
@@ -230,12 +255,39 @@ ErrorOr<void> Store::promote_staged(StringView id, bool allow_overwrite_local_ed
         auto state = TRY(m_database->try_execute_bound_statement_one<State>(statement, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, id_string); }, [](Database::ResultRow& row) -> ErrorOr<State> { return State { TRY(row.read_integer<i64>("active_revision"sv)), TRY(row.read_optional_integer<i64>("local_edits"sv)).value_or(0) != 0 }; }));
         auto staged_query = TRY(m_database->prepare_statement("SELECT revision FROM CustomizationRevisions WHERE id = :id AND staged = 1 ORDER BY revision DESC LIMIT 1;"sv));
         auto staged_revision = TRY(m_database->try_execute_bound_statement_one<i64>(staged_query, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, id_string); }, [](Database::ResultRow& row) { return row.read_integer<i64>("revision"sv); }));
+        auto expected_active = expected_active_revision.value_or(0);
+        if (state.active != expected_active)
+            return Error::from_string_literal("Active customization revision changed during review");
+        if (staged_revision != static_cast<i64>(expected_staged_revision))
+            return Error::from_string_literal("Staged customization revision changed during review");
         if (state.active > 0 && state.local_edits && !allow_overwrite_local_edits)
             return Error::from_string_literal("Promotion would overwrite local edits");
         auto update_installation = TRY(m_database->prepare_statement("UPDATE CustomizationInstallations SET active_revision = :revision WHERE id = :id;"sv));
         TRY(m_database->try_execute_bound_statement(update_installation, [&](auto& bind) -> ErrorOr<void> { TRY(bind("revision"sv, staged_revision)); return bind("id"sv, id_string); }));
         auto update_revision = TRY(m_database->prepare_statement("UPDATE CustomizationRevisions SET staged = 0 WHERE id = :id AND revision = :revision;"sv));
         TRY(m_database->try_execute_bound_statement(update_revision, [&](auto& bind) -> ErrorOr<void> { TRY(bind("id"sv, id_string)); return bind("revision"sv, staged_revision); }));
+        return {};
+    });
+}
+
+ErrorOr<void> Store::remove_installation(StringView id)
+{
+    if (!valid_id(id))
+        return invalid_input();
+    auto id_string = TRY(String::from_utf8(id));
+    return m_database->transaction([&]() -> ErrorOr<void> {
+        auto exists = TRY(m_database->prepare_statement("SELECT 1 AS found FROM CustomizationInstallations WHERE id = :id;"sv));
+        auto found = TRY(m_database->try_execute_bound_statement_one<bool>(exists, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, id_string); }, [](Database::ResultRow&) -> ErrorOr<bool> { return true; }));
+        if (!found)
+            return Error::from_string_literal("Customization installation does not exist");
+
+        auto delete_rows = [&](StringView sql) -> ErrorOr<void> {
+            auto remove = TRY(m_database->prepare_statement(sql));
+            return m_database->try_execute_bound_statement(remove, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, id_string); });
+        };
+        TRY(delete_rows("DELETE FROM CustomizationValues WHERE id = :id;"sv));
+        TRY(delete_rows("DELETE FROM CustomizationRevisions WHERE id = :id;"sv));
+        TRY(delete_rows("DELETE FROM CustomizationInstallations WHERE id = :id;"sv));
         return {};
     });
 }
@@ -295,24 +347,48 @@ ErrorOr<Vector<Summary>> Store::list_installations(size_t offset, size_t limit)
         return Summary { TRY(row.read_text("id"sv, MAX_ID_BYTES)), static_cast<Kind>(kind), TRY(row.read_text("name"sv, MAX_NAME_BYTES)), TRY(row.read_text("version"sv, MAX_VERSION_BYTES)), TRY(row.read_integer<i64>("item_order"sv)), TRY(row.read_bool("enabled"sv)), TRY(row.read_bool("local_edits"sv)), TRY(row.read_integer<u32>("active_revision"sv)) }; });
 }
 
-ErrorOr<Optional<Installation>> Store::active_installation(StringView id)
+ErrorOr<Optional<RevisionedInstallation>> Store::revisioned_installation(StringView id, bool pending)
 {
     if (!valid_id(id))
         return invalid_input();
     auto id_string = TRY(String::from_utf8(id));
     auto statement = TRY(m_database->prepare_statement(R"#(
-        SELECT r.kind, r.name, r.version, r.source, r.provenance_json, r.grants_json, r.dependencies_json, r.item_order, r.enabled, r.local_edits
-        FROM CustomizationInstallations AS i JOIN CustomizationRevisions AS r ON r.id = i.id AND r.revision = i.active_revision WHERE i.id = :id;
+        SELECT r.revision, i.active_revision, r.kind, r.name, r.version, r.source, r.provenance_json, r.grants_json, r.dependencies_json, r.item_order, r.enabled, r.local_edits
+        FROM CustomizationInstallations AS i JOIN CustomizationRevisions AS r ON r.id = i.id
+        WHERE i.id = :id
+            AND ((:pending = 1 AND r.staged = 1) OR (:pending = 0 AND r.staged = 0 AND r.revision = i.active_revision))
+        ORDER BY r.revision DESC LIMIT 1;
     )#"sv));
-    Optional<Installation> result;
-    TRY(m_database->try_execute_bound_statement(statement, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, id_string); }, [&](Database::ResultRow& row) -> ErrorOr<void> {
+    Optional<RevisionedInstallation> result;
+    TRY(m_database->try_execute_bound_statement(statement, [&](auto& bind) -> ErrorOr<void> { TRY(bind("id"sv, id_string)); return bind("pending"sv, pending); }, [&](Database::ResultRow& row) -> ErrorOr<void> {
         auto kind = TRY(row.read_integer<i64>("kind"sv));
         if (kind < 0 || kind > 1) return invalid_input();
         auto provenance_json = TRY(row.read_text("provenance_json"sv, MAX_METADATA_BYTES));
         TRY(validate_provenance_json(provenance_json));
-        result = Installation { id_string, static_cast<Kind>(kind), TRY(row.read_text("name"sv, MAX_NAME_BYTES)), TRY(row.read_text("version"sv, MAX_VERSION_BYTES)), TRY(row.read_text("source"sv, MAX_SOURCE_BYTES)), move(provenance_json), TRY(parse_string_list(TRY(row.read_text("grants_json"sv, MAX_METADATA_BYTES)))), TRY(parse_string_list(TRY(row.read_text("dependencies_json"sv, MAX_METADATA_BYTES)))), TRY(row.read_integer<i64>("item_order"sv)), TRY(row.read_bool("enabled"sv)), TRY(row.read_bool("local_edits"sv)) };
+        auto revision = TRY(row.read_integer<u32>("revision"sv));
+        auto active_revision = TRY(row.read_integer<u32>("active_revision"sv));
+        Installation installation { id_string, static_cast<Kind>(kind), TRY(row.read_text("name"sv, MAX_NAME_BYTES)), TRY(row.read_text("version"sv, MAX_VERSION_BYTES)), TRY(row.read_text("source"sv, MAX_SOURCE_BYTES)), move(provenance_json), TRY(parse_string_list(TRY(row.read_text("grants_json"sv, MAX_METADATA_BYTES)))), TRY(parse_string_list(TRY(row.read_text("dependencies_json"sv, MAX_METADATA_BYTES)))), TRY(row.read_integer<i64>("item_order"sv)), TRY(row.read_bool("enabled"sv)), TRY(row.read_bool("local_edits"sv)) };
+        result = RevisionedInstallation { move(installation), revision, !pending && revision == active_revision };
         return {}; }));
     return result;
+}
+
+ErrorOr<Optional<RevisionedInstallation>> Store::active_revisioned_installation(StringView id)
+{
+    return revisioned_installation(id, false);
+}
+
+ErrorOr<Optional<RevisionedInstallation>> Store::pending_installation(StringView id)
+{
+    return revisioned_installation(id, true);
+}
+
+ErrorOr<Optional<Installation>> Store::active_installation(StringView id)
+{
+    auto revisioned = TRY(active_revisioned_installation(id));
+    if (!revisioned.has_value())
+        return Optional<Installation> {};
+    return move(revisioned->installation);
 }
 
 ErrorOr<Optional<Installation>> Store::export_installation(StringView id)
@@ -389,7 +465,7 @@ ErrorOr<void> Store::stage_import(Vector<Installation> const& installations)
     return m_database->transaction([&]() -> ErrorOr<void> {
         for (auto const& installation : installations) {
             TRY(validate(installation));
-            TRY(stage_install_in_transaction(*m_database, installation));
+            (void)TRY(stage_install_in_transaction(*m_database, installation));
         }
         return {};
     });
