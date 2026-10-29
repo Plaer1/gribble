@@ -9,6 +9,7 @@ set(TEST_SOURCES
     TestSiteCompatibility.cpp
     TestStorageEndpoint.cpp
     TestStorageKey.cpp
+    TestUserCSSVariables.cpp
     TestStrings.cpp
     TestWebDriverInputResponse.cpp
 )

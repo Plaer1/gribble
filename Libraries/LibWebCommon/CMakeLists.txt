@@ -4,6 +4,7 @@ set(SOURCES
     Customization/URLMatcher.cpp
     Customization/UserCSSMetadata.cpp
     Customization/UserCSSSections.cpp
+    Customization/UserCSSVariables.cpp
     Clipboard/SystemClipboard.cpp
     ContentSecurityPolicy/Directives/SerializedDirective.cpp
     ContentSecurityPolicy/SerializedPolicy.cpp
