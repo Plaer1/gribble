@@ -4,10 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Random.h>
+#include <AK/ScopeGuard.h>
+#include <LibCore/Directory.h>
+#include <LibCore/StandardPaths.h>
 #include <LibDatabase/Database.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/SessionStore.h>
+#include <LibWebView/TabModelSnapshot.h>
 
 using namespace WebView;
 
@@ -72,6 +78,35 @@ static SessionTabId open_tab(SessionStore& store, SessionWindowId window, String
     return MUST(store.tab_opened({ .window_id = window, .initial_url = parse_url(url), .insertion_index = {}, .is_active = SessionStore::IsActive::No }));
 }
 
+static String make_tab_model_json(SessionWindowId window, Vector<SessionTabId> const& tab_ids, StringView title = "snapshot"sv)
+{
+    TabModel model;
+    auto title_string = MUST(String::from_utf8(title));
+    for (auto tab_id : tab_ids)
+        MUST(model.insert_tab({ .id = tab_id, .window_id = window, .title = title_string, .url = parse_url("https://snapshot.example/"sv) }));
+    return MUST(MUST(TabModelSnapshot::capture(model, window)).encode());
+}
+
+static ErrorOr<String> make_append_tab_model_snapshot(SessionWindowId window, Vector<SessionTabId> const& existing_ids, Vector<URL::URL> const& existing_urls, Vector<bool> const& existing_pins, Optional<SessionTabId> selected, Optional<SessionTabId> active, ReadonlySpan<SessionTabId> new_ids, Vector<URL::URL> const& new_urls, StackId new_stack_id, TabLifecycle new_lifecycle = TabLifecycle::Dormant, bool new_pinned = false, bool new_keep_awake = false, u64 new_generation = 0)
+{
+    if (existing_ids.size() != existing_urls.size() || existing_ids.size() != existing_pins.size() || new_ids.size() != new_urls.size())
+        return Error::from_string_literal("Invalid test tab snapshot fixture");
+
+    TabModel model;
+    Vector<TabModelRecord> existing_records;
+    for (size_t i = 0; i < existing_ids.size(); ++i)
+        existing_records.append({ .id = existing_ids[i], .window_id = window, .title = MUST(String::formatted("Existing {}", existing_ids[i])), .url = existing_urls[i], .pinned = existing_pins[i] });
+    TRY(model.insert_tabs(move(existing_records)));
+    TRY(model.create_stack({ .id = new_stack_id, .window_id = window, .name = "Imported folder"_string }));
+
+    Vector<TabModelRecord> new_records;
+    for (size_t i = 0; i < new_ids.size(); ++i)
+        new_records.append({ .id = new_ids[i], .window_id = window, .parent_stack = new_stack_id, .title = MUST(String::formatted("Imported {}", i)), .url = new_urls[i], .pinned = new_pinned, .keep_awake = new_keep_awake, .lifecycle = new_lifecycle, .generation = new_generation });
+    TRY(model.insert_tabs(move(new_records)));
+    TRY(model.restore_window_state(window, selected, active));
+    return TRY(MUST(TabModelSnapshot::capture(model, window)).encode());
+}
+
 // Takes the schema back to SESSIONS_SCHEMA_DOCUMENT_POLICY_VERSION, so every migration after it runs again.
 static void rewind_sessions_schema_to_version_4(Database::Database& database)
 {
@@ -86,6 +121,7 @@ static void rewind_sessions_schema_to_version_4(Database::Database& database)
     MUST(database.execute_raw("ALTER TABLE Sessions DROP COLUMN activation_sequence;"sv));
     MUST(database.execute_raw("DROP TABLE SessionLifecycle;"sv));
     MUST(database.execute_raw("ALTER TABLE SessionTabs DROP COLUMN pinned;"sv));
+    MUST(database.execute_raw("ALTER TABLE Sessions DROP COLUMN tab_model_snapshot;"sv));
     MUST(database.execute_raw("UPDATE SchemaVersions SET version = 4 WHERE store = 'Sessions';"sv));
 }
 
@@ -106,7 +142,19 @@ TEST_CASE(fresh_database_migrates_to_the_latest_schema)
     for (auto table : { "Sessions"sv, "SessionTabs"sv, "SessionUsedSteps"sv, "SessionHistories"sv, "SessionNestedHistories"sv, "SessionEntries"sv, "SessionUpgradeInsecureNavigations"sv })
         EXPECT(TRY_OR_FAIL(database->table_exists(table)));
 
-    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 9u });
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 10u });
+}
+
+TEST_CASE(version_9_database_migrates_the_tab_model_snapshot_column)
+{
+    auto database = create_session_database();
+    TRY_OR_FAIL(database->execute_raw("ALTER TABLE Sessions DROP COLUMN tab_model_snapshot;"sv));
+    TRY_OR_FAIL(database->execute_raw("UPDATE SchemaVersions SET version = 9 WHERE store = 'Sessions';"sv));
+    EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 10u });
+
+    TRY_OR_FAIL(database->execute_raw("INSERT INTO Sessions (id, kind, closed_time, active_tab_index) VALUES (1, 0, 0, 0);"sv));
+    EXPECT_EQ(select_i64(*database, "SELECT tab_model_snapshot IS NULL FROM Sessions WHERE id = 1;"_string), 1);
 }
 
 TEST_CASE(deleting_a_session_cascades_through_its_tabs)
@@ -153,11 +201,330 @@ TEST_CASE(version_4_database_migrates_to_the_latest_schema)
     rewind_sessions_schema_to_version_4(*database);
 
     EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
-    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 9u });
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 10u });
     EXPECT(TRY_OR_FAIL(database->table_exists("SessionUpgradeInsecureNavigations"sv)));
     EXPECT_EQ(select_i64(*database, "SELECT pinned FROM SessionTabs WHERE id = 2;"_string), 0);
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE id = 1 AND width IS NULL;"_string), 1);
     EXPECT_EQ(select_i64(*database, "SELECT maximized FROM Sessions WHERE id = 1;"_string), 0);
+}
+
+TEST_CASE(tab_model_snapshot_survives_database_store_reopen)
+{
+    auto database_directory = ByteString::formatted(
+        "{}/ladybird-session-store-snapshot-test-{}",
+        Core::StandardPaths::tempfile_directory(),
+        generate_random_uuid());
+    MUST(Core::Directory::create(database_directory, Core::Directory::CreateDirectories::Yes));
+    auto cleanup = ScopeGuard([&] {
+        MUST(FileSystem::remove(database_directory, FileSystem::RecursionMode::Allowed));
+    });
+    SessionWindowId window_id = 0;
+    String encoded_snapshot;
+    {
+        auto database = MUST(Database::Database::create(database_directory, "Sessions"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
+        MUST(SessionStore::migrate_schema(*database));
+        auto store = MUST(SessionStore::create(*database));
+        window_id = MUST(store->window_opened());
+        auto tab_id = open_tab(*store, window_id, "https://current.example/"sv);
+        encoded_snapshot = make_tab_model_json(window_id, { tab_id });
+        MUST(store->save_tab_model_snapshot(window_id, encoded_snapshot));
+        auto url_statement = MUST(database->prepare_statement(MUST(String::formatted("SELECT active_url FROM SessionTabs WHERE id = {};", tab_id))));
+        String active_url;
+        database->execute_statement(url_statement, [&](auto statement_id) -> ErrorOr<void> {
+            active_url = database->result_column<String>(statement_id, 0);
+            return {};
+        });
+        EXPECT_EQ(active_url, "https://current.example/"_string);
+    }
+
+    {
+        auto database = MUST(Database::Database::create(database_directory, "Sessions"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
+        MUST(SessionStore::migrate_schema(*database));
+        auto reopened_store = MUST(SessionStore::create(*database));
+        auto loaded = MUST(reopened_store->load_tab_model_snapshot(window_id));
+        EXPECT(loaded.has_value());
+        EXPECT_EQ(loaded.value(), encoded_snapshot);
+    }
+}
+
+TEST_CASE(bulk_tab_append_persists_three_thousand_leaves_and_reopens_topology)
+{
+    auto database = create_session_database();
+    SessionWindowId window = 0;
+    {
+        auto store = MUST(SessionStore::create(*database));
+        window = MUST(store->window_opened());
+        Vector<URL::URL> urls;
+        urls.ensure_capacity(3000);
+        for (size_t i = 0; i < 3000; ++i)
+            urls.append(parse_url("https://bulk.example/duplicate"sv));
+
+        auto ids = MUST(store->append_tabs_with_model_snapshot(window, urls, [&](ReadonlySpan<SessionTabId> new_ids) {
+            Vector<SessionTabId> no_existing_ids;
+            Vector<URL::URL> no_existing_urls;
+            Vector<bool> no_existing_pins;
+            Optional<SessionTabId> no_selection;
+            Optional<SessionTabId> no_active;
+            return make_append_tab_model_snapshot(window, no_existing_ids, no_existing_urls, no_existing_pins, no_selection, no_active, new_ids, urls, StackId { 500 });
+        }));
+        EXPECT_EQ(ids.size(), 3000uz);
+        EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 3000);
+        EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT active_tab_index FROM Sessions WHERE id = {};", window))), 0);
+        auto serialized = MUST(store->load_tab_model_snapshot(window));
+        ASSERT(serialized.has_value());
+        auto restored = MUST(MUST(TabModelSnapshot::decode(serialized->bytes_as_string_view())).restore());
+        EXPECT_EQ(restored.tab_count(), 3000uz);
+        EXPECT_EQ(restored.descendant_count({ 500 }), 3000uz);
+        EXPECT(!restored.selected_tab(window).has_value());
+        EXPECT(!restored.active_tab(window).has_value());
+    }
+
+    auto reopened_store = MUST(SessionStore::create(*database));
+    auto reopened_snapshot = MUST(reopened_store->load_tab_model_snapshot(window));
+    ASSERT(reopened_snapshot.has_value());
+    auto reopened_model = MUST(MUST(TabModelSnapshot::decode(reopened_snapshot->bytes_as_string_view())).restore());
+    EXPECT_EQ(reopened_model.tab_count(), 3000uz);
+    EXPECT_EQ(reopened_model.descendant_count({ 500 }), 3000uz);
+}
+
+TEST_CASE(bulk_tab_append_database_failures_roll_back_rows_order_and_snapshot_then_retry)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto existing_first = open_tab(*store, window, "https://first.example/"sv);
+    auto existing_second = open_tab(*store, window, "https://second.example/"sv);
+    MUST(store->tab_pinned_changed(existing_first, true));
+    store->active_tab_changed(existing_first);
+    Vector<SessionTabId> existing_ids { existing_first, existing_second };
+    Vector<URL::URL> existing_urls { parse_url("https://first.example/"sv), parse_url("https://second.example/"sv) };
+    Vector<bool> existing_pins { true, false };
+    auto baseline_snapshot = MUST(make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, existing_second, existing_first, {}, {}, StackId { 600 }));
+    MUST(store->save_tab_model_snapshot(window, baseline_snapshot));
+    auto old_snapshot_optional = MUST(store->load_tab_model_snapshot(window));
+    ASSERT(old_snapshot_optional.has_value());
+    auto old_snapshot = old_snapshot_optional.value();
+    Vector<URL::URL> batch_urls { parse_url("https://new-a.example/"sv), parse_url("https://new-b.example/"sv), parse_url("https://new-c.example/"sv), parse_url("https://new-d.example/"sv) };
+    Vector<SessionTabId> failed_attempt_ids;
+
+    MUST(database->execute_raw("CREATE TRIGGER FailMidBatch BEFORE INSERT ON SessionTabs WHEN NEW.tab_ordinal = 4 BEGIN SELECT RAISE(ABORT, 'mid batch injected failure'); END;"sv));
+    auto failed_batch = store->append_tabs_with_model_snapshot(window, batch_urls, [&](ReadonlySpan<SessionTabId> new_ids) -> ErrorOr<String> {
+        failed_attempt_ids.clear();
+        for (auto id : new_ids)
+            failed_attempt_ids.append(id);
+        return make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, existing_second, existing_first, new_ids, batch_urls, StackId { 600 });
+    });
+    EXPECT(failed_batch.is_error());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 2);
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)).value(), old_snapshot);
+    MUST(database->execute_raw("DROP TRIGGER FailMidBatch;"sv));
+
+    MUST(database->execute_raw("CREATE TRIGGER FailSnapshotWrite BEFORE UPDATE OF tab_model_snapshot ON Sessions BEGIN SELECT RAISE(ABORT, 'snapshot injected failure'); END;"sv));
+    auto failed_snapshot = store->append_tabs_with_model_snapshot(window, batch_urls, [&](ReadonlySpan<SessionTabId> new_ids) -> ErrorOr<String> {
+        return make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, existing_second, existing_first, new_ids, batch_urls, StackId { 600 });
+    });
+    EXPECT(failed_snapshot.is_error());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 2);
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)).value(), old_snapshot);
+    MUST(database->execute_raw("DROP TRIGGER FailSnapshotWrite;"sv));
+
+    auto committed_ids = MUST(store->append_tabs_with_model_snapshot(window, batch_urls, [&](ReadonlySpan<SessionTabId> new_ids) -> ErrorOr<String> {
+        for (auto id : new_ids)
+            EXPECT(!failed_attempt_ids.contains_slow(id));
+        return make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, existing_second, existing_first, new_ids, batch_urls, StackId { 600 });
+    }));
+    EXPECT_EQ(committed_ids.size(), 4uz);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 6);
+    auto committed_snapshot = MUST(store->load_tab_model_snapshot(window));
+    ASSERT(committed_snapshot.has_value());
+    auto model = MUST(MUST(TabModelSnapshot::decode(committed_snapshot->bytes_as_string_view())).restore());
+    EXPECT_EQ(model.children(window, StackId { 600 }).size(), 4uz);
+    EXPECT_EQ(model.selected_tab(window).value(), existing_second);
+    EXPECT_EQ(model.active_tab(window).value(), existing_first);
+    EXPECT(model.tab(existing_first)->pinned);
+}
+
+TEST_CASE(bulk_tab_append_rejects_invalid_snapshots_without_publication_and_guards_builder_reentry)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto existing = open_tab(*store, window, "https://existing.example/"sv);
+    MUST(store->tab_pinned_changed(existing, true));
+    store->active_tab_changed(existing);
+    Vector<SessionTabId> existing_ids { existing };
+    Vector<URL::URL> existing_urls { parse_url("https://existing.example/"sv) };
+    Vector<bool> existing_pins { true };
+    auto baseline = MUST(make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, existing, existing, {}, {}, StackId { 700 }));
+    MUST(store->save_tab_model_snapshot(window, baseline));
+    Vector<URL::URL> new_urls { parse_url("https://new.example/"sv) };
+
+    auto reject = [&](auto builder) {
+        EXPECT(store->append_tabs_with_model_snapshot(window, new_urls, SessionStore::TabModelSnapshotBuilder { move(builder) }).is_error());
+        EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 1);
+        EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)).value(), baseline);
+    };
+
+    reject([&]([[maybe_unused]] ReadonlySpan<SessionTabId> new_ids) {
+        Vector<URL::URL> no_new_urls;
+        return make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, existing, existing, {}, no_new_urls, StackId { 700 });
+    });
+    reject([&](ReadonlySpan<SessionTabId> new_ids) {
+        Vector<SessionTabId> foreign_ids { existing, existing + 100000 };
+        Vector<URL::URL> foreign_urls { existing_urls[0], parse_url("https://foreign.example/"sv) };
+        Vector<bool> foreign_pins { true, false };
+        return make_append_tab_model_snapshot(window, foreign_ids, foreign_urls, foreign_pins, existing, existing, new_ids, new_urls, StackId { 700 });
+    });
+    reject([&](ReadonlySpan<SessionTabId> new_ids) {
+        Vector<bool> wrong_existing_pin { false };
+        return make_append_tab_model_snapshot(window, existing_ids, existing_urls, wrong_existing_pin, existing, existing, new_ids, new_urls, StackId { 700 });
+    });
+    reject([&](ReadonlySpan<SessionTabId> new_ids) {
+        Vector<URL::URL> substituted_urls { parse_url("https://substituted.example/"sv) };
+        return make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, existing, existing, new_ids, substituted_urls, StackId { 700 });
+    });
+    reject([&](ReadonlySpan<SessionTabId> new_ids) {
+        return make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, existing, existing, new_ids, new_urls, StackId { 700 }, TabLifecycle::Live);
+    });
+    reject([&](ReadonlySpan<SessionTabId> new_ids) {
+        return make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, existing, existing, new_ids, new_urls, StackId { 700 }, TabLifecycle::Dormant, false, true);
+    });
+    reject([&](ReadonlySpan<SessionTabId> new_ids) {
+        return make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, existing, existing, new_ids, new_urls, StackId { 700 }, TabLifecycle::Dormant, false, false, 1);
+    });
+    reject([&]([[maybe_unused]] ReadonlySpan<SessionTabId> new_ids) -> ErrorOr<String> {
+        return Error::from_string_literal("builder failed");
+    });
+
+    bool reentry_was_rejected = false;
+    auto reentrant = store->append_tabs_with_model_snapshot(window, new_urls, [&](ReadonlySpan<SessionTabId> new_ids) {
+        reentry_was_rejected = store->tab_opened({ .window_id = window, .initial_url = parse_url("https://reentrant.example/"sv), .insertion_index = {}, .is_active = SessionStore::IsActive::No }).is_error();
+        return make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, existing, existing, new_ids, new_urls, StackId { 700 });
+    });
+    EXPECT(reentrant.is_error());
+    EXPECT(reentry_was_rejected);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 1);
+
+    bool unsafe_url_builder_called = false;
+    Vector<URL::URL> unsafe_urls { parse_url("javascript:alert(1)"sv) };
+    auto unsafe_url = store->append_tabs_with_model_snapshot(window, unsafe_urls, [&](ReadonlySpan<SessionTabId>) -> ErrorOr<String> {
+        unsafe_url_builder_called = true;
+        return Error::from_string_literal("unsafe URL must be rejected before planning");
+    });
+    EXPECT(unsafe_url.is_error());
+    EXPECT(!unsafe_url_builder_called);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 1);
+}
+
+TEST_CASE(empty_and_private_tab_batches_publish_atomically_without_activation)
+{
+    auto private_store = SessionStore::create();
+    auto private_window = MUST(private_store->window_opened());
+    auto empty_ids = MUST(private_store->append_tabs_with_model_snapshot(private_window, {}, [&](ReadonlySpan<SessionTabId> ids) {
+        Vector<SessionTabId> no_existing_ids;
+        Vector<URL::URL> no_existing_urls;
+        Vector<bool> no_existing_pins;
+        return make_append_tab_model_snapshot(private_window, no_existing_ids, no_existing_urls, no_existing_pins, {}, {}, ids, {}, StackId { 800 });
+    }));
+    EXPECT(empty_ids.is_empty());
+    auto empty_serialized = MUST(private_store->load_tab_model_snapshot(private_window));
+    ASSERT(empty_serialized.has_value());
+    auto empty_model = MUST(MUST(TabModelSnapshot::decode(empty_serialized->bytes_as_string_view())).restore());
+    EXPECT_EQ(empty_model.stack_count(), 1uz);
+    EXPECT_EQ(empty_model.tab_count(), 0uz);
+    EXPECT(!empty_model.selected_tab(private_window).has_value());
+    EXPECT(!empty_model.active_tab(private_window).has_value());
+
+    Vector<URL::URL> urls { parse_url("https://private-a.example/"sv), parse_url("https://private-b.example/"sv) };
+    auto ids = MUST(private_store->append_tabs_with_model_snapshot(private_window, urls, [&](ReadonlySpan<SessionTabId> new_ids) {
+        Vector<SessionTabId> no_existing_ids;
+        Vector<URL::URL> no_existing_urls;
+        Vector<bool> no_existing_pins;
+        return make_append_tab_model_snapshot(private_window, no_existing_ids, no_existing_urls, no_existing_pins, {}, {}, new_ids, urls, StackId { 800 });
+    }));
+    EXPECT_EQ(ids.size(), 2uz);
+    auto serialized = MUST(private_store->load_tab_model_snapshot(private_window));
+    ASSERT(serialized.has_value());
+    auto model = MUST(MUST(TabModelSnapshot::decode(serialized->bytes_as_string_view())).restore());
+    EXPECT_EQ(model.tab_count(), 2uz);
+    EXPECT_EQ(model.descendant_count({ 800 }), 2uz);
+    EXPECT(!model.active_tab(private_window).has_value());
+}
+
+TEST_CASE(tab_model_snapshot_rejects_window_and_tab_membership_mismatches)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window_id = MUST(store->window_opened());
+    auto tab_id = open_tab(*store, window_id, "https://current.example/"sv);
+    auto other_tab_id = tab_id + 1000;
+
+    auto wrong_tab_set = make_tab_model_json(window_id, { other_tab_id });
+    EXPECT(store->save_tab_model_snapshot(window_id, wrong_tab_set).is_error());
+    auto wrong_window = make_tab_model_json(window_id + 1000, { tab_id });
+    EXPECT(store->save_tab_model_snapshot(window_id, wrong_window).is_error());
+    auto absent_window = make_tab_model_json(window_id + 2000, { other_tab_id });
+    EXPECT(store->save_tab_model_snapshot(window_id + 2000, absent_window).is_error());
+    EXPECT(!MUST(store->load_tab_model_snapshot(window_id)).has_value());
+}
+
+TEST_CASE(snapshot_write_failures_do_not_publish_and_malformed_rows_are_retained)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window_id = MUST(store->window_opened());
+    auto tab_id = open_tab(*store, window_id, "https://current.example/"sv);
+    Vector<SessionTabId> ids { tab_id };
+    auto original = make_tab_model_json(window_id, ids, "before"sv);
+    auto changed = make_tab_model_json(window_id, ids, "after"sv);
+    MUST(store->save_tab_model_snapshot(window_id, original));
+
+    MUST(database->execute_raw("CREATE TRIGGER SnapshotWriteFailure BEFORE UPDATE OF tab_model_snapshot ON Sessions BEGIN SELECT RAISE(ABORT, 'snapshot injected failure'); END;"sv));
+    EXPECT(store->save_tab_model_snapshot(window_id, changed).is_error());
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window_id)).value(), original);
+    MUST(database->execute_raw("DROP TRIGGER SnapshotWriteFailure;"sv));
+
+    store->active_tab_changed(tab_id);
+    MUST(database->execute_raw("CREATE TRIGGER MetadataDrainFailure BEFORE UPDATE OF active_tab_index ON Sessions BEGIN SELECT RAISE(ABORT, 'metadata injected failure'); END;"sv));
+    EXPECT(store->save_tab_model_snapshot(window_id, changed).is_error());
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window_id)).value(), original);
+    MUST(database->execute_raw("DROP TRIGGER MetadataDrainFailure;"sv));
+
+    MUST(database->execute_raw("UPDATE Sessions SET tab_model_snapshot = '{' WHERE id = 1;"sv));
+    EXPECT(store->load_tab_model_snapshot(window_id).is_error());
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE id = 1;"_string), 1);
+    auto statement = MUST(database->prepare_statement("SELECT tab_model_snapshot FROM Sessions WHERE id = 1;"sv));
+    String stored_value;
+    database->execute_statement(statement, [&](auto statement_id) -> ErrorOr<void> {
+        stored_value = database->result_column<String>(statement_id, 0);
+        return {};
+    });
+    EXPECT_EQ(stored_value, "{"_string);
+}
+
+TEST_CASE(private_snapshot_lifetime_and_session_row_cascade)
+{
+    auto private_store = SessionStore::create();
+    EXPECT(!private_store->is_persistent());
+    auto private_window = MUST(private_store->window_opened());
+    auto private_tab = open_tab(*private_store, private_window, "https://private.example/"sv);
+    auto private_json = make_tab_model_json(private_window, { private_tab });
+    MUST(private_store->save_tab_model_snapshot(private_window, private_json));
+    EXPECT_EQ(MUST(private_store->load_tab_model_snapshot(private_window)).value(), private_json);
+    MUST(private_store->window_closing({ .window_id = private_window, .active_tab_index = 0, .closed_at = UnixDateTime::now() }));
+    EXPECT(MUST(private_store->load_tab_model_snapshot(private_window)).has_value());
+    EXPECT(MUST(private_store->take_closed_unit(private_window)).has_value());
+    EXPECT(!MUST(private_store->load_tab_model_snapshot(private_window)).has_value());
+
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto empty_model = MUST(TabModelSnapshot::capture(TabModel {}, window));
+    MUST(store->save_tab_model_snapshot(window, MUST(empty_model.encode())));
+    EXPECT(MUST(store->load_tab_model_snapshot(window)).has_value());
+    store->window_detached(window);
+    EXPECT(!MUST(store->load_tab_model_snapshot(window)).has_value());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM Sessions WHERE id = {};", window))), 0);
 }
 
 TEST_CASE(pushed_tab_state_flushes_to_rows)
@@ -178,6 +545,55 @@ TEST_CASE(pushed_tab_state_flushes_to_rows)
     store->flush_dirty_state();
 
     EXPECT_EQ(count_entry_rows(*database, tab), 1);
+}
+
+TEST_CASE(commit_tab_state_acknowledges_only_after_persist_and_retries_latest_state)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto tab = open_tab(*store, window, "https://a.example/"sv);
+    auto first = make_snapshot({ "https://a.example/"sv });
+    MUST(store->commit_tab_state({ .tab_id = tab, .history = first, .url = parse_url("https://a.example/"sv) }));
+
+    store->active_tab_changed(tab);
+    MUST(database->execute_raw("CREATE TRIGGER MetadataCommitFailure BEFORE UPDATE OF active_tab_index ON Sessions BEGIN SELECT RAISE(ABORT, 'metadata injected failure'); END;"sv));
+    auto topology_failure_state = make_snapshot({ "https://a.example/"sv, "https://topology-failed.example/"sv });
+    EXPECT(store->commit_tab_state({ .tab_id = tab, .history = topology_failure_state, .url = parse_url("https://topology-failed.example/"sv) }).is_error());
+    EXPECT_EQ(count_entry_rows(*database, tab), 1);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE id = {} AND active_url = 'https://a.example/';", tab))), 1);
+    auto topology_cached = store->cached_tab_state_for_testing(tab);
+    EXPECT(topology_cached.has_value());
+    EXPECT_EQ(topology_cached->url.serialize(), "https://topology-failed.example/"sv);
+    EXPECT(topology_cached->history.has_value());
+    EXPECT_EQ(topology_cached->history->entries.size(), 2uz);
+    MUST(database->execute_raw("DROP TRIGGER MetadataCommitFailure;"sv));
+    MUST(store->commit_tab_state({ .tab_id = tab, .history = topology_failure_state, .url = parse_url("https://topology-failed.example/"sv) }));
+
+    MUST(database->execute_raw("CREATE TRIGGER CommitFailure BEFORE INSERT ON SessionEntries BEGIN SELECT RAISE(ABORT, 'injected'); END;"sv));
+    auto latest = make_snapshot({ "https://a.example/"sv, "https://topology-failed.example/"sv, "https://b.example/"sv });
+    EXPECT(store->commit_tab_state({ .tab_id = tab, .history = latest, .url = parse_url("https://b.example/"sv) }).is_error());
+    EXPECT_EQ(count_entry_rows(*database, tab), 2);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE id = {} AND active_url = 'https://topology-failed.example/';", tab))), 1);
+    auto cached = store->cached_tab_state_for_testing(tab);
+    EXPECT(cached.has_value());
+    EXPECT_EQ(cached->url.serialize(), "https://b.example/"sv);
+    EXPECT(cached->history.has_value());
+    EXPECT_EQ(cached->history->entries.size(), 3uz);
+
+    MUST(database->execute_raw("DROP TRIGGER CommitFailure;"sv));
+    MUST(store->commit_tab_state({ .tab_id = tab, .history = latest, .url = parse_url("https://b.example/"sv) }));
+    EXPECT_EQ(count_entry_rows(*database, tab), 3);
+    EXPECT(store->commit_tab_state({ .tab_id = 987654, .history = {}, .url = parse_url("about:blank"sv) }).is_error());
+    EXPECT(store->commit_tab_state({ .tab_id = tab, .history = make_snapshot({}), .url = parse_url("about:blank"sv) }).is_error());
+    auto closed_tab = open_tab(*store, window, "about:blank"sv);
+    MUST(store->tab_closed({ .tab_id = closed_tab, .closed_at = UnixDateTime::now() }));
+    EXPECT(store->commit_tab_state({ .tab_id = closed_tab, .history = first, .url = parse_url("https://a.example/"sv) }).is_error());
+
+    auto private_store = SessionStore::create();
+    auto private_window = MUST(private_store->window_opened());
+    auto private_tab = open_tab(*private_store, private_window, "about:blank"sv);
+    MUST(private_store->commit_tab_state({ .tab_id = private_tab, .history = latest, .url = parse_url("https://b.example/"sv) }));
 }
 
 TEST_CASE(pushes_coalesce_and_clean_tabs_redirty_conservatively)

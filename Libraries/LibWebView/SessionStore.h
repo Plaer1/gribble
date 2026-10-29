@@ -7,10 +7,14 @@
 #pragma once
 
 #include <AK/Error.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
+#include <AK/Span.h>
+#include <AK/String.h>
+#include <AK/StringView.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
 #include <LibCore/Timer.h>
@@ -163,10 +167,19 @@ public:
     void window_geometry_changed(SessionWindowId, SessionWindowGeometry);
     ErrorOr<SessionTabId> tab_opened(TabOpened);
     void update_tab_state(TabStateUpdate);
+    // Acknowledges that the caller captured this tab's renderer state and synchronously persisted it.
+    // This does not capture renderer state or dispose a view.
+    ErrorOr<void> commit_tab_state(TabStateUpdate);
     ErrorOr<void> tab_closed(TabClosed);
     void tab_detached(SessionTabId);
     void tab_moved(TabMoved);
     void tab_order_changed(TabOrderChanged);
+    ErrorOr<void> save_tab_model_snapshot(SessionWindowId, StringView serialized_snapshot);
+    ErrorOr<Optional<String>> load_tab_model_snapshot(SessionWindowId);
+    using TabModelSnapshotBuilder = Function<ErrorOr<String>(ReadonlySpan<SessionTabId>)>;
+    // The callback receives allocated IDs and must build the full proposed topology without re-entering this store.
+    // This call commits database state before publishing any new in-memory tab membership; it never activates a tab.
+    ErrorOr<Vector<SessionTabId>> append_tabs_with_model_snapshot(SessionWindowId, Vector<URL::URL> initial_urls, TabModelSnapshotBuilder);
 
     // A pin moves the tab into or out of the pinned tabs at the start of its window, so it's written at once, together
     // with the window's tab order: Launch restore depends on both. And a write that fails leaves the window's metadata
@@ -257,6 +270,9 @@ private:
         Database::StatementID delete_empty_open_sessions;
         Database::StatementID select_lifecycle;
         Database::StatementID write_lifecycle;
+        Database::StatementID select_snapshot_window;
+        Database::StatementID update_tab_model_snapshot;
+        Database::StatementID select_tab_model_snapshot;
         SessionHistorySnapshotStatements snapshot_statements;
     };
 
@@ -430,6 +446,9 @@ private:
         ErrorOr<void> delete_session_rows(SessionWindowId);
         ErrorOr<void> prune_closed_units(UnitKind, u32 max_units);
         ErrorOr<void> write_lifecycle(bool clean_exit, u32 consecutive_unclean_exits);
+        ErrorOr<void> save_tab_model_snapshot(SessionWindowId, String const&);
+        ErrorOr<void> append_tabs_with_model_snapshot(Vector<TabWrite> const&, WindowMetadataWrite const&, String const&);
+        ErrorOr<Optional<String>> load_tab_model_snapshot(SessionWindowId);
 
         ErrorOr<IdAllocators> create_id_allocators();
         ErrorOr<SessionHistorySnapshot> load_tab_snapshot(SessionTabId, size_t current_used_step_index);
@@ -536,6 +555,7 @@ private:
     ErrorOr<void> run_startup_recovery(UnixDateTime recovered_at, SessionLaunchPolicy);
     ErrorOr<void> flush_tab(SessionTabId, OpenTab const&);
     ErrorOr<void> drain_window_metadata();
+    bool reject_mutation_during_snapshot_builder();
     WindowMetadataWrite window_metadata_write(SessionWindowId, OpenWindow const&) const;
     Optional<WindowMetadataWrite> remaining_window_write(SessionWindowId, SessionTabId closing_tab) const;
     TabWrite tab_write_for(SessionTabId, OpenTab const&, i64 tab_ordinal) const;
@@ -543,6 +563,7 @@ private:
     ErrorOr<void> finish_tab_close(PendingTabClose const&);
     ErrorOr<void> finish_window_close(PendingWindowClose const&);
     ErrorOr<void> retry_pending_clear_closed_units();
+    void prune_transient_tab_model_snapshots();
     void append_closed_tab_unit(PendingTabClose const&);
     void append_closed_window_unit(PendingWindowClose const&);
     ErrorOr<SessionWindowId> default_window();
@@ -559,6 +580,9 @@ private:
     bool m_quitting { false };
     u32 m_consecutive_unclean_exits { 0 };
     Vector<RestoredSessionWindow> m_launch_plan;
+    HashMap<SessionWindowId, String> m_transient_tab_model_snapshots;
+    bool m_building_tab_model_snapshot { false };
+    bool m_snapshot_builder_reentry_detected { false };
 
     IdAllocator m_session_id_allocator;
     IdAllocator m_tab_id_allocator;

@@ -8,6 +8,7 @@
 #include <AK/Checked.h>
 #include <AK/NumericLimits.h>
 #include <AK/QuickSort.h>
+#include <AK/ScopeGuard.h>
 #include <LibCore/Timer.h>
 #include <LibDatabase/ResultRow.h>
 #include <LibURL/InternalURLs.h>
@@ -15,6 +16,7 @@
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
 #include <LibWebView/HistoryDebug.h>
 #include <LibWebView/SessionStore.h>
+#include <LibWebView/TabModelSnapshot.h>
 
 namespace WebView {
 
@@ -27,6 +29,7 @@ static constexpr u32 SESSIONS_SCHEMA_SESSION_LIFECYCLE_VERSION = 6u;
 static constexpr u32 SESSIONS_SCHEMA_LAUNCH_RESTORE_VERSION = 7u;
 static constexpr u32 SESSIONS_SCHEMA_WINDOW_GEOMETRY_VERSION = 8u;
 static constexpr u32 SESSIONS_SCHEMA_UPGRADE_INSECURE_REQUESTS_VERSION = 9u;
+static constexpr u32 SESSIONS_SCHEMA_TAB_MODEL_SNAPSHOT_VERSION = 10u;
 
 // After this many unclean exits in a row, launch restore stops, so a session that crashes the browser doesn't restore
 // into the same crash every time.
@@ -291,6 +294,12 @@ ErrorOr<Database::MigrationOutcome> SessionStore::PersistedStorage::migrate_sche
                 ON SessionUpgradeInsecureNavigations(container_id, tuple_ordinal);
             )#"sv,
         },
+        {
+            .version = SESSIONS_SCHEMA_TAB_MODEL_SNAPSHOT_VERSION,
+            .sql = R"#(
+                ALTER TABLE Sessions ADD COLUMN tab_model_snapshot TEXT;
+            )#"sv,
+        },
     });
 
     return database.migrate("Sessions"sv, migrations, mode);
@@ -336,6 +345,9 @@ ErrorOr<SessionStore::PersistedStorage> SessionStore::PersistedStorage::create(D
     statements.delete_empty_open_sessions = TRY(database.prepare_statement("DELETE FROM Sessions WHERE kind = :open_window_kind AND NOT EXISTS (SELECT 1 FROM SessionTabs WHERE session_id = Sessions.id);"sv));
     statements.select_lifecycle = TRY(database.prepare_statement("SELECT clean_exit, consecutive_unclean_exits FROM SessionLifecycle WHERE id = 1;"sv));
     statements.write_lifecycle = TRY(database.prepare_statement("INSERT INTO SessionLifecycle (id, clean_exit, consecutive_unclean_exits) VALUES (1, :clean_exit, :consecutive_unclean_exits) ON CONFLICT (id) DO UPDATE SET clean_exit = excluded.clean_exit, consecutive_unclean_exits = excluded.consecutive_unclean_exits;"sv));
+    statements.select_snapshot_window = TRY(database.prepare_statement("SELECT kind FROM Sessions WHERE id = :id;"sv));
+    statements.update_tab_model_snapshot = TRY(database.prepare_statement("UPDATE Sessions SET tab_model_snapshot = :snapshot WHERE id = :id AND kind = :open_window_kind;"sv));
+    statements.select_tab_model_snapshot = TRY(database.prepare_statement("SELECT tab_model_snapshot IS NULL AS is_null, tab_model_snapshot FROM Sessions WHERE id = :id;"sv));
     statements.snapshot_statements = TRY(prepare_session_history_snapshot_statements(database));
 
     return PersistedStorage { database, move(statements) };
@@ -572,6 +584,19 @@ void SessionStore::TransientStorage::mark_window_metadata_clean(SessionWindowId 
     window->value.metadata_dirty = false;
 }
 
+void SessionStore::prune_transient_tab_model_snapshots()
+{
+    HashTable<SessionWindowId> retained;
+    m_transient_storage.for_each_window([&](auto window_id, auto const&) { retained.set(window_id); });
+    for (auto const& unit : m_transient_storage.closed_units())
+        retained.set(unit.session_id);
+    for (auto const& pending : m_pending_window_closes) {
+        if (!pending.discard)
+            retained.set(pending.window_id);
+    }
+    m_transient_tab_model_snapshots.remove_all_matching([&](auto window_id, auto const&) { return !retained.contains(window_id); });
+}
+
 void SessionStore::TransientStorage::set_closed_units(Vector<ClosedUnit> closed_units)
 {
     m_closed_units = move(closed_units);
@@ -738,6 +763,37 @@ ErrorOr<void> SessionStore::PersistedStorage::open_tab(OpenTabWrite const& write
             return {};
         }));
         return apply_window_metadata(write.window);
+    });
+}
+
+ErrorOr<void> SessionStore::PersistedStorage::append_tabs_with_model_snapshot(Vector<TabWrite> const& tabs, WindowMetadataWrite const& window, String const& snapshot)
+{
+    return database->transaction([&]() -> ErrorOr<void> {
+        bool found_open_window = false;
+        TRY(database->try_execute_bound_statement(statements.select_snapshot_window, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, window.id); }, [&](Database::ResultRow& row) -> ErrorOr<void> {
+            if (TRY(row.read_integer<i64>("kind"sv)) != to_underlying(UnitKind::OpenWindow))
+                return Error::from_string_literal("Session window is not open");
+            found_open_window = true;
+            return {}; }));
+        if (!found_open_window)
+            return Error::from_string_literal("Session window does not exist");
+
+        for (auto const& tab : tabs) {
+            TRY(database->try_execute_bound_statement(statements.insert_tab, [&](auto& bind) -> ErrorOr<void> {
+                TRY(bind("id"sv, tab.id));
+                TRY(bind("session_id"sv, tab.window_id));
+                TRY(bind("tab_ordinal"sv, tab.tab_ordinal));
+                TRY(bind("active_url"sv, persistable_active_url(tab.url)));
+                TRY(bind("current_used_step_index"sv, tab.current_used_step_index));
+                return {};
+            }));
+        }
+        TRY(apply_window_metadata(window));
+        return database->try_execute_bound_statement(statements.update_tab_model_snapshot, [&](auto& bind) -> ErrorOr<void> {
+            TRY(bind("snapshot"sv, snapshot));
+            TRY(bind("id"sv, window.id));
+            return bind("open_window_kind"sv, to_underlying(UnitKind::OpenWindow));
+        });
     });
 }
 
@@ -1077,6 +1133,35 @@ ErrorOr<void> SessionStore::PersistedStorage::delete_session_rows(SessionWindowI
     return database->try_execute_bound_statement(statements.delete_session, [&](auto& bind) -> ErrorOr<void> {
         return bind("id"sv, window_id);
     });
+}
+
+ErrorOr<void> SessionStore::PersistedStorage::save_tab_model_snapshot(SessionWindowId window_id, String const& snapshot)
+{
+    return database->transaction([&]() -> ErrorOr<void> {
+        bool found_open_window = false;
+        TRY(database->try_execute_bound_statement(statements.select_snapshot_window, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, window_id); }, [&](Database::ResultRow& row) -> ErrorOr<void> {
+            auto kind = TRY(row.read_integer<i64>("kind"sv));
+            if (kind != to_underlying(UnitKind::OpenWindow))
+                return Error::from_string_literal("Tab model snapshots can only be saved for open windows");
+            found_open_window = true;
+            return {}; }));
+        if (!found_open_window)
+            return Error::from_string_literal("Session window does not exist");
+        return database->try_execute_bound_statement(statements.update_tab_model_snapshot, [&](auto& bind) -> ErrorOr<void> {
+            TRY(bind("snapshot"sv, snapshot));
+            TRY(bind("id"sv, window_id));
+            return bind("open_window_kind"sv, to_underlying(UnitKind::OpenWindow));
+        });
+    });
+}
+
+ErrorOr<Optional<String>> SessionStore::PersistedStorage::load_tab_model_snapshot(SessionWindowId window_id)
+{
+    Optional<String> snapshot;
+    TRY(database->try_execute_bound_statement(statements.select_tab_model_snapshot, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, window_id); }, [&](Database::ResultRow& row) -> ErrorOr<void> {
+        snapshot = TRY(row.read_optional_text("tab_model_snapshot"sv, TabModelSnapshot::maximum_serialized_bytes));
+        return {}; }));
+    return snapshot;
 }
 
 ErrorOr<void> SessionStore::PersistedStorage::write_lifecycle(bool clean_exit, u32 consecutive_unclean_exits)
@@ -1650,8 +1735,18 @@ ErrorOr<void> SessionStore::drain_window_metadata()
     return {};
 }
 
+bool SessionStore::reject_mutation_during_snapshot_builder()
+{
+    if (!m_building_tab_model_snapshot)
+        return false;
+    m_snapshot_builder_reentry_detected = true;
+    return true;
+}
+
 ErrorOr<SessionWindowId> SessionStore::window_opened()
 {
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
     auto window_id = TRY(m_session_id_allocator.allocate());
     if (m_persisted_storage.has_value()) {
         TRY(m_persisted_storage->insert_open_window(window_id));
@@ -1668,12 +1763,15 @@ ErrorOr<SessionWindowId> SessionStore::window_opened()
 
 void SessionStore::window_detached(SessionWindowId window_id)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     auto const* window = m_transient_storage.find_window(window_id);
     if (!window || !window->tabs.is_empty())
         return;
 
     if (!m_persisted_storage.has_value()) {
         m_transient_storage.remove_window(window_id);
+        prune_transient_tab_model_snapshots();
         return;
     }
 
@@ -1698,6 +1796,7 @@ void SessionStore::window_detached(SessionWindowId window_id)
     }
 
     m_transient_storage.remove_window(window_id);
+    prune_transient_tab_model_snapshots();
 }
 
 ErrorOr<SessionWindowId> SessionStore::default_window()
@@ -1709,11 +1808,15 @@ ErrorOr<SessionWindowId> SessionStore::default_window()
 
 void SessionStore::window_geometry_changed(SessionWindowId window_id, SessionWindowGeometry geometry)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     m_transient_storage.set_geometry(window_id, geometry);
 }
 
 void SessionStore::window_activated(SessionWindowId window_id)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     if (!m_transient_storage.find_window(window_id))
         return;
     auto activation_sequence = m_activation_sequence_allocator.allocate();
@@ -1724,6 +1827,8 @@ void SessionStore::window_activated(SessionWindowId window_id)
 
 ErrorOr<SessionTabId> SessionStore::tab_opened(TabOpened opened)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
     // A crash before the tab's first flush must not leave an unparseable URL that
     // startup recovery would treat as row corruption.
     if (opened.initial_url.scheme().is_empty())
@@ -1776,6 +1881,8 @@ ErrorOr<SessionTabId> SessionStore::tab_opened(TabOpened opened)
 
 void SessionStore::update_tab_state(TabStateUpdate update)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     auto const* tab = m_transient_storage.find_tab(update.tab_id);
     if (!tab)
         return;
@@ -1788,18 +1895,291 @@ void SessionStore::update_tab_state(TabStateUpdate update)
     m_transient_storage.set_tab_state(update.tab_id, move(update.history), move(update.url), m_persisted_storage.has_value());
 }
 
+ErrorOr<void> SessionStore::commit_tab_state(TabStateUpdate update)
+{
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
+    auto const* tab = m_transient_storage.find_tab(update.tab_id);
+    if (!tab)
+        return Error::from_string_literal("Cannot commit state for an unknown or closed session tab");
+    auto const* window = m_transient_storage.find_window(tab->window_id);
+    if (!window || !window->tabs.contains_slow(update.tab_id))
+        return Error::from_string_literal("Cannot commit state for a tab outside an open session window");
+    if (update.history.has_value())
+        TRY(validate_snapshot_is_restorable(update.history->entries, update.history->used_steps, update.history->current_used_step_index));
+
+    // Install the latest captured state first. If draining topology or the tab write fails, retain it dirty for retry.
+    m_transient_storage.set_tab_state(update.tab_id, move(update.history), move(update.url), m_persisted_storage.has_value());
+    TRY(drain_window_metadata());
+    if (!m_persisted_storage.has_value())
+        return {};
+
+    auto const* latest_tab = m_transient_storage.find_tab(update.tab_id);
+    VERIFY(latest_tab);
+    return flush_tab(update.tab_id, *latest_tab);
+}
+
 void SessionStore::active_tab_changed(SessionTabId tab_id)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     m_transient_storage.set_active_tab(tab_id);
+}
+
+ErrorOr<void> SessionStore::save_tab_model_snapshot(SessionWindowId window_id, StringView serialized_snapshot)
+{
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
+    auto snapshot = TRY(TabModelSnapshot::decode(serialized_snapshot));
+    if (snapshot.window_id != window_id)
+        return Error::from_string_literal("Tab model snapshot belongs to another window");
+    auto const* window = m_transient_storage.find_window(window_id);
+    if (!window)
+        return Error::from_string_literal("Session window is not open");
+
+    HashTable<SessionTabId> expected_tabs;
+    for (auto tab_id : window->tabs)
+        expected_tabs.set(tab_id);
+    if (expected_tabs.size() != window->tabs.size() || snapshot.tabs.size() != window->tabs.size())
+        return Error::from_string_literal("Tab model snapshot does not match the window's tab membership");
+    for (auto const& row : snapshot.tabs) {
+        if (!expected_tabs.remove(row.record.id))
+            return Error::from_string_literal("Tab model snapshot does not match the window's tab membership");
+    }
+    if (!expected_tabs.is_empty())
+        return Error::from_string_literal("Tab model snapshot does not match the window's tab membership");
+
+    TRY(drain_window_metadata());
+    auto snapshot_text = TRY(String::from_utf8(serialized_snapshot));
+    if (m_persisted_storage.has_value())
+        TRY(m_persisted_storage->save_tab_model_snapshot(window_id, snapshot_text));
+    else
+        m_transient_tab_model_snapshots.set(window_id, move(snapshot_text));
+    return {};
+}
+
+ErrorOr<Optional<String>> SessionStore::load_tab_model_snapshot(SessionWindowId window_id)
+{
+    Optional<String> snapshot;
+    if (m_persisted_storage.has_value()) {
+        snapshot = TRY(m_persisted_storage->load_tab_model_snapshot(window_id));
+    } else {
+        auto it = m_transient_tab_model_snapshots.find(window_id);
+        if (it != m_transient_tab_model_snapshots.end())
+            snapshot = it->value;
+    }
+    if (!snapshot.has_value())
+        return Optional<String> {};
+    auto decoded = TRY(TabModelSnapshot::decode(snapshot->bytes_as_string_view()));
+    if (decoded.window_id != window_id)
+        return Error::from_string_literal("Stored tab model snapshot belongs to another window");
+    return snapshot;
+}
+
+static ErrorOr<Vector<SessionTabId>> flattened_snapshot_tab_order(TabModelSnapshot const& snapshot)
+{
+    auto model = TRY(snapshot.restore());
+    Vector<ModelItemId> pending;
+    auto roots = model.children(snapshot.window_id);
+    for (size_t i = roots.size(); i > 0; --i)
+        pending.append(roots[i - 1]);
+
+    Vector<SessionTabId> ordered_tabs;
+    while (!pending.is_empty()) {
+        auto item = pending.take_last();
+        if (item.kind == ModelItemId::Kind::Tab) {
+            ordered_tabs.append(item.value);
+            continue;
+        }
+        auto children = model.children(snapshot.window_id, StackId { item.value });
+        for (size_t i = children.size(); i > 0; --i)
+            pending.append(children[i - 1]);
+    }
+    return ordered_tabs;
+}
+
+ErrorOr<Vector<SessionTabId>> SessionStore::append_tabs_with_model_snapshot(SessionWindowId window_id, Vector<URL::URL> initial_urls, TabModelSnapshotBuilder snapshot_builder)
+{
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
+    if (!snapshot_builder || window_id <= 0)
+        return Error::from_string_literal("Invalid tab batch request");
+
+    TRY(drain_window_metadata());
+    auto const* current_window = m_transient_storage.find_window(window_id);
+    if (!current_window)
+        return Error::from_string_literal("Session window is not open");
+    if (current_window->tabs.size() > TabModelSnapshot::maximum_nodes || initial_urls.size() > TabModelSnapshot::maximum_nodes - current_window->tabs.size())
+        return Error::from_string_literal("Tab batch exceeds the snapshot node limit");
+
+    auto window_snapshot = *current_window;
+    if (window_snapshot.active_tab != 0 && !window_snapshot.tabs.contains_slow(window_snapshot.active_tab))
+        return Error::from_string_literal("Session window has an invalid active tab");
+
+    HashMap<SessionTabId, bool> existing_pins;
+    for (auto tab_id : window_snapshot.tabs) {
+        auto const* tab = m_transient_storage.find_tab(tab_id);
+        if (!tab || tab->window_id != window_id)
+            return Error::from_string_literal("Session window contains an invalid tab membership");
+        existing_pins.set(tab_id, tab->pinned);
+    }
+
+    Optional<TabModelSnapshot> previous_snapshot;
+    if (auto stored_snapshot = TRY(load_tab_model_snapshot(window_id)); stored_snapshot.has_value()) {
+        previous_snapshot = TRY(TabModelSnapshot::decode(stored_snapshot->bytes_as_string_view()));
+        if (previous_snapshot->window_id != window_id || previous_snapshot->tabs.size() != window_snapshot.tabs.size())
+            return Error::from_string_literal("Stored tab topology is stale; synchronize it before appending tabs");
+
+        HashTable<SessionTabId> previous_ids;
+        for (auto const& row : previous_snapshot->tabs)
+            previous_ids.set(row.record.id);
+        if (previous_ids.size() != window_snapshot.tabs.size())
+            return Error::from_string_literal("Stored tab topology is stale; synchronize it before appending tabs");
+        for (auto tab_id : window_snapshot.tabs) {
+            if (!previous_ids.remove(tab_id))
+                return Error::from_string_literal("Stored tab topology is stale; synchronize it before appending tabs");
+        }
+        if (!previous_ids.is_empty() || TRY(flattened_snapshot_tab_order(previous_snapshot.value())) != window_snapshot.tabs)
+            return Error::from_string_literal("Stored tab topology order is stale; synchronize it before appending tabs");
+    }
+
+    Vector<URL::URL> parsed_urls;
+    parsed_urls.ensure_capacity(initial_urls.size());
+    size_t total_url_bytes = 0;
+    for (auto const& url : initial_urls) {
+        auto const& serialized = url.serialize();
+        if (serialized.is_empty() || serialized.byte_count() > MAX_ACTIVE_URL_BYTES || serialized.byte_count() > TabModelSnapshot::maximum_serialized_bytes - total_url_bytes)
+            return Error::from_string_literal("Tab batch contains an invalid or oversized URL");
+        auto parsed = URL::Parser::basic_parse(serialized.bytes_as_string_view());
+        if (!parsed.has_value() || parsed->serialize() != serialized)
+            return Error::from_string_literal("Tab batch contains an invalid or noncanonical URL");
+        auto scheme = parsed->scheme();
+        if (scheme != "http"sv && scheme != "https"sv && scheme != "file"sv && serialized != "about:blank"sv)
+            return Error::from_string_literal("Tab batch contains a disallowed URL scheme");
+        total_url_bytes += serialized.byte_count();
+        parsed_urls.append(parsed.release_value());
+    }
+
+    Vector<SessionTabId> new_ids;
+    new_ids.ensure_capacity(parsed_urls.size());
+    for (size_t i = 0; i < parsed_urls.size(); ++i)
+        new_ids.append(TRY(m_tab_id_allocator.allocate()));
+
+    m_building_tab_model_snapshot = true;
+    m_snapshot_builder_reentry_detected = false;
+    auto builder_guard = ScopeGuard([&] {
+        m_building_tab_model_snapshot = false;
+        m_snapshot_builder_reentry_detected = false;
+    });
+    auto builder_result = snapshot_builder(new_ids.span());
+    if (builder_result.is_error())
+        return builder_result.release_error();
+    if (m_snapshot_builder_reentry_detected)
+        return Error::from_string_literal("Tab model snapshot builder attempted to mutate SessionStore");
+    auto serialized_snapshot = builder_result.release_value();
+
+    auto proposed_snapshot = TRY(TabModelSnapshot::decode(serialized_snapshot.bytes_as_string_view()));
+    if (proposed_snapshot.window_id != window_id || proposed_snapshot.tabs.size() + proposed_snapshot.stacks.size() > TabModelSnapshot::maximum_nodes)
+        return Error::from_string_literal("Tab model snapshot does not match the requested batch window or limits");
+    auto canonical_snapshot = TRY(proposed_snapshot.encode());
+
+    HashTable<SessionTabId> expected_ids;
+    for (auto tab_id : window_snapshot.tabs)
+        expected_ids.set(tab_id);
+    for (auto tab_id : new_ids)
+        expected_ids.set(tab_id);
+    if (expected_ids.size() != window_snapshot.tabs.size() + new_ids.size() || proposed_snapshot.tabs.size() != expected_ids.size())
+        return Error::from_string_literal("Tab model snapshot membership does not match the batch");
+
+    HashMap<SessionTabId, size_t> proposed_record_indexes;
+    for (size_t i = 0; i < proposed_snapshot.tabs.size(); ++i) {
+        auto const& row = proposed_snapshot.tabs[i];
+        if (!expected_ids.remove(row.record.id))
+            return Error::from_string_literal("Tab model snapshot membership does not match the batch");
+        proposed_record_indexes.set(row.record.id, i);
+    }
+    if (!expected_ids.is_empty())
+        return Error::from_string_literal("Tab model snapshot membership does not match the batch");
+
+    for (auto tab_id : window_snapshot.tabs) {
+        auto record_index = proposed_record_indexes.find(tab_id);
+        if (record_index == proposed_record_indexes.end() || proposed_snapshot.tabs[record_index->value].record.pinned != existing_pins.get(tab_id).value_or(false))
+            return Error::from_string_literal("Tab model snapshot changed an existing tab's pin state");
+    }
+    for (size_t i = 0; i < new_ids.size(); ++i) {
+        auto record_index = proposed_record_indexes.find(new_ids[i]);
+        if (record_index == proposed_record_indexes.end())
+            return Error::from_string_literal("New tab snapshot record is missing");
+        auto const& record = proposed_snapshot.tabs[record_index->value].record;
+        if (record.url != parsed_urls[i] || record.lifecycle != TabLifecycle::Dormant || record.pinned || record.keep_awake || record.generation != 0)
+            return Error::from_string_literal("New tab snapshot records must match their safe dormant initial state");
+    }
+
+    Optional<SessionTabId> expected_active;
+    if (window_snapshot.active_tab != 0)
+        expected_active = window_snapshot.active_tab;
+    Optional<SessionTabId> expected_selected = previous_snapshot.has_value() ? previous_snapshot->selected_tab : expected_active;
+    if (proposed_snapshot.active_tab != expected_active || proposed_snapshot.selected_tab != expected_selected)
+        return Error::from_string_literal("Tab model snapshot changed the existing selected or active tab");
+
+    Vector<SessionTabId> expected_order = window_snapshot.tabs;
+    for (auto tab_id : new_ids)
+        expected_order.append(tab_id);
+    if (TRY(flattened_snapshot_tab_order(proposed_snapshot)) != expected_order)
+        return Error::from_string_literal("Tab model snapshot changed the existing order or batch append order");
+
+    // The reentrancy guard blocks all SessionStore mutation entry points during the callback. Verify the captured
+    // membership and active state again before committing, so future mutator additions fail closed.
+    current_window = m_transient_storage.find_window(window_id);
+    if (!current_window || current_window->tabs != window_snapshot.tabs || current_window->active_tab != window_snapshot.active_tab)
+        return Error::from_string_literal("Session window changed while building the tab snapshot");
+    for (auto tab_id : window_snapshot.tabs) {
+        auto const* tab = m_transient_storage.find_tab(tab_id);
+        if (!tab || tab->pinned != existing_pins.get(tab_id).value_or(false))
+            return Error::from_string_literal("Session tab state changed while building the tab snapshot");
+    }
+
+    auto metadata = window_metadata_write(window_id, window_snapshot);
+    auto first_new_ordinal = metadata.tabs_in_order.size();
+    Vector<TabWrite> tab_writes;
+    tab_writes.ensure_capacity(new_ids.size());
+    for (size_t i = 0; i < new_ids.size(); ++i) {
+        metadata.tabs_in_order.append(new_ids[i]);
+        tab_writes.append({
+            .id = new_ids[i],
+            .window_id = window_id,
+            .tab_ordinal = index_as_i64(first_new_ordinal + i),
+            .url = parsed_urls[i],
+            .current_used_step_index = 0,
+            .snapshot_disposition = SnapshotDisposition::Preserve,
+            .snapshot = nullptr,
+            .pinned = false,
+        });
+    }
+
+    if (m_persisted_storage.has_value())
+        TRY(m_persisted_storage->append_tabs_with_model_snapshot(tab_writes, metadata, canonical_snapshot));
+
+    for (size_t i = 0; i < new_ids.size(); ++i) {
+        auto inserted = m_transient_storage.open_tab(window_id, new_ids[i], OpenTab { .window_id = window_id, .url = parsed_urls[i], .current_used_step_index = 0, .history = {}, .dirty = false, .pinned = false });
+        VERIFY(inserted.has_value());
+    }
+    if (!m_persisted_storage.has_value())
+        m_transient_tab_model_snapshots.set(window_id, move(canonical_snapshot));
+    return new_ids;
 }
 
 void SessionStore::tab_order_changed(TabOrderChanged changed)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     m_transient_storage.set_tab_order(changed.window_id, changed.ordered_tabs);
 }
 
 ErrorOr<void> SessionStore::tab_pinned_changed(SessionTabId tab_id, bool pinned)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
     if (!m_transient_storage.set_tab_pinned(tab_id, pinned))
         return {};
     return drain_window_metadata();
@@ -1807,6 +2187,8 @@ ErrorOr<void> SessionStore::tab_pinned_changed(SessionTabId tab_id, bool pinned)
 
 void SessionStore::tab_moved(TabMoved moved)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     auto ordinal = index_as_size(moved.ordinal);
     if (!ordinal.has_value())
         return;
@@ -1917,6 +2299,7 @@ ErrorOr<void> SessionStore::finish_tab_close(PendingTabClose const& pending)
     }
     append_closed_tab_unit(pending);
     m_transient_storage.prune_closed_units(UnitKind::ClosedTab, max_closed_units(UnitKind::ClosedTab));
+    prune_transient_tab_model_snapshots();
     return {};
 }
 
@@ -1954,11 +2337,14 @@ ErrorOr<void> SessionStore::finish_window_close(PendingWindowClose const& pendin
     }
     append_closed_window_unit(pending);
     m_transient_storage.prune_closed_units(UnitKind::ClosedWindow, max_closed_units(UnitKind::ClosedWindow));
+    prune_transient_tab_model_snapshots();
     return {};
 }
 
 ErrorOr<void> SessionStore::tab_closed(TabClosed closed)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
     auto const* tab = m_transient_storage.find_tab(closed.tab_id);
     if (!tab)
         return {};
@@ -2059,6 +2445,8 @@ ErrorOr<void> SessionStore::tab_closed(TabClosed closed)
 
 void SessionStore::tab_detached(SessionTabId tab_id)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     auto const* tab = m_transient_storage.find_tab(tab_id);
     if (!tab)
         return;
@@ -2091,6 +2479,8 @@ void SessionStore::tab_detached(SessionTabId tab_id)
 
 ErrorOr<void> SessionStore::window_closing(WindowClosing closing)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
     auto const* window = m_transient_storage.find_window(closing.window_id);
     if (!window)
         return {};
@@ -2105,6 +2495,7 @@ ErrorOr<void> SessionStore::window_closing(WindowClosing closing)
                 m_retired_window_metadata.append(window_metadata_write(closing.window_id, *window));
         }
         m_transient_storage.remove_window(closing.window_id);
+        prune_transient_tab_model_snapshots();
         return {};
     }
 
@@ -2145,6 +2536,7 @@ ErrorOr<void> SessionStore::window_closing(WindowClosing closing)
             m_pending_window_closes.append(move(close));
         }
         m_transient_storage.remove_window(closing.window_id);
+        prune_transient_tab_model_snapshots();
         if (history_debug_enabled())
             dbgln("[History] Window closed without undo: {}", close_sequence.error());
         return result;
@@ -2189,22 +2581,29 @@ ErrorOr<void> SessionStore::window_closing(WindowClosing closing)
         m_pending_window_closes.append(move(close));
     }
     m_transient_storage.remove_window(closing.window_id);
+    prune_transient_tab_model_snapshots();
     return result;
 }
 
 void SessionStore::application_quitting()
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     m_quitting = true;
     flush_dirty_state();
 }
 
 void SessionStore::application_quit_aborted()
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     m_quitting = false;
 }
 
 void SessionStore::mark_clean_exit()
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     m_consecutive_unclean_exits = 0;
     if (!m_persisted_storage.has_value())
         return;
@@ -2219,6 +2618,8 @@ bool SessionStore::has_closed_units() const
 
 Vector<RestoredSessionWindow> SessionStore::take_launch_plan()
 {
+    if (reject_mutation_during_snapshot_builder())
+        return {};
     return move(m_launch_plan);
 }
 
@@ -2241,6 +2642,8 @@ Optional<SessionHistorySnapshot> SessionStore::load_tab_history(SessionTabId tab
 
 ErrorOr<Optional<ClosedSessionUnit>> SessionStore::take_most_recently_closed()
 {
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
     auto const& closed_units = m_transient_storage.closed_units();
     if (closed_units.is_empty())
         return Optional<ClosedSessionUnit> {};
@@ -2270,6 +2673,8 @@ Vector<RecentlyClosedSessionUnit> SessionStore::recently_closed_units(size_t lim
 
 ErrorOr<Optional<ClosedSessionUnit>> SessionStore::take_closed_unit(SessionWindowId unit_id)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
     auto unit = m_transient_storage.closed_units().first_matching([&](auto const& unit) { return unit.session_id == unit_id; });
     if (!unit.has_value())
         return Optional<ClosedSessionUnit> {};
@@ -2293,6 +2698,8 @@ ErrorOr<Optional<ClosedSessionUnit>> SessionStore::take_closed_unit(SessionWindo
             result.tabs.append({ .active_url = move(tab.active_url), .history = move(tab.history), .pinned = tab.pinned });
     }
 
+    m_transient_tab_model_snapshots.remove(unit_id);
+
     if (result.tabs.is_empty())
         return Optional<ClosedSessionUnit> {};
     result.active_tab_index = min(result.active_tab_index, index_as_i64(result.tabs.size() - 1));
@@ -2309,11 +2716,14 @@ Optional<SessionStore::TabStateUpdate> SessionStore::cached_tab_state_for_testin
 
 ErrorOr<void> SessionStore::remove_entries_accessed_since(UnixDateTime since)
 {
+    if (reject_mutation_during_snapshot_builder())
+        return Error::from_string_literal("SessionStore cannot be mutated from a tab model snapshot builder");
     auto closed_units = m_transient_storage.remove_closed_units_since(since);
 
     if (!m_persisted_storage.has_value()) {
         m_pending_tab_closes.remove_all_matching([&](auto const& pending) { return pending.closed_at >= since; });
         m_pending_window_closes.remove_all_matching([&](auto const& pending) { return pending.closed_at >= since; });
+        prune_transient_tab_model_snapshots();
         return {};
     }
 
@@ -2371,6 +2781,8 @@ ErrorOr<void> SessionStore::retry_pending_clear_closed_units()
 
 void SessionStore::flush_dirty_state()
 {
+    if (reject_mutation_during_snapshot_builder())
+        return;
     if (!m_persisted_storage.has_value())
         return;
 
