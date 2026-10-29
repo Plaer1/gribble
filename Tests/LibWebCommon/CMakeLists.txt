@@ -1,4 +1,5 @@
 set(TEST_SOURCES
+    TestDocumentScriptDescriptors.cpp
     TestCSSPixels.cpp
     TestGamepadSharedState.cpp
     TestGamepadStateBuffer.cpp

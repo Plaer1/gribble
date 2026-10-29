@@ -1,5 +1,6 @@
 set(SOURCES
     Interaction/GestureConfiguration.cpp
+    Customization/DocumentScriptDescriptors.cpp
     Customization/URLMatcher.cpp
     Customization/UserCSSMetadata.cpp
     Customization/UserCSSSections.cpp
