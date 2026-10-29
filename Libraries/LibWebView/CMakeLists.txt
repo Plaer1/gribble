@@ -61,6 +61,7 @@ set(SOURCES
     ProcessSnapshot.cpp
     TabPerformanceStats.cpp
     TabModel.cpp
+    TabHostRegistry.cpp
     TabHibernationPolicy.cpp
     TabModelSnapshot.cpp
     TabPerformanceMonitor.cpp

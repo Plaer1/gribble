@@ -177,6 +177,7 @@ set(TEST_SOURCES
     TestStorageJar.cpp
     TestTabPerformanceStats.cpp
     TestTabModel.cpp
+    TestTabHostRegistry.cpp
     TestTabHibernationPolicy.cpp
     TestTabModelSnapshot.cpp
     TestUserscriptMetadata.cpp
