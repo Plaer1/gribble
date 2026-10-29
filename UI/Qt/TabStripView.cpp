@@ -1,0 +1,937 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <UI/Qt/TabStripView.h>
+
+#include <AK/NumericLimits.h>
+#include <LibWebView/TabModel.h>
+
+#include <QAccessible>
+#include <QAccessibleWidget>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPaintEvent>
+#include <QPainter>
+#include <QResizeEvent>
+#include <QScrollBar>
+#include <QWheelEvent>
+
+namespace Ladybird {
+
+class TabStripItemAccessible final : public QAccessibleInterface
+    , public QAccessibleActionInterface {
+public:
+    TabStripItemAccessible(TabStripView& view, WebView::ModelItemId item)
+        : m_view(view)
+        , m_item(item)
+        , m_accessible_object(new QObject)
+    {
+        QAccessible::registerAccessibleInterface(this);
+    }
+
+    virtual ~TabStripItemAccessible() override
+    {
+        delete m_accessible_object;
+    }
+
+    WebView::ModelItemId item_id() const { return m_item; }
+    bool belongs_to(TabStripView const& view) const { return &m_view == &view; }
+
+    bool isValid() const override { return m_view.index_of(m_item).has_value(); }
+    QObject* object() const override { return m_accessible_object; }
+    QWindow* window() const override
+    {
+        auto* parent_interface = QAccessible::queryAccessibleInterface(&m_view);
+        return parent_interface ? parent_interface->window() : nullptr;
+    }
+    QAccessibleInterface* childAt(int x, int y) const override
+    {
+        auto item = m_view.accessible_item_at_global_position({ x, y });
+        auto index = m_view.index_of(m_item);
+        if (!item.has_value() || !index.has_value())
+            return nullptr;
+        auto child_index = m_view.index_of(item.value());
+        if (!child_index.has_value() || m_view.m_projection[child_index.value()].parent_projection_index != index)
+            return nullptr;
+        return m_view.accessible_item(item.value());
+    }
+
+    QAccessibleInterface* parent() const override
+    {
+        auto index = m_view.index_of(m_item);
+        if (index.has_value()) {
+            auto parent_index = m_view.m_projection[index.value()].parent_projection_index;
+            if (parent_index.has_value())
+                return m_view.accessible_item(m_view.m_projection[parent_index.value()].id);
+        }
+        return QAccessible::queryAccessibleInterface(&m_view);
+    }
+
+    QAccessibleInterface* child(int child_index) const override
+    {
+        auto index = m_view.index_of(m_item);
+        if (!index.has_value() || child_index < 0)
+            return nullptr;
+        auto const& children = m_view.m_projection[index.value()].child_projection_indexes;
+        if (static_cast<size_t>(child_index) >= children.size())
+            return nullptr;
+        return m_view.accessible_item(m_view.m_projection[children[static_cast<size_t>(child_index)]].id);
+    }
+
+    QAccessibleInterface* focusChild() const override
+    {
+        auto index = m_view.index_of(m_item);
+        if (!index.has_value() || !m_view.m_focus_id.has_value())
+            return nullptr;
+        auto focused_index = m_view.index_of(m_view.m_focus_id.value());
+        if (!focused_index.has_value() || m_view.m_projection[focused_index.value()].parent_projection_index != index)
+            return nullptr;
+        return m_view.accessible_item(m_view.m_focus_id.value());
+    }
+    int childCount() const override
+    {
+        auto index = m_view.index_of(m_item);
+        return index.has_value() ? static_cast<int>(m_view.m_projection[index.value()].child_projection_indexes.size()) : 0;
+    }
+
+    int indexOfChild(QAccessibleInterface const* child_interface) const override
+    {
+        auto* child_item = dynamic_cast<TabStripItemAccessible const*>(child_interface);
+        auto index = m_view.index_of(m_item);
+        if (!index.has_value() || !child_item || !child_item->belongs_to(m_view))
+            return -1;
+        auto child_index = m_view.index_of(child_item->item_id());
+        if (!child_index.has_value())
+            return -1;
+        auto const& children = m_view.m_projection[index.value()].child_projection_indexes;
+        auto found = children.find_first_index(child_index.value());
+        return found.has_value() ? static_cast<int>(found.value()) : -1;
+    }
+    void setText(QAccessible::Text, QString const&) override { }
+
+    QString text(QAccessible::Text text_type) const override
+    {
+        if (text_type != QAccessible::Name || !isValid())
+            return {};
+        if (m_item.kind == WebView::ModelItemId::Kind::Stack) {
+            auto* stack = m_view.m_model.stack({ m_item.value });
+            if (!stack)
+                return {};
+            if (!stack->name.is_empty())
+                return qstring_from_string(stack->name);
+            return QStringLiteral("Tab stack");
+        }
+        auto* tab = m_view.m_model.tab(m_item.value);
+        if (!tab)
+            return {};
+        if (!tab->title.is_empty())
+            return qstring_from_string(tab->title);
+        auto url = tab->url.serialize();
+        return qstring_from_string(url);
+    }
+
+    QRect rect() const override
+    {
+        auto index = m_view.index_of(m_item);
+        if (!index.has_value())
+            return {};
+        auto local_rect = m_view.item_rect(index.value());
+        return { m_view.viewport()->mapToGlobal(local_rect.topLeft()), local_rect.size() };
+    }
+
+    QAccessible::Role role() const override
+    {
+        if (m_view.m_axis == TabStripView::Axis::Horizontal && m_item.kind == WebView::ModelItemId::Kind::Tab)
+            return QAccessible::PageTab;
+        return QAccessible::TreeItem;
+    }
+
+    QAccessible::State state() const override
+    {
+        QAccessible::State state;
+        state.disabled = !m_view.isEnabled();
+        state.invisible = !m_view.isVisible();
+        state.focusable = true;
+        state.selectable = true;
+        state.selected = m_view.m_selected == m_item;
+        state.focused = m_view.hasFocus() && m_view.m_focus_id == m_item;
+        auto index = m_view.index_of(m_item);
+        state.offscreen = !index.has_value();
+        if (index.has_value()) {
+            auto row = m_view.item_rect(index.value());
+            state.offscreen = !row.intersects(m_view.viewport()->rect());
+        }
+        if (m_item.kind == WebView::ModelItemId::Kind::Stack) {
+            auto* stack = m_view.m_model.stack({ m_item.value });
+            if (stack) {
+                state.expandable = true;
+                state.collapsed = stack->collapsed || (m_view.m_axis == TabStripView::Axis::Vertical && !m_view.m_expand_nested);
+                state.expanded = !state.collapsed;
+            }
+        }
+        return state;
+    }
+
+    void* interface_cast(QAccessible::InterfaceType type) override
+    {
+        if (type == QAccessible::ActionInterface)
+            return static_cast<QAccessibleActionInterface*>(this);
+        return nullptr;
+    }
+
+    QStringList actionNames() const override
+    {
+        if (m_item.kind == WebView::ModelItemId::Kind::Stack)
+            return { QAccessibleActionInterface::toggleAction(), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
+        return { QAccessibleActionInterface::pressAction(), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
+    }
+
+    void doAction(QString const& action_name) override
+    {
+        if (!isValid())
+            return;
+        if (action_name == QAccessibleActionInterface::setFocusAction()) {
+            m_view.setFocus(Qt::OtherFocusReason);
+            m_view.set_selected(m_item);
+        } else if (action_name == QAccessibleActionInterface::showOnScreenAction()) {
+            m_view.ensure_visible(m_item);
+            QAccessibleEvent event(this, QAccessible::LocationChanged);
+            QAccessible::updateAccessibility(&event);
+        } else if (action_name == QAccessibleActionInterface::pressAction() && m_item.kind == WebView::ModelItemId::Kind::Tab) {
+            if (m_view.m_on_activate)
+                m_view.m_on_activate(m_item);
+        } else if (action_name == QAccessibleActionInterface::toggleAction() && m_item.kind == WebView::ModelItemId::Kind::Stack) {
+            if (m_view.m_on_stack_toggle_requested)
+                m_view.m_on_stack_toggle_requested(m_item);
+        }
+    }
+
+    QStringList keyBindingsForAction(QString const&) const override { return {}; }
+
+private:
+    static QString qstring_from_string(String const& string)
+    {
+        auto bytes = string.bytes_as_string_view();
+        return QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length()));
+    }
+
+    TabStripView& m_view;
+    WebView::ModelItemId m_item;
+    QObject* m_accessible_object { nullptr };
+};
+
+class TabStripViewAccessible final : public QAccessibleWidget {
+public:
+    explicit TabStripViewAccessible(TabStripView* view)
+        : QAccessibleWidget(view, view->m_axis == TabStripView::Axis::Vertical ? QAccessible::Tree : QAccessible::PageTabList)
+    {
+    }
+
+    int childCount() const override
+    {
+        auto* view = static_cast<TabStripView*>(widget());
+        return view ? static_cast<int>(view->m_root_projection_indexes.size()) : 0;
+    }
+
+    QAccessibleInterface* child(int index) const override
+    {
+        auto* view = static_cast<TabStripView*>(widget());
+        if (!view || index < 0 || static_cast<size_t>(index) >= view->m_root_projection_indexes.size())
+            return nullptr;
+        auto projection_index = view->m_root_projection_indexes[static_cast<size_t>(index)];
+        return view->accessible_item(view->m_projection[projection_index].id);
+    }
+
+    QAccessibleInterface* childAt(int x, int y) const override
+    {
+        auto* view = static_cast<TabStripView*>(widget());
+        if (!view)
+            return nullptr;
+        auto item = view->accessible_item_at_global_position({ x, y });
+        return item.has_value() ? view->accessible_item(item.value()) : nullptr;
+    }
+
+    int indexOfChild(QAccessibleInterface const* child_interface) const override
+    {
+        auto* view = static_cast<TabStripView*>(widget());
+        auto* item = dynamic_cast<TabStripItemAccessible const*>(child_interface);
+        if (!view || !item || !item->belongs_to(*view))
+            return -1;
+        auto index = view->index_of(item->item_id());
+        if (!index.has_value() || view->m_projection[index.value()].parent_projection_index.has_value())
+            return -1;
+        auto root_index = view->m_root_projection_indexes.find_first_index(index.value());
+        return root_index.has_value() ? static_cast<int>(root_index.value()) : -1;
+    }
+
+    QAccessibleInterface* focusChild() const override
+    {
+        auto* view = static_cast<TabStripView*>(widget());
+        if (!view || !view->m_focus_id.has_value())
+            return nullptr;
+        auto index = view->index_of(view->m_focus_id.value());
+        if (!index.has_value())
+            return nullptr;
+        while (view->m_projection[index.value()].parent_projection_index.has_value())
+            index = view->m_projection[index.value()].parent_projection_index;
+        return view->accessible_item(view->m_projection[index.value()].id);
+    }
+
+    QAccessible::Role role() const override
+    {
+        auto* view = static_cast<TabStripView*>(widget());
+        return view && view->m_axis == TabStripView::Axis::Vertical ? QAccessible::Tree : QAccessible::PageTabList;
+    }
+};
+
+static QAccessibleInterface* tab_strip_accessibility_factory(QString const&, QObject* object)
+{
+    if (auto* view = dynamic_cast<TabStripView*>(object))
+        return new TabStripViewAccessible(view);
+    return nullptr;
+}
+
+static void install_tab_strip_accessibility_factory()
+{
+    static bool installed = false;
+    if (!installed) {
+        QAccessible::installFactory(tab_strip_accessibility_factory);
+        installed = true;
+    }
+}
+
+static constexpr int HORIZONTAL_ITEM_WIDTH = 184;
+static constexpr int VERTICAL_ITEM_HEIGHT = 32;
+static constexpr size_t PAINT_OVERSCAN_ITEMS = 2;
+static constexpr size_t MAX_TREE_DEPTH = 64;
+
+static u64 accessible_key(WebView::ModelItemId item)
+{
+    return (static_cast<u64>(item.value) << 1) | static_cast<u64>(item.kind == WebView::ModelItemId::Kind::Stack);
+}
+
+TabStripView::TabStripView(WebView::TabModel const& model, WebView::SessionWindowId window_id, QWidget* parent)
+    : QAbstractScrollArea(parent)
+    , m_model(model)
+    , m_window_id(window_id)
+{
+    install_tab_strip_accessibility_factory();
+    setFocusPolicy(Qt::StrongFocus);
+    setMouseTracking(true);
+    viewport()->setMouseTracking(true);
+    setFrameShape(QFrame::NoFrame);
+    rebuild_projection();
+}
+
+TabStripView::~TabStripView()
+{
+    invalidate_all_accessible_items();
+}
+
+void TabStripView::set_projection(Axis axis, Optional<WebView::StackId> root, bool expand_nested)
+{
+    if (m_axis == axis && m_root_stack == root && m_expand_nested == expand_nested)
+        return;
+    auto old_selection = m_selected;
+    auto old_focus = m_focus_id;
+    m_axis = axis;
+    m_root_stack = root;
+    m_expand_nested = expand_nested;
+    rebuild_projection();
+    notify_accessible_structure_changed();
+    if (old_selection != m_selected || old_focus != m_focus_id)
+        notify_accessible_selection_changed();
+}
+
+void TabStripView::refresh(WebView::TabModelDelta const& delta)
+{
+    auto old_selection = m_selected;
+    auto old_focus = m_focus_id;
+    bool has_structural_change = !delta.inserted.is_empty() || !delta.removed.is_empty() || !delta.moved.is_empty();
+    Vector<WebView::ModelItemId> expanded_or_collapsed;
+    if (has_structural_change) {
+        rebuild_projection();
+        notify_accessible_structure_changed();
+        if (old_selection != m_selected || old_focus != m_focus_id)
+            notify_accessible_selection_changed();
+        return;
+    }
+
+    for (auto item : delta.updated) {
+        if (m_root_stack.has_value() && item.kind == WebView::ModelItemId::Kind::Stack && item.value == m_root_stack->value) {
+            auto* root = m_model.stack(m_root_stack.value());
+            if (!root || root->window_id != m_window_id || !m_root_collapsed.has_value() || root->collapsed != m_root_collapsed.value()) {
+                has_structural_change = true;
+                break;
+            }
+        }
+        if (item.kind == WebView::ModelItemId::Kind::Stack) {
+            auto stack_index = m_stack_indexes.find(item.value);
+            if (stack_index == m_stack_indexes.end())
+                continue;
+            auto* stack = m_model.stack({ item.value });
+            if (!stack) {
+                has_structural_change = true;
+                break;
+            }
+            auto& row = m_projection[stack_index->value];
+            if (row.collapsed != stack->collapsed) {
+                expanded_or_collapsed.append(item);
+                has_structural_change = true;
+                break;
+            }
+            row.leaf_count = stack->descendant_count;
+        } else if (item.kind != WebView::ModelItemId::Kind::Tab) {
+            has_structural_change = true;
+            break;
+        }
+    }
+    if (has_structural_change) {
+        rebuild_projection();
+        notify_accessible_structure_changed();
+        for (auto item : expanded_or_collapsed)
+            notify_accessible_item_state_changed(item);
+        if (delta.updated.size() <= 8) {
+            for (auto item : delta.updated)
+                notify_accessible_item_name_changed(item);
+        } else if (!delta.updated.is_empty()) {
+            QAccessibleEvent event(this, QAccessible::VisibleDataChanged);
+            QAccessible::updateAccessibility(&event);
+        }
+        if (old_selection != m_selected || old_focus != m_focus_id)
+            notify_accessible_selection_changed();
+        return;
+    }
+    for (auto item : delta.updated) {
+        if (auto index = index_of(item); index.has_value())
+            viewport()->update(item_rect(index.value()));
+    }
+    if (delta.updated.size() <= 8) {
+        for (auto item : delta.updated)
+            notify_accessible_item_name_changed(item);
+    } else {
+        QAccessibleEvent event(this, QAccessible::VisibleDataChanged);
+        QAccessible::updateAccessibility(&event);
+    }
+}
+
+void TabStripView::set_selected(Optional<WebView::ModelItemId> item)
+{
+    auto old_selection = m_selected;
+    auto old_focus = m_focus_id;
+    if (item.has_value()) {
+        auto* tab = item->kind == WebView::ModelItemId::Kind::Tab ? m_model.tab(item->value) : nullptr;
+        auto* stack = item->kind == WebView::ModelItemId::Kind::Stack ? m_model.stack({ item->value }) : nullptr;
+        auto valid_item = (tab && tab->window_id == m_window_id) || (stack && stack->window_id == m_window_id);
+        if (!valid_item)
+            item.clear();
+    }
+    m_selected = item;
+    m_focus_id = item;
+    if (item.has_value()) {
+        if (!index_of(item.value()).has_value())
+            repair_selection();
+        ensure_visible(item.value());
+    }
+    if (old_selection != m_selected || old_focus != m_focus_id)
+        notify_accessible_selection_changed();
+    viewport()->update();
+}
+
+void TabStripView::ensure_visible(WebView::ModelItemId item)
+{
+    auto index = index_of(item);
+    if (!index.has_value())
+        return;
+    auto extent = item_extent();
+    auto start = index.value() * extent;
+    auto end = start + extent;
+    auto* scrollbar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
+    auto current = static_cast<size_t>(max(scrollbar->value(), 0));
+    auto page = viewport_extent();
+    if (start < current)
+        scrollbar->setValue(static_cast<int>(start));
+    else if (end > current + page)
+        scrollbar->setValue(static_cast<int>(end - page));
+}
+
+TabStripView::VisibleRange TabStripView::visible_range() const
+{
+    if (m_projection.is_empty() || viewport_extent() == 0)
+        return {};
+    auto* scrollbar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
+    auto offset = static_cast<size_t>(max(scrollbar->value(), 0));
+    auto extent = item_extent();
+    auto first = min(offset / extent, m_projection.size());
+    auto visible_count = ((offset % extent) + viewport_extent() + extent - 1) / extent;
+    return { first, min(m_projection.size(), first + visible_count) };
+}
+
+Optional<WebView::ModelItemId> TabStripView::item_at(QPoint position) const
+{
+    if (!viewport()->rect().contains(position))
+        return {};
+    auto coordinate = m_axis == Axis::Horizontal ? position.x() : position.y();
+    if (coordinate < 0)
+        return {};
+    auto* scrollbar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
+    auto absolute = static_cast<size_t>(max(scrollbar->value(), 0)) + static_cast<size_t>(coordinate);
+    auto index = absolute / item_extent();
+    if (index >= m_projection.size())
+        return {};
+    return m_projection[index].id;
+}
+
+void TabStripView::rebuild_projection()
+{
+    m_projection.clear();
+    m_root_projection_indexes.clear();
+    m_tab_indexes.clear();
+    m_stack_indexes.clear();
+    auto roots = m_root_stack.has_value() ? m_model.children(m_window_id, m_root_stack) : m_model.children(m_window_id);
+    m_root_collapsed.clear();
+    if (m_root_stack.has_value()) {
+        auto* root = m_model.stack(m_root_stack.value());
+        if (!root || root->window_id != m_window_id) {
+            roots.clear();
+        } else {
+            m_root_collapsed = root->collapsed;
+            if (root->collapsed)
+                roots.clear();
+        }
+    }
+
+    struct PendingItem {
+        WebView::ModelItemId id;
+        size_t depth { 0 };
+        Optional<size_t> parent_projection_index {};
+    };
+    Vector<PendingItem> pending;
+    pending.ensure_capacity(roots.size());
+    for (size_t index = roots.size(); index > 0; --index)
+        pending.append({ roots[index - 1], 0, {} });
+
+    while (!pending.is_empty()) {
+        auto current = pending.take_last();
+        if (current.depth > MAX_TREE_DEPTH)
+            continue;
+        ProjectionItem projected { .id = current.id, .depth = current.depth, .parent_projection_index = current.parent_projection_index };
+        if (current.id.kind == WebView::ModelItemId::Kind::Tab) {
+            auto* record = m_model.tab(current.id.value);
+            if (!record || record->window_id != m_window_id)
+                continue;
+        } else if (current.id.kind == WebView::ModelItemId::Kind::Stack) {
+            auto* stack = m_model.stack({ current.id.value });
+            if (!stack || stack->window_id != m_window_id)
+                continue;
+            projected.leaf_count = stack->descendant_count;
+            projected.collapsed = stack->collapsed;
+        } else {
+            continue;
+        }
+
+        auto index = m_projection.size();
+        m_projection.append(projected);
+        if (current.parent_projection_index.has_value())
+            m_projection[current.parent_projection_index.value()].child_projection_indexes.append(index);
+        else
+            m_root_projection_indexes.append(index);
+        if (current.id.kind == WebView::ModelItemId::Kind::Tab)
+            m_tab_indexes.set(current.id.value, index);
+        else
+            m_stack_indexes.set(current.id.value, index);
+
+        if (m_axis != Axis::Vertical || !m_expand_nested || current.id.kind != WebView::ModelItemId::Kind::Stack || projected.collapsed || current.depth >= MAX_TREE_DEPTH)
+            continue;
+        auto children = m_model.children(m_window_id, WebView::StackId { current.id.value });
+        for (size_t child_index = children.size(); child_index > 0; --child_index)
+            pending.append({ children[child_index - 1], current.depth + 1, index });
+    }
+
+    ++m_projection_rebuild_count;
+    update_scrollbars();
+    repair_selection();
+    invalidate_removed_accessible_items();
+    viewport()->update();
+}
+
+void TabStripView::update_scrollbars()
+{
+    auto extent = item_extent();
+    auto content = min(m_projection.size() * extent, static_cast<size_t>(NumericLimits<int>::max()));
+    if (m_axis == Axis::Horizontal) {
+        setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        horizontalScrollBar()->setPageStep(viewport()->width());
+        horizontalScrollBar()->setRange(0, max(0, static_cast<int>(content) - viewport()->width()));
+        verticalScrollBar()->setRange(0, 0);
+    } else {
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        verticalScrollBar()->setPageStep(viewport()->height());
+        verticalScrollBar()->setRange(0, max(0, static_cast<int>(content) - viewport()->height()));
+        horizontalScrollBar()->setRange(0, 0);
+    }
+}
+
+void TabStripView::repair_selection()
+{
+    auto repair_focus = [&] {
+        auto& item = m_focus_id;
+        if (!item.has_value() || index_of(item.value()).has_value())
+            return;
+        auto candidate = item.value();
+        for (size_t depth = 0; depth < MAX_TREE_DEPTH; ++depth) {
+            Optional<WebView::StackId> parent;
+            if (candidate.kind == WebView::ModelItemId::Kind::Tab) {
+                auto* tab = m_model.tab(candidate.value);
+                if (tab)
+                    parent = tab->parent_stack;
+            } else if (candidate.kind == WebView::ModelItemId::Kind::Stack) {
+                auto* stack = m_model.stack({ candidate.value });
+                if (stack)
+                    parent = stack->parent_stack;
+            }
+            if (!parent.has_value())
+                break;
+            candidate = WebView::ModelItemId::stack(parent.value());
+            if (index_of(candidate).has_value()) {
+                item = candidate;
+                return;
+            }
+        }
+        if (!m_projection.is_empty())
+            item = m_projection[0].id;
+        else
+            item.clear();
+    };
+    if (m_selected.has_value()) {
+        auto id = m_selected.value();
+        auto* tab = id.kind == WebView::ModelItemId::Kind::Tab ? m_model.tab(id.value) : nullptr;
+        auto* stack = id.kind == WebView::ModelItemId::Kind::Stack ? m_model.stack({ id.value }) : nullptr;
+        if ((!tab || tab->window_id != m_window_id) && (!stack || stack->window_id != m_window_id))
+            m_selected.clear();
+    }
+    repair_focus();
+}
+
+void TabStripView::invalidate_removed_accessible_items()
+{
+    Vector<u64> stale_keys;
+    for (auto it = m_accessible_items.begin(); it != m_accessible_items.end(); ++it) {
+        if (!index_of(it->value->item_id()).has_value())
+            stale_keys.append(it->key);
+    }
+    for (auto key : stale_keys) {
+        auto it = m_accessible_items.find(key);
+        if (it == m_accessible_items.end())
+            continue;
+        auto* accessible = it->value;
+        m_accessible_items.remove(key);
+        QAccessible::deleteAccessibleInterface(QAccessible::uniqueId(accessible));
+    }
+}
+
+void TabStripView::invalidate_all_accessible_items()
+{
+    Vector<u64> keys;
+    keys.ensure_capacity(m_accessible_items.size());
+    for (auto it = m_accessible_items.begin(); it != m_accessible_items.end(); ++it)
+        keys.append(it->key);
+    for (auto key : keys) {
+        auto it = m_accessible_items.find(key);
+        if (it == m_accessible_items.end())
+            continue;
+        auto* accessible = it->value;
+        m_accessible_items.remove(key);
+        QAccessible::deleteAccessibleInterface(QAccessible::uniqueId(accessible));
+    }
+}
+
+void TabStripView::notify_accessible_structure_changed()
+{
+    QAccessibleEvent event(this, QAccessible::ObjectReorder);
+    QAccessible::updateAccessibility(&event);
+}
+
+void TabStripView::notify_accessible_selection_changed()
+{
+    QAccessibleEvent selection_event(this, QAccessible::Selection);
+    QAccessible::updateAccessibility(&selection_event);
+    if (!hasFocus())
+        return;
+    if (m_focus_id.has_value()) {
+        auto it = m_accessible_items.find(accessible_key(m_focus_id.value()));
+        if (it != m_accessible_items.end()) {
+            QAccessibleEvent focus_event(it->value, QAccessible::Focus);
+            QAccessible::updateAccessibility(&focus_event);
+            return;
+        }
+    }
+    QAccessibleEvent focus_event(this, QAccessible::Focus);
+    QAccessible::updateAccessibility(&focus_event);
+}
+
+void TabStripView::notify_accessible_item_name_changed(WebView::ModelItemId item)
+{
+    auto it = m_accessible_items.find(accessible_key(item));
+    if (it == m_accessible_items.end())
+        return;
+    QAccessibleEvent event(it->value, QAccessible::NameChanged);
+    QAccessible::updateAccessibility(&event);
+}
+
+void TabStripView::notify_accessible_item_state_changed(WebView::ModelItemId item)
+{
+    auto it = m_accessible_items.find(accessible_key(item));
+    if (it == m_accessible_items.end())
+        return;
+    QAccessible::State changed_state;
+    changed_state.expanded = true;
+    changed_state.collapsed = true;
+    QAccessibleStateChangeEvent event(it->value, changed_state);
+    QAccessible::updateAccessibility(&event);
+}
+
+TabStripItemAccessible* TabStripView::accessible_item(WebView::ModelItemId item)
+{
+    if (!index_of(item).has_value())
+        return nullptr;
+    auto key = accessible_key(item);
+    if (auto it = m_accessible_items.find(key); it != m_accessible_items.end())
+        return it->value;
+    auto* accessible = new TabStripItemAccessible(*this, item);
+    m_accessible_items.set(key, accessible);
+    return accessible;
+}
+
+Optional<WebView::ModelItemId> TabStripView::accessible_item_at_global_position(QPoint position) const
+{
+    auto viewport_position = viewport()->mapFromGlobal(position);
+    if (!viewport()->rect().contains(viewport_position))
+        return {};
+    return item_at(viewport_position);
+}
+
+Optional<size_t> TabStripView::index_of(WebView::ModelItemId item) const
+{
+    if (item.kind == WebView::ModelItemId::Kind::Tab) {
+        auto it = m_tab_indexes.find(item.value);
+        if (it != m_tab_indexes.end())
+            return it->value;
+    } else if (item.kind == WebView::ModelItemId::Kind::Stack) {
+        auto it = m_stack_indexes.find(item.value);
+        if (it != m_stack_indexes.end())
+            return it->value;
+    }
+    return {};
+}
+
+QRect TabStripView::item_rect(size_t index) const
+{
+    if (m_axis == Axis::Horizontal) {
+        auto x = static_cast<int>(index * HORIZONTAL_ITEM_WIDTH) - horizontalScrollBar()->value();
+        return { x, 0, HORIZONTAL_ITEM_WIDTH, viewport()->height() };
+    }
+    auto y = static_cast<int>(index * VERTICAL_ITEM_HEIGHT) - verticalScrollBar()->value();
+    return { 0, y, viewport()->width(), VERTICAL_ITEM_HEIGHT };
+}
+
+size_t TabStripView::item_extent() const
+{
+    return m_axis == Axis::Horizontal ? HORIZONTAL_ITEM_WIDTH : VERTICAL_ITEM_HEIGHT;
+}
+
+size_t TabStripView::viewport_extent() const
+{
+    return static_cast<size_t>(max(0, m_axis == Axis::Horizontal ? viewport()->width() : viewport()->height()));
+}
+
+void TabStripView::paintEvent(QPaintEvent* event)
+{
+    QPainter painter(viewport());
+    painter.setFont(font());
+    painter.fillRect(event->rect(), palette().brush(QPalette::Base));
+    m_last_painted_count = 0;
+    auto range = visible_range();
+    auto first = range.first > PAINT_OVERSCAN_ITEMS ? range.first - PAINT_OVERSCAN_ITEMS : 0;
+    auto end = min(m_projection.size(), range.end + PAINT_OVERSCAN_ITEMS);
+    for (size_t index = first; index < end; ++index) {
+        auto rect = item_rect(index);
+        if (!rect.intersects(event->rect()))
+            continue;
+        ++m_last_painted_count;
+        auto const& item = m_projection[index];
+        bool selected = m_selected == item.id;
+        bool hovered = m_hovered == item.id;
+        auto background = selected ? palette().brush(QPalette::Highlight) : hovered ? palette().brush(QPalette::AlternateBase)
+                                                                                    : palette().brush(QPalette::Base);
+        auto foreground = selected ? palette().color(QPalette::HighlightedText) : palette().color(QPalette::Text);
+        auto inset = rect.adjusted(2, 2, -2, -2);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(background);
+        painter.drawRoundedRect(inset, 4, 4);
+        painter.setPen(foreground);
+
+        QString label;
+        if (item.id.kind == WebView::ModelItemId::Kind::Stack) {
+            auto* stack = m_model.stack({ item.id.value });
+            if (!stack)
+                continue;
+            auto disclosure = stack->collapsed ? QStringLiteral("›") : QStringLiteral("⌄");
+            auto name = stack->name.bytes_as_string_view();
+            label = QStringLiteral("%1 %2 (%3)").arg(disclosure, QString::fromUtf8(name.characters_without_null_termination(), static_cast<qsizetype>(name.length())), QString::number(item.leaf_count));
+        } else {
+            auto* tab = m_model.tab(item.id.value);
+            if (!tab)
+                continue;
+            auto title = tab->title.bytes_as_string_view();
+            label = QString::fromUtf8(title.characters_without_null_termination(), static_cast<qsizetype>(title.length()));
+            if (label.isEmpty()) {
+                auto serialized_url = tab->url.serialize();
+                auto url_view = serialized_url.bytes_as_string_view();
+                label = QString::fromUtf8(url_view.characters_without_null_termination(), static_cast<qsizetype>(url_view.length()));
+            }
+            if (tab->lifecycle == WebView::TabLifecycle::Hibernated)
+                label.prepend(QStringLiteral("H "));
+        }
+        if (m_axis == Axis::Vertical)
+            inset.adjust(static_cast<int>(item.depth * 16), 0, 0, 0);
+        auto text_rect = inset.adjusted(8, 0, -6, 0);
+        if (item.id.kind == WebView::ModelItemId::Kind::Stack && item.depth > 0)
+            text_rect.adjust(10, 0, 0, 0);
+        painter.save();
+        painter.setClipRect(rect);
+        painter.drawText(text_rect, Qt::AlignVCenter | Qt::AlignLeft, painter.fontMetrics().elidedText(label, Qt::ElideRight, text_rect.width()));
+        painter.restore();
+        painter.setPen(palette().color(QPalette::Mid));
+        painter.drawLine(rect.bottomLeft(), rect.bottomRight());
+    }
+}
+
+void TabStripView::resizeEvent(QResizeEvent* event)
+{
+    QAbstractScrollArea::resizeEvent(event);
+    update_scrollbars();
+}
+
+void TabStripView::scrollContentsBy(int, int)
+{
+    viewport()->update();
+}
+
+void TabStripView::mousePressEvent(QMouseEvent* event)
+{
+    auto item = item_at(event->position().toPoint());
+    if (!item.has_value()) {
+        QAbstractScrollArea::mousePressEvent(event);
+        return;
+    }
+    setFocus(Qt::MouseFocusReason);
+    if (event->button() == Qt::RightButton) {
+        if (m_on_context_requested)
+            m_on_context_requested(item.value(), event->globalPosition().toPoint());
+    } else if (event->button() == Qt::MiddleButton) {
+        if (m_on_close_requested)
+            m_on_close_requested(item.value());
+    } else if (event->button() == Qt::LeftButton) {
+        if (item->kind == WebView::ModelItemId::Kind::Stack) {
+            auto row = m_projection[index_of(item.value()).value()];
+            auto disclosure_left = item_rect(index_of(item.value()).value()).left() + 2 + (m_axis == Axis::Vertical ? static_cast<int>(row.depth * 16) : 0);
+            if (event->position().x() >= disclosure_left && event->position().x() < disclosure_left + 20) {
+                if (m_on_stack_toggle_requested)
+                    m_on_stack_toggle_requested(item.value());
+                event->accept();
+                return;
+            }
+        }
+        set_selected(item);
+        if (m_on_activate)
+            m_on_activate(item.value());
+    }
+    event->accept();
+}
+
+void TabStripView::mouseMoveEvent(QMouseEvent* event)
+{
+    auto item = item_at(event->position().toPoint());
+    if (item != m_hovered) {
+        m_hovered = item;
+        viewport()->update();
+    }
+    QAbstractScrollArea::mouseMoveEvent(event);
+}
+
+void TabStripView::leaveEvent(QEvent* event)
+{
+    m_hovered.clear();
+    viewport()->update();
+    QAbstractScrollArea::leaveEvent(event);
+}
+
+void TabStripView::keyPressEvent(QKeyEvent* event)
+{
+    if ((event->key() == Qt::Key_W && event->modifiers().testFlag(Qt::ControlModifier)) || event->key() == Qt::Key_Delete) {
+        if (m_selected.has_value() && m_on_close_requested)
+            m_on_close_requested(m_selected.value());
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Enter || event->key() == Qt::Key_Return) {
+        if (m_focus_id.has_value() && m_on_activate)
+            m_on_activate(m_focus_id.value());
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Space && m_focus_id.has_value() && m_focus_id->kind == WebView::ModelItemId::Kind::Stack) {
+        if (m_on_stack_toggle_requested)
+            m_on_stack_toggle_requested(m_focus_id.value());
+        event->accept();
+        return;
+    }
+
+    if (m_projection.is_empty()) {
+        QAbstractScrollArea::keyPressEvent(event);
+        return;
+    }
+    auto current = m_focus_id.has_value() ? index_of(m_focus_id.value()).value_or(0) : 0;
+    Optional<size_t> destination;
+    if (event->key() == Qt::Key_Home)
+        destination = 0;
+    else if (event->key() == Qt::Key_End)
+        destination = m_projection.size() - 1;
+    else if (m_axis == Axis::Horizontal && event->key() == Qt::Key_Left)
+        destination = current > 0 ? current - 1 : 0;
+    else if (m_axis == Axis::Horizontal && event->key() == Qt::Key_Right)
+        destination = min(current + 1, m_projection.size() - 1);
+    else if (m_axis == Axis::Vertical && event->key() == Qt::Key_Up)
+        destination = current > 0 ? current - 1 : 0;
+    else if (m_axis == Axis::Vertical && event->key() == Qt::Key_Down)
+        destination = min(current + 1, m_projection.size() - 1);
+    if (destination.has_value()) {
+        set_selected(m_projection[destination.value()].id);
+        event->accept();
+        return;
+    }
+    QAbstractScrollArea::keyPressEvent(event);
+}
+
+void TabStripView::wheelEvent(QWheelEvent* event)
+{
+    if (m_axis == Axis::Horizontal) {
+        auto delta = event->pixelDelta().x() != 0 ? event->pixelDelta().x() : event->angleDelta().x() / 2;
+        if (delta == 0)
+            delta = event->pixelDelta().y() != 0 ? event->pixelDelta().y() : event->angleDelta().y() / 2;
+        if (delta != 0) {
+            horizontalScrollBar()->setValue(horizontalScrollBar()->value() - delta);
+            event->accept();
+            return;
+        }
+    }
+    QAbstractScrollArea::wheelEvent(event);
+}
+
+}

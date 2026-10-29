@@ -84,6 +84,13 @@ target_sources(TestGestureInputFilter PRIVATE
 )
 deploy_qt_offscreen_platform_plugin(TestGestureInputFilter)
 
+ladybird_test("TestTabStripView.cpp" UI/Qt
+    CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
+    LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets
+)
+target_sources(TestTabStripView PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStripView.cpp")
+deploy_qt_offscreen_platform_plugin(TestTabStripView)
+
 # Crash reports are only saved on macOS and Linux.
 if (APPLE OR LINUX)
     ladybird_test("TestCrashReportReviewWidget.cpp" UI/Qt
