@@ -91,6 +91,27 @@ ladybird_test("TestTabStripView.cpp" UI/Qt
 target_sources(TestTabStripView PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStripView.cpp")
 deploy_qt_offscreen_platform_plugin(TestTabStripView)
 
+ladybird_test("TestTabStackStrip.cpp" UI/Qt
+    CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
+    LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets
+)
+target_sources(TestTabStackStrip PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStripView.cpp"
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackStrip.cpp"
+)
+deploy_qt_offscreen_platform_plugin(TestTabStackStrip)
+
+ladybird_test("TestLogicalTabWidget.cpp" UI/Qt
+    CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
+    LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets
+)
+target_sources(TestLogicalTabWidget PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStripView.cpp"
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackStrip.cpp"
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/LogicalTabWidget.cpp"
+)
+deploy_qt_offscreen_platform_plugin(TestLogicalTabWidget)
+
 # Crash reports are only saved on macOS and Linux.
 if (APPLE OR LINUX)
     ladybird_test("TestCrashReportReviewWidget.cpp" UI/Qt
