@@ -84,6 +84,46 @@ TEST_CASE(brave_and_ublock_mirror_overlap_preserves_provenance)
     EXPECT_EQ(entry.mirrors.size(), 1u);
 }
 
+TEST_CASE(reviewed_easylist_distribution_merges_without_guessing_by_title)
+{
+    auto catalog = parse_catalog(
+        R"JSON([{
+            "uuid": "brave-easylist", "title": "EasyList",
+            "sources": [{ "url": "https://easylist.to/easylist/easylist.txt", "format": "Standard" }]
+        }])JSON"sv,
+        R"JSON({
+            "easylist": {
+                "content": "filters", "title": "EasyList",
+                "contentURL": "https://ublockorigin.github.io/uAssets/thirdparties/easylist.txt",
+                "cdnURLs": ["https://ublockorigin.pages.dev/thirdparties/easylist.txt"]
+            },
+            "another-list": {
+                "content": "filters", "title": "EasyList",
+                "supportURL": "https://easylist.to/",
+                "contentURL": "https://unrelated.example/list.txt"
+            }
+        })JSON"sv);
+    EXPECT_EQ(catalog.entries().size(), 2u);
+    auto merged = catalog.entries().find_if([](auto const& entry) { return entry.provenance.size() == 2; });
+    VERIFY(merged != catalog.entries().end());
+    EXPECT_EQ(merged->mirrors.size(), 2u);
+    EXPECT_EQ(merged->provenance[1].urls.size(), 2u);
+    EXPECT(!any_of(merged->provenance[1].urls, [](auto const& url) {
+        return url.serialize() == "https://easylist.to/easylist/easylist.txt"sv;
+    }));
+
+    auto unverified = parse_catalog(
+        R"JSON([{
+            "uuid": "brave-easylist", "title": "EasyList",
+            "sources": [{ "url": "https://easylist.to/easylist/easylist.txt", "format": "Standard" }]
+        }])JSON"sv,
+        R"JSON({"easylist": {
+            "content": "filters", "title": "EasyList",
+            "contentURL": "https://ublockorigin.github.io/uAssets/thirdparties/easylist.txt?variant=custom"
+        }})JSON"sv);
+    EXPECT_EQ(unverified.entries().size(), 2u);
+}
+
 TEST_CASE(missing_fields_and_duplicate_upstream_ids_are_diagnosed)
 {
     auto catalog = parse_catalog(

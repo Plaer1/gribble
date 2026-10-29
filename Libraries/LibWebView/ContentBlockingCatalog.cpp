@@ -72,6 +72,18 @@ static String stable_id_for(StringView canonical_primary_url)
     return MUST(builder.to_string());
 }
 
+static Optional<URL::URL> reviewed_upstream_alias(StringView asset_id, Vector<URL::URL> const& urls)
+{
+    // uAssets assembles this distribution from the same EasyList template inputs.
+    // See uBlockOrigin/uAssets tools/make-easylist.sh and templates/easylist.template.
+    // Keep this mapping narrow: matching titles or homepages do not establish list identity.
+    if (asset_id == "easylist"sv && any_of(urls, [](auto const& url) {
+            return url.serialize() == "https://ublockorigin.github.io/uAssets/thirdparties/easylist.txt"sv;
+        }))
+        return parse_network_url("https://easylist.to/easylist/easylist.txt"sv);
+    return {};
+}
+
 static void add_url_if_missing(ContentBlockingCatalogEntry& entry, URL::URL const& url)
 {
     auto text = canonical_url(url);
@@ -491,12 +503,18 @@ ErrorOr<ContentBlockingCatalog> ContentBlockingCatalog::from_upstream_json(Strin
             .upstream_disabled = off,
             .preferred_by_upstream = preferred,
         };
+        auto upstream_alias = reviewed_upstream_alias(asset_id, provenance.urls);
         auto entry = make_entry(*title, category, recommended, move(provenance));
         if (entry.is_error()) {
             TRY(catalog.add_diagnostic(ContentBlockingCatalogDiagnosticKind::MalformedCatalog, asset_id, "Failed to form uBO catalog entry"sv));
             return {};
         }
-        TRY(catalog.add_entry(entry.release_value()));
+        auto catalog_entry = entry.release_value();
+        if (upstream_alias.has_value()) {
+            add_url_if_missing(catalog_entry, *upstream_alias);
+            normalize_entry(catalog_entry);
+        }
+        TRY(catalog.add_entry(move(catalog_entry)));
         return {};
     }));
 
