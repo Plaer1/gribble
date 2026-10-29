@@ -31,6 +31,7 @@ set(SOURCES
     CrashReportReview.cpp
     CrashReportStore.cpp
     CrashReportSubmission.cpp
+    Customization/ExecutionRegistry.cpp
     Customization/Store.cpp
     DashboardStore.cpp
     Customization/UserscriptMetadata.cpp

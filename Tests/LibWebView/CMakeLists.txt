@@ -163,6 +163,7 @@ set(TEST_SOURCES
     TestContentBlockingSettings.cpp
     TestDashboardStore.cpp
     TestCrashReportDiagnostics.cpp
+    TestCustomizationExecutionRegistry.cpp
     TestCustomizationStore.cpp
     TestCustomizationURLMatcher.cpp
     TestDownloadSegmentation.cpp
