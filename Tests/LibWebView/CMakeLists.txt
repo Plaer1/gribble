@@ -161,6 +161,7 @@ set(TEST_SOURCES
     TestUserCSSMetadata.cpp
     TestIdentityProfile.cpp
     TestIdentityPolicy.cpp
+    TestGoogleIdentityConfiguration.cpp
     TestNavigationLoader.cpp
     TestOmnibox.cpp
     TestPictureInPictureWindow.cpp

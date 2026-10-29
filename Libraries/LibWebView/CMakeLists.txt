@@ -49,6 +49,7 @@ set(SOURCES
     HSTSStore.cpp
     Identity/Profile.cpp
     Identity/Policy.cpp
+    Identity/GoogleConfiguration.cpp
     Menu.cpp
     NavigationLoader.cpp
     Omnibox.cpp
