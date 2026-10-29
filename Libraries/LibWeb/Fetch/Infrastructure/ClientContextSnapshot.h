@@ -52,6 +52,7 @@ struct ClientContext {
     URL::Origin origin;
     URL::URL creation_url;
     Optional<URL::URL> top_level_creation_url;
+    Optional<URL::URL> content_blocking_site_url;
     Optional<URL::Origin> top_level_origin;
     GlobalKind global_kind { GlobalKind::Other };
     IsWindowOfATopLevelNavigable is_window_of_a_top_level_navigable { IsWindowOfATopLevelNavigable::No };
@@ -113,6 +114,7 @@ struct ReservedClientContext {
 
     URL::URL creation_url;
     Optional<URL::URL> top_level_creation_url;
+    Optional<URL::URL> content_blocking_site_url;
     Optional<URL::Origin> top_level_origin;
     IsSecureContext is_secure_context { IsSecureContext::No };
     Variant<Environment, SettingsObject> kind;

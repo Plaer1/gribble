@@ -95,6 +95,7 @@
 #include <LibWeb/ContentSecurityPolicy/Policy.h>
 #include <LibWeb/ContentSecurityPolicy/PolicyList.h>
 #include <LibWeb/Crypto/Crypto.h>
+#include <LibWeb/Customization/DocumentScriptRuntime.h>
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/AccessibilityTreeNode.h>
 #include <LibWeb/DOM/AdoptedStyleSheets.h>
@@ -777,6 +778,95 @@ Document::Document(Page& page, GC::Ref<EventTarget> relevant_global_event_target
 
 Document::~Document() = default;
 
+void Document::start_customization_scripts()
+{
+    if (m_customization_scripts_initialized || !is_html_document() || is_temporary_document_for_fragment_parsing() || is_initial_about_blank() || has_been_destroyed() || !is_fully_active())
+        return;
+
+    // Set this before consulting the client or running source: document.open() can reenter the parser
+    // and replace it while this call is on the stack.
+    m_customization_scripts_initialized = true;
+
+    auto wire_descriptors = page().client().document_script_descriptors_for_document(*this);
+    if (wire_descriptors.is_empty())
+        return;
+
+    Vector<Web::Customization::DocumentScriptDescriptor> descriptors;
+    descriptors.ensure_capacity(wire_descriptors.size());
+    for (auto& wire_descriptor : wire_descriptors) {
+        Web::Customization::DocumentScriptRunStage stage;
+        switch (wire_descriptor.stage) {
+        case Web::Customization::WireDocumentScriptRunStage::Start:
+            stage = Web::Customization::DocumentScriptRunStage::Start;
+            break;
+        case Web::Customization::WireDocumentScriptRunStage::End:
+            stage = Web::Customization::DocumentScriptRunStage::End;
+            break;
+        case Web::Customization::WireDocumentScriptRunStage::Idle:
+            stage = Web::Customization::DocumentScriptRunStage::Idle;
+            break;
+        default:
+            dbgln("Ignoring invalid document customization snapshot stage");
+            return;
+        }
+        descriptors.append({
+            .installation_id = move(wire_descriptor.installation_id),
+            .revision = wire_descriptor.revision,
+            .source = move(wire_descriptor.source),
+            .patterns = move(wire_descriptor.patterns),
+            .stage = stage,
+            .order = wire_descriptor.order,
+        });
+    }
+
+    auto runtime = Web::Customization::DocumentScriptRuntime::create(*this, move(descriptors));
+    if (runtime.is_error()) {
+        dbgln("Ignoring invalid document customization snapshot: {}", runtime.error());
+        return;
+    }
+
+    m_customization_script_runtime = runtime.release_value();
+    run_customization_scripts(Web::Customization::DocumentScriptRunStage::Start);
+}
+
+void Document::run_customization_scripts(Web::Customization::DocumentScriptRunStage stage)
+{
+    if (!m_customization_script_runtime || has_been_destroyed() || !is_fully_active())
+        return;
+
+    auto result = m_customization_script_runtime->run_stage(stage);
+    if (result.is_error())
+        dbgln("Document customization stage was not run: {}", result.error());
+}
+
+void Document::queue_customization_idle_stage()
+{
+    if (m_customization_idle_stage_queued || !m_customization_script_runtime || has_been_destroyed() || !is_fully_active() || !is_html_document())
+        return;
+
+    m_customization_idle_stage_queued = true;
+    auto generation = m_customization_lifecycle_generation;
+    HTML::queue_global_task(HTML::Task::Source::IdleTask, HTML::relevant_global_object(*this), GC::create_function(GC::Heap::the(), [document = GC::Ref(*this), generation] {
+        if (document->m_customization_lifecycle_generation != generation)
+            return;
+        document->m_customization_idle_stage_queued = false;
+        if (document->has_been_destroyed() || !document->is_fully_active())
+            return;
+        document->run_customization_scripts(Web::Customization::DocumentScriptRunStage::Idle);
+    }),
+        HTML::Task::Priority::Idle);
+}
+
+void Document::detach_customization_scripts()
+{
+    ++m_customization_lifecycle_generation;
+    m_customization_idle_stage_queued = false;
+    if (!m_customization_script_runtime)
+        return;
+    m_customization_script_runtime->detach();
+    m_customization_script_runtime = nullptr;
+}
+
 void Document::create_style_computer()
 {
     m_style_computer = GC::Heap::the().allocate<CSS::StyleComputer>(*this);
@@ -912,6 +1002,9 @@ Layout::RustFFI::FfiLayoutCounts Document::layout_counts() const
 
 void Document::finalize()
 {
+    // Finalizers run before the GC sweeps/deallocates unmarked cells. Do GC-cell teardown here,
+    // never from the C++ destructor, whose peers may already have been swept.
+    detach_customization_scripts();
     stop_compositor_animation_timers();
     if (m_layout_node_arena)
         m_layout_node_arena->stop_reporting_box_presence({});
@@ -966,6 +1059,7 @@ void Document::visit_edges(Cell::Visitor& visitor)
     for (auto const& import : m_pending_css_import_rules)
         import->visit_edges(visitor);
     visitor.visit(m_page);
+    visitor.visit(m_customization_script_runtime);
     visitor.visit(m_window);
     visitor.visit(m_relevant_global_event_target);
     visitor.visit(m_style_sheets);
@@ -6506,6 +6600,8 @@ void Document::run_unloading_cleanup_steps()
 void Document::destroy()
 {
     // FIXME: 1. Assert: this is running as part of a task queued on document's relevant agent's event loop.
+
+    detach_customization_scripts();
 
     // 2. Abort document.
     abort();

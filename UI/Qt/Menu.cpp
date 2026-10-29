@@ -8,6 +8,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/HistoryStore.h>
 #include <UI/Qt/Application.h>
+#include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/StringUtils.h>
@@ -104,11 +105,23 @@ private:
         : m_action(&qaction)
         , m_include_action_icon(include_action_icon)
     {
-        QObject::connect(m_action, &QAction::triggered, [weak_action = action.make_weak_ptr()](bool checked) {
+        auto is_bookmark_folder_stack_action = action.id() == WebView::ActionID::OpenBookmarkFolderAsStackForeground
+            || action.id() == WebView::ActionID::OpenBookmarkFolderAsStackBackground;
+        if (is_bookmark_folder_stack_action) {
+            if (auto* parent_widget = qobject_cast<QWidget*>(qaction.parent()))
+                m_bookmark_folder_origin = qobject_cast<BrowserWindow*>(parent_widget->window());
+        }
+
+        QObject::connect(m_action, &QAction::triggered, [weak_action = action.make_weak_ptr(), qaction = QPointer { &qaction }, origin = m_bookmark_folder_origin, is_bookmark_folder_stack_action](bool checked) {
             if (auto action = weak_action.strong_ref()) {
                 if (action->is_checkable())
                     action->set_checked(checked);
+
+                auto scope_token = Application::BookmarkFolderActionScopeToken {};
+                if (is_bookmark_folder_stack_action && qaction && origin)
+                    scope_token = Application::the().begin_bookmark_folder_action_scope(qaction, origin.data());
                 action->activate();
+                Application::the().end_bookmark_folder_action_scope(scope_token);
 
                 if (first_is_one_of(action->id(), WebView::ActionID::BookmarkItem, WebView::ActionID::Reload, WebView::ActionID::ReloadBypassingCache)) {
                     if (auto* active_tab = Application::the().active_tab())
@@ -123,6 +136,7 @@ private:
     }
 
     QPointer<QAction> m_action;
+    QPointer<BrowserWindow> m_bookmark_folder_origin;
     IncludeActionIcon m_include_action_icon { IncludeActionIcon::Yes };
 };
 

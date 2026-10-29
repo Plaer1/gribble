@@ -98,6 +98,13 @@ class ImageStyleValueResource;
 
 }
 
+namespace Web::Customization {
+
+class DocumentScriptRuntime;
+enum class DocumentScriptRunStage : u8;
+
+}
+
 namespace Web::DOM {
 
 struct MutationObserverOptions;
@@ -971,6 +978,13 @@ public:
     u64 parser_generation() const { return m_parser_generation; }
 
     [[nodiscard]] bool is_temporary_document_for_fragment_parsing() const { return m_temporary_document_for_fragment_parsing; }
+
+    // Called by the HTML parser lifecycle. The client callback only supplies an already admitted,
+    // trusted in-memory snapshot; this Document owns and tears down its runtime.
+    void start_customization_scripts();
+    void run_customization_scripts(Web::Customization::DocumentScriptRunStage);
+    void queue_customization_idle_stage();
+    void detach_customization_scripts();
 
     static bool is_valid_name(Utf16View const&);
 
@@ -1855,6 +1869,10 @@ private:
     void create_style_computer();
 
     GC::Ref<Page> m_page;
+    GC::Ptr<Web::Customization::DocumentScriptRuntime> m_customization_script_runtime;
+    u64 m_customization_lifecycle_generation { 0 };
+    bool m_customization_scripts_initialized { false };
+    bool m_customization_idle_stage_queued { false };
     GC::Ptr<CSS::StyleComputer> m_style_computer;
     GC::Ptr<CSS::FontComputer> m_font_computer;
     GC::Ptr<CSS::StyleSheetList> m_style_sheets;

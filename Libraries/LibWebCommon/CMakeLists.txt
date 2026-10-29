@@ -5,6 +5,7 @@ set(SOURCES
     Customization/UserCSSMetadata.cpp
     Customization/UserCSSSections.cpp
     Customization/UserCSSVariables.cpp
+    Customization/UserStyleBundle.cpp
     Clipboard/SystemClipboard.cpp
     ContentSecurityPolicy/Directives/SerializedDirective.cpp
     ContentSecurityPolicy/SerializedPolicy.cpp

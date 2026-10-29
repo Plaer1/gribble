@@ -50,6 +50,8 @@ public:
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-top-level-creation-url
     // Null or a URL that represents the creation URL of the "top-level" environment. It is null for workers and worklets.
     Optional<URL::URL> top_level_creation_url;
+    // Separate browser-authoritative root URL for blocker exemptions in workers.
+    Optional<URL::URL> content_blocking_site_url;
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-top-level-origin
     // A for now implementation-defined value, null, or an origin. For a "top-level" potential execution environment it is null

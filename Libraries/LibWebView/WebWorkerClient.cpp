@@ -70,6 +70,11 @@ void WebWorkerClient::did_finish_loading_worker_script(bool worker_is_secure_con
     WorkerProcessManager::the().worker_did_finish_loading_script(m_agent_id, worker_is_secure_context);
 }
 
+void WebWorkerClient::did_set_content_blocking_policy(u64 request_id, u64 policy_revision, bool accepted)
+{
+    WorkerProcessManager::the().worker_did_set_content_blocking_policy(m_agent_id, request_id, policy_revision, accepted);
+}
+
 void WebWorkerClient::did_fail_loading_worker_script()
 {
     WorkerProcessManager::the().worker_did_fail_loading_script(m_agent_id);

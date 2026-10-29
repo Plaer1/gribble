@@ -13,6 +13,7 @@
 #include <AK/RefCounted.h>
 #include <AK/Types.h>
 #include <AK/Weakable.h>
+#include <LibWebView/ContentBlockingLog.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/TabHostRegistry.h>
@@ -21,7 +22,9 @@
 namespace WebView {
 
 namespace Customization {
+
 class Manager;
+
 }
 
 enum class IsPrivate : u8 {
@@ -42,6 +45,11 @@ public:
     TabModel& tab_model() { return m_tab_model; }
     TabModel const& tab_model() const { return m_tab_model; }
     TabHostRegistry& tab_host_registry() { return m_tab_host_registry; }
+    ContentBlockingLog& content_blocking_log() { return m_content_blocking_log; }
+    ContentBlockingLog const& content_blocking_log() const { return m_content_blocking_log; }
+    u64 content_blocking_log_capture_epoch() const { return m_content_blocking_log_capture_epoch; }
+    ErrorOr<void> set_content_blocking_log_enabled(bool);
+    ErrorOr<void> clear_content_blocking_log();
 
     ErrorOr<Customization::Manager*> ensure_customization_manager(ByteString const& profile_data_directory);
 
@@ -61,6 +69,8 @@ private:
     IsPrivate m_is_private { IsPrivate::No };
     TabModel m_tab_model;
     TabHostRegistry m_tab_host_registry;
+    ContentBlockingLog m_content_blocking_log;
+    u64 m_content_blocking_log_capture_epoch { 1 };
     OwnPtr<Customization::Manager> m_customization_manager;
 };
 

@@ -53,6 +53,7 @@ GC::Ref<WorkerEnvironmentSettingsObject> WorkerEnvironmentSettingsObject::setup(
     //     https://github.com/whatwg/html/issues/11340.
     settings_object->id = move(id);
     settings_object->creation_url = worker->url();
+    settings_object->content_blocking_site_url = outside_settings.content_blocking_site_url;
 
     // 6. If worker global scope is a DedicatedWorkerGlobalScope object, then set settings object's top-level origin to
     //    outside settings's top-level origin.

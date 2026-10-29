@@ -21,6 +21,7 @@
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
+#include <LibWeb/Customization/DocumentScriptRuntime.h>
 #include <LibWeb/DOM/Attr.h>
 #include <LibWeb/DOM/Comment.h>
 #include <LibWeb/DOM/Document.h>
@@ -290,6 +291,11 @@ void HTMLParser::run(HTMLTokenizer::StopAtInsertionPoint stop_at_insertion_point
     if (!m_document_start_hook_called && !m_parsing_fragment && m_scripting_mode != ParserScriptingMode::Disabled && m_document->is_fully_active()) {
         m_document_start_hook_called = true;
         auto parser_generation = m_document->parser_generation();
+        m_document->start_customization_scripts();
+        if (m_stop_parsing || m_document->parser().ptr() != this || m_document->parser_generation() != parser_generation || !m_document->is_fully_active()) {
+            m_document_start_hook_aborted = true;
+            return;
+        }
         m_document->page().client().page_will_parse_document(*m_document);
         if (m_stop_parsing || m_document->parser().ptr() != this || m_document->parser_generation() != parser_generation || !m_document->is_fully_active()) {
             m_document_start_hook_aborted = true;
@@ -892,6 +898,11 @@ static void log_document_stats_event(DOM::Document const& document, StringView n
 
 void HTMLParserEndState::advance_to_dom_content_loaded_phase()
 {
+    auto parser_generation = m_document->parser_generation();
+    m_document->run_customization_scripts(Web::Customization::DocumentScriptRunStage::End);
+    if (parser_was_replaced(*m_document, m_parser, parser_generation))
+        return;
+
     // AD-HOC: We need to scroll to the fragment on page load somewhere.
     // But a script that ran in step 5 above may have scrolled the page already,
     // so only do this if there is an actual fragment to avoid resetting the scroll position unexpectedly.
@@ -926,6 +937,12 @@ void HTMLParserEndState::advance_to_dom_content_loaded_phase()
             HighResolutionTime::current_high_resolution_time(relevant_global_object(*document)));
         content_loaded_event->set_bubbles(true);
         document->dispatch_event(content_loaded_event);
+
+        // Give the Idle stage a post-DOMContentLoaded opportunity even when a resource keeps the
+        // load event pending. The task is document-associated and a later load completion races
+        // through the same exactly-once runtime stage.
+        if (state->m_phase == Phase::WaitingForDOMContentLoaded && !parser_was_replaced(*document, state->m_parser, state->m_parser_generation))
+            document->queue_customization_idle_stage();
 
         // https://wicg.github.io/scroll-to-text-fragment/#invoking-text-directives
         // If the document has no parser, or its parser has stopped parsing, then:
@@ -1096,6 +1113,12 @@ void HTMLParserEndState::complete()
 
         // 12. Completely finish loading the Document.
         document->completely_finish_loading();
+
+        // The load path and the post-DOMContentLoaded IdleTask race through the runtime's exactly-once
+        // stage guard. This also provides progress if the idle task has not yet been selected.
+        document->run_customization_scripts(Web::Customization::DocumentScriptRunStage::Idle);
+        if (parser_was_replaced(*document, parser, parser_generation))
+            return;
 
         // 13. Queue the navigation timing entry for the Document.
         document->queue_navigation_timing_entry();

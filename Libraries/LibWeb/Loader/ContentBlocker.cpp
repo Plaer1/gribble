@@ -29,6 +29,36 @@ ContentBlocker::~ContentBlocker()
     ContentBlocking::FFI::rust_content_blocker_free(m_engine);
 }
 
+ContentBlocker::StagedPolicy::StagedPolicy(StagedPolicy&& other)
+    : engine(exchange(other.engine, nullptr))
+    , has_cosmetic_rules(exchange(other.has_cosmetic_rules, false))
+    , resource_pack(move(other.resource_pack))
+    , dynamic_rules(move(other.dynamic_rules))
+{
+}
+
+ContentBlocker::StagedPolicy& ContentBlocker::StagedPolicy::operator=(StagedPolicy&& other)
+{
+    if (this == &other)
+        return *this;
+    ContentBlocking::FFI::rust_content_blocker_free(engine);
+    engine = exchange(other.engine, nullptr);
+    has_cosmetic_rules = exchange(other.has_cosmetic_rules, false);
+    resource_pack = move(other.resource_pack);
+    dynamic_rules = move(other.dynamic_rules);
+    return *this;
+}
+
+ContentBlocker::StagedPolicy::~StagedPolicy()
+{
+    ContentBlocking::FFI::rust_content_blocker_free(engine);
+}
+
+void* ContentBlocker::StagedPolicy::take_engine()
+{
+    return exchange(engine, nullptr);
+}
+
 static StringView resource_type_to_adblock_request_type(ContentBlocker::ResourceType type)
 {
     switch (type) {
@@ -228,7 +258,7 @@ ErrorOr<void> ContentBlocker::set_rules_and_resource_pack_from_bytes(ReadonlyByt
     return set_policy_from_bytes(rules_bytes, resource_pack, {});
 }
 
-ErrorOr<void> ContentBlocker::set_policy_from_bytes(ReadonlyBytes rules_bytes, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes)
+ErrorOr<ContentBlocker::StagedPolicy> ContentBlocker::stage_policy_from_bytes(ReadonlyBytes rules_bytes, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes)
 {
     if (resource_pack.size() > maximum_content_blocker_resource_pack_size)
         return Error::from_string_literal("Content blocker resource pack exceeds 16 MiB");
@@ -242,8 +272,6 @@ ErrorOr<void> ContentBlocker::set_policy_from_bytes(ReadonlyBytes rules_bytes, R
         return Error::from_string_literal("Invalid dynamic content-blocking rules");
 
     auto staged_resource_pack = TRY(ByteBuffer::copy(resource_pack));
-    if (rules_bytes.is_empty() && !m_engine && m_dynamic_rules.rule_count() == 0 && staged_dynamic_rules.rule_count() == 0 && !m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack)
-        return {};
 
     auto* engine = ContentBlocking::FFI::rust_content_blocker_create_with_resource_pack(rules_bytes, resource_pack);
     if (!engine)
@@ -257,11 +285,32 @@ ErrorOr<void> ContentBlocker::set_policy_from_bytes(ReadonlyBytes rules_bytes, R
         has_cosmetic_rules = false;
     }
 
+    StagedPolicy staged_policy;
+    staged_policy.engine = engine;
+    staged_policy.has_cosmetic_rules = has_cosmetic_rules;
+    staged_policy.resource_pack = move(staged_resource_pack);
+    staged_policy.dynamic_rules = move(staged_dynamic_rules);
+    return staged_policy;
+}
+
+ErrorOr<void> ContentBlocker::validate_policy_from_bytes(ReadonlyBytes rules_bytes, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes) const
+{
+    auto staged_policy = TRY(stage_policy_from_bytes(rules_bytes, resource_pack, dynamic_rule_bytes));
+    (void)staged_policy;
+    return {};
+}
+
+ErrorOr<void> ContentBlocker::set_policy_from_bytes(ReadonlyBytes rules_bytes, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes)
+{
+    auto staged_policy = TRY(stage_policy_from_bytes(rules_bytes, resource_pack, dynamic_rule_bytes));
+    if (rules_bytes.is_empty() && !m_engine && m_dynamic_rules.rule_count() == 0 && staged_policy.dynamic_rules.rule_count() == 0 && !m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack)
+        return {};
+
     ContentBlocking::FFI::rust_content_blocker_free(m_engine);
-    m_engine = engine;
-    m_has_cosmetic_rules = has_cosmetic_rules;
-    m_resource_pack = move(staged_resource_pack);
-    m_dynamic_rules = move(staged_dynamic_rules);
+    m_engine = staged_policy.take_engine();
+    m_has_cosmetic_rules = staged_policy.has_cosmetic_rules;
+    m_resource_pack = move(staged_policy.resource_pack);
+    m_dynamic_rules = move(staged_policy.dynamic_rules);
     ++m_generation;
     return {};
 }

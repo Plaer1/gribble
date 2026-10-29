@@ -85,6 +85,12 @@ if (BUILD_TESTING AND NOT WIN32)
     set_tests_properties(TestWebDriverContentBlockers PROPERTIES TIMEOUT 180)
 
     add_test(
+        NAME TestWebDriverContentBlockerWebSocket
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-content-blocker-websocket.py $<TARGET_FILE:WebDriver>
+    )
+    set_tests_properties(TestWebDriverContentBlockerWebSocket PROPERTIES TIMEOUT 180)
+
+    add_test(
         NAME TestWebDriverDashboard
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-dashboard.py $<TARGET_FILE:WebDriver>
     )
@@ -162,9 +168,14 @@ set(TEST_SOURCES
     TestBookmarkStackPlan.cpp
     TestBookmarkStackImport.cpp
     TestContentBlockingSettings.cpp
+    TestContentBlockingLog.cpp
+    TestScriptletAdmission.cpp
     TestDashboardStore.cpp
     TestCrashReportDiagnostics.cpp
     TestCustomizationExecutionRegistry.cpp
+    TestCustomizationDocumentScriptSnapshot.cpp
+    TestCustomizationDependencyPlan.cpp
+    TestCustomizationDependencyBatch.cpp
     TestCustomizationManager.cpp
     TestCustomizationValueBroker.cpp
     TestCustomizationStore.cpp
@@ -180,6 +191,11 @@ set(TEST_SOURCES
     TestIdentityProfile.cpp
     TestIdentityPolicy.cpp
     TestGoogleIdentityConfiguration.cpp
+    TestIdentityNativeTemplate.cpp
+    TestIdentityNavigatorOverrides.cpp
+    TestIdentityPolicyConfigurationCodec.cpp
+    TestIdentityPolicyStore.cpp
+    TestIdentityDocumentResolver.cpp
     TestUserCSSMetadata.cpp
     TestUserCSSSections.cpp
     TestGestureSettings.cpp
@@ -196,6 +212,8 @@ set(TEST_SOURCES
     TestStorageAreaRegistry.cpp
     TestStorageJar.cpp
     TestTabPerformanceStats.cpp
+    TestTabActivitySnapshot.cpp
+    TestTabCaptureReadiness.cpp
     TestTabModel.cpp
     TestTabHostRegistry.cpp
     TestTabHibernationPolicy.cpp
@@ -232,7 +250,7 @@ endif()
 
 foreach(source IN LISTS TEST_SOURCES)
     set(test_libraries LibDatabase LibWebView LibURL)
-    if (source STREQUAL "TestDynamicContentBlockingRules.cpp" OR source STREQUAL "TestCustomizationURLMatcher.cpp" OR source STREQUAL "TestUserCSSMetadata.cpp" OR source STREQUAL "TestUserCSSSections.cpp")
+    if (source STREQUAL "TestDynamicContentBlockingRules.cpp" OR source STREQUAL "TestCustomizationURLMatcher.cpp" OR source STREQUAL "TestCustomizationDocumentScriptSnapshot.cpp" OR source STREQUAL "TestIdentityDocumentResolver.cpp" OR source STREQUAL "TestTabActivitySnapshot.cpp" OR source STREQUAL "TestTabCaptureReadiness.cpp" OR source STREQUAL "TestUserCSSMetadata.cpp" OR source STREQUAL "TestUserCSSSections.cpp")
         list(APPEND test_libraries LibWebCommon)
     endif()
     if (source STREQUAL "TestProfile.cpp" OR source STREQUAL "TestDownloadSegmentation.cpp")
@@ -251,6 +269,10 @@ foreach(source IN LISTS TEST_SOURCES)
 endforeach()
 
 target_compile_definitions(TestContentBlockingSettings PRIVATE TEST_RESOURCE_ROOT="${LADYBIRD_SOURCE_DIR}/Base/res")
+
+# Used by the full Qt browser restore fixture; it is not installed with Ladybird.
+add_executable(SeedQtTabSession SeedQtTabSession.cpp)
+target_link_libraries(SeedQtTabSession PRIVATE AK LibCore LibDatabase LibMain LibURL LibWebView)
 
 if (TARGET TestProcessReaper)
     add_dependencies(TestProcessReaper ProcessReaper)

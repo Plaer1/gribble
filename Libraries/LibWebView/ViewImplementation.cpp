@@ -4739,6 +4739,18 @@ void ViewImplementation::initialize_context_menus()
         if (auto bookmark_id = application.bookmark_item_id_for_context_menu(); bookmark_id.has_value())
             application.open_bookmark_folder_in_new_tabs(bookmark_id->id);
     }));
+    m_bookmark_folder_context_menu->add_action(Action::create("Open Folder as Stack in Foreground"sv, ActionID::OpenBookmarkFolderAsStackForeground, []() {
+        auto& application = Application::the();
+
+        if (auto bookmark_id = application.bookmark_item_id_for_context_menu(); bookmark_id.has_value())
+            application.open_bookmark_folder_as_stack(bookmark_id->id, BookmarkFolderStackOpenMode::Foreground);
+    }));
+    m_bookmark_folder_context_menu->add_action(Action::create("Open Folder as Stack in Background"sv, ActionID::OpenBookmarkFolderAsStackBackground, []() {
+        auto& application = Application::the();
+
+        if (auto bookmark_id = application.bookmark_item_id_for_context_menu(); bookmark_id.has_value())
+            application.open_bookmark_folder_as_stack(bookmark_id->id, BookmarkFolderStackOpenMode::Background);
+    }));
     m_bookmark_folder_context_menu->add_separator();
     m_bookmark_folder_context_menu->add_action(Action::create("Edit Folder…"sv, ActionID::EditBookmarkFolder, []() {
         auto& application = Application::the();

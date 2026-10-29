@@ -261,6 +261,8 @@ public:
     bool remove_content_blocker_list(StringView identifier);
     String const& custom_content_blocker_filters() const { return m_custom_content_blocker_filters; }
     void set_custom_content_blocker_filters(String);
+    String const& dynamic_content_blocking_rules() const { return m_dynamic_content_blocking_rules; }
+    ErrorOr<void> set_dynamic_content_blocking_rules(String);
 
     static DNSSettings parse_dns_settings(JsonValue const&);
     DNSSettings const& dns_settings() const { return m_dns_settings; }
@@ -319,6 +321,7 @@ private:
     HashTable<String> m_content_blocker_disabled_sites;
     Vector<ContentBlockerList> m_content_blocker_lists;
     String m_custom_content_blocker_filters;
+    String m_dynamic_content_blocking_rules;
 
     DNSSettings m_dns_settings { SystemDNS() };
     bool m_dns_override_by_command_line { false };

@@ -32,6 +32,14 @@ WrapperWorld::~WrapperWorld() = default;
 
 void WrapperWorld::finalize()
 {
+    // If the world itself has become unreachable, its embedder may not have run
+    // the normal detach path. LibGC clears weak pointers before finalizers, so
+    // any remaining preserved wrappables are safe to visit here. Do this before
+    // checking the invariant below; finalizers run in allocation-block order,
+    // so an owning Document cannot be relied on to finalize first.
+    if (!is_main_world() && !is_detached())
+        detach();
+
     Base::finalize();
     VERIFY(is_main_world() || is_detached() || m_preserved_wrappables.is_empty() || heap().is_collecting_everything());
 }

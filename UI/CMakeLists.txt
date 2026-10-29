@@ -115,6 +115,26 @@ target_include_directories(${LADYBIRD_TARGET} ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(${LADYBIRD_TARGET} ${LADYBIRD_SOURCE_DIR})
 target_include_directories(${LADYBIRD_TARGET} ${LADYBIRD_SOURCE_DIR}/Services/)
 
+if (TARGET TestBrowserWindowTabs)
+    target_link_libraries(TestBrowserWindowTabs PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
+    target_include_directories(TestBrowserWindowTabs PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
+endif()
+
+if (TARGET TestBrowserWindowGestures)
+    target_link_libraries(TestBrowserWindowGestures PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
+    target_include_directories(TestBrowserWindowGestures PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
+endif()
+
+if (TARGET TestCopyPageURLContextMenu)
+    target_link_libraries(TestCopyPageURLContextMenu PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
+    target_include_directories(TestCopyPageURLContextMenu PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
+endif()
+
+if (TARGET TestTabHibernationFacts)
+    target_link_libraries(TestTabHibernationFacts PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
+    target_include_directories(TestTabHibernationFacts PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
+endif()
+
 if(WIN32)
     target_link_libraries(${LADYBIRD_TARGET} LibDevTools)
 endif()

@@ -96,16 +96,21 @@ ladybird_test("TestTabStackStrip.cpp" UI/Qt
     LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets
 )
 target_sources(TestTabStackStrip PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackDragIntent.cpp"
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStripView.cpp"
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackStrip.cpp"
 )
 deploy_qt_offscreen_platform_plugin(TestTabStackStrip)
+
+ladybird_test("TestTabStackDragIntent.cpp" UI/Qt LIBS LibWebView)
+target_sources(TestTabStackDragIntent PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackDragIntent.cpp")
 
 ladybird_test("TestLogicalTabWidget.cpp" UI/Qt
     CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
     LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets
 )
 target_sources(TestLogicalTabWidget PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackDragIntent.cpp"
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStripView.cpp"
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackStrip.cpp"
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/LogicalTabWidget.cpp"

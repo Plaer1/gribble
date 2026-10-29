@@ -35,10 +35,13 @@
 #include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
+#include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWeb/Loader/ContentBlocker.h>
 #include <LibWeb/Loader/LoaderConfig.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/MixedContent/AbstractOperations.h>
+#include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/UpgradeInsecureRequests/AbstractOperations.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
@@ -209,19 +212,36 @@ ErrorOr<void> WebSocket::establish_web_socket_connection(URL::URL const& url_rec
         return Error::from_string_literal("WebSocket connection was blocked");
     }
 
-    if (m_ready_state != Requests::WebSocket::ReadyState::Connecting)
-        return Error::from_string_literal("The WebSocket was closed before it connected");
-
     // AD-HOC: Connect to the URL that the request was upgraded to, if any, with its scheme mapped back to "ws" or
     //         "wss".
     auto connection_url = request->current_url();
     connection_url.set_scheme(connection_url.scheme() == "http"sv ? "ws"sv : "wss"sv);
 
+    // The WebSocket handshake connects through LibRequests directly rather than ResourceLoader,
+    // so apply the same combined static/dynamic policy here before opening the socket.
+    auto document = client.responsible_document();
+    auto* window_or_worker = HTML::window_or_worker_global_scope_from_global_object(client.global_object());
+    VERIFY(window_or_worker);
+    auto* worker_global_scope = Bindings::worker_global_scope_from_global_object(client.global_object());
+    Web::Page* page = nullptr;
+    if (document)
+        page = &document->page();
+    else if (worker_global_scope)
+        page = worker_global_scope->page();
+    auto content_blocking_site_url = client.content_blocking_site_url.has_value() ? client.content_blocking_site_url : client.top_level_creation_url;
+    bool content_blocking_applies = !page || page->content_blocking_enabled_for_url(content_blocking_site_url);
+    if (content_blocking_applies) {
+        auto decision = ContentBlocker::the().query(connection_url, client.creation_url, ContentBlocker::ResourceType::WebSocket, "GET"sv);
+        if (decision.valid && decision.should_block)
+            return Error::from_string_literal("WebSocket connection was blocked by content filtering");
+    }
+
+    if (m_ready_state != Requests::WebSocket::ReadyState::Connecting)
+        return Error::from_string_literal("The WebSocket was closed before it connected");
+
     if (m_has_disappeared)
         return Error::from_string_literal("The document of the WebSocket was unloaded before it connected");
 
-    auto* window_or_worker = HTML::window_or_worker_global_scope_from_global_object(client.global_object());
-    VERIFY(window_or_worker);
     auto origin_string = window_or_worker->origin().to_byte_string();
 
     Vector<ByteString> protocol_byte_strings;

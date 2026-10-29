@@ -52,6 +52,32 @@ TEST_CASE(localhost_party_fallback_and_websocket_destination)
     EXPECT_EQ(rules.evaluate(""sv, "https://ordinary.test/pixel"sv, "image"sv).action, DynamicBlockingAction::Noop);
 }
 
+TEST_CASE(websocket_type_specific_rules_are_parsed_exported_and_do_not_affect_other_types)
+{
+    DynamicContentBlockingRules rules;
+    auto imported = MUST(rules.replace_rules("* * * allow\n* * websocket block\n"sv));
+    EXPECT(imported.diagnostics.is_empty());
+    EXPECT_EQ(rules.export_rules(), "* * * allow\n* * websocket block\n"_string);
+    EXPECT_EQ(rules.evaluate("https://page.test/"sv, "wss://sockets.test/path"sv, "websocket"sv).action, DynamicBlockingAction::Block);
+    EXPECT_EQ(rules.evaluate("https://page.test/"sv, "https://sockets.test/image.png"sv, "image"sv).action, DynamicBlockingAction::Allow);
+
+    MUST(rules.set_rule("*"sv, "*"sv, "websocket"sv, DynamicBlockingAction::Allow));
+    EXPECT_EQ(rules.evaluate("https://page.test/"sv, "ws://sockets.test/path"sv, "websocket"sv).action, DynamicBlockingAction::Allow);
+    EXPECT_EQ(rules.evaluate("https://page.test/"sv, "https://sockets.test/image.png"sv, "image"sv).action, DynamicBlockingAction::Allow);
+
+    MUST(rules.set_rule("*"sv, "*"sv, "websocket"sv, DynamicBlockingAction::Noop));
+    auto noop = rules.evaluate("https://page.test/"sv, "wss://sockets.test/path"sv, "websocket"sv);
+    EXPECT_EQ(noop.action, DynamicBlockingAction::Noop);
+    EXPECT(noop.matched_rule.has_value());
+    EXPECT_EQ(noop.matched_rule->type, "websocket"_string);
+    EXPECT_EQ(rules.evaluate("https://page.test/"sv, "https://sockets.test/image.png"sv, "image"sv).action, DynamicBlockingAction::Allow);
+
+    auto third_party_precedence = MUST(rules.replace_rules("* * * allow\n* * 3p block\n* * websocket noop\n"sv));
+    EXPECT(third_party_precedence.diagnostics.is_empty());
+    EXPECT_EQ(rules.evaluate("https://page.test/"sv, "wss://other.test/path"sv, "websocket"sv).action, DynamicBlockingAction::Block);
+    EXPECT_EQ(rules.evaluate("https://page.test/"sv, "wss://page.test/path"sv, "websocket"sv).action, DynamicBlockingAction::Noop);
+}
+
 TEST_CASE(invalid_actions_hosts_and_diagnostic_count_are_bounded)
 {
     DynamicContentBlockingRules rules;

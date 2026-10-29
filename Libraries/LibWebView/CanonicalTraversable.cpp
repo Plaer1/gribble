@@ -11,7 +11,9 @@
 #include <LibCore/EventLoop.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/WebView/SiteIsolation.h>
+#include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/Customization/DocumentScriptSnapshot.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
@@ -24,6 +26,34 @@
 #include <LibWebView/WebDriverBiDi.h>
 
 namespace WebView {
+
+static String serialized_document_script_snapshot(BrowsingSession& session)
+{
+    auto manager = session.ensure_customization_manager(Application::profile().paths().data);
+    if (manager.is_error()) {
+        warnln("Unable to open customization store for history document snapshot: {}", manager.error());
+        return {};
+    }
+
+    auto snapshot = Customization::build_document_script_snapshot(*manager.value());
+    if (snapshot.is_error()) {
+        warnln("Unable to build history document script snapshot: {}", snapshot.error());
+        return {};
+    }
+    if (snapshot.value().issue.has_value()) {
+        warnln("Not sending history document script snapshot because installation '{}' is unsupported ({})", snapshot.value().issue->installation_id, snapshot.value().issue->code);
+        return {};
+    }
+    if (snapshot.value().descriptors.is_empty())
+        return {};
+
+    auto encoded = Web::Customization::serialize_wire_document_script_descriptors(snapshot.value().descriptors);
+    if (encoded.is_error()) {
+        warnln("Unable to encode history document script snapshot: {}", encoded.error());
+        return {};
+    }
+    return encoded.release_value();
+}
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#top-level-traversable-set
 static Vector<NonnullOwnPtr<CanonicalTraversable>>& user_agent_top_level_traversable_set()
@@ -1413,8 +1443,9 @@ void CanonicalTraversable::continue_history_navigation_population(HistoryOperati
         }
         auto& loader = *changing_navigable->population_loader;
         endpoint->owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
+        auto script_snapshot = serialized_document_script_snapshot(endpoint->view().session());
         endpoint->async_continue_history_navigation_population(operation_id, changing_navigable->target_entry_descriptor(), operation->algorithm->navigation_type(),
-            changing_navigable->navigable().ongoing_navigation().has<CanonicalNavigable::Traversal>(), Web::HTML::HistoryNavigationPopulation { loader.request(), loader.take_result() });
+            changing_navigable->navigable().ongoing_navigation().has<CanonicalNavigable::Traversal>(), Web::HTML::HistoryNavigationPopulation { loader.request(), loader.take_result() }, move(script_snapshot));
     };
     changing_navigable.population_loader->move_response_body_to(endpoint->client().request_server_site_bindings(), move(finish_handoff));
 }

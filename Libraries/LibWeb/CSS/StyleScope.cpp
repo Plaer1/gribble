@@ -6,6 +6,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/CharacterTypes.h>
+#include <AK/QuickSort.h>
 #include <AK/StringBuilder.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibWeb/CSS/Enums.h>
@@ -29,6 +31,22 @@
 #include <LibWeb/ValueParserRustFFI.h>
 
 namespace Web::CSS {
+
+static constexpr size_t maximum_customization_user_style_sheet_count = 256;
+static constexpr size_t maximum_customization_user_style_sheet_id_bytes = 128;
+static constexpr size_t maximum_customization_user_style_source_bytes = 2 * MiB;
+static constexpr size_t maximum_customization_user_style_total_bytes = 16 * MiB;
+
+static bool is_valid_customization_installation_id(StringView id)
+{
+    if (id.is_empty() || id.bytes().size() > maximum_customization_user_style_sheet_id_bytes)
+        return false;
+    for (auto byte : id.bytes()) {
+        if (!is_ascii_alphanumeric(byte) && byte != '-' && byte != '_')
+            return false;
+    }
+    return true;
+}
 
 // https://www.w3.org/TR/cssom/#remove-a-css-style-sheet
 void StyleScope::remove_a_css_style_sheet(CSS::StyleSheetState& sheet, StyleEngineUpdate style_engine_update)
@@ -214,6 +232,8 @@ void StyleScope::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_node);
     visitor.visit(m_user_style_sheet);
     visitor.visit(m_style_sheets);
+    for (auto& customization_sheet : m_customization_user_style_sheets)
+        visitor.visit(customization_sheet.sheet);
 }
 
 StyleScope::StyleScope(GC::Ref<DOM::Node> node)
@@ -276,6 +296,100 @@ void StyleScope::invalidate_user_style_sheet()
     m_user_style_sheet = nullptr;
     invalidate_style_cache();
     invalidate_counter_style_cache();
+}
+
+ErrorOr<void> StyleScope::replace_customization_user_style_sheets(ReadonlySpan<CustomizationUserStyleSheetInput> inputs)
+{
+    if (!m_node->is_document())
+        return Error::from_string_literal("Customization user styles can only be installed in a document scope");
+    if (inputs.size() > maximum_customization_user_style_sheet_count)
+        return Error::from_string_literal("Customization user style count exceeds limit");
+
+    // Preflight every candidate through the syntax-only parser before constructing any
+    // StyleSheetState. Creating a StyleSheetState starts @import fetches, so checking its
+    // import_rules() after parse_css_stylesheet() is too late and can produce network side
+    // effects even when the replacement is rejected.
+    size_t aggregate_source_bytes = 0;
+    for (size_t index = 0; index < inputs.size(); ++index) {
+        auto const& input = inputs[index];
+        auto id = input.installation_id.bytes_as_string_view();
+        if (!is_valid_customization_installation_id(id))
+            return Error::from_string_literal("Customization user style installation ID is invalid");
+        if (input.revision == 0)
+            return Error::from_string_literal("Customization user style revision must be nonzero");
+        for (size_t previous = 0; previous < index; ++previous) {
+            if (inputs[previous].installation_id == input.installation_id)
+                return Error::from_string_literal("Customization user style installation IDs must be unique");
+        }
+
+        auto source_bytes = input.css_text.utf16_view().bytes().size();
+        if (source_bytes > maximum_customization_user_style_source_bytes)
+            return Error::from_string_literal("Customization user style source exceeds 2 MiB");
+        if (source_bytes > maximum_customization_user_style_total_bytes - min(aggregate_source_bytes, maximum_customization_user_style_total_bytes))
+            return Error::from_string_literal("Aggregate customization user style source exceeds 16 MiB");
+        aggregate_source_bytes += source_bytes;
+
+        Parser::Parser syntax_parser { Parser::ParsingParams { document() } };
+        auto rules = syntax_parser.parse_as_stylesheet_contents(input.css_text.utf16_view());
+        bool has_import_rule = false;
+        rules.for_each_rule([&](RustRuleView const& rule) {
+            if (rule.type() == RustRule::Type::Import) {
+                has_import_rule = true;
+                return false;
+            }
+            return true;
+        });
+        // The syntax-only parser creates no StyleSheetState and performs no resource fetches.
+        // This native collection does not own import loading or its asynchronous lifecycle.
+        if (has_import_rule)
+            return Error::from_string_literal("Customization user styles with @import are not supported yet");
+    }
+
+    // All fallible input validation is complete. Only now construct the sheets that can
+    // initiate resource work, and publish the replacement set after they are all prepared.
+    Vector<CustomizationUserStyleSheet> replacement;
+    replacement.ensure_capacity(inputs.size());
+    for (auto const& input : inputs) {
+        auto sheet = parse_css_stylesheet(Parser::ParsingParams { document() }, input.css_text.utf16_view());
+        replacement.append(CustomizationUserStyleSheet {
+            .installation_id = input.installation_id,
+            .revision = input.revision,
+            .order = input.order,
+            .sheet = move(sheet),
+        });
+    }
+
+    AK::quick_sort(replacement, [](auto const& left, auto const& right) {
+        if (left.order != right.order)
+            return left.order < right.order;
+        return left.installation_id < right.installation_id;
+    });
+
+    m_customization_user_style_sheets = move(replacement);
+    invalidate_style_cache();
+    invalidate_counter_style_cache();
+    return {};
+}
+
+bool StyleScope::remove_customization_user_style_sheet(StringView installation_id, u32 expected_revision)
+{
+    if (!m_node->is_document())
+        return false;
+    Optional<size_t> index;
+    for (size_t i = 0; i < m_customization_user_style_sheets.size(); ++i) {
+        auto const& sheet = m_customization_user_style_sheets[i];
+        if (sheet.installation_id == installation_id && sheet.revision == expected_revision) {
+            index = i;
+            break;
+        }
+    }
+    if (!index.has_value())
+        return false;
+
+    m_customization_user_style_sheets.remove(*index);
+    invalidate_style_cache();
+    invalidate_counter_style_cache();
+    return true;
 }
 
 void StyleScope::build_user_style_sheet_if_needed()
@@ -390,6 +504,8 @@ void StyleScope::for_each_stylesheet(CascadeOrigin cascade_origin, Function<void
         style_scope.build_user_style_sheet_if_needed();
         if (style_scope.m_user_style_sheet)
             callback(*style_scope.m_user_style_sheet);
+        for (auto& customization_sheet : style_scope.m_customization_user_style_sheets)
+            callback(*customization_sheet.sheet);
     }
     if (cascade_origin == CascadeOrigin::Author) {
         for_each_active_css_style_sheet(move(callback));

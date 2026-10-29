@@ -53,6 +53,8 @@ struct SerializedEnvironmentSettingsObject {
     EnvironmentId id;
     URL::URL creation_url;
     Optional<URL::URL> top_level_creation_url;
+    // Browser-authoritative root URL used only for content-blocking site exemptions in workers.
+    Optional<URL::URL> content_blocking_site_url;
     Optional<URL::Origin> top_level_origin;
 
     URL::URL api_base_url;

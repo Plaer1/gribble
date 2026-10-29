@@ -83,6 +83,44 @@ TEST_CASE(invalid_filter_bytes_keep_previous_rules)
     EXPECT(blocker.is_filtered(url("https://ads.example.com/script.js"sv), source_url, ContentBlocker::ResourceType::Script));
 }
 
+TEST_CASE(nonmutating_policy_validation_preserves_published_snapshot)
+{
+    auto& blocker = ContentBlocker::the();
+    auto source = url("https://page.example/"sv);
+    auto destination = url("https://ads.example/pixel.png"sv);
+    auto empty_pack = R"({"version":1,"resources":[]})"sv;
+    auto previous_rules = "||ads.example^$image"sv;
+    auto previous_dynamic_rules = "page.example * image allow"sv;
+    MUST(blocker.set_policy_from_bytes(previous_rules.bytes(), empty_pack.bytes(), previous_dynamic_rules.bytes()));
+
+    auto generation = blocker.generation();
+    auto before = blocker.query(destination, source, ContentBlocker::ResourceType::Image, "GET"sv);
+    EXPECT(before.valid);
+    EXPECT(!before.should_block);
+    EXPECT_EQ(before.dynamic_action, DynamicBlockingAction::Allow);
+
+    auto candidate_rules = "@@||ads.example^$image"sv;
+    auto candidate_dynamic_rules = "page.example * image block"sv;
+    EXPECT(!blocker.validate_policy_from_bytes(candidate_rules.bytes(), empty_pack.bytes(), candidate_dynamic_rules.bytes()).is_error());
+    EXPECT_EQ(blocker.generation(), generation);
+    auto after_accept = blocker.query(destination, source, ContentBlocker::ResourceType::Image, "GET"sv);
+    EXPECT(after_accept.valid);
+    EXPECT(!after_accept.should_block);
+    EXPECT_EQ(after_accept.dynamic_action, DynamicBlockingAction::Allow);
+
+    Array<u8, 1> invalid_utf8 { 0xff };
+    EXPECT(blocker.validate_policy_from_bytes(invalid_utf8.span(), empty_pack.bytes(), candidate_dynamic_rules.bytes()).is_error());
+    auto invalid_resource_pack = R"({"version":1,"resources":[{"name":"bad","kind":{"mime":"image/png"},"content":"!!!!"}]})"sv;
+    EXPECT(blocker.validate_policy_from_bytes(candidate_rules.bytes(), invalid_resource_pack.bytes(), candidate_dynamic_rules.bytes()).is_error());
+    EXPECT(blocker.validate_policy_from_bytes(candidate_rules.bytes(), empty_pack.bytes(), "* * video block"sv.bytes()).is_error());
+
+    EXPECT_EQ(blocker.generation(), generation);
+    auto after_rejections = blocker.query(destination, source, ContentBlocker::ResourceType::Image, "GET"sv);
+    EXPECT(after_rejections.valid);
+    EXPECT(!after_rejections.should_block);
+    EXPECT_EQ(after_rejections.dynamic_action, DynamicBlockingAction::Allow);
+}
+
 TEST_CASE(method_aware_decisions_match_the_fast_boolean_path)
 {
     auto& blocker = make_blocker({ "||ads.example^$script,method=post"_string });

@@ -71,6 +71,9 @@ public:
     Optional<URL::URL> const& top_level_creation_url() const { return m_top_level_creation_url; }
     void set_top_level_creation_url(Optional<URL::URL> url) { m_top_level_creation_url = move(url); }
 
+    Optional<URL::URL> const& content_blocking_site_url() const { return m_content_blocking_site_url; }
+    void set_content_blocking_site_url(Optional<URL::URL> url) { m_content_blocking_site_url = move(url); }
+
     void start_timer() { m_load_timer.start(); }
     AK::Duration load_time() const { return m_load_timer.elapsed_time(); }
 
@@ -96,6 +99,7 @@ private:
     Fetch::Infrastructure::Request::Priority m_priority { Fetch::Infrastructure::Request::Priority::Auto };
     Optional<URL::URL> m_source_url;
     Optional<URL::URL> m_top_level_creation_url;
+    Optional<URL::URL> m_content_blocking_site_url;
     Optional<HTTP::NetworkIsolationKey> m_network_isolation_key;
 };
 

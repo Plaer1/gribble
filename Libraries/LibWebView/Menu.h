@@ -63,6 +63,8 @@ enum class ActionID {
     BookmarkItem,
 
     OpenAllBookmarksInTabs,
+    OpenBookmarkFolderAsStackForeground,
+    OpenBookmarkFolderAsStackBackground,
     AddBookmark,
     AddBookmarkAllTabs,
     AddBookmarkFolder,

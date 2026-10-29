@@ -76,6 +76,11 @@ struct PinchEvent;
 
 namespace WebView {
 
+enum class BookmarkFolderStackOpenMode : u8 {
+    Foreground,
+    Background,
+};
+
 struct ApplicationSettingsObserver;
 struct ApplicationBookmarkStoreObserver;
 
@@ -169,6 +174,8 @@ public:
     bool has_content_blocking_rules() const;
     void apply_content_blocking_policy(WebContentPage&);
     void content_blocker_settings_changed(Badge<ApplicationSettingsObserver>);
+    bool send_content_blocking_policy_to_worker(WebWorkerClient&, u64 request_id, u64 policy_revision, bool include_rule_buffers) const;
+    u64 content_blocker_policy_revision() const { return m_content_blocker_policy_revision; }
 
     bool content_blocker_list_update_in_progress() const;
     void update_content_blocker_lists(Badge<SettingsUI>);
@@ -177,6 +184,7 @@ public:
     void remove_content_blocker_list(Badge<SettingsUI>, StringView identifier);
     Optional<UnixDateTime> content_blocker_list_last_updated_at(StringView identifier) const;
     Optional<String> content_blocker_list_update_error(StringView identifier) const;
+    void did_validate_content_blocker_list_candidate(WebContentClient&, u64 request_id, bool accepted, String error);
 
     struct BookmarkID {
         String id;
@@ -289,6 +297,7 @@ public:
     void activate_or_open_tab_with_url(URL::URL const&) const;
     void open_bookmark_in_new_tab(String const& bookmark_id, Web::HTML::ActivateTab) const;
     void open_bookmark_folder_in_new_tabs(String const& folder_id) const;
+    virtual void open_bookmark_folder_as_stack(String const&, BookmarkFolderStackOpenMode) const { }
     void open_bookmark_in_new_window(String const& bookmark_id, IsPrivate);
 
     Main::Arguments const& command_line_arguments() const { return m_arguments; }
@@ -481,6 +490,10 @@ private:
     void retry_content_blocker_list_update_attempt(u64 generation, String reason);
     void cancel_current_content_blocker_list_update();
     void finish_current_content_blocker_list_update(u64 generation);
+    ErrorOr<Core::AnonymousBuffer> create_content_blocker_list_candidate_buffer(StringView identifier, ReadonlyBytes replacement) const;
+    void begin_content_blocker_list_candidate_validation(u64 generation, ReadonlyBytes payload);
+    void fail_content_blocker_list_candidate_validation(u64 request_id, u64 generation, String error, bool retry_mirror);
+    void clear_content_blocker_list_candidate_validation();
     ErrorOr<NonnullRawPtr<Core::GeolocationProvider>> ensure_geolocation_provider();
 
     void initialize_actions();
@@ -611,6 +624,7 @@ private:
     JsonValue m_site_compatibility_data;
     Optional<Core::AnonymousBuffer> m_content_blocker_list_buffer;
     Optional<Core::AnonymousBuffer> m_content_blocker_resource_pack_buffer;
+    Optional<Core::AnonymousBuffer> m_dynamic_content_blocking_rules_buffer;
     RefPtr<Core::Timer> m_content_blocker_list_update_timer;
     struct PendingContentBlockerListUpdate {
         String identifier;
@@ -630,6 +644,23 @@ private:
     ByteString m_content_blocker_lists_directory;
     Vector<PendingContentBlockerListUpdate> m_pending_content_blocker_list_updates;
     Optional<PendingContentBlockerListUpdate> m_active_content_blocker_list_update;
+    struct PendingContentBlockerListCandidate {
+        u64 request_id { 0 };
+        u64 update_generation { 0 };
+        u64 policy_revision { 0 };
+        u64 validator_child_id { 0 };
+        String identifier;
+        ByteString path;
+        ByteBuffer payload;
+        Core::AnonymousBuffer base_rules;
+        Core::AnonymousBuffer candidate_rules;
+        Core::AnonymousBuffer resource_pack;
+        Core::AnonymousBuffer dynamic_rules;
+        RefPtr<Core::Timer> timeout;
+    };
+    Optional<PendingContentBlockerListCandidate> m_pending_content_blocker_list_candidate;
+    u64 m_next_content_blocker_validation_request_id { 0 };
+    u64 m_content_blocker_policy_revision { 0 };
     ByteBuffer m_content_blocker_list_update_payload;
     bool m_content_blocker_list_update_response_ok { false };
     bool m_content_blocker_list_update_is_html { false };

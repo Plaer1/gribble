@@ -11,6 +11,8 @@
 
 #include <QAccessible>
 #include <QAccessibleWidget>
+#include <QFocusEvent>
+#include <QHideEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPaintEvent>
@@ -485,6 +487,43 @@ Optional<WebView::ModelItemId> TabStripView::item_at(QPoint position) const
     return m_projection[index].id;
 }
 
+Optional<WebView::ModelItemId> TabStripView::item_at_global(QPoint global_position) const
+{
+    if (!isVisible())
+        return {};
+    auto viewport_position = viewport()->mapFromGlobal(global_position);
+    return item_at(viewport_position);
+}
+
+Optional<QRect> TabStripView::item_rect_global(WebView::ModelItemId item) const
+{
+    if (!isVisible())
+        return {};
+    auto index = index_of(item);
+    if (!index.has_value())
+        return {};
+    auto rect = item_rect(index.value());
+    if (!rect.intersects(viewport()->rect()))
+        return {};
+    return QRect(viewport()->mapToGlobal(rect.topLeft()), rect.size());
+}
+
+void TabStripView::set_drag_feedback(Optional<WebView::ModelItemId> item, Optional<DragFeedback> feedback)
+{
+    if (m_drag_feedback_item.has_value()) {
+        auto old_index = index_of(m_drag_feedback_item.value());
+        if (old_index.has_value())
+            viewport()->update(item_rect(old_index.value()));
+    }
+    m_drag_feedback_item = item;
+    m_drag_feedback = feedback;
+    if (m_drag_feedback_item.has_value()) {
+        auto new_index = index_of(m_drag_feedback_item.value());
+        if (new_index.has_value())
+            viewport()->update(item_rect(new_index.value()));
+    }
+}
+
 void TabStripView::rebuild_projection()
 {
     m_projection.clear();
@@ -809,6 +848,25 @@ void TabStripView::paintEvent(QPaintEvent* event)
         painter.restore();
         painter.setPen(palette().color(QPalette::Mid));
         painter.drawLine(rect.bottomLeft(), rect.bottomRight());
+        if (m_drag_feedback_item == item.id && m_drag_feedback.has_value()) {
+            auto feedback = m_drag_feedback.value();
+            painter.save();
+            if (feedback == DragFeedback::Group) {
+                painter.setBrush(Qt::NoBrush);
+                painter.setPen(QPen(palette().color(QPalette::Highlight), 2));
+                painter.drawRoundedRect(inset, 4, 4);
+            } else {
+                painter.setPen(QPen(palette().color(QPalette::Highlight), 3));
+                if (m_axis == Axis::Horizontal) {
+                    auto x = feedback == DragFeedback::ReorderBefore ? rect.left() + 1 : rect.right() - 1;
+                    painter.drawLine(x, rect.top() + 3, x, rect.bottom() - 3);
+                } else {
+                    auto y = feedback == DragFeedback::ReorderBefore ? rect.top() + 1 : rect.bottom() - 1;
+                    painter.drawLine(rect.left() + 3, y, rect.right() - 3, y);
+                }
+            }
+            painter.restore();
+        }
     }
 }
 
@@ -825,6 +883,9 @@ void TabStripView::scrollContentsBy(int, int)
 
 void TabStripView::mousePressEvent(QMouseEvent* event)
 {
+    // A lost release can leave a previous drag active. Cancel it before this
+    // press replaces the source so the shared two-row controller is cleared.
+    cancel_pointer_drag();
     auto item = item_at(event->position().toPoint());
     if (!item.has_value()) {
         QAbstractScrollArea::mousePressEvent(event);
@@ -848,21 +909,89 @@ void TabStripView::mousePressEvent(QMouseEvent* event)
                 return;
             }
         }
+        m_left_pressed_item = item.value();
+        m_left_press_position = event->position().toPoint();
         set_selected(item);
-        if (m_on_activate)
-            m_on_activate(item.value());
     }
     event->accept();
 }
 
 void TabStripView::mouseMoveEvent(QMouseEvent* event)
 {
+    if (m_left_pressed_item.has_value())
+        m_last_drag_global_position = event->globalPosition().toPoint();
+    if (m_left_pressed_item.has_value() && event->buttons().testFlag(Qt::LeftButton)) {
+        auto current_position = event->position().toPoint();
+        if (!m_is_dragging && (current_position - m_left_press_position).manhattanLength() >= 8) {
+            m_is_dragging = true;
+            if (m_on_drag_event)
+                m_on_drag_event({ .kind = DragEvent::Kind::Started, .source = m_left_pressed_item.value(), .global_position = event->globalPosition().toPoint() });
+        }
+        if (m_is_dragging && m_on_drag_event)
+            m_on_drag_event({ .kind = DragEvent::Kind::Moved, .source = m_left_pressed_item.value(), .global_position = event->globalPosition().toPoint() });
+    }
     auto item = item_at(event->position().toPoint());
     if (item != m_hovered) {
         m_hovered = item;
         viewport()->update();
     }
     QAbstractScrollArea::mouseMoveEvent(event);
+}
+
+void TabStripView::mouseReleaseEvent(QMouseEvent* event)
+{
+    if (event->button() == Qt::LeftButton && m_left_pressed_item.has_value()) {
+        auto source = m_left_pressed_item.value();
+        auto was_dragging = m_is_dragging;
+        m_left_pressed_item.clear();
+        m_is_dragging = false;
+        if (was_dragging && m_on_drag_event)
+            m_on_drag_event({ .kind = DragEvent::Kind::Dropped, .source = source, .global_position = event->globalPosition().toPoint() });
+        else if (!was_dragging && m_on_activate)
+            m_on_activate(source);
+        event->accept();
+        return;
+    }
+    QAbstractScrollArea::mouseReleaseEvent(event);
+}
+
+void TabStripView::cancel_pointer_drag()
+{
+    auto source = m_left_pressed_item;
+    auto was_dragging = m_is_dragging;
+    auto global_position = m_last_drag_global_position;
+    if (global_position.isNull())
+        global_position = mapToGlobal(m_left_press_position);
+    m_left_pressed_item.clear();
+    m_is_dragging = false;
+    if (was_dragging && source.has_value() && m_on_drag_event)
+        m_on_drag_event({ .kind = DragEvent::Kind::Canceled, .source = source.value(), .global_position = global_position });
+}
+
+bool TabStripView::viewportEvent(QEvent* event)
+{
+    if (event->type() == QEvent::UngrabMouse)
+        cancel_pointer_drag();
+    return QAbstractScrollArea::viewportEvent(event);
+}
+
+void TabStripView::focusOutEvent(QFocusEvent* event)
+{
+    cancel_pointer_drag();
+    QAbstractScrollArea::focusOutEvent(event);
+}
+
+void TabStripView::hideEvent(QHideEvent* event)
+{
+    cancel_pointer_drag();
+    QAbstractScrollArea::hideEvent(event);
+}
+
+bool TabStripView::event(QEvent* event)
+{
+    if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::ApplicationDeactivate)
+        cancel_pointer_drag();
+    return QAbstractScrollArea::event(event);
 }
 
 void TabStripView::leaveEvent(QEvent* event)
@@ -874,6 +1003,11 @@ void TabStripView::leaveEvent(QEvent* event)
 
 void TabStripView::keyPressEvent(QKeyEvent* event)
 {
+    if (event->key() == Qt::Key_Escape && m_is_dragging) {
+        cancel_pointer_drag();
+        event->accept();
+        return;
+    }
     if ((event->key() == Qt::Key_W && event->modifiers().testFlag(Qt::ControlModifier)) || event->key() == Qt::Key_Delete) {
         if (m_selected.has_value() && m_on_close_requested)
             m_on_close_requested(m_selected.value());

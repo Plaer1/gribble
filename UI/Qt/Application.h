@@ -9,6 +9,7 @@
 #include <AK/ByteString.h>
 #include <AK/Function.h>
 #include <AK/Platform.h>
+#include <AK/Vector.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/Application.h>
@@ -86,6 +87,9 @@ public:
     BrowserWindow& active_window() const { return *m_active_window; }
     void set_active_window(BrowserWindow& window) { m_active_window = &window; }
     BrowserWindow* active_window_if_any() const { return m_active_window; }
+    using BookmarkFolderActionScopeToken = u64;
+    BookmarkFolderActionScopeToken begin_bookmark_folder_action_scope(QObject* menu_scope, BrowserWindow* origin, Optional<BookmarkID> context_item = {});
+    void end_bookmark_folder_action_scope(BookmarkFolderActionScopeToken);
     BrowserWindow* non_private_window_if_any() const;
 
     Tab* active_tab() const { return m_active_window ? m_active_window->current_tab() : nullptr; }
@@ -196,6 +200,7 @@ private:
     virtual void update_tabs_display() const override;
 
     virtual void rebuild_bookmarks_menu() const override;
+    virtual void open_bookmark_folder_as_stack(String const&, WebView::BookmarkFolderStackOpenMode) const override;
     virtual void show_bookmark_context_menu(Gfx::IntPoint, Optional<WebView::BookmarkItem const&>, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id) override;
     virtual Optional<BookmarkID> bookmark_item_id_for_context_menu() const override;
     virtual NonnullRefPtr<BookmarkPromise> display_add_bookmark_dialog(Optional<String const&> target_folder_id = {}) const override;
@@ -209,6 +214,15 @@ private:
 
     OwnPtr<QApplication> m_application;
     BrowserWindow* m_active_window { nullptr };
+    struct BookmarkFolderActionScope {
+        BookmarkFolderActionScopeToken token { 0 };
+        QPointer<QObject> menu;
+        QPointer<BrowserWindow> origin;
+        Optional<BookmarkID> context_item;
+    };
+    Vector<BookmarkFolderActionScope> m_bookmark_folder_action_scopes;
+    BookmarkFolderActionScopeToken m_next_bookmark_folder_action_scope_token { 1 };
+    QPointer<BrowserWindow> m_bookmark_folder_action_origin;
     OwnPtr<ProcessManagerWindow> m_process_manager_window;
     CrashReportNotifier m_crash_report_notifier;
 

@@ -60,6 +60,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::SerializedEnvironmentSettingsO
     TRY(encoder.encode(object.id));
     TRY(encoder.encode(object.creation_url));
     TRY(encoder.encode(object.top_level_creation_url));
+    TRY(encoder.encode(object.content_blocking_site_url));
     TRY(encoder.encode(object.top_level_origin));
     TRY(encoder.encode(object.api_base_url));
     TRY(encoder.encode(object.origin));
@@ -82,6 +83,7 @@ ErrorOr<Web::HTML::SerializedEnvironmentSettingsObject> decode(Decoder& decoder)
         .id = TRY(decoder.decode<Web::HTML::EnvironmentId>()),
         .creation_url = TRY(decoder.decode<URL::URL>()),
         .top_level_creation_url = TRY(decoder.decode<Optional<URL::URL>>()),
+        .content_blocking_site_url = TRY(decoder.decode<Optional<URL::URL>>()),
         .top_level_origin = TRY(decoder.decode<Optional<URL::Origin>>()),
         .api_base_url = TRY(decoder.decode<URL::URL>()),
         .origin = TRY(decoder.decode<URL::Origin>()),

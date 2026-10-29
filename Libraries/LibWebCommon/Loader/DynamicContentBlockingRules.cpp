@@ -65,6 +65,7 @@ static ErrorOr<DynamicBlockingRule> make_rule(StringView source, StringView dest
         "3p"sv,
         "image"sv,
         "inline-script"sv,
+        "websocket"sv,
         "1p-script"sv,
         "3p-script"sv,
         "3p-frame"sv,
@@ -346,6 +347,8 @@ DynamicBlockingDecision DynamicContentBlockingRules::evaluate(StringView source_
         types.append("1p-script"sv);
     }
     if (type == "image"sv || type == "inline-script"sv)
+        types.append(type);
+    if (type == "websocket"sv)
         types.append(type);
     types.append("*"sv);
 

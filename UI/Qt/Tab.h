@@ -119,6 +119,8 @@ public:
     Optional<WebView::SessionTabId> session_tab_id() const;
     void set_session_tab_id(WebView::SessionTabId);
     void clear_session_tab_id();
+    WebView::SessionTabId logical_tab_id() const { return m_logical_tab_id; }
+    void set_logical_tab_id(WebView::SessionTabId id) { m_logical_tab_id = id; }
 
     // A page that has never had a real size must be sized while hidden, so that it doesn't load into Qt's placeholder
     // geometry. Once it has had one, it keeps its size while hidden and takes the window's when it is shown again.
@@ -339,6 +341,7 @@ private:
     bool m_is_pinned { false };
 
     bool m_toolbar_window_controls_visible { false };
+    WebView::SessionTabId m_logical_tab_id { 0 };
     Optional<WebView::SessionTabId> m_session_tab_id;
     Optional<DeferredTab> m_deferred_tab;
 };

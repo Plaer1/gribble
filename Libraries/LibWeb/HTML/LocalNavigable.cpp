@@ -1020,6 +1020,8 @@ void LocalNavigable::continue_navigation_at_population(NavigationPopulationReque
             if (output && output->download_handled) {
                 // NB: The UI process ended the recorded load and its transaction when the download adopted this
                 //     population's response body.
+                if (output->document_id.has_value())
+                    navigable->page().client().discard_document_script_descriptors_for_document(*output->document_id);
                 navigable->set_ongoing_navigation({});
                 navigable->set_delaying_load_events(false);
                 return;
@@ -1028,6 +1030,9 @@ void LocalNavigable::continue_navigation_at_population(NavigationPopulationReque
             if (output)
                 output->apply_to(*history_entry);
             auto pending_document = output ? output->document : GC::Ptr<DOM::Document> {};
+
+            if (!pending_document && output && output->document_id.has_value())
+                navigable->page().client().discard_document_script_descriptors_for_document(*output->document_id);
 
             // AD-HOC: Clear the ongoing navigation, like the "navigation must be a replace" and download cases do.
             //         No history step will be applied for this navigation, so nothing else clears it, and WebDriver

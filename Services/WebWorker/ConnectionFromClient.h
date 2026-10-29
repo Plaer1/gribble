@@ -62,6 +62,7 @@ private:
     virtual void set_user_agent(String user_agent) override;
     virtual void set_navigator_compatibility_mode(Web::NavigatorCompatibilityMode mode) override;
     virtual void set_preferred_languages(Vector<String> preferred_languages) override;
+    virtual void set_content_blocking_policy(u64 request_id, u64 policy_revision, bool update_rule_buffers, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack, Core::AnonymousBuffer dynamic_rules, bool enabled, Vector<String> disabled_sites) override;
     virtual void set_system_font_family(String family) override;
     virtual void start_worker(URL::URL url, Web::HTML::WorkerType type, Web::HTML::RequestCredentials credentials, String name, Web::HTML::TransferDataEncoder, Web::HTML::SerializedEnvironmentSettingsObject, Web::HTML::AgentType, URL::Origin origin, Web::HTML::EnvironmentId environment_id) override;
     virtual void connect_shared_worker(Web::HTML::TransferDataEncoder, Web::HTML::SerializedEnvironmentSettingsObject) override;
@@ -82,6 +83,8 @@ private:
 
     HashMap<int, Web::FileRequest> m_requested_files {};
     int last_id { 0 };
+    u64 m_last_content_blocking_request_id { 0 };
+    u64 m_last_content_blocking_policy_revision { 0 };
 
     RefPtr<WorkerHost> m_worker_host;
     Function<void()> m_request_server_died_callback_for_testing;

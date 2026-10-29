@@ -287,3 +287,26 @@ TEST_CASE(horizontal_and_vertical_layouts_keep_strip_viewport_usable)
     EXPECT(widget.live_page_stack().width() > 0);
     EXPECT(widget.tab_strip().width() < widget.width());
 }
+
+TEST_CASE(vertical_position_moves_sidebar_without_changing_current_selection)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .url = logical_tab_url() },
+        { .id = 2, .window_id = 1, .url = logical_tab_url() },
+    }));
+    Ladybird::LogicalTabWidget widget(model, 1);
+    widget.resize(800, 600);
+    widget.set_current_tab(2);
+    widget.set_mode(Ladybird::TabStackStrip::Mode::Vertical);
+    widget.set_vertical_position(Ladybird::LogicalTabWidget::VerticalPosition::Right);
+    widget.show();
+    QApplication::processEvents();
+    EXPECT(widget.tab_strip().mapTo(&widget, QPoint {}).x() > widget.live_page_stack().mapTo(&widget, QPoint {}).x());
+    EXPECT(widget.current_tab_id() == Optional<SessionTabId> { 2 });
+
+    widget.set_vertical_position(Ladybird::LogicalTabWidget::VerticalPosition::Left);
+    QApplication::processEvents();
+    EXPECT(widget.tab_strip().mapTo(&widget, QPoint {}).x() < widget.live_page_stack().mapTo(&widget, QPoint {}).x());
+    EXPECT(widget.current_tab_id() == Optional<SessionTabId> { 2 });
+}

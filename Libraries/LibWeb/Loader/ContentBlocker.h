@@ -74,6 +74,10 @@ public:
     // Replaces the static engine, redirect-resource pack, and dynamic rules as one snapshot.
     // Invalid input preserves the currently published snapshot and generation.
     ErrorOr<void> set_policy_from_bytes(ReadonlyBytes rules, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules);
+    // Constructs and validates the same candidate snapshot as set_policy_from_bytes(),
+    // then releases it without changing the live policy or generation. This does not
+    // promise diagnostics for unsupported individual static filter lines.
+    ErrorOr<void> validate_policy_from_bytes(ReadonlyBytes rules, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules) const;
 
     Utf16String cosmetic_style_sheet_for_url(URL::URL const&) const;
     Utf16String cosmetic_style_sheet_for_url(URL::URL const&, ReadonlySpan<Utf16FlyString> classes, ReadonlySpan<Utf16FlyString> ids) const;
@@ -83,6 +87,25 @@ public:
     static URL::URL source_url_for_matching(URL::URL const&);
 
 private:
+    struct StagedPolicy {
+        AK_MAKE_NONCOPYABLE(StagedPolicy);
+
+    public:
+        StagedPolicy() = default;
+        StagedPolicy(StagedPolicy&&);
+        StagedPolicy& operator=(StagedPolicy&&);
+        ~StagedPolicy();
+
+        void* take_engine();
+
+        void* engine { nullptr };
+        bool has_cosmetic_rules { false };
+        ByteBuffer resource_pack;
+        DynamicContentBlockingRules dynamic_rules;
+    };
+
+    static ErrorOr<StagedPolicy> stage_policy_from_bytes(ReadonlyBytes rules, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules);
+
     ContentBlocker();
     ~ContentBlocker();
 

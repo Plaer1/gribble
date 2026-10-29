@@ -29,6 +29,7 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/Timer.h>
+#include <LibWebCommon/Fetch/Infrastructure/DataURL.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 
 namespace Web {
@@ -250,10 +251,9 @@ static void log_failure(LoadRequest const& request, ErrorType const& error)
     dbgln("ResourceLoader: Failed load of: \"{}\", \033[31;1mError: {}\033[0m, Duration: {}ms", url_for_logging, error, load_time_ms);
 }
 
-static void log_filtered_request(LoadRequest const& request)
+static void log_filtered_request()
 {
-    auto url_for_logging = sanitized_url_for_logging(*request.url());
-    dbgln("ResourceLoader: Filtered request to: \"{}\"", url_for_logging);
+    dbgln("ResourceLoader: Filtered request");
 }
 
 // What kind of resource a blocked request was for, as the browser names it to the user.
@@ -297,28 +297,23 @@ static StringView blocked_resource_kind(LoadRequest const& request)
     VERIFY_NOT_REACHED();
 }
 
+static bool is_port_blocked(int port)
+{
+    static constexpr auto ports = to_array({ 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42,
+        43, 53, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 139,
+        143, 179, 389, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 556, 563, 587, 601, 636,
+        993, 995, 2049, 3659, 4045, 6000, 6379, 6665, 6666, 6667, 6668, 6669 });
+    return ports.first_index_of(port).has_value();
+}
+
 static bool should_block_request(LoadRequest const& request)
 {
     auto const& url = request.url().value();
 
-    auto is_port_blocked = [](int port) {
-        static constexpr auto ports = to_array({ 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42,
-            43, 53, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 139,
-            143, 179, 389, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 556, 563, 587, 601, 636,
-            993, 995, 2049, 3659, 4045, 6000, 6379, 6665, 6666, 6667, 6668, 6669 });
-
-        return ports.first_index_of(port).has_value();
-    };
-
-    if (is_port_blocked(url.port_or_default())) {
-        log_failure(request, ByteString::formatted("Port #{} is blocked", url.port_or_default()));
-        return true;
-    }
-
-    if (auto page = request.page(); !page || page->content_blocking_enabled_for_url(request.top_level_creation_url())) {
+    if (auto page = request.page(); !page || page->content_blocking_enabled_for_url(request.content_blocking_site_url())) {
         auto source_url = request.source_url().value_or(url);
         if (ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode(), request.method().view())) {
-            log_filtered_request(request);
+            log_filtered_request();
             if (page)
                 page->client().page_did_block_resource(url, blocked_resource_kind(request));
             return true;
@@ -326,6 +321,39 @@ static bool should_block_request(LoadRequest const& request)
     }
 
     return false;
+}
+
+static bool is_safe_content_blocker_redirect_mime(Web::Fetch::Infrastructure::DataURL const& data_url)
+{
+    auto const& essence = data_url.mime_type.essence();
+    if (essence.is_one_of("image/png"sv, "image/gif"sv,
+            "audio/mp3"sv, "audio/mpeg"sv, "video/mp4"sv,
+            "text/plain"sv, "text/css"sv))
+        return true;
+    return essence.is_one_of("application/javascript"sv, "text/javascript"sv) && data_url.body.is_empty();
+}
+
+static Optional<URL::URL> validated_content_blocker_rewrite(URL::URL const& original_url, StringView rewritten_url)
+{
+    if (rewritten_url.is_empty() || rewritten_url.bytes().size() > 16 * KiB)
+        return {};
+    auto parsed_url = URL::Parser::basic_parse(rewritten_url);
+    if (!parsed_url.has_value())
+        return {};
+
+    auto const& target_url = parsed_url.value();
+    if (!target_url.scheme().is_one_of("http"sv, "https"sv)
+        || target_url.scheme() != original_url.scheme()
+        || target_url.serialized_host() != original_url.serialized_host()
+        || target_url.port() != original_url.port()
+        || target_url.username() != original_url.username()
+        || target_url.password() != original_url.password()
+        || target_url.serialize_path() != original_url.serialize_path()
+        || target_url.fragment() != original_url.fragment()
+        || target_url.query() == original_url.query())
+        return {};
+
+    return parsed_url.release_value();
 }
 
 template<typename FileHandler, typename ErrorHandler>
@@ -480,7 +508,14 @@ RefPtr<Requests::Request> ResourceLoader::load(LoadRequest& request, GC::Root<On
     log_request_start(request);
     request.start_timer();
 
-    if (should_block_request(request)) {
+    if (is_port_blocked(url.port_or_default())) {
+        log_failure(request, ByteString::formatted("Port #{} is blocked", url.port_or_default()));
+        on_complete->function()(false, {}, "Request was blocked"sv);
+        return nullptr;
+    }
+
+    bool is_http_request = url.scheme().is_one_of("http"sv, "https"sv);
+    if (!is_http_request && should_block_request(request)) {
         on_complete->function()(false, {}, "Request was blocked"sv);
         return nullptr;
     }
@@ -550,10 +585,117 @@ RefPtr<Requests::Request> ResourceLoader::load(LoadRequest& request, GC::Root<On
         return nullptr;
     }
 
-    Optional<String> document_csp;
-    auto resource_type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.request_mode());
+    Optional<ContentBlocker::NetworkDecision> content_blocker_decision;
     auto page = request.page();
-    if ((!page || page->content_blocking_enabled_for_url(request.top_level_creation_url()))
+    auto resource_type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.request_mode());
+    bool content_blocking_applies = !page || page->content_blocking_enabled_for_url(request.content_blocking_site_url());
+    if (content_blocking_applies) {
+        auto source_url = request.source_url().value_or(url);
+        content_blocker_decision = ContentBlocker::the().query(url, source_url, resource_type, request.method().view());
+
+        auto log_decision = [&](WebCommon::ContentBlockingLogAction action, Optional<StringView> attribution) {
+            if (!page)
+                return;
+            WebCommon::ContentBlockingLogRequestType log_request_type;
+            switch (resource_type) {
+            case ContentBlocker::ResourceType::Document:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Document;
+                break;
+            case ContentBlocker::ResourceType::Subdocument:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Subdocument;
+                break;
+            case ContentBlocker::ResourceType::Script:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Script;
+                break;
+            case ContentBlocker::ResourceType::Image:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Image;
+                break;
+            case ContentBlocker::ResourceType::Stylesheet:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Stylesheet;
+                break;
+            case ContentBlocker::ResourceType::Font:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Font;
+                break;
+            case ContentBlocker::ResourceType::Media:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Media;
+                break;
+            case ContentBlocker::ResourceType::XMLHttpRequest:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::XMLHttpRequest;
+                break;
+            default:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Other;
+                break;
+            }
+            page->client().page_did_capture_content_blocking_decision(action, log_request_type, content_blocker_decision->generation, url, source_url, attribution);
+        };
+
+        auto const& decision = *content_blocker_decision;
+        Optional<StringView> static_attribution;
+        if (!decision.matched_filter.is_empty())
+            static_attribution = decision.matched_filter.bytes_as_string_view();
+        if (decision.valid && decision.should_block) {
+            log_filtered_request();
+            if (page)
+                page->client().page_did_block_resource(url, blocked_resource_kind(request));
+
+            if (!decision.redirect_data_url.is_empty()) {
+                auto redirect_url = URL::Parser::basic_parse(decision.redirect_data_url);
+                if (redirect_url.has_value() && redirect_url->scheme() == "data"sv) {
+                    auto data_url = Fetch::Infrastructure::process_data_url(*redirect_url);
+                    if (!data_url.is_error() && is_safe_content_blocker_redirect_mime(data_url.value())) {
+                        log_decision(WebCommon::ContentBlockingLogAction::Redirect, static_attribution);
+                        auto response_headers = HTTP::HeaderList::create();
+                        auto mime_type = data_url.value().mime_type.serialized();
+                        response_headers->append(HTTP::Header::isomorphic_encode("Content-Type"sv, mime_type.bytes()));
+                        if (resource_type == ContentBlocker::ResourceType::Document || resource_type == ContentBlocker::ResourceType::Subdocument) {
+                            auto directives = ContentBlocker::the().query_document_csp(url, source_url, request.method().view(), resource_type);
+                            if (!directives.is_empty()) {
+                                if (directives.bytes().size() <= 64 * KiB && HTTP::is_header_value(directives.bytes()))
+                                    response_headers->append(HTTP::Header::isomorphic_encode("Content-Security-Policy"sv, directives.bytes()));
+                                else
+                                    warnln("Ignoring invalid or oversized content-blocker CSP directives for {}", url);
+                            }
+                        }
+                        on_headers_received->function()(nullptr, response_headers, 200u, "OK"_string, {}, {}, Requests::CacheState::NotCached);
+                        on_data_received->function()(Requests::ResponseData::from_bytes(data_url.value().body.bytes()));
+                        on_complete->function()(true, {}, {});
+                        return nullptr;
+                    }
+                }
+                warnln("Ignoring unsupported content-blocker redirect resource for {}", sanitized_url_for_logging(*request.url()));
+            }
+
+            log_decision(WebCommon::ContentBlockingLogAction::Block, static_attribution);
+
+            on_complete->function()(false, {}, "Request was blocked"sv);
+            return nullptr;
+        }
+
+        if (decision.valid && !decision.rewritten_url.is_empty()) {
+            if (auto rewritten_url = validated_content_blocker_rewrite(url, decision.rewritten_url); rewritten_url.has_value()) {
+                log_decision(WebCommon::ContentBlockingLogAction::Rewrite, static_attribution);
+                auto response_headers = HTTP::HeaderList::create();
+                response_headers->append(HTTP::Header::isomorphic_encode("Location"sv, rewritten_url->serialize().bytes()));
+                on_headers_received->function()(nullptr, response_headers, 307u, "Temporary Redirect"_string, {}, {}, Requests::CacheState::NotCached);
+                on_data_received->function()(Requests::ResponseData::from_bytes({}));
+                on_complete->function()(true, {}, {});
+                return nullptr;
+            }
+            warnln("Ignoring unsafe content-blocker URL rewrite for {}", sanitized_url_for_logging(*request.url()));
+        }
+
+        Optional<StringView> attribution;
+        if (!decision.matched_exception.is_empty())
+            attribution = decision.matched_exception.bytes_as_string_view();
+        else if (!decision.matched_filter.is_empty())
+            attribution = decision.matched_filter.bytes_as_string_view();
+        auto explicit_allow = decision.dynamic_action == DynamicBlockingAction::Allow || !decision.matched_exception.is_empty();
+        log_decision(explicit_allow ? WebCommon::ContentBlockingLogAction::Allow : WebCommon::ContentBlockingLogAction::Noop, attribution);
+    }
+
+    Optional<String> document_csp;
+    if ((!page || page->content_blocking_enabled_for_url(request.content_blocking_site_url()))
+        && (!content_blocker_decision.has_value() || content_blocker_decision->dynamic_action != DynamicBlockingAction::Allow)
         && (resource_type == ContentBlocker::ResourceType::Document || resource_type == ContentBlocker::ResourceType::Subdocument)) {
         auto source_url = request.source_url().value_or(url);
         auto directives = ContentBlocker::the().query_document_csp(url, source_url, request.method().view(), resource_type);

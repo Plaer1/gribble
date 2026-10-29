@@ -9,7 +9,9 @@
 #include <AK/ScopeGuard.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BookmarkStore.h>
+#include <UI/Qt/Application.h>
 #include <UI/Qt/BookmarksBar.h>
+#include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
@@ -342,6 +344,17 @@ void BookmarksBar::rebuild()
 
                 auto* submenu = create_application_menu(*this, *folder);
                 install_menu_event_filter(this, submenu);
+                QPointer<BrowserWindow> origin_window = as_if<BrowserWindow>(m_tab->window());
+                QObject::connect(submenu, &QMenu::aboutToShow, this, [submenu, origin_window] {
+                    auto token = Application::the().begin_bookmark_folder_action_scope(submenu, origin_window.data());
+                    submenu->setProperty("bookmark_folder_action_scope_token", QVariant::fromValue<qulonglong>(token));
+                });
+                QObject::connect(submenu, &QMenu::aboutToHide, this, [submenu] {
+                    auto token = submenu->property("bookmark_folder_action_scope_token").toULongLong();
+                    QTimer::singleShot(0, submenu, [token] {
+                        Application::the().end_bookmark_folder_action_scope(token);
+                    });
+                });
 
                 auto* action = new QAction(title, this);
                 action->setIcon(create_chrome_icon(ChromeIcon::Folder, palette()));
@@ -379,6 +392,15 @@ void BookmarksBar::rebuild()
 
 void BookmarksBar::show_context_menu(QPoint position, Optional<WebView::BookmarkItem const&> item, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id)
 {
+    auto* origin_window = as_if<BrowserWindow>(m_tab->window());
+    Optional<WebView::Application::BookmarkID> context_item = WebView::Application::BookmarkID {
+        .id = item.has_value() ? item->id : String {},
+        .target_folder_id = target_folder_id.copy(),
+        .parent_folder_id = parent_folder_id.copy(),
+    };
+    auto scope_token = Application::the().begin_bookmark_folder_action_scope(this, origin_window, AK::move(context_item));
+    ScopeGuard clear_action_scope = [&] { Application::the().end_bookmark_folder_action_scope(scope_token); };
+
     if (item.has_value()) {
         m_selected_bookmark_menu_item_id = item->id;
         m_selected_bookmark_menu_target_folder_id = target_folder_id.copy();

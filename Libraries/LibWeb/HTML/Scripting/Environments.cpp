@@ -752,6 +752,7 @@ SerializedEnvironmentSettingsObject EnvironmentSettingsObject::serialize()
         .id = this->id,
         .creation_url = this->creation_url,
         .top_level_creation_url = this->top_level_creation_url,
+        .content_blocking_site_url = this->content_blocking_site_url,
         .top_level_origin = this->top_level_origin,
         .api_base_url = api_base_url(),
         .origin = origin(),

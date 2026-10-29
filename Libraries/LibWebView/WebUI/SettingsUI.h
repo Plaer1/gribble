@@ -84,6 +84,10 @@ private:
     void remove_content_blocker_list(JsonValue const&);
     void import_local_content_blocker_list(JsonValue const&);
     void set_custom_content_blocker_filters(JsonValue const&);
+    void set_dynamic_content_blocking_rules(JsonValue const&);
+    void load_content_blocking_log(JsonValue const&);
+    void set_content_blocking_log_enabled(JsonValue const&);
+    void clear_content_blocking_log(JsonValue const&);
     void report_content_blocker_result(String operation, String message);
 
     void set_dns_settings(JsonValue const&);

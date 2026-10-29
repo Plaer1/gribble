@@ -411,6 +411,17 @@ public:
 #endif
 
         m_bookmarks_menu = create_application_menu(*m_application_widget, application.bookmarks_menu());
+        QObject::connect(m_bookmarks_menu, &QMenu::aboutToShow, this, [this] {
+            auto& application = Application::the();
+            auto token = application.begin_bookmark_folder_action_scope(m_bookmarks_menu, application.active_window_if_any());
+            m_bookmarks_menu->setProperty("bookmark_folder_action_scope_token", QVariant::fromValue<qulonglong>(token));
+        });
+        QObject::connect(m_bookmarks_menu, &QMenu::aboutToHide, this, [this] {
+            auto token = m_bookmarks_menu->property("bookmark_folder_action_scope_token").toULongLong();
+            QTimer::singleShot(0, m_bookmarks_menu, [token] {
+                Application::the().end_bookmark_folder_action_scope(token);
+            });
+        });
 
         m_history_menu = create_application_menu(*m_application_widget, application.history_menu());
         QObject::connect(m_history_menu, &QMenu::aboutToShow, this, [this]() {
@@ -844,7 +855,7 @@ void Application::offer_to_restore_unexpectedly_closed_tabs(BrowserWindow& windo
         QPointer<Tab> new_tab_page;
         if (window && window->tab_count() == 1) {
             auto* tab = window->tab_at(0);
-            if (tab->view().url() == WebView::Application::settings().new_tab_page_url() && !tab->view().navigate_back_action().enabled())
+            if (tab && tab->is_loaded() && tab->view().url() == WebView::Application::settings().new_tab_page_url() && !tab->view().navigate_back_action().enabled())
                 new_tab_page = tab;
         }
 
@@ -1274,10 +1285,22 @@ Vector<WebView::BookmarkItem::Bookmark> Application::bookmarks_for_all_tabs_in_c
     if (!m_active_window)
         return {};
 
-    // Every tab gets a bookmark, so this walks the tabs directly: for_each_tab() skips the ones that haven't loaded.
+    // Bookmark every logical leaf, including dormant tabs. Only live hosts can contribute a favicon.
     Vector<WebView::BookmarkItem::Bookmark> bookmarks;
     for (int i = 0; i < m_active_window->tab_count(); ++i) {
-        auto& tab = *m_active_window->tab_at(i);
+        auto* tab_ptr = m_active_window->tab_at(i);
+        if (!tab_ptr) {
+            auto url = m_active_window->logical_tab_url_at(i);
+            auto title = m_active_window->logical_tab_title_at(i);
+            auto has_title = !title.is_empty() && title != url.serialize();
+            bookmarks.append(WebView::BookmarkItem::Bookmark {
+                .url = url,
+                .title = has_title ? Optional<String> { title } : Optional<String> {},
+                .favicon_hash = {},
+            });
+            continue;
+        }
+        auto& tab = *tab_ptr;
         if (tab.is_loaded()) {
             auto const& view = tab.view();
             bookmarks.append(WebView::BookmarkItem::Bookmark {
@@ -1610,6 +1633,54 @@ void Application::rebuild_bookmarks_menu() const
     }
 }
 
+void Application::open_bookmark_folder_as_stack(String const& folder_id, WebView::BookmarkFolderStackOpenMode mode) const
+{
+    auto* origin = m_bookmark_folder_action_origin.data();
+    if (!origin)
+        return;
+    bool has_open_origin_scope = false;
+    for (auto const& scope : m_bookmark_folder_action_scopes) {
+        if (scope.menu && scope.origin == origin) {
+            has_open_origin_scope = true;
+            break;
+        }
+    }
+    if (!has_open_origin_scope)
+        return;
+    origin->open_bookmark_folder_as_stack(folder_id, mode);
+}
+
+Application::BookmarkFolderActionScopeToken Application::begin_bookmark_folder_action_scope(QObject* menu_scope, BrowserWindow* origin, Optional<BookmarkID> context_item)
+{
+    if (!menu_scope)
+        return 0;
+    VERIFY(m_next_bookmark_folder_action_scope_token != 0);
+    VERIFY(m_next_bookmark_folder_action_scope_token < NumericLimits<BookmarkFolderActionScopeToken>::max());
+    auto token = m_next_bookmark_folder_action_scope_token++;
+    m_bookmark_folder_action_scopes.remove_all_matching([&](auto const& scope) {
+        return !scope.menu || scope.menu == menu_scope;
+    });
+    m_bookmark_folder_action_scopes.append({ .token = token, .menu = menu_scope, .origin = origin, .context_item = move(context_item) });
+    m_bookmark_folder_action_origin = origin;
+    return token;
+}
+
+void Application::end_bookmark_folder_action_scope(BookmarkFolderActionScopeToken token)
+{
+    if (token == 0)
+        return;
+    m_bookmark_folder_action_scopes.remove_all_matching([&](auto const& scope) {
+        return !scope.menu || scope.token == token;
+    });
+    m_bookmark_folder_action_origin = {};
+    for (auto it = m_bookmark_folder_action_scopes.rbegin(); it != m_bookmark_folder_action_scopes.rend(); ++it) {
+        if (!it->menu)
+            continue;
+        m_bookmark_folder_action_origin = it->origin;
+        break;
+    }
+}
+
 void Application::update_reopen_recently_closed_actions() const
 {
     if (m_application)
@@ -1619,24 +1690,37 @@ void Application::update_reopen_recently_closed_actions() const
 void Application::show_bookmark_context_menu(Gfx::IntPoint content_position, Optional<WebView::BookmarkItem const&> item, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id)
 {
     if (auto* active_tab = this->active_tab()) {
+        Optional<BookmarkID> context_item = BookmarkID {
+            .id = item.has_value() ? item->id : String {},
+            .target_folder_id = target_folder_id.copy(),
+            .parent_folder_id = parent_folder_id.copy(),
+        };
+        QObject context_menu_scope;
+        auto token = begin_bookmark_folder_action_scope(&context_menu_scope, m_active_window, move(context_item));
         auto position = active_tab->view().mapToGlobal(QPoint { content_position.x(), content_position.y() });
         active_tab->bookmarks_bar().show_context_menu(position, item, target_folder_id, parent_folder_id);
+        end_bookmark_folder_action_scope(token);
     }
 }
 
 Optional<Application::BookmarkID> Application::bookmark_item_id_for_context_menu() const
 {
-    if (auto* active_tab = this->active_tab()) {
-        auto const& bookmarks_bar = active_tab->bookmarks_bar();
-
-        return Application::BookmarkID {
-            .id = bookmarks_bar.selected_bookmark_menu_item_id(),
-            .target_folder_id = bookmarks_bar.selected_bookmark_menu_target_folder_id(),
-            .parent_folder_id = bookmarks_bar.selected_bookmark_menu_parent_folder_id(),
-        };
+    for (auto it = m_bookmark_folder_action_scopes.rbegin(); it != m_bookmark_folder_action_scopes.rend(); ++it) {
+        if (it->menu && it->origin == m_bookmark_folder_action_origin && it->context_item.has_value())
+            return it->context_item;
     }
 
-    return {};
+    auto* source_window = m_bookmark_folder_action_origin.data();
+    auto* source_tab = source_window ? source_window->current_tab() : active_tab();
+    if (!source_tab)
+        return {};
+    auto const& bookmarks_bar = source_tab->bookmarks_bar();
+
+    return Application::BookmarkID {
+        .id = bookmarks_bar.selected_bookmark_menu_item_id(),
+        .target_folder_id = bookmarks_bar.selected_bookmark_menu_target_folder_id(),
+        .parent_folder_id = bookmarks_bar.selected_bookmark_menu_parent_folder_id(),
+    };
 }
 
 static NonnullRefPtr<WebView::Application::BookmarkPromise> display_add_or_edit_bookmark_dialog(

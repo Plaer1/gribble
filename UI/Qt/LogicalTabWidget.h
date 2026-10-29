@@ -25,6 +25,11 @@ namespace Ladybird {
 
 class LogicalTabWidget final : public QWidget {
 public:
+    enum class VerticalPosition : u8 {
+        Left,
+        Right,
+    };
+
     struct HostWidgets {
         QWidget* page { nullptr };
         QWidget* toolbar { nullptr };
@@ -58,6 +63,7 @@ public:
     TabStackStrip& tab_strip() { return *m_tab_strip; }
     TabStackStrip::Mode mode() const { return m_tab_strip->mode(); }
     void set_mode(TabStackStrip::Mode);
+    void set_vertical_position(VerticalPosition);
     QStackedWidget& live_page_stack() { return *m_live_page_stack; }
     QStackedWidget& live_toolbar_stack() { return *m_live_toolbar_stack; }
 
@@ -98,6 +104,7 @@ private:
     HashMap<WebView::SessionTabId, bool> m_pinned_by_id;
     HashMap<WebView::SessionTabId, LiveHost> m_hosts;
     Optional<WebView::SessionTabId> m_current_tab_id;
+    VerticalPosition m_vertical_position { VerticalPosition::Left };
     u64 m_next_attachment_generation { 1 };
     ActivateCallback m_on_activate;
     ItemCallback m_on_close_requested;

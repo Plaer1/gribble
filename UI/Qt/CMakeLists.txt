@@ -47,10 +47,12 @@ target_sources(ladybird PRIVATE
     JavaScriptDialog.cpp
     LadybirdButton.cpp
     LocationEdit.cpp
+    LogicalTabWidget.cpp
     Menu.cpp
     NativeWindowContainer.cpp
     NativeTextEditingLineEdit.cpp
     ProcessManagerWindow.cpp
+    QtTabHost.cpp
     PerformanceMonitorWidget.cpp
     PictureInPictureWindow.cpp
     Popover.cpp
@@ -63,7 +65,10 @@ target_sources(ladybird PRIVATE
     StringUtils.cpp
     SystemAppearance.cpp
     Tab.cpp
-    TabBar.cpp
+    TabHibernationFacts.cpp
+    TabStackDragIntent.cpp
+    TabStackStrip.cpp
+    TabStripView.cpp
     Theme.cpp
     WebCompatReportReview.cpp
     WebContentView.cpp
@@ -178,6 +183,10 @@ if (HAS_DIRECTX)
 endif()
 
 create_ladybird_bundle(ladybird)
+
+if (BUILD_TESTING AND LINUX AND NOT BUILD_BROWSER_TESTS_ONLY)
+    include(BrowserWindowTabsTest.cmake)
+endif()
 
 if (WIN32)
     ladybird_windows_bin(ladybird CONSOLE)

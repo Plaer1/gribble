@@ -24,6 +24,7 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
     , m_model(model)
     , m_window_id(window_id)
 {
+    m_drag_clock.start();
     m_layout = new QVBoxLayout(this);
     m_layout->setContentsMargins(0, 0, 0, 0);
     m_layout->setSpacing(0);
@@ -84,15 +85,140 @@ void TabStackStrip::forward_requested_actions()
             if (m_on_stack_toggle_requested)
                 m_on_stack_toggle_requested(item);
         });
+        view.set_on_drag_event([this](auto const& event) { handle_drag_event(event); });
     };
     install(*m_primary_strip);
     install(*m_secondary_strip);
+}
+
+bool TabStackStrip::model_item_exists_in_window(WebView::ModelItemId item) const
+{
+    if (item.value <= 0)
+        return false;
+    if (item.kind == WebView::ModelItemId::Kind::Tab) {
+        auto* record = m_model.tab(item.value);
+        return record && record->window_id == m_window_id;
+    }
+    if (item.kind == WebView::ModelItemId::Kind::Stack) {
+        auto* stack = m_model.stack({ item.value });
+        return stack && stack->window_id == m_window_id;
+    }
+    return false;
+}
+
+void TabStackStrip::update_drag_feedback(QPoint global_position, Optional<QRect> const& target_rect)
+{
+    m_primary_strip->set_drag_feedback({}, {});
+    m_secondary_strip->set_drag_feedback({}, {});
+    if (!m_drag_target.has_value() || !target_rect.has_value())
+        return;
+
+    auto target = m_drag_target.value();
+    auto* target_view = m_primary_strip->item_rect_global(target).has_value() ? m_primary_strip : m_secondary_strip;
+    auto feedback = TabStripView::DragFeedback::ReorderBefore;
+    if (m_drag_group_ready && target.kind == WebView::ModelItemId::Kind::Stack) {
+        feedback = TabStripView::DragFeedback::Group;
+    } else {
+        auto coordinate = m_mode == Mode::Horizontal ? global_position.x() : global_position.y();
+        auto center = m_mode == Mode::Horizontal ? target_rect->center().x() : target_rect->center().y();
+        feedback = coordinate < center ? TabStripView::DragFeedback::ReorderBefore : TabStripView::DragFeedback::ReorderAfter;
+    }
+    target_view->set_drag_feedback(target, feedback);
+}
+
+void TabStackStrip::update_drag_target(QPoint global_position, u64 now_ms)
+{
+    Optional<WebView::ModelItemId> target;
+    Optional<QRect> target_rect;
+    for (auto* view : { m_primary_strip, m_secondary_strip }) {
+        auto candidate = view->item_at_global(global_position);
+        if (!candidate.has_value() || (m_drag_source.has_value() && candidate.value() == m_drag_source.value()))
+            continue;
+        auto candidate_rect = view->item_rect_global(candidate.value());
+        if (!candidate_rect.has_value())
+            continue;
+        target = candidate.value();
+        target_rect = candidate_rect.value();
+        break;
+    }
+
+    m_drag_target = target;
+    if (target.has_value()) {
+        auto result = m_drag_intent.update_hover(target, m_window_id,
+            { static_cast<double>(target_rect->x()), static_cast<double>(target_rect->y()), static_cast<double>(target_rect->width()), static_cast<double>(target_rect->height()) },
+            { static_cast<double>(global_position.x()), static_cast<double>(global_position.y()) }, now_ms);
+        if (result.is_error()) {
+            cancel_drag();
+            return;
+        }
+    } else {
+        auto result = m_drag_intent.update_hover({}, 0, {},
+            { static_cast<double>(global_position.x()), static_cast<double>(global_position.y()) }, now_ms);
+        if (result.is_error()) {
+            cancel_drag();
+            return;
+        }
+    }
+    m_drag_group_ready = m_drag_intent.is_group_ready();
+    update_drag_feedback(global_position, target_rect);
+}
+
+void TabStackStrip::handle_drag_event(TabStripView::DragEvent const& event)
+{
+    auto now_ms = static_cast<u64>(max<qint64>(0, m_drag_clock.elapsed()));
+    if (event.kind == TabStripView::DragEvent::Kind::Started) {
+        cancel_drag();
+        if (!model_item_exists_in_window(event.source))
+            return;
+        TabStackDragIntent::Config config;
+        config.axis = m_mode == Mode::Horizontal ? TabStackDragIntent::Axis::Horizontal : TabStackDragIntent::Axis::Vertical;
+        m_drag_intent = TabStackDragIntent(config);
+        auto result = m_drag_intent.begin(event.source, m_window_id,
+            { static_cast<double>(event.global_position.x()), static_cast<double>(event.global_position.y()) }, now_ms);
+        if (result.is_error())
+            return;
+        m_drag_source = event.source;
+        return;
+    }
+
+    if (!m_drag_source.has_value() || event.source != m_drag_source.value())
+        return;
+    if (event.kind == TabStripView::DragEvent::Kind::Canceled) {
+        cancel_drag();
+        return;
+    }
+
+    update_drag_target(event.global_position, now_ms);
+    if (event.kind != TabStripView::DragEvent::Kind::Dropped || !m_drag_source.has_value())
+        return;
+
+    auto result = m_drag_intent.drop(
+        { static_cast<double>(event.global_position.x()), static_cast<double>(event.global_position.y()) }, now_ms);
+    Optional<TabStackDragIntent::DropIntent> intent;
+    if (!result.is_error())
+        intent = result.release_value();
+    cancel_drag();
+    if (intent.has_value() && m_on_drop_requested)
+        m_on_drop_requested(intent.value());
+}
+
+void TabStackStrip::cancel_drag()
+{
+    m_drag_intent.cancel();
+    m_drag_source.clear();
+    m_drag_target.clear();
+    m_drag_group_ready = false;
+    if (m_primary_strip)
+        m_primary_strip->set_drag_feedback({}, {});
+    if (m_secondary_strip)
+        m_secondary_strip->set_drag_feedback({}, {});
 }
 
 void TabStackStrip::set_mode(Mode mode)
 {
     if (m_mode == mode)
         return;
+    cancel_drag();
     m_mode = mode;
     if (m_mode == Mode::Horizontal) {
         m_primary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -122,6 +248,8 @@ void TabStackStrip::set_current_tab(WebView::SessionTabId id)
 
 void TabStackStrip::refresh(WebView::TabModelDelta const& delta)
 {
+    if (m_drag_source.has_value() && (!model_item_exists_in_window(m_drag_source.value()) || (m_drag_target.has_value() && !model_item_exists_in_window(m_drag_target.value()))))
+        cancel_drag();
     repair_navigation_after_change();
 
     auto configured_secondary_root = m_shown_stack.value_or(WebView::StackId { 0 });

@@ -26,6 +26,8 @@ set(SOURCES
     CompositorClient.cpp
     CompositorPresentationClient.cpp
     ContentBlockingCatalog.cpp
+    ContentBlockingLog.cpp
+    ContentBlocking/ScriptletAdmission.cpp
     CookieJar.cpp
     CrashReport.cpp
     CrashReportDiagnostics.cpp
@@ -33,6 +35,9 @@ set(SOURCES
     CrashReportStore.cpp
     CrashReportSubmission.cpp
     Customization/ExecutionRegistry.cpp
+    Customization/DocumentScriptSnapshot.cpp
+    Customization/DependencyPlan.cpp
+    Customization/DependencyBatch.cpp
     Customization/Manager.cpp
     Customization/Store.cpp
     Customization/ValueBroker.cpp
@@ -55,6 +60,11 @@ set(SOURCES
     Identity/Profile.cpp
     Identity/Policy.cpp
     Identity/GoogleConfiguration.cpp
+    Identity/NativeTemplate.cpp
+    Identity/NavigatorOverrides.cpp
+    Identity/PolicyConfigurationCodec.cpp
+    Identity/PolicyStore.cpp
+    Identity/DocumentIdentityResolver.cpp
     Menu.cpp
     NavigationLoader.cpp
     Omnibox.cpp
@@ -65,6 +75,8 @@ set(SOURCES
     ProcessManager.cpp
     ProcessSnapshot.cpp
     TabPerformanceStats.cpp
+    TabActivitySnapshot.cpp
+    TabCaptureReadiness.cpp
     TabModel.cpp
     TabHostRegistry.cpp
     TabHibernationPolicy.cpp

@@ -63,6 +63,8 @@
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/CSS/PreferredContrast.h>
 #include <LibWebCommon/CSS/PreferredMotion.h>
+#include <LibWebCommon/ContentBlockingLogTransport.h>
+#include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
 #include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
@@ -734,6 +736,10 @@ public:
     // Called once per parser before tokenization begins for a fully active HTML document with scripting enabled.
     // Consumers should make this idempotent per Document because document.open() can replace its parser.
     virtual void page_will_parse_document([[maybe_unused]] DOM::Document&) { }
+    // Returns a previously admitted, browser-authorized snapshot for this Document. Implementations must
+    // answer synchronously from in-memory state; this hook must not perform IPC, discovery, or network I/O.
+    virtual Vector<Customization::WireDocumentScriptDescriptor> document_script_descriptors_for_document([[maybe_unused]] DOM::Document&) { return {}; }
+    virtual void discard_document_script_descriptors_for_document([[maybe_unused]] HTML::CrossProcessId) { }
     virtual void page_did_update_editing_history_state(bool, bool) { }
     virtual void page_did_set_text_fragment_indication_visibility(bool) { }
     virtual void page_did_request_refresh() { }
@@ -915,6 +921,7 @@ public:
     virtual void pump_gamepad_events() { }
 
     virtual void page_did_block_resource([[maybe_unused]] URL::URL const& url, [[maybe_unused]] StringView kind) { }
+    virtual void page_did_capture_content_blocking_decision([[maybe_unused]] WebCommon::ContentBlockingLogAction action, [[maybe_unused]] WebCommon::ContentBlockingLogRequestType request_type, [[maybe_unused]] u64 generation, [[maybe_unused]] URL::URL const& destination, [[maybe_unused]] URL::URL const& source, [[maybe_unused]] Optional<StringView> attribution) { }
     virtual void page_did_start_network_request([[maybe_unused]] u64 request_id, [[maybe_unused]] URL::URL const& url, [[maybe_unused]] ByteString const& method, [[maybe_unused]] Vector<HTTP::Header> const& request_headers, [[maybe_unused]] ReadonlyBytes request_body, [[maybe_unused]] Optional<String> initiator_type, [[maybe_unused]] String const& referrer_policy, [[maybe_unused]] bool is_navigation_request, [[maybe_unused]] Fetch::Infrastructure::Request::Priority priority) { }
     virtual void page_did_receive_network_response_headers([[maybe_unused]] u64 request_id, [[maybe_unused]] u32 status_code, [[maybe_unused]] Optional<String> reason_phrase, [[maybe_unused]] Vector<HTTP::Header> const& response_headers, [[maybe_unused]] Requests::CacheState cache_state) { }
     virtual void page_did_receive_network_response_body([[maybe_unused]] u64 request_id, [[maybe_unused]] ReadonlyBytes data) { }

@@ -12,10 +12,15 @@
 #include <LibCore/Promise.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
+#include <LibWebCommon/Loader/DynamicContentBlockingRules.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/ContentBlockingLog.h>
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/SearchEngine.h>
+#include <LibWebView/ViewImplementation.h>
+#include <LibWebView/WebContentClient.h>
+#include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI/SettingsUI.h>
 
 namespace WebView {
@@ -181,6 +186,18 @@ void SettingsUI::register_interfaces()
     register_interface("setCustomContentBlockerFilters"sv, [this](auto const& data) {
         set_custom_content_blocker_filters(data);
     });
+    register_interface("setDynamicContentBlockingRules"sv, [this](auto const& data) {
+        set_dynamic_content_blocking_rules(data);
+    });
+    register_interface("loadContentBlockingLog"sv, [this](auto const& data) {
+        load_content_blocking_log(data);
+    });
+    register_interface("setContentBlockingLogEnabled"sv, [this](auto const& data) {
+        set_content_blocking_log_enabled(data);
+    });
+    register_interface("clearContentBlockingLog"sv, [this](auto const& data) {
+        clear_content_blocking_log(data);
+    });
 
     register_interface("setDNSSettings"sv, [this](auto const& data) {
         set_dns_settings(data);
@@ -247,6 +264,10 @@ JsonObject SettingsUI::serialize_settings() const
     }
     settings.as_object().set("contentBlockerLists"sv, move(lists));
     settings.as_object().set("contentBlockerListUpdateInProgress"sv, Application::the().content_blocker_list_update_in_progress());
+    if (auto page = client().page(page_id())) {
+        if (auto content_blockers = settings.as_object().get_object("contentBlockers"sv); content_blockers.has_value())
+            content_blockers->set("requestLogEnabled"sv, page->view().session().content_blocking_log().enabled());
+    }
 
     return move(settings.as_object());
 }
@@ -790,6 +811,218 @@ void SettingsUI::set_custom_content_blocker_filters(JsonValue const& value)
         return;
 
     Application::settings().set_custom_content_blocker_filters(value.as_string());
+}
+
+void SettingsUI::set_dynamic_content_blocking_rules(JsonValue const& value)
+{
+    if (!value.is_object())
+        return;
+    auto request_id = value.as_object().get_u64("requestId"sv);
+    auto rules = value.as_object().get_string("rules"sv);
+    if (!request_id.has_value() || !rules.has_value())
+        return;
+    auto const& submitted_rules = *rules;
+    auto send_result = [&](bool success, String message) {
+        JsonObject result;
+        result.set("requestId"sv, *request_id);
+        result.set("rules"sv, submitted_rules);
+        result.set("success"sv, success);
+        result.set("message"sv, move(message));
+        async_send_message("dynamicContentBlockingRulesResult"sv, result);
+    };
+
+    if (submitted_rules.bytes().size() > Web::DynamicContentBlockingRules::maximum_import_bytes) {
+        send_result(false, "Dynamic rules must be 1 MiB or smaller."_string);
+        return;
+    }
+
+    Web::DynamicContentBlockingRules validator;
+    auto imported = validator.replace_rules(submitted_rules);
+    if (imported.is_error() || !imported.value().diagnostics.is_empty()) {
+        if (!imported.is_error()) {
+            auto const& diagnostic = imported.value().diagnostics.first();
+            send_result(false, MUST(String::formatted("Line {}: {}", diagnostic.line_number, diagnostic.message)));
+        } else {
+            send_result(false, "Could not parse dynamic rules."_string);
+        }
+        return;
+    }
+
+    auto update = Application::settings().set_dynamic_content_blocking_rules(submitted_rules);
+    send_result(!update.is_error(), update.is_error() ? "Could not save dynamic rules."_string : "Dynamic rules saved."_string);
+}
+
+static Optional<BrowsingSession&> settings_ui_session(WebContentClient& client, Web::PageId page_id)
+{
+    auto page = client.page(page_id);
+    if (!page)
+        return {};
+    return page->view().session();
+}
+
+static void broadcast_log_capture_state(BrowsingSession& session)
+{
+    auto enabled = Application::the().content_blocking_enabled();
+    auto disabled_sites = Application::settings().content_blocker_disabled_sites().values();
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        client.for_each_page([&](WebContentPage& page) {
+            if (&page.view().session() == &session)
+                client.async_set_content_blocking_policy(page.id(), enabled, disabled_sites, session.content_blocking_log().enabled(), session.content_blocking_log_capture_epoch());
+            return IterationDecision::Continue;
+        });
+        return IterationDecision::Continue;
+    });
+}
+
+static StringView content_blocking_log_action_name(ContentBlockingLogAction action)
+{
+    switch (action) {
+    case ContentBlockingLogAction::Block:
+        return "Block"sv;
+    case ContentBlockingLogAction::Redirect:
+        return "Redirect"sv;
+    case ContentBlockingLogAction::Rewrite:
+        return "Rewrite"sv;
+    case ContentBlockingLogAction::Allow:
+        return "Allow"sv;
+    case ContentBlockingLogAction::Noop:
+        return "Noop"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static StringView content_blocking_log_request_type_name(ContentBlockingLogRequestType type)
+{
+    switch (type) {
+    case ContentBlockingLogRequestType::Document:
+        return "Document"sv;
+    case ContentBlockingLogRequestType::Subdocument:
+        return "Subdocument"sv;
+    case ContentBlockingLogRequestType::Script:
+        return "Script"sv;
+    case ContentBlockingLogRequestType::Image:
+        return "Image"sv;
+    case ContentBlockingLogRequestType::Stylesheet:
+        return "Stylesheet"sv;
+    case ContentBlockingLogRequestType::Font:
+        return "Font"sv;
+    case ContentBlockingLogRequestType::Media:
+        return "Media"sv;
+    case ContentBlockingLogRequestType::XMLHttpRequest:
+        return "Request"sv;
+    case ContentBlockingLogRequestType::Other:
+        return "Other"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void SettingsUI::load_content_blocking_log(JsonValue const& value)
+{
+    if (!value.is_object())
+        return;
+    auto request_id = value.as_object().get_u64("requestId"sv);
+    auto cursor = value.as_object().get_u64("cursor"sv);
+    auto requested_limit = value.as_object().get_u64("limit"sv).value_or(100);
+    if (!request_id.has_value() || requested_limit == 0 || requested_limit > ContentBlockingLog::maximum_page_size)
+        return;
+
+    JsonObject result;
+    result.set("requestId"sv, *request_id);
+    auto session = settings_ui_session(client(), page_id());
+    if (!session.has_value()) {
+        result.set("success"sv, false);
+        result.set("message"sv, "Settings page session is unavailable."sv);
+        async_send_message("contentBlockingLogPage"sv, move(result));
+        return;
+    }
+
+    auto page = session->content_blocking_log().page_after(cursor, requested_limit);
+    if (page.is_error()) {
+        result.set("success"sv, false);
+        result.set("message"sv, MUST(String::formatted("Unable to read request log: {}", page.error())));
+        async_send_message("contentBlockingLogPage"sv, move(result));
+        return;
+    }
+
+    JsonArray entries;
+    for (auto const& entry : page.value().entries) {
+        JsonObject item;
+        item.set("sequence"sv, entry.sequence);
+        item.set("action"sv, content_blocking_log_action_name(entry.action));
+        item.set("type"sv, content_blocking_log_request_type_name(entry.request_type));
+        if (entry.tab_id.has_value())
+            item.set("tabId"sv, *entry.tab_id);
+        item.set("generation"sv, entry.generation);
+        item.set("destination"sv, entry.destination_url);
+        if (entry.source_url.has_value())
+            item.set("source"sv, *entry.source_url);
+        if (entry.matched_rule.has_value())
+            item.set("filter"sv, *entry.matched_rule);
+        entries.must_append(move(item));
+    }
+    result.set("success"sv, true);
+    result.set("entries"sv, move(entries));
+    result.set("nextCursor"sv, page.value().next_cursor.has_value() ? JsonValue(*page.value().next_cursor) : JsonValue {});
+    result.set("hasMore"sv, page.value().has_more);
+    result.set("hasGap"sv, page.value().has_gap);
+    result.set("enabled"sv, session->content_blocking_log().enabled());
+    result.set("dropped"sv, session->content_blocking_log().totals().dropped);
+    result.set("entryCount"sv, static_cast<u64>(session->content_blocking_log().entry_count()));
+    result.set("retainedTextBytes"sv, static_cast<u64>(session->content_blocking_log().retained_text_bytes()));
+    async_send_message("contentBlockingLogPage"sv, move(result));
+}
+
+void SettingsUI::set_content_blocking_log_enabled(JsonValue const& value)
+{
+    if (!value.is_object())
+        return;
+    auto request_id = value.as_object().get_u64("requestId"sv);
+    auto enabled = value.as_object().get_bool("enabled"sv);
+    if (!request_id.has_value() || !enabled.has_value())
+        return;
+
+    JsonObject result;
+    result.set("requestId"sv, *request_id);
+    auto session = settings_ui_session(client(), page_id());
+    if (!session.has_value()) {
+        result.set("success"sv, false);
+        result.set("message"sv, "Settings page session is unavailable."sv);
+    } else {
+        auto update = session->set_content_blocking_log_enabled(*enabled);
+        result.set("success"sv, !update.is_error());
+        result.set("message"sv, update.is_error() ? MUST(String::formatted("Unable to change logging state: {}", update.error())) : "Request log state updated."_string);
+        if (!update.is_error()) {
+            broadcast_log_capture_state(*session);
+            result.set("enabled"sv, session->content_blocking_log().enabled());
+            result.set("dropped"sv, session->content_blocking_log().totals().dropped);
+        }
+    }
+    async_send_message("contentBlockingLogResult"sv, move(result));
+}
+
+void SettingsUI::clear_content_blocking_log(JsonValue const& value)
+{
+    auto request_id = value.is_object() ? value.as_object().get_u64("requestId"sv) : Optional<u64> {};
+    if (!request_id.has_value())
+        return;
+
+    JsonObject result;
+    result.set("requestId"sv, *request_id);
+    auto session = settings_ui_session(client(), page_id());
+    if (!session.has_value()) {
+        result.set("success"sv, false);
+        result.set("message"sv, "Settings page session is unavailable."sv);
+    } else {
+        auto update = session->clear_content_blocking_log();
+        result.set("success"sv, !update.is_error());
+        result.set("message"sv, update.is_error() ? MUST(String::formatted("Unable to clear request log: {}", update.error())) : "Request log cleared."_string);
+        if (!update.is_error()) {
+            broadcast_log_capture_state(*session);
+            result.set("enabled"sv, session->content_blocking_log().enabled());
+            result.set("dropped"sv, session->content_blocking_log().totals().dropped);
+        }
+    }
+    async_send_message("contentBlockingLogResult"sv, move(result));
 }
 
 void SettingsUI::report_content_blocker_result(String operation, String message)

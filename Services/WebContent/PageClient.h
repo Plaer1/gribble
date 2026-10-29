@@ -12,6 +12,7 @@
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/Utf16String.h>
+#include <LibCore/Timer.h>
 #include <LibGfx/Rect.h>
 #include <LibJS/Forward.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
@@ -21,6 +22,8 @@
 #include <LibWeb/HTML/Scripting/ScriptRegistry.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWebCommon/ContentBlockingLogTransport.h>
+#include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/FileFilter.h>
@@ -152,10 +155,14 @@ public:
     void create_navigation_params(Web::HTML::NavigationPopulationRequest);
     void deliver_posted_message(Web::HTML::CrossProcessId navigable_id, Web::HTML::MessageDescriptor);
     void cancel_navigation_params_creation(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id);
-    void populate_navigation(Web::HTML::NavigationPopulationRequest, Web::HTML::NavigationPopulationResult);
+    void populate_navigation(Web::HTML::NavigationPopulationRequest, Web::HTML::NavigationPopulationResult, String document_script_snapshot);
+    void admit_document_script_snapshot(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String encoded_snapshot);
+    virtual void discard_document_script_descriptors_for_document(Web::HTML::CrossProcessId document_id) override;
     void cancel_download(u64 download_id);
     void clear_pending_dom_mutations();
     void did_delete_all_cookies(u64 request_id);
+    void set_content_blocking_log_capture(bool enabled, u64 epoch);
+    void acknowledge_content_blocking_log_batch(u64 epoch, u64 batch_id);
 
     void schedule_accessibility_tree_update();
 
@@ -164,6 +171,16 @@ private:
         GC::Ref<Web::DOM::Node> target;
         WebView::Mutation mutation;
     };
+
+    struct PendingDocumentScriptSnapshot {
+        Web::HTML::CrossProcessId navigable_id;
+        Utf16String navigation_id;
+        Vector<Web::Customization::WireDocumentScriptDescriptor> descriptors;
+        size_t encoded_bytes { 0 };
+    };
+
+    void remove_pending_document_script_snapshot(Web::HTML::CrossProcessId document_id);
+    void remove_pending_document_script_snapshots_for_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id);
 
     PageClient(PageHost&, Web::PageId id, Optional<Web::HTML::CrossProcessId>);
 
@@ -198,6 +215,7 @@ private:
     virtual void navigation_params_creation_finished(Web::HTML::LocalNavigable&, Web::HTML::NavigationPopulationRequest, Web::HTML::NavigationPopulationResult) override;
     virtual void history_navigation_params_creation_finished(Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryNavigationPopulation) override;
     virtual void navigation_population_failed(Web::HTML::CrossProcessId, Utf16String const&) override;
+    virtual Vector<Web::Customization::WireDocumentScriptDescriptor> document_script_descriptors_for_document(Web::DOM::Document&) override;
     virtual void page_did_change_hosted_navigable_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::HostedNavigableState const&) override;
     virtual void page_did_set_opener_browsing_context(Web::HTML::CrossProcessId navigable_id, Optional<Web::HTML::CrossProcessId> opener_navigable_id) override;
     virtual void page_did_completely_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::DOM::Document const&) override;
@@ -384,6 +402,7 @@ private:
     virtual void page_did_take_screenshot(Gfx::ShareableBitmap const& screenshot) override;
     virtual void received_message_from_web_ui(Utf16String const& name, JS::Value data) override;
     virtual void page_did_block_resource(URL::URL const&, StringView kind) override;
+    virtual void page_did_capture_content_blocking_decision(WebCommon::ContentBlockingLogAction action, WebCommon::ContentBlockingLogRequestType request_type, u64 generation, URL::URL const& destination, URL::URL const& source, Optional<StringView> attribution) override;
     virtual void page_did_start_network_request(u64 request_id, URL::URL const&, ByteString const&, Vector<HTTP::Header> const&, ReadonlyBytes, Optional<String>, String const& referrer_policy, bool is_navigation_request, Web::Fetch::Infrastructure::Request::Priority) override;
     virtual void page_did_receive_network_response_headers(u64 request_id, u32 status_code, Optional<String>, Vector<HTTP::Header> const&, Requests::CacheState) override;
     virtual void page_did_receive_network_response_body(u64 request_id, ReadonlyBytes) override;
@@ -395,9 +414,19 @@ private:
     ConnectionFromClient& client() const;
     void send_dom_mutation(Web::DOM::Node const& target, WebView::Mutation mutation);
     Optional<u64> prepare_text_fragment_generation(GC::Ptr<Web::DOM::Range>);
+    void flush_content_blocking_log_batch();
+    void schedule_content_blocking_log_flush();
+    void record_content_blocking_log_drop();
 
     PageHost& m_owner;
     GC::Ref<Web::Page> m_page;
+    RefPtr<Core::Timer> m_content_blocking_log_flush_timer;
+    Vector<JsonValue> m_content_blocking_log_pending_events;
+    WebCommon::ContentBlockingLogBatchBudget m_content_blocking_log_batch_budget;
+    u64 m_content_blocking_log_capture_epoch { 0 };
+    u64 m_content_blocking_log_next_batch_id { 1 };
+    WebCommon::ContentBlockingLogBatchAcknowledgement m_content_blocking_log_batch_acknowledgement;
+    bool m_content_blocking_log_capture_enabled { false };
     RefPtr<Gfx::PaletteImpl> m_palette_impl;
     Vector<Web::DevicePixelRect> m_all_screen_rects { Web::DevicePixelRect {} };
     Vector<Web::DevicePixelRect> m_all_available_screen_rects { Web::DevicePixelRect {} };
@@ -448,6 +477,8 @@ private:
     Optional<double> m_granted_rendering_opportunity_time;
     Web::HTML::EventLoop::RenderingOpportunitySource m_granted_rendering_opportunity_source { Web::HTML::EventLoop::RenderingOpportunitySource::LocalTimer };
     Queue<PendingDOMMutation> m_pending_dom_mutations;
+    HashMap<Web::HTML::CrossProcessId, PendingDocumentScriptSnapshot> m_pending_document_script_snapshots;
+    size_t m_pending_document_script_snapshot_bytes { 0 };
     Optional<Web::HTML::CrossProcessId> m_pending_root_navigable_id;
 
     RefPtr<Core::Timer> m_accessibility_update_timer;

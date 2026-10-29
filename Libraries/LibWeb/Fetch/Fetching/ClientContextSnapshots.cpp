@@ -126,6 +126,7 @@ NonnullRefPtr<Infrastructure::ClientContextSnapshot const> snapshot_client_conte
         .origin = client.origin(),
         .creation_url = client.creation_url,
         .top_level_creation_url = client.top_level_creation_url,
+        .content_blocking_site_url = client.content_blocking_site_url.has_value() ? client.content_blocking_site_url : client.top_level_creation_url,
         .top_level_origin = client.top_level_origin,
         .global_kind = global_kind,
         .is_window_of_a_top_level_navigable = navigable && navigable->is_top_level_traversable() ? Context::IsWindowOfATopLevelNavigable::Yes : Context::IsWindowOfATopLevelNavigable::No,
@@ -157,6 +158,7 @@ NonnullRefPtr<Infrastructure::ClientContextSnapshot const> snapshot_client_conte
         .origin = settings.origin,
         .creation_url = settings.creation_url,
         .top_level_creation_url = settings.top_level_creation_url,
+        .content_blocking_site_url = settings.content_blocking_site_url.has_value() ? settings.content_blocking_site_url : settings.top_level_creation_url,
         .top_level_origin = settings.top_level_origin,
         .global_kind = window ? Context::GlobalKind::Window : Context::GlobalKind::Worker,
         .is_window_of_a_top_level_navigable = window && window->navigable_is_top_level ? Context::IsWindowOfATopLevelNavigable::Yes : Context::IsWindowOfATopLevelNavigable::No,
@@ -207,6 +209,7 @@ NonnullRefPtr<Infrastructure::ReservedClientContextSnapshot const> snapshot_rese
     return make_ref_counted<Infrastructure::ReservedClientContextSnapshot>(Context {
         .creation_url = reserved_client.creation_url,
         .top_level_creation_url = reserved_client.top_level_creation_url,
+        .content_blocking_site_url = reserved_client.content_blocking_site_url.has_value() ? reserved_client.content_blocking_site_url : reserved_client.top_level_creation_url,
         .top_level_origin = reserved_client.top_level_origin,
         .is_secure_context = HTML::is_secure_context(reserved_client) ? Context::IsSecureContext::Yes : Context::IsSecureContext::No,
         .kind = reserved_client_kind(reserved_client),

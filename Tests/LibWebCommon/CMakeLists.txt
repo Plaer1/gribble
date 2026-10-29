@@ -11,6 +11,7 @@ set(TEST_SOURCES
     TestStorageEndpoint.cpp
     TestStorageKey.cpp
     TestUserCSSVariables.cpp
+    TestUserStyleBundle.cpp
     TestStrings.cpp
     TestWebDriverInputResponse.cpp
 )
@@ -26,3 +27,4 @@ target_link_libraries(TestKeyEvent PRIVATE LibIPC)
 target_link_libraries(TestPermissionsPolicy PRIVATE LibHTTP LibIPC LibURL)
 target_link_libraries(TestStorageEndpoint PRIVATE LibIPC)
 target_link_libraries(TestStorageKey PRIVATE LibURL)
+target_link_libraries(TestUserStyleBundle PRIVATE LibURL)

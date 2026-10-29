@@ -540,7 +540,7 @@ void ConnectionFromClient::update_screen_rects(Web::PageId page_id, Vector<Web::
         page->set_screen_rects(rects, available_rects, main_screen);
 }
 
-void ConnectionFromClient::populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulationRequest request, Web::HTML::NavigationPopulationResult result)
+void ConnectionFromClient::populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulationRequest request, Web::HTML::NavigationPopulationResult result, String document_script_snapshot)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -548,7 +548,7 @@ void ConnectionFromClient::populate_navigation(Web::PageId page_id, Web::HTML::N
         return;
     }
 
-    page->populate_navigation(move(request), move(result));
+    page->populate_navigation(move(request), move(result), move(document_script_snapshot));
 }
 
 void ConnectionFromClient::stop_loading(Web::PageId page_id)
@@ -617,7 +617,7 @@ void ConnectionFromClient::queue_navigation_api_state_clear_task(Web::PageId pag
     navigable->queue_navigation_api_state_clear_task();
 }
 
-void ConnectionFromClient::continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation population)
+void ConnectionFromClient::continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation population, String document_script_snapshot)
 {
     auto page = this->page(page_id);
     auto navigable_id = population.request.navigable_id;
@@ -625,6 +625,9 @@ void ConnectionFromClient::continue_history_navigation_population(Web::PageId pa
         async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition::Skipped, false, {});
         return;
     }
+    if (population.result.document_id.has_value())
+        page->admit_document_script_snapshot(navigable_id, population.request.navigation_id, *population.result.document_id, move(document_script_snapshot));
+
     auto& history_executor = page->page().history_executor();
     if (history_executor.resume_history_navigation_population(operation_id, move(population)))
         return;
@@ -3144,17 +3147,25 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     async_did_update_input_method_state(page_id, caret_rect, is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor));
 }
 
-void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites)
+void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites, bool log_enabled, u64 log_capture_epoch)
 {
-    if (auto page = this->page(page_id); page.has_value())
+    if (auto page = this->page(page_id); page.has_value()) {
         page->page().set_content_blocking_policy(enabled, disabled_sites);
+        page->set_content_blocking_log_capture(log_enabled, log_capture_epoch);
+    }
 }
 
-void ConnectionFromClient::set_content_blockers(Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer)
+void ConnectionFromClient::acknowledge_content_blocking_log_batch(Web::PageId page_id, u64 log_capture_epoch, u64 batch_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->acknowledge_content_blocking_log_batch(log_capture_epoch, batch_id);
+}
+
+void ConnectionFromClient::set_content_blockers(Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer, Core::AnonymousBuffer dynamic_rules_buffer)
 {
     auto& blocker = Web::ContentBlocker::the();
     auto had_cosmetic_rules = blocker.has_cosmetic_rules();
-    auto result = blocker.set_rules_and_resource_pack_from_bytes(patterns_buffer.bytes(), resource_pack_buffer.bytes());
+    auto result = blocker.set_policy_from_bytes(patterns_buffer.bytes(), resource_pack_buffer.bytes(), dynamic_rules_buffer.bytes());
     if (result.is_error()) {
         dbgln("Failed to set content blockers: {}", result.error());
         return;
@@ -3162,6 +3173,16 @@ void ConnectionFromClient::set_content_blockers(Core::AnonymousBuffer patterns_b
 
     if (had_cosmetic_rules || blocker.has_cosmetic_rules())
         m_page_host->invalidate_user_style();
+}
+
+void ConnectionFromClient::validate_content_blockers(u64 request_id, Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer, Core::AnonymousBuffer dynamic_rules_buffer)
+{
+    auto result = Web::ContentBlocker::the().validate_policy_from_bytes(patterns_buffer.bytes(), resource_pack_buffer.bytes(), dynamic_rules_buffer.bytes());
+    if (result.is_error()) {
+        async_did_validate_content_blockers(request_id, false, MUST(String::formatted("{}", result.error())));
+        return;
+    }
+    async_did_validate_content_blockers(request_id, true, String {});
 }
 
 void ConnectionFromClient::set_autoplay_settings(Web::PageId, Web::HTML::AutoplayPolicy policy, Vector<Utf16String> allowlist)

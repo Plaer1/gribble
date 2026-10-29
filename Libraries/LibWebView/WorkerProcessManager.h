@@ -58,6 +58,8 @@ public:
     void update_user_agent(String const&);
     void update_navigator_compatibility_mode(Web::NavigatorCompatibilityMode);
     void update_preferred_languages(Vector<String> const&);
+    void update_content_blocking_policy(bool include_rule_buffers, u64 policy_revision);
+    void worker_did_set_content_blocking_policy(Web::HTML::WorkerAgentId, u64 request_id, u64 policy_revision, bool accepted);
 
     void close_worker_agent(WebContentClient&, Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken);
     void close_worker_agent(WebWorkerClient&, Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken);
@@ -121,8 +123,15 @@ private:
         OwnerSetEmptied,
         AgentTerminated,
     };
+    struct WorkerAgent;
     void remove_agent(Web::HTML::WorkerAgentId, AgentRemovalCause);
+    bool send_content_blocking_policy(WorkerAgent&, bool include_rule_buffers, u64 policy_revision);
+    void handle_content_blocking_policy_result(Web::HTML::WorkerAgentId, u64 request_id, u64 policy_revision, bool accepted);
+    void start_worker_after_policy_acceptance(WorkerAgent&);
+    void connect_pending_shared_workers(WorkerAgent&);
+    void cancel_pending_start_after_owner_disconnect(Web::HTML::WorkerAgentId);
     void remove_owner(Web::HTML::WorkerAgentId, Owner const& identity);
+    void forget_shared_worker_key(WorkerAgent const&);
 
     struct WorkerAgent {
         Web::HTML::WorkerAgentId id { 0 };
@@ -145,6 +154,22 @@ private:
         // Keeps the blob URL entry of the worker's script alive until the script is loaded, so that the owner can
         // revoke the URL right after constructing the worker.
         BlobURLHandle script_blob_url;
+        struct PendingStart {
+            Web::HTML::WorkerAgentStartRequest request;
+            URL::Origin origin;
+            Web::HTML::EnvironmentId environment_id;
+        };
+        struct PendingSharedConnection {
+            Owner owner;
+            Web::HTML::TransferDataEncoder outside_port;
+            Web::HTML::SerializedEnvironmentSettingsObject outside_settings;
+            bool caller_is_secure_context { false };
+        };
+        Optional<PendingStart> pending_start;
+        Vector<PendingSharedConnection> pending_shared_connections;
+        u64 pending_policy_request_id { 0 };
+        u64 pending_policy_revision { 0 };
+        RefPtr<Core::Timer> pending_policy_timeout;
     };
 
     static bool is_same_owner(Owner const&, Owner const& identity);
@@ -161,6 +186,7 @@ private:
     Vector<ExitingWorker> m_exiting_workers;
 
     Web::HTML::WorkerAgentId m_next_agent_id { 0 };
+    u64 m_next_content_blocking_request_id { 0 };
     HashMap<Web::HTML::WorkerAgentId, WorkerAgent> m_agents;
     HashMap<SharedWorkerKey, Web::HTML::WorkerAgentId> m_shared_workers;
 };

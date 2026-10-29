@@ -111,6 +111,11 @@ void WebContentClient::remove_blob_url_entries()
     m_session->blob_url_store->remove_entries_added_by(WeakPtr<WebContentClient> { *this });
 }
 
+void WebContentClient::did_validate_content_blockers(u64 request_id, bool accepted, String error)
+{
+    Application::the().did_validate_content_blocker_list_candidate(*this, request_id, accepted, move(error));
+}
+
 HashTable<WebContentClient*>& WebContentClient::clients()
 {
     static NeverDestroyed<HashTable<WebContentClient*>> clients;

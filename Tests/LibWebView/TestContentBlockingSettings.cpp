@@ -5,6 +5,8 @@
  */
 
 #include <AK/LexicalPath.h>
+#include <AK/StringBuilder.h>
+#include <LibCore/Directory.h>
 #include <LibCore/ResourceImplementationFile.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
@@ -60,6 +62,53 @@ TEST_CASE(packaged_catalogs_reach_settings_without_duplicate_easylist_or_lost_ch
         EXPECT(!reloaded.content_blocker_list(custom_id)->built_in);
     }
     MUST(FileSystem::remove(settings_path(), FileSystem::RecursionMode::Disallowed));
+}
+
+TEST_CASE(dynamic_content_blocking_rules_validate_atomically_and_persist)
+{
+    auto path = settings_path();
+    if (FileSystem::exists(path))
+        MUST(FileSystem::remove(path, FileSystem::RecursionMode::Disallowed));
+
+    auto settings = WebView::Settings::create(path);
+    EXPECT(settings.dynamic_content_blocking_rules().is_empty());
+    auto valid_rules = "example.com * image allow\n"_string;
+    MUST(settings.set_dynamic_content_blocking_rules(valid_rules));
+    EXPECT_EQ(settings.dynamic_content_blocking_rules(), valid_rules);
+
+    auto rejected = settings.set_dynamic_content_blocking_rules("bad*hostname * image block\n"_string);
+    EXPECT(rejected.is_error());
+    EXPECT_EQ(settings.dynamic_content_blocking_rules(), valid_rules);
+
+    StringBuilder oversized_rules;
+    oversized_rules.append_repeated(' ', 1024 * 1024 + 1);
+    EXPECT(settings.set_dynamic_content_blocking_rules(MUST(oversized_rules.to_string())).is_error());
+    EXPECT_EQ(settings.dynamic_content_blocking_rules(), valid_rules);
+
+    auto reloaded = WebView::Settings::create(path);
+    EXPECT_EQ(reloaded.dynamic_content_blocking_rules(), valid_rules);
+    MUST(FileSystem::remove(path, FileSystem::RecursionMode::Disallowed));
+}
+
+TEST_CASE(dynamic_content_blocking_rules_keep_memory_when_persistence_fails)
+{
+    auto path = settings_path();
+    if (FileSystem::exists(path))
+        MUST(FileSystem::remove(path, FileSystem::RecursionMode::Allowed));
+
+    auto settings = WebView::Settings::create(path);
+    auto valid_rules = "example.com * image allow\n"_string;
+    MUST(settings.set_dynamic_content_blocking_rules(valid_rules));
+
+    MUST(FileSystem::remove(path, FileSystem::RecursionMode::Disallowed));
+    {
+        auto path_is_directory = MUST(Core::Directory::create(path, Core::Directory::CreateDirectories::Yes));
+        EXPECT(path_is_directory.fd() >= 0);
+        auto failed_write = settings.set_dynamic_content_blocking_rules("example.com * image block\n"_string);
+        EXPECT(failed_write.is_error());
+        EXPECT_EQ(settings.dynamic_content_blocking_rules(), valid_rules);
+    }
+    MUST(FileSystem::remove(path, FileSystem::RecursionMode::Allowed));
 }
 
 TEST_CASE(remerging_catalog_metadata_preserves_existing_identifier_and_enabled_state)

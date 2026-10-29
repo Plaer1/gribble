@@ -17,10 +17,13 @@ set(TEST_SOURCES
     TestAudioWorkletPipe.cpp
     TestBlobBytes.cpp
     TestContentBlocker.cpp
+    TestPackagedScriptletCatalog.cpp
     TestContentBlockerSelectorCandidate.cpp
     TestDynamicContentBlockingIntegration.cpp
     TestCustomizationScriptWorld.cpp
     TestCustomizationDocumentScriptRuntime.cpp
+    TestCustomizationDocumentLifecycle.cpp
+    TestCustomizationUserStyleSheets.cpp
     TestCustomizationTimers.cpp
     TestControlMessageQueue.cpp
     TestCSSIDSpeed.cpp
@@ -91,6 +94,11 @@ target_link_libraries(TestContentBlocker PRIVATE LibURL)
 target_link_libraries(TestDynamicContentBlockingIntegration PRIVATE LibURL LibWebCommon)
 target_link_libraries(TestCustomizationScriptWorld PRIVATE LibCore LibGC LibJS LibURL)
 target_link_libraries(TestCustomizationDocumentScriptRuntime PRIVATE LibCore LibGC LibJS LibURL LibWebCommon)
+target_link_libraries(TestCustomizationDocumentLifecycle PRIVATE LibCore LibGC LibGfx LibJS LibURL LibWebCommon)
+target_sources(TestCustomizationDocumentLifecycle PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/Palette.cpp"
+    "${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/DOM/DocumentLoadEventDelayer.cpp"
+)
 target_sources(TestCustomizationDocumentScriptRuntime PRIVATE
     "${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/DOM/IDLEventListener.cpp"
     "${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp"
@@ -124,6 +132,10 @@ target_link_libraries(TestSessionHistoryEntry PRIVATE LibJS LibURL)
 target_link_libraries(TestSourceHighlighter PRIVATE LibURL)
 target_link_libraries(TestWrapperWorld PRIVATE LibGC LibJS LibURL)
 target_link_libraries(TestSharedCompiledStyleSheet PRIVATE LibGC LibJS LibURL)
+target_link_libraries(TestCustomizationUserStyleSheets PRIVATE LibCore LibGC LibGfx LibJS LibURL)
+target_sources(TestCustomizationUserStyleSheets PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/Palette.cpp"
+)
 target_sources(TestWorldCallback PRIVATE
     ${ladybird_SOURCE_DIR}/Libraries/LibWeb/DOM/IDLEventListener.cpp
     ${ladybird_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp

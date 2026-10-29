@@ -30,6 +30,7 @@ public:
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-top-level-creation-url
     virtual Optional<URL::URL> top_level_creation_url() const = 0;
+    virtual Optional<URL::URL> content_blocking_site_url() const { return top_level_creation_url(); }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-top-level-origin
     virtual Optional<URL::Origin> top_level_origin() const = 0;
@@ -63,10 +64,11 @@ private:
 // https://html.spec.whatwg.org/multipage/workers.html#script-settings-for-workers
 class WEBVIEW_API CanonicalWorkerEnvironmentSettingsObject final : public CanonicalEnvironmentSettingsObject {
 public:
-    CanonicalWorkerEnvironmentSettingsObject(URL::Origin, Optional<URL::Origin> top_level_origin, bool has_cross_site_ancestor, Web::HTML::EnvironmentId id);
+    CanonicalWorkerEnvironmentSettingsObject(URL::Origin, Optional<URL::Origin> top_level_origin, Optional<URL::URL> content_blocking_site_url, bool has_cross_site_ancestor, Web::HTML::EnvironmentId id);
 
     virtual URL::Origin const& origin() const override { return m_origin; }
     virtual Optional<URL::URL> top_level_creation_url() const override { return {}; }
+    virtual Optional<URL::URL> content_blocking_site_url() const override { return m_content_blocking_site_url; }
     virtual Optional<URL::Origin> top_level_origin() const override { return m_top_level_origin; }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-has-cross-site-ancestor
@@ -75,6 +77,7 @@ public:
 private:
     URL::Origin m_origin;
     Optional<URL::Origin> m_top_level_origin;
+    Optional<URL::URL> m_content_blocking_site_url;
     bool m_has_cross_site_ancestor { false };
 };
 

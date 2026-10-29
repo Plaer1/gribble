@@ -1204,6 +1204,45 @@
                         <button id="save-custom-content-blocker-filters" class="secondary-button">Save changes</button>
                     </div>
                 </div>
+
+                <details class="expandable-list">
+                    <summary>Advanced dynamic rules</summary>
+                    <div class="card card-body">
+                        <p class="description">
+                            Dynamic rules are evaluated before filter-list rules. Use four columns: source host,
+                            destination host, resource type, and action. Supported actions are block, allow, and noop.
+                            Example: <code>example.com * image allow</code>
+                        </p>
+                        <label for="dynamic-content-blocking-rules">Dynamic rules, one per line</label>
+                        <textarea id="dynamic-content-blocking-rules" rows="12" spellcheck="false"></textarea>
+                        <div class="button-container">
+                            <span id="dynamic-content-blocking-rules-status" class="description" role="status"></span>
+                            <button id="save-dynamic-content-blocking-rules" class="secondary-button">Save changes</button>
+                        </div>
+                    </div>
+                </details>
+
+                <details class="expandable-list" id="content-blocking-log-panel">
+                    <summary>Request log</summary>
+                    <div class="card card-body">
+                        <p class="description">
+                            Optional, in-memory log for this browsing session. Entries retain only scheme, host, port,
+                            and path; request bodies, headers, credentials, query values, and fragments are omitted.
+                        </p>
+                        <div class="card-group inline-container">
+                            <label for="content-blocking-log-enabled">Record content-blocking decisions</label>
+                            <input id="content-blocking-log-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="button-container">
+                            <span id="content-blocking-log-status" class="description" role="status"></span>
+                            <button id="refresh-content-blocking-log" class="secondary-button">Refresh</button>
+                            <button id="clear-content-blocking-log" class="secondary-button">Clear log</button>
+                        </div>
+                        <p id="content-blocking-log-summary" class="description" aria-live="polite"></p>
+                        <div id="content-blocking-log-entries" class="boxed-list" aria-live="polite"></div>
+                        <button id="load-more-content-blocking-log" class="link-button" hidden>Load older entries</button>
+                    </div>
+                </details>
             </div>
 
             <div class="tab-panel" id="tab-languages" data-title="Languages">

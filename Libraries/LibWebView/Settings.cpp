@@ -20,6 +20,7 @@
 #include <LibURL/Parser.h>
 #include <LibUnicode/Locale.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
+#include <LibWebCommon/Loader/DynamicContentBlockingRules.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/ContentBlockingCatalog.h>
@@ -98,6 +99,8 @@ static constexpr auto CONTENT_BLOCKER_BUILT_IN_LISTS_KEY = "builtInLists"sv;
 static constexpr auto CONTENT_BLOCKER_CUSTOM_SUBSCRIPTIONS_KEY = "customSubscriptions"sv;
 static constexpr auto CONTENT_BLOCKER_LOCAL_LISTS_KEY = "localLists"sv;
 static constexpr auto CONTENT_BLOCKER_CUSTOM_FILTERS_KEY = "customFilters"sv;
+static constexpr auto CONTENT_BLOCKER_DYNAMIC_RULES_KEY = "dynamicRules"sv;
+static constexpr size_t maximum_dynamic_content_blocker_rules_size = Web::DynamicContentBlockingRules::maximum_import_bytes;
 static constexpr auto CONTENT_BLOCKER_IDENTIFIER_KEY = "identifier"sv;
 static constexpr auto CONTENT_BLOCKER_URL_KEY = "url"sv;
 static constexpr auto CONTENT_BLOCKER_NAME_KEY = "name"sv;
@@ -499,6 +502,15 @@ Settings Settings::create(ByteString settings_path, Vector<String> platform_lang
 
         if (auto filters = content_blockers->get_string(CONTENT_BLOCKER_CUSTOM_FILTERS_KEY); filters.has_value())
             settings.m_custom_content_blocker_filters = *filters;
+
+        if (auto rules = content_blockers->get_string(CONTENT_BLOCKER_DYNAMIC_RULES_KEY); rules.has_value() && rules->bytes().size() <= maximum_dynamic_content_blocker_rules_size) {
+            Web::DynamicContentBlockingRules validator;
+            auto imported = validator.replace_rules(*rules);
+            if (!imported.is_error() && imported.value().diagnostics.is_empty())
+                settings.m_dynamic_content_blocking_rules = *rules;
+            else
+                warnln("Ignoring invalid saved dynamic content blocking rules");
+        }
     }
 
     if (auto dns_settings = settings_json.value().get(DNS_SETTINGS_KEY); dns_settings.has_value())
@@ -762,6 +774,7 @@ JsonValue Settings::serialize_json() const
     content_blockers.set(CONTENT_BLOCKER_CUSTOM_SUBSCRIPTIONS_KEY, move(custom_content_blocker_subscriptions));
     content_blockers.set(CONTENT_BLOCKER_LOCAL_LISTS_KEY, move(local_content_blocker_lists));
     content_blockers.set(CONTENT_BLOCKER_CUSTOM_FILTERS_KEY, m_custom_content_blocker_filters);
+    content_blockers.set(CONTENT_BLOCKER_DYNAMIC_RULES_KEY, m_dynamic_content_blocking_rules);
     settings.set(CONTENT_BLOCKERS_KEY, move(content_blockers));
 
     // dnsSettings :: ({ mode: "system" } | { mode: "custom", server: string, port: u16, type: "udp" | "tls", forciblyEnabled: bool, dnssec: bool })
@@ -1381,6 +1394,32 @@ void Settings::set_custom_content_blocker_filters(String filters)
     persist_settings();
     for (auto& observer : m_observers)
         observer.content_blocker_settings_changed();
+}
+
+ErrorOr<void> Settings::set_dynamic_content_blocking_rules(String rules)
+{
+    if (rules.bytes().size() > maximum_dynamic_content_blocker_rules_size)
+        return Error::from_string_literal("Dynamic rules are larger than 1 MiB");
+
+    Web::DynamicContentBlockingRules validator;
+    auto imported = TRY(validator.replace_rules(rules));
+    if (!imported.diagnostics.is_empty()) {
+        return Error::from_string_literal("Dynamic rules contain an invalid line");
+    }
+    if (m_dynamic_content_blocking_rules == rules)
+        return {};
+
+    auto settings_json = serialize_json();
+    auto content_blockers = settings_json.as_object().get_object(CONTENT_BLOCKERS_KEY);
+    VERIFY(content_blockers.has_value());
+    content_blockers->set(CONTENT_BLOCKER_DYNAMIC_RULES_KEY, rules);
+    settings_json.as_object().set(CONTENT_BLOCKERS_KEY, move(*content_blockers));
+    TRY(write_json_file(m_settings_path, settings_json));
+
+    m_dynamic_content_blocking_rules = move(rules);
+    for (auto& observer : m_observers)
+        observer.content_blocker_settings_changed();
+    return {};
 }
 
 void Settings::set_dns_settings(DNSSettings const& dns_settings, bool override_by_command_line)

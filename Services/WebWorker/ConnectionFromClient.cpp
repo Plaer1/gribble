@@ -11,6 +11,7 @@
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
+#include <LibWeb/Loader/ContentBlocker.h>
 #include <LibWeb/Loader/LoaderConfig.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Platform/FontPlugin.h>
@@ -99,6 +100,33 @@ void ConnectionFromClient::set_navigator_compatibility_mode(Web::NavigatorCompat
 void ConnectionFromClient::set_preferred_languages(Vector<String> preferred_languages)
 {
     Web::update_loader_config([&](auto& config) { config.preferred_languages = move(preferred_languages); });
+}
+
+void ConnectionFromClient::set_content_blocking_policy(u64 request_id, u64 policy_revision, bool update_rule_buffers, Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer, Core::AnonymousBuffer dynamic_rules_buffer, bool enabled, Vector<String> disabled_sites)
+{
+    if (request_id == 0 || request_id <= m_last_content_blocking_request_id || policy_revision < m_last_content_blocking_policy_revision) {
+        async_did_set_content_blocking_policy(request_id, policy_revision, false);
+        return;
+    }
+    m_last_content_blocking_request_id = request_id;
+    m_last_content_blocking_policy_revision = policy_revision;
+
+    bool accepted = true;
+    if (update_rule_buffers) {
+        auto& blocker = Web::ContentBlocker::the();
+        auto had_cosmetic_rules = blocker.has_cosmetic_rules();
+        auto result = blocker.set_policy_from_bytes(patterns_buffer.bytes(), resource_pack_buffer.bytes(), dynamic_rules_buffer.bytes());
+        if (result.is_error()) {
+            dbgln("Rejected worker content blocker policy: {}", result.error());
+            accepted = false;
+        } else if (had_cosmetic_rules || blocker.has_cosmetic_rules()) {
+            m_page_host->page().invalidate_user_style();
+        }
+    }
+
+    if (accepted)
+        m_page_host->page().set_content_blocking_policy(enabled, disabled_sites);
+    async_did_set_content_blocking_policy(request_id, policy_revision, accepted);
 }
 
 void ConnectionFromClient::close_worker()

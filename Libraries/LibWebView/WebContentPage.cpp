@@ -12,6 +12,7 @@
 #include <LibCore/StatsLog.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
+#include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/WebDriver/Error.h>
@@ -25,6 +26,8 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/ContentBlockingLog.h>
+#include <LibWebView/Customization/DocumentScriptSnapshot.h>
 #include <LibWebView/CookieJar.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/NavigationLoader.h>
@@ -93,6 +96,34 @@ static Optional<JsonObject> parse_optional_json_object(StringView json, StringVi
     }
 
     return move(parsed_tree.release_value().as_object());
+}
+
+static String serialized_document_script_snapshot(BrowsingSession& session)
+{
+    auto manager = session.ensure_customization_manager(Application::profile().paths().data);
+    if (manager.is_error()) {
+        warnln("Unable to open customization store for document snapshot: {}", manager.error());
+        return {};
+    }
+
+    auto snapshot = WebView::Customization::build_document_script_snapshot(*manager.value());
+    if (snapshot.is_error()) {
+        warnln("Unable to build document script snapshot: {}", snapshot.error());
+        return {};
+    }
+    if (snapshot.value().issue.has_value()) {
+        warnln("Not sending document script snapshot because installation '{}' is unsupported ({})", snapshot.value().issue->installation_id, snapshot.value().issue->code);
+        return {};
+    }
+    if (snapshot.value().descriptors.is_empty())
+        return {};
+
+    auto encoded = Web::Customization::serialize_wire_document_script_descriptors(snapshot.value().descriptors);
+    if (encoded.is_error()) {
+        warnln("Unable to encode document script snapshot: {}", encoded.error());
+        return {};
+    }
+    return encoded.release_value();
 }
 
 static ErrorOr<Vector<DevTools::DevToolsDelegate::StorageItem>> parse_storage_items(String const& storage_items)
@@ -360,7 +391,8 @@ bool WebContentPage::continue_navigation_population_in_selected_process(Web::HTM
         // 5. Queue a global task on the navigation and traversal task source, given navigable's active window, to run
         //    these steps:
         // NB: The page to host the document runs the task.
-        host->async_populate_navigation(weak_loader->request(), weak_loader->take_result());
+        auto script_snapshot = serialized_document_script_snapshot(host->view().session());
+        host->async_populate_navigation(weak_loader->request(), weak_loader->take_result(), move(script_snapshot));
     };
     // Wait for the destination RequestServer to acknowledge the import before the host adopts it.
     weak_loader->move_response_body_to(host->client().request_server_site_bindings(), move(finish_handoff));
@@ -1240,6 +1272,97 @@ void WebContentPage::did_output_js_console_message(ConsoleOutput console_output)
 void WebContentPage::did_block_resource(URL::URL url, String kind)
 {
     view().did_block_resource({}, url, kind);
+}
+
+void WebContentPage::did_capture_content_blocking_log_batch(u64 log_capture_epoch, u64 batch_id, JsonValue events, u64 dropped_count)
+{
+    if (!is_open())
+        return;
+
+    auto& session = view().session();
+    auto& log = session.content_blocking_log();
+    bool accepts_batch = log.enabled() && session.content_blocking_log_capture_epoch() == log_capture_epoch;
+    if (accepts_batch) {
+        m_content_blocking_log_batch_sequence.set_epoch(log_capture_epoch);
+        accepts_batch = m_content_blocking_log_batch_sequence.accept(log_capture_epoch, batch_id);
+    }
+
+    if (accepts_batch && events.is_array() && events.as_array().size() <= WebCommon::ContentBlockingLogTransportLimits::maximum_events_per_batch) {
+        if (dropped_count > 0)
+            log.record_dropped(dropped_count);
+
+        auto tab_id = view().session_tab_id();
+        Optional<i64> native_tab_id;
+        if (tab_id.has_value() && *tab_id > 0)
+            native_tab_id = *tab_id;
+
+        Vector<ContentBlockingLogInput> batch_entries;
+        size_t batch_text_bytes = 0;
+        bool valid_batch = true;
+        for (auto const& value : events.as_array().values()) {
+            if (!value.is_object()) {
+                valid_batch = false;
+                break;
+            }
+            auto const& object = value.as_object();
+            auto action = object.get_u64("action"sv);
+            auto request_type = object.get_u64("type"sv);
+            auto generation = object.get_u64("generation"sv);
+            auto destination = object.get_string("destination"sv);
+            auto source = object.get_string("source"sv);
+            auto attribution = object.get_string("attribution"sv);
+            if (!action.has_value() || *action > to_underlying(ContentBlockingLogAction::Noop)
+                || !request_type.has_value() || *request_type > to_underlying(ContentBlockingLogRequestType::Other)
+                || !generation.has_value() || !destination.has_value()
+                || destination->bytes().size() > WebCommon::ContentBlockingLogTransportLimits::maximum_url_bytes
+                || (source.has_value() && source->bytes().size() > WebCommon::ContentBlockingLogTransportLimits::maximum_url_bytes)
+                || (attribution.has_value() && attribution->bytes().size() > WebCommon::ContentBlockingLogTransportLimits::maximum_attribution_bytes)) {
+                valid_batch = false;
+                break;
+            }
+
+            auto entry_bytes = WebCommon::content_blocking_log_event_byte_budget(destination->bytes().size(), source.has_value() ? source->bytes().size() : 0, attribution.has_value() ? attribution->bytes().size() : 0);
+            if (batch_text_bytes > WebCommon::ContentBlockingLogTransportLimits::maximum_bytes_per_batch - entry_bytes) {
+                valid_batch = false;
+                break;
+            }
+            batch_text_bytes += entry_bytes;
+
+            ContentBlockingLogInput input {
+                .action = static_cast<ContentBlockingLogAction>(*action),
+                .request_type = static_cast<ContentBlockingLogRequestType>(*request_type),
+                .tab_id = native_tab_id,
+                .generation = *generation,
+                .destination_url = destination->bytes_as_string_view(),
+                .source_url = {},
+                .matched_rule = {},
+                .matched_list = {},
+            };
+            if (source.has_value())
+                input.source_url = source->bytes_as_string_view();
+            if (attribution.has_value())
+                input.matched_rule = attribution->bytes_as_string_view();
+            batch_entries.append(move(input));
+        }
+
+        if (valid_batch) {
+            for (auto const& input : batch_entries) {
+                auto result = log.append(input);
+                if (result.is_error()) {
+                    log.record_dropped(1);
+                    continue;
+                }
+                (void)log.record_action(input.action, input.request_type);
+            }
+        } else {
+            log.record_dropped(events.as_array().size() == 0 ? 1 : events.as_array().size());
+        }
+    } else if (accepts_batch) {
+        log.record_dropped(events.is_array() && events.as_array().size() > 0 ? events.as_array().size() : 1);
+    }
+
+    // Always acknowledge a live page's batch, including stale or malformed ones, so its bounded sender can proceed.
+    client().async_acknowledge_content_blocking_log_batch(id(), log_capture_epoch, batch_id);
 }
 
 void WebContentPage::did_start_network_request(u64 request_id, URL::URL url, ByteString method, Vector<HTTP::Header> request_headers, ByteBuffer request_body, Optional<String> initiator_type, String referrer_policy, bool is_navigation_request, Web::Fetch::Infrastructure::RequestPriority priority)

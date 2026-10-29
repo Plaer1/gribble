@@ -33,8 +33,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/page":
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(b"<!doctype html><body>")
+            self.wfile.write(b"<!doctype html><body><img id=probe src='/ads/pixel.png'>")
+            return
+        if self.path == "/ads/pixel.png":
+            image = b"\x89PNG\r\n\x1a\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(image)))
+            self.end_headers()
+            self.wfile.write(image)
             return
         if self.path == "/before-stall":
             release_downloads.wait()
@@ -47,7 +57,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             release_stall.wait()
             return
         if self.path in ("/mutable", "/empty", "/partial"):
-            payload = payload_overrides.get(self.path, b"!list")
+            payload = payload_overrides.get(self.path, mutable_rule if self.path == "/mutable" else b"!list")
             self.send_response(status_overrides.get(self.path, 200))
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(payload)))
@@ -86,6 +96,7 @@ with tempfile.TemporaryDirectory() as directory:
         )
     )
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    mutable_rule = b"||127.0.0.1^$image"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = helpers["unused_port"]()
     process = subprocess.Popen(
@@ -277,7 +288,35 @@ with tempfile.TemporaryDirectory() as directory:
             identifier = next(item["identifier"] for item in state["contentBlockerLists"] if item["url"] == url)
             mutable_ids[path] = identifier
             cached = profile / "data" / "ContentBlocking" / "Lists" / f"{identifier}.txt"
-            assert cached.read_bytes() == b"!list"
+            expected = mutable_rule if path == "/mutable" else b"!list"
+            assert cached.read_bytes() == expected
+            if path == "/mutable":
+                item = next(item for item in state["contentBlockerLists"] if item["identifier"] == identifier)
+                assert not item["lastUpdateError"], item
+
+        # A successful validator reply commits the exact candidate bytes and makes
+        # the accepted filter visible to live requests without a browser rebuild.
+        pixel_hits_before_filter = hits.count("/ads/pixel.png")
+        command("window", {"handle": page_window})
+        command("url", {"url": f"http://127.0.0.1:{server.server_port}/page"})
+        image_result = command("execute/async", {
+            "script": """
+                const done = arguments[0];
+                const image = document.querySelector('#probe');
+                const started = Date.now();
+                const poll = () => {
+                    if (image?.complete) return done({complete: true, width: image.naturalWidth});
+                    if (Date.now() - started > 5000) return done({timeout: true});
+                    setTimeout(poll, 25);
+                };
+                poll();
+            """,
+            "args": [],
+        })
+        assert image_result.get("complete"), image_result
+        assert image_result.get("width") == 0, image_result
+        assert hits.count("/ads/pixel.png") == pixel_hits_before_filter, f"Validated candidate did not reach the live blocker: {hits}"
+        command("window", {"handle": settings_window})
 
         payload_overrides["/mutable"] = b"\xef\xbb\xbf  <!DOCTYPE html><html>error</html>"
         payload_overrides["/empty"] = b""
@@ -287,7 +326,8 @@ with tempfile.TemporaryDirectory() as directory:
         failed_state = settings()
         for path, identifier in mutable_ids.items():
             cached = profile / "data" / "ContentBlocking" / "Lists" / f"{identifier}.txt"
-            assert cached.read_bytes() == b"!list", path
+            expected = mutable_rule if path == "/mutable" else b"!list"
+            assert cached.read_bytes() == expected, path
             item = next(item for item in failed_state["contentBlockerLists"] if item["identifier"] == identifier)
             assert item["lastUpdateError"], path
 

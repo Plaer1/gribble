@@ -2648,10 +2648,13 @@ GC::Ref<PendingResponse> nonstandard_resource_loader_file_or_http_network_fetch(
     load_request.set_source_url(content_blocker_source_url_for_request(*request));
     load_request.set_network_isolation_key(Infrastructure::determine_the_network_partition_key(*request));
 
-    if (auto const& reserved_client = request->reserved_client_snapshot())
+    if (auto const& reserved_client = request->reserved_client_snapshot()) {
         load_request.set_top_level_creation_url(reserved_client->top_level_creation_url);
-    else if (auto const& client = request->client_snapshot())
+        load_request.set_content_blocking_site_url(reserved_client->content_blocking_site_url);
+    } else if (auto const& client = request->client_snapshot()) {
         load_request.set_top_level_creation_url(client->top_level_creation_url);
+        load_request.set_content_blocking_site_url(client->content_blocking_site_url);
+    }
 
     if (auto const* body = request->body().get_pointer<Infrastructure::FetchBody>()) {
         if (auto const& source = body->source(); source.has_value())

@@ -212,7 +212,7 @@ Optional<LogicalTabWidget::HostWidgets> LogicalTabWidget::detach_live_host(WebVi
 void LogicalTabWidget::set_mode(TabStackStrip::Mode mode)
 {
     m_tab_strip->set_mode(mode);
-    m_layout->setDirection(mode == TabStackStrip::Mode::Horizontal ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    m_layout->setDirection(mode == TabStackStrip::Mode::Horizontal ? QBoxLayout::TopToBottom : (m_vertical_position == VerticalPosition::Left ? QBoxLayout::LeftToRight : QBoxLayout::RightToLeft));
     if (mode == TabStackStrip::Mode::Horizontal) {
         m_tab_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         m_content_column->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
@@ -220,6 +220,16 @@ void LogicalTabWidget::set_mode(TabStackStrip::Mode mode)
         m_tab_strip->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
         m_content_column->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     }
+    updateGeometry();
+}
+
+void LogicalTabWidget::set_vertical_position(VerticalPosition position)
+{
+    if (m_vertical_position == position)
+        return;
+    m_vertical_position = position;
+    if (m_tab_strip->mode() == TabStackStrip::Mode::Vertical)
+        m_layout->setDirection(position == VerticalPosition::Left ? QBoxLayout::LeftToRight : QBoxLayout::RightToLeft);
     updateGeometry();
 }
 

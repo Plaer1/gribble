@@ -42,6 +42,7 @@ set(SOURCES
     Compositor/CompositorHost.cpp
     Compositor/NavigablePresenter.cpp
     Compositor/RenderClock.cpp
+    ContentBlocking/PackagedScriptletCatalog.cpp
     ContentBlocking/SelectorCandidate.cpp
     ContentSecurityPolicy/BlockingAlgorithms.cpp
     ContentSecurityPolicy/Directives/Directive.cpp
