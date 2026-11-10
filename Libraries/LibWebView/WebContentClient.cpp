@@ -8,6 +8,7 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/NumericLimits.h>
 #include <AK/WeakPtr.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/EventLoop.h>
@@ -26,6 +27,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/AudioServerControlClient.h>
 #include <LibWebView/BlobURLStore.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
@@ -37,6 +39,7 @@
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/HistoryStore.h>
+#include <LibWebView/Identity/Service.h>
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/RequestServerManager.h>
@@ -55,6 +58,13 @@ Messages::WebContentClient::DidAddBlobUrlEntryResponse WebContentClient::did_add
         return page->did_add_blob_url_entry(move(environment_id), move(url), move(entry));
 
     return URL::BlobURLEntry::Token { 0 };
+}
+
+Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentClient::did_request_browser_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, String fingerprint)
+{
+    if (auto* page = this->page(page_id); page && page->is_open())
+        return page->did_request_browser_navigation(navigable_id, move(navigation_id), move(fingerprint));
+    return { 2, -1, 0 };
 }
 
 bool WebContentClient::hosts_an_environment_with_storage_key(Web::StorageAPI::StorageKey const& storage_key)
@@ -116,6 +126,15 @@ void WebContentClient::did_validate_content_blockers(u64 request_id, bool accept
     Application::the().did_validate_content_blocker_list_candidate(*this, request_id, accepted, move(error));
 }
 
+void WebContentClient::did_set_content_blockers(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation, u8 applied_tag_mask, String error)
+{
+    auto result = acknowledge_content_blocker_snapshot(request_id, requested_revision, accepted, applied_revision, applied_debug_attribution, applied_procedural_snapshot_incomplete, engine_generation, applied_tag_mask);
+    if (result == ContentBlockerSnapshotTracker::Acknowledgement::Stale)
+        return;
+    cancel_content_blocker_snapshot_ack_timeout();
+    Application::the().did_set_content_blocker_snapshot(*this, result, request_id, requested_revision, accepted, applied_revision, applied_debug_attribution, engine_generation, applied_tag_mask, move(error));
+}
+
 HashTable<WebContentClient*>& WebContentClient::clients()
 {
     static NeverDestroyed<HashTable<WebContentClient*>> clients;
@@ -126,14 +145,22 @@ static constexpr auto detached_page_close_timeout_ms = 1000;
 static constexpr auto close_server_exit_timeout_ms = 5000;
 static constexpr auto detached_page_forced_exit_timeout_ms = detached_page_close_timeout_ms + close_server_exit_timeout_ms;
 
-WebContentClient::WebContentClient(NonnullOwnPtr<IPC::Transport> transport, IsPrivate is_private, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id)
+static u64 allocate_web_content_connection_incarnation()
+{
+    static u64 next_incarnation = 0;
+    VERIFY(next_incarnation < NumericLimits<u64>::max());
+    return ++next_incarnation;
+}
+
+WebContentClient::WebContentClient(NonnullOwnPtr<IPC::Transport> transport, NonnullRefPtr<BrowsingSession> session, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id)
     : IPC::ConnectionToServer<WebContentClientEndpoint, WebContentServerEndpoint, WebContentClientPageRoutingStub>(*this, move(transport))
-    , m_is_private(is_private)
-    , m_session(Application::existing_session(is_private))
+    , m_is_private(session->is_private())
+    , m_session(move(session))
     , m_request_server_site_bindings([this](RequestServerClientConnection& connection, Optional<Utf16String> const& top_level_site) {
         async_connect_to_request_server(move(connection.handle), connection.client_id, top_level_site);
     })
     , m_unassigned_initial_page_id(initial_page_id)
+    , m_connection_incarnation(allocate_web_content_connection_incarnation())
     , m_root_navigable_id(root_navigable_id)
     , m_audio_tab_id(allocate_audio_tab_id())
 {
@@ -142,8 +169,69 @@ WebContentClient::WebContentClient(NonnullOwnPtr<IPC::Transport> transport, IsPr
     clients().set(this);
 }
 
+ErrorOr<void> WebContentClient::request_storage_write_drain(u64 operation_nonce)
+{
+    if (operation_nonce == 0)
+        return Error::from_string_literal("Storage write drain nonce must be nonzero");
+    if (!is_open())
+        return Error::from_string_literal("WebContent connection is closed");
+    async_request_storage_write_drain(operation_nonce);
+    return {};
+}
+
+ErrorOr<void> WebContentClient::prepare_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+    Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity,
+    Function<void(HibernationPrepareReply)> on_prepared, Function<void()> on_resumed)
+{
+    if (!is_open() || page_id.value() == 0 || session_window_id <= 0 || session_tab_id <= 0 || host_generation == 0 || operation_nonce == 0
+        || traversable_id.namespace_id == 0 || traversable_id.local_id == 0 || document_id.namespace_id == 0 || document_id.local_id == 0
+        || entry_identity.document_state_id.namespace_id == 0 || entry_identity.document_state_id.local_id == 0 || entry_identity.navigation_api_id.is_empty()
+        || !on_prepared || !on_resumed || operation_nonce <= m_last_hibernation_prepare_nonce
+        || m_hibernation_prepare_attempted || m_pending_hibernation_prepare.has_value())
+        return Error::from_string_literal("Invalid or overlapping WebContent hibernation prepare request");
+
+    m_hibernation_prepare_attempted = true;
+    m_last_hibernation_prepare_nonce = operation_nonce;
+    m_pending_hibernation_prepare = PendingHibernationPrepare {
+        .page_id = page_id,
+        .session_window_id = session_window_id,
+        .session_tab_id = session_tab_id,
+        .host_generation = host_generation,
+        .operation_nonce = operation_nonce,
+        .traversable_id = traversable_id,
+        .document_id = document_id,
+        .entry_identity = entry_identity,
+        .prepare_reply_received = false,
+        .on_prepared = move(on_prepared),
+        .on_resumed = move(on_resumed),
+    };
+    async_prepare_hibernation(page_id, session_window_id, session_tab_id, host_generation, operation_nonce, traversable_id, document_id, move(entry_identity));
+    return {};
+}
+
+ErrorOr<void> WebContentClient::rearm_hibernation_prepare_after_abort(u64 operation_nonce)
+{
+    if (operation_nonce == 0 || operation_nonce != m_last_hibernation_prepare_nonce || operation_nonce != m_last_hibernation_resume_ack_nonce
+        || !m_hibernation_prepare_attempted || m_pending_hibernation_prepare.has_value())
+        return Error::from_string_literal("WebContent hibernation prepare cannot be rearmed without the exact completed abort");
+    m_hibernation_prepare_attempted = false;
+    return {};
+}
+
+void WebContentClient::retire_hibernation_prepare(u64 operation_nonce)
+{
+    if (operation_nonce == 0)
+        return;
+    auto* pending = m_pending_hibernation_prepare.ptr();
+    if (!pending || pending->operation_nonce != operation_nonce)
+        return;
+    m_pending_hibernation_prepare.clear();
+}
+
 WebContentClient::~WebContentClient()
 {
+    cancel_content_blocker_snapshot_retry();
+    cancel_content_blocker_snapshot_ack_timeout();
     // The tree can still hold a page of a process that is gone; it reads as closed from now on.
     for (auto& page : m_pages)
         page.value->close();
@@ -153,6 +241,70 @@ WebContentClient::~WebContentClient()
     WorkerProcessManager::the().remove_web_content_owner(*this);
     GamepadManager::the().client_disconnected(*this);
     clients().remove(this);
+}
+
+Optional<ContentBlockerSnapshotTracker::Snapshot> WebContentClient::begin_content_blocker_snapshot(u64 policy_revision, bool debug_attribution, u8 active_tag_mask, bool force)
+{
+    auto snapshot = m_content_blocker_snapshot_tracker.begin(policy_revision, debug_attribution, active_tag_mask, force);
+    if (snapshot.has_value()) {
+        cancel_content_blocker_snapshot_retry();
+        cancel_content_blocker_snapshot_ack_timeout();
+        auto weak_this = make_weak_ptr<WebContentClient>();
+        auto request_id = snapshot->request_id;
+        m_content_blocker_snapshot_ack_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [weak_this, request_id] {
+            if (weak_this)
+                Application::the().content_blocker_snapshot_timed_out(*weak_this, request_id);
+        });
+        m_content_blocker_snapshot_ack_timer->start();
+    }
+    return snapshot;
+}
+
+ContentBlockerSnapshotTracker::Acknowledgement WebContentClient::acknowledge_content_blocker_snapshot(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation, u8 applied_tag_mask)
+{
+    return m_content_blocker_snapshot_tracker.acknowledge(request_id, requested_revision, accepted, applied_revision, applied_debug_attribution, applied_procedural_snapshot_incomplete, engine_generation, applied_tag_mask);
+}
+
+bool WebContentClient::expire_content_blocker_snapshot(u64 request_id)
+{
+    auto did_expire = m_content_blocker_snapshot_tracker.expire(request_id);
+    if (did_expire)
+        cancel_content_blocker_snapshot_ack_timeout();
+    return did_expire;
+}
+
+void WebContentClient::schedule_content_blocker_snapshot_retry()
+{
+    if (m_content_blocker_snapshot_retry_timer && m_content_blocker_snapshot_retry_timer->is_active())
+        return;
+    auto weak_this = make_weak_ptr<WebContentClient>();
+    m_content_blocker_snapshot_retry_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(250), [weak_this] {
+        if (weak_this)
+            Application::the().retry_content_blocker_snapshot(*weak_this);
+    });
+    m_content_blocker_snapshot_retry_timer->start();
+}
+
+void WebContentClient::cancel_content_blocker_snapshot_retry()
+{
+    if (m_content_blocker_snapshot_retry_timer)
+        m_content_blocker_snapshot_retry_timer->stop();
+}
+
+void WebContentClient::cancel_content_blocker_snapshot_ack_timeout()
+{
+    if (m_content_blocker_snapshot_ack_timer)
+        m_content_blocker_snapshot_ack_timer->stop();
+}
+
+bool WebContentClient::has_enabled_content_blocking_log()
+{
+    bool any_page_enabled = m_session->content_blocking_log().enabled();
+    for_each_page([&](WebContentPage& page) {
+        any_page_enabled |= page.view().session().content_blocking_log().enabled();
+        return any_page_enabled ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    return any_page_enabled;
 }
 
 Optional<WebContentClient&> WebContentClient::client_for_compositor_context_id(Web::CompositorContextId context_id)
@@ -184,7 +336,9 @@ void WebContentClient::gamepad_stop_effects(Web::Gamepad::GamepadHandle handle)
 
 void WebContentClient::die()
 {
-    did_lose_process();
+    // RequestServer/IPC closure can be observed before ProcessMonitor reports terminal state. Preserve the exact
+    // expected-release marker on this early cleanup path too; the coordinator still waits for ProcessMonitor proof.
+    did_lose_process(Application::the().is_expected_hibernation_source_death(*this));
 }
 
 void WebContentClient::did_misbehave(StringView message_name, StringView reason)
@@ -259,13 +413,13 @@ void WebContentClient::remember_compositor_context(Web::CompositorContextId cont
     m_compositor_contexts.set(context_id, page_id);
 }
 
-WebContentPage& WebContentClient::open_initial_page_for_new_top_level_traversable()
+WebContentPage& WebContentClient::open_initial_page_for_new_top_level_traversable(Optional<NonnullOwnPtr<StorageJar>> initial_session_storage)
 {
     auto initial_page_id = m_unassigned_initial_page_id.release_value();
 
     // A tab's first process creates its traversable, in the page that displays the tab.
     VERIFY(m_initial_top_level_history_entry.has_value());
-    auto& traversable = CanonicalTraversable::create_a_new_top_level_traversable(m_root_navigable_id, {}, m_initial_top_level_history_entry.release_value(), m_initial_top_level_document_id);
+    auto& traversable = CanonicalTraversable::create_a_new_top_level_traversable(m_root_navigable_id, {}, m_initial_top_level_history_entry.release_value(), m_initial_top_level_document_id, move(initial_session_storage));
     auto& page = open_page_for_new_top_level_traversable(initial_page_id, traversable);
     page.async_set_browsing_context_group(traversable.active_browsing_context().group()->id());
     return page;
@@ -294,6 +448,7 @@ void WebContentClient::discard_page_of_undisplayed_top_level_traversable(Web::Pa
 {
     if (auto page = m_pages.take(page_id); page.has_value())
         page.value()->close();
+    Application::the().refresh_content_blocker_debug_attribution(*this);
     release_unneeded_representing_pages();
 }
 
@@ -311,6 +466,7 @@ void WebContentClient::close_page_of_closed_tab(Web::PageId page_id)
         PictureInPictureManager::the().close_window_and_its_page(*page);
         page->close();
     }
+    Application::the().refresh_content_blocker_debug_attribution(*this);
     // Forgotten once the page is closed, so nothing registers it again.
     forget_compositor_context(Web::compositor_context_id_for_page(page_id));
     release_unneeded_representing_pages();
@@ -331,6 +487,7 @@ void WebContentClient::register_embedded_page(Web::PageId page_id, CanonicalTrav
     Application::process_manager().cancel_forced_exit(child_id());
 
     page.view().send_preferences_to_page(page);
+    Application::the().apply_content_blocking_policy(page);
     if (Application::browser_options().webdriver_browser_endpoint.has_value())
         Application::the().push_webdriver_session_config(page);
     page.async_set_has_focus(traversable.has_system_focus());
@@ -352,6 +509,7 @@ void WebContentClient::unregister_embedded_page(Web::PageId page_id)
 {
     if (auto* page = find_page(page_id); page && !(page->is_open() && page->displays_tab()))
         page->close();
+    Application::the().refresh_content_blocker_debug_attribution(*this);
     release_unneeded_representing_pages();
     close_server_if_unused();
 }
@@ -519,8 +677,12 @@ void WebContentClient::notify_compositor_process_reconnected(Badge<Application>)
     async_compositor_process_reconnected();
 }
 
-void WebContentClient::did_lose_process()
+void WebContentClient::did_lose_process(bool expected_hibernation_release)
 {
+    // Process death is observed separately by the exact-child monitor. Drop any outstanding callbacks without
+    // synthesizing a resume acknowledgement or treating IPC closure as terminal proof.
+    m_pending_hibernation_prepare.clear();
+    Application::the().content_blocker_validator_did_lose(*this);
     // Removing pages can release the last reference to this client.
     RefPtr self = this;
     // A close request the client made before the loss; one its lost pages' release makes now is not one.
@@ -561,7 +723,7 @@ void WebContentClient::did_lose_process()
     remove_blob_url_entries();
     StorageAreaRegistry::the().remove_listener(*this);
 
-    if (requested_close)
+    if (requested_close || expected_hibernation_release)
         return;
 
     // The views are told deferred, and looked up by ID, in case they are destroyed before then.
@@ -722,6 +884,83 @@ void WebContentClient::clear_storage_area(Web::StorageAPI::StorageAreaId area_id
     StorageAreaRegistry::the().clear(*this, area_id, url);
 }
 
+void WebContentClient::did_drain_storage_writes(u64 operation_nonce)
+{
+    if (operation_nonce == 0 || !on_storage_write_drain_acknowledged)
+        return;
+    on_storage_write_drain_acknowledged(*this, operation_nonce);
+}
+
+void WebContentClient::did_prepare_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+    Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity,
+    bool captured, Optional<Web::HTML::SessionHistoryEntryPersistedState> viewport_state,
+    Optional<Web::HTML::FormStructureObservation::ActivityPageReply> activity, Optional<Web::HTML::FormStructureObservation::FormStatePageReply> form_state)
+{
+    NonnullRefPtr protector { *this };
+    auto* pending = m_pending_hibernation_prepare.ptr();
+    if (!pending || pending->operation_nonce != operation_nonce || pending->prepare_reply_received)
+        return;
+
+    bool identity_matches = pending->page_id == page_id && pending->session_window_id == session_window_id
+        && pending->session_tab_id == session_tab_id && pending->host_generation == host_generation
+        && pending->traversable_id == traversable_id && pending->document_id == document_id && pending->entry_identity == entry_identity;
+    if (!identity_matches)
+        return;
+
+    bool proof_is_valid = captured && identity_matches && viewport_state.has_value() && viewport_state->entry_identity == entry_identity
+        && activity.has_value() && activity->session_window_id == session_window_id && activity->session_scope_id == operation_nonce
+        && activity->session_tab_id == session_tab_id && activity->host_generation == host_generation && activity->operation_nonce == operation_nonce
+        && activity->source_page_id == page_id && activity->frames.size() == 1
+        && !Web::HTML::FormStructureObservation::validate_activity_page_reply(*activity, {}).is_error()
+        && activity->frames[0].identity.page_id == page_id && activity->frames[0].identity.navigable_id == traversable_id
+        && activity->frames[0].identity.document_id == document_id && activity->frames[0].identity.history_entry_identity == entry_identity
+        && activity->frames[0].identity.traversal_ordinal == 0
+        && activity->frames[0].status == Web::HTML::FormStructureObservation::Status::Complete
+        && activity->frames[0].unsupported_reason == Web::HTML::FormStructureObservation::UnsupportedReason::None
+        && !activity->frames[0].has_dirty_fields
+        && form_state.has_value() && form_state->session_window_id == session_window_id && form_state->session_scope_id == operation_nonce
+        && form_state->session_tab_id == session_tab_id && form_state->host_generation == host_generation && form_state->operation_nonce == operation_nonce
+        && form_state->source_page_id == page_id && form_state->frames.size() == 1
+        && !Web::HTML::FormStructureObservation::validate_form_state_page_reply(*form_state, {}).is_error()
+        && form_state->frames[0].identity.page_id == page_id && form_state->frames[0].identity.navigable_id == traversable_id
+        && form_state->frames[0].identity.document_id == document_id && form_state->frames[0].identity.history_entry_identity == entry_identity
+        && form_state->frames[0].identity.traversal_ordinal == 0
+        && form_state->frames[0].status == Web::HTML::FormStructureObservation::Status::Complete
+        && form_state->frames[0].unsupported_reason == Web::HTML::FormStructureObservation::UnsupportedReason::None
+        && Web::HTML::FormStructureObservation::all_controls_are_default_state(form_state->frames[0].controls);
+
+    HibernationPrepareReply reply;
+    if (proof_is_valid) {
+        reply.captured = true;
+        reply.viewport_state = move(viewport_state);
+        reply.activity = activity.release_value();
+        reply.form_state = form_state.release_value();
+    }
+
+    auto callback = move(m_pending_hibernation_prepare->on_prepared);
+    m_pending_hibernation_prepare->prepare_reply_received = true;
+    if (callback)
+        callback(move(reply));
+}
+
+void WebContentClient::did_resume_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+    Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity)
+{
+    NonnullRefPtr protector { *this };
+    auto* pending = m_pending_hibernation_prepare.ptr();
+    if (!pending || !pending->prepare_reply_received || pending->page_id != page_id
+        || pending->session_window_id != session_window_id || pending->session_tab_id != session_tab_id
+        || pending->host_generation != host_generation || pending->operation_nonce != operation_nonce
+        || pending->traversable_id != traversable_id || pending->document_id != document_id || pending->entry_identity != entry_identity)
+        return;
+
+    auto callback = move(m_pending_hibernation_prepare->on_resumed);
+    m_last_hibernation_resume_ack_nonce = operation_nonce;
+    m_pending_hibernation_prepare.clear();
+    if (callback)
+        callback();
+}
+
 static void split_items(Vector<StorageItem> const& items, Vector<Utf16String>& keys, Vector<Utf16String>& values)
 {
     keys.ensure_capacity(items.size());
@@ -780,6 +1019,14 @@ Messages::WebContentClient::DidRequestNewWebViewResponse WebContentClient::did_r
         return page->did_request_new_web_view(activate_tab, hints, opener_navigable_id, move(opener_base_url), move(target_name), popup_sandboxing_flag_set);
 
     return { Optional<Web::PageId> {}, Optional<Web::HTML::CrossProcessId> {}, Optional<Web::HTML::SessionHistoryEntryDescriptor> {}, Optional<Web::HTML::EnvironmentId> {}, Optional<Web::HTML::CrossProcessId> {}, Optional<u64> {}, Web::HTML::VisibilityState::Hidden, String {} };
+}
+
+Messages::WebContentClient::DidRequestIdentityResponse WebContentClient::did_request_identity(Web::PageId page_id, URL::URL top_level_url)
+{
+    // The identity of a page's documents is the one the user's identity policy gives its tab for the top-level URL.
+    if (auto* page = this->page(page_id))
+        return page->view().session().identity_service().encoded_document_identity_for_view(page->view().view_id(), top_level_url).release_value_but_fixme_should_propagate_errors();
+    return String {};
 }
 
 Messages::WebContentClient::StartWorkerAgentResponse WebContentClient::start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request)

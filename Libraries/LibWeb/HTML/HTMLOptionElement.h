@@ -21,6 +21,7 @@ public:
     virtual ~HTMLOptionElement() override;
 
     bool selected() const { return m_selected; }
+    bool dirty_selectedness() const { return m_dirty; }
     void set_selected(bool);
     void set_selected_internal(bool);
     [[nodiscard]] u64 selectedness_update_index() const { return m_selectedness_update_index; }

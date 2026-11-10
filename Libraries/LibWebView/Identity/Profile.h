@@ -22,6 +22,17 @@ enum class IdentityProfileMode : u8 {
     Empty,
 };
 
+enum class IdentityNavigatorProperty : u8 {
+    AppVersion,
+    Platform,
+    Vendor,
+    Product,
+    Oscpu,
+    ProductSub,
+    BuildID,
+    UserAgent,
+};
+
 struct WEBVIEW_API IdentityProfileBrand {
     String name;
     String version;
@@ -37,6 +48,8 @@ struct WEBVIEW_API IdentityClientHints {
     Optional<String> bitness;
     Optional<String> model;
     Optional<bool> wow64;
+    // When absent, UAData uses its legacy Mobile/Desktop fallback. An explicitly empty list stays empty.
+    Optional<Vector<String>> form_factors;
 };
 
 struct WEBVIEW_API IdentityNavigatorProperties {
@@ -45,6 +58,10 @@ struct WEBVIEW_API IdentityNavigatorProperties {
     Optional<String> vendor;
     Optional<String> product;
     Optional<String> oscpu;
+    Optional<String> product_sub;
+    Optional<String> build_id;
+    Optional<String> user_agent;
+    Vector<IdentityNavigatorProperty> deleted_properties;
 };
 
 struct WEBVIEW_API IdentityProfile {
@@ -58,6 +75,8 @@ struct WEBVIEW_API IdentityProfile {
     Optional<IdentityNavigatorProperties> navigator;
     Optional<IdentityClientHints> client_hints;
     Optional<Web::NavigatorCompatibilityMode> compatibility_mode;
+    // For Append, insert one ASCII space only when both the native UA and suffix are nonempty.
+    bool append_with_space { false };
 };
 
 WEBVIEW_API Vector<IdentityProfile> seed_identity_profiles();

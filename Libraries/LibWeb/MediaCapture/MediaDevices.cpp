@@ -20,6 +20,7 @@
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/MediaCapture/MediaDeviceInfo.h>
@@ -232,6 +233,8 @@ void MediaDevices::set_device_information_exposure(bool audio_requested, bool vi
 
 void MediaDevices::enumerate_devices(GC::Ref<WebIDL::Promise> promise)
 {
+    HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(m_window->relevant_settings_object(), HTML::WindowEnvironmentSettingsObject::SensitiveActivity::MediaCapture);
+
     // 2. Let proceed be the result of device enumeration can proceed with this.
     if (!device_enumeration_can_proceed()) {
         m_pending_enumerate_devices_requests.append({ promise });
@@ -691,6 +694,8 @@ void MediaDevices::get_user_media(Optional<MediaStreamConstraints> const& constr
         WebIDL::reject_promise(promise, JS::TypeError::create(realm, "No media types requested"sv));
         return;
     }
+
+    HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(m_window->relevant_settings_object(), HTML::WindowEnvironmentSettingsObject::SensitiveActivity::MediaCapture);
 
     // 4. Let document be the relevant global object's associated Document.
     auto const& document = m_window->associated_document();

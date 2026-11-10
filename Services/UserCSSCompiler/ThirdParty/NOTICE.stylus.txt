@@ -1,0 +1,17 @@
+Stylus language browser bundle
+Version: stylus-lang-bundle v0.64.0-umd-bundle-v3
+Source commit: ad941359ffd800eb6a16fa8459902573e7d5e240
+Bundle SHA-256: e2261016c059df91ef678176d14a4948b70f077c51698bbed98ccc8b9a42d89e
+License: MIT; see LICENSE.stylus-mit.txt.
+
+Pinned source-map and lockfile inventory for the bundled runtime components:
+- stylus 0.64.0 (MIT; copyright notice retained in the bundle)
+- path-browserify 1.0.1 (MIT)
+- ms 2.1.3 (MIT)
+- debug 4.4.3 (MIT)
+- tiny-sha1 0.2.1 (MIT)
+- event-lite 0.1.3 (MIT; notice retained in the bundle)
+
+The minified bundle itself does not preserve all dependency copyright/license notices. Complete dependency license texts and the available copyright attributions are included in LICENSE.stylus-dependencies-mit.txt. tiny-sha1's pinned package metadata declares MIT and names Max Davidson as author, but supplies neither a standalone license file nor a copyright year; the dependency notice records that evidence and uses no inferred year.
+
+The generated asset is embedded as a runtime component; it is not loaded from the private study reference directory.

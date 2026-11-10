@@ -29,7 +29,9 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/Timer.h>
+#include <LibWeb/WebDriver/BiDi/Network.h>
 #include <LibWebCommon/Fetch/Infrastructure/DataURL.h>
+#include <LibWebCommon/Loader/BrowserNavigationRequest.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 
 namespace Web {
@@ -648,13 +650,9 @@ RefPtr<Requests::Request> ResourceLoader::load(LoadRequest& request, GC::Root<On
                         auto mime_type = data_url.value().mime_type.serialized();
                         response_headers->append(HTTP::Header::isomorphic_encode("Content-Type"sv, mime_type.bytes()));
                         if (resource_type == ContentBlocker::ResourceType::Document || resource_type == ContentBlocker::ResourceType::Subdocument) {
-                            auto directives = ContentBlocker::the().query_document_csp(url, source_url, request.method().view(), resource_type);
-                            if (!directives.is_empty()) {
-                                if (directives.bytes().size() <= 64 * KiB && HTTP::is_header_value(directives.bytes()))
-                                    response_headers->append(HTTP::Header::isomorphic_encode("Content-Security-Policy"sv, directives.bytes()));
-                                else
-                                    warnln("Ignoring invalid or oversized content-blocker CSP directives for {}", url);
-                            }
+                            auto policies = ContentBlocker::the().query_document_csp(url, source_url, request.method().view(), resource_type);
+                            for (auto const& policy : policies)
+                                response_headers->append(HTTP::Header::isomorphic_encode("Content-Security-Policy"sv, policy.bytes()));
                         }
                         on_headers_received->function()(nullptr, response_headers, 200u, "OK"_string, {}, {}, Requests::CacheState::NotCached);
                         on_data_received->function()(Requests::ResponseData::from_bytes(data_url.value().body.bytes()));
@@ -693,19 +691,12 @@ RefPtr<Requests::Request> ResourceLoader::load(LoadRequest& request, GC::Root<On
         log_decision(explicit_allow ? WebCommon::ContentBlockingLogAction::Allow : WebCommon::ContentBlockingLogAction::Noop, attribution);
     }
 
-    Optional<String> document_csp;
+    Vector<String> document_csp_policies;
     if ((!page || page->content_blocking_enabled_for_url(request.content_blocking_site_url()))
         && (!content_blocker_decision.has_value() || content_blocker_decision->dynamic_action != DynamicBlockingAction::Allow)
         && (resource_type == ContentBlocker::ResourceType::Document || resource_type == ContentBlocker::ResourceType::Subdocument)) {
         auto source_url = request.source_url().value_or(url);
-        auto directives = ContentBlocker::the().query_document_csp(url, source_url, request.method().view(), resource_type);
-        if (!directives.is_empty()) {
-            if (directives.bytes().size() > 64 * KiB || !HTTP::is_header_value(directives.bytes())) {
-                warnln("Ignoring invalid or oversized content-blocker CSP directives for {}", url);
-            } else {
-                document_csp = move(directives);
-            }
-        }
+        document_csp_policies = ContentBlocker::the().query_document_csp(url, source_url, request.method().view(), resource_type);
     }
 
     auto protocol_request = start_network_request(request, transfer_lease);
@@ -714,11 +705,11 @@ RefPtr<Requests::Request> ResourceLoader::load(LoadRequest& request, GC::Root<On
         return nullptr;
     }
 
-    auto protocol_headers_received = [on_headers_received = move(on_headers_received), request, document_csp = move(document_csp), &protocol_request = *protocol_request](auto const& response_headers, auto status_code, auto const& reason_phrase, auto javascript_bytecode, auto javascript_bytecode_cache_vary_key, auto cache_state) {
+    auto protocol_headers_received = [on_headers_received = move(on_headers_received), request, document_csp_policies = move(document_csp_policies), &protocol_request = *protocol_request](auto const& response_headers, auto status_code, auto const& reason_phrase, auto javascript_bytecode, auto javascript_bytecode_cache_vary_key, auto cache_state) {
         if (auto page = request.page())
             page->client().page_did_receive_network_response_headers(protocol_request.id(), status_code.value_or(0), reason_phrase, response_headers->headers(), cache_state);
 
-        if (!document_csp.has_value()) {
+        if (document_csp_policies.is_empty()) {
             on_headers_received->function()(&protocol_request, response_headers, move(status_code), reason_phrase, move(javascript_bytecode), javascript_bytecode_cache_vary_key, cache_state);
             return;
         }
@@ -726,7 +717,8 @@ RefPtr<Requests::Request> ResourceLoader::load(LoadRequest& request, GC::Root<On
         auto response_headers_with_filter_policy = HTTP::HeaderList::create();
         for (auto const& header : response_headers->headers())
             response_headers_with_filter_policy->append_with_normalized_name(header);
-        response_headers_with_filter_policy->append(HTTP::Header::isomorphic_encode("Content-Security-Policy"sv, document_csp->bytes()));
+        for (auto const& policy : document_csp_policies)
+            response_headers_with_filter_policy->append(HTTP::Header::isomorphic_encode("Content-Security-Policy"sv, policy.bytes()));
         on_headers_received->function()(&protocol_request, response_headers_with_filter_policy, move(status_code), reason_phrase, move(javascript_bytecode), javascript_bytecode_cache_vary_key, cache_state);
     };
 
@@ -778,13 +770,6 @@ static NonnullRefPtr<HTTP::HeaderList const> headers_with_normalized_values(HTTP
 
 RefPtr<Requests::Request> ResourceLoader::start_network_request(LoadRequest const& request, Requests::RequestClient::TransferLease transfer_lease)
 {
-    // FIXME: We could put this request in a queue until the client connection is re-established.
-    auto request_client = request_client_for(request.network_isolation_key());
-    if (!request_client) {
-        log_failure(request, "RequestServer is currently unavailable"sv);
-        return nullptr;
-    }
-
     auto cache_miss_notification = request.destination() == Fetch::Infrastructure::Request::Destination::Font
         ? Requests::RequestClient::CacheMissNotification::Yes
         : Requests::RequestClient::CacheMissNotification::No;
@@ -792,6 +777,124 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(LoadRequest cons
     //     requests are attributed through the worker process's browser-level owners.
     auto originating_page_id = request.page() && request.page()->has_top_level_traversable() ? request.page()->client().id().value() : 0;
     auto headers = headers_with_normalized_values(request.headers());
+
+    auto correlation = request.browser_navigation_correlation();
+    RefPtr<Requests::RequestClient> request_client;
+    bool native_candidate = correlation.has_value()
+        && request.url().has_value()
+        && request.method() == "GET"sv
+        && request.body().is_empty()
+        && request.is_navigation_request()
+        && request.request_mode() == Fetch::Infrastructure::Request::Mode::Navigate
+        && request.destination() == Fetch::Infrastructure::Request::Destination::Document
+        && request.network_isolation_key().has_value()
+        && request.url()->scheme().is_one_of("http"sv, "https"sv)
+        && request.page();
+
+    auto decline_pending_native_context = [&] {
+        if (!correlation.has_value() || !request.page())
+            return false;
+        // An empty fingerprint is an explicit pre-start decline. Only an
+        // acknowledged Declined result permits the ordinary renderer path.
+        auto result = request.page()->client().page_request_browser_navigation(*correlation, {});
+        return result.disposition == Loader::BrowserNavigationDisposition::Declined;
+    };
+
+    if (correlation.has_value()) {
+        String fingerprint;
+        if (native_candidate
+            && !WebDriver::BiDi::g_network_events_enabled
+            && !WebDriver::BiDi::g_network_configuration_enabled) {
+            auto const& network_isolation_key = *request.network_isolation_key();
+            auto const& initial_top_level_site = correlation->initial_top_level_site;
+            if (initial_top_level_site.has_value()) {
+                Loader::BrowserNavigationRequest fingerprint_request {
+                    .url = *request.url(),
+                    .headers = headers->headers(),
+                    .cache_mode = request.cache_mode(),
+                    .include_credentials = request.include_credentials(),
+                    .network_isolation_key = network_isolation_key,
+                };
+                auto computed_fingerprint = Loader::browser_navigation_request_fingerprint(fingerprint_request);
+                if (!computed_fingerprint.is_error())
+                    fingerprint = computed_fingerprint.release_value();
+
+                if (network_isolation_key.top_level_site == *initial_top_level_site) {
+                    auto top_level_site = Optional<Utf16String> { network_isolation_key.top_level_site };
+                    auto site_client_it = m_site_request_clients.find(*top_level_site);
+                    if (site_client_it == m_site_request_clients.end() || !site_client_it->value) {
+                        request.page()->client().page_did_lose_request_server_connection(top_level_site);
+                        site_client_it = m_site_request_clients.find(*top_level_site);
+                    }
+                    if (site_client_it != m_site_request_clients.end() && site_client_it->value)
+                        request_client = site_client_it->value;
+                    else
+                        fingerprint = {};
+                }
+            }
+        }
+
+        if (fingerprint.is_empty()) {
+            if (!decline_pending_native_context()) {
+                log_failure(request, "Unable to decline browser navigation handoff before renderer request"sv);
+                return nullptr;
+            }
+            request_client = request_client_for(request.network_isolation_key());
+        } else {
+            auto result = request.page()->client().page_request_browser_navigation(*correlation, fingerprint);
+            if (result.disposition == Loader::BrowserNavigationDisposition::Failed) {
+                log_failure(request, "Browser navigation request handoff failed"sv);
+                return nullptr;
+            }
+            if (result.disposition == Loader::BrowserNavigationDisposition::Issued) {
+                // The returned client ID identifies the browser UI's source
+                // lease, while request_client is this renderer's permitted
+                // consumer connection. Ensure that consumer binding survived
+                // the synchronous round trip before adopting the source lease.
+                auto initial_site_matches = correlation->initial_top_level_site.has_value()
+                    && request.network_isolation_key()->top_level_site == *correlation->initial_top_level_site;
+                auto current_site_client = m_site_request_clients.find(request.network_isolation_key()->top_level_site);
+                if (!initial_site_matches
+                    || !request_client
+                    || result.request_server_client_id < 0
+                    || current_site_client == m_site_request_clients.end()
+                    || current_site_client->value.ptr() != request_client.ptr()) {
+                    log_failure(request, "Browser navigation request client changed during handoff"sv);
+                    return nullptr;
+                }
+
+                auto adopted_request = request_client->adopt_request(result.request_server_client_id, result.request_server_request_id, Requests::RequestClient::TransferLease::Yes);
+                if (!adopted_request) {
+                    log_failure(request, "Failed to adopt browser navigation request"sv);
+                    return nullptr;
+                }
+
+                auto protocol_request = move(adopted_request);
+                if (auto page = request.page()) {
+                    Optional<String> initiator_type_string;
+                    if (request.initiator_type().has_value())
+                        initiator_type_string = MUST(Fetch::Infrastructure::initiator_type_to_string(request.initiator_type().value()).view().to_utf8());
+                    auto referrer_policy = MUST(String::from_utf8(ReferrerPolicy::to_string(request.referrer_policy())));
+                    page->client().page_did_start_network_request(protocol_request->id(), request.url().value(), request.method(), request.headers().headers(), request.body(), move(initiator_type_string), referrer_policy, request.is_navigation_request(), request.priority());
+                }
+                m_active_requests.set(*protocol_request);
+                return protocol_request;
+            }
+
+            // Declined is the only non-error response that permits the
+            // existing renderer-owned start_request path.
+            request_client = request_client_for(request.network_isolation_key());
+        }
+    } else {
+        // FIXME: We could put this request in a queue until the client connection is re-established.
+        request_client = request_client_for(request.network_isolation_key());
+    }
+
+    if (!request_client) {
+        log_failure(request, "RequestServer is currently unavailable"sv);
+        return nullptr;
+    }
+
     auto protocol_request = request_client->start_request(request.method(), request.url().value(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, request.network_isolation_key());
     if (!protocol_request) {
         log_failure(request, "Failed to initiate load"sv);

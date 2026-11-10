@@ -120,3 +120,23 @@ TEST_CASE(working_copy_commit_and_revert_never_fall_back)
     MUST(rules.revert());
     EXPECT_EQ(rules.evaluate("https://a.test/"sv, "https://b.test/"sv, "image"sv).action, DynamicBlockingAction::Allow);
 }
+
+TEST_CASE(last_duplicate_rule_wins_for_block_allow_and_noop)
+{
+    DynamicContentBlockingRules rules;
+    auto imported = MUST(rules.replace_rules(
+        "# preserved comment\n"
+        "source.test destination.test * block\n"
+        "source.test destination.test * allow\n"sv));
+    EXPECT(imported.diagnostics.is_empty());
+    EXPECT_EQ(rules.rule_count(), 1u);
+    EXPECT_EQ(rules.evaluate("https://source.test/"sv, "https://destination.test/pixel"sv, "image"sv).action, DynamicBlockingAction::Allow);
+
+    auto noop = MUST(rules.replace_rules(
+        "# preserved comment\n"
+        "source.test destination.test * allow\n"
+        "source.test destination.test * noop\n"sv));
+    EXPECT(noop.diagnostics.is_empty());
+    EXPECT_EQ(rules.rule_count(), 1u);
+    EXPECT_EQ(rules.evaluate("https://source.test/"sv, "https://destination.test/pixel"sv, "image"sv).action, DynamicBlockingAction::Noop);
+}

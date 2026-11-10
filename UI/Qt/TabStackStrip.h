@@ -10,14 +10,18 @@
 #include <AK/Optional.h>
 #include <AK/Vector.h>
 #include <LibWebView/TabModel.h>
+#include <UI/Qt/TabWindowDragRegistry.h>
 #include <UI/Qt/TabStackDragIntent.h>
 #include <UI/Qt/TabStripView.h>
 
 #include <QElapsedTimer>
+#include <QFrame>
 #include <QPoint>
+#include <QPointer>
 #include <QWidget>
 
 class QHBoxLayout;
+class QTimer;
 class QToolButton;
 class QVBoxLayout;
 
@@ -30,20 +34,41 @@ public:
         Vertical,
     };
 
+    // How a horizontal strip presents stacks: a second row for the selected stack (Vivaldi two-level), stacks
+    // expanded inline in one row (accordion), or one header per stack whose tabs open in a popup list (compact).
+    enum class StackPresentation : u8 {
+        TwoLevel,
+        Accordion,
+        Compact,
+    };
+
     using ActivateCallback = Function<void(WebView::SessionTabId)>;
     using ItemCallback = Function<void(WebView::ModelItemId)>;
     using ContextCallback = Function<void(WebView::ModelItemId, QPoint)>;
+    using ReorderCallback = Function<void(WebView::ModelItemId, int direction)>;
     using DropCallback = Function<void(TabStackDragIntent::DropIntent const&)>;
+    using NativeDragTicketCallback = Function<Optional<String>(WebView::ModelItemId)>;
+    using NativeDragResolveCallback = Function<Optional<TabWindowDragRegistry::Source>(StringView, bool consume)>;
+    using NativeCrossWindowDropCallback = Function<bool(TabWindowDragRegistry::Source const&, QPoint, bool is_primary, bool is_drop)>;
+    using NativeDragFinishCallback = Function<void(StringView, bool accepted)>;
 
     TabStackStrip(WebView::TabModel const&, WebView::SessionWindowId, QWidget* parent = nullptr);
     virtual ~TabStackStrip() override;
 
     void set_mode(Mode);
     Mode mode() const { return m_mode; }
+    void set_stack_presentation(StackPresentation);
+    StackPresentation stack_presentation() const { return m_stack_presentation; }
+    // The compact popup is one virtualized list rooted at a stack; it exists only while shown.
+    void show_compact_stack_popup(WebView::StackId);
+    TabStripView* compact_stack_popup_strip() const;
+    void close_compact_stack_popup();
     void set_current_tab(WebView::SessionTabId);
     Optional<WebView::SessionTabId> current_tab() const { return m_current_tab; }
     Optional<WebView::StackId> shown_stack() const { return m_shown_stack; }
     Vector<WebView::StackId> const& breadcrumb_path() const { return m_breadcrumb_path; }
+    Vector<WebView::SessionTabId> selected_tab_ids() const;
+    void clear_multi_selection();
     void refresh(WebView::TabModelDelta const&);
 
     TabStripView& primary_strip() { return *m_primary_strip; }
@@ -52,9 +77,12 @@ public:
 
     void set_on_activate(ActivateCallback callback) { m_on_activate = AK::move(callback); }
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
+    void set_on_reorder_requested(ReorderCallback callback) { m_on_reorder_requested = AK::move(callback); }
     void set_on_close_requested(ItemCallback callback) { m_on_close_requested = AK::move(callback); }
     void set_on_stack_toggle_requested(ItemCallback callback) { m_on_stack_toggle_requested = AK::move(callback); }
     void set_on_drop_requested(DropCallback callback) { m_on_drop_requested = AK::move(callback); }
+    void set_native_drag_callbacks(NativeDragTicketCallback ticket, NativeDragResolveCallback resolve, NativeCrossWindowDropCallback cross_drop, NativeDragFinishCallback finish);
+    void set_icon_provider(Function<QIcon(WebView::SessionTabId)> provider);
 
 private:
     void handle_user_activation(WebView::ModelItemId);
@@ -70,12 +98,18 @@ private:
     void handle_drag_event(TabStripView::DragEvent const&);
     void update_drag_target(QPoint global_position, u64 now_ms);
     void update_drag_feedback(QPoint global_position, Optional<QRect> const& target_rect);
+    void update_drag_timer();
+    void advance_drag_timer();
     bool model_item_exists_in_window(WebView::ModelItemId) const;
     void cancel_drag();
+    bool handle_native_drag_event(StringView, QPoint, Optional<WebView::ModelItemId>, bool is_drop, bool is_primary);
 
     WebView::TabModel const& m_model;
     WebView::SessionWindowId m_window_id { 0 };
     Mode m_mode { Mode::Horizontal };
+    StackPresentation m_stack_presentation { StackPresentation::TwoLevel };
+    QPointer<QFrame> m_compact_popup;
+    TabStripView* m_compact_popup_strip { nullptr };
     Mode m_configured_mode { Mode::Horizontal };
     Optional<WebView::StackId> m_configured_secondary_root { WebView::StackId { 0 } };
     TabStripView* m_primary_strip { nullptr };
@@ -87,6 +121,8 @@ private:
     Vector<WebView::StackId> m_breadcrumb_path;
     TabStackDragIntent m_drag_intent;
     QElapsedTimer m_drag_clock;
+    QTimer* m_drag_timer { nullptr };
+    QPoint m_drag_pointer_global;
     Optional<WebView::ModelItemId> m_drag_source;
     Optional<WebView::ModelItemId> m_drag_target;
     bool m_drag_group_ready { false };
@@ -94,9 +130,15 @@ private:
     Optional<WebView::StackId> m_shown_stack;
     ActivateCallback m_on_activate;
     ContextCallback m_on_context_requested;
+    ReorderCallback m_on_reorder_requested;
     ItemCallback m_on_close_requested;
     ItemCallback m_on_stack_toggle_requested;
     DropCallback m_on_drop_requested;
+    NativeDragTicketCallback m_native_drag_ticket_callback;
+    NativeDragResolveCallback m_native_drag_resolve_callback;
+    NativeCrossWindowDropCallback m_native_cross_window_drop_callback;
+    NativeDragFinishCallback m_native_drag_finish_callback;
+    Function<QIcon(WebView::SessionTabId)> m_icon_provider;
 };
 
 }

@@ -17,14 +17,11 @@
 #include <LibURL/Forward.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Fetch/Infrastructure/NetworkPartitionKey.h>
+#include <LibWebCommon/Fetch/DocumentAccept.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/Scripting/FetchClient.h>
 
 namespace Web::Fetch::Fetching {
-
-// https://fetch.spec.whatwg.org/#document-accept-header-value
-// The document `Accept` header value is `text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8`.
-constexpr auto document_accept_header_value = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"sv;
 
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
 // If the sum of contentLength and inflightKeepaliveBytes is greater than 64 kibibytes, then return a network error.

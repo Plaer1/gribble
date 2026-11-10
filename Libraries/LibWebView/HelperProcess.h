@@ -19,18 +19,19 @@
 #include <LibWebView/Forward.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebWorkerClient.h>
+#include <LibUserCSSCompilerClient/Client.h>
 #include <RequestServer/SiteBinding.h>
 
 namespace WebView {
 
-WEBVIEW_API ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(IsPrivate, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id);
+WEBVIEW_API ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(NonnullRefPtr<WebView::BrowsingSession>, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id);
 
 WEBVIEW_API ErrorOr<NonnullRefPtr<MediaClient::Client>> launch_media_server_process(u64 owner_child_id);
 WEBVIEW_API ErrorOr<NonnullRefPtr<AudioServerControlClient>> launch_audio_server_process(u64 owner_child_id);
 WEBVIEW_API ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_server_process(u64 owner_child_id, Optional<Gfx::GpuDeviceIdentity> const&);
 WEBVIEW_API void shut_down_video_decoder_servers();
 WEBVIEW_API ErrorOr<NonnullRefPtr<WebView::CompositorClient>> launch_compositor_process();
-WEBVIEW_API ErrorOr<NonnullRefPtr<WebView::WebWorkerClient>> launch_web_worker_process(Web::HTML::AgentType, IsPrivate, Web::HTML::WorkerAgentId);
+WEBVIEW_API ErrorOr<NonnullRefPtr<WebView::WebWorkerClient>> launch_web_worker_process(Web::HTML::AgentType, NonnullRefPtr<WebView::BrowsingSession>, Web::HTML::WorkerAgentId);
 // Serves the given site's partitions, or all partitions if site is empty. With sites_have_their_own,
 // the server with no site only handles site requests in transit to their site's RequestServer.
 WEBVIEW_API ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_process(ByteString const& cache_path, Optional<Utf16String> const& site, bool sites_have_their_own, HTTPDiskCacheMode);
@@ -42,6 +43,8 @@ struct ImageDecoderConnection {
 };
 
 // Launches an ImageDecoder that serves a single renderer or worker, which talks to it over the returned handle.
+WEBVIEW_API ErrorOr<NonnullRefPtr<UserCSSCompiler::Client>> launch_user_css_compiler_process(UserCSSCompiler::CompilerKind = UserCSSCompiler::CompilerKind::Less);
+
 WEBVIEW_API ErrorOr<ImageDecoderConnection> launch_image_decoder_process();
 
 // Hands the client its ImageDecoder. If that decoder dies while the client is still connected, the client gets a new one.

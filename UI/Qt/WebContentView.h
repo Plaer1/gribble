@@ -129,6 +129,7 @@ public:
     virtual void mouseReleaseEvent(QMouseEvent*) override;
     virtual void wheelEvent(QWheelEvent*) override;
     virtual void mouseDoubleClickEvent(QMouseEvent*) override;
+    virtual Optional<WebView::ViewImplementation&> open_url_in_new_tab_with_handle(URL::URL const&, Web::HTML::ActivateTab) override;
     virtual void dragEnterEvent(QDragEnterEvent*) override;
     virtual void dragMoveEvent(QDragMoveEvent*) override;
     virtual void dragLeaveEvent(QDragLeaveEvent*) override;

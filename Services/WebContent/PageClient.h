@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <AK/ByteBuffer.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
@@ -17,6 +18,7 @@
 #include <LibJS/Forward.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
 #include <LibWeb/ContentSecurityPolicy/Directives/Directive.h>
+#include <LibWeb/Customization/DocumentUserStyles.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/SameDocumentNavigationEntry.h>
 #include <LibWeb/HTML/Scripting/ScriptRegistry.h>
@@ -24,10 +26,14 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWebCommon/ContentBlockingLogTransport.h>
 #include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
+#include <LibWebCommon/Customization/PendingDocumentScriptSnapshotCache.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/FileFilter.h>
+#include <LibWebCommon/HTML/FormStructureObservation.h>
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
+#include <LibWebCommon/Loader/BrowserNavigationSeam.h>
+#include <LibWebCommon/Loader/DocumentIdentity.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 #include <LibWebCommon/PixelUnits.h>
@@ -69,6 +75,8 @@ public:
     void webdriver_bidi_event(Web::HTML::CrossProcessId navigable_id, String const& name, JsonValue params);
     void webdriver_bidi_navigation_event(Web::HTML::CrossProcessId navigable_id, StringView name, Optional<Utf16String> const& navigation_id, URL::URL const&);
     void set_webdriver_session_config(Web::WebDriver::UserPromptHandler, Web::WebDriver::PageLoadStrategy, bool strict_file_interactability, JsonValue const& timeouts);
+    ErrorOr<void> hold_content_blocker_validation_for_testing();
+    ErrorOr<bool> content_blocker_validation_was_held_for_testing() const;
     ErrorOr<void> connect_to_web_ui(IPC::TransportHandle);
 
     virtual Queue<Web::QueuedInputEvent>& input_event_queue() override;
@@ -120,6 +128,21 @@ public:
     void select_dropdown_closed(Optional<u32> const& selected_item_id);
 
     void set_has_devtools_client(bool);
+    void capture_tab_viewport_scroll(i64 session_tab_id, u64 host_generation, u64 capture_epoch, u64 operation_nonce,
+        Vector<Web::HTML::CrossProcessId> expected_navigable_ids,
+        Vector<Web::HTML::CrossProcessId> expected_document_ids,
+        Vector<Web::HTML::SessionHistoryEntryIdentity> expected_entry_identities);
+    void capture_tab_form_activity(Web::HTML::FormStructureObservation::ActivityPageRequest);
+    void capture_tab_form_structure(Web::HTML::FormStructureObservation::StructuralPageRequest);
+    void capture_tab_form_state(Web::HTML::FormStructureObservation::StructuralPageRequest);
+    struct HibernationCapture {
+        bool captured { false };
+        Optional<Web::HTML::SessionHistoryEntryPersistedState> viewport_state;
+        Web::HTML::FormStructureObservation::ActivityPageReply activity;
+        Web::HTML::FormStructureObservation::FormStatePageReply form_state;
+    };
+    HibernationCapture capture_hibernation_state(i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+        Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity const& entry_identity);
     bool has_devtools_client() const { return m_has_devtools_client; }
     virtual bool has_active_devtools_client() const override { return has_devtools_client(); }
 
@@ -155,14 +178,21 @@ public:
     void create_navigation_params(Web::HTML::NavigationPopulationRequest);
     void deliver_posted_message(Web::HTML::CrossProcessId navigable_id, Web::HTML::MessageDescriptor);
     void cancel_navigation_params_creation(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id);
-    void populate_navigation(Web::HTML::NavigationPopulationRequest, Web::HTML::NavigationPopulationResult, String document_script_snapshot);
-    void admit_document_script_snapshot(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String encoded_snapshot);
+    void populate_navigation(Web::HTML::NavigationPopulationRequest, Web::HTML::NavigationPopulationResult, String document_script_snapshot, ByteBuffer document_script_values);
+    void admit_document_script_snapshot(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String encoded_snapshot, ByteBuffer encoded_values);
     virtual void discard_document_script_descriptors_for_document(Web::HTML::CrossProcessId document_id) override;
+    void customization_gm_dispatch(String const& token, String const& installation_id, String const& payload);
+    void set_customization_user_styles(String const& encoded_styles);
+    virtual void customization_send_gm_request(String const& token, u64 request_id, String const& operation, String const& payload) override;
+    virtual void customization_apply_user_styles(Web::DOM::Document&) override;
     void cancel_download(u64 download_id);
     void clear_pending_dom_mutations();
     void did_delete_all_cookies(u64 request_id);
     void set_content_blocking_log_capture(bool enabled, u64 epoch);
+    void set_content_blocking_statistics_epoch(u64 epoch);
     void acknowledge_content_blocking_log_batch(u64 epoch, u64 batch_id);
+    // Shows the element picker (or the zapper) on the top-level document; a picked rule is sent to the browser.
+    ErrorOr<void> start_content_blocker_element_picker(bool zapper);
 
     void schedule_accessibility_tree_update();
 
@@ -172,16 +202,12 @@ private:
         WebView::Mutation mutation;
     };
 
-    struct PendingDocumentScriptSnapshot {
-        Web::HTML::CrossProcessId navigable_id;
-        Utf16String navigation_id;
-        Vector<Web::Customization::WireDocumentScriptDescriptor> descriptors;
-        size_t encoded_bytes { 0 };
-    };
+    Vector<Web::Customization::UserStyleRecord> m_customization_user_styles;
+    bool m_customization_user_styles_update_pending { false };
 
+    void report_document_script_snapshot_issues(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, ReadonlySpan<Web::Customization::WireDocumentScriptSnapshotIssue>, bool snapshot_was_discarded = false);
     void remove_pending_document_script_snapshot(Web::HTML::CrossProcessId document_id);
     void remove_pending_document_script_snapshots_for_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id);
-
     PageClient(PageHost&, Web::PageId id, Optional<Web::HTML::CrossProcessId>);
 
     virtual void visit_edges(JS::Cell::Visitor&) override;
@@ -216,6 +242,7 @@ private:
     virtual void history_navigation_params_creation_finished(Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryNavigationPopulation) override;
     virtual void navigation_population_failed(Web::HTML::CrossProcessId, Utf16String const&) override;
     virtual Vector<Web::Customization::WireDocumentScriptDescriptor> document_script_descriptors_for_document(Web::DOM::Document&) override;
+    virtual void report_document_script_execution_diagnostics(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, String diagnostics_json) override;
     virtual void page_did_change_hosted_navigable_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::HostedNavigableState const&) override;
     virtual void page_did_set_opener_browsing_context(Web::HTML::CrossProcessId navigable_id, Optional<Web::HTML::CrossProcessId> opener_navigable_id) override;
     virtual void page_did_completely_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::DOM::Document const&) override;
@@ -296,6 +323,8 @@ private:
 
     virtual void page_did_request_alert(Utf16String const&) override;
     virtual void page_did_request_before_unload(String const&) override;
+    virtual void page_did_request_handoff_before_unload(Web::HTML::CrossProcessId operation_id, String const&) override;
+    virtual void page_did_request_cancel_handoff_beforeunload(Web::HTML::CrossProcessId operation_id) override;
     virtual void page_did_request_confirm(Utf16String const&) override;
     virtual void page_did_request_prompt(Utf16String const&, Utf16String const&) override;
     virtual void page_did_request_set_prompt_text(Utf16String const&) override;
@@ -315,6 +344,7 @@ private:
     virtual void page_did_expire_cookies_with_time_offset(AK::Duration) override;
     virtual void page_did_delete_all_cookies(URL::URL const&, GC::Ref<Web::WebIDL::Promise>) override;
     virtual void page_did_lose_request_server_connection(Optional<Utf16String> const& top_level_site) override;
+    virtual Web::Loader::BrowserNavigationResult page_request_browser_navigation(Web::Loader::BrowserNavigationCorrelation const&, String const& fingerprint) override;
     virtual void page_did_simulate_worker_request_server_connection_loss() override;
     virtual void page_did_store_hsts_policy_for_testing(String const&, HTTP::HSTS::ParsedHSTSPolicy const&) override;
     virtual void page_did_request_clear_storage_for_testing(Web::StorageAPI::StorageEndpointType, Web::HTML::EnvironmentSettingsObject const&) override;
@@ -395,6 +425,12 @@ private:
     virtual Web::Gamepad::ReceivedRumbleEffects virtual_gamepad_received_rumble_effects(Web::Gamepad::GamepadHandle) override;
     virtual void pump_gamepad_events() override;
     virtual Web::HTML::WorkerAgentId start_worker_agent(Web::HTML::WorkerAgentStartRequest&&) override;
+
+public:
+    // The identity the browser's identity policy gives this page's documents under the given top-level URL.
+    RefPtr<Web::Identity::SharedDocumentIdentity const> resolve_identity(URL::URL const& top_level_url);
+
+private:
     virtual void close_worker_agent(Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken) override;
     virtual void page_did_mutate_dom(Utf16FlyString const& type, Web::DOM::Node const& target, Web::DOM::NodeList& added_nodes, Web::DOM::NodeList& removed_nodes, GC::Ptr<Web::DOM::Node> previous_sibling, GC::Ptr<Web::DOM::Node> next_sibling, Optional<Utf16FlyString> const& attribute_name) override;
     virtual void flush_pending_dom_mutations() override;
@@ -417,16 +453,22 @@ private:
     void flush_content_blocking_log_batch();
     void schedule_content_blocking_log_flush();
     void record_content_blocking_log_drop();
+    void flush_reported_content_blocking_count();
+    void schedule_reported_content_blocking_count();
 
     PageHost& m_owner;
     GC::Ref<Web::Page> m_page;
     RefPtr<Core::Timer> m_content_blocking_log_flush_timer;
+    RefPtr<Core::Timer> m_reported_content_blocking_count_timer;
     Vector<JsonValue> m_content_blocking_log_pending_events;
     WebCommon::ContentBlockingLogBatchBudget m_content_blocking_log_batch_budget;
     u64 m_content_blocking_log_capture_epoch { 0 };
     u64 m_content_blocking_log_next_batch_id { 1 };
     WebCommon::ContentBlockingLogBatchAcknowledgement m_content_blocking_log_batch_acknowledgement;
     bool m_content_blocking_log_capture_enabled { false };
+    u64 m_content_blocking_statistics_epoch { 0 };
+    u64 m_reported_blocked_decision_count { 0 };
+    u64 m_last_sent_reported_blocked_decision_count { 0 };
     RefPtr<Gfx::PaletteImpl> m_palette_impl;
     Vector<Web::DevicePixelRect> m_all_screen_rects { Web::DevicePixelRect {} };
     Vector<Web::DevicePixelRect> m_all_available_screen_rects { Web::DevicePixelRect {} };
@@ -477,8 +519,7 @@ private:
     Optional<double> m_granted_rendering_opportunity_time;
     Web::HTML::EventLoop::RenderingOpportunitySource m_granted_rendering_opportunity_source { Web::HTML::EventLoop::RenderingOpportunitySource::LocalTimer };
     Queue<PendingDOMMutation> m_pending_dom_mutations;
-    HashMap<Web::HTML::CrossProcessId, PendingDocumentScriptSnapshot> m_pending_document_script_snapshots;
-    size_t m_pending_document_script_snapshot_bytes { 0 };
+    Web::Customization::PendingDocumentScriptSnapshotCache m_pending_document_script_snapshots;
     Optional<Web::HTML::CrossProcessId> m_pending_root_navigable_id;
 
     RefPtr<Core::Timer> m_accessibility_update_timer;

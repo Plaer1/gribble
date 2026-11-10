@@ -139,6 +139,7 @@ NonnullRefPtr<Infrastructure::ClientContextSnapshot const> snapshot_client_conte
         .navigable_id = navigable ? navigable->id() : Optional<HTML::CrossProcessId> {},
         .referrer_source = referrer_source_of_client(client),
         .content_blocker_source_url = document ? document->fallback_base_url() : client.api_base_url(),
+        .requesting_document_url = window && document ? Optional<URL::URL> { window->associated_document().url() } : Optional<URL::URL> {},
         .keepalive_quota_accountant = client.keepalive_quota_accountant(),
     });
 }
@@ -170,6 +171,7 @@ NonnullRefPtr<Infrastructure::ClientContextSnapshot const> snapshot_client_conte
         .navigable_id = {},
         .referrer_source = referrer_source_of_client(settings),
         .content_blocker_source_url = window ? window->associated_document.url : settings.api_base_url,
+        .requesting_document_url = window ? Optional<URL::URL> { window->associated_document.url } : Optional<URL::URL> {},
         .keepalive_quota_accountant = Infrastructure::KeepaliveQuotaAccountant::create(),
     });
 }

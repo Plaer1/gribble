@@ -17,7 +17,7 @@ SPDX-License-Identifier: BSD-2-Clause
         <main>
             <header class="page-heading">
                 <div>
-                    <p class="eyebrow">Ladybird</p>
+                    <p class="eyebrow">Gribble</p>
                     <h1>New tab</h1>
                 </div>
                 <button id="reset-dashboard" type="button">Restore defaults</button>
@@ -33,6 +33,11 @@ SPDX-License-Identifier: BSD-2-Clause
                         <span>Folder</span>
                         <select id="favorites-folder" aria-label="Favorites folder"></select>
                     </label>
+                </div>
+                <div id="favorite-folder-actions" class="favorite-folder-actions">
+                    <button id="open-favorites-folder-stack" type="button">Open folder as stack</button>
+                    <button id="open-favorites-folder-background" type="button">Open in background</button>
+                    <p id="favorite-folder-action-status" class="status" role="status" aria-live="polite"></p>
                 </div>
                 <nav id="favorites-strip" class="favorites-strip" aria-label="Favorite sites"></nav>
             </section>

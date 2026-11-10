@@ -11,6 +11,7 @@
 #include <AK/Random.h>
 #include <AK/RefCounted.h>
 #include <AK/ScopeGuard.h>
+#include <LibHTTP/NetworkIsolationKey.h>
 #include <LibCore/DirIterator.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/EventLoop.h>
@@ -22,7 +23,9 @@
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
 #include <LibURL/Parser.h>
+#include <LibURL/Site.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/Application.h>
@@ -37,6 +40,13 @@
 
 namespace WebView {
 
+struct DeferredResponseHeaders {
+    Vector<HTTP::Header> headers;
+    Optional<u32> response_code;
+    Optional<String> reason_phrase;
+    Requests::CacheState cache_state { Requests::CacheState::NotCached };
+};
+
 struct FileDownloader::Segment {
     u64 start_offset { 0 };
     u64 end_offset { NumericLimits<u64>::max() };
@@ -49,6 +59,7 @@ struct FileDownloader::Segment {
     u64 request_generation { 0 };
     bool request_is_ranged { false };
     bool response_validated { false };
+    Optional<DeferredResponseHeaders> deferred_browser_owned_headers;
     u8 retry_count { 0 };
 
     MonotonicTime last_activity;
@@ -68,6 +79,12 @@ struct FileDownloader::Segment {
         return end_offset - next_offset + 1;
     }
 };
+
+static bool response_has_non_identity_content_encoding(HTTP::HeaderList const& response_headers)
+{
+    auto content_encoding = response_headers.get("Content-Encoding"sv);
+    return content_encoding.has_value() && !content_encoding->equals_ignoring_ascii_case("identity"sv);
+}
 
 // NB: An adopted response follows the download across intentional request stops and restarts.
 class AdoptedResponseObserver : public RefCounted<AdoptedResponseObserver> {
@@ -116,6 +133,7 @@ struct FileDownloader::ActiveDownload {
     RefPtr<AdoptedResponseObserver> response_observer;
     OwnPtr<Core::File> file;
     RefPtr<Core::Timer> stall_timer;
+    FileDownloader::RedirectPolicy redirect_policy;
 
     // Segments share one file descriptor, so we track where it is currently positioned to avoid seeking when the
     // same segment writes twice in a row (which is every write for an unsegmented download). Empty means we do not
@@ -128,8 +146,14 @@ struct FileDownloader::ActiveDownload {
     UnixDateTime created_time { UnixDateTime::now() };
     bool stopped { false };
     URL::URL effective_url;
+    Optional<DownloadRequestContext> request_context;
+    WeakPtr<BrowsingSession> browsing_session;
     u32 redirect_count { 0 };
     bool can_issue_own_requests { false };
+    // A browser-owned response may be transferred with either a streaming pipe
+    // or a file-backed body. Keep the new owner paused until we can distinguish
+    // those cases, otherwise a retained sniff prefix could be written twice.
+    bool awaiting_browser_owned_body_classification { false };
     bool can_restart_from_zero { false };
     DownloadRangeSupport range_support;
     bool segmentation_abandoned { false };
@@ -187,6 +211,32 @@ static LexicalPath temporary_destination_for(LexicalPath const& destination, u64
 
 static constexpr u32 most_connections_we_are_willing_to_open = 16;
 
+static NonnullRefPtr<HTTP::HeaderList> request_headers_for_download(Optional<DownloadRequestContext> const& context)
+{
+    if (context.has_value())
+        return HTTP::HeaderList::create(context->headers);
+
+    auto headers = HTTP::HeaderList::create();
+    headers->set({ "User-Agent"sv, Web::default_user_agent });
+    return headers;
+}
+
+static Optional<HTTP::NetworkIsolationKey> network_isolation_key_for_download(URL::URL const& url)
+{
+    if (!url.scheme().is_one_of("http"sv, "https"sv) || url.includes_credentials())
+        return {};
+    auto site = URL::Site::serialize_for_partitioning(url.origin());
+    if (!site.has_value())
+        return {};
+    return HTTP::NetworkIsolationKey {
+        .top_level_site = *site,
+        .frame_site = *site,
+        .is_subframe_document = false,
+        .is_cross_site_main_frame_navigation = true,
+        .has_cross_site_ancestor = false,
+    };
+}
+
 static u32 maximum_allowed_download_connections()
 {
     return min(
@@ -205,15 +255,30 @@ static String status_to_error_string(Optional<Requests::NetworkError> const& net
     return MUST(String::formatted("Received error response code {} while downloading file", *response_code));
 }
 
-u64 FileDownloader::download_file(IsPrivate is_private, URL::URL const& url, LexicalPath destination, MayReplaceDestination may_replace_destination)
+u64 FileDownloader::download_file(IsPrivate is_private, URL::URL const& url, LexicalPath destination, MayReplaceDestination may_replace_destination, RedirectPolicy redirect_policy, DownloadAllocatedCallback on_allocated, Optional<DownloadRequestContext> request_context)
 {
-    auto download_id = start_download(is_private, url, move(destination), {}, may_replace_destination);
+    auto download_id = start_download_with_callback(is_private, url, move(destination), {}, may_replace_destination, move(on_allocated));
     auto* active = active_download(download_id);
     if (!active)
         return download_id;
 
     active->can_issue_own_requests = true;
     active->can_restart_from_zero = true;
+    active->redirect_policy = move(redirect_policy);
+    if (request_context.has_value()) {
+        auto serialized_context = serialize_download_request_context(*request_context);
+        if (serialized_context.is_error()) {
+            fail_download(download_id, MUST(String::formatted("Invalid download request context: {}", serialized_context.error())));
+            return download_id;
+        }
+        auto session = Application::existing_session(is_private);
+        if (!session) {
+            fail_download(download_id, "The browsing session for this download is no longer available"_string);
+            return download_id;
+        }
+        active->request_context = move(request_context);
+        active->browsing_session = *session;
+    }
     start_download_request(download_id, url);
 
     return download_id;
@@ -231,15 +296,31 @@ void FileDownloader::start_download_request(u64 download_id, URL::URL const& url
 
     // FIXME: What other request headers should be set? Perhaps we want to use exactly the same request headers used to
     //        originally fetch the image in WebContent.
-    auto request_headers = HTTP::HeaderList::create();
-    request_headers->set({ "User-Agent"sv, Web::default_user_agent });
+    auto request_headers = request_headers_for_download(active->request_context);
 
-    auto client = Application::request_server_client(download->is_private);
-    if (client.is_error()) {
-        fail_download(download_id, MUST(String::formatted("Unable to launch RequestServer: {}", client.error())));
-        return;
+    RefPtr<Requests::Request> request;
+    if (active->request_context.has_value()) {
+        auto* session = active->browsing_session.ptr();
+        auto network_isolation_key = network_isolation_key_for_download(url);
+        if (!session || !network_isolation_key.has_value()) {
+            fail_download(download_id, "The browsing session or request site for this download is no longer available"_string);
+            return;
+        }
+        auto site = network_isolation_key->top_level_site;
+        auto instance = RequestServerManager::the().instance_for_site(*session, site);
+        if (instance.is_error()) {
+            fail_download(download_id, MUST(String::formatted("Unable to launch RequestServer: {}", instance.error())));
+            return;
+        }
+        request = instance.value()->ui_client().start_request("GET"sv, url, *request_headers, {}, HTTP::CacheMode::NoStore, active->request_context->include_credentials, Requests::RequestClient::TransferLease::No, 0u, Requests::RequestClient::CacheMissNotification::No, 0, move(network_isolation_key));
+    } else {
+        auto client = Application::request_server_client(download->is_private);
+        if (client.is_error()) {
+            fail_download(download_id, MUST(String::formatted("Unable to launch RequestServer: {}", client.error())));
+            return;
+        }
+        request = client.value()->start_request("GET"sv, url, *request_headers, {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::No, 0u);
     }
-    auto request = client.value()->start_request("GET"sv, url, *request_headers, {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::No, 0u);
     if (!request) {
         fail_download(download_id, "Unable to start request to download file"_string);
         return;
@@ -268,8 +349,13 @@ void FileDownloader::follow_download_redirect(u64 download_id, HTTP::HeaderList 
     }
 
     auto redirect_url = active->effective_url.complete_url(*location);
-    if (!redirect_url.has_value() || (redirect_url->scheme() != "http"sv && redirect_url->scheme() != "https"sv)) {
+    if (!redirect_url.has_value() || (redirect_url->scheme() != "http"sv && redirect_url->scheme() != "https"sv)
+        || (active->request_context.has_value() && redirect_url->includes_credentials())) {
         fail_download(download_id, "Received an invalid redirect location while downloading file"_string);
+        return;
+    }
+    if (active->redirect_policy && !active->redirect_policy(*redirect_url)) {
+        fail_download(download_id, "Download redirect was rejected by its redirect policy"_string);
         return;
     }
 
@@ -279,7 +365,7 @@ void FileDownloader::follow_download_redirect(u64 download_id, HTTP::HeaderList 
 }
 
 u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ReadonlyBytes initial_data,
-    ResponseFinished on_response_finished)
+    ResponseFinished on_response_finished, Optional<DownloadRequestContext> request_context)
 {
     ScopeGuard report_failure = [&] {
         if (on_response_finished)
@@ -293,6 +379,17 @@ u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, Le
 
     active->effective_url = url;
     active->can_issue_own_requests = true;
+    if (request_context.has_value()) {
+        auto serialized_context = serialize_download_request_context(*request_context);
+        if (serialized_context.is_error()) {
+            fail_download(download_id, MUST(String::formatted("Invalid download request context: {}", serialized_context.error())));
+            return download_id;
+        }
+        if (!network_isolation_key_for_download(url).has_value()) {
+            fail_download(download_id, "A context-aware download requires a credential-free HTTP(S) URL"_string);
+            return download_id;
+        }
+    }
 
     if (!initial_data.is_empty()) {
         append_download_data(download_id, initial_data);
@@ -303,8 +400,17 @@ u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, Le
 
     // The response lives in the RequestServer of the client that fetched it.
     RefPtr<Requests::Request> request;
-    if (auto request_server = RequestServerManager::the().instance_for_client(request_server_client_id))
+    if (auto request_server = RequestServerManager::the().instance_for_client(request_server_client_id)) {
+        if (request_context.has_value()) {
+            if (request_server->is_retired() || request_server->session().is_private() != is_private) {
+                fail_download(download_id, "The browsing session for this download is no longer available"_string);
+                return download_id;
+            }
+            active->browsing_session = request_server->session();
+            active->request_context = move(request_context);
+        }
         request = request_server->ui_client().adopt_request(request_server_client_id, request_server_request_id);
+    }
     if (!request) {
         fail_download(download_id, "Unable to adopt request to download file"_string);
         return download_id;
@@ -312,6 +418,131 @@ u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, Le
 
     attach_request_to_download(download_id, 0, request.release_nonnull(),
         move(on_response_finished));
+    return download_id;
+}
+
+ErrorOr<u64> FileDownloader::adopt_browser_owned_download(RequestServerInstance& server, u64 original_request_id, LexicalPath destination, DownloadRequestContext request_context, ReadonlyBytes native_body_prefix, ResponseFinished on_response_finished)
+{
+    if (server.is_retired() || server.session().is_private() != IsPrivate::No)
+        return Error::from_string_literal("The browser-owned download source is unavailable");
+    if (native_body_prefix.size() > Web::Fetch::Infrastructure::MAX_SNIFF_BYTES)
+        return Error::from_string_literal("The retained download response prefix exceeds the sniff limit");
+    // Reuse the public validator/codec so this entry point and persisted contexts
+    // enforce exactly the same header policy.
+    TRY(serialize_download_request_context(request_context));
+
+    auto metadata_result = server.ui_client().browser_navigation_metadata(original_request_id);
+    if (metadata_result.is_error())
+        return metadata_result.release_error();
+    if (!metadata_result.value().has_value())
+        return Error::from_string_literal("The browser-owned download response is no longer available");
+    auto const& metadata = *metadata_result.value();
+    if (!metadata.headers_ready || metadata.method != "GET"sv || !metadata.status_code.has_value())
+        return Error::from_string_literal("The browser-owned response is not a ready GET response");
+    if (metadata.url.scheme() != "http"sv && metadata.url.scheme() != "https"sv)
+        return Error::from_string_literal("Only HTTP(S) responses can be attached as downloads");
+    if (metadata.url.includes_credentials())
+        return Error::from_string_literal("A URL containing credentials cannot be attached as a download");
+    if (*metadata.status_code < 200 || *metadata.status_code >= 300 || *metadata.status_code == 204 || *metadata.status_code == 205
+        || Web::Fetch::Infrastructure::is_redirect_status(*metadata.status_code))
+        return Error::from_string_literal("This response status cannot be attached as a download");
+    if (!network_isolation_key_for_download(metadata.url).has_value())
+        return Error::from_string_literal("The download response has no usable request site");
+
+    auto headers = HTTP::HeaderList::create(metadata.response_headers);
+    Optional<u64> total_size;
+    if (!response_has_non_identity_content_encoding(*headers)) {
+        if (auto extracted_length = headers->extract_length(); extracted_length.has<u64>())
+            total_size = extracted_length.get<u64>();
+    }
+    if (total_size.has_value() && native_body_prefix.size() > *total_size)
+        return Error::from_string_literal("The retained download prefix exceeds the response size");
+
+    auto download_id = start_download(IsPrivate::No, metadata.url, move(destination), total_size);
+    auto* active = active_download(download_id);
+    if (!active)
+        return download_id;
+
+    active->effective_url = metadata.url;
+    active->request_context = move(request_context);
+    active->browsing_session = server.session();
+    active->can_issue_own_requests = true;
+    active->awaiting_browser_owned_body_classification = true;
+
+    if (!native_body_prefix.is_empty()) {
+        append_download_data(download_id, native_body_prefix);
+        auto download = this->download(download_id);
+        if (!download.has_value() || download->status != DownloadStatus::InProgress)
+            return download_id;
+    }
+
+    auto& ui_client = server.ui_client();
+    auto request = ui_client.adopt_request(ui_client.request_server_client_id(), original_request_id, Requests::RequestClient::TransferLease::Yes);
+    if (!request) {
+        fail_download(download_id, "Unable to attach the browser-owned response to the download"_string);
+        return Error::from_string_literal("Unable to attach the browser-owned response to the download");
+    }
+
+    // Install the response consumer before the synchronous broker retirement can dispatch more body events.
+    auto request_for_lease = request;
+    attach_request_to_download(download_id, 0, request.release_nonnull(), move(on_response_finished));
+    auto* attached_download = active_download(download_id);
+    if (!attached_download || attached_download->segments.is_empty() || !attached_download->segments[0].request
+        || attached_download->segments[0].request.ptr() != request_for_lease.ptr()) {
+        request_for_lease->release_transfer_lease();
+        return Error::from_string_literal("The browser-owned download handoff changed before retirement");
+    }
+    auto attached_request_generation = attached_download->segments[0].request_generation;
+
+    auto finished = ui_client.finish_browser_navigation_as_download(original_request_id);
+    if (finished.is_error() || !finished.value()) {
+        fail_download(download_id, "Unable to retire the browser-owned navigation as a download"_string);
+        return Error::from_string_literal("Unable to retire the browser-owned navigation as a download");
+    }
+
+    // The synchronous acknowledgement may arrive while earlier transfer events
+    // are still queued on this client. Dispatch only messages already sent on
+    // this connection before checking the deferred headers or file-backed body.
+    // The request remains held and paused, and every download lookup below is
+    // refreshed because these callbacks can complete or stop the download.
+    ui_client.dispatch_pending_messages();
+
+    auto* current = active_download(download_id);
+    if (!current || current->segments.is_empty() || !current->segments[0].request
+        || current->segments[0].request.ptr() != request_for_lease.ptr()
+        || current->segments[0].request_generation != attached_request_generation) {
+        request_for_lease->release_transfer_lease();
+        return Error::from_string_literal("The browser-owned download handoff changed while processing queued messages");
+    }
+
+    // The broker's transfer sends the response headers and any file-backed
+    // body on this same client transport before its synchronous acknowledgement.
+    // Headers handling deliberately left delivery paused, so it is now safe to
+    // reject a nonempty stream prefix for a file-backed response before any of
+    // that complete payload can be appended a second time.
+    if (!native_body_prefix.is_empty() && request_for_lease->has_file_backed_response_body()) {
+        request_for_lease->release_transfer_lease();
+        fail_download(download_id, "A file-backed response cannot be attached with a retained stream prefix"_string);
+        return Error::from_string_literal("A file-backed response cannot be attached with a retained stream prefix");
+    }
+
+    if (!current->segments[0].deferred_browser_owned_headers.has_value()) {
+        request_for_lease->release_transfer_lease();
+        fail_download(download_id, "The transferred response headers were unavailable to the download"_string);
+        return Error::from_string_literal("The transferred response headers were unavailable to the download");
+    }
+    auto deferred_headers = current->segments[0].deferred_browser_owned_headers.release_value();
+    auto request_generation = current->segments[0].request_generation;
+    current->awaiting_browser_owned_body_classification = false;
+    request_for_lease->release_transfer_lease();
+
+    // Process the actual transferred head only after the synchronous handoff
+    // has delivered any file-backed-body notification. This keeps the usual
+    // range/redirect/header logic intact while ensuring it cannot resume a
+    // body before the prefix compatibility check above.
+    auto response_headers = HTTP::HeaderList::create(move(deferred_headers.headers));
+    handle_segment_headers(download_id, 0, request_generation,
+        *response_headers, deferred_headers.response_code, deferred_headers.reason_phrase, deferred_headers.cache_state);
     return download_id;
 }
 
@@ -345,6 +576,13 @@ void FileDownloader::attach_request_to_download(u64 download_id, size_t segment_
 
     request->set_unbuffered_request_callbacks(
         [this, download_id, segment_index, request_generation](NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes>, Optional<u64>, Requests::CacheState cache_state) {
+            if (auto* active = active_download(download_id); active && active->awaiting_browser_owned_body_classification
+                && segment_index < active->segments.size() && active->segments[segment_index].request_generation == request_generation) {
+                active->segments[segment_index].deferred_browser_owned_headers.emplace(DeferredResponseHeaders {
+                    response_headers->headers(), response_code, reason_phrase, cache_state
+                });
+                return;
+            }
             handle_segment_headers(download_id, segment_index, request_generation, *response_headers, response_code, reason_phrase, cache_state);
         },
         [this, download_id, segment_index, request_generation](Requests::ResponseData data) {
@@ -423,12 +661,18 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
         return;
     }
 
-    if (auto extracted_length = response_headers.extract_length(); extracted_length.has<u64>())
+    if (active->request_context.has_value() && response_has_non_identity_content_encoding(response_headers)) {
+        // Content-Length describes encoded bytes while Request delivers decoded
+        // body bytes. Completion below supplies the authoritative decoded size.
+        download->total_size = {};
+    } else if (auto extracted_length = response_headers.extract_length(); extracted_length.has<u64>()) {
         download->total_size = extracted_length.get<u64>();
+    }
 
     if (!active->can_issue_own_requests) {
         segment.response_validated = true;
-        segment.request->resume_body_delivery();
+        if (!active->awaiting_browser_owned_body_classification)
+            segment.request->resume_body_delivery();
         notify_download_updated(*download);
         return;
     }
@@ -453,7 +697,8 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
 
     if (auto& current_segment = active->segments[segment_index]; current_segment.request) {
         current_segment.response_validated = true;
-        current_segment.request->resume_body_delivery();
+        if (!active->awaiting_browser_owned_body_classification)
+            current_segment.request->resume_body_delivery();
     }
     notify_download_updated(*download);
 }
@@ -610,8 +855,7 @@ void FileDownloader::start_segment_request(u64 download_id, size_t segment_index
     if (segment.is_complete())
         return;
 
-    auto request_headers = HTTP::HeaderList::create();
-    request_headers->set({ "User-Agent"sv, Web::default_user_agent });
+    auto request_headers = request_headers_for_download(active->request_context);
     auto range = segment.end_offset == NumericLimits<u64>::max()
         ? ByteString::formatted("bytes={}-", segment.next_offset)
         : ByteString::formatted("bytes={}-{}", segment.next_offset, segment.end_offset);
@@ -622,12 +866,29 @@ void FileDownloader::start_segment_request(u64 download_id, size_t segment_index
 
     segment.request_is_ranged = true;
 
-    auto client = Application::request_server_client(download->is_private);
-    if (client.is_error()) {
-        fail_download(download_id, MUST(String::formatted("Unable to launch RequestServer: {}", client.error())));
-        return;
+    RefPtr<Requests::Request> request;
+    if (active->request_context.has_value()) {
+        auto* session = active->browsing_session.ptr();
+        auto network_isolation_key = network_isolation_key_for_download(active->effective_url);
+        if (!session || !network_isolation_key.has_value()) {
+            fail_download(download_id, "The browsing session or request site for this download is no longer available"_string);
+            return;
+        }
+        auto site = network_isolation_key->top_level_site;
+        auto instance = RequestServerManager::the().instance_for_site(*session, site);
+        if (instance.is_error()) {
+            fail_download(download_id, MUST(String::formatted("Unable to launch RequestServer: {}", instance.error())));
+            return;
+        }
+        request = instance.value()->ui_client().start_request("GET"sv, active->effective_url, *request_headers, {}, HTTP::CacheMode::NoStore, active->request_context->include_credentials, Requests::RequestClient::TransferLease::No, static_cast<u32>(segment_index), Requests::RequestClient::CacheMissNotification::No, 0, move(network_isolation_key));
+    } else {
+        auto client = Application::request_server_client(download->is_private);
+        if (client.is_error()) {
+            fail_download(download_id, MUST(String::formatted("Unable to launch RequestServer: {}", client.error())));
+            return;
+        }
+        request = client.value()->start_request("GET"sv, active->effective_url, *request_headers, {}, HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::No, static_cast<u32>(segment_index));
     }
-    auto request = client.value()->start_request("GET"sv, active->effective_url, *request_headers, {}, HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::No, static_cast<u32>(segment_index));
     if (!request) {
         fail_download(download_id, "Unable to start request to download file"_string);
         return;
@@ -941,7 +1202,14 @@ void FileDownloader::restart_download_from_zero(u64 download_id, String reason_i
 
 u64 FileDownloader::start_download(IsPrivate is_private, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, MayReplaceDestination may_replace_destination)
 {
+    return start_download_with_callback(is_private, url, move(destination), total_size, may_replace_destination, {});
+}
+
+u64 FileDownloader::start_download_with_callback(IsPrivate is_private, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, MayReplaceDestination may_replace_destination, DownloadAllocatedCallback on_allocated)
+{
     auto download_id = m_next_download_id++;
+    if (on_allocated)
+        on_allocated(download_id);
 
     m_downloads.append(Download {
         .id = download_id,
@@ -1365,6 +1633,7 @@ void FileDownloader::persist_download_snapshot(u64 id, PersistUrgency urgency)
         .created_time = active->created_time,
         .can_restart_from_zero = active->can_restart_from_zero,
         .may_replace_destination = active->may_replace_destination,
+        .request_context = active->request_context,
     };
 
     record.segments.ensure_capacity(active->segments.size());
@@ -1438,6 +1707,13 @@ bool FileDownloader::restore_persisted_download(DownloadRecord& record)
     auto effective_url = URL::Parser::basic_parse(record.url);
     if (!url.has_value() || !effective_url.has_value())
         return false;
+    if (record.request_context.has_value()) {
+        if (Application::default_session().is_private() != IsPrivate::No
+            || !network_isolation_key_for_download(effective_url.value()).has_value())
+            return false;
+        if (serialize_download_request_context(*record.request_context).is_error())
+            return false;
+    }
 
     LexicalPath temporary_destination { record.temporary_destination.to_byte_string() };
 
@@ -1460,6 +1736,10 @@ bool FileDownloader::restore_persisted_download(DownloadRecord& record)
 
     auto active = make<ActiveDownload>(move(temporary_destination));
     active->effective_url = effective_url.release_value();
+    if (record.request_context.has_value()) {
+        active->request_context = move(record.request_context);
+        active->browsing_session = Application::default_session();
+    }
     active->can_issue_own_requests = true;
     active->can_restart_from_zero = record.can_restart_from_zero;
     active->may_replace_destination = record.may_replace_destination;

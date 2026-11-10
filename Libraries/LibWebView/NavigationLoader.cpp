@@ -16,6 +16,7 @@
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
@@ -23,11 +24,35 @@
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/HelperProcess.h>
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
+#include <LibWebView/WebContentClient.h>
 
 namespace WebView {
+
+NonnullRefPtr<NavigationLoader> NavigationLoader::create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request)
+{
+    return create(source_session, move(request), RefPtr<BrowserOwnedNavigation> {});
+}
+
+NonnullRefPtr<NavigationLoader> NavigationLoader::create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation)
+{
+    return adopt_ref(*new NavigationLoader(source_session, move(request), move(browser_owned_navigation)));
+}
+
+NavigationLoader::NavigationLoader(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation)
+    : m_source_session(source_session.make_weak_ptr())
+    , m_request(move(request))
+    , m_browser_owned_navigation(move(browser_owned_navigation))
+{
+}
+
+RefPtr<BrowserOwnedNavigation> NavigationLoader::browser_owned_navigation() const
+{
+    return m_browser_owned_navigation;
+}
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
 // The document that the task queued by step 5 creates, if it creates one.
@@ -94,6 +119,7 @@ Optional<NavigationLoader::ResponseDocument> NavigationLoader::response_document
         .environment_id = {},
         .document_id = {},
         .permissions_policy = fetched_navigation_params.permissions_policy,
+        .document_identity = m_request.document_identity,
     };
 }
 
@@ -102,7 +128,11 @@ static Web::HTML::NavigationResponseBodyHandle* response_body_handle(Web::HTML::
     if (!result.navigation_params.has<Web::HTML::NavigationParamsDescriptor>())
         return nullptr;
     auto& response = result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>().response;
-    return response.body.get_pointer<Web::HTML::NavigationResponseBodyHandle>();
+    if (auto* handle = response.body.get_pointer<Web::HTML::NavigationResponseBodyHandle>())
+        return handle;
+    if (auto* owned_handle = response.body.get_pointer<Web::HTML::BrowserOwnedNavigationResponseBodyHandle>())
+        return &owned_handle->handle;
+    return nullptr;
 }
 
 NavigationLoader::~NavigationLoader()
@@ -110,11 +140,16 @@ NavigationLoader::~NavigationLoader()
     release_response_body();
 }
 
-void NavigationLoader::did_finish_navigation_params_creation(Web::HTML::NavigationPopulationResult result)
+ErrorOr<void> NavigationLoader::did_finish_navigation_params_creation(Web::HTML::NavigationPopulationResult result)
 {
     VERIFY(!m_result.has_value());
     VERIFY(!m_response_body_request);
     VERIFY(!m_completion_steps);
+
+    if (m_browser_owned_navigation) {
+        TRY(m_browser_owned_navigation->normalize_population_result(result));
+        m_response_is_browser_owned = m_browser_owned_navigation->has_owned_response();
+    }
 
     // NB: The process that fetched the response reports the URLs it reached. Fetching never redirects a request to a
     //     file: URL, so one among them on a navigation the UI process did not admit to a file: URL is made up: the
@@ -128,16 +163,23 @@ void NavigationLoader::did_finish_navigation_params_creation(Web::HTML::Navigati
                 names_a_local_file |= any_of(navigation_params->request->url_list, is_file_url);
         }
         if (names_a_local_file) {
-            discard(m_is_private, result);
+            if (auto* source_session = m_source_session.ptr())
+                discard(*source_session, result);
             result.navigation_params = Web::HTML::NavigationParamsNullOrError {};
             result.redirected_url.clear();
         }
     }
 
+    // This value originated in the UI-owned NavigationPopulationRequest. Ignore any renderer-returned identity and
+    // restore the retained browser copy before the descriptor can be transferred to the committing process.
+    if (auto* params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>())
+        params->document_identity = m_request.document_identity;
+
     Web::HTML::apply_navigation_population_result(m_request, result);
     m_result = move(result);
     m_result->inline_content_origin = URL::Origin::create_opaque();
     determine_the_origin_of_the_response();
+    return {};
 }
 
 // NB: The process that created the navigation params determined responseOrigin for its own checks. The UI process
@@ -315,6 +357,7 @@ void NavigationLoader::check_the_responses_adherence_to_its_embedder_policy(Cano
         return;
     }
     release_response_body();
+    m_response_is_browser_owned = false;
     m_result->navigation_params = Web::HTML::NavigationParamsNullOrError { "Blocked by Cross-Origin-Embedder-Policy"_utf16 };
 }
 
@@ -326,6 +369,73 @@ void NavigationLoader::acquire_response_body(Function<void(bool)> completion_ste
 
     m_completion_steps = move(completion_steps);
 
+    if (m_response_is_browser_owned) {
+        auto owner = m_browser_owned_navigation;
+        if (!owner) {
+            did_acquire(false);
+            return;
+        }
+        owner->acquire_response_body([weak_this = make_weak_ptr()](bool succeeded) {
+            auto* loader = weak_this.ptr();
+            if (!loader)
+                return;
+            if (succeeded) {
+                auto owner = loader->m_browser_owned_navigation;
+                auto* params = loader->m_result->navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
+                auto request = owner ? owner->response_request() : nullptr;
+                auto server = owner ? owner->request_server() : nullptr;
+                auto headers = owner ? owner->response_headers() : nullptr;
+                if (!owner || !params || !request || !server || !headers) {
+                    if (owner)
+                        owner->cancel();
+                    loader->did_acquire(false);
+                    return;
+                }
+                auto prefix = ByteBuffer::copy(owner->native_prefix());
+                if (prefix.is_error()) {
+                    owner->cancel();
+                    loader->did_acquire(false);
+                    return;
+                }
+                auto* body_handle = params->response.body.get_pointer<Web::HTML::NavigationResponseBodyHandle>();
+                if (!body_handle) {
+                    owner->cancel();
+                    loader->did_acquire(false);
+                    return;
+                }
+                auto original_request_id = owner->original_request_id();
+                if (!original_request_id.has_value()) {
+                    owner->cancel();
+                    loader->did_acquire(false);
+                    return;
+                }
+                auto owned_handle = Web::HTML::BrowserOwnedNavigationResponseBodyHandle {
+                    .handle = move(*body_handle),
+                    .prefix = prefix.release_value(),
+                };
+                owned_handle.handle.request_server_client_id = server->ui_client().request_server_client_id();
+                owned_handle.handle.request_server_request_id = *original_request_id;
+                owned_handle.handle.request_server_top_level_site = server->site();
+                params->response.body = move(owned_handle);
+                params->response.headers = headers->headers();
+                if (owner->response_reason_phrase().has_value())
+                    params->response.status_message = ByteString::copy(owner->response_reason_phrase()->bytes());
+
+                loader->m_response_header_list = headers;
+                loader->m_server_response_observation = ServerResponseObservation {
+                    .server_request_url = owner->request_data().url,
+                    .status_code = params->response.status,
+                };
+                loader->m_response_body_request_server = server;
+                loader->m_response_body_request_server_client_id = server->ui_client().request_server_client_id();
+                loader->m_response_body_request_server_request_id = *original_request_id;
+                loader->m_response_body_request = move(request);
+            }
+            loader->did_acquire(succeeded);
+        });
+        return;
+    }
+
     auto* body_handle = response_body_handle(*m_result);
     if (!body_handle) {
         did_acquire(true);
@@ -334,7 +444,8 @@ void NavigationLoader::acquire_response_body(Function<void(bool)> completion_ste
 
     // The response lives in the RequestServer of the client that fetched it.
     auto request_server = RequestServerManager::the().instance_for_client(body_handle->request_server_client_id);
-    if (!request_server) {
+    auto* source_session = m_source_session.ptr();
+    if (!request_server || !source_session || &request_server->session() != source_session) {
         did_acquire(false);
         return;
     }
@@ -358,10 +469,19 @@ void NavigationLoader::acquire_response_body(Function<void(bool)> completion_ste
 void NavigationLoader::set_response_body_callbacks(Requests::Request& request)
 {
     auto weak_this = make_weak_ptr();
+    auto weak_request = request.make_weak_ptr();
     request.set_unbuffered_request_callbacks(
-        [weak_this](NonnullRefPtr<HTTP::HeaderList> response_header_list, Optional<u32>, Optional<String> const&, Optional<Core::ImmutableBytes>, Optional<u64>, Requests::CacheState) {
+        [weak_this, weak_request](NonnullRefPtr<HTTP::HeaderList> response_header_list, Optional<u32>, Optional<String> const&, Optional<Core::ImmutableBytes>, Optional<u64>, Requests::CacheState) {
             if (auto* loader = weak_this.ptr()) {
                 loader->m_response_header_list = move(response_header_list);
+                if (!loader->m_server_response_observation.has_value()) {
+                    if (auto* request = weak_request.ptr(); request && request->server_response_request_url().has_value()) {
+                        loader->m_server_response_observation = ServerResponseObservation {
+                            .server_request_url = *request->server_response_request_url(),
+                            .status_code = request->server_response_status_code(),
+                        };
+                    }
+                }
                 loader->did_acquire(true);
             }
         },
@@ -373,10 +493,68 @@ void NavigationLoader::set_response_body_callbacks(Requests::Request& request)
         });
 }
 
-void NavigationLoader::move_response_body_to(RequestServerSiteBindings const& host_bindings, Function<void(bool)> completion_steps)
+void NavigationLoader::move_response_body_to(WebContentClient& host_client, Function<void(bool)> completion_steps)
 {
+    NonnullRefPtr protector { *this };
     VERIFY(!m_completion_steps);
     m_completion_steps = move(completion_steps);
+
+    if (m_response_is_browser_owned) {
+        auto owner = m_browser_owned_navigation;
+        auto fail_handoff = [this] {
+            if (auto document = m_associated_document.ptr())
+                document->set_browser_owned_navigation({});
+            if (m_browser_owned_navigation)
+                m_browser_owned_navigation->cancel();
+            did_acquire(false);
+        };
+        if (!owner || !m_response_body_request || !m_response_body_request_server || m_response_body_request_server->is_retired()) {
+            fail_handoff();
+            return;
+        }
+
+        auto target_site = Optional<Utf16String> { owner->request_data().network_isolation_key.top_level_site };
+        auto& host_bindings = host_client.request_server_site_bindings();
+        auto client_id = host_bindings.client_id_for(target_site);
+        if (!client_id.has_value()) {
+            auto connection = host_bindings.replace_client(target_site, true);
+            if (connection.is_error()) {
+                fail_handoff();
+                return;
+            }
+            client_id = connection.value().client_id;
+            host_client.async_connect_to_request_server(move(connection.value().handle), *client_id, target_site);
+        }
+        auto request_server = RequestServerManager::the().instance_for_client(*client_id);
+        auto* source_session = m_source_session.ptr();
+        if (!request_server || !source_session || &request_server->session() != source_session
+            || request_server.ptr() != m_response_body_request_server.ptr() || request_server->is_retired()) {
+            fail_handoff();
+            return;
+        }
+        auto* body_handle = response_body_handle(*m_result);
+        if (!body_handle) {
+            fail_handoff();
+            return;
+        }
+        body_handle->request_server_top_level_site = target_site;
+        auto sealed = owner->seal_for_final_consumer(*request_server, *client_id);
+        if (sealed.is_error() || !sealed.value()) {
+            fail_handoff();
+            return;
+        }
+
+        auto document = m_associated_document.ptr();
+        if (!document) {
+            fail_handoff();
+            return;
+        }
+        document->set_browser_owned_navigation(owner);
+        did_acquire(true);
+        return;
+    }
+
+    auto const& host_bindings = host_client.request_server_site_bindings();
 
     // The host adopts the response through its client of the RequestServer of the document's top-level site.
     auto top_level_site = m_top_level_site;
@@ -386,7 +564,8 @@ void NavigationLoader::move_response_body_to(RequestServerSiteBindings const& ho
         client_id = host_bindings.client_id();
     }
     auto request_server_or_null = client_id.has_value() ? RequestServerManager::the().instance_for_client(*client_id) : nullptr;
-    if (!request_server_or_null) {
+    auto* source_session = m_source_session.ptr();
+    if (!request_server_or_null || !source_session || &request_server_or_null->session() != source_session) {
         did_acquire(false);
         return;
     }
@@ -452,6 +631,12 @@ void NavigationLoader::reclaim_response_body_after_failed_handoff()
     if (!m_response_body_was_handed_off)
         return;
     m_response_body_was_handed_off = false;
+    if (m_response_is_browser_owned) {
+        if (auto document = m_associated_document.ptr())
+            document->set_browser_owned_navigation({});
+        if (m_browser_owned_navigation)
+            m_browser_owned_navigation->cancel();
+    }
     release_response_body();
 }
 
@@ -464,10 +649,11 @@ Web::HTML::NavigationPopulationResult const& NavigationLoader::result() const
 // The document the result creates takes the UI process's id for it. Its window takes over the navigation params'
 // reserved environment's id, which the UI process generates, and is in the agent cluster of the agent the UI process
 // obtained for it. A navigation without a reserved environment gets one with the id.
-void NavigationLoader::set_document(CanonicalDocument const& document, CanonicalNavigable const& navigable)
+void NavigationLoader::set_document(CanonicalDocument& document, CanonicalNavigable const& navigable)
 {
     VERIFY(m_result.has_value());
     m_result->document_id = document.id();
+    m_associated_document = document.make_weak_ptr();
     if (auto top_level_origin = document.top_level_origin(); top_level_origin.has_value())
         m_top_level_site = URL::Site::serialize_for_partitioning(*top_level_origin);
 
@@ -491,14 +677,17 @@ void NavigationLoader::set_document(CanonicalDocument const& document, Canonical
         navigation_params->new_browsing_context_group_id = document.browsing_context().group()->id();
 }
 
-void NavigationLoader::discard(IsPrivate, Web::HTML::NavigationPopulationResult& result)
+void NavigationLoader::discard(BrowsingSession& source_session, Web::HTML::NavigationPopulationResult& result)
 {
+    if (auto const* params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>(); params && params->response.body.has<Web::HTML::BrowserOwnedNavigationResponseBodyHandle>())
+        return;
+
     auto* body_handle = response_body_handle(result);
     if (!body_handle)
         return;
 
     auto request_server = RequestServerManager::the().instance_for_client(body_handle->request_server_client_id);
-    if (!request_server)
+    if (!request_server || &request_server->session() != &source_session)
         return;
     auto request = request_server->ui_client().adopt_request(body_handle->request_server_client_id, body_handle->request_server_request_id);
     if (request)
@@ -516,19 +705,30 @@ void NavigationLoader::did_acquire(bool succeeded)
 
 void NavigationLoader::release_response_body()
 {
-    if (!m_response_body_request)
+    if (m_response_is_browser_owned && !m_response_body_was_handed_off) {
+        if (m_browser_owned_navigation)
+            m_browser_owned_navigation->cancel();
+        m_response_body_request = nullptr;
+        m_server_response_observation.clear();
         return;
+    }
+    if (!m_response_body_request) {
+        m_server_response_observation.clear();
+        return;
+    }
 
     // Once the descriptor has been sent, the destination is responsible for adopting the request. Dropping our
     // local reference before that IPC is handled must not release the lease or cancel the request being transferred.
     if (m_response_body_was_handed_off) {
         m_response_body_request = nullptr;
+        m_server_response_observation.clear();
         return;
     }
 
     m_response_body_request->release_transfer_lease();
     m_response_body_request->stop();
     m_response_body_request = nullptr;
+    m_server_response_observation.clear();
 }
 
 }

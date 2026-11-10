@@ -33,6 +33,7 @@
 #include <QStylePainter>
 #include <QTimer>
 #include <QToolButton>
+#include <QVector>
 #include <QVariantAnimation>
 
 namespace Ladybird {
@@ -51,6 +52,7 @@ static constexpr int BOOKMARK_BUTTON_TEXT_ELISION_PADDING = 2;
 static constexpr char const* BOOKMARK_ITEM_PROPERTY = "bookmark_item";
 static constexpr char const* BOOKMARK_CONTEXT_MENU_OPEN_PROPERTY = "bookmark_context_menu_open";
 static constexpr char const* BOOKMARK_FOLDER_MENU_OPEN_PROPERTY = "bookmark_folder_menu_open";
+static constexpr char const* BOOKMARK_MENU_EVENT_FILTER_INSTALLED_PROPERTY = "LadybirdBookmarkMenuEventFilterInstalled";
 
 static QFont bookmark_title_font(QToolButton const& button)
 {
@@ -185,7 +187,23 @@ static void paint_bookmark_button(QToolButton& button)
 
 static void install_menu_event_filter(QObject* filter, QMenu* menu)
 {
+    if (!filter || !menu)
+        return;
+
     menu->installEventFilter(filter);
+    if (!menu->property(BOOKMARK_MENU_EVENT_FILTER_INSTALLED_PROPERTY).toBool()) {
+        menu->setProperty(BOOKMARK_MENU_EVENT_FILTER_INSTALLED_PROPERTY, true);
+        QPointer<QObject> filter_guard(filter);
+        QPointer<QMenu> menu_guard(menu);
+        QObject::connect(menu, &QMenu::aboutToShow, filter, [filter_guard, menu_guard] {
+            if (!filter_guard || !menu_guard)
+                return;
+            for (auto* action : menu_guard->actions()) {
+                if (auto* submenu = action->menu())
+                    install_menu_event_filter(filter_guard, submenu);
+            }
+        });
+    }
 
     for (auto* action : menu->actions()) {
         if (auto* submenu = action->menu())
@@ -265,9 +283,14 @@ void BookmarksBar::slide_out(int index, QPixmap const& image)
 
 void BookmarksBar::rebuild()
 {
+    auto old_actions = QVector<QPointer<QAction>> {};
+    auto old_menus = QVector<QPointer<QMenu>> {};
     for (auto* action : actions()) {
-        if (auto* menu = action->menu())
+        old_actions.append(action);
+        if (auto* menu = action->menu()) {
             menu->close();
+            old_menus.append(menu);
+        }
     }
 
     // The items the bar showed before, so those added or removed since can slide in or out.
@@ -292,6 +315,16 @@ void BookmarksBar::rebuild()
     HashTable<String> current_ids;
 
     clear();
+    // The toolbar owns the old actions and menus. Defer deletion so a bookmark
+    // change during an active native menu cannot invalidate that menu's stack.
+    for (auto const& menu : old_menus) {
+        if (menu)
+            menu->deleteLater();
+    }
+    for (auto const& action : old_actions) {
+        if (action)
+            action->deleteLater();
+    }
 
     auto set_button_properties = [&](QToolButton* button, QString const& title) {
         button->setProperty(BOOKMARK_ITEM_PROPERTY, true);
@@ -342,11 +375,14 @@ void BookmarksBar::rebuild()
 
                 auto title = qstring_from_ak_string(folder->title());
 
-                auto* submenu = create_application_menu(*this, *folder);
+                auto* submenu = create_lazy_bookmark_menu(*this, *folder);
                 install_menu_event_filter(this, submenu);
-                QPointer<BrowserWindow> origin_window = as_if<BrowserWindow>(m_tab->window());
-                QObject::connect(submenu, &QMenu::aboutToShow, this, [submenu, origin_window] {
-                    auto token = Application::the().begin_bookmark_folder_action_scope(submenu, origin_window.data());
+                QPointer<QWidget> origin_widget(this);
+                QObject::connect(submenu, &QMenu::aboutToShow, this, [submenu, origin_widget] {
+                    auto* origin_window = origin_widget ? qobject_cast<BrowserWindow*>(origin_widget->window()) : nullptr;
+                    if (!origin_window)
+                        return;
+                    auto token = Application::the().begin_bookmark_folder_action_scope(submenu, origin_window);
                     submenu->setProperty("bookmark_folder_action_scope_token", QVariant::fromValue<qulonglong>(token));
                 });
                 QObject::connect(submenu, &QMenu::aboutToHide, this, [submenu] {

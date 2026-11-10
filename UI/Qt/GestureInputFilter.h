@@ -9,6 +9,7 @@
 #include <AK/Function.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
+#include <AK/Vector.h>
 #include <LibURL/URL.h>
 #include <UI/Qt/GestureRecognizer.h>
 
@@ -64,6 +65,9 @@ private:
     void stop_timeout_if_idle();
     Optional<URL::URL> hovered_link() const;
     static GestureRecognizer::Button button_for(Qt::MouseButton);
+    void start_trail(QPointF);
+    void extend_trail(QPointF, bool gesture_recognized);
+    void clear_trail();
 
     QPointer<QWidget> m_target;
     QPointer<QWidget> m_window;
@@ -80,6 +84,14 @@ private:
     bool m_replaying { false };
     bool m_ignore_mouse_context_menu { false };
     u64 m_ignore_mouse_context_menu_before_ms { 0 };
+    // The stroke trail is drawn over the page once a press has moved far enough to be a gesture.
+    QPointer<QWidget> m_trail_overlay;
+    Vector<QPointF> m_trail_points;
+    bool m_trail_tracking { false };
+
+public:
+    QWidget* trail_overlay_for_testing() const { return m_trail_overlay.data(); }
+    size_t trail_point_count_for_testing() const { return m_trail_points.size(); }
 };
 
 }

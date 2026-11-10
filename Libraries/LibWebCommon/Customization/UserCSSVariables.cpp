@@ -9,6 +9,8 @@
 #include <AK/StdLibExtras.h>
 #include <AK/StringBuilder.h>
 #include <LibGfx/Color.h>
+#include <LibWebCommon/Customization/UserCSSResourcePolicy.h>
+#include <LibWebCommon/Customization/UserCSSSections.h>
 #include <LibWebCommon/Customization/UserCSSVariables.h>
 
 #include <cmath>
@@ -22,6 +24,10 @@ static constexpr size_t MAX_VALUE_BYTES = 8192;
 static constexpr size_t MAX_OVERRIDE_BYTES = 128 * 1024;
 static constexpr size_t MAX_VARIABLE_METADATA_BYTES = 256 * 1024;
 static constexpr size_t MAX_DECLARATIONS_BYTES = 256 * 1024;
+static constexpr size_t MAX_USO_SOURCE_BYTES = UserCSSSectionSet::maximum_source_bytes;
+static constexpr size_t MAX_USO_OUTPUT_BYTES = UserCSSSectionSet::maximum_source_bytes;
+static constexpr size_t MAX_USO_EXPANDED_CACHE_BYTES = 8 * 1024 * 1024;
+static constexpr size_t MAX_USO_PLACEHOLDER_WORK = 65'536;
 
 static Error invalid_variables(StringView message = "Invalid UserCSS variable settings"sv)
 {
@@ -153,8 +159,10 @@ static bool safe_css_component_value(StringView value)
                 return false;
             --brackets;
         } else if (byte == '\\') {
-            if (++index >= value.bytes().size())
-                return false;
+            // CSS escapes can spell a resource-bearing function such as `url()` while hiding its
+            // name from the conservative raw-text checks above. Quoted strings handle their own
+            // escapes in the branch above; outside a string, fail closed.
+            return false;
         }
     }
     return !quote && !escaped && parentheses == 0 && brackets == 0;
@@ -198,7 +206,7 @@ static bool is_valid_number(StringView text, UserCSSVariable const& variable, do
     return true;
 }
 
-static ErrorOr<String> resolve_value(UserCSSVariable const& variable, Optional<UserCSSVariableOverride const&> override)
+static ErrorOr<String> resolve_value(UserCSSVariable const& variable, Optional<UserCSSVariableOverride const&> override, bool allow_uso_snippets = false)
 {
     auto selected = override.has_value() ? override->value.bytes_as_string_view() : variable.default_value.bytes_as_string_view();
     if (selected.bytes().size() > MAX_VALUE_BYTES)
@@ -219,7 +227,8 @@ static ErrorOr<String> resolve_value(UserCSSVariable const& variable, Optional<U
             return invalid_variables("UserCSS checkbox setting must be 0 or 1"sv);
         resolved = MUST(String::from_utf8(selected));
         break;
-    case UserCSSVariableType::Select: {
+    case UserCSSVariableType::Select:
+    case UserCSSVariableType::Image: {
         if (variable.options.is_empty() || variable.options.size() > MAX_OPTIONS)
             return invalid_variables("UserCSS select options are invalid"sv);
         auto option = find_option(variable.options, selected);
@@ -245,12 +254,15 @@ static ErrorOr<String> resolve_value(UserCSSVariable const& variable, Optional<U
         return invalid_variables("UserCSS variable type is unsupported"sv);
     }
 
-    if (!safe_css_component_value(resolved.bytes_as_string_view()))
+    if (variable.type == UserCSSVariableType::Image) {
+        if (!is_safe_user_css_png_image_component_value(resolved.bytes_as_string_view()))
+            return invalid_variables("UserCSS image option must be one safe PNG data URL"sv);
+    } else if (!(allow_uso_snippets && (variable.type == UserCSSVariableType::Text || variable.type == UserCSSVariableType::Select)) && !safe_css_component_value(resolved.bytes_as_string_view()))
         return invalid_variables("UserCSS value uses unsupported or unsafe CSS component syntax"sv);
     return resolved;
 }
 
-ErrorOr<UserCSSResolvedVariables> resolve_usercss_variable_values(ReadonlySpan<UserCSSVariable> variables, ReadonlySpan<UserCSSVariableOverride> overrides)
+static ErrorOr<UserCSSResolvedVariables> resolve_usercss_variable_values_impl(ReadonlySpan<UserCSSVariable> variables, ReadonlySpan<UserCSSVariableOverride> overrides, bool allow_uso_snippets)
 {
     if (variables.size() > MAX_VARIABLES || overrides.size() > MAX_VARIABLES)
         return invalid_variables("UserCSS variable count exceeds 256"sv);
@@ -285,7 +297,8 @@ ErrorOr<UserCSSResolvedVariables> resolve_usercss_variable_values(ReadonlySpan<U
             return invalid_variables("Duplicate UserCSS variable name"sv);
         if (variable.options.size() > MAX_OPTIONS)
             return invalid_variables("UserCSS variable has too many options"sv);
-        if ((variable.type == UserCSSVariableType::Select) != !variable.options.is_empty())
+        bool is_option_backed = variable.type == UserCSSVariableType::Select || variable.type == UserCSSVariableType::Image;
+        if (is_option_backed != !variable.options.is_empty())
             return invalid_variables("UserCSS select options do not match its variable type"sv);
         bool is_numeric = variable.type == UserCSSVariableType::Number || variable.type == UserCSSVariableType::Range;
         if (!is_numeric && (variable.minimum.has_value() || variable.maximum.has_value() || variable.step.has_value() || variable.unit.has_value()))
@@ -326,21 +339,228 @@ ErrorOr<UserCSSResolvedVariables> resolve_usercss_variable_values(ReadonlySpan<U
     StringBuilder declarations;
     declarations.append(":root {\n"sv);
     for (auto const& variable : variables) {
-        auto value = TRY(resolve_value(variable, find_override(overrides, variable.name)));
-        declarations.append("  --"sv);
-        declarations.append(variable.name);
-        declarations.append(": "sv);
-        declarations.append(value);
-        declarations.append(";\n"sv);
+        auto value = TRY(resolve_value(variable, find_override(overrides, variable.name), allow_uso_snippets));
+        if (!allow_uso_snippets) {
+            declarations.append("  --"sv);
+            declarations.append(variable.name);
+            declarations.append(": "sv);
+            declarations.append(value);
+            declarations.append(";\n"sv);
+            if (declarations.length() > MAX_DECLARATIONS_BYTES)
+                return invalid_variables("Generated UserCSS declarations exceed 256 KiB"sv);
+        }
+        result.variables.append({ variable.name, move(value), variable.type == UserCSSVariableType::Image });
+    }
+    if (!allow_uso_snippets) {
+        declarations.append("}\n"sv);
         if (declarations.length() > MAX_DECLARATIONS_BYTES)
             return invalid_variables("Generated UserCSS declarations exceed 256 KiB"sv);
-        result.variables.append({ variable.name, move(value) });
+        result.css_custom_properties = TRY(declarations.to_string());
     }
-    declarations.append("}\n"sv);
-    if (declarations.length() > MAX_DECLARATIONS_BYTES)
-        return invalid_variables("Generated UserCSS declarations exceed 256 KiB"sv);
-    result.css_custom_properties = TRY(declarations.to_string());
     return result;
+}
+
+ErrorOr<UserCSSResolvedVariables> resolve_usercss_variable_values(ReadonlySpan<UserCSSVariable> variables, ReadonlySpan<UserCSSVariableOverride> overrides)
+{
+    return resolve_usercss_variable_values_impl(variables, overrides, false);
+}
+
+struct UsoExpansionContext {
+    ReadonlySpan<UserCSSVariable const> variables;
+    ReadonlySpan<UserCSSResolvedVariable const> resolved_values;
+    Vector<Optional<String>> expanded_values;
+    Vector<size_t> active_variables;
+    size_t cached_expansion_bytes { 0 };
+    size_t placeholder_work { 0 };
+
+    Optional<size_t> find_variable(StringView name) const
+    {
+        for (size_t index = 0; index < variables.size(); ++index) {
+            if (variables[index].name == name)
+                return index;
+        }
+        return {};
+    }
+
+    ErrorOr<String> expand_variable(size_t index)
+    {
+        // The pinned USO preprocessor recursively expands select/dropdown snippets. Other types
+        // are values, even when their literal text happens to contain placeholder syntax.
+        if (variables[index].type != UserCSSVariableType::Select)
+            return resolved_values[index].value;
+        if (expanded_values[index].has_value())
+            return *expanded_values[index];
+        if (active_variables.contains([&](size_t active_index) { return active_index == index; }))
+            return String {};
+
+        active_variables.append(index);
+        auto expanded = expand(resolved_values[index].value.bytes_as_string_view(), MAX_USO_EXPANDED_CACHE_BYTES);
+        active_variables.take_last();
+        if (expanded.is_error())
+            return expanded.release_error();
+        if (expanded.value().bytes().size() > MAX_USO_EXPANDED_CACHE_BYTES - min(cached_expansion_bytes, MAX_USO_EXPANDED_CACHE_BYTES))
+            return invalid_variables("USO expanded variable cache exceeds 8 MiB"sv);
+        cached_expansion_bytes += expanded.value().bytes().size();
+        expanded_values[index] = expanded.value();
+        return expanded.release_value();
+    }
+
+    static bool is_hex_digit(u8 byte)
+    {
+        return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F');
+    }
+
+    static u8 hex_value(u8 byte)
+    {
+        if (byte >= '0' && byte <= '9')
+            return byte - '0';
+        return to_ascii_lowercase(byte) - 'a' + 10;
+    }
+
+    static bool is_token_name_byte(u8 byte)
+    {
+        return is_ascii_alphanumeric(byte) || byte == '_' || byte == '-';
+    }
+
+    ErrorOr<String> expand(StringView input, size_t output_limit = MAX_USO_OUTPUT_BYTES)
+    {
+        StringBuilder output;
+        auto output_limit_error = [&] {
+            return invalid_variables(output_limit == MAX_USO_OUTPUT_BYTES ? "USO output exceeds 2 MiB"sv : "USO expanded variable exceeds 8 MiB"sv);
+        };
+        size_t cursor = 0;
+        while (cursor < input.length()) {
+            auto token_start = input.find("/*[["sv, cursor);
+            if (!token_start.has_value()) {
+                auto tail = input.substring_view(cursor);
+                if (tail.bytes().size() > output_limit - min(output.length(), output_limit))
+                    return output_limit_error();
+                output.append(tail);
+                break;
+            }
+
+            auto prefix = input.substring_view(cursor, *token_start - cursor);
+            if (prefix.bytes().size() > output_limit - min(output.length(), output_limit))
+                return output_limit_error();
+            output.append(prefix);
+            auto name_start = *token_start + 4;
+            if (++placeholder_work > MAX_USO_PLACEHOLDER_WORK)
+                return invalid_variables("USO placeholder work exceeds 65,536 tokens"sv);
+
+            auto name_end = name_start;
+            while (name_end < input.length() && name_end - name_start < MAX_NAME_BYTES && is_token_name_byte(static_cast<u8>(input[name_end])))
+                ++name_end;
+            bool has_valid_name = name_end > name_start
+                && name_end - name_start <= MAX_NAME_BYTES
+                && input.substring_view(name_end).starts_with("]]*/"sv);
+            if (!has_valid_name) {
+                auto literal_open = input.substring_view(*token_start, 4);
+                if (literal_open.bytes().size() > output_limit - min(output.length(), output_limit))
+                    return output_limit_error();
+                output.append(literal_open);
+                cursor = name_start;
+                continue;
+            }
+
+            auto name = input.substring_view(name_start, name_end - name_start);
+            auto token_end = name_end;
+            auto complete_token = input.substring_view(*token_start, token_end + 4 - *token_start);
+
+            Optional<size_t> variable_index;
+            bool rgb_fallback = false;
+            variable_index = find_variable(name);
+            if (!variable_index.has_value() && name.ends_with("-rgb"sv)) {
+                auto base_name = name.substring_view(0, name.length() - 4);
+                auto base_index = find_variable(base_name);
+                if (base_index.has_value() && variables[*base_index].type == UserCSSVariableType::Color) {
+                    variable_index = base_index;
+                    rgb_fallback = true;
+                }
+            }
+
+            if (!variable_index.has_value()) {
+                if (complete_token.bytes().size() > output_limit - min(output.length(), output_limit))
+                    return output_limit_error();
+                output.append(complete_token);
+                cursor = token_end + 4;
+                continue;
+            }
+
+            auto suffix_start = token_end + 4;
+            bool has_alpha_suffix = suffix_start + 2 <= input.length()
+                && is_hex_digit(static_cast<u8>(input[suffix_start]))
+                && is_hex_digit(static_cast<u8>(input[suffix_start + 1]))
+                && (suffix_start + 2 == input.length() || (!is_ascii_alphanumeric(input[suffix_start + 2]) && input[suffix_start + 2] != '_'));
+            if (rgb_fallback && has_alpha_suffix)
+                return invalid_variables("USO color-rgb fallback cannot be combined with an alpha suffix"sv);
+
+            String replacement;
+            if (rgb_fallback) {
+                auto color_value = TRY(expand_variable(*variable_index));
+                auto color = Gfx::Color::from_string(color_value.bytes_as_string_view());
+                if (!color.has_value())
+                    return invalid_variables("USO color-rgb fallback requires a supported color"sv);
+                replacement = MUST(String::formatted("{}, {}, {}", color->red(), color->green(), color->blue()));
+            } else if (has_alpha_suffix && variables[*variable_index].type == UserCSSVariableType::Color) {
+                auto color_value = TRY(expand_variable(*variable_index));
+                auto color = Gfx::Color::from_string(color_value.bytes_as_string_view());
+                if (!color.has_value())
+                    return invalid_variables("USO alpha suffix requires a supported color"sv);
+                StringBuilder color_with_alpha;
+                color_with_alpha.append(color->to_string_without_alpha());
+                color_with_alpha.append(input.substring_view(suffix_start, 2));
+                replacement = TRY(color_with_alpha.to_string());
+                suffix_start += 2;
+            } else {
+                replacement = TRY(expand_variable(*variable_index));
+                if (has_alpha_suffix && variables[*variable_index].type != UserCSSVariableType::Color)
+                    suffix_start += 2;
+            }
+
+            if (replacement.bytes().size() > output_limit - min(output.length(), output_limit))
+                return output_limit_error();
+            output.append(replacement);
+            cursor = suffix_start;
+        }
+        return output.to_string();
+    }
+};
+
+ErrorOr<String> preprocess_usercss_uso(StringView original_source, ReadonlySpan<UserCSSVariableOverride> overrides)
+{
+    if (original_source.bytes().size() > MAX_USO_SOURCE_BYTES)
+        return invalid_variables("USO source exceeds 2 MiB"sv);
+
+    auto parsed = parse_usercss_metadata(original_source);
+    if (!parsed.is_valid() || !parsed.metadata.has_value() || parsed.metadata->preprocessor != UserCSSPreprocessor::Uso)
+        return invalid_variables("USO preprocessing requires valid metadata with @preprocessor uso"sv);
+
+    auto resolved = TRY(resolve_usercss_variable_values_impl(parsed.metadata->variables, overrides, true));
+    auto const& metadata_range = parsed.metadata->metadata_comment_range;
+    StringBuilder source_body;
+    source_body.append(original_source.substring_view(0, metadata_range.start));
+    source_body.append(original_source.substring_view(metadata_range.end));
+    auto body = TRY(source_body.to_string());
+
+    UsoExpansionContext context {
+        .variables = parsed.metadata->variables,
+        .resolved_values = resolved.variables,
+        .expanded_values = {},
+        .active_variables = {},
+        .cached_expansion_bytes = 0,
+        .placeholder_work = 0,
+    };
+    context.expanded_values.resize(parsed.metadata->variables.size());
+    auto cooked_css = TRY(context.expand(body.bytes_as_string_view()));
+    if (cooked_css.bytes().size() > MAX_USO_OUTPUT_BYTES)
+        return invalid_variables("USO output exceeds 2 MiB"sv);
+
+    if (check_user_css_resource_policy(cooked_css.bytes_as_string_view()).is_error())
+        return invalid_variables("USO output violates the final CSS resource policy"sv);
+    auto sections = UserCSSSectionSet::parse(cooked_css);
+    if (sections.is_error() || !sections.value().is_valid())
+        return invalid_variables("USO output has invalid document sections"sv);
+    return cooked_css;
 }
 
 }

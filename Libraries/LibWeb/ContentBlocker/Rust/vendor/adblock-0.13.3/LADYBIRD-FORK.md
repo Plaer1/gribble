@@ -1,0 +1,64 @@
+# Ladybird adblock 0.13.3 fork
+
+This directory is an exact source copy of the `adblock` 0.13.3 crate resolved by
+Ladybird's existing Cargo.lock before this fork was added. The registry archive
+checksum in that lockfile is
+`f44b96a666a23c12acad7c688bfe8638a7094e7eabe765b09a6864ab991c676d`.
+The source was copied from Cargo's local registry cache; no `.clanker` files or
+reference checkout are runtime inputs.
+
+The upstream crate is licensed under MPL-2.0; its `LICENSE` and source notices
+are retained. This fork adds separate `$specifichide` and `$elemhide` cosmetic
+exception handling to the network matcher and cosmetic result. Ladybird should
+The Ladybird Rust blocker now uses this directory as a path dependency. Flatpak
+Cargo sources were regenerated so the vendored fork is supplied by the repository
+source tree rather than a second registry archive.
+
+This patch only provides the matching result bits and independent cosmetic
+resource suppression. It does not establish full uBlock Origin compatibility.
+
+## Implemented behavior
+
+- `$generichide` / `$ghide` match the generic-hide exception list.
+- `$specifichide` / `$shide` match a separate specific-hide exception list.
+- `$elemhide` / `$ehide` are stored in both lists; a matching rule suppresses
+  both classes of cosmetic filtering. The same filter identity is retained in
+  both lists so `$badfilter` cancels both copies.
+- All three modifiers reject negation and values, and remain exception-only;
+  method restrictions are rejected. Network-rule matches use the engine's
+  existing document `Request` matching (including domain options and anchors).
+- `UrlSpecificResources.generichide` continues to gate dynamic generic class/id
+  lookup at the caller. `specifichide` suppresses hostname-specific selectors
+  and procedural actions while leaving generic selectors and scriptlet
+  resources alone.
+- The content-blocking-syntax converter explicitly rejects cosmetic-hide
+  exception modifiers it cannot represent.
+
+## Verification
+
+The focused `tests/cosmetic_hide_exceptions.rs` integration target passed 9/9
+with the `content-blocking` feature. It checks unanchored, trailing-slash,
+scheme-qualified and hostname-anchored exception forms, confirms hide exceptions
+do not allow an ordinary network request, and exercises document-source domain
+and party options. Since this API sets document URL and source URL to the same
+URL, it validates first-party top-document matching only; it does not model a
+child-frame ancestry or cross-site top-level source. Method-qualified hide
+modifiers and unanchored host/path near-misses are also covered. Command used an isolated copy
+of this source under `.clanker/artifacts/ladybird-mozart/adblock-0133-fork-test-src-2`
+and target directory `.clanker/artifacts/ladybird-mozart/adblock-0133-fork-target`,
+`CARGO_BUILD_JOBS=2`, `RUSTUP_TOOLCHAIN=stable`, and `--offline`. Cargo requires
+the isolated copy because the in-repository path is nested under Ladybird's
+workspace; no app workspace/Cargo manifests were changed. Rustfmt used the
+configured 1.98.0 formatter with `--config skip_children=true` because the
+published crate omits its upstream `tests/unit` files.
+
+Tests cover independent generic/specific behavior, `$elemhide` and aliases,
+`$badfilter` expansion, procedural-action suppression, scriptlet preservation,
+and rejection of negated/valued/non-exception forms. They do not cover full production C++/FFI
+integration, every uBO exception interaction, cross-list matching precedence,
+or scriptlet suppression semantics. Rust integration now gates the separate
+Ladybird-local `matches-media` procedural data on `specifichide`; the pinned
+engine fork separately gates its own procedural actions. Scriptlets remain
+independent of both hide flags. The Rust FFI/C++ page-resource result currently
+exposes `generichide`; C++ tests cover local procedural suppression, but the
+full linked native/browser suite has not yet been rerun for this integration.

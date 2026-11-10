@@ -39,6 +39,8 @@ public:
     Function<void()> on_open_all_site_settings;
     Function<void()> on_report_broken_site;
     Function<void()> on_open_filter_lists;
+    Function<void()> on_pick_element;
+    Function<void()> on_zap_element;
 
 private:
     void update_autoplay();
@@ -63,6 +65,8 @@ private:
     QLabel* m_blocked_count { nullptr };
     QLabel* m_blocked_page_count { nullptr };
     QVBoxLayout* m_blocked_list { nullptr };
+    QPushButton* m_block_element_link { nullptr };
+    QPushButton* m_zap_element_link { nullptr };
 };
 
 }

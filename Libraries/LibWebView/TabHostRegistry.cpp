@@ -46,7 +46,7 @@ void TabHostRegistry::release_stale_host(SessionTabId id)
         if (it == m_hosts.end())
             return;
         auto const* record = m_model.tab(id);
-        is_stale = !record || record->generation != it->value.generation || record->lifecycle != TabLifecycle::Live;
+        is_stale = !record || record->generation != it->value.generation || (record->lifecycle != TabLifecycle::Live && record->lifecycle != TabLifecycle::Hibernating);
     }
     if (!is_stale)
         return;
@@ -60,6 +60,8 @@ ErrorOr<TabHostBeginLoadResult> TabHostRegistry::begin_load(SessionTabId id)
     release_stale_host(id);
     if (auto host_it = m_hosts.find(id); host_it != m_hosts.end()) {
         auto const* record = m_model.tab(id);
+        if (record && record->lifecycle == TabLifecycle::Hibernating)
+            return Error::from_string_literal("Tab host is being hibernated");
         if (record && host_it->value.window_id != record->window_id)
             return Error::from_string_literal("Live host must be explicitly rebound after a window move");
         return TabHostBeginLoadResult { .outcome = TabHostBeginLoadResult::Outcome::ExistingHost };
@@ -144,6 +146,29 @@ ErrorOr<void> TabHostRegistry::fail(TabHostActivationTicket const& ticket)
     return m_model.update_lifecycle(ticket.tab_id, TabLifecycle::Failed, ticket.generation, ticket.generation);
 }
 
+ErrorOr<void> TabHostRegistry::rollback_hibernated_load(Badge<HibernationCoordinator>, TabHostActivationTicket const& ticket, u64 hibernated_generation)
+{
+    if (m_is_destroying)
+        return Error::from_string_literal("Tab host registry is being destroyed");
+    if (!is_current_pending(ticket) || m_hosts.contains(ticket.tab_id) || hibernated_generation == NumericLimits<u64>::max() || ticket.generation != hibernated_generation + 1)
+        return Error::from_string_literal("Cannot roll back a stale or hosted hibernated-tab activation");
+    auto const* record = m_model.tab(ticket.tab_id);
+    if (!record || record->window_id != ticket.window_id || record->generation != ticket.generation || record->lifecycle != TabLifecycle::Loading)
+        return Error::from_string_literal("Hibernated-tab activation no longer matches its Loading record");
+
+    // Remove the exact reservation before the synchronous model observer runs. The special model primitive is
+    // inaccessible to ordinary callers and restores only this unpublished Loading generation.
+    m_pending_loads.remove(ticket.tab_id);
+    auto rollback = m_model.rollback_hibernated_load({}, ticket.tab_id, ticket.generation, hibernated_generation);
+    if (rollback.is_error()) {
+        record = m_model.tab(ticket.tab_id);
+        if (record && record->window_id == ticket.window_id && record->generation == ticket.generation && record->lifecycle == TabLifecycle::Loading && !m_pending_loads.contains(ticket.tab_id))
+            m_pending_loads.set(ticket.tab_id, ticket);
+        return rollback.release_error();
+    }
+    return {};
+}
+
 ErrorOr<void> TabHostRegistry::rebind_to_current_window(SessionTabId id, u64 expected_generation)
 {
     if (m_is_destroying)
@@ -153,6 +178,56 @@ ErrorOr<void> TabHostRegistry::rebind_to_current_window(SessionTabId id, u64 exp
     if (host_it == m_hosts.end() || !record || record->generation != expected_generation || record->lifecycle != TabLifecycle::Live || host_it->value.generation != expected_generation)
         return Error::from_string_literal("Cannot rebind a missing or stale live host");
     host_it->value.window_id = record->window_id;
+    return {};
+}
+
+ErrorOr<void> TabHostRegistry::begin_hibernate(SessionTabId id, u64 expected_generation)
+{
+    if (m_is_destroying)
+        return Error::from_string_literal("Tab host registry is being destroyed");
+    if (m_pending_loads.contains(id))
+        return Error::from_string_literal("Cannot hibernate a tab while its host is loading");
+    auto host_it = m_hosts.find(id);
+    auto const* record = m_model.tab(id);
+    if (!record || host_it == m_hosts.end())
+        return Error::from_string_literal("Cannot hibernate a tab without a live host");
+    if (record->lifecycle != TabLifecycle::Live || record->generation != expected_generation || host_it->value.generation != expected_generation || host_it->value.window_id != record->window_id)
+        return Error::from_string_literal("Cannot hibernate a stale or non-live tab host");
+    return m_model.update_lifecycle(id, TabLifecycle::Hibernating, expected_generation, expected_generation);
+}
+
+ErrorOr<void> TabHostRegistry::abort_hibernate(SessionTabId id, u64 expected_generation)
+{
+    if (m_is_destroying)
+        return Error::from_string_literal("Tab host registry is being destroyed");
+    auto const* record = m_model.tab(id);
+    if (!record || record->lifecycle != TabLifecycle::Hibernating || record->generation != expected_generation || !m_hosts.contains(id))
+        return Error::from_string_literal("No matching hibernation is in progress");
+    return m_model.update_lifecycle(id, TabLifecycle::Live, expected_generation, expected_generation);
+}
+
+ErrorOr<void> TabHostRegistry::commit_hibernate(SessionTabId id, u64 expected_generation)
+{
+    if (m_is_destroying)
+        return Error::from_string_literal("Tab host registry is being destroyed");
+    if (expected_generation == NumericLimits<u64>::max())
+        return Error::from_string_literal("Cannot hibernate after generation counter exhaustion");
+    {
+        auto const* record = m_model.tab(id);
+        auto host_it = m_hosts.find(id);
+        if (!record || record->lifecycle != TabLifecycle::Hibernating || record->generation != expected_generation || host_it == m_hosts.end() || host_it->value.generation != expected_generation)
+            return Error::from_string_literal("No matching hibernation is in progress");
+    }
+
+    // Remove the slot before publishing Hibernated so synchronous observers see a consistent registry, then release
+    // the host only after the model accepted the transition. Host destruction may reenter; the slot is already gone.
+    auto entry = m_hosts.take(id).release_value();
+    auto transition = m_model.update_lifecycle(id, TabLifecycle::Hibernated, expected_generation, expected_generation + 1);
+    if (transition.is_error()) {
+        m_hosts.set(id, move(entry));
+        return transition.release_error();
+    }
+    auto released_host = move(entry.host);
     return {};
 }
 
@@ -230,13 +305,23 @@ ErrorOr<void> TabHostRegistry::reconcile(TabModelDelta const& delta)
         }
     }
     for (auto id : moved_ids) {
-        // Pending work belongs to its original window and cannot complete after a move. Keep a live host owned
-        // until the frontend reparents it and explicitly calls rebind_to_current_window().
-        m_pending_loads.remove(id);
+        // Reparenting/reordering inside one window does not invalidate a pending load: its ticket
+        // is bound to the stable tab ID, window ID and generation, none of which changed. A real
+        // window transfer still cancels the request. Keep live hosts owned until the frontend
+        // reparents them and explicitly calls rebind_to_current_window().
         auto const* record = m_model.tab(id);
+        auto pending = m_pending_loads.find(id);
+        if (pending == m_pending_loads.end())
+            continue;
+
+        auto const& ticket = pending->value;
+        if (record && owns_ticket(ticket) && record->window_id == ticket.window_id && record->generation == ticket.generation && record->lifecycle == TabLifecycle::Loading)
+            continue;
+
+        if (record && record->lifecycle == TabLifecycle::Loading && record->generation == NumericLimits<u64>::max())
+            return Error::from_string_literal("Cannot cancel moved load after generation counter exhaustion");
+        m_pending_loads.remove(id);
         if (record && record->lifecycle == TabLifecycle::Loading) {
-            if (record->generation == NumericLimits<u64>::max())
-                return Error::from_string_literal("Cannot cancel moved load after generation counter exhaustion");
             auto generation = record->generation;
             TRY(m_model.update_lifecycle(id, TabLifecycle::Dormant, generation, generation + 1));
         }

@@ -230,6 +230,21 @@ Utf16String HTMLTextAreaElement::api_value() const
     return m_api_value.ensure([&] { return Infra::normalize_newlines(m_raw_value); });
 }
 
+size_t HTMLTextAreaElement::api_value_length_without_allocation() const
+{
+    if (m_api_value.has_value())
+        return m_api_value->length_in_code_units();
+    auto view = m_raw_value.utf16_view();
+    auto length = view.length_in_code_units();
+    for (size_t index = 0; index < view.length_in_code_units(); ++index) {
+        if (view.code_unit_at(index) == '\r' && index + 1 < view.length_in_code_units() && view.code_unit_at(index + 1) == '\n') {
+            --length;
+            ++index;
+        }
+    }
+    return length;
+}
+
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-relevant-value
 WebIDL::ExceptionOr<void> HTMLTextAreaElement::set_relevant_value(Utf16View value)
 {

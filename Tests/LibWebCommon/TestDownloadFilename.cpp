@@ -1,0 +1,99 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/StringBuilder.h>
+#include <LibHTTP/HeaderList.h>
+#include <LibTest/TestCase.h>
+#include <LibURL/Parser.h>
+#include <LibWebCommon/Loader/DownloadFilename.h>
+
+static URL::URL parse_url(StringView input)
+{
+    auto url = URL::Parser::basic_parse(input);
+    VERIFY(url.has_value());
+    return url.release_value();
+}
+
+static NonnullRefPtr<HTTP::HeaderList> headers(StringView value)
+{
+    return HTTP::HeaderList::create({ { "Content-Disposition"sv, value } });
+}
+
+TEST_CASE(content_disposition_attachment_and_inline)
+{
+    auto attachment = Web::HTML::parse_content_disposition(*headers("attachment; filename=report.txt"sv));
+    EXPECT(attachment.is_attachment);
+    EXPECT_EQ(attachment.filename, Optional<ByteString> { ByteString::copy("report.txt"sv.bytes()) });
+
+    auto inline_disposition = Web::HTML::parse_content_disposition(*headers("inline; filename=page.html"sv));
+    EXPECT(!inline_disposition.is_attachment);
+    EXPECT_EQ(inline_disposition.filename, Optional<ByteString> { ByteString::copy("page.html"sv.bytes()) });
+}
+
+TEST_CASE(content_disposition_quoted_semicolons_and_escapes)
+{
+    auto disposition = Web::HTML::parse_content_disposition(*headers("attachment; filename=\"a; b\\\"c.txt\""sv));
+    EXPECT(disposition.is_attachment);
+    EXPECT_EQ(disposition.filename, Optional<ByteString> { ByteString::copy("a; b\"c.txt"sv.bytes()) });
+}
+
+TEST_CASE(content_disposition_extended_filename_takes_precedence)
+{
+    auto disposition = Web::HTML::parse_content_disposition(*headers("attachment; filename=plain.txt; filename*=UTF-8''caf%C3%A9.txt"sv));
+    EXPECT_EQ(disposition.filename, Optional<ByteString> { ByteString::copy("caf\xc3\xa9.txt"sv.bytes()) });
+}
+
+TEST_CASE(suggested_filename_uses_url_basename_without_disposition)
+{
+    auto url = parse_url("https://example.test/files/report.pdf?download=1"sv);
+    auto filename = Web::HTML::suggested_download_filename(url, *HTTP::HeaderList::create(), {}, {});
+    EXPECT_EQ(filename, "report.pdf"sv);
+}
+
+TEST_CASE(suggested_filename_respects_interface_origin_and_attachment)
+{
+    auto response_url = parse_url("https://downloads.test/server-name.bin"sv);
+    auto same_origin = response_url.origin();
+    auto inline_headers = headers("inline; filename=server.html"sv);
+
+    auto proposed = ByteString::copy("client.txt"sv.bytes());
+    auto same_origin_name = Web::HTML::suggested_download_filename(response_url, *headers("inline"sv), proposed, Optional<URL::Origin> { same_origin });
+    EXPECT_EQ(same_origin_name, "client.txt"sv);
+
+    auto other_origin = parse_url("https://caller.test/"sv).origin();
+    auto cross_origin_inline = Web::HTML::suggested_download_filename(response_url, *inline_headers, proposed, Optional<URL::Origin> { other_origin });
+    EXPECT_EQ(cross_origin_inline, "server-name.bin"sv);
+
+    auto attachment = headers("attachment"sv);
+    auto cross_origin_attachment = Web::HTML::suggested_download_filename(response_url, *attachment, proposed, Optional<URL::Origin> { other_origin });
+    EXPECT_EQ(cross_origin_attachment, "client.txt"sv);
+}
+
+TEST_CASE(suggested_filename_sanitizes_path_separators_and_nul)
+{
+    auto filename = Web::sanitize_suggested_download_filename(ByteString::copy("folder/file\\name.txt"sv.bytes()));
+    EXPECT_EQ(filename, "file_name.txt"sv);
+
+    StringBuilder builder;
+    builder.append("bad"sv);
+    builder.append('\0');
+    builder.append("name.txt"sv);
+    auto with_nul = Web::sanitize_suggested_download_filename(builder.to_byte_string());
+    EXPECT_EQ(with_nul, "bad_name.txt"sv);
+}
+
+TEST_CASE(suggested_filename_truncates_utf8_at_255_bytes_and_preserves_extension)
+{
+    StringBuilder builder;
+    for (size_t i = 0; i < 130; ++i)
+        builder.append("é"sv);
+    builder.append(".txt"sv);
+    auto input = MUST(builder.to_string()).to_byte_string();
+    auto output = Web::sanitize_suggested_download_filename(move(input));
+    EXPECT(output.length() <= Web::maximum_filename_byte_length);
+    EXPECT(output.ends_with(".txt"sv));
+    EXPECT(!String::from_utf8(output.bytes()).is_error());
+}

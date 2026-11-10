@@ -12034,23 +12034,38 @@ fn reaction_batches_close_over_unstyled_ancestors_and_the_gaps_between_reactions
     engine.retained.held_style_records.remove(&outer);
     engine.retained.held_style_records.remove(&inner);
     let batch = [reaction(leaf, FfiStyleDeltaGap::Materialize)];
+    let unmarked_closure = closure(&engine, &batch, None);
     assert_eq!(
-        closure(&engine, &batch, None),
+        unmarked_closure,
         InheritanceClosure {
             unstyled_ancestors: vec![inner, outer],
             ..Default::default()
         }
     );
+    // These nodes have no published style facts. If a disconnect cancels their deferred initial
+    // facts but is not marked beside the transaction, closing this batch asks for unavailable
+    // answers. MissingFacts remains an error; the safe path is to defer the dependent reaction.
+    assert!(
+        engine
+            .complete_published_match_answers_for_closure(&unmarked_closure.unstyled_ancestors)
+            .is_err()
+    );
 
     // Draining the transaction that flew, a reaction inheriting from an element without style that arrived beside it
     // is the next transaction's, and an element that arrived beside it stops the gap.
     let beside = HashSet::from_iter([outer]);
+    let marked_closure = closure(&engine, &batch, Some(&beside));
     assert_eq!(
-        closure(&engine, &batch, Some(&beside)),
+        marked_closure,
         InheritanceClosure {
             left_to_next_transaction: HashSet::from_iter([leaf]),
             ..Default::default()
         }
+    );
+    assert!(
+        engine
+            .complete_published_match_answers_for_closure(&marked_closure.unstyled_ancestors)
+            .is_ok()
     );
     engine.retained.held_style_records.insert(outer, 1);
     engine.retained.held_style_records.insert(inner, 1);
@@ -12080,6 +12095,146 @@ fn reaction_batches_close_over_unstyled_ancestors_and_the_gaps_between_reactions
             left_to_next_transaction: HashSet::from_iter([leaf]),
             ..Default::default()
         }
+    );
+}
+
+#[test]
+fn staged_arrival_without_facts_is_missing_and_rearrival_coalescing_stays_connected() {
+    use super::bridge::InheritanceClosure;
+
+    let mut engine = StyleEngine::new();
+    let mut raw = [0_u32; 3];
+    engine.allocate_style_nodes(&mut raw);
+    let [root, arriving, leaf] = raw.map(|raw| StyleNodeID::from_raw(raw).unwrap());
+    engine.tree.set_parent(arriving, Some(root));
+    engine.tree.set_parent(leaf, Some(arriving));
+    engine.retained.held_style_records.insert(root, 1);
+    engine.retained.held_style_records.insert(leaf, 2);
+
+    // This is the Rust-side shape of an arrival whose C++ initial-feature publication is still
+    // deferred: the tree identity is live, but there is deliberately no primary facts row.
+    let arrived = relations(Some(root.raw()), None, None);
+    engine.record_tree_delta(arriving, None, Some(arrived));
+    assert!(engine.tree.is_live(arriving));
+    assert!(engine.facts.primary().row_of(arriving).is_none());
+    let reaction = PublishedStyleDeltaRecord {
+        style_node: leaf.raw(),
+        match_answer: 0,
+        old_style_record: 0,
+        new_style_record: 0,
+        damage: FfiStyleDeltaDamage::None,
+        reaction: 0,
+        inherited_style_groups: 0,
+        pseudo_kind: u8::MAX,
+        gap: FfiStyleDeltaGap::Materialize,
+        uses_substitution: false,
+        record_reads: 0,
+        explicitly_inherited_groups: 0,
+        record_damage: 0,
+        owes_an_animation_plan: false,
+        owes_a_transition_step: false,
+        composed_by_the_host: false,
+    };
+    let closure = engine.close_over_inheritance(&[reaction], None);
+    assert_eq!(
+        closure,
+        InheritanceClosure {
+            unstyled_ancestors: vec![arriving],
+            ..Default::default()
+        }
+    );
+    assert!(
+        engine
+            .complete_published_match_answers_for_closure(&closure.unstyled_ancestors)
+            .is_err()
+    );
+
+    // The C++ arrival path marks a node that connects beside a flown transaction before recording
+    // its rowless tree arrival. The dependent reaction must wait for the next transaction instead
+    // of asking this transaction for initial features that have not been published yet.
+    let beside = HashSet::from_iter([arriving]);
+    let deferred_closure = engine.close_over_inheritance(&[reaction], Some(&beside));
+    assert_eq!(
+        deferred_closure,
+        InheritanceClosure {
+            left_to_next_transaction: HashSet::from_iter([leaf]),
+            ..Default::default()
+        }
+    );
+    assert!(
+        engine
+            .complete_published_match_answers_for_closure(&deferred_closure.unstyled_ancestors)
+            .is_ok()
+    );
+
+    // A departure followed by a re-arrival of the same not-yet-settled identity must preserve
+    // the transaction's original before side and final connected after side.
+    engine.record_tree_delta(arriving, Some(arrived), None);
+    engine.record_tree_delta(arriving, None, Some(arrived));
+    let rows: Vec<_> = engine.host.tree_staging.rows().collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, arriving);
+    assert!(rows[0].1.is_none());
+    assert!(rows[0].2.is_some());
+    assert!(engine.facts.primary().row_of(arriving).is_none());
+}
+
+#[test]
+fn a_rowless_departing_slot_defers_the_reactions_of_its_assigned_nodes() {
+    use super::bridge::InheritanceClosure;
+
+    let mut engine = StyleEngine::new();
+    let mut raw = [0_u32; 3];
+    engine.allocate_style_nodes(&mut raw);
+    let [host, slot, assigned] = raw.map(|raw| StyleNodeID::from_raw(raw).unwrap());
+    engine.tree.set_parent(slot, Some(host));
+    engine.tree.set_parent(assigned, Some(host));
+    engine.retained.tree.set_assigned_slot(assigned, Some(slot));
+    engine.retained.tree.set_assigned_nodes(slot, &[assigned]);
+    engine.retained.held_style_records.insert(host, 1);
+
+    let reaction = PublishedStyleDeltaRecord {
+        style_node: assigned.raw(),
+        match_answer: 0,
+        old_style_record: 0,
+        new_style_record: 0,
+        damage: FfiStyleDeltaDamage::None,
+        reaction: 0,
+        inherited_style_groups: 0,
+        pseudo_kind: u8::MAX,
+        gap: FfiStyleDeltaGap::Materialize,
+        uses_substitution: false,
+        record_reads: 0,
+        explicitly_inherited_groups: 0,
+        record_damage: 0,
+        owes_an_animation_plan: false,
+        owes_a_transition_step: false,
+        composed_by_the_host: false,
+    };
+    let unmarked = engine.close_over_inheritance(&[reaction], None);
+    assert_eq!(unmarked.unstyled_ancestors, vec![slot]);
+    assert!(
+        engine
+            .complete_published_match_answers_for_closure(&unmarked.unstyled_ancestors)
+            .is_err()
+    );
+
+    // The C++ disconnect path marks the slot before publishing assigned-node relinks can flush
+    // the flown drain. The dependent reaction then waits for the next transaction instead of
+    // requesting a match answer for the slot's cancelled deferred initial facts.
+    let beside = HashSet::from_iter([slot]);
+    let marked = engine.close_over_inheritance(&[reaction], Some(&beside));
+    assert_eq!(
+        marked,
+        InheritanceClosure {
+            left_to_next_transaction: HashSet::from_iter([assigned]),
+            ..Default::default()
+        }
+    );
+    assert!(
+        engine
+            .complete_published_match_answers_for_closure(&marked.unstyled_ancestors)
+            .is_ok()
     );
 }
 

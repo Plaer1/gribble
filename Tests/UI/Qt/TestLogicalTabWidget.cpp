@@ -71,6 +71,8 @@ TEST_CASE(live_host_attach_selection_detach_and_validation)
     QWidget toolbar_one;
     QWidget page_two;
     QWidget toolbar_two;
+    EXPECT(widget.preflight_live_host_attachment(9, page_two, toolbar_two).is_error());
+    EXPECT(widget.preflight_live_host_attachment(1, page_one, page_one).is_error());
     EXPECT(widget.attach_live_host(9, page_two, toolbar_two).is_error());
     EXPECT(widget.attach_live_host(1, page_one, page_one).is_error());
     MUST(widget.attach_live_host(1, page_one, toolbar_one));
@@ -161,11 +163,33 @@ TEST_CASE(attachment_rejects_ancestor_and_widgets_managed_by_other_stacks)
     QWidget shared_page;
     QWidget shared_toolbar;
     MUST(first.attach_live_host(1, shared_page, shared_toolbar));
+    EXPECT(second.preflight_live_host_attachment(1, shared_page, shared_toolbar).is_error());
     EXPECT(second.attach_live_host(1, shared_page, shared_toolbar).is_error());
     EXPECT_EQ(first.live_host_count(), 1u);
     EXPECT_EQ(second.live_host_count(), 0u);
     EXPECT(first.detach_live_host(1).has_value());
     MUST(second.attach_live_host(1, shared_page, shared_toolbar));
+}
+
+TEST_CASE(detached_live_host_preflight_allows_same_widgets_after_model_window_move)
+{
+    TabModel model;
+    MUST(model.insert_tab({ .id = 1, .window_id = 1, .url = logical_tab_url() }));
+    Ladybird::LogicalTabWidget source(model, 1);
+    Ladybird::LogicalTabWidget target(model, 2);
+    QWidget page;
+    QWidget toolbar;
+    MUST(source.attach_live_host(1, page, toolbar));
+
+    auto detached = source.detach_live_host(1);
+    ASSERT(detached.has_value());
+    MUST(model.move_items({ ModelItemId::tab(1) }, 2, {}, 0));
+    MUST(target.preflight_live_host_attachment(1, page, toolbar));
+    MUST(target.attach_live_host(1, page, toolbar));
+    EXPECT_EQ(source.live_host_count(), 0u);
+    EXPECT_EQ(target.live_host_count(), 1u);
+    EXPECT_EQ(target.page_for_id(1), &page);
+    EXPECT_EQ(target.toolbar_for_id(1), &toolbar);
 }
 
 TEST_CASE(toolbar_stack_uses_attached_toolbar_size_hint)

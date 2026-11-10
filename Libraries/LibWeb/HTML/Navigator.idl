@@ -79,3 +79,4 @@ Navigator includes NavigatorAutomationInformation;
 Navigator includes NavigatorStorage;
 Navigator includes NavigatorLocks;
 Navigator includes NavigatorDeviceMemory;
+Navigator includes NavigatorUA;

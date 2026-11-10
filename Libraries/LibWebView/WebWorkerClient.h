@@ -33,11 +33,11 @@ class WEBVIEW_API WebWorkerClient final
     C_OBJECT_ABSTRACT(WebWorkerClient);
 
 public:
-    WebWorkerClient(NonnullOwnPtr<IPC::Transport>, IsPrivate, Web::HTML::WorkerAgentId agent_id);
+    WebWorkerClient(NonnullOwnPtr<IPC::Transport>, NonnullRefPtr<BrowsingSession>, Web::HTML::WorkerAgentId agent_id);
     ~WebWorkerClient();
 
-    RefPtr<BrowsingSession> session() const { return m_session.strong_ref(); }
-    IsPrivate is_private() const { return m_is_private; }
+    RefPtr<BrowsingSession> session() const { return m_session; }
+    IsPrivate is_private() const { return m_session->is_private(); }
     RequestServerSiteBindings& request_server_site_bindings() { return m_request_server_site_bindings; }
     void remove_blob_url_entries();
 
@@ -50,7 +50,7 @@ public:
 
     virtual void did_close_worker() override;
     virtual void did_finish_loading_worker_script(bool worker_is_secure_context) override;
-    virtual void did_set_content_blocking_policy(u64 request_id, u64 policy_revision, bool accepted) override;
+    virtual void did_set_content_blocking_policy(u64 request_id, u64 policy_revision, bool accepted, u8 applied_tag_mask) override;
     virtual void did_fail_loading_worker_script() override;
     virtual void did_report_worker_exception(Utf16String message, Utf16String filename, u32 lineno, u32 colno) override;
     virtual void did_report_outside_settings_content_security_policy_violation(u64 policy_index, String effective_directive, URL::URL resource) override;
@@ -70,8 +70,7 @@ private:
 
     virtual void die() override;
 
-    IsPrivate m_is_private { IsPrivate::No };
-    WeakPtr<BrowsingSession> m_session;
+    NonnullRefPtr<BrowsingSession> m_session;
     RequestServerSiteBindings m_request_server_site_bindings;
 
     ChildIdentity m_child_identity;

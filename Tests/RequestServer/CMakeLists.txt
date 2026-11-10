@@ -11,6 +11,11 @@ target_include_directories(TestCookieResponses PRIVATE ${LADYBIRD_SOURCE_DIR}/Se
 ladybird_test(TestDiskCacheWaiters.cpp RequestServer LIBS requestserverservice)
 target_include_directories(TestDiskCacheWaiters PRIVATE ${LADYBIRD_SOURCE_DIR}/Services)
 
+ladybird_test(TestCnameRequestContract.cpp RequestServer LIBS LibDNS LibIPC LibRequests LibURL)
+target_include_directories(TestCnameRequestContract PRIVATE ${LADYBIRD_SOURCE_DIR}/Services)
+
+ladybird_test(TestResponseBodyFilterBuffer.cpp RequestServer LIBS LibRequests)
+
 ladybird_test(TestRequestTimingInfo.cpp RequestServer LIBS requestserverservice)
 target_include_directories(TestRequestTimingInfo PRIVATE ${LADYBIRD_SOURCE_DIR}/Services)
 
@@ -27,3 +32,8 @@ target_include_directories(TestAlternativeServices PRIVATE ${LADYBIRD_SOURCE_DIR
 
 ladybird_test(TestExportImport.cpp RequestServer LIBS requestserverservice)
 target_include_directories(TestExportImport PRIVATE ${LADYBIRD_SOURCE_DIR}/Services)
+
+if (LINUX)
+    ladybird_test(TestBrowserNavigationRequest.cpp RequestServer LIBS LibCore LibHTTP LibIPC LibRequests LibURL)
+    add_dependencies(TestBrowserNavigationRequest RequestServer)
+endif()

@@ -19,6 +19,9 @@ const IMPLEMENTED_COMMANDS = new Map([
     ["COMMAND_CLOSE_TAB", "Close tab"], ["COMMAND_TAB_REOPEN_RECENTLY_CLOSED", "Reopen closed tab"],
     ["COMMAND_NEW_TAB", "New tab"], ["COMMAND_NEW_BACKGROUND_TAB", "New background tab"],
     ["COMMAND_NEW_TAB_LINK", "Open link in new tab"], ["COMMAND_NEW_BACKGROUND_TAB_LINK", "Open link in background tab"],
+    ["COMMAND_PAGE_REWIND", "Rewind to first page of site"], ["COMMAND_PAGE_FAST_FORWARD", "Fast forward to next page"],
+    ["COMMAND_TAB_NEXT", "Next tab"], ["COMMAND_TAB_PREVIOUS", "Previous tab"],
+    ["COMMAND_HIBERNATE_BACKGROUND_TABS", "Hibernate background tabs"],
 ]);
 
 const DEFAULT_GESTURES = {

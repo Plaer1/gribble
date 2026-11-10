@@ -16,14 +16,12 @@
 #include <LibGC/Ptr.h>
 #include <LibGC/Root.h>
 #include <LibWeb/Export.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::Fetch::Infrastructure {
-
-// https://mimesniff.spec.whatwg.org/#reading-the-resource-header
-static constexpr size_t MAX_SNIFF_BYTES = 1445;
 
 // A body's source, length and sniff bytes, without its stream.
 class WEB_API FetchBody {

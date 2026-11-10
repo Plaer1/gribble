@@ -10,6 +10,7 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
 #include <LibWebView/Identity/PolicyStore.h>
+#include <LibWebView/Identity/Service.h>
 
 using namespace WebView;
 
@@ -70,6 +71,82 @@ TEST_CASE(identity_policy_store_private_mode_keeps_updates_in_memory_only)
     MUST(store.replace(next_configuration(store.configuration())));
     EXPECT_EQ(store.configuration().revision, 2u);
     EXPECT(!FileSystem::exists(test_policy_path()));
+    (void)FileSystem::remove(test_directory(), FileSystem::RecursionMode::Allowed);
+}
+
+TEST_CASE(identity_policy_service_private_copy_does_not_write_normal_profile)
+{
+    reset_test_directory();
+    auto path = test_policy_path();
+    auto configuration = initial_configuration();
+    auto first_profile_id = configuration.profiles[0].id;
+    auto second_profile_id = configuration.profiles[1].id;
+    configuration.window_overrides = {
+        { 41, IdentityPolicyAction::Profile, first_profile_id },
+        { 73, IdentityPolicyAction::Native, {} },
+    };
+    configuration.tab_overrides = {
+        { 901, IdentityPolicyAction::Profile, second_profile_id },
+    };
+    configuration.site_rules = {
+        {
+            .id = "private-copy-site-rule"_string,
+            .order = 0,
+            .enabled = true,
+            .host_pattern = "example.com"_string,
+            .scheme = {},
+            .port = {},
+            .path_glob = "*"_string,
+            .action = IdentityPolicyAction::Profile,
+            .profile_id = second_profile_id,
+        },
+    };
+    auto normal_store = MUST(IdentityPolicyStore::create_profile_file(path, initial_configuration()));
+    configuration.revision = normal_store.configuration().revision + 1;
+    MUST(normal_store.replace(move(configuration)));
+    EXPECT(FileSystem::exists(path));
+    auto normal_service = MUST(Identity::IdentityService::create_with_store(move(normal_store)));
+    auto normal_revision = normal_service->revision();
+    auto normal_default = normal_service->configuration().default_profile_id;
+    auto normal_profiles = normal_service->configuration().profiles;
+    auto normal_window_override_count = normal_service->configuration().window_overrides.size();
+    auto normal_tab_override_count = normal_service->configuration().tab_overrides.size();
+    auto normal_site_rules = normal_service->configuration().site_rules;
+    EXPECT_EQ(normal_window_override_count, 2u);
+    EXPECT_EQ(normal_tab_override_count, 1u);
+    EXPECT_EQ(normal_service->configuration().window_overrides[0].context_id, 41);
+    EXPECT_EQ(normal_service->configuration().window_overrides[1].context_id, 73);
+    EXPECT_EQ(normal_service->configuration().tab_overrides[0].context_id, 901);
+
+    auto private_service = MUST(Identity::IdentityService::create_private_copy(*normal_service));
+    EXPECT_EQ(private_service->configuration().default_profile_id, normal_default);
+    auto private_configuration = private_service->configuration();
+    EXPECT(private_configuration.window_overrides.is_empty());
+    EXPECT(private_configuration.tab_overrides.is_empty());
+    EXPECT_EQ(private_configuration.profiles.size(), normal_profiles.size());
+    for (size_t index = 0; index < normal_profiles.size(); ++index)
+        EXPECT_EQ(private_configuration.profiles[index].id, normal_profiles[index].id);
+    EXPECT_EQ(private_configuration.site_rules.size(), normal_site_rules.size());
+    EXPECT_EQ(private_configuration.site_rules[0].id, normal_site_rules[0].id);
+    EXPECT_EQ(private_configuration.site_rules[0].profile_id, normal_site_rules[0].profile_id);
+    private_configuration.google_site_rules_override_context = !private_configuration.google_site_rules_override_context;
+    MUST(private_service->replace_configuration(move(private_configuration), private_service->revision()));
+
+    EXPECT(private_service->revision() > normal_revision);
+    EXPECT_EQ(normal_service->revision(), normal_revision);
+    EXPECT_EQ(normal_service->configuration().default_profile_id, normal_default);
+    EXPECT_EQ(normal_service->configuration().window_overrides.size(), normal_window_override_count);
+    EXPECT_EQ(normal_service->configuration().tab_overrides.size(), normal_tab_override_count);
+    auto restarted_normal = MUST(IdentityPolicyStore::create_profile_file(path, initial_configuration()));
+    EXPECT_EQ(restarted_normal.configuration().revision, normal_revision);
+    EXPECT_EQ(restarted_normal.configuration().default_profile_id, normal_default);
+    EXPECT_EQ(restarted_normal.configuration().window_overrides.size(), normal_window_override_count);
+    EXPECT_EQ(restarted_normal.configuration().tab_overrides.size(), normal_tab_override_count);
+    EXPECT_EQ(restarted_normal.configuration().window_overrides[0].context_id, 41);
+    EXPECT_EQ(restarted_normal.configuration().window_overrides[1].context_id, 73);
+    EXPECT_EQ(restarted_normal.configuration().tab_overrides[0].context_id, 901);
+    EXPECT_EQ(restarted_normal.configuration().site_rules.size(), normal_site_rules.size());
+    EXPECT(!restarted_normal.configuration().google_site_rules_override_context);
     (void)FileSystem::remove(test_directory(), FileSystem::RecursionMode::Allowed);
 }
 

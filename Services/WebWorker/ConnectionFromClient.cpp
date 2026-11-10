@@ -11,6 +11,7 @@
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/Loader/ContentBlocker.h>
 #include <LibWeb/Loader/LoaderConfig.h>
 #include <LibWeb/Loader/ResourceLoader.h>
@@ -97,15 +98,31 @@ void ConnectionFromClient::set_navigator_compatibility_mode(Web::NavigatorCompat
     Web::ResourceLoader::the().set_navigator_compatibility_mode(mode);
 }
 
+// A worker presents the identity the browser resolved for the environment that created it, whatever its own URL.
+void ConnectionFromClient::set_identity(String encoded_identity)
+{
+    RefPtr<Web::Identity::SharedDocumentIdentity const> identity;
+    if (!encoded_identity.is_empty()) {
+        auto decoded = Web::Identity::DocumentIdentityCodec::decode(encoded_identity);
+        if (decoded.is_error())
+            warnln("Ignoring an invalid worker identity: {}", decoded.error());
+        else
+            identity = adopt_ref(*new Web::Identity::SharedDocumentIdentity(decoded.release_value()));
+    }
+    Web::Identity::set_identity_resolver([identity = move(identity)](Web::Page&, URL::URL const&) {
+        return identity;
+    });
+}
+
 void ConnectionFromClient::set_preferred_languages(Vector<String> preferred_languages)
 {
     Web::update_loader_config([&](auto& config) { config.preferred_languages = move(preferred_languages); });
 }
 
-void ConnectionFromClient::set_content_blocking_policy(u64 request_id, u64 policy_revision, bool update_rule_buffers, Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer, Core::AnonymousBuffer dynamic_rules_buffer, bool enabled, Vector<String> disabled_sites)
+void ConnectionFromClient::set_content_blocking_policy(u64 request_id, u64 policy_revision, bool update_rule_buffers, Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer, Core::AnonymousBuffer dynamic_rules_buffer, bool enabled, Vector<String> disabled_sites, u8 active_tag_mask)
 {
     if (request_id == 0 || request_id <= m_last_content_blocking_request_id || policy_revision < m_last_content_blocking_policy_revision) {
-        async_did_set_content_blocking_policy(request_id, policy_revision, false);
+        async_did_set_content_blocking_policy(request_id, policy_revision, false, Web::ContentBlocker::the().active_social_embed_tag_mask());
         return;
     }
     m_last_content_blocking_request_id = request_id;
@@ -115,18 +132,20 @@ void ConnectionFromClient::set_content_blocking_policy(u64 request_id, u64 polic
     if (update_rule_buffers) {
         auto& blocker = Web::ContentBlocker::the();
         auto had_cosmetic_rules = blocker.has_cosmetic_rules();
-        auto result = blocker.set_policy_from_bytes(patterns_buffer.bytes(), resource_pack_buffer.bytes(), dynamic_rules_buffer.bytes());
+        auto result = blocker.set_policy_from_source_bundle(patterns_buffer.bytes(), resource_pack_buffer.bytes(), dynamic_rules_buffer.bytes(), false, active_tag_mask);
         if (result.is_error()) {
             dbgln("Rejected worker content blocker policy: {}", result.error());
             accepted = false;
         } else if (had_cosmetic_rules || blocker.has_cosmetic_rules()) {
             m_page_host->page().invalidate_user_style();
         }
+    } else if (active_tag_mask != Web::ContentBlocker::the().active_social_embed_tag_mask()) {
+        accepted = false;
     }
 
     if (accepted)
         m_page_host->page().set_content_blocking_policy(enabled, disabled_sites);
-    async_did_set_content_blocking_policy(request_id, policy_revision, accepted);
+    async_did_set_content_blocking_policy(request_id, policy_revision, accepted, Web::ContentBlocker::the().active_social_embed_tag_mask());
 }
 
 void ConnectionFromClient::close_worker()

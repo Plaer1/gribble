@@ -99,6 +99,7 @@ target_sources(TestTabStackStrip PRIVATE
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackDragIntent.cpp"
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStripView.cpp"
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackStrip.cpp"
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabWindowDragRegistry.cpp"
 )
 deploy_qt_offscreen_platform_plugin(TestTabStackStrip)
 

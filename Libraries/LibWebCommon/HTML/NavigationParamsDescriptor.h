@@ -71,7 +71,14 @@ struct NavigationResponseBodyHandle {
     Optional<Utf16String> request_server_top_level_site;
 };
 
-using NavigationResponseBody = Variant<Empty, NavigationResponseBodyHandle, ByteBuffer>;
+// A browser-owned navigation response may be sniffed by the UI before its existing transfer lease is adopted by a
+// document host. The prefix is bounded separately and remains associated with the same underlying handle.
+struct BrowserOwnedNavigationResponseBodyHandle {
+    NavigationResponseBodyHandle handle;
+    ByteBuffer prefix;
+};
+
+using NavigationResponseBody = Variant<Empty, NavigationResponseBodyHandle, ByteBuffer, BrowserOwnedNavigationResponseBodyHandle>;
 
 struct NavigationResponseDescriptor {
     Vector<URL::URL> url_list;
@@ -141,6 +148,9 @@ struct NavigationParamsDescriptor {
     Optional<u64> new_browsing_context_group_id;
     // The permissions policy the UI process created for the new Document.
     Optional<PermissionsPolicy::PermissionsPolicy> permissions_policy {};
+    // The UI process overwrites this from its retained navigation snapshot before committing or transferring the
+    // document. It is carried to the selected WebContent process so the Document and its requests use one identity.
+    Optional<String> document_identity {};
 };
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#non-fetch-scheme-navigation-params
@@ -185,6 +195,12 @@ WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationResponseBodyHa
 
 template<>
 WEBCOMMON_API ErrorOr<Web::HTML::NavigationResponseBodyHandle> decode(Decoder&);
+
+template<>
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::BrowserOwnedNavigationResponseBodyHandle const&);
+
+template<>
+WEBCOMMON_API ErrorOr<Web::HTML::BrowserOwnedNavigationResponseBodyHandle> decode(Decoder&);
 
 template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationResponseDescriptor const&);

@@ -69,6 +69,7 @@ target_sources(ladybird PRIVATE
     TabStackDragIntent.cpp
     TabStackStrip.cpp
     TabStripView.cpp
+    TabWindowDragRegistry.cpp
     Theme.cpp
     WebCompatReportReview.cpp
     WebContentView.cpp

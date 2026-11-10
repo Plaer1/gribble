@@ -89,6 +89,7 @@ public:
     void set_default_value(Utf16View value) { set_attribute_value(HTML::AttributeNames::value, value); }
 
     Utf16String value() const;
+    size_t value_length_without_allocation() const;
     virtual Utf16String form_value() const override { return value(); }
     virtual Optional<Utf16String> optional_value() const override;
     WebIDL::ExceptionOr<void> set_value(Utf16View);
@@ -100,7 +101,16 @@ public:
     WebIDL::ExceptionOr<void> set_relevant_value(Utf16View value) override;
     virtual Optional<Utf16String> selected_text_for_stringifier() const override;
 
-    virtual void set_dirty_value_flag(bool flag) override { m_dirty_value = flag; }
+    virtual void set_dirty_value_flag(bool flag) override
+    {
+        m_dirty_value = flag;
+        if (flag && type_state() == TypeAttributeState::Password)
+            m_password_value_was_dirty = true;
+    }
+    bool dirty_value_flag() const { return m_dirty_value; }
+    bool dirty_checkedness_flag() const { return m_dirty_checkedness; }
+    bool has_selected_files() const { return m_selected_files && m_selected_files->length() > 0; }
+    bool password_value_was_dirty() const { return m_password_value_was_dirty; }
 
     bool user_validity() const { return m_user_validity; }
     void set_user_validity(bool);
@@ -436,6 +446,8 @@ private:
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-dirty
     bool m_dirty_value { false };
+    // Once a value has been dirty while password-typed, later type changes must not make it serializable.
+    bool m_password_value_was_dirty { false };
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#user-validity
     bool m_user_validity { false };

@@ -21,6 +21,7 @@
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
+#include <LibWeb/ContentBlocking/DocumentCosmeticRuntime.h>
 #include <LibWeb/Customization/DocumentScriptRuntime.h>
 #include <LibWeb/DOM/Attr.h>
 #include <LibWeb/DOM/Comment.h>
@@ -291,6 +292,11 @@ void HTMLParser::run(HTMLTokenizer::StopAtInsertionPoint stop_at_insertion_point
     if (!m_document_start_hook_called && !m_parsing_fragment && m_scripting_mode != ParserScriptingMode::Disabled && m_document->is_fully_active()) {
         m_document_start_hook_called = true;
         auto parser_generation = m_document->parser_generation();
+        ContentBlocking::DocumentCosmeticRuntime::start_for_document(*m_document);
+        if (m_stop_parsing || m_document->parser().ptr() != this || m_document->parser_generation() != parser_generation || !m_document->is_fully_active()) {
+            m_document_start_hook_aborted = true;
+            return;
+        }
         m_document->start_customization_scripts();
         if (m_stop_parsing || m_document->parser().ptr() != this || m_document->parser_generation() != parser_generation || !m_document->is_fully_active()) {
             m_document_start_hook_aborted = true;

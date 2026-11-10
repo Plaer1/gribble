@@ -20,6 +20,63 @@ static Error invalid_google_configuration()
     return Error::from_string_literal("Invalid Google identity configuration");
 }
 
+// JsonObject stores one value per key, so reject duplicate member names before parsing
+// the full document. Decode each candidate key token so escaped-equivalent names collide.
+static ErrorOr<void> reject_duplicate_json_keys(StringView input)
+{
+    Vector<HashTable<String>> object_keys;
+    size_t cursor = 0;
+    while (cursor < input.bytes().size()) {
+        if (input[cursor] == '"') {
+            auto start = cursor++;
+            bool escaped = false;
+            while (cursor < input.bytes().size()) {
+                auto byte = input[cursor++];
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (byte == '\\') {
+                    escaped = true;
+                    continue;
+                }
+                if (byte == '"')
+                    break;
+            }
+            auto token_end = cursor;
+            auto after = cursor;
+            while (after < input.bytes().size() && (input[after] == ' ' || input[after] == '\n' || input[after] == '\r' || input[after] == '\t'))
+                ++after;
+            if (!object_keys.is_empty() && after < input.bytes().size() && input[after] == ':') {
+                // Valid decoded member names are capped at 256 bytes by validate_json_tree.
+                // The 6:1 bound admits any such key encoded with JSON unicode escapes.
+                constexpr size_t maximum_raw_key_token_bytes = 6 * 256 + 2;
+                if (token_end - start > maximum_raw_key_token_bytes)
+                    return invalid_google_configuration();
+                auto parsed_key = TRY(JsonValue::from_string(input.substring_view(start, token_end - start)));
+                if (!parsed_key.is_string() || parsed_key.as_string().bytes().size() > 256)
+                    return invalid_google_configuration();
+                auto& keys = object_keys.last();
+                auto key = parsed_key.as_string();
+                if (keys.contains(key))
+                    return invalid_google_configuration();
+                TRY(keys.try_set(move(key)));
+            }
+            cursor = after;
+            continue;
+        }
+        if (input[cursor] == '{') {
+            if (object_keys.size() >= GoogleIdentityConfiguration::maximum_nesting_depth)
+                return invalid_google_configuration();
+            object_keys.append(HashTable<String> {});
+        } else if (input[cursor] == '}' && !object_keys.is_empty()) {
+            object_keys.take_last();
+        }
+        ++cursor;
+    }
+    return {};
+}
+
 static bool has_control_characters(StringView text)
 {
     for (auto byte : text.bytes()) {
@@ -321,6 +378,7 @@ ErrorOr<GoogleIdentityConfiguration> GoogleIdentityConfiguration::parse(StringVi
     if (serialized.bytes().size() > maximum_document_bytes)
         return invalid_google_configuration();
     TRY(check_document_depth(serialized));
+    TRY(reject_duplicate_json_keys(serialized));
     auto source = TRY(JsonValue::from_string(serialized));
     if (!source.is_object())
         return invalid_google_configuration();

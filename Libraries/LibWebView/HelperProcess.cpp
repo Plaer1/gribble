@@ -203,7 +203,7 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
         OwnPtr<CrashReport> crash_report;
         OwnPtr<Core::File> crash_report_child_file;
 #if defined(AK_OS_MACOS) || defined(AK_OS_LINUX)
-        if (WebView::Application::web_content_options().is_test_mode == IsTestMode::No) {
+        if (process_type != ProcessType::UserCSSCompiler && WebView::Application::web_content_options().is_test_mode == IsTestMode::No) {
             auto report = CrashReport::create(process_type);
             if (report.is_error()) {
                 warnln("Could not prepare {} crash reporting: {}", server_name, report.error());
@@ -325,7 +325,7 @@ static ErrorOr<void> connect_to_font_service(ClientType& client)
     return {};
 }
 
-ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(IsPrivate is_private, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id)
+ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(NonnullRefPtr<BrowsingSession> session, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id)
 {
     auto const& browser_options = WebView::Application::browser_options();
     auto const& web_content_options = WebView::Application::web_content_options();
@@ -376,7 +376,7 @@ ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(IsP
         arguments.append(server.value());
     }
 
-    auto client = TRY(launch_server_process<WebView::WebContentClient>("WebContent"sv, move(arguments), is_private, initial_page_id, root_navigable_id));
+    auto client = TRY(launch_server_process<WebView::WebContentClient>("WebContent"sv, move(arguments), move(session), initial_page_id, root_navigable_id));
     TRY(connect_to_font_service(*client));
 
     // The test-only messages live on their own endpoint pair, over a transport that only exists in test mode.
@@ -389,6 +389,19 @@ ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(IsP
     if (auto system_font_family = WebView::Application::the().system_font_family(); system_font_family.has_value())
         client->async_set_system_font_family(system_font_family.release_value());
     return client;
+}
+
+ErrorOr<NonnullRefPtr<UserCSSCompiler::Client>> launch_user_css_compiler_process(UserCSSCompiler::CompilerKind kind)
+{
+#if !defined(AK_OS_LINUX)
+    (void)kind;
+    return Error::from_string_literal("Preprocessing is currently available only in the measured Linux helper");
+#else
+    Vector<ByteString> arguments;
+    if (kind != UserCSSCompiler::CompilerKind::Less)
+        arguments.append(ByteString::formatted("--compiler-kind={}"sv, UserCSSCompiler::compiler_kind_name(kind)));
+    return launch_server_process<UserCSSCompiler::Client>("UserCSSCompiler"sv, move(arguments), kind);
+#endif
 }
 
 ErrorOr<ImageDecoderConnection> launch_image_decoder_process()
@@ -547,7 +560,7 @@ ErrorOr<NonnullRefPtr<WebView::CompositorClient>> launch_compositor_process()
     return client;
 }
 
-ErrorOr<NonnullRefPtr<WebWorkerClient>> launch_web_worker_process(Web::HTML::AgentType type, IsPrivate is_private, Web::HTML::WorkerAgentId agent_id)
+ErrorOr<NonnullRefPtr<WebWorkerClient>> launch_web_worker_process(Web::HTML::AgentType type, NonnullRefPtr<BrowsingSession> session, Web::HTML::WorkerAgentId agent_id)
 {
     auto const& browser_options = WebView::Application::browser_options();
     auto const& web_content_options = WebView::Application::web_content_options();
@@ -587,7 +600,7 @@ ErrorOr<NonnullRefPtr<WebWorkerClient>> launch_web_worker_process(Web::HTML::Age
         arguments.append(server.value());
     }
 
-    auto client = TRY(launch_server_process<WebWorkerClient>("WebWorker"sv, move(arguments), is_private, agent_id));
+    auto client = TRY(launch_server_process<WebWorkerClient>("WebWorker"sv, move(arguments), move(session), agent_id));
     TRY(connect_to_font_service(*client));
     if (auto system_font_family = WebView::Application::the().system_font_family(); system_font_family.has_value())
         client->async_set_system_font_family(system_font_family.release_value());

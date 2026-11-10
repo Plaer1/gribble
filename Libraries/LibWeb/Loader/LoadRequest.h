@@ -19,6 +19,7 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
+#include <LibWebCommon/Loader/BrowserNavigationSeam.h>
 
 namespace Web {
 
@@ -65,8 +66,14 @@ public:
     Optional<HTTP::NetworkIsolationKey> const& network_isolation_key() const { return m_network_isolation_key; }
     void set_network_isolation_key(Optional<HTTP::NetworkIsolationKey> network_isolation_key) { m_network_isolation_key = move(network_isolation_key); }
 
+    Optional<Loader::BrowserNavigationCorrelation> const& browser_navigation_correlation() const { return m_browser_navigation_correlation; }
+    void set_browser_navigation_correlation(Optional<Loader::BrowserNavigationCorrelation> correlation) { m_browser_navigation_correlation = move(correlation); }
+
     Optional<URL::URL> const& source_url() const { return m_source_url; }
     void set_source_url(URL::URL source_url) { m_source_url = move(source_url); }
+
+    Optional<URL::URL> const& requesting_document_url() const { return m_requesting_document_url; }
+    void set_requesting_document_url(Optional<URL::URL> url) { m_requesting_document_url = move(url); }
 
     Optional<URL::URL> const& top_level_creation_url() const { return m_top_level_creation_url; }
     void set_top_level_creation_url(Optional<URL::URL> url) { m_top_level_creation_url = move(url); }
@@ -98,9 +105,11 @@ private:
     bool m_is_navigation_request { false };
     Fetch::Infrastructure::Request::Priority m_priority { Fetch::Infrastructure::Request::Priority::Auto };
     Optional<URL::URL> m_source_url;
+    Optional<URL::URL> m_requesting_document_url;
     Optional<URL::URL> m_top_level_creation_url;
     Optional<URL::URL> m_content_blocking_site_url;
     Optional<HTTP::NetworkIsolationKey> m_network_isolation_key;
+    Optional<Loader::BrowserNavigationCorrelation> m_browser_navigation_correlation;
 };
 
 }

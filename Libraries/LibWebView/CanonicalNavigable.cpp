@@ -35,6 +35,12 @@ CanonicalNavigable::CanonicalNavigable(Web::HTML::CrossProcessId id)
 {
 }
 
+void CanonicalNavigable::note_handoff_mutation_if_attached()
+{
+    if (m_parent || is_top_level_traversable())
+        top_level_traversable().note_handoff_mutation();
+}
+
 RefPtr<WebContentPage> CanonicalNavigable::reporting_page() const
 {
     if (!m_container_document)
@@ -132,7 +138,7 @@ static bool navigation_must_be_a_replace(URL::URL const& url, CanonicalDocument 
 // NB: This is a navigation from the browser's UI, whose sourceDocument is null.
 void CanonicalNavigable::navigate(URL::URL url, Web::HTML::DocumentResource document_resource, Web::Bindings::NavigationHistoryBehavior history_handling)
 {
-    begin_navigation(prepare_navigation(move(url), move(document_resource), history_handling));
+    begin_navigation(prepare_navigation(move(url), move(document_resource), history_handling), NativeURLNavigation::Yes);
 }
 
 // Steps 1 to 7 of navigate, for a navigation from the browser's UI.
@@ -183,7 +189,7 @@ Web::HTML::PreparedNavigationDescriptor CanonicalNavigable::prepare_navigation(U
 }
 
 // Continue the navigate algorithm at step 9 with the values prepared by steps 1-7.
-void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescriptor navigation)
+void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescriptor navigation, NativeURLNavigation native_url_navigation)
 {
     auto& traversable = top_level_traversable();
     auto const& url = navigation.url;
@@ -338,6 +344,7 @@ void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescripto
         .sequence_number = traversable.next_sequence_number(),
         .state = CanonicalNavigation::CheckingIfUnloadingIsCanceled { move(start_request) },
         .page = worker,
+        .is_native_url_navigation = native_url_navigation == NativeURLNavigation::Yes,
     });
     worker->async_set_ongoing_navigation(id(), navigation_id);
     worker->begin_navigation_unload_check(*this, navigation_id);
@@ -477,7 +484,8 @@ NonnullRefPtr<CanonicalDocument> CanonicalNavigable::create_and_initialize_a_doc
     //    URL: creationURL
     // NB: The process hosting window's agent creates the document, with its other fields, and runs the remaining steps.
     //     The UI process holds the embedder policy of the document's policy container.
-    auto document = CanonicalDocument::create(navigation_params.document_id, move(creation_url), navigation_params.origin, browsing_context, window.release_nonnull(), navigation_params.final_sandboxing_flag_set, CanonicalDocument::IsInitialAboutBlank::No);
+    auto document = CanonicalDocument::create(navigation_params.document_id, move(creation_url), navigation_params.origin, browsing_context, window.release_nonnull(), navigation_params.final_sandboxing_flag_set, CanonicalDocument::IsInitialAboutBlank::No, navigation_params.document_identity);
+    document->set_canonical_navigable_owner(*this);
     document->set_opener_policy(navigation_params.opener_policy);
     document->set_embedder_policy(navigation_params.embedder_policy);
     document->set_permissions_policy(permissions_policy.release_value());
@@ -527,6 +535,7 @@ void CanonicalNavigable::set_container_document(Badge<CanonicalTraversable>, Can
 CanonicalNavigable& CanonicalNavigable::append_child(NonnullOwnPtr<CanonicalNavigable> child)
 {
     VERIFY(!child->m_parent);
+    note_handoff_mutation_if_attached();
     child->m_parent = this;
     m_children.append(move(child));
     return *m_children.last();
@@ -538,6 +547,7 @@ NonnullOwnPtr<CanonicalNavigable> CanonicalNavigable::remove_child(CanonicalNavi
         if (m_children[i].ptr() != &child)
             continue;
 
+        note_handoff_mutation_if_attached();
         auto removed_child = m_children.take(i);
         VERIFY(removed_child->m_parent == this);
         removed_child->m_parent = nullptr;
@@ -846,8 +856,10 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host_i
     if (host && host == &reporting_page()->client()) {
         // The page holding the container populates the document in a provisional navigable while another page hosts
         // the displayed document.
-        if (has_remote_host())
+        if (has_remote_host()) {
+            note_handoff_mutation_if_attached();
             host->async_begin_hosting_navigable(reporting_page()->id(), id(), current_entry_descriptor(), traversable.system_visibility_state());
+        }
         return *reporting_page();
     }
     if (host && has_remote_host() && host == &remote_host().client())
@@ -857,15 +869,18 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host_i
     // in the view's page, another process in the page it has for the tab, or in a page created for it.
     Web::PageId page_id;
     if (host && host->page_id_for_traversable(traversable).has_value()) {
+        note_handoff_mutation_if_attached();
         page_id = *host->page_id_for_traversable(traversable);
         host->async_begin_hosting_navigable(page_id, id(), current_entry_descriptor(), traversable.system_visibility_state());
     } else if (host) {
+        note_handoff_mutation_if_attached();
         page_id = Application::the().allocate_page_id();
         host->async_create_embedded_page(page_id, traversable.remote_navigable_graph(), id(), current_entry_descriptor(), traversable.system_visibility_state());
         host->register_embedded_page(page_id, traversable);
         traversable.represent_group_in(*host);
     } else {
-        auto process = TRY(Application::the().launch_child_frame_web_content_process(reporting_page()->client().is_private(), traversable.remote_navigable_graph(), id(), current_entry_descriptor(), traversable.system_visibility_state()));
+        note_handoff_mutation_if_attached();
+        auto process = TRY(Application::the().launch_child_frame_web_content_process(reporting_page()->client().session(), traversable.remote_navigable_graph(), id(), current_entry_descriptor(), traversable.system_visibility_state()));
         host = move(process.client);
         page_id = process.page_id;
         host->register_embedded_page(page_id, traversable);
@@ -926,6 +941,8 @@ RefPtr<CanonicalDocument> CanonicalNavigable::document_with_id(Web::HTML::CrossP
 // A document state that is not a navigation's is a history job's, which the navigable holds while the job runs.
 void CanonicalNavigable::populate_document(NonnullRefPtr<CanonicalDocumentState> document_state, NonnullRefPtr<CanonicalDocument> document, Optional<URL::Origin> inline_content_origin)
 {
+    document->set_canonical_navigable_owner(*this);
+    note_handoff_mutation_if_attached();
     document->determine_whether_it_is_local_file_content(blob_url_store());
     if (document->is_local_file_content())
         document_state->held_local_file_content = true;
@@ -1001,7 +1018,10 @@ void CanonicalNavigable::abandon_populated_document(NonnullRefPtr<CanonicalDocum
 // A page created to host the abandoned document is discarded, unless it hosts another document of the navigable.
 void CanonicalNavigable::abandon_populated_document(NonnullRefPtr<CanonicalDocumentState> document_state)
 {
-    if (m_document_state_populated_by_history_job == document_state)
+    auto clears_history_job_state = m_document_state_populated_by_history_job == document_state;
+    if (clears_history_job_state || document_state->populated_document.has_value())
+        note_handoff_mutation_if_attached();
+    if (clears_history_job_state)
         m_document_state_populated_by_history_job = nullptr;
     if (!document_state->populated_document.has_value())
         return;
@@ -1114,6 +1134,7 @@ void CanonicalNavigable::send_viewport_to(WebContentPage& host) const
 
 void CanonicalNavigable::set_hosted_state(Web::HTML::HostedNavigableState state)
 {
+    note_handoff_mutation_if_attached();
     m_document_blob_url = BlobURLHandle::for_url(blob_url_store(), active_document_url());
     m_hosted_state = move(state);
 }
@@ -1321,6 +1342,10 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
                 : ongoing_navigation->sequence_number < operation_sequence_number);
 
     auto active_document_changed = !active_document_is(entry);
+    auto changes_active_entry = m_active_session_history_entry != &entry;
+    auto clears_history_job_state = m_document_state_populated_by_history_job == entry.document_state;
+    if (active_document_changed || changes_active_entry || clears_history_job_state || entry.document_state->populated_document.has_value())
+        note_handoff_mutation_if_attached();
     NonnullRefPtr previous_document = active_document();
 
     // The document populated for the entry becomes its document state's document below.
@@ -1455,6 +1480,8 @@ void CanonicalNavigable::set_the_ongoing_navigation(OngoingNavigation value)
     if (m_ongoing_navigation == value)
         return;
 
+    note_handoff_mutation_if_attached();
+
     // 2. Inform the navigation API about aborting navigation given navigable.
     // NB: The page holding navigable does this as it sets its own ongoing navigation.
 
@@ -1470,6 +1497,7 @@ void CanonicalNavigable::set_the_ongoing_navigation(OngoingNavigation value)
 
 void CanonicalNavigable::set_ongoing_navigation(CanonicalNavigation::Start navigation)
 {
+    note_handoff_mutation_if_attached();
     if (auto* log = Core::StatsLog::the(); log && is_top_level_traversable()) {
         JsonObject data;
         data.set("navigable_id"sv, MUST(String::formatted("{}", id())));
@@ -1515,6 +1543,7 @@ void CanonicalNavigable::set_ongoing_navigation_to_traversal(Web::HTML::CrossPro
 void CanonicalNavigable::clear_ongoing_navigation_traversal(Web::HTML::CrossProcessId operation_id)
 {
     if (auto const* traversal = m_ongoing_navigation.get_pointer<Traversal>(); traversal && traversal->operation_id == operation_id) {
+        note_handoff_mutation_if_attached();
         m_ongoing_navigation = Empty {};
         notify_view_of_ongoing_navigation();
     }
@@ -1536,6 +1565,7 @@ void CanonicalNavigable::clear_ongoing_navigation()
 void CanonicalNavigable::end_navigation(CanonicalNavigation& navigation)
 {
     if (auto navigation_id = ongoing_navigation_id(); navigation_id.has_value() && *navigation_id == navigation.navigation_id) {
+        note_handoff_mutation_if_attached();
         m_ongoing_navigation = Empty {};
         notify_view_of_ongoing_navigation();
     }

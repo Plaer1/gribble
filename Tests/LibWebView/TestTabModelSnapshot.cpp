@@ -137,3 +137,153 @@ TEST_CASE(canonical_identifiers_reject_precision_loss_and_overflow)
     EXPECT(TabModelSnapshot::decode(R"({"version":1,"window":"01","children":[],"tabs":[],"stacks":[]})"sv).is_error());
     EXPECT(TabModelSnapshot::decode(R"({"version":1,"window":"9223372036854775808","children":[],"tabs":[],"stacks":[]})"sv).is_error());
 }
+
+TEST_CASE(snapshot_validation_rejects_duplicate_children_within_one_list)
+{
+    auto duplicate_tab = MUST(TabModelSnapshot::decode(simple_snapshot));
+    duplicate_tab.root_children.append(ModelItemId::tab(2));
+    EXPECT(duplicate_tab.encode().is_error());
+
+    auto duplicate_stack = MUST(TabModelSnapshot::decode(simple_snapshot));
+    duplicate_stack.root_children.clear();
+    duplicate_stack.root_children.append(ModelItemId::stack({ 3 }));
+    duplicate_stack.tabs[0].record.parent_stack = StackId { 4 };
+
+    TabModelSnapshotStack outer;
+    outer.stack.id = { 3 };
+    outer.stack.window_id = 1;
+    outer.children.append(ModelItemId::stack({ 4 }));
+    outer.children.append(ModelItemId::stack({ 4 }));
+
+    TabModelSnapshotStack inner;
+    inner.stack.id = { 4 };
+    inner.stack.window_id = 1;
+    inner.stack.parent_stack = StackId { 3 };
+    inner.children.append(ModelItemId::tab(2));
+    duplicate_stack.stacks.append(move(outer));
+    duplicate_stack.stacks.append(move(inner));
+    EXPECT(duplicate_stack.encode().is_error());
+}
+
+TEST_CASE(streaming_encode_preserves_compact_schema_bytes)
+{
+    auto snapshot = MUST(TabModelSnapshot::decode(simple_snapshot));
+    auto encoded = MUST(snapshot.encode());
+    EXPECT_EQ(encoded, R"({"version":1,"window":"1","children":[{"type":"tab","id":"2"}],"tabs":[{"id":"2","window":"1","title":"t","url":"https://example.test/","pinned":false,"keepAwake":false,"lifecycle":"live","generation":"0","lastActive":"0"}],"stacks":[]})"_string);
+    EXPECT_EQ(MUST(TabModelSnapshot::decode(encoded)).tabs[0].record.title, "t"_string);
+}
+
+TEST_CASE(encode_size_preflight_matches_escaped_json_at_exact_limit)
+{
+    auto snapshot = MUST(TabModelSnapshot::decode(simple_snapshot));
+    auto special_text = [] {
+        StringBuilder builder;
+        builder.append('\b');
+        builder.append('\n');
+        builder.append('\t');
+        builder.append('"');
+        builder.append('\\');
+        builder.append('\x01');
+        builder.append("λ雪"sv);
+        return MUST(builder.to_string());
+    }();
+    snapshot.tabs[0].record.title = special_text;
+    snapshot.tabs[0].record.parent_stack = StackId { 3 };
+    snapshot.selected_tab = 2;
+    snapshot.active_tab = 2;
+    snapshot.root_children.clear();
+    snapshot.root_children.append(ModelItemId::stack({ 3 }));
+    TabModelSnapshotStack stack;
+    stack.stack = {
+        .id = { 3 },
+        .window_id = 1,
+        .name = special_text,
+        .color = special_text,
+        .collapsed = true,
+        .keep_awake = true,
+        .last_active_tab = 2,
+        .descendant_count = 1,
+    };
+    stack.children.append(ModelItemId::tab(2));
+    snapshot.stacks.append(move(stack));
+
+    auto baseline = MUST(snapshot.encode());
+    auto remaining = TabModelSnapshot::maximum_serialized_bytes - baseline.byte_count();
+    StringBuilder exact_title;
+    exact_title.append(snapshot.tabs[0].record.title);
+    exact_title.append_repeated('x', remaining);
+    snapshot.tabs[0].record.title = MUST(exact_title.to_string());
+    auto exact = MUST(snapshot.encode());
+    EXPECT_EQ(exact.byte_count(), TabModelSnapshot::maximum_serialized_bytes);
+
+    StringBuilder oversized_title;
+    oversized_title.append(snapshot.tabs[0].record.title);
+    oversized_title.append('y');
+    snapshot.tabs[0].record.title = MUST(oversized_title.to_string());
+    EXPECT(snapshot.encode().is_error());
+}
+
+TEST_CASE(encode_size_preflight_counts_minimum_signed_timestamp)
+{
+    auto snapshot = MUST(TabModelSnapshot::decode(simple_snapshot));
+    snapshot.tabs[0].record.last_active = UnixDateTime::from_milliseconds_since_epoch(NumericLimits<i64>::min());
+    snapshot.tabs[0].record.generation = NumericLimits<u64>::max();
+    auto encoded = MUST(snapshot.encode());
+    EXPECT(encoded.bytes_as_string_view().contains("\"generation\":\"18446744073709551615\""sv));
+    EXPECT(encoded.bytes_as_string_view().contains("\"lastActive\":\"-9223372036854775808\""sv));
+    auto decoded = MUST(TabModelSnapshot::decode(encoded));
+    EXPECT_EQ(decoded.tabs[0].record.last_active.milliseconds_since_epoch(), NumericLimits<i64>::min());
+    EXPECT_EQ(decoded.tabs[0].record.generation, NumericLimits<u64>::max());
+}
+
+TEST_CASE(known_key_and_integer_emission_preserves_escaped_value_bytes)
+{
+    auto snapshot = MUST(TabModelSnapshot::decode(simple_snapshot));
+    StringBuilder title;
+    title.append('\b');
+    title.append('\n');
+    title.append('\t');
+    title.append('"');
+    title.append('\\');
+    title.append('\x01');
+    title.append("λ雪"sv);
+    snapshot.tabs[0].record.title = MUST(title.to_string());
+
+    auto encoded = MUST(snapshot.encode());
+    EXPECT(encoded.bytes_as_string_view().contains("\"title\":\"\\b\\n\\t\\\"\\\\\\u0001λ雪\""sv));
+    EXPECT_EQ(MUST(TabModelSnapshot::decode(encoded)).tabs[0].record.title, snapshot.tabs[0].record.title);
+}
+
+TEST_CASE(snapshot_value_emission_matches_generic_json_string_serializer)
+{
+    Vector<String> values;
+    values.append(""_string);
+    values.append("ordinary ASCII value 123"_string);
+    values.append("slash / stays literal"_string);
+    values.append("é雪\u2028\u2029😀"_string);
+    values.append("quote \" and backslash \\"_string);
+
+    for (u8 byte = 0; byte < 0x20; ++byte) {
+        StringBuilder value;
+        if (byte % 2 == 0)
+            value.append(static_cast<char>(byte));
+        value.append("middle"sv);
+        if (byte % 2 != 0)
+            value.append(static_cast<char>(byte));
+        values.append(MUST(value.to_string()));
+    }
+
+    for (auto const& value : values) {
+        auto snapshot = MUST(TabModelSnapshot::decode(simple_snapshot));
+        snapshot.tabs[0].record.title = value;
+
+        auto encoded = MUST(snapshot.encode());
+        auto expected_json_value = JsonValue(value).serialized();
+        StringBuilder expected_field;
+        expected_field.append("\"title\":"sv);
+        expected_field.append(expected_json_value);
+        auto expected_field_string = MUST(expected_field.to_string());
+        EXPECT(encoded.bytes_as_string_view().contains(expected_field_string.bytes_as_string_view()));
+        EXPECT_EQ(MUST(TabModelSnapshot::decode(encoded)).tabs[0].record.title, value);
+    }
+}

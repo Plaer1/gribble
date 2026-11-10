@@ -15,6 +15,7 @@
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLScriptElement.h>
+#include <LibWeb/ContentBlocking/DocumentCosmeticRuntime.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/Fetching.h>
@@ -222,6 +223,8 @@ void HTMLScriptElement::prepare_script()
     // NB: The Trusted Types integration prepares the cached script text value before the HTML source-text step.
     if (prepare_script_text().is_exception())
         return;
+
+    ContentBlocking::DocumentCosmeticRuntime::filter_inline_script_before_execution(*this);
 
     // 5. Let source text be el's child text content.
     // NB: The Trusted Types integration supplies this through the cached script text value.

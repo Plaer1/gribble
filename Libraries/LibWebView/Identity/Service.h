@@ -1,0 +1,121 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/ByteString.h>
+#include <AK/Error.h>
+#include <AK/Function.h>
+#include <AK/HashMap.h>
+#include <AK/JsonObject.h>
+#include <AK/NonnullOwnPtr.h>
+#include <AK/Optional.h>
+#include <AK/String.h>
+#include <AK/Vector.h>
+#include <LibURL/URL.h>
+#include <LibWebView/Export.h>
+#include <LibWebView/Identity/DocumentIdentityResolver.h>
+#include <LibWebView/Identity/Policy.h>
+#include <LibWebView/Identity/PolicyStore.h>
+
+namespace WebView {
+class BrowsingSession;
+}
+
+namespace WebView::Identity {
+
+// The profiles every new identity policy starts with: the existing User-Agent presets plus a few complete personas.
+WEBVIEW_API Vector<IdentityProfile> built_in_identity_profiles();
+WEBVIEW_API IdentityPolicyConfiguration initial_identity_policy_configuration();
+
+WEBVIEW_API StringView identity_provenance_name(IdentityProvenance);
+
+// A browsing session's identity service owns its policy store and temporary per-tab overrides. The normal session
+// uses the profile-backed store; a private session uses an in-memory copy of the normal policy captured when that
+// private session is created.
+class WEBVIEW_API IdentityService {
+    AK_ALLOC_WITH_KMALLOC;
+
+public:
+    static ErrorOr<NonnullOwnPtr<IdentityService>> create_profile_backed();
+    static ErrorOr<NonnullOwnPtr<IdentityService>> create_private_copy(IdentityService const& normal_service);
+    static ErrorOr<NonnullOwnPtr<IdentityService>> create_with_store(IdentityPolicyStore);
+
+    IdentityPolicyConfiguration const& configuration() const { return m_store.configuration(); }
+
+    // Replaces the persistent policy with the candidate, which must validate; the revision is advanced here.
+    ErrorOr<void> replace_configuration(IdentityPolicyConfiguration, u64 expected_revision);
+    // Rotate service-session pool choices for future document resolutions only.
+    ErrorOr<void> rotate_custom_pool_choices();
+    Vector<IdentityPoolChoice> custom_pool_choices() const;
+
+    Optional<IdentityOverride> tab_override(u64 view_id) const;
+    // Sets (or with no value, clears) the temporary override of one tab. Tab overrides are never persisted.
+    ErrorOr<void> set_tab_override(u64 view_id, Optional<IdentityOverride>);
+    void forget_tab(u64 view_id);
+    void forget_logical_tabs(Vector<i64> const& tab_ids);
+    ErrorOr<void> clear_all_tab_overrides();
+    bool view_belongs_to_session(u64 view_id, BrowsingSession const&) const;
+
+    // The identity of a tab (or of no tab) for a top-level URL. Native identities are a resolution too.
+    ErrorOr<ResolvedDocumentIdentity> resolve(Optional<u64> view_id, URL::URL const&) const;
+    // The encoded document identity a page is given, or the empty string for the native identity.
+    String encoded_identity_for_view(Optional<u64> view_id, URL::URL const&) const;
+    // Encodes every resolved mode, including explicit native/fallback and the policy revision, for a browser-owned
+    // navigation snapshot. Unlike encoded_identity_for_view(), this is never empty merely because the mode is native.
+    ErrorOr<String> encoded_document_identity_for_view(Optional<u64> view_id, URL::URL const&) const;
+    // A description of the resolved identity of a tab for a URL: the winning rule, its profile and every resolved value.
+    JsonObject diagnostics(Optional<u64> view_id, URL::URL const&) const;
+
+    u64 revision() const { return m_policy_revision; }
+
+    Function<void()> on_policy_change;
+
+private:
+    struct TabOverrideKey {
+        enum class Kind : u8 {
+            LogicalTab,
+            UntrackedView,
+        };
+        Kind kind { Kind::UntrackedView };
+        u64 value { 0 };
+        bool operator==(TabOverrideKey const&) const = default;
+    };
+
+    struct TabOverrideEntry {
+        TabOverrideKey key;
+        i64 context_id { 0 };
+        IdentityOverride value;
+    };
+
+    struct CachedPoolChoice {
+        String pool_id; // Empty for the global fallback pool.
+        Vector<String> profile_ids;
+        String selected_profile_id;
+    };
+
+    explicit IdentityService(IdentityPolicyStore);
+
+    ErrorOr<void> rebuild_policy();
+    ErrorOr<void> refresh_pool_choices(Vector<IdentityPoolChoice>&);
+    size_t next_pool_choice_index(size_t exclusive_bound);
+    Optional<TabOverrideKey> tab_override_key_for_view(u64 view_id) const;
+    Optional<size_t> tab_override_index(TabOverrideKey const&) const;
+    DocumentIdentityResolverInput resolver_input(Optional<u64> view_id, StringView url) const;
+
+    IdentityPolicyStore m_store;
+    // A view can be replaced while its logical tab remains alive. Keep logical
+    // and untracked view identities in distinct namespaces; resolver context IDs
+    // are service-local, unique IDs and are never the raw IDs from either space.
+    mutable Vector<TabOverrideEntry> m_tab_overrides;
+    Vector<CachedPoolChoice> m_pool_choices;
+    u64 m_pool_selection_seed { 0 };
+    i64 m_next_tab_override_context_id { 1 };
+    Optional<IdentityPolicy> m_policy;
+    u64 m_policy_revision { 1 };
+};
+
+}

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Optional.h>
+#include <LibWebCommon/HTML/FormStructureObservation.h>
 #include <LibWebView/SessionStore.h>
 #include <LibWebView/TabModel.h>
 
@@ -55,6 +56,8 @@ public:
     };
 
     static Observation observe(WebView::BrowsingSession const&, WebView::SessionTabId);
+    static State form_activity_state(Optional<Web::HTML::FormStructureObservation::ActivityAggregate> const&);
+    static void update_form_activity(Observation&, Optional<Web::HTML::FormStructureObservation::ActivityAggregate> const&);
 };
 
 }

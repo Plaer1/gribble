@@ -193,6 +193,22 @@ NonnullRefPtr<PolicyContainer> WorkerGlobalScope::policy_container() const
     return *m_policy_container;
 }
 
+bool WorkerGlobalScope::ch_ua_high_entropy_values_allowed() const
+{
+    if (m_owner_set.is_empty())
+        return false;
+
+    for (auto const& owner : m_owner_set) {
+        bool owner_allows = owner.visit([](auto const& serialized_owner) {
+            return serialized_owner.ch_ua_high_entropy_values_allowed;
+        });
+        if (!owner_allows)
+            return false;
+    }
+
+    return true;
+}
+
 // https://html.spec.whatwg.org/multipage/browsers.html#initialize-worker-policy-container
 void WorkerGlobalScope::initialize_policy_container(GC::Ref<Fetch::Infrastructure::Response const> response, GC::Ref<EnvironmentSettingsObject> environment)
 {

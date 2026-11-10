@@ -1,0 +1,78 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Function.h>
+#include <AK/String.h>
+#include <AK/Vector.h>
+#include <LibGC/Cell.h>
+#include <LibGC/CellAllocator.h>
+#include <LibWeb/Export.h>
+#include <LibWeb/Forward.h>
+
+namespace JS {
+class FunctionObject;
+}
+
+namespace Web::HTML {
+class HTMLScriptElement;
+}
+
+namespace Web::Customization {
+
+class ScriptWorld;
+
+}
+
+namespace Web::ContentBlocking {
+
+// Per-document content-blocker work that runs in the page: admitted `+js()` scriptlets in the page's own realm at
+// document start, procedural cosmetic filters in an isolated world, and the element picker/zapper overlay.
+// The Document owns this cell and detaches it on destruction, which detaches the isolated worlds (and their
+// observers and timers) with it.
+class WEB_API DocumentCosmeticRuntime final : public GC::Cell {
+    GC_CELL(DocumentCosmeticRuntime, GC::Cell);
+    GC_DECLARE_ALLOCATOR(DocumentCosmeticRuntime);
+
+public:
+    // Called once per document by the HTML parser before it tokenizes, so scriptlets precede author scripts.
+    static void start_for_document(DOM::Document&);
+    // Applies the admitted literal remove-node-text subset before an inline script's source is captured.
+    static void filter_inline_script_before_execution(HTML::HTMLScriptElement&);
+
+    enum class PickerMode : u8 {
+        // Saves a site-scoped cosmetic rule for a chosen element through the callback.
+        Pick,
+        // Removes clicked elements from this document only; nothing is stored.
+        Zap,
+    };
+    // `on_filter_created` receives a validated `host##selector` line; it returns whether the browser stored it.
+    static ErrorOr<void> start_element_picker(DOM::Document&, PickerMode, Function<bool(String const&)> on_filter_created);
+
+    // Builds the site-scoped filter for a selector picked on the document, or an error if it is unsafe or invalid.
+    static ErrorOr<String> filter_for_picked_selector(DOM::Document&, StringView selector);
+
+    void detach();
+
+private:
+    explicit DocumentCosmeticRuntime(DOM::Document&);
+    virtual void visit_edges(Cell::Visitor&) override;
+
+    static DocumentCosmeticRuntime& ensure(DOM::Document&);
+
+    GC::Ref<DOM::Document> m_document;
+    GC::Ptr<Customization::ScriptWorld> m_procedural_world;
+    GC::Ptr<JS::FunctionObject> m_procedural_cleanup_function;
+    GC::Ptr<Customization::ScriptWorld> m_picker_world;
+    Vector<String> m_pre_execution_script_text_includes;
+    size_t m_pre_execution_script_text_bytes_checked { 0 };
+    size_t m_pre_execution_script_count_checked { 0 };
+    bool m_pre_execution_script_text_incomplete { false };
+    bool m_started { false };
+};
+
+}

@@ -10,6 +10,8 @@
 #include <QCoreApplication>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
 #include <QWheelEvent>
 #include <QWidget>
 
@@ -18,6 +20,81 @@
 #include <cmath>
 
 namespace Ladybird {
+
+namespace {
+
+// Draws the in-progress stroke above the page without taking mouse input.
+class GestureTrailOverlay final : public QWidget {
+public:
+    GestureTrailOverlay(QWidget& parent, Vector<QPointF> const& points)
+        : QWidget(&parent)
+        , m_points(points)
+    {
+        setObjectName("GestureTrailOverlay");
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_NoSystemBackground);
+        setAttribute(Qt::WA_TranslucentBackground);
+        setFocusPolicy(Qt::NoFocus);
+    }
+
+private:
+    virtual void paintEvent(QPaintEvent*) override
+    {
+        if (m_points.size() < 2)
+            return;
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        QPainterPath path(m_points.first());
+        for (size_t i = 1; i < m_points.size(); ++i)
+            path.lineTo(m_points[i]);
+        auto color = palette().color(QPalette::Highlight);
+        color.setAlpha(200);
+        painter.setPen(QPen(color, 4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.drawPath(path);
+    }
+
+    Vector<QPointF> const& m_points;
+};
+
+}
+
+void GestureInputFilter::start_trail(QPointF point)
+{
+    m_trail_points.clear_with_capacity();
+    m_trail_points.append(point);
+    m_trail_tracking = true;
+}
+
+void GestureInputFilter::extend_trail(QPointF point, bool gesture_recognized)
+{
+    if (!m_trail_tracking || !m_target)
+        return;
+    // A trail is bounded; long strokes keep their most recent points.
+    constexpr size_t maximum_trail_points = 2048;
+    if (m_trail_points.size() == maximum_trail_points)
+        m_trail_points.remove(0, maximum_trail_points / 2);
+    m_trail_points.append(point);
+    if (!m_trail_overlay && gesture_recognized) {
+        auto* overlay = new GestureTrailOverlay(*m_target, m_trail_points);
+        overlay->setGeometry(m_target->rect());
+        overlay->show();
+        overlay->raise();
+        m_trail_overlay = overlay;
+    }
+    if (m_trail_overlay)
+        m_trail_overlay->update();
+}
+
+void GestureInputFilter::clear_trail()
+{
+    m_trail_tracking = false;
+    m_trail_points.clear_with_capacity();
+    if (auto* overlay = m_trail_overlay.data()) {
+        m_trail_overlay.clear();
+        overlay->hide();
+        overlay->deleteLater();
+    }
+}
 
 GestureInputFilter::GestureInputFilter(QWidget& target, GestureRecognizer::Configuration configuration, Callbacks callbacks)
     : QObject(&target)
@@ -35,7 +112,12 @@ GestureInputFilter::GestureInputFilter(QWidget& target, GestureRecognizer::Confi
     }
 }
 
-GestureInputFilter::~GestureInputFilter() = default;
+GestureInputFilter::~GestureInputFilter()
+{
+    // The overlay borrows m_trail_points; it must not outlive this filter.
+    if (auto* overlay = m_trail_overlay.data())
+        delete overlay;
+}
 
 void GestureInputFilter::cancel()
 {
@@ -92,6 +174,7 @@ void GestureInputFilter::begin_buffered_press(QMouseEvent& event, GestureRecogni
     m_buffered_press->setTimestamp(event.timestamp());
     m_buffered_button = button;
     m_buffered_link = move(link);
+    start_trail(event.position());
     if (button == GestureRecognizer::Button::Right)
         m_swallow_right_release = false;
     else
@@ -166,6 +249,7 @@ void GestureInputFilter::stop_timeout_if_idle()
 
 bool GestureInputFilter::cancel_active_gesture(GestureRecognizer::CancelReason reason, bool cancel_forwarded_press)
 {
+    clear_trail();
     m_recognizer.cancel(reason, monotonic_time_ms());
     auto was_buffering_right_press = m_buffered_button == GestureRecognizer::Button::Right;
     discard_buffered_press_and_suppress_release();
@@ -183,6 +267,7 @@ bool GestureInputFilter::cancel_active_gesture(GestureRecognizer::CancelReason r
 
 void GestureInputFilter::on_timeout()
 {
+    clear_trail();
     m_recognizer.cancel(GestureRecognizer::CancelReason::Timeout, monotonic_time_ms());
     if (m_buffered_button == GestureRecognizer::Button::Right) {
         m_swallow_right_release = true;
@@ -256,6 +341,7 @@ bool GestureInputFilter::handle_move(QMouseEvent& event)
         return false;
 
     auto result = m_recognizer.move(event.position(), monotonic_time_ms());
+    extend_trail(event.position(), result.consumed || !result.recorded_sequence.is_empty() || (m_trail_tracking && !m_buffered_press));
     if (m_buffered_press) {
         if (result.consumed) {
             auto was_right = m_buffered_button == GestureRecognizer::Button::Right;
@@ -302,6 +388,7 @@ void GestureInputFilter::replay_click(QMouseEvent& release_event)
 
 bool GestureInputFilter::handle_release(QMouseEvent& event)
 {
+    clear_trail();
     auto button = button_for(event.button());
     if (m_buffered_press && m_buffered_button == button) {
         auto result = m_recognizer.release(button, event.position(), monotonic_time_ms());
@@ -425,7 +512,8 @@ bool GestureInputFilter::eventFilter(QObject* watched, QEvent* event)
     if (m_replaying)
         return false;
 
-    if (event->type() == QEvent::FocusOut || event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide || event->type() == QEvent::Destroy) {
+    if (event->type() == QEvent::FocusOut || event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide
+        || event->type() == QEvent::Destroy || event->type() == QEvent::UngrabMouse) {
         if (has_capture_state())
             if (!cancel_active_gesture(GestureRecognizer::CancelReason::FocusLoss, true))
                 return false;

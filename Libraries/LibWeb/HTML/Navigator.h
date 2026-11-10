@@ -17,6 +17,7 @@
 #include <LibWeb/HTML/NavigatorID.h>
 #include <LibWeb/HTML/NavigatorLanguage.h>
 #include <LibWeb/HTML/NavigatorOnLine.h>
+#include <LibWeb/HTML/NavigatorUAData.h>
 #include <LibWeb/HTML/PluginArray.h>
 #include <LibWeb/HTML/UserActivation.h>
 #include <LibWeb/MediaCapabilitiesAPI/MediaCapabilities.h>
@@ -68,6 +69,7 @@ public:
     [[nodiscard]] GC::Ref<Geolocation::Geolocation> geolocation();
     [[nodiscard]] GC::Ref<Serial::Serial> serial();
     [[nodiscard]] GC::Ref<UserActivation> user_activation();
+    [[nodiscard]] GC::Ref<NavigatorUAData> user_agent_data();
     [[nodiscard]] GC::Ref<CredentialManagement::CredentialsContainer> credentials();
     GC::Ref<WebIDL::Promise> get_battery();
     void start_get_battery_steps(GC::Ref<WebIDL::Promise>);
@@ -91,6 +93,7 @@ private:
     explicit Navigator(Window&);
 
     virtual URL::URL navigator_id_url() const override;
+    virtual EnvironmentSettingsObject& navigator_id_settings_object() const override { return navigator_storage_settings_object(); }
 
     // ^StorageAPI::NavigatorStorage
     virtual EnvironmentSettingsObject& navigator_storage_settings_object() const override;
@@ -115,6 +118,9 @@ private:
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-navigator-useractivation
     GC::Ptr<UserActivation> m_user_activation;
+
+    // https://wicg.github.io/ua-client-hints/#dom-navigatorua-useragentdata
+    GC::Ptr<NavigatorUAData> m_user_agent_data;
 
     // https://w3c.github.io/ServiceWorker/#navigator-serviceworker
     GC::Ptr<ServiceWorker::ServiceWorkerContainer> m_service_worker_container;

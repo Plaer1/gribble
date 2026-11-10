@@ -17,17 +17,15 @@
 
 namespace WebView {
 
-WebWorkerClient::WebWorkerClient(NonnullOwnPtr<IPC::Transport> transport, IsPrivate is_private, Web::HTML::WorkerAgentId agent_id)
+WebWorkerClient::WebWorkerClient(NonnullOwnPtr<IPC::Transport> transport, NonnullRefPtr<BrowsingSession> session, Web::HTML::WorkerAgentId agent_id)
     : IPC::ConnectionToServer<WebWorkerClientEndpoint, WebWorkerServerEndpoint>(*this, move(transport))
-    , m_is_private(is_private)
+    , m_session(move(session))
     , m_request_server_site_bindings([this](RequestServerClientConnection& connection, Optional<Utf16String> const& top_level_site) {
         async_connect_to_request_server(move(connection.handle), connection.client_id, top_level_site);
     })
     , m_agent_id(agent_id)
     , m_audio_tab_id(allocate_audio_tab_id())
 {
-    if (auto session = Application::existing_session(is_private))
-        m_session = session->make_weak_ptr();
 }
 
 WebWorkerClient::~WebWorkerClient()
@@ -70,9 +68,9 @@ void WebWorkerClient::did_finish_loading_worker_script(bool worker_is_secure_con
     WorkerProcessManager::the().worker_did_finish_loading_script(m_agent_id, worker_is_secure_context);
 }
 
-void WebWorkerClient::did_set_content_blocking_policy(u64 request_id, u64 policy_revision, bool accepted)
+void WebWorkerClient::did_set_content_blocking_policy(u64 request_id, u64 policy_revision, bool accepted, u8 applied_tag_mask)
 {
-    WorkerProcessManager::the().worker_did_set_content_blocking_policy(m_agent_id, request_id, policy_revision, accepted);
+    WorkerProcessManager::the().worker_did_set_content_blocking_policy(m_agent_id, request_id, policy_revision, accepted, applied_tag_mask);
 }
 
 void WebWorkerClient::did_fail_loading_worker_script()
@@ -92,8 +90,7 @@ void WebWorkerClient::did_report_outside_settings_content_security_policy_violat
 
 void WebWorkerClient::remove_blob_url_entries()
 {
-    if (auto session = m_session.strong_ref())
-        session->blob_url_store->remove_entries_added_by(WeakPtr<WebWorkerClient> { *this });
+    m_session->blob_url_store->remove_entries_added_by(WeakPtr<WebWorkerClient> { *this });
 }
 
 // The environment a worker process names is its worker's.
@@ -123,19 +120,17 @@ Messages::WebWorkerClient::DidRequestCookieResponse WebWorkerClient::did_request
 
     HTTP::Cookie::PartitionContext partition_context { top_level_site.release_value(), inside_settings->has_cross_site_ancestor() };
     HTTP::Cookie::VersionedCookie cookie;
-    if (auto session = m_session.strong_ref())
-        cookie.cookie = session->cookie_jar->get_cookie(url, source, partition_context);
+    cookie.cookie = m_session->cookie_jar->get_cookie(url, source, partition_context);
     return cookie;
 }
 
 Messages::WebWorkerClient::DidAddBlobUrlEntryResponse WebWorkerClient::did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry)
 {
-    auto session = m_session.strong_ref();
     auto environment = hosted_environment(environment_id);
-    if (!session || !environment.has_value())
+    if (!environment.has_value())
         return 0;
     entry.origin = environment->origin();
-    return session->blob_url_store->add_entry(move(url), move(entry), WeakPtr<WebWorkerClient> { *this });
+    return m_session->blob_url_store->add_entry(move(url), move(entry), WeakPtr<WebWorkerClient> { *this });
 }
 
 void WebWorkerClient::did_remove_blob_url_entries(Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls)
@@ -143,16 +138,12 @@ void WebWorkerClient::did_remove_blob_url_entries(Web::HTML::EnvironmentId envir
     auto environment = hosted_environment(environment_id);
     if (!environment.has_value())
         return;
-    if (auto session = m_session.strong_ref())
-        session->blob_url_store->remove_entries(urls, environment->origin(), WeakPtr<WebWorkerClient> { *this });
+    m_session->blob_url_store->remove_entries(urls, environment->origin(), WeakPtr<WebWorkerClient> { *this });
 }
 
 Messages::WebWorkerClient::DidRequestBlobUrlEntryResponse WebWorkerClient::did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token)
 {
-    auto session = m_session.strong_ref();
-    if (!session)
-        return Optional<Web::FileAPI::SerializedBlobURLEntry> {};
-    return session->blob_url_store->resolve(url, token);
+    return m_session->blob_url_store->resolve(url, token);
 }
 
 void WebWorkerClient::did_request_file(ByteString path, i32 request_id)
@@ -162,8 +153,7 @@ void WebWorkerClient::did_request_file(ByteString path, i32 request_id)
 
 Messages::WebWorkerClient::DidIsKnownHstsHostResponse WebWorkerClient::did_is_known_hsts_host(String domain)
 {
-    auto session = m_session.strong_ref();
-    return session ? session->hsts_store->is_known_hsts_host(domain) : false;
+    return m_session->hsts_store->is_known_hsts_host(domain);
 }
 
 Messages::WebWorkerClient::RequestMediaServerConnectionResponse WebWorkerClient::request_media_server_connection()
@@ -185,7 +175,7 @@ Messages::WebWorkerClient::RequestMediaServerConnectionResponse WebWorkerClient:
 void WebWorkerClient::did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message)
 {
     if (auto settings = hosted_environment(message.environment_id); settings.has_value())
-        WorkerProcessManager::the().post_broadcast_channel_message(move(message), *settings, pid(), m_is_private);
+        WorkerProcessManager::the().post_broadcast_channel_message(move(message), *settings, pid(), is_private());
 }
 
 Messages::WebWorkerClient::StartWorkerAgentResponse WebWorkerClient::start_worker_agent(Web::HTML::WorkerAgentStartRequest request)

@@ -11,12 +11,14 @@ set(SOURCES
     AutocompleteService.cpp
     BlobURLStore.cpp
     BrowsingSession.cpp
+    BrowserOwnedNavigation.cpp
     BookmarkStore.cpp
     BookmarkStackPlan.cpp
     BookmarkStackImport.cpp
     CanonicalBrowsingContext.cpp
     CanonicalBrowsingContextGroup.cpp
     CanonicalDocument.cpp
+    HibernationCoordinator.cpp
     CanonicalEnvironmentSettingsObject.cpp
     CanonicalNavigable.cpp
     CanonicalSessionHistoryEntry.cpp
@@ -27,6 +29,8 @@ set(SOURCES
     CompositorPresentationClient.cpp
     ContentBlockingCatalog.cpp
     ContentBlockingLog.cpp
+    ContentBlocking/PickedFilter.cpp
+    ContentBlocking/ResourcePack.cpp
     ContentBlocking/ScriptletAdmission.cpp
     CookieJar.cpp
     CrashReport.cpp
@@ -35,11 +39,15 @@ set(SOURCES
     CrashReportStore.cpp
     CrashReportSubmission.cpp
     Customization/ExecutionRegistry.cpp
+    Customization/DocumentScriptSnapshotIssueReport.cpp
     Customization/DocumentScriptSnapshot.cpp
     Customization/DependencyPlan.cpp
     Customization/DependencyBatch.cpp
     Customization/Manager.cpp
+    Customization/NetworkFetch.cpp
+    Customization/Runtime.cpp
     Customization/Store.cpp
+    Customization/UserCSSCompilerDispatcher.cpp
     Customization/ValueBroker.cpp
     DashboardStore.cpp
     Customization/UserscriptMetadata.cpp
@@ -60,11 +68,15 @@ set(SOURCES
     Identity/Profile.cpp
     Identity/Policy.cpp
     Identity/GoogleConfiguration.cpp
+    Identity/GoogleConfigurationImport.cpp
+    Identity/RayConfigurationImport.cpp
     Identity/NativeTemplate.cpp
     Identity/NavigatorOverrides.cpp
     Identity/PolicyConfigurationCodec.cpp
     Identity/PolicyStore.cpp
     Identity/DocumentIdentityResolver.cpp
+    Identity/Menu.cpp
+    Identity/Service.cpp
     Menu.cpp
     NavigationLoader.cpp
     Omnibox.cpp
@@ -74,13 +86,19 @@ set(SOURCES
     Process.cpp
     ProcessManager.cpp
     ProcessSnapshot.cpp
+    HibernationProcessHandle.cpp
     TabPerformanceStats.cpp
     TabActivitySnapshot.cpp
     TabCaptureReadiness.cpp
+    TabFormCaptureTicket.cpp
     TabModel.cpp
     TabHostRegistry.cpp
+    TraversableCloseBarrier.cpp
     TabHibernationPolicy.cpp
+    TabFormRestoreSnapshot.cpp
+    TabFormRestoreTargetMatcher.cpp
     TabModelSnapshot.cpp
+    ViewportScrollCapture.cpp
     TabPerformanceMonitor.cpp
     ProcessMonitor.cpp
     Profile.cpp
@@ -92,10 +110,12 @@ set(SOURCES
     SessionHistorySnapshotStorage.cpp
     SessionHistoryTraversalQueue.cpp
     SessionStore.cpp
+    SessionStoreLock.cpp
     Settings.cpp
     SiteCompatibility.cpp
     StorageAreaRegistry.cpp
     StorageJar.cpp
+    StorageWriteBarrier.cpp
     TestSpellChecker.cpp
     URL.cpp
     UserAgent.cpp
@@ -114,6 +134,7 @@ set(SOURCES
     WebUI/CustomizationUI.cpp
     WebUI/DownloadsUI.cpp
     WebUI/HistoryUI.cpp
+    WebUI/IdentityUI.cpp
     WebUI/SettingsUI.cpp
     WebUI/VersionUI.cpp
     WebUI/NewTabUI.cpp
@@ -179,7 +200,7 @@ add_custom_target(generate_build_information DEPENDS ${build_information_stamp})
 ladybird_lib(LibWebView webview EXPLICIT_SYMBOL_EXPORT)
 add_dependencies(LibWebView generate_build_information)
 target_link_libraries(LibWebView PUBLIC LibCompositing LibSandbox LibWebCommon)
-target_link_libraries(LibWebView PRIVATE LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading SDL3::SDL3)
+target_link_libraries(LibWebView PRIVATE LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibUserCSSCompilerClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading SDL3::SDL3)
 
 if (LINUX)
     # The connect broker asks the audio library where the daemon is before connecting a helper to it.

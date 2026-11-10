@@ -58,6 +58,16 @@ find_session_with_ladybird_test_hooks(Web::WebDriver::Parameters const& paramete
     return session;
 }
 
+static ErrorOr<NonnullRefPtr<Session>, Web::WebDriver::Error>
+find_session_with_content_blocker_validator_test_hook(Web::WebDriver::Parameters const& parameters)
+{
+    auto session = TRY(Session::find_session(parameters[0]));
+    if (!session->test_hooks_enabled() || !session->content_blocker_validator_test_hook_enabled())
+        return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownCommand,
+            "Content blocker validator test hook is not enabled for this session"sv);
+    return session;
+}
+
 ErrorOr<NonnullRefPtr<Client>> Client::try_create(NonnullOwnPtr<Core::BufferedTCPSocket> socket, LaunchBrowserCallback launch_browser_callback)
 {
     if (!launch_browser_callback)
@@ -321,6 +331,33 @@ ResponsePromise Client::crash_current_page(Web::WebDriver::Parameters parameters
     return continue_with_promise(move(crash_promise), [session] {
         return session->wait_for_navigation_completion();
     });
+}
+
+// Test-only controls for the isolated content-blocker validator-loss fixture.
+// The session capability is checked before the command crosses to WebContent;
+// WebContent independently requires its dedicated TestConnection.
+ResponsePromise Client::hold_content_blocker_validation_for_testing(Web::WebDriver::Parameters parameters, JsonValue)
+{
+    dbgln_if(WEBDRIVER_DEBUG, "Handling POST /session/<session_id>/ladybird/hold-content-blocker-validation-for-testing");
+    auto session = WEBDRIVER_TRY(find_session_with_content_blocker_validator_test_hook(parameters));
+    return session->run_top_level_content_command("hold_content_blocker_validation_for_testing"sv);
+}
+
+ResponsePromise Client::content_blocker_validation_was_held_for_testing(Web::WebDriver::Parameters parameters, JsonValue)
+{
+    dbgln_if(WEBDRIVER_DEBUG, "Handling POST /session/<session_id>/ladybird/content-blocker-validation-was-held-for-testing");
+    auto session = WEBDRIVER_TRY(find_session_with_content_blocker_validator_test_hook(parameters));
+    return session->run_top_level_content_command("content_blocker_validation_was_held_for_testing"sv);
+}
+
+// Extension: POST /session/{session id}/ladybird/start-element-picker
+// Starts the content blocker's element picker ({"mode": "pick"}) or zapper ({"mode": "zap"}) on the current page,
+// as the browser's site controls do.
+ResponsePromise Client::start_element_picker(Web::WebDriver::Parameters parameters, JsonValue payload)
+{
+    dbgln_if(WEBDRIVER_DEBUG, "Handling POST /session/<session_id>/ladybird/start-element-picker");
+    auto session = WEBDRIVER_TRY(find_session_with_ladybird_test_hooks(parameters));
+    return session->run_top_level_content_command("start_element_picker"sv, move(payload));
 }
 
 // Extension: POST /session/{session id}/ladybird/load-url-from-ui

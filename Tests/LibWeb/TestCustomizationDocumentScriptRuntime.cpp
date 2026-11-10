@@ -5,8 +5,12 @@
  */
 
 #include <AK/ScopeGuard.h>
+#include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibGC/CellAllocator.h>
+#include <LibGfx/Palette.h>
+#include <LibGfx/SystemTheme.h>
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibTest/TestCase.h>
@@ -35,11 +39,16 @@ class TestPageClient final : public Web::PageClient {
     GC_DECLARE_ALLOCATOR(TestPageClient);
 
 public:
+    TestPageClient()
+        : m_palette(Gfx::PaletteImpl::create_with_anonymous_buffer(MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme)))))
+    {
+    }
+
     virtual Web::PageId id() const override { return Web::PageId { 1 }; }
     virtual Web::Page& page() override { return *m_page; }
     virtual Web::Page const& page() const override { return *m_page; }
     virtual bool is_connection_open() const override { return true; }
-    virtual Gfx::Palette palette() const override { VERIFY_NOT_REACHED(); }
+    virtual Gfx::Palette palette() const override { return m_palette; }
     virtual Web::DevicePixelRect screen_rect() const override { return {}; }
     virtual double zoom_level() const override { return 1; }
     virtual double device_pixel_ratio() const override { return 1; }
@@ -74,11 +83,14 @@ public:
         VERIFY(!result.is_error());
     }
 
+    Gfx::Palette m_palette;
     GC::Ptr<Web::Page> m_page;
     GC::Ptr<Web::DOM::Document> m_last_document;
     GC::Ptr<Web::Customization::DocumentScriptRuntime> m_runtime;
     Vector<Web::Customization::DocumentScriptDescriptor> m_descriptors;
     bool m_nested_end_rejected { false };
+    bool m_detach_on_revoke { false };
+    size_t m_reentrant_detach_count { 0 };
     u64 m_next_cross_process_id { 1 };
 };
 
@@ -138,6 +150,16 @@ static GC::Ref<Web::WebIDL::CallbackType> make_reentrant_listener(Web::DOM::Docu
     auto& realm = document.window()->principal_realm();
     auto function = JS::NativeFunction::create(realm, [](JS::VM&) {
         if (s_reentrant_test_client && s_reentrant_test_client->m_runtime) {
+            if (s_reentrant_test_client->m_detach_on_revoke) {
+                // The outer revoke has dropped its entry's world edge before detaching. Drop the
+                // fixture's last external runtime edge and re-enter teardown from a DOM callback;
+                // revoke_installation() must keep itself alive until its rooted world list drains.
+                auto* runtime = s_reentrant_test_client->m_runtime.ptr();
+                s_reentrant_test_client->m_runtime = nullptr;
+                ++s_reentrant_test_client->m_reentrant_detach_count;
+                runtime->detach();
+                return JS::js_undefined();
+            }
             auto result = s_reentrant_test_client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::End);
             s_reentrant_test_client->m_nested_end_rejected = result.is_error();
         }
@@ -155,6 +177,7 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     auto& vm = Web::Bindings::main_thread_vm();
     auto client = vm.heap().allocate<TestPageClient>();
     auto document = create_active_document(client);
+    auto& page = *client->m_page;
     auto& bootstrap_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
     EXPECT(vm.pop_execution_context() == &bootstrap_settings.realm_execution_context());
     EXPECT(vm.execution_context_stack().is_empty());
@@ -166,7 +189,20 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     client->m_descriptors.append(descriptor("start-a"sv, "globalThis.privateRuntimeMarker = 'hidden'; document.appendChild(document.createComment('A')); document.dispatchEvent(new Event('runtime-reentrant'));"sv, Web::Customization::DocumentScriptRunStage::Start, 10));
     client->m_descriptors.append(descriptor("start-c"sv, "document.appendChild(document.createComment('C'));"sv, Web::Customization::DocumentScriptRunStage::Start, 20));
     client->m_descriptors.append(descriptor("throwing-start"sv, "throw new Error('fixture exception');"sv, Web::Customization::DocumentScriptRunStage::Start, 5));
-    client->m_descriptors.append(descriptor("idle-revoked"sv, "document.appendChild(document.createComment('REVOKED'));"sv, Web::Customization::DocumentScriptRunStage::Idle, 0));
+    auto idle_revoked = descriptor("idle-revoked"sv, "document.appendChild(document.createComment('REVOKED'));"sv, Web::Customization::DocumentScriptRunStage::Idle, 0);
+    idle_revoked.gm = R"({"data":{"installationIncarnation":"test-incarnation"}})"_string;
+    client->m_descriptors.append(move(idle_revoked));
+    auto delayed_revoke_target = descriptor("delayed-revoke"sv, "document.appendChild(document.createComment('NEW-GENERATION'));"sv, Web::Customization::DocumentScriptRunStage::Idle, 2);
+    delayed_revoke_target.gm = R"({"data":{"installationIncarnation":"new-incarnation"}})"_string;
+    client->m_descriptors.append(move(delayed_revoke_target));
+    auto inactive_no_grant = descriptor("inactive-no-grant"sv, "setTimeout(() => document.appendChild(document.createComment('INACTIVE-TIMER-RAN')), 0);"sv, Web::Customization::DocumentScriptRunStage::Start, 30);
+    inactive_no_grant.gm = R"({"data":{"installationIncarnation":"inactive-incarnation"}})"_string;
+    client->m_descriptors.append(move(inactive_no_grant));
+    auto reentrant_revoke = descriptor("reentrant-revoke"sv,
+        "customElements.define('x-runtime-revoke', class extends HTMLElement { disconnectedCallback() { document.dispatchEvent(new Event('runtime-reentrant')); } }); GM_addElement('x-runtime-revoke', { id: 'runtime-revoke-node' });"sv,
+        Web::Customization::DocumentScriptRunStage::Idle, 3);
+    reentrant_revoke.gm = R"({"data":{"installationIncarnation":"reentrant-incarnation","grants":["GM_addElement"]}})"_string;
+    client->m_descriptors.append(move(reentrant_revoke));
     client->m_descriptors.append(descriptor("idle"sv, "document.appendChild(document.createComment('I'));"sv, Web::Customization::DocumentScriptRunStage::Idle, 1));
 
     s_reentrant_test_client = client.ptr();
@@ -181,11 +217,26 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     parser->run_until_completion();
 
     VERIFY(client->m_runtime);
+    // Keep a second page with the same installation/incarnation alive. Revocation for the first
+    // page must not cross the Page boundary.
+    auto second_client = vm.heap().allocate<TestPageClient>();
+    auto second_page_descriptor = descriptor("inactive-no-grant"sv, "document.appendChild(document.createComment('SECOND-PAGE'));"sv, Web::Customization::DocumentScriptRunStage::Idle, 0);
+    second_page_descriptor.gm = R"({"data":{"installationIncarnation":"inactive-incarnation"}})"_string;
+    second_client->m_descriptors.append(move(second_page_descriptor));
+    auto second_document = create_active_document(second_client);
+    second_document->remove_all_children();
+    second_document->set_url(URL::Parser::basic_parse("https://runtime.example/second"sv).release_value());
+    auto second_parser = Web::HTML::HTMLParser::create_from_byte_string(*second_document, "<!doctype html><p>second page</p>"sv, Web::HTML::ParserScriptingMode::Normal, "UTF-8"sv);
+    second_parser->run_until_completion();
+    VERIFY(second_client->m_runtime);
+
     EXPECT(client->m_nested_end_rejected);
     EXPECT_EQ(client->m_runtime->diagnostics().size(), 1u);
+    EXPECT_EQ(client->m_runtime->diagnostics()[0].revision, 1u);
     EXPECT_EQ(client->m_runtime->diagnostics()[0].code, "script-threw"sv);
     EXPECT(!has_comment(*document, "D"sv));
     EXPECT(client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::Idle).is_error());
+    client->m_runtime->revoke_installation("delayed-revoke"sv, "old-incarnation"sv);
 
     MUST(client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::Start));
     EXPECT_EQ(count_comment(*document, "A"sv), 1u);
@@ -195,13 +246,48 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
 
     MUST(client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::End));
     EXPECT(has_comment(*document, "D"sv));
-    client->m_runtime->revoke_installation("idle-revoked"sv);
+    auto navigable = document->navigable();
+    VERIFY(navigable);
+    auto inactive_replacement = Web::DOM::Document::create(page, *document->window());
+    navigable->set_active_document(inactive_replacement);
+    EXPECT(!document->is_fully_active());
+    auto retained_documents = Web::HTML::main_thread_event_loop().documents_in_this_event_loop_matching([&](auto& candidate) {
+        return &candidate.page() == &page;
+    });
+    bool found_retained_document = false;
+    for (auto& retained_document : retained_documents) {
+        if (retained_document.ptr() != document.ptr())
+            continue;
+        found_retained_document = true;
+    }
+    EXPECT(found_retained_document);
+
+    // This test client owns the runtime directly instead of installing it on Document, so revoke
+    // the fixture runtime itself. Reactivate before pumping the event loop: the platform idle
+    // scheduler can otherwise attempt callbacks for the inactive document while processing the
+    // test timer. Waiting after reactivation still gives the revoked timer its full opportunity
+    // to fire, without asking the runtime to execute in an invalid document state.
+    client->m_runtime->revoke_installation("idle-revoked"sv, "test-incarnation"sv);
+    client->m_runtime->revoke_installation("inactive-no-grant"sv, "inactive-incarnation"sv);
+    navigable->set_active_document(document);
+    bool timer_wait_finished = false;
+    auto timer_wait = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(50), [&] { timer_wait_finished = true; });
+    timer_wait->start();
+    event_loop.spin_until([&] { return timer_wait_finished; });
+    EXPECT(!has_comment(*document, "INACTIVE-TIMER-RAN"sv));
+
     MUST(client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::Idle));
     EXPECT(!has_comment(*document, "REVOKED"sv));
     EXPECT(has_comment(*document, "I"sv));
+    EXPECT(has_comment(*document, "NEW-GENERATION"sv));
     EXPECT(!client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::Idle).is_error());
     EXPECT_EQ(count_comment(*document, "D"sv), 1u);
     EXPECT_EQ(count_comment(*document, "I"sv), 1u);
+    // The client-owned runtime does not receive the Document scheduler's End-stage callback.
+    MUST(second_client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::Start));
+    MUST(second_client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::End));
+    MUST(second_client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::Idle));
+    EXPECT(has_comment(*second_document, "SECOND-PAGE"sv));
 
     auto principal_check = Web::HTML::ClassicScript::create(ByteString { "runtime-principal-check.js"sv },
         "window.authorSawRuntimeGlobal === false && window.authorSawStartOrder === 'ABC';"_utf16,
@@ -210,9 +296,10 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     EXPECT(principal_result.type() != JS::Completion::Type::Throw);
     EXPECT(principal_result.value().as_bool());
 
-    client->m_runtime->detach();
-    EXPECT(client->m_runtime->is_detached());
-    EXPECT(client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::Idle).is_error());
+    client->m_detach_on_revoke = true;
+    client->m_runtime->revoke_installation("reentrant-revoke"sv, "reentrant-incarnation"sv);
+    EXPECT(!client->m_runtime);
+    EXPECT_EQ(client->m_reentrant_detach_count, 1u);
     (void)event_loop;
 }
 

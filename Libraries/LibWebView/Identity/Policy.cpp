@@ -13,6 +13,17 @@
 
 namespace WebView {
 
+Vector<String> default_protected_url_keywords()
+{
+    return {
+        "google.com/recaptcha"_string,
+        "gstatic.com/recaptcha"_string,
+        "accounts.google.com"_string,
+        "accounts.youtube.com"_string,
+        "gitlab.com/users/sign_in"_string,
+    };
+}
+
 static Error invalid_identity_policy()
 {
     return Error::from_string_literal("Invalid identity policy configuration");
@@ -118,6 +129,15 @@ static ErrorOr<IdentityPolicy::CompiledSiteRule> compile_site_rule(IdentitySiteR
     return compiled;
 }
 
+static ErrorOr<IdentityPolicy::CompiledSiteRule> compile_selector_host(String host_pattern)
+{
+    IdentitySiteRule rule;
+    rule.id = "selector-host"_string;
+    rule.host_pattern = move(host_pattern);
+    rule.path_glob = "*"_string;
+    return compile_site_rule(move(rule));
+}
+
 enum class GlobMatchResult {
     Match,
     NoMatch,
@@ -203,10 +223,11 @@ static bool rule_is_more_specific(IdentityPolicy::CompiledSiteRule const& left, 
     return left.rule.order < right.rule.order;
 }
 
-ErrorOr<IdentityPolicy> IdentityPolicy::create(IdentityPolicyConfiguration configuration)
+ErrorOr<IdentityPolicy> IdentityPolicy::create(IdentityPolicyConfiguration configuration, Vector<IdentityPoolChoice> pool_choices)
 {
     if (configuration.profiles.size() > maximum_profiles || configuration.window_overrides.size() > maximum_overrides_per_scope
-        || configuration.tab_overrides.size() > maximum_overrides_per_scope || configuration.site_rules.size() > maximum_site_rules)
+        || configuration.tab_overrides.size() > maximum_overrides_per_scope || configuration.site_rules.size() > maximum_site_rules
+        || configuration.custom_pools.size() > maximum_custom_pools || configuration.protected_url_keywords.size() > maximum_protected_keywords)
         return invalid_identity_policy();
 
     (void)TRY(serialize_identity_profiles(configuration.profiles.span()));
@@ -215,7 +236,13 @@ ErrorOr<IdentityPolicy> IdentityPolicy::create(IdentityPolicyConfiguration confi
     policy.m_profiles = move(configuration.profiles);
     policy.m_default_profile_id = move(configuration.default_profile_id);
     policy.m_google_site_rules_override_context = configuration.google_site_rules_override_context;
+    policy.m_selector_mode = configuration.selector_mode;
+    policy.m_custom_fallback_profile_ids = move(configuration.custom_fallback_profile_ids);
+    policy.m_protected_url_keywords = move(configuration.protected_url_keywords);
     policy.m_revision = configuration.revision;
+    if (policy.m_selector_mode != IdentitySelectorMode::Structured && policy.m_selector_mode != IdentitySelectorMode::Blacklist
+        && policy.m_selector_mode != IdentitySelectorMode::Whitelist && policy.m_selector_mode != IdentitySelectorMode::Custom)
+        return invalid_identity_policy();
 
     TRY(policy.m_profile_indexes.try_ensure_capacity(policy.m_profiles.size()));
     for (size_t index = 0; index < policy.m_profiles.size(); ++index) {
@@ -226,6 +253,96 @@ ErrorOr<IdentityPolicy> IdentityPolicy::create(IdentityPolicyConfiguration confi
     }
     if (policy.m_default_profile_id.has_value() && !policy.m_profile_indexes.contains(*policy.m_default_profile_id))
         return invalid_identity_policy();
+
+    size_t total_selector_hosts = 0;
+    auto compile_hosts = [&](Vector<String> const& patterns, Vector<CompiledSiteRule>& output) -> ErrorOr<void> {
+        if (patterns.size() > maximum_selector_hosts - min(total_selector_hosts, maximum_selector_hosts))
+            return invalid_identity_policy();
+        total_selector_hosts += patterns.size();
+        TRY(output.try_ensure_capacity(patterns.size()));
+        HashTable<String> selector_hosts;
+        TRY(selector_hosts.try_ensure_capacity(patterns.size()));
+        for (auto const& pattern : patterns) {
+            auto compiled = TRY(compile_selector_host(pattern));
+            if (selector_hosts.contains(compiled.rule.host_pattern))
+                return invalid_identity_policy();
+            TRY(selector_hosts.try_set(compiled.rule.host_pattern));
+            output.append(move(compiled));
+        }
+        return {};
+    };
+    TRY(compile_hosts(configuration.blacklist_hosts, policy.m_blacklist_hosts));
+    TRY(compile_hosts(configuration.whitelist_hosts, policy.m_whitelist_hosts));
+
+    auto validate_pool_members = [&](Vector<String> const& profile_ids) -> ErrorOr<void> {
+        if (profile_ids.is_empty() || profile_ids.size() > maximum_pool_profiles)
+            return invalid_identity_policy();
+        HashTable<String> unique;
+        TRY(unique.try_ensure_capacity(profile_ids.size()));
+        for (auto const& profile_id : profile_ids) {
+            if (!policy.m_profile_indexes.contains(profile_id) || unique.contains(profile_id))
+                return invalid_identity_policy();
+            TRY(unique.try_set(profile_id));
+        }
+        return {};
+    };
+    if (!policy.m_custom_fallback_profile_ids.is_empty())
+        TRY(validate_pool_members(policy.m_custom_fallback_profile_ids));
+
+    HashTable<String> pool_ids;
+    TRY(pool_ids.try_ensure_capacity(configuration.custom_pools.size()));
+    TRY(policy.m_custom_pools.try_ensure_capacity(configuration.custom_pools.size()));
+    bool wildcard_pool_seen = false;
+    for (size_t index = 0; index < configuration.custom_pools.size(); ++index) {
+        auto& pool = configuration.custom_pools[index];
+        if (!valid_identifier(pool.id, maximum_rule_id_bytes) || pool_ids.contains(pool.id) || pool.host_patterns.is_empty()
+            || pool.host_patterns.size() > maximum_selector_hosts)
+            return invalid_identity_policy();
+        TRY(pool_ids.try_set(pool.id));
+        TRY(validate_pool_members(pool.profile_ids));
+        bool contains_wildcard = pool.host_patterns.contains_slow("*"sv);
+        if (contains_wildcard) {
+            if (wildcard_pool_seen || index + 1 != configuration.custom_pools.size() || pool.host_patterns.size() != 1)
+                return invalid_identity_policy();
+            wildcard_pool_seen = true;
+        }
+        CompiledCustomPool compiled_pool;
+        compiled_pool.pool = pool;
+        TRY(compile_hosts(pool.host_patterns, compiled_pool.host_patterns));
+        for (auto const& choice : pool_choices) {
+            if (choice.pool_id == pool.id) {
+                if (compiled_pool.selected_profile_id.has_value() || !pool.profile_ids.contains_slow(choice.profile_id))
+                    return invalid_identity_policy();
+                compiled_pool.selected_profile_id = choice.profile_id;
+            }
+        }
+        policy.m_custom_pools.append(move(compiled_pool));
+    }
+    for (auto const& choice : pool_choices) {
+        if (choice.pool_id.is_empty()) {
+            if (policy.m_selected_fallback_profile_id.has_value() || !policy.m_custom_fallback_profile_ids.contains_slow(choice.profile_id))
+                return invalid_identity_policy();
+            policy.m_selected_fallback_profile_id = choice.profile_id;
+        } else if (!pool_ids.contains(choice.pool_id)) {
+            return invalid_identity_policy();
+        }
+    }
+    for (auto& pool : policy.m_custom_pools) {
+        if (!pool.selected_profile_id.has_value())
+            pool.selected_profile_id = pool.pool.profile_ids.first();
+    }
+    if (!policy.m_custom_fallback_profile_ids.is_empty() && !policy.m_selected_fallback_profile_id.has_value())
+        policy.m_selected_fallback_profile_id = policy.m_custom_fallback_profile_ids.first();
+    if (total_selector_hosts > maximum_selector_hosts)
+        return invalid_identity_policy();
+    HashTable<String> protected_keywords;
+    TRY(protected_keywords.try_ensure_capacity(policy.m_protected_url_keywords.size()));
+    for (auto const& keyword : policy.m_protected_url_keywords) {
+        if (keyword.is_empty() || keyword.bytes().size() > maximum_host_pattern_bytes || has_controls(keyword)
+            || String::from_utf8(keyword.bytes()).is_error() || protected_keywords.contains(keyword))
+            return invalid_identity_policy();
+        TRY(protected_keywords.try_set(keyword));
+    }
 
     auto add_overrides = [&](Vector<IdentityOverride>& overrides, HashMap<i64, IdentityOverride>& output) -> ErrorOr<void> {
         TRY(output.try_ensure_capacity(overrides.size()));
@@ -293,6 +410,14 @@ IdentityResolution IdentityPolicy::resolve(StringView serialized_url, Optional<i
     if (serialized_url.is_empty() || serialized_url.bytes().size() > maximum_resolution_url_bytes
         || (window_id.has_value() && window_id.value() <= 0) || (tab_id.has_value() && tab_id.value() <= 0))
         return native();
+
+    // Protected URL literals are a deliberate, case-sensitive native-identity guard.
+    // Check before context overrides so neither a tab nor a window choice can spoof these URLs.
+    for (auto const& keyword : m_protected_url_keywords) {
+        if (serialized_url.contains(keyword.bytes_as_string_view()))
+            return resolve_action(IdentityPolicyAction::Native, {}, IdentityProvenance::ProtectedUrl);
+    }
+
     auto url = URL::Parser::basic_parse(serialized_url);
     if (!url.has_value() || (url->scheme() != "http"sv && url->scheme() != "https"sv) || !url->host().has_value() || url->host()->is_empty_host())
         return native();
@@ -351,6 +476,41 @@ IdentityResolution IdentityPolicy::resolve(StringView serialized_url, Optional<i
     }
     if (matched_site_rule)
         return resolve_site_rule();
+
+    auto selector_native = [&] {
+        return resolve_action(IdentityPolicyAction::Native, {}, IdentityProvenance::SelectorMode);
+    };
+    auto selector_hosts_match = [&](Vector<CompiledSiteRule> const& patterns) {
+        return patterns.first_matching([&](auto const& pattern) { return host_matches(pattern, host); }).has_value();
+    };
+    Optional<String> selected_profile;
+    Optional<String> selected_pool_id;
+    switch (m_selector_mode) {
+    case IdentitySelectorMode::Structured:
+        break;
+    case IdentitySelectorMode::Blacklist:
+        if (selector_hosts_match(m_blacklist_hosts))
+            return selector_native();
+        break;
+    case IdentitySelectorMode::Whitelist:
+        if (!selector_hosts_match(m_whitelist_hosts))
+            return selector_native();
+        break;
+    case IdentitySelectorMode::Custom: {
+        for (auto const& pool : m_custom_pools) {
+            if (selector_hosts_match(pool.host_patterns)) {
+                selected_profile = pool.selected_profile_id;
+                selected_pool_id = pool.pool.id;
+                break;
+            }
+        }
+        if (!selected_profile.has_value())
+            selected_profile = m_selected_fallback_profile_id;
+        break;
+    }
+    }
+    if (selected_profile.has_value())
+        return resolve_action(IdentityPolicyAction::Profile, selected_profile, IdentityProvenance::SelectorMode, selected_pool_id);
     if (m_default_profile_id.has_value())
         return resolve_action(IdentityPolicyAction::Profile, m_default_profile_id, IdentityProvenance::ProfileDefault);
     return native();

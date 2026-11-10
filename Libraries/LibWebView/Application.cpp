@@ -26,6 +26,7 @@
 #include <LibCore/TimeZoneWatcher.h>
 #include <LibCore/Timer.h>
 #include <LibDatabase/Database.h>
+#include <LibCrypto/Hash/SHA2.h>
 #include <LibDevTools/DevToolsServer.h>
 #include <LibDevTools/FirefoxClient.h>
 #include <LibDevTools/StorageHelpers.h>
@@ -44,25 +45,32 @@
 #include <LibWebCommon/CSS/PropertyList.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
+#include <LibWebCommon/Loader/ContentBlockingSourceBundle.h>
 #include <LibWebCommon/Loader/DynamicContentBlockingRules.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/WebDriver/TimeoutsConfiguration.h>
 #include <LibWebCommon/WebView/SiteIsolation.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/ContentBlockingListDiagnostics.h>
+#include <LibWebView/ContentBlocking/ResourcePack.h>
+#include <LibWebView/Customization/UserCSSCompilerDispatcher.h>
 #include <LibWebView/AutocompleteService.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CompositorClient.h>
 #include <LibWebView/CompositorPresentationClient.h>
+#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CookieJar.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/FaviconStore.h>
 #include <LibWebView/FontService.h>
 #include <LibWebView/FontServiceHost.h>
 #include <LibWebView/HSTSStore.h>
+#include <LibWebView/HibernationCoordinator.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/HistoryStore.h>
+#include <LibWebView/Identity/Service.h>
 #include <LibWebView/Menu.h>
 #include <LibWebView/PictureInPictureWindow.h>
 #include <LibWebView/ProcessType.h>
@@ -103,7 +111,6 @@
 namespace WebView {
 
 static constexpr size_t maximum_content_blocker_list_size = 64 * MiB;
-static constexpr size_t maximum_combined_content_blocker_list_size = 256 * MiB;
 
 static ErrorOr<Core::AnonymousBuffer> create_dynamic_content_blocking_rules_buffer(StringView rules)
 {
@@ -227,6 +234,14 @@ Application::Application(Optional<ByteString> ladybird_binary_path)
 
 Application::~Application()
 {
+    // The coordinator owns exact stopped-child cleanup and must run while ProcessManager and the event loop are alive.
+    if (m_hibernation_coordinator)
+        m_hibernation_coordinator->shutdown();
+
+    // Compiler jobs can hold callbacks into session-owned Managers. Stop the one-shot dispatcher while its process
+    // manager and event loop are still live, before teardown destroys process clients or sessions.
+    Customization::UserCSSCompilerDispatcher::the().shutdown();
+
 #if !defined(AK_OS_WINDOWS)
     // No event loop runs the handlers during teardown, so a signal from here on takes its default action again.
     for (auto handler : m_session_signal_handlers)
@@ -271,13 +286,20 @@ Application::~Application()
     if (m_process_manager)
         m_process_manager->remove_all_processes();
     m_process_manager = nullptr;
+    m_hibernation_coordinator = nullptr;
+    m_expected_hibernation_source_deaths.clear();
     m_browser_process = nullptr;
 
     // Only a normal exit gets this far, and only after every teardown step above, so a crash never records a clean one.
     if (m_default_session && m_default_session->session_store) {
         m_default_session->session_store->flush_dirty_state();
         m_default_session->session_store->mark_clean_exit();
+        // Destroy the persistent SessionStore and close its database before
+        // releasing the cross-process session lock. A new GUI may have removed
+        // the profile PID/socket already and be waiting on this lock.
+        m_default_session->session_store = nullptr;
     }
+    m_session_store_lock = nullptr;
 
     s_the = nullptr;
 }
@@ -379,12 +401,12 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     bool file_scheme_urls_have_tuple_origins = false;
 
     Core::ArgsParser args_parser;
-    args_parser.set_general_help("The Ladybird web browser :^)");
+    args_parser.set_general_help("The Gribble web browser :^)");
     args_parser.add_positional_argument(raw_urls, "URLs to open", "url", Core::ArgsParser::Required::No);
 
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Optional,
-        .help_string = "Run Ladybird without a browser window. Mode may be 'screenshot' (default), 'layout-tree', 'text', or 'manual'.",
+        .help_string = "Run Gribble without a browser window. Mode may be 'screenshot' (default), 'layout-tree', 'text', or 'manual'.",
         .long_name = "headless",
         .value_name = "mode",
         .accept_value = [&](StringView value) {
@@ -709,6 +731,16 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     } else {
         resource_bytes = resource.value()->data();
     }
+    // Packaged scriptlet implementations join the same pack; a missing or malformed scriptlet pack keeps redirects.
+    Optional<ByteBuffer> merged_resource_pack;
+    if (auto scriptlets = Core::Resource::load_from_uri("resource://ladybird/content-blocking/scriptlet-resources.json"sv); !scriptlets.is_error() && scriptlets.value()->is_file()) {
+        if (auto merged = ContentBlocking::merge_resource_packs(resource_bytes, scriptlets.value()->data()); !merged.is_error())
+            merged_resource_pack = merged.release_value();
+        else
+            warnln("Unable to merge packaged content blocker scriptlet resources: {}", merged.error());
+    }
+    if (merged_resource_pack.has_value())
+        resource_bytes = merged_resource_pack->bytes();
     auto resource_pack_buffer = TRY(Core::AnonymousBuffer::create_with_size(resource_bytes.size()));
     resource_bytes.copy_to(Bytes { resource_pack_buffer.data<u8>(), resource_pack_buffer.size() });
     m_content_blocker_resource_pack_buffer = move(resource_pack_buffer);
@@ -847,6 +879,97 @@ Optional<String> Application::content_blocker_list_update_error(StringView ident
     return it->value;
 }
 
+Optional<String> Application::content_blocker_list_compatibility_warning(StringView identifier) const
+{
+    auto it = m_content_blocker_list_compatibility_warnings.find(identifier);
+    if (it == m_content_blocker_list_compatibility_warnings.end())
+        return {};
+    return it->value;
+}
+
+void Application::update_content_blocker_list_compatibility_warning(StringView identifier, ReadonlyBytes contents)
+{
+    auto diagnostics = analyze_content_blocking_list_options(contents);
+    if (!diagnostics.input_within_limit) {
+        m_content_blocker_list_compatibility_warnings.set(MUST(String::from_utf8(identifier)),
+            "Compatibility scan unavailable: list exceeds 64 MiB; no filter-line validation was performed"_string);
+        return;
+    }
+
+    if (diagnostics.analysis_complete && diagnostics.unsupported_pattern_lines == 0 && diagnostics.remove_node_text_scriptlet_lines == 0) {
+        m_content_blocker_list_compatibility_warnings.remove(identifier);
+        return;
+    }
+
+    StringBuilder message;
+    if (diagnostics.unsupported_pattern_lines != 0 && diagnostics.analysis_complete)
+        message.appendff("Recognized unsupported-pattern sightings: {} line(s)"sv, diagnostics.unsupported_pattern_lines);
+    else if (diagnostics.unsupported_pattern_lines != 0)
+        message.appendff("Compatibility scan stopped at its work limit; at least {} line(s) contain recognized unsupported-pattern tokens"sv, diagnostics.unsupported_pattern_lines);
+    else if (!diagnostics.analysis_complete)
+        message.append("Compatibility scan stopped at its work limit; no unsupported-pattern sightings were counted before the stop."sv);
+
+    bool has_family = false;
+    auto append_family = [&](StringView label, u32 count) {
+        if (count == 0)
+            return;
+        message.append(has_family ? ", "sv : " ("sv);
+        message.appendff("{}: {}"sv, label, count);
+        has_family = true;
+    };
+    append_family("HTML-filter syntax ##^"sv, diagnostics.unsupported_html_filter_lines);
+    append_family("XPath operator :xpath("sv, diagnostics.unsupported_xpath_lines);
+    append_family("slash-style procedural arguments"sv, diagnostics.unsupported_slash_procedural_lines);
+    append_family("trusted scriptlet names"sv, diagnostics.unsupported_trusted_scriptlet_lines);
+    append_family("replace= option tokens (response rewriting unavailable)"sv, diagnostics.replace_modifier_sighting_lines);
+    if (has_family)
+        message.append(')');
+    if (diagnostics.unsupported_pattern_lines != 0)
+        message.append(". Token sightings only; this scan does not parse or validate filter lines."sv);
+    if (diagnostics.remove_node_text_scriptlet_lines != 0) {
+        if (!message.is_empty())
+            message.append(' ');
+        message.appendff("Recognized remove-node-text token sightings: {} line(s). Only literal includes on inline script elements are applied; regex, non-script and extra-option forms are unavailable. If a document reaches its scan limit, filtering stops for later scripts and earlier matches may already have been removed."sv, diagnostics.remove_node_text_scriptlet_lines);
+        if (!diagnostics.analysis_complete)
+            message.append(" The count is a lower bound."sv);
+    }
+    if (diagnostics.counts_saturated)
+        message.append(" A count saturated."sv);
+    auto message_string = MUST(message.to_string());
+    m_content_blocker_list_compatibility_warnings.set(MUST(String::from_utf8(identifier)), move(message_string));
+}
+
+void Application::load_content_blocker_list_compatibility_warnings()
+{
+    if (m_content_blocker_list_compatibility_warnings_loaded)
+        return;
+    m_content_blocker_list_compatibility_warnings_loaded = true;
+
+    for (auto const& list : m_settings->content_blocker_lists()) {
+        auto path = content_blocker_list_path(list.identifier);
+        auto file = Core::File::open(path, Core::File::OpenMode::Read);
+        if (file.is_error())
+            continue;
+        auto file_size = file.value()->size();
+        if (file_size.is_error() || file_size.value() > 64 * MiB) {
+            m_content_blocker_list_compatibility_warnings.set(list.identifier, "Compatibility analysis unavailable for this list"_string);
+            continue;
+        }
+        auto contents = Core::AnonymousBuffer::create_with_size(file_size.value());
+        if (contents.is_error()) {
+            m_content_blocker_list_compatibility_warnings.set(list.identifier, "Compatibility analysis unavailable for this list"_string);
+            continue;
+        }
+        auto writable_bytes = Bytes { contents.value().data<u8>(), contents.value().size() };
+        auto read_result = file.value()->read_until_filled(writable_bytes);
+        if (read_result.is_error()) {
+            m_content_blocker_list_compatibility_warnings.set(list.identifier, "Compatibility analysis unavailable for this list"_string);
+            continue;
+        }
+        update_content_blocker_list_compatibility_warning(list.identifier, writable_bytes);
+    }
+}
+
 void Application::rebuild_content_blocker_list_paths()
 {
     m_browser_options.content_blocker_list_paths = m_explicit_content_blocker_list_paths;
@@ -858,133 +981,218 @@ void Application::rebuild_content_blocker_list_paths()
     }
 }
 
-ErrorOr<bool> Application::load_content_blocker_lists()
+static void write_content_blocker_u64_be(Bytes bytes, size_t offset, u64 value)
 {
-    auto custom_filters = m_settings->custom_content_blocker_filters();
-    if (m_browser_options.content_blocker_list_paths.is_empty() && custom_filters.is_empty()) {
-        if (m_content_blocker_list_buffer.has_value() && m_content_blocker_list_buffer->size() == 0)
-            return false;
-        m_content_blocker_list_buffer = TRY(Core::AnonymousBuffer::create_with_size(0));
-        return true;
-    }
-
-    Checked<size_t> total_size = 0;
-    for (auto const& path : m_browser_options.content_blocker_list_paths) {
-        auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
-        total_size += TRY(file->size());
-        total_size += 1;
-    }
-    total_size += custom_filters.bytes().size();
-    total_size += 1;
-
-    if (total_size.has_overflow() || total_size.value() > maximum_combined_content_blocker_list_size)
-        return Error::from_string_literal("Content blocker lists are too large");
-
-    auto blocker_list_buffer = TRY(Core::AnonymousBuffer::create_with_size(total_size.value()));
-    auto bytes = Bytes { blocker_list_buffer.data<u8>(), blocker_list_buffer.size() };
-    size_t offset = 0;
-
-    for (auto const& path : m_browser_options.content_blocker_list_paths) {
-        auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
-        auto file_size = TRY(file->size());
-        TRY(file->read_until_filled(bytes.slice(offset, file_size)));
-        offset += file_size;
-        bytes[offset++] = '\n';
-    }
-    custom_filters.bytes().copy_to(bytes.slice(offset));
-    offset += custom_filters.bytes().size();
-    bytes[offset++] = '\n';
-    VERIFY(offset == bytes.size());
-
-    if (m_content_blocker_list_buffer.has_value() && m_content_blocker_list_buffer->bytes() == blocker_list_buffer.bytes())
-        return false;
-
-    m_content_blocker_list_buffer = move(blocker_list_buffer);
-    return true;
+    for (size_t byte = 0; byte < sizeof(value); ++byte)
+        bytes[offset + byte] = static_cast<u8>(value >> ((sizeof(value) - byte - 1) * 8));
 }
 
-ErrorOr<Core::AnonymousBuffer> Application::create_content_blocker_list_candidate_buffer(StringView identifier, ReadonlyBytes replacement) const
+static ErrorOr<Array<u8, 32>> content_blocker_source_id(Web::ContentBlocking::SourceKind kind, StringView identity, u64 occurrence)
 {
-    auto replacement_path = content_blocker_list_path(identifier);
-    auto custom_filters = m_settings->custom_content_blocker_filters();
-    Checked<size_t> total_size = 1 + custom_filters.bytes().size();
-    bool replacement_is_in_settings = false;
-
-    auto add_file_size = [&](StringView path) -> ErrorOr<void> {
-        auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
-        total_size += TRY(file->size());
-        total_size += 1;
-        return {};
-    };
-
-    for (auto const& path : m_explicit_content_blocker_list_paths) {
-        if (path == replacement_path) {
-            total_size += replacement.size();
-            total_size += 1;
-        } else {
-            TRY(add_file_size(path));
-        }
-    }
-
-    for (auto const& list : m_settings->content_blocker_lists()) {
-        if (!list.enabled)
-            continue;
-        auto path = content_blocker_list_path(list.identifier);
-        if (path == replacement_path) {
-            total_size += replacement.size();
-            total_size += 1;
-            replacement_is_in_settings = true;
-        } else if (FileSystem::is_regular_file(path)) {
-            TRY(add_file_size(path));
-        }
-    }
-
-    if (!replacement_is_in_settings)
-        return Error::from_string_literal("Content blocker list is no longer enabled");
-    if (total_size.has_overflow() || total_size.value() > maximum_combined_content_blocker_list_size)
-        return Error::from_string_literal("Combined content blocker lists are too large");
-
-    auto candidate = TRY(Core::AnonymousBuffer::create_with_size(total_size.value()));
-    auto bytes = Bytes { candidate.data<u8>(), candidate.size() };
+    constexpr auto domain = "Ladybird.ContentBlocking.Source.v1"sv;
+    Checked<size_t> framed_size = domain.bytes().size();
+    framed_size += 1 + sizeof(u64) + identity.bytes().size() + sizeof(u64);
+    if (framed_size.has_overflow())
+        return Error::from_string_literal("Content blocker source identity is too large");
+    auto frame = TRY(ByteBuffer::create_uninitialized(framed_size.value()));
+    auto bytes = frame.bytes();
     size_t offset = 0;
-    auto append_bytes = [&](ReadonlyBytes source) -> ErrorOr<void> {
-        if (offset >= bytes.size() || source.size() >= bytes.size() - offset)
-            return Error::from_string_literal("Content blocker candidate size changed while reading");
-        source.copy_to(bytes.slice(offset, source.size()));
-        offset += source.size();
-        bytes[offset++] = '\n';
+    domain.bytes().copy_to(bytes);
+    offset += domain.bytes().size();
+    bytes[offset++] = static_cast<u8>(kind);
+    write_content_blocker_u64_be(bytes, offset, identity.bytes().size());
+    offset += sizeof(u64);
+    identity.bytes().copy_to(bytes.slice(offset));
+    offset += identity.bytes().size();
+    write_content_blocker_u64_be(bytes, offset, occurrence);
+    auto digest = Crypto::Hash::SHA256::hash(frame.bytes());
+    Array<u8, 32> id;
+    digest.bytes().copy_to(Bytes { id.data(), id.size() });
+    return id;
+}
+
+ErrorOr<Core::AnonymousBuffer> Application::create_content_blocker_source_bundle(Optional<StringView> replacement_identifier, ReadonlyBytes replacement, bool allow_new_list) const
+{
+    using Web::ContentBlocking::SourceDescriptor;
+    using Web::ContentBlocking::SourceKind;
+    using Web::ContentBlocking::TrustTier;
+
+    struct PlannedSource {
+        enum class Storage : u8 { ExplicitFile, CatalogFile, Replacement, CustomRules } storage;
+        StringView key;
+        SourceDescriptor descriptor;
+    };
+
+    Optional<ByteString> replacement_path;
+    bool replacement_is_enabled_catalog = false;
+    if (replacement_identifier.has_value()) {
+        replacement_path = content_blocker_list_path(*replacement_identifier);
+        for (auto const& list : m_settings->content_blocker_lists()) {
+            if (list.identifier == *replacement_identifier && list.enabled)
+                replacement_is_enabled_catalog = true;
+        }
+        if (!replacement_is_enabled_catalog && (!allow_new_list || m_settings->content_blocker_list(*replacement_identifier).has_value()))
+            return Error::from_string_literal("Content blocker list is no longer enabled");
+    }
+
+    size_t source_count = m_explicit_content_blocker_list_paths.size();
+    if (source_count > Web::ContentBlocking::maximum_source_count)
+        return Error::from_string_literal("Active content blocker source count exceeds 65536");
+    for (auto const& list : m_settings->content_blocker_lists()) {
+        if (!list.enabled)
+            continue;
+        auto path = content_blocker_list_path(list.identifier);
+        if (FileSystem::is_regular_file(path) || (replacement_identifier.has_value() && list.identifier == *replacement_identifier)) {
+            ++source_count;
+            if (source_count > Web::ContentBlocking::maximum_source_count)
+                return Error::from_string_literal("Active content blocker source count exceeds 65536");
+        }
+    }
+    bool const add_new_catalog = replacement_identifier.has_value() && !replacement_is_enabled_catalog;
+    if (add_new_catalog) {
+        ++source_count;
+        if (source_count > Web::ContentBlocking::maximum_source_count)
+            return Error::from_string_literal("Active content blocker source count exceeds 65536");
+    }
+    bool const has_custom_rules = !m_settings->custom_content_blocker_filters().is_empty();
+    if (has_custom_rules) {
+        ++source_count;
+        if (source_count > Web::ContentBlocking::maximum_source_count)
+            return Error::from_string_literal("Active content blocker source count exceeds 65536");
+    }
+    if (source_count > Web::ContentBlocking::maximum_source_count)
+        return Error::from_string_literal("Active content blocker source count exceeds 65536");
+
+    Checked<size_t> total_rule_bytes = 0;
+    auto add_rule_size = [&](ByteString const& path, bool is_replacement) -> ErrorOr<void> {
+        if (is_replacement) {
+            total_rule_bytes += replacement.size();
+        } else {
+            auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
+            total_rule_bytes += TRY(file->size());
+        }
+        if (total_rule_bytes.has_overflow() || total_rule_bytes.value() > Web::ContentBlocking::maximum_source_rule_bytes)
+            return Error::from_string_literal("Combined content blocker lists are too large");
         return {};
     };
-    auto append_file = [&](StringView path) -> ErrorOr<void> {
-        auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
-        auto size = TRY(file->size());
-        if (offset >= bytes.size() || size > bytes.size() - offset - 1)
-            return Error::from_string_literal("Content blocker candidate size changed while reading");
-        TRY(file->read_until_filled(bytes.slice(offset, size)));
-        offset += size;
-        bytes[offset++] = '\n';
+    for (auto const& path : m_explicit_content_blocker_list_paths) {
+        bool const is_replacement = replacement_path.has_value() && path == *replacement_path;
+        TRY(add_rule_size(path, is_replacement));
+    }
+    for (auto const& list : m_settings->content_blocker_lists()) {
+        if (!list.enabled)
+            continue;
+        auto path = content_blocker_list_path(list.identifier);
+        bool const is_replacement = replacement_identifier.has_value() && list.identifier == *replacement_identifier;
+        if (is_replacement || FileSystem::is_regular_file(path))
+            TRY(add_rule_size(path, is_replacement));
+    }
+    if (add_new_catalog)
+        TRY(add_rule_size({}, true));
+    if (has_custom_rules) {
+        total_rule_bytes += m_settings->custom_content_blocker_filters().bytes().size();
+        if (total_rule_bytes.has_overflow() || total_rule_bytes.value() > Web::ContentBlocking::maximum_source_rule_bytes)
+            return Error::from_string_literal("Combined content blocker lists are too large");
+    }
+
+    Vector<PlannedSource> plans;
+    Vector<SourceDescriptor> descriptors;
+    TRY(plans.try_ensure_capacity(source_count));
+    TRY(descriptors.try_ensure_capacity(source_count));
+
+    auto append_plan = [&](PlannedSource::Storage storage, StringView key, SourceKind source_kind, StringView identity, u64 occurrence, size_t rule_bytes) -> ErrorOr<void> {
+        if (plans.size() >= Web::ContentBlocking::maximum_source_count)
+            return Error::from_string_literal("Active content blocker source count exceeds 65536");
+        SourceDescriptor descriptor;
+        descriptor.id = TRY(content_blocker_source_id(source_kind, identity, occurrence));
+        descriptor.kind = source_kind;
+        descriptor.trust_tier = TrustTier::Ordinary;
+        descriptor.rule_bytes = rule_bytes;
+        descriptors.append(descriptor);
+        plans.append({ storage, key, descriptor });
         return {};
     };
 
+    auto add_file_source = [&](StringView key, ByteString const& path, PlannedSource::Storage storage, SourceKind source_kind, StringView identity, u64 occurrence, bool is_replacement) -> ErrorOr<void> {
+        size_t size = replacement.size();
+        if (!is_replacement) {
+            auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
+            size = TRY(file->size());
+        }
+        return append_plan(is_replacement ? PlannedSource::Storage::Replacement : storage, key, source_kind, identity, occurrence, size);
+    };
+
+    HashMap<ByteString, u64> explicit_path_occurrences;
+    TRY(explicit_path_occurrences.try_ensure_capacity(m_explicit_content_blocker_list_paths.size()));
     for (auto const& path : m_explicit_content_blocker_list_paths) {
-        if (path == replacement_path)
-            TRY(append_bytes(replacement));
-        else
-            TRY(append_file(path));
+        LexicalPath normalized_path { path };
+        auto occurrence = explicit_path_occurrences.get(normalized_path.string()).value_or(0);
+        TRY(explicit_path_occurrences.try_set(ByteString { normalized_path.string() }, occurrence + 1));
+        bool const is_replacement = replacement_path.has_value() && path == *replacement_path;
+        TRY(add_file_source(path, path, PlannedSource::Storage::ExplicitFile, SourceKind::ExplicitFile, normalized_path.string(), occurrence, is_replacement));
     }
 
     for (auto const& list : m_settings->content_blocker_lists()) {
         if (!list.enabled)
             continue;
         auto path = content_blocker_list_path(list.identifier);
-        if (path == replacement_path)
-            TRY(append_bytes(replacement));
-        else if (FileSystem::is_regular_file(path))
-            TRY(append_file(path));
+        bool const is_replacement = replacement_identifier.has_value() && list.identifier == *replacement_identifier;
+        if (!is_replacement && !FileSystem::is_regular_file(path))
+            continue;
+        TRY(add_file_source(list.identifier, path, PlannedSource::Storage::CatalogFile, SourceKind::CatalogList, list.identifier, 0, is_replacement));
     }
-    TRY(append_bytes(custom_filters.bytes()));
-    VERIFY(offset == bytes.size());
-    return candidate;
+
+    if (add_new_catalog) {
+        auto const identifier = *replacement_identifier;
+        TRY(append_plan(PlannedSource::Storage::Replacement, identifier, SourceKind::CatalogList, identifier, 0, replacement.size()));
+    }
+
+    auto const& custom_filters = m_settings->custom_content_blocker_filters();
+    if (has_custom_rules)
+        TRY(append_plan(PlannedSource::Storage::CustomRules, "custom-rules"sv, SourceKind::CustomRules, "custom-rules"sv, 0, custom_filters.bytes().size()));
+    VERIFY(plans.size() == source_count);
+
+    auto writer = TRY(Web::ContentBlocking::SourceBundleWriter::create(descriptors));
+    for (size_t index = 0; index < plans.size(); ++index) {
+        auto destination = writer.writable_rules(index);
+        auto const& plan = plans[index];
+        switch (plan.storage) {
+        case PlannedSource::Storage::ExplicitFile:
+        case PlannedSource::Storage::CatalogFile: {
+            ByteString path = plan.storage == PlannedSource::Storage::ExplicitFile
+                ? ByteString { plan.key }
+                : content_blocker_list_path(plan.key);
+            auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
+            auto current_size = TRY(file->size());
+            if (current_size != destination.size())
+                return Error::from_string_literal("Content blocker list changed while building its source bundle");
+            TRY(file->read_until_filled(destination));
+            break;
+        }
+        case PlannedSource::Storage::Replacement:
+            if (replacement.size() != destination.size())
+                return Error::from_string_literal("Content blocker replacement changed while building its source bundle");
+            replacement.copy_to(destination);
+            break;
+        case PlannedSource::Storage::CustomRules:
+            if (custom_filters.bytes().size() != destination.size())
+                return Error::from_string_literal("Custom content blocker rules changed while building their source bundle");
+            custom_filters.bytes().copy_to(destination);
+            break;
+        }
+        TRY(writer.mark_source_written(index));
+    }
+    return writer.finish();
+}
+
+ErrorOr<bool> Application::load_content_blocker_lists()
+{
+    load_content_blocker_list_compatibility_warnings();
+    auto blocker_list_buffer = TRY(create_content_blocker_source_bundle());
+    if (m_content_blocker_list_buffer.has_value() && m_content_blocker_list_buffer->bytes() == blocker_list_buffer.bytes())
+        return false;
+    m_content_blocker_list_buffer = move(blocker_list_buffer);
+    return true;
 }
 
 void Application::clear_content_blocker_list_candidate_validation()
@@ -1009,7 +1217,7 @@ void Application::begin_content_blocker_list_candidate_validation(u64 generation
         return;
     }
 
-    auto candidate_rules = create_content_blocker_list_candidate_buffer(m_active_content_blocker_list_update->identifier, payload);
+    auto candidate_rules = create_content_blocker_source_bundle(m_active_content_blocker_list_update->identifier, payload);
     if (candidate_rules.is_error()) {
         auto identifier = m_active_content_blocker_list_update->identifier;
         m_content_blocker_list_update_errors.set(identifier, MUST(String::formatted("Unable to compose candidate policy: {}", candidate_rules.error())));
@@ -1019,8 +1227,11 @@ void Application::begin_content_blocker_list_candidate_validation(u64 generation
 
     Optional<WebContentClient&> validator;
     WebContentClient::for_each_client([&](WebContentClient& client) {
-        validator = client;
-        return IterationDecision::Break;
+        if (!client.is_open())
+            return IterationDecision::Continue;
+        if (!validator.has_value() || client.has_enabled_content_blocking_log())
+            validator = client;
+        return client.has_enabled_content_blocking_log() ? IterationDecision::Break : IterationDecision::Continue;
     });
     if (!validator.has_value()) {
         auto identifier = m_active_content_blocker_list_update->identifier;
@@ -1043,8 +1254,12 @@ void Application::begin_content_blocker_list_candidate_validation(u64 generation
         .request_id = request_id,
         .update_generation = generation,
         .policy_revision = m_content_blocker_policy_revision,
+        .active_tag_mask = m_settings->content_blocker_social_embed_tag_mask(),
         .validator_child_id = validator->child_id(),
         .identifier = m_active_content_blocker_list_update->identifier,
+        .local_name = {},
+        .local_import = false,
+        .local_import_completion = {},
         .path = m_active_content_blocker_list_update->path,
         .payload = payload_copy.release_value(),
         .base_rules = *m_content_blocker_list_buffer,
@@ -1063,15 +1278,105 @@ void Application::begin_content_blocker_list_candidate_validation(u64 generation
     validator->async_validate_content_blockers(request_id,
         m_pending_content_blocker_list_candidate->candidate_rules,
         m_pending_content_blocker_list_candidate->resource_pack,
-        m_pending_content_blocker_list_candidate->dynamic_rules);
+        m_pending_content_blocker_list_candidate->dynamic_rules,
+        m_pending_content_blocker_list_candidate->active_tag_mask);
+}
+
+void Application::begin_local_content_blocker_list_import_validation(String name, String contents, Function<void(Optional<String>, Optional<String>)> completion)
+{
+    auto fail = [&](String error) {
+        completion({}, move(error));
+    };
+
+    if (content_blocker_list_update_in_progress() || m_pending_content_blocker_list_candidate.has_value()) {
+        fail("A content blocker list update is already in progress; try importing again after it finishes"_string);
+        return;
+    }
+    if (!m_content_blocker_list_buffer.has_value() || !m_content_blocker_resource_pack_buffer.has_value() || !m_dynamic_content_blocking_rules_buffer.has_value()) {
+        fail("Current content blocker policy snapshot is unavailable"_string);
+        return;
+    }
+
+    String identifier;
+    ByteString path;
+    do {
+        identifier = m_settings->generate_content_blocker_list_identifier();
+        path = content_blocker_list_path(identifier);
+    } while (FileSystem::exists(path) || any_of(m_explicit_content_blocker_list_paths, [&](auto const& explicit_path) { return explicit_path == path; }));
+
+    auto candidate_rules = create_content_blocker_source_bundle(identifier, contents.bytes(), true);
+    if (candidate_rules.is_error()) {
+        fail(MUST(String::formatted("Unable to compose candidate policy: {}", candidate_rules.error())));
+        return;
+    }
+
+    Optional<WebContentClient&> validator;
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (!client.is_open())
+            return IterationDecision::Continue;
+        if (!validator.has_value() || client.has_enabled_content_blocking_log())
+            validator = client;
+        return client.has_enabled_content_blocking_log() ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    if (!validator.has_value()) {
+        fail("No live WebContent validator is available"_string);
+        return;
+    }
+
+    auto payload_copy = ByteBuffer::copy(contents.bytes());
+    if (payload_copy.is_error()) {
+        fail(MUST(String::formatted("Unable to retain candidate list: {}", payload_copy.error())));
+        return;
+    }
+    VERIFY(m_next_content_blocker_validation_request_id < NumericLimits<u64>::max());
+    auto request_id = ++m_next_content_blocker_validation_request_id;
+    PendingContentBlockerListCandidate candidate {
+        .request_id = request_id,
+        .policy_revision = m_content_blocker_policy_revision,
+        .active_tag_mask = m_settings->content_blocker_social_embed_tag_mask(),
+        .validator_child_id = validator->child_id(),
+        .identifier = identifier,
+        .local_name = move(name),
+        .local_import = true,
+        .local_import_completion = move(completion),
+        .path = move(path),
+        .payload = payload_copy.release_value(),
+        .base_rules = *m_content_blocker_list_buffer,
+        .candidate_rules = candidate_rules.release_value(),
+        .resource_pack = *m_content_blocker_resource_pack_buffer,
+        .dynamic_rules = *m_dynamic_content_blocking_rules_buffer,
+        .timeout = {},
+    };
+    candidate.timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [this, request_id] {
+        fail_content_blocker_list_candidate_validation(request_id, 0, "WebContent candidate validation timed out"_string, false);
+    });
+    auto timeout = candidate.timeout;
+    m_pending_content_blocker_list_candidate = move(candidate);
+    timeout->start();
+
+    validator->async_validate_content_blockers(request_id,
+        m_pending_content_blocker_list_candidate->candidate_rules,
+        m_pending_content_blocker_list_candidate->resource_pack,
+        m_pending_content_blocker_list_candidate->dynamic_rules,
+        m_pending_content_blocker_list_candidate->active_tag_mask);
 }
 
 void Application::fail_content_blocker_list_candidate_validation(u64 request_id, u64 generation, String error, bool retry_mirror)
 {
     if (!m_pending_content_blocker_list_candidate.has_value()
         || m_pending_content_blocker_list_candidate->request_id != request_id
-        || m_pending_content_blocker_list_candidate->update_generation != generation
-        || !is_current_content_blocker_list_update_attempt(generation))
+        || m_pending_content_blocker_list_candidate->update_generation != generation)
+        return;
+    if (m_pending_content_blocker_list_candidate->local_import) {
+        if (generation != 0)
+            return;
+        auto completion = move(m_pending_content_blocker_list_candidate->local_import_completion);
+        clear_content_blocker_list_candidate_validation();
+        completion({}, move(error));
+        start_next_content_blocker_list_update();
+        return;
+    }
+    if (!is_current_content_blocker_list_update_attempt(generation))
         return;
     auto identifier = m_pending_content_blocker_list_candidate->identifier;
     clear_content_blocker_list_candidate_validation();
@@ -1083,6 +1388,33 @@ void Application::fail_content_blocker_list_candidate_validation(u64 request_id,
     finish_current_content_blocker_list_update(generation);
 }
 
+void Application::content_blocker_validator_did_lose(WebContentClient const& client)
+{
+    if (!m_pending_content_blocker_list_candidate.has_value()
+        || m_pending_content_blocker_list_candidate->validator_child_id != client.child_id())
+        return;
+
+    // Finish after the disconnect/process-exit stack removes the dead client from
+    // the validator registry. Otherwise a remote update retry could select that
+    // same client again. The request and child IDs make this harmless if a timeout
+    // or a queued acknowledgement wins before the deferred callback runs.
+    auto request_id = m_pending_content_blocker_list_candidate->request_id;
+    auto generation = m_pending_content_blocker_list_candidate->update_generation;
+    bool const local_import = m_pending_content_blocker_list_candidate->local_import;
+    Core::deferred_invoke([this, request_id, generation, local_import] {
+        if (!m_pending_content_blocker_list_candidate.has_value()
+            || m_pending_content_blocker_list_candidate->request_id != request_id
+            || m_pending_content_blocker_list_candidate->update_generation != generation
+            || m_pending_content_blocker_list_candidate->local_import != local_import)
+            return;
+        fail_content_blocker_list_candidate_validation(
+            request_id,
+            generation,
+            "WebContent validator exited before validating the candidate policy"_string,
+            !local_import);
+    });
+}
+
 void Application::did_validate_content_blocker_list_candidate(WebContentClient& client, u64 request_id, bool accepted, String error)
 {
     if (!m_pending_content_blocker_list_candidate.has_value())
@@ -1091,19 +1423,21 @@ void Application::did_validate_content_blocker_list_candidate(WebContentClient& 
     if (candidate.request_id != request_id || candidate.validator_child_id != client.child_id())
         return;
     auto generation = candidate.update_generation;
-    if (!is_current_content_blocker_list_update_attempt(generation)) {
+    bool const is_local_import = candidate.local_import;
+    if (!is_local_import && !is_current_content_blocker_list_update_attempt(generation)) {
         clear_content_blocker_list_candidate_validation();
         return;
     }
     if (!accepted) {
         fail_content_blocker_list_candidate_validation(request_id, generation,
-            error.is_empty() ? "WebContent rejected candidate content blocker policy"_string : move(error), true);
+            error.is_empty() ? "WebContent rejected candidate content blocker policy"_string : move(error), !is_local_import);
         return;
     }
 
     auto configured_list = m_settings->content_blocker_list(candidate.identifier);
     bool policy_inputs_unchanged = candidate.policy_revision == m_content_blocker_policy_revision
-        && configured_list.has_value() && configured_list->enabled
+        && candidate.active_tag_mask == m_settings->content_blocker_social_embed_tag_mask()
+        && (is_local_import ? !configured_list.has_value() : (configured_list.has_value() && configured_list->enabled))
         && m_content_blocker_list_buffer.has_value() && m_content_blocker_list_buffer->bytes() == candidate.base_rules.bytes()
         && m_content_blocker_resource_pack_buffer.has_value() && m_content_blocker_resource_pack_buffer->bytes() == candidate.resource_pack.bytes()
         && m_dynamic_content_blocking_rules_buffer.has_value() && m_dynamic_content_blocking_rules_buffer->bytes() == candidate.dynamic_rules.bytes();
@@ -1118,22 +1452,60 @@ void Application::did_validate_content_blocker_list_candidate(WebContentClient& 
         return;
     }
 
+    if (is_local_import) {
+        update_content_blocker_list_compatibility_warning(candidate.identifier, candidate.payload.bytes());
+        m_committing_content_blocker_list_candidate = true;
+        auto inserted = m_settings->add_content_blocker_list_checked(candidate.identifier, candidate.local_name);
+        m_committing_content_blocker_list_candidate = false;
+        if (inserted.is_error()) {
+            m_content_blocker_list_compatibility_warnings.remove(candidate.identifier);
+            auto cleanup = FileSystem::remove(candidate.path, FileSystem::RecursionMode::Disallowed);
+            auto error = MUST(String::formatted("Unable to persist imported list settings: {}", inserted.error()));
+            if (cleanup.is_error())
+                error = MUST(String::formatted("{}; unable to remove staged cache file: {}", error, cleanup.error()));
+            fail_content_blocker_list_candidate_validation(request_id, generation, move(error), false);
+            return;
+        }
+    }
+
     auto identifier = candidate.identifier;
+    auto local_import_completion = move(candidate.local_import_completion);
+    auto local_import_identifier = candidate.identifier;
+    if (!is_local_import)
+        update_content_blocker_list_compatibility_warning(identifier, candidate.payload.bytes());
     auto rules = candidate.candidate_rules;
     auto resource_pack = candidate.resource_pack;
     auto dynamic_rules = candidate.dynamic_rules;
+    auto active_tag_mask = candidate.active_tag_mask;
     clear_content_blocker_list_candidate_validation();
+    VERIFY(m_content_blocker_policy_revision < NumericLimits<u64>::max());
+    ++m_content_blocker_policy_revision;
+    advance_content_blocker_snapshot_revisions_for_all_sessions();
     m_content_blocker_list_buffer = rules;
     m_content_blocker_resource_pack_buffer = resource_pack;
     m_dynamic_content_blocking_rules_buffer = dynamic_rules;
     m_content_blocker_list_update_errors.remove(identifier);
-    m_content_blocker_list_update_had_success = true;
+    if (!is_local_import)
+        m_content_blocker_list_update_had_success = true;
+
+    // The candidate is now both validated and atomically saved, and the exact
+    // accepted buffers/revision are installed above. Send that committed snapshot
+    // to live workers now; the later batch-wide settings reload compares against
+    // these already-installed buffers and therefore cannot infer that workers
+    // still need the rule buffers.
+    WorkerProcessManager::the().update_content_blocking_policy(true, m_content_blocker_policy_revision);
+    m_last_content_blocker_tag_mask_sent_to_workers = active_tag_mask;
 
     WebContentClient::for_each_client([&](WebContentClient& current_client) {
-        current_client.async_set_content_blockers(rules, resource_pack, dynamic_rules);
+        send_content_blocker_snapshot(current_client, true);
         return IterationDecision::Continue;
     });
-    finish_current_content_blocker_list_update(generation);
+    if (is_local_import) {
+        local_import_completion(move(local_import_identifier), {});
+        start_next_content_blocker_list_update();
+    } else {
+        finish_current_content_blocker_list_update(generation);
+    }
 }
 
 void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrigger trigger, Optional<StringView> requested_identifier)
@@ -1195,6 +1567,8 @@ void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrig
 
 void Application::start_next_content_blocker_list_update()
 {
+    if (m_pending_content_blocker_list_candidate.has_value() && m_pending_content_blocker_list_candidate->local_import)
+        return;
     m_pending_content_blocker_list_updates.remove_all_matching([&](auto const& update) {
         auto list = m_settings->content_blocker_list(update.identifier);
         return !list.has_value() || !list->enabled;
@@ -1468,20 +1842,17 @@ ErrorOr<void> Application::save_content_blocker_list(ByteString const& path, Rea
 #endif
 }
 
-ErrorOr<void> Application::import_local_content_blocker_list(String name, String contents)
+void Application::import_local_content_blocker_list(String name, String contents, Function<void(Optional<String>, Optional<String>)> completion)
 {
-    if (contents.bytes().size() > maximum_content_blocker_list_size)
-        return Error::from_string_literal("Content blocker list exceeds 64 MiB");
-
-    auto identifier = m_settings->add_content_blocker_list(move(name));
-    auto result = save_content_blocker_list(content_blocker_list_path(identifier), contents.bytes());
-    if (result.is_error()) {
-        m_settings->remove_content_blocker_list(identifier);
-        return result.release_error();
+    if (name.is_empty() || name.bytes().size() > maximum_content_blocker_list_name_size) {
+        completion({}, MUST(String::formatted("Content blocker list name must be between 1 and {} UTF-8 bytes", maximum_content_blocker_list_name_size)));
+        return;
     }
-
-    apply_content_blocker_settings();
-    return {};
+    if (contents.bytes().size() > maximum_content_blocker_list_size) {
+        completion({}, "Content blocker list exceeds 64 MiB"_string);
+        return;
+    }
+    begin_local_content_blocker_list_import_validation(move(name), move(contents), move(completion));
 }
 
 void Application::remove_content_blocker_list(Badge<SettingsUI>, StringView identifier)
@@ -1492,6 +1863,7 @@ void Application::remove_content_blocker_list(Badge<SettingsUI>, StringView iden
     if (m_active_content_blocker_list_update.has_value() && m_active_content_blocker_list_update->identifier == identifier)
         cancel_current_content_blocker_list_update();
     m_content_blocker_list_update_errors.remove(identifier);
+    m_content_blocker_list_compatibility_warnings.remove(identifier);
     (void)FileSystem::remove(content_blocker_list_path(identifier), FileSystem::RecursionMode::Disallowed);
 }
 
@@ -1579,10 +1951,8 @@ void Application::open_bookmark_in_new_window(String const& bookmark_id, IsPriva
         open_url_in_new_window(bookmark->bookmark().url, is_private);
 }
 
-ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(IsPrivate is_private, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt, Optional<Web::HTML::CrossProcessId> initial_document_state_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry, Web::HTML::VisibilityState system_visibility_state)
+ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(NonnullRefPtr<BrowsingSession> session, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt, Optional<Web::HTML::CrossProcessId> initial_document_state_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry, Web::HTML::VisibilityState system_visibility_state)
 {
-    // The client's WebContentClient picks up this same session when it is created.
-    auto session = session_for_new_view(is_private);
     auto image_decoder = TRY(launch_image_decoder_process());
 
     auto cross_process_id_allocator = allocate_cross_process_id_allocator();
@@ -1591,7 +1961,7 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
         initial_document_state_id = cross_process_id_allocator.allocate();
     auto initial_document_id = cross_process_id_allocator.allocate();
 
-    auto client = TRY(WebView::launch_web_content_process(is_private, initial_page_id, root_navigable_id));
+    auto client = TRY(WebView::launch_web_content_process(session, initial_page_id, root_navigable_id));
     TRY(Application::the().connect_web_content_to_compositor(*client));
 
     // A tab's first process creates its traversable from this entry. A process hosting a navigable of an existing tab
@@ -1618,8 +1988,7 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
     if (auto* webdriver_bidi = WebDriverBiDi::the(); webdriver_bidi && webdriver_bidi->session_state().is_active)
         webdriver_bidi->push_session_state_for_client(*client);
 
-    if (m_content_blocker_list_buffer.has_value() && m_content_blocker_resource_pack_buffer.has_value() && m_dynamic_content_blocking_rules_buffer.has_value())
-        client->async_set_content_blockers(*m_content_blocker_list_buffer, *m_content_blocker_resource_pack_buffer, *m_dynamic_content_blocking_rules_buffer);
+    send_content_blocker_snapshot(*client, true);
 
     m_web_content_clients.set(client);
     return client;
@@ -1664,6 +2033,7 @@ NonnullRefPtr<BrowsingSession> Application::session_for_new_view(IsPrivate is_pr
         return *session;
 
     auto session = BrowsingSession::create(IsPrivate::Yes);
+    session->set_identity_service(MUST(Identity::IdentityService::create_private_copy(the().m_default_session->identity_service())));
     the().m_private_session = session;
     return session;
 }
@@ -1711,6 +2081,30 @@ Vector<int> Application::request_server_client_ids_for_testing(BrowsingSession c
             client_ids.append(client_id);
     }
     return client_ids;
+}
+
+HibernationCoordinator& Application::hibernation_coordinator()
+{
+    VERIFY(m_hibernation_coordinator);
+    return *m_hibernation_coordinator;
+}
+
+ErrorOr<void> Application::mark_expected_hibernation_source_death(HibernationCandidateTicket const& ticket)
+{
+    if (!m_hibernation_coordinator || !m_hibernation_coordinator->matches_committed_source_ticket(ticket))
+        return Error::from_string_literal("Expected hibernation exit does not match the active committed source operation");
+    auto child_id = ticket.source_process.birth.child_id;
+    if (m_expected_hibernation_source_deaths.contains(child_id))
+        return Error::from_string_literal("An expected hibernation exit is already registered for this child");
+    m_expected_hibernation_source_deaths.set(child_id, ticket);
+    return {};
+}
+
+bool Application::is_expected_hibernation_source_death(WebContentClient const& client) const
+{
+    auto ticket = m_expected_hibernation_source_deaths.get(client.child_id());
+    return ticket.has_value() && ticket->source_process.birth.pid == client.pid()
+        && ticket->source_process.birth.child_id == client.child_id();
 }
 
 RefPtr<BrowsingSession> Application::session_for_request_server_client(int client_id) const
@@ -2010,26 +2404,26 @@ void Application::crash_compositor_process()
     m_compositor_client->async_crash();
 }
 
-ErrorOr<NonnullRefPtr<WebContentPage>> Application::open_page_for_new_tab(IsPrivate is_private)
+ErrorOr<NonnullRefPtr<WebContentPage>> Application::open_page_for_new_tab(IsPrivate is_private, Optional<NonnullOwnPtr<StorageJar>> initial_session_storage)
 {
     RefPtr<WebContentClient> web_content_client;
     if (is_private == IsPrivate::Yes) {
-        web_content_client = TRY(create_web_content_client(IsPrivate::Yes, allocate_page_id()));
+        web_content_client = TRY(create_web_content_client(session_for_new_view(is_private), allocate_page_id()));
     } else if (m_spare_web_content_process) {
         web_content_client = m_spare_web_content_process.release_nonnull();
         launch_spare_web_content_process();
     } else {
         launch_spare_web_content_process();
-        web_content_client = TRY(create_web_content_client(IsPrivate::No, allocate_page_id()));
+        web_content_client = TRY(create_web_content_client(session_for_new_view(is_private), allocate_page_id()));
     }
-    return web_content_client->open_initial_page_for_new_top_level_traversable();
+    return web_content_client->open_initial_page_for_new_top_level_traversable(move(initial_session_storage));
 }
 
-ErrorOr<Application::ChildFrameWebContentProcess> Application::launch_child_frame_web_content_process(IsPrivate is_private, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state)
+ErrorOr<Application::ChildFrameWebContentProcess> Application::launch_child_frame_web_content_process(NonnullRefPtr<BrowsingSession> session, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state)
 {
     auto page_id = allocate_page_id();
     auto initial_document_state_id = initial_history_entry.document_state.id;
-    auto client = TRY(create_web_content_client(is_private, page_id, root_navigable_id, initial_document_state_id, move(remote_navigables), move(initial_history_entry), system_visibility_state));
+    auto client = TRY(create_web_content_client(move(session), page_id, root_navigable_id, initial_document_state_id, move(remote_navigables), move(initial_history_entry), system_visibility_state));
     return ChildFrameWebContentProcess {
         .client = move(client),
         .page_id = page_id,
@@ -2057,7 +2451,7 @@ void Application::launch_spare_web_content_process()
     Core::deferred_invoke([this]() {
         m_has_queued_task_to_launch_spare_web_content_process = false;
 
-        auto web_content_client = create_web_content_client(IsPrivate::No, allocate_page_id());
+        auto web_content_client = create_web_content_client(session_for_new_view(IsPrivate::No), allocate_page_id());
         if (web_content_client.is_error()) {
             dbgln("Unable to create spare web content client: {}", web_content_client.error());
             return;
@@ -2127,6 +2521,8 @@ static void notify_devtools_of_storage_change(StorageJar& jar, StorageChange con
 ErrorOr<void> Application::launch_services()
 {
     m_default_session = BrowsingSession::create(IsPrivate::No);
+    m_default_session->set_identity_service(TRY(Identity::IdentityService::create_profile_backed()));
+    m_hibernation_coordinator = HibernationCoordinator::create(*m_default_session);
     StorageAreaRegistry::the().on_change_for_devtools = [this](StorageJar& jar, WebView::StorageChange const& change) {
         // Only an attached DevTools has anyone to tell, and the lookup below isn't free on a page's write path.
         if (m_devtools)
@@ -2142,6 +2538,14 @@ ErrorOr<void> Application::launch_services()
     m_process_manager = make<ProcessManager>();
     m_process_manager->on_process_exited = [this](Process&& process, Optional<int> exit_status) {
         process_did_exit(move(process), exit_status);
+    };
+    m_process_manager->on_process_state_observed = [this](ProcessManager::ProcessStateObservation const& observation) {
+        if (m_hibernation_coordinator)
+            m_hibernation_coordinator->process_state_observed(observation);
+    };
+    m_process_manager->on_process_observation_lost = [this](ChildIdentity child, int error_code) {
+        if (m_hibernation_coordinator)
+            m_hibernation_coordinator->process_observation_lost(child, error_code);
     };
 
     Optional<ByteString> history_database_directory;
@@ -2236,6 +2640,7 @@ ErrorOr<void> Application::launch_services()
         }
 
         // Fall back without modifying the existing Sessions database.
+        bool hibernation_recovery_must_succeed = false;
         auto session_store = [&]() -> ErrorOr<NonnullOwnPtr<SessionStore>> {
             // A headless run, a browser that WebDriver drives, and one that logs process statistics never join a browser
             // already running on their profile. Yet startup recovery would still rewrite the saved session, reset the
@@ -2244,12 +2649,33 @@ ErrorOr<void> Application::launch_services()
             if (m_browser_options.headless_mode.has_value() || m_browser_options.webdriver_browser_endpoint.has_value() || m_stats_log)
                 return SessionStore::create();
 
+            // BrowserProcess coordination has already forwarded/exited any
+            // secondary normal GUI before this point. Keep this separate lock
+            // for the entire persistent SessionStore lifetime, including final
+            // shutdown flush and database close.
+            m_session_store_lock = TRY(SessionStoreLock::acquire(profile().paths().runtime));
+
             auto session_database = TRY(Database::Database::create(database_path, "Sessions"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
             if (TRY(SessionStore::migrate_schema(session_database)) != Database::MigrationOutcome::Success)
                 return Error::from_string_literal("Sessions database was created by a newer Ladybird version");
-            return SessionStore::create(session_database, launch_restore_policy());
+
+            // Candidate presence must be checked while the persistent profile lock is held. If the query fails, or
+            // recovery of a present candidate fails, do not silently open a transient empty session instead.
+            hibernation_recovery_must_succeed = true;
+            auto has_hibernation_candidates = TRY(SessionStore::has_persisted_hibernation_candidates(session_database));
+            if (!has_hibernation_candidates) {
+                hibernation_recovery_must_succeed = false;
+                return SessionStore::create(session_database, launch_restore_policy());
+            }
+
+            return SessionStore::create(session_database, launch_restore_policy(), HibernationStartupRecoveryMode::RecoverCandidates);
         }();
         if (session_store.is_error()) {
+            if (hibernation_recovery_must_succeed) {
+                display_error_dialog(MUST(String::formatted("The saved session checkpoint could not be recovered; no empty session was opened. Details: {}", session_store.error())));
+                return session_store.release_error();
+            }
+            m_session_store_fallback_due_to_error = true;
             dbgln("Sessions will not be persisted this session: {}", session_store.error());
             m_default_session->session_store = SessionStore::create();
         } else {
@@ -2574,8 +3000,20 @@ ErrorOr<void> Application::launch_devtools_client()
     if (!view.has_value())
         return Error::from_string_literal("No active tab is available for DevTools");
 
-    if (!m_devtools_client)
+    if (!m_devtools_client) {
         m_devtools_client = DevTools::FirefoxClient::create();
+#if defined(AK_OS_LINUX)
+        auto weak_client = m_devtools_client->make_weak_ptr();
+        m_devtools_client->on_process_spawned = [weak_client](pid_t pid) {
+            auto registration = Application::process_manager().register_auxiliary_child(pid, [weak_client, pid](Optional<int>) {
+                if (auto* client = weak_client.ptr())
+                    client->notify_process_exited(pid);
+            });
+            if (registration.is_error())
+                warnln("Could not register DevTools client process for exit observation: {}", registration.error());
+        };
+#endif
+    }
 
     return m_devtools_client->ensure_running(*m_browser_options.devtools_port, view->view_id());
 }
@@ -2699,7 +3137,7 @@ Optional<Process&> Application::find_process(pid_t pid)
     return m_process_manager->find_process(pid);
 }
 
-void Application::process_did_exit(Process&& process, Optional<int>)
+void Application::process_did_exit(Process&& process, Optional<int> exit_status)
 {
 #if defined(AK_OS_MACOS)
     // A helper that exits before it fetches its transport leaves its ports registered. Holding them would keep the
@@ -2714,6 +3152,7 @@ void Application::process_did_exit(Process&& process, Optional<int>)
 
     auto const& report_name = process.saved_crash_report_name();
     auto crash_is_shown_in_tab = false;
+    bool expected_hibernation_death = false;
 
     switch (process.type()) {
     case ProcessType::Compositor:
@@ -2744,9 +3183,16 @@ void Application::process_did_exit(Process&& process, Optional<int>)
         }
         break;
     case ProcessType::WebContent:
+        if (auto expected = m_expected_hibernation_source_deaths.get(process.child_id()); expected.has_value()
+            && expected->source_process.birth.pid == process.pid() && expected->source_process.birth.child_id == process.child_id()) {
+            expected_hibernation_death = true;
+            m_expected_hibernation_source_deaths.remove(process.child_id());
+        }
+        if (m_hibernation_coordinator)
+            m_hibernation_coordinator->process_exited({ process.child_id(), process.pid() }, exit_status);
         if (auto client = process.client<WebContentClient>()) {
-            client->did_lose_process();
-            if (!report_name.is_empty()) {
+            client->did_lose_process(expected_hibernation_death);
+            if (!report_name.is_empty() && !expected_hibernation_death) {
                 client->did_save_crash_report(report_name);
                 crash_is_shown_in_tab = client->has_crashed_views();
             }
@@ -2756,12 +3202,15 @@ void Application::process_did_exit(Process&& process, Optional<int>)
     case ProcessType::WebWorker:
         dbgln_if(WEBVIEW_PROCESS_DEBUG, "WebWorker {} died, not sure what to do.", process.pid());
         break;
+    case ProcessType::UserCSSCompiler:
+        Customization::UserCSSCompilerDispatcher::the().process_did_exit(process.child_id());
+        break;
     case ProcessType::Browser:
         dbgln("Invalid process type to be dying: Browser");
         VERIFY_NOT_REACHED();
     }
 
-    if (report_name.is_empty())
+    if (report_name.is_empty() || expected_hibernation_death)
         return;
 
     // The tab's crash screen is this report's one automatic prompt, so it is not offered again. Every other crash is
@@ -2952,6 +3401,36 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
     RefPtr<Core::Promise<Empty>> promise;
     bool did_change_history = false;
 
+    if (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes) {
+        auto reject_clear = [](Error error) {
+            auto rejected = Core::Promise<Empty>::construct();
+            rejected->reject(move(error));
+            return rejected;
+        };
+
+        if (session_store_fallback_due_to_error()) {
+            auto error = Error::from_string_literal("Cannot completely clear site data because the persistent session store is unavailable");
+            dbgln("Unable to clear site data while the persistent session store is unavailable");
+            return reject_clear(move(error));
+        }
+
+        auto default_candidate_clear = m_default_session->session_store->clear_hibernation_candidate_storage_since(options.since);
+        if (default_candidate_clear.is_error()) {
+            dbgln("Unable to clear retained default session storage: {}", default_candidate_clear.error());
+            return reject_clear(default_candidate_clear.release_error());
+        }
+        if (auto private_session = m_private_session.strong_ref()) {
+            auto private_candidate_clear = private_session->session_store->clear_hibernation_candidate_storage_since(options.since);
+            if (private_candidate_clear.is_error()) {
+                dbgln("Unable to clear retained private session storage: {}", private_candidate_clear.error());
+                return reject_clear(private_candidate_clear.release_error());
+            }
+        }
+
+        // Candidate storage is durable, so clear it before changing any live or other selected data.
+        CanonicalTraversable::clear_session_storage_items_accessed_since(options.since);
+    }
+
     if (options.delete_cached_files == ClearBrowsingDataOptions::Delete::Yes) {
         promise = m_request_server_manager->clear_cache(options.since);
 
@@ -3080,7 +3559,7 @@ void Application::initialize_actions()
             view->select_all();
     });
 
-    m_open_about_page_action = Action::create("About Ladybird"sv, ActionID::OpenAboutPage, [this]() {
+    m_open_about_page_action = Action::create("About Gribble"sv, ActionID::OpenAboutPage, [this]() {
         activate_or_open_tab_with_url(URL::about_version());
     });
     m_open_downloads_page_action = Action::create("Downloads"sv, ActionID::ViewDownloads, [this]() {
@@ -3472,17 +3951,288 @@ bool Application::has_content_blocking_rules() const
         || (m_dynamic_content_blocking_rules_buffer.has_value() && m_dynamic_content_blocking_rules_buffer->size() > 0);
 }
 
+bool Application::has_content_blocking_rules(BrowsingSession const& session) const
+{
+    auto const& effective_dynamic_rules = session.effective_dynamic_blocking_rules_buffer();
+    return has_content_blocking_rules()
+        || (effective_dynamic_rules.has_value() && effective_dynamic_rules->size() > 0);
+}
+
+u64 Application::allocate_content_blocker_snapshot_revision()
+{
+    VERIFY(m_next_content_blocker_snapshot_revision < NumericLimits<u64>::max());
+    return ++m_next_content_blocker_snapshot_revision;
+}
+
+u64 Application::ensure_content_blocker_snapshot_revision(BrowsingSession& session)
+{
+    if (session.content_blocking_policy_revision() == 0)
+        session.set_content_blocking_policy_revision(allocate_content_blocker_snapshot_revision());
+    return session.content_blocking_policy_revision();
+}
+
+Vector<RefPtr<BrowsingSession>> Application::active_browsing_sessions()
+{
+    Vector<RefPtr<BrowsingSession>> sessions;
+    if (m_default_session)
+        sessions.append(m_default_session);
+    if (auto private_session = m_private_session.strong_ref(); private_session && (!m_default_session || private_session.ptr() != m_default_session.ptr()))
+        sessions.append(move(private_session));
+    return sessions;
+}
+
+void Application::advance_content_blocker_snapshot_revisions_for_all_sessions()
+{
+    for (auto& session : active_browsing_sessions())
+        session->set_content_blocking_policy_revision(allocate_content_blocker_snapshot_revision());
+}
+
+void Application::install_pending_dynamic_rule_rebase()
+{
+    if (!m_pending_session_dynamic_rule_rebase.has_value())
+        return;
+    for (auto& prepared : *m_pending_session_dynamic_rule_rebase)
+        prepared.session->commit_effective_dynamic_blocking_rules_buffer(move(prepared.effective_buffer), allocate_content_blocker_snapshot_revision());
+    m_pending_session_dynamic_rule_rebase.clear();
+}
+
+Core::AnonymousBuffer const& Application::dynamic_content_blocking_rules_buffer_for_session(BrowsingSession const& session) const
+{
+    if (session.effective_dynamic_blocking_rules_buffer().has_value())
+        return *session.effective_dynamic_blocking_rules_buffer();
+    VERIFY(m_dynamic_content_blocking_rules_buffer.has_value());
+    return *m_dynamic_content_blocking_rules_buffer;
+}
+
+ErrorOr<void> Application::set_dynamic_content_blocking_rules(String rules)
+{
+    if (rules == m_settings->dynamic_content_blocking_rules())
+        return {};
+
+    Web::DynamicContentBlockingRules validator;
+    auto imported = TRY(validator.replace_rules(rules));
+    if (!imported.diagnostics.is_empty())
+        return Error::from_string_literal("Dynamic rules contain an invalid line");
+    auto staged_base_buffer = TRY(create_dynamic_content_blocking_rules_buffer(rules));
+
+    Vector<PreparedSessionDynamicRuleRebase> prepared_sessions;
+    for (auto& session : active_browsing_sessions()) {
+        Optional<Core::AnonymousBuffer> effective_buffer;
+        if (!session->temporary_dynamic_blocking_rules().is_empty()) {
+            auto effective_rules = TRY(session->effective_dynamic_blocking_rules(rules));
+            auto buffer = TRY(create_dynamic_content_blocking_rules_buffer(effective_rules));
+            effective_buffer = move(buffer);
+        }
+        TRY(prepared_sessions.try_append({
+            .session = NonnullRefPtr<BrowsingSession>(*session),
+            .effective_buffer = move(effective_buffer),
+        }));
+    }
+
+    m_pending_session_dynamic_rule_rebase = move(prepared_sessions);
+    m_pending_dynamic_rule_base_buffer = move(staged_base_buffer);
+    auto update = m_settings->set_dynamic_content_blocking_rules(move(rules));
+    if (update.is_error()) {
+        m_pending_session_dynamic_rule_rebase.clear();
+        m_pending_dynamic_rule_base_buffer.clear();
+        return update.release_error();
+    }
+    VERIFY(!m_pending_session_dynamic_rule_rebase.has_value());
+    return {};
+}
+
+ErrorOr<void> Application::apply_temporary_dynamic_blocking_rule_change(BrowsingSession& session, BrowsingSession::PreparedTemporaryDynamicBlockingRuleChange&& prepared)
+{
+    if (prepared.session_id != session.session_id())
+        return Error::from_string_literal("Temporary dynamic rule change belongs to another session");
+    if (!prepared.did_change)
+        return session.commit_temporary_dynamic_blocking_rule_change(move(prepared), {}, session.content_blocking_policy_revision());
+
+    Core::AnonymousBuffer effective_buffer;
+    if (!prepared.rules.is_empty())
+        effective_buffer = TRY(create_dynamic_content_blocking_rules_buffer(prepared.effective_rules));
+    auto revision = allocate_content_blocker_snapshot_revision();
+    TRY(session.commit_temporary_dynamic_blocking_rule_change(move(prepared), move(effective_buffer), revision));
+
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (&client.session() == &session)
+            send_content_blocker_snapshot(client, true);
+        return IterationDecision::Continue;
+    });
+    WorkerProcessManager::the().update_content_blocking_policy(session, true);
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        if (&view.session() == &session)
+            view.notify_content_blocking_changed();
+        return IterationDecision::Continue;
+    });
+    return {};
+}
+
+ContentBlockerSnapshotSyncState Application::content_blocker_snapshot_sync_state(BrowsingSession& session) const
+{
+    auto aggregate = ContentBlockerSnapshotSyncState::Current;
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        bool hosts_session = false;
+        client.for_each_page([&](WebContentPage& page) {
+            if (&page.view().session() == &session)
+                hosts_session = true;
+            return IterationDecision::Continue;
+        });
+        if (!hosts_session)
+            return IterationDecision::Continue;
+
+        auto child_state = client.content_blocker_snapshot_tracker().sync_state(session.content_blocking_policy_revision(), client.has_enabled_content_blocking_log(), m_settings->content_blocker_social_embed_tag_mask());
+        if (child_state == ContentBlockerSnapshotSyncState::Degraded) {
+            aggregate = child_state;
+            return IterationDecision::Break;
+        }
+        if (child_state == ContentBlockerSnapshotSyncState::Updating)
+            aggregate = child_state;
+        return IterationDecision::Continue;
+    });
+    auto worker_state = WorkerProcessManager::the().content_blocking_policy_sync_state(session);
+    if (worker_state == ContentBlockerSnapshotSyncState::Degraded)
+        return worker_state;
+    if (worker_state == ContentBlockerSnapshotSyncState::Updating)
+        aggregate = worker_state;
+    return aggregate;
+}
+
+ContentBlockerProceduralCosmeticStatus Application::content_blocker_procedural_cosmetic_status(BrowsingSession& session) const
+{
+    bool found_client = false;
+    bool has_unknown = false;
+    bool has_updating = false;
+    bool has_unavailable = false;
+
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        bool hosts_session = false;
+        client.for_each_page([&](WebContentPage& page) {
+            if (&page.view().session() == &session)
+                hosts_session = true;
+            return IterationDecision::Continue;
+        });
+        if (!hosts_session)
+            return IterationDecision::Continue;
+
+        found_client = true;
+        switch (client.content_blocker_snapshot_tracker().procedural_cosmetic_status(session.content_blocking_policy_revision())) {
+        case ContentBlockerProceduralCosmeticStatus::Unknown:
+            has_unknown = true;
+            break;
+        case ContentBlockerProceduralCosmeticStatus::Updating:
+            has_updating = true;
+            break;
+        case ContentBlockerProceduralCosmeticStatus::Unavailable:
+            has_unavailable = true;
+            break;
+        case ContentBlockerProceduralCosmeticStatus::Available:
+            break;
+        }
+        return IterationDecision::Continue;
+    });
+
+    if (!found_client)
+        return ContentBlockerProceduralCosmeticStatus::Unknown;
+    if (has_updating)
+        return ContentBlockerProceduralCosmeticStatus::Updating;
+    if (has_unknown)
+        return ContentBlockerProceduralCosmeticStatus::Unknown;
+    if (has_unavailable)
+        return ContentBlockerProceduralCosmeticStatus::Unavailable;
+    return ContentBlockerProceduralCosmeticStatus::Available;
+}
+
 void Application::apply_content_blocking_policy(WebContentPage& page)
 {
     auto disabled_sites = m_settings->content_blocker_disabled_sites().values();
     auto& session = page.view().session();
-    page.async_set_content_blocking_policy(content_blocking_enabled(), disabled_sites, session.content_blocking_log().enabled(), session.content_blocking_log_capture_epoch());
+    refresh_content_blocker_debug_attribution(page.client());
+    page.async_set_content_blocking_policy(content_blocking_enabled(), disabled_sites, session.content_blocking_log().enabled(), session.content_blocking_log_capture_epoch(), session.content_blocking_statistics_epoch());
+}
+
+void Application::send_content_blocker_snapshot(WebContentClient& client, bool force)
+{
+    if (!m_content_blocker_list_buffer.has_value() || !m_content_blocker_resource_pack_buffer.has_value() || !m_dynamic_content_blocking_rules_buffer.has_value())
+        return;
+
+    auto debug_attribution = client.has_enabled_content_blocking_log();
+    auto active_tag_mask = m_settings->content_blocker_social_embed_tag_mask();
+    auto& session = client.session();
+    auto policy_revision = ensure_content_blocker_snapshot_revision(session);
+    auto snapshot = client.begin_content_blocker_snapshot(policy_revision, debug_attribution, active_tag_mask, force);
+    if (!snapshot.has_value())
+        return;
+
+    client.async_set_content_blockers(snapshot->request_id, snapshot->policy_revision, *m_content_blocker_list_buffer, *m_content_blocker_resource_pack_buffer, dynamic_content_blocking_rules_buffer_for_session(session), snapshot->debug_attribution, snapshot->active_tag_mask);
+}
+
+void Application::did_set_content_blocker_snapshot(WebContentClient& client, ContentBlockerSnapshotAcknowledgement acknowledgement, u64, u64, bool accepted, u64 applied_revision, bool applied_debug_attribution, u64, u8 applied_tag_mask, String error)
+{
+    if (acknowledgement == ContentBlockerSnapshotTracker::Acknowledgement::Superseded) {
+        send_content_blocker_snapshot(client, true);
+        return;
+    }
+
+    if (acknowledgement == ContentBlockerSnapshotTracker::Acknowledgement::Applied
+        && accepted && applied_revision == client.session().content_blocking_policy_revision()
+        && applied_debug_attribution == client.has_enabled_content_blocking_log()
+        && applied_tag_mask == m_settings->content_blocker_social_embed_tag_mask())
+        return;
+
+    if (client.reserve_content_blocker_snapshot_retry()) {
+        client.schedule_content_blocker_snapshot_retry();
+        return;
+    }
+    if (error.is_empty())
+        warnln("Unable to synchronize content blocker policy with WebContent child {} after bounded retries", client.child_id());
+    else
+        warnln("Unable to synchronize content blocker policy with WebContent child {} after bounded retries: {}", client.child_id(), error);
+}
+
+void Application::content_blocker_snapshot_timed_out(WebContentClient& client, u64 request_id)
+{
+    if (!client.expire_content_blocker_snapshot(request_id))
+        return;
+    if (client.reserve_content_blocker_snapshot_retry()) {
+        client.schedule_content_blocker_snapshot_retry();
+        return;
+    }
+    warnln("Timed out synchronizing content blocker policy with WebContent child {} after bounded retries", client.child_id());
+}
+
+void Application::retry_content_blocker_snapshot(WebContentClient& client)
+{
+    send_content_blocker_snapshot(client, true);
+}
+
+void Application::refresh_content_blocker_debug_attribution(WebContentClient& client)
+{
+    send_content_blocker_snapshot(client, false);
+}
+
+void Application::refresh_content_blocker_debug_attribution(BrowsingSession& session)
+{
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        bool hosts_session = &client.session() == &session;
+        client.for_each_page([&](WebContentPage& page) {
+            if (&page.view().session() == &session)
+                hosts_session = true;
+            return IterationDecision::Continue;
+        });
+        if (hosts_session)
+            refresh_content_blocker_debug_attribution(client);
+        return IterationDecision::Continue;
+    });
 }
 
 void Application::content_blocker_settings_changed(Badge<ApplicationSettingsObserver>)
 {
+    if (m_committing_content_blocker_list_candidate)
+        return;
     VERIFY(m_content_blocker_policy_revision < NumericLimits<u64>::max());
     ++m_content_blocker_policy_revision;
+    advance_content_blocker_snapshot_revisions_for_all_sessions();
     if (m_active_content_blocker_list_update.has_value()) {
         auto list = m_settings->content_blocker_list(m_active_content_blocker_list_update->identifier);
         if (!list.has_value() || !list->enabled)
@@ -3506,13 +4256,41 @@ void Application::apply_content_blocker_settings()
         rules_changed = result.release_value();
 
     bool dynamic_rules_changed = false;
-    if (auto updated_buffer = create_dynamic_content_blocking_rules_buffer(m_settings->dynamic_content_blocking_rules()); updated_buffer.is_error()) {
-        warnln("Unable to apply dynamic content blocking rules: {}", updated_buffer.error());
-    } else {
-        auto buffer = updated_buffer.release_value();
+    if (m_pending_dynamic_rule_base_buffer.has_value()) {
+        auto buffer = m_pending_dynamic_rule_base_buffer.release_value();
         dynamic_rules_changed = !m_dynamic_content_blocking_rules_buffer.has_value() || m_dynamic_content_blocking_rules_buffer->bytes() != buffer.bytes();
-        if (dynamic_rules_changed)
-            m_dynamic_content_blocking_rules_buffer = move(buffer);
+        m_dynamic_content_blocking_rules_buffer = move(buffer);
+    } else {
+        if (auto updated_buffer = create_dynamic_content_blocking_rules_buffer(m_settings->dynamic_content_blocking_rules()); updated_buffer.is_error()) {
+            warnln("Unable to apply dynamic content blocking rules: {}", updated_buffer.error());
+        } else {
+            auto buffer = updated_buffer.release_value();
+            dynamic_rules_changed = !m_dynamic_content_blocking_rules_buffer.has_value() || m_dynamic_content_blocking_rules_buffer->bytes() != buffer.bytes();
+            if (dynamic_rules_changed)
+                m_dynamic_content_blocking_rules_buffer = move(buffer);
+        }
+    }
+
+    if (m_pending_session_dynamic_rule_rebase.has_value()) {
+        install_pending_dynamic_rule_rebase();
+        m_pending_dynamic_rule_base_buffer.clear();
+    } else {
+        for (auto& session : active_browsing_sessions()) {
+            if (dynamic_rules_changed && !session->temporary_dynamic_blocking_rules().is_empty()) {
+                auto effective_rules = session->effective_dynamic_blocking_rules(m_settings->dynamic_content_blocking_rules());
+                if (effective_rules.is_error()) {
+                    warnln("Unable to rebase temporary dynamic rules for browsing session {}: {}", session->session_id(), effective_rules.error());
+                    session->mark_content_blocking_policy_degraded(session->content_blocking_policy_revision());
+                } else if (auto buffer = create_dynamic_content_blocking_rules_buffer(effective_rules.value()); buffer.is_error()) {
+                    warnln("Unable to allocate rebased temporary dynamic rule policy for browsing session {}: {}", session->session_id(), buffer.error());
+                    session->mark_content_blocking_policy_degraded(session->content_blocking_policy_revision());
+                } else {
+                    session->commit_effective_dynamic_blocking_rules_buffer(buffer.release_value(), allocate_content_blocker_snapshot_revision());
+                }
+            } else {
+                session->set_content_blocking_policy_revision(allocate_content_blocker_snapshot_revision());
+            }
+        }
     }
 
     if (!m_content_blocker_list_buffer.has_value()) {
@@ -3530,14 +4308,16 @@ void Application::apply_content_blocker_settings()
     WebContentClient::for_each_client([&](WebContentClient& client) {
         client.for_each_page([&](WebContentPage& page) {
             auto& session = page.view().session();
-            client.async_set_content_blocking_policy(page.id(), enabled, disabled_sites, session.content_blocking_log().enabled(), session.content_blocking_log_capture_epoch());
+            client.async_set_content_blocking_policy(page.id(), enabled, disabled_sites, session.content_blocking_log().enabled(), session.content_blocking_log_capture_epoch(), session.content_blocking_statistics_epoch());
             return IterationDecision::Continue;
         });
-        if ((rules_changed || dynamic_rules_changed) && m_content_blocker_list_buffer.has_value() && m_content_blocker_resource_pack_buffer.has_value() && m_dynamic_content_blocking_rules_buffer.has_value())
-            client.async_set_content_blockers(*m_content_blocker_list_buffer, *m_content_blocker_resource_pack_buffer, *m_dynamic_content_blocking_rules_buffer);
+        send_content_blocker_snapshot(client, rules_changed || dynamic_rules_changed);
         return IterationDecision::Continue;
     });
-    WorkerProcessManager::the().update_content_blocking_policy(rules_changed || dynamic_rules_changed, m_content_blocker_policy_revision);
+    auto active_tag_mask = m_settings->content_blocker_social_embed_tag_mask();
+    bool tag_mask_changed_for_workers = !m_last_content_blocker_tag_mask_sent_to_workers.has_value() || *m_last_content_blocker_tag_mask_sent_to_workers != active_tag_mask;
+    WorkerProcessManager::the().update_content_blocking_policy(rules_changed || dynamic_rules_changed || tag_mask_changed_for_workers, m_content_blocker_policy_revision);
+    m_last_content_blocker_tag_mask_sent_to_workers = active_tag_mask;
     ViewImplementation::for_each_view([](ViewImplementation& view) {
         view.notify_content_blocking_changed();
         return IterationDecision::Continue;
@@ -3549,14 +4329,18 @@ bool Application::send_content_blocking_policy_to_worker(WebWorkerClient& worker
     if (!m_content_blocker_list_buffer.has_value() || !m_content_blocker_resource_pack_buffer.has_value() || !m_dynamic_content_blocking_rules_buffer.has_value())
         return false;
 
+    auto session = worker.session();
+    if (!session || session->content_blocking_policy_revision() != policy_revision)
+        return false;
     auto disabled_sites = m_settings->content_blocker_disabled_sites().values();
-    worker.async_set_content_blocking_policy(request_id, policy_revision, include_rule_buffers, *m_content_blocker_list_buffer, *m_content_blocker_resource_pack_buffer, *m_dynamic_content_blocking_rules_buffer, content_blocking_enabled(), move(disabled_sites));
+    worker.async_set_content_blocking_policy(request_id, policy_revision, include_rule_buffers, *m_content_blocker_list_buffer, *m_content_blocker_resource_pack_buffer, dynamic_content_blocking_rules_buffer_for_session(*session), content_blocking_enabled(), move(disabled_sites), m_settings->content_blocker_social_embed_tag_mask());
     return true;
 }
 
 bool Application::content_blocker_list_update_in_progress() const
 {
-    return m_active_content_blocker_list_update.has_value() || !m_pending_content_blocker_list_updates.is_empty();
+    return m_active_content_blocker_list_update.has_value() || !m_pending_content_blocker_list_updates.is_empty()
+        || (m_pending_content_blocker_list_candidate.has_value() && m_pending_content_blocker_list_candidate->local_import);
 }
 
 void Application::update_content_blocker_lists(Badge<SettingsUI>)
@@ -3976,6 +4760,36 @@ static ErrorOr<String> storage_key_for_devtools_host(String const& host)
     return storage_key.release_value();
 }
 
+// Persistent normal-session candidates are keyed by the browser-owned session tab ID. Purge them before
+// touching the live traversable jar so a later wake cannot restore the deleted item. Deliberate transient
+// modes (including private sessions) retain their existing live DevTools behavior.
+static ErrorOr<void> mutate_retained_session_storage_for_devtools(ViewImplementation& view, Web::StorageAPI::StorageEndpointType storage_endpoint, String const& storage_key, Utf16String const* item_key = nullptr)
+{
+    if (storage_endpoint != Web::StorageAPI::StorageEndpointType::SessionStorage)
+        return {};
+
+    auto& browsing_session = view.session();
+    if (!browsing_session.session_store)
+        return Error::from_string_literal("Unable to locate session storage store");
+
+    auto& store = *browsing_session.session_store;
+    if (!store.is_persistent()) {
+        if (browsing_session.is_private() == IsPrivate::No && Application::the().session_store_fallback_due_to_error())
+            return Error::from_string_literal("Unable to clear retained session storage because persistent session storage is unavailable");
+        return {};
+    }
+
+    auto tab_id = view.session_tab_id();
+    if (!tab_id.has_value() || *tab_id <= 0)
+        return Error::from_string_literal("Unable to locate the persistent session tab for retained storage");
+
+    if (item_key)
+        TRY(store.remove_hibernation_candidate_storage_item(*tab_id, storage_key, *item_key));
+    else
+        TRY(store.clear_hibernation_candidate_storage_key(*tab_id, storage_key));
+    return {};
+}
+
 ErrorOr<Optional<String>> Application::set_storage_item(DevTools::TabDescription const& description, Web::StorageAPI::StorageEndpointType storage_endpoint, String const& host, String const& key, String const& value) const
 {
     auto view = ViewImplementation::find_view_by_id(description.id);
@@ -3996,6 +4810,7 @@ ErrorOr<Optional<String>> Application::remove_storage_item(DevTools::TabDescript
     auto* storage_jar = TRY(storage_jar_for_devtools(*view, storage_endpoint));
     auto storage_key = TRY(storage_key_for_devtools_host(host));
     auto key_utf16 = Utf16String::from_utf8(key);
+    TRY(mutate_retained_session_storage_for_devtools(*view, storage_endpoint, storage_key, &key_utf16));
     auto old_value = storage_jar->get_item(storage_endpoint, storage_key, key_utf16);
     if (!old_value.has_value())
         return Optional<String> {};
@@ -4012,6 +4827,7 @@ ErrorOr<void> Application::clear_storage(DevTools::TabDescription const& descrip
 
     auto* storage_jar = TRY(storage_jar_for_devtools(*view, storage_endpoint));
     auto storage_key = TRY(storage_key_for_devtools_host(host));
+    TRY(mutate_retained_session_storage_for_devtools(*view, storage_endpoint, storage_key));
     storage_jar->clear_storage_key(storage_endpoint, storage_key);
     return {};
 }

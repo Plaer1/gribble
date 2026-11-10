@@ -47,6 +47,21 @@ class TestIPCGenerator(unittest.TestCase):
         self.assertIn("TestClientStub::handle_page_changed", implementation)
         self.assertNotIn("template<typename LocalEndpoint", header)
 
+    def test_max_bytes_on_message_parameters_bounds_cpp_decode_only(self) -> None:
+        generated = generate("""\
+struct Test::Record { [MaxBytes=8] String label; }
+endpoint TestClient {
+    send([MaxBytes=16] String payload) =|
+}
+""")
+
+        # Existing struct limits retain their behavior, and method input fields now use the same
+        # pre-allocation decoder limit. Encoding still follows the ordinary String wire format.
+        self.assertIn("decoder.decode_with_max_size<String>(8)", generated)
+        self.assertIn("decoder.decode_with_max_size<String>(16)", generated)
+        self.assertIn("TRY(stream.encode(payload));", generated)
+        self.assertNotIn("encode_with_max_size", generated)
+
     def test_exports_are_applied_to_the_generated_api(self) -> None:
         header = io.StringIO()
         implementation = io.StringIO()

@@ -1,8 +1,10 @@
 set(SOURCES
     Interaction/GestureConfiguration.cpp
     Customization/DocumentScriptDescriptors.cpp
+    Customization/PendingDocumentScriptSnapshotCache.cpp
     Customization/URLMatcher.cpp
     Customization/UserCSSMetadata.cpp
+    Customization/UserCSSResourcePolicy.cpp
     Customization/UserCSSSections.cpp
     Customization/UserCSSVariables.cpp
     Customization/UserStyleBundle.cpp
@@ -28,6 +30,7 @@ set(SOURCES
     HTML/CrossProcessId.cpp
     HTML/EmbedderPolicy.cpp
     HTML/FileFilter.cpp
+    HTML/FormStructureObservation.cpp
     HTML/HistoryOperation.cpp
     HTML/NavigationParamsDescriptor.cpp
     HTML/NavigationPopulationRequest.cpp
@@ -51,8 +54,11 @@ set(SOURCES
     HTML/WorkerAgentTypes.cpp
     Infra/Strings.cpp
     Loader/ContentBlocking.cpp
+    Loader/ContentBlockingSourceBundle.cpp
     Loader/DynamicContentBlockingRules.cpp
     Loader/DocumentIdentity.cpp
+    Loader/IdentityClientHints.cpp
+    Loader/BrowserNavigationRequest.cpp
     Loader/DownloadFilename.cpp
     Loader/LoaderConfigSnapshot.cpp
     Loader/SiteCompatibility.cpp

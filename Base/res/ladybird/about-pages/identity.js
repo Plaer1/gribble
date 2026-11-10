@@ -1,0 +1,1181 @@
+// about:identity — the user's identity policy, the per-tab switcher, and the diagnostics of a tab's identity.
+
+const $ = id => document.getElementById(id);
+
+let configuration = null;
+let policyRevision = null;
+let nextRequestId = 0;
+let pendingRequest = null;
+let localDraftGeneration = 0;
+let tabs = [];
+let selectedTabId = Number(new URLSearchParams(location.search).get("tab")) || null;
+let editingRuleId = null;
+let editingPoolId = null;
+let editingProfileMode = "replace";
+let editingProfileHintsMode = null;
+let googleImportPreview = null;
+let rayImportPreview = null;
+let remotePolicyPreview = null;
+let remotePolicyRequest = null;
+
+function setStatus(text, isError = false) {
+    $("status").textContent = text;
+    $("status").classList.toggle("error", isError);
+}
+
+function profileById(id) {
+    return configuration.profiles.find(profile => profile.id === id);
+}
+
+function profileOptions(select, { includeDefault = false, includeNative = true, includeExclude = false, value = "" } = {}) {
+    select.replaceChildren();
+    const add = (optionValue, text) => {
+        const option = document.createElement("option");
+        option.value = optionValue;
+        option.textContent = text;
+        select.append(option);
+    };
+    if (includeDefault) add("default", "Follow identity settings");
+    if (includeNative) add("native", "Ladybird (native identity)");
+    if (includeExclude) add("exclude", "Exception: always native, overriding tabs");
+    const groups = new Map();
+    for (const profile of configuration.profiles) {
+        if (!groups.has(profile.group)) groups.set(profile.group, []);
+        groups.get(profile.group).push(profile);
+    }
+    for (const [group, profiles] of groups) {
+        const optgroup = document.createElement("optgroup");
+        optgroup.label = group;
+        for (const profile of profiles) {
+            const option = document.createElement("option");
+            option.value = `profile:${profile.id}`;
+            option.textContent = profile.label;
+            optgroup.append(option);
+        }
+        select.append(optgroup);
+    }
+    select.value = value;
+    if (select.value !== value && select.options.length) select.selectedIndex = 0;
+}
+
+function addRow(table, cells, header = false) {
+    const row = document.createElement("tr");
+    for (const cell of cells) {
+        const element = document.createElement(header ? "th" : "td");
+        if (cell instanceof Node) element.append(cell);
+        else element.textContent = cell ?? "";
+        row.append(element);
+    }
+    table.append(row);
+    return row;
+}
+
+function parseCommaList(value) {
+    return value.split(/[\n,]/).map(item => item.trim()).filter(Boolean);
+}
+
+function populateProfileMultiSelect(select, selectedIds = []) {
+    select.replaceChildren();
+    for (const profile of configuration.profiles) {
+        const option = document.createElement("option");
+        option.value = profile.id;
+        option.textContent = `${profile.label} (${profile.group})`;
+        option.selected = selectedIds.includes(profile.id);
+        select.append(option);
+    }
+}
+
+function selectedProfileIds(select) {
+    return [...select.selectedOptions].map(option => option.value);
+}
+
+function renderCustomPools(state) {
+    configuration.selectorMode ??= "structured";
+    configuration.blacklistHosts ??= [];
+    configuration.whitelistHosts ??= [];
+    configuration.customPools ??= [];
+    configuration.customFallbackProfileIds ??= [];
+    configuration.protectedUrlKeywords ??= [];
+    $("selector-mode").value = configuration.selectorMode;
+    $("blacklist-hosts").value = configuration.blacklistHosts.join(", ");
+    $("whitelist-hosts").value = configuration.whitelistHosts.join(", ");
+    $("protected-url-keywords").value = configuration.protectedUrlKeywords.join("\n");
+    $("blacklist-fields").classList.toggle("hidden", configuration.selectorMode !== "blacklist");
+    $("whitelist-fields").classList.toggle("hidden", configuration.selectorMode !== "whitelist");
+    $("custom-pool-fields").classList.toggle("hidden", configuration.selectorMode !== "custom");
+    const descriptions = {
+        structured: "Structured site rules keep their existing precedence behavior.",
+        blacklist: "The default profile applies except on listed hosts, which use Ladybird's native identity. Explicit tab and window choices still take priority.",
+        whitelist: "The default profile applies only on listed hosts. Other sites use Ladybird's native identity unless a higher-priority explicit choice applies.",
+        custom: "The first matching host group supplies a stable profile choice. The wildcard/global pool is used when no group matches; the default profile is the final fallback.",
+    };
+    $("selector-mode-note").textContent = descriptions[configuration.selectorMode] ?? descriptions.structured;
+
+    populateProfileMultiSelect($("custom-pool-profiles"));
+    populateProfileMultiSelect($("custom-fallback-profiles"), configuration.customFallbackProfileIds);
+    const table = $("custom-pools");
+    table.replaceChildren();
+    addRow(table, ["Group", "Hosts", "Candidates", "Current session choice", ""], true);
+    const choices = new Map((state.customPoolChoices ?? []).map(choice => [choice.poolId, choice.profileId]));
+    for (let index = 0; index < configuration.customPools.length; ++index) {
+        const pool = configuration.customPools[index];
+        const selected = choices.get(pool.id);
+        const selectedLabel = configuration.profiles.find(profile => profile.id === selected)?.label ?? "Not selected";
+        const candidates = pool.profileIds.map(id => configuration.profiles.find(profile => profile.id === id)?.label ?? id).join(", ");
+        const actions = document.createElement("span");
+        actions.append(button("Edit", () => {
+            editingPoolId = pool.id;
+            $("custom-pool-id").value = pool.id;
+            $("custom-pool-hosts").value = pool.hosts.join(", ");
+            populateProfileMultiSelect($("custom-pool-profiles"), pool.profileIds);
+        }));
+        actions.append(button("Delete", () => {
+            configuration.customPools = configuration.customPools.filter(other => other.id !== pool.id);
+            save(`Deleted custom host pool ${pool.id}`);
+        }));
+        const moveUp = button("Move up", () => {
+            if (index === 0) return;
+            [configuration.customPools[index - 1], configuration.customPools[index]] = [configuration.customPools[index], configuration.customPools[index - 1]];
+            save(`Moved host pool ${pool.id} earlier`);
+        });
+        moveUp.disabled = index === 0 || pool.hosts.includes("*");
+        actions.append(moveUp);
+        const moveDown = button("Move down", () => {
+            if (index + 1 >= configuration.customPools.length) return;
+            [configuration.customPools[index + 1], configuration.customPools[index]] = [configuration.customPools[index], configuration.customPools[index + 1]];
+            save(`Moved host pool ${pool.id} later`);
+        });
+        moveDown.disabled = index + 1 >= configuration.customPools.length || configuration.customPools[index + 1]?.hosts.includes("*");
+        actions.append(moveDown);
+        addRow(table, [pool.id, pool.hosts.join(", "), candidates, selectedLabel, actions]);
+    }
+    if (!configuration.customPools.length)
+        addRow(table, ["", "No custom host pools yet.", "", "", ""]);
+    const fallbackChoice = choices.get("");
+    const fallbackLabel = configuration.profiles.find(profile => profile.id === fallbackChoice)?.label ?? "No selection";
+    $("pool-choice-status").textContent = `Global fallback choice: ${fallbackLabel}`;
+    const hasRotatablePool = configuration.customFallbackProfileIds.length > 1 || configuration.customPools.some(pool => pool.profileIds.length > 1);
+    $("rotate-custom-pools").disabled = !hasRotatablePool;
+}
+
+function clearCustomPoolForm() {
+    editingPoolId = null;
+    $("custom-pool-id").value = "";
+    $("custom-pool-hosts").value = "";
+    populateProfileMultiSelect($("custom-pool-profiles"));
+}
+
+function saveCustomPoolFromForm() {
+    const id = $("custom-pool-id").value.trim().toLowerCase();
+    const hosts = parseCommaList($("custom-pool-hosts").value);
+    const profileIds = selectedProfileIds($("custom-pool-profiles"));
+    if (!/^[a-z0-9-]{1,128}$/.test(id) || !hosts.length || !profileIds.length) {
+        setStatus("A custom pool needs a valid group ID, at least one host, and at least one candidate profile.", true);
+        return;
+    }
+    if (configuration.customPools.some(pool => pool.id === id && pool.id !== editingPoolId)) {
+        setStatus("That custom pool ID is already in use.", true);
+        return;
+    }
+    const pool = { id, hosts, profileIds };
+    if (editingPoolId) {
+        const index = configuration.customPools.findIndex(other => other.id === editingPoolId);
+        if (index < 0) {
+            setStatus("That custom pool was removed; reload the policy before saving.", true);
+            return;
+        }
+        configuration.customPools[index] = pool;
+    } else {
+        configuration.customPools.push(pool);
+    }
+    save(`Saved custom host pool ${id}`);
+    clearCustomPoolForm();
+}
+
+function button(text, onClick) {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.textContent = text;
+    element.addEventListener("click", onClick);
+    return element;
+}
+
+function renderDiagnostics(table, diagnostics) {
+    table.replaceChildren();
+    if (!diagnostics) {
+        addRow(table, ["", "Choose a tab to see the identity it presents."]);
+        return;
+    }
+    if (diagnostics.error) {
+        addRow(table, ["Error", diagnostics.error]);
+        return;
+    }
+    const sources = {
+        tabOverride: "This tab's own choice",
+        siteRule: "Site rule",
+        siteExclusion: "Site exception",
+        profileDefault: "Default identity",
+        native: "No profile applies",
+        windowOverride: "Window choice",
+        evaluationLimit: "Rule evaluation limit reached",
+        protectedUrl: "Protected URL keyword (native identity)",
+        selectorMode: "Selection mode",
+    };
+    addRow(table, ["URL", diagnostics.url]);
+    addRow(table, ["Decided by", sources[diagnostics.provenance] ?? diagnostics.provenance]);
+    if (diagnostics.matchedRuleId) {
+        const rule = configuration.siteRules.find(rule => rule.id === diagnostics.matchedRuleId);
+        const pool = configuration.customPools?.find(pool => pool.id === diagnostics.matchedRuleId);
+        addRow(table, [pool ? "Winning host pool" : "Winning rule", rule ? `${rule.hostPattern}${rule.pathGlob === "*" ? "" : " " + rule.pathGlob}` : pool ? pool.hosts.join(", ") : diagnostics.matchedRuleId]);
+    }
+    addRow(table, ["Profile", diagnostics.native ? "Ladybird (native)" : diagnostics.profileLabel ?? diagnostics.profileId ?? ""]);
+    const ua = document.createElement("span");
+    ua.className = "ua";
+    ua.textContent = diagnostics.userAgent;
+    addRow(table, ["User-Agent", ua]);
+    for (const [name, value] of Object.entries(diagnostics.navigatorOverrides ?? {}))
+        addRow(table, [`navigator.${name}`, value === null ? "(deleted)" : value]);
+    if (diagnostics.compatibilityMode) addRow(table, ["Navigator flavour", diagnostics.compatibilityMode]);
+    const hints = diagnostics.clientHints ?? {};
+    let hintsText = { derive: "Derived from the User-Agent string", omit: "Not sent; no navigator.userAgentData" }[hints.mode] ?? "";
+    if (hints.mode === "explicit")
+        hintsText = `${hints.brands.map(brand => `${brand.brand} ${brand.version}`).join(", ")}; platform ${hints.platform}${hints.mobile ? "; mobile" : ""}${hints.model ? "; model " + hints.model : ""}`;
+    addRow(table, ["Client hints", hintsText]);
+}
+
+function selectedProfileValue(override, profileId) {
+    if (override === "native") return "native";
+    if (override === "profile") return `profile:${profileId}`;
+    return "default";
+}
+
+function render(state) {
+    configuration = state.configuration;
+    policyRevision = Math.max(policyRevision ?? 0, state.revision ?? 0);
+    tabs = state.tabs;
+
+    const tabSelect = $("tab-select");
+    tabSelect.replaceChildren();
+    for (const tab of tabs) {
+        const option = document.createElement("option");
+        option.value = tab.tabId;
+        option.textContent = `${tab.title || tab.url} — ${tab.url}`;
+        tabSelect.append(option);
+    }
+    if (!tabs.some(tab => tab.tabId === selectedTabId)) selectedTabId = tabs.length ? tabs[0].tabId : null;
+    if (selectedTabId !== null) tabSelect.value = selectedTabId;
+    const tab = tabs.find(tab => tab.tabId === selectedTabId);
+    profileOptions($("tab-profile"), { includeDefault: true, value: tab ? selectedProfileValue(tab.override, tab.overrideProfileId) : "default" });
+    if (state.diagnostics && state.diagnostics.tabId === selectedTabId) renderDiagnostics($("diagnostics"), state.diagnostics);
+    else renderDiagnostics($("diagnostics"), null);
+
+    profileOptions($("default-profile"), { value: configuration.defaultProfileId ? `profile:${configuration.defaultProfileId}` : "native" });
+    $("site-precedence").checked = configuration.googleSiteRulesOverrideContext;
+    profileOptions($("rule-action"), { includeExclude: true, value: $("rule-action").value || "native" });
+    renderCustomPools(state);
+
+    const rules = $("rules");
+    rules.replaceChildren();
+    addRow(rules, ["On", "Host", "Path", "Scheme", "Identity", ""], true);
+    for (const rule of [...configuration.siteRules].sort((a, b) => a.order - b.order)) {
+        const enabled = document.createElement("input");
+        enabled.type = "checkbox";
+        enabled.checked = rule.enabled;
+        enabled.addEventListener("change", () => {
+            rule.enabled = enabled.checked;
+            save("Rule updated");
+        });
+        const identity = rule.action === "profile" ? profileById(rule.profileId)?.label ?? rule.profileId : rule.action === "exclude" ? "Exception (native)" : "Ladybird (native)";
+        const actions = document.createElement("span");
+        actions.append(
+            button("Edit", () => editRule(rule)),
+            button("Delete", () => {
+                configuration.siteRules = configuration.siteRules.filter(other => other !== rule);
+                save("Rule deleted");
+            }),
+        );
+        addRow(rules, [enabled, rule.hostPattern, rule.pathGlob, rule.scheme ?? "any", identity, actions]);
+    }
+    if (!configuration.siteRules.length) addRow(rules, ["", "No site rules yet.", "", "", "", ""]);
+
+    renderProfiles();
+}
+
+function sendRequest(name, data = {}, { changesDraft = false } = {}) {
+    if (changesDraft) localDraftGeneration++;
+    if (nextRequestId >= Number.MAX_SAFE_INTEGER) {
+        setStatus("This identity page has sent too many requests; reload it before continuing.", true);
+        return null;
+    }
+    const requestId = ++nextRequestId;
+    pendingRequest = { requestId, draftGeneration: localDraftGeneration, name };
+    ladybird.sendMessage(name, { ...data, requestId });
+    return requestId;
+}
+
+function clearRemotePolicyReview({ cancel = true } = {}) {
+    if (cancel && (remotePolicyRequest || remotePolicyPreview))
+        ladybird.sendMessage("cancelRemoteIdentityConfiguration", {});
+    remotePolicyRequest = null;
+    remotePolicyPreview = null;
+    $("remote-policy-preview").replaceChildren();
+    $("remote-policy-apply").disabled = true;
+    $("remote-policy-cancel").disabled = true;
+    $("remote-policy-fetch").disabled = false;
+}
+
+function beginRemotePolicyFetch() {
+    const endpoint = $("remote-policy-endpoint").value.trim();
+    if (!endpoint || policyRevision === null) {
+        setStatus("Load the identity policy and enter an endpoint before fetching.", true);
+        return;
+    }
+    clearRemotePolicyReview();
+    if (nextRequestId >= Number.MAX_SAFE_INTEGER) {
+        setStatus("This identity page has sent too many requests; reload it before continuing.", true);
+        return;
+    }
+    const requestId = ++nextRequestId;
+    remotePolicyRequest = { requestId, endpoint, draftGeneration: localDraftGeneration };
+    $("remote-policy-fetch").disabled = true;
+    $("remote-policy-cancel").disabled = false;
+    setStatus("Fetching a policy for review; current settings are unchanged.");
+    ladybird.sendMessage("fetchRemoteIdentityConfiguration", {
+        requestId,
+        endpoint,
+        expectedRevision: policyRevision,
+        draftGeneration: localDraftGeneration,
+    });
+}
+
+function applyRemotePolicyReview() {
+    const preview = remotePolicyPreview;
+    if (!preview || preview.endpoint !== $("remote-policy-endpoint").value.trim()
+        || preview.draftGeneration !== localDraftGeneration || preview.revision !== policyRevision) {
+        clearRemotePolicyReview();
+        setStatus("This remote review is stale. Fetch the endpoint again.", true);
+        return;
+    }
+    const requestId = sendRequest("applyRemoteIdentityConfiguration", {
+        token: preview.token,
+        expectedRevision: preview.revision,
+        draftGeneration: preview.draftGeneration,
+        endpoint: preview.endpoint,
+        tabId: selectedTabId ?? 0,
+    });
+    if (requestId === null) return;
+    preview.applyRequestId = requestId;
+    $("identity-controls").disabled = true;
+    $("remote-policy-apply").disabled = true;
+    setStatus("Applying the reviewed identity policy…");
+}
+
+function cancelRemotePolicyFetch() {
+    clearRemotePolicyReview();
+    setStatus("Remote policy review cancelled; current settings are unchanged.");
+}
+
+window.addEventListener("pagehide", () => clearRemotePolicyReview());
+window.addEventListener("pagehide", clearRayImportPreview);
+
+function renderProfiles() {
+    const table = $("profiles");
+    const query = $("profile-search").value.trim().toLowerCase();
+    table.replaceChildren();
+    addRow(table, ["Group", "Name", "User-Agent", ""], true);
+    for (const profile of configuration.profiles) {
+        const text = `${profile.group} ${profile.label} ${profile.userAgent ?? ""}`.toLowerCase();
+        if (query && !text.includes(query)) continue;
+        const ua = document.createElement("span");
+        ua.className = "ua";
+        ua.textContent = profile.mode === "empty" ? "(empty)" : `${profile.mode === "append" ? (profile.appendWithSpace === true ? "Append with space: " : "+ ") : ""}${profile.userAgent ?? ""}`;
+        const actions = document.createElement("span");
+        actions.append(button("Edit", () => editProfile(profile)));
+        const inUse = configuration.defaultProfileId === profile.id
+            || configuration.siteRules.some(rule => rule.profileId === profile.id)
+            || configuration.customFallbackProfileIds?.includes(profile.id)
+            || configuration.customPools?.some(pool => pool.profileIds.includes(profile.id));
+        if (!inUse)
+            actions.append(
+                button("Delete", () => {
+                    configuration.profiles = configuration.profiles.filter(other => other !== profile);
+                    save("Profile deleted");
+                }),
+            );
+        addRow(table, [profile.group, profile.label, ua, actions]);
+    }
+}
+
+function parseBrands(text) {
+    return text
+        .split(",")
+        .map(item => item.trim())
+        .filter(Boolean)
+        .map(item => {
+            const [name, version = ""] = item.split(";").map(part => part.trim());
+            return { name, version };
+        });
+}
+
+function formatBrands(brands) {
+    return (brands ?? []).map(brand => `${brand.name};${brand.version}`).join(", ");
+}
+
+const navigatorScalarEditors = [
+    ["appVersion", "profile-appversion"],
+    ["platform", "profile-platform"],
+    ["vendor", "profile-vendor"],
+    ["product", "profile-product"],
+    ["oscpu", "profile-oscpu"],
+    ["productSub", "profile-productsub"],
+    ["buildID", "profile-buildid"],
+    ["userAgent", "profile-jsua"],
+];
+
+function setNavigatorScalarEditor(field, inputId, navigatorFields) {
+    const state = $(`${inputId}-state`);
+    const input = $(inputId);
+    if (!Object.prototype.hasOwnProperty.call(navigatorFields, field)) {
+        state.value = "default";
+        input.value = "";
+    } else if (navigatorFields[field] === null) {
+        state.value = "hide";
+        input.value = "";
+    } else {
+        state.value = "set";
+        input.value = navigatorFields[field];
+    }
+    input.disabled = state.value !== "set";
+}
+
+function clearNavigatorScalarEditors() {
+    for (const [, inputId] of navigatorScalarEditors) {
+        $(`${inputId}-state`).value = "default";
+        $(inputId).value = "";
+    }
+}
+
+function updateProfileModeVisibility() {
+    const mode = $("profile-mode").value;
+    const wireEmpty = mode === "replace" && $("profile-ua").value === "empty";
+    const appendMode = mode === "append";
+    const scalarDisabled = mode === "native" || mode === "empty";
+    const profileModeIgnoresOverrides = mode === "native" || mode === "empty";
+    $("profile-ua").disabled = mode === "native" || mode === "empty";
+    $("profile-append-space").disabled = !appendMode;
+    $("profile-append-space-row").classList.toggle("hidden", !appendMode);
+    $("profile-compat").disabled = profileModeIgnoresOverrides;
+    $("profile-hints").disabled = profileModeIgnoresOverrides;
+    for (const control of $("hints-fields").querySelectorAll("input, select, textarea, button"))
+        control.disabled = profileModeIgnoresOverrides;
+    for (const [, inputId] of navigatorScalarEditors) {
+        const state = $(`${inputId}-state`);
+        const input = $(inputId);
+        state.disabled = scalarDisabled;
+        input.disabled = scalarDisabled || state.value !== "set";
+    }
+    if (mode === "native" || mode === "empty") {
+        $("profile-mode-note").textContent = `${mode === "native" ? "Native uses browser defaults." : "Empty sends an empty HTTP User-Agent and omits Client Hints."} Switching to either mode clears scalar navigator overrides from the draft. Compatibility and Client Hints controls are disabled until Replace or Append is selected.`;
+    } else if (wireEmpty) {
+        $("profile-mode-note").textContent = "The literal HTTP User-Agent value ‘empty’ cannot be combined with navigator overrides. Choose Default for each field before saving.";
+    } else if (appendMode) {
+        $("profile-mode-note").textContent = $("profile-append-space").checked
+            ? "Append this suffix after one space when both Ladybird's native User-Agent and the suffix are nonempty. Existing suffix whitespace is preserved."
+            : "Append this suffix literally to Ladybird's native User-Agent. Select the space option only when this suffix should be separated.";
+    } else {
+        $("profile-mode-note").textContent = "Each navigator property can use its default, an explicit string (including empty), or Hide. navigator.userAgent affects JavaScript only; the HTTP User-Agent is set above.";
+    }
+}
+
+function editProfile(profile) {
+    $("profile-form-title").textContent = `Edit ${profile.label}`;
+    $("profile-id").value = profile.id;
+    $("profile-label").value = profile.label;
+    $("profile-group").value = profile.group;
+    $("profile-mode").value = profile.mode;
+    editingProfileMode = profile.mode;
+    $("profile-ua").value = profile.userAgent ?? "";
+    $("profile-append-space").checked = profile.appendWithSpace === true;
+    const navigatorFields = profile.navigator ?? {};
+    for (const [field, inputId] of navigatorScalarEditors)
+        setNavigatorScalarEditor(field, inputId, navigatorFields);
+    $("profile-compat").value = profile.compatibilityMode ?? "";
+    const hints = profile.clientHints;
+    const hintsMode = !hints ? "derive" : hints.brands && hints.brands.length === 0 ? "none" : "explicit";
+    editingProfileHintsMode = hintsMode;
+    $("profile-hints").value = hintsMode;
+    $("hints-brands").value = formatBrands(hints?.brands);
+    $("hints-full").value = formatBrands(hints?.fullVersionList);
+    $("hints-platform").value = hints?.platform ?? "";
+    $("hints-platform-version").value = hints?.platformVersion ?? "";
+    $("hints-model").value = hints?.model ?? "";
+    $("hints-mobile").checked = hints?.mobile ?? false;
+    updateHintsVisibility();
+    updateProfileModeVisibility();
+    $("profile-label").scrollIntoView();
+}
+
+function clearProfileForm() {
+    $("profile-form-title").textContent = "Add a custom profile";
+    for (const id of ["profile-id", "profile-label", "profile-ua", "profile-platform", "profile-vendor", "profile-appversion", "profile-oscpu", "profile-product", "profile-productsub", "profile-buildid", "profile-jsua", "hints-brands", "hints-full", "hints-platform", "hints-platform-version", "hints-model"])
+        $(id).value = "";
+    $("profile-append-space").checked = false;
+    for (const [, inputId] of navigatorScalarEditors)
+        $(`${inputId}-state`).value = "default";
+    $("profile-group").value = "Custom";
+    $("profile-mode").value = "replace";
+    editingProfileMode = "replace";
+    editingProfileHintsMode = null;
+    $("profile-compat").value = "";
+    $("profile-hints").value = "derive";
+    $("hints-mobile").checked = false;
+    updateHintsVisibility();
+    updateProfileModeVisibility();
+}
+
+function slug(text) {
+    const base = text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "profile";
+    let id = /^[a-z0-9]/.test(base) ? base : `p-${base}`;
+    let suffix = 2;
+    while (profileById(id)) id = `${base}-${suffix++}`;
+    return id.slice(0, 64);
+}
+
+function saveProfileFromForm() {
+    const label = $("profile-label").value.trim();
+    if (!label) {
+        setStatus("A profile needs a name.", true);
+        return;
+    }
+    const mode = $("profile-mode").value;
+    const profileId = $("profile-id").value || slug(label);
+    const existingProfile = configuration.profiles.find(other => other.id === profileId);
+    const profile = existingProfile ? JSON.parse(JSON.stringify(existingProfile)) : {
+        id: profileId,
+        label,
+        group: "Custom",
+        mode,
+    };
+    profile.id = profileId;
+    profile.label = label;
+    profile.group = $("profile-group").value.trim() || "Custom";
+    profile.mode = mode;
+    if (mode === "append" && $("profile-append-space").checked)
+        profile.appendWithSpace = true;
+    else
+        delete profile.appendWithSpace;
+    if (mode === "native" || mode === "empty") {
+        delete profile.userAgent;
+    } else {
+        profile.userAgent = $("profile-ua").value;
+    }
+
+    const navigatorFields = { ...(profile.navigator ?? {}) };
+    for (const [field, inputId] of navigatorScalarEditors) {
+        const state = $(`${inputId}-state`).value;
+        if (state === "default") delete navigatorFields[field];
+        else if (state === "hide") navigatorFields[field] = null;
+        else navigatorFields[field] = $(inputId).value;
+    }
+    if ((mode === "native" || mode === "empty") && Object.keys(navigatorFields).length) {
+        setStatus("Native and empty-string profiles cannot carry scalar navigator overrides. The draft was not saved.", true);
+        return;
+    }
+    if (mode === "replace" && profile.userAgent === "empty" && Object.keys(navigatorFields).length) {
+        setStatus("The literal HTTP User-Agent value ‘empty’ cannot be combined with navigator overrides. The draft was not saved.", true);
+        return;
+    }
+    if (Object.keys(navigatorFields).length) profile.navigator = navigatorFields;
+    else delete profile.navigator;
+
+    if ($("profile-compat").value) profile.compatibilityMode = $("profile-compat").value;
+    else delete profile.compatibilityMode;
+
+    const hintsMode = $("profile-hints").value;
+    if (hintsMode === "derive") {
+        delete profile.clientHints;
+    } else {
+        const hints = { ...(profile.clientHints ?? {}) };
+        if (hintsMode === "none") {
+            hints.brands = [];
+            if (editingProfileHintsMode !== "none") {
+                // Choosing the omit mode intentionally removes the previous explicit Client Hints values.
+                for (const key of ["fullVersionList", "mobile", "platform", "platformVersion", "architecture", "bitness", "model", "wow64", "formFactors"])
+                    delete hints[key];
+            }
+        } else {
+            hints.brands = parseBrands($("hints-brands").value);
+            hints.fullVersionList = parseBrands($("hints-full").value);
+            hints.mobile = $("hints-mobile").checked;
+            hints.platform = $("hints-platform").value;
+            hints.platformVersion = $("hints-platform-version").value;
+            hints.model = $("hints-model").value;
+        }
+        profile.clientHints = hints;
+    }
+
+    const index = configuration.profiles.findIndex(other => other.id === profile.id);
+    if (index >= 0) configuration.profiles[index] = profile;
+    else configuration.profiles.push(profile);
+    const status = (mode === "native" || mode === "empty") && editingProfileMode !== mode
+        ? `Saved ${label}; scalar navigator overrides were cleared from this profile.`
+        : `Saved ${label}`;
+    save(status);
+    clearProfileForm();
+}
+
+function updateHintsVisibility() {
+    $("hints-fields").classList.toggle("hidden", $("profile-hints").value !== "explicit");
+}
+
+function updateNavigatorScalarVisibility(inputId) {
+    const state = $(`${inputId}-state`);
+    const input = $(inputId);
+    input.disabled = state.disabled || state.value !== "set";
+}
+
+function editRule(rule) {
+    editingRuleId = rule.id;
+    $("rule-form-title").textContent = `Edit rule for ${rule.hostPattern}`;
+    $("rule-host").value = rule.hostPattern;
+    $("rule-path").value = rule.pathGlob;
+    $("rule-scheme").value = rule.scheme ?? "";
+    $("rule-action").value = rule.action === "profile" ? `profile:${rule.profileId}` : rule.action;
+}
+
+function clearRuleForm() {
+    editingRuleId = null;
+    $("rule-form-title").textContent = "Add a site rule";
+    $("rule-host").value = "";
+    $("rule-path").value = "*";
+    $("rule-scheme").value = "";
+}
+
+function saveRuleFromForm() {
+    const hostPattern = $("rule-host").value.trim().toLowerCase();
+    if (!hostPattern) {
+        setStatus("A site rule needs a host.", true);
+        return;
+    }
+    const value = $("rule-action").value;
+    const rule = {
+        id: editingRuleId ?? `rule-${Date.now().toString(36)}`,
+        order: editingRuleId ? configuration.siteRules.find(rule => rule.id === editingRuleId).order : Math.max(0, ...configuration.siteRules.map(rule => rule.order + 1)),
+        enabled: true,
+        hostPattern,
+        pathGlob: $("rule-path").value.trim() || "*",
+        action: value.startsWith("profile:") ? "profile" : value,
+    };
+    if ($("rule-scheme").value) rule.scheme = $("rule-scheme").value;
+    if (rule.action === "profile") rule.profileId = value.slice("profile:".length);
+    configuration.siteRules = configuration.siteRules.filter(other => other.id !== rule.id);
+    configuration.siteRules.push(rule);
+    save(`Saved rule for ${hostPattern}`);
+    clearRuleForm();
+}
+
+function save(message) {
+    if (!Number.isSafeInteger(policyRevision)) {
+        setStatus("Reload the identity policy before saving.", true);
+        return;
+    }
+    pendingStatus = message;
+    sendRequest("saveIdentityConfiguration", { configuration, expectedRevision: policyRevision, tabId: selectedTabId ?? 0 }, { changesDraft: true });
+}
+
+let pendingStatus = null;
+
+function load() {
+    clearRayImportPreview();
+    $("identity-controls").disabled = true;
+    setStatus("Loading identity policy…");
+    sendRequest("loadIdentity", { tabId: selectedTabId ?? 0 });
+}
+
+function clearGoogleImportPreview() {
+    googleImportPreview = null;
+    $("google-import-apply").disabled = true;
+    $("google-import-preview-result").replaceChildren();
+}
+
+function clearRayImportPreview() {
+    rayImportPreview = null;
+    $("ray-import-apply").disabled = true;
+    $("ray-import-preview-result").replaceChildren();
+}
+
+function renderRayImportPreview(data, source, draftGeneration) {
+    const container = $("ray-import-preview-result");
+    container.replaceChildren();
+    const heading = document.createElement("p");
+    heading.textContent = `${data.profiles.length} supported persona(s) can be appended.`;
+    container.append(heading);
+    if (data.profiles.length) {
+        const profiles = document.createElement("ul");
+        for (const profile of data.profiles) {
+            const row = document.createElement("li");
+            const navigator = Object.entries(profile.navigator ?? {}).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(", ");
+            row.textContent = `${profile.userAgent}${navigator ? ` (${navigator})` : ""}`;
+            profiles.append(row);
+        }
+        container.append(profiles);
+    }
+    if (data.diagnostics.length) {
+        const label = document.createElement("p");
+        label.textContent = "Unapplied Ray settings and omitted personas:";
+        const list = document.createElement("ul");
+        for (const diagnostic of data.diagnostics) {
+            const row = document.createElement("li");
+            row.textContent = `${diagnostic.path ? `${diagnostic.path}: ` : ""}${diagnostic.message}`;
+            list.append(row);
+        }
+        container.append(label, list);
+    }
+    rayImportPreview = { source, revision: data.revision, draftGeneration, count: data.profiles.length };
+    $("ray-import-apply").disabled = !data.profiles.length || data.revision !== policyRevision;
+}
+
+function renderGoogleImportPreview(data, source, draftGeneration) {
+    const container = $("google-import-preview-result");
+    container.replaceChildren();
+
+    const heading = document.createElement("p");
+    heading.textContent = `${data.profiles.length} eligible replacement or space-separated suffix profile(s) can be appended.`;
+    container.append(heading);
+
+    const profiles = document.createElement("ul");
+    for (const profile of data.profiles) {
+        const item = document.createElement("li");
+        const details = document.createElement("span");
+        const kind = profile.mode === "append" && profile.appendWithSpace === true ? "Space-separated suffix" : "Replacement";
+        details.textContent = `${kind} — ${profile.group} — ${profile.label}: ${profile.userAgent || "(empty User-Agent)"}`;
+        item.append(details);
+        profiles.append(item);
+    }
+    if (data.profiles.length) container.append(profiles);
+
+    const diagnostics = document.createElement("ul");
+    for (const diagnostic of data.diagnostics) {
+        const item = document.createElement("li");
+        item.textContent = `${diagnostic.path ? `${diagnostic.path}: ` : ""}${diagnostic.message}`;
+        diagnostics.append(item);
+    }
+    if (diagnostics.childElementCount) {
+        const label = document.createElement("p");
+        label.textContent = "Omissions and unsupported data:";
+        container.append(label, diagnostics);
+    }
+
+    googleImportPreview = {
+        source,
+        revision: data.revision,
+        draftGeneration,
+        count: data.profiles.length,
+    };
+    $("google-import-apply").disabled = !data.profiles.length || data.revision !== policyRevision;
+}
+
+function exportGoogleCompatibleProfiles() {
+    if (!configuration) {
+        setStatus("Load the identity policy before exporting.", true);
+        return;
+    }
+
+    const userAgents = [];
+    const omissions = [];
+    const maximumProfiles = 4096;
+    const maximumOutputBytes = 4 * 1024 * 1024;
+    let estimatedOutputBytes = 64;
+    const seenUserAgents = new Set();
+    const encoder = new TextEncoder();
+    const validText = (value, maximumBytes, allowEmpty = false) => typeof value === "string"
+        && (allowEmpty || value.length > 0)
+        && value.length <= maximumBytes
+        && encoder.encode(value).byteLength <= maximumBytes
+        && !/[\u0000-\u001f\u007f]/u.test(value);
+    for (const profile of configuration.profiles.slice(0, maximumProfiles)) {
+        let reason = null;
+        if (!validText(profile.id, 128) || !/^[a-z0-9][a-z0-9-]*$/.test(profile.id)) reason = "The profile ID is invalid.";
+        else if (!validText(profile.label, 256)) reason = "The profile name is invalid or exceeds the native limit.";
+        else if (!validText(profile.group, 128)) reason = "The profile group is invalid or exceeds the native limit.";
+        else if (profile.badge !== undefined && !validText(profile.badge, 128, true)) reason = "The profile badge is invalid or exceeds the native limit.";
+        else if (profile.mode !== "replace") reason = "Only replacement profiles have equivalent Google behavior.";
+        else if (!validText(profile.userAgent, 4096)) reason = "The User-Agent is empty, contains forbidden controls, or exceeds the native limit.";
+        else if (profile.userAgent.includes("${")) reason = "Native User-Agent templates are not expanded by the target importer.";
+        else if (profile.navigator || profile.compatibilityMode || profile.clientHints) reason = "Google profiles cannot preserve this profile's navigator or Client Hints settings.";
+        else if (seenUserAgents.has(profile.userAgent)) reason = "The target importer collapses duplicate User-Agent strings; duplicate row omitted.";
+
+        if (reason) {
+            const label = validText(profile.label, 256) ? profile.label : validText(profile.id, 128) ? profile.id : "Invalid profile";
+            omissions.push({ label, reason });
+            continue;
+        }
+
+        // Google 2.0.2's importJson requires title, ua_string and badge. A generated badge is display metadata only.
+        const item = {
+            title: profile.label,
+            ua_string: profile.userAgent,
+            badge: profile.badge || "LB",
+            append_to_default_ua: false,
+        };
+        if (profile.group) item.group = profile.group;
+        seenUserAgents.add(profile.userAgent);
+        // JSON escaping can use six ASCII bytes for each UTF-16 code unit. Reserve that bound and
+        // fixed object/array overhead before constructing the complete output string.
+        const itemEstimate = 256 + Object.values(item).reduce((total, value) => total + String(value).length * 6, 0);
+        if (itemEstimate > maximumOutputBytes - estimatedOutputBytes) {
+            setStatus("The compatible Google export would exceed the 4 MiB output limit; no export was produced.", true);
+            return;
+        }
+        estimatedOutputBytes += itemEstimate;
+        userAgents.push(item);
+    }
+
+    if (configuration.profiles.length > maximumProfiles) {
+        omissions.push({ label: "Additional profiles", reason: "The 4096-profile export limit was reached." });
+    }
+    const output = JSON.stringify({ UserAgents: userAgents }, null, 2);
+    if (new TextEncoder().encode(output).byteLength > maximumOutputBytes) {
+        setStatus("The compatible Google export exceeds the 4 MiB output limit; no export was produced.", true);
+        return;
+    }
+
+    $("transfer").value = output;
+    clearGoogleImportPreview();
+    const result = $("google-export-result");
+    result.replaceChildren();
+    const summary = document.createElement("p");
+    summary.textContent = `Exported ${userAgents.length} replacement profile(s); omitted ${omissions.length}. Site rules and tab choices were not exported. Google may also skip User-Agent strings already present in its profile list.`;
+    result.append(summary);
+    if (omissions.length) {
+        const list = document.createElement("ul");
+        for (const omission of omissions.slice(0, 128)) {
+            const item = document.createElement("li");
+            item.textContent = `${omission.label}: ${omission.reason}`;
+            list.append(item);
+        }
+        if (omissions.length > 128) {
+            const item = document.createElement("li");
+            item.textContent = `${omissions.length - 128} additional omission(s) not listed.`;
+            list.append(item);
+        }
+        result.append(list);
+    }
+    setStatus(userAgents.length ? "Exported compatible Google JSON below; unsupported settings were omitted." : "No compatible profiles were exported.", !userAgents.length);
+}
+
+document.addEventListener("WebUILoaded", () => {
+    document.addEventListener("input", () => {
+        localDraftGeneration++;
+        clearRayImportPreview();
+        if (remotePolicyRequest || remotePolicyPreview) {
+            clearRemotePolicyReview();
+            setStatus("A local edit invalidated the remote review; current settings are unchanged.");
+        }
+    }, true);
+    document.addEventListener("change", () => {
+        localDraftGeneration++;
+        clearRayImportPreview();
+        if (remotePolicyRequest || remotePolicyPreview) {
+            clearRemotePolicyReview();
+            setStatus("A local edit invalidated the remote review; current settings are unchanged.");
+        }
+    }, true);
+    $("reload-policy").addEventListener("click", () => {
+        clearRemotePolicyReview();
+        clearProfileForm();
+        clearRuleForm();
+        pendingStatus = "Reloaded the current identity policy";
+        load();
+    });
+    $("tab-select").addEventListener("change", () => {
+        selectedTabId = Number($("tab-select").value);
+        load();
+    });
+    $("tab-apply").addEventListener("click", () => {
+        if (selectedTabId === null) return;
+        const value = $("tab-profile").value;
+        pendingStatus = "Applied to the tab";
+        sendRequest("setTabIdentity", {
+            tabId: selectedTabId,
+            action: value.startsWith("profile:") ? "profile" : value,
+            profileId: value.startsWith("profile:") ? value.slice("profile:".length) : undefined,
+            reload: true,
+        });
+    });
+    $("default-profile").addEventListener("change", () => {
+        const value = $("default-profile").value;
+        if (value.startsWith("profile:")) configuration.defaultProfileId = value.slice("profile:".length);
+        else delete configuration.defaultProfileId;
+        save("Default identity saved");
+    });
+    $("selector-mode").addEventListener("change", () => {
+        configuration.selectorMode = $("selector-mode").value;
+        save("Site selection mode saved");
+    });
+    $("blacklist-hosts").addEventListener("change", () => {
+        configuration.blacklistHosts = parseCommaList($("blacklist-hosts").value);
+        save("Blacklist hosts saved");
+    });
+    $("whitelist-hosts").addEventListener("change", () => {
+        configuration.whitelistHosts = parseCommaList($("whitelist-hosts").value);
+        save("Whitelist hosts saved");
+    });
+    $("protected-url-keywords").addEventListener("change", () => {
+        configuration.protectedUrlKeywords = $("protected-url-keywords").value.split(/\n/).map(value => value.trim()).filter(Boolean);
+        save("Protected URL keywords saved");
+    });
+    $("custom-pool-save").addEventListener("click", saveCustomPoolFromForm);
+    $("custom-pool-clear").addEventListener("click", clearCustomPoolForm);
+    $("custom-fallback-profiles").addEventListener("change", () => {
+        configuration.customFallbackProfileIds = selectedProfileIds($("custom-fallback-profiles"));
+        save("Custom fallback profiles saved");
+    });
+    $("rotate-custom-pools").addEventListener("click", () => {
+        if (pendingRequest) {
+            setStatus("Wait for the current identity request to finish before rotating pools.", true);
+            return;
+        }
+        pendingStatus = "Rotated pool choices for future documents";
+        sendRequest("rotateIdentityPools");
+    });
+    $("reset-global-identity").addEventListener("click", () => {
+        if (!window.confirm("Reset the global/default selector to the native identity? Named profiles, site rules, custom host groups, protected URL keywords, and temporary tab overrides will be kept.")) return;
+        configuration.defaultProfileId = undefined;
+        configuration.selectorMode = "structured";
+        configuration.blacklistHosts = [];
+        configuration.whitelistHosts = [];
+        configuration.customFallbackProfileIds = [];
+        save("Reset global/default identity; named profiles and site rules were kept");
+    });
+    $("clear-tab-identity-overrides").addEventListener("click", () => {
+        if (pendingRequest) {
+            setStatus("Wait for the current identity request to finish before clearing tab overrides.", true);
+            return;
+        }
+        if (!window.confirm("Clear every temporary tab identity choice in this browsing session? Existing documents keep the identity they already loaded with.")) return;
+        pendingStatus = "Cleared temporary tab identity choices";
+        sendRequest("clearAllTabIdentityOverrides");
+    });
+    $("site-precedence").addEventListener("change", () => {
+        configuration.googleSiteRulesOverrideContext = $("site-precedence").checked;
+        save("Precedence saved");
+    });
+    $("rule-save").addEventListener("click", saveRuleFromForm);
+    $("rule-cancel").addEventListener("click", clearRuleForm);
+    $("profile-save").addEventListener("click", saveProfileFromForm);
+    $("profile-cancel").addEventListener("click", clearProfileForm);
+    $("profile-mode").addEventListener("change", () => {
+        const mode = $("profile-mode").value;
+        let clearedOverrides = false;
+        if (mode !== "append")
+            $("profile-append-space").checked = false;
+        if (mode === "native" || mode === "empty") {
+            const hadOverrides = navigatorScalarEditors.some(([, inputId]) => $(`${inputId}-state`).value !== "default");
+            if (hadOverrides) {
+                clearNavigatorScalarEditors();
+                clearedOverrides = true;
+            }
+        }
+        updateProfileModeVisibility();
+        if (clearedOverrides)
+            $("profile-mode-note").textContent = "Scalar navigator overrides were cleared from this draft because Native and empty-string modes cannot carry them.";
+    });
+    $("profile-ua").addEventListener("input", updateProfileModeVisibility);
+    $("profile-append-space").addEventListener("change", updateProfileModeVisibility);
+    for (const [, inputId] of navigatorScalarEditors)
+        $(`${inputId}-state`).addEventListener("change", () => updateNavigatorScalarVisibility(inputId));
+    $("profile-hints").addEventListener("change", updateHintsVisibility);
+    $("profile-search").addEventListener("input", renderProfiles);
+    $("preview-run").addEventListener("click", () => {
+        sendRequest("previewIdentity", { url: $("preview-url").value.trim(), tabId: selectedTabId ?? 0 });
+    });
+    $("export").addEventListener("click", () => sendRequest("exportIdentityConfiguration"));
+    $("import").addEventListener("click", () => {
+        clearRemotePolicyReview();
+        if (!Number.isSafeInteger(policyRevision)) {
+            setStatus("Reload the identity policy before importing.", true);
+            return;
+        }
+        pendingStatus = "Imported";
+        sendRequest("importIdentityConfiguration", { json: $("transfer").value, expectedRevision: policyRevision, tabId: selectedTabId ?? 0 }, { changesDraft: true });
+    });
+    $("transfer").addEventListener("input", clearGoogleImportPreview);
+    $("transfer").addEventListener("input", clearRayImportPreview);
+    $("google-import-preview").addEventListener("click", () => {
+        const source = $("transfer").value;
+        clearGoogleImportPreview();
+        const requestId = sendRequest("previewGoogleIdentityImport", { json: source, tabId: selectedTabId ?? 0 });
+        if (requestId !== null)
+            pendingRequest.source = source;
+    });
+    $("google-import-apply").addEventListener("click", () => {
+        clearRemotePolicyReview();
+        const preview = googleImportPreview;
+        if (!preview || preview.source !== $("transfer").value || preview.draftGeneration !== localDraftGeneration || preview.revision !== policyRevision || preview.count === 0) {
+            clearGoogleImportPreview();
+            setStatus("Preview the current Google JSON again before applying it.", true);
+            return;
+        }
+        const message = `Append ${preview.count} supported replacement or space-separated suffix profile(s) to the current policy? Existing profiles, rules, defaults, and settings will be preserved. Unsupported entries will be omitted.`;
+        if (!window.confirm(message)) return;
+        pendingStatus = `Appended ${preview.count} Google profile(s)`;
+        sendRequest("applyGoogleIdentityImport", { json: preview.source, expectedRevision: preview.revision, tabId: selectedTabId ?? 0 }, { changesDraft: true });
+        clearGoogleImportPreview();
+    });
+    $("ray-import-preview").addEventListener("click", () => {
+        const source = $("transfer").value;
+        clearRayImportPreview();
+        const requestId = sendRequest("previewRayIdentityImport", { json: source, tabId: selectedTabId ?? 0 });
+        if (requestId !== null) pendingRequest.source = source;
+    });
+    $("ray-import-apply").addEventListener("click", () => {
+        const preview = rayImportPreview;
+        if (!preview || preview.source !== $("transfer").value || preview.draftGeneration !== localDraftGeneration || preview.revision !== policyRevision || preview.count === 0) {
+            clearRayImportPreview();
+            setStatus("Preview the current Ray backup again before applying it.", true);
+            return;
+        }
+        pendingStatus = `Appended ${preview.count} Ray persona(s)`;
+        sendRequest("applyRayIdentityImport", { json: preview.source, expectedRevision: preview.revision, tabId: selectedTabId ?? 0 }, { changesDraft: true });
+        clearRayImportPreview();
+    });
+    $("google-export").addEventListener("click", exportGoogleCompatibleProfiles);
+    $("remote-policy-fetch").addEventListener("click", beginRemotePolicyFetch);
+    $("remote-policy-cancel").addEventListener("click", cancelRemotePolicyFetch);
+    $("remote-policy-apply").addEventListener("click", applyRemotePolicyReview);
+    updateProfileModeVisibility();
+    load();
+});
+
+document.addEventListener("WebUIMessage", event => {
+    const { name, data } = event.detail;
+    if (name === "identityRemotePreview") {
+        const request = remotePolicyRequest;
+        if (!request || data.requestId !== request.requestId) return;
+        if (request.draftGeneration !== localDraftGeneration || request.endpoint !== $("remote-policy-endpoint").value.trim()
+            || data.draftGeneration !== request.draftGeneration || data.endpoint !== request.endpoint || data.revision !== policyRevision) {
+            clearRemotePolicyReview();
+            setStatus("The policy changed while the endpoint was loading. Fetch again to review the current policy.", true);
+            return;
+        }
+        remotePolicyRequest = null;
+        remotePolicyPreview = {
+            token: data.token,
+            endpoint: data.endpoint,
+            draftGeneration: data.draftGeneration,
+            revision: data.revision,
+            profileCount: data.profileCount,
+            ruleCount: data.ruleCount,
+            selectorMode: data.selectorMode,
+            customPoolCount: data.customPoolCount,
+            protectedKeywordCount: data.protectedKeywordCount,
+            defaultLabel: data.defaultLabel,
+        };
+        const summary = document.createElement("p");
+        summary.textContent = `Review ready: ${data.profileCount} profile(s), ${data.ruleCount} site rule(s), ${data.customPoolCount} host pool(s), ${data.protectedKeywordCount} protected URL keyword(s), selector mode ${data.selectorMode}, default “${data.defaultLabel}”. Applying replaces these global settings; no changes have been made yet.`;
+        $("remote-policy-preview").replaceChildren(summary);
+        $("remote-policy-apply").disabled = false;
+        $("remote-policy-cancel").disabled = false;
+        $("remote-policy-fetch").disabled = false;
+        setStatus("Remote policy preview is ready; current settings are unchanged.");
+        return;
+    }
+    if (name === "identityError" && remotePolicyRequest && data.requestId === remotePolicyRequest.requestId) {
+        remotePolicyRequest = null;
+        $("remote-policy-fetch").disabled = false;
+        $("remote-policy-cancel").disabled = true;
+        $("remote-policy-apply").disabled = true;
+        $("remote-policy-preview").replaceChildren();
+        setStatus(`Could not fetch a remote policy: ${data.message}. Current settings are unchanged.`, true);
+        return;
+    }
+    if (name === "identityPoolChoices") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId || pendingRequest.name !== "rotateIdentityPools") return;
+        pendingRequest = null;
+        renderCustomPools({ customPoolChoices: data.choices ?? [] });
+        setStatus(pendingStatus ?? "Rotated custom pool choices for future documents");
+        pendingStatus = null;
+        return;
+    }
+    if (name === "identityTabOverridesCleared") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId || pendingRequest.name !== "clearAllTabIdentityOverrides") return;
+        pendingRequest = null;
+        for (const tab of tabs) {
+            delete tab.override;
+            delete tab.overrideProfileId;
+        }
+        const tab = tabs.find(item => item.tabId === selectedTabId);
+        profileOptions($("tab-profile"), { includeDefault: true, value: tab ? selectedProfileValue(tab.override, tab.overrideProfileId) : "default" });
+        setStatus(pendingStatus ?? "Cleared temporary tab identity choices");
+        pendingStatus = null;
+        return;
+    }
+    if (name === "identityState") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
+        const request = pendingRequest;
+        pendingRequest = null;
+        if (Number.isSafeInteger(data.revision)) policyRevision = Math.max(policyRevision ?? 0, data.revision);
+        if (googleImportPreview && googleImportPreview.revision !== policyRevision)
+            clearGoogleImportPreview();
+        if (rayImportPreview && rayImportPreview.revision !== policyRevision)
+            clearRayImportPreview();
+        if (request.draftGeneration !== localDraftGeneration) {
+            if (pendingStatus) setStatus(`${pendingStatus}; newer local edits are still unsaved.`);
+            pendingStatus = null;
+            return;
+        }
+        render(data);
+        $("identity-controls").disabled = false;
+        const appliedRemotePolicy = remotePolicyPreview?.applyRequestId === request.requestId;
+        if (appliedRemotePolicy) {
+            clearRemotePolicyReview({ cancel: false });
+            pendingStatus = "Applied the reviewed remote identity policy.";
+        }
+        if (pendingStatus) setStatus(pendingStatus);
+        pendingStatus = null;
+    } else if (name === "identityError") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
+        const request = pendingRequest;
+        pendingRequest = null;
+        pendingStatus = null;
+        if (Number.isSafeInteger(data.currentRevision)) policyRevision = Math.max(policyRevision ?? 0, data.currentRevision);
+        if (remotePolicyPreview?.applyRequestId === request.requestId) {
+            clearRemotePolicyReview({ cancel: false });
+            $("identity-controls").disabled = false;
+        }
+        clearGoogleImportPreview();
+        clearRayImportPreview();
+        if (data.operation === "load") {
+            $("identity-controls").disabled = true;
+            setStatus(`Could not load the identity policy: ${data.message}. Use “Reload policy and discard local edits” to try again.`, true);
+        } else {
+            setStatus(`Could not ${data.operation}: ${data.message}`, true);
+        }
+    } else if (name === "identityPreview") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
+        pendingRequest = null;
+        renderDiagnostics($("preview"), data);
+    } else if (name === "identityGoogleImportPreview") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
+        const request = pendingRequest;
+        pendingRequest = null;
+        if (request.draftGeneration !== localDraftGeneration || request.source !== $("transfer").value) return;
+        if (Number.isSafeInteger(data.revision)) policyRevision = Math.max(policyRevision ?? 0, data.revision);
+        renderGoogleImportPreview(data, request.source, request.draftGeneration);
+        setStatus(data.profiles.length ? "Google JSON preview is ready; no policy changes have been made." : "Preview found no supported profiles; no policy changes have been made.", !data.profiles.length);
+    } else if (name === "identityRayImportPreview") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
+        const request = pendingRequest;
+        pendingRequest = null;
+        if (request.draftGeneration !== localDraftGeneration || request.source !== $("transfer").value) return;
+        if (Number.isSafeInteger(data.revision)) policyRevision = Math.max(policyRevision ?? 0, data.revision);
+        renderRayImportPreview(data, request.source, request.draftGeneration);
+        setStatus(data.profiles.length ? "Ray backup preview is ready; no policy changes have been made." : "Preview found no supported personas; no policy changes have been made.", !data.profiles.length);
+    } else if (name === "identityExport") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
+        pendingRequest = null;
+        $("transfer").value = JSON.stringify(JSON.parse(data.json), null, 2);
+        setStatus("Exported the identity policy below.");
+    }
+});

@@ -20,6 +20,8 @@
 #include <LibWeb/FileAPI/Blob.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigationParamsDescriptor.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
+#include <LibWebCommon/Loader/DocumentIdentity.h>
 #include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
@@ -168,6 +170,12 @@ static NavigationParamsDescriptor create_navigation_params_descriptor(Navigation
     VERIFY(params.navigable);
     VERIFY(params.response);
     VERIFY(params.policy_container);
+    Optional<String> document_identity = params.document_identity;
+    if (!document_identity.has_value() && params.request && params.request->has_resolved_document_identity()) {
+        auto encoded_identity = Web::Identity::DocumentIdentityCodec::encode(params.request->document_identity()->identity);
+        if (!encoded_identity.is_error())
+            document_identity = encoded_identity.release_value();
+    }
     return {
         .id = params.id,
         .navigable_id = params.navigable->id(),
@@ -188,6 +196,7 @@ static NavigationParamsDescriptor create_navigation_params_descriptor(Navigation
         .agent_cluster_cross_origin_isolation_mode = params.agent_cluster_cross_origin_isolation_mode,
         .new_browsing_context_group_id = params.new_browsing_context_group_id,
         .permissions_policy = params.permissions_policy,
+        .document_identity = move(document_identity),
     };
 }
 
@@ -254,7 +263,7 @@ static RefPtr<Fetch::Infrastructure::Request> create_navigation_request_from_des
     return request;
 }
 
-static GC::Ptr<Fetch::Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, LocalNavigable& navigable, NavigationResponseBodyHandle handle, Fetch::Infrastructure::Response& response, RefPtr<Fetch::Infrastructure::FetchTimingInfo> timing_info, Optional<JsonObject> network_response, RefPtr<NavigationResponseNetworkEventState> network_response_state)
+static GC::Ptr<Fetch::Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, LocalNavigable& navigable, NavigationResponseBodyHandle handle, Fetch::Infrastructure::Response& response, RefPtr<Fetch::Infrastructure::FetchTimingInfo> timing_info, Optional<JsonObject> network_response, RefPtr<NavigationResponseNetworkEventState> network_response_state, ReadonlyBytes initial_prefix = {})
 {
     if (!ResourceLoader::is_initialized())
         return {};
@@ -272,6 +281,11 @@ static GC::Ptr<Fetch::Infrastructure::Body> adopt_navigation_response_body(JS::R
         Requests::RequestClient::TransferLease::Yes);
     if (!request)
         return {};
+
+    if (initial_prefix.size() > Fetch::Infrastructure::MAX_SNIFF_BYTES || (request->has_file_backed_response_body() && !initial_prefix.is_empty())) {
+        request->stop();
+        return {};
+    }
 
     // Navigation may hand this response back to the UI process as a download. Do not consume any of its body before
     // populate_session_history_entry_document() decides whether to load it as a document or transfer it again.
@@ -292,6 +306,7 @@ static GC::Ptr<Fetch::Infrastructure::Body> adopt_navigation_response_body(JS::R
     receiver->set_response(response);
     receiver->set_body(body);
     auto receiver_root = GC::make_root(receiver);
+    auto weak_request = request->make_weak_ptr();
     auto cross_origin_isolated_capability = Bindings::principal_host_defined_environment_settings_object(realm).cross_origin_isolated_capability();
 
     auto observed_navigable = network_response.has_value() ? GC::Weak<LocalNavigable> { navigable } : GC::Weak<LocalNavigable> {};
@@ -299,7 +314,15 @@ static GC::Ptr<Fetch::Infrastructure::Body> adopt_navigation_response_body(JS::R
     // NB: receiver_root traces response. Observing its navigable must not keep the navigable alive.
     request->set_unbuffered_request_callbacks(
         [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Optional<Core::ImmutableBytes>, Optional<u64>, Requests::CacheState) { },
-        [receiver_root, &realm](Requests::ResponseData data) {
+        [receiver_root, &realm, weak_request = move(weak_request), body = GC::make_root(body), stream = GC::make_root(stream), has_initial_prefix = !initial_prefix.is_empty()](Requests::ResponseData data) mutable {
+            if (has_initial_prefix && data.file_backed_slice()) {
+                body->set_sniff_bytes_failed();
+                if (stream->is_readable())
+                    stream->error(JS::TypeError::create(realm, "File-backed response arrived after a browser-owned prefix"_utf16));
+                if (weak_request)
+                    weak_request->stop();
+                return;
+            }
             receiver_root->handle_network_data(realm, move(data), Fetch::Fetching::FetchedDataReceiver::NetworkState::Ongoing);
         },
         [receiver_root](Core::ImmutableBytes data) {
@@ -334,6 +357,11 @@ static GC::Ptr<Fetch::Infrastructure::Body> adopt_navigation_response_body(JS::R
                 stream->error(JS::TypeError::create(realm, "Transferred navigation response failed"_utf16));
         });
 
+    // Populate the host's sniff buffer before returning the response. LocalNavigable may immediately resume body
+    // delivery to fill this buffer; delaying the prefix until a later callback could consume unretained tail bytes.
+    if (!initial_prefix.is_empty())
+        receiver_root->handle_network_data(realm, Requests::ResponseData::from_bytes(initial_prefix), Fetch::Fetching::FetchedDataReceiver::NetworkState::Ongoing);
+
     response.set_request_server_request({
         .client_id = handle.request_server_client_id,
         .request_id = handle.request_server_request_id,
@@ -362,6 +390,12 @@ static ErrorOr<GC::Ref<Fetch::Infrastructure::Response>> create_navigation_respo
         auto body = adopt_navigation_response_body(realm, navigable, descriptor.body.get<NavigationResponseBodyHandle>(), response, timing_info, descriptor.webdriver_bidi_network_response.is_object() ? Optional<JsonObject>(descriptor.webdriver_bidi_network_response.as_object()) : Optional<JsonObject> {}, move(network_response_state));
         if (!body)
             return Error::from_string_literal("Unable to adopt transferred navigation response body");
+        response->set_body(body);
+    } else if (descriptor.body.has<BrowserOwnedNavigationResponseBodyHandle>()) {
+        auto const& owned_body = descriptor.body.get<BrowserOwnedNavigationResponseBodyHandle>();
+        auto body = adopt_navigation_response_body(realm, navigable, owned_body.handle, response, timing_info, descriptor.webdriver_bidi_network_response.is_object() ? Optional<JsonObject>(descriptor.webdriver_bidi_network_response.as_object()) : Optional<JsonObject> {}, move(network_response_state), owned_body.prefix.bytes());
+        if (!body)
+            return Error::from_string_literal("Unable to adopt browser-owned navigation response body");
         response->set_body(body);
     }
     return response;
@@ -424,6 +458,7 @@ ErrorOr<NavigationParamsVariant> create_navigation_params_from_descriptor(JS::Re
         params.navigation_timing_type,
         move(params.about_base_url),
         params.user_involvement);
+    navigation_params->document_identity = move(params.document_identity);
     navigation_params->fetch_timing_info = fetch_timing_info;
     navigation_params->webdriver_bidi_network_response = move(network_response);
     navigation_params->webdriver_bidi_network_response_state = move(network_response_state);

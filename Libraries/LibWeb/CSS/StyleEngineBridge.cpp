@@ -333,10 +333,13 @@ void StyleEngine::record_tree_delta(StyleEngineFFI::FfiTreeDelta const& delta)
 
 void StyleEngine::record_element_arrival(StyleEngineFFI::FfiElementArrival const& arrival, ReadonlySpan<StyleAtomID> custom_states)
 {
+    // Mark the arrival before flushing a deferred geometry transaction. That flush may drain
+    // the flown transaction whose closure must not depend on the arrival's not-yet-published
+    // facts; marking afterward can observe the transaction as already ended.
+    note_style_node_arrived_or_retired(StyleNodeID { arrival.node });
     flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
     request_frame_for_first_recorded_input(*this, m_style_computer);
     StyleEngineFFI::style_engine_stage_element_arrival(host(), &arrival, reinterpret_cast<u32 const*>(custom_states.data()), custom_states.size());
-    note_style_node_arrived_or_retired(StyleNodeID { arrival.node });
 }
 
 void StyleEngine::record_local_feature_delta(StyleEngineFFI::FfiLocalFeatureDelta const& delta)

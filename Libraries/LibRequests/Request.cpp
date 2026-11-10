@@ -62,6 +62,12 @@ Request::~Request()
         (void)Core::System::close(m_fd);
 }
 
+void Request::acknowledge_cname_candidate(u64 nonce)
+{
+    if (auto client = m_client.strong_ref())
+        client->async_continue_after_cname_candidate(m_request_id, nonce);
+}
+
 int Request::request_server_client_id() const
 {
     return m_client->request_server_client_id();
@@ -76,6 +82,10 @@ bool Request::stop()
     auto had_active_request = client && client->stop_request({}, *this);
     if (!had_active_request)
         release_transfer_lease();
+    // Remove the server request before invoking observer code. The completion guard is set
+    // before the callback, so reentrant stop and a queued server terminal event remain one-shot.
+    if (had_active_request)
+        notify_cname_observation(CnameObservationOutcome::Canceled);
     auto on_stop = move(m_on_stop);
     auto teardown = move(on_teardown);
 
@@ -87,6 +97,20 @@ bool Request::stop()
         teardown();
 
     return had_active_request;
+}
+
+void Request::notify_cname_observation(CnameObservationOutcome outcome, Vector<ByteString> canonical_chain, u32 minimum_record_ttl_seconds)
+{
+    if (m_cname_observation_completed || !on_cname_observation)
+        return;
+    m_cname_observation_completed = true;
+    auto callback = move(on_cname_observation);
+    callback(outcome, move(canonical_chain), minimum_record_ttl_seconds);
+}
+
+void Request::did_observe_cname(Badge<RequestClient>, CnameObservationOutcome outcome, Vector<ByteString> canonical_chain, u32 minimum_record_ttl_seconds)
+{
+    notify_cname_observation(outcome, move(canonical_chain), minimum_record_ttl_seconds);
 }
 
 void Request::set_body_delivery_paused(bool paused)
@@ -334,8 +358,10 @@ void Request::did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo
         on_finish(total_size, timing_info, effective_network_error);
 }
 
-void Request::did_receive_headers(Badge<RequestClient>, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes> javascript_bytecode, Optional<u64> javascript_bytecode_cache_vary_key, CacheState cache_state, ByteString http_version)
+void Request::did_receive_headers(Badge<RequestClient>, URL::URL server_request_url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes> javascript_bytecode, Optional<u64> javascript_bytecode_cache_vary_key, CacheState cache_state, ByteString http_version)
 {
+    m_server_response_request_url = move(server_request_url);
+    m_server_response_status_code = response_code;
     m_http_version = move(http_version);
     if (on_headers_received)
         on_headers_received(move(response_headers), response_code, reason_phrase, move(javascript_bytecode), javascript_bytecode_cache_vary_key, cache_state);

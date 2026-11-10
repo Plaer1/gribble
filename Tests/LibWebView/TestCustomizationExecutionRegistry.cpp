@@ -80,6 +80,19 @@ TEST_CASE(lifecycle_check_runs_for_missing_grant_and_denies_stale_context)
         EXPECT_EQ(result.error(), ValidationError::StaleContext);
 }
 
+TEST_CASE(tab_storage_has_a_dedicated_registry_capability)
+{
+    bool current = true;
+    ExecutionRegistry registry([&](ExecutionContext const&) { return current; });
+    auto owner = ExecutionOwner::create();
+    auto tab_storage_grant = Array { Capability::TabStorage };
+    auto token = MUST(registry.issue(owner, "script-a"_string, 7, context(), tab_storage_grant));
+    EXPECT(!registry.validate(token, *owner, Capability::TabStorage).is_error());
+    EXPECT(registry.validate(token, *owner, Capability::OpenTab).is_error());
+    current = false;
+    EXPECT(registry.validate(token, *owner, Capability::TabStorage).is_error());
+}
+
 TEST_CASE(reentrant_revocation_returns_no_authorization_snapshot)
 {
     CapabilityToken token;

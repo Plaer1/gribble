@@ -13,8 +13,10 @@
 #include <QAccessible>
 #include <QAccessibleActionInterface>
 #include <QApplication>
+#include <QColor>
 #include <QImage>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QScrollBar>
 #include <QWheelEvent>
 
@@ -27,6 +29,66 @@ static URL::URL strip_test_url()
     auto parsed = URL::Parser::basic_parse("https://example.test/"sv);
     VERIFY(parsed.has_value());
     return parsed.release_value();
+}
+
+struct AccessibleUpdateCapture {
+    QAccessibleInterface* target_interface { nullptr };
+    size_t focus_events_for_target { 0 };
+    size_t target_focus_events_with_focused_state { 0 };
+    size_t selection_events { 0 };
+};
+
+static AccessibleUpdateCapture* s_accessible_update_capture;
+
+static void capture_accessible_update(QAccessibleEvent* event)
+{
+    if (!s_accessible_update_capture)
+        return;
+    if (event->type() == QAccessible::Selection)
+        ++s_accessible_update_capture->selection_events;
+    if (event->type() != QAccessible::Focus || event->accessibleInterface() != s_accessible_update_capture->target_interface)
+        return;
+    ++s_accessible_update_capture->focus_events_for_target;
+    auto* interface = event->accessibleInterface();
+    if (interface && interface->state().focused)
+        ++s_accessible_update_capture->target_focus_events_with_focused_state;
+}
+
+TEST_CASE(stack_colors_render_as_theme_safe_header_accents)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 80 }, .window_id = 1, .name = "outer"_string, .color = "#12AB34"_string }));
+    MUST(model.create_stack({ .id = { 81 }, .window_id = 1, .parent_stack = StackId { 80 }, .name = "inner"_string, .color = "blue"_string }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.resize(400, 100);
+    view.show();
+    QApplication::processEvents();
+    auto image = QImage(view.viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal);
+    view.set_horizontal_nesting(true);
+    QApplication::processEvents();
+    view.viewport()->render(&image);
+    EXPECT_EQ(image.pixelColor(20, image.height() - 2), QColor("#12AB34"));
+
+    view.set_projection(Ladybird::TabStripView::Axis::Vertical);
+    QApplication::processEvents();
+    view.viewport()->render(&image);
+    EXPECT_EQ(image.pixelColor(4, 16), QColor("#12AB34"));
+    EXPECT_EQ(image.pixelColor(4, 48), QColor("blue"));
+
+    MUST(model.rename_stack({ 80 }, "outer"_string, "not-a-color"_string));
+    TabModelDelta invalid_color;
+    invalid_color.updated.append(ModelItemId::stack({ 80 }));
+    view.refresh(invalid_color);
+    view.viewport()->render(&image);
+    EXPECT_EQ(image.pixelColor(4, 16), view.palette().color(QPalette::Highlight));
+
+    MUST(model.rename_stack({ 80 }, "outer"_string, {}));
+    view.refresh(invalid_color);
+    view.viewport()->render(&image);
+    EXPECT_EQ(image.pixelColor(4, 16), view.palette().color(QPalette::Highlight));
 }
 
 TEST_CASE(virtualized_projection_scroll_and_metadata_refresh)
@@ -310,4 +372,489 @@ TEST_CASE(selection_keyboard_and_close_callbacks_use_stable_ids)
     QMouseEvent disclosure(QEvent::MouseButtonPress, QPointF(8, 10), QPointF(8, 10), QPointF(8, 10), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(view.viewport(), &disclosure);
     EXPECT(toggled.has_value() && *toggled == ModelItemId::stack({ 80 }));
+}
+
+TEST_CASE(keyboard_context_menu_uses_focused_visible_stable_item)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 82 }, .window_id = 1, .name = "keyboard context"_string }));
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .parent_stack = StackId { 82 }, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .parent_stack = StackId { 82 }, .url = strip_test_url() },
+    }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Vertical);
+    view.resize(360, 120);
+    view.show();
+    QApplication::processEvents();
+
+    Optional<ModelItemId> requested_item;
+    Optional<QPoint> requested_position;
+    size_t activations = 0;
+    view.set_on_context_requested([&](auto item, auto position) {
+        requested_item = item;
+        requested_position = position;
+    });
+    view.set_on_activate([&](auto) { ++activations; });
+
+    view.setFocus();
+    view.set_selected(ModelItemId::tab(2));
+    QKeyEvent shift_f10(QEvent::KeyPress, Qt::Key_F10, Qt::ShiftModifier);
+    QApplication::sendEvent(&view, &shift_f10);
+    EXPECT(shift_f10.isAccepted());
+    EXPECT(requested_item.has_value() && *requested_item == ModelItemId::tab(2));
+    auto item_rect = view.item_rect_global(ModelItemId::tab(2));
+    EXPECT(item_rect.has_value());
+    if (item_rect.has_value() && requested_position.has_value())
+        EXPECT(item_rect->contains(requested_position.value()));
+    EXPECT_EQ(activations, 0u);
+
+    requested_item.clear();
+    requested_position.clear();
+    view.set_selected(ModelItemId::stack({ 82 }));
+    QKeyEvent menu_key(QEvent::KeyPress, Qt::Key_Menu, Qt::NoModifier);
+    QApplication::sendEvent(&view, &menu_key);
+    EXPECT(menu_key.isAccepted());
+    EXPECT(requested_item.has_value() && *requested_item == ModelItemId::stack({ 82 }));
+    EXPECT_EQ(activations, 0u);
+
+    // A focused editor owns its context-menu shortcut even if a key event is
+    // delivered to the strip by a parent shortcut/test adapter.
+    QLineEdit editor(&view);
+    editor.show();
+    editor.setFocus();
+    EXPECT(QApplication::focusWidget() == &editor);
+    requested_item.clear();
+    QKeyEvent editor_menu(QEvent::KeyPress, Qt::Key_Menu, Qt::NoModifier);
+    QApplication::sendEvent(&view, &editor_menu);
+    EXPECT(!requested_item.has_value());
+}
+
+TEST_CASE(keyboard_reorder_requests_one_step_for_focused_unpinned_leaf)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .url = strip_test_url() },
+        { .id = 3, .window_id = 1, .url = strip_test_url() },
+        { .id = 4, .window_id = 1, .url = strip_test_url(), .pinned = true },
+    }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.resize(500, 40);
+    view.show();
+    QApplication::processEvents();
+    view.setFocus();
+    view.set_selected(ModelItemId::tab(2));
+
+    Optional<ModelItemId> requested_item;
+    Optional<int> requested_direction;
+    size_t activations = 0;
+    view.set_on_reorder_requested([&](auto item, int direction) {
+        requested_item = item;
+        requested_direction = direction;
+    });
+    view.set_on_activate([&](auto) { ++activations; });
+
+    QKeyEvent earlier(QEvent::KeyPress, Qt::Key_PageUp, Qt::ControlModifier | Qt::ShiftModifier);
+    QApplication::sendEvent(&view, &earlier);
+    EXPECT(earlier.isAccepted());
+    EXPECT(requested_item.has_value() && *requested_item == ModelItemId::tab(2));
+    EXPECT(requested_direction.has_value() && requested_direction.value() == -1);
+
+    requested_item.clear();
+    requested_direction.clear();
+    QKeyEvent later(QEvent::KeyPress, Qt::Key_PageDown, Qt::ControlModifier | Qt::ShiftModifier);
+    QApplication::sendEvent(&view, &later);
+    EXPECT(later.isAccepted());
+    EXPECT(requested_item.has_value() && *requested_item == ModelItemId::tab(2));
+    EXPECT(requested_direction.has_value() && requested_direction.value() == 1);
+
+    requested_item.clear();
+    requested_direction.clear();
+    view.set_selected(ModelItemId::tab(4));
+    QKeyEvent pinned(QEvent::KeyPress, Qt::Key_PageDown, Qt::ControlModifier | Qt::ShiftModifier);
+    QApplication::sendEvent(&view, &pinned);
+    EXPECT(pinned.isAccepted());
+    EXPECT(!requested_item.has_value());
+    EXPECT(!requested_direction.has_value());
+
+    requested_item.clear();
+    requested_direction.clear();
+    QKeyEvent ordinary_switch(QEvent::KeyPress, Qt::Key_PageDown, Qt::ControlModifier);
+    QApplication::sendEvent(&view, &ordinary_switch);
+    EXPECT(!requested_item.has_value());
+    EXPECT_EQ(activations, 0u);
+}
+
+TEST_CASE(ctrl_and_shift_select_visible_sibling_tabs_without_activation)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 81 }, .window_id = 1, .name = "selection group"_string }));
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url() },
+        { .id = 3, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url() },
+        { .id = 4, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url(), .pinned = true },
+    }));
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, StackId { 81 }, false);
+    view.resize(900, 40);
+    view.show();
+    QApplication::processEvents();
+    size_t activations = 0;
+    view.set_on_activate([&](auto) { ++activations; });
+    auto click = [&](int x, Qt::KeyboardModifiers modifiers) {
+        QPoint point { x, view.viewport()->height() / 2 };
+        auto global = view.viewport()->mapToGlobal(point);
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::LeftButton, modifiers);
+        QApplication::sendEvent(view.viewport(), &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::NoButton, modifiers);
+        QApplication::sendEvent(view.viewport(), &release);
+    };
+
+    click(90, Qt::ControlModifier);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 1 }));
+    click(460, Qt::ShiftModifier);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 1, 2, 3 }));
+    click(645, Qt::ControlModifier);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 1, 2, 3 })); // Pinned tabs cannot enter a multiselection.
+    EXPECT_EQ(activations, 0u);
+
+    click(90, Qt::NoModifier);
+    EXPECT_EQ(activations, 1u);
+    EXPECT(view.selected_tab_ids().is_empty());
+}
+
+TEST_CASE(ctrl_space_toggles_focused_unpinned_leaf_selection_without_activation)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 81 }, .window_id = 1, .name = "keyboard selection group"_string }));
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .url = strip_test_url() },
+        { .id = 3, .window_id = 1, .url = strip_test_url() },
+        { .id = 4, .window_id = 1, .url = strip_test_url(), .pinned = true },
+    }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    view.resize(900, 40);
+    view.show();
+    QApplication::processEvents();
+    size_t activations = 0;
+    size_t stack_toggles = 0;
+    view.set_on_activate([&](auto) { ++activations; });
+    view.set_on_stack_toggle_requested([&](auto) { ++stack_toggles; });
+    view.set_selected(ModelItemId::tab(1));
+
+    auto send_key = [&](int key, Qt::KeyboardModifiers modifiers) {
+        QKeyEvent event(QEvent::KeyPress, key, modifiers);
+        QApplication::sendEvent(&view, &event);
+    };
+
+    send_key(Qt::Key_Right, Qt::NoModifier);
+    EXPECT(view.focus_id().has_value() && *view.focus_id() == ModelItemId::tab(2));
+    EXPECT(view.selected().has_value() && *view.selected() == ModelItemId::tab(2));
+    send_key(Qt::Key_Space, Qt::ControlModifier);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 2 }));
+    EXPECT(view.selected().has_value() && *view.selected() == ModelItemId::tab(2));
+    EXPECT_EQ(activations, 0u);
+
+    send_key(Qt::Key_Space, Qt::ControlModifier);
+    EXPECT(view.selected_tab_ids().is_empty());
+    send_key(Qt::Key_Right, Qt::ShiftModifier);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 2, 3 }));
+    send_key(Qt::Key_Space, Qt::ControlModifier);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 2 }));
+    auto revision_before_escape = model.revision();
+    send_key(Qt::Key_Escape, Qt::NoModifier);
+    EXPECT(view.selected_tab_ids().is_empty());
+    EXPECT(view.focus_id().has_value() && *view.focus_id() == ModelItemId::tab(3));
+    EXPECT(view.selected().has_value() && *view.selected() == ModelItemId::tab(3));
+    EXPECT_EQ(model.revision(), revision_before_escape);
+
+    // Focus a pinned row; Ctrl+Space is consumed but does not add it.
+    send_key(Qt::Key_Right, Qt::NoModifier);
+    send_key(Qt::Key_Right, Qt::NoModifier);
+    EXPECT(view.focus_id().has_value() && *view.focus_id() == ModelItemId::tab(4));
+    send_key(Qt::Key_Space, Qt::ControlModifier);
+    EXPECT(view.selected_tab_ids().is_empty());
+    EXPECT_EQ(activations, 0u);
+
+    view.set_selected(ModelItemId::stack({ 81 }));
+    send_key(Qt::Key_Space, Qt::ControlModifier);
+    EXPECT_EQ(stack_toggles, 0u);
+    send_key(Qt::Key_Space, Qt::NoModifier);
+    EXPECT_EQ(stack_toggles, 1u);
+    EXPECT_EQ(activations, 0u);
+}
+
+TEST_CASE(ctrl_a_selects_visible_unpinned_direct_siblings_only)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 80 }, .window_id = 1, .name = "outer"_string }));
+    MUST(model.create_stack({ .id = { 81 }, .window_id = 1, .parent_stack = StackId { 80 }, .name = "nested"_string }));
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .parent_stack = StackId { 80 }, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .parent_stack = StackId { 80 }, .url = strip_test_url() },
+        { .id = 3, .window_id = 1, .parent_stack = StackId { 80 }, .url = strip_test_url(), .pinned = true },
+        { .id = 4, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url() },
+        { .id = 5, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url() },
+        { .id = 6, .window_id = 1, .url = strip_test_url() },
+        { .id = 7, .window_id = 2, .url = strip_test_url() },
+    }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Vertical, {}, true);
+    view.resize(420, 200);
+    view.show();
+    QApplication::processEvents();
+    size_t activations = 0;
+    view.set_on_activate([&](auto) { ++activations; });
+    view.set_selected(ModelItemId::tab(1));
+
+    QKeyEvent select_root_siblings(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier);
+    QApplication::sendEvent(&view, &select_root_siblings);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 1, 2 }));
+    EXPECT(view.focus_id().has_value() && *view.focus_id() == ModelItemId::tab(1));
+    EXPECT(view.selected().has_value() && *view.selected() == ModelItemId::tab(1));
+
+    view.set_selected(ModelItemId::tab(4));
+    QKeyEvent select_nested_siblings(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier);
+    QApplication::sendEvent(&view, &select_nested_siblings);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 4, 5 }));
+
+    // Pinned focus cannot replace the current multiselection.
+    view.set_selected(ModelItemId::tab(3));
+    QKeyEvent select_from_pinned(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier);
+    QApplication::sendEvent(&view, &select_from_pinned);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 4, 5 }));
+
+    // A stale/foreign focus is cleared by the normal selection repair and cannot select rows.
+    view.clear_multi_selection();
+    view.set_selected(ModelItemId::tab(7));
+    EXPECT(!view.focus_id().has_value());
+    QKeyEvent select_without_focus(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier);
+    QApplication::sendEvent(&view, &select_without_focus);
+    EXPECT(view.selected_tab_ids().is_empty());
+
+    EXPECT_EQ(activations, 0u);
+}
+
+TEST_CASE(ctrl_a_is_not_consumed_for_an_editable_text_field)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .url = strip_test_url() },
+    }));
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    QLineEdit editor(&view);
+    editor.show();
+    view.show();
+    editor.setFocus();
+    QApplication::processEvents();
+    EXPECT(QApplication::focusWidget() == &editor);
+    view.set_selected(ModelItemId::tab(1));
+    QKeyEvent select_all(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier);
+    QApplication::sendEvent(&view, &select_all);
+    EXPECT(view.selected_tab_ids().is_empty());
+}
+
+TEST_CASE(shift_range_crossing_pinned_or_stack_rows_replaces_stale_selection)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 81 }, .window_id = 1, .name = "outer selection group"_string }));
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url(), .pinned = true },
+        { .id = 3, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url() },
+    }));
+    MUST(model.create_stack({ .id = { 82 }, .window_id = 1, .parent_stack = StackId { 81 }, .name = "intervening nested stack"_string }));
+    MUST(model.insert_tabs({
+        { .id = 4, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url() },
+        { .id = 5, .window_id = 1, .parent_stack = StackId { 82 }, .url = strip_test_url() },
+    }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, StackId { 81 }, false);
+    view.resize(900, 40);
+    view.show();
+    QApplication::processEvents();
+    size_t activations = 0;
+    view.set_on_activate([&](auto) { ++activations; });
+    auto click = [&](SessionTabId id, Qt::KeyboardModifiers modifiers) {
+        auto rect = view.item_rect_global(ModelItemId::tab(id));
+        EXPECT(rect.has_value());
+        if (!rect.has_value())
+            return;
+        auto point = view.viewport()->mapFromGlobal(rect->center());
+        auto global = view.viewport()->mapToGlobal(point);
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::LeftButton, modifiers);
+        QApplication::sendEvent(view.viewport(), &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::NoButton, modifiers);
+        QApplication::sendEvent(view.viewport(), &release);
+    };
+
+    click(1, Qt::ControlModifier);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 1 }));
+    click(3, Qt::ShiftModifier); // The interval crosses pinned tab 2.
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 3 }));
+    EXPECT(view.focus_id().has_value() && *view.focus_id() == ModelItemId::tab(3));
+
+    view.clear_multi_selection();
+    click(3, Qt::ControlModifier);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 3 }));
+    click(4, Qt::ShiftModifier); // The interval crosses nested stack 82.
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 4 }));
+    EXPECT(view.focus_id().has_value() && *view.focus_id() == ModelItemId::tab(4));
+    EXPECT_EQ(activations, 0u);
+}
+
+TEST_CASE(modifier_selection_accessibility_focus_events_follow_updated_focus)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 81 }, .window_id = 1, .name = "accessible selection group"_string }));
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url() },
+        { .id = 3, .window_id = 1, .parent_stack = StackId { 81 }, .url = strip_test_url(), .pinned = true },
+    }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, StackId { 81 }, false);
+    view.resize(700, 40);
+    view.show();
+    view.setFocus(Qt::OtherFocusReason);
+    QApplication::processEvents();
+    auto* accessible = QAccessible::queryAccessibleInterface(&view);
+    ASSERT(accessible);
+    auto* first_tab = accessible->child(0);
+    auto* second_tab = accessible->child(1);
+    auto* pinned_tab = accessible->child(2);
+    ASSERT(first_tab && second_tab && pinned_tab);
+
+    auto click = [&](SessionTabId id, Qt::KeyboardModifiers modifiers) {
+        auto rect = view.item_rect_global(ModelItemId::tab(id));
+        EXPECT(rect.has_value());
+        if (!rect.has_value())
+            return;
+        auto point = view.viewport()->mapFromGlobal(rect->center());
+        auto global = view.viewport()->mapToGlobal(point);
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::LeftButton, modifiers);
+        QApplication::sendEvent(view.viewport(), &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::NoButton, modifiers);
+        QApplication::sendEvent(view.viewport(), &release);
+    };
+
+    AccessibleUpdateCapture capture;
+    auto previous_handler = QAccessible::installUpdateHandler(capture_accessible_update);
+    s_accessible_update_capture = &capture;
+    capture.target_interface = first_tab;
+    click(1, Qt::ControlModifier);
+    EXPECT(first_tab->state().focused);
+    EXPECT(capture.focus_events_for_target > 0);
+    EXPECT_EQ(capture.target_focus_events_with_focused_state, capture.focus_events_for_target);
+    EXPECT(capture.selection_events > 0);
+
+    capture = {};
+    capture.target_interface = second_tab;
+    click(2, Qt::ShiftModifier);
+    EXPECT(second_tab->state().focused);
+    EXPECT(capture.focus_events_for_target > 0);
+    EXPECT_EQ(capture.target_focus_events_with_focused_state, capture.focus_events_for_target);
+    EXPECT(capture.selection_events > 0);
+
+    capture = {};
+    capture.target_interface = pinned_tab;
+    auto prior_selection_event_count = capture.selection_events;
+    click(3, Qt::ControlModifier);
+    EXPECT(pinned_tab->state().focused);
+    EXPECT(capture.focus_events_for_target > 0);
+    EXPECT_EQ(capture.target_focus_events_with_focused_state, capture.focus_events_for_target);
+    EXPECT_EQ(capture.selection_events, prior_selection_event_count);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 1, 2 }));
+
+    s_accessible_update_capture = nullptr;
+    QAccessible::installUpdateHandler(previous_handler);
+}
+
+TEST_CASE(multi_selection_uses_ordered_window_over_a_virtualized_three_thousand_tab_projection)
+{
+    TabModel model;
+    Vector<TabModelRecord> records;
+    records.ensure_capacity(3000);
+    for (SessionTabId id = 1; id <= 3000; ++id)
+        records.append({ .id = id, .window_id = 1, .url = strip_test_url() });
+    MUST(model.insert_tabs(AK::move(records)));
+
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    view.resize(600, 40);
+    view.show();
+    QApplication::processEvents();
+    size_t activations = 0;
+    view.set_on_activate([&](auto) { ++activations; });
+
+    view.ensure_visible(ModelItemId::tab(3000));
+    QApplication::processEvents();
+    auto click_id = [&](SessionTabId id, Qt::KeyboardModifiers modifiers) {
+        auto rect = view.item_rect_global(ModelItemId::tab(id));
+        EXPECT(rect.has_value());
+        if (!rect.has_value())
+            return;
+        auto point = view.viewport()->mapFromGlobal(rect->center());
+        auto global = view.viewport()->mapToGlobal(point);
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::LeftButton, modifiers);
+        QApplication::sendEvent(view.viewport(), &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::NoButton, modifiers);
+        QApplication::sendEvent(view.viewport(), &release);
+    };
+    click_id(2998, Qt::ControlModifier);
+    click_id(3000, Qt::ShiftModifier);
+
+    EXPECT_EQ(view.projection_count(), 3000u);
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 2998, 2999, 3000 }));
+    EXPECT(view.last_painted_count() < 32);
+    EXPECT_EQ(activations, 0u);
+}
+
+TEST_CASE(ctrl_a_selects_all_three_thousand_siblings_without_rebuilding_projection)
+{
+    TabModel model;
+    Vector<TabModelRecord> records;
+    records.ensure_capacity(3000);
+    for (SessionTabId id = 1; id <= 3000; ++id)
+        records.append({ .id = id, .window_id = 1, .url = strip_test_url() });
+    MUST(model.insert_tabs(AK::move(records)));
+
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    view.resize(600, 40);
+    view.show();
+    QApplication::processEvents();
+    size_t activations = 0;
+    view.set_on_activate([&](auto) { ++activations; });
+    view.set_selected(ModelItemId::tab(3000));
+    auto revision_before = model.revision();
+    auto rebuilds_before = view.projection_rebuild_count();
+
+    QKeyEvent select_all(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier);
+    QApplication::sendEvent(&view, &select_all);
+    QApplication::processEvents();
+
+    auto selected = view.selected_tab_ids();
+    EXPECT_EQ(selected.size(), 3000u);
+    if (selected.size() == 3000u) {
+        EXPECT_EQ(selected[0], 1u);
+        EXPECT_EQ(selected[2999], 3000u);
+    }
+    EXPECT_EQ(view.projection_count(), 3000u);
+    EXPECT_EQ(view.projection_rebuild_count(), rebuilds_before);
+    EXPECT(view.last_painted_count() < 32);
+    EXPECT_EQ(model.revision(), revision_before);
+    EXPECT_EQ(activations, 0u);
 }

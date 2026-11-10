@@ -72,6 +72,11 @@ struct ClientContext {
     // The URL the content blocker treats as the source of a request that is not for a document.
     URL::URL content_blocker_source_url;
 
+    // The committed URL of the exact requesting frame, when this client is a Window. This is
+    // deliberately distinct from content_blocker_source_url, which may be a fallback base URL.
+    // It is never populated from a top-level or renderer-supplied URL for workers.
+    Optional<URL::URL> requesting_document_url;
+
     NonnullRefPtr<KeepaliveQuotaAccountant> keepalive_quota_accountant;
 };
 

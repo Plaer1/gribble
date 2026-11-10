@@ -49,6 +49,7 @@
 #include <UI/Qt/SelectDropdown.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
+#include <UI/Qt/Tab.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
 
@@ -121,6 +122,8 @@ WebContentView::WebContentView(QWidget* window, Optional<WebView::CanonicalTrave
     : WebContentViewBase(initial_web_content_view_parent(window))
     , WebView::ViewImplementation(initial_state.is_private)
 {
+    auto profile_phases = qEnvironmentVariable("LADYBIRD_BOOKMARK_SCALE_PROFILE") == QStringLiteral("1");
+    auto phase_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
 #ifdef LADYBIRD_QT_USE_RHI_WIDGET
     // Keep the QRhiWidget out of the top-level QWidget backing store. If it is
     // parented before becoming native, Qt propagates its RHI config to the whole
@@ -154,6 +157,9 @@ WebContentView::WebContentView(QWidget* window, Optional<WebView::CanonicalTrave
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
     create_vulkan_window();
 #endif
+    auto presentation_setup_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
+    if (profile_phases)
+        phase_started_at = MonotonicTime::now();
 
     m_device_pixel_ratio = devicePixelRatio();
     m_maximum_frames_per_second = initial_state.maximum_frames_per_second;
@@ -199,7 +205,13 @@ WebContentView::WebContentView(QWidget* window, Optional<WebView::CanonicalTrave
 
     if (initial_state.owner_view)
         set_owner_view(*initial_state.owner_view);
+    auto pre_initialize_setup_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
+    if (profile_phases)
+        phase_started_at = MonotonicTime::now();
     initialize_tab(Web::HTML::VisibilityState::Hidden, traversable);
+    auto initialize_tab_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
+    if (profile_phases)
+        phase_started_at = MonotonicTime::now();
 
     m_accessibility_manager = make<WebView::AccessibilityTreeManager>();
 
@@ -413,6 +425,13 @@ WebContentView::WebContentView(QWidget* window, Optional<WebView::CanonicalTrave
     on_request_select_dropdown = [this](Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) {
         m_select_dropdown->open(map_point_to_global_position(content_position), minimum_width, items);
     };
+
+    if (profile_phases)
+        dbgln("[bookmark-web-content-view-constructor-profile] presentation_setup_us={} pre_initialize_setup_us={} initialize_tab_us={} remaining_setup_us={}",
+            presentation_setup_us,
+            pre_initialize_setup_us,
+            initialize_tab_us,
+            (MonotonicTime::now() - phase_started_at).to_microseconds());
 }
 
 WebContentView::~WebContentView()
@@ -431,6 +450,17 @@ WebContentView::~WebContentView()
     // A view can be destroyed without a hide event, so deregister the accessibility interfaces here too.
     deregister_accessibility_interfaces();
 #endif
+}
+
+Optional<WebView::ViewImplementation&> WebContentView::open_url_in_new_tab_with_handle(URL::URL const& url, Web::HTML::ActivateTab activate_tab)
+{
+    auto* tab = qobject_cast<Tab*>(parentWidget());
+    if (!tab)
+        return {};
+    auto* opened_view = tab->open_url_in_new_tab_for_view(url, activate_tab);
+    if (!opened_view || &opened_view->session() != &session() || opened_view->is_private() != is_private())
+        return {};
+    return *opened_view;
 }
 
 void WebContentView::prepare_for_window_move()
@@ -2360,39 +2390,84 @@ bool WebContentView::handle_vulkan_window_event(QEvent* event)
 {
     switch (event->type()) {
     case QEvent::KeyPress:
-        keyPressEvent(static_cast<QKeyEvent*>(event));
-        return true;
     case QEvent::KeyRelease:
-        keyReleaseEvent(static_cast<QKeyEvent*>(event));
-        return true;
     case QEvent::MouseMove:
-        mouseMoveEvent(static_cast<QMouseEvent*>(event));
-        return true;
     case QEvent::MouseButtonPress:
-        mousePressEvent(static_cast<QMouseEvent*>(event));
-        return true;
     case QEvent::MouseButtonRelease:
-        mouseReleaseEvent(static_cast<QMouseEvent*>(event));
+        // The native QVulkanWindow is a separate QWindow, so directly calling the input handlers here bypasses
+        // WebContentView's QWidget event filters (including GestureInputFilter). Deliver these events through normal
+        // widget dispatch exactly once, preserving their positions, buttons, modifiers, timestamps and key data.
+        QCoreApplication::sendEvent(this, event);
         return true;
     case QEvent::MouseButtonDblClick:
         // QWindow sends a MouseButtonPress before MouseButtonDblClick for the second click, so the press has already
         // been forwarded and included in the click count.
         return true;
-    case QEvent::Wheel:
-        wheelEvent(static_cast<QWheelEvent*>(event));
-        // An ignored event is reserved for a browser shortcut such as Ctrl+wheel zoom. A native window has no widget
-        // ancestors to propagate it through, so send it to the top-level window directly.
-        if (!event->isAccepted())
-            return QCoreApplication::sendEvent(window(), event);
+    case QEvent::Wheel: {
+        auto& wheel_event = static_cast<QWheelEvent&>(*event);
+        QPointer<WebContentView> guarded_view(this);
+        QPointer<QWidget> current_receiver(this);
+        QPointer<QWidget> parent_widget(parentWidget());
+
+        // Dispatch the original event to the page widget once. QCoreApplication::sendEvent makes the event
+        // nonspontaneous, so Qt intentionally does not propagate an ignored wheel event to parent widgets.
+        QCoreApplication::sendEvent(this, event);
+        if (!guarded_view || wheel_event.isAccepted() || guarded_view->testAttribute(Qt::WA_NoMousePropagation) || guarded_view->isWindow())
+            return true;
+
+        // Continue the ignored event along the ordinary QWidget parent chain ourselves. Each mapped copy is also
+        // nonspontaneous, preventing Qt from auto-propagating it and delivering the same event twice.
+        if (guarded_view->parentWidget() != parent_widget)
+            return true;
+        auto global_position = wheel_event.globalPosition();
+        while (current_receiver && parent_widget) {
+            if (!guarded_view || current_receiver->parentWidget() != parent_widget)
+                return true;
+
+            QPointer<QWidget> next_parent(parent_widget->parentWidget());
+            QWheelEvent parent_event(
+                parent_widget->mapFromGlobal(global_position),
+                global_position,
+                wheel_event.pixelDelta(),
+                wheel_event.angleDelta(),
+                wheel_event.buttons(),
+                wheel_event.modifiers(),
+                wheel_event.phase(),
+                wheel_event.inverted(),
+                wheel_event.source(),
+                wheel_event.pointingDevice());
+            parent_event.setTimestamp(wheel_event.timestamp());
+            parent_event.accept();
+
+            QPointer<QWidget> dispatched_parent(parent_widget);
+            QCoreApplication::sendEvent(parent_widget, &parent_event);
+            if (!guarded_view || !current_receiver || !dispatched_parent)
+                return true;
+            if (current_receiver->parentWidget() != dispatched_parent)
+                return true;
+            if (!dispatched_parent->isAncestorOf(guarded_view))
+                return true;
+            if (parent_event.isAccepted()) {
+                wheel_event.accept();
+                return true;
+            }
+            if (dispatched_parent->testAttribute(Qt::WA_NoMousePropagation) || dispatched_parent->isWindow())
+                return true;
+            if (dispatched_parent->parentWidget() != next_parent)
+                return true;
+
+            current_receiver = dispatched_parent;
+            parent_widget = next_parent;
+        }
         return true;
+    }
     case QEvent::Leave:
-        leaveEvent(event);
-        return true;
     case QEvent::FocusIn:
-        focusInEvent(static_cast<QFocusEvent*>(event));
-        return true;
     case QEvent::FocusOut:
-        focusOutEvent(static_cast<QFocusEvent*>(event));
+    case QEvent::WindowDeactivate:
+    case QEvent::UngrabMouse:
+        // Gesture state must see native focus/capture loss through the same widget filters as synthetic-widget input.
+        QCoreApplication::sendEvent(this, event);
         return true;
     case QEvent::InputMethod:
         inputMethodEvent(static_cast<QInputMethodEvent*>(event));

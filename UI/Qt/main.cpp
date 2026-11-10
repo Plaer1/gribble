@@ -76,9 +76,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
         app->on_open_file = [&](auto const& file_url) {
             if (auto* window = app->non_private_window_if_any()) {
-                auto& tab = window->new_tab_from_url(file_url, Web::HTML::ActivateTab::Yes, Ladybird::BrowserWindow::TabLocation::end());
-                tab.set_url_is_hidden(false);
-                auto& view = tab.view();
+                auto* tab = window->try_new_tab_from_url(file_url, Web::HTML::ActivateTab::Yes, Ladybird::BrowserWindow::TabLocation::end());
+                if (!tab) {
+                    app->new_window({ file_url });
+                    return;
+                }
+                tab->set_url_is_hidden(false);
+                auto& view = tab->view();
 #if defined(AK_OS_MACOS)
                 Ladybird::make_appkit_window_first_responder(view);
 #endif
@@ -104,7 +108,15 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
             auto& window = *app->active_window_if_any();
             for (size_t i = 0; i < urls.size(); ++i) {
-                window.new_tab_from_url(urls[i], (i == 0) ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, Ladybird::BrowserWindow::TabLocation::end());
+                auto* tab = window.try_new_tab_from_url(urls[i], (i == 0) ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, Ladybird::BrowserWindow::TabLocation::end());
+                if (!tab) {
+                    Vector<URL::URL> remaining_urls;
+                    remaining_urls.ensure_capacity(urls.size() - i);
+                    for (size_t remaining = i; remaining < urls.size(); ++remaining)
+                        remaining_urls.append(urls[remaining]);
+                    app->new_window(remaining_urls, app->configuration_for_new_window(), Ladybird::BrowserWindow::IsPopupWindow::No, window.is_private());
+                    return;
+                }
             }
             window.show();
             window.activateWindow();
@@ -125,7 +137,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             app->offer_to_restore_unexpectedly_closed_tabs(*restored_window);
         } else {
             auto& window = app->new_window(browser_options.urls, configuration);
-            window.setWindowTitle("Ladybird");
+            window.setWindowTitle("Gribble");
             app->offer_to_restore_unexpectedly_closed_tabs(window);
         }
 

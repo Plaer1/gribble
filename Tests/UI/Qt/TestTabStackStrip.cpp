@@ -9,21 +9,379 @@
 #include <LibWebView/TabModel.h>
 #include <UI/Qt/TabStackStrip.h>
 #include <UI/Qt/TabStripView.h>
+#include <UI/Qt/TabWindowDragRegistry.h>
 
 #include <QApplication>
+#include <QEventLoop>
 #include <QImage>
 #include <QMouseEvent>
+#include <QMimeData>
+#include <QScrollBar>
 #include <QSizePolicy>
-#include <QThread>
+#include <QTimer>
 #include <QToolButton>
+#include <QObject>
 
 using namespace WebView;
+
+static Optional<QPoint> position_of_item(Ladybird::TabStripView&, ModelItemId, bool vertical = false);
+static void wait_for_qt_timers(int duration_ms);
+
+namespace Ladybird {
+class TabStripViewTestAccess {
+public:
+    static bool dispatch(TabStripView& target, QObject const* source, QMimeData const& mime, QPoint global_position, Optional<ModelItemId> item, bool is_drop)
+    {
+        return target.dispatch_native_drag_payload(source, mime, global_position, item, is_drop);
+    }
+};
+}
 
 static URL::URL stack_strip_url()
 {
     auto parsed = URL::Parser::basic_parse("https://stack-strip.test/"sv);
     VERIFY(parsed.has_value());
     return parsed.release_value();
+}
+
+TEST_CASE(native_cross_window_drag_ticket_is_process_local_one_shot_and_session_bound)
+{
+    auto& registry = Ladybird::TabWindowDragRegistry::the();
+    QObject source_owner;
+    auto ticket = MUST(registry.begin(source_owner, 71, 12, ModelItemId::tab(44)));
+    EXPECT(!ticket.nonce.is_empty());
+    EXPECT_EQ(registry.pending_count(), 1u);
+
+    bool validator_called = false;
+    auto foreign_session = registry.consume(ticket, 72, [&](QObject&, auto, auto) {
+        validator_called = true;
+        return true;
+    });
+    EXPECT(!foreign_session.has_value());
+    EXPECT(!validator_called);
+    EXPECT(!registry.consume(ticket, 71, [](QObject&, auto, auto) { return true; }).has_value());
+    EXPECT_EQ(registry.pending_count(), 0u);
+
+    auto valid_ticket = MUST(registry.begin(source_owner, 71, 12, ModelItemId::tab(45)));
+    auto resolved = registry.consume(valid_ticket, 71, [&](QObject& owner, auto window, auto item) {
+        validator_called = &owner == &source_owner && window == 12 && item == ModelItemId::tab(45);
+        return validator_called;
+    });
+    EXPECT(resolved.has_value());
+    if (resolved.has_value()) {
+        EXPECT(resolved->owner.data() == &source_owner);
+        EXPECT_EQ(resolved->session_id, 71u);
+        EXPECT_EQ(resolved->window_id, 12u);
+        EXPECT_EQ(resolved->item, ModelItemId::tab(45));
+    }
+    EXPECT(validator_called);
+    EXPECT(!registry.consume(valid_ticket, 71, [](QObject&, auto, auto) { return true; }).has_value());
+}
+
+TEST_CASE(native_cross_window_drag_ticket_rejects_stale_source_and_cleans_up)
+{
+    auto& registry = Ladybird::TabWindowDragRegistry::the();
+    QObject source_owner;
+    auto stale_ticket = MUST(registry.begin(source_owner, 81, 22, ModelItemId::tab(54)));
+    auto rejected = registry.consume(stale_ticket, 81, [](QObject&, auto, auto) { return false; });
+    EXPECT(!rejected.has_value());
+    EXPECT_EQ(registry.pending_count(), 0u);
+
+    auto canceled_ticket = MUST(registry.begin(source_owner, 81, 22, ModelItemId::tab(55)));
+    registry.cancel(canceled_ticket);
+    EXPECT_EQ(registry.pending_count(), 0u);
+    EXPECT(!registry.consume(canceled_ticket, 81, [](QObject&, auto, auto) { return true; }).has_value());
+
+    auto* expiring_owner = new QObject;
+    auto expiring_ticket = MUST(registry.begin(*expiring_owner, 81, 22, ModelItemId::tab(56)));
+    delete expiring_owner;
+    EXPECT_EQ(registry.pending_count(), 0u);
+    EXPECT(!registry.consume(expiring_ticket, 81, [](QObject&, auto, auto) { return true; }).has_value());
+
+    EXPECT(registry.begin(source_owner, 0, 22, ModelItemId::tab(57)).is_error());
+    EXPECT(registry.begin(source_owner, 81, 0, ModelItemId::tab(57)).is_error());
+    EXPECT(registry.begin(source_owner, 81, 22, ModelItemId::tab(0)).is_error());
+}
+
+TEST_CASE(native_cross_window_drag_ticket_expiry_recovers_capacity)
+{
+    Ladybird::TabWindowDragRegistry registry(1, 1);
+    QObject source_owner;
+    auto expired_ticket = MUST(registry.begin(source_owner, 91, 32, ModelItemId::tab(64)));
+    EXPECT(registry.begin(source_owner, 91, 32, ModelItemId::tab(65)).is_error());
+
+    QEventLoop wait;
+    QTimer::singleShot(5, &wait, &QEventLoop::quit);
+    wait.exec();
+
+    auto fresh_ticket = registry.begin(source_owner, 91, 32, ModelItemId::tab(65));
+    EXPECT(!fresh_ticket.is_error());
+    EXPECT(!registry.consume(expired_ticket, 91, [](QObject&, auto, auto) { return true; }).has_value());
+    if (!fresh_ticket.is_error())
+        registry.cancel(fresh_ticket.value());
+    EXPECT_EQ(registry.pending_count(), 0u);
+}
+
+TEST_CASE(native_cross_window_drag_ticket_preserves_root_stack_identity)
+{
+    Ladybird::TabWindowDragRegistry registry(60'000, 4);
+    QObject source_owner;
+    auto ticket = MUST(registry.begin(source_owner, 92, 33, ModelItemId::stack({ 66 })));
+    auto source = registry.consume(ticket, 92, [&](QObject& owner, SessionWindowId window, ModelItemId item) {
+        return &owner == &source_owner && window == 33 && item == ModelItemId::stack({ 66 });
+    });
+    ASSERT(source.has_value());
+    EXPECT_EQ(source->item, ModelItemId::stack({ 66 }));
+}
+
+TEST_CASE(native_drag_event_adapter_uses_registry_for_same_window_drop)
+{
+    TabModel model;
+    Vector<TabModelRecord> tabs;
+    tabs.append({ .id = 901, .window_id = 1, .title = "source"_string, .url = stack_strip_url() });
+    tabs.append({ .id = 902, .window_id = 1, .title = "target"_string, .url = stack_strip_url() });
+    MUST(model.insert_tabs(move(tabs)));
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(500, 100);
+    strip.show();
+    QApplication::processEvents();
+
+    auto& registry = Ladybird::TabWindowDragRegistry::the();
+    Optional<Ladybird::TabWindowDragRegistry::Ticket> ticket;
+    ticket = MUST(registry.begin(strip, 9001, 1, ModelItemId::tab(901)));
+    strip.set_native_drag_callbacks(
+        [&](ModelItemId item) -> Optional<String> {
+            return item == ModelItemId::tab(901) && ticket.has_value() ? Optional<String> { ticket->nonce } : Optional<String> {};
+        },
+        [&](StringView nonce, bool consume) -> Optional<Ladybird::TabWindowDragRegistry::Source> {
+            auto parsed = String::from_utf8(nonce);
+            if (parsed.is_error())
+                return {};
+            auto const& selected_ticket = parsed.release_value();
+            Ladybird::TabWindowDragRegistry::Ticket registry_ticket { selected_ticket };
+            auto validator = [&](QObject& owner, SessionWindowId window, ModelItemId item) { return &owner == &strip && window == 1 && (item == ModelItemId::tab(901) || item == ModelItemId::tab(902)); };
+            if (consume)
+                return registry.consume(registry_ticket, 9001, move(validator));
+            return registry.inspect(registry_ticket, 9001, move(validator));
+        }, {}, {});
+    size_t drops = 0;
+    strip.set_on_drop_requested([&](auto const& intent) {
+        ++drops;
+        EXPECT_EQ(intent.kind, Ladybird::TabStackDragIntent::DropKind::Reorder);
+        EXPECT_EQ(intent.source, ModelItemId::tab(901));
+        EXPECT_EQ(intent.target, ModelItemId::tab(902));
+    });
+
+    auto& source_view = strip.primary_strip();
+    auto source_position = position_of_item(source_view, ModelItemId::tab(901));
+    auto target_position = position_of_item(source_view, ModelItemId::tab(902));
+    ASSERT(source_position.has_value());
+    ASSERT(target_position.has_value());
+    auto source_global = source_view.viewport()->mapToGlobal(*source_position);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(*source_position), QPointF(*source_position), QPointF(source_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(source_view.viewport(), &press);
+    auto moved_position = *source_position + QPoint { 10, 0 };
+    auto moved_global = source_view.viewport()->mapToGlobal(moved_position);
+    QMouseEvent move_event(QEvent::MouseMove, QPointF(moved_position), QPointF(moved_position), QPointF(moved_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(source_view.viewport(), &move_event);
+    ASSERT(ticket.has_value());
+
+    QMimeData mime;
+    auto bytes = ticket->nonce.bytes();
+    mime.setData("application/x-ladybird-tab-drag", QByteArray(reinterpret_cast<char const*>(bytes.data()), static_cast<qsizetype>(bytes.size())));
+    auto target_global = source_view.viewport()->mapToGlobal(*target_position);
+    EXPECT(Ladybird::TabStripViewTestAccess::dispatch(source_view, &source_view, mime, target_global, ModelItemId::tab(902), true));
+    EXPECT_EQ(drops, 1u);
+    EXPECT_EQ(registry.pending_count(), 0u);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(moved_position), QPointF(moved_position), QPointF(moved_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(source_view.viewport(), &release);
+}
+
+TEST_CASE(native_drag_event_adapter_rejects_foreign_widget_and_cross_routes_primary)
+{
+    TabModel model;
+    Vector<TabModelRecord> tabs;
+    tabs.append({ .id = 911, .window_id = 1, .title = "source"_string, .url = stack_strip_url() });
+    tabs.append({ .id = 912, .window_id = 2, .title = "target"_string, .url = stack_strip_url() });
+    MUST(model.insert_tabs(move(tabs)));
+    Ladybird::TabStackStrip source_strip(model, 1);
+    Ladybird::TabStackStrip target_strip(model, 2);
+    source_strip.resize(400, 100);
+    target_strip.resize(400, 100);
+    source_strip.show();
+    target_strip.show();
+    QApplication::processEvents();
+    auto& registry = Ladybird::TabWindowDragRegistry::the();
+    auto ticket = MUST(registry.begin(source_strip, 9002, 1, ModelItemId::tab(911)));
+    size_t cross_checks = 0;
+    target_strip.set_native_drag_callbacks({},
+        [&](StringView nonce, bool consume) -> Optional<Ladybird::TabWindowDragRegistry::Source> {
+            auto parsed = String::from_utf8(nonce);
+            if (parsed.is_error())
+                return {};
+            Ladybird::TabWindowDragRegistry::Ticket key { parsed.release_value() };
+            auto validator = [&](QObject& owner, SessionWindowId window, ModelItemId item) { return &owner == &source_strip && window == 1 && item == ModelItemId::tab(911); };
+            if (consume)
+                return registry.consume(key, 9002, move(validator));
+            return registry.inspect(key, 9002, move(validator));
+        },
+        [&](auto const& source, QPoint, bool is_primary, bool is_drop) {
+            ++cross_checks;
+            return source.owner.data() == &source_strip && source.item == ModelItemId::tab(911) && is_primary && is_drop;
+        }, {});
+
+    QMimeData mime;
+    auto bytes = ticket.nonce.bytes();
+    mime.setData("application/x-ladybird-tab-drag", QByteArray(reinterpret_cast<char const*>(bytes.data()), static_cast<qsizetype>(bytes.size())));
+    auto& target_view = target_strip.primary_strip();
+    auto target_position = position_of_item(target_view, ModelItemId::tab(912));
+    ASSERT(target_position.has_value());
+    auto global = target_view.viewport()->mapToGlobal(*target_position);
+    EXPECT(!Ladybird::TabStripViewTestAccess::dispatch(target_view, &target_strip, mime, global, ModelItemId::tab(912), true));
+    EXPECT(Ladybird::TabStripViewTestAccess::dispatch(target_view, &source_strip.primary_strip(), mime, global, ModelItemId::tab(912), true));
+    EXPECT_EQ(cross_checks, 1u);
+    EXPECT_EQ(registry.pending_count(), 0u);
+}
+
+TEST_CASE(native_same_window_adapter_preserves_dwell_group_and_ungrab_cancellation)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 920 }, .window_id = 1, .name = "target"_string }));
+    MUST(model.insert_tabs({
+        { .id = 921, .window_id = 1, .parent_stack = StackId { 920 }, .url = stack_strip_url() },
+        { .id = 922, .window_id = 1, .title = "source"_string, .url = stack_strip_url() },
+    }));
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(500, 120);
+    strip.show();
+    QApplication::processEvents();
+    auto& registry = Ladybird::TabWindowDragRegistry::the();
+    Optional<Ladybird::TabWindowDragRegistry::Ticket> ticket;
+    auto set_ticket = [&] {
+        if (ticket.has_value())
+            registry.cancel(ticket.value());
+        ticket = MUST(registry.begin(strip, 9201, 1, ModelItemId::tab(922)));
+    };
+    set_ticket();
+    strip.set_native_drag_callbacks(
+        [&](ModelItemId item) -> Optional<String> { return item == ModelItemId::tab(922) ? Optional<String> { ticket->nonce } : Optional<String> {}; },
+        [&](StringView nonce, bool consume) -> Optional<Ladybird::TabWindowDragRegistry::Source> {
+            auto parsed = String::from_utf8(nonce);
+            if (parsed.is_error())
+                return {};
+            Ladybird::TabWindowDragRegistry::Ticket key { parsed.release_value() };
+            auto validator = [&](QObject& owner, SessionWindowId window, ModelItemId item) { return &owner == &strip && window == 1 && item == ModelItemId::tab(922); };
+            if (consume)
+                return registry.consume(key, 9201, move(validator));
+            return registry.inspect(key, 9201, move(validator));
+        }, {}, {});
+    Optional<Ladybird::TabStackDragIntent::DropIntent> received;
+    strip.set_on_drop_requested([&](auto const& intent) { received = intent; });
+
+    auto& view = strip.primary_strip();
+    auto source_position = position_of_item(view, ModelItemId::tab(922));
+    auto target_position = position_of_item(view, ModelItemId::stack({ 920 }));
+    ASSERT(source_position.has_value());
+    ASSERT(target_position.has_value());
+    auto global_for = [&](QPoint point) { return view.viewport()->mapToGlobal(point); };
+    auto source_global = global_for(*source_position);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(*source_position), QPointF(*source_position), QPointF(source_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &press);
+    auto threshold_position = *source_position + QPoint { 10, 0 };
+    auto threshold_global = global_for(threshold_position);
+    QMouseEvent threshold_move(QEvent::MouseMove, QPointF(threshold_position), QPointF(threshold_position), QPointF(threshold_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &threshold_move);
+    auto target_global = global_for(*target_position);
+    QMimeData mime;
+    auto nonce_bytes = ticket->nonce.bytes();
+    mime.setData("application/x-ladybird-tab-drag", QByteArray(reinterpret_cast<char const*>(nonce_bytes.data()), static_cast<qsizetype>(nonce_bytes.size())));
+    EXPECT(Ladybird::TabStripViewTestAccess::dispatch(view, &view, mime, target_global, ModelItemId::stack({ 920 }), false));
+    wait_for_qt_timers(500);
+    EXPECT(view.drag_feedback_item() == Optional<ModelItemId> { ModelItemId::stack({ 920 }) });
+    EXPECT(view.drag_feedback() == Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
+    EXPECT(Ladybird::TabStripViewTestAccess::dispatch(view, &view, mime, target_global, ModelItemId::stack({ 920 }), true));
+    ASSERT(received.has_value());
+    EXPECT_EQ(received->kind, Ladybird::TabStackDragIntent::DropKind::Group);
+    EXPECT_EQ(received->source, ModelItemId::tab(922));
+    EXPECT_EQ(received->target, ModelItemId::stack({ 920 }));
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(threshold_position), QPointF(threshold_position), QPointF(threshold_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &release);
+
+    received.clear();
+    set_ticket();
+    source_position = position_of_item(view, ModelItemId::tab(922));
+    ASSERT(source_position.has_value());
+    source_global = global_for(*source_position);
+    QMouseEvent second_press(QEvent::MouseButtonPress, QPointF(*source_position), QPointF(*source_position), QPointF(source_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &second_press);
+    QMouseEvent second_move(QEvent::MouseMove, QPointF(threshold_position), QPointF(threshold_position), QPointF(threshold_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &second_move);
+    nonce_bytes = ticket->nonce.bytes();
+    mime.setData("application/x-ladybird-tab-drag", QByteArray(reinterpret_cast<char const*>(nonce_bytes.data()), static_cast<qsizetype>(nonce_bytes.size())));
+    EXPECT(Ladybird::TabStripViewTestAccess::dispatch(view, &view, mime, target_global, ModelItemId::stack({ 920 }), false));
+    QEvent ungrab(QEvent::UngrabMouse);
+    QApplication::sendEvent(view.viewport(), &ungrab);
+    EXPECT(!view.drag_feedback_item().has_value());
+    wait_for_qt_timers(500);
+    EXPECT(!view.drag_feedback_item().has_value());
+    EXPECT(!received.has_value());
+    registry.cancel(ticket.value());
+}
+
+TEST_CASE(native_same_window_adapter_drives_shared_autoscroll_and_stops_on_cancel)
+{
+    TabModel model;
+    Vector<TabModelRecord> tabs;
+    for (i64 id = 1; id <= 250; ++id)
+        tabs.append({ .id = id, .window_id = 1, .url = stack_strip_url() });
+    MUST(model.insert_tabs(move(tabs)));
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(180, 130);
+    strip.set_mode(Ladybird::TabStackStrip::Mode::Vertical);
+    strip.show();
+    QApplication::processEvents();
+    auto& registry = Ladybird::TabWindowDragRegistry::the();
+    auto ticket = MUST(registry.begin(strip, 9202, 1, ModelItemId::tab(1)));
+    strip.set_native_drag_callbacks(
+        [](ModelItemId item) -> Optional<String> { return item == ModelItemId::tab(1) ? "unused"_string : Optional<String> {}; },
+        [&](StringView nonce, bool consume) -> Optional<Ladybird::TabWindowDragRegistry::Source> {
+            auto parsed = String::from_utf8(nonce);
+            if (parsed.is_error())
+                return {};
+            Ladybird::TabWindowDragRegistry::Ticket key { parsed.release_value() };
+            auto validator = [&](QObject& owner, SessionWindowId window, ModelItemId item) { return &owner == &strip && window == 1 && item == ModelItemId::tab(1); };
+            if (consume)
+                return registry.consume(key, 9202, move(validator));
+            return registry.inspect(key, 9202, move(validator));
+        }, {}, {});
+    auto& view = strip.primary_strip();
+    auto source_position = position_of_item(view, ModelItemId::tab(1), true);
+    ASSERT(source_position.has_value());
+    auto* viewport = view.viewport();
+    auto source_global = viewport->mapToGlobal(*source_position);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(*source_position), QPointF(*source_position), QPointF(source_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(viewport, &press);
+    auto threshold_position = *source_position + QPoint { 10, 0 };
+    auto threshold_global = viewport->mapToGlobal(threshold_position);
+    QMouseEvent move_event(QEvent::MouseMove, QPointF(threshold_position), QPointF(threshold_position), QPointF(threshold_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(viewport, &move_event);
+    auto edge = QPoint { viewport->width() / 2, viewport->height() - 2 };
+    auto edge_global = viewport->mapToGlobal(edge);
+    auto target = view.item_at(edge);
+    auto initial_scroll = view.verticalScrollBar()->value();
+    QMimeData mime;
+    auto nonce_bytes = ticket.nonce.bytes();
+    mime.setData("application/x-ladybird-tab-drag", QByteArray(reinterpret_cast<char const*>(nonce_bytes.data()), static_cast<qsizetype>(nonce_bytes.size())));
+    EXPECT(Ladybird::TabStripViewTestAccess::dispatch(view, &view, mime, edge_global, target, false));
+    wait_for_qt_timers(120);
+    EXPECT(view.verticalScrollBar()->value() > initial_scroll);
+    QEvent ungrab(QEvent::UngrabMouse);
+    QApplication::sendEvent(viewport, &ungrab);
+    auto canceled_scroll = view.verticalScrollBar()->value();
+    wait_for_qt_timers(120);
+    EXPECT_EQ(view.verticalScrollBar()->value(), canceled_scroll);
+    EXPECT(!view.drag_feedback_item().has_value());
+    registry.cancel(ticket);
 }
 
 static void click_item(Ladybird::TabStripView& view, QPoint position)
@@ -44,7 +402,7 @@ static void right_click_item(Ladybird::TabStripView& view, QPoint position)
     QApplication::sendEvent(view.viewport(), &release);
 }
 
-static void drag_item_to(Ladybird::TabStripView& source_view, QPoint source_position, QPoint target_global_position, bool wait_for_group_dwell = false)
+static void drag_item_to(Ladybird::TabStripView& source_view, QPoint source_position, QPoint target_global_position)
 {
     auto source_global_position = source_view.viewport()->mapToGlobal(source_position);
     QMouseEvent press(QEvent::MouseButtonPress, QPointF(source_position), QPointF(source_position), QPointF(source_global_position), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
@@ -53,24 +411,33 @@ static void drag_item_to(Ladybird::TabStripView& source_view, QPoint source_posi
     auto target_local_position = source_view.viewport()->mapFromGlobal(target_global_position);
     QMouseEvent move(QEvent::MouseMove, QPointF(target_local_position), QPointF(target_local_position), QPointF(target_global_position), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(source_view.viewport(), &move);
-    if (wait_for_group_dwell) {
-        QThread::msleep(460);
-        QMouseEvent hover(QEvent::MouseMove, QPointF(target_local_position), QPointF(target_local_position), QPointF(target_global_position), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
-        QApplication::sendEvent(source_view.viewport(), &hover);
-    }
-
     QMouseEvent release(QEvent::MouseButtonRelease, QPointF(target_local_position), QPointF(target_local_position), QPointF(target_global_position), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
     QApplication::sendEvent(source_view.viewport(), &release);
 }
 
-static Optional<QPoint> position_of_item(Ladybird::TabStripView& view, ModelItemId item)
+static Optional<QPoint> position_of_item(Ladybird::TabStripView& view, ModelItemId item, bool vertical)
 {
-    auto y = view.viewport()->height() / 2;
-    for (int x = 0; x < view.viewport()->width(); x += 4) {
-        if (view.item_at({ x, y }) == item)
-            return QPoint { x, y };
+    if (vertical) {
+        auto x = view.viewport()->width() / 2;
+        for (int y = 0; y < view.viewport()->height(); y += 4) {
+            if (view.item_at({ x, y }) == item)
+                return QPoint { x, y };
+        }
+    } else {
+        auto y = view.viewport()->height() / 2;
+        for (int x = 0; x < view.viewport()->width(); x += 4) {
+            if (view.item_at({ x, y }) == item)
+                return QPoint { x, y };
+        }
     }
     return {};
+}
+
+static void wait_for_qt_timers(int duration_ms)
+{
+    QEventLoop loop;
+    QTimer::singleShot(duration_ms, &loop, &QEventLoop::quit);
+    loop.exec();
 }
 
 TEST_CASE(horizontal_stack_strip_virtualizes_large_secondary_row)
@@ -172,9 +539,9 @@ TEST_CASE(dwell_groups_a_tab_into_a_nested_stack_across_strip_rows)
     auto target_local = secondary.viewport()->mapFromGlobal(target_global);
     QMouseEvent move(QEvent::MouseMove, QPointF(target_local), QPointF(target_local), QPointF(target_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(secondary.viewport(), &move);
-    QThread::msleep(460);
-    QMouseEvent dwell(QEvent::MouseMove, QPointF(target_local), QPointF(target_local), QPointF(target_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(secondary.viewport(), &dwell);
+    // No new mouse event is sent after hover: the strip-owned timer must promote the visible
+    // feedback after the dwell while the pointer stays stationary.
+    wait_for_qt_timers(500);
     EXPECT(secondary.drag_feedback_item() == Optional<ModelItemId> { ModelItemId::stack({ 11 }) });
     EXPECT(secondary.drag_feedback() == Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
     QMouseEvent release(QEvent::MouseButtonRelease, QPointF(target_local), QPointF(target_local), QPointF(target_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
@@ -184,6 +551,57 @@ TEST_CASE(dwell_groups_a_tab_into_a_nested_stack_across_strip_rows)
     EXPECT_EQ(received_intent->kind, Ladybird::TabStackDragIntent::DropKind::Group);
     EXPECT_EQ(received_intent->target, ModelItemId::stack({ 11 }));
     EXPECT(model.tab(20)->parent_stack == Optional<StackId> { StackId { 11 } });
+}
+
+TEST_CASE(stationary_dwell_feedback_restarts_on_target_change_and_cancels)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .url = stack_strip_url() },
+        { .id = 2, .window_id = 1, .url = stack_strip_url() },
+        { .id = 3, .window_id = 1, .url = stack_strip_url() },
+    }));
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(600, 100);
+    strip.show();
+    QApplication::processEvents();
+    auto& view = strip.primary_strip();
+    auto source_position = position_of_item(view, ModelItemId::tab(1));
+    auto first_target_position = position_of_item(view, ModelItemId::tab(2));
+    auto second_target_position = position_of_item(view, ModelItemId::tab(3));
+    ASSERT(source_position.has_value());
+    ASSERT(first_target_position.has_value());
+    ASSERT(second_target_position.has_value());
+
+    size_t drop_count = 0;
+    strip.set_on_drop_requested([&](auto const&) { ++drop_count; });
+    auto send_mouse = [&](QEvent::Type type, QPoint local, Qt::MouseButton button, Qt::MouseButtons buttons) {
+        auto global = view.viewport()->mapToGlobal(local);
+        QMouseEvent event(type, QPointF(local), QPointF(local), QPointF(global), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(view.viewport(), &event);
+    };
+
+    send_mouse(QEvent::MouseButtonPress, source_position.value(), Qt::LeftButton, Qt::LeftButton);
+    send_mouse(QEvent::MouseMove, first_target_position.value(), Qt::NoButton, Qt::LeftButton);
+    wait_for_qt_timers(240);
+    EXPECT(view.drag_feedback() != Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
+
+    // Changing the target restarts the dwell, even though the original target's timer has elapsed.
+    send_mouse(QEvent::MouseMove, second_target_position.value(), Qt::NoButton, Qt::LeftButton);
+    wait_for_qt_timers(240);
+    EXPECT(view.drag_feedback_item() == Optional<ModelItemId> { ModelItemId::tab(3) });
+    EXPECT(view.drag_feedback() != Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
+    wait_for_qt_timers(260);
+    EXPECT(view.drag_feedback() == Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
+
+    QEvent ungrab(QEvent::UngrabMouse);
+    QApplication::sendEvent(view.viewport(), &ungrab);
+    EXPECT(!view.drag_feedback_item().has_value());
+    wait_for_qt_timers(500);
+    EXPECT(!view.drag_feedback_item().has_value());
+    EXPECT_EQ(drop_count, 0u);
+    EXPECT(model.tab(1)->parent_stack == Optional<StackId> {});
+    EXPECT(model.tab(3)->parent_stack == Optional<StackId> {});
 }
 
 TEST_CASE(disappearing_drag_target_cancels_before_drop_callback)
@@ -421,4 +839,243 @@ TEST_CASE(breadcrumb_controls_cover_maximum_model_stack_depth)
     EXPECT_EQ(strip.breadcrumb_path().size(), 65u);
     EXPECT_EQ(strip.breadcrumb_control_count(), 66u);
     EXPECT_EQ(strip.secondary_strip().projection_count(), 0u);
+}
+
+TEST_CASE(drag_autoscroll_rehits_virtualized_targets_across_rows_and_axes)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 1000 }, .window_id = 1, .name = "Scrollable stack"_string }));
+    Vector<TabModelRecord> records;
+    for (i64 id = 1; id <= 80; ++id)
+        records.append({ .id = id, .window_id = 1, .url = stack_strip_url() });
+    for (i64 id = 1001; id <= 1080; ++id)
+        records.append({ .id = id, .window_id = 1, .parent_stack = StackId { 1000 }, .url = stack_strip_url() });
+    MUST(model.insert_tabs(move(records)));
+
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(420, 190);
+    strip.show();
+    QApplication::processEvents();
+
+    size_t activations = 0;
+    Optional<Ladybird::TabStackDragIntent::DropIntent> dropped;
+    strip.set_on_activate([&](auto) { ++activations; });
+    strip.set_on_drop_requested([&](auto const& intent) { dropped = intent; });
+    auto counts_before = model.lifecycle_counts();
+    auto revision_before = model.revision();
+
+    auto drag_to_edge = [&](Ladybird::TabStripView& view, ModelItemId source, bool positive_edge, QScrollBar& scrollbar, bool vertical) {
+        scrollbar.setValue(scrollbar.minimum());
+        if (!view.projects(source)) {
+            EXPECT(false);
+            return;
+        }
+        // Selecting the current stack or a previous drag may have moved this virtualized row;
+        // make the requested stable source visible before deriving its pointer coordinate.
+        view.ensure_visible(source);
+        auto source_position = position_of_item(view, source, vertical);
+        if (!source_position.has_value()) {
+            EXPECT(false);
+            return;
+        }
+        auto* viewport = view.viewport();
+        auto local_edge = vertical
+            ? QPoint { viewport->width() / 2, positive_edge ? viewport->height() - 2 : 1 }
+            : QPoint { positive_edge ? viewport->width() - 2 : 1, viewport->height() / 2 };
+        auto global_source = viewport->mapToGlobal(source_position.value());
+        auto global_edge = viewport->mapToGlobal(local_edge);
+        auto initial_target = view.item_at(local_edge);
+        auto initial_scroll = scrollbar.value();
+        dropped.clear();
+
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(source_position.value()), QPointF(source_position.value()), QPointF(global_source), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &press);
+        QMouseEvent move(QEvent::MouseMove, QPointF(local_edge), QPointF(local_edge), QPointF(global_edge), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &move);
+        wait_for_qt_timers(150);
+
+        EXPECT((positive_edge ? scrollbar.value() > initial_scroll : scrollbar.value() < initial_scroll));
+        auto target_after_scroll = view.item_at(local_edge);
+        if (!target_after_scroll.has_value()) {
+            EXPECT(false);
+            return;
+        }
+        EXPECT(target_after_scroll.value() != source);
+        if (initial_target.has_value())
+            EXPECT(target_after_scroll != initial_target);
+
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local_edge), QPointF(local_edge), QPointF(global_edge), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &release);
+        if (!dropped.has_value()) {
+            EXPECT(false);
+            return;
+        }
+        EXPECT_EQ(dropped->kind, Ladybird::TabStackDragIntent::DropKind::Reorder);
+        EXPECT_EQ(dropped->source, source);
+        EXPECT_EQ(dropped->target, target_after_scroll.value());
+    };
+
+    // Both visible horizontal rows use the same timer and re-hit-test the item under the stationary pointer.
+    drag_to_edge(strip.primary_strip(), ModelItemId::tab(1), true, *strip.primary_strip().horizontalScrollBar(), false);
+    strip.set_current_tab(1001);
+    QApplication::processEvents();
+
+    // A drag captured by the primary row can move onto the secondary row. Only the hovered
+    // managed view should scroll; the captured view must not apply its old synchronous step.
+    auto& primary = strip.primary_strip();
+    auto& secondary = strip.secondary_strip();
+    EXPECT(!primary.drag_autoscroll_enabled());
+    EXPECT(!secondary.drag_autoscroll_enabled());
+    primary.horizontalScrollBar()->setValue(primary.horizontalScrollBar()->minimum());
+    secondary.horizontalScrollBar()->setValue(secondary.horizontalScrollBar()->minimum());
+    auto primary_before_crossing = primary.horizontalScrollBar()->value();
+    auto secondary_before_crossing = secondary.horizontalScrollBar()->value();
+    auto primary_source_position = position_of_item(primary, ModelItemId::tab(1));
+    if (!primary_source_position.has_value()) {
+        EXPECT(false);
+        return;
+    }
+    auto secondary_edge = QPoint { secondary.viewport()->width() - 2, secondary.viewport()->height() / 2 };
+    auto secondary_edge_global = secondary.viewport()->mapToGlobal(secondary_edge);
+    auto captured_local_position = primary.viewport()->mapFromGlobal(secondary_edge_global);
+    auto primary_source_global = primary.viewport()->mapToGlobal(primary_source_position.value());
+    dropped.clear();
+    QMouseEvent cross_row_press(QEvent::MouseButtonPress, QPointF(primary_source_position.value()), QPointF(primary_source_position.value()), QPointF(primary_source_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(primary.viewport(), &cross_row_press);
+    QMouseEvent cross_row_move(QEvent::MouseMove, QPointF(captured_local_position), QPointF(captured_local_position), QPointF(secondary_edge_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(primary.viewport(), &cross_row_move);
+    wait_for_qt_timers(150);
+    EXPECT_EQ(primary.horizontalScrollBar()->value(), primary_before_crossing);
+    EXPECT(secondary.horizontalScrollBar()->value() > secondary_before_crossing + 16);
+    auto cross_row_target = secondary.item_at(secondary_edge);
+    if (!cross_row_target.has_value()) {
+        EXPECT(false);
+        return;
+    }
+    EXPECT(cross_row_target->kind == ModelItemId::Kind::Tab);
+    QMouseEvent cross_row_release(QEvent::MouseButtonRelease, QPointF(captured_local_position), QPointF(captured_local_position), QPointF(secondary_edge_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(primary.viewport(), &cross_row_release);
+    if (!dropped.has_value()) {
+        EXPECT(false);
+        return;
+    }
+    EXPECT_EQ(dropped->target, cross_row_target.value());
+
+    drag_to_edge(strip.secondary_strip(), ModelItemId::tab(1001), true, *strip.secondary_strip().horizontalScrollBar(), false);
+
+    // Vertical tree mode scrolls the primary projection on its own axis.
+    strip.set_mode(Ladybird::TabStackStrip::Mode::Vertical);
+    QApplication::processEvents();
+    drag_to_edge(strip.primary_strip(), ModelItemId::tab(1), true, *strip.primary_strip().verticalScrollBar(), true);
+
+    EXPECT_EQ(activations, 0u);
+    EXPECT_EQ(model.revision(), revision_before);
+    EXPECT_EQ(model.lifecycle_counts().logical_tab_count, counts_before.logical_tab_count);
+    EXPECT_EQ(model.lifecycle_counts().dormant_tab_count, counts_before.dormant_tab_count);
+    EXPECT_EQ(model.lifecycle_counts().live_tab_count, counts_before.live_tab_count);
+
+    // Standalone views keep the old immediate edge-scroll behavior by default.
+    Ladybird::TabStripView standalone(model, 1);
+    standalone.resize(420, 36);
+    standalone.show();
+    QApplication::processEvents();
+    EXPECT(standalone.drag_autoscroll_enabled());
+    auto standalone_source_position = position_of_item(standalone, ModelItemId::tab(1));
+    if (!standalone_source_position.has_value()) {
+        EXPECT(false);
+        return;
+    }
+    auto* standalone_viewport = standalone.viewport();
+    auto standalone_source_global = standalone_viewport->mapToGlobal(standalone_source_position.value());
+    auto standalone_edge = QPoint { standalone_viewport->width() - 2, standalone_viewport->height() / 2 };
+    auto standalone_edge_global = standalone_viewport->mapToGlobal(standalone_edge);
+    auto standalone_initial_scroll = standalone.horizontalScrollBar()->value();
+    QMouseEvent standalone_press(QEvent::MouseButtonPress, QPointF(standalone_source_position.value()), QPointF(standalone_source_position.value()), QPointF(standalone_source_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(standalone_viewport, &standalone_press);
+    QMouseEvent standalone_move(QEvent::MouseMove, QPointF(standalone_edge), QPointF(standalone_edge), QPointF(standalone_edge_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(standalone_viewport, &standalone_move);
+    EXPECT_EQ(standalone.horizontalScrollBar()->value(), standalone_initial_scroll + 16);
+    QMouseEvent standalone_release(QEvent::MouseButtonRelease, QPointF(standalone_edge), QPointF(standalone_edge), QPointF(standalone_edge_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(standalone_viewport, &standalone_release);
+}
+
+TEST_CASE(drag_autoscroll_stops_at_scroll_boundary_and_after_cancellation_or_mode_change)
+{
+    TabModel model;
+    Vector<TabModelRecord> records;
+    for (i64 id = 1; id <= 100; ++id)
+        records.append({ .id = id, .window_id = 1, .url = stack_strip_url() });
+    MUST(model.insert_tabs(move(records)));
+
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(420, 120);
+    strip.show();
+    QApplication::processEvents();
+    auto& view = strip.primary_strip();
+    auto* scrollbar = view.horizontalScrollBar();
+    size_t drops = 0;
+    strip.set_on_drop_requested([&](auto const&) { ++drops; });
+
+    auto source_position = position_of_item(view, ModelItemId::tab(1));
+    ASSERT(source_position.has_value());
+    auto* viewport = view.viewport();
+    auto right_edge = QPoint { viewport->width() - 2, viewport->height() / 2 };
+    auto start_drag = [&](QPoint edge) {
+        auto source_global = viewport->mapToGlobal(source_position.value());
+        auto edge_global = viewport->mapToGlobal(edge);
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(source_position.value()), QPointF(source_position.value()), QPointF(source_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &press);
+        QMouseEvent move(QEvent::MouseMove, QPointF(edge), QPointF(edge), QPointF(edge_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &move);
+    };
+
+    start_drag({ 1, viewport->height() / 2 });
+    wait_for_qt_timers(90);
+    EXPECT_EQ(scrollbar->value(), scrollbar->minimum());
+    QEvent lower_boundary_ungrab(QEvent::UngrabMouse);
+    QApplication::sendEvent(viewport, &lower_boundary_ungrab);
+
+    start_drag(right_edge);
+    wait_for_qt_timers(90);
+    EXPECT(scrollbar->value() > scrollbar->minimum());
+    QEvent ungrab(QEvent::UngrabMouse);
+    QApplication::sendEvent(viewport, &ungrab);
+    auto canceled_value = scrollbar->value();
+    wait_for_qt_timers(90);
+    EXPECT_EQ(scrollbar->value(), canceled_value);
+    EXPECT_EQ(drops, 0u);
+
+    // A horizontal-mode change cancels the previous edge timer before switching the primary axis.
+    scrollbar->setValue(scrollbar->minimum());
+    start_drag(right_edge);
+    wait_for_qt_timers(60);
+    EXPECT(scrollbar->value() > scrollbar->minimum());
+    strip.set_mode(Ladybird::TabStackStrip::Mode::Vertical);
+    auto* vertical_scrollbar = strip.primary_strip().verticalScrollBar();
+    auto mode_change_value = vertical_scrollbar->value();
+    wait_for_qt_timers(90);
+    EXPECT_EQ(vertical_scrollbar->value(), mode_change_value);
+    EXPECT_EQ(drops, 0u);
+
+    // At the maximum, an edge hover remains bounded and cannot wrap or keep scheduling movement.
+    auto& vertical_view = strip.primary_strip();
+    vertical_scrollbar = vertical_view.verticalScrollBar();
+    vertical_scrollbar->setValue(vertical_scrollbar->maximum());
+    auto last_visible = vertical_view.item_at({ vertical_view.viewport()->width() / 2, vertical_view.viewport()->height() / 2 });
+    ASSERT(last_visible.has_value());
+    auto last_position = position_of_item(vertical_view, last_visible.value());
+    ASSERT(last_position.has_value());
+    auto last_global = vertical_view.viewport()->mapToGlobal(last_position.value());
+    auto bottom_edge = QPoint { vertical_view.viewport()->width() / 2, vertical_view.viewport()->height() - 2 };
+    auto bottom_global = vertical_view.viewport()->mapToGlobal(bottom_edge);
+    QMouseEvent final_press(QEvent::MouseButtonPress, QPointF(last_position.value()), QPointF(last_position.value()), QPointF(last_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(vertical_view.viewport(), &final_press);
+    QMouseEvent final_move(QEvent::MouseMove, QPointF(bottom_edge), QPointF(bottom_edge), QPointF(bottom_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(vertical_view.viewport(), &final_move);
+    auto maximum_value = vertical_scrollbar->maximum();
+    wait_for_qt_timers(90);
+    EXPECT_EQ(vertical_scrollbar->value(), maximum_value);
+    QEvent final_ungrab(QEvent::UngrabMouse);
+    QApplication::sendEvent(vertical_view.viewport(), &final_ungrab);
+    EXPECT_EQ(drops, 0u);
 }

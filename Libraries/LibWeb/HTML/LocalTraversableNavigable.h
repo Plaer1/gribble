@@ -54,6 +54,11 @@ public:
     void request_close_preflight(GC::Ref<GC::Function<void(bool)>> callback);
     GC::Ptr<CheckUnloadingCanceledState> active_beforeunload_check(Badge<CheckUnloadingCanceledState>) const { return m_active_beforeunload_check; }
     void set_active_beforeunload_check(Badge<CheckUnloadingCanceledState>, GC::Ptr<CheckUnloadingCanceledState> check) { m_active_beforeunload_check = check; }
+    bool try_set_active_handoff_beforeunload_check(Badge<CheckUnloadingCanceledState>, GC::Ptr<CheckUnloadingCanceledState> check);
+    void clear_active_handoff_beforeunload_check(Badge<CheckUnloadingCanceledState>, CheckUnloadingCanceledState const& check);
+    bool cancel_handoff_beforeunload_check(CrossProcessId operation_id);
+    bool cancel_active_handoff_beforeunload_check();
+    bool has_active_handoff_beforeunload_check() const { return m_active_handoff_beforeunload_check != nullptr; }
     void close_top_level_traversable_from_script();
     void definitely_close_top_level_traversable(PromptToUnload = PromptToUnload::Yes);
     void run_ui_traversable_close_unload_task();
@@ -77,6 +82,7 @@ private:
     bool m_is_created_by_web_content { false };
 
     GC::Ptr<CheckUnloadingCanceledState> m_active_beforeunload_check;
+    GC::Ptr<CheckUnloadingCanceledState> m_active_handoff_beforeunload_check;
 
     // AD-HOC: A forced close may supersede a prompted close while its beforeunload check is still pending.
     bool m_close_steps_have_been_appended { false };

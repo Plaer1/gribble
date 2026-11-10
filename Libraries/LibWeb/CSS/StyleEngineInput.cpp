@@ -326,6 +326,10 @@ static void record_element_arrival_delta(DOM::Element& element, StyleEngine& sty
     // of the document.
     if (auto shadow_root = element.shadow_root(); shadow_root && shadow_root->style_node_id() != no_style_node)
         StyleEngineFFI::style_engine_set_shadow_root(style_engine.host(), element.style_node_id(), shadow_root->style_node_id());
+    // This node may already have an identity (for example, a preserved subtree reconnecting) even
+    // though its initial selector features are still deferred. If a style transaction is in flight,
+    // its inheritance closure must leave the newly-arrived, rowless node for the next transaction.
+    style_engine.note_style_node_arrived_or_retired(element.style_node_id());
     style_engine.record_tree_delta({
         .node = element.style_node_id().value(),
         .old_connected = false,
@@ -1726,6 +1730,10 @@ static void record_element_disconnecting(DOM::Element& element, TreeScopeID tree
     if (!style_engine)
         return;
     auto node = element.style_node_id();
+
+    // Do this before slot reassignment below: relinking an assigned element can flush a deferred
+    // geometry transaction, which may drain and clear the current flown-transaction markers.
+    style_engine->note_style_node_arrived_or_retired(node);
 
     // Removing a slot can leave its slottables with no replacement. Publish their departure while
     // the slot still has an identity; assignment runs after the disconnect walk and cannot name the

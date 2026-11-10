@@ -29,6 +29,8 @@
 
 namespace WebView {
 
+enum class ContentBlockerSnapshotSyncState;
+
 class WorkerProcessManager {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -37,6 +39,7 @@ public:
 
     struct SharedWorkerKey {
         IsPrivate is_private { IsPrivate::No };
+        u64 session_id { 0 };
         Web::StorageAPI::StorageKey storage_key;
         URL::URL url;
         Utf16String name;
@@ -45,6 +48,10 @@ public:
         //         whether its creator had a cross-site ancestor, so owners in different partitions never share one.
         Optional<Utf16String> top_level_site;
         bool has_cross_site_ancestor { false };
+
+        // AD-HOC: Owners presenting different identities never share one, so that a shared worker's navigator and
+        //         requests agree with every owner it has.
+        String identity {};
 
         bool operator==(SharedWorkerKey const&) const = default;
     };
@@ -59,7 +66,9 @@ public:
     void update_navigator_compatibility_mode(Web::NavigatorCompatibilityMode);
     void update_preferred_languages(Vector<String> const&);
     void update_content_blocking_policy(bool include_rule_buffers, u64 policy_revision);
-    void worker_did_set_content_blocking_policy(Web::HTML::WorkerAgentId, u64 request_id, u64 policy_revision, bool accepted);
+    void update_content_blocking_policy(BrowsingSession&, bool include_rule_buffers);
+    ContentBlockerSnapshotSyncState content_blocking_policy_sync_state(BrowsingSession const&) const;
+    void worker_did_set_content_blocking_policy(Web::HTML::WorkerAgentId, u64 request_id, u64 policy_revision, bool accepted, u8 applied_tag_mask);
 
     void close_worker_agent(WebContentClient&, Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken);
     void close_worker_agent(WebWorkerClient&, Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken);
@@ -102,7 +111,7 @@ private:
         Web::HTML::WorkerAgentOwnerToken token { 0 };
     };
 
-    Web::HTML::WorkerAgentId start_worker_agent(Owner, Optional<CanonicalEnvironmentSettingsObject const&> outside_settings, Web::HTML::WorkerAgentStartRequest, IsPrivate);
+    Web::HTML::WorkerAgentId start_worker_agent(Owner, Optional<CanonicalEnvironmentSettingsObject const&> outside_settings, Web::HTML::WorkerAgentStartRequest);
 
     void notify_worker_script_load_failure(Owner const&);
     void notify_worker_exception(Owner const&, Utf16String const& message, Utf16String const& filename, u32 lineno, u32 colno);
@@ -125,8 +134,8 @@ private:
     };
     struct WorkerAgent;
     void remove_agent(Web::HTML::WorkerAgentId, AgentRemovalCause);
-    bool send_content_blocking_policy(WorkerAgent&, bool include_rule_buffers, u64 policy_revision);
-    void handle_content_blocking_policy_result(Web::HTML::WorkerAgentId, u64 request_id, u64 policy_revision, bool accepted);
+    bool send_content_blocking_policy(WorkerAgent&, bool include_rule_buffers);
+    void handle_content_blocking_policy_result(Web::HTML::WorkerAgentId, u64 request_id, u64 policy_revision, bool accepted, u8 applied_tag_mask);
     void start_worker_after_policy_acceptance(WorkerAgent&);
     void connect_pending_shared_workers(WorkerAgent&);
     void cancel_pending_start_after_owner_disconnect(Web::HTML::WorkerAgentId);
@@ -169,7 +178,11 @@ private:
         Vector<PendingSharedConnection> pending_shared_connections;
         u64 pending_policy_request_id { 0 };
         u64 pending_policy_revision { 0 };
+        u8 pending_policy_tag_mask { 0 };
+        u64 applied_policy_revision { 0 };
         RefPtr<Core::Timer> pending_policy_timeout;
+        // The encoded document identity the worker presents, or empty for the native identity.
+        String identity {};
     };
 
     static bool is_same_owner(Owner const&, Owner const& identity);
@@ -199,7 +212,7 @@ template<>
 struct Traits<WebView::WorkerProcessManager::SharedWorkerKey> : public DefaultTraits<WebView::WorkerProcessManager::SharedWorkerKey> {
     static unsigned hash(WebView::WorkerProcessManager::SharedWorkerKey const& key)
     {
-        auto hash = pair_int_hash(pair_int_hash(pair_int_hash(Traits<Web::StorageAPI::StorageKey>::hash(key.storage_key), Traits<URL::URL>::hash(key.url)), key.name.hash()), static_cast<unsigned>(key.is_private));
+        auto hash = pair_int_hash(pair_int_hash(pair_int_hash(pair_int_hash(Traits<Web::StorageAPI::StorageKey>::hash(key.storage_key), Traits<URL::URL>::hash(key.url)), key.name.hash()), static_cast<unsigned>(key.is_private)), Traits<u64>::hash(key.session_id));
         if (key.top_level_site.has_value())
             hash = pair_int_hash(hash, key.top_level_site->hash());
         return pair_int_hash(hash, static_cast<unsigned>(key.has_cross_site_ancestor));

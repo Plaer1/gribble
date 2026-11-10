@@ -468,6 +468,11 @@ ErrorOr<void> Database::transaction(Function<ErrorOr<void>()> callback)
 
 ErrorOr<MigrationOutcome> Database::migrate(StringView store_name, ReadonlySpan<Migration> migrations, MigrationMode mode)
 {
+    return migrate(store_name, migrations, mode, {});
+}
+
+ErrorOr<MigrationOutcome> Database::migrate(StringView store_name, ReadonlySpan<Migration> migrations, MigrationMode mode, Function<ErrorOr<void>(Database&)> pre_migration_check)
+{
     VERIFY(!migrations.is_empty());
     VERIFY(migrations.first().version >= 1);
     for (size_t i = 1; i < migrations.size(); ++i)
@@ -480,14 +485,12 @@ ErrorOr<MigrationOutcome> Database::migrate(StringView store_name, ReadonlySpan<
     if (auto recorded = TRY(schema_version(store_name)); recorded.has_value()) {
         if (*recorded > latest_version)
             return MigrationOutcome::DatabaseTooNew;
-        if (*recorded == latest_version)
+        if (*recorded == latest_version && !pre_migration_check)
             return MigrationOutcome::Success;
     }
 
     Transaction transaction { *this };
     TRY(transaction.begin());
-
-    TRY(execute_raw("CREATE TABLE IF NOT EXISTS SchemaVersions (store TEXT PRIMARY KEY, version INTEGER NOT NULL);"));
 
     // Re-read under the write lock; a concurrent process may have migrated since the fast path.
     auto recorded = TRY(schema_version(store_name));
@@ -496,6 +499,8 @@ ErrorOr<MigrationOutcome> Database::migrate(StringView store_name, ReadonlySpan<
             return MigrationOutcome::DatabaseTooNew;
 
         if (*recorded == latest_version) {
+            if (pre_migration_check)
+                TRY(pre_migration_check(*this));
             if (mode == MigrationMode::CheckOnly)
                 return MigrationOutcome::Success;
 
@@ -503,6 +508,13 @@ ErrorOr<MigrationOutcome> Database::migrate(StringView store_name, ReadonlySpan<
             return MigrationOutcome::Success;
         }
     }
+
+    // This callback must run before even creating the schema-version table, so
+    // callers can reject an unsafe migration without any schema writes.
+    if (pre_migration_check)
+        TRY(pre_migration_check(*this));
+
+    TRY(execute_raw("CREATE TABLE IF NOT EXISTS SchemaVersions (store TEXT PRIMARY KEY, version INTEGER NOT NULL);"));
 
     auto current_version = recorded.value_or(0);
 

@@ -33,6 +33,7 @@
 #include <LibWeb/HTML/WorkerAgentParent.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkletGlobalScope.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/MixedContent/AbstractOperations.h>
 #include <LibWeb/Page/Page.h>
@@ -82,6 +83,7 @@ EnvironmentSettingsObject::EnvironmentSettingsObject(NonnullOwnPtr<JS::Execution
 
 void EnvironmentSettingsObject::finalize()
 {
+    Identity::forget_environment_identity(*this);
     responsible_event_loop().unregister_environment_settings_object({}, *this);
     Base::finalize();
 }
@@ -733,6 +735,7 @@ SerializedEnvironmentSettingsObject EnvironmentSettingsObject::serialize()
                     .url = window->associated_document().url(),
                     .relevant_settings_object_is_secure_context = relevant_settings_object_is_secure_context,
                     .relevant_settings_object_policy_container = move(relevant_settings_object_policy_container),
+                    .ch_ua_high_entropy_values_allowed = window->associated_document().is_allowed_to_use_feature(DOM::PolicyControlledFeature::ChUaHighEntropyValues),
                 },
                 .navigable_is_top_level = navigable && navigable->is_top_level_traversable(),
             };
@@ -744,6 +747,7 @@ SerializedEnvironmentSettingsObject EnvironmentSettingsObject::serialize()
         return SerializedWorkerGlobalScope {
             .relevant_settings_object_is_secure_context = relevant_settings_object_is_secure_context,
             .relevant_settings_object_policy_container = move(relevant_settings_object_policy_container),
+            .ch_ua_high_entropy_values_allowed = worker_global_scope->ch_ua_high_entropy_values_allowed(),
             .is_supported_animation_frame_provider = supported_animation_frame_provider,
         };
     }();

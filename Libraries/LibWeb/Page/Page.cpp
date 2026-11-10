@@ -22,6 +22,7 @@
 #include <LibWeb/Editing/SpellingMarkers.h>
 #include <LibWeb/Editing/WritingSuggestionController.h>
 #include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/CheckUnloadingCanceledState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Focus.h>
@@ -139,6 +140,7 @@ void Page::visit_edges(JS::Cell::Visitor& visitor)
     if (m_context_menu_request.has_value())
         visitor.visit(m_context_menu_request->target);
     visitor.visit(m_top_level_traversable);
+    visitor.visit(m_active_handoff_beforeunload_check);
     visitor.visit(m_navigables_being_destroyed);
     visitor.visit(m_history_executor);
     visitor.visit(m_picture_in_picture_controller);
@@ -1139,12 +1141,67 @@ bool Page::did_request_before_unload(String const& source, HTML::EventLoop& even
     return spin_event_loop_until_dialog_closed(*m_client, m_pending_before_unload_response, &event_loop);
 }
 
+bool Page::did_request_handoff_before_unload(HTML::CrossProcessId operation_id, String const& source, HTML::EventLoop& event_loop)
+{
+    if (operation_id.namespace_id == 0 || operation_id.local_id == 0 || m_pending_dialog != PendingDialog::None)
+        return false;
+
+    m_pending_dialog = PendingDialog::BeforeUnload;
+    m_pending_handoff_before_unload_operation_id = operation_id;
+    m_client->page_did_request_handoff_before_unload(operation_id, source);
+
+    auto accepted = spin_event_loop_until_dialog_closed(*m_client, m_pending_before_unload_response, &event_loop);
+    if (m_pending_handoff_before_unload_operation_id == operation_id)
+        m_pending_handoff_before_unload_operation_id.clear();
+    return accepted;
+}
+
+void Page::request_cancel_handoff_beforeunload(HTML::CrossProcessId operation_id)
+{
+    if (m_pending_dialog != PendingDialog::BeforeUnload || m_pending_handoff_before_unload_operation_id != operation_id)
+        return;
+    m_client->page_did_request_cancel_handoff_beforeunload(operation_id);
+}
+
 void Page::before_unload_closed(bool accepted)
 {
-    if (m_pending_dialog == PendingDialog::BeforeUnload) {
+    if (m_pending_dialog == PendingDialog::BeforeUnload && !m_pending_handoff_before_unload_operation_id.has_value()) {
         m_pending_before_unload_response = accepted;
         on_pending_dialog_closed();
     }
+}
+
+void Page::handoff_before_unload_closed(HTML::CrossProcessId operation_id, bool accepted)
+{
+    if (m_pending_dialog != PendingDialog::BeforeUnload || m_pending_handoff_before_unload_operation_id != operation_id)
+        return;
+
+    m_pending_handoff_before_unload_operation_id.clear();
+    m_pending_before_unload_response = accepted;
+    on_pending_dialog_closed();
+}
+
+bool Page::try_set_active_handoff_beforeunload_check(GC::Ptr<HTML::CheckUnloadingCanceledState> check)
+{
+    if (!check || m_active_handoff_beforeunload_check)
+        return false;
+    m_active_handoff_beforeunload_check = check;
+    return true;
+}
+
+void Page::clear_active_handoff_beforeunload_check(HTML::CheckUnloadingCanceledState const& check)
+{
+    if (m_active_handoff_beforeunload_check.ptr() == &check)
+        m_active_handoff_beforeunload_check = nullptr;
+}
+
+bool Page::cancel_active_handoff_beforeunload_check(HTML::CrossProcessId operation_id, bool request_ui_cancel)
+{
+    auto check = m_active_handoff_beforeunload_check;
+    if (!check || check->handoff_operation_id() != operation_id)
+        return false;
+    check->cancel_handoff_beforeunload_check(operation_id, request_ui_cancel);
+    return true;
 }
 
 bool Page::did_request_confirm(Utf16String const& message)

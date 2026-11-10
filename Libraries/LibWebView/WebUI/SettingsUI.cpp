@@ -6,6 +6,7 @@
 
 #include <AK/JsonArray.h>
 #include <AK/Platform.h>
+#include <AK/StringBuilder.h>
 #include <AK/Utf16String.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/GeolocationProvider.h>
@@ -80,6 +81,9 @@ void SettingsUI::register_interfaces()
     });
     register_interface("setContentBlockerEnabled"sv, [this](auto const& data) {
         set_content_blocker_enabled(data);
+    });
+    register_interface("setContentBlockerSocialEmbedTag"sv, [this](auto const& data) {
+        set_content_blocker_social_embed_tag(data);
     });
     register_interface("setContentBlockerEnabledForSite"sv, [this](auto const& data) {
         set_content_blocker_enabled_for_site(data);
@@ -192,6 +196,15 @@ void SettingsUI::register_interfaces()
     register_interface("loadContentBlockingLog"sv, [this](auto const& data) {
         load_content_blocking_log(data);
     });
+    register_interface("previewDynamicRuleFromContentBlockingLog"sv, [this](auto const& data) {
+        preview_dynamic_rule_from_content_blocking_log(data);
+    });
+    register_interface("createDynamicRuleFromContentBlockingLog"sv, [this](auto const& data) {
+        create_dynamic_rule_from_content_blocking_log(data);
+    });
+    register_interface("revertTemporaryDynamicRule"sv, [this](auto const& data) {
+        revert_temporary_dynamic_rule(data);
+    });
     register_interface("setContentBlockingLogEnabled"sv, [this](auto const& data) {
         set_content_blocking_log_enabled(data);
     });
@@ -260,13 +273,31 @@ JsonObject SettingsUI::serialize_settings() const
         object.set("lastUpdatedAt"sv, updated.has_value() ? JsonValue(updated->milliseconds_since_epoch()) : JsonValue {});
         auto update_error = Application::the().content_blocker_list_update_error(list.identifier);
         object.set("lastUpdateError"sv, update_error.has_value() ? JsonValue(update_error.value()) : JsonValue {});
+        auto compatibility_warning = Application::the().content_blocker_list_compatibility_warning(list.identifier);
+        object.set("compatibilityWarning"sv, compatibility_warning.has_value() ? JsonValue(compatibility_warning.value()) : JsonValue {});
         lists.must_append(move(object));
     }
     settings.as_object().set("contentBlockerLists"sv, move(lists));
     settings.as_object().set("contentBlockerListUpdateInProgress"sv, Application::the().content_blocker_list_update_in_progress());
     if (auto page = client().page(page_id())) {
-        if (auto content_blockers = settings.as_object().get_object("contentBlockers"sv); content_blockers.has_value())
+        if (auto content_blockers = settings.as_object().get_object("contentBlockers"sv); content_blockers.has_value()) {
             content_blockers->set("requestLogEnabled"sv, page->view().session().content_blocking_log().enabled());
+            auto procedural_status = Application::the().content_blocker_procedural_cosmetic_status(page->view().session());
+            switch (procedural_status) {
+            case ContentBlockerProceduralCosmeticStatus::Unknown:
+                content_blockers->set("proceduralCosmeticsStatus"sv, "unknown"sv);
+                break;
+            case ContentBlockerProceduralCosmeticStatus::Updating:
+                content_blockers->set("proceduralCosmeticsStatus"sv, "updating"sv);
+                break;
+            case ContentBlockerProceduralCosmeticStatus::Available:
+                content_blockers->set("proceduralCosmeticsStatus"sv, "available"sv);
+                break;
+            case ContentBlockerProceduralCosmeticStatus::Unavailable:
+                content_blockers->set("proceduralCosmeticsStatus"sv, "unavailable"sv);
+                break;
+            }
+        }
     }
 
     return move(settings.as_object());
@@ -679,8 +710,10 @@ void SettingsUI::clear_browsing_data(JsonValue const& options)
             if (auto self = weak_this.strong_ref())
                 self->async_send_message("clearedBrowsingData"sv, {});
         })
-        .when_rejected([](Error const& error) {
+        .when_rejected([weak_this = make_weak_ptr<SettingsUI>()](Error const& error) {
             dbgln("Failed to clear browser data: {}", error);
+            if (auto self = weak_this.strong_ref())
+                self->async_send_message("clearBrowsingDataFailed"sv, {});
         });
 }
 
@@ -727,6 +760,36 @@ void SettingsUI::set_content_blocker_enabled(JsonValue const& enabled)
                 Application::the().download_content_blocker_list_if_needed({}, list.identifier);
         }
     }
+}
+
+void SettingsUI::set_content_blocker_social_embed_tag(JsonValue const& value)
+{
+    auto send_result = [&](bool accepted, String message) {
+        JsonObject result;
+        result.set("accepted"sv, accepted);
+        result.set("message"sv, move(message));
+        async_send_message("contentBlockerSocialEmbedTagResult"sv, move(result));
+    };
+
+    if (!value.is_object()) {
+        send_result(false, "Invalid social embed filter setting."_string);
+        return;
+    }
+    auto tag_name = value.as_object().get_string("tag"sv);
+    auto enabled = value.as_object().get_bool("enabled"sv);
+    if (!tag_name.has_value() || !enabled.has_value()) {
+        send_result(false, "Invalid social embed filter setting."_string);
+        return;
+    }
+    auto tag = parse_content_blocker_social_embed_tag(*tag_name);
+    if (!tag.has_value()) {
+        send_result(false, "This filter-list tag is not approved for activation."_string);
+        return;
+    }
+
+    Application::settings().set_content_blocker_social_embed_tag_enabled(*tag, *enabled);
+    broadcast_settings_change();
+    send_result(true, "Applied to regular and private windows. Existing worker requests may continue under the previous rules until the worker accepts the update."_string);
 }
 
 void SettingsUI::set_content_blocker_enabled_for_site(JsonValue const& value)
@@ -799,10 +862,22 @@ void SettingsUI::import_local_content_blocker_list(JsonValue const& value)
     if (!name.has_value() || name->is_empty() || !contents.has_value())
         return;
 
-    if (auto result = Application::the().import_local_content_blocker_list(*name, *contents); result.is_error())
-        report_content_blocker_result("import"_string, MUST(String::formatted("Unable to import list: {}", result.error())));
-    else
-        report_content_blocker_result("import"_string, MUST(String::formatted("{} imported.", *name)));
+    auto weak_this = make_weak_ptr<SettingsUI>();
+    Application::the().import_local_content_blocker_list(*name, *contents, [weak_this, name = *name](Optional<String> identifier, Optional<String> error) mutable {
+        auto* settings_ui = weak_this.ptr();
+        if (!settings_ui)
+            return;
+        if (error.has_value()) {
+            settings_ui->report_content_blocker_result("import"_string, MUST(String::formatted("Unable to import list: {}", *error)));
+            return;
+        }
+        VERIFY(identifier.has_value());
+        auto warning = Application::the().content_blocker_list_compatibility_warning(*identifier);
+        auto message = warning.has_value()
+            ? MUST(String::formatted("{} imported. Compatibility: {}.", name, warning.value()))
+            : MUST(String::formatted("{} imported.", name));
+        settings_ui->report_content_blocker_result("import"_string, move(message));
+    });
 }
 
 void SettingsUI::set_custom_content_blocker_filters(JsonValue const& value)
@@ -848,7 +923,7 @@ void SettingsUI::set_dynamic_content_blocking_rules(JsonValue const& value)
         return;
     }
 
-    auto update = Application::settings().set_dynamic_content_blocking_rules(submitted_rules);
+    auto update = Application::the().set_dynamic_content_blocking_rules(submitted_rules);
     send_result(!update.is_error(), update.is_error() ? "Could not save dynamic rules."_string : "Dynamic rules saved."_string);
 }
 
@@ -862,12 +937,15 @@ static Optional<BrowsingSession&> settings_ui_session(WebContentClient& client, 
 
 static void broadcast_log_capture_state(BrowsingSession& session)
 {
+    // Rule attribution requires adblock-rust's opt-in debug map. Rebuild only the
+    // WebContent engines that need it, before enabling per-page log capture.
+    Application::the().refresh_content_blocker_debug_attribution(session);
     auto enabled = Application::the().content_blocking_enabled();
     auto disabled_sites = Application::settings().content_blocker_disabled_sites().values();
     WebContentClient::for_each_client([&](WebContentClient& client) {
         client.for_each_page([&](WebContentPage& page) {
             if (&page.view().session() == &session)
-                client.async_set_content_blocking_policy(page.id(), enabled, disabled_sites, session.content_blocking_log().enabled(), session.content_blocking_log_capture_epoch());
+                client.async_set_content_blocking_policy(page.id(), enabled, disabled_sites, session.content_blocking_log().enabled(), session.content_blocking_log_capture_epoch(), session.content_blocking_statistics_epoch());
             return IterationDecision::Continue;
         });
         return IterationDecision::Continue;
@@ -916,6 +994,61 @@ static StringView content_blocking_log_request_type_name(ContentBlockingLogReque
     VERIFY_NOT_REACHED();
 }
 
+static Optional<String> content_blocking_log_rule_host(StringView serialized_url)
+{
+    auto parsed = URL::Parser::basic_parse(serialized_url);
+    if (!parsed.has_value() || !parsed->scheme().is_one_of("http"sv, "https"sv, "ws"sv, "wss"sv) || parsed->serialized_host().is_empty())
+        return {};
+    auto host = String::from_utf8(parsed->serialized_host().bytes());
+    if (host.is_error())
+        return {};
+    return host.release_value();
+}
+
+static Optional<Web::DynamicBlockingAction> parse_dynamic_blocking_action(StringView action)
+{
+    if (action == "block"sv)
+        return Web::DynamicBlockingAction::Block;
+    if (action == "allow"sv)
+        return Web::DynamicBlockingAction::Allow;
+    if (action == "noop"sv)
+        return Web::DynamicBlockingAction::Noop;
+    return {};
+}
+
+static StringView dynamic_blocking_action_name(Web::DynamicBlockingAction action)
+{
+    switch (action) {
+    case Web::DynamicBlockingAction::Block:
+        return "block"sv;
+    case Web::DynamicBlockingAction::Allow:
+        return "allow"sv;
+    case Web::DynamicBlockingAction::Noop:
+        return "noop"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static Optional<ContentBlockingLogEntry> resolve_content_blocking_log_rule_entry(BrowsingSession& session, StringView handle)
+{
+    return session.content_blocking_log_entry_for_action_handle(handle);
+}
+
+static JsonArray temporary_dynamic_rule_json(BrowsingSession const& session)
+{
+    JsonArray rules;
+    for (auto const& temporary : session.temporary_dynamic_blocking_rules()) {
+        JsonObject rule;
+        rule.set("handle"sv, temporary.handle);
+        rule.set("sourceHost"sv, temporary.rule.source_host);
+        rule.set("destinationHost"sv, temporary.rule.destination_host);
+        rule.set("type"sv, temporary.rule.type);
+        rule.set("action"sv, dynamic_blocking_action_name(temporary.rule.action));
+        rules.must_append(move(rule));
+    }
+    return rules;
+}
+
 void SettingsUI::load_content_blocking_log(JsonValue const& value)
 {
     if (!value.is_object())
@@ -953,6 +1086,7 @@ void SettingsUI::load_content_blocking_log(JsonValue const& value)
         if (entry.tab_id.has_value())
             item.set("tabId"sv, *entry.tab_id);
         item.set("generation"sv, entry.generation);
+        item.set("actionHandle"sv, MUST(session->content_blocking_log_action_handle(entry.sequence)));
         item.set("destination"sv, entry.destination_url);
         if (entry.source_url.has_value())
             item.set("source"sv, *entry.source_url);
@@ -965,11 +1099,276 @@ void SettingsUI::load_content_blocking_log(JsonValue const& value)
     result.set("nextCursor"sv, page.value().next_cursor.has_value() ? JsonValue(*page.value().next_cursor) : JsonValue {});
     result.set("hasMore"sv, page.value().has_more);
     result.set("hasGap"sv, page.value().has_gap);
-    result.set("enabled"sv, session->content_blocking_log().enabled());
+    auto logging_enabled = session->content_blocking_log().enabled();
+    result.set("enabled"sv, logging_enabled);
+    result.set("canCreateDynamicRule"sv, true);
+    result.set("canCreatePermanentDynamicRule"sv, session->is_private() == IsPrivate::No);
+    result.set("temporaryDynamicRules"sv, temporary_dynamic_rule_json(session.value()));
+    if (logging_enabled) {
+        switch (Application::the().content_blocker_snapshot_sync_state(session.value())) {
+        case ContentBlockerSnapshotSyncState::Current:
+            result.set("policySyncState"sv, "current"sv);
+            break;
+        case ContentBlockerSnapshotSyncState::Updating:
+            result.set("policySyncState"sv, "updating"sv);
+            break;
+        case ContentBlockerSnapshotSyncState::Degraded:
+            result.set("policySyncState"sv, "degraded"sv);
+            break;
+        }
+    }
     result.set("dropped"sv, session->content_blocking_log().totals().dropped);
     result.set("entryCount"sv, static_cast<u64>(session->content_blocking_log().entry_count()));
     result.set("retainedTextBytes"sv, static_cast<u64>(session->content_blocking_log().retained_text_bytes()));
     async_send_message("contentBlockingLogPage"sv, move(result));
+}
+
+void SettingsUI::preview_dynamic_rule_from_content_blocking_log(JsonValue const& value)
+{
+    if (!value.is_object())
+        return;
+    auto request_id = value.as_object().get_u64("requestId"sv);
+    auto handle = value.as_object().get_string("entryHandle"sv);
+    if (!request_id.has_value() || *request_id == 0 || !handle.has_value() || handle->bytes().size() > 100)
+        return;
+
+    JsonObject result;
+    result.set("requestId"sv, *request_id);
+    auto send_failure = [&](String message) {
+        result.set("success"sv, false);
+        result.set("message"sv, move(message));
+        async_send_message("dynamicRuleFromLogPreview"sv, move(result));
+    };
+
+    auto session = settings_ui_session(client(), page_id());
+    if (!session.has_value()) {
+        send_failure("This settings page has no active browsing session."_string);
+        return;
+    }
+    auto entry = resolve_content_blocking_log_rule_entry(session.value(), handle->bytes_as_string_view());
+    if (!entry.has_value()) {
+        send_failure("This request log entry is stale, cleared, evicted, or belongs to another session. Refresh the log and try again."_string);
+        return;
+    }
+    if (!entry->source_url.has_value()) {
+        send_failure("This log entry has no usable source host."_string);
+        return;
+    }
+    auto source_host = content_blocking_log_rule_host(entry->source_url->bytes_as_string_view());
+    auto destination_host = content_blocking_log_rule_host(entry->destination_url.bytes_as_string_view());
+    if (!source_host.has_value() || !destination_host.has_value()) {
+        send_failure("This log entry does not contain supported HTTP(S) or WebSocket hosts."_string);
+        return;
+    }
+
+    result.set("success"sv, true);
+    result.set("sourceHost"sv, source_host.release_value());
+    result.set("destinationHost"sv, destination_host.release_value());
+    result.set("message"sv, "Review the host-pair scope before applying this rule."sv);
+    async_send_message("dynamicRuleFromLogPreview"sv, move(result));
+}
+
+void SettingsUI::create_dynamic_rule_from_content_blocking_log(JsonValue const& value)
+{
+    if (!value.is_object())
+        return;
+    auto request_id = value.as_object().get_u64("requestId"sv);
+    auto handle = value.as_object().get_string("entryHandle"sv);
+    auto action_text = value.as_object().get_string("action"sv);
+    auto lifetime = value.as_object().get_string("lifetime"sv).value_or("permanent"_string);
+    if (!request_id.has_value() || *request_id == 0 || !handle.has_value() || handle->bytes().size() > 100 || !action_text.has_value())
+        return;
+
+    JsonObject result;
+    result.set("requestId"sv, *request_id);
+    auto send_failure = [&](String message) {
+        result.set("success"sv, false);
+        result.set("message"sv, move(message));
+        async_send_message("dynamicRuleFromLogResult"sv, move(result));
+    };
+
+    auto action = parse_dynamic_blocking_action(action_text->bytes_as_string_view());
+    if (!action.has_value()) {
+        send_failure("Choose Block, Allow, or Noop for this rule."_string);
+        return;
+    }
+
+    auto session = settings_ui_session(client(), page_id());
+    if (!session.has_value()) {
+        send_failure("This settings page has no active browsing session."_string);
+        return;
+    }
+    if (lifetime != "temporary"sv && lifetime != "permanent"sv) {
+        send_failure("Choose a temporary session rule or a permanent profile rule."_string);
+        return;
+    }
+    if (lifetime == "permanent"sv && session->is_private() == IsPrivate::Yes) {
+        send_failure("Private sessions can create temporary rules only; permanent rules require a normal browsing session."_string);
+        return;
+    }
+
+    auto entry = resolve_content_blocking_log_rule_entry(session.value(), handle->bytes_as_string_view());
+    if (!entry.has_value()) {
+        send_failure("This request log entry is stale, cleared, evicted, or belongs to another session. Refresh the log and try again."_string);
+        return;
+    }
+    if (!entry->source_url.has_value()) {
+        send_failure("This log entry has no usable source host."_string);
+        return;
+    }
+    auto source_host = content_blocking_log_rule_host(entry->source_url->bytes_as_string_view());
+    auto destination_host = content_blocking_log_rule_host(entry->destination_url.bytes_as_string_view());
+    if (!source_host.has_value() || !destination_host.has_value()) {
+        send_failure("This log entry does not contain supported HTTP(S) or WebSocket hosts."_string);
+        return;
+    }
+
+    if (lifetime == "temporary"sv) {
+        auto prepared = session->prepare_temporary_dynamic_blocking_rule(source_host->bytes_as_string_view(), destination_host->bytes_as_string_view(), "*"sv, action.value(), Application::settings().dynamic_content_blocking_rules());
+        if (prepared.is_error()) {
+            send_failure(MUST(String::formatted("Unable to prepare a session rule: {}", prepared.error())));
+            return;
+        }
+        auto action_handle = prepared.value().action_handle;
+        bool replaced_temporary_cell = prepared.value().replaced_temporary_cell;
+        bool overrode_permanent_cell = prepared.value().overrides_permanent_cell;
+        auto apply = Application::the().apply_temporary_dynamic_blocking_rule_change(session.value(), prepared.release_value());
+        if (apply.is_error()) {
+            send_failure(MUST(String::formatted("Unable to apply a session rule: {}", apply.error())));
+            return;
+        }
+        result.set("success"sv, true);
+        result.set("lifetime"sv, "temporary"sv);
+        result.set("temporaryHandle"sv, action_handle);
+        result.set("temporaryRules"sv, temporary_dynamic_rule_json(session.value()));
+        result.set("replacedExistingCell"sv, replaced_temporary_cell);
+        result.set("overrodePermanentCell"sv, overrode_permanent_cell);
+        switch (Application::the().content_blocker_snapshot_sync_state(session.value())) {
+        case ContentBlockerSnapshotSyncState::Current:
+            result.set("policySyncState"sv, "current"sv);
+            break;
+        case ContentBlockerSnapshotSyncState::Updating:
+            result.set("policySyncState"sv, "updating"sv);
+            break;
+        case ContentBlockerSnapshotSyncState::Degraded:
+            result.set("policySyncState"sv, "degraded"sv);
+            break;
+        }
+        result.set("message"sv, replaced_temporary_cell ? "Updated this session's temporary host-pair rule."sv : "Applied a temporary host-pair rule to this browsing session."sv);
+        async_send_message("dynamicRuleFromLogResult"sv, move(result));
+        return;
+    }
+
+    auto& settings = Application::settings();
+    Web::DynamicContentBlockingRules rules;
+    auto imported = rules.replace_rules(settings.dynamic_content_blocking_rules());
+    if (imported.is_error() || !imported.value().diagnostics.is_empty()) {
+        send_failure("Saved dynamic rules could not be parsed; no rule was changed."_string);
+        return;
+    }
+    auto previous_rule_count = rules.rule_count();
+    if (auto set = rules.set_rule(source_host->bytes_as_string_view(), destination_host->bytes_as_string_view(), "*"sv, action.value()); set.is_error()) {
+        send_failure("The selected host pair cannot be represented as a dynamic rule."_string);
+        return;
+    }
+    bool replaced_existing_cell = rules.rule_count() == previous_rule_count;
+
+    auto rule_line = String::formatted("{} {} * {}\n", source_host.value(), destination_host.value(), dynamic_blocking_action_name(action.value()));
+    if (rule_line.is_error()) {
+        send_failure("Unable to format the dynamic rule."_string);
+        return;
+    }
+    auto current_rules = settings.dynamic_content_blocking_rules();
+    auto needs_separator = !current_rules.is_empty() && !current_rules.ends_with('\n');
+    auto extra_bytes = rule_line.value().bytes().size() + (needs_separator ? 1 : 0);
+    if (extra_bytes > Web::DynamicContentBlockingRules::maximum_import_bytes
+        || current_rules.bytes().size() > Web::DynamicContentBlockingRules::maximum_import_bytes - extra_bytes) {
+        send_failure("Dynamic rules reached the 1 MiB size limit; no rule was changed."_string);
+        return;
+    }
+    StringBuilder builder;
+    if (builder.try_append(current_rules.bytes()).is_error()
+        || (needs_separator && builder.try_append('\n').is_error())
+        || builder.try_append(rule_line.value().bytes()).is_error()) {
+        send_failure("Unable to build the dynamic rule update."_string);
+        return;
+    }
+    auto updated_rules = builder.to_string();
+    if (updated_rules.is_error()) {
+        send_failure("Unable to build the dynamic rule update."_string);
+        return;
+    }
+    auto update = Application::the().set_dynamic_content_blocking_rules(updated_rules.release_value());
+    if (update.is_error()) {
+        send_failure("Unable to persist the profile dynamic rules; no rule was saved."_string);
+        return;
+    }
+
+    auto saved_rules = settings.dynamic_content_blocking_rules();
+    result.set("success"sv, true);
+    result.set("rules"sv, saved_rules);
+    result.set("replacedExistingCell"sv, replaced_existing_cell);
+    switch (Application::the().content_blocker_snapshot_sync_state(session.value())) {
+    case ContentBlockerSnapshotSyncState::Current:
+        result.set("policySyncState"sv, "current"sv);
+        break;
+    case ContentBlockerSnapshotSyncState::Updating:
+        result.set("policySyncState"sv, "updating"sv);
+        break;
+    case ContentBlockerSnapshotSyncState::Degraded:
+        result.set("policySyncState"sv, "degraded"sv);
+        break;
+    }
+    result.set("message"sv, replaced_existing_cell ? "Saved; an existing host-pair rule was updated."sv : "Saved a new host-pair rule to the profile."sv);
+    async_send_message("dynamicRuleFromLogResult"sv, move(result));
+}
+
+void SettingsUI::revert_temporary_dynamic_rule(JsonValue const& value)
+{
+    if (!value.is_object())
+        return;
+    auto request_id = value.as_object().get_u64("requestId"sv);
+    auto handle = value.as_object().get_string("temporaryHandle"sv);
+    if (!request_id.has_value() || *request_id == 0 || !handle.has_value() || handle->bytes().size() > 128)
+        return;
+
+    JsonObject result;
+    result.set("requestId"sv, *request_id);
+    auto session = settings_ui_session(client(), page_id());
+    auto send_failure = [&](String message) {
+        result.set("success"sv, false);
+        result.set("message"sv, move(message));
+        async_send_message("temporaryDynamicRuleResult"sv, move(result));
+    };
+    if (!session.has_value()) {
+        send_failure("Settings page session is unavailable."_string);
+        return;
+    }
+    auto prepared = session->prepare_revert_temporary_dynamic_blocking_rule(handle->bytes_as_string_view(), Application::settings().dynamic_content_blocking_rules());
+    if (prepared.is_error()) {
+        send_failure(MUST(String::formatted("Unable to prepare the revert: {}", prepared.error())));
+        return;
+    }
+    auto apply = Application::the().apply_temporary_dynamic_blocking_rule_change(session.value(), prepared.release_value());
+    if (apply.is_error()) {
+        send_failure(MUST(String::formatted("Unable to revert the temporary rule: {}", apply.error())));
+        return;
+    }
+    result.set("success"sv, true);
+    result.set("temporaryRules"sv, temporary_dynamic_rule_json(session.value()));
+    switch (Application::the().content_blocker_snapshot_sync_state(session.value())) {
+    case ContentBlockerSnapshotSyncState::Current:
+        result.set("policySyncState"sv, "current"sv);
+        break;
+    case ContentBlockerSnapshotSyncState::Updating:
+        result.set("policySyncState"sv, "updating"sv);
+        break;
+    case ContentBlockerSnapshotSyncState::Degraded:
+        result.set("policySyncState"sv, "degraded"sv);
+        break;
+    }
+    result.set("message"sv, "Temporary rule reverted; the current permanent rule is active again."sv);
+    async_send_message("temporaryDynamicRuleResult"sv, move(result));
 }
 
 void SettingsUI::set_content_blocking_log_enabled(JsonValue const& value)

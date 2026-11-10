@@ -50,6 +50,11 @@ class WEBVIEW_API CanonicalNavigable
 public:
     AK_ALLOC_WITH_KMALLOC;
 
+    enum class NativeURLNavigation : u8 {
+        No,
+        Yes,
+    };
+
     // The active document's load, tracked from the document's activation until WebContent reports that
     // the load finished, failed, or was canceled. Kept apart from the ongoing navigation because the two
     // overlap: a newer navigation can be admitted, and a traversal can run, while the active document's
@@ -119,7 +124,7 @@ public:
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     void navigate(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     Web::HTML::PreparedNavigationDescriptor prepare_navigation(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
-    void begin_navigation(Web::HTML::PreparedNavigationDescriptor);
+    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, NativeURLNavigation = NativeURLNavigation::No);
 
     CanonicalBrowsingContext::BrowsingContextAndDocument obtain_a_browsing_context_to_use_for_a_navigation_response(NavigationLoader::ResponseDocument const&);
     NonnullRefPtr<CanonicalDocument> create_and_initialize_a_document(NavigationLoader::ResponseDocument const&);
@@ -206,11 +211,21 @@ public:
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-current-history-entry
     RefPtr<CanonicalSessionHistoryEntry> const& current_session_history_entry() const { return m_current_session_history_entry; }
-    void set_current_session_history_entry(RefPtr<CanonicalSessionHistoryEntry> entry) { m_current_session_history_entry = move(entry); }
+    void set_current_session_history_entry(RefPtr<CanonicalSessionHistoryEntry> entry)
+    {
+        if (m_current_session_history_entry != entry)
+            note_handoff_mutation_if_attached();
+        m_current_session_history_entry = move(entry);
+    }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-active-history-entry
     RefPtr<CanonicalSessionHistoryEntry> const& active_session_history_entry() const { return m_active_session_history_entry; }
-    void set_active_session_history_entry(RefPtr<CanonicalSessionHistoryEntry> entry) { m_active_session_history_entry = move(entry); }
+    void set_active_session_history_entry(RefPtr<CanonicalSessionHistoryEntry> entry)
+    {
+        if (m_active_session_history_entry != entry)
+            note_handoff_mutation_if_attached();
+        m_active_session_history_entry = move(entry);
+    }
 
     bool current_session_history_entry_is(CanonicalSessionHistoryEntry const&) const;
     bool active_document_is(CanonicalSessionHistoryEntry const&) const;
@@ -255,6 +270,7 @@ public:
 
 private:
     void send_completely_finished_loading_to_container() const;
+    void note_handoff_mutation_if_attached();
 
     Web::HTML::CrossProcessId m_id;
     CanonicalNavigable* m_parent { nullptr };

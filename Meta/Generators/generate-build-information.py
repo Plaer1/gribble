@@ -18,6 +18,7 @@ HELPERS = (
     "ImageDecoder",
     "MediaServer",
     "RequestServer",
+    "UserCSSCompiler",
     "VideoDecoderServer",
     "WebContent",
     "WebWorker",

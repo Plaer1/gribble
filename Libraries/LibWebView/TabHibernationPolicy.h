@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Optional.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/SessionHistory.h>
 #include <LibWebView/TabModel.h>
@@ -31,10 +32,21 @@ public:
         PostResource,
         UnsupportedURL,
         HistoryLimits,
+        Pinned,
+        DevTools,
+        Dialog,
+        Loading,
+        Unrecoverable,
+        CaptureUnavailable,
     };
+
+    static StringView reason_description(Reason);
 
     struct Input {
         TabLifecycle lifecycle { TabLifecycle::Dormant };
+        u64 host_generation { 0 };
+        Optional<u64> activity_generation {};
+        Optional<u64> capture_generation {};
         bool active { false };
         bool audible { false };
         bool capturing { false };
@@ -47,7 +59,18 @@ public:
         bool keep_awake_site { false };
         bool transition_pending { false };
         bool activity_signals_complete { false };
+        bool history_state_captured { false };
+        bool form_state_captured { false };
+        bool scroll_state_captured { false };
+        bool session_storage_preserved { false };
         bool manual_request { false };
+        // Automatic requests also protect pinned pages; a manual request names its target explicitly.
+        bool pinned { false };
+        bool devtools { false };
+        bool dialog { false };
+        bool loading { false };
+        // A page whose history the session store cannot hold would lose its state on wake.
+        bool unrecoverable { false };
         SessionHistorySnapshot const* snapshot { nullptr };
     };
 
@@ -55,6 +78,11 @@ public:
         Reason reason { Reason::IncompleteSignals };
         bool eligible() const { return reason == Reason::Eligible; }
     };
+
+    // Checks whether a request may attempt capture. This validates hard protections and
+    // the currently browser-owned history, but it is not a disposal authorization.
+    // The final evaluate() still requires fresh generation-matched capture evidence.
+    static Result evaluate_request(Input const&);
 
     static Result evaluate(Input const&);
 };

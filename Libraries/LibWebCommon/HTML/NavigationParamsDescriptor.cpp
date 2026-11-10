@@ -6,6 +6,7 @@
 
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/HTML/NavigationResponseCodecs.h>
 
@@ -106,6 +107,48 @@ ErrorOr<Web::HTML::NavigationResponseBodyHandle> decode(Decoder& decoder)
         .request_server_client_id = TRY(decoder.decode<int>()),
         .request_server_request_id = TRY(decoder.decode<u64>()),
         .request_server_top_level_site = TRY(decoder.decode<Optional<Utf16String>>()),
+    };
+}
+
+template<>
+ErrorOr<void> encode(Encoder& encoder, Web::HTML::BrowserOwnedNavigationResponseBodyHandle const& body)
+{
+    constexpr size_t max_top_level_site_code_units = 16 * 1024;
+    if (body.handle.request_server_client_id < 0)
+        return Error::from_string_literal("Invalid RequestServer client ID in browser-owned body handle");
+    if (body.prefix.size() > Web::Fetch::Infrastructure::MAX_SNIFF_BYTES)
+        return Error::from_string_literal("Browser-owned navigation body prefix exceeds its limit");
+    if (body.handle.request_server_top_level_site.has_value()
+        && body.handle.request_server_top_level_site->length_in_code_units() > max_top_level_site_code_units)
+        return Error::from_string_literal("Browser-owned navigation body site exceeds its limit");
+
+    TRY(encoder.encode(body.handle.request_server_client_id));
+    TRY(encoder.encode(body.handle.request_server_request_id));
+    TRY(encoder.encode(body.handle.request_server_top_level_site));
+    TRY(encoder.encode(body.prefix));
+    return {};
+}
+
+template<>
+ErrorOr<Web::HTML::BrowserOwnedNavigationResponseBodyHandle> decode(Decoder& decoder)
+{
+    constexpr size_t max_top_level_site_code_units = 16 * 1024;
+    auto client_id = TRY(decoder.decode<int>());
+    if (client_id < 0)
+        return Error::from_string_literal("Invalid RequestServer client ID in browser-owned body handle");
+
+    auto request_id = TRY(decoder.decode<u64>());
+    Optional<Utf16String> top_level_site;
+    if (TRY(decoder.decode<bool>()))
+        top_level_site = TRY(decoder.decode_with_max_size<Utf16String>(max_top_level_site_code_units));
+    auto prefix = TRY(decoder.decode_with_max_size<ByteBuffer>(Web::Fetch::Infrastructure::MAX_SNIFF_BYTES));
+    return Web::HTML::BrowserOwnedNavigationResponseBodyHandle {
+        .handle = {
+            .request_server_client_id = client_id,
+            .request_server_request_id = request_id,
+            .request_server_top_level_site = move(top_level_site),
+        },
+        .prefix = move(prefix),
     };
 }
 
@@ -243,6 +286,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationParamsDescriptor con
     TRY(encoder.encode(params.agent_cluster_cross_origin_isolation_mode));
     TRY(encoder.encode(params.new_browsing_context_group_id));
     TRY(encoder.encode(params.permissions_policy));
+    TRY(encoder.encode(params.document_identity));
     return {};
 }
 
@@ -269,6 +313,7 @@ ErrorOr<Web::HTML::NavigationParamsDescriptor> decode(Decoder& decoder)
         .agent_cluster_cross_origin_isolation_mode = TRY(decoder.decode<Web::HTML::CrossOriginIsolationMode>()),
         .new_browsing_context_group_id = TRY(decoder.decode<Optional<u64>>()),
         .permissions_policy = TRY(decoder.decode<Optional<Web::PermissionsPolicy::PermissionsPolicy>>()),
+        .document_identity = TRY(decoder.decode<Optional<String>>()),
     };
 }
 

@@ -25,6 +25,7 @@
 #include <LibRequests/NetworkError.h>
 #include <LibURL/URL.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/DownloadStore.h>
 #include <LibWebView/Forward.h>
 
 namespace Core {
@@ -88,10 +89,13 @@ public:
         Yes,
     };
 
-    u64 download_file(IsPrivate, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No);
+    using RedirectPolicy = Function<bool(URL::URL const&)>;
+    using DownloadAllocatedCallback = Function<void(u64)>;
+    u64 download_file(IsPrivate, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No, RedirectPolicy = {}, DownloadAllocatedCallback = {}, Optional<DownloadRequestContext> = {});
     using ResponseFinished = Function<void(u64 decoded_body_size, Requests::RequestTimingInfo const*,
         Optional<StringView> error)>;
-    u64 adopt_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ReadonlyBytes initial_data = {}, ResponseFinished = {});
+    u64 adopt_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ReadonlyBytes initial_data = {}, ResponseFinished = {}, Optional<DownloadRequestContext> = {});
+    ErrorOr<u64> adopt_browser_owned_download(RequestServerInstance&, u64 original_request_id, LexicalPath, DownloadRequestContext, ReadonlyBytes native_body_prefix = {}, ResponseFinished = {});
     u64 start_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size = {}, MayReplaceDestination = MayReplaceDestination::No);
     bool has_active_downloads() const;
     bool has_unresumable_downloads() const;
@@ -126,6 +130,7 @@ private:
 
     Download* mutable_download_or_null(u64 id);
     ActiveDownload* active_download(u64 id);
+    u64 start_download_with_callback(IsPrivate, URL::URL const&, LexicalPath, Optional<u64>, MayReplaceDestination, DownloadAllocatedCallback);
     void start_download_request(u64 id, URL::URL const&);
     void follow_download_redirect(u64 id, HTTP::HeaderList const&);
     void attach_request_to_download(u64 id, size_t segment_index, NonnullRefPtr<Requests::Request>,

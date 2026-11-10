@@ -49,6 +49,20 @@ static void raise_descriptor_limit()
     VERIFY(setrlimit(RLIMIT_NOFILE, &limit) == 0);
 }
 
+static bool read_exactly(int fd, Bytes bytes)
+{
+    size_t offset = 0;
+    while (offset < bytes.size()) {
+        auto count = ::read(fd, bytes.data() + offset, bytes.size() - offset);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return false;
+        offset += static_cast<size_t>(count);
+    }
+    return true;
+}
+
 TEST_CASE(receive_barrier_does_not_wait_for_an_incomplete_frame)
 {
     int fds[2] {};
@@ -846,4 +860,87 @@ TEST_CASE(buffered_message_is_drained_when_io_thread_stops_without_reading_it)
     });
 
     EXPECT_EQ(delivered.load(AK::MemoryOrder::memory_order_relaxed), 1u);
+}
+
+TEST_CASE(deadline_flush_times_out_then_drains_in_message_order)
+{
+    static constexpr size_t message_count = 256;
+    static constexpr size_t payload_size = 64 * KiB;
+
+    int fds[2] {};
+    MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0, fds));
+    ScopeGuard close_peer = [&] { MUST(Core::System::close(fds[1])); };
+
+    auto sender_socket = TRY_OR_FAIL(Core::LocalSocket::adopt_fd(fds[0]));
+    MUST(sender_socket->set_blocking(false));
+    IPC::TransportSocket sender(move(sender_socket));
+
+    Vector<u8> body;
+    body.resize(payload_size);
+    Vector<IPC::Attachment> no_attachments;
+    for (size_t i = 0; i < message_count; ++i) {
+        body.fill(static_cast<u8>(i + 1));
+        IPC::MessageDataType payload;
+        payload.append(body.data(), body.size());
+        MUST(sender.post_message(move(payload), no_attachments));
+    }
+
+    auto timeout_result = sender.flush_until(MonotonicTime::now() + 30_ms);
+    EXPECT_EQ(timeout_result, IPC::TransportSocket::FlushResult::TimedOut);
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA Atomic<bool> peer_read_succeeded = true;
+    auto peer_reader = Threading::Thread::construct("Drain transport peer"sv, [&] {
+        Vector<u8> payload_buffer;
+        payload_buffer.resize(payload_size);
+        for (size_t i = 0; i < message_count; ++i) {
+            IPC::SocketMessageHeader header {};
+            if (!read_exactly(fds[1], { reinterpret_cast<u8*>(&header), sizeof(header) })
+                || header.type != IPC::SocketMessageHeader::Type::Payload
+                || header.payload_size != payload_size
+                || header.fd_count != 0
+                || !read_exactly(fds[1], payload_buffer)) {
+                peer_read_succeeded.store(false, AK::MemoryOrder::memory_order_relaxed);
+                return 0;
+            }
+            if (any_of(payload_buffer, [&](u8 byte) { return byte != static_cast<u8>(i + 1); })) {
+                peer_read_succeeded.store(false, AK::MemoryOrder::memory_order_relaxed);
+                return 0;
+            }
+        }
+        return 0;
+    });
+    peer_reader->start();
+
+    auto drain_result = sender.flush_until(MonotonicTime::now() + 5000_ms);
+    EXPECT_EQ(drain_result, IPC::TransportSocket::FlushResult::Drained);
+    if (drain_result != IPC::TransportSocket::FlushResult::Drained)
+        sender.close();
+    MUST(peer_reader->join());
+    EXPECT(peer_read_succeeded.load(AK::MemoryOrder::memory_order_relaxed));
+}
+
+TEST_CASE(deadline_flush_reports_disconnect_with_queued_data)
+{
+    static constexpr size_t message_count = 256;
+    static constexpr size_t payload_size = 64 * KiB;
+
+    int fds[2] {};
+    MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0, fds));
+    auto sender_socket = TRY_OR_FAIL(Core::LocalSocket::adopt_fd(fds[0]));
+    MUST(sender_socket->set_blocking(false));
+    IPC::TransportSocket sender(move(sender_socket));
+
+    Vector<u8> body;
+    body.resize(payload_size);
+    body.fill('x');
+    Vector<IPC::Attachment> no_attachments;
+    for (size_t i = 0; i < message_count; ++i) {
+        IPC::MessageDataType payload;
+        payload.append(body.data(), body.size());
+        MUST(sender.post_message(move(payload), no_attachments));
+    }
+
+    MUST(Core::System::close(fds[1]));
+    auto result = sender.flush_until(MonotonicTime::now() + 5000_ms);
+    EXPECT_EQ(result, IPC::TransportSocket::FlushResult::Disconnected);
 }

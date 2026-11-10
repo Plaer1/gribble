@@ -142,6 +142,99 @@ def run_test(webdriver_binary):
             """)
             assert edited == {"enabled": False, "threshold": 37, "sequence": "LU"}, edited
 
+            export_result = script("""
+                document.querySelector('#gesture-export').click();
+                return {
+                    status: document.querySelector('#gesture-status').textContent,
+                    config: JSON.parse(document.querySelector('#gesture-json').value),
+                };
+            """)
+            assert export_result["status"] == "Exported JSON to the text field. Copy it to save a file.", export_result
+            assert export_result["config"]["enabled"] is False, export_result
+            assert export_result["config"]["threshold"] == 37, export_result
+            assert export_result["config"]["bindings"][0]["sequence"] == "LU", export_result
+
+            imported_config = {**export_result["config"], "enabled": True, "threshold": 43}
+            imported_draft = script("""
+                const config = arguments[0];
+                const input = document.querySelector('#gesture-json');
+                input.value = JSON.stringify(config);
+                document.querySelector('#gesture-import').click();
+                return {
+                    enabled: document.querySelector('#gesture-enabled').checked,
+                    threshold: Number(document.querySelector('#gesture-threshold').value),
+                    sequence: document.querySelector('[aria-label="Binding 1 sequence"]').value,
+                    status: document.querySelector('#gesture-status').textContent,
+                    applyDisabled: document.querySelector('#gesture-apply').disabled,
+                };
+            """, imported_config)
+            assert imported_draft == {
+                "enabled": True,
+                "threshold": 43,
+                "sequence": "LU",
+                "status": "Imported to the draft. Select Apply to save.",
+                "applyDisabled": False,
+            }, imported_draft
+
+            saved_before_import_apply = command(
+                "execute/async",
+                {
+                    "script": """
+                    const done = arguments[0];
+                    const listener = event => {
+                        if (event.detail.name !== 'loadSettings' || !Object.hasOwn(event.detail.data, 'gestures')) return;
+                        document.removeEventListener('WebUIMessage', listener);
+                        done(event.detail.data.gestures);
+                    };
+                    document.addEventListener('WebUIMessage', listener);
+                    ladybird.sendMessage('loadCurrentSettings');
+                    """,
+                    "args": [],
+                },
+            )
+            assert saved_before_import_apply["enabled"] is False, saved_before_import_apply
+            assert saved_before_import_apply["threshold"] == 37, saved_before_import_apply
+            assert saved_before_import_apply["bindings"][0]["sequence"] == "LU", saved_before_import_apply
+
+            malformed_import = script("""
+                const input = document.querySelector('#gesture-json');
+                input.value = '{ malformed';
+                document.querySelector('#gesture-import').click();
+                return {
+                    enabled: document.querySelector('#gesture-enabled').checked,
+                    threshold: Number(document.querySelector('#gesture-threshold').value),
+                    sequence: document.querySelector('[aria-label="Binding 1 sequence"]').value,
+                    status: document.querySelector('#gesture-status').textContent,
+                    applyDisabled: document.querySelector('#gesture-apply').disabled,
+                };
+            """)
+            assert malformed_import == {
+                "enabled": True,
+                "threshold": 43,
+                "sequence": "LU",
+                "status": "Could not parse gesture settings JSON.",
+                "applyDisabled": False,
+            }, malformed_import
+
+            imported_apply = command(
+                "execute/async",
+                {
+                    "script": """
+                    const done = arguments[0];
+                    const listener = event => {
+                        if (event.detail.name !== 'gestureSettingsResult') return;
+                        document.removeEventListener('WebUIMessage', listener);
+                        setTimeout(() => done(event.detail.data), 0);
+                    };
+                    document.addEventListener('WebUIMessage', listener);
+                    document.querySelector('#gesture-apply').click();
+                    """,
+                    "args": [],
+                },
+            )
+            assert imported_apply["success"] is True, imported_apply
+            assert imported_apply["revision"] == 2, imported_apply
+
             invalid_result = command(
                 "execute/async",
                 {
@@ -179,7 +272,8 @@ def run_test(webdriver_binary):
                     sequence: document.querySelector('[aria-label="Binding 1 sequence"]').value,
                 };
             """)
-            assert persisted == edited, f"Invalid config changed saved gesture settings: {persisted}"
+            imported_expected = {"enabled": True, "threshold": 43, "sequence": "LU"}
+            assert persisted == imported_expected, f"Invalid config changed saved gesture settings: {persisted}"
 
             reset = command(
                 "execute/async",

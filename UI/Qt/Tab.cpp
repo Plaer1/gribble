@@ -7,6 +7,7 @@
  */
 
 #include <AK/kmalloc.h>
+#include <AK/Debug.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
 #include <LibURL/Parser.h>
@@ -51,6 +52,8 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QImage>
+#include <QInputMethodEvent>
+#include <QKeyEvent>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
@@ -80,7 +83,8 @@ static GestureRecognizer::Configuration runtime_gesture_configuration()
         return !binding.command.is_one_of("COMMAND_PAGE_BACK"sv, "COMMAND_PAGE_FORWARD"sv, "COMMAND_PAGE_REFRESH"sv,
             "COMMAND_STOP_PAGE"sv, "COMMAND_CLOSE_TAB"sv, "COMMAND_TAB_REOPEN_RECENTLY_CLOSED"sv,
             "COMMAND_NEW_TAB"sv, "COMMAND_NEW_BACKGROUND_TAB"sv, "COMMAND_NEW_TAB_LINK"sv,
-            "COMMAND_NEW_BACKGROUND_TAB_LINK"sv);
+            "COMMAND_NEW_BACKGROUND_TAB_LINK"sv, "COMMAND_PAGE_REWIND"sv, "COMMAND_PAGE_FAST_FORWARD"sv,
+            "COMMAND_TAB_NEXT"sv, "COMMAND_TAB_PREVIOUS"sv, "COMMAND_HIBERNATE_BACKGROUND_TABS"sv);
     });
     return configuration;
 }
@@ -1048,8 +1052,15 @@ Tab::Tab(BrowserWindow* window, Optional<WebView::CanonicalTraversable&> travers
     : QWidget(window)
     , m_window(window)
 {
+    auto profile_phases = qEnvironmentVariable("LADYBIRD_BOOKMARK_SCALE_PROFILE") == QStringLiteral("1");
+    auto phase_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     create_tab_shell();
+    auto shell_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
+    if (profile_phases)
+        phase_started_at = MonotonicTime::now();
     initialize(traversable);
+    if (profile_phases)
+        dbgln("[bookmark-tab-constructor-profile] shell_us={} initialize_us={}", shell_us, (MonotonicTime::now() - phase_started_at).to_microseconds());
 }
 
 Tab::Tab(BrowserWindow* window, DeferredTab deferred_tab)
@@ -1078,8 +1089,18 @@ void Tab::create_tab_shell()
     create_tab_context_menu();
 }
 
+WebView::ViewImplementation* Tab::open_url_in_new_tab_for_view(URL::URL const& url, Web::HTML::ActivateTab activate_tab)
+{
+    if (!m_window)
+        return nullptr;
+    auto* opened_tab = m_window->try_new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::after_tab(*this));
+    return opened_tab ? &opened_tab->view() : nullptr;
+}
+
 void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
 {
+    auto profile_phases = qEnvironmentVariable("LADYBIRD_BOOKMARK_SCALE_PROFILE") == QStringLiteral("1");
+    auto phase_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     auto& application = WebView::Application::the();
     auto* tab_layout = static_cast<QBoxLayout*>(layout());
 
@@ -1091,6 +1112,9 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     };
 
     m_view = new WebContentView(this, traversable, AK::move(view_initial_state));
+    auto web_content_view_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
+    if (profile_phases)
+        phase_started_at = MonotonicTime::now();
     // The window reports its geometry to its tabs as it is moved and resized, so a tab opened later has to be told
     // where the window stands now.
     m_view->set_window_position({ m_window->x(), m_window->y() });
@@ -1100,6 +1124,9 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     m_find_in_page = new FindInPageWidget(this, m_view);
     m_view->add_floating_surface(*m_find_in_page);
     m_find_in_page->setVisible(false);
+    auto view_surfaces_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
+    if (profile_phases)
+        phase_started_at = MonotonicTime::now();
 
     m_toolbar = new QWidget(this);
     m_toolbar->setObjectName("LadybirdNavigationToolbar");
@@ -1180,6 +1207,9 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     toolbar_container_layout->addWidget(m_toolbar);
     tab_layout->addWidget(m_view);
     update_bookmarks_bar_visibility();
+    auto toolbar_bookmark_setup_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
+    if (profile_phases)
+        phase_started_at = MonotonicTime::now();
 
     m_navigate_back_action = create_application_action(*this, view().navigate_back_action());
     m_navigate_forward_action = create_application_action(*this, view().navigate_forward_action());
@@ -1224,6 +1254,26 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
             Application::the().reopen_recently_closed_tab(tab->m_window);
             return;
         }
+        if (command == "COMMAND_PAGE_REWIND"sv) {
+            tab->rewind_to_first_page_of_site();
+            return;
+        }
+        if (command == "COMMAND_PAGE_FAST_FORWARD"sv) {
+            tab->fast_forward_to_next_page();
+            return;
+        }
+        if (command == "COMMAND_TAB_NEXT"sv) {
+            tab->m_window->open_next_tab();
+            return;
+        }
+        if (command == "COMMAND_TAB_PREVIOUS"sv) {
+            tab->m_window->open_previous_tab();
+            return;
+        }
+        if (command == "COMMAND_HIBERNATE_BACKGROUND_TABS"sv) {
+            tab->m_window->hibernate_background_tabs();
+            return;
+        }
 
         auto is_link_command = command == "COMMAND_NEW_TAB_LINK"sv || command == "COMMAND_NEW_BACKGROUND_TAB_LINK"sv;
         if (!command.is_one_of("COMMAND_NEW_TAB"sv, "COMMAND_NEW_BACKGROUND_TAB"sv, "COMMAND_NEW_TAB_LINK"sv, "COMMAND_NEW_BACKGROUND_TAB_LINK"sv))
@@ -1236,7 +1286,7 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
         auto activate_tab = command == "COMMAND_NEW_TAB"sv || command == "COMMAND_NEW_TAB_LINK"sv
             ? Web::HTML::ActivateTab::Yes
             : Web::HTML::ActivateTab::No;
-        tab->m_window->new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::after_tab(*tab));
+        (void)tab->m_window->try_new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::after_tab(*tab));
     };
     gesture_callbacks.hovered_link = [weak_tab] {
         if (!weak_tab)
@@ -1383,6 +1433,9 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     m_location_edit->on_zoom_requested = [this] {
         show_zoom_popover();
     };
+    auto toolbar_actions_setup_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
+    if (profile_phases)
+        phase_started_at = MonotonicTime::now();
 
     QObject::connect(m_view, &WebContentView::crash_overlay_changed, this, [this] {
         update_tab_icon();
@@ -1390,6 +1443,15 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
 
     view().on_activate_tab = [this] {
         m_window->activate_tab(tab_index());
+    };
+    view().on_activate_session_tab = [this](WebView::BrowsingSession const& requesting_session, WebView::SessionWindowId expected_window, WebView::SessionTabId target_tab) {
+        return m_window && m_window->activate_session_tab(requesting_session, expected_window, target_tab);
+    };
+    view().on_open_bookmark_folder_as_stack = [this](WebView::BrowsingSession const& requesting_session, WebView::SessionWindowId expected_window, WebView::SessionTabId requesting_tab, String const& folder_id, bool foreground) -> ErrorOr<void> {
+        auto actual_tab = view().session_tab_id();
+        if (!m_window || &view().session() != &requesting_session || !actual_tab.has_value() || *actual_tab != requesting_tab)
+            return Error::from_string_literal("The requesting dashboard tab is no longer available in this window");
+        return m_window->open_bookmark_folder_as_stack_from_dashboard(requesting_session, expected_window, requesting_tab, folder_id, foreground);
     };
 
     view().on_close = [this] {
@@ -1403,13 +1465,15 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     };
 
     view().on_request_web_compat_report_review = [this](WebCompatReportCapture capture) {
-        auto& tab = m_window->new_tab_from_url(URL::about_blank(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
-        tab.view().on_close_web_compat_report_tab = [&tab] {
-            tab.m_tab_to_activate_on_close = nullptr;
-            tab.view().on_close();
+        auto* tab = m_window->try_new_tab_from_url(URL::about_blank(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
+        if (!tab)
+            return;
+        tab->view().on_close_web_compat_report_tab = [tab] {
+            tab->m_tab_to_activate_on_close = nullptr;
+            tab->view().on_close();
         };
-        tab.view().review_web_compat_report(AK::move(capture));
-        tab.enter_report_review(this, tr("Report Website Issue"));
+        tab->view().review_web_compat_report(AK::move(capture));
+        tab->enter_report_review(this, tr("Report Website Issue"));
     };
 
     // A review takes its screenshot on the page it reports, in the tab it was opened from, and comes back once done.
@@ -1453,6 +1517,8 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     };
 
     view().on_top_level_navigation_commit = [this] {
+        m_has_unsaved_user_input = false;
+        m_permission_granted_for_document = false;
         m_gesture_hovered_link.clear();
         m_is_waiting_for_response = false;
         m_suppress_javascript_dialogs_until_navigation = false;
@@ -1534,6 +1600,37 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
         m_javascript_dialog->show_before_unload(qstring_from_ak_string(source));
     };
 
+    view().on_request_handoff_before_unload = [this](auto operation_id, auto const& source, auto on_prompt_shown, auto on_complete) {
+        if (m_handoff_before_unload_operation_id.has_value() || m_javascript_dialog->is_open()) {
+            on_complete(false);
+            return;
+        }
+        hide_hover_label();
+        m_window->raise_for_close_prompt();
+        m_javascript_dialog->set_title_icon(tab_icon());
+        m_handoff_before_unload_operation_id = operation_id;
+        m_handoff_before_unload_completion = AK::move(on_complete);
+        if (!m_javascript_dialog->show_handoff_before_unload(operation_id, qstring_from_ak_string(source))) {
+            auto completion = AK::move(m_handoff_before_unload_completion);
+            m_handoff_before_unload_operation_id.clear();
+            if (completion)
+                completion(false);
+            return;
+        }
+        if (!on_prompt_shown()) {
+            if (!m_javascript_dialog->dismiss_handoff_before_unload(operation_id)) {
+                auto completion = AK::move(m_handoff_before_unload_completion);
+                m_handoff_before_unload_operation_id.clear();
+                if (completion)
+                    completion(false);
+            }
+        }
+    };
+
+    view().on_cancel_handoff_before_unload = [this](auto operation_id) {
+        return m_javascript_dialog->dismiss_handoff_before_unload(operation_id);
+    };
+
     view().on_request_confirm = [this, javascript_dialog_title, offer_to_block_further_dialogs](auto const& message) {
         if (m_suppress_javascript_dialogs_until_navigation || m_javascript_dialogs_blocked_for_document) {
             view().confirm_closed(false);
@@ -1586,6 +1683,15 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
                 view().prompt_closed({});
             break;
         }
+    };
+
+    m_javascript_dialog->on_handoff_before_unload_complete = [this](auto operation_id, auto result) {
+        if (m_handoff_before_unload_operation_id != operation_id)
+            return;
+        m_handoff_before_unload_operation_id.clear();
+        auto completion = AK::move(m_handoff_before_unload_completion);
+        if (completion)
+            completion(result == JavaScriptDialog::HandoffBeforeUnloadResult::Accepted);
     };
 
     view().on_before_browser_initiated_navigation = [this] {
@@ -1681,6 +1787,8 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
             auto pending = m_pending_permission_requests.take(question);
             if (!pending.has_value())
                 return;
+            if (granted)
+                m_permission_granted_for_document = true;
             for (auto& on_decided : pending.value().on_decided)
                 on_decided(granted);
         };
@@ -1707,7 +1815,7 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
         m_color_picker_dialog = new QColorDialog(QColor(current_color.red(), current_color.green(), current_color.blue()), &view());
 
         auto& dialog = *m_color_picker_dialog;
-        dialog.setWindowTitle("Ladybird");
+        dialog.setWindowTitle("Gribble");
         dialog.setOption(QColorDialog::ShowAlphaChannel, false);
         QObject::connect(&dialog, &QColorDialog::currentColorChanged, this, [this](QColor const& color) {
             view().color_picker_update(Color(color.red(), color.green(), color.blue()), Web::HTML::ColorPickerUpdateState::Update);
@@ -1842,6 +1950,14 @@ void Tab::initialize(Optional<WebView::CanonicalTraversable&> traversable)
     view().on_screen_wake_lock_state_changed = [this](auto wake_lock_state) {
         set_screen_wake_lock_state(wake_lock_state);
     };
+
+    if (profile_phases)
+        dbgln("[bookmark-tab-initialize-profile] web_content_view_us={} view_surfaces_us={} toolbar_bookmark_setup_us={} toolbar_actions_setup_us={} callbacks_setup_us={}",
+            web_content_view_us,
+            view_surfaces_us,
+            toolbar_bookmark_setup_us,
+            toolbar_actions_setup_us,
+            (MonotonicTime::now() - phase_started_at).to_microseconds());
 }
 
 void Tab::create_tab_context_menu()
@@ -1863,7 +1979,7 @@ void Tab::create_tab_context_menu()
 
     auto* new_tab_to_the_right_action = new QAction("New Tab to the &Right", this);
     QObject::connect(new_tab_to_the_right_action, &QAction::triggered, this, [this]() {
-        m_window->new_tab_from_url(WebView::Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
+        (void)m_window->try_new_tab_from_url(WebView::Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
     });
 
     auto* mute_tab_action = new QAction("&Mute Tab", this);
@@ -2412,11 +2528,69 @@ bool Tab::event(QEvent* event)
     return QWidget::event(event);
 }
 
+void Tab::rewind_to_first_page_of_site()
+{
+    // Like Vivaldi's Rewind: go back to the earliest entry of the uninterrupted run of this site's pages.
+    auto snapshot = view().session_history_snapshot();
+    if (snapshot.current_used_step_index >= snapshot.used_steps.size())
+        return;
+    auto current_step = snapshot.used_steps[snapshot.current_used_step_index];
+    Optional<size_t> current_index;
+    for (size_t i = 0; i < snapshot.entries.size() && snapshot.entries[i].step <= current_step; ++i)
+        current_index = i;
+    if (!current_index.has_value())
+        return;
+    auto host = snapshot.entries[current_index.value()].url.host();
+    auto first_index = current_index.value();
+    while (first_index > 0 && snapshot.entries[first_index - 1].url.host() == host)
+        --first_index;
+    if (first_index == current_index.value())
+        return;
+    view().traverse_the_history_to_step(snapshot.entries[first_index].step);
+}
+
+void Tab::fast_forward_to_next_page()
+{
+    // Like Vivaldi's Fast Forward: follow the page's own "next" link, or go forward when there is none.
+    // AD-HOC: The page is asked for its rel=next link in its own context; it can only navigate where it already links.
+    view().run_javascript(R"~~~(
+(() => {
+    const next = document.querySelector("link[rel~=next][href], a[rel~=next][href]");
+    if (next && /^https?:/.test(next.href)) {
+        location.href = next.href;
+        return;
+    }
+    history.forward();
+})();
+)~~~"_string);
+}
+
+bool Tab::has_open_dialog() const
+{
+    if (m_javascript_dialog && m_javascript_dialog->is_open())
+        return true;
+    return m_color_picker_dialog && m_color_picker_dialog->isVisible();
+}
+
 bool Tab::eventFilter(QObject* watched, QEvent* event)
 {
     if (watched == m_location_edit && event->type() == QEvent::DynamicPropertyChange) {
         if (static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName() == "autocompleteOpen")
             update_bookmarks_bar_hover();
+    }
+    if (watched == m_view && !m_has_unsaved_user_input) {
+        // NB: Typing into a focused editable field (which enables the input method) or committing composed text marks
+        //     the document as having user input that a hibernated page would lose.
+        if (event->type() == QEvent::KeyPress && m_view->input_method_state().is_enabled) {
+            auto const& key_event = static_cast<QKeyEvent const&>(*event);
+            bool edits_text = !key_event.text().isEmpty() || key_event.key() == Qt::Key_Backspace || key_event.key() == Qt::Key_Delete;
+            if (edits_text)
+                m_has_unsaved_user_input = true;
+        } else if (event->type() == QEvent::InputMethod) {
+            auto const& input_event = static_cast<QInputMethodEvent const&>(*event);
+            if (!input_event.commitString().isEmpty() || input_event.replacementLength() != 0)
+                m_has_unsaved_user_input = true;
+        }
     }
     if (watched == m_view && (event->type() == QEvent::Resize || event->type() == QEvent::Move)) {
         update_bookmarks_bar_geometry();
@@ -2701,13 +2875,19 @@ void Tab::show_site_settings_popover()
             view().reload();
         };
         m_site_settings_popover->on_open_all_site_settings = [this] {
-            m_window->new_tab_from_url(URL::Parser::basic_parse("about:settings#permissions"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+            (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:settings#permissions"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
         };
         m_site_settings_popover->on_report_broken_site = [] {
             WebView::Application::the().report_website_issue_action().activate();
         };
+        m_site_settings_popover->on_pick_element = [this] {
+            view().start_content_blocker_element_picker(false);
+        };
+        m_site_settings_popover->on_zap_element = [this] {
+            view().start_content_blocker_element_picker(true);
+        };
         m_site_settings_popover->on_open_filter_lists = [this] {
-            m_window->new_tab_from_url(URL::Parser::basic_parse("about:settings#blocking"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+            (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:settings#blocking"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
         };
     }
 

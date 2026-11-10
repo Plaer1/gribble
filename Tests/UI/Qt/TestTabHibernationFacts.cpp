@@ -18,8 +18,36 @@
 #include <QCoreApplication>
 #include <QTimer>
 
+static void verify_form_activity_is_observation_only()
+{
+    using Aggregate = Web::HTML::FormStructureObservation::ActivityAggregate;
+    using State = Ladybird::TabHibernationFacts::State;
+    Ladybird::TabHibernationFacts::Observation observation;
+    observation.dirty_edits = State::Unknown;
+
+    Optional<Aggregate> absent;
+    Ladybird::TabHibernationFacts::update_form_activity(observation, absent);
+    VERIFY(observation.dirty_edits == State::Unknown);
+
+    Optional<Aggregate> clean { Aggregate { .status = Aggregate::Status::CompleteClean } };
+    Ladybird::TabHibernationFacts::update_form_activity(observation, clean);
+    VERIFY(observation.dirty_edits == State::Inactive);
+    VERIFY(!observation.may_dispose_page());
+
+    Optional<Aggregate> dirty { Aggregate { .status = Aggregate::Status::CompleteDirty } };
+    Ladybird::TabHibernationFacts::update_form_activity(observation, dirty);
+    VERIFY(observation.dirty_edits == State::Active);
+    VERIFY(!observation.may_dispose_page());
+
+    Optional<Aggregate> protected_result { Aggregate { .status = Aggregate::Status::Protected } };
+    Ladybird::TabHibernationFacts::update_form_activity(observation, protected_result);
+    VERIFY(observation.dirty_edits == State::Unsupported);
+    VERIFY(!observation.may_dispose_page());
+}
+
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
+    verify_form_activity_is_observation_only();
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
     auto application = TRY(Ladybird::Application::create(arguments));
     if (application->should_exit_after_profile_coordination())

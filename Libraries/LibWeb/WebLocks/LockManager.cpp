@@ -15,6 +15,7 @@
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/AbortSignal.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/DOMException.h>
@@ -103,6 +104,7 @@ GC::Ref<WebIDL::Promise> LockManager::request(Utf16String const& name, Bindings:
 
     // 11. Request a lock with promise, the current agent, environment’s id, manager, callback, name, options["mode"],
     //     options["ifAvailable"], options["steal"], and options["signal"].
+    HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(environment, HTML::WindowEnvironmentSettingsObject::SensitiveActivity::WebLock);
     manager.request_lock(promise, callback, name, options.mode, options.if_available, options.steal, options.signal);
 
     // 12. Return promise.

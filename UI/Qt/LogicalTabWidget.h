@@ -37,6 +37,7 @@ public:
 
     using ItemCallback = Function<void(WebView::ModelItemId)>;
     using ContextCallback = Function<void(WebView::ModelItemId, QPoint)>;
+    using ReorderCallback = Function<void(WebView::ModelItemId, int direction)>;
     using ActivateCallback = Function<void(WebView::SessionTabId)>;
 
     LogicalTabWidget(WebView::TabModel&, WebView::SessionWindowId, QWidget* parent = nullptr);
@@ -47,6 +48,7 @@ public:
 
     size_t count() const { return m_ordered_tab_ids.size(); }
     size_t live_host_count() const { return m_hosts.size(); }
+    WebView::SessionWindowId window_id() const { return m_window_id; }
     Optional<WebView::SessionTabId> id_at_index(size_t) const;
     Optional<size_t> index_of(WebView::SessionTabId) const;
     WebView::TabModelRecord const* record_for_id(WebView::SessionTabId) const;
@@ -57,6 +59,7 @@ public:
     Optional<WebView::SessionTabId> current_tab_id() const { return m_current_tab_id; }
     void set_current_tab(WebView::SessionTabId);
     void request_activation(WebView::SessionTabId);
+    ErrorOr<void> preflight_live_host_attachment(WebView::SessionTabId, QWidget const& page, QWidget const& toolbar) const;
     ErrorOr<void> attach_live_host(WebView::SessionTabId, QWidget& page, QWidget& toolbar);
     Optional<HostWidgets> detach_live_host(WebView::SessionTabId);
 
@@ -70,6 +73,7 @@ public:
     void set_on_activate(ActivateCallback callback) { m_on_activate = AK::move(callback); }
     void set_on_close_requested(ItemCallback callback) { m_on_close_requested = AK::move(callback); }
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
+    void set_on_reorder_requested(ReorderCallback callback) { m_on_reorder_requested = AK::move(callback); }
     void set_on_stack_toggle_requested(ItemCallback callback) { m_on_stack_toggle_requested = AK::move(callback); }
 
 private:
@@ -109,6 +113,7 @@ private:
     ActivateCallback m_on_activate;
     ItemCallback m_on_close_requested;
     ContextCallback m_on_context_requested;
+    ReorderCallback m_on_reorder_requested;
     ItemCallback m_on_stack_toggle_requested;
 };
 

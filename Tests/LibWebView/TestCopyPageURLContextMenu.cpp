@@ -20,6 +20,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPointer>
+#include <QString>
 #include <QTimer>
 
 namespace Ladybird {
@@ -69,6 +70,15 @@ static void report_menu_actions(QMenu const& menu)
     }
 }
 
+static QPointF context_click_position(WebContentView const& view, StringView context)
+{
+    if (context == "blank"sv)
+        return { view.width() * 0.75, view.height() * 0.75 };
+    if (context == "selection"sv)
+        return { 80, 32 };
+    return { 80, 60 };
+}
+
 }
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
@@ -82,6 +92,23 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto parsed_url = URL::Parser::basic_parse(expected_url_text.bytes_as_string_view());
     if (!parsed_url.has_value() || parsed_url->scheme() != "http"sv)
         return Error::from_string_literal("LADYBIRD_COPY_PAGE_URL must be an HTTP URL");
+    auto context = ak_string_from_qstring(qEnvironmentVariable("LADYBIRD_COPY_PAGE_URL_CONTEXT", QStringLiteral("link")));
+    auto action = ak_string_from_qstring(qEnvironmentVariable("LADYBIRD_COPY_PAGE_URL_ACTION", QStringLiteral("page")));
+    auto expected_clipboard_text = ak_string_from_qstring(qEnvironmentVariable("LADYBIRD_COPY_EXPECTED_CLIPBOARD"));
+    if (context.is_empty())
+        context = "link"_string;
+    if (action.is_empty())
+        action = "page"_string;
+    if (expected_clipboard_text.is_empty())
+        expected_clipboard_text = expected_url_text;
+    if (context != "blank"sv && context != "selection"sv && context != "link"sv && context != "image"sv && context != "frame"sv)
+        return Error::from_string_literal("Unknown LADYBIRD_COPY_PAGE_URL_CONTEXT");
+    if (action != "page"sv && action != "link"sv)
+        return Error::from_string_literal("Unknown LADYBIRD_COPY_PAGE_URL_ACTION");
+    if (action == "link"sv && context != "link"sv)
+        return Error::from_string_literal("Copy Link control requires link context");
+    if (action == "link"sv && expected_clipboard_text == expected_url_text)
+        return Error::from_string_literal("Copy Link fixture must provide a target URL distinct from the page URL");
 
     Ladybird::ChromeStyle::install_application_style();
     Ladybird::SystemAppearance::the().apply_interface_theme(Ladybird::Application::settings().appearance().interface_theme);
@@ -116,7 +143,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     auto* poll_timer = new QTimer(&window);
     poll_timer->setInterval(20);
-    QObject::connect(poll_timer, &QTimer::timeout, &window, [&window, expected_url_text, timeout_timer, poll_timer, &context_click_sent] {
+    QObject::connect(poll_timer, &QTimer::timeout, &window, [&window, expected_url_text, expected_clipboard_text, context, action, timeout_timer, poll_timer, &context_click_sent] {
         auto* tab = window.current_tab();
         // The navigation URL is published before its renderer load and hit
         // testing are ready. Wait for the same fully loaded state used by the
@@ -128,12 +155,12 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         timeout_timer->stop();
         auto& view = tab->view();
         view.setFocus();
-        QPointF const position { view.width() / 2.0, view.height() / 2.0 };
+        QPointF const position = Ladybird::context_click_position(view, context);
         auto global_position = QPointF(view.mapToGlobal(position.toPoint()));
         QMouseEvent move(QEvent::MouseMove, position, global_position, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
         QApplication::sendEvent(&view, &move);
         QPointer<Ladybird::WebContentView> view_guard { &view };
-        QTimer::singleShot(150, &window, [&window, view_guard, position, global_position, expected_url_text, timeout_timer, &context_click_sent] {
+        QTimer::singleShot(150, &window, [&window, view_guard, position, global_position, expected_clipboard_text, context, action, timeout_timer, &context_click_sent] {
             if (!view_guard) {
                 Ladybird::fail_test("WebContentView was destroyed before the context click"sv);
                 return;
@@ -147,14 +174,19 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             timeout_timer->start(15000);
             auto* menu_timer = new QTimer(&window);
             menu_timer->setInterval(20);
-            auto menu_contents_reported = false;
-            QObject::connect(menu_timer, &QTimer::timeout, &window, [menu_timer, timeout_timer, expected_url_text, &menu_contents_reported] {
+            QObject::connect(menu_timer, &QTimer::timeout, &window, [menu_timer, timeout_timer, expected_clipboard_text, context, action, menu_contents_reported = false]() mutable {
                 auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
                 if (!menu)
                     return;
                 auto* copy_page_url = Ladybird::find_action(*menu, "Copy Page URL");
                 auto* copy_link = Ladybird::find_action(*menu, "Copy Link");
-                if (!copy_page_url || !copy_link) {
+                auto* copy_image_address = Ladybird::find_action(*menu, "Copy Image Address");
+                auto* copy_selection = Ladybird::find_action(*menu, "Copy");
+                auto* selected_action = action == "page"sv ? copy_page_url : copy_link;
+                bool missing_context_action = (context == "selection"sv && (!copy_selection || !copy_selection->isVisible() || !copy_selection->isEnabled()))
+                    || ((context == "link"sv || context == "frame"sv) && (!copy_link || !copy_link->isVisible() || !copy_link->isEnabled()))
+                    || (context == "image"sv && (!copy_image_address || !copy_image_address->isVisible() || !copy_image_address->isEnabled()));
+                if (!selected_action || !selected_action->isVisible() || !selected_action->isEnabled() || missing_context_action) {
                     if (!menu_contents_reported) {
                         menu_contents_reported = true;
                         Ladybird::report_menu_actions(*menu);
@@ -164,15 +196,15 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
                 menu_timer->stop();
                 timeout_timer->stop();
-                Ladybird::click_menu_action(*menu, *copy_page_url);
+                Ladybird::click_menu_action(*menu, *selected_action);
                 auto copied_text = ak_string_from_qstring(QGuiApplication::clipboard()->text());
-                if (copied_text != expected_url_text) {
-                    warnln("Expected page URL '{}', clipboard contains '{}'", expected_url_text, copied_text);
+                if (copied_text != expected_clipboard_text) {
+                    warnln("Context '{}' action '{}' expected clipboard '{}', contains '{}'", context, action, expected_clipboard_text, copied_text);
                     QCoreApplication::exit(1);
                     return;
                 }
 
-                outln("PASS: actual link context menu copied the HTTP page URL, not the distinct link URL: {}", copied_text);
+                outln("PASS: actual '{}' context menu '{}' copied: {}", context, action, copied_text);
                 menu->close();
                 QCoreApplication::exit(0);
             });

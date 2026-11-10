@@ -36,6 +36,10 @@ struct ResolvedDocumentIdentity {
     Optional<Web::NavigatorCompatibilityMode> unresolved_site_compatibility_mode;
 };
 
+// What a User-Agent string implies about the navigator that reports it.
+WEBVIEW_API Optional<Web::NavigatorCompatibilityMode> navigator_compatibility_mode_for_user_agent(StringView);
+WEBVIEW_API Optional<StringView> navigator_platform_for_user_agent(StringView);
+
 class WEBVIEW_API DocumentIdentityResolver {
 public:
     static ErrorOr<ResolvedDocumentIdentity> resolve(IdentityPolicy const&, DocumentIdentityResolverInput const&);

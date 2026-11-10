@@ -16,8 +16,10 @@
 
 namespace WebView {
 
-// Tracks acknowledgement completeness only. It owns no captured state and
-// cannot commit it, change a tab lifecycle, or dispose a host.
+// Tracks acknowledgement completeness only. Completion requires a current-participant
+// confirmation after the latest accepted reply. This helper does not authenticate
+// participants or ensure that the inventory remains stable after confirmation. It
+// owns no captured state and cannot commit it, change a tab lifecycle, or dispose a host.
 class WEBVIEW_API TabCaptureReadiness {
 public:
     enum class Acknowledgement : u8 {
@@ -91,6 +93,7 @@ private:
     u64 m_capture_epoch { 0 };
     Vector<ParticipantEntry> m_participants;
     Issue m_issue { Issue::None };
+    bool m_participants_confirmed_after_latest_reply { false };
 };
 
 }

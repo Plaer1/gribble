@@ -9,6 +9,7 @@
 #include <AK/Checked.h>
 #include <AK/GenericShorthands.h>
 #include <AK/HashMap.h>
+#include <AK/Random.h>
 #include <LibCore/File.h>
 #include <LibCore/MimeData.h>
 #include <LibCore/Notifier.h>
@@ -22,6 +23,7 @@
 #include <RequestServer/AIA.h>
 #include <RequestServer/CURL.h>
 #include <RequestServer/ConnectionFromClient.h>
+#include <RequestServer/CnameChain.h>
 #include <RequestServer/ControlConnectionFromClient.h>
 #include <RequestServer/Request.h>
 #include <RequestServer/Resolver.h>
@@ -464,14 +466,42 @@ NonnullOwnPtr<Request> Request::fetch(
     HTTP::Cookie::IncludeCredentials include_credentials,
     Optional<Requests::RequestTransferLeaseKey> transfer_lease,
     Optional<u32> address_selection_hint,
-    bool notify_on_cache_miss)
+    bool notify_on_cache_miss,
+    bool inspect_cname_chain,
+    bool observe_cname_chain)
 {
     auto request = adopt_own(*new Request { request_id, RequestType::Fetch, disk_cache, move(network_isolation_key), cache_mode, client, curl_multi, resolver, move(url), move(method), move(request_headers), move(request_body), include_credentials, move(transfer_lease) });
     request->m_address_selection_hint = address_selection_hint;
     request->m_notify_on_cache_miss = notify_on_cache_miss;
+    request->m_inspect_cname_chain = inspect_cname_chain;
+    request->m_observe_cname_chain = observe_cname_chain;
     request->process();
 
     return request;
+}
+
+NonnullOwnPtr<Request> Request::create_pending_browser_navigation_fetch(
+    u64 request_id,
+    Optional<HTTP::DiskCache&> disk_cache,
+    HTTP::NetworkIsolationKey network_isolation_key,
+    HTTP::CacheMode cache_mode,
+    ConnectionFromClient& client,
+    void* curl_multi,
+    Resolver& resolver,
+    URL::URL url,
+    NonnullRefPtr<HTTP::HeaderList> request_headers,
+    HTTP::Cookie::IncludeCredentials include_credentials)
+{
+    auto transfer_lease = Requests::RequestTransferLeaseKey { client.client_id(), request_id };
+    auto request = adopt_own(*new Request { request_id, RequestType::Fetch, disk_cache, move(network_isolation_key), cache_mode, client, curl_multi, resolver, move(url), ByteString { "GET" }, move(request_headers), ByteBuffer {}, include_credentials, transfer_lease });
+    return request;
+}
+
+void Request::begin_after_browser_navigation_admission(Badge<ConnectionFromClient>)
+{
+    VERIFY(m_state == State::Init && !m_browser_navigation_admission_started);
+    m_browser_navigation_admission_started = true;
+    process();
 }
 
 NonnullOwnPtr<Request> Request::connect(
@@ -612,6 +642,9 @@ Request::~Request()
     }
 
     MUST(free_curl_structs());
+    m_cname_decision_gate.cancel();
+    if (m_cname_decision_timer)
+        m_cname_decision_timer->stop();
 
     // Held readers would block subsequent requests for the same URL.
     if (m_disk_cache.has_value())
@@ -998,6 +1031,9 @@ void Request::process()
     case State::DNSLookup:
         handle_dns_lookup_state();
         break;
+    case State::WaitForCnameDecision:
+        // The one-shot timer owns the continuation. Never block this event loop.
+        break;
     case State::RetrieveCookie:
         handle_retrieve_cookie_state();
         break;
@@ -1021,6 +1057,7 @@ void Request::handle_initial_state()
     // Check for resource substitution before anything else.
     if (g_resource_substitution_map) {
         if (g_resource_substitution_map->lookup(m_url).has_value()) {
+            finish_cname_observation(Requests::CnameObservationOutcome::ResourceSubstitutionSkipped);
             transition_to_state(State::ServeSubstitution);
             return;
         }
@@ -1201,6 +1238,8 @@ void Request::handle_read_cache_state()
 
 void Request::handle_failed_cache_only_state()
 {
+    finish_cname_observation(Requests::CnameObservationOutcome::CacheOnlyMiss);
+
     if (m_cache_mode == HTTP::CacheMode::OnlyIfCached) {
         // NB: Contrary to the HTTP Caching RFC, the Fetch API expects a network error. See:
         // https://github.com/web-platform-tests/wpt/issues/8032
@@ -1295,6 +1334,7 @@ void Request::handle_dns_lookup_state()
     m_proxy = proxy_configuration().proxy_for(m_url).copy();
     if (m_proxy.has_value() && m_proxy->resolves_hostnames()) {
         m_dns_result = nullptr;
+        finish_cname_observation(Requests::CnameObservationOutcome::ProxySkipped);
         continue_after_dns_lookup();
         return;
     }
@@ -1331,8 +1371,75 @@ void Request::handle_dns_lookup_state()
                 return;
             }
             self.m_dns_result = move(dns_result);
+            if (self.m_inspect_cname_chain && self.m_proxy.has_value()) {
+                self.finish_cname_observation(Requests::CnameObservationOutcome::ProxySkipped);
+            } else if (self.m_inspect_cname_chain && self.m_alternative_service.has_value()) {
+                self.finish_cname_observation(Requests::CnameObservationOutcome::AlternativeServiceSkipped);
+            } else if (self.m_inspect_cname_chain) {
+                auto chain = extract_cname_chain(DNS::Messages::DomainName::from_string(host), self.m_dns_result->records(DNS::Messages::ResourceType::CNAME));
+                if (chain.has_value()) {
+                    self.offer_cname_candidate(chain.release_value());
+                    return;
+                }
+                self.finish_cname_observation(Requests::CnameObservationOutcome::NoCandidate);
+            }
             self.continue_after_dns_lookup();
         }));
+}
+
+void Request::offer_cname_candidate(CnameChain chain)
+{
+    VERIFY(m_inspect_cname_chain);
+    VERIFY(m_state == State::DNSLookup);
+    m_cname_decision_nonce = AK::get_random<u64>();
+    m_pending_cname_candidate = chain;
+    VERIFY(m_cname_decision_gate.begin(m_client->client_id(), m_request_id, *m_cname_decision_nonce));
+    transition_to_state(State::WaitForCnameDecision);
+    m_cname_decision_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(750), [this] {
+        handle_cname_decision_timeout();
+    });
+    m_cname_decision_timer->start();
+    m_client->async_cname_candidate(m_request_id, *m_cname_decision_nonce, move(chain.names), chain.minimum_record_ttl_seconds);
+}
+
+bool Request::continue_after_cname_candidate(Badge<ConnectionFromClient>, u64 nonce)
+{
+    if (m_state != State::WaitForCnameDecision || !m_cname_decision_gate.consume(m_client->client_id(), m_request_id, nonce))
+        return false;
+    if (m_cname_decision_timer) {
+        m_cname_decision_timer->stop();
+        m_cname_decision_timer = nullptr;
+    }
+    m_cname_decision_nonce.clear();
+    if (m_pending_cname_candidate.has_value()) {
+        finish_cname_observation(Requests::CnameObservationOutcome::Candidate, move(m_pending_cname_candidate->names), m_pending_cname_candidate->minimum_record_ttl_seconds);
+        m_pending_cname_candidate.clear();
+    }
+    // This contract transports existing DNS metadata only. It never changes the
+    // original URL, authority, SNI or network decision; matcher integration is separate.
+    continue_after_dns_lookup();
+    return true;
+}
+
+void Request::handle_cname_decision_timeout()
+{
+    if (m_state != State::WaitForCnameDecision)
+        return;
+    if (!m_cname_decision_gate.expire())
+        return;
+    m_cname_decision_nonce.clear();
+    m_cname_decision_timer = nullptr;
+    m_pending_cname_candidate.clear();
+    finish_cname_observation(Requests::CnameObservationOutcome::TimedOut);
+    continue_after_dns_lookup();
+}
+
+void Request::finish_cname_observation(Requests::CnameObservationOutcome outcome, Vector<ByteString> canonical_chain, u32 minimum_record_ttl_seconds)
+{
+    if (!m_observe_cname_chain || m_cname_observation_finished)
+        return;
+    m_cname_observation_finished = true;
+    m_client->async_cname_observation(m_request_id, outcome, move(canonical_chain), minimum_record_ttl_seconds);
 }
 
 StringView Request::connect_host() const
@@ -1617,6 +1724,9 @@ void Request::handle_fetch_state()
 
 void Request::handle_complete_state()
 {
+    if (m_cache_status == CacheStatus::ReadFromCache)
+        finish_cname_observation(Requests::CnameObservationOutcome::CacheHit);
+
     if (delivers_response_to_client()) {
         VERIFY(m_curl_result_code.has_value());
 
@@ -1661,6 +1771,24 @@ void Request::handle_complete_state()
             m_cache_entry_writer.clear();
         }
 
+        // The response buffer is empty before State::Complete is entered, so all
+        // pipe writes are drained. Close the writer before the terminal message:
+        // a preserved transfer lease may keep this Request alive after the client
+        // has consumed its tail, and must not keep the reader waiting for EOF.
+        if (m_client_writer_notifier) {
+            m_client_writer_notifier->set_enabled(false);
+            m_client_writer_notifier = nullptr;
+        }
+        if (m_client_request_pipe.has_value()) {
+            auto close_result = m_client_request_pipe->close_writer();
+            if (close_result.is_error()) {
+                dbgln("Request::handle_complete_state: Unable to close completed response pipe: {}", close_result.error());
+                m_network_error = Requests::NetworkError::Unknown;
+                transition_to_state(State::Error);
+                return;
+            }
+        }
+
         if (m_export.has_value()) {
             write_export_result();
         } else {
@@ -1684,6 +1812,16 @@ void Request::handle_complete_state()
 
 void Request::handle_error_state()
 {
+    finish_cname_observation(Requests::CnameObservationOutcome::Failed);
+    if (m_client_writer_notifier) {
+        m_client_writer_notifier->set_enabled(false);
+        m_client_writer_notifier = nullptr;
+    }
+    if (m_client_request_pipe.has_value()) {
+        auto close_result = m_client_request_pipe->close_writer();
+        if (close_result.is_error())
+            dbgln("Request::handle_error_state: Unable to close failed response pipe: {}", close_result.error());
+    }
     if (m_export.has_value()) {
         write_export_result();
     } else if (delivers_response_to_client()) {
@@ -1802,6 +1940,10 @@ ErrorOr<Requests::ExportedRequest> Request::export_response()
 
     m_transfer_lease.clear();
     m_client->async_request_transferred(m_request_id);
+    // Let the client consume the transfer and remove the request before delivering this
+    // terminal CNAME event. The transfer callback itself carries the same outcome and
+    // performs observer teardown before invoking user code.
+    finish_cname_observation(Requests::CnameObservationOutcome::Transferred);
 
     // A transfer that is already over has its whole body in the pipe.
     if (is_complete())
@@ -2094,6 +2236,19 @@ ErrorOr<void> Request::transfer_to_client(ConnectionFromClient& client, u64 requ
     if (m_type == RequestType::BackgroundRevalidation)
         return Error::from_string_literal("Cannot transfer background revalidation requests");
 
+    // A transfer cannot carry the old connection's CNAME decision token. If a future transfer
+    // path becomes reachable while that gate is pending, finish the old observer before rebinding.
+    if (m_state == State::WaitForCnameDecision) {
+        m_cname_decision_gate.cancel();
+        if (m_cname_decision_timer) {
+            m_cname_decision_timer->stop();
+            m_cname_decision_timer = nullptr;
+        }
+        m_cname_decision_nonce.clear();
+        m_pending_cname_candidate.clear();
+        finish_cname_observation(Requests::CnameObservationOutcome::Transferred);
+    }
+
     auto was_complete = is_complete();
     auto& previous_client = *m_client;
     auto previous_request_id = m_request_id;
@@ -2261,7 +2416,7 @@ void Request::send_headers_to_client(Optional<IPC::File> javascript_bytecode, u6
     auto cache_state = Requests::CacheState::NotCached;
     if (m_cache_status == CacheStatus::ReadFromCache)
         cache_state = m_cache_entry_was_revalidated ? Requests::CacheState::Validated : Requests::CacheState::Local;
-    m_client->async_headers_became_available(m_request_id, m_response_headers->headers(), m_status_code, m_reason_phrase, move(javascript_bytecode), javascript_bytecode_size, javascript_bytecode_cache_vary_key, cache_state, m_http_version);
+    m_client->async_headers_became_available(m_request_id, m_url, m_response_headers->headers(), m_status_code, m_reason_phrase, move(javascript_bytecode), javascript_bytecode_size, javascript_bytecode_cache_vary_key, cache_state, m_http_version);
 }
 
 ErrorOr<void> Request::write_queued_bytes_without_blocking()

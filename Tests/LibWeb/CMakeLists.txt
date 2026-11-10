@@ -33,6 +33,7 @@ set(TEST_SOURCES
     TestDownloadReader.cpp
     TestDump.cpp
     TestEventLoop.cpp
+    TestFormStateObservation.cpp
     TestFaviconDecoding.cpp
     TestFetchBodyDeliveryGate.cpp
     TestFetchByteChannel.cpp
@@ -49,6 +50,7 @@ set(TEST_SOURCES
     TestMicrosyntax.cpp
     TestMimeSniff.cpp
     TestNumbers.cpp
+    TestRuntimeIdentity.cpp
     TestSecureContexts.cpp
     TestSessionHistoryEntry.cpp
     TestSharedCompiledStyleSheet.cpp
@@ -90,10 +92,17 @@ endforeach()
 target_link_libraries(BenchmarkDisplayListRecording PRIVATE LibGC LibGfx LibIPC LibJS LibURL LibWebView)
 target_link_libraries(TestAudioWorkletPipe PRIVATE LibCore LibThreading)
 target_link_libraries(TestBlobBytes PRIVATE LibCore LibGC LibJS)
-target_link_libraries(TestContentBlocker PRIVATE LibURL)
+target_link_libraries(TestContentBlocker PRIVATE LibHTTP LibURL LibWebCommon)
+target_link_libraries(TestRuntimeIdentity PRIVATE LibWebCommon)
 target_link_libraries(TestDynamicContentBlockingIntegration PRIVATE LibURL LibWebCommon)
-target_link_libraries(TestCustomizationScriptWorld PRIVATE LibCore LibGC LibJS LibURL)
-target_link_libraries(TestCustomizationDocumentScriptRuntime PRIVATE LibCore LibGC LibJS LibURL LibWebCommon)
+target_link_libraries(TestCustomizationScriptWorld PRIVATE LibCore LibGC LibGfx LibJS LibURL)
+target_sources(TestCustomizationScriptWorld PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/Palette.cpp"
+)
+target_link_libraries(TestCustomizationDocumentScriptRuntime PRIVATE LibCore LibGC LibGfx LibJS LibURL LibWebCommon)
+target_sources(TestCustomizationDocumentScriptRuntime PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/Palette.cpp"
+)
 target_link_libraries(TestCustomizationDocumentLifecycle PRIVATE LibCore LibGC LibGfx LibJS LibURL LibWebCommon)
 target_sources(TestCustomizationDocumentLifecycle PRIVATE
     "${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/Palette.cpp"
@@ -146,6 +155,12 @@ target_sources(TestWindowProxyWorld PRIVATE
     ${ladybird_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp
 )
 target_link_libraries(TestWindowProxyWorld PRIVATE LibGC LibJS LibWeb)
+target_link_libraries(TestFormStateObservation PRIVATE LibCore LibGC LibGfx LibJS LibURL)
+target_sources(TestFormStateObservation PRIVATE
+    ${ladybird_SOURCE_DIR}/Libraries/LibGfx/Palette.cpp
+    ${ladybird_SOURCE_DIR}/Libraries/LibWeb/DOM/IDLEventListener.cpp
+    ${ladybird_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp
+)
 
 # The check reads the symbols of the build's objects with nm, which can't see into an LTO build's bitcode objects and
 # isn't the toolchain's symbol reader on Windows.

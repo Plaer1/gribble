@@ -18,11 +18,14 @@
 #include <LibHTTP/Cache/CacheMode.h>
 #include <LibHTTP/Cache/DiskCacheSettings.h>
 #include <LibHTTP/Cache/Utilities.h>
+#include <LibHTTP/Header.h>
+#include <LibHTTP/NetworkIsolationKey.h>
 #include <LibHTTP/Forward.h>
 #include <LibHTTP/Proxy.h>
 #include <LibIPC/ConnectionFromClient.h>
 #include <LibRequests/RequestTransferLease.h>
 #include <LibRequests/WebSocket.h>
+#include <LibURL/URL.h>
 #include <LibWebSocket/WebSocket.h>
 #include <RequestServer/Forward.h>
 #include <RequestServer/IsPrivate.h>
@@ -31,6 +34,12 @@
 #include <RequestServer/SiteBinding.h>
 
 namespace RequestServer {
+
+// Assigned only by the privileged control endpoint when it creates a data socket.
+enum class ClientRole : u8 {
+    Ordinary,
+    BrowserUI,
+};
 
 // Cap on an AIA response: these carry one DER or PKCS#7 certificate bundle, never anything large.
 constexpr inline size_t max_aia_response_size = 64 * KiB;
@@ -59,6 +68,29 @@ public:
     struct RequestTransferLease {
         NonnullRefPtr<ConnectionFromClient> owner;
         u64 request_id { 0 };
+        struct BrowserNavigationRecord {
+            struct StoppedRedirectMetadata {
+                URL::URL url;
+                ByteString method;
+                Optional<u32> status_code;
+                Vector<HTTP::Header> response_headers;
+                Requests::CacheState cache_state { Requests::CacheState::NotCached };
+                bool headers_ready { false };
+                bool complete { false };
+            };
+
+            int issuer_client_id { -1 };
+            int permitted_consumer_client_id { -1 };
+            int final_consumer_client_id { -1 };
+            URL::URL request_url;
+            HTTP::NetworkIsolationKey network_isolation_key;
+            MonotonicTime expires_at;
+            RefPtr<Core::Timer> expiry_timer;
+            Optional<StoppedRedirectMetadata> stopped_redirect_metadata;
+            bool sealed { false };
+            bool final_adopted { false };
+        };
+        Optional<BrowserNavigationRecord> browser_navigation;
     };
 
     using RequestTransferLeaseMap = HashMap<Requests::RequestTransferLeaseKey, RequestTransferLease>;
@@ -80,16 +112,22 @@ public:
     void fetch_aia_intermediate(Badge<Request>, ByteString const& url, u64 for_request_id);
 
 private:
-    ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, IsPrivate, SiteBinding, ConnectionMap&, RequestTransferLeaseMap&, Optional<HTTP::DiskCache&>);
+    ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, IsPrivate, SiteBinding, ConnectionMap&, RequestTransferLeaseMap&, Optional<HTTP::DiskCache&>, ClientRole = ClientRole::Ordinary);
 
     bool may_use_network_isolation_key(HTTP::NetworkIsolationKey const&, URL::URL const* request_url = nullptr) const;
 
     virtual Messages::RequestServer::IsSupportedProtocolResponse is_supported_protocol(ByteString) override;
     virtual Messages::RequestServer::GetClientIdResponse get_client_id() override;
-    virtual void start_request(u64 request_id, ByteString, URL::URL, Vector<HTTP::Header>, ByteBuffer, HTTP::CacheMode, Optional<HTTP::NetworkIsolationKey>, HTTP::Cookie::IncludeCredentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, i32 originating_process_id, u64 originating_page_id) override;
+    virtual void start_request(u64 request_id, ByteString, URL::URL, Vector<HTTP::Header>, ByteBuffer, HTTP::CacheMode, Optional<HTTP::NetworkIsolationKey>, HTTP::Cookie::IncludeCredentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, bool inspect_cname_chain, bool observe_cname_chain, i32 originating_process_id, u64 originating_page_id) override;
+    virtual Messages::RequestServer::StartBrowserNavigationResponse start_browser_navigation(u64 request_id, URL::URL, Vector<HTTP::Header>, HTTP::CacheMode, HTTP::NetworkIsolationKey, HTTP::Cookie::IncludeCredentials, int permitted_client_id, i32 originating_process_id, u64 originating_page_id) override;
+    virtual Messages::RequestServer::SealBrowserNavigationResponse seal_browser_navigation(u64 original_request_id, int final_client_id) override;
+    virtual Messages::RequestServer::FinishBrowserNavigationAsDownloadResponse finish_browser_navigation_as_download(u64 original_request_id) override;
+    virtual Messages::RequestServer::BrowserNavigationMetadataResponse browser_navigation_metadata(u64 original_request_id) override;
+    virtual Messages::RequestServer::CancelBrowserNavigationResponse cancel_browser_navigation(u64 original_request_id) override;
     virtual void adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease) override;
     virtual void release_request_transfer_lease(int source_client_id, u64 source_request_id) override;
     virtual Messages::RequestServer::StopRequestResponse stop_request(u64 request_id) override;
+    virtual void continue_after_cname_candidate(u64 request_id, u64 nonce) override;
     virtual Messages::RequestServer::ExportRequestResponse export_request(u64 request_id) override;
     virtual void import_request(u64 request_id, Requests::ExportedRequest, bool create_transfer_lease) override;
     virtual void ensure_connection(u64 request_id, URL::URL url, ::RequestServer::CacheLevel cache_level) override;
@@ -105,6 +143,8 @@ private:
     static int on_socket_callback(void*, int sockfd, int what, void* user_data, void*);
     static int on_timeout_callback(void*, long timeout_ms, void* user_data);
     bool is_live_request_id(u64 request_id) const;
+    void cancel_browser_navigation_lease(Requests::RequestTransferLeaseKey const&);
+    void browser_navigation_lease_expired(Requests::RequestTransferLeaseKey const&);
     void cancel_owned_work();
     void check_active_requests();
     void complete_aia_fetch(void* easy_handle, int result_code);
@@ -115,6 +155,7 @@ private:
     void open_websocket(u64 websocket_id, URL::URL, ByteString origin, Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> additional_request_headers, Optional<HTTP::Proxy>, RefPtr<DNS::LookupResult const>);
 
     IsPrivate m_is_private { IsPrivate::No };
+    ClientRole m_client_role { ClientRole::Ordinary };
 
     SiteBinding m_site_binding { SiteBinding::Bound };
     struct BoundSite {
@@ -166,6 +207,7 @@ private:
 
     Optional<MonotonicTime> m_burst_window_started_at;
     u64 m_requests_in_burst_window { 0 };
+    Optional<u64> m_last_browser_navigation_request_id;
 };
 
 constexpr inline uintptr_t websocket_private_tag = 0x1;

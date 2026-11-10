@@ -61,4 +61,12 @@ void QtTabHost::set_logical_tabs_widget(LogicalTabWidget& logical_tabs)
     m_logical_tabs = &logical_tabs;
 }
 
+WebView::ViewImplementation const* QtTabHost::view_implementation() const
+{
+    auto* tab = m_tab.data();
+    if (!tab || !tab->is_loaded())
+        return nullptr;
+    return &tab->view();
+}
+
 }

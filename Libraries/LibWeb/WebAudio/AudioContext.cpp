@@ -12,6 +12,7 @@
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/Performance.h>
 #include <LibWeb/Page/Page.h>
@@ -43,6 +44,8 @@ WebIDL::ExceptionOr<GC::Ref<AudioContext>> AudioContext::create_for_constructor(
     //         but other browsers do perform a check and there is a WPT test that expects this.
     if (context_options.has_value() && context_options->sample_rate.has_value())
         TRY(verify_audio_options_inside_nominal_range(*context_options->sample_rate));
+
+    HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(settings, HTML::WindowEnvironmentSettingsObject::SensitiveActivity::AudioContext);
 
     // 1. Let context be a new AudioContext object.
     auto context = GC::Heap::the().allocate<AudioContext>(relevant_global_object);

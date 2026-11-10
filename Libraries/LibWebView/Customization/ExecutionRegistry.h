@@ -41,6 +41,7 @@ enum class Capability : u8 {
     Network,
     Download,
     Resources,
+    TabStorage,
 };
 
 struct ExecutionContext {

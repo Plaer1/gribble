@@ -20,6 +20,7 @@
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalSessionHistoryEntry.h>
+#include <LibWebView/Export.h>
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/WebContentPage.h>
 
@@ -76,6 +77,7 @@ public:
         State state;
         RefPtr<WebContentPage> page {};
         RefPtr<CanonicalSessionHistoryEntry> history_entry {};
+        bool is_native_url_navigation { false };
     };
     static NonnullRefPtr<CanonicalNavigation> create(Start start)
     {
@@ -93,12 +95,13 @@ public:
     RefPtr<WebContentPage> page {};
     // Navigate's historyEntry, whose document state holds the document populated for it.
     RefPtr<CanonicalSessionHistoryEntry> history_entry {};
+    bool is_native_url_navigation { false };
     // Held so that revoking the blob URL the navigation is to cannot take the entry away from it.
     BlobURLHandle blob_url;
 
     RefPtr<WebContentPage> worker() const;
     RefPtr<WebContentPage> host() const;
-    RefPtr<NavigationLoader> loader() const;
+    WEBVIEW_API RefPtr<NavigationLoader> loader() const;
     bool is_finalizing() const { return state.has<Finalizing>(); }
     // AD-HOC: A later navigation doesn't end a javascript: URL's evaluation, only stopping does (whatwg/html#12120).
     bool ends_when_superseded() const { return !is_finalizing() && !state.has<EvaluatingJavaScriptURL>(); }
@@ -112,6 +115,7 @@ private:
         , state(move(start.state))
         , page(move(start.page))
         , history_entry(move(start.history_entry))
+        , is_native_url_navigation(start.is_native_url_navigation)
     {
     }
 };

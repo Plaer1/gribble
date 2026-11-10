@@ -5,21 +5,28 @@
  */
 
 #include <AK/NeverDestroyed.h>
+#include <AK/Debug.h>
 #include <AK/NumericLimits.h>
 #include <AK/StringBuilder.h>
 #include <AK/TemporaryChange.h>
+#include <LibIPC/Encoder.h>
+#include <LibIPC/Message.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibURL/Site.h>
-#include <LibWebCommon/WebView/SiteIsolation.h>
 #include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
+#include <LibWebCommon/WebView/SiteIsolation.h>
 #include <LibWebView/Application.h>
-#include <LibWebView/Customization/DocumentScriptSnapshot.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/Customization/DocumentScriptSnapshot.h>
+#include <LibWebView/Customization/Manager.h>
+#include <LibWebView/Customization/Runtime.h>
 #include <LibWebView/StorageJar.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
@@ -27,32 +34,44 @@
 
 namespace WebView {
 
-static String serialized_document_script_snapshot(BrowsingSession& session)
+static ErrorOr<void> encode_wake_snapshot_entry(IPC::Encoder& encoder, Web::HTML::SessionHistoryEntryDescriptor const& entry)
 {
+    TRY(encoder.encode(entry));
+    TRY(encoder.encode(entry.document_state.nested_histories.size()));
+    for (auto const& nested : entry.document_state.nested_histories) {
+        TRY(encoder.encode(nested.id));
+        TRY(encoder.encode(nested.entries.size()));
+        for (auto const& nested_entry : nested.entries)
+            TRY(encode_wake_snapshot_entry(encoder, nested_entry));
+    }
+    return {};
+}
+
+static ErrorOr<IPC::MessageDataType> encode_wake_snapshot(SessionHistorySnapshot const& snapshot)
+{
+    IPC::MessageBuffer buffer;
+    IPC::Encoder encoder { buffer };
+    TRY(encoder.encode(snapshot.current_used_step_index));
+    TRY(encoder.encode(snapshot.used_steps.size()));
+    for (auto step : snapshot.used_steps)
+        TRY(encoder.encode(step));
+    TRY(encoder.encode(snapshot.entries.size()));
+    for (auto const& entry : snapshot.entries)
+        TRY(encode_wake_snapshot_entry(encoder, entry));
+    return buffer.take_data();
+}
+
+static WebView::Customization::DocumentScriptSnapshotPayload serialized_document_script_snapshot(WebContentPage& host, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Optional<Web::HTML::CrossProcessId> document_id, Optional<URL::URL> const& destination_url, bool destination_document_available, bool destination_is_browser_owned)
+{
+    auto& session = host.view().session();
     auto manager = session.ensure_customization_manager(Application::profile().paths().data);
     if (manager.is_error()) {
         warnln("Unable to open customization store for history document snapshot: {}", manager.error());
         return {};
     }
-
-    auto snapshot = Customization::build_document_script_snapshot(*manager.value());
-    if (snapshot.is_error()) {
-        warnln("Unable to build history document script snapshot: {}", snapshot.error());
-        return {};
-    }
-    if (snapshot.value().issue.has_value()) {
-        warnln("Not sending history document script snapshot because installation '{}' is unsupported ({})", snapshot.value().issue->installation_id, snapshot.value().issue->code);
-        return {};
-    }
-    if (snapshot.value().descriptors.is_empty())
-        return {};
-
-    auto encoded = Web::Customization::serialize_wire_document_script_descriptors(snapshot.value().descriptors);
-    if (encoded.is_error()) {
-        warnln("Unable to encode history document script snapshot: {}", encoded.error());
-        return {};
-    }
-    return encoded.release_value();
+    auto& runtime = manager.value()->runtime(session);
+    runtime.send_user_styles_before_population(host);
+    return runtime.document_script_snapshot(host, navigable_id, navigation_id, document_id, destination_url, destination_document_available, destination_is_browser_owned);
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#top-level-traversable-set
@@ -62,11 +81,33 @@ static Vector<NonnullOwnPtr<CanonicalTraversable>>& user_agent_top_level_travers
     return *set;
 }
 
-CanonicalTraversable::CanonicalTraversable(Web::HTML::CrossProcessId id, NonnullRefPtr<CanonicalSessionHistoryEntry> initial_history_entry)
+CanonicalTraversable::CanonicalTraversable(Web::HTML::CrossProcessId id, NonnullRefPtr<CanonicalSessionHistoryEntry> initial_history_entry, Optional<NonnullOwnPtr<StorageJar>> initial_session_storage)
     : CanonicalNavigable(id)
     , m_session_history(move(initial_history_entry))
-    , m_session_storage(StorageJar::create())
+    , m_session_storage(initial_session_storage.has_value() ? initial_session_storage.release_value() : StorageJar::create())
 {
+}
+
+CanonicalTraversable::HandoffMutationObservation CanonicalTraversable::begin_handoff_mutation_observation() const
+{
+    return { .traversable_id = id(), .revision = m_handoff_mutation_revision, .source = make_weak_ptr() };
+}
+
+bool CanonicalTraversable::is_handoff_mutation_observation_current(HandoffMutationObservation const& observation) const
+{
+    return !m_handoff_mutation_revision_exhausted
+        && observation.traversable_id == id()
+        && observation.source.unsafe_ptr() == this
+        && observation.revision == m_handoff_mutation_revision;
+}
+
+void CanonicalTraversable::note_handoff_mutation()
+{
+    if (m_handoff_mutation_revision == NumericLimits<u64>::max()) {
+        m_handoff_mutation_revision_exhausted = true;
+        return;
+    }
+    ++m_handoff_mutation_revision;
 }
 
 void CanonicalTraversable::clone_session_storage_from(CanonicalTraversable const& other)
@@ -169,10 +210,10 @@ Web::DevicePixelPoint CanonicalTraversable::local_root_offset(CanonicalNavigable
 
 CanonicalNavigable& CanonicalTraversable::insert(NonnullRefPtr<WebContentPage> reporting_page, CanonicalNavigable& parent, CanonicalDocument& container_document, Web::HTML::CrossProcessId frame_id, Web::HTML::HostedNavigableState hosted_state, NonnullRefPtr<CanonicalSessionHistoryEntry> active_session_history_entry, NonnullRefPtr<CanonicalDocument> document)
 {
+    // Keep this marker after removal too: a detached child can retain its own realm and activity.
+    note_hibernation_unsafe_activity();
     VERIFY(!find(frame_id).has_value());
 
-    document->set_host(reporting_page);
-    active_session_history_entry->document_state->document = move(document);
     auto navigable = make<CanonicalNavigable>(frame_id);
     navigable->set_container_document({}, container_document);
     navigable->set_current_session_history_entry(active_session_history_entry);
@@ -180,6 +221,10 @@ CanonicalNavigable& CanonicalTraversable::insert(NonnullRefPtr<WebContentPage> r
     navigable->set_hosted_state(move(hosted_state));
 
     auto& navigable_ref = parent.append_child(move(navigable));
+    document->set_canonical_navigable_owner(navigable_ref);
+    document->set_host(reporting_page);
+    navigable_ref.active_session_history_entry()->document_state->document = move(document);
+    note_handoff_mutation();
     m_navigable_index.set(navigable_ref.id(), navigable_ref.make_weak_ptr());
 
     for_each_page_representing(navigable_ref, [&](WebContentPage& page) {
@@ -301,6 +346,7 @@ void CanonicalTraversable::represent_group_in(WebContentClient& client)
         if (client.page_id_for_traversable(traversable).has_value())
             continue;
         auto page_id = Application::the().allocate_page_id();
+        traversable.note_handoff_mutation();
         client.async_create_representing_page(page_id, traversable.remote_navigable_graph());
         client.register_embedded_page(page_id, traversable);
         traversable.m_representing_pages.append(*client.page(page_id));
@@ -345,11 +391,15 @@ void CanonicalTraversable::did_switch_browsing_context_group()
 
 void CanonicalTraversable::forget_representing_page(WebContentPage& page)
 {
+    if (is_representing_page(page))
+        note_handoff_mutation();
     m_representing_pages.remove_all_matching([&](auto const& representing_page) { return representing_page.ptr() == &page; });
 }
 
 void CanonicalTraversable::discard_representing_pages()
 {
+    if (!m_representing_pages.is_empty())
+        note_handoff_mutation();
     for (auto& page : exchange(m_representing_pages, {})) {
         if (page->is_open())
             page->discard();
@@ -438,8 +488,10 @@ void CanonicalTraversable::release_page_if_unused(NonnullRefPtr<WebContentPage> 
     // A page left hosting none of the tab's documents goes on representing the tab to a process holding part of
     // another tab of its group, whose documents can hold the tab's WindowProxies.
     if (page->client().holds_part_of_a_tab_in_the_group_of(*this)) {
-        if (!is_representing_page(page))
+        if (!is_representing_page(page)) {
+            note_handoff_mutation();
             m_representing_pages.append(page);
+        }
         return;
     }
     if (is_representing_page(page))
@@ -472,6 +524,7 @@ RefPtr<WebContentPage> CanonicalTraversable::display_page() const
 
 void CanonicalTraversable::set_page_standing_in_for_lost_document(Badge<ViewImplementation>, NonnullRefPtr<WebContentPage> page)
 {
+    note_handoff_mutation();
     did_lose_active_document();
     m_page_standing_in_for_lost_document = move(page);
     if (auto* bidi = WebDriverBiDi::the())
@@ -481,6 +534,8 @@ void CanonicalTraversable::set_page_standing_in_for_lost_document(Badge<ViewImpl
 void CanonicalTraversable::did_activate_document_in(Badge<CanonicalNavigable>, WebContentPage& host)
 {
     // The page that stood in for the lost document is done, unless the document activated in it.
+    if (m_page_standing_in_for_lost_document)
+        note_handoff_mutation();
     auto stand_in_page = move(m_page_standing_in_for_lost_document);
     if (stand_in_page && stand_in_page != &host && stand_in_page->is_open())
         stop_hosting_in_page(*this, stand_in_page.release_nonnull());
@@ -495,6 +550,8 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalTraversable::obtain_page_to_host
     if (host && display_page && display_page->is_open() && host == &display_page->client())
         return display_page.release_nonnull();
 
+    note_handoff_mutation();
+
     auto current_entry_descriptor = m_session_history.current_entry().descriptor();
 
     Web::PageId page_id;
@@ -507,7 +564,7 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalTraversable::obtain_page_to_host
         host->register_embedded_page(page_id, *this);
         represent_group_in(*host);
     } else {
-        auto process = TRY(Application::the().launch_child_frame_web_content_process(view->is_private(), remote_navigable_graph(), id(), current_entry_descriptor, system_visibility_state()));
+        auto process = TRY(Application::the().launch_child_frame_web_content_process(view->session(), remote_navigable_graph(), id(), current_entry_descriptor, system_visibility_state()));
         host = move(process.client);
         page_id = process.page_id;
         host->register_embedded_page(page_id, *this);
@@ -546,6 +603,7 @@ Optional<CanonicalNavigable const&> CanonicalTraversable::find(Web::HTML::CrossP
 void CanonicalTraversable::remove(CanonicalNavigable& navigable)
 {
     VERIFY(&navigable != this);
+    note_handoff_mutation();
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
     // 10. Invoke WebDriver BiDi navigable destroyed with navigable.
@@ -793,8 +851,16 @@ bool CanonicalTraversable::is_origin_held_by_a_document(URL::Origin const& origi
     return false;
 }
 
+void CanonicalTraversable::clear_session_storage_items_accessed_since(UnixDateTime since)
+{
+    for (auto const& traversable : user_agent_top_level_traversable_set()) {
+        traversable->note_handoff_mutation();
+        traversable->session_storage().remove_items_accessed_since(since);
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable
-CanonicalTraversable& CanonicalTraversable::create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id)
+CanonicalTraversable& CanonicalTraversable::create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id, Optional<NonnullOwnPtr<StorageJar>> initial_session_storage)
 {
     // 1. Let document be null.
     RefPtr<CanonicalDocument> document;
@@ -823,11 +889,12 @@ CanonicalTraversable& CanonicalTraversable::create_a_new_top_level_traversable(W
     // 5. Let traversable be a new traversable navigable.
     // NB: Its session history entries start out as steps 7-9 leave them.
     history_entry->step = 0;
-    auto traversable = make<CanonicalTraversable>(id, history_entry);
+    auto traversable = make<CanonicalTraversable>(id, history_entry, move(initial_session_storage));
 
     // 6. Initialize the navigable traversable given documentState.
     traversable->set_current_session_history_entry(history_entry);
     traversable->set_active_session_history_entry(history_entry);
+    traversable->active_document().set_canonical_navigable_owner(*traversable);
     // NB: The initial document is active from the traversable's creation, before a process hosts it.
     traversable->set_hosted_state({
         .active_document_is_fully_active = true,
@@ -981,21 +1048,105 @@ bool CanonicalTraversable::remove_nested_history(CanonicalNavigable const& paren
     return removed;
 }
 
+ErrorOr<void> CanonicalTraversable::arm_wake_history_restore(Badge<HibernationCoordinator>, u64 operation_nonce, SessionHistorySnapshot const& snapshot, Web::HTML::BrowserOwnedHistoryNavigationContext context, NonnullRefPtr<BrowserOwnedNavigation> owner)
+{
+    if (operation_nonce == 0 || m_armed_wake_history_restore.has_value() || context.navigation_id.is_empty()
+        || context.document_identity.is_empty() || !context.browser_owned_get_network_seam || !m_view
+        || m_view->is_private() == IsPrivate::Yes || !m_view->has_traversable() || &m_view->traversable() != this)
+        return Error::from_string_literal("Wake history owner cannot be armed for this traversable");
+
+    if (snapshot.current_used_step_index >= snapshot.used_steps.size())
+        return Error::from_string_literal("Wake history snapshot has no current used step");
+    auto current_step = snapshot.used_steps[snapshot.current_used_step_index];
+    auto entry = snapshot.entries.find_if([&](auto const& candidate) { return candidate.step == current_step; });
+    if (entry == snapshot.entries.end() || !entry->url.scheme().is_one_of("http"sv, "https"sv) || entry->url.includes_credentials()
+        || !entry->document_state.resource.has<Empty>() || entry->document_state.reload_pending || entry->document_state.reload_bypasses_cache
+        || owner->request_data().url != entry->url)
+        return Error::from_string_literal("Wake history owner does not match the exact saved HTTP(S) entry");
+    auto snapshot_valid = validate_snapshot_is_restorable(snapshot.entries, snapshot.used_steps, snapshot.current_used_step_index);
+    if (snapshot_valid.is_error())
+        return snapshot_valid.release_error();
+
+    m_armed_wake_history_restore = WakeHistoryRestoreIntent {
+        .operation_nonce = operation_nonce,
+        .snapshot = snapshot,
+        .entry_identity = Web::HTML::session_history_entry_identity(*entry),
+        .target_step = entry->step,
+        .context = move(context),
+        .owner = move(owner),
+    };
+    return {};
+}
+
 void CanonicalTraversable::reconstruct_the_history_to_step(i32 step)
 {
-    m_history_traversal_queue.append_session_history_traversal_steps([this, step](NonnullRefPtr<Core::Promise<Empty>> promise) {
+    Optional<WakeHistoryRestoreIntent> wake_restore;
+    if (m_armed_wake_history_restore.has_value()) {
+        if (m_armed_wake_history_restore->target_step != step) {
+            m_armed_wake_history_restore->owner->cancel();
+            m_armed_wake_history_restore.clear();
+            m_history_traversal_queue.append_session_history_traversal_steps([](NonnullRefPtr<Core::Promise<Empty>> promise) {
+                promise->resolve({});
+            });
+            return;
+        }
+        wake_restore = m_armed_wake_history_restore.release_value();
+        m_armed_wake_history_restore.clear();
+    }
+    m_history_traversal_queue.append_session_history_traversal_steps([this, step, wake_restore = move(wake_restore)](NonnullRefPtr<Core::Promise<Empty>> promise) mutable {
         if (!m_session_history.used_steps().contains_slow(step)) {
+            if (wake_restore.has_value())
+                wake_restore->owner->cancel();
             promise->resolve({});
             return;
         }
+        if (wake_restore.has_value()) {
+            auto const& current_entry = m_session_history.current_entry();
+            if (current_entry.step != wake_restore->target_step
+                || current_entry.identity() != wake_restore->entry_identity
+                || current_entry.url != wake_restore->owner->request_data().url) {
+                wake_restore->owner->cancel();
+                promise->resolve({});
+                return;
+            }
+        }
         set_current_session_history_entry({});
-        run_browser_history_traversal_at_queue_position(step, false, next_sequence_number(), nullptr, move(promise));
+        run_browser_history_traversal_at_queue_position(step, false, next_sequence_number(), nullptr, move(promise), move(wake_restore));
     });
 }
 
 ErrorOr<URL::URL> CanonicalTraversable::restore_session_history_from_ui_snapshot(SessionHistorySnapshot snapshot)
 {
-    TRY(m_session_history.restore_from_ui_snapshot(move(snapshot.entries), move(snapshot.used_steps), snapshot.current_used_step_index, [] { return Application::the().allocate_ui_process_cross_process_id(); }));
+    if (m_armed_wake_history_restore.has_value()) {
+        auto expected = encode_wake_snapshot(m_armed_wake_history_restore->snapshot);
+        auto received = encode_wake_snapshot(snapshot);
+        if (expected.is_error() || received.is_error()
+            || expected.value() != received.value()) {
+            m_armed_wake_history_restore->owner->cancel();
+            m_armed_wake_history_restore.clear();
+            return Error::from_string_literal("Wake history snapshot did not match the exact armed restore");
+        }
+    }
+    auto restored = m_session_history.restore_from_ui_snapshot(move(snapshot.entries), move(snapshot.used_steps), snapshot.current_used_step_index, [] { return Application::the().allocate_ui_process_cross_process_id(); });
+    if (restored.is_error()) {
+        if (m_armed_wake_history_restore.has_value()) {
+            m_armed_wake_history_restore->owner->cancel();
+            m_armed_wake_history_restore.clear();
+        }
+        return restored.release_error();
+    }
+    if (m_armed_wake_history_restore.has_value()) {
+        auto const& restored_entry = m_session_history.current_entry();
+        if (restored_entry.url != m_armed_wake_history_restore->owner->request_data().url) {
+            m_armed_wake_history_restore->owner->cancel();
+            m_armed_wake_history_restore.clear();
+            return Error::from_string_literal("Restored wake history selected a different current URL");
+        }
+        // The session-history restore deliberately remaps document-state IDs. Bind the native owner to the fresh
+        // canonical identity, not to renderer/persisted IDs from the snapshot.
+        m_armed_wake_history_restore->entry_identity = restored_entry.identity();
+        m_armed_wake_history_restore->target_step = restored_entry.step;
+    }
     session_history_changed();
 
     return m_session_history.current_entry().url;
@@ -1068,6 +1219,9 @@ struct HistoryOperation {
     Vector<NonnullRefPtr<WebContentPage>> completion_endpoints;
     u64 sequence_number;
     Optional<Web::HTML::CrossProcessId> beforeunload_check_id;
+    Optional<Web::HTML::BrowserOwnedHistoryNavigationContext> browser_owned_history_context;
+    RefPtr<BrowserOwnedNavigation> browser_owned_history_owner;
+    Optional<Web::HTML::SessionHistoryEntryIdentity> browser_owned_history_entry_identity;
 
     ChangingNavigable* pending_changing_job(Web::HTML::CrossProcessId navigable_id) const
     {
@@ -1082,6 +1236,37 @@ struct HistoryOperation {
     BrowserTraversal& browser_traversal() { return parameters.get<BrowserTraversal>(); }
     BrowserTraversal const& browser_traversal() const { return parameters.get<BrowserTraversal>(); }
 };
+
+RefPtr<BrowserOwnedNavigation> CanonicalTraversable::browser_owned_history_navigation_for_request(WebContentPage const& source_page, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id) const
+{
+    if (navigable_id != id())
+        return {};
+    for (auto const& operation : m_history_operations) {
+        auto const& candidate = *operation.value;
+        auto* pending = candidate.pending_changing_job(navigable_id);
+        if (!candidate.browser_owned_history_context.has_value()
+            || candidate.browser_owned_history_context->navigation_id != navigation_id
+            || !candidate.browser_owned_history_owner
+            || !candidate.browser_owned_history_entry_identity.has_value()
+            || !pending
+            || *candidate.browser_owned_history_entry_identity != Web::HTML::session_history_entry_identity(pending->target_entry_descriptor())
+            || pending->target_entry->url != candidate.browser_owned_history_owner->request_data().url
+            || !pending->target_entry->document_state->resource.has<Empty>()
+            || pending->target_entry->document_state->reload_pending
+            || pending->target_entry->document_state->reload_bypasses_cache
+            || !any_of(candidate.completion_endpoints, [&](auto const& endpoint) { return endpoint.ptr() == &source_page; }))
+            continue;
+        return candidate.browser_owned_history_owner;
+    }
+    return {};
+}
+
+bool CanonicalTraversable::has_pending_browser_owned_history_navigation() const
+{
+    return any_of(m_history_operations, [&](auto const& operation) {
+        return operation.value->browser_owned_history_owner;
+    });
+}
 
 CanonicalTraversable::~CanonicalTraversable()
 {
@@ -1309,6 +1494,12 @@ void CanonicalTraversable::did_not_receive_reply(OwedReply const& owed)
     switch (owed.kind) {
     case OwedReply::Kind::BeforeunloadCheck: {
         auto check = m_pending_beforeunload_checks.find(owed.id);
+        if (check != m_pending_beforeunload_checks.end() && check->value.handoff_observation.has_value()) {
+            // A lost endpoint is not evidence that its beforeunload handler approved.
+            // Terminally cancel the tagged check rather than continuing to the next client.
+            time_out_handoff_beforeunload_check(owed.id);
+            return;
+        }
         if (check == m_pending_beforeunload_checks.end() || (check->value.target_entry && awaits_crash_recovery))
             return;
         dispatch_next_beforeunload_group(owed.id);
@@ -1362,13 +1553,39 @@ void CanonicalTraversable::add_history_operation_completion_endpoint(HistoryOper
 void CanonicalTraversable::did_finish_history_navigation_params_creation(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryNavigationPopulation population)
 {
     auto navigable_id = population.request.navigable_id;
-    auto discard = [&] { NavigationLoader::discard(source_page.client().is_private(), population.result); };
+    auto discard = [&] { NavigationLoader::discard(source_page.client().session(), population.result); };
     auto* operation = find_history_operation(operation_id);
     auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
     if (!changing_navigable || changing_navigable->population_loader
         || !source_page.take_owed_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id })) {
         discard();
         return;
+    }
+    RefPtr<BrowserOwnedNavigation> browser_owned_history_owner;
+    if (operation->browser_owned_history_owner) {
+        auto const& context = operation->browser_owned_history_context;
+        if (!context.has_value() || !operation->browser_owned_history_entry_identity.has_value()
+            || !changing_navigable->navigable().is_top_level_traversable()
+            || !any_of(operation->completion_endpoints, [&](auto const& endpoint) { return endpoint.ptr() == &source_page; })
+            || population.request.navigation_id != context->navigation_id
+            || population.request.document_identity != Optional<String> { context->document_identity }
+            || !population.request.browser_owned_get_network_seam
+            || population.request.history_entry.url != operation->browser_owned_history_owner->request_data().url
+            || population.request.history_entry.url.includes_credentials()
+            || !population.request.history_entry.document_state.resource.has<Empty>()
+            || population.request.history_entry.document_state.reload_pending
+            || population.request.history_entry.document_state.reload_bypasses_cache
+            || Web::HTML::session_history_entry_identity(Web::HTML::create_session_history_entry_descriptor(population.request.history_entry, changing_navigable->target_entry->step)) != *operation->browser_owned_history_entry_identity
+            || changing_navigable->target_entry->identity() != *operation->browser_owned_history_entry_identity) {
+            operation->browser_owned_history_owner->cancel();
+            operation->browser_owned_history_owner.clear();
+            operation->browser_owned_history_context.clear();
+            operation->browser_owned_history_entry_identity.clear();
+            discard();
+            did_fail_history_navigation_population(*operation, *changing_navigable);
+            return;
+        }
+        browser_owned_history_owner = operation->browser_owned_history_owner;
     }
     // NB: The process populating the entry echoes its request. A file: URL in it that is not the entry's would give the
     //     process a document created from another file: URL, and possibly with it local file access.
@@ -1380,8 +1597,14 @@ void CanonicalTraversable::did_finish_history_navigation_params_creation(WebCont
     // The document's sandboxing flags are at least those the UI process snapshots for the navigable.
     population.request.target_snapshot_params.sandboxing_flags |= changing_navigable->navigable().snapshot_target_snapshot_params().sandboxing_flags;
     auto& loader = changing_navigable->population_loader;
-    loader = NavigationLoader::create(source_page.client().is_private(), move(population.request));
-    loader->did_finish_navigation_params_creation(move(population.result));
+    loader = NavigationLoader::create(source_page.client().session(), move(population.request), move(browser_owned_history_owner));
+    // NavigationLoader now shares the exact request lease. Keep the operation's reference until the population job
+    // settles so redirect and 421 continuation requests still resolve to this one-shot native owner.
+    auto normalization = loader->did_finish_navigation_params_creation(move(population.result));
+    if (normalization.is_error()) {
+        did_fail_history_navigation_population(*operation, *changing_navigable);
+        return;
+    }
     loader->acquire_response_body([this, operation_id, navigable_id](bool succeeded) {
         auto* operation = find_history_operation(operation_id);
         auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
@@ -1443,11 +1666,20 @@ void CanonicalTraversable::continue_history_navigation_population(HistoryOperati
         }
         auto& loader = *changing_navigable->population_loader;
         endpoint->owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
-        auto script_snapshot = serialized_document_script_snapshot(endpoint->view().session());
+        auto response_document = loader.response_document();
+        Optional<URL::URL> destination_url;
+        if (response_document.has_value())
+            destination_url = response_document->response_url;
+        auto browser_owned_navigation = loader.browser_owned_navigation();
+        bool destination_is_browser_owned = loader.response_is_browser_owned() && browser_owned_navigation && browser_owned_navigation->has_owned_response()
+            && response_document.has_value() && !response_document->is_inline_content && destination_url.has_value()
+            && *destination_url == browser_owned_navigation->request_data().url;
+        auto population_result = loader.take_result();
+        auto script_snapshot = serialized_document_script_snapshot(*endpoint, loader.request().navigable_id, loader.request().navigation_id, population_result.document_id, destination_url, response_document.has_value(), destination_is_browser_owned);
         endpoint->async_continue_history_navigation_population(operation_id, changing_navigable->target_entry_descriptor(), operation->algorithm->navigation_type(),
-            changing_navigable->navigable().ongoing_navigation().has<CanonicalNavigable::Traversal>(), Web::HTML::HistoryNavigationPopulation { loader.request(), loader.take_result() }, move(script_snapshot));
+            changing_navigable->navigable().ongoing_navigation().has<CanonicalNavigable::Traversal>(), Web::HTML::HistoryNavigationPopulation { loader.request(), move(population_result) }, move(script_snapshot.descriptors_json), move(script_snapshot.stored_values));
     };
-    changing_navigable.population_loader->move_response_body_to(endpoint->client().request_server_site_bindings(), move(finish_handoff));
+    changing_navigable.population_loader->move_response_body_to(endpoint->client(), move(finish_handoff));
 }
 
 bool CanonicalTraversable::run_changing_navigable_history_step_job(ApplyHistoryStep& run, ChangingNavigable& changing_navigable)
@@ -1458,6 +1690,27 @@ bool CanonicalTraversable::run_changing_navigable_history_step_job(ApplyHistoryS
     auto endpoint = changing_job_endpoint(changing_navigable);
     if (!endpoint->is_open())
         return false;
+
+    Optional<Web::HTML::BrowserOwnedHistoryNavigationContext> browser_owned_history_context;
+    if (operation.browser_owned_history_owner) {
+        auto const* browser_traversal = operation.parameters.get_pointer<HistoryOperation::BrowserTraversal>();
+        if (!browser_traversal || !navigable.is_top_level_traversable()
+            || browser_traversal->target_step != changing_navigable.target_entry->step
+            || !operation.browser_owned_history_entry_identity.has_value()
+            || *operation.browser_owned_history_entry_identity != changing_navigable.target_entry->identity()
+            || changing_navigable.target_entry->url != operation.browser_owned_history_owner->request_data().url
+            || changing_navigable.target_entry->url.includes_credentials()
+            || !changing_navigable.target_entry->document_state->resource.has<Empty>()
+            || changing_navigable.target_entry->document_state->reload_pending
+            || changing_navigable.target_entry->document_state->reload_bypasses_cache) {
+            operation.browser_owned_history_owner->cancel();
+            operation.browser_owned_history_owner.clear();
+            operation.browser_owned_history_context.clear();
+            operation.browser_owned_history_entry_identity.clear();
+            return false;
+        }
+        browser_owned_history_context = operation.browser_owned_history_context;
+    }
 
     if (navigable.is_top_level_traversable()) {
         if (!operation.parameters.has<Web::ReloadHistoryOperationParameters>()
@@ -1497,7 +1750,8 @@ bool CanonicalTraversable::run_changing_navigable_history_step_job(ApplyHistoryS
         run.navigation_type(),
         finalized_navigation_id,
         navigable.ongoing_navigation().has<CanonicalNavigable::Traversal>(),
-        run.source_snapshot_params());
+        run.source_snapshot_params(),
+        move(browser_owned_history_context));
     return true;
 }
 
@@ -1632,18 +1886,31 @@ void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operatio
         reload->value.activated = true;
     }
     auto const* replaced_document = &navigable.active_document();
+    auto replaced_document_id = navigable.active_document().id();
     // NB: The page that activated the document hosts it: the job's, which hosts the document the job populated, or else
     //     the navigable's.
     navigable.did_commit_navigation(target_entry, move(activated_navigable_state), operation.sequence_number, navigation_id, move(source_page));
 
-    // NB: Another operation's job for the document this replaced cannot run: destroying the document drops its tasks.
-    //     This operation's job has ended already.
-    if (&navigable.active_document() != replaced_document)
+    auto document_was_replaced = &navigable.active_document() != replaced_document;
+    if (document_was_replaced) {
+        // Population issues destination tokens before commit. Revoke only the displaced document, and only if the
+        // owning session already has a customization runtime; commit cleanup must not open a manager/database.
+        if (auto view = this->view(); view.has_value()) {
+            auto& session = view->session();
+            if (auto* manager = session.customization_manager_if_initialized()) {
+                if (auto* runtime = manager->runtime_if_exists())
+                    runtime->document_did_commit(navigable.id(), replaced_document_id);
+            }
+        }
+
+        // NB: Another operation's job for the document this replaced cannot run: destroying the document drops its tasks.
+        //     This operation's job has ended already.
         end_history_jobs(navigable);
+    }
 
     if (&navigable == this) {
         if (auto view = this->view(); view.has_value()) {
-            if (&navigable.active_document() != replaced_document)
+            if (document_was_replaced)
                 view->did_change_active_document({});
             // NB: The address bar can already show a pending navigation's URL while the old document
             //     is still visible. Only apply the destination's zoom after its document is activated.
@@ -1966,11 +2233,16 @@ void CanonicalTraversable::run_history_operation_at_queue_position(Web::HTML::Cr
     run_history_operation(*operation);
 }
 
-void CanonicalTraversable::run_browser_history_traversal_at_queue_position(i32 target_step, bool check_for_cancelation, u64 sequence_number, Function<void()> on_ready, NonnullRefPtr<Core::Promise<Empty>> promise)
+void CanonicalTraversable::run_browser_history_traversal_at_queue_position(i32 target_step, bool check_for_cancelation, u64 sequence_number, Function<void()> on_ready, NonnullRefPtr<Core::Promise<Empty>> promise, Optional<WakeHistoryRestoreIntent> wake_restore)
 {
     auto operation_id = Application::the().allocate_ui_process_cross_process_id();
     auto owned_operation = make<HistoryOperation>(operation_id, HistoryOperation::BrowserTraversal { target_step, check_for_cancelation, move(on_ready) }, RefPtr<WebContentPage> {}, sequence_number, RefPtr<CanonicalSessionHistoryEntry> {});
     auto* operation = owned_operation.ptr();
+    if (wake_restore.has_value()) {
+        operation->browser_owned_history_context = move(wake_restore->context);
+        operation->browser_owned_history_owner = move(wake_restore->owner);
+        operation->browser_owned_history_entry_identity = wake_restore->entry_identity;
+    }
     m_history_operations.set(operation_id, move(owned_operation));
     VERIFY(!m_browser_history_traversal);
     m_browser_history_traversal = operation;
@@ -2727,6 +2999,96 @@ void CanonicalTraversable::abandon_history_operations()
 // NB: The steps run in the pages hosting the documents, one page at a time. A skipped endpoint has run its part already.
 Optional<Web::HTML::CrossProcessId> CanonicalTraversable::check_if_unloading_is_canceled(Vector<Web::HTML::CrossProcessId> navigables_that_need_before_unload, RefPtr<CanonicalSessionHistoryEntry> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, RefPtr<WebContentPage> skipped_endpoint, Web::HTML::UnloadPromptShown unload_prompt_shown, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown)> on_complete)
 {
+    return check_if_unloading_is_canceled(move(navigables_that_need_before_unload), move(target_entry), user_involvement_for_navigate_event, move(skipped_endpoint), unload_prompt_shown, move(on_complete), {});
+}
+
+Optional<Web::HTML::CrossProcessId> CanonicalTraversable::start_handoff_beforeunload_check(Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown)> on_complete)
+{
+    if (!m_pending_beforeunload_checks.is_empty()) {
+        on_complete(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload, Web::HTML::UnloadPromptShown::No);
+        return {};
+    }
+
+    constexpr size_t max_navigables_per_handoff_check = 1024;
+    auto observation = begin_handoff_mutation_observation();
+    Vector<Web::HTML::CrossProcessId> navigable_ids;
+    bool all_active_navigables_have_hosts = true;
+    for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        if (navigable_ids.size() == max_navigables_per_handoff_check) {
+            all_active_navigables_have_hosts = false;
+            return IterationDecision::Break;
+        }
+        if (!page_hosting(navigable))
+            all_active_navigables_have_hosts = false;
+        navigable_ids.append(navigable.id());
+        return IterationDecision::Continue;
+    });
+
+    if (!all_active_navigables_have_hosts) {
+        on_complete(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload, Web::HTML::UnloadPromptShown::No);
+        return {};
+    }
+    if (!is_handoff_mutation_observation_current(observation)) {
+        on_complete(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload, Web::HTML::UnloadPromptShown::No);
+        return {};
+    }
+
+    return check_if_unloading_is_canceled(move(navigable_ids), {}, {}, {}, Web::HTML::UnloadPromptShown::No, move(on_complete), move(observation));
+}
+
+bool CanonicalTraversable::is_current_handoff_beforeunload_check(WebContentPage const& page, Web::HTML::CrossProcessId operation_id) const
+{
+    auto check = m_pending_beforeunload_checks.find(operation_id);
+    if (check == m_pending_beforeunload_checks.end() || !check->value.handoff_observation.has_value())
+        return false;
+    return check->value.current_endpoint.ptr() == &page
+        && check->value.current_client_incarnation == page.client().connection_incarnation()
+        && is_handoff_mutation_observation_current(*check->value.handoff_observation);
+}
+
+bool CanonicalTraversable::did_show_handoff_beforeunload_prompt(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id)
+{
+    auto check = m_pending_beforeunload_checks.find(operation_id);
+    if (check == m_pending_beforeunload_checks.end() || !check->value.handoff_observation.has_value()
+        || check->value.current_endpoint.ptr() != &source_page
+        || check->value.current_client_incarnation != source_page.client().connection_incarnation()
+        || !is_handoff_mutation_observation_current(*check->value.handoff_observation))
+        return false;
+
+    check->value.unload_prompt_shown = Web::HTML::UnloadPromptShown::Yes;
+    return true;
+}
+
+void CanonicalTraversable::cancel_handoff_beforeunload_check(Web::HTML::CrossProcessId operation_id)
+{
+    time_out_handoff_beforeunload_check(operation_id);
+}
+
+void CanonicalTraversable::time_out_handoff_beforeunload_check(Web::HTML::CrossProcessId operation_id)
+{
+    auto check = m_pending_beforeunload_checks.find(operation_id);
+    if (check == m_pending_beforeunload_checks.end() || !check->value.handoff_observation.has_value())
+        return;
+
+    auto completed_check = m_pending_beforeunload_checks.take(operation_id);
+    if (completed_check->timeout)
+        completed_check->timeout->stop();
+    auto current_endpoint = completed_check->current_endpoint;
+    if (current_endpoint) {
+        // Terminalize the exact endpoint's owed-reply token before cancellation. A late
+        // renderer response is rejected by the missing pending operation and must not
+        // leave an unreachable token resident on the page.
+        current_endpoint->take_owed_reply({ OwedReply::Kind::BeforeunloadCheck, operation_id, {} });
+        // Dismiss the browser UI even if the renderer endpoint has already closed. The
+        // page method performs the operation-ID-checked local dismissal first, then
+        // sends cancellation to the renderer only while the endpoint remains open.
+        current_endpoint->cancel_handoff_beforeunload_check(operation_id);
+    }
+    completed_check->on_complete(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload, completed_check->unload_prompt_shown);
+}
+
+Optional<Web::HTML::CrossProcessId> CanonicalTraversable::check_if_unloading_is_canceled(Vector<Web::HTML::CrossProcessId> navigables_that_need_before_unload, RefPtr<CanonicalSessionHistoryEntry> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, RefPtr<WebContentPage> skipped_endpoint, Web::HTML::UnloadPromptShown unload_prompt_shown, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown)> on_complete, Optional<HandoffMutationObservation> handoff_observation)
+{
     PendingBeforeunloadCheck check;
     check.target_entry = target_entry;
     check.user_involvement_for_navigate_event = user_involvement_for_navigate_event;
@@ -2751,6 +3113,7 @@ Optional<Web::HTML::CrossProcessId> CanonicalTraversable::check_if_unloading_is_
     // 2. Let unloadPromptShown be false.
     // NB: A check continuing a navigation's own starts from whether that one showed a prompt.
     check.unload_prompt_shown = unload_prompt_shown;
+    check.handoff_observation = move(handoff_observation);
 
     // 4. If traversable was given:
     // NB: The traversable's host runs this step, with beforeunload for the documents it hosts, before any other page
@@ -2774,7 +3137,16 @@ Optional<Web::HTML::CrossProcessId> CanonicalTraversable::check_if_unloading_is_
 
     check.on_complete = move(on_complete);
     auto check_id = Application::the().allocate_ui_process_cross_process_id();
+    if (check.handoff_observation.has_value()) {
+        auto weak_this = make_weak_ptr<CanonicalTraversable>();
+        check.timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(10), [weak_this, check_id] {
+            if (weak_this)
+                weak_this->time_out_handoff_beforeunload_check(check_id);
+        });
+    }
     m_pending_beforeunload_checks.set(check_id, move(check));
+    if (auto pending = m_pending_beforeunload_checks.find(check_id); pending != m_pending_beforeunload_checks.end() && pending->value.timeout)
+        pending->value.timeout->start();
     dispatch_next_beforeunload_group(check_id);
     if (!m_pending_beforeunload_checks.contains(check_id))
         return {};
@@ -2787,15 +3159,32 @@ void CanonicalTraversable::dispatch_next_beforeunload_group(Web::HTML::CrossProc
     if (check == m_pending_beforeunload_checks.end())
         return;
 
+    if (check->value.handoff_observation.has_value() && !is_handoff_mutation_observation_current(*check->value.handoff_observation)) {
+        time_out_handoff_beforeunload_check(check_id);
+        return;
+    }
+
     // 7. For each document of documentsToFireBeforeunload, queue a global task on the navigation and traversal task
     //    source given document's relevant global object to run the steps:
     // NB: Each page runs these for the documents it hosts, and the next page is asked once it has replied.
     while (!check->value.groups.is_empty()) {
         auto group = check->value.groups.take_first();
-        // A missing endpoint's documents are already gone. They contribute "proceed".
-        if (!group.endpoint->is_open())
+        // Ordinary history checks treat missing documents as gone. A handoff check
+        // requires every expected participant to remain available and fails closed.
+        if (!group.endpoint->is_open()) {
+            if (check->value.handoff_observation.has_value()) {
+                time_out_handoff_beforeunload_check(check_id);
+                return;
+            }
             continue;
+        }
         group.endpoint->owe_reply({ OwedReply::Kind::BeforeunloadCheck, check_id, {} });
+        check->value.current_endpoint = group.endpoint;
+        check->value.current_client_incarnation = group.endpoint->client().connection_incarnation();
+        if (check->value.handoff_observation.has_value()) {
+            group.endpoint->async_run_handoff_beforeunload_check(check_id, move(group.navigable_ids));
+            return;
+        }
         Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry;
         if (group.is_traversable_host)
             target_entry = check->value.target_entry->descriptor();
@@ -2823,6 +3212,35 @@ void CanonicalTraversable::did_receive_beforeunload_check_result(WebContentPage&
     }
     check->value.unload_prompt_shown = unload_prompt_shown;
     dispatch_next_beforeunload_group(check_id);
+}
+
+void CanonicalTraversable::did_receive_handoff_beforeunload_check_result(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown unload_prompt_shown)
+{
+    auto check = m_pending_beforeunload_checks.find(operation_id);
+    if (check == m_pending_beforeunload_checks.end() || !check->value.handoff_observation.has_value())
+        return;
+    if (check->value.current_endpoint.ptr() != &source_page
+        || check->value.current_client_incarnation != source_page.client().connection_incarnation()) {
+        time_out_handoff_beforeunload_check(operation_id);
+        return;
+    }
+    if (!source_page.take_owed_reply({ OwedReply::Kind::BeforeunloadCheck, operation_id, {} }))
+        return;
+    if (!is_handoff_mutation_observation_current(*check->value.handoff_observation)) {
+        time_out_handoff_beforeunload_check(operation_id);
+        return;
+    }
+    check->value.current_endpoint = nullptr;
+    check->value.current_client_incarnation = 0;
+    if (result != Web::HTML::CheckIfUnloadingIsCanceledResult::Continue) {
+        auto completed_check = m_pending_beforeunload_checks.take(operation_id);
+        if (completed_check->timeout)
+            completed_check->timeout->stop();
+        completed_check->on_complete(result, unload_prompt_shown);
+        return;
+    }
+    check->value.unload_prompt_shown = unload_prompt_shown;
+    dispatch_next_beforeunload_group(operation_id);
 }
 
 void CanonicalTraversable::did_receive_changing_navigable_history_job_ready(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only, Optional<Web::HTML::CrossProcessId> target_document_id)

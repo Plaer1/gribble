@@ -47,6 +47,7 @@ bool ExecutionRegistry::is_known_capability(Capability capability)
     case Capability::Network:
     case Capability::Download:
     case Capability::Resources:
+    case Capability::TabStorage:
         return true;
     }
     return false;

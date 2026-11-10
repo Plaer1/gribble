@@ -63,7 +63,7 @@ ErrorOr<Authorization> ValueBroker::authorize(CapabilityToken const& token, Exec
 
 ErrorOr<Optional<Value>> ValueBroker::get(CapabilityToken const& token, ExecutionOwner const& owner, StringView key)
 {
-    auto required_grants = Array { "GM_getValue"sv, "GM.getValue"sv };
+    auto required_grants = Array { "GM_getValue"sv, "GM.getValue"sv, "GM_getValues"sv, "GM.getValues"sv };
     auto authorization = TRY(authorize(token, owner, Capability::ValueRead, required_grants));
     return m_store.get_value(authorization.installation_id, key);
 }
@@ -73,6 +73,28 @@ ErrorOr<void> ValueBroker::set(CapabilityToken const& token, ExecutionOwner cons
     auto required_grants = Array { "GM_setValue"sv, "GM.setValue"sv };
     auto authorization = TRY(authorize(token, owner, Capability::ValueWrite, required_grants));
     return m_store.set_value(authorization.installation_id, key, data);
+}
+
+ErrorOr<Vector<String>> ValueBroker::set_many(CapabilityToken const& token, ExecutionOwner const& owner, ReadonlySpan<ValueMutation> mutations)
+{
+    auto required_grants = Array { "GM_setValues"sv, "GM.setValues"sv };
+    auto authorization = TRY(authorize(token, owner, Capability::ValueWrite, required_grants));
+    for (auto const& mutation : mutations) {
+        if (!mutation.data.has_value())
+            return Error::from_string_literal("GM.setValues batch contains a deletion");
+    }
+    return m_store.apply_value_mutations(authorization.installation_id, mutations);
+}
+
+ErrorOr<Vector<String>> ValueBroker::remove_many(CapabilityToken const& token, ExecutionOwner const& owner, ReadonlySpan<ValueMutation> mutations)
+{
+    auto required_grants = Array { "GM_deleteValues"sv, "GM.deleteValues"sv };
+    auto authorization = TRY(authorize(token, owner, Capability::ValueWrite, required_grants));
+    for (auto const& mutation : mutations) {
+        if (mutation.data.has_value())
+            return Error::from_string_literal("GM.deleteValues batch contains a stored value");
+    }
+    return m_store.apply_value_mutations(authorization.installation_id, mutations);
 }
 
 ErrorOr<BrokerValueKeyPage> ValueBroker::list(CapabilityToken const& token, ExecutionOwner const& owner, size_t offset, size_t limit)

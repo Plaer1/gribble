@@ -266,6 +266,92 @@ TEST_CASE(beforeunload_uses_fixed_copy_and_navigation_button_roles)
     EXPECT(!completion.accepted);
 }
 
+TEST_CASE(handoff_beforeunload_dismissal_requires_matching_operation_and_is_one_shot)
+{
+    QWidget web_view;
+    web_view.resize(800, 600);
+    web_view.show();
+
+    Ladybird::JavaScriptDialog dialog(&web_view);
+    auto operation_id = Web::HTML::CrossProcessId { .namespace_id = 41, .local_id = 7 };
+    auto other_operation_id = Web::HTML::CrossProcessId { .namespace_id = 41, .local_id = 8 };
+    Optional<Web::HTML::CrossProcessId> completed_operation_id;
+    Optional<Ladybird::JavaScriptDialog::HandoffBeforeUnloadResult> result;
+    size_t handoff_completion_count = 0;
+    size_t ordinary_completion_count = 0;
+    dialog.on_complete = [&](auto, auto, auto const&) {
+        ++ordinary_completion_count;
+    };
+    dialog.on_handoff_before_unload_complete = [&](auto completed_id, auto completed_result) {
+        completed_operation_id = completed_id;
+        result = completed_result;
+        ++handoff_completion_count;
+    };
+
+    EXPECT(!dialog.show_handoff_before_unload({}, "handoff"));
+    EXPECT(dialog.show_handoff_before_unload(operation_id, "handoff"));
+    EXPECT(dialog.handoff_before_unload_operation_id() == operation_id);
+    EXPECT(!dialog.dismiss_handoff_before_unload(other_operation_id));
+    EXPECT(dialog.is_open());
+    EXPECT(handoff_completion_count == 0);
+    EXPECT(ordinary_completion_count == 0);
+
+    EXPECT(dialog.dismiss_handoff_before_unload(operation_id));
+    EXPECT(!dialog.is_open());
+    EXPECT(completed_operation_id == operation_id);
+    EXPECT(result == Ladybird::JavaScriptDialog::HandoffBeforeUnloadResult::Canceled);
+    EXPECT(handoff_completion_count == 1);
+    EXPECT(ordinary_completion_count == 0);
+    EXPECT(!dialog.dismiss_handoff_before_unload(operation_id));
+    EXPECT(handoff_completion_count == 1);
+
+    EXPECT(dialog.show_handoff_before_unload(operation_id, "handoff reset"));
+    dialog.reset();
+    EXPECT(!dialog.is_open());
+    EXPECT(completed_operation_id == operation_id);
+    EXPECT(result == Ladybird::JavaScriptDialog::HandoffBeforeUnloadResult::Canceled);
+    EXPECT(handoff_completion_count == 2);
+    EXPECT(ordinary_completion_count == 0);
+}
+
+TEST_CASE(handoff_beforeunload_acceptance_is_tagged_and_does_not_replace_ordinary_dialog)
+{
+    QWidget web_view;
+    web_view.resize(800, 600);
+    web_view.show();
+
+    Ladybird::JavaScriptDialog dialog(&web_view);
+    auto operation_id = Web::HTML::CrossProcessId { .namespace_id = 9, .local_id = 12 };
+    Optional<Web::HTML::CrossProcessId> completed_operation_id;
+    Optional<Ladybird::JavaScriptDialog::HandoffBeforeUnloadResult> result;
+    size_t ordinary_completion_count = 0;
+    dialog.on_complete = [&](auto type, auto accepted, auto const&) {
+        EXPECT(type == Ladybird::JavaScriptDialog::Type::BeforeUnload);
+        EXPECT(!accepted);
+        ++ordinary_completion_count;
+    };
+    dialog.on_handoff_before_unload_complete = [&](auto completed_id, auto completed_result) {
+        completed_operation_id = completed_id;
+        result = completed_result;
+    };
+
+    dialog.show_before_unload("ordinary");
+    EXPECT(!dialog.show_handoff_before_unload(operation_id, "handoff"));
+    EXPECT(!dialog.handoff_before_unload_operation_id().has_value());
+    EXPECT(!dialog.dismiss_handoff_before_unload(operation_id));
+    EXPECT(dialog.type() == Ladybird::JavaScriptDialog::Type::BeforeUnload);
+    dialog.dismiss();
+    EXPECT(ordinary_completion_count == 1);
+    EXPECT(!completed_operation_id.has_value());
+    EXPECT(!result.has_value());
+
+    EXPECT(dialog.show_handoff_before_unload(operation_id, "handoff"));
+    dialog.accept();
+    EXPECT(completed_operation_id == operation_id);
+    EXPECT(result == Ladybird::JavaScriptDialog::HandoffBeforeUnloadResult::Accepted);
+    EXPECT(ordinary_completion_count == 1);
+}
+
 TEST_CASE(dialog_resizes_with_and_blocks_only_its_parent_view)
 {
     QWidget window;

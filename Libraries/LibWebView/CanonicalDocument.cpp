@@ -5,9 +5,12 @@
  */
 
 #include <LibWebView/BlobURLStore.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
+#include <LibWebView/CanonicalNavigable.h>
+#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
@@ -15,9 +18,9 @@
 
 namespace WebView {
 
-NonnullRefPtr<CanonicalDocument> CanonicalDocument::create(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin origin, NonnullRefPtr<CanonicalBrowsingContext> browsing_context, NonnullRefPtr<CanonicalWindow> relevant_global_object, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank is_initial_about_blank)
+NonnullRefPtr<CanonicalDocument> CanonicalDocument::create(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin origin, NonnullRefPtr<CanonicalBrowsingContext> browsing_context, NonnullRefPtr<CanonicalWindow> relevant_global_object, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank is_initial_about_blank, Optional<String> document_identity)
 {
-    auto document = adopt_ref(*new CanonicalDocument(id, move(creation_url), move(origin), move(browsing_context), move(relevant_global_object), active_sandboxing_flag_set, is_initial_about_blank));
+    auto document = adopt_ref(*new CanonicalDocument(id, move(creation_url), move(origin), move(browsing_context), move(relevant_global_object), active_sandboxing_flag_set, is_initial_about_blank, move(document_identity)));
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
     // 10. Set window's associated Document to document.
@@ -33,9 +36,10 @@ NonnullRefPtr<CanonicalDocument> CanonicalDocument::create(Web::HTML::CrossProce
     return document;
 }
 
-CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin origin, NonnullRefPtr<CanonicalBrowsingContext> browsing_context, NonnullRefPtr<CanonicalWindow> relevant_global_object, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank is_initial_about_blank)
+CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin origin, NonnullRefPtr<CanonicalBrowsingContext> browsing_context, NonnullRefPtr<CanonicalWindow> relevant_global_object, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank is_initial_about_blank, Optional<String> document_identity)
     : m_id(id)
     , m_creation_url(move(creation_url))
+    , m_document_identity(move(document_identity))
     , m_origin(move(origin))
     , m_browsing_context(move(browsing_context))
     , m_relevant_global_object(move(relevant_global_object))
@@ -49,6 +53,11 @@ CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL crea
 }
 
 CanonicalDocument::~CanonicalDocument() = default;
+
+void CanonicalDocument::set_browser_owned_navigation(RefPtr<BrowserOwnedNavigation> owner)
+{
+    m_browser_owned_navigation = move(owner);
+}
 
 Optional<URL::Origin> CanonicalDocument::top_level_origin() const
 {
@@ -64,12 +73,22 @@ Optional<URL::Origin> CanonicalDocument::top_level_origin() const
 
 void CanonicalDocument::set_host(RefPtr<WebContentPage> host)
 {
+    if (m_host == host)
+        return;
+    if (auto* navigable = m_canonical_navigable_owner.unsafe_ptr())
+        navigable->top_level_traversable().note_handoff_mutation();
     m_host = move(host);
     if (m_host) {
         m_relevant_global_object->agent().set_hosting_process_if_unset(m_host->client());
         // The process makes the document's requests through the RequestServer of the document's top-level site.
         m_host->client().request_server_site_bindings().bind_sites_of(*this);
     }
+}
+
+void CanonicalDocument::set_canonical_navigable_owner(CanonicalNavigable& navigable)
+{
+    VERIFY(!m_canonical_navigable_owner || m_canonical_navigable_owner.ptr() == &navigable);
+    m_canonical_navigable_owner = navigable.make_weak_ptr();
 }
 
 // NB: Only a navigation the UI process admitted to a file: URL creates a document from one. A blob: URL entry local file
@@ -88,6 +107,12 @@ void CanonicalDocument::make_active()
 {
     // 1. Let window be document's relevant global object.
     auto& window = relevant_global_object();
+
+    // Initial about:blank documents are made active before they are attached to a canonical navigable. Do not query
+    // the browsing context's active document here: it can be empty during that first activation. Once associated,
+    // conservatively observe every activation; this watch never changes activation behavior.
+    if (auto* navigable = m_canonical_navigable_owner.unsafe_ptr())
+        navigable->top_level_traversable().note_handoff_mutation();
 
     // 2. Set document's browsing context's active document to document.
     m_browsing_context->set_active_document({}, *this);

@@ -14,6 +14,7 @@
 #include <LibGC/WeakHashMap.h>
 #include <LibGC/WeakHashSet.h>
 #include <LibGC/WeakInlines.h>
+#include <LibGC/Weak.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Bindings/Wrappable.h>
@@ -43,6 +44,12 @@ public:
     // Clear all preservation edges and cache entries owned by this non-main
     // world. Main worlds are agent-lifetime objects and must not detach.
     void detach();
+    // Customization worlds keep only weak references to observers created by their callbacks.
+    // Detach disconnects those observers before the world can become inactive.
+    void enable_mutation_observer_tracking();
+    [[nodiscard]] bool register_mutation_observer(DOM::MutationObserver&);
+    void unregister_mutation_observer(DOM::MutationObserver&);
+    void disconnect_mutation_observers();
 
     [[nodiscard]] GC::Ptr<JS::HostObject> wrapper_for(Wrappable const&, JS::Realm&) const;
     void set_wrapper(Wrappable&, JS::HostObject&);
@@ -59,6 +66,7 @@ private:
 
     Type m_type { Type::Main };
     bool m_detached { false };
+    bool m_tracks_mutation_observers { false };
     // Main-world cache cells are agent-local and may span same-agent realms.
     // Non-main cache cells are realm-local; a logical isolated world that spans
     // multiple realms must allocate one WrapperWorld cell per realm. Both sides
@@ -66,6 +74,7 @@ private:
     GC::WeakHashMap<Wrappable, JS::HostObject> m_wrappers;
     GC::WeakHashMap<RustInterfaceCell, JS::HostObject> m_rust_wrappers;
     GC::WeakHashSet<GCAllocatedWrappable> m_preserved_wrappables;
+    Vector<GC::Weak<DOM::MutationObserver>> m_mutation_observers;
 };
 
 WEB_API WrapperWorld& host_defined_wrapper_world(JS::Realm&);

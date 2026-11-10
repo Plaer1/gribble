@@ -28,6 +28,7 @@
 #include <LibCore/Timer.h>
 #include <LibGC/ConservativeVector.h>
 #include <LibGC/Heap.h>
+#include <LibGC/Root.h>
 #include <LibGC/HeapVector.h>
 #include <LibGC/RootHashMap.h>
 #include <LibGC/RootHashTable.h>
@@ -91,6 +92,7 @@
 #include <LibWeb/CSS/TransitionEvent.h>
 #include <LibWeb/CSS/VisualViewport.h>
 #include <LibWeb/ComputedValuesRustFFI.h>
+#include <LibWeb/ContentBlocking/DocumentCosmeticRuntime.h>
 #include <LibWeb/ContentSecurityPolicy/Directives/HTMLIntegration.h>
 #include <LibWeb/ContentSecurityPolicy/Policy.h>
 #include <LibWeb/ContentSecurityPolicy/PolicyList.h>
@@ -509,6 +511,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     document->m_permissions_policy = permissions_policy.release_value();
     document->m_active_sandboxing_flag_set = navigation_params.final_sandboxing_flag_set;
     document->m_navigation_id = navigation_params.id;
+    document->m_customization_navigation_id = navigation_params.id.value_or(Utf16String::from_utf8(Crypto::generate_random_uuid()));
 
     // INTEROP: A document that a reload or a traversal populates has no navigation ID, and other engines give its load
     //          one for WebDriver BiDi.
@@ -519,6 +522,15 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     document->m_about_base_url = navigation_params.about_base_url;
     document->set_url(*creation_url);
     document->set_id(navigation_params.document_id.has_value() ? *navigation_params.document_id : browsing_context->page().client().allocate_cross_process_id());
+
+    if (navigation_params.document_identity.has_value()) {
+        auto decoded_identity = Web::Identity::DocumentIdentityCodec::decode(*navigation_params.document_identity);
+        if (decoded_identity.is_error()) {
+            dbgln("Ignoring invalid browser-issued document identity: {}", decoded_identity.error());
+        } else {
+            document->set_document_identity(adopt_ref(*new Web::Identity::SharedDocumentIdentity(decoded_identity.release_value())));
+        }
+    }
 
     // AD-HOC: Record when the readiness becomes "loading" for PerformanceTiming's domLoading. The window is not yet
     //         associated with document, so relate the time to loadTimingInfo directly.
@@ -780,6 +792,14 @@ Document::~Document() = default;
 
 void Document::start_customization_scripts()
 {
+    // User styles are applied once per document before the first author token, independently of
+    // whether any userscript matches it.
+    if (!m_customization_user_styles_initialized && is_html_document() && !is_temporary_document_for_fragment_parsing() && !is_initial_about_blank() && !has_been_destroyed() && is_fully_active()) {
+        // Set this before the client hook: it may reenter this method while replacing or opening a parser.
+        m_customization_user_styles_initialized = true;
+        page().client().customization_apply_user_styles(*this);
+    }
+
     if (m_customization_scripts_initialized || !is_html_document() || is_temporary_document_for_fragment_parsing() || is_initial_about_blank() || has_been_destroyed() || !is_fully_active())
         return;
 
@@ -816,6 +836,10 @@ void Document::start_customization_scripts()
             .patterns = move(wire_descriptor.patterns),
             .stage = stage,
             .order = wire_descriptor.order,
+            .gm = move(wire_descriptor.gm),
+            .needs_values = wire_descriptor.needs_values,
+            .values_snapshot_present = wire_descriptor.values_snapshot_present,
+            .values = move(wire_descriptor.values),
         });
     }
 
@@ -834,9 +858,29 @@ void Document::run_customization_scripts(Web::Customization::DocumentScriptRunSt
     if (!m_customization_script_runtime || has_been_destroyed() || !is_fully_active())
         return;
 
-    auto result = m_customization_script_runtime->run_stage(stage);
+    auto runtime = GC::make_root(*m_customization_script_runtime);
+    auto result = runtime->run_stage(stage);
     if (result.is_error())
         dbgln("Document customization stage was not run: {}", result.error());
+
+    // Forward only bounded outcome codes. The browser correlates this diagnostic claim against
+    // the exact descriptor snapshot it issued for this page/document; it is never authorization.
+    if (result.is_error() || has_been_destroyed() || !is_fully_active() || m_customization_navigation_id.is_empty())
+        return;
+    bool has_stage_diagnostic = false;
+    for (auto const& diagnostic : runtime->diagnostics()) {
+        if (diagnostic.stage == stage) {
+            has_stage_diagnostic = true;
+            break;
+        }
+    }
+    if (!has_stage_diagnostic)
+        return;
+    auto encoded = Web::Customization::serialize_document_script_execution_diagnostics(stage, runtime->diagnostics());
+    if (encoded.is_error())
+        return;
+    if (auto navigable = this->navigable())
+        page().client().report_document_script_execution_diagnostics(navigable->id(), m_customization_navigation_id, id(), encoded.release_value());
 }
 
 void Document::queue_customization_idle_stage()
@@ -861,10 +905,20 @@ void Document::detach_customization_scripts()
 {
     ++m_customization_lifecycle_generation;
     m_customization_idle_stage_queued = false;
+    m_customization_navigation_id = {};
     if (!m_customization_script_runtime)
         return;
-    m_customization_script_runtime->detach();
+    auto runtime = GC::make_root(*m_customization_script_runtime);
+    runtime->detach();
     m_customization_script_runtime = nullptr;
+}
+
+void Document::revoke_customization_installation(StringView installation_id, StringView installation_incarnation)
+{
+    if (m_customization_script_runtime) {
+        auto runtime = GC::make_root(*m_customization_script_runtime);
+        runtime->revoke_installation(installation_id, installation_incarnation);
+    }
 }
 
 void Document::create_style_computer()
@@ -1005,6 +1059,8 @@ void Document::finalize()
     // Finalizers run before the GC sweeps/deallocates unmarked cells. Do GC-cell teardown here,
     // never from the C++ destructor, whose peers may already have been swept.
     detach_customization_scripts();
+    if (m_content_blocker_runtime)
+        m_content_blocker_runtime->detach();
     stop_compositor_animation_timers();
     if (m_layout_node_arena)
         m_layout_node_arena->stop_reporting_box_presence({});
@@ -1060,6 +1116,7 @@ void Document::visit_edges(Cell::Visitor& visitor)
         import->visit_edges(visitor);
     visitor.visit(m_page);
     visitor.visit(m_customization_script_runtime);
+    visitor.visit(m_content_blocker_runtime);
     visitor.visit(m_window);
     visitor.visit(m_relevant_global_event_target);
     visitor.visit(m_style_sheets);
@@ -6602,6 +6659,8 @@ void Document::destroy()
     // FIXME: 1. Assert: this is running as part of a task queued on document's relevant agent's event loop.
 
     detach_customization_scripts();
+    if (m_content_blocker_runtime)
+        m_content_blocker_runtime->detach();
 
     // 2. Abort document.
     abort();
@@ -11521,7 +11580,7 @@ bool Document::showing_an_unload_prompt_is_unlikely_to_be_annoying_deceptive_or_
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#steps-to-fire-beforeunload
-Document::StepsToFireBeforeunloadResult Document::steps_to_fire_beforeunload(bool unload_prompt_shown)
+Document::StepsToFireBeforeunloadResult Document::steps_to_fire_beforeunload(bool unload_prompt_shown, Optional<HTML::CrossProcessId> handoff_operation_id)
 {
     // 1. Let unloadPromptCanceled be false.
     auto unload_prompt_canceled = false;
@@ -11570,7 +11629,9 @@ Document::StepsToFireBeforeunloadResult Document::steps_to_fire_beforeunload(boo
             ? MUST(String::formatted("{}://", top_level_url->scheme()))
             : top_level_origin->serialize();
         HTML::TemporaryExecutionContext context { relevant_settings_object() };
-        auto confirmed = page().did_request_before_unload(source, event_loop);
+        auto confirmed = handoff_operation_id.has_value()
+            ? page().did_request_handoff_before_unload(*handoff_operation_id, source, event_loop)
+            : page().did_request_before_unload(source, event_loop);
 
         // 4. If the user did not confirm the page navigation, set unloadPromptCanceled to true.
         if (!confirmed)

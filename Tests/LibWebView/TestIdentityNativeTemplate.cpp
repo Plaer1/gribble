@@ -25,6 +25,10 @@ static NativeTemplateProperties native_properties()
             .vendor = text(""sv),
             .product = text("Gecko"sv),
             .oscpu = text("Linux x86_64"sv),
+            .product_sub = {},
+            .build_id = {},
+            .user_agent = {},
+            .deleted_properties = {},
         },
     };
 }

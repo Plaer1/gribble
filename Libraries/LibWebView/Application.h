@@ -58,6 +58,8 @@
 #include <LibWebView/ProcessManager.h>
 #include <LibWebView/Profile.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/SessionStoreLock.h>
+#include <LibWebView/SessionStore.h>
 #include <LibWebView/StorageJar.h>
 #include <LibWebView/WebDriverSessionConfig.h>
 #include <RequestServer/SiteBinding.h>
@@ -76,6 +78,10 @@ struct PinchEvent;
 
 namespace WebView {
 
+enum class ContentBlockerSnapshotAcknowledgement;
+enum class ContentBlockerSnapshotSyncState;
+enum class ContentBlockerProceduralCosmeticStatus;
+
 enum class BookmarkFolderStackOpenMode : u8 {
     Foreground,
     Background,
@@ -83,6 +89,8 @@ enum class BookmarkFolderStackOpenMode : u8 {
 
 struct ApplicationSettingsObserver;
 struct ApplicationBookmarkStoreObserver;
+class HibernationCoordinator;
+class WebContentClient;
 
 class WEBVIEW_API Application : public DevTools::DevToolsDelegate {
     AK_MAKE_NONCOPYABLE(Application);
@@ -101,6 +109,10 @@ public:
     static Profile const& profile() { return *the().m_profile; }
     BrowserProcess& browser_process() { return *m_browser_process; }
     bool should_exit_after_profile_coordination() const { return m_should_exit_after_profile_coordination; }
+    // True only when persistent SessionStore setup unexpectedly failed and
+    // the default session is using an in-memory store for this run. Deliberate
+    // headless/WebDriver/statistics modes are not failures.
+    bool session_store_fallback_due_to_error() const { return m_session_store_fallback_due_to_error; }
     static AutocompleteService& autocomplete_service() { return *the().m_autocomplete_service; }
 
     static BrowserOptions const& browser_options() { return the().m_browser_options; }
@@ -172,19 +184,32 @@ public:
 
     bool content_blocking_enabled() const;
     bool has_content_blocking_rules() const;
+    bool has_content_blocking_rules(BrowsingSession const&) const;
+    ContentBlockerSnapshotSyncState content_blocker_snapshot_sync_state(BrowsingSession&) const;
+    ContentBlockerProceduralCosmeticStatus content_blocker_procedural_cosmetic_status(BrowsingSession&) const;
     void apply_content_blocking_policy(WebContentPage&);
+    void refresh_content_blocker_debug_attribution(BrowsingSession&);
+    void refresh_content_blocker_debug_attribution(WebContentClient&);
+    void did_set_content_blocker_snapshot(WebContentClient&, ContentBlockerSnapshotAcknowledgement, u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, u64 engine_generation, u8 applied_tag_mask, String error);
+    void content_blocker_snapshot_timed_out(WebContentClient&, u64 request_id);
+    void retry_content_blocker_snapshot(WebContentClient&);
     void content_blocker_settings_changed(Badge<ApplicationSettingsObserver>);
     bool send_content_blocking_policy_to_worker(WebWorkerClient&, u64 request_id, u64 policy_revision, bool include_rule_buffers) const;
     u64 content_blocker_policy_revision() const { return m_content_blocker_policy_revision; }
+    ErrorOr<void> set_dynamic_content_blocking_rules(String);
+    ErrorOr<void> apply_temporary_dynamic_blocking_rule_change(BrowsingSession&, BrowsingSession::PreparedTemporaryDynamicBlockingRuleChange&&);
+    u64 ensure_content_blocker_snapshot_revision(BrowsingSession&);
 
     bool content_blocker_list_update_in_progress() const;
     void update_content_blocker_lists(Badge<SettingsUI>);
     void download_content_blocker_list_if_needed(Badge<Application, SettingsUI>, StringView identifier);
-    ErrorOr<void> import_local_content_blocker_list(String name, String contents);
+    void import_local_content_blocker_list(String name, String contents, Function<void(Optional<String>, Optional<String>)> completion);
     void remove_content_blocker_list(Badge<SettingsUI>, StringView identifier);
     Optional<UnixDateTime> content_blocker_list_last_updated_at(StringView identifier) const;
     Optional<String> content_blocker_list_update_error(StringView identifier) const;
+    Optional<String> content_blocker_list_compatibility_warning(StringView identifier) const;
     void did_validate_content_blocker_list_candidate(WebContentClient&, u64 request_id, bool accepted, String error);
+    void content_blocker_validator_did_lose(WebContentClient const&);
 
     struct BookmarkID {
         String id;
@@ -207,6 +232,9 @@ public:
     virtual NonnullRefPtr<BookmarkPromise> display_edit_bookmark_folder_dialog([[maybe_unused]] BookmarkItem const& current_folder, Optional<String const&> parent_folder_id) const;
 
     static BrowsingSession& default_session() { return *the().m_default_session; }
+    HibernationCoordinator& hibernation_coordinator();
+    ErrorOr<void> mark_expected_hibernation_source_death(HibernationCandidateTicket const&);
+    bool is_expected_hibernation_source_death(WebContentClient const&) const;
 
     static NonnullRefPtr<BrowsingSession> session_for_new_view(IsPrivate);
 
@@ -241,12 +269,12 @@ public:
     ErrorOr<Core::GeolocationProvider::WatchId, Core::GeolocationError> start_watching_geolocation_position(Core::GeolocationProvider::SuccessCallback on_success, Core::GeolocationProvider::ErrorCallback on_error);
     void stop_watching_geolocation_position(Core::GeolocationProvider::WatchId);
 
-    ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_new_tab(IsPrivate);
+    ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_new_tab(IsPrivate, Optional<NonnullOwnPtr<StorageJar>> initial_session_storage = {});
     struct ChildFrameWebContentProcess {
         NonnullRefPtr<WebContentClient> client;
         Web::PageId page_id { 0 };
     };
-    ErrorOr<ChildFrameWebContentProcess> launch_child_frame_web_content_process(IsPrivate, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state);
+    ErrorOr<ChildFrameWebContentProcess> launch_child_frame_web_content_process(NonnullRefPtr<BrowsingSession>, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state);
     Web::PageId allocate_page_id();
     Web::HTML::CrossProcessIdAllocator allocate_cross_process_id_allocator();
     Web::HTML::CrossProcessId allocate_ui_process_cross_process_id();
@@ -460,7 +488,7 @@ private:
     ErrorOr<void> create_profile(Optional<StringView> profile_name, Optional<StringView> profile_path, bool force_new_process, bool temporary_profile);
     void create_mach_port_server(ByteString const& profile_identity);
     void update_website_color_scheme();
-    ErrorOr<NonnullRefPtr<WebContentClient>> create_web_content_client(IsPrivate, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt = {}, Optional<Web::HTML::CrossProcessId> initial_document_state_id = {}, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables = {}, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry = {}, Web::HTML::VisibilityState system_visibility_state = Web::HTML::VisibilityState::Hidden);
+    ErrorOr<NonnullRefPtr<WebContentClient>> create_web_content_client(NonnullRefPtr<BrowsingSession>, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt = {}, Optional<Web::HTML::CrossProcessId> initial_document_state_id = {}, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables = {}, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry = {}, Web::HTML::VisibilityState system_visibility_state = Web::HTML::VisibilityState::Hidden);
 
     ErrorOr<void> launch_services();
     void launch_spare_web_content_process();
@@ -474,6 +502,14 @@ private:
     ErrorOr<void> launch_devtools_server();
     // Returns whether the combined rules changed.
     ErrorOr<bool> load_content_blocker_lists();
+    void update_content_blocker_list_compatibility_warning(StringView identifier, ReadonlyBytes contents);
+    void load_content_blocker_list_compatibility_warnings();
+    void send_content_blocker_snapshot(WebContentClient&, bool force);
+    Core::AnonymousBuffer const& dynamic_content_blocking_rules_buffer_for_session(BrowsingSession const&) const;
+    u64 allocate_content_blocker_snapshot_revision();
+    Vector<RefPtr<BrowsingSession>> active_browsing_sessions();
+    void advance_content_blocker_snapshot_revisions_for_all_sessions();
+    void install_pending_dynamic_rule_rebase();
     void apply_content_blocker_settings();
     void rebuild_content_blocker_list_paths();
     ByteString content_blocker_list_path(StringView identifier) const;
@@ -490,8 +526,9 @@ private:
     void retry_content_blocker_list_update_attempt(u64 generation, String reason);
     void cancel_current_content_blocker_list_update();
     void finish_current_content_blocker_list_update(u64 generation);
-    ErrorOr<Core::AnonymousBuffer> create_content_blocker_list_candidate_buffer(StringView identifier, ReadonlyBytes replacement) const;
+    ErrorOr<Core::AnonymousBuffer> create_content_blocker_source_bundle(Optional<StringView> replacement_identifier = {}, ReadonlyBytes replacement = {}, bool allow_new_list = false) const;
     void begin_content_blocker_list_candidate_validation(u64 generation, ReadonlyBytes payload);
+    void begin_local_content_blocker_list_import_validation(String name, String contents, Function<void(Optional<String>, Optional<String>)> completion);
     void fail_content_blocker_list_candidate_validation(u64 request_id, u64 generation, String error, bool retry_mirror);
     void clear_content_blocker_list_candidate_validation();
     ErrorOr<NonnullRawPtr<Core::GeolocationProvider>> ensure_geolocation_provider();
@@ -625,6 +662,13 @@ private:
     Optional<Core::AnonymousBuffer> m_content_blocker_list_buffer;
     Optional<Core::AnonymousBuffer> m_content_blocker_resource_pack_buffer;
     Optional<Core::AnonymousBuffer> m_dynamic_content_blocking_rules_buffer;
+    struct PreparedSessionDynamicRuleRebase {
+        NonnullRefPtr<BrowsingSession> session;
+        Optional<Core::AnonymousBuffer> effective_buffer;
+    };
+    Optional<Vector<PreparedSessionDynamicRuleRebase>> m_pending_session_dynamic_rule_rebase;
+    Optional<Core::AnonymousBuffer> m_pending_dynamic_rule_base_buffer;
+    u64 m_next_content_blocker_snapshot_revision { 0 };
     RefPtr<Core::Timer> m_content_blocker_list_update_timer;
     struct PendingContentBlockerListUpdate {
         String identifier;
@@ -648,8 +692,12 @@ private:
         u64 request_id { 0 };
         u64 update_generation { 0 };
         u64 policy_revision { 0 };
+        u8 active_tag_mask { 0 };
         u64 validator_child_id { 0 };
         String identifier;
+        String local_name;
+        bool local_import { false };
+        Function<void(Optional<String>, Optional<String>)> local_import_completion;
         ByteString path;
         ByteBuffer payload;
         Core::AnonymousBuffer base_rules;
@@ -661,13 +709,17 @@ private:
     Optional<PendingContentBlockerListCandidate> m_pending_content_blocker_list_candidate;
     u64 m_next_content_blocker_validation_request_id { 0 };
     u64 m_content_blocker_policy_revision { 0 };
+    Optional<u8> m_last_content_blocker_tag_mask_sent_to_workers;
     ByteBuffer m_content_blocker_list_update_payload;
     bool m_content_blocker_list_update_response_ok { false };
     bool m_content_blocker_list_update_is_html { false };
     u64 m_content_blocker_list_update_generation { 0 };
     RefPtr<Requests::Request> m_content_blocker_list_update_request;
     bool m_content_blocker_list_update_had_success { false };
+    bool m_committing_content_blocker_list_candidate { false };
     HashMap<String, String> m_content_blocker_list_update_errors;
+    HashMap<String, String> m_content_blocker_list_compatibility_warnings;
+    bool m_content_blocker_list_compatibility_warnings_loaded { false };
 
     RefPtr<WebDriverBrowserConnection> m_webdriver_browser_connection;
     bool m_webdriver_browser_connection_failed { false };
@@ -699,7 +751,14 @@ private:
     Web::HTML::CrossProcessIdAllocator m_ui_process_cross_process_id_allocator;
 
     OwnPtr<DownloadStore> m_download_store;
+    // Declared before m_default_session so it outlives the SessionStore during
+    // member teardown. The destructor also releases it explicitly after the
+    // store and its database connection are destroyed.
+    OwnPtr<SessionStoreLock> m_session_store_lock;
+    bool m_session_store_fallback_due_to_error { false };
     RefPtr<BrowsingSession> m_default_session;
+    RefPtr<HibernationCoordinator> m_hibernation_coordinator;
+    HashMap<u64, HibernationCandidateTicket> m_expected_hibernation_source_deaths;
     WeakPtr<BrowsingSession> m_private_session;
     HashMap<int, WeakPtr<BrowsingSession>> m_request_server_client_sessions;
 

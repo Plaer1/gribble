@@ -7,6 +7,9 @@
 #include <LibCore/ArgsParser.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/URL.h>
+#include <LibWebView/BrowsingSession.h>
+#include <LibWebView/Identity/Service.h>
+#include <LibWebView/Identity/Menu.h>
 #include <LibWebView/SessionStore.h>
 #include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
@@ -50,6 +53,7 @@
 #include <QScreen>
 #include <QShortcut>
 #include <QStandardPaths>
+#include <QStatusBar>
 #include <QTimer>
 
 #if defined(AK_OS_WINDOWS)
@@ -639,7 +643,7 @@ Core::EventLoop& Application::create_platform_event_loop()
 #endif
         m_application = make<LadybirdQApplication>(arguments());
 #if defined(AK_OS_LINUX)
-        QGuiApplication::setDesktopFileName(QStringLiteral("org.ladybird.Ladybird"));
+        QGuiApplication::setDesktopFileName(QStringLiteral("gribble"));
 #endif
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
         install_orca_scripts();
@@ -778,6 +782,17 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
 
         window.activateWindow();
         window.raise();
+
+        // Private windows use a separate transient session by design. Warn
+        // about a failed regular-profile store only after a regular window is
+        // visible, and leave the message in the status bar until another
+        // status message replaces it.
+        if (!m_session_store_fallback_warning_shown
+            && window.is_private() == WebView::IsPrivate::No
+            && WebView::Application::the().session_store_fallback_due_to_error()) {
+            window.statusBar()->showMessage("Session saving is unavailable for this run. Tabs may not be restored next time.");
+            m_session_store_fallback_warning_shown = true;
+        }
     }
 }
 
@@ -1033,6 +1048,13 @@ void Application::focus_location_editor()
 
 void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optional<WebView::SessionWindowId> unit_id, ReopenClosedWindow reopen_closed_window)
 {
+    // The unit is removed from the closed list below. Leave it there while a handoff
+    // fences the requested destination, so this action can be retried after release.
+    if (target_window && target_window->hibernation_mutation_is_blocked()) {
+        target_window->statusBar()->showMessage("Recently closed tabs are paused while a page is being safely released", 5000);
+        return;
+    }
+
     auto is_private = target_window ? target_window->is_private() : WebView::IsPrivate::No;
     auto& session = target_window ? target_window->session() : WebView::Application::default_session();
     auto closed_unit = unit_id.has_value() ? session.session_store->take_closed_unit(*unit_id) : session.session_store->take_most_recently_closed();
@@ -1057,6 +1079,14 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
             break;
         }
     }
+    // A source window can become fenced independently of the menu's target. Preserve
+    // the closed unit by restoring it into a fresh window instead of mutating that
+    // window's frozen topology.
+    if (window && window->hibernation_mutation_is_blocked()) {
+        window->statusBar()->showMessage("Recently closed tabs are being restored in a new window", 5000);
+        window = nullptr;
+        restoring_to_source_window = false;
+    }
     if ((unit.was_window && reopen_closed_window == ReopenClosedWindow::InNewWindow) || !window) {
         auto configuration = unit.geometry.has_value() ? window_configuration_for(*unit.geometry) : configuration_for_new_window();
         window = &new_window({}, configuration, BrowserWindow::IsPopupWindow::No, is_private);
@@ -1070,7 +1100,19 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
     i64 restored_tab_index = 0;
     for (auto& closed_tab : unit.tabs) {
         auto location = next_insertion_index.has_value() ? BrowserWindow::TabLocation::at_index(*next_insertion_index) : BrowserWindow::TabLocation::end();
-        auto& tab = window->create_new_tab(Web::HTML::ActivateTab::No, location);
+        auto* tab_ptr = window->try_create_new_tab(Web::HTML::ActivateTab::No, location);
+        if (!tab_ptr) {
+            auto configuration = unit.geometry.has_value() ? window_configuration_for(*unit.geometry) : configuration_for_new_window();
+            window = &new_window({}, configuration, BrowserWindow::IsPopupWindow::No, is_private);
+            restoring_to_source_window = false;
+            next_insertion_index.clear();
+            tab_ptr = window->try_create_new_tab(Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+            if (!tab_ptr) {
+                dbgln("Unable to create an unfenced window for recently closed tabs");
+                return;
+            }
+        }
+        auto& tab = *tab_ptr;
         if (next_insertion_index.has_value())
             ++*next_insertion_index;
 
@@ -1111,9 +1153,11 @@ void Application::review_crash_report(ByteString const& report_name)
 
     // The tab is blank, so no web content runs behind the review, and it closes once the review is left.
     auto* current_tab = m_active_window->current_tab();
-    auto& tab = m_active_window->new_tab_from_url(URL::about_blank(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
-    tab.view().review_hidden_crash_report(report_name);
-    tab.enter_report_review(current_tab);
+    auto* tab = m_active_window->try_new_tab_from_url(URL::about_blank(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+    if (!tab)
+        return;
+    tab->view().review_hidden_crash_report(report_name);
+    tab->enter_report_review(current_tab);
 }
 
 void Application::open_file()
@@ -1247,7 +1291,7 @@ bool Application::confirm_stop_active_downloads(QWidget* parent)
 
     if (downloader.has_unresumable_downloads()) {
         QMessageBox dialog(parent ? parent : active_window_if_any());
-        dialog.setWindowTitle("Ladybird");
+        dialog.setWindowTitle("Gribble");
         dialog.setIcon(QMessageBox::Warning);
         dialog.setText("Downloads are still in progress.");
         dialog.setInformativeText("Quitting will cancel downloads that cannot be resumed.");
@@ -1354,8 +1398,10 @@ Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML
         return {};
     }
 
-    auto& tab = active_window().create_new_tab(activate_tab, BrowserWindow::TabLocation::end());
-    return tab.view();
+    auto* tab = active_window().try_create_new_tab(activate_tab, BrowserWindow::TabLocation::end());
+    if (!tab)
+        return {};
+    return tab->view();
 }
 
 void Application::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTab activate_tab) const
@@ -1365,7 +1411,9 @@ void Application::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTa
         return;
     }
 
-    active_window().new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::after_current_tab());
+    auto& window = active_window();
+    if (!window.try_new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::after_current_tab()))
+        const_cast<Application&>(*this).new_window({ url }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, window.is_private());
 }
 
 void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
@@ -1385,12 +1433,21 @@ void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
 
     auto& window = active_window();
     auto* previous_tab = window.current_tab();
-    for (auto const& url : urls) {
+    for (size_t index = 0; index < urls.size(); ++index) {
+        auto const& url = urls[index];
         auto location = previous_tab
             ? BrowserWindow::TabLocation::after_tab(*previous_tab)
             : BrowserWindow::TabLocation::end();
-        auto& tab = window.new_tab_from_url(url, Web::HTML::ActivateTab::No, location);
-        previous_tab = &tab;
+        auto* tab = window.try_new_tab_from_url(url, Web::HTML::ActivateTab::No, location);
+        if (!tab) {
+            Vector<URL::URL> remaining_urls;
+            remaining_urls.ensure_capacity(urls.size() - index);
+            for (size_t remaining = index; remaining < urls.size(); ++remaining)
+                remaining_urls.append(urls[remaining]);
+            const_cast<Application&>(*this).new_window(remaining_urls, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, window.is_private());
+            return;
+        }
+        previous_tab = tab;
     }
 }
 
@@ -1407,8 +1464,14 @@ void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescri
         return;
     }
 
-    auto& tab = active_window().create_new_tab(activate_tab, BrowserWindow::TabLocation::after_current_tab());
-    tab.view().load(move(navigation));
+    auto& window = active_window();
+    auto* tab = window.try_create_new_tab(activate_tab, BrowserWindow::TabLocation::after_current_tab());
+    if (!tab) {
+        auto url = navigation.url;
+        const_cast<Application&>(*this).new_window({ move(url) }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, window.is_private(), nullptr, {}, ShowWindow::Yes, move(navigation));
+        return;
+    }
+    tab->view().load(move(navigation));
 }
 
 void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private)
@@ -1438,7 +1501,7 @@ void Application::display_download_confirmation_dialog(StringView download_name,
     auto message = MUST(String::formatted("{} saved to: {}", download_name, path));
 
     QMessageBox dialog(active_tab());
-    dialog.setWindowTitle("Ladybird");
+    dialog.setWindowTitle("Gribble");
     dialog.setIcon(QMessageBox::Information);
     dialog.setText(qstring_from_ak_string(message));
     dialog.addButton(QMessageBox::Ok);
@@ -1457,7 +1520,7 @@ void Application::display_error_dialog(StringView error_message) const
         return;
     }
 
-    QMessageBox::warning(active_tab(), "Ladybird", qstring_from_ak_string(error_message));
+    QMessageBox::warning(active_tab(), "Gribble", qstring_from_ak_string(error_message));
 }
 
 void Application::open_download(WebView::FileDownloader::Download const& download) const
@@ -1858,7 +1921,73 @@ void Application::on_recently_closed_entries_changed() const
     update_reopen_recently_closed_actions();
 }
 
-QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_window)
+static void refresh_identity_profile_menu(QMenu& menu)
+{
+    menu.clear();
+
+    struct ProfileGroupMenu {
+        String group_name;
+        QMenu* menu { nullptr };
+    };
+    Vector<ProfileGroupMenu> groups;
+
+    auto add_profiles_from_session = [&](WebView::BrowsingSession& session) {
+        auto const& profiles = session.identity_service().configuration().profiles;
+        if (profiles.is_empty()) {
+            auto* empty_action = menu.addAction("No identity profiles available");
+            empty_action->setEnabled(false);
+            return;
+        }
+
+        for (auto const& profile : profiles) {
+            auto group = groups.first_matching([&](auto const& candidate) { return candidate.group_name == profile.group; });
+            QMenu* group_menu = nullptr;
+            if (group.has_value()) {
+                group_menu = group->menu;
+            } else {
+                group_menu = menu.addMenu(qstring_from_ak_string(profile.group));
+                groups.append({ .group_name = profile.group, .menu = group_menu });
+            }
+
+            auto* action = group_menu->addAction(qstring_from_ak_string(profile.label));
+            auto profile_id = profile.id;
+            QObject::connect(action, &QAction::triggered, action, [profile_id = move(profile_id)] {
+                auto& application = Application::the();
+                auto* active_tab = application.active_tab();
+                if (!active_tab) {
+                    QMessageBox::warning(nullptr, "Gribble", "Select a tab before choosing an identity profile");
+                    return;
+                }
+
+                auto& view = active_tab->view();
+                auto& service = view.session().identity_service();
+                if (!service.configuration().profiles.first_matching([&](auto const& current_profile) { return current_profile.id == profile_id; }).has_value()) {
+                    QMessageBox::warning(&view, "Gribble", "That identity profile changed; reopen the profile menu and try again");
+                    return;
+                }
+
+                if (auto result = service.set_tab_override(view.view_id(), WebView::IdentityOverride {
+                        .context_id = 0,
+                        .action = WebView::IdentityPolicyAction::Profile,
+                        .profile_id = profile_id,
+                    }); result.is_error()) {
+                    auto message = MUST(String::formatted("Unable to switch the tab's identity: {}", result.error()));
+                    QMessageBox::warning(&view, "Gribble", qstring_from_ak_string(message));
+                    return;
+                }
+                view.reload();
+            });
+        }
+    };
+
+    auto& application = Application::the();
+    if (auto* active_tab = application.active_tab())
+        add_profiles_from_session(active_tab->view().session());
+    else
+        add_profiles_from_session(WebView::Application::default_session());
+}
+
+QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_window, BrowserWindow* browser_window)
 {
     auto& application = WebView::Application::the();
     auto* menu_bar = new QMenuBar();
@@ -1892,6 +2021,10 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
         edit_menu->addSeparator();
     }
     edit_menu->addAction(open_settings_action());
+    if (for_browser_window == ForBrowserWindow::Yes) {
+        VERIFY(browser_window);
+        edit_menu->addAction(browser_window->open_customizations_action());
+    }
 
     auto* view_menu = menu_bar->addMenu("&View");
     if (for_browser_window == ForBrowserWindow::Yes) {
@@ -1909,6 +2042,13 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
     view_menu->addMenu(create_application_menu(*view_menu, application.color_scheme_menu()));
     view_menu->addMenu(create_application_menu(*view_menu, application.contrast_menu()));
     view_menu->addMenu(create_application_menu(*view_menu, application.motion_menu()));
+    view_menu->addSeparator();
+    auto* identity_menu = create_application_menu(*view_menu, WebView::Identity::identity_menu());
+    auto* identity_profiles_menu = identity_menu->addMenu("This Tab: Use Profile");
+    QObject::connect(identity_profiles_menu, &QMenu::aboutToShow, identity_profiles_menu, [identity_profiles_menu] {
+        refresh_identity_profile_menu(*identity_profiles_menu);
+    });
+    view_menu->addMenu(identity_menu);
 
     if constexpr (show_menu_bar_option_available()) {
         view_menu->addSeparator();

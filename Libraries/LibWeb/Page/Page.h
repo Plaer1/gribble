@@ -71,6 +71,7 @@
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/Loader/BrowserNavigationSeam.h>
 #include <LibWebCommon/HTML/FileFilter.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
@@ -105,6 +106,9 @@
 namespace Web {
 
 class PageClient;
+namespace HTML {
+class CheckUnloadingCanceledState;
+}
 namespace Compositor {
 
 class CompositorContextHandle;
@@ -235,6 +239,11 @@ public:
     bool is_scripting_enabled() const { return m_is_scripting_enabled; }
     void set_is_scripting_enabled(bool b) { m_is_scripting_enabled = b; }
 
+    // Sticky page aggregate used by the browser's conservative root-only handoff check. It survives detaching a local
+    // child document whose Window environment may remain alive through references held by author script.
+    void note_hibernation_sensitive_activity(u8 flags) { m_hibernation_sensitive_activity_flags |= flags; }
+    u8 hibernation_sensitive_activity_flags() const { return m_hibernation_sensitive_activity_flags; }
+
     bool should_block_pop_ups() const { return m_should_block_pop_ups; }
     void set_should_block_pop_ups(bool b) { m_should_block_pop_ups = b; }
 
@@ -284,7 +293,14 @@ public:
     void alert_closed();
 
     bool did_request_before_unload(String const& source, HTML::EventLoop&);
+    bool did_request_handoff_before_unload(HTML::CrossProcessId operation_id, String const& source, HTML::EventLoop&);
+    void request_cancel_handoff_beforeunload(HTML::CrossProcessId operation_id);
     void before_unload_closed(bool accepted);
+    void handoff_before_unload_closed(HTML::CrossProcessId operation_id, bool accepted);
+    bool try_set_active_handoff_beforeunload_check(GC::Ptr<HTML::CheckUnloadingCanceledState>);
+    void clear_active_handoff_beforeunload_check(HTML::CheckUnloadingCanceledState const&);
+    GC::Ptr<HTML::CheckUnloadingCanceledState> active_handoff_beforeunload_check() const { return m_active_handoff_beforeunload_check; }
+    bool cancel_active_handoff_beforeunload_check(HTML::CrossProcessId operation_id, bool request_ui_cancel);
 
     bool did_request_confirm(Utf16String const& message);
     void confirm_closed(bool accepted);
@@ -523,6 +539,7 @@ private:
     Queue<ScreenshotTask> m_screenshot_tasks;
 
     bool m_is_scripting_enabled { true };
+    u8 m_hibernation_sensitive_activity_flags { 0 };
     bool m_should_block_pop_ups { true };
     bool m_enable_autoscroll { true };
     bool m_enable_primary_paste { true };
@@ -552,6 +569,8 @@ private:
     Optional<Utf16String> m_pending_dialog_text;
     Optional<Empty> m_pending_alert_response;
     Optional<bool> m_pending_before_unload_response;
+    Optional<HTML::CrossProcessId> m_pending_handoff_before_unload_operation_id;
+    GC::Ptr<HTML::CheckUnloadingCanceledState> m_active_handoff_beforeunload_check;
     Optional<bool> m_pending_confirm_response;
     Optional<Optional<Utf16String>> m_pending_prompt_response;
     GC::Ptr<GC::Function<void()>> m_on_pending_dialog_closed;
@@ -740,6 +759,12 @@ public:
     // answer synchronously from in-memory state; this hook must not perform IPC, discovery, or network I/O.
     virtual Vector<Customization::WireDocumentScriptDescriptor> document_script_descriptors_for_document([[maybe_unused]] DOM::Document&) { return {}; }
     virtual void discard_document_script_descriptors_for_document([[maybe_unused]] HTML::CrossProcessId) { }
+    virtual void report_document_script_execution_diagnostics([[maybe_unused]] HTML::CrossProcessId, [[maybe_unused]] Utf16String const&, [[maybe_unused]] HTML::CrossProcessId, [[maybe_unused]] String) { }
+    // Forwards a GM API request from an isolated userscript world to the browser. The browser validates
+    // the opaque capability token, the approved grant, and the installation's active revision.
+    virtual void customization_send_gm_request([[maybe_unused]] String const& token, [[maybe_unused]] u64 request_id, [[maybe_unused]] String const& operation, [[maybe_unused]] String const& payload) { }
+    // Applies the browser-supplied enabled user style set to a document before its first parse.
+    virtual void customization_apply_user_styles([[maybe_unused]] DOM::Document&) { }
     virtual void page_did_update_editing_history_state(bool, bool) { }
     virtual void page_did_set_text_fragment_indication_visibility(bool) { }
     virtual void page_did_request_refresh() { }
@@ -799,6 +824,8 @@ public:
     virtual void page_did_change_favicon(Gfx::Bitmap const&) { }
     virtual void page_did_request_alert(Utf16String const&) { }
     virtual void page_did_request_before_unload(String const&) { }
+    virtual void page_did_request_handoff_before_unload(HTML::CrossProcessId, String const&) { }
+    virtual void page_did_request_cancel_handoff_beforeunload(HTML::CrossProcessId) { }
     virtual void page_did_request_confirm(Utf16String const&) { }
     virtual void page_did_request_prompt(Utf16String const&, Utf16String const&) { }
     virtual void page_did_request_set_prompt_text(Utf16String const&) { }
@@ -818,6 +845,7 @@ public:
     virtual void page_did_expire_cookies_with_time_offset(AK::Duration) { }
     virtual void page_did_delete_all_cookies(URL::URL const&, GC::Ref<WebIDL::Promise>) { }
     virtual void page_did_lose_request_server_connection([[maybe_unused]] Optional<Utf16String> const& top_level_site) { }
+    virtual Loader::BrowserNavigationResult page_request_browser_navigation([[maybe_unused]] Loader::BrowserNavigationCorrelation const&, [[maybe_unused]] String const&) { return {}; }
     virtual void page_did_simulate_worker_request_server_connection_loss() { }
     virtual void page_did_store_hsts_policy_for_testing(String const&, HTTP::HSTS::ParsedHSTSPolicy const&) { }
     virtual void page_did_request_clear_storage_for_testing(StorageAPI::StorageEndpointType, HTML::EnvironmentSettingsObject const&) { }

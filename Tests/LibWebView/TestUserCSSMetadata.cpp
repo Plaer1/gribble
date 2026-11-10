@@ -104,6 +104,21 @@ TEST_CASE(select_strings_support_reference_unicode_and_legacy_quotes)
     EXPECT_EQ(result.metadata->variables[1].default_value, "two"_string);
 }
 
+TEST_CASE(image_variable_uses_the_bounded_option_metadata_form)
+{
+    auto source = "/* ==UserStyle==\n@name Image option\n@namespace example.test\n@version 1\n"
+                  "@var image logo \"Logo\" {\n"
+                  " * \"small:Small\": \"url(\\\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==\\\")\",\n"
+                  " * \"large:Large*\": \"url(\\\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==\\\")\"\n"
+                  " * }\n==/UserStyle== */"sv;
+    auto parsed = parse_usercss_metadata(source);
+    EXPECT(parsed.is_valid());
+    EXPECT_EQ(parsed.metadata->variables.size(), 1u);
+    EXPECT_EQ(parsed.metadata->variables[0].type, UserCSSVariableType::Image);
+    EXPECT_EQ(parsed.metadata->variables[0].default_value, "large"sv);
+    EXPECT_EQ(parsed.metadata->variables[0].options.size(), 2u);
+}
+
 TEST_CASE(missing_or_unterminated_metadata_is_rejected)
 {
     EXPECT(!parse_usercss_metadata("a { color: red; }"sv).is_valid());
@@ -146,8 +161,8 @@ TEST_CASE(malformed_variables_and_select_options_fail_closed)
     EXPECT(!invalid_range.is_valid());
     auto unterminated_range = parse_usercss_metadata("/* ==UserStyle==\n@name X\n@namespace x\n@version 1\n@var range amount \"Amount\" [2, 0, 4\n==/UserStyle== */"sv);
     EXPECT(!unterminated_range.is_valid());
-    auto unknown_type = parse_usercss_metadata("/* ==UserStyle==\n@name X\n@namespace x\n@version 1\n@var image logo \"Logo\" none\n==/UserStyle== */"sv);
-    EXPECT(!unknown_type.is_valid());
+    auto image_without_options = parse_usercss_metadata("/* ==UserStyle==\n@name X\n@namespace x\n@version 1\n@var image logo \"Logo\" none\n==/UserStyle== */"sv);
+    EXPECT(!image_without_options.is_valid());
     auto invalid_color = parse_usercss_metadata("/* ==UserStyle==\n@name X\n@namespace x\n@version 1\n@var color tone \"Tone\" not-a-color\n==/UserStyle== */"sv);
     EXPECT(!invalid_color.is_valid());
 }

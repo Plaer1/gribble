@@ -51,6 +51,25 @@ struct TestServer {
     Optional<HTTP::DiskCache> disk_cache;
 };
 
+template<typename Condition>
+static bool spin_until_bounded(Core::EventLoop& event_loop, Condition&& condition, AK::Duration timeout)
+{
+    bool timed_out = false;
+    bool completed = false;
+    auto timeout_timer = Core::Timer::create_single_shot(timeout, [&] { timed_out = true; });
+    auto wake_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(5), [] { });
+    timeout_timer->start();
+    wake_timer->start();
+    event_loop.spin_until([&] {
+        if (!completed && !timed_out)
+            completed = condition();
+        return completed || timed_out;
+    });
+    wake_timer->stop();
+    timeout_timer->stop();
+    return completed;
+}
+
 HTTP::NetworkIsolationKey navigation_key_for(URL::URL const& url)
 {
     auto site = URL::Site::serialize_for_partitioning(url.origin()).release_value();
@@ -75,7 +94,7 @@ enum class ReadsBodies {
 // A data connection and the messages it receives, read from outside the event loop.
 class TestConnection {
 public:
-    TestConnection(TestServer& server, ReadsBodies reads_bodies = ReadsBodies::Yes, RequestServer::SiteBinding site_binding = RequestServer::SiteBinding::Unrestricted)
+    TestConnection(TestServer& server, ReadsBodies reads_bodies = ReadsBodies::Yes, RequestServer::SiteBinding site_binding = RequestServer::SiteBinding::Unrestricted, RequestServer::ClientRole client_role = RequestServer::ClientRole::Ordinary)
         : m_reads_bodies(reads_bodies)
     {
         initialize_libcurl();
@@ -84,7 +103,7 @@ public:
         m_remote_transport = MUST(pair.remote_handle.create_transport());
         m_connection = RequestServer::ConnectionFromClient::construct(
             move(pair.local), RequestServer::IsPrivate::No, site_binding,
-            server.connections, server.request_transfer_leases, server.disk_cache);
+            server.connections, server.request_transfer_leases, server.disk_cache, client_role);
     }
 
     ~TestConnection()
@@ -98,8 +117,44 @@ public:
 
     void start_request(u64 request_id, URL::URL url, HTTP::NetworkIsolationKey network_isolation_key, bool create_transfer_lease)
     {
-        auto message = make<Messages::RequestServer::StartRequest>(request_id, ByteString { "GET" }, move(url), cacheable_request_headers(), ByteBuffer {}, HTTP::CacheMode::Default, move(network_isolation_key), HTTP::Cookie::IncludeCredentials::No, create_transfer_lease, Optional<u32> {}, false, 0, 0);
+        auto message = make<Messages::RequestServer::StartRequest>(request_id, ByteString { "GET" }, move(url), cacheable_request_headers(), ByteBuffer {}, HTTP::CacheMode::Default, move(network_isolation_key), HTTP::Cookie::IncludeCredentials::No, create_transfer_lease, Optional<u32> {}, false, false, false, 0, 0);
         VERIFY(!dispatch(move(message)));
+    }
+
+    bool start_browser_navigation(u64 request_id, URL::URL url, HTTP::NetworkIsolationKey network_isolation_key, int permitted_client_id)
+    {
+        auto response = dispatch_response<Messages::RequestServer::StartBrowserNavigationResponse>(make<Messages::RequestServer::StartBrowserNavigation>(
+            request_id, move(url), Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, move(network_isolation_key), HTTP::Cookie::IncludeCredentials::No,
+            permitted_client_id, Core::System::getpid(), 1));
+        return response->accepted();
+    }
+
+    NonnullOwnPtr<Messages::RequestServer::BrowserNavigationMetadataResponse> browser_navigation_metadata(u64 request_id)
+    {
+        return dispatch_response<Messages::RequestServer::BrowserNavigationMetadataResponse>(make<Messages::RequestServer::BrowserNavigationMetadata>(request_id));
+    }
+
+    bool seal_browser_navigation(u64 request_id, int final_client_id)
+    {
+        auto response = dispatch_response<Messages::RequestServer::SealBrowserNavigationResponse>(make<Messages::RequestServer::SealBrowserNavigation>(request_id, final_client_id));
+        return response->sealed();
+    }
+
+    bool finish_browser_navigation_as_download(u64 request_id)
+    {
+        auto response = dispatch_response<Messages::RequestServer::FinishBrowserNavigationAsDownloadResponse>(make<Messages::RequestServer::FinishBrowserNavigationAsDownload>(request_id));
+        return response->finished();
+    }
+
+    bool cancel_browser_navigation(u64 request_id)
+    {
+        auto response = dispatch_response<Messages::RequestServer::CancelBrowserNavigationResponse>(make<Messages::RequestServer::CancelBrowserNavigation>(request_id));
+        return response->canceled();
+    }
+
+    void release_request_transfer_lease(Requests::RequestTransferLeaseKey key)
+    {
+        VERIFY(!dispatch(make<Messages::RequestServer::ReleaseRequestTransferLease>(key.source_client_id, key.source_request_id)));
     }
 
     void adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease)
@@ -158,6 +213,18 @@ public:
         return result.release_nonnull();
     }
 
+    template<typename MessageType>
+    OwnPtr<MessageType> wait_for_bounded(Core::EventLoop& event_loop, u64 request_id, AK::Duration timeout)
+    {
+        OwnPtr<MessageType> result;
+        spin_until_bounded(event_loop, [&] {
+            read_client_messages();
+            read_response_bodies();
+            result = take_message<MessageType>(request_id);
+            return !!result; }, timeout);
+        return result;
+    }
+
     ByteBuffer read_whole_body(Core::EventLoop& event_loop, u64 request_id)
     {
         auto wake_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(5), [] { });
@@ -171,10 +238,34 @@ public:
         return m_bodies.take(request_id).release_value();
     }
 
+    Optional<ByteBuffer> read_whole_body_bounded(Core::EventLoop& event_loop, u64 request_id, AK::Duration timeout)
+    {
+        bool completed = spin_until_bounded(event_loop, [&] {
+            read_client_messages();
+            read_response_bodies();
+            return m_ended_bodies.contains(request_id); }, timeout);
+        if (!completed)
+            return {};
+        return m_bodies.take(request_id).release_value();
+    }
+
+    Optional<ByteBuffer> read_body_bytes_bounded(Core::EventLoop& event_loop, u64 request_id, size_t expected_size, AK::Duration timeout)
+    {
+        bool received = spin_until_bounded(event_loop, [&] {
+            read_client_messages();
+            read_response_bodies();
+            return body_size_so_far(request_id) >= expected_size; }, timeout);
+        if (!received)
+            return {};
+        return m_bodies.take(request_id).release_value();
+    }
+
     size_t body_size_so_far(u64 request_id) const
     {
         return m_bodies.get(request_id).map([](auto const& body) { return body.size(); }).value_or(0);
     }
+
+    void enable_body_reads() { m_reads_bodies = ReadsBodies::Yes; }
 
     void read_client_messages()
     {
@@ -222,6 +313,33 @@ public:
     }
 
 private:
+    template<typename ResponseType>
+    NonnullOwnPtr<ResponseType> dispatch_response(NonnullOwnPtr<IPC::Message> message)
+    {
+        auto response = dispatch(move(message));
+        VERIFY(response);
+        Queue<IPC::Attachment> attachments;
+        for (auto& attachment : response->take_attachments())
+            attachments.enqueue(move(attachment));
+        auto decoded = MUST(RequestServerEndpoint::decode_message(response->data(), attachments));
+        VERIFY(decoded->message_id() == ResponseType::static_message_id());
+        return decoded.template release_nonnull<ResponseType>();
+    }
+
+    template<typename MessageType>
+    OwnPtr<MessageType> take_message(u64 request_id)
+    {
+        for (size_t i = 0; i < m_messages.size(); ++i) {
+            if (m_messages[i]->message_id() != MessageType::static_message_id())
+                continue;
+            auto const& message = static_cast<MessageType const&>(*m_messages[i]);
+            if (message.request_id() != request_id)
+                continue;
+            return m_messages.take(i).template release_nonnull<MessageType>();
+        }
+        return nullptr;
+    }
+
     OwnPtr<IPC::MessageBuffer> dispatch(NonnullOwnPtr<IPC::Message> message)
     {
         return MUST(static_cast<RequestServerEndpoint::Stub&>(*m_connection).handle(move(message)));
@@ -286,6 +404,7 @@ public:
     size_t request_count() const { return m_request_count; }
     bool peer_closed(size_t index) const { return m_connections[index]->peer_closed; }
     bool finished(size_t index) const { return m_connections[index]->offset == m_body.size(); }
+    size_t bytes_sent(size_t index) const { return m_connections[index]->offset; }
 
 private:
     struct Connection {
@@ -370,6 +489,7 @@ TEST_CASE(exported_response_is_delivered_and_cached_by_the_importing_request_ser
     target.adopt_request(target_ui.client_id(), 20, 30, false);
 
     auto headers = target.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 30);
+    EXPECT_EQ(headers->server_request_url(), url);
     EXPECT_EQ(headers->status_code(), 200u);
     EXPECT(headers->response_headers().first_matching([](auto const& header) { return header.name == "Cache-Control"sv; }).has_value());
 
@@ -383,6 +503,8 @@ TEST_CASE(exported_response_is_delivered_and_cached_by_the_importing_request_ser
 
     target.start_request(31, url, key, false);
     auto cached_headers = target.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 31);
+    EXPECT_EQ(cached_headers->server_request_url(), url);
+    EXPECT_EQ(cached_headers->status_code(), 200u);
     auto cache_status = cached_headers->response_headers().first_matching([](auto const& header) { return header.name == HTTP::TEST_CACHE_STATUS_HEADER; });
     EXPECT(cache_status.has_value());
     EXPECT_EQ(cache_status->value, "read-from-cache"sv);
@@ -414,7 +536,9 @@ TEST_CASE(stopping_an_imported_request_aborts_the_transfer)
     TestConnection target { target_server };
     target_ui.import_request(20, exported.release_value(), true);
     target.adopt_request(target_ui.client_id(), 20, 30, false);
-    (void)target.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 30);
+    auto headers = target.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 30);
+    EXPECT_EQ(headers->server_request_url(), url);
+    EXPECT_EQ(headers->status_code(), 200u);
 
     event_loop.spin_until([&] {
         target.read_client_messages();
@@ -473,4 +597,232 @@ TEST_CASE(responses_for_other_sites_are_not_cached_by_a_site_request_server)
         (void)client.wait_for<Messages::RequestClient::RequestFinished>(event_loop, request_id);
     }
     EXPECT_EQ(http_server.request_count(), 2u);
+}
+
+TEST_CASE(browser_navigation_seal_keeps_deadline_and_final_adoption_retires_expiry_without_stopping_body)
+{
+    Core::EventLoop event_loop;
+    TestServer server { "browser-navigation-expiry"sv };
+    auto expected_body = patterned_body(256 * KiB);
+    DrippingServer http_server { expected_body, 4 * KiB, AK::Duration::from_milliseconds(5) };
+    auto url = http_server.url();
+    auto key = navigation_key_for(url);
+
+    TestConnection issuer { server, ReadsBodies::No, RequestServer::SiteBinding::Unrestricted, RequestServer::ClientRole::BrowserUI };
+    TestConnection unrelated_issuer { server, ReadsBodies::No, RequestServer::SiteBinding::Unrestricted, RequestServer::ClientRole::BrowserUI };
+    TestConnection consumer { server, ReadsBodies::No };
+
+    constexpr u64 request_id = 41;
+    constexpr u64 unrelated_request_id = 73;
+    auto const lease_key = Requests::RequestTransferLeaseKey { issuer.client_id(), request_id };
+    auto const unrelated_lease_key = Requests::RequestTransferLeaseKey { unrelated_issuer.client_id(), unrelated_request_id };
+
+    EXPECT(issuer.start_browser_navigation(request_id, url, key, consumer.client_id()));
+    EXPECT(unrelated_issuer.start_browser_navigation(unrelated_request_id, url, key, consumer.client_id()));
+
+    auto initial_deadline = server.request_transfer_leases.get(lease_key)->browser_navigation->expires_at;
+    auto unrelated_deadline = server.request_transfer_leases.get(unrelated_lease_key)->browser_navigation->expires_at;
+    auto expiry_timer = server.request_transfer_leases.get(lease_key)->browser_navigation->expiry_timer;
+    EXPECT(expiry_timer);
+    EXPECT(expiry_timer->is_active());
+    auto unrelated_expiry_timer = server.request_transfer_leases.get(unrelated_lease_key)->browser_navigation->expiry_timer;
+    EXPECT(unrelated_expiry_timer);
+
+    auto issuer_headers = issuer.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, request_id, AK::Duration::from_seconds(3));
+    auto unrelated_headers = unrelated_issuer.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, unrelated_request_id, AK::Duration::from_seconds(3));
+    VERIFY(issuer_headers);
+    VERIFY(unrelated_headers);
+    EXPECT_EQ(issuer_headers->status_code(), 200u);
+    EXPECT_EQ(unrelated_headers->status_code(), 200u);
+    EXPECT_EQ(http_server.request_count(), 2u);
+
+    // A sealed request that has not been adopted by its final consumer still expires against the original deadline.
+    EXPECT(issuer.seal_browser_navigation(request_id, consumer.client_id()));
+    EXPECT_EQ(server.request_transfer_leases.get(lease_key)->browser_navigation->expires_at, initial_deadline);
+    EXPECT(expiry_timer->is_active());
+    server.request_transfer_leases.get(lease_key)->browser_navigation->expires_at = MonotonicTime::now() - AK::Duration::from_milliseconds(1);
+    expiry_timer->restart(AK::Duration {});
+    EXPECT(spin_until_bounded(event_loop, [&] { return !server.request_transfer_leases.contains(lease_key); }, AK::Duration::from_seconds(2)));
+
+    // The actual final adoption stops the original timer while the response body is still streaming. Retaining an
+    // external timer reference makes stop observable independently of the broker record clearing its reference.
+    constexpr u64 unrelated_adopted_request_id = 104;
+    EXPECT(unrelated_issuer.seal_browser_navigation(unrelated_request_id, consumer.client_id()));
+    EXPECT_EQ(server.request_transfer_leases.get(unrelated_lease_key)->browser_navigation->expires_at, unrelated_deadline);
+    EXPECT(unrelated_expiry_timer->is_active());
+    consumer.adopt_request(unrelated_issuer.client_id(), unrelated_request_id, unrelated_adopted_request_id, true);
+    auto unrelated_adopted_headers = consumer.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, unrelated_adopted_request_id, AK::Duration::from_seconds(3));
+    VERIFY(unrelated_adopted_headers);
+    auto unrelated_record = server.request_transfer_leases.get(unrelated_lease_key);
+    VERIFY(unrelated_record.has_value() && unrelated_record->browser_navigation.has_value());
+    EXPECT(unrelated_record->browser_navigation->final_adopted);
+    EXPECT(!unrelated_record->browser_navigation->expiry_timer);
+    EXPECT_EQ(unrelated_record->browser_navigation->expires_at, unrelated_deadline);
+    EXPECT(!unrelated_expiry_timer->is_active());
+    EXPECT(spin_until_bounded(event_loop, [&] {
+        consumer.read_client_messages();
+        return http_server.bytes_sent(1) > 0;
+    }, AK::Duration::from_seconds(2)));
+    EXPECT(http_server.bytes_sent(1) < expected_body.size());
+
+    unrelated_record->browser_navigation->expires_at = MonotonicTime::now() - AK::Duration::from_milliseconds(1);
+    unrelated_expiry_timer->restart(AK::Duration {});
+    EXPECT(spin_until_bounded(event_loop, [&] {
+        consumer.read_client_messages();
+        return !unrelated_expiry_timer->is_active();
+    }, AK::Duration::from_seconds(2)));
+    auto after_old_deadline = unrelated_issuer.browser_navigation_metadata(unrelated_request_id);
+    EXPECT(after_old_deadline->found());
+    EXPECT(after_old_deadline->metadata_available());
+    EXPECT(server.request_transfer_leases.contains(unrelated_lease_key));
+
+    consumer.release_request_transfer_lease(unrelated_lease_key);
+    consumer.enable_body_reads();
+    auto body = consumer.read_whole_body_bounded(event_loop, unrelated_adopted_request_id, AK::Duration::from_seconds(5));
+    VERIFY(body.has_value());
+    EXPECT(body.value() == expected_body);
+    EXPECT(!server.request_transfer_leases.contains(unrelated_lease_key));
+    EXPECT_EQ(http_server.request_count(), 2u);
+}
+
+TEST_CASE(browser_navigation_expiry_uses_fixed_deadline_and_preserves_unrelated_lease)
+{
+    Core::EventLoop event_loop;
+    TestServer server { "browser-navigation-expiry"sv };
+    auto expected_body = patterned_body(16 * KiB);
+    DrippingServer http_server { expected_body, 4 * KiB, AK::Duration::from_milliseconds(1) };
+    auto url = http_server.url();
+    auto key = navigation_key_for(url);
+
+    TestConnection issuer { server, ReadsBodies::No, RequestServer::SiteBinding::Unrestricted, RequestServer::ClientRole::BrowserUI };
+    TestConnection unrelated_issuer { server, ReadsBodies::No, RequestServer::SiteBinding::Unrestricted, RequestServer::ClientRole::BrowserUI };
+    TestConnection consumer { server, ReadsBodies::Yes };
+
+    constexpr u64 request_id = 41;
+    constexpr u64 unrelated_request_id = 73;
+    constexpr u64 adopted_request_id = 101;
+    auto const lease_key = Requests::RequestTransferLeaseKey { issuer.client_id(), request_id };
+    auto const unrelated_lease_key = Requests::RequestTransferLeaseKey { unrelated_issuer.client_id(), unrelated_request_id };
+
+    EXPECT(issuer.start_browser_navigation(request_id, url, key, consumer.client_id()));
+    EXPECT(unrelated_issuer.start_browser_navigation(unrelated_request_id, url, key, consumer.client_id()));
+
+    auto initial_deadline = server.request_transfer_leases.get(lease_key)->browser_navigation->expires_at;
+    auto unrelated_deadline = server.request_transfer_leases.get(unrelated_lease_key)->browser_navigation->expires_at;
+    auto expiry_timer = server.request_transfer_leases.get(lease_key)->browser_navigation->expiry_timer;
+    EXPECT(expiry_timer);
+
+    auto issuer_headers = issuer.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, request_id, AK::Duration::from_seconds(3));
+    auto unrelated_headers = unrelated_issuer.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, unrelated_request_id, AK::Duration::from_seconds(3));
+    VERIFY(issuer_headers);
+    VERIFY(unrelated_headers);
+    EXPECT_EQ(issuer_headers->status_code(), 200u);
+    EXPECT_EQ(unrelated_headers->status_code(), 200u);
+    EXPECT_EQ(http_server.request_count(), 2u);
+
+    auto before_adoption_metadata = issuer.browser_navigation_metadata(request_id);
+    EXPECT(before_adoption_metadata->found());
+    EXPECT(before_adoption_metadata->metadata_available());
+    EXPECT(before_adoption_metadata->headers_ready());
+    EXPECT_EQ(server.request_transfer_leases.get(lease_key)->browser_navigation->expires_at, initial_deadline);
+
+    consumer.adopt_request(issuer.client_id(), request_id, adopted_request_id, true);
+    auto adopted_headers = consumer.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, adopted_request_id, AK::Duration::from_seconds(3));
+    VERIFY(adopted_headers);
+    EXPECT_EQ(adopted_headers->server_request_url(), url);
+    EXPECT_EQ(adopted_headers->status_code(), 200u);
+    EXPECT_EQ(server.request_transfer_leases.get(lease_key)->browser_navigation->expires_at, initial_deadline);
+
+    auto after_adoption_metadata = issuer.browser_navigation_metadata(request_id);
+    EXPECT(after_adoption_metadata->found());
+    EXPECT(after_adoption_metadata->metadata_available());
+    EXPECT(after_adoption_metadata->headers_ready());
+    EXPECT_EQ(server.request_transfer_leases.get(lease_key)->browser_navigation->expires_at, initial_deadline);
+
+    auto finished = consumer.wait_for_bounded<Messages::RequestClient::RequestFinished>(event_loop, adopted_request_id, AK::Duration::from_seconds(3));
+    VERIFY(finished);
+    EXPECT(!finished->network_error().has_value());
+    EXPECT_EQ(finished->total_size(), expected_body.size());
+    // The completed Request remains owned by the transfer lease, so its pipe writer is retained until lease teardown.
+    // Prove all response bytes arrived without waiting for EOF before triggering expiry.
+    auto body = consumer.read_body_bytes_bounded(event_loop, adopted_request_id, expected_body.size(), AK::Duration::from_seconds(3));
+    VERIFY(body.has_value());
+    EXPECT_EQ(body->size(), expected_body.size());
+    EXPECT(body.value() == expected_body);
+
+    // Expire only this test record by mutating its public fixture state and rearming the existing production timer.
+    // The wait below observes the map only; metadata/cancel operations would hide whether the timer fired itself.
+    server.request_transfer_leases.get(lease_key)->browser_navigation->expires_at = MonotonicTime::now() - AK::Duration::from_milliseconds(1);
+    expiry_timer->restart(AK::Duration {});
+    EXPECT(spin_until_bounded(event_loop, [&] {
+        consumer.read_client_messages();
+        consumer.read_response_bodies();
+        return !server.request_transfer_leases.contains(lease_key); }, AK::Duration::from_seconds(3)));
+
+    EXPECT(server.request_transfer_leases.contains(unrelated_lease_key));
+    EXPECT_EQ(server.request_transfer_leases.get(unrelated_lease_key)->browser_navigation->expires_at, unrelated_deadline);
+    EXPECT_EQ(http_server.request_count(), 2u);
+    auto transferred = consumer.wait_for_bounded<Messages::RequestClient::RequestTransferred>(event_loop, adopted_request_id, AK::Duration::from_seconds(3));
+    EXPECT(transferred);
+}
+
+TEST_CASE(stopped_redirect_tombstone_cancel_does_not_remove_reused_consumer_request_id)
+{
+    Core::EventLoop event_loop;
+    TestServer server { "browser-navigation-tombstone-id-reuse"sv };
+    DrippingServer http_server { patterned_body(32 * KiB), 4 * KiB, AK::Duration::from_milliseconds(1) };
+    auto url = http_server.url();
+    auto key = navigation_key_for(url);
+    TestConnection issuer { server, ReadsBodies::No, RequestServer::SiteBinding::Unrestricted, RequestServer::ClientRole::BrowserUI };
+    TestConnection consumer { server, ReadsBodies::Yes };
+    constexpr u64 original_request_id = 41;
+    constexpr u64 reused_consumer_request_id = 55;
+    auto lease_key = Requests::RequestTransferLeaseKey { issuer.client_id(), original_request_id };
+
+    // Model the record left by stopping a permitted consumer's redirect, then reuse its old local request ID for a
+    // separate ordinary request. Cancelling the metadata-only record must not use that stale ID to remove the new one.
+    auto consumer_connection = server.connections.get(consumer.client_id());
+    VERIFY(consumer_connection.has_value());
+    RequestServer::ConnectionFromClient::RequestTransferLease::BrowserNavigationRecord::StoppedRedirectMetadata snapshot {
+        .url = url,
+        .method = ByteString { "GET" },
+        .status_code = 302,
+        .response_headers = { HTTP::Header { ByteString { "Location" }, ByteString { "/redirect-target" } } },
+        .headers_ready = true,
+    };
+    RequestServer::ConnectionFromClient::RequestTransferLease::BrowserNavigationRecord broker {
+        .issuer_client_id = issuer.client_id(),
+        .permitted_consumer_client_id = consumer.client_id(),
+        .request_url = url,
+        .network_isolation_key = key,
+        .expires_at = MonotonicTime::now() + AK::Duration::from_seconds(120),
+        .expiry_timer = nullptr,
+        .stopped_redirect_metadata = move(snapshot),
+    };
+    server.request_transfer_leases.set(lease_key, RequestServer::ConnectionFromClient::RequestTransferLease {
+        .owner = NonnullRefPtr { **consumer_connection },
+        .request_id = reused_consumer_request_id,
+        .browser_navigation = move(broker),
+    });
+
+    consumer.start_request(reused_consumer_request_id, url, key, true);
+    auto headers = consumer.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, reused_consumer_request_id, AK::Duration::from_seconds(5));
+    VERIFY(headers);
+    auto finished = consumer.wait_for_bounded<Messages::RequestClient::RequestFinished>(event_loop, reused_consumer_request_id, AK::Duration::from_seconds(5));
+    VERIFY(finished);
+    auto body = consumer.read_body_bytes_bounded(event_loop, reused_consumer_request_id, 32 * KiB, AK::Duration::from_seconds(5));
+    VERIFY(body.has_value());
+    EXPECT_EQ(body->size(), 32 * KiB);
+    EXPECT_EQ(http_server.request_count(), 1u);
+
+    auto metadata = issuer.browser_navigation_metadata(original_request_id);
+    EXPECT(metadata->found());
+    EXPECT(metadata->metadata_available());
+    EXPECT(metadata->status_code().has_value() && *metadata->status_code() == 302);
+    EXPECT(issuer.cancel_browser_navigation(original_request_id));
+    EXPECT(!server.request_transfer_leases.contains(lease_key));
+
+    auto exported_reused_request = consumer.export_request(reused_consumer_request_id);
+    EXPECT(exported_reused_request.has_value());
+    EXPECT_EQ(http_server.request_count(), 1u);
 }

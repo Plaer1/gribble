@@ -19,22 +19,35 @@ let favoritesTruncated = false;
 let folders = [];
 let isPrivate = false;
 let stats = null;
+const MAX_RESOURCE_SAMPLES = 120;
+const MAX_RESOURCE_GAP_MS = 2500;
+const resourceSamples = [];
 let statsTimer = null;
 let clockTimer = null;
 let saveTimer = null;
-let editRevision = 0;
-let acknowledgedRevision = 0;
+let editRevision = "0";
+let acknowledgedRevision = "0";
+let storeRevision = "0";
 let inFlightRevision = null;
 let saveQueued = false;
+let settingsConflict = false;
 let resetPending = false;
 let resetRevision = null;
 let notesOverBudget = false;
+let stackActivationRequestId = 0;
+let pendingStackActivationRequestId = null;
+let bookmarkFolderRequestId = 0;
+let pendingBookmarkFolderRequestId = null;
 
 const MAX_NOTES_UTF8_BYTES = 16 * 1024;
+const MAX_DASHBOARD_REVISION = "18446744073709551615";
 
 const widgetGrid = document.querySelector("#widget-grid");
 const favoritesStrip = document.querySelector("#favorites-strip");
 const folderSelect = document.querySelector("#favorites-folder");
+const folderStackButton = document.querySelector("#open-favorites-folder-stack");
+const folderBackgroundButton = document.querySelector("#open-favorites-folder-background");
+const folderActionStatus = document.querySelector("#favorite-folder-action-status");
 const status = document.querySelector("#dashboard-status");
 
 function setStatus(message) {
@@ -45,30 +58,42 @@ function enabledWidget(kind) {
     return settings?.widgets.some(widget => widget.kind === kind && widget.enabled) ?? false;
 }
 
+function validResourceMetric(value) {
+    return Number.isFinite(value) && value >= 0;
+}
+
 function scheduleSave() {
-    if (!settings || resetPending || notesOverBudget) return;
-    editRevision = Math.max(editRevision, acknowledgedRevision) + 1;
+    if (!settings || resetPending || notesOverBudget || settingsConflict) return;
+    const nextRevision = incrementDecimalString(compareDecimalStrings(editRevision, acknowledgedRevision) >= 0 ? editRevision : acknowledgedRevision);
+    if (!nextRevision) {
+        setStatus("Dashboard revision limit reached. Reload this page before saving again.");
+        return;
+    }
+    editRevision = nextRevision;
     saveQueued = true;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(sendQueuedSave, 150);
 }
 
 function sendQueuedSave() {
-    if (resetPending || notesOverBudget || inFlightRevision !== null || !saveQueued) return;
+    if (resetPending || notesOverBudget || settingsConflict || inFlightRevision !== null || !saveQueued) return;
     saveQueued = false;
     inFlightRevision = editRevision;
     ladybird.sendMessage("saveDashboard", {
         revision: inFlightRevision,
+        expectedRevision: storeRevision,
         settings: JSON.parse(JSON.stringify(settings)),
     });
 }
 
-function acknowledgeSave(revision) {
-    if (!Number.isSafeInteger(revision) || revision < acknowledgedRevision || revision <= 0) return;
+function acknowledgeSave(revision, nextStoreRevision) {
+    if (!isCanonicalUnsignedDecimalIdentifier(revision) || compareDecimalStrings(revision, acknowledgedRevision) < 0 || revision === "0") return;
+    if (!isCanonicalUnsignedDecimalIdentifier(nextStoreRevision) || compareDecimalStrings(nextStoreRevision, storeRevision) <= 0) return;
     acknowledgedRevision = revision;
-    if (inFlightRevision === revision)
+    storeRevision = nextStoreRevision;
+    if (inFlightRevision !== null && compareDecimalStrings(inFlightRevision, revision) === 0)
         inFlightRevision = null;
-    if (editRevision > revision || saveQueued) {
+    if (compareDecimalStrings(editRevision, revision) > 0 || saveQueued) {
         sendQueuedSave();
         return;
     }
@@ -80,12 +105,13 @@ function acknowledgeSave(revision) {
 
 function flushPendingSave() {
     clearTimeout(saveTimer);
-    if (!settings || resetPending || notesOverBudget || editRevision <= acknowledgedRevision || editRevision === inFlightRevision)
+    if (!settings || resetPending || notesOverBudget || settingsConflict || compareDecimalStrings(editRevision, acknowledgedRevision) <= 0 || editRevision === inFlightRevision)
         return;
     saveQueued = false;
     inFlightRevision = editRevision;
     ladybird.sendMessage("saveDashboard", {
         revision: inFlightRevision,
+        expectedRevision: storeRevision,
         settings: JSON.parse(JSON.stringify(settings)),
     });
 }
@@ -94,7 +120,7 @@ function applyFavoriteUpdate(data) {
     if (data.revision !== undefined) {
         if (data.revision !== editRevision || inFlightRevision !== null || saveQueued)
             return;
-    } else if (editRevision > acknowledgedRevision || inFlightRevision !== null || saveQueued) {
+    } else if (compareDecimalStrings(editRevision, acknowledgedRevision) > 0 || inFlightRevision !== null || saveQueued) {
         return;
     }
     favorites = Array.isArray(data.favorites) ? data.favorites : [];
@@ -104,6 +130,8 @@ function applyFavoriteUpdate(data) {
         folders = data.folders;
         if (document.activeElement !== folderSelect)
             renderFolderPicker();
+        else
+            updateFolderStackActions();
     }
     if (data.favoritesError)
         setStatus(data.favoritesError);
@@ -196,6 +224,33 @@ function renderFolderPicker() {
     folderSelect.value = selectedID;
     folderSelect.disabled = isPrivate;
     folderSelect.closest(".folder-picker").hidden = isPrivate;
+    updateFolderStackActions();
+}
+
+function updateFolderStackActions() {
+    const selected = folderSelect.value;
+    const available = typeof selected === "string" && selected.length > 0 && folders.some(folder => folder.id === selected);
+    document.querySelector("#favorite-folder-actions").hidden = isPrivate;
+    const disabled = !settings || isPrivate || settingsConflict || resetPending || !available || pendingBookmarkFolderRequestId !== null;
+    folderStackButton.disabled = disabled;
+    folderBackgroundButton.disabled = disabled;
+}
+
+updateFolderStackActions();
+
+function openSelectedBookmarkFolderAsStack(mode) {
+    const folderId = folderSelect.value;
+    if (!settings || settingsConflict || resetPending || pendingBookmarkFolderRequestId !== null || !folderId || !folders.some(folder => folder.id === folderId))
+        return;
+    if (bookmarkFolderRequestId >= Number.MAX_SAFE_INTEGER) {
+        folderActionStatus.textContent = "This dashboard has reached its folder-action limit. Reload the page before trying again.";
+        return;
+    }
+    const requestId = ++bookmarkFolderRequestId;
+    pendingBookmarkFolderRequestId = requestId;
+    updateFolderStackActions();
+    folderActionStatus.textContent = mode === "foreground" ? "Opening the bookmark folder as a stack…" : "Adding the bookmark folder stack in the background…";
+    ladybird.sendMessage("openDashboardBookmarkFolderAsStack", { requestId, folderId, mode });
 }
 
 function renderVisibilityControls() {
@@ -233,17 +288,152 @@ function formatBytes(value) {
     return `${amount.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
 }
 
+function recordResourceSample(data) {
+    if (document.visibilityState !== "visible" || !enabledWidget("resources")) return;
+    resourceSamples.push({
+        receivedAt: Date.now(),
+        elapsedMs: performance.now(),
+        cpuPercent: validResourceMetric(data?.cpuPercent) ? data.cpuPercent : null,
+        memoryBytes: validResourceMetric(data?.memoryBytes) ? data.memoryBytes : null,
+    });
+    if (resourceSamples.length > MAX_RESOURCE_SAMPLES)
+        resourceSamples.splice(0, resourceSamples.length - MAX_RESOURCE_SAMPLES);
+}
+
+function makeResourceSparkline(samples, key, color) {
+    const namespace = "http://www.w3.org/2000/svg";
+    const width = 600;
+    const height = 72;
+    const inset = 5;
+    const values = samples.map(sample => sample[key]).filter(Number.isFinite);
+    const svg = document.createElementNS(namespace, "svg");
+    svg.classList.add("resource-sparkline");
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+
+    if (values.length === 0)
+        return svg;
+
+    const minimum = Math.min(...values);
+    const maximum = Math.max(...values);
+    const firstTime = samples[0]?.elapsedMs ?? 0;
+    const lastTime = samples.at(-1)?.elapsedMs ?? firstTime;
+    const timeSpan = Math.max(1, lastTime - firstTime);
+    const yFor = value => maximum === minimum
+        ? height / 2
+        : inset + (maximum - value) / (maximum - minimum) * (height - inset * 2);
+
+    let segment = [];
+    let previousTime = null;
+    const appendSegment = () => {
+        if (segment.length === 1) {
+            const point = segment[0];
+            const circle = document.createElementNS(namespace, "circle");
+            circle.setAttribute("cx", String(point.x));
+            circle.setAttribute("cy", String(point.y));
+            circle.setAttribute("r", "3");
+            circle.setAttribute("fill", color);
+            svg.append(circle);
+        } else if (segment.length > 1) {
+            const line = document.createElementNS(namespace, "polyline");
+            line.setAttribute("points", segment.map(point => `${point.x},${point.y}`).join(" "));
+            line.setAttribute("fill", "none");
+            line.setAttribute("stroke", color);
+            line.setAttribute("stroke-width", "2");
+            line.setAttribute("vector-effect", "non-scaling-stroke");
+            svg.append(line);
+        }
+        segment = [];
+    };
+
+    for (const sample of samples) {
+        const value = sample[key];
+        if (!Number.isFinite(value) || (previousTime !== null && sample.elapsedMs - previousTime > MAX_RESOURCE_GAP_MS))
+            appendSegment();
+        if (Number.isFinite(value)) {
+            const x = ((sample.elapsedMs - firstTime) / timeSpan) * width;
+            segment.push({ x, y: yFor(value) });
+            previousTime = sample.elapsedMs;
+        } else {
+            previousTime = null;
+        }
+    }
+    appendSegment();
+    return svg;
+}
+
+function appendResourceTrend(content) {
+    const trend = document.createElement("section");
+    trend.className = "resource-trend";
+    trend.dataset.resourceSampleCount = String(resourceSamples.length);
+    const heading = document.createElement("h4");
+    heading.textContent = "Recent resource trend";
+    trend.append(heading);
+
+    const metrics = [
+        { key: "cpuPercent", name: "CPU", color: "currentColor", format: value => `${value.toFixed(1)}%` },
+        { key: "memoryBytes", name: "Process memory", color: "Highlight", format: formatBytes },
+    ];
+    for (const metric of metrics) {
+        const values = resourceSamples.filter(sample => Number.isFinite(sample[metric.key]));
+        const latest = resourceSamples.at(-1)?.[metric.key];
+        const row = document.createElement("figure");
+        row.className = "resource-trend-metric";
+        const label = document.createElement("figcaption");
+        label.textContent = metric.name;
+        const latestText = Number.isFinite(latest) ? metric.format(latest) : "Unavailable";
+        let rangeText = "No valid samples in retained history.";
+        if (values.length > 0) {
+            const minimum = Math.min(...values.map(sample => sample[metric.key]));
+            const maximum = Math.max(...values.map(sample => sample[metric.key]));
+            const start = new Date(values[0].receivedAt).toLocaleString();
+            const end = new Date(values.at(-1).receivedAt).toLocaleString();
+            let gaps = 0;
+            let previous = null;
+            for (const sample of resourceSamples) {
+                if (!Number.isFinite(sample[metric.key])) {
+                    if (previous !== null) gaps++;
+                    previous = null;
+                    continue;
+                }
+                if (previous !== null && sample.elapsedMs - previous.elapsedMs > MAX_RESOURCE_GAP_MS)
+                    gaps++;
+                previous = sample;
+            }
+            const gapText = gaps > 0 ? ` ${gaps} gap${gaps === 1 ? "" : "s"} shown without connecting the samples.` : "";
+            rangeText = `Range ${metric.format(minimum)} to ${metric.format(maximum)} across ${values.length} valid samples, ${start}–${end}.${gapText}`;
+        }
+        const summary = document.createElement("p");
+        summary.className = "resource-trend-summary";
+        summary.textContent = `Latest: ${latestText}. ${rangeText}`;
+        row.setAttribute("aria-label", `${metric.name}. Latest: ${latestText}. ${rangeText}`);
+        row.append(label, makeResourceSparkline(resourceSamples, metric.key, metric.color), summary);
+        trend.append(row);
+    }
+    if (resourceSamples.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "muted";
+        empty.textContent = "No resource samples yet.";
+        trend.append(empty);
+    }
+    content.append(trend);
+}
+
 function appendStats(content) {
     const note = document.createElement("p");
     note.className = "muted";
     note.textContent = stats?.label || "Waiting for browser statistics…";
     content.append(note);
-    if (!stats) return;
+    if (!stats) {
+        appendResourceTrend(content);
+        return;
+    }
     const list = document.createElement("dl");
     list.className = "stat-list";
     const count = value => (Number.isInteger(value) ? String(value) : "Not available");
     const entries = [
-        ["CPU", Number.isFinite(stats.cpuPercent) ? `${stats.cpuPercent.toFixed(1)}%` : "Unavailable"],
+        ["CPU", validResourceMetric(stats.cpuPercent) ? `${stats.cpuPercent.toFixed(1)}%` : "Unavailable"],
         ["Process memory", formatBytes(stats.memoryBytes)],
         ["Live views", Number.isInteger(stats.liveViewCount) ? String(stats.liveViewCount) : "Unavailable"],
         ["Logical tabs", count(stats.logicalTabCount)],
@@ -265,6 +455,7 @@ function appendStats(content) {
         list.append(term, data);
     }
     content.append(list);
+    appendResourceTrend(content);
 }
 
 function appendBlocking(content) {
@@ -283,24 +474,124 @@ function appendBlocking(content) {
     const count = document.createElement("dd");
     count.textContent = String(stats.enabledSubscriptionCount ?? 0);
     const blockedCount = document.createElement("dt");
-    blockedCount.textContent = "Blocked requests";
-    const unavailable = document.createElement("dd");
-    unavailable.textContent = stats.blockedRequestCount == null ? "Not available" : String(stats.blockedRequestCount);
-    summary.append(state, enabled, listCount, count, blockedCount, unavailable);
+    blockedCount.textContent = "Reported blocked decisions";
+    const reportedCount = document.createElement("dd");
+    reportedCount.textContent = typeof stats.reportedBlockedDecisionCount === "string" ? stats.reportedBlockedDecisionCount : "Not available";
+    summary.append(state, enabled, listCount, count, blockedCount, reportedCount);
     content.append(summary);
+    const reportingNote = document.createElement("p");
+    reportingNote.className = "blocking-count-note";
+    reportingNote.textContent = "This session since reset; page reports may lag or be lost if a process exits.";
+    content.append(reportingNote);
 }
 
 function refreshStatsWidgets() {
-    const resources = document.querySelector('[data-widget="resources"] .widget-content');
-    if (resources) {
-        resources.replaceChildren();
-        appendStats(resources);
-    }
+    refreshResourceWidget();
     const blocking = document.querySelector('[data-widget="blocking"] .widget-content');
     if (blocking) {
         blocking.replaceChildren();
         appendBlocking(blocking);
     }
+    const stacks = document.querySelector('[data-widget="stacks"] .widget-content');
+    if (stacks) {
+        stacks.replaceChildren();
+        appendStacks(stacks);
+    }
+}
+
+function refreshResourceWidget() {
+    const resources = document.querySelector('[data-widget="resources"] .widget-content');
+    if (!resources) return;
+    resources.replaceChildren();
+    appendStats(resources);
+}
+
+function appendStacks(content) {
+    if (!stats?.stackSummariesAvailable) {
+        const unavailable = document.createElement("p");
+        unavailable.className = "muted";
+        unavailable.textContent = "Stack summaries are unavailable for this tab.";
+        content.append(unavailable);
+        return;
+    }
+
+    const summaries = Array.isArray(stats.stackSummaries) ? stats.stackSummaries : [];
+    if (summaries.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "muted";
+        empty.textContent = stats.stackSummariesTruncated ? "Stack list is too large to summarize safely." : "No stacks in this window.";
+        content.append(empty);
+        return;
+    }
+
+    const list = document.createElement("ul");
+    list.className = "stack-summary-list";
+    for (const summary of summaries) {
+        if (!isCanonicalPositiveDecimalIdentifier(summary.id) || !isCanonicalPositiveDecimalIdentifier(summary.windowId)
+            || typeof summary.title !== "string" || !Number.isInteger(summary.depth)
+            || !Number.isInteger(summary.directChildCount) || !Number.isInteger(summary.descendantCount))
+            continue;
+        const item = document.createElement("li");
+        item.style.setProperty("--stack-depth", String(Math.max(0, Math.min(summary.depth, 64))));
+        const title = document.createElement("strong");
+        title.textContent = summary.title || "Untitled stack";
+        const counts = document.createElement("span");
+        counts.textContent = `${summary.directChildCount} direct items · ${summary.descendantCount} descendants`;
+        const open = document.createElement("button");
+        open.type = "button";
+        open.className = "stack-open-button";
+        open.textContent = "Open last active tab";
+        open.disabled = pendingStackActivationRequestId !== null || !isCanonicalUnsignedDecimalIdentifier(stats.modelRevision);
+        open.addEventListener("click", () => {
+            if (pendingStackActivationRequestId !== null || !isCanonicalUnsignedDecimalIdentifier(stats?.modelRevision)) return;
+            stackActivationRequestId = stackActivationRequestId >= Number.MAX_SAFE_INTEGER ? 1 : stackActivationRequestId + 1;
+            pendingStackActivationRequestId = stackActivationRequestId;
+            ladybird.sendMessage("activateDashboardStack", {
+                requestId: pendingStackActivationRequestId,
+                stackId: summary.id,
+                windowId: summary.windowId,
+                modelRevision: stats.modelRevision,
+            });
+            setStatus("Opening the last active tab in this stack…");
+            open.disabled = true;
+        });
+        item.append(title, counts, open);
+        list.append(item);
+    }
+    content.append(list);
+    if (stats.stackSummariesTruncated) {
+        const more = document.createElement("p");
+        more.className = "muted";
+        more.textContent = "Stack summary is truncated to a bounded list.";
+        content.append(more);
+    }
+}
+
+function isCanonicalPositiveDecimalIdentifier(value) {
+    return typeof value === "string" && value.length <= 19 && /^[1-9][0-9]*$/.test(value);
+}
+
+function isCanonicalUnsignedDecimalIdentifier(value) {
+    return typeof value === "string" && value.length <= 20 && /^(0|[1-9][0-9]*)$/.test(value);
+}
+
+function compareDecimalStrings(left, right) {
+    if (left.length !== right.length) return left.length < right.length ? -1 : 1;
+    return left === right ? 0 : (left < right ? -1 : 1);
+}
+
+function incrementDecimalString(value) {
+    const digits = value.split("");
+    for (let index = digits.length - 1; index >= 0; --index) {
+        if (digits[index] !== "9") {
+            digits[index] = String(Number(digits[index]) + 1);
+            const result = digits.join("");
+            return isCanonicalUnsignedDecimalIdentifier(result) && compareDecimalStrings(result, MAX_DASHBOARD_REVISION) <= 0 ? result : null;
+        }
+        digits[index] = "0";
+    }
+    const result = `1${digits.join("")}`;
+    return isCanonicalUnsignedDecimalIdentifier(result) && compareDecimalStrings(result, MAX_DASHBOARD_REVISION) <= 0 ? result : null;
 }
 
 function appendClock(content) {
@@ -355,10 +646,7 @@ function appendWidgetContent(kind, content) {
     } else if (kind === "notes") {
         appendNotes(content);
     } else if (kind === "stacks") {
-        const message = document.createElement("p");
-        message.className = "muted";
-        message.textContent = "Open-stack data is not available yet.";
-        content.append(message);
+        appendStacks(content);
     }
 }
 
@@ -433,14 +721,20 @@ function stopTimers() {
 }
 
 function requestStats() {
-    if (document.visibilityState === "visible" && (enabledWidget("resources") || enabledWidget("blocking")))
-        ladybird.sendMessage("getDashboardStats");
+    if (document.visibilityState === "visible" && (enabledWidget("resources") || enabledWidget("blocking") || enabledWidget("stacks")))
+        ladybird.sendMessage("getDashboardStats", { includeStackSummaries: enabledWidget("stacks") });
 }
 
 function startTimers() {
     stopTimers();
-    if (document.visibilityState !== "visible") return;
-    if (enabledWidget("resources") || enabledWidget("blocking")) {
+    if (document.visibilityState !== "visible") {
+        resourceSamples.length = 0;
+        refreshResourceWidget();
+        return;
+    }
+    if (!enabledWidget("resources"))
+        resourceSamples.length = 0;
+    if (enabledWidget("resources") || enabledWidget("blocking") || enabledWidget("stacks")) {
         requestStats();
         statsTimer = setInterval(requestStats, 1000);
     }
@@ -477,22 +771,40 @@ function render() {
     startTimers();
 }
 
-folderSelect.addEventListener("change", () => setFolder(folderSelect.value));
+folderSelect.addEventListener("change", () => {
+    setFolder(folderSelect.value);
+    updateFolderStackActions();
+});
+folderStackButton.addEventListener("click", () => openSelectedBookmarkFolderAsStack("foreground"));
+folderBackgroundButton.addEventListener("click", () => openSelectedBookmarkFolderAsStack("background"));
 document.querySelector("#reset-dashboard").addEventListener("click", () => {
+    if (settingsConflict) {
+        setStatus("Dashboard settings changed in another tab. Reload to review before resetting.");
+        return;
+    }
     if (resetPending || !confirm("Restore the default dashboard layout and clear dashboard notes?"))
         return;
+    const nextRevision = incrementDecimalString(compareDecimalStrings(editRevision, acknowledgedRevision) >= 0 ? editRevision : acknowledgedRevision);
+    if (!nextRevision) {
+        setStatus("Dashboard revision limit reached. Reload this page before resetting.");
+        return;
+    }
     resetPending = true;
-    resetRevision = Math.max(editRevision, acknowledgedRevision) + 1;
+    resetRevision = nextRevision;
     editRevision = resetRevision;
+    updateFolderStackActions();
     document.querySelector("main").inert = true;
     setStatus("Restoring defaults…");
-    ladybird.sendMessage("resetDashboard", { revision: resetRevision });
+    ladybird.sendMessage("resetDashboard", { revision: resetRevision, expectedRevision: storeRevision });
 });
 document.addEventListener("visibilitychange", startTimers);
 window.addEventListener("pagehide", () => {
     flushPendingSave();
     stopTimers();
+    resourceSamples.length = 0;
+    refreshResourceWidget();
 });
+window.addEventListener("pageshow", startTimers);
 document.addEventListener("WebUILoaded", () => ladybird.sendMessage("loadDashboard"));
 document.addEventListener("WebUIMessage", event => {
     const { name, data } = event.detail;
@@ -507,14 +819,30 @@ document.addEventListener("WebUIMessage", event => {
         favoritesTruncated = Boolean(data.favoritesTruncated);
         folders = Array.isArray(data.folders) ? data.folders : [];
         isPrivate = Boolean(data.private);
+        storeRevision = isCanonicalUnsignedDecimalIdentifier(data.storeRevision) ? data.storeRevision : "0";
         render();
         if (data.favoritesError)
             setStatus(data.favoritesError);
     } else if (name === "dashboardStats") {
         stats = data;
+        recordResourceSample(data);
         refreshStatsWidgets();
+    } else if (name === "dashboardStackActivationResult") {
+        if (data?.requestId !== pendingStackActivationRequestId) return;
+        pendingStackActivationRequestId = null;
+        setStatus(data.success ? "Opened the stack's last active tab" : (data.message || "Unable to open this stack"));
+        requestStats();
+    } else if (name === "dashboardBookmarkStackResult") {
+        if (data?.requestId !== pendingBookmarkFolderRequestId) return;
+        pendingBookmarkFolderRequestId = null;
+        updateFolderStackActions();
+        folderActionStatus.textContent = data.success
+            ? "Bookmark folder opened as a stack."
+            : (data.message || "Unable to open this bookmark folder as a stack.");
+        if (data.success && document.visibilityState === "visible")
+            ladybird.sendMessage("getDashboardStats", { includeStackSummaries: enabledWidget("stacks") });
     } else if (name === "dashboardSaved") {
-        acknowledgeSave(data?.revision);
+        acknowledgeSave(data?.revision, data?.storeRevision);
     } else if (name === "dashboardFavorites") {
         applyFavoriteUpdate(data);
     } else if (name === "dashboardReset") {
@@ -522,6 +850,7 @@ document.addEventListener("WebUIMessage", event => {
         clearTimeout(saveTimer);
         saveQueued = false;
         inFlightRevision = null;
+        storeRevision = data.storeRevision;
         acknowledgedRevision = data.revision;
         editRevision = data.revision;
         resetRevision = null;
@@ -539,15 +868,32 @@ document.addEventListener("WebUIMessage", event => {
     } else if (name === "dashboardError") {
         const revision = data?.revision;
         const message = typeof data === "string" ? data : data?.message || "Unable to update dashboard settings";
+        if (isCanonicalUnsignedDecimalIdentifier(data?.storeRevision))
+            storeRevision = data.storeRevision;
+        if (data?.conflict === true) {
+            clearTimeout(saveTimer);
+            saveQueued = false;
+            inFlightRevision = null;
+            settingsConflict = true;
+            if (resetPending) {
+                resetPending = false;
+                resetRevision = null;
+                document.querySelector("main").inert = false;
+            }
+            updateFolderStackActions();
+            setStatus(message);
+            return;
+        }
         if (resetPending && (typeof data === "string" || revision === resetRevision)) {
             resetPending = false;
             resetRevision = null;
             document.querySelector("main").inert = false;
+            updateFolderStackActions();
             if (saveQueued && inFlightRevision === null && !notesOverBudget)
                 sendQueuedSave();
         } else if (revision === inFlightRevision) {
             inFlightRevision = null;
-            if (editRevision > revision || saveQueued) {
+            if (isCanonicalUnsignedDecimalIdentifier(revision) && compareDecimalStrings(editRevision, revision) > 0 || saveQueued) {
                 sendQueuedSave();
                 return;
             }

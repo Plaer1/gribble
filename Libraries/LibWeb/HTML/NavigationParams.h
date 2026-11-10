@@ -8,6 +8,7 @@
 
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
+#include <AK/String.h>
 #include <AK/Utf16String.h>
 #include <LibGC/CellAllocator.h>
 #include <LibGC/Ptr.h>
@@ -85,6 +86,10 @@ struct NavigationParams : GC::Cell {
 
     // AD-HOC: The permissions policy the UI process created for the new Document.
     Optional<PermissionsPolicy::PermissionsPolicy> permissions_policy;
+
+    // Browser-issued identity snapshot for the document being created. It is serialized as data and decoded by the
+    // committing process; navigation responses from the renderer are overwritten by NavigationLoader first.
+    Optional<String> document_identity;
 
     // null or an algorithm accepting a Document, once it has been created
     GC::Ptr<GC::Function<void(DOM::Document&)>> commit_early_hints { nullptr };

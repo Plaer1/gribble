@@ -683,7 +683,7 @@ def write_message_class(
     body = io.StringIO()
     body.write("IPC::Decoder decoder { stream, attachments };\n")
     for parameter in parameters:
-        body.write(f"auto {parameter.name} = TRY((decoder.decode<{parameter.type}>()));\n")
+        body.write(f"auto {parameter.name} = {cpp_field_decode(parameter)};\n")
         if "UTF8" in parameter.attributes:
             body.write(f"""if (!Utf8View({parameter.name}).validate())
     return Error::from_string_literal("Decoded {parameter.name} is invalid UTF-8");

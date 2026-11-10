@@ -202,6 +202,12 @@ void SendQueue::wait_until_drained()
         m_drained_cv.wait();
 }
 
+bool SendQueue::is_drained()
+{
+    MutexLocker locker(m_mutex);
+    return m_queued_messages.is_empty();
+}
+
 void SendQueue::release_drain_waiters()
 {
     MutexLocker locker(m_mutex);
@@ -407,6 +413,33 @@ void TransportSocket::flush()
         return;
     wake_io_thread();
     m_send_queue->wait_until_drained();
+}
+
+TransportSocket::FlushResult TransportSocket::flush_until(MonotonicTime deadline)
+{
+    if (!m_socket_is_open.load(AK::MemoryOrder::memory_order_acquire))
+        return FlushResult::Disconnected;
+
+    wake_io_thread();
+    for (;;) {
+        // Check terminal state before the queue. A peer-side write failure can stop the IO thread with data still
+        // queued; that must not be mistaken for a successful local drain.
+        if (!m_socket_is_open.load(AK::MemoryOrder::memory_order_acquire)
+            || m_peer_eof.load(AK::MemoryOrder::memory_order_acquire)
+            || m_io_thread_state.load(AK::MemoryOrder::memory_order_acquire) != IOThreadState::Running)
+            return FlushResult::Disconnected;
+
+        if (m_send_queue->is_drained())
+            return FlushResult::Drained;
+
+        if (MonotonicTime::now() >= deadline)
+            return FlushResult::TimedOut;
+
+        // This is only used during rare handoff preparation. Poll with a monotonic deadline instead of waiting on
+        // ConditionVariable, whose timed wait currently uses CLOCK_REALTIME. A wake can be delayed by scheduling, so
+        // the deadline is enforced on every return to this loop; this operation never pumps a JS/event loop.
+        (void)Core::System::sleep_ms(1);
+    }
 }
 
 bool TransportSocket::incoming_is_behind_socket() const

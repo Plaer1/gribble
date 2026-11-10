@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Error.h>
 #include <AK/Span.h>
 
 namespace RequestServer {
@@ -24,6 +25,7 @@ public:
     int writer_fd() const { return m_writer_fd; }
 
     ErrorOr<size_t> write(ReadonlyBytes bytes);
+    ErrorOr<void> close_writer();
 
 private:
     RequestPipe(int reader_fd, int writer_fd);

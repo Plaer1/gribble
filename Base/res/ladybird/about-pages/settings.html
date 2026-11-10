@@ -952,13 +952,40 @@
                             </select>
                         </div>
                         <div class="card-group inline-container">
+                            <label for="tab-stack-presentation">Show tab stacks</label>
+                            <select id="tab-stack-presentation">
+                                <option value="two-level">In a second row</option>
+                                <option value="accordion">Inline, expanded in place</option>
+                                <option value="compact">Compact, one tab per stack</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container" id="automatic-hibernation-group">
+                            <label for="automatic-hibernation-enabled"
+                                >Hibernate background tabs automatically</label
+                            >
+                            <input id="automatic-hibernation-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="automatic-hibernation-timeout">Hibernate a background tab after</label>
+                            <select id="automatic-hibernation-timeout">
+                                <option value="15">15 minutes</option>
+                                <option value="30">30 minutes</option>
+                                <option value="60">1 hour</option>
+                                <option value="120">2 hours (Aggressive)</option>
+                                <option value="240">4 hours (Balanced)</option>
+                                <option value="360">6 hours (Conservative)</option>
+                                <option value="720">12 hours</option>
+                                <option value="1440">1 day</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container">
                             <label for="default-zoom-level">Default page zoom</label>
                             <select id="default-zoom-level"></select>
                         </div>
                         <h3>Mouse gestures</h3>
                         <p class="description">
                             Configure right-button strokes, optional Alt-left strokes, rocker gestures, and wheel bindings.
-                            Rewind and fast-forward bindings are retained but are not active yet.
+                            Defaults follow Vivaldi's Linux gestures, including rewind and fast forward.
                         </p>
                         <div class="card" id="gesture-settings">
                             <div class="card-body">
@@ -1135,6 +1162,23 @@
                         <input id="enable-content-blocking" type="checkbox" switch />
                     </div>
                 </div>
+                <div class="card card-body">
+                    <h3 class="card-title">Social embeds</h3>
+                    <p class="description">These opt-in tags activate matching subscription rules, including exceptions that may allow requests. They are profile-wide and apply to regular and private windows. Unknown subscription tags are never enabled automatically.</p>
+                    <div class="card-group inline-container">
+                        <label for="social-embed-facebook">Enable Facebook embed compatibility rules</label>
+                        <input id="social-embed-facebook" type="checkbox" switch data-tag="fb-embeds" />
+                    </div>
+                    <div class="card-group inline-container">
+                        <label for="social-embed-twitter">Enable X/Twitter embed compatibility rules</label>
+                        <input id="social-embed-twitter" type="checkbox" switch data-tag="twitter-embeds" />
+                    </div>
+                    <div class="card-group inline-container">
+                        <label for="social-embed-linkedin">Enable LinkedIn embed compatibility rules</label>
+                        <input id="social-embed-linkedin" type="checkbox" switch data-tag="linked-in-embeds" />
+                    </div>
+                    <p id="content-blocker-social-embed-status" class="description" role="status" aria-live="polite"></p>
+                </div>
                 <template id="filter-list-row">
                     <div class="filter-list-row">
                         <input type="checkbox" />
@@ -1160,6 +1204,7 @@
                             </button>
                         </span>
                     </div>
+                    <p id="content-blocking-procedural-status" class="description" role="status" aria-live="polite"></p>
                     <div id="content-blocker-lists" class="boxed-list"></div>
                     <div id="add-filter-list-form" class="add-filter-list" hidden>
                         <p class="description">
@@ -1213,6 +1258,17 @@
                             destination host, resource type, and action. Supported actions are block, allow, and noop.
                             Example: <code>example.com * image allow</code>
                         </p>
+                        <p class="description">
+                            Rules created from the request log use a source/destination host pair and apply to all
+                            resource types and ports, including subdomains. Dynamic rules are saved to this profile
+                            and affect both normal and private windows.
+                        </p>
+                        <p class="description">
+                            Temporary rules from the request log apply only to the current browsing session, including
+                            its normal or private tabs and workers. They are kept in memory, disappear when that session
+                            ends, and can be reverted to the current permanent rule for the same cell.
+                        </p>
+                        <div id="temporary-dynamic-content-blocking-rules" class="boxed-list" aria-live="polite"></div>
                         <label for="dynamic-content-blocking-rules">Dynamic rules, one per line</label>
                         <textarea id="dynamic-content-blocking-rules" rows="12" spellcheck="false"></textarea>
                         <div class="button-container">
@@ -1228,6 +1284,8 @@
                         <p class="description">
                             Optional, in-memory log for this browsing session. Entries retain only scheme, host, port,
                             and path; request bodies, headers, credentials, query values, and fragments are omitted.
+                            A row can create either a temporary rule for this session or a permanent profile-wide
+                            rule. Private sessions can create temporary rules only.
                         </p>
                         <div class="card-group inline-container">
                             <label for="content-blocking-log-enabled">Record content-blocking decisions</label>
@@ -1487,6 +1545,7 @@
                 <div class="button-container">
                     <button id="clear-browsing-data-remove-data" class="secondary-button">Remove data</button>
                 </div>
+                <p id="clear-browsing-data-status" role="status" aria-live="polite" hidden></p>
             </div>
         </dialog>
 

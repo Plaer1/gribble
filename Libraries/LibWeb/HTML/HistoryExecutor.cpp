@@ -7,6 +7,7 @@
 #include <LibWeb/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/CheckUnloadingCanceledState.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -15,6 +16,7 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/NavigationParamsDescriptor.h>
+#include <LibWebCommon/Loader/DocumentIdentity.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/SameDocumentNavigationEntry.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -234,6 +236,46 @@ void HistoryExecutor::run_ui_beforeunload_check(Vector<CrossProcessId> navigable
     check_if_unloading_is_canceled(move(navigables), traversable, traversable, move(target_entry), user_involvement_for_navigate_event, unload_prompt_shown, on_complete);
 }
 
+void HistoryExecutor::run_ui_handoff_beforeunload_check(CrossProcessId operation_id, Vector<CrossProcessId> navigable_ids, GC::Ref<GC::Function<void(CheckIfUnloadingIsCanceledResult, UnloadPromptShown)>> on_complete)
+{
+    if (!m_page->has_top_level_traversable()) {
+        on_complete->function()(CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload, UnloadPromptShown::No);
+        return;
+    }
+    if (operation_id.namespace_id == 0 || operation_id.local_id == 0) {
+        on_complete->function()(CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload, UnloadPromptShown::No);
+        return;
+    }
+
+    // A WebContent page hosting a remote child has a RemoteNavigable as its local
+    // page root, not a LocalTraversableNavigable. It can still fire beforeunload for
+    // its assigned local participants; only a local top-level page needs the local
+    // owner slot. The browser coordinator serializes checks for the canonical tab.
+    auto* local_traversable = as_if<LocalTraversableNavigable>(m_page->top_level_traversable().ptr());
+
+    Vector<GC::Root<LocalNavigable>> navigables;
+    navigables.ensure_capacity(navigable_ids.size());
+    for (auto navigable_id : navigable_ids) {
+        if (auto navigable = m_page->navigable_with_id(navigable_id); navigable) {
+            if (auto* local_navigable = as_if<LocalNavigable>(navigable.ptr()); local_navigable && !local_navigable->has_been_destroyed() && local_navigable->active_document())
+                navigables.append(*local_navigable);
+        }
+    }
+    if (navigables.size() != navigable_ids.size()) {
+        on_complete->function()(CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload, UnloadPromptShown::No);
+        return;
+    }
+
+    auto state = GC::Heap::the().allocate<CheckUnloadingCanceledState>(
+        GC::Ptr<LocalTraversableNavigable> { local_traversable },
+        GC::Ptr<LocalTraversableNavigable> {},
+        Optional<UserNavigationInvolvement> {},
+        UnloadPromptShown::No,
+        on_complete,
+        operation_id);
+    state->start(navigables, {});
+}
+
 static bool is_same_document_push_or_replace(Optional<Bindings::NavigationType> navigation_type, SessionHistoryEntry const& target_entry, DOM::Document const& displayed_document)
 {
     if (navigation_type != Bindings::NavigationType::Push
@@ -279,7 +321,7 @@ void HistoryExecutor::enqueue_changing_navigable_continuation(CrossProcessId ope
     on_complete->function()(ChangingNavigableHistoryStepJobDisposition::Ready, continuation->update_only, target_document_id);
 }
 
-void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId operation_id, CrossProcessId navigable_id, SessionHistoryEntryDescriptor target_entry_descriptor, UserNavigationInvolvement user_involvement, Optional<Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Optional<NavigationSourceSnapshot> navigation_source_snapshot, GC::Ref<OnChangingNavigableHistoryStepJobComplete> on_complete, Optional<HistoryNavigationPopulation> population)
+void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId operation_id, CrossProcessId navigable_id, SessionHistoryEntryDescriptor target_entry_descriptor, UserNavigationInvolvement user_involvement, Optional<Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Optional<NavigationSourceSnapshot> navigation_source_snapshot, Optional<BrowserOwnedHistoryNavigationContext> browser_owned_history_context, GC::Ref<OnChangingNavigableHistoryStepJobComplete> on_complete, Optional<HistoryNavigationPopulation> population)
 {
     auto& operation = ensure_history_operation(operation_id);
     // The job for the navigation this process finalizes claims the entry it created, with the document it populated.
@@ -341,7 +383,7 @@ void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId opera
 
     operation.changing_navigable_jobs.ensure(navigable_id);
 
-    queue_apply_history_step_task(*navigable, GC::create_function(heap(), [this, operation_id, navigation_type, finalized_navigation_id, user_involvement, population = move(population), source_snapshot_params, pending_document, claimed_target_entry = move(claimed_target_entry), navigable, on_complete]() mutable {
+    queue_apply_history_step_task(*navigable, GC::create_function(heap(), [this, operation_id, navigation_type, finalized_navigation_id, user_involvement, population = move(population), source_snapshot_params, browser_owned_history_context = move(browser_owned_history_context), pending_document, claimed_target_entry = move(claimed_target_entry), navigable, on_complete]() mutable {
         // 1. Let displayedEntry be navigable's active session history entry.
         auto displayed_entry = navigable->active_session_history_entry();
 
@@ -548,6 +590,23 @@ void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId opera
                 .user_involvement = user_involvement,
                 .navigation_id = finalized_navigation_id.value_or(Utf16String {}),
             };
+            if (browser_owned_history_context.has_value()) {
+                auto const& context = *browser_owned_history_context;
+                if (population.has_value() || context.navigation_id.is_empty() || context.document_identity.is_empty()
+                    || context.document_identity.bytes().size() > Web::Identity::DocumentIdentityCodec::maximum_document_bytes
+                    || !context.browser_owned_get_network_seam
+                    || !request.history_entry.url.scheme().is_one_of("http"sv, "https"sv)
+                    || request.history_entry.url.includes_credentials()
+                    || !request.history_entry.document_state.resource.has<Empty>()
+                    || request.history_entry.document_state.reload_pending
+                    || request.history_entry.document_state.reload_bypasses_cache) {
+                    on_complete->function()(ChangingNavigableHistoryStepJobDisposition::Skipped, false, {});
+                    return;
+                }
+                request.navigation_id = context.navigation_id;
+                request.document_identity = context.document_identity;
+                request.browser_owned_get_network_seam = true;
+            }
             request.history_entry.document_state.reload_pending = input_reload_pending;
             request.history_entry.document_state.reload_bypasses_cache = input_reload_bypasses_cache;
 

@@ -741,7 +741,7 @@ ErrorOr<NonnullRefPtr<Session::ServerPromise>> Session::start(LaunchBrowserCallb
 #endif
     TRY(create_server());
 
-    m_browser_process = TRY(launch_browser_callback(m_browser_endpoint, m_options.headless, m_proxy_autoconfig_url));
+    m_browser_process = TRY(launch_browser_callback(m_browser_endpoint, m_options.headless, m_options.enable_content_blocker_validator_test_hook, m_proxy_autoconfig_url));
     arm_browser_startup_timeout(promise);
     return promise;
 }

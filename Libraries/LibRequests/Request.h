@@ -18,9 +18,11 @@
 #include <LibCore/Notifier.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibRequests/CacheState.h>
+#include <LibRequests/CnameObservation.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibRequests/RequestTransferLease.h>
+#include <LibURL/URL.h>
 
 namespace Requests {
 
@@ -92,6 +94,8 @@ public:
 
     u64 id() const { return m_request_id; }
     int request_server_client_id() const;
+    Optional<URL::URL> const& server_response_request_url() const { return m_server_response_request_url; }
+    Optional<u32> const& server_response_status_code() const { return m_server_response_status_code; }
     int fd() const { return m_fd; }
     ByteString const& http_version() const { return m_http_version; }
     bool stop();
@@ -117,6 +121,10 @@ public:
     using CachedBodyAvailable = Function<void(Core::ImmutableBytes data)>;
     using RequestFinished = Function<void(u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> network_error)>;
     using RequestStopped = Function<void()>;
+    // Optional observation hook. Acknowledging a candidate always resumes the
+    // original request; it does not change the destination or block decision.
+    using CnameCandidate = Function<void(u64 nonce, Vector<ByteString> canonical_chain, u32 minimum_record_ttl_seconds)>;
+    using CnameObservation = Function<void(CnameObservationOutcome, Vector<ByteString> canonical_chain, u32 minimum_record_ttl_seconds)>;
 
     // Configure the request such that the response data is provided unbuffered as it is received. Using this method is
     // mutually exclusive with `set_buffered_request_finished_callback`.
@@ -124,12 +132,16 @@ public:
     void set_stop_callback(RequestStopped);
 
     Function<void()> on_requires_network;
+    CnameCandidate on_cname_candidate;
+    CnameObservation on_cname_observation;
+    void acknowledge_cname_candidate(u64 nonce);
+    void did_observe_cname(Badge<RequestClient>, CnameObservationOutcome, Vector<ByteString> canonical_chain = {}, u32 minimum_record_ttl_seconds = 0);
 
     // Invoked at most once, when the request drops its delivery callbacks without a finish: a stop() or a transfer.
     Function<void()> on_teardown;
 
     void did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> const& network_error);
-    void did_receive_headers(Badge<RequestClient>, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes> javascript_bytecode, Optional<u64> javascript_bytecode_cache_vary_key, CacheState cache_state, ByteString http_version);
+    void did_receive_headers(Badge<RequestClient>, URL::URL server_request_url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes> javascript_bytecode, Optional<u64> javascript_bytecode_cache_vary_key, CacheState cache_state, ByteString http_version);
     void did_transfer(Badge<RequestClient>);
 
     RefPtr<Core::Notifier>& write_notifier(Badge<RequestClient>) { return m_write_notifier; }
@@ -141,6 +153,7 @@ private:
     Request(RequestClient&, u64 request_id, Optional<RequestTransferLeaseKey>);
 
     void attach_read_stream();
+    void notify_cname_observation(CnameObservationOutcome, Vector<ByteString> canonical_chain = {}, u32 minimum_record_ttl_seconds = 0);
     void set_up_internal_stream_data(DataReceived on_data_available);
     void defer_teardown();
     void account_body_delivery(size_t byte_count);
@@ -151,6 +164,9 @@ private:
     WeakPtr<RequestClient> m_client;
     u64 m_request_id { 0 };
     Optional<RequestTransferLeaseKey> m_transfer_lease;
+    // Filled by the RequestClient headers event for this request ID; this is not navigation authorization.
+    Optional<URL::URL> m_server_response_request_url;
+    Optional<u32> m_server_response_status_code;
     RefPtr<Core::Notifier> m_write_notifier;
     int m_fd { -1 };
     bool m_fd_is_owned_by_read_stream { false };
@@ -165,6 +181,7 @@ private:
     HeadersReceived on_headers_received;
     RequestFinished on_finish;
     RequestStopped m_on_stop;
+    bool m_cname_observation_completed { false };
 
     struct InternalBufferedData {
         AK_ALLOC_WITH_KMALLOC;

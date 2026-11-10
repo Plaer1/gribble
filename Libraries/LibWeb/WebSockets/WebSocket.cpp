@@ -34,9 +34,11 @@
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/Loader/ContentBlocker.h>
 #include <LibWeb/Loader/LoaderConfig.h>
 #include <LibWeb/Loader/ResourceLoader.h>
@@ -57,9 +59,10 @@ GC_DEFINE_ALLOCATOR(WebSocket);
 // https://websockets.spec.whatwg.org/#dom-websocket-websocket
 WebIDL::ExceptionOr<GC::Ref<WebSocket>> WebSocket::create(HTML::WindowOrWorkerGlobalScopeMixin& global_scope, Utf16String const& url, Optional<Variant<Utf16String, Vector<Utf16String>>> const& protocols)
 {
+    auto& relevant_settings_object = HTML::relevant_settings_object(global_scope);
+    HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(relevant_settings_object, HTML::WindowEnvironmentSettingsObject::SensitiveActivity::WebSocket);
     auto web_socket = GC::Heap::the().allocate<WebSocket>(global_scope.this_impl());
     global_scope.register_web_socket({}, web_socket);
-    auto& relevant_settings_object = HTML::relevant_settings_object(global_scope);
 
     // 1. Let baseURL be this's relevant settings object's API base URL.
     auto base_url = relevant_settings_object.api_base_url();
@@ -251,6 +254,9 @@ ErrorOr<void> WebSocket::establish_web_socket_connection(URL::URL const& url_rec
     auto additional_headers = HTTP::HeaderList::create();
 
     auto user_agent = current_loader_config()->config.user_agent_for_websocket_url(connection_url);
+    // AD-HOC: A WebSocket opens with the identity of the environment that opens it, as its fetches do.
+    if (auto identity = Identity::identity_for_environment(client); identity && identity->identity.user_agent.has_value())
+        user_agent = *identity->identity.user_agent;
     additional_headers->append({ "User-Agent"sv, user_agent.to_byte_string() });
 
     if (ResourceLoader::proxy_autoconfig_url().has_value()) {

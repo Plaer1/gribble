@@ -35,6 +35,25 @@
 
 namespace WebView {
 
+#if defined(AK_OS_LINUX)
+static void terminate_and_reap_unregistered_child(pid_t pid)
+{
+    (void)Core::Process::terminate_process(pid, Core::Process::TerminationMode::Forceful);
+
+    // This path is used only while this Process still owns an unregistered Core::Process. Registered children are
+    // reaped by ProcessMonitor and must never also be waited here.
+    for (;;) {
+        auto result = Core::System::waitpid(pid, 0);
+        if (!result.is_error())
+            return;
+        if (result.error().is_errno() && result.error().code() == EINTR)
+            continue;
+        warnln("Could not reap unregistered helper process after termination: {}", result.error());
+        return;
+    }
+}
+#endif
+
 Process::Process(ProcessType type, RefPtr<IPC::ConnectionBase> connection, Core::Process process)
     : m_pid(process.pid())
     , m_process(move(process))
@@ -74,7 +93,11 @@ Process::~Process()
 {
     // NB: A helper that never made it into the ProcessManager would run on untracked, so it is ended instead.
     if (m_process.has_value() && m_child_id == 0) {
+#if defined(AK_OS_LINUX)
+        terminate_and_reap_unregistered_child(m_pid);
+#else
         (void)Core::Process::terminate_process(m_pid, Core::Process::TerminationMode::Forceful);
+#endif
 #if defined(AK_OS_MACOS)
         Application::transport_bootstrap_server().unregister_child_transport(m_pid);
 #endif
@@ -238,7 +261,11 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process([
     ArmedScopeGuard terminate_process_on_failure { [&] {
         if (!process.has_value())
             return;
+#if defined(AK_OS_LINUX)
+        terminate_and_reap_unregistered_child(process->pid());
+#else
         (void)Core::Process::terminate_process(process->pid(), Core::Process::TerminationMode::Forceful);
+#endif
 #if defined(AK_OS_MACOS)
         Application::transport_bootstrap_server().unregister_child_transport(process->pid());
 #endif

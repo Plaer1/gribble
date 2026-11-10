@@ -26,6 +26,7 @@ class Autocomplete;
 class AutocompleteService;
 class BlobURLStore;
 class BrowsingSession;
+class BrowserOwnedNavigation;
 class BookmarkStore;
 class CanonicalBrowsingContext;
 class CanonicalBrowsingContextGroup;

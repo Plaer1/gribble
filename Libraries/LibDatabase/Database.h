@@ -274,6 +274,10 @@ public:
     // migrations use CREATE ... IF NOT EXISTS so pre-versioning databases adopt them as a
     // no-op; later migrations must not.
     ErrorOr<MigrationOutcome> migrate(StringView store_name, ReadonlySpan<Migration> migrations, MigrationMode = MigrationMode::Apply);
+    // Runs `pre_migration_check` under the same BEGIN IMMEDIATE transaction that
+    // will apply migrations, after re-reading the schema version and before any
+    // schema changes. Returning an error rolls the transaction back.
+    ErrorOr<MigrationOutcome> migrate(StringView store_name, ReadonlySpan<Migration> migrations, MigrationMode, Function<ErrorOr<void>(Database&)> pre_migration_check);
 
     ErrorOr<bool> table_exists(StringView table);
 

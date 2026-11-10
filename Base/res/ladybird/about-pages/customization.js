@@ -1,14 +1,20 @@
 const PAGE_SIZE = 100;
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
 const MAX_IMPORT_FILE_BYTES = 13 * 1024 * 1024;
+const MAX_REVIEW_CANCELLATIONS_PER_ACTION = 32;
+const MAX_PENDING_CANDIDATE_REQUESTS = 32;
 let pageOffset = 0;
 let hasMore = false;
 let selectedId = null;
 let selectedRevision = 0;
+let selectedIncarnation = "";
+let selectedMutationGeneration = "";
 let selectedHasLocalEdits = false;
 let selectedOrder = 0;
 let selectedEnabled = true;
 let selectedName = "";
+let selectedSiteDisabledHosts = [];
+let siteOverrideMutationPending = false;
 let currentKind = "script";
 let currentReview = null;
 let requestCounter = 0;
@@ -16,6 +22,22 @@ let pageGeneration = 0;
 let selectionGeneration = 0;
 let sourceGeneration = 0;
 let stageRequestGeneration = 0;
+let currentFilter = "script";
+let searchQuery = "";
+let searchTimer = null;
+let runtimeStatusGeneration = 0;
+let matchPreviewGeneration = 0;
+let matchPreviewSectionOffset = 0;
+let lastListItems = [];
+let storedValuesOffset = 0;
+let storedValuesHasMore = false;
+let storedValuesGeneration = 0;
+let storedValuesRevision = 0;
+let pendingStoredValueDelete = null;
+const retryableReviewCancellations = new Map();
+const inFlightReviewCancellations = new Map();
+const pendingCandidateRequests = new Map();
+let nextCandidateRequestToken = 0;
 
 const list = document.querySelector("#customization-list");
 const editor = document.querySelector("#source-editor");
@@ -57,14 +79,127 @@ function setStatus(message, isError = false) {
     status.dataset.error = isError ? "true" : "false";
 }
 
+async function refreshAfterStaleMutation(error, isCurrent = null) {
+    const message = String(error?.message || error || "");
+    if (!["changed since this page was loaded", "changed before the update could be staged", "changed before staging", "changed during review"].some(phrase => message.includes(phrase)))
+        return false;
+    const selection = selectionGeneration;
+    await loadPage(selection);
+    if (selection !== selectionGeneration || (isCurrent && !isCurrent()))
+        return true;
+    setStatus("This action was not applied because the saved item changed. The list was refreshed; select the item again before retrying.", true);
+    return true;
+}
+
+async function refreshRuntimeStatus(userInitiated = false) {
+    const generation = ++runtimeStatusGeneration;
+    const currentPageGeneration = pageGeneration;
+    const panel = document.querySelector("#runtime-issues");
+    const issueList = document.querySelector("#runtime-issues-list");
+    const refreshButton = document.querySelector("#refresh-runtime-status");
+    const refreshStatus = document.querySelector("#runtime-refresh-status");
+    if (userInitiated) {
+        refreshButton.disabled = true;
+        refreshStatus.textContent = "Refreshing runtime status…";
+        refreshStatus.dataset.error = "false";
+    }
+    try {
+        const result = await sendRequest("getCustomizationRuntimeStatus", {}, "customizationRuntimeStatus");
+        if (generation !== runtimeStatusGeneration || currentPageGeneration !== pageGeneration) {
+            if (userInitiated)
+                refreshStatus.textContent = "A newer status request superseded this refresh. Try again.";
+            return;
+        }
+        issueList.replaceChildren();
+        for (const issue of result.scriptIssues || []) {
+            appendTextItem(issueList, `${issue.installationId} (revision ${issue.revision}): ${issue.code}`);
+        }
+        for (const diagnostic of result.executionDiagnostics || []) {
+            const identity = diagnostic.displayName || diagnostic.installationId;
+            appendTextItem(issueList, `${identity} (${diagnostic.installationId}, revision ${diagnostic.revision}, ${diagnostic.stage}): reported ${diagnostic.code}`);
+        }
+        panel.hidden = issueList.childElementCount === 0;
+        if (userInitiated)
+            refreshStatus.textContent = "Runtime status refreshed.";
+    } catch {
+        if (generation === runtimeStatusGeneration && userInitiated) {
+            refreshStatus.textContent = "Runtime status could not be refreshed. Previous results may be out of date.";
+            refreshStatus.dataset.error = "true";
+        } else if (generation === runtimeStatusGeneration) {
+            panel.hidden = true;
+        }
+    } finally {
+        if (userInitiated)
+            refreshButton.disabled = false;
+    }
+}
+
 function setKind(kind) {
     currentKind = kind;
     document.querySelector("#kind-label").textContent = kind === "style" ? "User style" : "Userscript";
 }
 
+function renderSiteDisabledHosts() {
+    const list = document.querySelector("#site-override-list");
+    const status = document.querySelector("#site-override-status");
+    list.replaceChildren();
+    for (const host of selectedSiteDisabledHosts) {
+        const item = document.createElement("li");
+        const label = document.createElement("span");
+        label.textContent = host;
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.textContent = "Allow this hostname";
+        remove.disabled = siteOverrideMutationPending;
+        remove.addEventListener("click", () => {
+            void changeSiteDisabledHost(`https://${host}/`, false, remove);
+        });
+        item.append(label, document.createTextNode(" "), remove);
+        list.append(item);
+    }
+    const add = document.querySelector("#add-site-override");
+    add.disabled = siteOverrideMutationPending || !selectedId;
+    status.textContent = selectedSiteDisabledHosts.length === 0
+        ? "No host exclusions are saved for this item."
+        : `${selectedSiteDisabledHosts.length} exact hostname${selectedSiteDisabledHosts.length === 1 ? "" : "s"} excluded.`;
+}
+
+async function changeSiteDisabledHost(url, disabled, button) {
+    if (!selectedId || siteOverrideMutationPending)
+        return;
+    const id = selectedId;
+    const selection = selectionGeneration;
+    siteOverrideMutationPending = true;
+    button.disabled = true;
+    renderSiteDisabledHosts();
+    try {
+        const result = await sendRequest("setCustomizationSiteDisabled", { id, url, disabled }, "customizationSiteOverrideChanged");
+        if (selection !== selectionGeneration || selectedId !== id)
+            return;
+        selectedSiteDisabledHosts = result.disabledHosts;
+        if (disabled)
+            document.querySelector("#site-override-url").value = "";
+        setStatus(result.message);
+        renderSiteDisabledHosts();
+        void loadPage(selection);
+    } catch (error) {
+        if (selection === selectionGeneration && selectedId === id)
+            setStatus(error.message, true);
+    } finally {
+        siteOverrideMutationPending = false;
+        if (selectedId)
+            renderSiteDisabledHosts();
+    }
+}
+
 function hideReview() {
     currentReview = null;
     reviewPanel.hidden = true;
+    const sourceReview = document.querySelector("#update-source-review");
+    sourceReview.hidden = true;
+    sourceReview.open = false;
+    document.querySelector("#update-active-source").textContent = "";
+    document.querySelector("#update-candidate-source").textContent = "";
     const confirmButton = document.querySelector("#confirm-save");
     confirmButton.textContent = "Save reviewed version";
     confirmButton.disabled = false;
@@ -72,16 +207,140 @@ function hideReview() {
     document.querySelector("#overwrite-local-edits").checked = false;
 }
 
-function discardCurrentReview() {
-    const reviewKey = currentReview?.reviewKey;
-    hideReview();
-    if (reviewKey)
-        sendRequest("cancelCustomizationReview", { reviewKey }, "customizationMutationResult").catch(() => {});
+function decimalGenerationIsAtLeast(candidate, current) {
+    if (typeof candidate !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(candidate))
+        return false;
+    if (typeof current !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(current))
+        return true;
+    return candidate.length > current.length || (candidate.length === current.length && candidate >= current);
+}
+
+function beginCandidateRequest() {
+    if (pendingCandidateRequests.size >= MAX_PENDING_CANDIDATE_REQUESTS)
+        throw new Error("Too many candidate requests are still resolving. Wait for them to finish before staging another source.");
+    const token = ++nextCandidateRequestToken;
+    let resolve;
+    const completed = new Promise(done => { resolve = done; });
+    pendingCandidateRequests.set(token, completed);
+    let released = false;
+    return {
+        token,
+        release() {
+            if (released)
+                return;
+            released = true;
+            pendingCandidateRequests.delete(token);
+            resolve();
+        },
+    };
+}
+
+async function waitForCandidateRequests(exceptToken = null) {
+    let passes = 0;
+    while (true) {
+        const pending = [...pendingCandidateRequests.entries()]
+            .filter(([token]) => token !== exceptToken)
+            .map(([, completed]) => completed);
+        if (pending.length === 0)
+            return;
+        if (++passes > MAX_PENDING_CANDIDATE_REQUESTS)
+            throw new Error("Candidate requests did not settle; staging is paused until they finish.");
+        await Promise.all(pending);
+    }
+}
+
+async function cancelReviewAndRefreshToken(review) {
+    const selection = selectionGeneration;
+    const source = sourceGeneration;
+    const intent = stageRequestGeneration;
+    const result = await sendRequest("cancelCustomizationReview", { reviewKey: review.reviewKey, id: review.id }, "customizationMutationResult");
+    if (selection === selectionGeneration && selectedId === review.id
+        && decimalGenerationIsAtLeast(result.mutationGeneration, selectedMutationGeneration)) {
+        selectedRevision = result.activeRevision ?? selectedRevision;
+        selectedIncarnation = result.installationIncarnation ?? selectedIncarnation;
+        selectedMutationGeneration = result.mutationGeneration;
+        // Refresh only the list/token closures. The source editor and draft remain
+        // untouched while the cancelled candidate's generation is reconciled.
+        if (source === sourceGeneration && intent === stageRequestGeneration)
+            await loadPage(selection);
+    }
+    return result;
+}
+
+function cancelReviewWithRetry(review) {
+    if (!review?.reviewKey)
+        return Promise.resolve(null);
+    retainReviewForRetry(review);
+    const retainedReview = retryableReviewCancellations.get(review.reviewKey);
+    const inFlight = inFlightReviewCancellations.get(review.reviewKey);
+    if (inFlight)
+        return inFlight;
+    const selection = selectionGeneration;
+    const source = sourceGeneration;
+    const intent = stageRequestGeneration;
+    const promise = cancelReviewAndRefreshToken(retainedReview)
+        .then(result => {
+            if (retryableReviewCancellations.get(review.reviewKey) === retainedReview)
+                retryableReviewCancellations.delete(review.reviewKey);
+            return result;
+        }).catch(error => {
+            if (selection === selectionGeneration && source === sourceGeneration && intent === stageRequestGeneration)
+                setStatus(`A prior review could not be cleaned up and will be retried before staging: ${error.message}`, true);
+            throw error;
+        }).finally(() => {
+            inFlightReviewCancellations.delete(review.reviewKey);
+        });
+    inFlightReviewCancellations.set(review.reviewKey, promise);
+    return promise;
+}
+
+function retainReviewForRetry(review) {
+    if (review?.reviewKey && !retryableReviewCancellations.has(review.reviewKey))
+        retryableReviewCancellations.set(review.reviewKey, review);
+}
+
+async function discardCurrentReview(exceptCandidateRequestToken = null) {
+    if (currentReview?.reviewKey) {
+        retainReviewForRetry(currentReview);
+        hideReview();
+    }
+    await waitForCandidateRequests(exceptCandidateRequestToken);
+    const reviews = new Map(retryableReviewCancellations);
+    const reviewsToCancel = [...reviews.values()].slice(0, MAX_REVIEW_CANCELLATIONS_PER_ACTION);
+    const failed = await Promise.all(reviewsToCancel.map(async review => {
+        try {
+            await cancelReviewWithRetry(review);
+            return false;
+        } catch {
+            return true;
+        }
+    }));
+    const remaining = retryableReviewCancellations.size;
+    if (failed.some(Boolean) || remaining !== 0) {
+        const detail = remaining > 0
+            ? `${remaining} review cleanup${remaining === 1 ? " remains" : "s remain"}`
+            : "a review cleanup failed";
+        throw new Error(`${detail}. Retry cleanup before staging another candidate.`);
+    }
 }
 
 function hidePreview() {
     previewPanel.hidden = true;
     document.querySelector("#preview-details").replaceChildren();
+}
+
+function configureMatchPreview(kind) {
+    const isStyle = kind === "style";
+    matchPreviewSectionOffset = 0;
+    document.querySelector("#match-preview-sections").replaceChildren();
+    document.querySelector("#match-preview-sections").hidden = true;
+    document.querySelector("#match-preview-section-navigation").hidden = true;
+    document.querySelector("#match-preview-heading").textContent = isStyle ? "UserCSS section preview" : "Userscript metadata match preview";
+    document.querySelector("#match-preview-advisory").textContent = isStyle
+        ? "Advisory only: this checks saved @-moz-document section conditions for the URL you enter. It does not validate CSS resources or variables, predict stylesheet application, apply current site restrictions, or authenticate a destination."
+        : "This advisory checks the saved metadata for this revision only. It does not predict execution, grants, current site restrictions, or an authenticated destination.";
+    document.querySelector("#match-preview-frame-controls").hidden = isStyle;
+    document.querySelector("#run-match-preview").textContent = isStyle ? "Check UserCSS sections" : "Check metadata match";
 }
 
 function appendTextItem(parent, text) {
@@ -95,22 +354,29 @@ function validateSourceSize(source) {
         throw new Error("Source exceeds the 2 MiB limit.");
 }
 
-async function loadPage() {
+async function loadPage(statusSelectionGeneration = null) {
     const generation = ++pageGeneration;
     const requestedOffset = pageOffset;
+    const requestedQuery = searchQuery;
+    const requestedKind = currentFilter;
     try {
-        const result = await sendRequest("listCustomizations", { offset: requestedOffset, limit: PAGE_SIZE }, "customizationsListed");
-        if (generation !== pageGeneration || requestedOffset !== pageOffset)
+        const result = await sendRequest("listCustomizations", { offset: requestedOffset, limit: PAGE_SIZE, query: requestedQuery, kind: requestedKind }, "customizationsListed");
+        if (generation !== pageGeneration || requestedOffset !== pageOffset || requestedQuery !== searchQuery || requestedKind !== currentFilter || result.query !== requestedQuery || result.kind !== requestedKind)
             return;
         hasMore = result.hasMore;
         document.querySelector("#previous-page").disabled = pageOffset === 0;
         document.querySelector("#next-page").disabled = !hasMore;
         list.replaceChildren();
-        if (result.items.length === 0) {
-            appendTextItem(list, "No saved customizations yet.");
+        lastListItems = result.items;
+        const visibleItems = result.items;
+        if (visibleItems.length === 0) {
+            appendTextItem(list, requestedQuery
+                ? `No ${requestedKind === "style" ? "user styles" : "userscripts"} match “${requestedQuery}”.`
+                : requestedKind === "style" ? "No saved user styles yet." : "No saved userscripts yet.");
+            void refreshRuntimeStatus();
             return;
         }
-        for (const item of result.items) {
+        for (const item of visibleItems) {
             const row = document.createElement("li");
             row.className = "list-row";
             row.dataset.installationId = item.id;
@@ -122,91 +388,441 @@ async function loadPage() {
             select.addEventListener("click", () => loadItem(item));
             const statusText = document.createElement("span");
             statusText.className = "execution-status";
-            statusText.textContent = "Execution unavailable";
+            statusText.textContent = item.executionStatus || "";
             const enabledLabel = document.createElement("label");
             enabledLabel.className = "list-enabled";
             const enabled = document.createElement("input");
             enabled.type = "checkbox";
             enabled.checked = item.enabled;
-            enabled.setAttribute("aria-label", `Enable ${item.name} in storage`);
+            enabled.setAttribute("aria-label", `Enable ${item.name}`);
             enabled.addEventListener("change", async () => {
                 const requestedEnabled = enabled.checked;
                 enabled.disabled = true;
                 try {
-                    await sendRequest("setCustomizationEnabled", { id: item.id, enabled: requestedEnabled }, "customizationMutationResult");
+                    const mutation = await sendRequest("setCustomizationEnabled", {
+                        id: item.id,
+                        activeRevision: item.activeRevision,
+                        installationIncarnation: item.installationIncarnation,
+                        mutationGeneration: item.mutationGeneration,
+                        enabled: requestedEnabled,
+                    }, "customizationMutationResult");
                     if (selectedId === item.id) {
                         selectedEnabled = requestedEnabled;
+                        selectedMutationGeneration = mutation.mutationGeneration;
                         document.querySelector("#enabled-toggle").checked = requestedEnabled;
                         if (currentReview?.id === item.id)
                             hideReview();
                     }
-                    setStatus("Enablement saved. Execution integration is not available yet.");
+                    setStatus(typeof mutation.message === "string" && mutation.message
+                        ? mutation.message
+                        : requestedEnabled ? `Enablement saved: ${item.name} enabled.` : `Enablement saved: ${item.name} disabled; running instances were stopped.`);
                 } catch (error) {
                     enabled.checked = !requestedEnabled;
+                    if (await refreshAfterStaleMutation(error))
+                        return;
                     setStatus(error.message, true);
                 } finally {
                     enabled.disabled = false;
                 }
             });
-            enabledLabel.append(enabled, document.createTextNode("Stored enabled"));
-            row.append(select, statusText, enabledLabel);
+            enabledLabel.append(enabled, document.createTextNode("Enabled"));
+            const orderControls = document.createElement("span");
+            orderControls.className = "order-controls";
+            const moveItem = async (direction, button) => {
+                const initiatingPageGeneration = pageGeneration;
+                const initiatingQuery = searchQuery;
+                const initiatingKind = currentFilter;
+                const initiatingOffset = pageOffset;
+                const initiatingSelectionGeneration = selectionGeneration;
+                const listRequestIsCurrent = () => initiatingPageGeneration === pageGeneration
+                    && initiatingQuery === searchQuery
+                    && initiatingKind === currentFilter
+                    && initiatingOffset === pageOffset;
+                const selectedAtMove = selectedId;
+                const selectionIsCurrent = () => initiatingSelectionGeneration === selectionGeneration && selectedAtMove === selectedId;
+                button.disabled = true;
+                try {
+                    const result = await sendRequest("moveCustomization", {
+                        id: item.id,
+                        activeRevision: item.activeRevision,
+                        order: item.order,
+                        orderGeneration: item.orderGeneration,
+                        direction,
+                    }, "customizationMutationResult");
+                    if (!result.moved) {
+                        if (listRequestIsCurrent() && selectionIsCurrent())
+                            setStatus(result.message);
+                        return;
+                    }
+
+                    const initiatingViewIsCurrent = listRequestIsCurrent();
+                    if (initiatingViewIsCurrent)
+                        pageOffset = initiatingQuery ? 0 : Math.floor(result.globalIndex / PAGE_SIZE) * PAGE_SIZE;
+
+                    if (initiatingViewIsCurrent && selectionIsCurrent() && selectedAtMove !== null) {
+                        const selected = await sendRequest("getCustomization", { id: selectedAtMove }, "customizationLoaded");
+                        if (listRequestIsCurrent() && selectionIsCurrent())
+                            selectedOrder = selected.order;
+                    }
+                    if (listRequestIsCurrent() && selectionIsCurrent())
+                        setStatus(result.message);
+                    // Refresh even if the initiating view became stale: a newer page may
+                    // have loaded just before this move committed.
+                    await loadPage(initiatingSelectionGeneration);
+                } catch (error) {
+                    if (listRequestIsCurrent() && selectionIsCurrent()) {
+                        setStatus(error.message, true);
+                        await loadPage(initiatingSelectionGeneration);
+                    }
+                } finally {
+                    button.disabled = false;
+                }
+            };
+            for (const [direction, label] of [["up", "Move earlier"], ["down", "Move later"]]) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "order-button";
+                button.textContent = direction === "up" ? "↑" : "↓";
+                button.setAttribute("aria-label", `${label}: ${item.name}`);
+                button.title = `${label} within ${item.kind}s`;
+                button.addEventListener("click", () => moveItem(direction, button));
+                orderControls.append(button);
+            }
+            row.append(select, statusText, orderControls, enabledLabel);
             list.append(row);
         }
+        void refreshRuntimeStatus();
     } catch (error) {
-        if (generation === pageGeneration)
+        if (generation === pageGeneration && requestedOffset === pageOffset && requestedQuery === searchQuery && requestedKind === currentFilter
+            && (statusSelectionGeneration === null || statusSelectionGeneration === selectionGeneration))
             setStatus(error.message, true);
     }
 }
 
 async function loadItem(item) {
-    discardCurrentReview();
+    const intent = ++stageRequestGeneration;
     const generation = ++selectionGeneration;
+    ++matchPreviewGeneration;
+    document.querySelector("#match-preview").hidden = true;
+    document.querySelector("#match-preview-result").textContent = "";
     try {
+        await discardCurrentReview();
+        if (intent !== stageRequestGeneration || generation !== selectionGeneration)
+            return;
+        // Clear any previously revealed value before starting the asynchronous item read. If the
+        // response fails or arrives late, data from the previous selection must not remain visible.
+        document.querySelector("#stored-values-panel").hidden = true;
+        resetStoredValues();
         const result = await sendRequest("getCustomization", { id: item.id }, "customizationLoaded");
-        if (generation !== selectionGeneration)
+        if (intent !== stageRequestGeneration || generation !== selectionGeneration)
             return;
         selectedId = result.id;
         selectedName = result.name;
         selectedRevision = result.revision;
+        selectedIncarnation = result.installationIncarnation;
+        selectedMutationGeneration = result.mutationGeneration;
         selectedHasLocalEdits = result.hasLocalEdits;
         selectedOrder = result.order;
         selectedEnabled = result.enabled;
+        selectedSiteDisabledHosts = result.disabledHosts || [];
         setKind(result.kind);
+        document.querySelector("#match-preview").hidden = result.kind !== "script" && result.kind !== "style";
+        document.querySelector("#recompile-less").hidden = result.kind !== "style" || !/@preprocessor\s+(?:less|stylus)\b/i.test(result.source);
+        if (result.kind === "script" || result.kind === "style")
+            configureMatchPreview(result.kind);
         document.querySelector("#editor-context").textContent = `Editing ${result.name} at revision ${result.revision}. Changes are staged for review.`;
         editor.value = result.source;
         ++sourceGeneration;
         selectedActions.hidden = false;
+        const storedValuesPanel = document.querySelector("#stored-values-panel");
+        storedValuesPanel.hidden = result.kind !== "script";
         document.querySelector("#enabled-toggle").checked = result.enabled;
+        renderSiteDisabledHosts();
         document.querySelector("#export-source").disabled = false;
         hideReview();
         hidePreview();
-        setStatus("Source loaded. Editing does not execute it.");
+        if (result.kind === "style")
+            loadVariables(result.id);
+        else
+            document.querySelector("#variables-panel").hidden = true;
+        setStatus(`Loaded ${result.name}. ${result.executionStatus || ""}`);
     } catch (error) {
-        if (generation === selectionGeneration)
+        if (intent === stageRequestGeneration && generation === selectionGeneration)
             setStatus(error.message, true);
     }
 }
 
-function beginNew(kind) {
-    discardCurrentReview();
+function beginNew(kind, existingIntent = null, exceptCandidateRequestToken = null) {
+    const intent = existingIntent === null ? ++stageRequestGeneration : existingIntent;
+    if (intent !== stageRequestGeneration)
+        return Promise.resolve(false);
+    const cancellation = discardCurrentReview(exceptCandidateRequestToken);
     ++selectionGeneration;
+    ++matchPreviewGeneration;
+    document.querySelector("#match-preview").hidden = true;
+    document.querySelector("#match-preview-result").textContent = "";
     ++sourceGeneration;
     selectedId = null;
     selectedName = "";
     selectedRevision = 0;
+    selectedIncarnation = "";
+    selectedMutationGeneration = "";
     selectedHasLocalEdits = false;
     selectedOrder = 0;
     selectedEnabled = true;
+    selectedSiteDisabledHosts = [];
+    renderSiteDisabledHosts();
     setKind(kind);
     document.querySelector("#editor-context").textContent = "New source is parsed for metadata only and will be saved only after review.";
     editor.value = kind === "style"
         ? "/* ==UserStyle==\n@name        New user style\n@namespace   local\n@version     1.0.0\n==/UserStyle== */\n\n"
         : "// ==UserScript==\n// @name        New userscript\n// @namespace   local\n// @version     1.0.0\n// @grant       none\n// ==/UserScript==\n\n";
     selectedActions.hidden = true;
+    document.querySelector("#stored-values-panel").hidden = true;
+    resetStoredValues();
+    document.querySelector("#variables-panel").hidden = true;
     document.querySelector("#export-source").disabled = true;
     hideReview();
     hidePreview();
     editor.focus();
+    return cancellation.then(() => intent === stageRequestGeneration).catch(error => {
+        if (intent === stageRequestGeneration)
+            setStatus(`Previous review cleanup failed and will be retried before another candidate is staged: ${error.message}`, true);
+        throw error;
+    });
+}
+
+async function runMatchPreview() {
+    const output = document.querySelector("#match-preview-result");
+    const url = document.querySelector("#match-preview-url").value;
+    const isSubframe = document.querySelector("#match-preview-frame").value === "subframe";
+    const kind = currentKind;
+    const isStyle = kind === "style";
+    const requestedSectionOffset = isStyle ? matchPreviewSectionOffset : 0;
+    if (!selectedId || (kind !== "script" && !isStyle)) {
+        output.textContent = "Select a saved userscript or user style first.";
+        output.dataset.error = "true";
+        return;
+    }
+    const generation = ++matchPreviewGeneration;
+    const selection = selectionGeneration;
+    const id = selectedId;
+    const revision = selectedRevision;
+    output.textContent = "Checking saved metadata…";
+    output.dataset.error = "false";
+    const sectionDetails = document.querySelector("#match-preview-sections");
+    const sectionNavigation = document.querySelector("#match-preview-section-navigation");
+    if (isStyle) {
+        sectionDetails.replaceChildren();
+        sectionDetails.hidden = true;
+        sectionNavigation.hidden = true;
+    }
+    try {
+        const request = { id, installationIncarnation: selectedIncarnation, activeRevision: revision, url };
+        if (isStyle)
+            request.sectionOffset = requestedSectionOffset;
+        if (!isStyle)
+            request.isSubframe = isSubframe;
+        const result = await sendRequest(
+            isStyle ? "previewCustomizationUserStyleSections" : "previewCustomizationMatch",
+            request,
+            isStyle ? "customizationUserStyleSectionPreview" : "customizationMatchPreview");
+        if (generation !== matchPreviewGeneration || selection !== selectionGeneration
+            || selectedId !== id || selectedRevision !== revision
+            || currentKind !== kind
+            || selectedIncarnation !== result.installationIncarnation
+            || result.id !== id || result.activeRevision !== revision
+            || (isStyle ? result.url !== url || Number(result.sectionOffset) !== requestedSectionOffset : result.isSubframe !== isSubframe))
+            return;
+        if (isStyle) {
+            const matching = Number(result.matchingRanges);
+            const total = Number(result.totalRanges);
+            if (!Number.isSafeInteger(matching) || !Number.isSafeInteger(total) || matching < 0 || matching > total) {
+                output.textContent = "UserCSS preview returned invalid range counts.";
+                output.dataset.error = "true";
+                return;
+            }
+            if (!Array.isArray(result.sections) || result.sections.length > 50
+                || typeof result.hasMoreSections !== "boolean") {
+                output.textContent = "UserCSS preview returned invalid section details.";
+                output.dataset.error = "true";
+                return;
+            }
+            const sectionList = document.querySelector("#match-preview-sections");
+            sectionList.replaceChildren();
+            for (const section of result.sections) {
+                if (!Number.isSafeInteger(section.index) || section.index < 1
+                    || !Number.isSafeInteger(section.startLine) || section.startLine < 1
+                    || !Number.isSafeInteger(section.endLine) || section.endLine < section.startLine
+                    || typeof section.matches !== "boolean"
+                    || typeof section.scope !== "string" || section.scope.length > 1024) {
+                    output.textContent = "UserCSS preview returned invalid section details.";
+                    output.dataset.error = "true";
+                    return;
+                }
+                appendTextItem(sectionList,
+                    `Section ${section.index} · lines ${section.startLine}–${section.endLine} · ${section.scope} · ${section.matches ? "selected" : "not selected"}`);
+            }
+            sectionList.hidden = result.sections.length === 0;
+            const navigation = document.querySelector("#match-preview-section-navigation");
+            navigation.hidden = total <= 50;
+            document.querySelector("#match-preview-previous-section-page").disabled = requestedSectionOffset === 0;
+            document.querySelector("#match-preview-next-section-page").disabled = !result.hasMoreSections;
+            output.textContent = total === 0
+                ? "No CSS ranges were found in this saved style."
+                : `${matching} of ${total} CSS ranges are selected for this URL; global ranges are included.`;
+        } else {
+            output.textContent = result.matches
+                ? "Saved metadata matches this URL and frame type."
+                : "Saved metadata does not match this URL and frame type.";
+        }
+    } catch (error) {
+        if (generation !== matchPreviewGeneration || selection !== selectionGeneration || selectedId !== id || selectedRevision !== revision || currentKind !== kind)
+            return;
+        sectionDetails.replaceChildren();
+        sectionDetails.hidden = true;
+        sectionNavigation.hidden = true;
+        output.textContent = error.message || "Match preview failed.";
+        output.dataset.error = "true";
+    }
+}
+
+function resetStoredValues() {
+    ++storedValuesGeneration;
+    storedValuesOffset = 0;
+    storedValuesHasMore = false;
+    storedValuesRevision = 0;
+    pendingStoredValueDelete = null;
+    document.querySelector("#stored-value-keys").replaceChildren();
+    document.querySelector("#stored-value-reveal").hidden = true;
+    document.querySelector("#stored-value-content").textContent = "";
+    document.querySelector("#stored-value-label").textContent = "";
+    document.querySelector("#stored-value-delete-confirm").hidden = true;
+    document.querySelector("#stored-value-delete-label").textContent = "";
+    document.querySelector("#previous-value-page").disabled = true;
+    document.querySelector("#next-value-page").disabled = true;
+}
+
+async function loadStoredValueKeys() {
+    const keyList = document.querySelector("#stored-value-keys");
+    if (!selectedId || currentKind !== "script")
+        return;
+    const id = selectedId;
+    const selection = selectionGeneration;
+    const generation = ++storedValuesGeneration;
+    const offset = storedValuesOffset;
+    pendingStoredValueDelete = null;
+    document.querySelector("#stored-value-delete-confirm").hidden = true;
+    document.querySelector("#stored-value-reveal").hidden = true;
+    document.querySelector("#stored-value-content").textContent = "";
+    keyList.replaceChildren();
+    try {
+        const result = await sendRequest("listCustomizationValueKeys", { id, offset, limit: 10 }, "customizationValueKeysListed");
+        if (generation !== storedValuesGeneration || selection !== selectionGeneration || id !== selectedId)
+            return;
+        storedValuesRevision = result.revision;
+        storedValuesHasMore = result.hasMore;
+        for (const key of result.keys || []) {
+            const row = document.createElement("li");
+            const label = document.createElement("span");
+            label.textContent = key;
+            const reveal = document.createElement("button");
+            reveal.type = "button";
+            reveal.textContent = "Reveal value";
+            reveal.setAttribute("aria-label", `Reveal stored value for ${key}`);
+            reveal.addEventListener("click", () => revealStoredValue(id, key, selection));
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.textContent = "Delete";
+            remove.setAttribute("aria-label", `Delete stored value for ${key}`);
+            remove.addEventListener("click", () => requestStoredValueDeletion(id, key, storedValuesRevision, selection));
+            row.append(label, " ", reveal, " ", remove);
+            keyList.append(row);
+        }
+        document.querySelector("#previous-value-page").disabled = offset === 0;
+        document.querySelector("#next-value-page").disabled = !storedValuesHasMore;
+        return (result.keys || []).length;
+    } catch (error) {
+        if (generation === storedValuesGeneration && selection === selectionGeneration)
+            setStatus(error.message, true);
+        return null;
+    }
+}
+
+function requestStoredValueDeletion(id, key, revision, selection) {
+    if (!selectedId || id !== selectedId || selection !== selectionGeneration || revision !== storedValuesRevision)
+        return;
+    pendingStoredValueDelete = { id, key, revision, selection };
+    document.querySelector("#stored-value-delete-label").textContent = `Delete the stored value for key “${key}”?`;
+    document.querySelector("#stored-value-delete-confirm").hidden = false;
+    document.querySelector("#confirm-delete-stored-value").focus();
+}
+
+async function confirmStoredValueDeletion() {
+    const pending = pendingStoredValueDelete;
+    if (!pending || pending.selection !== selectionGeneration || pending.id !== selectedId)
+        return;
+    const generation = ++storedValuesGeneration;
+    const confirm = document.querySelector("#confirm-delete-stored-value");
+    const cancel = document.querySelector("#cancel-delete-stored-value");
+    confirm.disabled = true;
+    cancel.disabled = true;
+    try {
+        await sendRequest("deleteCustomizationValue", {
+            id: pending.id,
+            key: pending.key,
+            revision: pending.revision,
+        }, "customizationValueDeleted");
+        if (generation !== storedValuesGeneration || pending.selection !== selectionGeneration || pending.id !== selectedId)
+            return;
+        pendingStoredValueDelete = null;
+        document.querySelector("#stored-value-delete-confirm").hidden = true;
+        document.querySelector("#stored-value-delete-label").textContent = "";
+        if (document.querySelector("#stored-value-label").textContent.startsWith(`Value for ${pending.key} `)) {
+            document.querySelector("#stored-value-reveal").hidden = true;
+            document.querySelector("#stored-value-content").textContent = "";
+            document.querySelector("#stored-value-label").textContent = "";
+        }
+        setStatus("Stored value deleted.");
+        const remaining = await loadStoredValueKeys();
+        if (remaining === 0 && storedValuesOffset > 0) {
+            storedValuesOffset = Math.max(0, storedValuesOffset - 10);
+            await loadStoredValueKeys();
+        }
+    } catch (error) {
+        if (generation === storedValuesGeneration && pending.selection === selectionGeneration)
+            setStatus(error.message, true);
+    } finally {
+        confirm.disabled = false;
+        cancel.disabled = false;
+    }
+}
+
+async function revealStoredValue(id, key, selection) {
+    const generation = ++storedValuesGeneration;
+    document.querySelector("#stored-value-reveal").hidden = true;
+    document.querySelector("#stored-value-content").textContent = "";
+    try {
+        const result = await sendRequest("revealCustomizationValue", { id, key }, "customizationValueRevealed");
+        if (generation !== storedValuesGeneration || selection !== selectionGeneration || id !== selectedId)
+            return;
+        document.querySelector("#stored-value-label").textContent = `Value for ${result.key} (revision ${result.revision})`;
+        let displayValue = result.value;
+        try {
+            const decoded = JSON.parse(result.value);
+            // GM values are stored as JSON. Show strings without their storage quotes and
+            // other values as compact JSON; malformed legacy records remain visible verbatim.
+            displayValue = typeof decoded === "string" ? decoded : JSON.stringify(decoded);
+        } catch {
+            // Preserve a legacy opaque record as text rather than hiding or interpreting it.
+        }
+        // textContent keeps HTML-like or script-like stored data inert.
+        document.querySelector("#stored-value-content").textContent = displayValue;
+        document.querySelector("#stored-value-reveal").hidden = false;
+    } catch (error) {
+        if (generation === storedValuesGeneration && selection === selectionGeneration)
+            setStatus(error.message, true);
+    }
 }
 
 function renderPreview(preview) {
@@ -217,7 +833,17 @@ function renderPreview(preview) {
     for (const grant of preview.requestedGrants || [])
         appendTextItem(details, `Requests metadata grant: ${grant}`);
     for (const dependency of preview.dependencies || [])
-        appendTextItem(details, `Dependency recorded, not downloaded: ${dependency}`);
+        appendTextItem(details, `Dependency (@require): ${dependency}`);
+    const resources = Array.isArray(preview.resources) ? preview.resources.slice(0, 100) : [];
+    for (const resource of resources) {
+        if (!resource || typeof resource.name !== "string" || typeof resource.url !== "string"
+            || !Number.isSafeInteger(resource.line) || resource.line < 1)
+            continue;
+        appendTextItem(details, `Resource (@resource) ${resource.name} · line ${resource.line}: ${resource.url}`);
+    }
+    const totalResources = Number(preview.resourceCount);
+    if (Number.isSafeInteger(totalResources) && totalResources > resources.length)
+        appendTextItem(details, `Showing the first ${resources.length} of ${totalResources} @resource declarations.`);
     for (const unknown of preview.unknownMetadata || [])
         appendTextItem(details, `Unrecognized metadata retained: ${unknown}`);
     for (const variable of preview.variables || [])
@@ -230,17 +856,18 @@ function renderPreview(preview) {
 async function checkMetadata() {
     const generation = sourceGeneration;
     const selection = selectionGeneration;
+    const intent = stageRequestGeneration;
     const source = editor.value;
     const kind = currentKind;
     try {
         validateSourceSize(source);
         const result = await sendRequest("previewCustomizationSource", { kind, source }, "customizationPreviewed");
-        if (generation !== sourceGeneration || selection !== selectionGeneration || source !== editor.value)
+        if (generation !== sourceGeneration || selection !== selectionGeneration || intent !== stageRequestGeneration || source !== editor.value)
             return;
         renderPreview(result);
         setStatus(result.valid ? "Metadata checked. Source was not executed." : "Metadata check found issues; source was not executed.", !result.valid);
     } catch (error) {
-        if (generation === sourceGeneration && selection === selectionGeneration)
+        if (generation === sourceGeneration && selection === selectionGeneration && intent === stageRequestGeneration)
             setStatus(error.message, true);
     }
 }
@@ -248,8 +875,36 @@ async function checkMetadata() {
 function renderReview(review) {
     currentReview = review;
     reviewPanel.hidden = false;
+    const sourceReview = document.querySelector("#update-source-review");
+    const activeSource = document.querySelector("#update-active-source");
+    const candidateSource = document.querySelector("#update-candidate-source");
+    if (typeof review.activeSource === "string" && review.activeSource.length <= MAX_SOURCE_BYTES
+        && typeof review.candidateSource === "string" && review.candidateSource.length <= MAX_SOURCE_BYTES) {
+        activeSource.textContent = review.activeSource;
+        candidateSource.textContent = review.candidateSource;
+        sourceReview.hidden = false;
+        sourceReview.open = false;
+    } else {
+        activeSource.textContent = "";
+        candidateSource.textContent = "";
+        sourceReview.hidden = true;
+        sourceReview.open = false;
+    }
     document.querySelector("#confirm-save").textContent = "Save reviewed version";
-    document.querySelector("#review-summary").textContent = `Candidate revision ${review.candidateRevision} for ${review.name || review.id}. Promotion applies storage only; execution is unavailable.`;
+    let summary = `Candidate revision ${review.candidateRevision} for ${review.name || review.id}.`;
+    if (review.note)
+        summary += ` ${review.note}.`;
+    if (review.dependencyError)
+        summary += ` ${review.dependencyError}`;
+    else {
+        const downloaded = Number.isSafeInteger(review.dependenciesFetched) ? review.dependenciesFetched : 0;
+        const reused = Number.isSafeInteger(review.dependenciesReused) ? review.dependenciesReused : 0;
+        if (downloaded > 0)
+            summary += ` Downloaded ${downloaded} ${downloaded === 1 ? "dependency" : "dependencies"}.`;
+        if (reused > 0)
+            summary += ` Reused ${reused} cached ${reused === 1 ? "dependency" : "dependencies"} without refreshing them.`;
+    }
+    document.querySelector("#review-summary").textContent = summary;
     const options = document.querySelector("#grant-options");
     options.replaceChildren();
     for (const grant of review.addedGrants) {
@@ -271,7 +926,6 @@ function renderReview(review) {
 
 async function stageCurrentSource() {
     const requestGeneration = ++stageRequestGeneration;
-    discardCurrentReview();
     const generation = sourceGeneration;
     const selection = selectionGeneration;
     const source = editor.value;
@@ -280,8 +934,13 @@ async function stageCurrentSource() {
     const localEdit = id !== null;
     const order = selectedOrder;
     const enabled = selectedEnabled;
+    let candidateRequest = null;
     try {
+        await discardCurrentReview();
+        if (requestGeneration !== stageRequestGeneration || generation !== sourceGeneration || selection !== selectionGeneration || source !== editor.value)
+            return;
         validateSourceSize(source);
+        candidateRequest = beginCandidateRequest();
         const result = await sendRequest("stageCustomization", {
             kind,
             id,
@@ -289,16 +948,33 @@ async function stageCurrentSource() {
             localEdit,
             order,
             enabled,
+            ...(id !== null ? {
+                activeRevision: selectedRevision,
+                installationIncarnation: selectedIncarnation,
+                mutationGeneration: selectedMutationGeneration,
+            } : {}),
         }, "customizationStaged");
         if (requestGeneration !== stageRequestGeneration || generation !== sourceGeneration || selection !== selectionGeneration || source !== editor.value) {
-            await sendRequest("cancelCustomizationReview", { reviewKey: result.reviewKey }, "customizationMutationResult").catch(() => {});
+            await cancelReviewWithRetry(result).catch(() => {});
             return;
         }
         renderReview(result);
+        if (id !== null && result.mutationGeneration) {
+            selectedMutationGeneration = result.mutationGeneration;
+            await loadPage();
+            if (requestGeneration !== stageRequestGeneration || generation !== sourceGeneration || selection !== selectionGeneration)
+                return;
+        }
         setStatus("Candidate staged. Review metadata and requested grants before saving.");
     } catch (error) {
-        if (requestGeneration === stageRequestGeneration && generation === sourceGeneration && selection === selectionGeneration)
+        if (requestGeneration === stageRequestGeneration && generation === sourceGeneration && selection === selectionGeneration) {
+            if (await refreshAfterStaleMutation(error, () => requestGeneration === stageRequestGeneration
+                && generation === sourceGeneration && selection === selectionGeneration && source === editor.value))
+                return;
             setStatus(error.message, true);
+        }
+    } finally {
+        candidateRequest?.release();
     }
 }
 
@@ -315,12 +991,17 @@ async function confirmSave() {
     confirmButton.disabled = true;
     confirmButton.textContent = "Saving…";
     setStatus("Saving reviewed version to storage…");
+    let candidateRequest = null;
     try {
-        await sendRequest("promoteCustomization", {
+        candidateRequest = beginCandidateRequest();
+        const mutation = await sendRequest("promoteCustomization", {
             reviewKey: submittedReview.reviewKey,
             acknowledgeAddedGrants: acknowledgements,
             overwriteLocalEdits,
         }, "customizationMutationResult");
+        retryableReviewCancellations.delete(submittedReview.reviewKey);
+        candidateRequest.release();
+        candidateRequest = null;
         const stillShowingSubmission = currentReview === submittedReview
             && sourceGeneration === submittedSourceGeneration
             && selectionGeneration === submittedSelectionGeneration;
@@ -339,12 +1020,15 @@ async function confirmSave() {
                 .find(row => row.dataset.installationId === submittedReview.id)?.querySelector(".item-select");
             if (matchingButton)
                 matchingButton.click();
-            setStatus("Storage saved. Execution integration is not available yet.");
+            setStatus(typeof mutation.message === "string" && mutation.message
+                ? mutation.message
+                : "Saved. Matching open UserCSS pages update automatically; new documents use the saved snapshot.");
         }
     } catch (error) {
         if (currentReview === submittedReview)
             setStatus(error.message, true);
     } finally {
+        candidateRequest?.release();
         if (currentReview === submittedReview)
             confirmButton.disabled = !submittedReview.valid;
         if (currentReview === submittedReview)
@@ -352,22 +1036,38 @@ async function confirmSave() {
     }
 }
 
-async function readSelectedFile(file) {
+async function readSelectedFile(file, intent) {
     const startingSelectionGeneration = selectionGeneration;
+    const startingSourceGeneration = sourceGeneration;
     if (file.size > MAX_IMPORT_FILE_BYTES)
         throw new Error("Selected import file exceeds the 13 MiB limit.");
     const text = await file.text();
-    if (startingSelectionGeneration !== selectionGeneration)
+    if (intent !== stageRequestGeneration || startingSelectionGeneration !== selectionGeneration || startingSourceGeneration !== sourceGeneration)
         return;
     if (file.name.toLowerCase().endsWith(".json")) {
         const record = JSON.parse(text);
+        if (record && typeof record === "object" && Object.prototype.hasOwnProperty.call(record, "format")) {
+            if (record.format !== "ladybird-customizations")
+                throw new Error("Unsupported customization backup format.");
+            if (record.version !== 1)
+                throw new Error(`Unsupported customization backup version: ${String(record.version)}.`);
+            if (!Array.isArray(record.customizations))
+                throw new Error("Customization backup needs a customizations array.");
+            const unknownTopLevelFields = Object.keys(record).filter(key => !["format", "version", "customizations"].includes(key));
+            await importBackup(record.customizations, unknownTopLevelFields, intent);
+            return;
+        }
+        if (record && typeof record === "object" && Object.prototype.hasOwnProperty.call(record, "version"))
+            throw new Error(`Unsupported structured import version: ${String(record.version)}.`);
         const imported = record.installation || record;
         if (typeof imported.source !== "string")
             throw new Error("Structured import needs a source string.");
         validateSourceSize(imported.source);
         if (imported.kind !== "script" && imported.kind !== "style")
             throw new Error("Structured import kind must be script or style.");
-        beginNew(imported.kind);
+        const began = await beginNew(imported.kind, intent);
+        if (!began || intent !== stageRequestGeneration)
+            return;
         editor.value = imported.source;
         ++sourceGeneration;
         selectedOrder = Number.isSafeInteger(imported.order) ? imported.order : 0;
@@ -375,17 +1075,27 @@ async function readSelectedFile(file) {
         const generation = sourceGeneration;
         const selection = selectionGeneration;
         const reviewRequestGeneration = ++stageRequestGeneration;
-        const result = await sendRequest("stageCustomizationImport", { record: imported }, "customizationStaged");
-        if (reviewRequestGeneration !== stageRequestGeneration || generation !== sourceGeneration || selection !== selectionGeneration) {
-            await sendRequest("cancelCustomizationReview", { reviewKey: result.reviewKey }, "customizationMutationResult").catch(() => {});
-            return;
+        const candidateRequest = beginCandidateRequest();
+        try {
+            const result = await sendRequest("stageCustomizationImport", { record: imported }, "customizationStaged");
+            if (reviewRequestGeneration !== stageRequestGeneration || generation !== sourceGeneration || selection !== selectionGeneration) {
+                await cancelReviewWithRetry(result).catch(() => {});
+                return;
+            }
+            renderReview(result);
+            const unknownFields = listIgnoredBackupFields([], [imported]);
+            if (unknownFields)
+                setStatus(`Review the imported source. ${unknownFields}`);
+        } finally {
+            candidateRequest.release();
         }
-        renderReview(result);
         return;
     }
     validateSourceSize(text);
     const kind = file.name.toLowerCase().endsWith(".user.css") || file.name.toLowerCase().endsWith(".css") ? "style" : "script";
-    beginNew(kind);
+    const began = await beginNew(kind, intent);
+    if (!began || intent !== stageRequestGeneration)
+        return;
     editor.value = text;
     ++sourceGeneration;
     await stageCurrentSource();
@@ -397,16 +1107,56 @@ async function rollbackSelected() {
     const id = selectedId;
     const generation = selectionGeneration;
     try {
-        await sendRequest("rollbackCustomization", { id }, "customizationMutationResult");
+        const mutation = await sendRequest("rollbackCustomization", {
+            id,
+            activeRevision: selectedRevision,
+            installationIncarnation: selectedIncarnation,
+            mutationGeneration: selectedMutationGeneration,
+        }, "customizationMutationResult");
         await loadPage();
         if (generation === selectionGeneration && selectedId === id) {
             const row = [...document.querySelectorAll("#customization-list .list-row")].find(item => item.dataset.installationId === id);
             row?.querySelector(".item-select")?.click();
-            setStatus("Previous source revision restored. Execution integration is not available yet.");
+            setStatus(typeof mutation.message === "string" && mutation.message
+                ? mutation.message
+                : "Previous source revision restored. Matching open UserCSS pages update automatically.");
         }
     } catch (error) {
-        if (generation === selectionGeneration && selectedId === id)
+        if (generation === selectionGeneration && selectedId === id) {
+            if (await refreshAfterStaleMutation(error))
+                return;
             setStatus(error.message, true);
+        }
+    }
+}
+
+async function recompileSelectedStyle() {
+    if (!selectedId || currentKind !== "style")
+        return;
+    const id = selectedId;
+    const revision = selectedRevision;
+    const incarnation = selectedIncarnation;
+    const mutationGeneration = selectedMutationGeneration;
+    const selection = selectionGeneration;
+    const button = document.querySelector("#recompile-less");
+    button.disabled = true;
+    try {
+        const mutation = await sendRequest("recompileCustomizationStyle", {
+            id,
+            installationIncarnation: incarnation,
+            expectedRevision: revision,
+            expectedMutationGeneration: mutationGeneration,
+        }, "customizationMutationResult");
+        if (selection === selectionGeneration && selectedId === id && selectedRevision === revision)
+            setStatus(typeof mutation.message === "string" && mutation.message
+                ? mutation.message
+                : "Compiled output was refreshed for this saved revision. Matching open pages update automatically.");
+    } catch (error) {
+        if (selection === selectionGeneration && selectedId === id && selectedRevision === revision)
+            setStatus(error.message, true);
+    } finally {
+        if (selection === selectionGeneration && selectedId === id)
+            button.disabled = false;
     }
 }
 
@@ -420,16 +1170,27 @@ async function removeSelected() {
     if (confirmation === null)
         return;
     try {
-        await sendRequest("removeCustomization", { id, confirmName: confirmation }, "customizationMutationResult");
+        const mutation = await sendRequest("removeCustomization", {
+            id,
+            confirmName: confirmation,
+            activeRevision: selectedRevision,
+            installationIncarnation: selectedIncarnation,
+            mutationGeneration: selectedMutationGeneration,
+        }, "customizationMutationResult");
         const stillSelected = generation === selectionGeneration && selectedId === id;
         if (stillSelected)
-            beginNew("script");
+            await beginNew("script");
         await loadPage();
         if (stillSelected)
-            setStatus("Customization removed from storage.");
+            setStatus(typeof mutation.message === "string" && mutation.message
+                ? mutation.message
+                : "Customization removed. Matching open pages update automatically.");
     } catch (error) {
-        if (generation === selectionGeneration && selectedId === id)
+        if (generation === selectionGeneration && selectedId === id) {
+            if (await refreshAfterStaleMutation(error))
+                return;
             setStatus(error.message, true);
+        }
     }
 }
 
@@ -440,17 +1201,28 @@ async function saveEnablement() {
     const generation = selectionGeneration;
     const enabled = document.querySelector("#enabled-toggle").checked;
     try {
-        await sendRequest("setCustomizationEnabled", { id, enabled }, "customizationMutationResult");
+        const mutation = await sendRequest("setCustomizationEnabled", {
+            id,
+            activeRevision: selectedRevision,
+            installationIncarnation: selectedIncarnation,
+            mutationGeneration: selectedMutationGeneration,
+            enabled,
+        }, "customizationMutationResult");
         if (selectedId === id) {
             selectedEnabled = enabled;
+            selectedMutationGeneration = mutation.mutationGeneration;
             if (currentReview?.id === id)
                 hideReview();
         }
         if (generation === selectionGeneration && selectedId === id)
-            setStatus("Enablement saved. Execution integration is not available yet.");
+            setStatus(typeof mutation.message === "string" && mutation.message
+                ? mutation.message
+                : enabled ? "Enablement saved: enabled." : "Enablement saved: disabled; running instances were stopped.");
         await loadPage();
     } catch (error) {
         if (generation === selectionGeneration && selectedId === id) {
+            if (await refreshAfterStaleMutation(error))
+                return;
             document.querySelector("#enabled-toggle").checked = selectedEnabled;
             setStatus(error.message, true);
         }
@@ -469,33 +1241,582 @@ function exportSource() {
     URL.revokeObjectURL(link.href);
 }
 
-document.querySelector("#new-script").addEventListener("click", () => beginNew("script"));
-document.querySelector("#new-style").addEventListener("click", () => beginNew("style"));
+function listIgnoredBackupFields(unknownTopLevelFields, records) {
+    const labels = [];
+    const append = (prefix, key) => {
+        const safeKey = /^[A-Za-z0-9_-]{1,64}$/.test(key) ? key : "[nonstandard field]";
+        if (labels.length < 12)
+            labels.push(`${prefix}${safeKey}`);
+    };
+    for (const key of unknownTopLevelFields)
+        append("backup.", key);
+    const knownRecordFields = ["id", "kind", "name", "enabled", "order", "source", "values", "variables"];
+    let unknownCount = unknownTopLevelFields.length;
+    records.forEach((record, index) => {
+        if (!record || typeof record !== "object" || Array.isArray(record))
+            return;
+        const unknown = Object.keys(record).filter(key => !knownRecordFields.includes(key));
+        unknownCount += unknown.length;
+        unknown.forEach(key => append(`record ${index + 1}.`, key));
+    });
+    if (!unknownCount)
+        return "";
+    const remainder = unknownCount > labels.length ? `; ${unknownCount - labels.length} more omitted` : "";
+    return `Unrecognized backup fields will be ignored: ${labels.join(", ")}${remainder}.`;
+}
+
+async function importBackup(records, unknownTopLevelFields = [], intent) {
+    if (records.length > 50)
+        throw new Error("A backup import is limited to 50 customizations at a time.");
+    if (records.some(record => !record || typeof record !== "object" || Array.isArray(record)))
+        throw new Error("Every backup customization must be a record object.");
+    const explicitIds = new Set();
+    for (const record of records) {
+        if ((record.kind !== "script" && record.kind !== "style") || typeof record.source !== "string")
+            throw new Error("Backup records need a kind and source.");
+        validateSourceSize(record.source);
+        if (typeof record.id === "string" && record.id.length > 0) {
+            if (explicitIds.has(record.id))
+                throw new Error("Backup contains duplicate customization IDs; no items were staged.");
+            explicitIds.add(record.id);
+        }
+    }
+    const backupValuesByRecord = new Map();
+    const styleVariablesByRecord = new Map();
+    const backupValueKeyLimit = 1024;
+    const backupValueLimit = 1024 * 1024;
+    const backupValueCountLimit = 10_000;
+    const backupValueTotalLimit = 16 * 1024 * 1024;
+    const promotionPayloadLimit = 12 * 1024 * 1024;
+    let totalBackupValueBytes = 0;
+    const utf8 = new TextEncoder();
+    for (const record of records) {
+        if (!Object.prototype.hasOwnProperty.call(record, "values"))
+            continue;
+        if (record.kind !== "script" || !record.values || typeof record.values !== "object" || Array.isArray(record.values))
+            throw new Error("Stored values can only be restored from a userscript values object.");
+        const entries = Object.entries(record.values);
+        if (entries.length > backupValueCountLimit)
+            throw new Error("Backup stored-value count exceeds the supported per-script limit.");
+        let valueBytes = 0;
+        for (const [key, serialized] of entries) {
+            const keyBytes = utf8.encode(key).byteLength;
+            if (!key || keyBytes > backupValueKeyLimit || typeof serialized !== "string")
+                throw new Error("Backup contains an invalid or oversized stored value.");
+            const serializedBytes = utf8.encode(serialized).byteLength;
+            if (serializedBytes > backupValueLimit)
+                throw new Error("Backup contains an invalid or oversized stored value.");
+            try {
+                JSON.parse(serialized);
+            } catch {
+                throw new Error("Backup contains a stored value that is not valid serialized data.");
+            }
+            valueBytes += keyBytes + serializedBytes;
+            if (!Number.isSafeInteger(valueBytes) || valueBytes > backupValueTotalLimit)
+                throw new Error("Backup stored values exceed the per-script storage limit.");
+        }
+        totalBackupValueBytes += valueBytes;
+        if (!Number.isSafeInteger(totalBackupValueBytes) || totalBackupValueBytes > backupValueTotalLimit)
+            throw new Error("Backup stored values exceed the supported total import limit.");
+        const nestedPayloadBytes = utf8.encode(JSON.stringify({ restoreValues: record.values })).byteLength;
+        if (nestedPayloadBytes > promotionPayloadLimit)
+            throw new Error("A script's stored values would exceed the safe promotion message limit.");
+        backupValuesByRecord.set(record, record.values);
+    }
+    const importUtf8 = new TextEncoder();
+    for (const record of records) {
+        if (!Object.prototype.hasOwnProperty.call(record, "variables"))
+            continue;
+        if (record.kind !== "style" || typeof record.variables !== "string")
+            throw new Error("Style variable backups must be serialized objects attached to user styles.");
+        if (importUtf8.encode(record.variables).byteLength > 128 * 1024)
+            throw new Error("Style variable backup exceeds the supported size limit.");
+        let values;
+        try {
+            values = JSON.parse(record.variables);
+        } catch {
+            throw new Error("Style variable backup is not valid JSON.");
+        }
+        if (!values || typeof values !== "object" || Array.isArray(values))
+            throw new Error("Style variable backup must be a JSON object.");
+        await sendRequest("validateCustomizationStyleVariableImport", { source: record.source, values }, "customizationStyleVariablesValidated");
+        if (intent !== stageRequestGeneration)
+            return;
+        styleVariablesByRecord.set(record, values);
+    }
+    const backupContainsStoredValues = records.some(record => record && typeof record === "object"
+        && Object.prototype.hasOwnProperty.call(record, "values"));
+    const ignoredFieldsNotice = listIgnoredBackupFields(unknownTopLevelFields, records);
+    const staged = [];
+    let candidateRequest = null;
+    let promotedCount = 0;
+    let restoredValuesCount = 0;
+    let restoredStyleVariablesCount = 0;
+    try {
+        await discardCurrentReview();
+        if (intent !== stageRequestGeneration)
+            return;
+        candidateRequest = beginCandidateRequest();
+        for (const record of records) {
+            if (intent !== stageRequestGeneration)
+                break;
+            const review = await sendRequest("stageCustomizationImport", { record: { kind: record.kind, source: record.source, id: record.id, order: record.order, enabled: record.enabled } }, "customizationStaged");
+            staged.push({ record, review });
+            retainReviewForRetry(review);
+            if (intent !== stageRequestGeneration)
+                break;
+            if (!review.valid)
+                throw new Error(`${review.name || record.name || "A record"} cannot be imported: ${review.dependencyError || "metadata needs attention"}`);
+        }
+    } catch (error) {
+        await Promise.all(staged.map(({ review }) => cancelReviewWithRetry(review).catch(() => {})));
+        candidateRequest?.release();
+        throw error;
+    }
+    if (intent !== stageRequestGeneration) {
+        await Promise.all(staged.map(({ review }) => cancelReviewWithRetry(review).catch(() => {})));
+        candidateRequest.release();
+        return;
+    }
+    const lines = staged.map(({ review }) => `• ${review.name} (${review.kind})${review.addedGrants.length ? ` — grants: ${review.addedGrants.join(", ")}` : ""}${review.overwritesLocalEdits ? " — replaces local edits" : ""}`);
+    const valuesNotice = backupContainsStoredValues
+        ? "\n\nThis backup includes userscript stored values. You will be asked separately for each script whether to replace that script's complete current value set."
+        : "";
+    const styleVariablesNotice = styleVariablesByRecord.size
+        ? "\n\nStyle variable data was validated before staging. Each style's source and variable overrides commit together; required preprocessor output is compiled before that commit."
+        : "";
+    const duplicateMembersNotice = "\n\nRepeated raw member names in JSON objects are interpreted by JSON parsing with the last member value taking effect.";
+    const partialPromotionNotice = staged.length > 1
+        ? "\n\nPromotions happen one at a time. If a later item fails, earlier items remain installed."
+        : "";
+    const ignoredFieldsText = ignoredFieldsNotice ? `\n\n${ignoredFieldsNotice}` : "";
+    if (!window.confirm(`Import ${staged.length} customizations?\n${lines.join("\n")}${valuesNotice}${styleVariablesNotice}${duplicateMembersNotice}${ignoredFieldsText}${partialPromotionNotice}`)) {
+        await Promise.all(staged.map(({ review }) => cancelReviewWithRetry(review).catch(() => {})));
+        if (intent === stageRequestGeneration)
+            setStatus("Backup import cancelled.");
+        candidateRequest.release();
+        return;
+    }
+    for (let index = 0; index < staged.length; ++index) {
+        const { record, review } = staged[index];
+        if (intent !== stageRequestGeneration) {
+            await Promise.all(staged.slice(index).map(({ review: pendingReview }) => cancelReviewWithRetry(pendingReview).catch(() => {})));
+            candidateRequest.release();
+            return;
+        }
+        try {
+            const promotion = { reviewKey: review.reviewKey, acknowledgeAddedGrants: review.addedGrants, overwriteLocalEdits: review.overwritesLocalEdits };
+            const storedValues = backupValuesByRecord.get(record);
+            if (storedValues && window.confirm(`Restore stored values for ${review.name || record.name || "this userscript"}? This atomically replaces every current stored value for this script. Choose Cancel to keep its current values.`))
+                promotion.restoreValues = storedValues;
+            const styleVariableValues = styleVariablesByRecord.get(record);
+            const restoreStyleVariables = styleVariableValues && record.kind === "style";
+            if (restoreStyleVariables)
+                promotion.restoreStyleVariables = styleVariableValues;
+            if (intent !== stageRequestGeneration) {
+                await Promise.all(staged.slice(index).map(({ review: pendingReview }) => cancelReviewWithRetry(pendingReview).catch(() => {})));
+                candidateRequest.release();
+                return;
+            }
+            await sendRequest("promoteCustomization", promotion, "customizationMutationResult");
+            ++promotedCount;
+            if (Object.prototype.hasOwnProperty.call(promotion, "restoreValues"))
+                ++restoredValuesCount;
+            retryableReviewCancellations.delete(review.reviewKey);
+            if (restoreStyleVariables)
+                ++restoredStyleVariablesCount;
+        } catch (error) {
+            await Promise.all(staged.slice(index).map(({ review: pendingReview }) => cancelReviewWithRetry(pendingReview).catch(() => {})));
+            candidateRequest.release();
+            throw new Error(`Import stopped after ${promotedCount} confirmed promotion${promotedCount === 1 ? "" : "s"}. Earlier completed items remain installed; the current item may have been saved if its reply was interrupted. ${error.message}`);
+        }
+    }
+    candidateRequest.release();
+    if (intent !== stageRequestGeneration)
+        return;
+    pageOffset = 0;
+    await loadPage();
+    setStatus(`Imported ${staged.length} customizations.${backupContainsStoredValues ? ` Stored values were restored for ${restoredValuesCount} script${restoredValuesCount === 1 ? "" : "s"}; other scripts kept their existing values.` : ""}${styleVariablesByRecord.size ? ` Style variable overrides were saved with the source for ${restoredStyleVariablesCount} style${restoredStyleVariablesCount === 1 ? "" : "s"}.` : ""}`);
+}
+
+async function exportBackup() {
+    try {
+        const includeValues = window.confirm("Include userscript stored values (GM_setValue data) in the backup?");
+        const result = await sendRequest("exportCustomizationBackup", { includeValues }, "customizationBackupExported");
+        const blob = new Blob([JSON.stringify(result.backup)], { type: "application/json" });
+        if (blob.size > MAX_IMPORT_FILE_BYTES)
+            throw new Error("The backup would exceed the 13 MiB import limit, so no file was downloaded.");
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = "ladybird-customizations.json";
+        link.click();
+        URL.revokeObjectURL(link.href);
+        setStatus(`Exported ${result.backup.customizations.length} customizations.`);
+    } catch (error) {
+        setStatus(error.message, true);
+    }
+}
+
+async function installFromUrl(url) {
+    const requestGeneration = ++stageRequestGeneration;
+    const selection = selectionGeneration;
+    let candidateRequest = null;
+    let stagedReview = null;
+    try {
+        await discardCurrentReview();
+        if (requestGeneration !== stageRequestGeneration || selection !== selectionGeneration)
+            return;
+        setStatus(`Downloading ${url} for review…`);
+        candidateRequest = beginCandidateRequest();
+        const result = stagedReview = await sendRequest("installCustomizationFromUrl", { url }, "customizationStaged");
+        if (requestGeneration !== stageRequestGeneration || selection !== selectionGeneration) {
+            await cancelReviewWithRetry(result).catch(() => {});
+            stagedReview = null;
+            return;
+        }
+        const beginReview = beginNew(result.kind, requestGeneration, candidateRequest.token);
+        // beginNew intentionally advances the selection generation while clearing the prior editor state.
+        // From this point on, correlate the candidate against the new selection, not the one captured before
+        // the install request began.
+        const reviewSelection = selectionGeneration;
+        const began = await beginReview;
+        if (!began || requestGeneration !== stageRequestGeneration || reviewSelection !== selectionGeneration) {
+            await cancelReviewWithRetry(result).catch(() => {});
+            stagedReview = null;
+            return;
+        }
+        if (typeof result.source === "string")
+            editor.value = result.source;
+        document.querySelector("#editor-context").textContent = `Reviewing ${result.name} downloaded from ${url}. Nothing runs until you save.`;
+        renderReview(result);
+        stagedReview = null;
+        setStatus(result.valid ? "Review the requested grants and dependencies, then save to install." : (result.dependencyError || "This customization cannot be installed."), !result.valid);
+    } catch (error) {
+        if (stagedReview?.reviewKey) {
+            await cancelReviewWithRetry(stagedReview).catch(() => {});
+            stagedReview = null;
+        }
+        if (requestGeneration === stageRequestGeneration)
+            setStatus(error.message, true);
+    } finally {
+        candidateRequest?.release();
+    }
+}
+
+async function checkUpdate() {
+    if (!selectedId)
+        return;
+    const intent = ++stageRequestGeneration;
+    const selection = selectionGeneration;
+    const source = sourceGeneration;
+    const id = selectedId;
+    const isCurrentRequest = () => intent === stageRequestGeneration
+        && selection === selectionGeneration
+        && source === sourceGeneration
+        && selectedId === id;
+    let candidateRequest = null;
+    let stagedReview = null;
+    setStatus("Checking for updates…");
+    try {
+        await discardCurrentReview();
+        if (!isCurrentRequest())
+            return;
+        candidateRequest = beginCandidateRequest();
+        const result = await sendRequest("checkCustomizationUpdate", { id }, "customizationUpdateChecked");
+        stagedReview = result.staged || null;
+        if (!isCurrentRequest()) {
+            if (result.staged?.reviewKey)
+                await cancelReviewWithRetry(result.staged).catch(() => {});
+            stagedReview = null;
+            return;
+        }
+        if (!result.hasUpdate) {
+            setStatus(`No update: installed ${result.installedVersion || "?"}, available ${result.remoteVersion}.`);
+            return;
+        }
+        renderReview(result.staged);
+        stagedReview = null;
+        if (!result.staged.valid || result.staged.dependencyError) {
+            setStatus(result.staged.dependencyError || "The updated script dependencies are not ready; the current version remains active.", true);
+            return;
+        }
+        setStatus(`Update ${result.installedVersion} → ${result.remoteVersion} staged. Review and save to apply; the current version keeps running until then.`);
+    } catch (error) {
+        if (stagedReview?.reviewKey)
+            await cancelReviewWithRetry(stagedReview).catch(() => {});
+        if (isCurrentRequest())
+            setStatus(error.message, true);
+    } finally {
+        candidateRequest?.release();
+    }
+}
+
+async function loadVariables(id) {
+    const panel = document.querySelector("#variables-panel");
+    const form = document.querySelector("#variables-form");
+    try {
+        const result = await sendRequest("getCustomizationStyleVariables", { id }, "customizationStyleVariables");
+        if (selectedId !== id)
+            return;
+        form.replaceChildren();
+        for (const variable of result.variables) {
+            const row = document.createElement("label");
+            row.className = "variable-row";
+            const label = document.createElement("span");
+            label.textContent = variable.label || variable.name;
+            let input;
+            let optionWarning = null;
+            if (variable.type === "select" || variable.type === "image") {
+                input = document.createElement("select");
+                const options = Array.isArray(variable.options) ? variable.options : [];
+                for (const option of options) {
+                    const element = document.createElement("option");
+                    element.value = option.name;
+                    element.textContent = option.label || option.name;
+                    input.append(element);
+                }
+                const currentChoiceExists = options.some(option => option.name === variable.value);
+                const defaultOption = options.find(option => option.name === variable.defaultValue);
+                const hasStaleChoice = !currentChoiceExists;
+                input.value = hasStaleChoice && defaultOption ? defaultOption.name : variable.value;
+                if (hasStaleChoice)
+                    optionWarning = defaultOption
+                        ? "Saved choice is no longer available. Showing the current default; save variable values to replace it."
+                        : "Saved choice is no longer available, and this variable has no available default option.";
+            } else if (variable.type === "checkbox") {
+                input = document.createElement("input");
+                input.type = "checkbox";
+                input.checked = variable.value === "1";
+            } else {
+                input = document.createElement("input");
+                input.type = variable.type === "color" ? "color" : (variable.type === "number" || variable.type === "range") ? variable.type : "text";
+                if (variable.min !== undefined)
+                    input.min = variable.min;
+                if (variable.max !== undefined)
+                    input.max = variable.max;
+                if (variable.step !== undefined)
+                    input.step = variable.step;
+                input.value = variable.value;
+            }
+            input.dataset.variableName = variable.name;
+            input.dataset.variableType = variable.type;
+            row.append(label, input);
+            if (optionWarning) {
+                const warning = document.createElement("span");
+                warning.className = "variable-warning";
+                warning.setAttribute("role", "status");
+                warning.textContent = optionWarning;
+                row.append(warning);
+            }
+            if (variable.unit) {
+                const unit = document.createElement("span");
+                unit.textContent = variable.unit;
+                row.append(unit);
+            }
+            form.append(row);
+        }
+        for (const issue of result.styleIssues || [])
+            appendTextItem(form, `Not applied: ${issue}`);
+        panel.hidden = result.variables.length === 0 && (result.styleIssues || []).length === 0;
+    } catch (error) {
+        panel.hidden = true;
+        setStatus(error.message, true);
+    }
+}
+
+async function saveVariables() {
+    if (!selectedId)
+        return;
+    const values = {};
+    for (const input of document.querySelectorAll("#variables-form [data-variable-name]")) {
+        const type = input.dataset.variableType;
+        values[input.dataset.variableName] = type === "checkbox" ? (input.checked ? "1" : "0") : String(input.value);
+    }
+    try {
+        const result = await sendRequest("setCustomizationStyleVariables", {
+            id: selectedId,
+            installationIncarnation: selectedIncarnation,
+            expectedRevision: selectedRevision,
+            expectedMutationGeneration: selectedMutationGeneration,
+            values,
+        }, "customizationMutationResult");
+        setStatus(typeof result.message === "string" && result.message
+            ? result.message
+            : "Variable values saved. Approved metadata variables apply to matching open pages automatically. Unresolved or page-defined var() values and blocked resource values are not applied.");
+    } catch (error) {
+        setStatus(error.message, true);
+    }
+}
+
+async function loadMenuCommands() {
+    const menuList = document.querySelector("#menu-list");
+    try {
+        const result = await sendRequest("listCustomizationMenuCommands", {}, "customizationMenuCommands");
+        menuList.replaceChildren();
+        if (result.commands.length === 0) {
+            appendTextItem(menuList, "No running script has registered a menu command.");
+            return;
+        }
+        for (const command of result.commands) {
+            const row = document.createElement("li");
+            row.className = "list-row menu-row";
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "menu-command";
+            button.dataset.commandId = command.commandId;
+            button.textContent = command.name;
+            button.addEventListener("click", async () => {
+                try {
+                    await sendRequest("invokeCustomizationMenuCommand", { token: command.token, commandId: command.commandId }, "customizationMutationResult");
+                    setStatus(`Ran “${command.name}” in ${command.pageTitle || command.pageUrl}.`);
+                } catch (error) {
+                    setStatus(error.message, true);
+                    loadMenuCommands();
+                }
+            });
+            const context = document.createElement("span");
+            context.className = "execution-status";
+            context.textContent = `${command.scriptName} · ${command.pageTitle || command.pageUrl}`;
+            row.append(button, context);
+            menuList.append(row);
+        }
+    } catch (error) {
+        setStatus(error.message, true);
+    }
+}
+
+function selectTab(filter) {
+    currentFilter = filter;
+    for (const tab of document.querySelectorAll(".tabs [role=tab]"))
+        tab.setAttribute("aria-selected", tab.dataset.filter === filter ? "true" : "false");
+    const showMenu = filter === "menu";
+    document.querySelector("#menu-panel").hidden = !showMenu;
+    list.hidden = showMenu;
+    document.querySelector("#customization-search").hidden = showMenu;
+    pageOffset = 0;
+    if (showMenu)
+        loadMenuCommands();
+    else
+        loadPage();
+}
+
+for (const tab of document.querySelectorAll(".tabs [role=tab]"))
+    tab.addEventListener("click", () => selectTab(tab.dataset.filter));
+document.querySelector("#refresh-menu").addEventListener("click", loadMenuCommands);
+document.querySelector("#customization-search").addEventListener("input", event => {
+    const value = event.target.value;
+    // JS strings are UTF-16; the native API applies the authoritative UTF-8 byte cap.
+    // Do not let a stale in-flight page repaint while the debounce is pending.
+    ++pageGeneration;
+    if (searchTimer !== null)
+        clearTimeout(searchTimer);
+    pageOffset = 0;
+    searchQuery = value;
+    if (new TextEncoder().encode(value).byteLength > 128) {
+        setStatus("Search text is limited to 128 UTF-8 bytes.", true);
+        list.replaceChildren();
+        appendTextItem(list, "Shorten the search to continue.");
+        return;
+    }
+    searchTimer = setTimeout(() => {
+        searchTimer = null;
+        loadPage();
+    }, 180);
+});
+document.querySelector("#install-url-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const url = document.querySelector("#install-url").value.trim();
+    if (url)
+        installFromUrl(url);
+});
+document.querySelector("#export-backup").addEventListener("click", exportBackup);
+document.querySelector("#refresh-runtime-status").addEventListener("click", () => { void refreshRuntimeStatus(true); });
+document.querySelector("#check-update").addEventListener("click", checkUpdate);
+document.querySelector("#save-variables").addEventListener("click", saveVariables);
+document.querySelector("#load-stored-value-keys").addEventListener("click", loadStoredValueKeys);
+document.querySelector("#confirm-delete-stored-value").addEventListener("click", confirmStoredValueDeletion);
+document.querySelector("#cancel-delete-stored-value").addEventListener("click", () => {
+    pendingStoredValueDelete = null;
+    document.querySelector("#stored-value-delete-confirm").hidden = true;
+    document.querySelector("#stored-value-delete-label").textContent = "";
+});
+document.querySelector("#previous-value-page").addEventListener("click", () => {
+    storedValuesOffset = Math.max(0, storedValuesOffset - 10);
+    loadStoredValueKeys();
+});
+document.querySelector("#next-value-page").addEventListener("click", () => {
+    if (!storedValuesHasMore)
+        return;
+    storedValuesOffset += 10;
+    loadStoredValueKeys();
+});
+document.querySelector("#new-script").addEventListener("click", () => { void beginNew("script").catch(() => {}); });
+document.querySelector("#new-style").addEventListener("click", () => { void beginNew("style").catch(() => {}); });
 editor.addEventListener("input", () => {
+    ++stageRequestGeneration;
+    const intent = stageRequestGeneration;
     ++sourceGeneration;
+    const selection = selectionGeneration;
+    const source = editor.value;
+    const generation = sourceGeneration;
     hidePreview();
     if (currentReview) {
-        discardCurrentReview();
+        discardCurrentReview().catch(error => {
+            if (intent === stageRequestGeneration && selection === selectionGeneration && generation === sourceGeneration && source === editor.value)
+                setStatus(`Previous review cleanup failed and will be retried before another candidate is staged: ${error.message}`, true);
+        });
         setStatus("Draft changed. The previous review was discarded; review the new source before saving.");
     }
 });
 document.querySelector("#preview-source").addEventListener("click", checkMetadata);
+document.querySelector("#run-match-preview").addEventListener("click", runMatchPreview);
+document.querySelector("#match-preview-previous-section-page").addEventListener("click", () => {
+    if (matchPreviewSectionOffset === 0)
+        return;
+    matchPreviewSectionOffset = Math.max(0, matchPreviewSectionOffset - 50);
+    void runMatchPreview();
+});
+document.querySelector("#match-preview-next-section-page").addEventListener("click", () => {
+    matchPreviewSectionOffset += 50;
+    void runMatchPreview();
+});
+for (const input of [document.querySelector("#match-preview-url"), document.querySelector("#match-preview-frame")]) {
+    input.addEventListener("input", () => {
+        ++matchPreviewGeneration;
+        const output = document.querySelector("#match-preview-result");
+        output.textContent = "";
+        output.dataset.error = "false";
+    });
+    input.addEventListener("change", () => {
+        ++matchPreviewGeneration;
+        const output = document.querySelector("#match-preview-result");
+        output.textContent = "";
+        output.dataset.error = "false";
+    });
+}
 document.querySelector("#stage-source").addEventListener("click", stageCurrentSource);
 document.querySelector("#cancel-review").addEventListener("click", async () => {
-    const reviewKey = currentReview?.reviewKey;
-    hideReview();
-    if (!reviewKey)
-        return;
+    const intent = ++stageRequestGeneration;
+    const selection = selectionGeneration;
+    const generation = sourceGeneration;
     try {
-        await sendRequest("cancelCustomizationReview", { reviewKey }, "customizationMutationResult");
+        await discardCurrentReview();
     } catch (error) {
-        setStatus(error.message, true);
+        if (intent === stageRequestGeneration && selection === selectionGeneration && generation === sourceGeneration)
+            setStatus(`Review cleanup failed and can be retried: ${error.message}`, true);
     }
 });
 document.querySelector("#confirm-save").addEventListener("click", confirmSave);
 document.querySelector("#rollback-source").addEventListener("click", rollbackSelected);
+document.querySelector("#recompile-less").addEventListener("click", recompileSelectedStyle);
 document.querySelector("#remove-source").addEventListener("click", removeSelected);
 document.querySelector("#enabled-toggle").addEventListener("change", saveEnablement);
+document.querySelector("#add-site-override").addEventListener("click", event => {
+    const input = document.querySelector("#site-override-url");
+    if (!input.reportValidity())
+        return;
+    void changeSiteDisabledHost(input.value.trim(), true, event.currentTarget);
+});
 document.querySelector("#export-source").addEventListener("click", exportSource);
 document.querySelector("#previous-page").addEventListener("click", () => {
     pageOffset = Math.max(0, pageOffset - PAGE_SIZE);
@@ -513,11 +1834,18 @@ document.querySelector("#source-file").addEventListener("change", async event =>
     event.target.value = "";
     if (!file)
         return;
+    const intent = ++stageRequestGeneration;
     try {
-        await readSelectedFile(file);
+        await readSelectedFile(file, intent);
     } catch (error) {
-        setStatus(error.message, true);
+        if (intent === stageRequestGeneration)
+            setStatus(error.message, true);
     }
 });
 
-document.addEventListener("WebUILoaded", () => loadPage(), { once: true });
+document.addEventListener("WebUILoaded", () => {
+    loadPage();
+    const install = new URLSearchParams(location.search).get("install");
+    if (install)
+        installFromUrl(install);
+}, { once: true });

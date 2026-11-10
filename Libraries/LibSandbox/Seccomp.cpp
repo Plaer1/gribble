@@ -2023,8 +2023,11 @@ ErrorOr<void> SeccompPolicy::install()
     };
 
 #ifdef __NR_seccomp
-    if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program) < 0)
+    auto result = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program);
+    if (result < 0)
         return Error::from_syscall("seccomp(SECCOMP_SET_MODE_FILTER)"sv, errno);
+    if (result > 0)
+        return Error::from_string_literal("seccomp(SECCOMP_SET_MODE_FILTER): thread synchronization failed");
 #else
     if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) < 0)
         return Error::from_syscall("prctl(PR_SET_SECCOMP)"sv, errno);

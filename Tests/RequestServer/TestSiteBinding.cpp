@@ -8,6 +8,7 @@
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibCore/Timer.h>
+#include <AK/HashMap.h>
 #include <LibHTTP/Cache/DiskCache.h>
 #include <LibHTTP/NetworkIsolationKey.h>
 #include <LibIPC/Transport.h>
@@ -99,12 +100,17 @@ struct TestServer {
         return response.data().has_value();
     }
 
-    void start_request(u64 request_id, StringView url, HTTP::NetworkIsolationKey const& network_isolation_key)
+    void start_request(u64 request_id, StringView url, HTTP::NetworkIsolationKey const& network_isolation_key, bool observe_cname = false)
     {
         auto message = make<Messages::RequestServer::StartRequest>(
             request_id, ByteString { "GET" }, URL::Parser::basic_parse(url).release_value(), Vector<HTTP::Header> {}, ByteBuffer {},
-            HTTP::CacheMode::NoStore, network_isolation_key, HTTP::Cookie::IncludeCredentials::No, false, Optional<u32> {}, false, 0, 0);
+            HTTP::CacheMode::NoStore, network_isolation_key, HTTP::Cookie::IncludeCredentials::No, false, Optional<u32> {}, false, observe_cname, observe_cname, 0, 0);
         VERIFY(!MUST(static_cast<RequestServerEndpoint::Stub&>(*connection).handle(move(message))));
+    }
+
+    Optional<Requests::CnameObservationOutcome> take_cname_observation(u64 request_id)
+    {
+        return m_cname_observations.take(request_id);
     }
 
     // Runs the event loop until RequestServer reports the request as finished, and returns its network error.
@@ -118,6 +124,11 @@ struct TestServer {
         event_loop.spin_until([&] {
             (void)remote_transport->read_as_many_messages_as_possible_without_blocking([&](auto&& raw_message) {
                 auto message = MUST(RequestClientEndpoint::decode_message(raw_message.bytes.bytes(), raw_message.attachments));
+                if (message->message_id() == Messages::RequestClient::CnameObservation::static_message_id()) {
+                    auto& observation = static_cast<Messages::RequestClient::CnameObservation&>(*message);
+                    m_cname_observations.set(observation.request_id(), observation.outcome());
+                    return;
+                }
                 if (message->message_id() != Messages::RequestClient::RequestFinished::static_message_id())
                     return;
                 auto& finished = static_cast<Messages::RequestClient::RequestFinished&>(*message);
@@ -137,6 +148,7 @@ struct TestServer {
     RefPtr<RequestServer::ControlConnectionFromClient> control_connection;
     OwnPtr<IPC::Transport> remote_transport;
     RefPtr<RequestServer::ConnectionFromClient> connection;
+    HashMap<u64, Requests::CnameObservationOutcome> m_cname_observations;
 };
 
 }
@@ -169,8 +181,9 @@ TEST_CASE(bound_client_requests_only_for_its_sites)
     EXPECT(server.wait_for_request_finished(1) == Requests::NetworkError::UnableToConnect);
 
     // A subresource request for a site the client is not bound to is refused.
-    server.start_request(2, "http://localhost:2/"sv, key("https://b.example"sv, "https://c.example"sv));
+    server.start_request(2, "http://localhost:2/"sv, key("https://b.example"sv, "https://c.example"sv), true);
     EXPECT(server.wait_for_request_finished(2) == Requests::NetworkError::Unknown);
+    EXPECT(server.take_cname_observation(2) == Optional<Requests::CnameObservationOutcome> { Requests::CnameObservationOutcome::Failed });
 
     // A cross-site navigation request may be made for the site of its URL, as the process of the navigating document
     // makes it.

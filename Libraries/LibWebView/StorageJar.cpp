@@ -5,8 +5,14 @@
  */
 
 #include <AK/Array.h>
+#include <AK/BitCast.h>
+#include <AK/Checked.h>
+#include <AK/Hex.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/QuickSort.h>
 #include <AK/StdLibExtras.h>
+#include <AK/Utf8View.h>
+#include <LibCrypto/Hash/SHA2.h>
 #include <LibDatabase/Database.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/StorageJar.h>
@@ -15,6 +21,345 @@ using Web::StorageAPI::quota_for;
 using Web::StorageAPI::storage_quota_size;
 
 namespace WebView {
+
+namespace {
+
+static constexpr Array<u8, 4> SESSION_STORAGE_SNAPSHOT_MAGIC { 'L', 'B', 'S', 'S' };
+static constexpr size_t SESSION_STORAGE_SNAPSHOT_HEADER_SIZE = 12;
+static constexpr size_t MAX_STORAGE_KEY_BYTES = 16 * 1024;
+
+static ErrorOr<size_t> checked_add_size(size_t left, size_t right)
+{
+    auto sum = Checked<size_t> { left };
+    sum.add(right);
+    if (sum.has_overflow())
+        return Error::from_string_literal("Session storage snapshot size overflow");
+    return sum.value();
+}
+
+static ErrorOr<size_t> checked_mul_size(size_t left, size_t right)
+{
+    auto product = Checked<size_t> { left };
+    product.mul(right);
+    if (product.has_overflow())
+        return Error::from_string_literal("Session storage snapshot size overflow");
+    return product.value();
+}
+
+static u16 read_u16_le(ReadonlyBytes bytes, size_t offset)
+{
+    return static_cast<u16>(bytes[offset]) | static_cast<u16>(static_cast<u16>(bytes[offset + 1]) << 8);
+}
+
+static u32 read_u32_le(ReadonlyBytes bytes, size_t offset)
+{
+    return static_cast<u32>(bytes[offset])
+        | (static_cast<u32>(bytes[offset + 1]) << 8)
+        | (static_cast<u32>(bytes[offset + 2]) << 16)
+        | (static_cast<u32>(bytes[offset + 3]) << 24);
+}
+
+static u64 read_u64_le(ReadonlyBytes bytes, size_t offset)
+{
+    u64 value = 0;
+    for (size_t i = 0; i < sizeof(value); ++i)
+        value |= static_cast<u64>(bytes[offset + i]) << (i * 8);
+    return value;
+}
+
+static void write_u16_le(Bytes bytes, size_t& offset, u16 value)
+{
+    bytes[offset++] = static_cast<u8>(value);
+    bytes[offset++] = static_cast<u8>(value >> 8);
+}
+
+static void write_u32_le(Bytes bytes, size_t& offset, u32 value)
+{
+    for (size_t i = 0; i < sizeof(value); ++i)
+        bytes[offset++] = static_cast<u8>(value >> (i * 8));
+}
+
+static void write_u64_le(Bytes bytes, size_t& offset, u64 value)
+{
+    for (size_t i = 0; i < sizeof(value); ++i)
+        bytes[offset++] = static_cast<u8>(value >> (i * 8));
+}
+
+static ErrorOr<UnixDateTime> session_storage_time_from_components(i64 seconds, u32 nanoseconds)
+{
+    if (nanoseconds >= 1'000'000'000)
+        return Error::from_string_literal("Session storage timestamp nanoseconds are not canonical");
+
+    timespec time {};
+    if (!AK::is_within_range<decltype(time.tv_sec)>(seconds))
+        return Error::from_string_literal("Session storage timestamp seconds are not representable");
+    time.tv_sec = static_cast<decltype(time.tv_sec)>(seconds);
+    time.tv_nsec = static_cast<decltype(time.tv_nsec)>(nanoseconds);
+    auto decoded = UnixDateTime::from_unix_timespec(time);
+    auto round_trip = decoded.offset_to_epoch().to_timespec();
+    if (round_trip.tv_sec != time.tv_sec || round_trip.tv_nsec != time.tv_nsec)
+        return Error::from_string_literal("Session storage timestamp is not exactly representable");
+    return decoded;
+}
+
+static ErrorOr<void> write_session_storage_time(Bytes output, size_t& offset, UnixDateTime value)
+{
+    auto time = value.offset_to_epoch().to_timespec();
+    if (!AK::is_within_range<i64>(time.tv_sec) || time.tv_nsec < 0 || time.tv_nsec >= 1'000'000'000
+        || !AK::is_within_range<u32>(time.tv_nsec))
+        return Error::from_string_literal("Session storage timestamp is not representable");
+    auto seconds = static_cast<i64>(time.tv_sec);
+    auto nanoseconds = static_cast<u32>(time.tv_nsec);
+    auto round_trip = session_storage_time_from_components(seconds, nanoseconds);
+    if (round_trip.is_error() || round_trip.value() != value)
+        return Error::from_string_literal("Session storage timestamp is not exactly representable");
+    write_u64_le(output, offset, bit_cast<u64>(seconds));
+    write_u32_le(output, offset, nanoseconds);
+    return {};
+}
+
+static size_t utf16_code_unit_count(Utf16String const& string)
+{
+    return string.utf16_view().length_in_code_units();
+}
+
+static u16 utf16_code_unit_at(Utf16String const& string, size_t index)
+{
+    auto view = string.utf16_view();
+    if (view.has_ascii_storage())
+        return static_cast<u8>(view.ascii_span()[index]);
+    return view.utf16_span()[index];
+}
+
+static void write_utf16_le(Bytes bytes, size_t& offset, Utf16String const& string)
+{
+    for (size_t i = 0; i < utf16_code_unit_count(string); ++i)
+        write_u16_le(bytes, offset, utf16_code_unit_at(string, i));
+}
+
+static ErrorOr<u64> utf16_quota_size(ReadonlyBytes little_endian_code_units)
+{
+    if (little_endian_code_units.size() % 2 != 0)
+        return Error::from_string_literal("Malformed UTF-16 session storage field");
+
+    u64 size = 0;
+    auto code_unit_count = little_endian_code_units.size() / 2;
+    for (size_t i = 0; i < code_unit_count; ++i) {
+        auto code_unit = read_u16_le(little_endian_code_units, i * 2);
+        u64 increment = 0;
+        if (code_unit < 0x80)
+            increment = 1;
+        else if (code_unit < 0x800)
+            increment = 2;
+        else if (code_unit >= 0xd800 && code_unit <= 0xdbff && i + 1 < code_unit_count) {
+            auto next = read_u16_le(little_endian_code_units, (i + 1) * 2);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                increment = 4;
+                ++i;
+            } else {
+                increment = 3;
+            }
+        } else {
+            increment = 3;
+        }
+        if (size > NumericLimits<u64>::max() - increment)
+            return Error::from_string_literal("Session storage quota size overflow");
+        size += increment;
+    }
+    return size;
+}
+
+static int compare_u16_le_sequences(ReadonlyBytes left, ReadonlyBytes right)
+{
+    auto left_count = left.size() / 2;
+    auto right_count = right.size() / 2;
+    auto common_count = min(left_count, right_count);
+    for (size_t i = 0; i < common_count; ++i) {
+        auto left_unit = read_u16_le(left, i * 2);
+        auto right_unit = read_u16_le(right, i * 2);
+        if (left_unit != right_unit)
+            return left_unit < right_unit ? -1 : 1;
+    }
+    if (left_count == right_count)
+        return 0;
+    return left_count < right_count ? -1 : 1;
+}
+
+class SnapshotReader {
+public:
+    explicit SnapshotReader(ReadonlyBytes bytes)
+        : m_bytes(bytes)
+    {
+    }
+
+    size_t offset() const { return m_offset; }
+    bool is_at_end() const { return m_offset == m_bytes.size(); }
+
+    ErrorOr<u32> read_u32()
+    {
+        TRY(read_bytes(4));
+        return read_u32_le(m_bytes, m_offset - 4);
+    }
+
+    ErrorOr<i64> read_i64()
+    {
+        TRY(read_bytes(8));
+        return bit_cast<i64>(read_u64_le(m_bytes, m_offset - 8));
+    }
+
+    ErrorOr<ReadonlyBytes> read_bytes(size_t count)
+    {
+        if (count > m_bytes.size() - m_offset)
+            return Error::from_string_literal("Truncated session storage snapshot");
+        auto result = m_bytes.slice(m_offset, count);
+        m_offset += count;
+        return result;
+    }
+
+private:
+    ReadonlyBytes m_bytes;
+    size_t m_offset { 0 };
+};
+
+struct DecodedShelf {
+    String storage_key;
+    struct Item {
+        StorageItem storage_item;
+        UnixDateTime last_access_time;
+    };
+    Vector<Item> items;
+};
+
+static ErrorOr<u64> validate_session_storage_payload(ReadonlyBytes payload)
+{
+    if (payload.size() < SESSION_STORAGE_SNAPSHOT_HEADER_SIZE || payload.size() > SessionStorageSnapshot::maximum_serialized_bytes)
+        return Error::from_string_literal("Session storage snapshot is outside the supported size range");
+
+    SnapshotReader reader { payload };
+    auto magic = TRY(reader.read_bytes(SESSION_STORAGE_SNAPSHOT_MAGIC.size()));
+    if (__builtin_memcmp(magic.data(), SESSION_STORAGE_SNAPSHOT_MAGIC.data(), SESSION_STORAGE_SNAPSHOT_MAGIC.size()) != 0)
+        return Error::from_string_literal("Invalid session storage snapshot magic");
+    auto version = TRY(reader.read_bytes(2));
+    if (read_u16_le(version, 0) != SessionStorageSnapshot::version)
+        return Error::from_string_literal("Unsupported session storage snapshot version");
+    auto flags = TRY(reader.read_bytes(2));
+    if (read_u16_le(flags, 0) != 0)
+        return Error::from_string_literal("Unsupported session storage snapshot flags");
+
+    auto shelf_count = TRY(reader.read_u32());
+    if (shelf_count > SessionStorageSnapshot::maximum_shelves)
+        return Error::from_string_literal("Too many session storage shelves");
+
+    Optional<ReadonlyBytes> previous_storage_key;
+    size_t total_items = 0;
+    auto per_storage_key_quota = Web::StorageAPI::quota_for(StorageEndpointType::SessionStorage);
+    VERIFY(per_storage_key_quota.has_value());
+
+    for (u32 shelf_index = 0; shelf_index < shelf_count; ++shelf_index) {
+        auto storage_key_length = TRY(reader.read_u32());
+        if (storage_key_length == 0 || storage_key_length > MAX_STORAGE_KEY_BYTES)
+            return Error::from_string_literal("Invalid session storage key length");
+        auto storage_key = TRY(reader.read_bytes(storage_key_length));
+        auto storage_key_view = StringView { reinterpret_cast<char const*>(storage_key.data()), storage_key.size() };
+        if (!Utf8View { storage_key_view }.validate(AllowLonelySurrogates::No))
+            return Error::from_string_literal("Session storage key is not valid UTF-8");
+        if (previous_storage_key.has_value()) {
+            auto previous_view = StringView { reinterpret_cast<char const*>(previous_storage_key->data()), previous_storage_key->size() };
+            if (previous_view.compare(storage_key_view) >= 0)
+                return Error::from_string_literal("Session storage shelves are duplicated or not canonical");
+        }
+        previous_storage_key = storage_key;
+
+        auto item_count = TRY(reader.read_u32());
+        if (item_count == 0)
+            return Error::from_string_literal("Empty session storage shelves are not canonical");
+        if (item_count > SessionStorageSnapshot::maximum_items - total_items)
+            return Error::from_string_literal("Too many session storage items");
+        total_items += item_count;
+
+        u64 shelf_quota_usage = 0;
+        Optional<ReadonlyBytes> previous_item_key;
+        for (u32 item_index = 0; item_index < item_count; ++item_index) {
+            auto key_code_units = TRY(reader.read_u32());
+            auto key_byte_count = TRY(checked_mul_size(key_code_units, sizeof(u16)));
+            auto key = TRY(reader.read_bytes(key_byte_count));
+            if (previous_item_key.has_value() && compare_u16_le_sequences(*previous_item_key, key) >= 0)
+                return Error::from_string_literal("Session storage items are duplicated or not canonical");
+            previous_item_key = key;
+
+            auto value_code_units = TRY(reader.read_u32());
+            auto value_byte_count = TRY(checked_mul_size(value_code_units, sizeof(u16)));
+            auto value = TRY(reader.read_bytes(value_byte_count));
+            auto timestamp_seconds = TRY(reader.read_i64());
+            auto timestamp_nanoseconds = TRY(reader.read_u32());
+            (void)TRY(session_storage_time_from_components(timestamp_seconds, timestamp_nanoseconds));
+
+            auto key_quota = TRY(utf16_quota_size(key));
+            auto value_quota = TRY(utf16_quota_size(value));
+            if (key_quota > *per_storage_key_quota || value_quota > *per_storage_key_quota - key_quota)
+                return Error::from_string_literal("Session storage shelf exceeds its quota");
+            auto item_quota = key_quota + value_quota;
+            if (shelf_quota_usage > *per_storage_key_quota - item_quota)
+                return Error::from_string_literal("Session storage shelf exceeds its quota");
+            shelf_quota_usage += item_quota;
+        }
+    }
+
+    if (!reader.is_at_end())
+        return Error::from_string_literal("Trailing bytes in session storage snapshot");
+    return total_items;
+}
+
+static String snapshot_digest(ReadonlyBytes payload)
+{
+    return MUST(String::from_byte_string(encode_hex(Crypto::Hash::SHA256::hash(payload).bytes())));
+}
+
+static ErrorOr<Vector<DecodedShelf>> decode_session_storage_payload(ReadonlyBytes payload)
+{
+    (void)TRY(validate_session_storage_payload(payload));
+    SnapshotReader reader { payload };
+    TRY(reader.read_bytes(8));
+    auto shelf_count = TRY(reader.read_u32());
+
+    Vector<DecodedShelf> shelves;
+    TRY(shelves.try_ensure_capacity(shelf_count));
+    for (u32 shelf_index = 0; shelf_index < shelf_count; ++shelf_index) {
+        DecodedShelf shelf;
+        auto storage_key_length = TRY(reader.read_u32());
+        auto storage_key_bytes = TRY(reader.read_bytes(storage_key_length));
+        auto storage_key_view = StringView { reinterpret_cast<char const*>(storage_key_bytes.data()), storage_key_bytes.size() };
+        shelf.storage_key = TRY(String::from_utf8(storage_key_view));
+        auto item_count = TRY(reader.read_u32());
+        TRY(shelf.items.try_ensure_capacity(item_count));
+        for (u32 item_index = 0; item_index < item_count; ++item_index) {
+            auto read_utf16 = [&](u32 code_unit_count) -> ErrorOr<Utf16String> {
+                if (code_unit_count == 0)
+                    return Utf16String {};
+                auto byte_count = TRY(checked_mul_size(code_unit_count, sizeof(u16)));
+                auto encoded_units = TRY(reader.read_bytes(byte_count));
+                Vector<char16_t> units;
+                TRY(units.try_ensure_capacity(code_unit_count));
+                for (u32 i = 0; i < code_unit_count; ++i)
+                    TRY(units.try_append(static_cast<char16_t>(read_u16_le(encoded_units, static_cast<size_t>(i) * 2))));
+                return Utf16String::from_utf16({ units.data(), units.size() });
+            };
+
+            auto key_length = TRY(reader.read_u32());
+            auto key = TRY(read_utf16(key_length));
+            auto value_length = TRY(reader.read_u32());
+            auto value = TRY(read_utf16(value_length));
+            auto timestamp_seconds = TRY(reader.read_i64());
+            auto timestamp_nanoseconds = TRY(reader.read_u32());
+            auto last_access_time = TRY(session_storage_time_from_components(timestamp_seconds, timestamp_nanoseconds));
+            TRY(shelf.items.try_append({ { move(key), move(value) }, last_access_time }));
+        }
+        TRY(shelves.try_append(move(shelf)));
+    }
+    return shelves;
+}
+
+}
 
 static constexpr u32 WEB_STORAGE_SCHEMA_BASELINE_VERSION = 2u;
 
@@ -192,6 +537,21 @@ void StorageJar::clone_from(StorageJar const& other)
     m_transient_storage = other.m_transient_storage;
 }
 
+ErrorOr<SessionStorageSnapshot> StorageJar::snapshot_session_storage() const
+{
+    if (m_persisted_storage.has_value())
+        return Error::from_string_literal("Persisted storage jars cannot be snapshotted as sessionStorage");
+    return m_transient_storage.snapshot_session_storage();
+}
+
+ErrorOr<NonnullOwnPtr<StorageJar>> StorageJar::create_from_session_storage_snapshot(SessionStorageSnapshot const& snapshot)
+{
+    auto transient_storage = TRY(TransientStorage::create_from_session_storage_snapshot(snapshot));
+    auto jar = StorageJar::create();
+    jar->m_transient_storage = move(transient_storage);
+    return jar;
+}
+
 Optional<Utf16String> StorageJar::TransientStorage::get_item(StorageLocation const& key)
 {
     auto bottle = m_bottles.get({ key.storage_endpoint, key.storage_key });
@@ -215,6 +575,141 @@ Vector<StorageItem> StorageJar::TransientStorage::get_items(StorageEndpointType 
     for (auto const& [bottle_key, entry] : bottle->items)
         items.unchecked_append({ bottle_key, entry.value });
     return items;
+}
+
+bool StorageJar::TransientStorage::contains_only_session_storage() const
+{
+    return all_of(m_bottles, [](auto const& entry) {
+        return entry.key.storage_endpoint == StorageEndpointType::SessionStorage;
+    });
+}
+
+ErrorOr<SessionStorageSnapshot> StorageJar::TransientStorage::snapshot_session_storage() const
+{
+    if (!contains_only_session_storage())
+        return Error::from_string_literal("Storage jar contains non-session storage");
+
+    struct ShelfReference {
+        String const* storage_key;
+        Bottle const* bottle;
+    };
+
+    size_t shelf_count = 0;
+    size_t item_count = 0;
+    size_t serialized_size = SESSION_STORAGE_SNAPSHOT_HEADER_SIZE;
+    auto per_storage_key_quota = Web::StorageAPI::quota_for(StorageEndpointType::SessionStorage);
+    VERIFY(per_storage_key_quota.has_value());
+
+    // Preflight the complete structure and byte size before allocating the reference list or encoded payload.
+    for (auto const& [location, bottle] : m_bottles) {
+        if (bottle.items.is_empty())
+            continue;
+        auto storage_key_size = location.storage_key.bytes().size();
+        if (storage_key_size == 0 || storage_key_size > MAX_STORAGE_KEY_BYTES || !AK::is_within_range<u32>(storage_key_size))
+            return Error::from_string_literal("Invalid session storage key length");
+        if (bottle.items.size() > SessionStorageSnapshot::maximum_items - item_count)
+            return Error::from_string_literal("Too many session storage items");
+        if (++shelf_count > SessionStorageSnapshot::maximum_shelves)
+            return Error::from_string_literal("Too many session storage shelves");
+        item_count += bottle.items.size();
+
+        auto shelf_record_size = TRY(checked_add_size(sizeof(u32), storage_key_size));
+        shelf_record_size = TRY(checked_add_size(shelf_record_size, sizeof(u32)));
+        serialized_size = TRY(checked_add_size(serialized_size, shelf_record_size));
+        u64 shelf_usage = 0;
+        for (auto const& [key, entry] : bottle.items) {
+            auto key_length = utf16_code_unit_count(key);
+            auto value_length = utf16_code_unit_count(entry.value);
+            if (!AK::is_within_range<u32>(key_length) || !AK::is_within_range<u32>(value_length))
+                return Error::from_string_literal("Session storage field is too long");
+            auto key_bytes = TRY(checked_mul_size(key_length, sizeof(u16)));
+            auto value_bytes = TRY(checked_mul_size(value_length, sizeof(u16)));
+            auto item_record_size = TRY(checked_add_size(sizeof(u32), key_bytes));
+            item_record_size = TRY(checked_add_size(item_record_size, sizeof(u32)));
+            item_record_size = TRY(checked_add_size(item_record_size, value_bytes));
+            item_record_size = TRY(checked_add_size(item_record_size, sizeof(i64) + sizeof(u32)));
+            serialized_size = TRY(checked_add_size(serialized_size, item_record_size));
+            auto key_usage = Web::StorageAPI::storage_quota_size(key);
+            auto value_usage = Web::StorageAPI::storage_quota_size(entry.value);
+            if (key_usage > *per_storage_key_quota || value_usage > *per_storage_key_quota - key_usage)
+                return Error::from_string_literal("Session storage shelf exceeds its quota");
+            auto item_usage = key_usage + value_usage;
+            if (shelf_usage > *per_storage_key_quota - item_usage)
+                return Error::from_string_literal("Session storage shelf exceeds its quota");
+            shelf_usage += item_usage;
+        }
+    }
+
+    if (serialized_size > SessionStorageSnapshot::maximum_serialized_bytes)
+        return Error::from_string_literal("Session storage snapshot exceeds its size limit");
+
+    Vector<ShelfReference> shelves;
+    TRY(shelves.try_ensure_capacity(shelf_count));
+    for (auto const& [location, bottle] : m_bottles) {
+        if (!bottle.items.is_empty())
+            TRY(shelves.try_append({ &location.storage_key, &bottle }));
+    }
+    quick_sort(shelves, [](auto const& left, auto const& right) { return *left.storage_key < *right.storage_key; });
+
+    auto payload = TRY(ByteBuffer::create_uninitialized(serialized_size));
+    auto output = payload.bytes();
+    size_t offset = 0;
+    for (auto byte : SESSION_STORAGE_SNAPSHOT_MAGIC)
+        output[offset++] = byte;
+    write_u16_le(output, offset, SessionStorageSnapshot::version);
+    write_u16_le(output, offset, 0);
+    write_u32_le(output, offset, static_cast<u32>(shelf_count));
+
+    for (auto const& shelf : shelves) {
+        auto storage_key_bytes = shelf.storage_key->bytes_as_string_view();
+        write_u32_le(output, offset, static_cast<u32>(storage_key_bytes.length()));
+        __builtin_memcpy(output.data() + offset, storage_key_bytes.characters_without_null_termination(), storage_key_bytes.length());
+        offset += storage_key_bytes.length();
+
+        write_u32_le(output, offset, static_cast<u32>(shelf.bottle->items.size()));
+        Vector<Utf16String> item_keys;
+        TRY(item_keys.try_ensure_capacity(shelf.bottle->items.size()));
+        for (auto const& item : shelf.bottle->items)
+            TRY(item_keys.try_append(item.key));
+        quick_sort(item_keys);
+        for (auto const& key : item_keys) {
+            auto entry = shelf.bottle->items.get(key);
+            VERIFY(entry.has_value());
+            auto key_length = utf16_code_unit_count(key);
+            write_u32_le(output, offset, static_cast<u32>(key_length));
+            write_utf16_le(output, offset, key);
+            auto value_length = utf16_code_unit_count(entry->value);
+            write_u32_le(output, offset, static_cast<u32>(value_length));
+            write_utf16_le(output, offset, entry->value);
+            TRY(write_session_storage_time(output, offset, entry->last_access_time));
+        }
+    }
+    VERIFY(offset == serialized_size);
+    auto digest = snapshot_digest(payload.bytes());
+    return SessionStorageSnapshot { move(payload), move(digest) };
+}
+
+ErrorOr<StorageJar::TransientStorage> StorageJar::TransientStorage::create_from_session_storage_snapshot(SessionStorageSnapshot const& snapshot)
+{
+    if (snapshot.payload.size() > SessionStorageSnapshot::maximum_serialized_bytes
+        || snapshot.digest != snapshot_digest(snapshot.payload.bytes()))
+        return Error::from_string_literal("Session storage snapshot identity does not match its payload");
+
+    auto shelves = TRY(decode_session_storage_payload(snapshot.payload.bytes()));
+    TransientStorage result;
+    for (auto const& shelf : shelves) {
+        for (auto const& item : shelf.items) {
+            auto set_result = result.set_item({ StorageEndpointType::SessionStorage, shelf.storage_key, item.storage_item.key }, item.storage_item.value);
+            if (!set_result.has<Optional<Utf16String>>())
+                return Error::from_string_literal("Session storage snapshot violates storage quota");
+            auto bottle = result.m_bottles.get({ StorageEndpointType::SessionStorage, shelf.storage_key });
+            VERIFY(bottle.has_value());
+            auto entry = bottle->items.get(item.storage_item.key);
+            VERIFY(entry.has_value());
+            entry->last_access_time = item.last_access_time;
+        }
+    }
+    return result;
 }
 
 StorageSetResult StorageJar::TransientStorage::set_item(StorageLocation const& key, Utf16String const& value)

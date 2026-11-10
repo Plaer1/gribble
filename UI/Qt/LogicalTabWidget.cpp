@@ -49,6 +49,10 @@ LogicalTabWidget::LogicalTabWidget(WebView::TabModel& model, WebView::SessionWin
         if (m_on_context_requested)
             m_on_context_requested(item, position);
     });
+    m_tab_strip->set_on_reorder_requested([this](auto item, int direction) {
+        if (m_on_reorder_requested)
+            m_on_reorder_requested(item, direction);
+    });
     m_tab_strip->set_on_stack_toggle_requested([this](auto item) {
         if (m_on_stack_toggle_requested)
             m_on_stack_toggle_requested(item);
@@ -160,12 +164,34 @@ bool LogicalTabWidget::widget_is_attached_elsewhere(QWidget const& widget) const
     return false;
 }
 
-ErrorOr<void> LogicalTabWidget::attach_live_host(WebView::SessionTabId id, QWidget& page, QWidget& toolbar)
+ErrorOr<void> LogicalTabWidget::preflight_live_host_attachment(WebView::SessionTabId id, QWidget const& page, QWidget const& toolbar) const
 {
-    if (!record_for_id(id) || &page == &toolbar || m_hosts.contains(id) || widget_is_attached_elsewhere(page) || widget_is_attached_elsewhere(toolbar))
-        return Error::from_string_literal("Invalid live tab host attachment");
+    auto const* record = m_model.tab(id);
+    if (!record) {
+        dbgln("Rejected live host attachment for tab {}: model record is missing (widget window {})", id, m_window_id);
+        return Error::from_string_literal("Live tab host does not belong to this window");
+    }
+    if (record->window_id != m_window_id) {
+        dbgln("Rejected live host attachment for tab {}: record window {} differs from widget window {}", id, record->window_id, m_window_id);
+        return Error::from_string_literal("Live tab host does not belong to this window");
+    }
+    if (&page == &toolbar)
+        return Error::from_string_literal("Live tab page and toolbar must be distinct widgets");
+    if (m_hosts.contains(id))
+        return Error::from_string_literal("A live tab host with this ID is already attached");
+    if (widget_is_attached_elsewhere(page))
+        return Error::from_string_literal("Live tab page is still attached to another widget");
+    if (widget_is_attached_elsewhere(toolbar))
+        return Error::from_string_literal("Live tab toolbar is still attached to another widget");
     if (m_next_attachment_generation == 0)
         return Error::from_string_literal("Live tab host attachment generation exhausted");
+
+    return {};
+}
+
+ErrorOr<void> LogicalTabWidget::attach_live_host(WebView::SessionTabId id, QWidget& page, QWidget& toolbar)
+{
+    TRY(preflight_live_host_attachment(id, page, toolbar));
 
     auto generation = m_next_attachment_generation++;
     m_live_page_stack->addWidget(&page);

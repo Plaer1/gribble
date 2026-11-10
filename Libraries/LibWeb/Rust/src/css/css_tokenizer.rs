@@ -605,6 +605,13 @@ impl ParserSource {
         }
     }
 
+    pub(crate) fn shared_range(&self) -> Option<Range<usize>> {
+        match self {
+            Self::Shared { range, .. } => Some(range.clone()),
+            Self::Empty | Self::Owned(_) => None,
+        }
+    }
+
     pub(crate) fn iter(&self) -> ParserSourceIter<'_> {
         match self {
             Self::Empty => ParserSourceIter::Empty,

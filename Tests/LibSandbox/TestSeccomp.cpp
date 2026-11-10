@@ -20,6 +20,7 @@
 #include <linux/filter.h>
 #include <linux/landlock.h>
 #include <linux/netlink.h>
+#include <linux/seccomp.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <netinet/udp.h>
@@ -165,6 +166,57 @@ TEST_CASE(runtime_policy_allows_thread_self_signals)
     if (WIFEXITED(status))
         EXPECT_EQ(WEXITSTATUS(status), 0);
 }
+
+#if defined(__NR_seccomp) && defined(SECCOMP_FILTER_FLAG_TSYNC)
+TEST_CASE(runtime_policy_reports_tsync_divergent_thread)
+{
+    auto child = fork();
+    VERIFY(child >= 0);
+    if (child == 0) {
+        MUST(Sandbox::install_no_new_privileges());
+
+        Atomic<bool> thread_filter_installed { false };
+        Atomic<bool> release_thread { false };
+        struct ThreadState {
+            Atomic<bool>* installed;
+            Atomic<bool>* release;
+        } thread_state { &thread_filter_installed, &release_thread };
+        pthread_t divergent_thread;
+        VERIFY(pthread_create(&divergent_thread, nullptr, [](void* context) -> void* {
+            auto& state = *static_cast<ThreadState*>(context);
+            sock_filter allow_instruction = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+            sock_fprog allow_program {
+                .len = 1,
+                .filter = &allow_instruction,
+            };
+            VERIFY(syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &allow_program) == 0);
+            state.installed->store(true);
+            while (!state.release->load())
+                ;
+            return nullptr; }, &thread_state) == 0);
+
+        while (!thread_filter_installed.load())
+            ;
+
+        Sandbox::SeccompPolicy policy;
+        policy.allow_common_runtime();
+        auto install_result = policy.install();
+
+        // TSYNC must refuse to install when a live thread has a different filter tree. In that case
+        // the kernel returns the offending TID (a positive value), rather than -1/errno.
+        release_thread.store(true);
+        VERIFY(pthread_join(divergent_thread, nullptr) == 0);
+        VERIFY(install_result.is_error());
+        _exit(0);
+    }
+
+    int status = 0;
+    VERIFY(waitpid(child, &status, 0) == child);
+    EXPECT(WIFEXITED(status));
+    if (WIFEXITED(status))
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+#endif
 
 TEST_CASE(runtime_policy_limits_prctl_operations)
 {

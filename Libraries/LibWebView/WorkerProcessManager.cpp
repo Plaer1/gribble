@@ -13,6 +13,7 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/HelperProcess.h>
+#include <LibWebView/Identity/Service.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/ViewImplementation.h>
@@ -44,7 +45,7 @@ Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(WebContentClie
         },
         .token = request.owner_token,
     };
-    return start_worker_agent(move(abstract_owner), outside_settings, move(request), owner.is_private());
+    return start_worker_agent(move(abstract_owner), outside_settings, move(request));
 }
 
 Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(WebWorkerClient& owner, Optional<CanonicalEnvironmentSettingsObject const&> outside_settings, Web::HTML::WorkerAgentStartRequest request)
@@ -55,7 +56,7 @@ Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(WebWorkerClien
         },
         .token = request.owner_token,
     };
-    return start_worker_agent(move(abstract_owner), outside_settings, move(request), owner.is_private());
+    return start_worker_agent(move(abstract_owner), outside_settings, move(request));
 }
 
 Optional<CanonicalWorkerEnvironmentSettingsObject const&> WorkerProcessManager::inside_settings(Web::HTML::WorkerAgentId agent_id) const
@@ -67,7 +68,7 @@ Optional<CanonicalWorkerEnvironmentSettingsObject const&> WorkerProcessManager::
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker
-Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(Owner owner, Optional<CanonicalEnvironmentSettingsObject const&> outside_settings, Web::HTML::WorkerAgentStartRequest request, IsPrivate is_private)
+Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(Owner owner, Optional<CanonicalEnvironmentSettingsObject const&> outside_settings, Web::HTML::WorkerAgentStartRequest request)
 {
     // The owner names outside settings, which must be an environment it holds.
     // FIXME: The worker takes the rest of the outside settings, such as their top-level origin, policy container and
@@ -76,6 +77,21 @@ Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(Owner owner, O
         notify_worker_script_load_failure(owner);
         return 0;
     }
+    auto session = owner.client.visit(
+        [](WebContentOwner const& web_content_owner) -> RefPtr<BrowsingSession> {
+            if (!web_content_owner.client)
+                return {};
+            return RefPtr<BrowsingSession> { web_content_owner.client->session() };
+        },
+        [](WebWorkerOwner const& web_worker_owner) -> RefPtr<BrowsingSession> {
+            return web_worker_owner.client->session();
+        });
+    if (!session) {
+        notify_worker_script_load_failure(owner);
+        return 0;
+    }
+    auto is_private = session->is_private();
+    auto session_id = session->session_id();
     request.outside_settings.origin = outside_settings->origin();
 
     // Only dedicated and shared workers are started on an owner's request.
@@ -101,6 +117,37 @@ Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(Owner owner, O
             return static_cast<CanonicalWorkerEnvironmentSettingsObject const&>(*outside_settings).has_cross_site_ancestor();
         });
 
+    // AD-HOC: A worker receives the immutable identity of its committed owner document. The renderer-provided outside
+    //         settings name the worker environment, but never choose its identity. Only an initial document without a
+    //         navigation snapshot is resolved here by the browser as a compatibility fallback.
+    auto identity = owner.client.visit(
+        [&](WebContentOwner const& web_content_owner) -> String {
+            auto* page = web_content_owner.client ? web_content_owner.client->page(web_content_owner.page_id) : nullptr;
+            if (!page)
+                return {};
+            if (auto document_identity = outside_settings->document_identity(); document_identity.has_value())
+                return *document_identity;
+
+            // Initial documents predate a browser-issued navigation snapshot. Resolve their canonical top-level site
+            // once here; every normal committed document takes the immutable path above.
+            auto site_url = outside_settings->content_blocking_site_url();
+            if (!site_url.has_value())
+                return {};
+            auto encoded = page->view().session().identity_service().encoded_document_identity_for_view(page->view().view_id(), *site_url);
+            if (encoded.is_error()) {
+                warnln("Unable to resolve identity for worker from initial document: {}", encoded.error());
+                return {};
+            }
+            return encoded.release_value();
+        },
+        [&](WebWorkerOwner const& web_worker_owner) -> String {
+            for (auto const& [id, owner_agent] : m_agents) {
+                if (owner_agent.client.ptr() == web_worker_owner.client.ptr())
+                    return owner_agent.identity;
+            }
+            return {};
+        });
+
     // 9. Let outsideStorageKey be the result of running obtain a storage key for non-storage purposes given
     //    outsideSettings.
     auto outside_storage_key = obtain_a_storage_key_for_non_storage_purposes(*outside_settings);
@@ -109,11 +156,13 @@ Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(Owner owner, O
     if (request.agent_type == Web::HTML::AgentType::SharedWorker) {
         SharedWorkerKey key {
             .is_private = is_private,
+            .session_id = session_id,
             .storage_key = outside_storage_key,
             .url = request.url,
             .name = Utf16String::from_utf8(request.name),
             .top_level_site = network_isolation_top_level_site(*outside_settings),
             .has_cross_site_ancestor = has_cross_site_ancestor,
+            .identity = identity,
         };
 
         // 11.2. For each scope in the list of all SharedWorkerGlobalScope objects: if workerStorageKey
@@ -216,12 +265,12 @@ Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(Owner owner, O
     //         worker process here.
     auto agent_id = ++m_next_agent_id;
     auto client_or_error = [&]() -> ErrorOr<NonnullRefPtr<WebWorkerClient>> {
-        auto client = TRY(launch_web_worker_process(request.agent_type, is_private, agent_id));
+        auto client = TRY(launch_web_worker_process(request.agent_type, NonnullRefPtr<BrowsingSession>(*session), agent_id));
 
         // The worker's RequestServer client uses the cookies of the session the worker itself belongs to.
         auto session = client->session();
-        if (!session)
-            session = Application::session_for_new_view(is_private);
+        VERIFY(session);
+        VERIFY(session->session_id() == session_id);
         // The worker makes its requests for the sites its owner makes them for.
         owner.client.visit(
             [&](WebContentOwner const& web_content_owner) {
@@ -242,6 +291,7 @@ Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(Owner owner, O
         // the page's.
         client->async_set_user_agent(Application::the().user_agent_string());
         client->async_set_navigator_compatibility_mode(Application::the().navigator_compatibility_mode());
+        client->async_set_identity(identity);
         client->async_set_preferred_languages(Application::settings().languages());
         connect_to_image_decoder(*client, move(image_decoder));
 
@@ -337,14 +387,18 @@ Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(Owner owner, O
     if (request.agent_type == Web::HTML::AgentType::SharedWorker) {
         agent.shared_worker_key = SharedWorkerKey {
             .is_private = is_private,
+            .session_id = session_id,
             .storage_key = move(outside_storage_key),
             .url = request.url,
             .name = Utf16String::from_utf8(request.name),
             .top_level_site = network_isolation_top_level_site(*outside_settings),
             .has_cross_site_ancestor = has_cross_site_ancestor,
+            .identity = identity,
         };
         m_shared_workers.set(*agent.shared_worker_key, agent_id);
     }
+
+    agent.identity = identity;
 
     auto inside_origin = agent.inside_settings->origin();
     agent.pending_start = WorkerAgent::PendingStart {
@@ -356,8 +410,8 @@ Web::HTML::WorkerAgentId WorkerProcessManager::start_worker_agent(Owner owner, O
 
     auto maybe_agent = m_agents.find(agent_id);
     VERIFY(maybe_agent != m_agents.end());
-    if (!send_content_blocking_policy(maybe_agent->value, true, Application::the().content_blocker_policy_revision())) {
-        handle_content_blocking_policy_result(agent_id, maybe_agent->value.pending_policy_request_id, maybe_agent->value.pending_policy_revision, false);
+    if (!send_content_blocking_policy(maybe_agent->value, true)) {
+        handle_content_blocking_policy_result(agent_id, maybe_agent->value.pending_policy_request_id, maybe_agent->value.pending_policy_revision, false, maybe_agent->value.pending_policy_tag_mask);
         return 0;
     }
 
@@ -390,30 +444,69 @@ void WorkerProcessManager::update_preferred_languages(Vector<String> const& pref
 
 void WorkerProcessManager::update_content_blocking_policy(bool include_rule_buffers, u64 policy_revision)
 {
+    (void)policy_revision;
     Vector<Web::HTML::WorkerAgentId> failed_agents;
     for (auto& entry : m_agents) {
         if (entry.value.closing)
             continue;
-        if (!send_content_blocking_policy(entry.value, include_rule_buffers, policy_revision))
+        if (!send_content_blocking_policy(entry.value, include_rule_buffers))
             failed_agents.append(entry.value.id);
     }
     for (auto agent_id : failed_agents) {
         auto agent = m_agents.find(agent_id);
         if (agent != m_agents.end())
-            handle_content_blocking_policy_result(agent_id, agent->value.pending_policy_request_id, agent->value.pending_policy_revision, false);
+            handle_content_blocking_policy_result(agent_id, agent->value.pending_policy_request_id, agent->value.pending_policy_revision, false, agent->value.pending_policy_tag_mask);
     }
 }
 
-bool WorkerProcessManager::send_content_blocking_policy(WorkerAgent& agent, bool include_rule_buffers, u64 policy_revision)
+void WorkerProcessManager::update_content_blocking_policy(BrowsingSession& session, bool include_rule_buffers)
+{
+    Vector<Web::HTML::WorkerAgentId> failed_agents;
+    for (auto& entry : m_agents) {
+        if (entry.value.closing || entry.value.client->session().ptr() != &session)
+            continue;
+        if (!send_content_blocking_policy(entry.value, include_rule_buffers))
+            failed_agents.append(entry.value.id);
+    }
+    for (auto agent_id : failed_agents) {
+        auto agent = m_agents.find(agent_id);
+        if (agent != m_agents.end())
+            handle_content_blocking_policy_result(agent_id, agent->value.pending_policy_request_id, agent->value.pending_policy_revision, false, agent->value.pending_policy_tag_mask);
+    }
+}
+
+ContentBlockerSnapshotSyncState WorkerProcessManager::content_blocking_policy_sync_state(BrowsingSession const& session) const
+{
+    auto desired_revision = session.content_blocking_policy_revision();
+    if (desired_revision != 0 && session.content_blocking_policy_degraded_revision() == desired_revision)
+        return ContentBlockerSnapshotSyncState::Degraded;
+
+    for (auto const& entry : m_agents) {
+        auto const& agent = entry.value;
+        auto agent_session = agent.client->session();
+        if (!agent_session || agent_session->session_id() != session.session_id() || agent.closing)
+            continue;
+        if (agent.pending_policy_request_id != 0 || agent.applied_policy_revision != desired_revision)
+            return ContentBlockerSnapshotSyncState::Updating;
+    }
+    return ContentBlockerSnapshotSyncState::Current;
+}
+
+bool WorkerProcessManager::send_content_blocking_policy(WorkerAgent& agent, bool include_rule_buffers)
 {
     VERIFY(m_next_content_blocking_request_id < NumericLimits<u64>::max());
     auto request_id = ++m_next_content_blocking_request_id;
     if (agent.pending_policy_timeout)
         agent.pending_policy_timeout->stop();
     agent.pending_policy_request_id = request_id;
-    agent.pending_policy_revision = policy_revision;
-    agent.pending_policy_timeout = Core::Timer::create_single_shot(worker_content_blocking_ack_timeout, [this, agent_id = agent.id, request_id, policy_revision] {
-        handle_content_blocking_policy_result(agent_id, request_id, policy_revision, false);
+    auto session = agent.client->session();
+    VERIFY(session);
+    Application::the().ensure_content_blocker_snapshot_revision(*session);
+    agent.pending_policy_revision = session->content_blocking_policy_revision();
+    agent.pending_policy_tag_mask = Application::settings().content_blocker_social_embed_tag_mask();
+    auto policy_revision = agent.pending_policy_revision;
+    agent.pending_policy_timeout = Core::Timer::create_single_shot(worker_content_blocking_ack_timeout, [this, agent_id = agent.id, request_id, policy_revision, tag_mask = agent.pending_policy_tag_mask] {
+        handle_content_blocking_policy_result(agent_id, request_id, policy_revision, false, tag_mask);
     });
     agent.pending_policy_timeout->start();
 
@@ -424,12 +517,12 @@ bool WorkerProcessManager::send_content_blocking_policy(WorkerAgent& agent, bool
     return true;
 }
 
-void WorkerProcessManager::worker_did_set_content_blocking_policy(Web::HTML::WorkerAgentId agent_id, u64 request_id, u64 policy_revision, bool accepted)
+void WorkerProcessManager::worker_did_set_content_blocking_policy(Web::HTML::WorkerAgentId agent_id, u64 request_id, u64 policy_revision, bool accepted, u8 applied_tag_mask)
 {
-    handle_content_blocking_policy_result(agent_id, request_id, policy_revision, accepted);
+    handle_content_blocking_policy_result(agent_id, request_id, policy_revision, accepted, applied_tag_mask);
 }
 
-void WorkerProcessManager::handle_content_blocking_policy_result(Web::HTML::WorkerAgentId agent_id, u64 request_id, u64 policy_revision, bool accepted)
+void WorkerProcessManager::handle_content_blocking_policy_result(Web::HTML::WorkerAgentId agent_id, u64 request_id, u64 policy_revision, bool accepted, u8 applied_tag_mask)
 {
     auto maybe_agent = m_agents.find(agent_id);
     if (maybe_agent == m_agents.end())
@@ -437,6 +530,7 @@ void WorkerProcessManager::handle_content_blocking_policy_result(Web::HTML::Work
     auto& agent = maybe_agent->value;
     if (agent.closing || agent.pending_policy_request_id != request_id || agent.pending_policy_revision != policy_revision)
         return;
+    accepted = accepted && applied_tag_mask == agent.pending_policy_tag_mask;
 
     if (agent.pending_policy_timeout)
         agent.pending_policy_timeout->stop();
@@ -444,6 +538,8 @@ void WorkerProcessManager::handle_content_blocking_policy_result(Web::HTML::Work
     agent.pending_policy_request_id = 0;
 
     if (!accepted) {
+        if (auto session = agent.client->session())
+            session->mark_content_blocking_policy_degraded(policy_revision);
         warnln("Terminating worker after content blocker policy rejection or acknowledgement timeout");
         agent.closing = true;
         forget_shared_worker_key(agent);
@@ -460,6 +556,8 @@ void WorkerProcessManager::handle_content_blocking_policy_result(Web::HTML::Work
         remove_agent(agent_id, AgentRemovalCause::AgentTerminated);
         return;
     }
+
+    agent.applied_policy_revision = policy_revision;
 
     if (agent.pending_start.has_value())
         start_worker_after_policy_acceptance(agent);

@@ -4,13 +4,103 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ByteBuffer.h>
+#include <AK/Hex.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <LibCore/System.h>
+#include <LibCrypto/Hash/SHA2.h>
 #include <LibDatabase/Database.h>
 #include <LibTest/TestCase.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/StorageJar.h>
+
+namespace WebView {
+
+struct StorageJarTestAccess {
+    static void set_last_access_time(StorageJar& jar, String const& storage_key, Utf16String const& item_key, UnixDateTime timestamp)
+    {
+        auto bottle = jar.m_transient_storage.m_bottles.get({ StorageEndpointType::SessionStorage, storage_key });
+        VERIFY(bottle.has_value());
+        auto entry = bottle->items.get(item_key);
+        VERIFY(entry.has_value());
+        entry->last_access_time = timestamp;
+    }
+
+    static UnixDateTime last_access_time(StorageJar const& jar, String const& storage_key, Utf16String const& item_key)
+    {
+        auto bottle = jar.m_transient_storage.m_bottles.get({ StorageEndpointType::SessionStorage, storage_key });
+        VERIFY(bottle.has_value());
+        auto entry = bottle->items.get(item_key);
+        VERIFY(entry.has_value());
+        return entry->last_access_time;
+    }
+};
+
+}
+
+static String session_snapshot_digest(ReadonlyBytes payload)
+{
+    return MUST(String::from_byte_string(encode_hex(Crypto::Hash::SHA256::hash(payload).bytes())));
+}
+
+static u32 read_u32_le_for_test(ByteBuffer const& buffer, size_t offset)
+{
+    auto bytes = buffer.bytes();
+    return static_cast<u32>(bytes[offset])
+        | (static_cast<u32>(bytes[offset + 1]) << 8)
+        | (static_cast<u32>(bytes[offset + 2]) << 16)
+        | (static_cast<u32>(bytes[offset + 3]) << 24);
+}
+
+static void write_u32_le_for_test(ByteBuffer& buffer, size_t offset, u32 value)
+{
+    for (size_t i = 0; i < sizeof(value); ++i)
+        buffer[offset + i] = static_cast<u8>(value >> (i * 8));
+}
+
+static void write_u16_le_for_test(ByteBuffer& buffer, size_t offset, u16 value)
+{
+    buffer[offset] = static_cast<u8>(value);
+    buffer[offset + 1] = static_cast<u8>(value >> 8);
+}
+
+static void insert_bytes_for_test(ByteBuffer& buffer, size_t offset, ReadonlyBytes inserted)
+{
+    auto expanded = MUST(ByteBuffer::create_uninitialized(buffer.size() + inserted.size()));
+    auto source = buffer.bytes();
+    auto destination = expanded.bytes();
+    __builtin_memcpy(destination.data(), source.data(), offset);
+    __builtin_memcpy(destination.data() + offset, inserted.data(), inserted.size());
+    __builtin_memcpy(destination.data() + offset + inserted.size(), source.data() + offset, source.size() - offset);
+    buffer = move(expanded);
+}
+
+static size_t first_session_timestamp_offset(ByteBuffer const& buffer)
+{
+    size_t offset = 12;
+    auto storage_key_length = read_u32_le_for_test(buffer, offset);
+    offset += sizeof(u32) + storage_key_length;
+    VERIFY(read_u32_le_for_test(buffer, offset) > 0);
+    offset += sizeof(u32);
+    auto key_length = read_u32_le_for_test(buffer, offset);
+    offset += sizeof(u32) + static_cast<size_t>(key_length) * sizeof(u16);
+    auto value_length = read_u32_le_for_test(buffer, offset);
+    offset += sizeof(u32) + static_cast<size_t>(value_length) * sizeof(u16);
+    return offset;
+}
+
+static UnixDateTime unix_time(i64 seconds, long nanoseconds)
+{
+    timespec time { .tv_sec = static_cast<time_t>(seconds), .tv_nsec = nanoseconds };
+    return UnixDateTime::from_unix_timespec(time);
+}
+
+static void refresh_session_snapshot_digest(WebView::SessionStorageSnapshot& snapshot)
+{
+    snapshot.digest = session_snapshot_digest(snapshot.payload.bytes());
+}
 
 static NonnullRefPtr<WebView::CanonicalSessionHistoryEntry> initial_history_entry()
 {
@@ -301,4 +391,236 @@ TEST_CASE(get_all_items_returns_every_pair_persisted)
     EXPECT_EQ(TRY_OR_FAIL(WebView::StorageJar::migrate_schema(*database)), Database::MigrationOutcome::Success);
     auto jar = TRY_OR_FAIL(WebView::StorageJar::create(*database));
     get_all_items_returns_every_pair_in(*jar);
+}
+
+TEST_CASE(session_storage_snapshot_round_trips_all_shelves_and_utf16_code_units)
+{
+    auto source = WebView::StorageJar::create();
+    char16_t value_with_lone_surrogate[] { u'A', 0xd800 };
+    auto lone_surrogate = Utf16String::from_utf16({ value_with_lone_surrogate, 2 });
+    source->set_item(WebView::StorageEndpointType::SessionStorage, "https://b.example"_string, "z"_utf16, lone_surrogate);
+    source->set_item(WebView::StorageEndpointType::SessionStorage, "https://a.example"_string, "a"_utf16, "value"_utf16);
+    source->set_item(WebView::StorageEndpointType::SessionStorage, "https://a.example"_string, "b"_utf16, "second"_utf16);
+
+    auto snapshot = TRY_OR_FAIL(source->snapshot_session_storage());
+    EXPECT_EQ(snapshot.digest, session_snapshot_digest(snapshot.payload.bytes()));
+
+    auto restored = TRY_OR_FAIL(WebView::StorageJar::create_from_session_storage_snapshot(snapshot));
+    EXPECT_EQ(restored->get_all_keys(WebView::StorageEndpointType::SessionStorage, "https://a.example"_string).size(), 2u);
+    EXPECT_EQ(restored->get_item(WebView::StorageEndpointType::SessionStorage, "https://a.example"_string, "b"_utf16), Optional<Utf16String> { "second"_utf16 });
+    auto restored_surrogate = restored->get_item(WebView::StorageEndpointType::SessionStorage, "https://b.example"_string, "z"_utf16);
+    EXPECT(restored_surrogate.has_value());
+    EXPECT_EQ(restored_surrogate->utf16_view().length_in_code_units(), 2u);
+    EXPECT_EQ(restored_surrogate->utf16_view().utf16_span()[1], 0xd800);
+}
+
+TEST_CASE(session_storage_snapshot_round_trips_exact_timestamp_boundaries)
+{
+    auto source = WebView::StorageJar::create();
+    auto storage_key = "https://timestamps.example"_string;
+    Vector<Utf16String> keys { "earliest"_utf16, "negative-fraction"_utf16, "epoch"_utf16, "subsecond"_utf16, "latest"_utf16 };
+    Vector<UnixDateTime> timestamps {
+        UnixDateTime::earliest(),
+        unix_time(-2, 999'999'999),
+        UnixDateTime::epoch(),
+        unix_time(0, 1),
+        UnixDateTime::latest(),
+    };
+    for (size_t index = 0; index < keys.size(); ++index) {
+        source->set_item(WebView::StorageEndpointType::SessionStorage, storage_key, keys[index], "value"_utf16);
+        WebView::StorageJarTestAccess::set_last_access_time(*source, storage_key, keys[index], timestamps[index]);
+    }
+
+    auto snapshot = TRY_OR_FAIL(source->snapshot_session_storage());
+    EXPECT_EQ(read_u32_le_for_test(snapshot.payload, first_session_timestamp_offset(snapshot.payload) + sizeof(i64)), 0u);
+    auto restored = TRY_OR_FAIL(WebView::StorageJar::create_from_session_storage_snapshot(snapshot));
+    for (size_t index = 0; index < keys.size(); ++index) {
+        auto original = WebView::StorageJarTestAccess::last_access_time(*source, storage_key, keys[index]).offset_to_epoch().to_timespec();
+        auto round_tripped = WebView::StorageJarTestAccess::last_access_time(*restored, storage_key, keys[index]).offset_to_epoch().to_timespec();
+        EXPECT_EQ(round_tripped.tv_sec, original.tv_sec);
+        EXPECT_EQ(round_tripped.tv_nsec, original.tv_nsec);
+    }
+}
+
+TEST_CASE(session_storage_clear_since_keeps_the_same_subset_before_and_after_snapshot_hydration)
+{
+    auto source = WebView::StorageJar::create();
+    auto storage_key = "https://clear-since.example"_string;
+    auto before_key = "before"_utf16;
+    auto equal_key = "equal"_utf16;
+    auto after_key = "after"_utf16;
+    source->set_item(WebView::StorageEndpointType::SessionStorage, storage_key, before_key, "1"_utf16);
+    source->set_item(WebView::StorageEndpointType::SessionStorage, storage_key, equal_key, "2"_utf16);
+    source->set_item(WebView::StorageEndpointType::SessionStorage, storage_key, after_key, "3"_utf16);
+    WebView::StorageJarTestAccess::set_last_access_time(*source, storage_key, before_key, unix_time(-1, 999'999'999));
+    WebView::StorageJarTestAccess::set_last_access_time(*source, storage_key, equal_key, unix_time(0, 0));
+    WebView::StorageJarTestAccess::set_last_access_time(*source, storage_key, after_key, unix_time(0, 1));
+
+    auto snapshot = TRY_OR_FAIL(source->snapshot_session_storage());
+    auto restored = TRY_OR_FAIL(WebView::StorageJar::create_from_session_storage_snapshot(snapshot));
+    auto since = UnixDateTime::epoch();
+    source->remove_items_accessed_since(since);
+    restored->remove_items_accessed_since(since);
+
+    for (auto* jar : { source.ptr(), restored.ptr() }) {
+        EXPECT_EQ(jar->get_item(WebView::StorageEndpointType::SessionStorage, storage_key, before_key), Optional<Utf16String> { "1"_utf16 });
+        EXPECT(!jar->get_item(WebView::StorageEndpointType::SessionStorage, storage_key, equal_key).has_value());
+        EXPECT(!jar->get_item(WebView::StorageEndpointType::SessionStorage, storage_key, after_key).has_value());
+    }
+}
+
+TEST_CASE(session_storage_snapshot_is_deterministic_across_insertion_order)
+{
+    auto first = WebView::StorageJar::create();
+    auto second = WebView::StorageJar::create();
+
+    first->set_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "b"_utf16, "2"_utf16);
+    first->set_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "a"_utf16, "1"_utf16);
+    second->set_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "a"_utf16, "1"_utf16);
+    second->set_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "b"_utf16, "2"_utf16);
+    auto first_a_time = unix_time(-2, 999'999'999);
+    auto first_b_time = unix_time(10, 20);
+    WebView::StorageJarTestAccess::set_last_access_time(*first, "https://example.test"_string, "a"_utf16, first_a_time);
+    WebView::StorageJarTestAccess::set_last_access_time(*first, "https://example.test"_string, "b"_utf16, first_b_time);
+    WebView::StorageJarTestAccess::set_last_access_time(*second, "https://example.test"_string, "a"_utf16, first_a_time);
+    WebView::StorageJarTestAccess::set_last_access_time(*second, "https://example.test"_string, "b"_utf16, first_b_time);
+
+    auto first_snapshot = TRY_OR_FAIL(first->snapshot_session_storage());
+    auto second_snapshot = TRY_OR_FAIL(second->snapshot_session_storage());
+    EXPECT_EQ(first_snapshot.payload, second_snapshot.payload);
+    EXPECT_EQ(first_snapshot.digest, second_snapshot.digest);
+}
+
+TEST_CASE(session_storage_snapshot_round_trips_empty_utf16_key_and_value)
+{
+    auto source = WebView::StorageJar::create();
+    auto const& storage_key = "https://empty-strings.example"_string;
+    source->set_item(WebView::StorageEndpointType::SessionStorage, storage_key, ""_utf16, "value for empty key"_utf16);
+    source->set_item(WebView::StorageEndpointType::SessionStorage, storage_key, "empty-value"_utf16, ""_utf16);
+
+    auto snapshot = TRY_OR_FAIL(source->snapshot_session_storage());
+    auto restored = TRY_OR_FAIL(WebView::StorageJar::create_from_session_storage_snapshot(snapshot));
+    auto round_tripped = TRY_OR_FAIL(restored->snapshot_session_storage());
+    EXPECT_EQ(round_tripped.payload, snapshot.payload);
+    EXPECT_EQ(round_tripped.digest, snapshot.digest);
+    EXPECT_EQ(restored->get_item(WebView::StorageEndpointType::SessionStorage, storage_key, ""_utf16), Optional<Utf16String> { "value for empty key"_utf16 });
+    EXPECT_EQ(restored->get_item(WebView::StorageEndpointType::SessionStorage, storage_key, "empty-value"_utf16), Optional<Utf16String> { ""_utf16 });
+}
+
+TEST_CASE(session_storage_snapshot_rejects_persisted_and_non_session_jars)
+{
+    auto database = TRY_OR_FAIL(Database::Database::create_memory_backed());
+    EXPECT_EQ(TRY_OR_FAIL(WebView::StorageJar::migrate_schema(*database)), Database::MigrationOutcome::Success);
+    auto persisted = TRY_OR_FAIL(WebView::StorageJar::create(*database));
+    persisted->set_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "key"_utf16, "value"_utf16);
+    EXPECT(persisted->snapshot_session_storage().is_error());
+    EXPECT_EQ(persisted->get_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "key"_utf16), Optional<Utf16String> { "value"_utf16 });
+
+    auto mixed = WebView::StorageJar::create();
+    mixed->set_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "session"_utf16, "kept"_utf16);
+    mixed->set_item(WebView::StorageEndpointType::LocalStorage, "https://example.test"_string, "local"_utf16, "private"_utf16);
+    EXPECT(mixed->snapshot_session_storage().is_error());
+    EXPECT_EQ(mixed->get_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "session"_utf16), Optional<Utf16String> { "kept"_utf16 });
+    EXPECT_EQ(mixed->get_item(WebView::StorageEndpointType::LocalStorage, "https://example.test"_string, "local"_utf16), Optional<Utf16String> { "private"_utf16 });
+}
+
+TEST_CASE(session_storage_snapshot_rejects_digest_mismatch_and_noncanonical_duplicate_items)
+{
+    auto source = WebView::StorageJar::create();
+    source->set_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "a"_utf16, "1"_utf16);
+    source->set_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "b"_utf16, "2"_utf16);
+    auto valid = TRY_OR_FAIL(source->snapshot_session_storage());
+
+    auto mismatched = valid;
+    mismatched.payload[0] ^= 1;
+    EXPECT(WebView::StorageJar::create_from_session_storage_snapshot(mismatched).is_error());
+
+    auto duplicate = valid;
+    size_t offset = 12;
+    auto storage_key_length = read_u32_le_for_test(duplicate.payload, offset);
+    offset += sizeof(u32) + storage_key_length;
+    EXPECT_EQ(read_u32_le_for_test(duplicate.payload, offset), 2u);
+    offset += sizeof(u32);
+    auto first_key_length = read_u32_le_for_test(duplicate.payload, offset);
+    offset += sizeof(u32) + first_key_length * sizeof(u16);
+    auto first_value_length = read_u32_le_for_test(duplicate.payload, offset);
+    offset += sizeof(u32) + first_value_length * sizeof(u16);
+    offset += sizeof(i64) + sizeof(u32);
+    auto second_key_length_offset = offset;
+    EXPECT_EQ(read_u32_le_for_test(duplicate.payload, second_key_length_offset), 1u);
+    offset += sizeof(u32);
+    duplicate.payload[offset] = 'a';
+    duplicate.payload[offset + 1] = 0;
+    refresh_session_snapshot_digest(duplicate);
+    EXPECT(WebView::StorageJar::create_from_session_storage_snapshot(duplicate).is_error());
+
+    auto old_version = valid;
+    write_u16_le_for_test(old_version.payload, 4, 1);
+    refresh_session_snapshot_digest(old_version);
+    EXPECT(WebView::StorageJar::create_from_session_storage_snapshot(old_version).is_error());
+
+    auto noncanonical_timestamp = valid;
+    auto timestamp_offset = first_session_timestamp_offset(noncanonical_timestamp.payload);
+    write_u32_le_for_test(noncanonical_timestamp.payload, timestamp_offset + sizeof(i64), 1'000'000'000);
+    refresh_session_snapshot_digest(noncanonical_timestamp);
+    EXPECT(WebView::StorageJar::create_from_session_storage_snapshot(noncanonical_timestamp).is_error());
+
+    auto trailing = valid;
+    trailing.payload.append(0);
+    refresh_session_snapshot_digest(trailing);
+    EXPECT(WebView::StorageJar::create_from_session_storage_snapshot(trailing).is_error());
+
+    // Rejected imports never mutate the live source jar.
+    EXPECT_EQ(source->get_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "a"_utf16), Optional<Utf16String> { "1"_utf16 });
+    EXPECT_EQ(source->get_item(WebView::StorageEndpointType::SessionStorage, "https://example.test"_string, "b"_utf16), Optional<Utf16String> { "2"_utf16 });
+}
+
+TEST_CASE(session_storage_snapshot_rejects_over_quota_and_oversized_payloads)
+{
+    auto source = WebView::StorageJar::create();
+    auto maximum_value = Utf16String::repeated('x', Web::StorageAPI::StorageEndpoint::SESSION_STORAGE_QUOTA);
+    source->set_item(WebView::StorageEndpointType::SessionStorage, "https://quota.test"_string, ""_utf16, maximum_value);
+    auto over_quota = TRY_OR_FAIL(source->snapshot_session_storage());
+
+    size_t value_length_offset = 12;
+    value_length_offset += sizeof(u32) + read_u32_le_for_test(over_quota.payload, value_length_offset);
+    value_length_offset += sizeof(u32); // item count
+    value_length_offset += sizeof(u32); // key length (empty)
+    auto value_length = read_u32_le_for_test(over_quota.payload, value_length_offset);
+    write_u32_le_for_test(over_quota.payload, value_length_offset, value_length + 1);
+    auto timestamp_offset = value_length_offset + sizeof(u32) + static_cast<size_t>(value_length) * sizeof(u16);
+    u8 added_code_unit[] { 'x', 0 };
+    insert_bytes_for_test(over_quota.payload, timestamp_offset, ReadonlyBytes { added_code_unit, sizeof(added_code_unit) });
+    refresh_session_snapshot_digest(over_quota);
+    EXPECT(WebView::StorageJar::create_from_session_storage_snapshot(over_quota).is_error());
+
+    auto oversized_payload = TRY_OR_FAIL(ByteBuffer::create_zeroed(WebView::SessionStorageSnapshot::maximum_serialized_bytes + 1));
+    WebView::SessionStorageSnapshot oversized { move(oversized_payload), {} };
+    EXPECT(WebView::StorageJar::create_from_session_storage_snapshot(oversized).is_error());
+    EXPECT_EQ(source->get_item(WebView::StorageEndpointType::SessionStorage, "https://quota.test"_string, ""_utf16)->length_in_code_units(), maximum_value.length_in_code_units());
+}
+
+TEST_CASE(session_storage_snapshot_export_preflights_aggregate_size)
+{
+    auto source = WebView::StorageJar::create();
+    auto first_storage_key = "https://a.example"_string;
+    auto second_storage_key = "https://b.example"_string;
+    // Two single-item shelves have a fixed 12-byte file header and 16 bytes of record headers each.
+    auto fixed_size = 12 + 16 + 12 + first_storage_key.bytes().size() + 16 + 12 + second_storage_key.bytes().size();
+    auto value_code_units = (WebView::SessionStorageSnapshot::maximum_serialized_bytes - fixed_size) / 2;
+    auto first_length = value_code_units / 2;
+    auto second_length = value_code_units - first_length;
+    auto first_value = Utf16String::repeated('x', first_length);
+    auto second_value = Utf16String::repeated('y', second_length);
+    source->set_item(WebView::StorageEndpointType::SessionStorage, first_storage_key, ""_utf16, first_value);
+    source->set_item(WebView::StorageEndpointType::SessionStorage, second_storage_key, ""_utf16, second_value);
+
+    auto at_limit = TRY_OR_FAIL(source->snapshot_session_storage());
+    EXPECT_EQ(at_limit.payload.size(), WebView::SessionStorageSnapshot::maximum_serialized_bytes);
+
+    auto one_over = Utf16String::repeated('y', second_length + 1);
+    source->set_item(WebView::StorageEndpointType::SessionStorage, second_storage_key, ""_utf16, one_over);
+    EXPECT(source->snapshot_session_storage().is_error());
+    EXPECT_EQ(source->get_item(WebView::StorageEndpointType::SessionStorage, first_storage_key, ""_utf16)->length_in_code_units(), first_length);
+    EXPECT_EQ(source->get_item(WebView::StorageEndpointType::SessionStorage, second_storage_key, ""_utf16)->length_in_code_units(), second_length + 1);
 }

@@ -37,6 +37,13 @@ Optional<URL::Origin> CanonicalWindowEnvironmentSettingsObject::top_level_origin
     return m_window.associated_document().top_level_origin();
 }
 
+Optional<String> CanonicalWindowEnvironmentSettingsObject::document_identity() const
+{
+    if (!m_window.has_associated_document())
+        return {};
+    return m_window.associated_document().document_identity();
+}
+
 CanonicalWorkerEnvironmentSettingsObject::CanonicalWorkerEnvironmentSettingsObject(URL::Origin origin, Optional<URL::Origin> top_level_origin, Optional<URL::URL> content_blocking_site_url, bool has_cross_site_ancestor, Web::HTML::EnvironmentId id)
     : CanonicalEnvironmentSettingsObject(move(id))
     , m_origin(move(origin))

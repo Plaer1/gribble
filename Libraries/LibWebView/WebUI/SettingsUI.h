@@ -78,6 +78,7 @@ private:
     void set_filter_list_updates_enabled(JsonValue const&);
     void update_content_blocker_lists(JsonValue const&);
     void set_content_blocker_enabled(JsonValue const&);
+    void set_content_blocker_social_embed_tag(JsonValue const&);
     void set_content_blocker_enabled_for_site(JsonValue const&);
     void set_content_blocker_list_enabled(JsonValue const&);
     void add_custom_content_blocker_subscription(JsonValue const&);
@@ -86,6 +87,9 @@ private:
     void set_custom_content_blocker_filters(JsonValue const&);
     void set_dynamic_content_blocking_rules(JsonValue const&);
     void load_content_blocking_log(JsonValue const&);
+    void preview_dynamic_rule_from_content_blocking_log(JsonValue const&);
+    void create_dynamic_rule_from_content_blocking_log(JsonValue const&);
+    void revert_temporary_dynamic_rule(JsonValue const&);
     void set_content_blocking_log_enabled(JsonValue const&);
     void clear_content_blocking_log(JsonValue const&);
     void report_content_blocker_result(String operation, String message);

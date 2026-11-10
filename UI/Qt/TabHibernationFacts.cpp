@@ -135,4 +135,27 @@ TabHibernationFacts::Observation TabHibernationFacts::observe(WebView::BrowsingS
     return result;
 }
 
+TabHibernationFacts::State TabHibernationFacts::form_activity_state(Optional<Web::HTML::FormStructureObservation::ActivityAggregate> const& aggregate)
+{
+    if (!aggregate.has_value())
+        return State::Unknown;
+
+    switch (aggregate->status) {
+    case Web::HTML::FormStructureObservation::ActivityAggregate::Status::CompleteClean:
+        return State::Inactive;
+    case Web::HTML::FormStructureObservation::ActivityAggregate::Status::CompleteDirty:
+        return State::Active;
+    case Web::HTML::FormStructureObservation::ActivityAggregate::Status::Protected:
+        return State::Unsupported;
+    }
+    return State::Unknown;
+}
+
+void TabHibernationFacts::update_form_activity(Observation& observation, Optional<Web::HTML::FormStructureObservation::ActivityAggregate> const& aggregate)
+{
+    // This is presentation data only. It deliberately does not change lifecycle,
+    // readiness, or the result of may_dispose_page().
+    observation.dirty_edits = form_activity_state(aggregate);
+}
+
 }

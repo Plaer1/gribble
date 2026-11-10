@@ -2,6 +2,9 @@ const tabLayoutGroup = document.querySelector("#tab-layout-group");
 const tabLayoutInputs = tabLayoutGroup.querySelectorAll('input[name="tab-layout"]');
 const verticalTabsExpandOnHover = document.querySelector("#vertical-tabs-expand-on-hover");
 const verticalTabsPosition = document.querySelector("#vertical-tabs-position");
+const tabStackPresentation = document.querySelector("#tab-stack-presentation");
+const automaticHibernationEnabled = document.querySelector("#automatic-hibernation-enabled");
+const automaticHibernationTimeout = document.querySelector("#automatic-hibernation-timeout");
 
 let TAB_SETTINGS = {};
 
@@ -31,6 +34,18 @@ const loadSettings = settings => {
     for (const input of tabLayoutInputs) input.checked = input.value === layout;
     verticalTabsExpandOnHover.checked = !!TAB_SETTINGS.verticalTabsExpandOnHover;
     verticalTabsPosition.value = TAB_SETTINGS.verticalTabsPosition || "left";
+    tabStackPresentation.value = TAB_SETTINGS.tabStackPresentation || "two-level";
+    automaticHibernationEnabled.checked = !!TAB_SETTINGS.automaticHibernationEnabled;
+    const timeout = String(TAB_SETTINGS.automaticHibernationTimeoutMinutes || 240);
+    // A custom interval set elsewhere is shown as its own choice rather than silently replaced.
+    if (![...automaticHibernationTimeout.options].some(option => option.value === timeout)) {
+        const option = document.createElement("option");
+        option.value = timeout;
+        option.textContent = `${timeout} minutes (custom)`;
+        automaticHibernationTimeout.append(option);
+    }
+    automaticHibernationTimeout.value = timeout;
+    automaticHibernationTimeout.disabled = !automaticHibernationEnabled.checked;
     updateVerticalTabsDependentSettings();
 };
 
@@ -54,6 +69,22 @@ verticalTabsExpandOnHover.addEventListener("change", () => {
 
 verticalTabsPosition.addEventListener("change", () => {
     TAB_SETTINGS.verticalTabsPosition = verticalTabsPosition.value;
+    saveTabSettings();
+});
+
+tabStackPresentation.addEventListener("change", () => {
+    TAB_SETTINGS.tabStackPresentation = tabStackPresentation.value;
+    saveTabSettings();
+});
+
+automaticHibernationEnabled.addEventListener("change", () => {
+    TAB_SETTINGS.automaticHibernationEnabled = automaticHibernationEnabled.checked;
+    automaticHibernationTimeout.disabled = !automaticHibernationEnabled.checked;
+    saveTabSettings();
+});
+
+automaticHibernationTimeout.addEventListener("change", () => {
+    TAB_SETTINGS.automaticHibernationTimeoutMinutes = Number(automaticHibernationTimeout.value);
     saveTabSettings();
 });
 

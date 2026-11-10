@@ -14,13 +14,20 @@
 #include <LibWebView/TabModel.h>
 
 #include <QAbstractScrollArea>
+#include <QIcon>
 #include <QPoint>
+
+class QDragEnterEvent;
+class QDragLeaveEvent;
+class QDragMoveEvent;
+class QDropEvent;
+class QMimeData;
+class QObject;
 
 namespace Ladybird {
 
 class TabStripItemAccessible;
 class TabStripViewAccessible;
-
 class TabStripView final : public QAbstractScrollArea {
 public:
     enum class Axis {
@@ -54,19 +61,39 @@ public:
 
     using ItemCallback = Function<void(WebView::ModelItemId)>;
     using ContextCallback = Function<void(WebView::ModelItemId, QPoint)>;
+    // direction is -1 for the previous direct sibling and +1 for the next.
+    using ReorderCallback = Function<void(WebView::ModelItemId, int direction)>;
     using DragCallback = Function<void(DragEvent const&)>;
+    using NativeDragTicketCallback = Function<Optional<String>(WebView::ModelItemId)>;
+    using NativeDragEventCallback = Function<bool(StringView, QPoint, Optional<WebView::ModelItemId>, bool is_drop)>;
+    using NativeDragFinishCallback = Function<void(StringView, bool accepted)>;
+    // Supplies a cached icon for a tab without materializing it; called only for painted rows.
+    using IconProvider = Function<QIcon(WebView::SessionTabId)>;
 
     TabStripView(WebView::TabModel const&, WebView::SessionWindowId, QWidget* parent = nullptr);
     virtual ~TabStripView() override;
 
     void set_projection(Axis, Optional<WebView::StackId> root = {}, bool expand_nested = true);
+    // Horizontal projections list direct children unless nesting is enabled, which shows expanded stacks inline
+    // (accordion). Collapsed stacks always hide their descendants.
+    void set_horizontal_nesting(bool);
+    bool horizontal_nesting() const { return m_horizontal_nesting; }
+    // A compact stack header names the tab it would activate, so the hidden children stay identifiable.
+    void set_stack_headers_show_active_tab(bool);
+    // Standalone strips retain immediate edge scrolling. Composite owners can disable it and
+    // provide one coordinated timer for multiple managed rows.
+    void set_drag_autoscroll_enabled(bool enabled) { m_drag_autoscroll_enabled = enabled; }
+    bool drag_autoscroll_enabled() const { return m_drag_autoscroll_enabled; }
     void refresh(WebView::TabModelDelta const&);
     void set_selected(Optional<WebView::ModelItemId>);
     Optional<WebView::ModelItemId> selected() const { return m_selected; }
     Optional<WebView::ModelItemId> focus_id() const { return m_focus_id; }
+    Vector<WebView::SessionTabId> selected_tab_ids() const;
+    void clear_multi_selection();
     void ensure_visible(WebView::ModelItemId);
 
     size_t projection_count() const { return m_projection.size(); }
+    bool projects(WebView::ModelItemId item) const { return index_of(item).has_value(); }
     size_t last_painted_count() const { return m_last_painted_count; }
     size_t projection_rebuild_count() const { return m_projection_rebuild_count; }
     VisibleRange visible_range() const;
@@ -79,9 +106,21 @@ public:
 
     void set_on_activate(ItemCallback callback) { m_on_activate = AK::move(callback); }
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
+    void set_on_reorder_requested(ReorderCallback callback) { m_on_reorder_requested = AK::move(callback); }
     void set_on_close_requested(ItemCallback callback) { m_on_close_requested = AK::move(callback); }
     void set_on_stack_toggle_requested(ItemCallback callback) { m_on_stack_toggle_requested = AK::move(callback); }
     void set_on_drag_event(DragCallback callback) { m_on_drag_event = AK::move(callback); }
+    void set_native_drag_callbacks(NativeDragTicketCallback ticket, NativeDragEventCallback event, NativeDragFinishCallback finish)
+    {
+        m_native_drag_ticket_callback = AK::move(ticket);
+        m_native_drag_event_callback = AK::move(event);
+        m_native_drag_finish_callback = AK::move(finish);
+    }
+    void set_icon_provider(IconProvider provider)
+    {
+        m_icon_provider = AK::move(provider);
+        viewport()->update();
+    }
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -90,6 +129,10 @@ protected:
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
+    void dragEnterEvent(QDragEnterEvent*) override;
+    void dragMoveEvent(QDragMoveEvent*) override;
+    void dragLeaveEvent(QDragLeaveEvent*) override;
+    void dropEvent(QDropEvent*) override;
     bool viewportEvent(QEvent*) override;
     void focusOutEvent(QFocusEvent*) override;
     void hideEvent(QHideEvent*) override;
@@ -99,6 +142,7 @@ protected:
     void wheelEvent(QWheelEvent*) override;
 
 private:
+    friend class TabStripViewTestAccess;
     friend class TabStripItemAccessible;
     friend class TabStripViewAccessible;
 
@@ -114,6 +158,7 @@ private:
     void rebuild_projection();
     void update_scrollbars();
     void repair_selection();
+    void prune_multi_selection();
     void invalidate_removed_accessible_items();
     void invalidate_all_accessible_items();
     void notify_accessible_structure_changed();
@@ -121,6 +166,10 @@ private:
     void notify_accessible_item_name_changed(WebView::ModelItemId);
     void notify_accessible_item_state_changed(WebView::ModelItemId);
     void cancel_pointer_drag();
+    bool start_native_drag(WebView::ModelItemId);
+    Optional<String> ticket_from_drag_payload(QObject const* source, QMimeData const&) const;
+    bool dispatch_native_drag_payload(QObject const* source, QMimeData const&, QPoint global_position, Optional<WebView::ModelItemId>, bool is_drop);
+    void select_range_to(WebView::ModelItemId);
     TabStripItemAccessible* accessible_item(WebView::ModelItemId);
     Optional<WebView::ModelItemId> accessible_item_at_global_position(QPoint) const;
     Optional<size_t> index_of(WebView::ModelItemId) const;
@@ -134,6 +183,9 @@ private:
     Optional<WebView::StackId> m_root_stack;
     Optional<bool> m_root_collapsed;
     bool m_expand_nested { true };
+    bool m_horizontal_nesting { false };
+    bool m_stack_headers_show_active_tab { false };
+    bool m_drag_autoscroll_enabled { true };
     Vector<ProjectionItem> m_projection;
     Vector<size_t> m_root_projection_indexes;
     HashMap<WebView::SessionTabId, size_t> m_tab_indexes;
@@ -141,20 +193,29 @@ private:
     HashMap<u64, TabStripItemAccessible*> m_accessible_items;
     Optional<WebView::ModelItemId> m_selected;
     Optional<WebView::ModelItemId> m_focus_id;
+    HashMap<WebView::SessionTabId, bool> m_multi_selection;
+    Optional<WebView::ModelItemId> m_selection_anchor;
     Optional<WebView::ModelItemId> m_hovered;
     Optional<WebView::ModelItemId> m_left_pressed_item;
     QPoint m_left_press_position;
     QPoint m_last_drag_global_position;
     bool m_is_dragging { false };
+    bool m_selection_gesture_only { false };
+    bool m_native_drag_active { false };
     Optional<WebView::ModelItemId> m_drag_feedback_item;
     Optional<DragFeedback> m_drag_feedback;
     size_t m_last_painted_count { 0 };
     size_t m_projection_rebuild_count { 0 };
     ItemCallback m_on_activate;
     ContextCallback m_on_context_requested;
+    ReorderCallback m_on_reorder_requested;
     ItemCallback m_on_close_requested;
     ItemCallback m_on_stack_toggle_requested;
     DragCallback m_on_drag_event;
+    NativeDragTicketCallback m_native_drag_ticket_callback;
+    NativeDragEventCallback m_native_drag_event_callback;
+    NativeDragFinishCallback m_native_drag_finish_callback;
+    IconProvider m_icon_provider;
 };
 
 }

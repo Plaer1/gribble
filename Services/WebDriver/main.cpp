@@ -39,7 +39,7 @@ static ErrorOr<Core::Process> launch_process(StringView application, ReadonlySpa
     return result;
 }
 
-static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint, Optional<StringView> profile_name, Optional<StringView> profile_path, bool headless, bool expose_experimental_interfaces, bool expose_internals_object, bool force_cpu_painting, bool disable_sandbox, Optional<StringView> debug_process, Optional<StringView> default_time_zone, Optional<StringView> resource_substitution_map_path, StringView site_isolation_mode, Optional<ByteString> const& proxy_autoconfig_url)
+static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint, Optional<StringView> profile_name, Optional<StringView> profile_path, bool headless, bool enable_content_blocker_validator_test_hook, bool expose_experimental_interfaces, bool expose_internals_object, bool force_cpu_painting, bool disable_sandbox, Optional<StringView> debug_process, Optional<StringView> default_time_zone, Optional<StringView> resource_substitution_map_path, StringView site_isolation_mode, Optional<ByteString> const& proxy_autoconfig_url)
 {
     Vector<ByteString> arguments;
 #if defined(AK_OS_MACOS)
@@ -57,12 +57,16 @@ static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint,
 
     if (headless)
         arguments.append("--headless"sv);
+    if (enable_content_blocker_validator_test_hook)
+        arguments.append("--test-mode"sv);
 
     arguments.append("--allow-popups"sv);
-    if (profile_name.has_value())
-        arguments.append(ByteString::formatted("--profile={}", *profile_name));
-    else
-        arguments.append(ByteString::formatted("--profile-path={}", profile_path.value()));
+    if (!enable_content_blocker_validator_test_hook) {
+        if (profile_name.has_value())
+            arguments.append(ByteString::formatted("--profile={}", *profile_name));
+        else
+            arguments.append(ByteString::formatted("--profile-path={}", profile_path.value()));
+    }
     arguments.append("--enable-autoplay"sv);
     arguments.append("--disable-scrollbar-painting"sv);
     if (expose_experimental_interfaces)
@@ -221,8 +225,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             return;
         }
 
-        auto launch_browser_callback = [&](ByteString const& webdriver_endpoint, bool headless, Optional<ByteString> const& proxy_autoconfig_url) {
-            auto arguments = create_arguments(webdriver_endpoint, profile_name, profile_path, headless, expose_experimental_interfaces, expose_internals_object, force_cpu_painting, disable_sandbox, debug_process, default_time_zone, resource_substitution_map_path, site_isolation_mode, proxy_autoconfig_url);
+        auto launch_browser_callback = [&](ByteString const& webdriver_endpoint, bool headless, bool enable_content_blocker_validator_test_hook, Optional<ByteString> const& proxy_autoconfig_url) -> ErrorOr<Core::Process> {
+            if (enable_content_blocker_validator_test_hook && (profile_name.has_value() || !temporary_profile_path.has_value()))
+                return Error::from_string_literal("The validator test hook requires a WebDriver-managed temporary profile");
+            auto arguments = create_arguments(webdriver_endpoint, profile_name, profile_path, headless, enable_content_blocker_validator_test_hook, expose_experimental_interfaces, expose_internals_object, force_cpu_painting, disable_sandbox, debug_process, default_time_zone, resource_substitution_map_path, site_isolation_mode, proxy_autoconfig_url);
             return launch_process("Ladybird"sv, arguments.span());
         };
 

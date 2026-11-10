@@ -41,7 +41,7 @@ void set_default_interface_mode(InterfaceMode interface_mode)
 
 static Response deserialize_as_ladybird_capability(StringView name, JsonValue value)
 {
-    if (name.is_one_of("ladybird:headless"sv, "ladybird:enableTestHooks"sv)) {
+    if (name.is_one_of("ladybird:headless"sv, "ladybird:enableTestHooks"sv, "ladybird:enableContentBlockerValidatorTestHook"sv)) {
         if (!value.is_bool())
             return Error::from_code(ErrorCode::InvalidArgument,
                 MUST(String::formatted("Extension capability {} must be a boolean", name)));
@@ -54,6 +54,7 @@ static void set_default_ladybird_capabilities(JsonObject& options)
 {
     options.set("ladybird:headless"sv, default_interface_mode == InterfaceMode::Headless);
     options.set("ladybird:enableTestHooks"sv, false);
+    options.set("ladybird:enableContentBlockerValidatorTestHook"sv, false);
 }
 
 // https://w3c.github.io/webdriver/#dfn-validate-capabilities
@@ -443,6 +444,9 @@ LadybirdOptions::LadybirdOptions(JsonObject const& capabilities)
         this->headless = *headless;
     if (auto enable_test_hooks = capabilities.get_bool("ladybird:enableTestHooks"sv); enable_test_hooks.has_value())
         this->enable_test_hooks = *enable_test_hooks;
+    if (auto enable_validator_test_hook = capabilities.get_bool("ladybird:enableContentBlockerValidatorTestHook"sv); enable_validator_test_hook.has_value())
+        this->enable_content_blocker_validator_test_hook = *enable_validator_test_hook;
+    this->enable_test_hooks |= this->enable_content_blocker_validator_test_hook;
 }
 
 }

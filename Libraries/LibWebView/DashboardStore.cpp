@@ -6,6 +6,7 @@
 
 #include <AK/JsonArray.h>
 #include <AK/JsonParser.h>
+#include <AK/NumericLimits.h>
 #include <LibDatabase/ResultRow.h>
 #include <LibWebView/DashboardStore.h>
 
@@ -14,6 +15,7 @@ namespace WebView {
 static constexpr size_t MAX_DASHBOARD_JSON_BYTES = 64 * 1024;
 static constexpr size_t MAX_DASHBOARD_NOTES_BYTES = 16 * 1024;
 static constexpr size_t MAX_FAVORITES_FOLDER_ID_BYTES = 128;
+static constexpr size_t MAX_DASHBOARD_REVISION_BYTES = 20;
 static constexpr u32 DASHBOARD_SCHEMA_VERSION = 1;
 static constexpr Array<StringView, 6> DASHBOARD_WIDGET_KINDS {
     "favorites"sv,
@@ -121,6 +123,12 @@ ErrorOr<Database::MigrationOutcome> DashboardStore::migrate_schema(Database::Dat
                 );
             )#"sv,
         },
+        {
+            .version = 2,
+            .sql = R"#(
+                ALTER TABLE DashboardSettings ADD COLUMN revision TEXT NOT NULL DEFAULT '0';
+            )#"sv,
+        },
     });
     return database.migrate("Dashboard"sv, migrations, mode);
 }
@@ -128,56 +136,119 @@ ErrorOr<Database::MigrationOutcome> DashboardStore::migrate_schema(Database::Dat
 ErrorOr<NonnullOwnPtr<DashboardStore>> DashboardStore::create(NonnullRefPtr<Database::Database> database)
 {
     TRY(database->set_busy_timeout(250));
-    auto select_settings = TRY(database->prepare_statement("SELECT settings_json FROM DashboardSettings WHERE id = 1;"sv));
-    auto upsert_settings = TRY(database->prepare_statement("INSERT INTO DashboardSettings (id, settings_json) VALUES (1, :settings) ON CONFLICT(id) DO UPDATE SET settings_json = excluded.settings_json;"sv));
-    auto delete_settings = TRY(database->prepare_statement("DELETE FROM DashboardSettings WHERE id = 1;"sv));
-    return adopt_own(*new DashboardStore { move(database), select_settings, upsert_settings, delete_settings });
+    auto select_settings = TRY(database->prepare_statement("SELECT settings_json, revision FROM DashboardSettings WHERE id = 1;"sv));
+    auto select_revision = TRY(database->prepare_statement("SELECT revision FROM DashboardSettings WHERE id = 1;"sv));
+    auto upsert_settings = TRY(database->prepare_statement(R"#(
+        INSERT INTO DashboardSettings (id, settings_json, revision)
+        SELECT 1, :settings, :next_revision
+        WHERE EXISTS (SELECT 1 FROM DashboardSettings WHERE id = 1 AND revision = :expected_revision)
+            OR (NOT EXISTS (SELECT 1 FROM DashboardSettings WHERE id = 1) AND :expected_revision = '0')
+        ON CONFLICT(id) DO UPDATE SET
+            settings_json = excluded.settings_json,
+            revision = excluded.revision
+        WHERE DashboardSettings.revision = :expected_revision
+        RETURNING revision;
+    )#"sv));
+    return adopt_own(*new DashboardStore { move(database), select_settings, select_revision, upsert_settings });
 }
 
-DashboardStore::DashboardStore(NonnullRefPtr<Database::Database> database, Database::StatementID select_settings, Database::StatementID upsert_settings, Database::StatementID delete_settings)
+DashboardStore::DashboardStore(NonnullRefPtr<Database::Database> database, Database::StatementID select_settings, Database::StatementID select_revision, Database::StatementID upsert_settings)
     : m_database(move(database))
     , m_select_settings(select_settings)
+    , m_select_revision(select_revision)
     , m_upsert_settings(upsert_settings)
-    , m_delete_settings(delete_settings)
 {
 }
 
 ErrorOr<JsonObject> DashboardStore::load()
 {
+    auto state = TRY(load_state());
+    return move(state.settings);
+}
+
+static ErrorOr<u64> parse_revision(StringView value)
+{
+    if (value.is_empty() || value.bytes().size() > MAX_DASHBOARD_REVISION_BYTES)
+        return Error::from_string_literal("Invalid dashboard revision");
+    auto revision = value.to_number<u64>();
+    if (!revision.has_value())
+        return Error::from_string_literal("Invalid dashboard revision");
+    auto canonical = TRY(String::formatted("{}", revision.value()));
+    if (canonical != value)
+        return Error::from_string_literal("Invalid dashboard revision");
+    return revision.value();
+}
+
+ErrorOr<DashboardStore::State> DashboardStore::load_state()
+{
     Optional<String> serialized;
+    Optional<u64> revision;
     TRY(m_database->try_execute_bound_statement(m_select_settings, [&](auto&) -> ErrorOr<void> { return {}; }, [&](Database::ResultRow& row) -> ErrorOr<void> {
-        if (serialized.has_value())
+        if (serialized.has_value() || revision.has_value())
             return Error::from_string_literal("Dashboard settings row is not unique");
         serialized = TRY(row.read_text("settings_json"sv, MAX_DASHBOARD_JSON_BYTES));
-        return {};
-    }));
+        auto revision_text = TRY(row.read_text("revision"sv, MAX_DASHBOARD_REVISION_BYTES));
+        revision = TRY(parse_revision(revision_text.bytes_as_string_view()));
+        return {}; }));
     if (!serialized.has_value())
-        return defaults();
+        return State { defaults(), 0 };
 
     auto value = TRY(JsonParser::parse(*serialized));
     TRY(validate_dashboard(value));
-    return value.as_object();
+    VERIFY(revision.has_value());
+    return State { value.as_object(), revision.value() };
 }
 
-ErrorOr<void> DashboardStore::save(JsonValue const& value)
+ErrorOr<u64> DashboardStore::current_revision()
+{
+    Optional<u64> revision;
+    TRY(m_database->try_execute_bound_statement(m_select_revision, [&](auto&) -> ErrorOr<void> { return {}; }, [&](Database::ResultRow& row) -> ErrorOr<void> {
+        if (revision.has_value())
+            return Error::from_string_literal("Dashboard settings row is not unique");
+        auto text = TRY(row.read_text("revision"sv, MAX_DASHBOARD_REVISION_BYTES));
+        revision = TRY(parse_revision(text.bytes_as_string_view()));
+        return {}; }));
+    return revision.value_or(0);
+}
+
+static ErrorOr<DashboardStore::UpdateResult> update_dashboard(DashboardStore& store, Database::Database& database, Database::StatementID statement_id, JsonValue const& value, u64 expected_revision)
 {
     TRY(validate_dashboard(value));
     auto serialized = value.serialized();
     if (serialized.bytes().size() > MAX_DASHBOARD_JSON_BYTES)
         return invalid_dashboard();
 
-    return m_database->transaction([&] {
-        return m_database->try_execute_bound_statement(m_upsert_settings, [&](auto& bind) -> ErrorOr<void> {
-            return bind("settings"sv, serialized);
-        });
-    });
+    if (expected_revision == NumericLimits<u64>::max())
+        return Error::from_string_literal("Dashboard revision limit reached");
+    auto expected_text = TRY(String::formatted("{}", expected_revision));
+    auto next_text = TRY(String::formatted("{}", expected_revision + 1));
+    Optional<u64> updated_revision;
+    TRY(database.transaction([&] {
+        return database.try_execute_bound_statement(statement_id, [&](auto& bind) -> ErrorOr<void> {
+            TRY(bind("settings"sv, serialized));
+            TRY(bind("expected_revision"sv, expected_text));
+            return bind("next_revision"sv, next_text); }, [&](Database::ResultRow& row) -> ErrorOr<void> {
+            if (updated_revision.has_value())
+                return Error::from_string_literal("Dashboard update returned more than one row");
+            auto revision = TRY(row.read_text("revision"sv, MAX_DASHBOARD_REVISION_BYTES));
+            updated_revision = TRY(parse_revision(revision.bytes_as_string_view()));
+            return {}; });
+    }));
+    if (updated_revision.has_value())
+        return DashboardStore::UpdateResult { true, updated_revision.value() };
+    auto state = TRY(store.load_state());
+    return DashboardStore::UpdateResult { false, state.revision };
 }
 
-ErrorOr<void> DashboardStore::reset()
+ErrorOr<DashboardStore::UpdateResult> DashboardStore::save(JsonValue const& value, u64 expected_revision)
 {
-    return m_database->transaction([&] {
-        return m_database->try_execute_bound_statement(m_delete_settings, [](auto&) -> ErrorOr<void> { return {}; });
-    });
+    return update_dashboard(*this, *m_database, m_upsert_settings, value, expected_revision);
+}
+
+ErrorOr<DashboardStore::UpdateResult> DashboardStore::reset(u64 expected_revision)
+{
+    auto default_settings = defaults();
+    return update_dashboard(*this, *m_database, m_upsert_settings, default_settings, expected_revision);
 }
 
 }

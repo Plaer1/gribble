@@ -9,19 +9,35 @@
 #include <AK/NumericLimits.h>
 #include <LibWebView/TabModel.h>
 
+#include <QAbstractSpinBox>
 #include <QAccessible>
 #include <QAccessibleWidget>
+#include <QApplication>
+#include <QColor>
+#include <QDrag>
+#include <QDragEnterEvent>
+#include <QDragLeaveEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QFocusEvent>
+#include <QGuiApplication>
 #include <QHideEvent>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QMouseEvent>
+#include <QMimeData>
 #include <QPaintEvent>
 #include <QPainter>
+#include <QPlainTextEdit>
+#include <QPointer>
 #include <QResizeEvent>
 #include <QScrollBar>
+#include <QTextEdit>
 #include <QWheelEvent>
 
 namespace Ladybird {
+
+static constexpr auto tab_drag_mime_type = "application/x-ladybird-tab-drag";
 
 class TabStripItemAccessible final : public QAccessibleInterface
     , public QAccessibleActionInterface {
@@ -158,7 +174,7 @@ public:
         state.invisible = !m_view.isVisible();
         state.focusable = true;
         state.selectable = true;
-        state.selected = m_view.m_selected == m_item;
+        state.selected = m_view.m_selected == m_item || (m_item.kind == WebView::ModelItemId::Kind::Tab && m_view.m_multi_selection.contains(m_item.value));
         state.focused = m_view.hasFocus() && m_view.m_focus_id == m_item;
         auto index = m_view.index_of(m_item);
         state.offscreen = !index.has_value();
@@ -324,6 +340,7 @@ TabStripView::TabStripView(WebView::TabModel const& model, WebView::SessionWindo
     setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
     viewport()->setMouseTracking(true);
+    viewport()->setAcceptDrops(true);
     setFrameShape(QFrame::NoFrame);
     rebuild_projection();
 }
@@ -348,6 +365,28 @@ void TabStripView::set_projection(Axis axis, Optional<WebView::StackId> root, bo
         notify_accessible_selection_changed();
 }
 
+void TabStripView::set_horizontal_nesting(bool nesting)
+{
+    if (m_horizontal_nesting == nesting)
+        return;
+    m_horizontal_nesting = nesting;
+    if (m_axis != Axis::Horizontal)
+        return;
+    auto old_selection = m_selected;
+    rebuild_projection();
+    notify_accessible_structure_changed();
+    if (old_selection != m_selected)
+        notify_accessible_selection_changed();
+}
+
+void TabStripView::set_stack_headers_show_active_tab(bool show)
+{
+    if (m_stack_headers_show_active_tab == show)
+        return;
+    m_stack_headers_show_active_tab = show;
+    viewport()->update();
+}
+
 void TabStripView::refresh(WebView::TabModelDelta const& delta)
 {
     auto old_selection = m_selected;
@@ -356,6 +395,7 @@ void TabStripView::refresh(WebView::TabModelDelta const& delta)
     Vector<WebView::ModelItemId> expanded_or_collapsed;
     if (has_structural_change) {
         rebuild_projection();
+        prune_multi_selection();
         notify_accessible_structure_changed();
         if (old_selection != m_selected || old_focus != m_focus_id)
             notify_accessible_selection_changed();
@@ -393,6 +433,7 @@ void TabStripView::refresh(WebView::TabModelDelta const& delta)
     }
     if (has_structural_change) {
         rebuild_projection();
+        prune_multi_selection();
         notify_accessible_structure_changed();
         for (auto item : expanded_or_collapsed)
             notify_accessible_item_state_changed(item);
@@ -407,6 +448,7 @@ void TabStripView::refresh(WebView::TabModelDelta const& delta)
             notify_accessible_selection_changed();
         return;
     }
+    prune_multi_selection();
     for (auto item : delta.updated) {
         if (auto index = index_of(item); index.has_value())
             viewport()->update(item_rect(index.value()));
@@ -418,6 +460,18 @@ void TabStripView::refresh(WebView::TabModelDelta const& delta)
         QAccessibleEvent event(this, QAccessible::VisibleDataChanged);
         QAccessible::updateAccessibility(&event);
     }
+}
+
+void TabStripView::prune_multi_selection()
+{
+    Vector<WebView::SessionTabId> stale;
+    for (auto const& entry : m_multi_selection) {
+        auto* record = m_model.tab(entry.key);
+        if (!record || record->window_id != m_window_id || record->pinned || !index_of(WebView::ModelItemId::tab(entry.key)).has_value())
+            stale.append(entry.key);
+    }
+    for (auto id : stale)
+        m_multi_selection.remove(id);
 }
 
 void TabStripView::set_selected(Optional<WebView::ModelItemId> item)
@@ -441,6 +495,73 @@ void TabStripView::set_selected(Optional<WebView::ModelItemId> item)
     if (old_selection != m_selected || old_focus != m_focus_id)
         notify_accessible_selection_changed();
     viewport()->update();
+}
+
+Vector<WebView::SessionTabId> TabStripView::selected_tab_ids() const
+{
+    Vector<WebView::SessionTabId> selected;
+    for (auto const& row : m_projection) {
+        if (row.id.kind == WebView::ModelItemId::Kind::Tab && m_multi_selection.contains(row.id.value))
+            selected.append(row.id.value);
+    }
+    return selected;
+}
+
+void TabStripView::clear_multi_selection()
+{
+    if (m_multi_selection.is_empty())
+        return;
+    m_multi_selection.clear();
+    notify_accessible_selection_changed();
+    viewport()->update();
+}
+
+void TabStripView::select_range_to(WebView::ModelItemId target)
+{
+    if (target.kind != WebView::ModelItemId::Kind::Tab)
+        return;
+    auto* target_record = m_model.tab(target.value);
+    auto fall_back_to_target = [&] {
+        m_selection_anchor = target;
+        m_multi_selection.clear();
+        if (target_record && target_record->window_id == m_window_id && !target_record->pinned)
+            m_multi_selection.set(target.value, true);
+        notify_accessible_selection_changed();
+    };
+    auto anchor = m_selection_anchor;
+    if (!anchor.has_value() || anchor->kind != WebView::ModelItemId::Kind::Tab)
+        anchor = m_selected;
+    if (!anchor.has_value() || anchor->kind != WebView::ModelItemId::Kind::Tab) {
+        fall_back_to_target();
+        return;
+    }
+    auto start = index_of(anchor.value());
+    auto end = index_of(target);
+    auto* anchor_record = m_model.tab(anchor->value);
+    if (!start.has_value() || !end.has_value() || !target_record || !anchor_record
+        || target_record->window_id != m_window_id || anchor_record->window_id != m_window_id
+        || target_record->pinned || anchor_record->pinned || target_record->parent_stack != anchor_record->parent_stack) {
+        fall_back_to_target();
+        return;
+    }
+    auto first = min(start.value(), end.value());
+    auto last = max(start.value(), end.value());
+    HashMap<WebView::SessionTabId, bool> range;
+    for (size_t index = first; index <= last; ++index) {
+        auto item = m_projection[index].id;
+        if (item.kind != WebView::ModelItemId::Kind::Tab) {
+            fall_back_to_target();
+            return;
+        }
+        auto* record = m_model.tab(item.value);
+        if (!record || record->window_id != m_window_id || record->pinned || record->parent_stack != anchor_record->parent_stack) {
+            fall_back_to_target();
+            return;
+        }
+        range.set(item.value, true);
+    }
+    m_multi_selection = AK::move(range);
+    notify_accessible_selection_changed();
 }
 
 void TabStripView::ensure_visible(WebView::ModelItemId item)
@@ -583,7 +704,8 @@ void TabStripView::rebuild_projection()
         else
             m_stack_indexes.set(current.id.value, index);
 
-        if (m_axis != Axis::Vertical || !m_expand_nested || current.id.kind != WebView::ModelItemId::Kind::Stack || projected.collapsed || current.depth >= MAX_TREE_DEPTH)
+        bool expands_nested = m_axis == Axis::Vertical ? m_expand_nested : m_horizontal_nesting;
+        if (!expands_nested || current.id.kind != WebView::ModelItemId::Kind::Stack || projected.collapsed || current.depth >= MAX_TREE_DEPTH)
             continue;
         auto children = m_model.children(m_window_id, WebView::StackId { current.id.value });
         for (size_t child_index = children.size(); child_index > 0; --child_index)
@@ -804,7 +926,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
             continue;
         ++m_last_painted_count;
         auto const& item = m_projection[index];
-        bool selected = m_selected == item.id;
+        bool selected = m_selected == item.id || (item.id.kind == WebView::ModelItemId::Kind::Tab && m_multi_selection.contains(item.id.value));
         bool hovered = m_hovered == item.id;
         auto background = selected ? palette().brush(QPalette::Highlight) : hovered ? palette().brush(QPalette::AlternateBase)
                                                                                     : palette().brush(QPalette::Base);
@@ -813,16 +935,40 @@ void TabStripView::paintEvent(QPaintEvent* event)
         painter.setPen(Qt::NoPen);
         painter.setBrush(background);
         painter.drawRoundedRect(inset, 4, 4);
+        if (m_axis == Axis::Horizontal && item.depth > 0) {
+            // NB: Inline (accordion) children carry an accent under the row so the stack's extent stays visible.
+            painter.fillRect(QRect { inset.left(), inset.bottom() - 2, inset.width(), 3 }, palette().color(QPalette::Highlight).lighter(110 + static_cast<int>(min<size_t>(item.depth, 4)) * 15));
+        }
         painter.setPen(foreground);
 
         QString label;
+        QIcon icon;
+        bool asleep = false;
+        QColor stack_accent;
         if (item.id.kind == WebView::ModelItemId::Kind::Stack) {
             auto* stack = m_model.stack({ item.id.value });
             if (!stack)
                 continue;
+            stack_accent = palette().color(QPalette::Highlight);
+            if (!stack->color.is_empty()) {
+                auto color_bytes = stack->color.bytes_as_string_view();
+                auto color_name = QString::fromUtf8(color_bytes.characters_without_null_termination(), static_cast<qsizetype>(color_bytes.length()));
+                auto configured_accent = QColor(color_name);
+                if (configured_accent.isValid())
+                    stack_accent = configured_accent;
+            }
             auto disclosure = stack->collapsed ? QStringLiteral("›") : QStringLiteral("⌄");
             auto name = stack->name.bytes_as_string_view();
             label = QStringLiteral("%1 %2 (%3)").arg(disclosure, QString::fromUtf8(name.characters_without_null_termination(), static_cast<qsizetype>(name.length())), QString::number(item.leaf_count));
+            if (m_stack_headers_show_active_tab && stack->last_active_tab.has_value()) {
+                if (auto const* active = m_model.tab(stack->last_active_tab.value()); active && active->window_id == m_window_id) {
+                    auto active_title = active->title.bytes_as_string_view();
+                    label.append(QStringLiteral(": "));
+                    label.append(QString::fromUtf8(active_title.characters_without_null_termination(), static_cast<qsizetype>(active_title.length())));
+                    if (m_icon_provider)
+                        icon = m_icon_provider(active->id);
+                }
+            }
         } else {
             auto* tab = m_model.tab(item.id.value);
             if (!tab)
@@ -834,8 +980,11 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 auto url_view = serialized_url.bytes_as_string_view();
                 label = QString::fromUtf8(url_view.characters_without_null_termination(), static_cast<qsizetype>(url_view.length()));
             }
+            asleep = tab->lifecycle == WebView::TabLifecycle::Hibernated || tab->lifecycle == WebView::TabLifecycle::Dormant;
             if (tab->lifecycle == WebView::TabLifecycle::Hibernated)
-                label.prepend(QStringLiteral("H "));
+                label.prepend(QStringLiteral("zZ "));
+            if (m_icon_provider)
+                icon = m_icon_provider(tab->id);
         }
         if (m_axis == Axis::Vertical)
             inset.adjust(static_cast<int>(item.depth * 16), 0, 0, 0);
@@ -844,10 +993,30 @@ void TabStripView::paintEvent(QPaintEvent* event)
             text_rect.adjust(10, 0, 0, 0);
         painter.save();
         painter.setClipRect(rect);
+        if (!icon.isNull()) {
+            constexpr int icon_size = 16;
+            QRect icon_rect { text_rect.left(), text_rect.center().y() - icon_size / 2, icon_size, icon_size };
+            icon.paint(&painter, icon_rect, Qt::AlignCenter, asleep && !selected ? QIcon::Disabled : QIcon::Normal);
+            text_rect.adjust(icon_size + 6, 0, 0, 0);
+        }
+        // NB: A tab without a live page (dormant or hibernated) is drawn dimmed, so sleeping tabs read at a glance.
+        if (asleep && !selected) {
+            auto dimmed = foreground;
+            dimmed.setAlphaF(0.6f);
+            painter.setPen(dimmed);
+        }
         painter.drawText(text_rect, Qt::AlignVCenter | Qt::AlignLeft, painter.fontMetrics().elidedText(label, Qt::ElideRight, text_rect.width()));
         painter.restore();
         painter.setPen(palette().color(QPalette::Mid));
         painter.drawLine(rect.bottomLeft(), rect.bottomRight());
+        if (stack_accent.isValid()) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(stack_accent);
+            if (m_axis == Axis::Horizontal)
+                painter.drawRect(QRect { rect.left() + 5, rect.bottom() - 3, max(0, rect.width() - 10), 3 });
+            else
+                painter.drawRect(QRect { rect.left() + 3, rect.top() + 5, 3, max(0, rect.height() - 10) });
+        }
         if (m_drag_feedback_item == item.id && m_drag_feedback.has_value()) {
             auto feedback = m_drag_feedback.value();
             painter.save();
@@ -911,7 +1080,42 @@ void TabStripView::mousePressEvent(QMouseEvent* event)
         }
         m_left_pressed_item = item.value();
         m_left_press_position = event->position().toPoint();
-        set_selected(item);
+        m_selection_gesture_only = event->modifiers().testFlag(Qt::ControlModifier) || event->modifiers().testFlag(Qt::ShiftModifier);
+        if (item->kind == WebView::ModelItemId::Kind::Tab && m_selection_gesture_only) {
+            auto old_focus = m_focus_id;
+            m_focus_id = item.value();
+            bool selection_notified = false;
+            if (event->modifiers().testFlag(Qt::ShiftModifier)) {
+                select_range_to(item.value());
+                selection_notified = true;
+            } else {
+                auto* record = m_model.tab(item->value);
+                if (record && record->window_id == m_window_id && !record->pinned) {
+                    if (m_multi_selection.contains(item->value))
+                        m_multi_selection.remove(item->value);
+                    else
+                        m_multi_selection.set(item->value, true);
+                    m_selection_anchor = item.value();
+                    notify_accessible_selection_changed();
+                    selection_notified = true;
+                }
+            }
+            if (old_focus != m_focus_id && !selection_notified && hasFocus()) {
+                auto it = m_accessible_items.find(accessible_key(m_focus_id.value()));
+                if (it != m_accessible_items.end()) {
+                    QAccessibleEvent focus_event(it->value, QAccessible::Focus);
+                    QAccessible::updateAccessibility(&focus_event);
+                } else {
+                    QAccessibleEvent focus_event(this, QAccessible::Focus);
+                    QAccessible::updateAccessibility(&focus_event);
+                }
+            }
+            viewport()->update();
+        } else {
+            clear_multi_selection();
+            m_selection_anchor = item.value();
+            set_selected(item);
+        }
     }
     event->accept();
 }
@@ -920,12 +1124,28 @@ void TabStripView::mouseMoveEvent(QMouseEvent* event)
 {
     if (m_left_pressed_item.has_value())
         m_last_drag_global_position = event->globalPosition().toPoint();
-    if (m_left_pressed_item.has_value() && event->buttons().testFlag(Qt::LeftButton)) {
+    if (m_left_pressed_item.has_value() && !m_selection_gesture_only && event->buttons().testFlag(Qt::LeftButton)) {
         auto current_position = event->position().toPoint();
         if (!m_is_dragging && (current_position - m_left_press_position).manhattanLength() >= 8) {
             m_is_dragging = true;
             if (m_on_drag_event)
                 m_on_drag_event({ .kind = DragEvent::Kind::Started, .source = m_left_pressed_item.value(), .global_position = event->globalPosition().toPoint() });
+            if (start_native_drag(m_left_pressed_item.value())) {
+                event->accept();
+                return;
+            }
+        }
+        if (m_is_dragging && m_drag_autoscroll_enabled) {
+            // Near either end of the strip, scroll so drop targets beyond the viewport stay reachable.
+            constexpr int autoscroll_margin = 24;
+            constexpr int autoscroll_step = 16;
+            auto* bar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
+            auto coordinate = m_axis == Axis::Horizontal ? current_position.x() : current_position.y();
+            auto extent = m_axis == Axis::Horizontal ? viewport()->width() : viewport()->height();
+            if (coordinate < autoscroll_margin)
+                bar->setValue(bar->value() - autoscroll_step);
+            else if (coordinate > extent - autoscroll_margin)
+                bar->setValue(bar->value() + autoscroll_step);
         }
         if (m_is_dragging && m_on_drag_event)
             m_on_drag_event({ .kind = DragEvent::Kind::Moved, .source = m_left_pressed_item.value(), .global_position = event->globalPosition().toPoint() });
@@ -940,14 +1160,22 @@ void TabStripView::mouseMoveEvent(QMouseEvent* event)
 
 void TabStripView::mouseReleaseEvent(QMouseEvent* event)
 {
+    // QDrag::exec() owns release/drop processing. If Qt also forwards the initiating
+    // release to this widget, do not dispatch the legacy synthetic Dropped event.
+    if (m_native_drag_active) {
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton && m_left_pressed_item.has_value()) {
         auto source = m_left_pressed_item.value();
         auto was_dragging = m_is_dragging;
+        auto selection_only = m_selection_gesture_only;
         m_left_pressed_item.clear();
         m_is_dragging = false;
+        m_selection_gesture_only = false;
         if (was_dragging && m_on_drag_event)
             m_on_drag_event({ .kind = DragEvent::Kind::Dropped, .source = source, .global_position = event->globalPosition().toPoint() });
-        else if (!was_dragging && m_on_activate)
+        else if (!was_dragging && !selection_only && m_on_activate)
             m_on_activate(source);
         event->accept();
         return;
@@ -957,6 +1185,10 @@ void TabStripView::mouseReleaseEvent(QMouseEvent* event)
 
 void TabStripView::cancel_pointer_drag()
 {
+    // QDrag itself releases the source viewport's implicit grab. That transition is
+    // expected and must not cancel the shared intent while a native drag is active.
+    if (m_native_drag_active)
+        return;
     auto source = m_left_pressed_item;
     auto was_dragging = m_is_dragging;
     auto global_position = m_last_drag_global_position;
@@ -964,8 +1196,115 @@ void TabStripView::cancel_pointer_drag()
         global_position = mapToGlobal(m_left_press_position);
     m_left_pressed_item.clear();
     m_is_dragging = false;
+    m_selection_gesture_only = false;
     if (was_dragging && source.has_value() && m_on_drag_event)
         m_on_drag_event({ .kind = DragEvent::Kind::Canceled, .source = source.value(), .global_position = global_position });
+}
+
+bool TabStripView::start_native_drag(WebView::ModelItemId source)
+{
+    if (!m_native_drag_ticket_callback || QGuiApplication::platformName() == "offscreen")
+        return false;
+
+    auto ticket = m_native_drag_ticket_callback(source);
+    if (!ticket.has_value())
+        return false;
+
+    m_native_drag_active = true;
+    QPointer<TabStripView> self(this);
+    auto* drag = new QDrag(this);
+    QPointer<QDrag> guarded_drag(drag);
+    auto* mime_data = new QMimeData;
+    auto ticket_bytes = ticket->bytes();
+    mime_data->setData(tab_drag_mime_type, QByteArray(reinterpret_cast<char const*>(ticket_bytes.data()), static_cast<qsizetype>(ticket_bytes.size())));
+    drag->setMimeData(mime_data);
+    auto action = drag->exec(Qt::MoveAction, Qt::MoveAction);
+    // A successful cross-window move can close the last-tab source window while the
+    // native drag loop is nested. The source owns QDrag, so both objects are guarded
+    // across exec() and nothing is dereferenced after either has been destroyed.
+    if (self.isNull())
+        return true;
+    if (guarded_drag.isNull()) {
+        m_native_drag_active = false;
+        if (m_native_drag_finish_callback)
+            m_native_drag_finish_callback(ticket->bytes_as_string_view(), false);
+        cancel_pointer_drag();
+        return true;
+    }
+    delete drag;
+    m_native_drag_active = false;
+    bool accepted = action == Qt::MoveAction;
+    if (m_native_drag_finish_callback)
+        m_native_drag_finish_callback(ticket->bytes_as_string_view(), accepted);
+
+    if (!accepted) {
+        cancel_pointer_drag();
+    } else {
+        m_left_pressed_item.clear();
+        m_is_dragging = false;
+        m_selection_gesture_only = false;
+    }
+    return true;
+}
+
+Optional<String> TabStripView::ticket_from_drag_payload(QObject const* source, QMimeData const& mime_data) const
+{
+    // QDropEvent::source() is non-null for an in-process QDrag. The random registry
+    // nonce remains the authority; this also avoids copying arbitrary external MIME data.
+    if (!dynamic_cast<TabStripView const*>(source) || !mime_data.hasFormat(tab_drag_mime_type))
+        return {};
+    auto bytes = mime_data.data(tab_drag_mime_type);
+    if (bytes.isEmpty() || bytes.size() > 64)
+        return {};
+    auto parsed = String::from_utf8(StringView { bytes.constData(), static_cast<size_t>(bytes.size()) });
+    if (parsed.is_error())
+        return {};
+    return parsed.release_value();
+}
+
+bool TabStripView::dispatch_native_drag_payload(QObject const* source, QMimeData const& mime_data, QPoint global_position, Optional<WebView::ModelItemId> target, bool is_drop)
+{
+    auto ticket = ticket_from_drag_payload(source, mime_data);
+    return ticket.has_value() && m_native_drag_event_callback
+        && m_native_drag_event_callback(ticket->bytes_as_string_view(), global_position, target, is_drop);
+}
+
+void TabStripView::dragEnterEvent(QDragEnterEvent* event)
+{
+    auto local = event->position().toPoint();
+    auto global = viewport()->mapToGlobal(local);
+    auto target = item_at(local);
+    if (dispatch_native_drag_payload(event->source(), *event->mimeData(), global, target, false))
+        event->acceptProposedAction();
+    else
+        event->ignore();
+}
+
+void TabStripView::dragMoveEvent(QDragMoveEvent* event)
+{
+    auto local = event->position().toPoint();
+    auto global = viewport()->mapToGlobal(local);
+    auto target = item_at(local);
+    if (dispatch_native_drag_payload(event->source(), *event->mimeData(), global, target, false))
+        event->acceptProposedAction();
+    else
+        event->ignore();
+}
+
+void TabStripView::dragLeaveEvent(QDragLeaveEvent* event)
+{
+    QAbstractScrollArea::dragLeaveEvent(event);
+}
+
+void TabStripView::dropEvent(QDropEvent* event)
+{
+    auto local = event->position().toPoint();
+    auto global = viewport()->mapToGlobal(local);
+    auto target = item_at(local);
+    if (dispatch_native_drag_payload(event->source(), *event->mimeData(), global, target, true))
+        event->acceptProposedAction();
+    else
+        event->ignore();
 }
 
 bool TabStripView::viewportEvent(QEvent* event)
@@ -1003,10 +1342,89 @@ void TabStripView::leaveEvent(QEvent* event)
 
 void TabStripView::keyPressEvent(QKeyEvent* event)
 {
-    if (event->key() == Qt::Key_Escape && m_is_dragging) {
-        cancel_pointer_drag();
+    auto is_keyboard_context_menu = (event->key() == Qt::Key_F10 && event->modifiers() == Qt::ShiftModifier)
+        || (event->key() == Qt::Key_Menu && event->modifiers() == Qt::NoModifier);
+    if (is_keyboard_context_menu) {
+        auto* focused_widget = QApplication::focusWidget();
+        if (qobject_cast<QLineEdit*>(focused_widget)
+            || qobject_cast<QAbstractSpinBox*>(focused_widget)
+            || qobject_cast<QPlainTextEdit*>(focused_widget)
+            || qobject_cast<QTextEdit*>(focused_widget)) {
+            QAbstractScrollArea::keyPressEvent(event);
+            return;
+        }
+
+        if (m_focus_id.has_value() && m_on_context_requested) {
+            auto item = m_focus_id.value();
+            auto index = index_of(item);
+            bool belongs_to_window = false;
+            if (index.has_value()) {
+                if (item.kind == WebView::ModelItemId::Kind::Tab) {
+                    auto const* record = m_model.tab(item.value);
+                    belongs_to_window = record && record->window_id == m_window_id;
+                } else {
+                    auto const* record = m_model.stack(WebView::StackId { item.value });
+                    belongs_to_window = record && record->window_id == m_window_id;
+                }
+            }
+            if (belongs_to_window) {
+                // Keyboard focus can remain on a projected row after scrolling.
+                // Make its accessible anchor visible before opening the menu.
+                ensure_visible(item);
+                auto row_rect = item_rect_global(item);
+                if (row_rect.has_value()) {
+                    auto viewport_rect = QRect(viewport()->mapToGlobal(QPoint { 0, 0 }), viewport()->size());
+                    auto visible_anchor = row_rect->intersected(viewport_rect);
+                    if (!visible_anchor.isEmpty())
+                        m_on_context_requested(item, visible_anchor.center());
+                }
+            }
+        }
         event->accept();
         return;
+    }
+    auto const reorder_modifiers = Qt::ControlModifier | Qt::ShiftModifier;
+    if ((event->key() == Qt::Key_PageUp || event->key() == Qt::Key_PageDown) && event->modifiers() == reorder_modifiers) {
+        auto* focused_widget = QApplication::focusWidget();
+        if (qobject_cast<QLineEdit*>(focused_widget)
+            || qobject_cast<QAbstractSpinBox*>(focused_widget)
+            || qobject_cast<QPlainTextEdit*>(focused_widget)
+            || qobject_cast<QTextEdit*>(focused_widget)) {
+            QAbstractScrollArea::keyPressEvent(event);
+            return;
+        }
+
+        if (m_focus_id.has_value() && m_focus_id->kind == WebView::ModelItemId::Kind::Tab
+            && index_of(m_focus_id.value()).has_value()) {
+            auto* record = m_model.tab(m_focus_id->value);
+            if (record && record->window_id == m_window_id && !record->pinned && m_on_reorder_requested)
+                m_on_reorder_requested(m_focus_id.value(), event->key() == Qt::Key_PageUp ? -1 : 1);
+        }
+        // Consume the chord on the strip even when the item is pinned, stale,
+        // or at a sibling boundary. Ctrl+PageUp/Down without Shift still switch tabs.
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Escape) {
+        auto* focused_widget = QApplication::focusWidget();
+        if (qobject_cast<QLineEdit*>(focused_widget)
+            || qobject_cast<QAbstractSpinBox*>(focused_widget)
+            || qobject_cast<QPlainTextEdit*>(focused_widget)
+            || qobject_cast<QTextEdit*>(focused_widget)) {
+            QAbstractScrollArea::keyPressEvent(event);
+            return;
+        }
+
+        if (m_is_dragging) {
+            cancel_pointer_drag();
+            event->accept();
+            return;
+        }
+        if (!m_multi_selection.is_empty()) {
+            clear_multi_selection();
+            event->accept();
+            return;
+        }
     }
     if ((event->key() == Qt::Key_W && event->modifiers().testFlag(Qt::ControlModifier)) || event->key() == Qt::Key_Delete) {
         if (m_selected.has_value() && m_on_close_requested)
@@ -1020,7 +1438,66 @@ void TabStripView::keyPressEvent(QKeyEvent* event)
         event->accept();
         return;
     }
-    if (event->key() == Qt::Key_Space && m_focus_id.has_value() && m_focus_id->kind == WebView::ModelItemId::Kind::Stack) {
+    if (event->key() == Qt::Key_Space && event->modifiers().testFlag(Qt::ControlModifier)
+        && !event->modifiers().testFlag(Qt::ShiftModifier) && !event->modifiers().testFlag(Qt::AltModifier)
+        && !event->modifiers().testFlag(Qt::MetaModifier)) {
+        if (m_focus_id.has_value() && m_focus_id->kind == WebView::ModelItemId::Kind::Tab) {
+            auto id = m_focus_id->value;
+            auto* record = m_model.tab(id);
+            if (record && record->window_id == m_window_id && !record->pinned) {
+                if (m_multi_selection.contains(id))
+                    m_multi_selection.remove(id);
+                else
+                    m_multi_selection.set(id, true);
+                m_selection_anchor = WebView::ModelItemId::tab(id);
+                notify_accessible_selection_changed();
+                viewport()->update();
+            }
+        }
+        // Ctrl+Space is reserved for leaf selection. It is intentionally a no-op
+        // for stack focus; plain Space retains its stack expand/collapse behavior.
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_A && event->modifiers() == Qt::ControlModifier) {
+        auto* focused_widget = QApplication::focusWidget();
+        if (qobject_cast<QLineEdit*>(focused_widget)
+            || qobject_cast<QAbstractSpinBox*>(focused_widget)
+            || qobject_cast<QPlainTextEdit*>(focused_widget)
+            || qobject_cast<QTextEdit*>(focused_widget)) {
+            QAbstractScrollArea::keyPressEvent(event);
+            return;
+        }
+
+        // Select only visible direct siblings of the focused leaf. This keeps a
+        // single selection eligible for the existing atomic create-stack action,
+        // even when the projection also contains nested stack headers/children.
+        if (m_focus_id.has_value()
+            && m_focus_id->kind == WebView::ModelItemId::Kind::Tab
+            && index_of(m_focus_id.value()).has_value()) {
+            auto* anchor = m_model.tab(m_focus_id->value);
+            if (anchor && anchor->window_id == m_window_id && !anchor->pinned) {
+                HashMap<WebView::SessionTabId, bool> selected_siblings;
+                for (auto const& row : m_projection) {
+                    if (row.id.kind != WebView::ModelItemId::Kind::Tab)
+                        continue;
+                    auto* candidate = m_model.tab(row.id.value);
+                    if (!candidate || candidate->window_id != m_window_id || candidate->pinned
+                        || candidate->parent_stack != anchor->parent_stack)
+                        continue;
+                    selected_siblings.set(candidate->id, true);
+                }
+                m_multi_selection = AK::move(selected_siblings);
+                m_selection_anchor = m_focus_id;
+                notify_accessible_selection_changed();
+                viewport()->update();
+            }
+        }
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Space && event->modifiers() == Qt::NoModifier
+        && m_focus_id.has_value() && m_focus_id->kind == WebView::ModelItemId::Kind::Stack) {
         if (m_on_stack_toggle_requested)
             m_on_stack_toggle_requested(m_focus_id.value());
         event->accept();
@@ -1046,7 +1523,14 @@ void TabStripView::keyPressEvent(QKeyEvent* event)
     else if (m_axis == Axis::Vertical && event->key() == Qt::Key_Down)
         destination = min(current + 1, m_projection.size() - 1);
     if (destination.has_value()) {
-        set_selected(m_projection[destination.value()].id);
+        auto target = m_projection[destination.value()].id;
+        if (event->modifiers().testFlag(Qt::ShiftModifier))
+            select_range_to(target);
+        else {
+            clear_multi_selection();
+            m_selection_anchor = target;
+        }
+        set_selected(target);
         event->accept();
         return;
     }

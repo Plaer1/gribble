@@ -29,12 +29,15 @@
 #include <LibHTTP/Proxy.h>
 #include <LibIPC/File.h>
 #include <LibRequests/ExportedRequest.h>
+#include <LibRequests/CnameObservation.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibRequests/RequestTransferLease.h>
 #include <LibURL/URL.h>
 #include <RequestServer/AlternativeServices.h>
 #include <RequestServer/CacheLevel.h>
+#include <RequestServer/CnameChain.h>
+#include <RequestServer/CnameDecisionGate.h>
 #include <RequestServer/Forward.h>
 #include <RequestServer/RequestPipe.h>
 #include <RequestServer/RequestType.h>
@@ -64,7 +67,21 @@ public:
         HTTP::Cookie::IncludeCredentials include_credentials,
         Optional<Requests::RequestTransferLeaseKey>,
         Optional<u32> address_selection_hint,
-        bool notify_on_cache_miss);
+        bool notify_on_cache_miss,
+        bool inspect_cname_chain,
+        bool observe_cname_chain);
+
+    static NonnullOwnPtr<Request> create_pending_browser_navigation_fetch(
+        u64 request_id,
+        Optional<HTTP::DiskCache&> disk_cache,
+        HTTP::NetworkIsolationKey network_isolation_key,
+        HTTP::CacheMode cache_mode,
+        ConnectionFromClient& client,
+        void* curl_multi,
+        Resolver& resolver,
+        URL::URL url,
+        NonnullRefPtr<HTTP::HeaderList> request_headers,
+        HTTP::Cookie::IncludeCredentials include_credentials);
 
     static NonnullOwnPtr<Request> connect(
         u64 request_id,
@@ -104,6 +121,7 @@ public:
     static void set_performance_monitor_enabled(bool);
     static Vector<Requests::NetworkUsage> take_network_usage();
     void set_performance_origin(i32 process_id, u64 page_id);
+    void begin_after_browser_navigation_admission(Badge<ConnectionFromClient>);
     void sample_network_usage();
 
     u64 request_id() const { return m_request_id; }
@@ -112,6 +130,17 @@ public:
     bool is_complete() const { return m_state == State::Complete || m_state == State::Error; }
     bool has_transfer_lease() const { return m_transfer_lease.has_value(); }
     Optional<Requests::RequestTransferLeaseKey> const& transfer_lease() const { return m_transfer_lease; }
+    URL::URL const& response_request_url() const { return m_url; }
+    ByteString const& response_request_method() const { return m_method; }
+    Optional<u32> const& response_status_code() const { return m_status_code; }
+    Vector<HTTP::Header> const& response_headers() const { return m_response_headers->headers(); }
+    Requests::CacheState response_cache_state() const
+    {
+        if (m_cache_status != HTTP::CacheRequest::CacheStatus::ReadFromCache)
+            return Requests::CacheState::NotCached;
+        return m_cache_entry_was_revalidated ? Requests::CacheState::Validated : Requests::CacheState::Local;
+    }
+    bool response_headers_are_ready() const { return m_sent_response_headers_to_client; }
 
     ErrorOr<void> transfer_to_client(ConnectionFromClient&, u64 request_id, Optional<Requests::RequestTransferLeaseKey>);
     void release_transfer_lease() { m_transfer_lease.clear(); }
@@ -127,6 +156,8 @@ public:
     bool notify_retrieved_http_cookie(Badge<ControlConnectionFromClient>, u64 cookie_request_id, StringView cookie);
     bool notify_stored_response_cookies_and_hsts_policy(Badge<ControlConnectionFromClient>, u64 store_request_id);
     void notify_fetch_complete(Badge<ConnectionFromClient>, int result_code);
+    bool continue_after_cname_candidate(Badge<ConnectionFromClient>, u64 nonce);
+    void cancel_cname_observation(Badge<ConnectionFromClient>) { finish_cname_observation(Requests::CnameObservationOutcome::Canceled); }
     void retry_after_aia(Badge<ConnectionFromClient>);
     AIACollector* aia_collector() const { return m_aia_collector.ptr(); }
 
@@ -150,6 +181,7 @@ private:
         FailedCacheOnly,   // An only-if-cached request failed to find a cache entry.
         ServeSubstitution, // Serve content from a local file substitution.
         DNSLookup,         // Resolve the URL's host.
+        WaitForCnameDecision, // Wait briefly for an opted-in caller to inspect the existing DNS answer.
         RetrieveCookie,    // Retrieve cookies from the UI process.
         Connect,           // Issue a network request to connect to the URL.
         Fetch,             // Issue a network request to fetch the URL.
@@ -178,6 +210,8 @@ private:
             return "ServeSubstitution"sv;
         case State::DNSLookup:
             return "DNSLookup"sv;
+        case State::WaitForCnameDecision:
+            return "WaitForCnameDecision"sv;
         case State::RetrieveCookie:
             return "RetrieveCookie"sv;
         case State::Connect:
@@ -225,6 +259,9 @@ private:
     void handle_failed_cache_only_state();
     void handle_serve_substitution_state();
     void handle_dns_lookup_state();
+    void handle_cname_decision_timeout();
+    void offer_cname_candidate(CnameChain);
+    void finish_cname_observation(Requests::CnameObservationOutcome, Vector<ByteString> canonical_chain = {}, u32 minimum_record_ttl_seconds = 0);
     void continue_after_dns_lookup();
     StringView connect_host() const;
     void reset_for_retry();
@@ -326,6 +363,13 @@ private:
     RefPtr<AIACollector> m_aia_collector;
     size_t m_aia_fetch_count { 0 };
     bool m_notify_on_cache_miss { false };
+    bool m_inspect_cname_chain { false };
+    bool m_observe_cname_chain { false };
+    CnameDecisionGate m_cname_decision_gate;
+    Optional<u64> m_cname_decision_nonce;
+    RefPtr<Core::Timer> m_cname_decision_timer;
+    bool m_cname_observation_finished { false };
+    Optional<CnameChain> m_pending_cname_candidate;
     bool m_informed_client_requires_network { false };
     bool m_informed_client_request_started { false };
     bool m_cache_entry_was_revalidated { false };
@@ -357,6 +401,7 @@ private:
     // Cache the first spelling of each header name to avoid repeated HeaderList searches.
     HashTable<ByteString, CaseInsensitiveASCIIStringTraits> m_received_response_header_names;
     bool m_sent_response_headers_to_client { false };
+    bool m_browser_navigation_admission_started { false };
 
     AllocatingMemoryStream m_response_buffer;
     RefPtr<Core::Notifier> m_client_writer_notifier;

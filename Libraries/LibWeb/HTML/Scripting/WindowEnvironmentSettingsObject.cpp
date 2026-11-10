@@ -14,6 +14,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/Page/Page.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 
 namespace Web::HTML {
@@ -28,6 +29,35 @@ WindowEnvironmentSettingsObject::WindowEnvironmentSettingsObject(Window& window,
 }
 
 WindowEnvironmentSettingsObject::~WindowEnvironmentSettingsObject() = default;
+
+WindowEnvironmentSettingsObject* WindowEnvironmentSettingsObject::actual_window_environment(EnvironmentSettingsObject& environment)
+{
+    if (!is<WindowEnvironmentSettingsObject>(environment))
+        return nullptr;
+    auto& window_environment = as<WindowEnvironmentSettingsObject>(environment);
+    auto responsible_document = environment.responsible_document();
+    if (!responsible_document)
+        return nullptr;
+
+    auto window = responsible_document->window();
+    if (!window || window != window_environment.m_window || window->associated_document_if_any() != responsible_document)
+        return nullptr;
+    return &window_environment;
+}
+
+void WindowEnvironmentSettingsObject::note_sensitive_activity(EnvironmentSettingsObject& environment, SensitiveActivity activity)
+{
+    if (auto* window_environment = actual_window_environment(environment)) {
+        window_environment->m_sensitive_activity_flags |= static_cast<u8>(activity);
+        window_environment->m_window->page().note_hibernation_sensitive_activity(static_cast<u8>(activity));
+    }
+}
+
+bool WindowEnvironmentSettingsObject::has_sensitive_activity(EnvironmentSettingsObject& environment, SensitiveActivity activity)
+{
+    auto* window_environment = actual_window_environment(environment);
+    return !window_environment || (window_environment->m_sensitive_activity_flags & static_cast<u8>(activity)) != 0;
+}
 
 void WindowEnvironmentSettingsObject::visit_edges(JS::Cell::Visitor& visitor)
 {

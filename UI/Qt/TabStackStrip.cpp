@@ -10,7 +10,9 @@
 #include <UI/Qt/TabStripView.h>
 
 #include <QHBoxLayout>
+#include <QScrollBar>
 #include <QString>
+#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -18,6 +20,8 @@ namespace Ladybird {
 
 static constexpr size_t maximum_breadcrumb_depth = 65;
 static constexpr int horizontal_strip_row_height = 36;
+static constexpr int drag_timer_interval_ms = 30;
+static constexpr int drag_autoscroll_edge_size = 28;
 
 TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWindowId window_id, QWidget* parent)
     : QWidget(parent)
@@ -25,12 +29,17 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
     , m_window_id(window_id)
 {
     m_drag_clock.start();
+    m_drag_timer = new QTimer(this);
+    m_drag_timer->setInterval(drag_timer_interval_ms);
+    QObject::connect(m_drag_timer, &QTimer::timeout, this, [this] { advance_drag_timer(); });
     m_layout = new QVBoxLayout(this);
     m_layout->setContentsMargins(0, 0, 0, 0);
     m_layout->setSpacing(0);
 
     m_primary_strip = new TabStripView(m_model, m_window_id, this);
     m_secondary_strip = new TabStripView(m_model, m_window_id, this);
+    m_primary_strip->set_drag_autoscroll_enabled(false);
+    m_secondary_strip->set_drag_autoscroll_enabled(false);
     m_primary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_secondary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_primary_strip->setFixedHeight(horizontal_strip_row_height);
@@ -77,6 +86,10 @@ void TabStackStrip::forward_requested_actions()
             if (m_on_context_requested)
                 m_on_context_requested(item, position);
         });
+        view.set_on_reorder_requested([this](auto item, int direction) {
+            if (m_on_reorder_requested)
+                m_on_reorder_requested(item, direction);
+        });
         view.set_on_close_requested([this](auto item) {
             if (m_on_close_requested)
                 m_on_close_requested(item);
@@ -86,9 +99,84 @@ void TabStackStrip::forward_requested_actions()
                 m_on_stack_toggle_requested(item);
         });
         view.set_on_drag_event([this](auto const& event) { handle_drag_event(event); });
+        auto is_primary = &view == m_primary_strip;
+        view.set_native_drag_callbacks(
+            [this](auto item) -> Optional<String> {
+                if (!m_native_drag_ticket_callback || !model_item_exists_in_window(item))
+                    return {};
+                return m_native_drag_ticket_callback(item);
+            },
+            [this, is_primary](auto ticket, auto position, auto target, bool is_drop) {
+                return handle_native_drag_event(ticket, position, target, is_drop, is_primary);
+            },
+            [this](auto ticket, bool accepted) {
+                if (m_native_drag_finish_callback)
+                    m_native_drag_finish_callback(ticket, accepted);
+                cancel_drag();
+            });
     };
     install(*m_primary_strip);
     install(*m_secondary_strip);
+}
+
+void TabStackStrip::set_native_drag_callbacks(NativeDragTicketCallback ticket, NativeDragResolveCallback resolve, NativeCrossWindowDropCallback cross_drop, NativeDragFinishCallback finish)
+{
+    m_native_drag_ticket_callback = AK::move(ticket);
+    m_native_drag_resolve_callback = AK::move(resolve);
+    m_native_cross_window_drop_callback = AK::move(cross_drop);
+    m_native_drag_finish_callback = AK::move(finish);
+    // Reinstall the event closures now that owner callbacks are available.
+    forward_requested_actions();
+}
+
+bool TabStackStrip::handle_native_drag_event(StringView nonce, QPoint global_position, Optional<WebView::ModelItemId> target, bool is_drop, bool is_primary)
+{
+    m_drag_pointer_global = global_position;
+    if (!m_native_drag_resolve_callback)
+        return false;
+    auto source = m_native_drag_resolve_callback(nonce, is_drop);
+    if (!source.has_value() || source->owner.isNull())
+        return false;
+
+    if (source->item.kind == WebView::ModelItemId::Kind::Tab) {
+        auto* source_item_record = m_model.tab(source->item.value);
+        if (!source_item_record || source_item_record->window_id != source->window_id || source_item_record->pinned)
+            return false;
+    } else if (source->item.kind == WebView::ModelItemId::Kind::Stack) {
+        auto* source_item_record = m_model.stack({ source->item.value });
+        if (!source_item_record || source_item_record->window_id != source->window_id || source_item_record->parent_stack.has_value())
+            return false;
+    } else {
+        return false;
+    }
+
+    // A source owned by this top-level window stays on the existing intent path;
+    // only a different owner reaches BrowserWindow's cross-window transfer callback.
+    if (source->owner == window()) {
+        auto source_item = source->item;
+        if (!m_drag_source.has_value() || m_drag_source.value() != source_item || !model_item_exists_in_window(source_item))
+            return false;
+        if (target.has_value() && target.value() != source_item && !model_item_exists_in_window(target.value()))
+            return false;
+        m_drag_source = source_item;
+        update_drag_target(global_position, static_cast<u64>(max<qint64>(0, m_drag_clock.elapsed())));
+        if (!is_drop)
+            return true;
+        auto now_ms = static_cast<u64>(max<qint64>(0, m_drag_clock.elapsed()));
+        auto result = m_drag_intent.drop({ static_cast<double>(global_position.x()), static_cast<double>(global_position.y()) }, now_ms);
+        Optional<TabStackDragIntent::DropIntent> intent;
+        if (!result.is_error())
+            intent = result.release_value();
+        cancel_drag();
+        if (!intent.has_value() || !m_on_drop_requested)
+            return false;
+        m_on_drop_requested(intent.value());
+        return true;
+    }
+
+    if (!is_primary || !m_native_cross_window_drop_callback)
+        return false;
+    return m_native_cross_window_drop_callback(source.value(), global_position, is_primary, is_drop);
 }
 
 bool TabStackStrip::model_item_exists_in_window(WebView::ModelItemId item) const
@@ -116,7 +204,8 @@ void TabStackStrip::update_drag_feedback(QPoint global_position, Optional<QRect>
     auto target = m_drag_target.value();
     auto* target_view = m_primary_strip->item_rect_global(target).has_value() ? m_primary_strip : m_secondary_strip;
     auto feedback = TabStripView::DragFeedback::ReorderBefore;
-    if (m_drag_group_ready && target.kind == WebView::ModelItemId::Kind::Stack) {
+    // NB: A dwell over a stack groups into it; a dwell over a tab stacks the two tabs together.
+    if (m_drag_group_ready) {
         feedback = TabStripView::DragFeedback::Group;
     } else {
         auto coordinate = m_mode == Mode::Horizontal ? global_position.x() : global_position.y();
@@ -128,6 +217,7 @@ void TabStackStrip::update_drag_feedback(QPoint global_position, Optional<QRect>
 
 void TabStackStrip::update_drag_target(QPoint global_position, u64 now_ms)
 {
+    m_drag_pointer_global = global_position;
     Optional<WebView::ModelItemId> target;
     Optional<QRect> target_rect;
     for (auto* view : { m_primary_strip, m_secondary_strip }) {
@@ -161,6 +251,134 @@ void TabStackStrip::update_drag_target(QPoint global_position, u64 now_ms)
     }
     m_drag_group_ready = m_drag_intent.is_group_ready();
     update_drag_feedback(global_position, target_rect);
+    update_drag_timer();
+}
+
+void TabStackStrip::update_drag_timer()
+{
+    if (!m_drag_source.has_value()) {
+        m_drag_timer->stop();
+        return;
+    }
+
+    auto visible_view_at_pointer = [&]() -> TabStripView* {
+        TabStripView* views[] { m_primary_strip, m_secondary_strip };
+        auto view_count = m_mode == Mode::Horizontal ? 2u : 1u;
+        for (size_t index = 0; index < view_count; ++index) {
+            auto* view = views[index];
+            auto* viewport = view->viewport();
+            if (!view->isVisible() || !viewport->isVisible())
+                continue;
+            QRect viewport_global(viewport->mapToGlobal(QPoint {}), viewport->size());
+            if (viewport_global.contains(m_drag_pointer_global))
+                return view;
+        }
+        return nullptr;
+    };
+
+    auto* view = visible_view_at_pointer();
+    auto dwell_pending = m_drag_target.has_value() && !m_drag_group_ready;
+    if (!view) {
+        if (dwell_pending) {
+            if (!m_drag_timer->isActive())
+                m_drag_timer->start();
+        } else {
+            m_drag_timer->stop();
+        }
+        return;
+    }
+
+    auto* scrollbar = m_mode == Mode::Horizontal ? view->horizontalScrollBar() : view->verticalScrollBar();
+    auto viewport_origin = view->viewport()->mapToGlobal(QPoint {});
+    auto edge_coordinate = m_mode == Mode::Horizontal
+        ? m_drag_pointer_global.x() - viewport_origin.x()
+        : m_drag_pointer_global.y() - viewport_origin.y();
+    auto viewport_extent = m_mode == Mode::Horizontal ? view->viewport()->width() : view->viewport()->height();
+    int direction = 0;
+    if (edge_coordinate < drag_autoscroll_edge_size)
+        direction = -1;
+    else if (edge_coordinate >= viewport_extent - drag_autoscroll_edge_size)
+        direction = 1;
+
+    if ((direction < 0 && scrollbar->value() <= scrollbar->minimum())
+        || (direction > 0 && scrollbar->value() >= scrollbar->maximum()))
+        direction = 0;
+
+    if (direction == 0) {
+        if (dwell_pending) {
+            if (!m_drag_timer->isActive())
+                m_drag_timer->start();
+        } else {
+            m_drag_timer->stop();
+        }
+        return;
+    }
+    if (!m_drag_timer->isActive())
+        m_drag_timer->start();
+}
+
+void TabStackStrip::advance_drag_timer()
+{
+    if (!m_drag_source.has_value()) {
+        m_drag_timer->stop();
+        return;
+    }
+
+    // The stationary-pointer case needs timer-driven intent updates too: without another native
+    // mouse-move event, an elapsed group dwell would otherwise remain painted as a reorder until
+    // the eventual drop. update_drag_target also re-hit-tests the stable target after scrolling.
+    auto now_ms = static_cast<u64>(max<qint64>(0, m_drag_clock.elapsed()));
+    update_drag_target(m_drag_pointer_global, now_ms);
+    if (!m_drag_source.has_value())
+        return;
+
+    TabStripView* view = nullptr;
+    TabStripView* views[] { m_primary_strip, m_secondary_strip };
+    auto view_count = m_mode == Mode::Horizontal ? 2u : 1u;
+    for (size_t index = 0; index < view_count; ++index) {
+        auto* candidate = views[index];
+        auto* viewport = candidate->viewport();
+        if (!candidate->isVisible() || !viewport->isVisible())
+            continue;
+        QRect viewport_global(viewport->mapToGlobal(QPoint {}), viewport->size());
+        if (viewport_global.contains(m_drag_pointer_global)) {
+            view = candidate;
+            break;
+        }
+    }
+    if (!view) {
+        if (!m_drag_target.has_value() || m_drag_group_ready)
+            m_drag_timer->stop();
+        return;
+    }
+
+    auto* scrollbar = m_mode == Mode::Horizontal ? view->horizontalScrollBar() : view->verticalScrollBar();
+    auto viewport_origin = view->viewport()->mapToGlobal(QPoint {});
+    auto edge_coordinate = m_mode == Mode::Horizontal
+        ? m_drag_pointer_global.x() - viewport_origin.x()
+        : m_drag_pointer_global.y() - viewport_origin.y();
+    auto viewport_extent = m_mode == Mode::Horizontal ? view->viewport()->width() : view->viewport()->height();
+    int direction = edge_coordinate < drag_autoscroll_edge_size ? -1 : (edge_coordinate >= viewport_extent - drag_autoscroll_edge_size ? 1 : 0);
+    if ((direction < 0 && scrollbar->value() <= scrollbar->minimum())
+        || (direction > 0 && scrollbar->value() >= scrollbar->maximum()))
+        direction = 0;
+    if (direction == 0) {
+        if (!m_drag_target.has_value() || m_drag_group_ready)
+            m_drag_timer->stop();
+        return;
+    }
+
+    auto step = clamp(scrollbar->pageStep() / 10, 24, 96);
+    auto previous_value = scrollbar->value();
+    scrollbar->setValue(previous_value + direction * step);
+    if (scrollbar->value() == previous_value) {
+        m_drag_timer->stop();
+        return;
+    }
+
+    // The pointer stays in place while content moves beneath it. Resolve the new stable-ID target
+    // after every step so feedback and dwell never refer to the row that just scrolled away.
+    update_drag_target(m_drag_pointer_global, static_cast<u64>(max<qint64>(0, m_drag_clock.elapsed())));
 }
 
 void TabStackStrip::handle_drag_event(TabStripView::DragEvent const& event)
@@ -204,10 +422,12 @@ void TabStackStrip::handle_drag_event(TabStripView::DragEvent const& event)
 
 void TabStackStrip::cancel_drag()
 {
+    m_drag_timer->stop();
     m_drag_intent.cancel();
     m_drag_source.clear();
     m_drag_target.clear();
     m_drag_group_ready = false;
+    m_drag_pointer_global = {};
     if (m_primary_strip)
         m_primary_strip->set_drag_feedback({}, {});
     if (m_secondary_strip)
@@ -268,6 +488,8 @@ void TabStackStrip::refresh(WebView::TabModelDelta const& delta)
         m_primary_strip->refresh(delta);
     if (!secondary_projection_changed)
         m_secondary_strip->refresh(delta);
+    if (auto* popup_strip = compact_stack_popup_strip())
+        popup_strip->refresh(delta);
     update_projections_and_selection();
 }
 
@@ -278,8 +500,33 @@ size_t TabStackStrip::breadcrumb_control_count() const
     return m_breadcrumb_path.size() + (m_breadcrumb_path.size() > 1 ? 1 : 0);
 }
 
+Vector<WebView::SessionTabId> TabStackStrip::selected_tab_ids() const
+{
+    Vector<WebView::SessionTabId> result;
+    auto append = [&](TabStripView const& view) {
+        for (auto id : view.selected_tab_ids()) {
+            if (!result.contains_slow(id))
+                result.append(id);
+        }
+    };
+    append(*m_primary_strip);
+    append(*m_secondary_strip);
+    if (m_compact_popup_strip)
+        append(*m_compact_popup_strip);
+    return result;
+}
+
+void TabStackStrip::clear_multi_selection()
+{
+    m_primary_strip->clear_multi_selection();
+    m_secondary_strip->clear_multi_selection();
+    if (m_compact_popup_strip)
+        m_compact_popup_strip->clear_multi_selection();
+}
+
 void TabStackStrip::handle_user_activation(WebView::ModelItemId item)
 {
+    clear_multi_selection();
     if (item.kind == WebView::ModelItemId::Kind::Tab) {
         auto* record = m_model.tab(item.value);
         if (!record || record->window_id != m_window_id)
@@ -295,11 +542,114 @@ void TabStackStrip::handle_user_activation(WebView::ModelItemId item)
     if (!stack || stack->window_id != m_window_id)
         return;
 
+    if (m_mode == Mode::Horizontal && m_stack_presentation == StackPresentation::Compact) {
+        // A second click on the stack that holds the current tab lists its tabs; otherwise activate its tab.
+        if (m_current_tab.has_value() && is_descendant_of(m_current_tab.value(), stack->id)) {
+            show_compact_stack_popup(stack->id);
+            return;
+        }
+    }
+    if (m_mode == Mode::Horizontal && m_stack_presentation == StackPresentation::Accordion && stack->collapsed && m_on_stack_toggle_requested)
+        m_on_stack_toggle_requested(WebView::ModelItemId::stack(stack->id));
+
     m_shown_stack = stack->id;
     m_current_tab = preferred_descendant(stack->id);
     update_projections_and_selection();
     if (m_current_tab.has_value() && m_on_activate)
         m_on_activate(m_current_tab.value());
+}
+
+void TabStackStrip::set_stack_presentation(StackPresentation presentation)
+{
+    if (m_stack_presentation == presentation)
+        return;
+    cancel_drag();
+    close_compact_stack_popup();
+    m_stack_presentation = presentation;
+    update_projections_and_selection();
+}
+
+TabStripView* TabStackStrip::compact_stack_popup_strip() const
+{
+    return m_compact_popup ? m_compact_popup_strip : nullptr;
+}
+
+void TabStackStrip::close_compact_stack_popup()
+{
+    if (!m_compact_popup)
+        return;
+    auto* popup = m_compact_popup.data();
+    m_compact_popup.clear();
+    m_compact_popup_strip = nullptr;
+    popup->hide();
+    popup->deleteLater();
+}
+
+void TabStackStrip::show_compact_stack_popup(WebView::StackId stack_id)
+{
+    auto const* stack = m_model.stack(stack_id);
+    if (!stack || stack->window_id != m_window_id)
+        return;
+    close_compact_stack_popup();
+
+    auto* popup = new QFrame(this, Qt::Popup);
+    popup->setObjectName("CompactStackPopup");
+    popup->setAttribute(Qt::WA_DeleteOnClose);
+    popup->setFrameShape(QFrame::StyledPanel);
+    auto* layout = new QVBoxLayout(popup);
+    layout->setContentsMargins(2, 2, 2, 2);
+    // One virtualized view lists the whole stack, so a stack of thousands of tabs costs one widget.
+    auto* list = new TabStripView(m_model, m_window_id, popup);
+    list->set_drag_autoscroll_enabled(false);
+    list->set_projection(TabStripView::Axis::Vertical, stack_id, true);
+    if (m_current_tab.has_value())
+        list->set_selected(WebView::ModelItemId::tab(m_current_tab.value()));
+    layout->addWidget(list);
+    if (m_icon_provider) {
+        list->set_icon_provider([this](WebView::SessionTabId id) -> QIcon {
+            return m_icon_provider ? m_icon_provider(id) : QIcon {};
+        });
+    }
+    list->set_on_activate([this](WebView::ModelItemId item) {
+        if (item.kind != WebView::ModelItemId::Kind::Tab)
+            return;
+        close_compact_stack_popup();
+        handle_user_activation(item);
+    });
+    list->set_on_context_requested([this](auto item, auto position) {
+        if (m_on_context_requested)
+            m_on_context_requested(item, position);
+    });
+    list->set_on_reorder_requested([this](auto item, int direction) {
+        if (m_on_reorder_requested)
+            m_on_reorder_requested(item, direction);
+    });
+    list->set_on_close_requested([this](auto item) {
+        if (m_on_close_requested)
+            m_on_close_requested(item);
+    });
+    list->set_on_stack_toggle_requested([this](auto item) {
+        if (m_on_stack_toggle_requested)
+            m_on_stack_toggle_requested(item);
+    });
+
+    constexpr int row_height = 32;
+    auto rows = static_cast<int>(min<size_t>(list->projection_count(), 14));
+    popup->resize(340, max(rows, 1) * row_height + 8);
+    auto anchor = m_primary_strip->item_rect_global(WebView::ModelItemId::stack(stack_id));
+    auto origin = anchor.has_value() ? anchor->bottomLeft() : mapToGlobal(rect().bottomLeft());
+    popup->move(origin);
+    m_compact_popup = popup;
+    m_compact_popup_strip = list;
+    QObject::connect(popup, &QObject::destroyed, this, [this, popup] {
+        if (m_compact_popup.data() == popup || !m_compact_popup) {
+            m_compact_popup.clear();
+            m_compact_popup_strip = nullptr;
+        }
+    });
+    popup->show();
+    if (m_current_tab.has_value())
+        list->ensure_visible(WebView::ModelItemId::tab(m_current_tab.value()));
 }
 
 void TabStackStrip::navigate_to_stack(WebView::StackId id, bool preserve_current_tab)
@@ -437,6 +787,28 @@ void TabStackStrip::update_projections_and_selection()
 
     auto path = m_shown_stack.has_value() ? path_to_stack(m_shown_stack.value()) : Vector<WebView::StackId> {};
     m_breadcrumb_path = AK::move(path);
+    bool horizontal = m_mode == Mode::Horizontal;
+    m_primary_strip->set_horizontal_nesting(horizontal && m_stack_presentation == StackPresentation::Accordion);
+    m_primary_strip->set_stack_headers_show_active_tab(horizontal && m_stack_presentation == StackPresentation::Compact);
+    if (horizontal && m_stack_presentation != StackPresentation::TwoLevel) {
+        // Accordion selects the tab itself where it is shown inline; compact selects the root stack holding it.
+        Optional<WebView::ModelItemId> selection;
+        if (m_current_tab.has_value()) {
+            if (m_stack_presentation == StackPresentation::Accordion && m_primary_strip->projects(WebView::ModelItemId::tab(m_current_tab.value())))
+                selection = WebView::ModelItemId::tab(m_current_tab.value());
+            else if (!m_breadcrumb_path.is_empty())
+                selection = WebView::ModelItemId::stack(m_breadcrumb_path[0]);
+            else
+                selection = WebView::ModelItemId::tab(m_current_tab.value());
+        }
+        m_primary_strip->set_selected(selection);
+        m_secondary_strip->hide();
+        m_breadcrumb_layout->setEnabled(false);
+        m_up_button->hide();
+        for (auto* button : m_breadcrumb_buttons)
+            button->hide();
+        return;
+    }
     if (m_mode == Mode::Vertical) {
         m_primary_strip->set_selected(m_current_tab.has_value() ? Optional<WebView::ModelItemId> { WebView::ModelItemId::tab(m_current_tab.value()) } : Optional<WebView::ModelItemId> {});
         m_breadcrumb_layout->setEnabled(false);
@@ -503,6 +875,18 @@ void TabStackStrip::update_breadcrumb_controls()
     }
     m_up_button->setVisible(path.size() > 1);
     m_up_button->setEnabled(path.size() > 1);
+}
+
+void TabStackStrip::set_icon_provider(Function<QIcon(WebView::SessionTabId)> provider)
+{
+    // Both rows paint the same tabs, so they share this strip's provider.
+    m_icon_provider = AK::move(provider);
+    m_primary_strip->set_icon_provider([this](WebView::SessionTabId id) -> QIcon {
+        return m_icon_provider ? m_icon_provider(id) : QIcon {};
+    });
+    m_secondary_strip->set_icon_provider([this](WebView::SessionTabId id) -> QIcon {
+        return m_icon_provider ? m_icon_provider(id) : QIcon {};
+    });
 }
 
 }

@@ -11,7 +11,9 @@
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
+#include <AK/String.h>
 #include <AK/Utf16String.h>
+#include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
 #include <LibHTTP/Forward.h>
 #include <LibRequests/Forward.h>
@@ -33,10 +35,8 @@ class WEBVIEW_API NavigationLoader final
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    static NonnullRefPtr<NavigationLoader> create(IsPrivate is_private, Web::HTML::NavigationPopulationRequest request)
-    {
-        return adopt_ref(*new NavigationLoader(is_private, move(request)));
-    }
+    static NonnullRefPtr<NavigationLoader> create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request);
+    static NonnullRefPtr<NavigationLoader> create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation);
 
     ~NavigationLoader();
 
@@ -56,41 +56,51 @@ public:
         Web::HTML::CrossProcessId document_id;
         // The permissions policy created for navigationParams in the UI process, if it handled them.
         Optional<Web::PermissionsPolicy::PermissionsPolicy> permissions_policy {};
+        Optional<String> document_identity {};
+    };
+    struct ServerResponseObservation {
+        // The URL on the RequestServer Request that produced this leased response head.
+        // This is lease metadata, not the Fetch response URL list or an authenticated navigation destination.
+        URL::URL server_request_url;
+        Optional<u32> status_code;
     };
     Optional<ResponseDocument> response_document() const;
-    void set_document(CanonicalDocument const&, CanonicalNavigable const&);
+    Optional<ServerResponseObservation> const& server_response_observation() const { return m_server_response_observation; }
+    RefPtr<BrowserOwnedNavigation> browser_owned_navigation() const;
+    bool response_is_browser_owned() const { return m_response_is_browser_owned; }
+    void set_document(CanonicalDocument&, CanonicalNavigable const&);
 
-    void did_finish_navigation_params_creation(Web::HTML::NavigationPopulationResult);
+    ErrorOr<void> did_finish_navigation_params_creation(Web::HTML::NavigationPopulationResult);
     void acquire_response_body(Function<void(bool)> completion_steps);
     void obtain_the_response_policies(CanonicalNavigable const&);
     void check_the_responses_adherence_to_its_embedder_policy(CanonicalNavigable const&);
     // Moves the response to the document host's RequestServer for its top-level site, if different.
-    void move_response_body_to(RequestServerSiteBindings const& host_bindings, Function<void(bool)> completion_steps);
+    void move_response_body_to(WebContentClient& host_client, Function<void(bool)> completion_steps);
     bool response_body_matches(int request_server_client_id, u64 request_server_request_id) const;
     Web::HTML::NavigationPopulationRequest const& request() const { return m_request; }
     Web::HTML::NavigationPopulationResult const& result() const;
     Web::HTML::NavigationPopulationResult take_result();
     void reclaim_response_body_after_failed_handoff();
 
-    static void discard(IsPrivate, Web::HTML::NavigationPopulationResult&);
+    static void discard(BrowsingSession& source_session, Web::HTML::NavigationPopulationResult&);
 
 private:
-    NavigationLoader(IsPrivate is_private, Web::HTML::NavigationPopulationRequest request)
-        : m_is_private(is_private)
-        , m_request(move(request))
-    {
-    }
+    NavigationLoader(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation);
 
     void determine_the_origin_of_the_response();
     void did_acquire(bool succeeded);
     void set_response_body_callbacks(Requests::Request&);
     void release_response_body();
 
-    IsPrivate m_is_private { IsPrivate::No };
+    WeakPtr<BrowsingSession> m_source_session;
     Web::HTML::NavigationPopulationRequest m_request;
+    RefPtr<BrowserOwnedNavigation> m_browser_owned_navigation;
+    WeakPtr<CanonicalDocument> m_associated_document;
+    bool m_response_is_browser_owned { false };
     Optional<Web::HTML::NavigationPopulationResult> m_result;
     RefPtr<Requests::Request> m_response_body_request;
     RefPtr<HTTP::HeaderList> m_response_header_list;
+    Optional<ServerResponseObservation> m_server_response_observation;
     RefPtr<RequestServerInstance> m_response_body_request_server;
     Optional<int> m_response_body_request_server_client_id;
     Optional<u64> m_response_body_request_server_request_id;

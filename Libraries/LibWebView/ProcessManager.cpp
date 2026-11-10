@@ -8,8 +8,13 @@
 #include <AK/String.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
+#include <LibCore/System.h>
 #include <LibIPC/Connection.h>
 #include <LibWebView/ProcessManager.h>
+#include <errno.h>
+#if defined(AK_OS_LINUX)
+#    include <sys/wait.h>
+#endif
 
 namespace WebView {
 
@@ -25,6 +30,8 @@ ProcessType process_type_from_name(StringView name)
         return ProcessType::WebWorker;
     if (name == "RequestServer"sv)
         return ProcessType::RequestServer;
+    if (name == "UserCSSCompiler"sv)
+        return ProcessType::UserCSSCompiler;
     if (name == "ImageDecoder"sv)
         return ProcessType::ImageDecoder;
     if (name == "MediaServer"sv)
@@ -51,6 +58,8 @@ StringView process_name_from_type(ProcessType type)
         return "WebWorker"sv;
     case ProcessType::RequestServer:
         return "RequestServer"sv;
+    case ProcessType::UserCSSCompiler:
+        return "UserCSSCompiler"sv;
     case ProcessType::ImageDecoder:
         return "ImageDecoder"sv;
     case ProcessType::MediaServer:
@@ -66,15 +75,57 @@ StringView process_name_from_type(ProcessType type)
 ProcessManager::ProcessManager()
     : on_process_added([](Process&) { })
     , on_process_exited([](Process&&, Optional<int>) { })
-    , m_process_monitor(ProcessMonitor([this](pid_t pid, Optional<int> exit_status) {
-        auto child_id = m_child_ids_by_pid.get(pid);
-        if (!child_id.has_value())
-            return;
-        if (auto process = remove_process(*child_id); process.has_value()) {
-            process->save_crash_report(exit_status);
-            on_process_exited(process.release_value(), exit_status);
-        }
-    }))
+    , on_process_state_observed([](ProcessStateObservation const&) { })
+    , on_process_observation_lost([](ChildIdentity, int) { })
+    , m_process_monitor(ProcessMonitor(
+          [this](pid_t pid, Optional<int> exit_status) {
+              auto child_id = m_child_ids_by_pid.get(pid).value_or(0);
+              if (child_id != 0) {
+                  if (m_hibernation_operations.contains(child_id)) {
+                      observe_hibernation_terminal({ child_id, pid }, exit_status);
+                  }
+                  if (auto process = remove_process(child_id); process.has_value()) {
+                      process->save_crash_report(exit_status);
+                      // A terminal operation phase was recorded from this exact wait status before removal. The
+                      // existing process-exit callback is the terminal notification and can query that ticket.
+                      on_process_exited(process.release_value(), exit_status);
+                  }
+                  return;
+              }
+
+              if (auto on_exit = m_auxiliary_exit_handlers.take(pid); on_exit.has_value())
+                  (*on_exit)(exit_status);
+          },
+          [this](pid_t pid, int wait_status, u64 sequence) {
+#if defined(AK_OS_LINUX)
+              auto child_id = m_child_ids_by_pid.get(pid).value_or(0);
+              if (child_id == 0)
+                  return;
+              auto kind = WIFSTOPPED(wait_status) ? ProcessStateObservation::Kind::Stopped : ProcessStateObservation::Kind::Continued;
+              ChildIdentity child { child_id, pid };
+              observe_hibernation_state(child, wait_status, sequence);
+              on_process_state_observed({ child, kind, wait_status, sequence });
+#else
+              (void)pid;
+              (void)wait_status;
+              (void)sequence;
+#endif
+          },
+          [this](pid_t pid, ProcessMonitor::ObservationErrorKind kind, int error_code) {
+              if (auto child_id = m_child_ids_by_pid.get(pid); child_id.has_value()) {
+                  auto child_id_value = *child_id;
+                  ChildIdentity identity { child_id_value, pid };
+                  if (kind == ProcessMonitor::ObservationErrorKind::WaitOwnershipLost) {
+                      (void)m_child_wait_ownership_lost.set(child_id_value);
+                      cancel_forced_exit(child_id_value);
+                      dbgln("Process exit observation was lost; retaining child without signaling it");
+                  } else {
+                      dbgln("Process state observation sequence exhausted; terminal monitoring continues");
+                  }
+                  mark_hibernation_operation_unverifiable(child_id_value);
+                  on_process_observation_lost(identity, error_code);
+              }
+          }))
 {
     add_process(Process::for_browser());
 
@@ -85,6 +136,8 @@ ProcessManager::ProcessManager()
     set_process_task_name_port(getpid(), Core::MachPort::adopt_right(task_name_port, Core::MachPort::PortRight::Send));
 #endif
 }
+
+ProcessManager::~ProcessManager() = default;
 
 Optional<Process&> ProcessManager::find_process(pid_t pid)
 {
@@ -111,12 +164,349 @@ ChildIdentity ProcessManager::add_process(WebView::Process&& process)
         child_id = m_next_child_id++;
     }
     process.did_register({}, child_id);
+    if (process.type() == ProcessType::WebContent) {
+        auto pinned_identity = HibernationProcessHandle::capture({ child_id, pid });
+        if (pinned_identity.is_error())
+            VERIFY(m_webcontent_identity_capture_failures.set(child_id) == AK::HashSetResult::InsertedNewEntry);
+        else
+            VERIFY(m_pinned_webcontent_identities.set(child_id, pinned_identity.release_value()) == AK::HashSetResult::InsertedNewEntry);
+    }
     on_process_added(process);
     VERIFY(m_processes.set(child_id, move(process)) == AK::HashSetResult::InsertedNewEntry);
     VERIFY(m_child_ids_by_pid.set(pid, child_id) == AK::HashSetResult::InsertedNewEntry);
     m_statistics.processes.append(make<Core::Platform::ProcessInfo>(pid));
-    m_process_monitor.add_process(pid);
+    if (pid != Core::System::getpid())
+        VERIFY(m_process_monitor.add_process(pid));
     return { child_id, pid };
+}
+
+ProcessManager::PinnedIdentityResult ProcessManager::pinned_identity_for_child(ChildIdentity child) const
+{
+    verify_event_loop();
+    auto refused = [](PinnedIdentityStatus reason) {
+        return PinnedIdentityResult { .identity = {}, .refusal = reason };
+    };
+    if (child.child_id == 0 || child.pid <= 0)
+        return refused(PinnedIdentityStatus::InvalidChildIdentity);
+
+    if (m_child_wait_ownership_lost.contains(child.child_id))
+        return refused(PinnedIdentityStatus::WaitOwnershipLost);
+
+    auto process = m_processes.get(child.child_id);
+    if (!process.has_value()) {
+        if (auto owner = m_child_ids_by_pid.get(child.pid); owner.has_value())
+            return refused(PinnedIdentityStatus::ChildMismatch);
+        return refused(PinnedIdentityStatus::Unregistered);
+    }
+    if (process->pid() != child.pid || m_child_ids_by_pid.get(child.pid).value_or(0) != child.child_id)
+        return refused(PinnedIdentityStatus::ChildMismatch);
+    if (process->type() != ProcessType::WebContent)
+        return refused(PinnedIdentityStatus::WrongProcessType);
+    if (m_webcontent_identity_capture_failures.contains(child.child_id))
+        return refused(PinnedIdentityStatus::CaptureUnavailable);
+
+    auto pinned = m_pinned_webcontent_identities.get(child.child_id);
+    if (!pinned.has_value())
+        return refused(PinnedIdentityStatus::CaptureUnavailable);
+    auto const& identity = pinned->identity();
+    if (identity.birth.child_id != child.child_id || identity.birth.pid != child.pid)
+        return refused(PinnedIdentityStatus::ChildMismatch);
+    auto terminal = pinned->is_terminal();
+    if (terminal.is_error() || terminal.value())
+        return refused(PinnedIdentityStatus::TerminalOrUnverifiable);
+    return { .identity = identity, .refusal = PinnedIdentityStatus::Available };
+}
+
+bool ProcessManager::operation_ticket_matches(HibernationOperation const& operation, HibernationOperationTicket const& ticket) const
+{
+    auto const& expected = operation.ticket;
+    return expected.child.child_id == ticket.child.child_id
+        && expected.child.pid == ticket.child.pid
+        && expected.nonce == ticket.nonce
+        && expected.identity == ticket.identity;
+}
+
+void ProcessManager::set_hibernation_operation_phase(u64 child_id, HibernationOperationPhase phase)
+{
+    auto operation = m_hibernation_operations.get(child_id);
+    if (!operation.has_value() || operation->phase == phase)
+        return;
+    operation->phase = phase;
+}
+
+void ProcessManager::mark_hibernation_operation_unverifiable(u64 child_id)
+{
+    auto operation = m_hibernation_operations.get(child_id);
+    if (!operation.has_value() || operation->phase == HibernationOperationPhase::Terminal)
+        return;
+    set_hibernation_operation_phase(child_id, HibernationOperationPhase::Unverifiable);
+}
+
+void ProcessManager::observe_hibernation_state(ChildIdentity child, int wait_status, u64 sequence)
+{
+#if defined(AK_OS_LINUX)
+    auto operation = m_hibernation_operations.get(child.child_id);
+    if (!operation.has_value())
+        return;
+    if (operation->ticket.child.pid != child.pid || sequence <= operation->last_observation_sequence) {
+        mark_hibernation_operation_unverifiable(child.child_id);
+        return;
+    }
+    operation->last_observation_sequence = sequence;
+
+    if (WIFSTOPPED(wait_status)) {
+        if (WSTOPSIG(wait_status) != SIGSTOP) {
+            mark_hibernation_operation_unverifiable(child.child_id);
+            return;
+        }
+        if (operation->phase == HibernationOperationPhase::AwaitingStop) {
+            set_hibernation_operation_phase(child.child_id, HibernationOperationPhase::Stopped);
+            return;
+        }
+        if (operation->phase == HibernationOperationPhase::AbortResumed) {
+            mark_hibernation_operation_unverifiable(child.child_id);
+            return;
+        }
+        if (operation->phase != HibernationOperationPhase::AbortPending)
+            return;
+
+        // An early SIGCONT can precede the renderer's delayed SIGSTOP. Require a fresh WCONTINUED after
+        // re-continuing that late stop; an earlier resume ACK remains valid for this operation.
+        operation = m_hibernation_operations.get(child.child_id);
+        if (!operation.has_value())
+            return;
+        operation->observed_continued = false;
+        auto pin = m_pinned_webcontent_identities.get(child.child_id);
+        if (!pin.has_value() || pin->identity() != operation->ticket.identity || m_child_wait_ownership_lost.contains(child.child_id)) {
+            mark_hibernation_operation_unverifiable(child.child_id);
+            return;
+        }
+        auto result = pin->request_continue();
+        if (result.is_error())
+            mark_hibernation_operation_unverifiable(child.child_id);
+        return;
+    }
+
+    if (!WIFCONTINUED(wait_status))
+        return;
+    if (operation->phase == HibernationOperationPhase::AbortPending) {
+        operation->observed_continued = true;
+        if (operation->resume_acknowledged)
+            set_hibernation_operation_phase(child.child_id, HibernationOperationPhase::AbortResumed);
+        return;
+    }
+    // A continue outside the one explicit pre-commit abort path cannot authorize any state transition.
+    if (operation->phase == HibernationOperationPhase::AwaitingStop || operation->phase == HibernationOperationPhase::Stopped)
+        mark_hibernation_operation_unverifiable(child.child_id);
+#else
+    (void)child;
+    (void)wait_status;
+    (void)sequence;
+#endif
+}
+
+void ProcessManager::observe_hibernation_terminal(ChildIdentity child, Optional<int> exit_status)
+{
+    auto operation = m_hibernation_operations.get(child.child_id);
+    if (!operation.has_value() || operation->ticket.child.pid != child.pid)
+        return;
+#if defined(AK_OS_LINUX)
+    if (exit_status.has_value() && (WIFEXITED(exit_status.value()) || WIFSIGNALED(exit_status.value()))) {
+        // The sole ProcessMonitor reaper supplied this status; pidfd readiness, manual removal and sent signals
+        // never enter this terminal transition.
+        set_hibernation_operation_phase(child.child_id, HibernationOperationPhase::Terminal);
+        return;
+    }
+#else
+    (void)exit_status;
+#endif
+    set_hibernation_operation_phase(child.child_id, HibernationOperationPhase::Unverifiable);
+}
+
+ErrorOr<HibernationOperationTicket> ProcessManager::reserve_hibernation_operation(ChildIdentity child, u64 nonce)
+{
+    verify_event_loop();
+    if (m_removing_all_processes)
+        return Error::from_errno(ESHUTDOWN);
+    if (nonce == 0 || child.child_id == 0 || child.pid <= 0)
+        return Error::from_errno(EINVAL);
+    if (auto last_nonce = m_last_hibernation_nonce_by_child.get(child.child_id); last_nonce.has_value() && nonce <= *last_nonce)
+        return Error::from_errno(EALREADY);
+    if (m_hibernation_attempted_children.contains(child.child_id) || m_hibernation_operations.contains(child.child_id))
+        return Error::from_errno(EALREADY);
+    auto pinned = pinned_identity_for_child(child);
+    if (!pinned.identity.has_value())
+        return Error::from_errno(ESRCH);
+    HibernationOperationTicket ticket { child, nonce, pinned.identity.release_value() };
+    HibernationOperation operation { .ticket = ticket };
+    VERIFY(m_hibernation_operations.set(child.child_id, move(operation)) == AK::HashSetResult::InsertedNewEntry);
+    VERIFY(m_hibernation_attempted_children.set(child.child_id) == AK::HashSetResult::InsertedNewEntry);
+    m_last_hibernation_nonce_by_child.set(child.child_id, nonce);
+    return ticket;
+}
+
+ErrorOr<void> ProcessManager::abandon_unsubmitted_hibernation_reservation(HibernationOperationTicket const& ticket)
+{
+    verify_event_loop();
+    auto operation = m_hibernation_operations.get(ticket.child.child_id);
+    if (!operation.has_value() || !operation_ticket_matches(*operation, ticket))
+        return Error::from_errno(ESRCH);
+    if (operation->phase != HibernationOperationPhase::AwaitingStop)
+        return Error::from_errno(EPERM);
+    if (!m_hibernation_attempted_children.contains(ticket.child.child_id))
+        return Error::from_errno(EPERM);
+
+    // Revalidate exact registration, wait ownership, and pinned process birth identity immediately before retiring
+    // the operation. In particular, this must not turn a stale ticket into a successful no-signal cleanup.
+    auto pinned = pinned_identity_for_child(ticket.child);
+    if (!pinned.identity.has_value() || *pinned.identity != ticket.identity)
+        return Error::from_errno(ESRCH);
+
+    // The caller may use this only after proving no prepare request was posted. Keep the per-child attempt marker so
+    // a second reservation cannot silently reuse the child after an uncertain coordinator failure.
+    m_hibernation_operations.remove(ticket.child.child_id);
+    return {};
+}
+
+Optional<HibernationOperationPhase> ProcessManager::hibernation_operation_phase(HibernationOperationTicket const& ticket) const
+{
+    verify_event_loop();
+    auto operation = m_hibernation_operations.get(ticket.child.child_id);
+    if (!operation.has_value() || !operation_ticket_matches(*operation, ticket))
+        return {};
+    return operation->phase;
+}
+
+ErrorOr<void> ProcessManager::request_hibernation_abort(HibernationOperationTicket const& ticket)
+{
+    verify_event_loop();
+    auto operation = m_hibernation_operations.get(ticket.child.child_id);
+    if (!operation.has_value() || !operation_ticket_matches(*operation, ticket))
+        return Error::from_errno(ESRCH);
+    if (operation->phase == HibernationOperationPhase::AbortPending || operation->phase == HibernationOperationPhase::AbortResumed)
+        return {};
+    if (operation->phase == HibernationOperationPhase::Committed || operation->phase == HibernationOperationPhase::Terminal || operation->phase == HibernationOperationPhase::Unverifiable)
+        return Error::from_errno(EPERM);
+    if (operation->phase != HibernationOperationPhase::AwaitingStop && operation->phase != HibernationOperationPhase::Stopped)
+        return Error::from_errno(EINVAL);
+
+    auto weak_monitor = m_process_monitor.make_weak_ptr();
+    set_hibernation_operation_phase(ticket.child.child_id, HibernationOperationPhase::AbortPending);
+    if (!weak_monitor)
+        return Error::from_errno(ECANCELED);
+    operation = m_hibernation_operations.get(ticket.child.child_id);
+    if (!operation.has_value() || !operation_ticket_matches(*operation, ticket))
+        return Error::from_errno(ESRCH);
+    auto pinned = m_pinned_webcontent_identities.get(ticket.child.child_id);
+    if (!pinned.has_value() || pinned->identity() != ticket.identity || m_child_wait_ownership_lost.contains(ticket.child.child_id)) {
+        mark_hibernation_operation_unverifiable(ticket.child.child_id);
+        return Error::from_errno(ESRCH);
+    }
+    auto result = pinned->request_continue();
+    if (result.is_error()) {
+        auto error = result.release_error();
+        mark_hibernation_operation_unverifiable(ticket.child.child_id);
+        return error;
+    }
+    return {};
+}
+
+ErrorOr<void> ProcessManager::acknowledge_hibernation_resume(HibernationOperationTicket const& ticket)
+{
+    verify_event_loop();
+    auto operation = m_hibernation_operations.get(ticket.child.child_id);
+    if (!operation.has_value() || !operation_ticket_matches(*operation, ticket))
+        return Error::from_errno(ESRCH);
+    if (operation->phase == HibernationOperationPhase::AbortResumed)
+        return {};
+    if (operation->phase != HibernationOperationPhase::AbortPending)
+        return Error::from_errno(EPERM);
+    operation->resume_acknowledged = true;
+    if (operation->observed_continued) {
+        auto weak_monitor = m_process_monitor.make_weak_ptr();
+        set_hibernation_operation_phase(ticket.child.child_id, HibernationOperationPhase::AbortResumed);
+        if (!weak_monitor)
+            return Error::from_errno(ECANCELED);
+    }
+    return {};
+}
+
+ErrorOr<void> ProcessManager::commit_hibernation_operation(HibernationOperationTicket const& ticket)
+{
+    verify_event_loop();
+    auto operation = m_hibernation_operations.get(ticket.child.child_id);
+    if (!operation.has_value() || !operation_ticket_matches(*operation, ticket))
+        return Error::from_errno(ESRCH);
+    if (operation->phase == HibernationOperationPhase::Committed)
+        return {};
+    if (operation->phase != HibernationOperationPhase::Stopped || m_child_wait_ownership_lost.contains(ticket.child.child_id))
+        return Error::from_errno(EPERM);
+    auto weak_monitor = m_process_monitor.make_weak_ptr();
+    set_hibernation_operation_phase(ticket.child.child_id, HibernationOperationPhase::Committed);
+    if (!weak_monitor)
+        return Error::from_errno(ECANCELED);
+    return {};
+}
+
+ErrorOr<void> ProcessManager::terminate_committed_hibernation_child(HibernationOperationTicket const& ticket)
+{
+    verify_event_loop();
+    auto operation = m_hibernation_operations.get(ticket.child.child_id);
+    if (!operation.has_value() || !operation_ticket_matches(*operation, ticket))
+        return Error::from_errno(ESRCH);
+    if (operation->phase != HibernationOperationPhase::Committed || m_child_wait_ownership_lost.contains(ticket.child.child_id))
+        return Error::from_errno(EPERM);
+    auto pinned = m_pinned_webcontent_identities.get(ticket.child.child_id);
+    if (!pinned.has_value() || pinned->identity() != ticket.identity)
+        return Error::from_errno(ESRCH);
+    return pinned->request_forceful_termination();
+}
+
+ErrorOr<void> ProcessManager::finish_hibernation_operation(HibernationOperationTicket const& ticket)
+{
+    verify_event_loop();
+    auto operation = m_hibernation_operations.get(ticket.child.child_id);
+    if (!operation.has_value() || !operation_ticket_matches(*operation, ticket))
+        return Error::from_errno(ESRCH);
+    if (operation->phase != HibernationOperationPhase::AbortResumed && operation->phase != HibernationOperationPhase::Terminal)
+        return Error::from_errno(EPERM);
+    m_hibernation_operations.remove(ticket.child.child_id);
+    return {};
+}
+
+ErrorOr<void> ProcessManager::rearm_hibernation_after_abort(HibernationOperationTicket const& ticket)
+{
+    verify_event_loop();
+    auto operation = m_hibernation_operations.get(ticket.child.child_id);
+    if (!operation.has_value() || !operation_ticket_matches(*operation, ticket)
+        || operation->phase != HibernationOperationPhase::AbortResumed
+        || !m_hibernation_attempted_children.contains(ticket.child.child_id))
+        return Error::from_errno(EPERM);
+
+    auto last_nonce = m_last_hibernation_nonce_by_child.get(ticket.child.child_id);
+    if (!last_nonce.has_value() || *last_nonce != ticket.nonce)
+        return Error::from_errno(EPERM);
+    auto pinned = pinned_identity_for_child(ticket.child);
+    if (!pinned.identity.has_value() || *pinned.identity != ticket.identity)
+        return Error::from_errno(ESRCH);
+
+    m_hibernation_operations.remove(ticket.child.child_id);
+    m_hibernation_attempted_children.remove(ticket.child.child_id);
+    return {};
+}
+
+ErrorOr<void> ProcessManager::register_auxiliary_child(pid_t pid, Function<void(Optional<int>)> on_exit)
+{
+    verify_event_loop();
+    if (pid <= 0 || pid == Core::System::getpid() || m_child_ids_by_pid.contains(pid) || m_auxiliary_exit_handlers.contains(pid))
+        return Error::from_errno(EEXIST);
+
+    m_auxiliary_exit_handlers.set(pid, move(on_exit));
+    if (!m_process_monitor.add_auxiliary_process(pid)) {
+        m_auxiliary_exit_handlers.remove(pid);
+        return Error::from_errno(EEXIST);
+    }
+    return {};
 }
 
 ErrorOr<void> ProcessManager::terminate_child(u64 child_id, Core::Process::TerminationMode mode)
@@ -124,7 +514,7 @@ ErrorOr<void> ProcessManager::terminate_child(u64 child_id, Core::Process::Termi
     verify_event_loop();
     // NB: Child ID zero is the browser itself.
     auto process = child_id != 0 ? find_child(child_id) : OptionalNone {};
-    if (!process.has_value())
+    if (!process.has_value() || m_child_wait_ownership_lost.contains(child_id))
         return Error::from_errno(ESRCH);
     // NB: The process is still in the table, so its exit has not been handled yet. On POSIX it has not been reaped,
     //     and on Windows its Process keeps the handle open, so its PID cannot belong to another process yet.
@@ -166,12 +556,28 @@ void ProcessManager::set_process_task_name_port(pid_t pid, Core::MachPort&& port
 Optional<Process> ProcessManager::remove_process(u64 child_id)
 {
     verify_event_loop();
+    if (!m_processes.contains(child_id))
+        return {};
+
+    if (auto operation = m_hibernation_operations.get(child_id); operation.has_value() && operation->phase != HibernationOperationPhase::Terminal) {
+        auto ticket = operation->ticket;
+        set_hibernation_operation_phase(child_id, HibernationOperationPhase::Unverifiable);
+        auto current = m_hibernation_operations.get(child_id);
+        if (current.has_value() && operation_ticket_matches(*current, ticket) && current->phase == HibernationOperationPhase::Unverifiable)
+            m_hibernation_operations.remove(child_id);
+    }
+
     cancel_forced_exit(child_id);
     auto process = m_processes.take(child_id);
     if (!process.has_value())
         return {};
+    m_hibernation_attempted_children.remove(child_id);
+    m_last_hibernation_nonce_by_child.remove(child_id);
+    m_pinned_webcontent_identities.remove(child_id);
+    m_webcontent_identity_capture_failures.remove(child_id);
     auto pid = process->pid();
     m_child_ids_by_pid.remove(pid);
+    m_child_wait_ownership_lost.remove(child_id);
     m_statistics.processes.remove_first_matching([&](auto const& info) {
         return (info->pid == pid);
     });
@@ -181,6 +587,30 @@ Optional<Process> ProcessManager::remove_process(u64 child_id)
 void ProcessManager::remove_all_processes()
 {
     verify_event_loop();
+    if (m_removing_all_processes)
+        return;
+    m_removing_all_processes = true;
+
+    Vector<HibernationOperationTicket> operations_to_retire;
+    for (auto& entry : m_hibernation_operations) {
+        if (entry.value.phase == HibernationOperationPhase::Terminal)
+            continue;
+        operations_to_retire.append(entry.value.ticket);
+        entry.value.phase = HibernationOperationPhase::Unverifiable;
+    }
+    // Reentrant shutdown callbacks must not retain reservations for children whose registrations are discarded.
+    for (auto const& ticket : operations_to_retire) {
+        auto operation = m_hibernation_operations.get(ticket.child.child_id);
+        if (operation.has_value() && operation_ticket_matches(*operation, ticket) && operation->phase == HibernationOperationPhase::Unverifiable)
+            m_hibernation_operations.remove(ticket.child.child_id);
+    }
+    m_hibernation_attempted_children.clear();
+    m_last_hibernation_nonce_by_child.clear();
+
+    // Reentrant shutdown callbacks must not retrieve a pinned identity while this manager is
+    // tearing down its child registry.
+    m_pinned_webcontent_identities.clear();
+    m_webcontent_identity_capture_failures.clear();
 
     // NB: Shutting down a connection runs its die() handler, which looks up its process, for example to end a worker
     //     that did not notice the connection closing. Shut the connections down while the table is intact.
@@ -213,7 +643,7 @@ void ProcessManager::cancel_forced_exit(u64 child_id)
 void ProcessManager::force_exit_after_timeout(u64 child_id, int timeout_ms)
 {
     verify_event_loop();
-    if (!m_processes.contains(child_id))
+    if (!m_processes.contains(child_id) || m_child_wait_ownership_lost.contains(child_id))
         return;
     if (m_forced_exit_timers.contains(child_id))
         return;

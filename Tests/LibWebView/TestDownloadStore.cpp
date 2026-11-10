@@ -5,6 +5,8 @@
  */
 
 #include <AK/NumericLimits.h>
+#include <LibHTTP/Cookie/IncludeCredentials.h>
+#include <LibHTTP/Header.h>
 #include <LibDatabase/Database.h>
 #include <LibTest/TestCase.h>
 #include <LibWebView/DownloadStore.h>
@@ -276,4 +278,190 @@ TEST_CASE(migrating_an_already_migrated_schema_is_a_no_op)
     EXPECT_EQ(MUST(WebView::DownloadStore::migrate_schema(database)), Database::MigrationOutcome::Success);
     EXPECT_EQ(MUST(WebView::DownloadStore::migrate_schema(database)), Database::MigrationOutcome::Success);
     EXPECT_EQ(MUST(WebView::DownloadStore::migrate_schema(database, Database::MigrationMode::CheckOnly)), Database::MigrationOutcome::Success);
+}
+
+static WebView::DownloadRequestContext example_request_context()
+{
+    static constexpr u8 non_utf8_bytes[] { 'a', 0x80, 'b' };
+    auto non_utf8_value = ByteString::copy(ReadonlyBytes { non_utf8_bytes, sizeof(non_utf8_bytes) });
+    return {
+        .headers = {
+            { "User-Agent"sv, ""sv },
+            { "Accept"sv, move(non_utf8_value) },
+            { "Upgrade-Insecure-Requests"sv, "1"sv },
+            { "Sec-Fetch-Site"sv, "same-origin"sv },
+        },
+        .include_credentials = HTTP::Cookie::IncludeCredentials::No,
+    };
+}
+
+TEST_CASE(download_request_context_codec_preserves_order_bytes_and_empty_values)
+{
+    auto context = example_request_context();
+    auto serialized = MUST(WebView::serialize_download_request_context(context));
+    auto decoded = MUST(WebView::parse_download_request_context(serialized));
+
+    EXPECT_EQ(decoded.include_credentials, HTTP::Cookie::IncludeCredentials::No);
+    EXPECT_EQ(decoded.headers.size(), 4u);
+    EXPECT_EQ(decoded.headers[0].name, "User-Agent"sv);
+    EXPECT(decoded.headers[0].value.is_empty());
+    EXPECT_EQ(decoded.headers[1].name, "Accept"sv);
+    EXPECT_EQ(decoded.headers[1].value.bytes(), context.headers[1].value.bytes());
+    EXPECT_EQ(decoded.headers[2].name, "Upgrade-Insecure-Requests"sv);
+    EXPECT_EQ(decoded.headers[2].value, "1"sv);
+    EXPECT_EQ(decoded.headers[3].name, "Sec-Fetch-Site"sv);
+}
+
+TEST_CASE(download_request_context_round_trips_with_store_and_legacy_rows_remain_null)
+{
+    auto database = create_database();
+    auto contextual_context = example_request_context();
+    {
+        auto store = create_store(database);
+        auto legacy = example_download(1);
+        auto contextual = example_download(2);
+        contextual.request_context = contextual_context;
+        store->save_download(legacy);
+        store->save_download(contextual);
+    }
+    auto store = create_store(database);
+
+    auto downloads = store->resumable_downloads();
+    EXPECT_EQ(downloads.size(), 2u);
+    EXPECT(!downloads[0].request_context.has_value());
+    ASSERT(downloads[1].request_context.has_value());
+    EXPECT_EQ(downloads[1].request_context->include_credentials, HTTP::Cookie::IncludeCredentials::No);
+    EXPECT_EQ(downloads[1].request_context->headers.size(), 4u);
+    EXPECT_EQ(downloads[1].request_context->headers[0].value, ""sv);
+    EXPECT_EQ(downloads[1].request_context->headers[1].value.bytes(), contextual_context.headers[1].value.bytes());
+    EXPECT_EQ(downloads[1].request_context->headers[2].name, "Upgrade-Insecure-Requests"sv);
+    EXPECT_EQ(downloads[1].request_context->headers[2].value, "1"sv);
+}
+
+TEST_CASE(invalid_download_request_context_does_not_replace_last_good_row)
+{
+    auto database = create_database();
+    auto store = create_store(database);
+    auto good = example_download();
+    good.request_context = example_request_context();
+    store->save_download(good);
+
+    auto invalid = example_download();
+    invalid.url = "https://cdn.example.com/changed.iso"_string;
+    invalid.request_context = example_request_context();
+    invalid.request_context->headers.append(HTTP::Header { "Cookie"sv, "secret=1"sv });
+    store->save_download(invalid);
+
+    auto downloads = store->resumable_downloads();
+    ASSERT(downloads.size() == 1u);
+    EXPECT_EQ(downloads.first().url, good.url);
+    ASSERT(downloads.first().request_context.has_value());
+    EXPECT_EQ(downloads.first().request_context->headers.size(), 4u);
+}
+
+TEST_CASE(corrupt_download_request_context_rows_are_skipped_not_legacy)
+{
+    auto database = create_database();
+    auto store = create_store(database);
+    auto good = example_download(1);
+    good.request_context = example_request_context();
+    store->save_download(good);
+    store->save_download(example_download(2));
+
+    auto corrupt = MUST(database->prepare_statement("UPDATE Downloads SET request_context = ? WHERE id = ?;"sv));
+    database->execute_statement(corrupt, {}, "{not-json"_string, 1);
+
+    auto downloads = store->resumable_downloads();
+    EXPECT_EQ(downloads.size(), 1u);
+    EXPECT_EQ(downloads.first().id, 2);
+    EXPECT(!downloads.first().request_context.has_value());
+}
+
+TEST_CASE(oversized_or_non_text_download_request_context_rows_are_skipped)
+{
+    auto database = create_database();
+    auto store = create_store(database);
+    auto contextual = example_download(1);
+    contextual.request_context = example_request_context();
+    store->save_download(contextual);
+    store->save_download(example_download(2));
+    store->save_download(example_download(3));
+
+    auto corrupt = MUST(database->prepare_statement("UPDATE Downloads SET request_context = ? WHERE id = ?;"sv));
+    database->execute_statement(corrupt, {}, ByteString::repeated('x', 128 * 1024 + 1), 1);
+    MUST(database->execute_raw("UPDATE Downloads SET request_context = zeroblob(32) WHERE id = 3;"sv));
+
+    auto downloads = store->resumable_downloads();
+    ASSERT(downloads.size() == 1u);
+    EXPECT_EQ(downloads.first().id, 2);
+    EXPECT(!downloads.first().request_context.has_value());
+}
+
+TEST_CASE(invalid_download_request_context_fields_are_rejected)
+{
+    WebView::DownloadRequestContext missing_user_agent {
+        .headers = { { "Accept"sv, "*/*"sv } },
+    };
+    EXPECT(WebView::serialize_download_request_context(missing_user_agent).is_error());
+
+    WebView::DownloadRequestContext duplicate_user_agent {
+        .headers = { { "User-Agent"sv, "one"sv }, { "user-agent"sv, "two"sv } },
+    };
+    EXPECT(WebView::serialize_download_request_context(duplicate_user_agent).is_error());
+
+    WebView::DownloadRequestContext forbidden_cookie {
+        .headers = { { "User-Agent"sv, "test"sv }, { "Cookie"sv, "session=secret"sv } },
+    };
+    EXPECT(WebView::serialize_download_request_context(forbidden_cookie).is_error());
+
+    WebView::DownloadRequestContext unknown_header {
+        .headers = { { "User-Agent"sv, "test"sv }, { "X-Unknown"sv, "value"sv } },
+    };
+    EXPECT(WebView::serialize_download_request_context(unknown_header).is_error());
+
+    WebView::DownloadRequestContext case_insensitive_upgrade_header {
+        .headers = { { "User-Agent"sv, "test"sv }, { "upgrade-insecure-requests"sv, "1"sv } },
+    };
+    EXPECT(!WebView::serialize_download_request_context(case_insensitive_upgrade_header).is_error());
+
+    WebView::DownloadRequestContext oversized {
+        .headers = { { "User-Agent"sv, "test"sv }, { "Accept"sv, ByteString::repeated('x', 64 * 1024) } },
+    };
+    EXPECT(WebView::serialize_download_request_context(oversized).is_error());
+
+    EXPECT(WebView::parse_download_request_context(R"({"version":1,"includeCredentials":"omit","headers":[],"extra":true})"sv).is_error());
+    EXPECT(WebView::parse_download_request_context(R"({"version":1,"includeCredentials":"same-origin","headers":[]})"sv).is_error());
+    EXPECT(WebView::parse_download_request_context(R"({"version":1,"includeCredentials":"omit","headers":[{"name":"User-Agent","valueBase64":"%%%"}]})"sv).is_error());
+}
+
+TEST_CASE(download_schema_v3_migrates_existing_rows_as_legacy_context)
+{
+    auto database = create_database();
+    MUST(database->execute_raw(R"(
+        CREATE TABLE Downloads (
+            id INTEGER PRIMARY KEY,
+            url TEXT NOT NULL,
+            display_url TEXT NOT NULL,
+            destination TEXT NOT NULL,
+            temporary_destination TEXT NOT NULL,
+            total_size INTEGER NOT NULL,
+            etag TEXT NOT NULL,
+            last_modified TEXT NOT NULL,
+            segments TEXT NOT NULL,
+            created_time INTEGER NOT NULL,
+            updated_time INTEGER NOT NULL,
+            can_restart_from_zero INTEGER NOT NULL DEFAULT 0,
+            may_replace_destination INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE SchemaVersions (store TEXT PRIMARY KEY, version INTEGER NOT NULL);
+        INSERT INTO SchemaVersions (store, version) VALUES ('Downloads', 3);
+        INSERT INTO Downloads VALUES (5, 'https://example.com/a', 'https://example.com/a', '/tmp/a', '/tmp/a.download', 4096, '"e"', '', '[{"start":0,"end":4095,"next":100}]', 10, 10, 1, 0);
+    )"));
+
+    EXPECT_EQ(MUST(WebView::DownloadStore::migrate_schema(database)), Database::MigrationOutcome::Success);
+    auto store = MUST(WebView::DownloadStore::create(database));
+    auto downloads = store->resumable_downloads();
+    ASSERT(downloads.size() == 1u);
+    EXPECT_EQ(downloads.first().id, 5);
+    EXPECT(!downloads.first().request_context.has_value());
 }

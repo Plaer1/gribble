@@ -117,6 +117,8 @@ static Optional<StringView> property_name(NavigatorScalarProperty property)
         return "productSub"sv;
     case NavigatorScalarProperty::BuildID:
         return "buildID"sv;
+    case NavigatorScalarProperty::UserAgent:
+        return "userAgent"sv;
     }
     return {};
 }
@@ -137,6 +139,8 @@ static Optional<NavigatorScalarProperty> parse_property(StringView name)
         return NavigatorScalarProperty::ProductSub;
     if (name == "buildID"sv)
         return NavigatorScalarProperty::BuildID;
+    if (name == "userAgent"sv)
+        return NavigatorScalarProperty::UserAgent;
     return {};
 }
 
@@ -160,6 +164,242 @@ static Optional<NavigatorScalarAction> parse_action(StringView action)
     return {};
 }
 
+static Optional<StringView> compatibility_mode_name(NavigatorCompatibilityMode mode)
+{
+    switch (mode) {
+    case NavigatorCompatibilityMode::Chrome:
+        return "chrome"sv;
+    case NavigatorCompatibilityMode::Gecko:
+        return "gecko"sv;
+    case NavigatorCompatibilityMode::WebKit:
+        return "webkit"sv;
+    }
+    return {};
+}
+
+static Optional<NavigatorCompatibilityMode> parse_compatibility_mode(StringView name)
+{
+    if (name == "chrome"sv)
+        return NavigatorCompatibilityMode::Chrome;
+    if (name == "gecko"sv)
+        return NavigatorCompatibilityMode::Gecko;
+    if (name == "webkit"sv)
+        return NavigatorCompatibilityMode::WebKit;
+    return {};
+}
+
+static Optional<StringView> client_hints_mode_name(ClientHintsMode mode)
+{
+    switch (mode) {
+    case ClientHintsMode::Derive:
+        return "derive"sv;
+    case ClientHintsMode::Omit:
+        return "omit"sv;
+    case ClientHintsMode::Explicit:
+        return "explicit"sv;
+    }
+    return {};
+}
+
+static Optional<ClientHintsMode> parse_client_hints_mode(StringView name)
+{
+    if (name == "derive"sv)
+        return ClientHintsMode::Derive;
+    if (name == "omit"sv)
+        return ClientHintsMode::Omit;
+    if (name == "explicit"sv)
+        return ClientHintsMode::Explicit;
+    return {};
+}
+
+static bool is_valid_client_hint_value(String const& value)
+{
+    // Client hint values are serialized into structured header strings, so they never carry quotes or backslashes.
+    if (value.bytes().size() > DocumentIdentityCodec::maximum_client_hint_value_bytes || has_forbidden_controls(value.bytes_as_string_view()))
+        return false;
+    for (auto byte : value.bytes()) {
+        if (byte == '"' || byte == '\\')
+            return false;
+    }
+    return true;
+}
+
+static ErrorOr<void> validate_client_hints(DocumentClientHints const& hints)
+{
+    auto has_values = !hints.brands.is_empty() || !hints.full_version_list.is_empty() || hints.mobile || hints.wow64
+        || !hints.platform.is_empty() || !hints.platform_version.is_empty() || !hints.architecture.is_empty() || !hints.bitness.is_empty() || !hints.model.is_empty() || hints.form_factors.has_value();
+    switch (hints.mode) {
+    case ClientHintsMode::Derive:
+    case ClientHintsMode::Omit:
+        if (has_values)
+            return invalid_document_identity();
+        return {};
+    case ClientHintsMode::Explicit:
+        break;
+    default:
+        return invalid_document_identity();
+    }
+    if (hints.brands.size() > DocumentIdentityCodec::maximum_client_hint_brands || hints.full_version_list.size() > DocumentIdentityCodec::maximum_client_hint_brands)
+        return invalid_document_identity();
+    for (auto const* list : { &hints.brands, &hints.full_version_list }) {
+        for (auto const& brand : *list) {
+            if (brand.brand.is_empty() || !is_valid_client_hint_value(brand.brand) || !is_valid_client_hint_value(brand.version))
+                return invalid_document_identity();
+        }
+    }
+    for (auto const* value : { &hints.platform, &hints.platform_version, &hints.architecture, &hints.bitness, &hints.model }) {
+        if (!is_valid_client_hint_value(*value))
+            return invalid_document_identity();
+    }
+    if (hints.form_factors.has_value()) {
+        if (hints.brands.is_empty() || hints.form_factors->size() > DocumentIdentityCodec::maximum_form_factors)
+            return invalid_document_identity();
+        for (auto const& factor : *hints.form_factors) {
+            if (factor.is_empty() || !is_valid_client_hint_value(factor))
+                return invalid_document_identity();
+        }
+    }
+    return {};
+}
+
+static JsonArray serialize_brands(Vector<ClientHintBrand> const& brands)
+{
+    JsonArray array;
+    for (auto const& brand : brands) {
+        JsonObject item;
+        item.set("brand"sv, brand.brand);
+        item.set("version"sv, brand.version);
+        array.must_append(move(item));
+    }
+    return array;
+}
+
+static ErrorOr<Vector<ClientHintBrand>> parse_brands(JsonValue const& value)
+{
+    if (!value.is_array() || value.as_array().size() > DocumentIdentityCodec::maximum_client_hint_brands)
+        return invalid_document_identity();
+    Vector<ClientHintBrand> brands;
+    for (auto const& item_value : value.as_array().values()) {
+        if (!item_value.is_object())
+            return invalid_document_identity();
+        auto const& item = item_value.as_object();
+        bool unknown = false;
+        item.for_each_member([&](String const& key, JsonValue const&) {
+            if (!key.is_one_of("brand"sv, "version"sv))
+                unknown = true;
+        });
+        auto brand = item.get_string("brand"sv);
+        auto version = item.get_string("version"sv);
+        if (unknown || !brand.has_value() || !version.has_value())
+            return invalid_document_identity();
+        brands.append({ *brand, *version });
+    }
+    return brands;
+}
+
+static JsonObject serialize_client_hints(DocumentClientHints const& hints)
+{
+    JsonObject object;
+    object.set("mode"sv, *client_hints_mode_name(hints.mode));
+    if (hints.mode != ClientHintsMode::Explicit)
+        return object;
+    object.set("brands"sv, serialize_brands(hints.brands));
+    object.set("fullVersionList"sv, serialize_brands(hints.full_version_list));
+    object.set("mobile"sv, hints.mobile);
+    object.set("platform"sv, hints.platform);
+    object.set("platformVersion"sv, hints.platform_version);
+    object.set("architecture"sv, hints.architecture);
+    object.set("bitness"sv, hints.bitness);
+    object.set("model"sv, hints.model);
+    object.set("wow64"sv, hints.wow64);
+    if (hints.form_factors.has_value()) {
+        JsonArray factors;
+        for (auto const& factor : *hints.form_factors)
+            factors.must_append(JsonValue(factor));
+        object.set("formFactors"sv, JsonValue(move(factors)));
+    }
+    return object;
+}
+
+static ErrorOr<DocumentClientHints> parse_client_hints(JsonValue const& value)
+{
+    if (!value.is_object())
+        return invalid_document_identity();
+    auto const& object = value.as_object();
+    bool unknown = false;
+    object.for_each_member([&](String const& key, JsonValue const&) {
+        if (!key.is_one_of("mode"sv, "brands"sv, "fullVersionList"sv, "mobile"sv, "platform"sv, "platformVersion"sv, "architecture"sv, "bitness"sv, "model"sv, "wow64"sv, "formFactors"sv))
+            unknown = true;
+    });
+    auto mode_text = object.get_string("mode"sv);
+    auto mode = mode_text.has_value() ? parse_client_hints_mode(mode_text->bytes_as_string_view()) : Optional<ClientHintsMode> {};
+    if (unknown || !mode.has_value())
+        return invalid_document_identity();
+
+    DocumentClientHints hints;
+    hints.mode = *mode;
+    if (*mode != ClientHintsMode::Explicit) {
+        if (object.size() != 1)
+            return invalid_document_identity();
+        return hints;
+    }
+
+    auto brands = object.get("brands"sv);
+    auto full_version_list = object.get("fullVersionList"sv);
+    auto mobile = object.get_bool("mobile"sv);
+    auto wow64 = object.get_bool("wow64"sv);
+    if (!brands.has_value() || !full_version_list.has_value() || !mobile.has_value() || !wow64.has_value())
+        return invalid_document_identity();
+    hints.brands = TRY(parse_brands(*brands));
+    hints.full_version_list = TRY(parse_brands(*full_version_list));
+    hints.mobile = *mobile;
+    hints.wow64 = *wow64;
+    auto read_string = [&](StringView key, String& out) -> ErrorOr<void> {
+        auto text = object.get_string(key);
+        if (!text.has_value())
+            return invalid_document_identity();
+        out = *text;
+        return {};
+    };
+    TRY(read_string("platform"sv, hints.platform));
+    TRY(read_string("platformVersion"sv, hints.platform_version));
+    TRY(read_string("architecture"sv, hints.architecture));
+    TRY(read_string("bitness"sv, hints.bitness));
+    TRY(read_string("model"sv, hints.model));
+    if (object.has("formFactors"sv)) {
+        auto factors = object.get_array("formFactors"sv);
+        if (!factors.has_value() || factors->size() > DocumentIdentityCodec::maximum_form_factors)
+            return invalid_document_identity();
+        Vector<String> parsed_factors;
+        parsed_factors.ensure_capacity(factors->size());
+        for (auto const& factor : factors->values()) {
+            if (!factor.is_string())
+                return invalid_document_identity();
+            parsed_factors.append(factor.as_string());
+        }
+        hints.form_factors = move(parsed_factors);
+    }
+    return hints;
+}
+
+Optional<String> DocumentIdentity::navigator_override(NavigatorScalarProperty property) const
+{
+    for (auto const& override : navigator_overrides) {
+        if (override.property == property && override.action == NavigatorScalarAction::Set)
+            return override.value;
+    }
+    return {};
+}
+
+bool DocumentIdentity::deletes_navigator_property(NavigatorScalarProperty property) const
+{
+    for (auto const& override : navigator_overrides) {
+        if (override.property == property && override.action == NavigatorScalarAction::Delete)
+            return true;
+    }
+    return false;
+}
+
 ErrorOr<void> DocumentIdentityCodec::validate(DocumentIdentity const& identity)
 {
     if (identity.policy_revision == 0 || identity.policy_revision > 0x7fffffffffffffffULL || identity.navigator_overrides.size() > maximum_navigator_overrides)
@@ -173,7 +413,7 @@ ErrorOr<void> DocumentIdentityCodec::validate(DocumentIdentity const& identity)
     switch (identity.mode) {
     case DocumentIdentityMode::Native:
     case DocumentIdentityMode::Fallback:
-        if (identity.user_agent.has_value() || !identity.navigator_overrides.is_empty())
+        if (identity.user_agent.has_value() || !identity.navigator_overrides.is_empty() || identity.compatibility_mode.has_value() || identity.client_hints.mode != ClientHintsMode::Derive)
             return invalid_document_identity();
         break;
     case DocumentIdentityMode::Resolved:
@@ -184,12 +424,17 @@ ErrorOr<void> DocumentIdentityCodec::validate(DocumentIdentity const& identity)
         return invalid_document_identity();
     }
 
+    if (identity.compatibility_mode.has_value() && !compatibility_mode_name(*identity.compatibility_mode).has_value())
+        return invalid_document_identity();
+    TRY(validate_client_hints(identity.client_hints));
+
     HashTable<u8> seen_properties;
     for (auto const& override : identity.navigator_overrides) {
         if (!property_name(override.property).has_value() || seen_properties.contains(static_cast<u8>(override.property)))
             return invalid_document_identity();
         TRY(seen_properties.try_set(static_cast<u8>(override.property)));
-        if (override.value.bytes().size() > maximum_property_value_bytes || has_forbidden_controls(override.value.bytes_as_string_view()))
+        auto maximum_value_bytes = override.property == NavigatorScalarProperty::UserAgent ? maximum_user_agent_bytes : maximum_property_value_bytes;
+        if (override.value.bytes().size() > maximum_value_bytes || has_forbidden_controls(override.value.bytes_as_string_view()))
             return invalid_document_identity();
         switch (override.action) {
         case NavigatorScalarAction::Set:
@@ -224,6 +469,10 @@ ErrorOr<String> DocumentIdentityCodec::encode(DocumentIdentity const& identity)
         TRY(overrides.append(move(item)));
     }
     root.set("navigator"sv, move(overrides));
+    if (identity.compatibility_mode.has_value())
+        root.set("compatibilityMode"sv, *compatibility_mode_name(*identity.compatibility_mode));
+    if (identity.client_hints.mode != ClientHintsMode::Derive)
+        root.set("clientHints"sv, serialize_client_hints(identity.client_hints));
     auto serialized = root.serialized();
     if (serialized.bytes().size() > maximum_document_bytes)
         return invalid_document_identity();
@@ -242,7 +491,7 @@ ErrorOr<DocumentIdentity> DocumentIdentityCodec::decode(StringView serialized)
     auto const& root = parsed.as_object();
     bool unknown_root_field = false;
     root.for_each_member([&](String const& key, JsonValue const&) {
-        if (!key.is_one_of("version"sv, "policyRevision"sv, "mode"sv, "userAgent"sv, "navigator"sv))
+        if (!key.is_one_of("version"sv, "policyRevision"sv, "mode"sv, "userAgent"sv, "navigator"sv, "compatibilityMode"sv, "clientHints"sv))
             unknown_root_field = true;
     });
     auto version = root.get_integer<i64>("version"sv);
@@ -288,6 +537,18 @@ ErrorOr<DocumentIdentity> DocumentIdentityCodec::decode(StringView serialized)
             return invalid_document_identity();
         }
         identity.navigator_overrides.append({ *property, *action, move(property_value) });
+    }
+    if (root.has("compatibilityMode"sv)) {
+        auto text = root.get_string("compatibilityMode"sv);
+        auto mode = text.has_value() ? parse_compatibility_mode(text->bytes_as_string_view()) : Optional<NavigatorCompatibilityMode> {};
+        if (!mode.has_value())
+            return invalid_document_identity();
+        identity.compatibility_mode = *mode;
+    }
+    if (auto client_hints = root.get("clientHints"sv); client_hints.has_value()) {
+        identity.client_hints = TRY(parse_client_hints(*client_hints));
+        if (identity.client_hints.mode == ClientHintsMode::Derive)
+            return invalid_document_identity();
     }
     TRY(validate(identity));
     return identity;

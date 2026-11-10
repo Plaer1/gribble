@@ -21,6 +21,7 @@
 #include <LibGfx/SharedImage.h>
 #include <LibWebCommon/ContentBlockingLogTransport.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/FormStructureObservation.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
@@ -87,6 +88,7 @@ public:
     CanonicalTraversable& traversable() const;
     ViewImplementation& view() const;
     bool displays_tab() const;
+    void cancel_handoff_beforeunload_check(Web::HTML::CrossProcessId operation_id);
     String dump_process_tree() const;
     Optional<CanonicalNavigable&> hosted_navigable(Web::HTML::CrossProcessId) const;
     Optional<CanonicalEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id) const;
@@ -138,6 +140,7 @@ public:
 
     void begin_top_level_load(URL::URL const&);
     void begin_navigation_unload_check(CanonicalNavigable&, Utf16String const& navigation_id);
+    Messages::WebContentClient::DidRequestBrowserNavigationResponse did_request_browser_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, String fingerprint);
 
     void request_close();
     void discard();
@@ -235,7 +238,9 @@ private:
     virtual void did_execute_js_console_input(JsonValue result) override;
     virtual void did_output_js_console_message(ConsoleOutput console_output) override;
     virtual void did_block_resource(URL::URL url, String kind) override;
+    virtual void did_create_content_blocker_filter(String filter) override;
     virtual void did_capture_content_blocking_log_batch(u64 log_capture_epoch, u64 batch_id, JsonValue events, u64 dropped_count) override;
+    virtual void did_report_content_blocking_count(u64 statistics_epoch, u64 cumulative_blocked_count) override;
     virtual void did_start_network_request(u64 request_id, URL::URL url, ByteString method, Vector<HTTP::Header> request_headers, ByteBuffer request_body, Optional<String> initiator_type, String referrer_policy, bool is_navigation_request, Web::Fetch::Infrastructure::RequestPriority priority) override;
     virtual void did_receive_network_response_body(u64 request_id, ByteBuffer data) override;
     virtual void did_finish_network_request(u64 request_id, u64 body_size, Requests::RequestTimingInfo timing_info, Optional<Requests::NetworkError> network_error) override;
@@ -287,6 +292,9 @@ private:
     virtual void request_history_operation(Web::HTML::CrossProcessId operation_id, Web::HistoryOperationParameters parameters) override;
     virtual void revoke_history_operation(Web::HTML::CrossProcessId operation_id) override;
     virtual void beforeunload_check_result(Web::HTML::CrossProcessId operation_id, Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown unload_prompt_shown) override;
+    virtual void handoff_beforeunload_check_result(Web::HTML::CrossProcessId operation_id, Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown unload_prompt_shown) override;
+    virtual void did_request_handoff_before_unload(Web::HTML::CrossProcessId operation_id, String source) override;
+    virtual void did_request_cancel_handoff_beforeunload(Web::HTML::CrossProcessId operation_id) override;
     virtual void changing_navigable_history_job_ready(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only, Optional<Web::HTML::CrossProcessId> target_document_id) override;
     virtual void descendant_unload_task_complete(Web::HTML::CrossProcessId unload_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void request_navigable_document_abort(Web::HTML::CrossProcessId navigable_id) override;
@@ -344,6 +352,9 @@ private:
     virtual void did_get_debugger_object_properties(u64 request_id, Optional<String> error, DebuggerObjectProperties properties) override;
     virtual void did_get_debugger_source_positions(u64 request_id, Vector<DebuggerSourcePosition> positions) override;
     virtual void did_request_alert(Utf16String message) override;
+    virtual void customization_gm_request(String token, u64 request_id, String operation, String payload) override;
+    virtual void report_document_script_snapshot_issues(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String issues_json) override;
+    virtual void report_document_script_execution_diagnostics(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String diagnostics_json) override;
     virtual void did_request_before_unload(String source) override;
     virtual void did_request_confirm(Utf16String message) override;
     virtual void did_request_prompt(Utf16String message, Utf16String default_) override;
@@ -356,6 +367,10 @@ private:
     virtual void did_request_primary_paste() override;
     virtual void did_update_primary_selection(String text) override;
     virtual void did_update_session_history_entry_scroll_restoration_mode(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity entry_identity, Web::HTML::ScrollRestorationMode scroll_restoration_mode) override;
+    virtual void did_capture_tab_viewport_scroll(i64 session_tab_id, u64 host_generation, u64 capture_epoch, u64 operation_nonce, bool captured, Vector<Web::HTML::CrossProcessId> navigable_ids, Vector<Web::HTML::CrossProcessId> document_ids, Vector<Web::HTML::SessionHistoryEntryPersistedState> persisted_states) override;
+    virtual void did_capture_tab_form_activity(Web::HTML::FormStructureObservation::ActivityPageReply) override;
+    virtual void did_capture_tab_form_structure(Web::HTML::FormStructureObservation::StructuralPageReply) override;
+    virtual void did_capture_tab_form_state(Web::HTML::FormStructureObservation::FormStatePageReply) override;
     virtual void did_request_webdriver_mouse_event(u64 request_id, Web::HTML::CrossProcessId local_root_id, Web::MouseEvent event) override;
     virtual void did_request_pinch_event_for_testing(Web::HTML::CrossProcessId local_root_id, Web::PinchEvent event) override;
     virtual void request_unload_check(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId check_id) override;
@@ -392,6 +407,7 @@ private:
     WeakPtr<CanonicalTraversable> m_traversable;
     bool m_is_open { true };
     WebCommon::ContentBlockingLogBatchSequence m_content_blocking_log_batch_sequence;
+    WebCommon::ReportedContentBlockingCountSequence m_reported_content_blocking_count_sequence;
     RefPtr<WebUI> m_web_ui;
     Audio::Audibility m_audibility { Audio::Audibility::Inaudible };
     Optional<PresentedBackingStores> m_presented_backing_stores;

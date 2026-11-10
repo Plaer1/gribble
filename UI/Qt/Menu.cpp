@@ -26,11 +26,25 @@ namespace Ladybird {
 static constexpr auto DYNAMIC_HISTORY_MENU_ITEM_PROPERTY = "LadybirdDynamicHistoryMenuItem";
 static constexpr size_t RECENT_HISTORY_MENU_ITEM_LIMIT = 15;
 
+static BrowserWindow* browser_window_for_widget(QWidget* widget)
+{
+    for (auto* ancestor = widget; ancestor; ancestor = ancestor->parentWidget()) {
+        if (auto* browser_window = qobject_cast<BrowserWindow*>(ancestor))
+            return browser_window;
+    }
+    return nullptr;
+}
+
 class ActionObserver final : public WebView::Action::Observer {
 public:
-    static NonnullOwnPtr<ActionObserver> create(WebView::Action& action, QAction& qaction, IncludeActionIcon include_action_icon)
+    static NonnullOwnPtr<ActionObserver> create(WebView::Action& action, QAction& qaction, IncludeActionIcon include_action_icon, Optional<WeakPtr<WebView::Menu>> source_menu = {})
     {
-        return adopt_own(*new ActionObserver(action, qaction, include_action_icon));
+        return adopt_own(*new ActionObserver(action, qaction, include_action_icon, move(source_menu)));
+    }
+
+    virtual ~ActionObserver() override
+    {
+        QObject::disconnect(m_action_destroyed_connection);
     }
 
     virtual void on_text_changed(WebView::Action& action) override
@@ -101,7 +115,7 @@ public:
     }
 
 private:
-    ActionObserver(WebView::Action& action, QAction& qaction, IncludeActionIcon include_action_icon)
+    ActionObserver(WebView::Action& action, QAction& qaction, IncludeActionIcon include_action_icon, Optional<WeakPtr<WebView::Menu>> source_menu)
         : m_action(&qaction)
         , m_include_action_icon(include_action_icon)
     {
@@ -109,17 +123,24 @@ private:
             || action.id() == WebView::ActionID::OpenBookmarkFolderAsStackBackground;
         if (is_bookmark_folder_stack_action) {
             if (auto* parent_widget = qobject_cast<QWidget*>(qaction.parent()))
-                m_bookmark_folder_origin = qobject_cast<BrowserWindow*>(parent_widget->window());
+                m_bookmark_folder_origin_widget = parent_widget;
         }
 
-        QObject::connect(m_action, &QAction::triggered, [weak_action = action.make_weak_ptr(), qaction = QPointer { &qaction }, origin = m_bookmark_folder_origin, is_bookmark_folder_stack_action](bool checked) {
+        QObject::connect(m_action, &QAction::triggered, [weak_action = action.make_weak_ptr(), qaction = QPointer { &qaction }, origin_widget = m_bookmark_folder_origin_widget, source_menu = move(source_menu), is_bookmark_folder_stack_action](bool checked) {
+            if (source_menu.has_value() && !source_menu->strong_ref())
+                return;
+
+            auto* origin = browser_window_for_widget(origin_widget);
+            if (is_bookmark_folder_stack_action && (!qaction || !origin))
+                return;
+
             if (auto action = weak_action.strong_ref()) {
                 if (action->is_checkable())
                     action->set_checked(checked);
 
                 auto scope_token = Application::BookmarkFolderActionScopeToken {};
-                if (is_bookmark_folder_stack_action && qaction && origin)
-                    scope_token = Application::the().begin_bookmark_folder_action_scope(qaction, origin.data());
+                if (is_bookmark_folder_stack_action)
+                    scope_token = Application::the().begin_bookmark_folder_action_scope(qaction, origin);
                 action->activate();
                 Application::the().end_bookmark_folder_action_scope(scope_token);
 
@@ -129,22 +150,28 @@ private:
                 }
             }
         });
-        QObject::connect(m_action->parent(), &QObject::destroyed, [this, weak_action = action.make_weak_ptr()]() {
+        m_action_destroyed_connection = QObject::connect(&qaction, &QObject::destroyed, [this, weak_action = action.make_weak_ptr()]() {
             if (auto action = weak_action.strong_ref())
                 action->remove_observer(*this);
         });
     }
 
     QPointer<QAction> m_action;
-    QPointer<BrowserWindow> m_bookmark_folder_origin;
+    QPointer<QWidget> m_bookmark_folder_origin_widget;
     IncludeActionIcon m_include_action_icon { IncludeActionIcon::Yes };
+    QMetaObject::Connection m_action_destroyed_connection;
 };
 
 class MenuObserver final : public WebView::Menu::Observer {
 public:
-    static NonnullOwnPtr<MenuObserver> create(QMenu& qmenu)
+    static NonnullOwnPtr<MenuObserver> create(WebView::Menu& source, QMenu& qmenu)
     {
-        return adopt_own(*new MenuObserver(qmenu));
+        return adopt_own(*new MenuObserver(source, qmenu));
+    }
+
+    virtual ~MenuObserver() override
+    {
+        QObject::disconnect(m_menu_destroyed_connection);
     }
 
     virtual void on_visible_state_changed(WebView::Menu& menu) override
@@ -154,12 +181,17 @@ public:
     }
 
 private:
-    explicit MenuObserver(QMenu& qmenu)
+    explicit MenuObserver(WebView::Menu& source, QMenu& qmenu)
         : m_menu(&qmenu)
     {
+        m_menu_destroyed_connection = QObject::connect(&qmenu, &QObject::destroyed, [this, weak_source = source.make_weak_ptr()] {
+            if (auto source = weak_source.strong_ref())
+                source->remove_observer(*this);
+        });
     }
 
     QPointer<QMenu> m_menu;
+    QMetaObject::Connection m_menu_destroyed_connection;
 };
 
 template<typename T>
@@ -169,7 +201,7 @@ static void add_properties(QObject& object, T& menu_or_action)
         object.setProperty(key.to_byte_string().characters(), qstring_from_ak_string(value));
 }
 
-static void initialize_native_control(WebView::Action& action, QAction& qaction, QPalette const& palette, IncludeActionIcon include_action_icon)
+static void initialize_native_control(WebView::Action& action, QAction& qaction, QPalette const& palette, IncludeActionIcon include_action_icon, Optional<WeakPtr<WebView::Menu>> source_menu = {})
 {
     static constexpr int const MENU_ICON_SIZE = 16;
 
@@ -326,13 +358,13 @@ static void initialize_native_control(WebView::Action& action, QAction& qaction,
     if (action.is_checkable())
         qaction.setCheckable(true);
 
-    action.add_observer(ActionObserver::create(action, qaction, include_action_icon));
+    action.add_observer(ActionObserver::create(action, qaction, include_action_icon, move(source_menu)));
     add_properties(qaction, action);
 }
 
 static void add_items_to_menu(QMenu& qmenu, QWidget& parent, WebView::Menu& menu)
 {
-    menu.add_observer(MenuObserver::create(qmenu));
+    menu.add_observer(MenuObserver::create(menu, qmenu));
     add_properties(qmenu, menu);
 
     for (auto& menu_item : menu.items()) {
@@ -359,6 +391,96 @@ static void add_items_to_menu(QMenu& qmenu, QWidget& parent, WebView::Menu& menu
 #if defined(AK_OS_MACOS)
     enable_menu_icons(qmenu);
 #endif
+}
+
+static constexpr auto LAZY_BOOKMARK_MENU_POPULATED_PROPERTY = "LadybirdLazyBookmarkMenuPopulated";
+
+static QMenu* create_lazy_bookmark_menu_shell(QWidget& native_parent, QPointer<QWidget> action_parent, WebView::Menu& source_menu);
+
+static void clear_lazy_bookmark_menu_contents(QMenu& menu)
+{
+    for (auto* action : menu.actions()) {
+        if (auto* submenu = action->menu()) {
+            submenu->close();
+            submenu->deleteLater();
+        }
+    }
+    menu.clear();
+}
+
+static QAction* create_lazy_bookmark_action(QWidget& parent, WebView::Action& action, WebView::Menu& source_menu)
+{
+    auto* qaction = new QAction(&parent);
+    initialize_native_control(action, *qaction, parent.palette(), IncludeActionIcon::No, source_menu.make_weak_ptr());
+    return qaction;
+}
+
+static void populate_lazy_bookmark_menu(QMenu& qmenu, QWidget& action_parent, WebView::Menu& source_menu)
+{
+    for (auto& item : source_menu.items()) {
+        item.visit(
+            [&](NonnullRefPtr<WebView::Action>& action) {
+                // Initialize while parented to the originating bar so the observer captures the correct BrowserWindow.
+                // Then transfer ownership to the native menu, which owns its entire lazily-created subtree.
+                auto* native_action = create_lazy_bookmark_action(action_parent, action, source_menu);
+                native_action->setParent(&qmenu);
+                qmenu.addAction(native_action);
+            },
+            [&](NonnullRefPtr<WebView::Menu> const& submenu) {
+                auto* native_submenu = create_lazy_bookmark_menu_shell(qmenu, &action_parent, submenu);
+                if (submenu->render_group_icon())
+                    native_submenu->setIcon(create_chrome_icon(ChromeIcon::Folder, action_parent.palette()));
+                qmenu.addMenu(native_submenu);
+            },
+            [&](WebView::Separator) {
+                qmenu.addSeparator();
+            });
+    }
+
+#if defined(AK_OS_MACOS)
+    enable_menu_icons(qmenu);
+#endif
+}
+
+static QMenu* create_lazy_bookmark_menu_shell(QWidget& native_parent, QPointer<QWidget> action_parent, WebView::Menu& source_menu)
+{
+    auto* qmenu = new QMenu(qstring_from_ak_string(source_menu.title()), &native_parent);
+    auto weak_source_menu = source_menu.make_weak_ptr();
+    QPointer<QMenu> menu_guard(qmenu);
+    source_menu.add_observer(MenuObserver::create(source_menu, *qmenu));
+    add_properties(*qmenu, source_menu);
+
+    QObject::connect(qmenu, &QMenu::aboutToShow, qmenu, [menu_guard, action_parent, weak_source_menu] {
+        if (!menu_guard)
+            return;
+
+        auto source_menu = weak_source_menu.strong_ref();
+        auto* origin = action_parent ? qobject_cast<BrowserWindow*>(action_parent->window()) : nullptr;
+        if (!source_menu) {
+            clear_lazy_bookmark_menu_contents(*menu_guard);
+            menu_guard->setProperty(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY, true);
+            return;
+        }
+
+        if (!action_parent || !origin) {
+            clear_lazy_bookmark_menu_contents(*menu_guard);
+            menu_guard->setProperty(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY, false);
+            return;
+        }
+
+        if (menu_guard->property(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY).toBool())
+            return;
+
+        menu_guard->setProperty(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY, true);
+        populate_lazy_bookmark_menu(*menu_guard, *action_parent, *source_menu);
+    });
+
+    return qmenu;
+}
+
+QMenu* create_lazy_bookmark_menu(QWidget& parent, WebView::Menu& menu)
+{
+    return create_lazy_bookmark_menu_shell(parent, &parent, menu);
 }
 
 static QAction* create_session_history_traversal_menu_action(QMenu& menu, WebContentView& view, WebView::ViewImplementation::SessionHistoryTraversalMenuItem const& item)

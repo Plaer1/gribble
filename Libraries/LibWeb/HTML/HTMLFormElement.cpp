@@ -50,6 +50,9 @@ namespace Web::HTML {
 
 GC_DEFINE_ALLOCATOR(HTMLFormElement);
 
+static StringView form_encoding_label_for_byte_serialization(Utf16String const& encoding);
+static ErrorOr<Vector<DOMURL::QueryParam>> convert_to_list_of_name_value_pairs(GC::ConservativeVector<XHR::FormDataEntry> const& entry_list);
+
 HTMLFormElement::HTMLFormElement(DOM::Document& document, DOM::QualifiedName qualified_name)
     : HTMLElement(document, move(qualified_name))
 {
@@ -290,12 +293,25 @@ WebIDL::ExceptionOr<void> HTMLFormElement::submit_form(GC::Ref<HTMLElement> subm
     // 20. Let target be the result of getting an element's target given submitter's form owner and formTarget.
     auto target = get_an_elements_target(form_target);
 
+    // Prepare the exact effective URL/method for popup matching. GET's URL-encoded form data replaces the
+    // action query; compute it once here and pass it through to mutate_action_url() after target selection.
+    Optional<String> popup_get_query;
+    Optional<URL::URL> popup_target_url = parsed_action.value();
+    StringView popup_method = method == MethodAttributeState::POST ? "POST"sv : "GET"sv;
+    if (method == MethodAttributeState::GET && scheme.is_one_of("http"sv, "https"sv)) {
+        auto pairs = TRY_OR_THROW_OOM(vm, convert_to_list_of_name_value_pairs(entry_list));
+        popup_get_query = url_encode(pairs, form_encoding_label_for_byte_serialization(encoding));
+        auto effective_action = parsed_action.value();
+        effective_action.set_query(popup_get_query->bytes_as_string_view());
+        popup_target_url = move(effective_action);
+    }
+
     // 21. Let noopener be the result of getting an element's noopener with form, parsed action, and target.
     auto no_opener = get_an_elements_noopener(*parsed_action, target);
 
     // 22. Let targetNavigable be the first return value of applying the rules for choosing a navigable given target,
     //     form's node navigable, and noopener.
-    auto target_navigable = form_document->navigable()->choose_a_navigable(target, no_opener).navigable;
+    auto target_navigable = form_document->navigable()->choose_a_navigable(target, no_opener, HTML::ActivateTab::Yes, {}, move(popup_target_url), popup_method).navigable;
 
     // 23. If targetNavigable is null, then return.
     if (!target_navigable) {
@@ -335,7 +351,7 @@ WebIDL::ExceptionOr<void> HTMLFormElement::submit_form(GC::Ref<HTMLElement> subm
 
     if (scheme.is_one_of("http"sv, "https"sv)) {
         if (method == MethodAttributeState::GET)
-            TRY_OR_THROW_OOM(vm, mutate_action_url(parsed_action.release_value(), move(entry_list), move(encoding), *target_navigable, history_handling, options.user_involvement, submitter));
+            TRY_OR_THROW_OOM(vm, mutate_action_url(parsed_action.release_value(), move(entry_list), move(encoding), *target_navigable, history_handling, options.user_involvement, submitter, move(popup_get_query)));
         else
             TRY_OR_THROW_OOM(vm, submit_as_entity_body(parsed_action.release_value(), move(entry_list), encoding_type, move(encoding), *target_navigable, history_handling, options.user_involvement, submitter));
     } else if (scheme.is_one_of("ftp"sv, "javascript"sv)) {
@@ -906,16 +922,21 @@ static ErrorOr<Utf16String> plain_text_encode(Vector<DOMURL::QueryParam> const& 
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submit-mutate-action
-ErrorOr<void> HTMLFormElement::mutate_action_url(URL::URL parsed_action, GC::ConservativeVector<XHR::FormDataEntry> entry_list, Utf16String encoding, GC::Ref<Navigable> target_navigable, NavigationHistoryBehavior history_handling, UserNavigationInvolvement user_involvement, GC::Ref<HTMLElement> submitter)
+ErrorOr<void> HTMLFormElement::mutate_action_url(URL::URL parsed_action, GC::ConservativeVector<XHR::FormDataEntry> entry_list, Utf16String encoding, GC::Ref<Navigable> target_navigable, NavigationHistoryBehavior history_handling, UserNavigationInvolvement user_involvement, GC::Ref<HTMLElement> submitter, Optional<String> precomputed_query)
 {
-    // 1. Let pairs be the result of converting to a list of name-value pairs with entry list.
-    auto pairs = TRY(convert_to_list_of_name_value_pairs(entry_list));
+    String query;
+    if (precomputed_query.has_value()) {
+        query = precomputed_query.release_value();
+    } else {
+        // 1. Let pairs be the result of converting to a list of name-value pairs with entry list.
+        auto pairs = TRY(convert_to_list_of_name_value_pairs(entry_list));
 
-    // 2. Let query be the result of running the application/x-www-form-urlencoded serializer with pairs and encoding.
-    auto query = url_encode(pairs, form_encoding_label_for_byte_serialization(encoding));
+        // 2. Let query be the result of running the application/x-www-form-urlencoded serializer with pairs and encoding.
+        query = url_encode(pairs, form_encoding_label_for_byte_serialization(encoding));
+    }
 
     // 3. Set parsed action's query component to query.
-    parsed_action.set_query(query);
+    parsed_action.set_query(query.bytes_as_string_view());
 
     // 4. Plan to navigate to parsed action.
     plan_to_navigate_to(move(parsed_action), Empty {}, move(entry_list), target_navigable, history_handling, user_involvement, submitter);

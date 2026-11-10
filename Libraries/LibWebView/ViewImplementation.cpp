@@ -5,6 +5,7 @@
  */
 
 #include <AK/AnyOf.h>
+#include <AK/Atomic.h>
 #include <AK/Debug.h>
 #include <AK/Error.h>
 #include <AK/NeverDestroyed.h>
@@ -36,6 +37,7 @@
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/HistoryDebug.h>
 #include <LibWebView/HistoryStore.h>
+#include <LibWebView/Identity/Service.h>
 #include <LibWebView/Menu.h>
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/URL.h>
@@ -66,6 +68,18 @@ static void fail_webdriver_content_commands_after_window_close(auto const& comma
 }
 
 static u64 s_view_count = 1; // This has to start at 1 for Firefox DevTools.
+static Atomic<u64> s_next_form_capture_ticket_token { 1 };
+
+static ErrorOr<u64> allocate_form_capture_ticket_token()
+{
+    auto token = s_next_form_capture_ticket_token.load(AK::MemoryOrder::memory_order_relaxed);
+    while (token != 0) {
+        auto next = token == NumericLimits<u64>::max() ? 0 : token + 1;
+        if (s_next_form_capture_ticket_token.compare_exchange_strong(token, next, AK::MemoryOrder::memory_order_relaxed))
+            return token;
+    }
+    return Error::from_string_literal("Form capture ticket token space is exhausted");
+}
 
 void ViewImplementation::for_each_view(Function<IterationDecision(ViewImplementation&)> callback)
 {
@@ -113,6 +127,8 @@ ViewImplementation::~ViewImplementation()
 {
     // The frontend may be torn down already, so clearing the ongoing navigation must not report a URL change to it.
     on_url_change = nullptr;
+    if (auto* identity_service = m_session->identity_service_if_initialized())
+        identity_service->forget_tab(view_id());
     TabPerformanceMonitor::forget_view(view_id());
     if (m_top_level_traversable)
         m_top_level_traversable->clear_ongoing_navigation();
@@ -356,12 +372,17 @@ void ViewImplementation::set_has_system_focus(bool has_system_focus)
 
 void ViewImplementation::load(URL::URL const& url, Web::Bindings::NavigationHistoryBehavior history_handling)
 {
-    load(traversable().prepare_navigation(url, {}, history_handling));
+    load_impl(traversable().prepare_navigation(url, {}, history_handling), true);
 }
 
 // A navigation a page asked the browser's UI to start for it — a link opened with a middle-click, e.g. — whose
 // source is still that page.
 void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation)
+{
+    load_impl(move(navigation), false);
+}
+
+void ViewImplementation::load_impl(Web::HTML::PreparedNavigationDescriptor navigation, bool is_native_url_navigation)
 {
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
@@ -373,7 +394,7 @@ void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation
             m_text_fragment_indication_is_visible = true;
         m_browser_ui_load = BrowserUILoad { navigation.navigation_id, navigation.url };
     }
-    traversable().begin_navigation(move(navigation));
+    traversable().begin_navigation(move(navigation), is_native_url_navigation ? CanonicalNavigable::NativeURLNavigation::Yes : CanonicalNavigable::NativeURLNavigation::No);
     if (traversable().has_uncommitted_navigation())
         set_loading_state(true);
     dump_session_history("load"sv);
@@ -441,6 +462,18 @@ void ViewImplementation::open_url_in_new_tab(URL::URL const& url, Web::HTML::Act
     }
 
     Application::the().open_url_in_new_tab(url, activate_tab);
+}
+
+Optional<ViewImplementation&> ViewImplementation::open_url_in_new_tab_with_handle(URL::URL const& url, Web::HTML::ActivateTab activate_tab)
+{
+    (void)activate_tab;
+    if (!is_url_handled_internally(url))
+        return {};
+    if (auto* view = create_view_for_new_tab_or_window(is_private())) {
+        view->load(url);
+        return *view;
+    }
+    return {};
 }
 
 void ViewImplementation::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab)
@@ -2448,7 +2481,7 @@ ContentBlockingSnapshot ViewImplementation::content_blocking_snapshot() const
     else if (!Application::settings().content_blocker_enabled_for_site(*snapshot.site))
         snapshot.state = ContentBlockingState::SiteDisabled;
     else
-        snapshot.state = Application::the().has_content_blocking_rules() ? ContentBlockingState::Enabled : ContentBlockingState::NoRules;
+        snapshot.state = Application::the().has_content_blocking_rules(session()) ? ContentBlockingState::Enabled : ContentBlockingState::NoRules;
 
     return snapshot;
 }
@@ -2633,6 +2666,11 @@ Web::Clipboard::SystemClipboardItem ViewImplementation::clipboard_item() const
 void ViewImplementation::insert_clipboard_item(Web::Clipboard::SystemClipboardItem item)
 {
     Application::the().insert_clipboard_item(move(item));
+}
+
+void ViewImplementation::start_content_blocker_element_picker(bool zapper)
+{
+    page().client().async_start_content_blocker_element_picker(page().id(), zapper);
 }
 
 void ViewImplementation::toggle_page_mute_state()
@@ -3532,6 +3570,15 @@ void ViewImplementation::did_complete_webdriver_content_command(WebContentPage& 
 
 void ViewImplementation::did_close_browsing_context(Badge<WebContentPage>)
 {
+    if (!m_close_listeners_notified) {
+        m_close_listeners_notified = true;
+        auto listeners = move(m_close_listeners);
+        for (auto& [_, listener] : listeners)
+            listener();
+    }
+
+    if (auto* identity_service = m_session->identity_service_if_initialized())
+        identity_service->forget_tab(view_id());
     discard_webdriver_input_commands();
     reject_pending_selection_requests();
 
@@ -3611,7 +3658,7 @@ void ViewImplementation::load_for_webdriver_navigation(URL::URL const& url)
 {
     auto navigation = traversable().prepare_navigation(url);
     prepare_for_navigation_after_crash(NavigationToRetry { url, prepare_navigation_to_retry(navigation) });
-    traversable().begin_navigation(move(navigation));
+    traversable().begin_navigation(move(navigation), CanonicalNavigable::NativeURLNavigation::Yes);
 }
 
 void ViewImplementation::did_start_webdriver_navigation()
@@ -3771,6 +3818,1203 @@ SessionHistorySnapshot ViewImplementation::session_history_snapshot() const
         .used_steps = session_history.used_steps(),
         .current_used_step_index = session_history.current_used_step_index(),
     };
+}
+
+bool ViewImplementation::same_viewport_traversal_signature(
+    Vector<PendingViewportScrollCapture::TraversalEntry> const& left,
+    Vector<PendingViewportScrollCapture::TraversalEntry> const& right)
+{
+    if (left.size() != right.size())
+        return false;
+    for (size_t index = 0; index < left.size(); ++index) {
+        auto const& a = left[index];
+        auto const& b = right[index];
+        if (a.page_id != b.page_id
+            || a.participant.navigable_id != b.participant.navigable_id
+            || a.participant.document_id != b.participant.document_id
+            || a.participant.entry_identity != b.participant.entry_identity
+            || a.participant.document_url != b.participant.document_url
+            || a.participant.document_origin != b.participant.document_origin
+            || a.participant.traversal_ordinal != b.participant.traversal_ordinal)
+            return false;
+    }
+    return true;
+}
+
+ErrorOr<ViewImplementation::PendingViewportScrollCapture::Inventory> ViewImplementation::current_viewport_scroll_capture_inventory() const
+{
+    if (!m_top_level_traversable)
+        return Error::from_string_literal("Tab has no traversable for viewport capture");
+
+    PendingViewportScrollCapture::Inventory inventory;
+    Optional<StringView> error;
+    size_t participant_count = 0;
+    m_top_level_traversable->for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        auto const& document = navigable.active_document();
+        auto host = document.host();
+        auto entry = navigable.active_session_history_entry();
+        if (!host || !host->is_open() || !entry) {
+            error = "A current document has no open host or active history entry"sv;
+            return IterationDecision::Break;
+        }
+
+        auto page = inventory.pages.find_if([&](auto const& candidate) { return candidate.page.ptr() == host.ptr(); });
+        if (page == inventory.pages.end()) {
+            inventory.pages.append({ .page = move(host), .expected_participants = {} });
+            page = inventory.pages.end() - 1;
+        }
+
+        if (participant_count >= 4096) {
+            error = "Viewport capture participant count exceeds the limit"sv;
+            return IterationDecision::Break;
+        }
+        auto participant = PendingViewportScrollCapture::Participant {
+            .navigable_id = navigable.id(),
+            .document_id = document.id(),
+            .entry_identity = entry->identity(),
+            .document_url = navigable.active_document_url(),
+            .document_origin = document.origin(),
+            .traversal_ordinal = static_cast<u32>(participant_count),
+        };
+        if (page->expected_participants.find_if([&](auto const& existing) { return existing.navigable_id == participant.navigable_id; }) != page->expected_participants.end()) {
+            error = "Current viewport capture inventory contains a duplicate navigable"sv;
+            return IterationDecision::Break;
+        }
+        page->expected_participants.append(participant);
+        inventory.flattened_signature.append({ .page_id = page->page->id(), .participant = move(participant) });
+        ++participant_count;
+        return IterationDecision::Continue;
+    });
+    if (error.has_value())
+        return Error::from_string_view(*error);
+    if (inventory.pages.is_empty())
+        return Error::from_string_literal("Viewport capture has no active document participants");
+    return inventory;
+}
+
+ErrorOr<Vector<TabFormCaptureTicket>> ViewImplementation::issue_form_capture_tickets_for_current_live_tab()
+{
+    if (!m_session_tab_id.has_value() || m_session_tab_id.value() <= 0)
+        return Error::from_string_literal("Form capture ticket issuance requires a session tab ID");
+
+    auto tab_id = m_session_tab_id.value();
+    auto const* record = m_session->tab_model().tab(tab_id);
+    auto is_owned_live_host = [&](u64 generation) {
+        auto const* current_record = m_session->tab_model().tab(tab_id);
+        auto* registered_host = m_session->tab_host_registry().host(tab_id);
+        return current_record && current_record->lifecycle == TabLifecycle::Live && current_record->generation == generation
+            && registered_host && registered_host->view_implementation() == this;
+    };
+    if (!record || record->window_id <= 0 || record->lifecycle != TabLifecycle::Live || record->generation == 0)
+        return Error::from_string_literal("Form capture ticket issuance requires a live tab record");
+    if (!is_owned_live_host(record->generation))
+        return Error::from_string_literal("Form capture ticket source is not registry-owned by this view");
+    auto window_id = record->window_id;
+    auto host_generation = record->generation;
+    auto* issuing_session = m_session.ptr();
+
+    auto initial_inventory = current_viewport_scroll_capture_inventory();
+    if (initial_inventory.is_error())
+        return initial_inventory.release_error();
+    auto initial_flattened_signature = initial_inventory.value().flattened_signature;
+
+    auto scope_nonce = allocate_form_capture_ticket_token();
+    if (scope_nonce.is_error())
+        return scope_nonce.release_error();
+    auto operation_nonce = allocate_form_capture_ticket_token();
+    if (operation_nonce.is_error())
+        return operation_nonce.release_error();
+
+    Vector<TabFormCaptureTicket> tickets;
+    tickets.ensure_capacity(initial_inventory.value().pages.size());
+    for (auto const& page : initial_inventory.value().pages) {
+        if (!page.page || !page.page->is_open())
+            return Error::from_string_literal("Form capture ticket source page is no longer open");
+        TabFormCaptureTicket::Context context {
+            .session_scope_id = scope_nonce.value(),
+            .window_id = window_id,
+            .tab_id = tab_id,
+            .source_page_id = page.page->id(),
+            .host_generation = host_generation,
+            .operation_nonce = operation_nonce.value(),
+            .frames = {},
+        };
+        context.frames.ensure_capacity(page.expected_participants.size());
+        for (auto const& participant : page.expected_participants) {
+            context.frames.append({
+                .navigable_id = participant.navigable_id,
+                .document_id = participant.document_id,
+                .history_entry_identity = participant.entry_identity,
+                .document_url = participant.document_url,
+                .document_origin = participant.document_origin,
+                .traversal_ordinal = participant.traversal_ordinal,
+            });
+        }
+        auto ticket = TabFormCaptureTicket::create(move(context));
+        if (ticket.is_error())
+            return ticket.release_error();
+        tickets.append(ticket.release_value());
+    }
+
+    auto const* current_record = m_session->tab_model().tab(tab_id);
+    if (m_session.ptr() != issuing_session || !current_record || current_record->window_id != window_id
+        || current_record->lifecycle != TabLifecycle::Live || current_record->generation != host_generation
+        || !is_owned_live_host(host_generation))
+        return Error::from_string_literal("Live tab host changed while issuing form capture tickets");
+
+    auto current_inventory = current_viewport_scroll_capture_inventory();
+    if (current_inventory.is_error())
+        return current_inventory.release_error();
+    if (current_inventory.value().pages.size() != initial_inventory.value().pages.size()
+        || !same_viewport_traversal_signature(initial_flattened_signature, current_inventory.value().flattened_signature))
+        return Error::from_string_literal("Canonical form capture participant inventory changed while issuing tickets");
+    for (size_t page_index = 0; page_index < current_inventory.value().pages.size(); ++page_index) {
+        auto const& initial_page = initial_inventory.value().pages[page_index];
+        auto const& current_page = current_inventory.value().pages[page_index];
+        if (!initial_page.page || !current_page.page || initial_page.page.ptr() != current_page.page.ptr()
+            || initial_page.page->id() != current_page.page->id()
+            || initial_page.expected_participants.size() != current_page.expected_participants.size())
+            return Error::from_string_literal("Canonical form capture page inventory changed while issuing tickets");
+        for (size_t participant_index = 0; participant_index < initial_page.expected_participants.size(); ++participant_index) {
+            auto const& initial_participant = initial_page.expected_participants[participant_index];
+            auto const& current_participant = current_page.expected_participants[participant_index];
+            if (initial_participant.navigable_id != current_participant.navigable_id
+                || initial_participant.document_id != current_participant.document_id
+                || initial_participant.entry_identity != current_participant.entry_identity
+                || initial_participant.document_url != current_participant.document_url
+                || initial_participant.document_origin != current_participant.document_origin
+                || initial_participant.traversal_ordinal != current_participant.traversal_ordinal)
+                return Error::from_string_literal("Canonical form capture frame identities changed while issuing tickets");
+        }
+    }
+
+    return tickets;
+}
+
+void ViewImplementation::observe_form_activity(u64 host_generation, FormActivityCallback callback)
+{
+    using Observation = Web::HTML::FormStructureObservation;
+    constexpr size_t maximum_total_visited_nodes = 1'000'000;
+    constexpr size_t maximum_visited_nodes_per_frame = 100'000;
+
+    if (!callback)
+        return;
+    auto fail_immediately = [&] {
+        callback({});
+    };
+    if (m_pending_form_activity_capture.has_value() || m_pending_form_structure_capture.has_value() || m_pending_form_state_capture.has_value() || !m_session_tab_id.has_value()) {
+        fail_immediately();
+        return;
+    }
+    auto tab_id = m_session_tab_id.value();
+    auto const* record = m_session->tab_model().tab(tab_id);
+    if (tab_id <= 0 || !record || record->window_id <= 0 || record->lifecycle != TabLifecycle::Live
+        || record->generation != host_generation || !is_current_viewport_capture_host(tab_id, host_generation)) {
+        fail_immediately();
+        return;
+    }
+
+    auto tickets_result = issue_form_capture_tickets_for_current_live_tab();
+    if (tickets_result.is_error()) {
+        fail_immediately();
+        return;
+    }
+    auto tickets = tickets_result.release_value();
+    auto inventory_result = current_viewport_scroll_capture_inventory();
+    if (inventory_result.is_error()) {
+        fail_immediately();
+        return;
+    }
+    auto inventory = inventory_result.release_value();
+    if (tickets.size() != inventory.pages.size() || inventory.flattened_signature.is_empty()) {
+        fail_immediately();
+        return;
+    }
+
+    auto const& first_context = tickets[0].claimed_context();
+    Observation::ActivityOperation operation {
+        .session_window_id = first_context.window_id,
+        .session_scope_id = first_context.session_scope_id,
+        .session_tab_id = first_context.tab_id,
+        .host_generation = first_context.host_generation,
+        .operation_nonce = first_context.operation_nonce,
+        .total_visited_node_budget = maximum_total_visited_nodes,
+    };
+    if (operation.session_window_id != record->window_id || operation.session_tab_id != tab_id
+        || operation.host_generation != host_generation || !operation.session_scope_id || !operation.operation_nonce) {
+        fail_immediately();
+        return;
+    }
+
+    Vector<Observation::ActivityExpectedPage> expected_pages;
+    Vector<PendingFormActivityCapture::Page> pending_pages;
+    expected_pages.ensure_capacity(tickets.size());
+    pending_pages.ensure_capacity(tickets.size());
+    size_t total_frames = inventory.flattened_signature.size();
+    size_t frames_remaining = total_frames;
+    size_t budget_remaining = maximum_total_visited_nodes;
+
+    auto identity_for = [](Web::PageId page_id, PendingViewportScrollCapture::Participant const& participant) {
+        return Observation::FrameIdentity {
+            .page_id = page_id,
+            .navigable_id = participant.navigable_id,
+            .document_id = participant.document_id,
+            .history_entry_identity = participant.entry_identity,
+            .document_url = participant.document_url,
+            .document_origin = participant.document_origin,
+            .traversal_ordinal = participant.traversal_ordinal,
+        };
+    };
+
+    for (size_t page_index = 0; page_index < tickets.size(); ++page_index) {
+        auto const& context = tickets[page_index].claimed_context();
+        auto const& inventory_page = inventory.pages[page_index];
+        if (!inventory_page.page || !inventory_page.page->is_open() || !inventory_page.page->routed_proxy()
+            || context.source_page_id != inventory_page.page->id() || context.window_id != operation.session_window_id
+            || context.session_scope_id != operation.session_scope_id || context.tab_id != tab_id
+            || context.host_generation != host_generation || context.operation_nonce != operation.operation_nonce
+            || context.frames.size() != inventory_page.expected_participants.size()) {
+            fail_immediately();
+            return;
+        }
+
+        Observation::ActivityPageRequest request {
+            .session_window_id = operation.session_window_id,
+            .session_scope_id = operation.session_scope_id,
+            .session_tab_id = operation.session_tab_id,
+            .host_generation = operation.host_generation,
+            .operation_nonce = operation.operation_nonce,
+            .source_page_id = inventory_page.page->id(),
+            .total_visited_node_budget = 0,
+            .frames = {},
+        };
+        Observation::ActivityExpectedPage expected_page { .page_id = request.source_page_id, .frames = {} };
+        request.frames.ensure_capacity(context.frames.size());
+        expected_page.frames.ensure_capacity(context.frames.size());
+        for (size_t frame_index = 0; frame_index < context.frames.size(); ++frame_index) {
+            auto const& binding = context.frames[frame_index];
+            auto const& participant = inventory_page.expected_participants[frame_index];
+            auto identity = identity_for(request.source_page_id, participant);
+            if (binding.navigable_id != identity.navigable_id || binding.document_id != identity.document_id
+                || binding.history_entry_identity != identity.history_entry_identity || binding.document_url != identity.document_url
+                || binding.document_origin != identity.document_origin || binding.traversal_ordinal != identity.traversal_ordinal) {
+                fail_immediately();
+                return;
+            }
+
+            auto frame_budget = min(maximum_visited_nodes_per_frame, budget_remaining / frames_remaining);
+            if (frame_budget == 0) {
+                fail_immediately();
+                return;
+            }
+            request.total_visited_node_budget += frame_budget;
+            budget_remaining -= frame_budget;
+            --frames_remaining;
+            Observation::FrameRequest frame { .identity = move(identity), .max_visited_node_count = frame_budget };
+            expected_page.frames.append(frame);
+            request.frames.append(move(frame));
+        }
+        expected_pages.append(move(expected_page));
+        pending_pages.append({
+            .page = inventory_page.page,
+            .ticket = move(tickets[page_index]),
+            .request = move(request),
+            .replied = false,
+        });
+    }
+
+    auto collector_result = Web::HTML::FormActivityObservationCollector::create(operation, move(expected_pages));
+    if (collector_result.is_error()) {
+        fail_immediately();
+        return;
+    }
+    auto flattened_signature = move(inventory.flattened_signature);
+    auto weak_this = make_weak_ptr();
+    auto timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [weak_this, operation_nonce = operation.operation_nonce] {
+        if (weak_this && weak_this->m_pending_form_activity_capture.has_value()
+            && weak_this->m_pending_form_activity_capture->operation_nonce == operation_nonce)
+            weak_this->finish_form_activity_capture({});
+    });
+    PendingFormActivityCapture pending {
+        .tab_id = tab_id,
+        .window_id = operation.session_window_id,
+        .host_generation = host_generation,
+        .session_scope_id = operation.session_scope_id,
+        .operation_nonce = operation.operation_nonce,
+        .flattened_signature = move(flattened_signature),
+        .pages = move(pending_pages),
+        .collector = collector_result.release_value(),
+        .callback = move(callback),
+        .timeout = move(timeout),
+    };
+    pending.timeout->start();
+    m_pending_form_activity_capture = move(pending);
+
+    for (auto& page : m_pending_form_activity_capture->pages) {
+        if (!page.page || !page.page->is_open() || !page.page->routed_proxy()) {
+            finish_form_activity_capture({});
+            return;
+        }
+        page.page->routed_proxy()->async_capture_tab_form_activity(page.page->id(), move(page.request));
+    }
+}
+
+void ViewImplementation::capture_form_structure_for_current_page(u64 host_generation, FormStructureCallback callback)
+{
+    using Observation = Web::HTML::FormStructureObservation;
+    constexpr size_t maximum_total_visited_nodes = 1'000'000;
+    constexpr size_t maximum_visited_nodes_per_frame = 100'000;
+    if (!callback)
+        return;
+    auto fail_immediately = [&] { callback({}); };
+    if (m_pending_form_structure_capture.has_value() || m_pending_form_activity_capture.has_value() || m_pending_form_state_capture.has_value() || !m_session_tab_id.has_value()) {
+        fail_immediately();
+        return;
+    }
+    auto tab_id = m_session_tab_id.value();
+    auto const* record = m_session->tab_model().tab(tab_id);
+    if (tab_id <= 0 || !record || record->window_id <= 0 || record->lifecycle != TabLifecycle::Live
+        || record->generation != host_generation || !is_current_viewport_capture_host(tab_id, host_generation)) {
+        fail_immediately();
+        return;
+    }
+
+    auto tickets_result = issue_form_capture_tickets_for_current_live_tab();
+    if (tickets_result.is_error()) {
+        fail_immediately();
+        return;
+    }
+    auto tickets = tickets_result.release_value();
+    // The first implementation is deliberately page-local. A tab spanning
+    // multiple WebContentPage processes has no shared structural-capture epoch.
+    if (tickets.size() != 1) {
+        fail_immediately();
+        return;
+    }
+    auto inventory_result = current_viewport_scroll_capture_inventory();
+    if (inventory_result.is_error()) {
+        fail_immediately();
+        return;
+    }
+    auto inventory = inventory_result.release_value();
+    if (inventory.pages.size() != 1 || inventory.flattened_signature.is_empty()) {
+        fail_immediately();
+        return;
+    }
+    auto& ticket = tickets[0];
+    auto const& context = ticket.claimed_context();
+    auto const& inventory_page = inventory.pages[0];
+    if (!inventory_page.page || !inventory_page.page->is_open() || !inventory_page.page->routed_proxy()
+        || context.source_page_id != inventory_page.page->id() || context.window_id != record->window_id
+        || context.tab_id != tab_id || context.host_generation != host_generation
+        || context.frames.size() != inventory_page.expected_participants.size()
+        || context.frames.is_empty()) {
+        fail_immediately();
+        return;
+    }
+
+    Observation::StructuralPageRequest request {
+        .session_window_id = context.window_id,
+        .session_scope_id = context.session_scope_id,
+        .session_tab_id = context.tab_id,
+        .host_generation = context.host_generation,
+        .operation_nonce = context.operation_nonce,
+        .source_page_id = context.source_page_id,
+        .total_visited_node_budget = 0,
+        .frames = {},
+    };
+    request.frames.ensure_capacity(context.frames.size());
+    size_t budget_remaining = maximum_total_visited_nodes;
+    size_t frames_remaining = context.frames.size();
+    for (size_t index = 0; index < context.frames.size(); ++index) {
+        auto const& binding = context.frames[index];
+        auto const& participant = inventory_page.expected_participants[index];
+        if (binding.navigable_id != participant.navigable_id || binding.document_id != participant.document_id
+            || binding.history_entry_identity != participant.entry_identity || binding.document_url != participant.document_url
+            || binding.document_origin != participant.document_origin || binding.traversal_ordinal != participant.traversal_ordinal) {
+            fail_immediately();
+            return;
+        }
+        auto frame_budget = min(maximum_visited_nodes_per_frame, budget_remaining / frames_remaining);
+        if (frame_budget == 0) {
+            fail_immediately();
+            return;
+        }
+        request.frames.append({
+            .identity = {
+                .page_id = context.source_page_id,
+                .navigable_id = participant.navigable_id,
+                .document_id = participant.document_id,
+                .history_entry_identity = participant.entry_identity,
+                .document_url = participant.document_url,
+                .document_origin = participant.document_origin,
+                .traversal_ordinal = participant.traversal_ordinal,
+            },
+            .max_visited_node_count = frame_budget,
+        });
+        request.total_visited_node_budget += frame_budget;
+        budget_remaining -= frame_budget;
+        --frames_remaining;
+    }
+    if (Observation::validate_structural_page_request(request, {}).is_error()) {
+        fail_immediately();
+        return;
+    }
+
+    auto current_record = m_session->tab_model().tab(tab_id);
+    if (!current_record || current_record->window_id != context.window_id
+        || current_record->lifecycle != TabLifecycle::Live || current_record->generation != host_generation
+        || !is_current_viewport_capture_host(tab_id, host_generation)) {
+        fail_immediately();
+        return;
+    }
+    auto current_inventory = current_viewport_scroll_capture_inventory();
+    if (current_inventory.is_error() || current_inventory.value().pages.size() != 1
+        || !same_viewport_traversal_signature(inventory.flattened_signature, current_inventory.value().flattened_signature)
+        || current_inventory.value().pages[0].page.ptr() != inventory_page.page.ptr()) {
+        fail_immediately();
+        return;
+    }
+
+    auto operation_nonce = context.operation_nonce;
+    auto weak_this = make_weak_ptr();
+    auto timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [weak_this, operation_nonce] {
+        if (weak_this && weak_this->m_pending_form_structure_capture.has_value()
+            && weak_this->m_pending_form_structure_capture->operation_nonce == operation_nonce)
+            weak_this->finish_form_structure_capture({});
+    });
+    PendingFormStructureCapture pending {
+        .tab_id = tab_id,
+        .window_id = context.window_id,
+        .host_generation = host_generation,
+        .operation_nonce = operation_nonce,
+        .page = inventory_page.page,
+        .ticket = move(ticket),
+        .request = move(request),
+        .flattened_signature = move(inventory.flattened_signature),
+        .callback = move(callback),
+        .timeout = move(timeout),
+    };
+    pending.timeout->start();
+    m_pending_form_structure_capture = move(pending);
+    if (!m_pending_form_structure_capture->page || !m_pending_form_structure_capture->page->is_open()
+        || !m_pending_form_structure_capture->page->routed_proxy()) {
+        finish_form_structure_capture({});
+        return;
+    }
+    m_pending_form_structure_capture->page->routed_proxy()->async_capture_tab_form_structure(
+        m_pending_form_structure_capture->page->id(), move(m_pending_form_structure_capture->request));
+}
+
+void ViewImplementation::capture_form_candidate_for_current_page(u64 host_generation, FormStateCandidateCallback callback)
+{
+    using Observation = Web::HTML::FormStructureObservation;
+    constexpr size_t maximum_total_visited_nodes = 1'000'000;
+    constexpr size_t maximum_visited_nodes_per_frame = 100'000;
+    if (!callback)
+        return;
+    auto fail_immediately = [&] { callback({}); };
+    if (m_pending_form_state_capture.has_value() || m_pending_form_structure_capture.has_value() || m_pending_form_activity_capture.has_value() || !m_session_tab_id.has_value()) {
+        fail_immediately();
+        return;
+    }
+    auto tab_id = m_session_tab_id.value();
+    auto const* record = m_session->tab_model().tab(tab_id);
+    if (tab_id <= 0 || !record || record->window_id <= 0 || record->lifecycle != TabLifecycle::Live
+        || record->generation != host_generation || !is_current_viewport_capture_host(tab_id, host_generation)) {
+        fail_immediately();
+        return;
+    }
+
+    auto tickets_result = issue_form_capture_tickets_for_current_live_tab();
+    if (tickets_result.is_error()) {
+        fail_immediately();
+        return;
+    }
+    auto tickets = tickets_result.release_value();
+    if (tickets.size() != 1) {
+        fail_immediately();
+        return;
+    }
+    auto inventory_result = current_viewport_scroll_capture_inventory();
+    if (inventory_result.is_error()) {
+        fail_immediately();
+        return;
+    }
+    auto inventory = inventory_result.release_value();
+    if (inventory.pages.size() != 1 || inventory.flattened_signature.is_empty()) {
+        fail_immediately();
+        return;
+    }
+    auto& ticket = tickets[0];
+    auto const& context = ticket.claimed_context();
+    auto const& inventory_page = inventory.pages[0];
+    if (!inventory_page.page || !inventory_page.page->is_open() || !inventory_page.page->routed_proxy()
+        || context.source_page_id != inventory_page.page->id() || context.window_id != record->window_id
+        || context.tab_id != tab_id || context.host_generation != host_generation
+        || context.frames.size() != inventory_page.expected_participants.size() || context.frames.is_empty()) {
+        fail_immediately();
+        return;
+    }
+
+    Observation::StructuralPageRequest request {
+        .session_window_id = context.window_id,
+        .session_scope_id = context.session_scope_id,
+        .session_tab_id = context.tab_id,
+        .host_generation = context.host_generation,
+        .operation_nonce = context.operation_nonce,
+        .source_page_id = context.source_page_id,
+        .total_visited_node_budget = 0,
+        .frames = {},
+    };
+    request.frames.ensure_capacity(context.frames.size());
+    size_t budget_remaining = maximum_total_visited_nodes;
+    size_t frames_remaining = context.frames.size();
+    for (size_t index = 0; index < context.frames.size(); ++index) {
+        auto const& binding = context.frames[index];
+        auto const& participant = inventory_page.expected_participants[index];
+        if (binding.navigable_id != participant.navigable_id || binding.document_id != participant.document_id
+            || binding.history_entry_identity != participant.entry_identity || binding.document_url != participant.document_url
+            || binding.document_origin != participant.document_origin || binding.traversal_ordinal != participant.traversal_ordinal) {
+            fail_immediately();
+            return;
+        }
+        auto frame_budget = min(maximum_visited_nodes_per_frame, budget_remaining / frames_remaining);
+        if (frame_budget == 0) {
+            fail_immediately();
+            return;
+        }
+        request.frames.append({
+            .identity = {
+                .page_id = context.source_page_id,
+                .navigable_id = participant.navigable_id,
+                .document_id = participant.document_id,
+                .history_entry_identity = participant.entry_identity,
+                .document_url = participant.document_url,
+                .document_origin = participant.document_origin,
+                .traversal_ordinal = participant.traversal_ordinal,
+            },
+            .max_visited_node_count = frame_budget,
+        });
+        request.total_visited_node_budget += frame_budget;
+        budget_remaining -= frame_budget;
+        --frames_remaining;
+    }
+    if (Observation::validate_structural_page_request(request, {}).is_error()) {
+        fail_immediately();
+        return;
+    }
+
+    auto current_record = m_session->tab_model().tab(tab_id);
+    if (!current_record || current_record->window_id != context.window_id || current_record->lifecycle != TabLifecycle::Live
+        || current_record->generation != host_generation || !is_current_viewport_capture_host(tab_id, host_generation)) {
+        fail_immediately();
+        return;
+    }
+    auto current_inventory = current_viewport_scroll_capture_inventory();
+    if (current_inventory.is_error() || current_inventory.value().pages.size() != 1
+        || !same_viewport_traversal_signature(inventory.flattened_signature, current_inventory.value().flattened_signature)
+        || current_inventory.value().pages[0].page.ptr() != inventory_page.page.ptr()) {
+        fail_immediately();
+        return;
+    }
+
+    auto operation_nonce = context.operation_nonce;
+    auto weak_this = make_weak_ptr();
+    auto timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [weak_this, operation_nonce] {
+        if (weak_this && weak_this->m_pending_form_state_capture.has_value()
+            && weak_this->m_pending_form_state_capture->operation_nonce == operation_nonce)
+            weak_this->finish_form_state_capture({});
+    });
+    PendingFormStateCapture pending {
+        .tab_id = tab_id,
+        .window_id = context.window_id,
+        .host_generation = host_generation,
+        .operation_nonce = operation_nonce,
+        .page = inventory_page.page,
+        .ticket = move(ticket),
+        .request = move(request),
+        .flattened_signature = move(inventory.flattened_signature),
+        .callback = move(callback),
+        .timeout = move(timeout),
+    };
+    pending.timeout->start();
+    m_pending_form_state_capture = move(pending);
+    if (!m_pending_form_state_capture->page || !m_pending_form_state_capture->page->is_open()
+        || !m_pending_form_state_capture->page->routed_proxy()) {
+        finish_form_state_capture({});
+        return;
+    }
+    m_pending_form_state_capture->page->routed_proxy()->async_capture_tab_form_state(
+        m_pending_form_state_capture->page->id(), move(m_pending_form_state_capture->request));
+}
+
+void ViewImplementation::cancel_form_candidate_capture()
+{
+    finish_form_state_capture({});
+}
+
+void ViewImplementation::capture_root_form_snapshot_candidate(u64 host_generation, RootFormSnapshotCandidateCallback callback)
+{
+    if (!callback || !m_session_tab_id.has_value() || !m_top_level_traversable) {
+        if (callback)
+            callback({});
+        return;
+    }
+    auto tab_id = m_session_tab_id.value();
+    auto const* record = m_session->tab_model().tab(tab_id);
+    if (!record || record->lifecycle != TabLifecycle::Live || record->generation != host_generation
+        || !is_current_viewport_capture_host(tab_id, host_generation)) {
+        callback({});
+        return;
+    }
+    auto inventory_result = current_viewport_scroll_capture_inventory();
+    if (inventory_result.is_error()) {
+        callback({});
+        return;
+    }
+    auto inventory = inventory_result.release_value();
+    if (inventory.pages.size() != 1 || inventory.pages[0].expected_participants.size() != 1
+        || !inventory.pages[0].page || inventory.pages[0].expected_participants[0].traversal_ordinal != 0
+        || inventory.pages[0].expected_participants[0].navigable_id != traversable().id()) {
+        callback({});
+        return;
+    }
+
+    auto const& participant = inventory.pages[0].expected_participants[0];
+    RootFormSnapshotContext context {
+        .session_window_id = record->window_id,
+        .source_page_id = inventory.pages[0].page->id(),
+        .authority = {
+            .session_tab_id = tab_id,
+            .host_generation = host_generation,
+            .capture_nonce = 0,
+            .history_entry_identity = participant.entry_identity,
+            .frames = {},
+        },
+        .root_frame = {
+            .navigable_id = participant.navigable_id,
+            .document_id = participant.document_id,
+            .frame_path = {},
+            .document_url = participant.document_url,
+            .document_origin = participant.document_origin,
+        },
+        .root_traversal_ordinal = participant.traversal_ordinal,
+    };
+    context.authority.frames.append(context.root_frame);
+
+    capture_form_candidate_for_current_page(host_generation, [callback = move(callback), context = move(context)](auto reply) mutable {
+        if (!reply.has_value()) {
+            callback({});
+            return;
+        }
+        context.session_scope_id = reply->session_scope_id;
+        context.authority.capture_nonce = reply->operation_nonce;
+        auto candidate = adapt_root_form_state_reply(reply.value(), context);
+        if (candidate.is_error()) {
+            callback({});
+            return;
+        }
+        callback(candidate.release_value());
+    });
+}
+
+bool ViewImplementation::is_current_viewport_capture_host(SessionTabId tab_id, u64 generation) const
+{
+    auto record = m_session->tab_model().tab(tab_id);
+    if (!record || record->lifecycle != TabLifecycle::Live || record->generation != generation)
+        return false;
+    auto* registered_host = m_session->tab_host_registry().host(tab_id);
+    return registered_host && registered_host->view_implementation() == this;
+}
+
+void ViewImplementation::capture_viewport_scroll_state(u64 host_generation, u64 capture_epoch, ViewportScrollCaptureCallback callback)
+{
+    if (host_generation == 0 || capture_epoch == 0 || !m_session_tab_id.has_value() || m_session_tab_id.value() <= 0) {
+        callback(Error::from_string_literal("Viewport capture requires a current session tab, host generation, and epoch"));
+        return;
+    }
+    auto tab_id = m_session_tab_id.value();
+    if (!is_current_viewport_capture_host(tab_id, host_generation)) {
+        callback(Error::from_string_literal("Viewport capture host generation is not the current live session host"));
+        return;
+    }
+    if (m_pending_viewport_scroll_capture.has_value()) {
+        callback(Error::from_string_literal("A viewport capture is already pending for this view"));
+        return;
+    }
+    if (m_next_viewport_scroll_capture_nonce == 0) {
+        callback(Error::from_string_literal("Viewport capture operation nonce space is exhausted"));
+        return;
+    }
+    auto operation_nonce = m_next_viewport_scroll_capture_nonce;
+    m_next_viewport_scroll_capture_nonce = operation_nonce == NumericLimits<u64>::max() ? 0 : operation_nonce + 1;
+
+    auto inventory = current_viewport_scroll_capture_inventory();
+    if (inventory.is_error()) {
+        callback(inventory.release_error());
+        return;
+    }
+
+    auto captured_inventory = inventory.release_value();
+    auto pages = move(captured_inventory.pages);
+    Vector<ViewportScrollCaptureAccumulator::Page> expected_pages;
+    for (auto const& page : pages) {
+        ViewportScrollCaptureAccumulator::Page expected_page { .page_id = page.page->id(), .participants = {} };
+        for (auto const& participant : page.expected_participants) {
+            expected_page.participants.append({
+                .navigable_id = participant.navigable_id,
+                .document_id = participant.document_id,
+                .entry_identity = participant.entry_identity,
+            });
+        }
+        expected_pages.append(move(expected_page));
+    }
+    ViewportScrollCaptureAccumulator accumulator { tab_id, host_generation, capture_epoch, operation_nonce, move(expected_pages) };
+
+    PendingViewportScrollCapture pending {
+        .tab_id = tab_id,
+        .host_generation = host_generation,
+        .capture_epoch = capture_epoch,
+        .operation_nonce = operation_nonce,
+        .pages = move(pages),
+        .flattened_signature = move(captured_inventory.flattened_signature),
+        .accumulator = move(accumulator),
+        .callback = move(callback),
+        .timeout = {},
+    };
+    auto weak_this = make_weak_ptr();
+    pending.timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [weak_this, operation_nonce] {
+        if (weak_this && weak_this->m_pending_viewport_scroll_capture.has_value()
+            && weak_this->m_pending_viewport_scroll_capture->operation_nonce == operation_nonce) {
+            weak_this->m_pending_viewport_scroll_capture->accumulator.fail_timeout();
+            weak_this->finish_viewport_scroll_capture(Error::from_string_literal("Timed out waiting for viewport capture participants"));
+        }
+    });
+    pending.timeout->start();
+    m_pending_viewport_scroll_capture = move(pending);
+
+    for (auto const& page : m_pending_viewport_scroll_capture->pages) {
+        if (!page.page || !page.page->is_open() || !page.page->routed_proxy()) {
+            finish_viewport_scroll_capture(Error::from_string_literal("A viewport capture participant page is no longer open"));
+            return;
+        }
+        Vector<Web::HTML::CrossProcessId> navigable_ids;
+        Vector<Web::HTML::CrossProcessId> document_ids;
+        Vector<Web::HTML::SessionHistoryEntryIdentity> entry_identities;
+        for (auto const& participant : page.expected_participants) {
+            navigable_ids.append(participant.navigable_id);
+            document_ids.append(participant.document_id);
+            entry_identities.append(participant.entry_identity);
+        }
+        page.page->routed_proxy()->async_capture_tab_viewport_scroll(page.page->id(), m_pending_viewport_scroll_capture->tab_id,
+            host_generation, capture_epoch, operation_nonce, move(navigable_ids), move(document_ids), move(entry_identities));
+    }
+}
+
+void ViewImplementation::finish_viewport_scroll_capture(ErrorOr<Vector<CapturedViewportScrollState>> result)
+{
+    if (!m_pending_viewport_scroll_capture.has_value())
+        return;
+    auto pending = m_pending_viewport_scroll_capture.release_value();
+    if (pending.timeout)
+        pending.timeout->stop();
+    auto callback = move(pending.callback);
+    callback(move(result));
+}
+
+void ViewImplementation::did_capture_tab_viewport_scroll(Badge<WebContentPage>, WebContentPage& source_page, i64 session_tab_id, u64 host_generation, u64 capture_epoch, u64 operation_nonce, bool captured,
+    Vector<Web::HTML::CrossProcessId> navigable_ids,
+    Vector<Web::HTML::CrossProcessId> document_ids,
+    Vector<Web::HTML::SessionHistoryEntryPersistedState> persisted_states)
+{
+    if (!m_pending_viewport_scroll_capture.has_value())
+        return;
+    auto& pending = *m_pending_viewport_scroll_capture;
+    // Ignore late replies from a canceled/older request; they cannot satisfy the current epoch.
+    if (pending.tab_id != session_tab_id || pending.host_generation != host_generation || pending.capture_epoch != capture_epoch || pending.operation_nonce != operation_nonce)
+        return;
+    auto expected_page = pending.pages.find_if([&](auto const& expected) { return expected.page.ptr() == &source_page; });
+    if (expected_page == pending.pages.end()) {
+        finish_viewport_scroll_capture(Error::from_string_literal("Unexpected page replied to viewport capture"));
+        return;
+    }
+
+    auto accepted = pending.accumulator.accept_reply(session_tab_id, host_generation, capture_epoch, operation_nonce, source_page.id(), captured,
+        move(navigable_ids), move(document_ids), move(persisted_states));
+    if (accepted.is_error()) {
+        finish_viewport_scroll_capture(accepted.release_error());
+        return;
+    }
+    if (accepted.value() == ViewportScrollCaptureAccumulator::ReplyStatus::IgnoredStale)
+        return;
+    if (!is_current_viewport_capture_host(pending.tab_id, pending.host_generation)) {
+        finish_viewport_scroll_capture(Error::from_string_literal("Viewport capture host changed before all participants replied"));
+        return;
+    }
+    if (accepted.value() != ViewportScrollCaptureAccumulator::ReplyStatus::Complete)
+        return;
+
+    auto current_inventory = current_viewport_scroll_capture_inventory();
+    if (current_inventory.is_error()) {
+        finish_viewport_scroll_capture(current_inventory.release_error());
+        return;
+    }
+    if (current_inventory.value().pages.size() != pending.pages.size()
+        || !same_viewport_traversal_signature(pending.flattened_signature, current_inventory.value().flattened_signature)) {
+        finish_viewport_scroll_capture(Error::from_string_literal("Viewport capture document inventory changed during capture"));
+        return;
+    }
+    for (size_t index = 0; index < pending.pages.size(); ++index) {
+        auto const& current_page = current_inventory.value().pages[index];
+        if (!current_page.page || current_page.page.ptr() != pending.pages[index].page.ptr()) {
+            finish_viewport_scroll_capture(Error::from_string_literal("Viewport capture page host changed during capture"));
+            return;
+        }
+    }
+    Vector<ViewportScrollCaptureAccumulator::Page> current_pages;
+    for (auto const& page : current_inventory.value().pages) {
+        ViewportScrollCaptureAccumulator::Page current_page { .page_id = page.page ? page.page->id() : Web::PageId {}, .participants = {} };
+        for (auto const& participant : page.expected_participants) {
+            current_page.participants.append({
+                .navigable_id = participant.navigable_id,
+                .document_id = participant.document_id,
+                .entry_identity = participant.entry_identity,
+            });
+        }
+        current_pages.append(move(current_page));
+    }
+    auto result = pending.accumulator.finish(current_pages);
+    finish_viewport_scroll_capture(move(result));
+}
+
+void ViewImplementation::finish_form_activity_capture(Optional<Web::HTML::FormStructureObservation::ActivityAggregate> result)
+{
+    if (!m_pending_form_activity_capture.has_value())
+        return;
+    auto pending = m_pending_form_activity_capture.release_value();
+    if (pending.timeout)
+        pending.timeout->stop();
+    auto callback = move(pending.callback);
+    callback(move(result));
+}
+
+void ViewImplementation::did_capture_tab_form_activity(Badge<WebContentPage>, WebContentPage& source_page, Web::HTML::FormStructureObservation::ActivityPageReply reply)
+{
+    using Observation = Web::HTML::FormStructureObservation;
+    if (!m_pending_form_activity_capture.has_value())
+        return;
+    auto& pending = *m_pending_form_activity_capture;
+    // A response from an earlier operation is harmless and must not complete a
+    // later observation. A matching nonce with mismatched authority fields fails
+    // closed below through the ticket/collector validation.
+    if (reply.session_scope_id != pending.session_scope_id || reply.operation_nonce != pending.operation_nonce)
+        return;
+    if (reply.session_tab_id != pending.tab_id || reply.session_window_id != pending.window_id
+        || reply.host_generation != pending.host_generation) {
+        finish_form_activity_capture({});
+        return;
+    }
+    auto expected_page = pending.pages.find_if([&](auto const& page) { return page.page.ptr() == &source_page; });
+    if (expected_page == pending.pages.end() || !expected_page->page || expected_page->page->id() != reply.source_page_id || expected_page->replied) {
+        finish_form_activity_capture({});
+        return;
+    }
+    auto const* current_record = m_session->tab_model().tab(pending.tab_id);
+    if (!current_record || current_record->window_id != pending.window_id
+        || !is_current_viewport_capture_host(pending.tab_id, pending.host_generation)) {
+        finish_form_activity_capture({});
+        return;
+    }
+
+    auto current_inventory_result = current_viewport_scroll_capture_inventory();
+    if (current_inventory_result.is_error()) {
+        finish_form_activity_capture({});
+        return;
+    }
+    auto current_inventory = current_inventory_result.release_value();
+    if (current_inventory.flattened_signature.size() != pending.flattened_signature.size()
+        || !same_viewport_traversal_signature(pending.flattened_signature, current_inventory.flattened_signature)) {
+        finish_form_activity_capture({});
+        return;
+    }
+
+    auto current_page = current_inventory.pages.find_if([&](auto const& page) {
+        return page.page.ptr() == &source_page && page.page->id() == reply.source_page_id;
+    });
+    if (current_page == current_inventory.pages.end()) {
+        finish_form_activity_capture({});
+        return;
+    }
+    Vector<TabFormCaptureTicket::FrameBinding> current_bindings;
+    current_bindings.ensure_capacity(current_page->expected_participants.size());
+    for (auto const& participant : current_page->expected_participants) {
+        current_bindings.append({
+            .navigable_id = participant.navigable_id,
+            .document_id = participant.document_id,
+            .history_entry_identity = participant.entry_identity,
+            .document_url = participant.document_url,
+            .document_origin = participant.document_origin,
+            .traversal_ordinal = participant.traversal_ordinal,
+        });
+    }
+    TabFormCaptureTicket::Context reply_claim {
+        .session_scope_id = reply.session_scope_id,
+        .window_id = reply.session_window_id,
+        .tab_id = reply.session_tab_id,
+        .source_page_id = reply.source_page_id,
+        .host_generation = reply.host_generation,
+        .operation_nonce = reply.operation_nonce,
+        .frames = {},
+    };
+    reply_claim.frames.ensure_capacity(reply.frames.size());
+    for (auto const& frame : reply.frames) {
+        reply_claim.frames.append({
+            .navigable_id = frame.identity.navigable_id,
+            .document_id = frame.identity.document_id,
+            .history_entry_identity = frame.identity.history_entry_identity,
+            .document_url = frame.identity.document_url,
+            .document_origin = frame.identity.document_origin,
+            .traversal_ordinal = frame.identity.traversal_ordinal,
+        });
+    }
+    auto ticket_result = expected_page->ticket.accept_result(reply_claim, current_bindings);
+    if (ticket_result.disposition != TabFormCaptureTicket::Disposition::Accepted) {
+        finish_form_activity_capture({});
+        return;
+    }
+    auto accepted = pending.collector.accept_page_reply(move(reply));
+    if (accepted.is_error()) {
+        finish_form_activity_capture({});
+        return;
+    }
+    expected_page->replied = true;
+    if (pending.pages.find_if([](auto const& page) { return !page.replied; }) != pending.pages.end())
+        return;
+
+    auto final_inventory_result = current_viewport_scroll_capture_inventory();
+    if (final_inventory_result.is_error()) {
+        finish_form_activity_capture({});
+        return;
+    }
+    auto final_inventory = final_inventory_result.release_value();
+    if (final_inventory.flattened_signature.size() != pending.flattened_signature.size()
+        || !same_viewport_traversal_signature(pending.flattened_signature, final_inventory.flattened_signature)) {
+        finish_form_activity_capture({});
+        return;
+    }
+    Vector<Observation::FrameIdentity> current_identities;
+    current_identities.ensure_capacity(final_inventory.flattened_signature.size());
+    for (auto const& entry : final_inventory.flattened_signature) {
+        auto const& participant = entry.participant;
+        current_identities.append({
+            .page_id = entry.page_id,
+            .navigable_id = participant.navigable_id,
+            .document_id = participant.document_id,
+            .history_entry_identity = participant.entry_identity,
+            .document_url = participant.document_url,
+            .document_origin = participant.document_origin,
+            .traversal_ordinal = participant.traversal_ordinal,
+        });
+    }
+    auto result = pending.collector.finish(current_identities);
+    if (result.is_error()) {
+        finish_form_activity_capture({});
+        return;
+    }
+    finish_form_activity_capture(result.release_value());
+}
+
+void ViewImplementation::finish_form_structure_capture(Optional<Web::HTML::FormStructureObservation::StructuralPageReply> result)
+{
+    if (!m_pending_form_structure_capture.has_value())
+        return;
+    auto pending = m_pending_form_structure_capture.release_value();
+    if (pending.timeout)
+        pending.timeout->stop();
+    auto callback = move(pending.callback);
+    callback(move(result));
+}
+
+void ViewImplementation::finish_form_state_capture(Optional<Web::HTML::FormStructureObservation::FormStatePageReply> result)
+{
+    if (!m_pending_form_state_capture.has_value())
+        return;
+    auto pending = m_pending_form_state_capture.release_value();
+    if (pending.timeout)
+        pending.timeout->stop();
+    auto callback = move(pending.callback);
+    callback(move(result));
+}
+
+void ViewImplementation::did_capture_tab_form_structure(Badge<WebContentPage>, WebContentPage& source_page, Web::HTML::FormStructureObservation::StructuralPageReply reply)
+{
+    using Observation = Web::HTML::FormStructureObservation;
+    if (!m_pending_form_structure_capture.has_value())
+        return;
+    auto& pending = *m_pending_form_structure_capture;
+    auto const& claimed = pending.ticket.claimed_context();
+    // Old operations are ignored. A matching operation with mismatched
+    // authority fails closed, and only the exact source page object can reply.
+    if (reply.session_scope_id != claimed.session_scope_id || reply.operation_nonce != claimed.operation_nonce)
+        return;
+    if (reply.session_window_id != pending.window_id || reply.session_tab_id != pending.tab_id
+        || reply.host_generation != pending.host_generation || reply.source_page_id != claimed.source_page_id
+        || !pending.page || pending.page.ptr() != &source_page || !pending.page->is_open()
+        || pending.page->id() != reply.source_page_id || Observation::validate_structural_page_reply(reply, {}).is_error()
+        || reply.frames.find_if([](auto const& frame) { return frame.status != Observation::Status::Complete; }) != reply.frames.end()) {
+        finish_form_structure_capture({});
+        return;
+    }
+    auto const* record = m_session->tab_model().tab(pending.tab_id);
+    if (!record || record->window_id != pending.window_id || record->lifecycle != TabLifecycle::Live
+        || record->generation != pending.host_generation || !is_current_viewport_capture_host(pending.tab_id, pending.host_generation)) {
+        finish_form_structure_capture({});
+        return;
+    }
+    auto inventory_result = current_viewport_scroll_capture_inventory();
+    if (inventory_result.is_error()) {
+        finish_form_structure_capture({});
+        return;
+    }
+    auto inventory = inventory_result.release_value();
+    if (inventory.pages.size() != 1 || !inventory.pages[0].page
+        || inventory.pages[0].page.ptr() != pending.page.ptr()
+        || inventory.pages[0].page->id() != reply.source_page_id
+        || !same_viewport_traversal_signature(pending.flattened_signature, inventory.flattened_signature)) {
+        finish_form_structure_capture({});
+        return;
+    }
+
+    Vector<TabFormCaptureTicket::FrameBinding> current_bindings;
+    current_bindings.ensure_capacity(inventory.pages[0].expected_participants.size());
+    for (auto const& participant : inventory.pages[0].expected_participants) {
+        current_bindings.append({
+            .navigable_id = participant.navigable_id,
+            .document_id = participant.document_id,
+            .history_entry_identity = participant.entry_identity,
+            .document_url = participant.document_url,
+            .document_origin = participant.document_origin,
+            .traversal_ordinal = participant.traversal_ordinal,
+        });
+    }
+    TabFormCaptureTicket::Context reply_claim {
+        .session_scope_id = reply.session_scope_id,
+        .window_id = reply.session_window_id,
+        .tab_id = reply.session_tab_id,
+        .source_page_id = reply.source_page_id,
+        .host_generation = reply.host_generation,
+        .operation_nonce = reply.operation_nonce,
+        .frames = {},
+    };
+    reply_claim.frames.ensure_capacity(reply.frames.size());
+    for (auto const& frame : reply.frames) {
+        reply_claim.frames.append({
+            .navigable_id = frame.identity.navigable_id,
+            .document_id = frame.identity.document_id,
+            .history_entry_identity = frame.identity.history_entry_identity,
+            .document_url = frame.identity.document_url,
+            .document_origin = frame.identity.document_origin,
+            .traversal_ordinal = frame.identity.traversal_ordinal,
+        });
+    }
+    auto accepted = pending.ticket.accept_result(reply_claim, current_bindings);
+    if (accepted.disposition != TabFormCaptureTicket::Disposition::Accepted) {
+        finish_form_structure_capture({});
+        return;
+    }
+
+    auto final_inventory = current_viewport_scroll_capture_inventory();
+    if (final_inventory.is_error() || final_inventory.value().pages.size() != 1
+        || final_inventory.value().pages[0].page.ptr() != pending.page.ptr()
+        || !same_viewport_traversal_signature(pending.flattened_signature, final_inventory.value().flattened_signature)) {
+        finish_form_structure_capture({});
+        return;
+    }
+    finish_form_structure_capture(move(reply));
+}
+
+void ViewImplementation::did_capture_tab_form_state(Badge<WebContentPage>, WebContentPage& source_page, Web::HTML::FormStructureObservation::FormStatePageReply reply)
+{
+    using Observation = Web::HTML::FormStructureObservation;
+    if (!m_pending_form_state_capture.has_value())
+        return;
+    auto& pending = *m_pending_form_state_capture;
+    auto const& claimed = pending.ticket.claimed_context();
+    if (reply.session_scope_id != claimed.session_scope_id || reply.operation_nonce != claimed.operation_nonce)
+        return;
+    if (reply.session_window_id != pending.window_id || reply.session_tab_id != pending.tab_id
+        || reply.host_generation != pending.host_generation || reply.source_page_id != claimed.source_page_id
+        || !pending.page || pending.page.ptr() != &source_page || !pending.page->is_open()
+        || pending.page->id() != reply.source_page_id || Observation::validate_form_state_page_reply(reply, {}).is_error()
+        || reply.frames.find_if([](auto const& frame) { return frame.status != Observation::Status::Complete; }) != reply.frames.end()) {
+        finish_form_state_capture({});
+        return;
+    }
+    auto const* record = m_session->tab_model().tab(pending.tab_id);
+    if (!record || record->window_id != pending.window_id || record->lifecycle != TabLifecycle::Live
+        || record->generation != pending.host_generation || !is_current_viewport_capture_host(pending.tab_id, pending.host_generation)) {
+        finish_form_state_capture({});
+        return;
+    }
+    auto inventory_result = current_viewport_scroll_capture_inventory();
+    if (inventory_result.is_error()) {
+        finish_form_state_capture({});
+        return;
+    }
+    auto inventory = inventory_result.release_value();
+    if (inventory.pages.size() != 1 || !inventory.pages[0].page
+        || inventory.pages[0].page.ptr() != pending.page.ptr()
+        || inventory.pages[0].page->id() != reply.source_page_id
+        || !same_viewport_traversal_signature(pending.flattened_signature, inventory.flattened_signature)) {
+        finish_form_state_capture({});
+        return;
+    }
+    Vector<TabFormCaptureTicket::FrameBinding> current_bindings;
+    current_bindings.ensure_capacity(inventory.pages[0].expected_participants.size());
+    for (auto const& participant : inventory.pages[0].expected_participants) {
+        current_bindings.append({
+            .navigable_id = participant.navigable_id,
+            .document_id = participant.document_id,
+            .history_entry_identity = participant.entry_identity,
+            .document_url = participant.document_url,
+            .document_origin = participant.document_origin,
+            .traversal_ordinal = participant.traversal_ordinal,
+        });
+    }
+    TabFormCaptureTicket::Context reply_claim {
+        .session_scope_id = reply.session_scope_id,
+        .window_id = reply.session_window_id,
+        .tab_id = reply.session_tab_id,
+        .source_page_id = reply.source_page_id,
+        .host_generation = reply.host_generation,
+        .operation_nonce = reply.operation_nonce,
+        .frames = {},
+    };
+    reply_claim.frames.ensure_capacity(reply.frames.size());
+    for (auto const& frame : reply.frames) {
+        reply_claim.frames.append({
+            .navigable_id = frame.identity.navigable_id,
+            .document_id = frame.identity.document_id,
+            .history_entry_identity = frame.identity.history_entry_identity,
+            .document_url = frame.identity.document_url,
+            .document_origin = frame.identity.document_origin,
+            .traversal_ordinal = frame.identity.traversal_ordinal,
+        });
+    }
+    auto accepted = pending.ticket.accept_result(reply_claim, current_bindings);
+    if (accepted.disposition != TabFormCaptureTicket::Disposition::Accepted) {
+        finish_form_state_capture({});
+        return;
+    }
+    auto final_inventory = current_viewport_scroll_capture_inventory();
+    if (final_inventory.is_error() || final_inventory.value().pages.size() != 1
+        || final_inventory.value().pages[0].page.ptr() != pending.page.ptr()
+        || !same_viewport_traversal_signature(pending.flattened_signature, final_inventory.value().flattened_signature)) {
+        finish_form_state_capture({});
+        return;
+    }
+    finish_form_state_capture(move(reply));
 }
 
 ErrorOr<void> ViewImplementation::restore_session_history_from_snapshot(SessionHistorySnapshot snapshot)
@@ -5206,6 +6450,19 @@ void ViewImplementation::remove_navigation_listener(u64 listener_id)
     m_navigation_listeners.remove(listener_id);
 }
 
+u64 ViewImplementation::add_close_listener(Function<void()> listener)
+{
+    VERIFY(!m_close_listeners_notified);
+    auto id = m_next_close_listener_id++;
+    m_close_listeners.set(id, move(listener));
+    return id;
+}
+
+void ViewImplementation::remove_close_listener(u64 listener_id)
+{
+    m_close_listeners.remove(listener_id);
+}
+
 void ViewImplementation::request_close()
 {
     if (m_debugger_paused) {
@@ -5232,6 +6489,15 @@ void ViewImplementation::request_close_preflight(Function<void(bool)> on_complet
     auto page_id = page().id();
     m_pending_close_preflight_requests.set(request_id, { page_id, move(on_complete) });
     page().async_request_close_preflight(request_id);
+}
+
+Optional<Web::HTML::CrossProcessId> ViewImplementation::request_handoff_beforeunload_check(Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown)> on_complete)
+{
+    if (!has_traversable()) {
+        on_complete(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload, Web::HTML::UnloadPromptShown::No);
+        return {};
+    }
+    return traversable().start_handoff_beforeunload_check(move(on_complete));
 }
 
 void ViewImplementation::did_complete_close_preflight(Badge<WebContentPage>, u64 request_id, bool approved)

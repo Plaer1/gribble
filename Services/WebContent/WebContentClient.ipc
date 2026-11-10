@@ -28,10 +28,12 @@
 #include <LibWebCommon/HTML/ApplyHistoryStep.h>
 #include <LibWebCommon/HTML/BroadcastChannelMessage.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/FormStructureObservation.h>
 #include <LibWebCommon/HTML/FileFilter.h>
 #include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
+#include <LibWebCommon/Loader/BrowserNavigationSeam.h>
 #include <LibWebCommon/HTML/NavigationSourceSnapshot.h>
 #include <LibWebCommon/HTML/PostedMessageDescriptor.h>
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
@@ -76,6 +78,11 @@
 
 endpoint WebContentClient routed by Web::PageId page_id
 {
+    // A connection-wide ordered marker sent after receiving the browser drain request.
+    did_drain_storage_writes(u64 operation_nonce) =|
+
+    [NotRouted] did_prepare_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce, Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity, bool captured, Optional<Web::HTML::SessionHistoryEntryPersistedState> viewport_state, Optional<Web::HTML::FormStructureObservation::ActivityPageReply> activity, Optional<Web::HTML::FormStructureObservation::FormStatePageReply> form_state) =|
+    [NotRouted] did_resume_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce, Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity) =|
 
     [NotRouted] did_add_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry) => (URL::BlobURLEntry::Token token)
     did_remove_blob_url_entries(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls) => ()
@@ -132,7 +139,13 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_request_image_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString target, unsigned modifiers, Optional<Gfx::ShareableBitmap> bitmap) =|
     did_request_media_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, ByteString target, unsigned modifiers, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation) =|
     did_request_alert(Web::PageId page_id, Utf16String message) =|
+    customization_gm_request(Web::PageId page_id, [MaxBytes=64] String token, u64 request_id, [MaxBytes=64] String operation, [MaxBytes=16777216] String payload) =|
+    report_document_script_snapshot_issues(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, [MaxBytes=131072] String issues_json) =|
+    report_document_script_execution_diagnostics(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, [MaxBytes=16384] String diagnostics_json) =|
     did_request_before_unload(Web::PageId page_id, String source) =|
+    did_request_handoff_before_unload(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, String source) =|
+    did_request_cancel_handoff_beforeunload(Web::PageId page_id, Web::HTML::CrossProcessId operation_id) =|
+    handoff_beforeunload_check_result(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
     did_request_confirm(Web::PageId page_id, Utf16String message) =|
     did_request_prompt(Web::PageId page_id, Utf16String message, Utf16String default_) =|
     did_request_set_prompt_text(Web::PageId page_id, Utf16String message) =|
@@ -211,6 +224,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     [NotRouted] did_close_browsing_context(Web::PageId page_id) =|
     did_complete_close_preflight(Web::PageId page_id, u64 request_id, bool approved) =|
     did_validate_content_blockers(u64 request_id, bool accepted, String error) =|
+    did_set_content_blockers(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation, u8 applied_tag_mask, String error) =|
     did_change_needs_beforeunload_check(Web::PageId page_id, bool needs_beforeunload_check) =|
     did_consume_user_activation(Web::PageId page_id, Web::HTML::UserActivationConsumption consumption) =|
     webdriver_user_prompt_handling_complete(Web::PageId page_id, u64 request_id, Web::WebDriver::Response response) =|
@@ -251,6 +265,10 @@ endpoint WebContentClient routed by Web::PageId page_id
 
     did_update_session_history_entry_navigation_api_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity entry_identity, Web::HTML::StorageSerializationRecord navigation_api_state) =|
     did_update_session_history_entry_scroll_restoration_mode(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity entry_identity, Web::HTML::ScrollRestorationMode scroll_restoration_mode) =|
+    did_capture_tab_viewport_scroll(Web::PageId page_id, i64 session_tab_id, u64 host_generation, u64 capture_epoch, u64 operation_nonce, bool captured, Vector<Web::HTML::CrossProcessId> navigable_ids, Vector<Web::HTML::CrossProcessId> document_ids, Vector<Web::HTML::SessionHistoryEntryPersistedState> persisted_states) =|
+    did_capture_tab_form_activity(Web::PageId page_id, Web::HTML::FormStructureObservation::ActivityPageReply reply) =|
+    did_capture_tab_form_structure(Web::PageId page_id, Web::HTML::FormStructureObservation::StructuralPageReply reply) =|
+    did_capture_tab_form_state(Web::PageId page_id, Web::HTML::FormStructureObservation::FormStatePageReply reply) =|
     did_update_session_history_entry_document_state_navigable_target_name(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity entry_identity, Utf16String navigable_target_name) =|
     did_set_session_history_entry_document_state_reload_pending(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_api_key, bool reload_pending) =|
     did_request_set_system_focus(Web::PageId page_id, bool has_system_focus) =|
@@ -287,7 +305,9 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_output_js_console_message(Web::PageId page_id, WebView::ConsoleOutput console_output) =|
 
     did_block_resource(Web::PageId page_id, URL::URL url, String kind) =|
+    did_create_content_blocker_filter(Web::PageId page_id, String filter) =|
     did_capture_content_blocking_log_batch(Web::PageId page_id, u64 log_capture_epoch, u64 batch_id, JsonValue events, u64 dropped_count) =|
+    did_report_content_blocking_count(Web::PageId page_id, u64 statistics_epoch, u64 cumulative_blocked_count) =|
     did_start_network_request(Web::PageId page_id, u64 request_id, URL::URL url, ByteString method, Vector<HTTP::Header> request_headers, ByteBuffer request_body, Optional<String> initiator_type, String referrer_policy, bool is_navigation_request, Web::Fetch::Infrastructure::RequestPriority priority) =|
     did_receive_network_response_headers(Web::PageId page_id, u64 request_id, u32 status_code, Optional<String> reason_phrase, Vector<HTTP::Header> response_headers, Requests::CacheState cache_state) =|
     did_receive_network_response_body(Web::PageId page_id, u64 request_id, ByteBuffer data) =|
@@ -299,5 +319,8 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_find_in_page(Web::PageId page_id, size_t current_match_index, Optional<size_t> total_match_count) =|
 
     [NotRouted] start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) => (Web::HTML::WorkerAgentId agent_id)
+    // The page's identity for documents under the top-level URL, encoded as a document identity, or empty for native.
+    [NotRouted] did_request_identity(Web::PageId page_id, URL::URL top_level_url) => (String identity)
+    [NotRouted] did_request_browser_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, [MaxBytes=64] String fingerprint) => (u8 disposition, int request_server_client_id, u64 request_server_request_id)
     close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token) =|
 }

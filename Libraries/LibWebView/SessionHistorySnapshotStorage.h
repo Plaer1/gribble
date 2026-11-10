@@ -74,7 +74,12 @@ WEBVIEW_API ErrorOr<Web::ContentSecurityPolicy::PolicySource> decode_csp_source(
 WEBVIEW_API i64 encode_insecure_requests_policy(Web::UpgradeInsecureRequests::InsecureRequestsPolicy);
 WEBVIEW_API ErrorOr<Web::UpgradeInsecureRequests::InsecureRequestsPolicy> decode_insecure_requests_policy(i64 tag);
 
-struct SessionHistorySnapshotStatements {
+enum class SessionHistorySnapshotNamespace : u8 {
+    SessionTab,
+    HibernationCandidate,
+};
+
+struct SessionHistorySnapshotStatementSet {
     Database::StatementID insert_history;
     Database::StatementID insert_nested_history_link;
     Database::StatementID insert_entry;
@@ -97,13 +102,29 @@ struct SessionHistorySnapshotStatements {
     Database::StatementID delete_used_steps;
 };
 
+struct SessionHistorySnapshotStatements {
+    SessionHistorySnapshotStatementSet session_tab;
+    SessionHistorySnapshotStatementSet hibernation_candidate;
+
+    SessionHistorySnapshotStatementSet const& for_namespace(SessionHistorySnapshotNamespace name_space) const
+    {
+        switch (name_space) {
+        case SessionHistorySnapshotNamespace::SessionTab:
+            return session_tab;
+        case SessionHistorySnapshotNamespace::HibernationCandidate:
+            return hibernation_candidate;
+        }
+        VERIFY_NOT_REACHED();
+    }
+};
+
 WEBVIEW_API ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_statements(Database::Database&);
 
 WEBVIEW_API ErrorOr<void> validate_session_history_snapshot_storable(SessionHistorySnapshot const&);
 
 // Validates before writing; the caller owns the transaction.
-WEBVIEW_API ErrorOr<void> store_session_history_snapshot(Database::Database&, SessionHistorySnapshotStatements const&, i64 tab_id, SessionHistorySnapshot const&);
-WEBVIEW_API ErrorOr<SessionHistorySnapshot> load_session_history_snapshot(Database::Database&, SessionHistorySnapshotStatements const&, i64 tab_id, size_t current_used_step_index);
-WEBVIEW_API ErrorOr<void> delete_session_history_snapshot(Database::Database&, SessionHistorySnapshotStatements const&, i64 tab_id);
+WEBVIEW_API ErrorOr<void> store_session_history_snapshot(Database::Database&, SessionHistorySnapshotStatements const&, i64 owner_id, SessionHistorySnapshot const&, SessionHistorySnapshotNamespace = SessionHistorySnapshotNamespace::SessionTab);
+WEBVIEW_API ErrorOr<SessionHistorySnapshot> load_session_history_snapshot(Database::Database&, SessionHistorySnapshotStatements const&, i64 owner_id, size_t current_used_step_index, SessionHistorySnapshotNamespace = SessionHistorySnapshotNamespace::SessionTab);
+WEBVIEW_API ErrorOr<void> delete_session_history_snapshot(Database::Database&, SessionHistorySnapshotStatements const&, i64 owner_id, SessionHistorySnapshotNamespace = SessionHistorySnapshotNamespace::SessionTab);
 
 }

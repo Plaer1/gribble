@@ -12,10 +12,16 @@
         <div>
             <p class="eyebrow">Ladybird</p>
             <h1>Customizations</h1>
-            <p class="intro">Manage userscripts and user styles saved in this profile.</p>
+            <p class="intro">Website customization: userscripts (Greasemonkey/Violentmonkey/Tampermonkey style) and UserCSS styles (Stylus style).</p>
         </div>
         <div class="header-actions">
+            <form id="install-url-form" class="install-url">
+                <label for="install-url">Install from URL</label>
+                <input id="install-url" type="url" placeholder="https://example.org/script.user.js" autocomplete="off">
+                <button id="install-url-button" type="submit">Install…</button>
+            </form>
             <button id="import-source" type="button">Import file</button>
+            <button id="export-backup" type="button">Export backup</button>
             <input id="source-file" type="file" accept=".user.js,.user.css,.js,.css,.json,text/javascript,text/css,application/json" hidden>
             <button id="new-script" type="button">New script</button>
             <button id="new-style" type="button">New style</button>
@@ -23,18 +29,38 @@
     </header>
 
     <p id="global-status" role="status" aria-live="polite">Loading saved customizations…</p>
+    <div class="runtime-refresh-controls">
+        <button id="refresh-runtime-status" type="button">Refresh runtime status</button>
+        <span id="runtime-refresh-status" role="status" aria-live="polite"></span>
+    </div>
 
     <main>
+        <section id="runtime-issues" class="panel runtime-issues" aria-labelledby="runtime-issues-heading" hidden>
+            <h2 id="runtime-issues-heading">Userscript diagnostics</h2>
+            <p>These bounded reports describe snapshot omissions or script errors. Execution reports come from WebContent and are advisory, not proof that a script ran.</p>
+            <ul id="runtime-issues-list"></ul>
+        </section>
         <section class="panel list-panel" aria-labelledby="list-heading">
             <div class="section-heading">
                 <div>
                     <h2 id="list-heading">Saved items</h2>
-                    <p>Execution integration is not available yet. Saving or enabling an item does not run it.</p>
+                    <div class="tabs" role="tablist" aria-label="Customization kinds">
+                        <button id="tab-script" type="button" role="tab" aria-selected="true" data-filter="script">Scripts</button>
+                        <button id="tab-style" type="button" role="tab" aria-selected="false" data-filter="style">Styles</button>
+                        <button id="tab-menu" type="button" role="tab" aria-selected="false" data-filter="menu">Script menu</button>
+                    </div>
                 </div>
                 <button id="previous-page" type="button" aria-label="Previous page" disabled>Previous</button>
                 <button id="next-page" type="button" aria-label="Next page" disabled>Next</button>
             </div>
+            <label class="search-label" for="customization-search">Search saved names</label>
+            <input id="customization-search" type="search" maxlength="128" autocomplete="off" aria-label="Search saved customization names">
             <ul id="customization-list" aria-label="Saved customizations"></ul>
+            <div id="menu-panel" hidden>
+                <p>Commands registered with GM_registerMenuCommand by scripts running in open tabs.</p>
+                <button id="refresh-menu" type="button">Refresh</button>
+                <ul id="menu-list" aria-label="Userscript menu commands"></ul>
+            </div>
         </section>
 
         <section class="panel editor-panel" aria-labelledby="editor-heading">
@@ -60,6 +86,14 @@
             <section id="review-panel" class="review-panel" aria-labelledby="review-heading" hidden>
                 <h3 id="review-heading">Review before saving</h3>
                 <p id="review-summary"></p>
+                <details id="update-source-review" hidden>
+                    <summary>Compare saved and candidate source</summary>
+                    <p>The saved source is the committed version, not any unsaved text in the editor. Both panes are read-only.</p>
+                    <h4>Currently active saved source</h4>
+                    <pre id="update-active-source" class="update-candidate-source" aria-label="Currently active saved source"></pre>
+                    <h4>Staged candidate source</h4>
+                    <pre id="update-candidate-source" class="update-candidate-source" aria-label="Update candidate source"></pre>
+                </details>
                 <fieldset id="grant-acknowledgements">
                     <legend>Newly requested metadata grants</legend>
                     <div id="grant-options"></div>
@@ -76,15 +110,74 @@
             <section id="selected-actions" class="selected-actions" hidden aria-label="Selected customization actions">
                 <label class="check-row">
                     <input id="enabled-toggle" type="checkbox">
-                    <span>Enabled in storage</span>
+                    <span>Enabled</span>
                 </label>
+                <section id="site-overrides-panel" class="review-panel" aria-labelledby="site-overrides-heading">
+                    <h3 id="site-overrides-heading">Host-specific exclusions</h3>
+                    <p>Exclusions use the exact hostname; scheme, port, path, and subdomains do not change the match. UserCSS updates apply per document host. Userscripts are admitted with exclusions only on browser-owned one-hop navigations; other navigation paths conservatively omit scripts that have host exclusions. Reload a page to apply userscript changes. Existing script side effects cannot be undone.</p>
+                    <label for="site-override-url">Website URL</label>
+                    <input id="site-override-url" type="url" maxlength="8192" autocomplete="url" placeholder="https://example.com/">
+                    <button id="add-site-override" type="button">Exclude hostname</button>
+                    <ul id="site-override-list" aria-label="Excluded hostnames"></ul>
+                    <p id="site-override-status" role="status" aria-live="polite"></p>
+                </section>
+                <button id="check-update" type="button">Check for update</button>
+                <button id="recompile-less" type="button" hidden>Compile style output</button>
                 <button id="rollback-source" type="button">Restore previous source</button>
                 <button id="remove-source" type="button" class="danger">Remove item</button>
+                <section id="match-preview" class="match-preview" hidden aria-labelledby="match-preview-heading">
+                    <h3 id="match-preview-heading">Metadata match preview</h3>
+                    <p id="match-preview-advisory">This advisory checks the saved metadata for this revision only. It does not predict execution, grants, current site restrictions, or an authenticated destination.</p>
+                    <label for="match-preview-url">Page URL</label>
+                    <input id="match-preview-url" type="url" maxlength="8192" autocomplete="url" placeholder="https://example.com/page">
+                    <div id="match-preview-frame-controls">
+                        <label for="match-preview-frame">Frame</label>
+                        <select id="match-preview-frame">
+                            <option value="top">Top-level document</option>
+                            <option value="subframe">Subframe</option>
+                        </select>
+                    </div>
+                    <button id="run-match-preview" type="button">Check metadata match</button>
+                    <p id="match-preview-result" role="status" aria-live="polite"></p>
+                    <ul id="match-preview-sections" aria-label="UserCSS section matches" hidden></ul>
+                    <div id="match-preview-section-navigation" hidden>
+                        <button id="match-preview-previous-section-page" type="button">Previous sections</button>
+                        <button id="match-preview-next-section-page" type="button">Next sections</button>
+                    </div>
+                </section>
+            </section>
+            <section id="stored-values-panel" class="review-panel" aria-labelledby="stored-values-heading" hidden>
+                <h3 id="stored-values-heading">Userscript stored values</h3>
+                <p>Choose a key to explicitly reveal it. Nothing is loaded until you open this panel. Deleting a value requires a second confirmation.</p>
+                <button id="load-stored-value-keys" type="button">Show stored value keys</button>
+                <ul id="stored-value-keys" aria-label="Stored value keys"></ul>
+                <div class="editor-actions">
+                    <button id="previous-value-page" type="button" disabled>Previous keys</button>
+                    <button id="next-value-page" type="button" disabled>Next keys</button>
+                </div>
+                <section id="stored-value-reveal" hidden aria-label="Revealed stored value">
+                    <p id="stored-value-label"></p>
+                    <pre id="stored-value-content" tabindex="0"></pre>
+                </section>
+                <section id="stored-value-delete-confirm" hidden aria-label="Confirm stored value deletion">
+                    <p id="stored-value-delete-label"></p>
+                    <div class="editor-actions">
+                        <button id="confirm-delete-stored-value" type="button" class="danger">Delete this value</button>
+                        <button id="cancel-delete-stored-value" type="button">Keep value</button>
+                    </div>
+                </section>
+            </section>
+            <section id="variables-panel" class="review-panel" aria-labelledby="variables-heading" hidden>
+                <h3 id="variables-heading">Style variables</h3>
+                <form id="variables-form"></form>
+                <div class="editor-actions">
+                    <button id="save-variables" type="button" class="primary">Apply variables</button>
+                </div>
             </section>
         </section>
     </main>
     <footer>
-        <p>Source is stored without being executed here. Dependencies are recorded but are not downloaded.</p>
+        <p>Source is never executed on this page. Scripts run in isolated worlds on matching pages; GM APIs are limited to the reviewed @grant list and @connect hosts. @require/@resource files are downloaded when you review an install or update.</p>
     </footer>
 </body>
 </html>

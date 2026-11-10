@@ -16,6 +16,7 @@ enum class ProcessType : u8 {
     WebContent,
     WebWorker,
     RequestServer,
+    UserCSSCompiler,
     ImageDecoder,
     MediaServer,
     AudioServer,

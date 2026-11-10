@@ -26,9 +26,12 @@ private:
     void load_dashboard();
     void save_dashboard(JsonValue const&);
     void reset_dashboard(JsonValue const&);
-    void get_dashboard_stats();
+    void get_dashboard_stats(bool include_stack_summaries);
+    void activate_stack(JsonValue const&);
+    void open_bookmark_folder_as_stack(JsonValue const&);
 
-    u64 m_last_dashboard_revision { 0 };
+    u64 m_last_dashboard_request_revision { 0 };
+    u64 m_last_bookmark_stack_request_id { 0 };
 };
 
 }

@@ -99,7 +99,7 @@ public:
         No,
         Yes,
     };
-    QMenuBar* create_application_menu_bar(ForBrowserWindow);
+    QMenuBar* create_application_menu_bar(ForBrowserWindow, BrowserWindow* browser_window = nullptr);
 
     QMenu* bookmarks_menu();
     QMenu* history_menu();
@@ -229,6 +229,7 @@ private:
     bool m_private_session_restart_in_progress { false };
     bool m_quit_in_progress { false };
     bool m_quit_is_finishing { false };
+    bool m_session_store_fallback_warning_shown { false };
     Vector<QPointer<BrowserWindow>> m_windows_awaiting_quit_preflight;
 };
 

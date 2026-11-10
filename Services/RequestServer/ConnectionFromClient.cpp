@@ -39,6 +39,13 @@ static size_t s_private_connection_count { 0 };
 
 static constexpr size_t max_websockets_per_client = 256;
 static constexpr size_t max_websockets = 1024;
+static constexpr size_t max_browser_navigation_requests_per_issuer = 64;
+static constexpr size_t max_browser_navigation_requests = 256;
+static constexpr size_t max_browser_navigation_url_bytes = 16 * KiB;
+static constexpr size_t max_browser_navigation_headers = 256;
+static constexpr size_t max_browser_navigation_header_bytes = 8 * KiB;
+static constexpr size_t max_browser_navigation_total_header_bytes = 64 * KiB;
+static constexpr auto browser_navigation_lifetime = AK::Duration::from_seconds(120);
 
 static constexpr i64 TICK_GAP_THRESHOLD_MS = 100;
 static Optional<MonotonicTime> s_last_tick_at;
@@ -93,9 +100,10 @@ static auto time_curl_call(StringView label, F&& f)
 static constexpr i64 BURST_WINDOW_MS = 100;
 static constexpr u64 BURST_REPORT_THRESHOLD = 5;
 
-ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport, IsPrivate is_private, SiteBinding site_binding, ConnectionMap& connections, RequestTransferLeaseMap& request_transfer_leases, Optional<HTTP::DiskCache&> disk_cache)
+ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport, IsPrivate is_private, SiteBinding site_binding, ConnectionMap& connections, RequestTransferLeaseMap& request_transfer_leases, Optional<HTTP::DiskCache&> disk_cache, ClientRole client_role)
     : IPC::ConnectionFromClient<RequestClientEndpoint, RequestServerEndpoint>(*this, move(transport), s_client_ids.allocate())
     , m_is_private(is_private)
+    , m_client_role(client_role)
     , m_site_binding(site_binding)
     , m_connections(connections)
     , m_request_transfer_leases(request_transfer_leases)
@@ -197,13 +205,26 @@ void ConnectionFromClient::die()
 {
     Vector<Requests::RequestTransferLeaseKey> transfer_leases_to_cancel;
     for (auto const& entry : m_request_transfer_leases) {
-        if (entry.value.owner.ptr() == this)
+        if (entry.value.browser_navigation.has_value()) {
+            auto const& broker = *entry.value.browser_navigation;
+            auto authorized_consumer = broker.sealed
+                ? broker.final_consumer_client_id == client_id()
+                : broker.permitted_consumer_client_id == client_id();
+            if (entry.value.owner.ptr() == this || broker.issuer_client_id == client_id() || authorized_consumer)
+                transfer_leases_to_cancel.append(entry.key);
+        } else if (entry.value.owner.ptr() == this) {
             transfer_leases_to_cancel.append(entry.key);
+        }
     }
     for (auto const& transfer_lease : transfer_leases_to_cancel) {
+        auto existing_lease = m_request_transfer_leases.get(transfer_lease);
+        if (existing_lease.has_value() && existing_lease->browser_navigation.has_value()) {
+            cancel_browser_navigation_lease(transfer_lease);
+            continue;
+        }
         auto lease = m_request_transfer_leases.take(transfer_lease);
         if (lease.has_value())
-            m_active_requests.remove(lease->request_id);
+            lease->owner->m_active_requests.remove(lease->request_id);
     }
 
     // Transferred requests can keep this object alive after the client disconnects.
@@ -281,6 +302,44 @@ static bool are_valid_headers(Vector<HTTP::Header> const& headers)
     });
 }
 
+static bool is_valid_cache_mode(HTTP::CacheMode mode)
+{
+    return mode == HTTP::CacheMode::Default || mode == HTTP::CacheMode::NoStore || mode == HTTP::CacheMode::Reload
+        || mode == HTTP::CacheMode::NoCache || mode == HTTP::CacheMode::ForceCache || mode == HTTP::CacheMode::OnlyIfCached;
+}
+
+static bool is_valid_include_credentials(HTTP::Cookie::IncludeCredentials mode)
+{
+    return mode == HTTP::Cookie::IncludeCredentials::No || mode == HTTP::Cookie::IncludeCredentials::Yes;
+}
+
+static Optional<size_t> bounded_header_bytes(Vector<HTTP::Header> const& headers)
+{
+    if (headers.size() > max_browser_navigation_headers)
+        return {};
+
+    size_t total = 0;
+    for (auto const& header : headers) {
+        auto name_size = header.name.length();
+        auto value_size = header.value.length();
+        if (name_size > max_browser_navigation_header_bytes || value_size > max_browser_navigation_header_bytes - name_size)
+            return {};
+        auto header_size = name_size + value_size;
+        if (header_size > max_browser_navigation_total_header_bytes - total)
+            return {};
+        total += header_size;
+    }
+    return total;
+}
+
+static bool is_stopped_redirect_status(Optional<u32> status_code)
+{
+    if (!status_code.has_value())
+        return false;
+    auto status = status_code.value();
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
 Messages::RequestServer::IsSupportedProtocolResponse ConnectionFromClient::is_supported_protocol(ByteString protocol)
 {
     return is_supported_protocol_name(protocol);
@@ -297,7 +356,7 @@ bool ConnectionFromClient::is_live_request_id(u64 request_id) const
     return m_active_requests.contains(request_id) || m_request_transfer_leases.contains({ client_id(), request_id });
 }
 
-void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> request_headers, ByteBuffer request_body, HTTP::CacheMode cache_mode, Optional<HTTP::NetworkIsolationKey> network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, i32 originating_process_id, u64 originating_page_id)
+void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> request_headers, ByteBuffer request_body, HTTP::CacheMode cache_mode, Optional<HTTP::NetworkIsolationKey> network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, bool inspect_cname_chain, bool observe_cname_chain, i32 originating_process_id, u64 originating_page_id)
 {
     note_event_tick("ipc-start-request"sv);
     dbgln_if(REQUESTSERVER_DEBUG, "RequestServer: start_request({}, {})", request_id, url);
@@ -321,12 +380,16 @@ void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL:
 
     // Validate again at the boundary that grants network access.
     if (!is_fetchable_url(url)) {
+        if (observe_cname_chain)
+            async_cname_observation(request_id, Requests::CnameObservationOutcome::Failed, {}, 0);
         async_request_finished(request_id, 0, {}, Requests::NetworkError::MalformedUrl);
         return;
     }
 
     if (network_isolation_key.has_value() && !may_use_network_isolation_key(*network_isolation_key, &url)) {
         dbgln("RequestServer: Client {} is not bound to the network isolation key of its request for {}", client_id(), url);
+        if (observe_cname_chain)
+            async_cname_observation(request_id, Requests::CnameObservationOutcome::Failed, {}, 0);
         async_request_finished(request_id, 0, {}, Requests::NetworkError::Unknown);
         return;
     }
@@ -349,12 +412,325 @@ void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL:
     auto transfer_lease = create_transfer_lease
         ? Optional<Requests::RequestTransferLeaseKey> { lease_key }
         : Optional<Requests::RequestTransferLeaseKey> {};
-    auto request = Request::fetch(request_id, m_disk_cache, move(network_isolation_key), cache_mode, *this, m_curl_multi, m_resolver, move(url), move(method), HTTP::HeaderList::create(move(request_headers)), move(request_body), include_credentials, transfer_lease, address_selection_hint, notify_on_cache_miss);
+    auto request = Request::fetch(request_id, m_disk_cache, move(network_isolation_key), cache_mode, *this, m_curl_multi, m_resolver, move(url), move(method), HTTP::HeaderList::create(move(request_headers)), move(request_body), include_credentials, transfer_lease, address_selection_hint, notify_on_cache_miss, inspect_cname_chain, observe_cname_chain);
     request->set_performance_origin(originating_process_id, originating_page_id);
     m_active_requests.set(request_id, move(request));
 
     if (transfer_lease.has_value())
-        m_request_transfer_leases.set(*transfer_lease, RequestTransferLease { *this, request_id });
+        m_request_transfer_leases.set(*transfer_lease, RequestTransferLease { .owner = *this, .request_id = request_id, .browser_navigation = {} });
+}
+
+Messages::RequestServer::StartBrowserNavigationResponse ConnectionFromClient::start_browser_navigation(u64 request_id, URL::URL url, Vector<HTTP::Header> request_headers, HTTP::CacheMode cache_mode, HTTP::NetworkIsolationKey network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, int permitted_client_id, i32 originating_process_id, u64 originating_page_id)
+{
+    // The increasing request ID belongs to this authenticated BrowserUI connection. Consume it before doing any
+    // admission work so a rejected or malformed ID cannot later name a different restricted object.
+    if (m_client_role != ClientRole::BrowserUI || m_site_binding != SiteBinding::Unrestricted)
+        return { false };
+    if (m_last_browser_navigation_request_id.has_value() && request_id <= *m_last_browser_navigation_request_id)
+        return { false };
+    m_last_browser_navigation_request_id = request_id;
+
+    if (m_is_private != IsPrivate::No || is_live_request_id(request_id))
+        return { false };
+
+    auto consumer = m_connections.get(permitted_client_id);
+    if (!consumer.has_value() || !consumer.value()->is_open() || permitted_client_id == client_id()
+        || consumer.value()->m_is_private != IsPrivate::No || consumer.value()->m_client_role != ClientRole::Ordinary)
+        return { false };
+
+    if (!is_fetchable_url(url) || !url.username().is_empty() || !url.password().is_empty() || !is_valid_cache_mode(cache_mode)
+        || !is_valid_include_credentials(include_credentials) || !are_valid_headers(request_headers))
+        return { false };
+
+    auto serialized_url = url.serialize();
+    if (serialized_url.bytes().size() > max_browser_navigation_url_bytes || !bounded_header_bytes(request_headers).has_value())
+        return { false };
+
+    auto target_site = URL::Site::serialize_for_partitioning(url.origin());
+    if (!target_site.has_value() || network_isolation_key.top_level_site != *target_site
+        || !network_isolation_key.frame_site.has_value() || *network_isolation_key.frame_site != *target_site
+        || network_isolation_key.is_subframe_document || network_isolation_key.has_cross_site_ancestor)
+        return { false };
+
+    if (auto const& process_site = process_top_level_site(); process_site.has_value() && *process_site != *target_site)
+        return { false };
+    if (!may_use_network_isolation_key(network_isolation_key, &url)
+        || !consumer.value()->may_use_network_isolation_key(network_isolation_key, &url))
+        return { false };
+
+    size_t total_browser_navigation_requests = 0;
+    size_t issuer_browser_navigation_requests = 0;
+    for (auto const& entry : m_request_transfer_leases) {
+        if (!entry.value.browser_navigation.has_value())
+            continue;
+        ++total_browser_navigation_requests;
+        if (entry.value.browser_navigation->issuer_client_id == client_id())
+            ++issuer_browser_navigation_requests;
+    }
+    if (issuer_browser_navigation_requests >= max_browser_navigation_requests_per_issuer
+        || total_browser_navigation_requests >= max_browser_navigation_requests)
+        return { false };
+
+    auto lease_key = Requests::RequestTransferLeaseKey { client_id(), request_id };
+    auto retained_request_url = url;
+    auto retained_network_isolation_key = network_isolation_key;
+    auto request = Request::create_pending_browser_navigation_fetch(request_id, m_disk_cache, move(network_isolation_key), cache_mode,
+        *this, m_curl_multi, m_resolver, move(url), HTTP::HeaderList::create(move(request_headers)), include_credentials);
+    request->set_performance_origin(originating_process_id, originating_page_id);
+    m_active_requests.set(request_id, move(request));
+
+    auto expiry = MonotonicTime::now() + browser_navigation_lifetime;
+    auto weak_self = make_weak_ptr<ConnectionFromClient>();
+    auto expiry_timer = Core::Timer::create_single_shot(browser_navigation_lifetime, [weak_self, lease_key] {
+        if (auto self = weak_self.strong_ref())
+            self->browser_navigation_lease_expired(lease_key);
+    });
+    expiry_timer->start();
+
+    RequestTransferLease::BrowserNavigationRecord browser_record {
+        .issuer_client_id = client_id(),
+        .permitted_consumer_client_id = permitted_client_id,
+        .request_url = move(retained_request_url),
+        .network_isolation_key = move(retained_network_isolation_key),
+        .expires_at = expiry,
+        .expiry_timer = move(expiry_timer),
+        .stopped_redirect_metadata = {},
+    };
+    m_request_transfer_leases.set(lease_key, RequestTransferLease {
+        .owner = *this,
+        .request_id = request_id,
+        .browser_navigation = move(browser_record),
+    });
+
+    // The request is now discoverable and leased. Starting it only from a deferred callback keeps cache/DNS/network
+    // work and any immediate response behind the synchronous admission ACK.
+    Core::deferred_invoke([weak_self, lease_key] {
+        auto self = weak_self.strong_ref();
+        if (!self)
+            return;
+        auto lease = self->m_request_transfer_leases.get(lease_key);
+        if (!lease.has_value() || !lease->browser_navigation.has_value()
+            || lease->browser_navigation->issuer_client_id != lease_key.source_client_id)
+            return;
+        if (lease->browser_navigation->expires_at <= MonotonicTime::now()) {
+            self->browser_navigation_lease_expired(lease_key);
+            return;
+        }
+
+        // The original key follows the exact object even if its permitted renderer adopted it before this deferred
+        // callback got a turn. Start only the current object associated with that still-live broker record.
+        auto current_owner = lease->owner;
+        auto current_request_id = lease->request_id;
+        auto request = current_owner->m_active_requests.get(current_request_id);
+        if (!request.has_value() || !(*request)->transfer_lease().has_value() || *(*request)->transfer_lease() != lease_key)
+            return;
+        (*request)->begin_after_browser_navigation_admission({});
+    });
+
+    return { true };
+}
+
+Messages::RequestServer::SealBrowserNavigationResponse ConnectionFromClient::seal_browser_navigation(u64 original_request_id, int final_client_id)
+{
+    if (m_client_role != ClientRole::BrowserUI || m_is_private != IsPrivate::No || m_site_binding != SiteBinding::Unrestricted)
+        return { false };
+
+    Requests::RequestTransferLeaseKey lease_key { client_id(), original_request_id };
+    auto lease = m_request_transfer_leases.get(lease_key);
+    if (!lease.has_value() || !lease->browser_navigation.has_value())
+        return { false };
+    auto& broker = *lease->browser_navigation;
+    if (broker.issuer_client_id != client_id() || broker.sealed || broker.stopped_redirect_metadata.has_value())
+        return { false };
+    if (broker.expires_at <= MonotonicTime::now()) {
+        browser_navigation_lease_expired(lease_key);
+        return { false };
+    }
+    if (lease->owner.ptr() != this)
+        return { false };
+
+    auto request = m_active_requests.get(lease->request_id);
+    if (!request.has_value() || !(*request)->transfer_lease().has_value() || *(*request)->transfer_lease() != lease_key)
+        return { false };
+    if (!(*request)->response_headers_are_ready() || !(*request)->response_status_code().has_value())
+        return { false };
+    auto response_url_size = (*request)->response_request_url().serialize().bytes().size();
+    auto const& response_headers = (*request)->response_headers();
+    if (response_url_size > max_browser_navigation_url_bytes || !bounded_header_bytes(response_headers).has_value())
+        return { false };
+
+    auto final_client = m_connections.get(final_client_id);
+    if (!final_client.has_value() || final_client_id == client_id() || !final_client.value()->is_open()
+        || final_client.value()->m_is_private != IsPrivate::No || final_client.value()->m_client_role != ClientRole::Ordinary)
+        return { false };
+    auto& target = *final_client.value();
+    if (!is_fetchable_url(broker.request_url) || !target.may_use_network_isolation_key(broker.network_isolation_key, &broker.request_url)
+        || !may_use_network_isolation_key(broker.network_isolation_key, &broker.request_url))
+        return { false };
+    auto target_site = URL::Site::serialize_for_partitioning(broker.request_url.origin());
+    if (!target_site.has_value() || broker.network_isolation_key.top_level_site != *target_site
+        || !broker.network_isolation_key.frame_site.has_value() || *broker.network_isolation_key.frame_site != *target_site
+        || broker.network_isolation_key.is_subframe_document || broker.network_isolation_key.has_cross_site_ancestor)
+        return { false };
+    if (auto const& process_site = process_top_level_site(); process_site.has_value() && *process_site != *target_site)
+        return { false };
+
+    broker.final_consumer_client_id = final_client_id;
+    broker.sealed = true;
+    return { true };
+}
+
+Messages::RequestServer::FinishBrowserNavigationAsDownloadResponse ConnectionFromClient::finish_browser_navigation_as_download(u64 original_request_id)
+{
+    if (m_client_role != ClientRole::BrowserUI || m_is_private != IsPrivate::No || m_site_binding != SiteBinding::Unrestricted)
+        return { false };
+
+    Requests::RequestTransferLeaseKey lease_key { client_id(), original_request_id };
+    auto lease = m_request_transfer_leases.get(lease_key);
+    if (!lease.has_value() || !lease->browser_navigation.has_value())
+        return { false };
+    auto& broker = *lease->browser_navigation;
+    if (broker.issuer_client_id != client_id() || broker.stopped_redirect_metadata.has_value()
+        || (broker.sealed && !broker.final_adopted))
+        return { false };
+    if (!broker.final_adopted && broker.expires_at <= MonotonicTime::now()) {
+        browser_navigation_lease_expired(lease_key);
+        return { false };
+    }
+    if (lease->owner.ptr() != this)
+        return { false };
+    auto request = m_active_requests.get(lease->request_id);
+    if (!request.has_value() || !(*request)->transfer_lease().has_value() || *(*request)->transfer_lease() != lease_key
+        || !(*request)->response_headers_are_ready() || !(*request)->response_status_code().has_value())
+        return { false };
+    auto response_url_size = (*request)->response_request_url().serialize().bytes().size();
+    if (response_url_size > max_browser_navigation_url_bytes || !bounded_header_bytes((*request)->response_headers()).has_value())
+        return { false };
+
+    auto current_request_id = lease->request_id;
+    if (broker.expiry_timer)
+        broker.expiry_timer->stop();
+    broker.expiry_timer = nullptr;
+    m_request_transfer_leases.remove(lease_key);
+    (*request)->release_transfer_lease();
+    if ((*request)->is_complete()) {
+        Core::deferred_invoke([weak_self = make_weak_ptr<ConnectionFromClient>(), current_request_id] {
+            if (auto self = weak_self.strong_ref())
+                self->m_active_requests.remove(current_request_id);
+        });
+    }
+    return { true };
+}
+
+Messages::RequestServer::BrowserNavigationMetadataResponse ConnectionFromClient::browser_navigation_metadata(u64 original_request_id)
+{
+    if (m_client_role != ClientRole::BrowserUI || m_is_private != IsPrivate::No)
+        return { false, false, {}, {}, {}, {}, Requests::CacheState::NotCached, false, false };
+
+    Requests::RequestTransferLeaseKey lease_key { client_id(), original_request_id };
+    auto lease = m_request_transfer_leases.get(lease_key);
+    if (!lease.has_value() || !lease->browser_navigation.has_value()
+        || lease->browser_navigation->issuer_client_id != client_id())
+        return { false, false, {}, {}, {}, {}, Requests::CacheState::NotCached, false, false };
+
+    auto& broker = *lease->browser_navigation;
+    if (!broker.final_adopted && broker.expires_at <= MonotonicTime::now()) {
+        browser_navigation_lease_expired(lease_key);
+        return { false, false, {}, {}, {}, {}, Requests::CacheState::NotCached, false, false };
+    }
+
+    if (broker.stopped_redirect_metadata.has_value()) {
+        auto const& metadata = *broker.stopped_redirect_metadata;
+        return { true, true, metadata.url, metadata.method, metadata.status_code, metadata.response_headers,
+            metadata.cache_state, metadata.headers_ready, metadata.complete };
+    }
+
+    auto request = lease->owner->m_active_requests.get(lease->request_id);
+    if (!request.has_value()) {
+        cancel_browser_navigation_lease(lease_key);
+        return { false, false, {}, {}, {}, {}, Requests::CacheState::NotCached, false, false };
+    }
+
+    auto headers_ready = (*request)->response_headers_are_ready();
+    auto serialized_url = (*request)->response_request_url().serialize();
+    auto const& headers = (*request)->response_headers();
+    auto bounded_headers = headers_ready ? bounded_header_bytes(headers) : Optional<size_t> { 0 };
+    if (serialized_url.bytes().size() > max_browser_navigation_url_bytes || !bounded_headers.has_value())
+        return { true, false, {}, {}, {}, {}, Requests::CacheState::NotCached, headers_ready, (*request)->is_complete() };
+
+    Vector<HTTP::Header> response_headers;
+    if (headers_ready)
+        response_headers = headers;
+    return { true, true, (*request)->response_request_url(), (*request)->response_request_method(), (*request)->response_status_code(),
+        move(response_headers), (*request)->response_cache_state(), headers_ready, (*request)->is_complete() };
+}
+
+Messages::RequestServer::CancelBrowserNavigationResponse ConnectionFromClient::cancel_browser_navigation(u64 original_request_id)
+{
+    if (m_client_role != ClientRole::BrowserUI || m_is_private != IsPrivate::No)
+        return { false };
+
+    Requests::RequestTransferLeaseKey lease_key { client_id(), original_request_id };
+    auto lease = m_request_transfer_leases.get(lease_key);
+    if (!lease.has_value() || !lease->browser_navigation.has_value()
+        || lease->browser_navigation->issuer_client_id != client_id())
+        return { false };
+    if (!lease->browser_navigation->final_adopted && lease->browser_navigation->expires_at <= MonotonicTime::now()) {
+        browser_navigation_lease_expired(lease_key);
+        return { true };
+    }
+
+    cancel_browser_navigation_lease(lease_key);
+    return { true };
+}
+
+void ConnectionFromClient::cancel_browser_navigation_lease(Requests::RequestTransferLeaseKey const& lease_key)
+{
+    auto lease = m_request_transfer_leases.take(lease_key);
+    if (!lease.has_value() || !lease->browser_navigation.has_value())
+        return;
+    if (lease->browser_navigation->expiry_timer)
+        lease->browser_navigation->expiry_timer->stop();
+    lease->browser_navigation->expiry_timer = nullptr;
+
+    auto owner = lease->owner;
+    auto request_id = lease->request_id;
+    if (lease->browser_navigation->stopped_redirect_metadata.has_value())
+        return;
+    if (auto request = owner->m_active_requests.get(request_id); request.has_value()) {
+        if (!(*request)->transfer_lease().has_value() || *(*request)->transfer_lease() != lease_key)
+            return;
+        if (owner->is_open()) {
+            if (!(*request)->is_complete())
+                owner->async_request_finished(request_id, 0, {}, Requests::NetworkError::Unknown);
+            owner->async_request_transferred(request_id);
+        }
+        owner->m_active_requests.remove(request_id);
+    }
+}
+
+void ConnectionFromClient::browser_navigation_lease_expired(Requests::RequestTransferLeaseKey const& lease_key)
+{
+    auto lease = m_request_transfer_leases.get(lease_key);
+    if (!lease.has_value() || !lease->browser_navigation.has_value())
+        return;
+    if (lease->browser_navigation->final_adopted)
+        return;
+    auto now = MonotonicTime::now();
+    if (lease->browser_navigation->expires_at > now) {
+        lease->browser_navigation->expiry_timer->restart(lease->browser_navigation->expires_at - now);
+        return;
+    }
+    cancel_browser_navigation_lease(lease_key);
+}
+
+void ConnectionFromClient::continue_after_cname_candidate(u64 request_id, u64 nonce)
+{
+    auto request = m_active_requests.get(request_id);
+    if (!request.has_value())
+        return;
+    // A response from an old, stopped, already-timed-out, or replayed request is ignored.
+    (void)(*request)->continue_after_cname_candidate({}, nonce);
 }
 
 void ConnectionFromClient::adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease)
@@ -365,24 +741,70 @@ void ConnectionFromClient::adopt_request(int source_client_id, u64 source_reques
     }
 
     auto lease_key = Requests::RequestTransferLeaseKey { source_client_id, source_request_id };
-    auto transfer_lease = m_request_transfer_leases.get(lease_key);
-    if (!transfer_lease.has_value()) {
+    auto found_lease = m_request_transfer_leases.get(lease_key);
+    if (!found_lease.has_value()) {
         async_request_finished(target_request_id, 0, {}, Requests::NetworkError::Unknown);
+        // A preserved target request can only be adopted by its owner. If its source lease has already expired or
+        // been retired, finish the local placeholder as well so RequestClient does not retain an unreachable lease.
+        if (preserve_transfer_lease)
+            async_request_transferred(target_request_id);
         return;
     }
 
-    auto source_connection = transfer_lease->owner;
-    auto current_request_id = transfer_lease->request_id;
+    bool is_browser_navigation = found_lease->browser_navigation.has_value();
+    auto fail_target = [&] {
+        async_request_finished(target_request_id, 0, {}, Requests::NetworkError::Unknown);
+        if (is_browser_navigation)
+            async_request_transferred(target_request_id);
+    };
+    if (is_browser_navigation) {
+        auto const& broker = *found_lease->browser_navigation;
+        if (!broker.final_adopted && broker.expires_at <= MonotonicTime::now()) {
+            cancel_browser_navigation_lease(lease_key);
+            fail_target();
+            return;
+        }
+
+        bool is_issuer = client_id() == broker.issuer_client_id;
+        bool is_permitted_consumer = !broker.sealed && client_id() == broker.permitted_consumer_client_id;
+        bool is_final_consumer = broker.sealed && !broker.final_adopted && client_id() == broker.final_consumer_client_id;
+        bool authorized_client = is_issuer || is_permitted_consumer || is_final_consumer;
+        if (!authorized_client || !preserve_transfer_lease || m_is_private != IsPrivate::No
+            || found_lease->owner->m_is_private != IsPrivate::No) {
+            fail_target();
+            return;
+        }
+        // A stopped redirect retains metadata for issuer classification only. Its body is gone, so an adoption
+        // cannot succeed and must not consume the bounded redirect record.
+        if (broker.stopped_redirect_metadata.has_value()) {
+            fail_target();
+            return;
+        }
+    }
+
+    // Copy the current association before moving the object; transfer callbacks must not retain a map reference.
+    auto lease_snapshot = *found_lease;
+    auto source_connection = lease_snapshot.owner;
+    auto current_request_id = lease_snapshot.request_id;
     auto request = source_connection->m_active_requests.take(current_request_id);
     if (!request.has_value()) {
-        async_request_finished(target_request_id, 0, {}, Requests::NetworkError::Unknown);
+        if (is_browser_navigation)
+            cancel_browser_navigation_lease(lease_key);
+        fail_target();
         return;
     }
 
     auto const& request_transfer_lease = (*request)->transfer_lease();
     if (!request_transfer_lease.has_value() || *request_transfer_lease != lease_key) {
-        source_connection->m_active_requests.set(current_request_id, request.release_value());
-        async_request_finished(target_request_id, 0, {}, Requests::NetworkError::Unknown);
+        if (is_browser_navigation) {
+            if (!(*request)->is_complete())
+                source_connection->async_request_finished(current_request_id, 0, {}, Requests::NetworkError::Unknown);
+            source_connection->async_request_transferred(current_request_id);
+            cancel_browser_navigation_lease(lease_key);
+        } else {
+            source_connection->m_active_requests.set(current_request_id, request.release_value());
+        }
+        fail_target();
         return;
     }
 
@@ -392,16 +814,49 @@ void ConnectionFromClient::adopt_request(int source_client_id, u64 source_reques
     auto transfer_result = (*request)->transfer_to_client(*this, target_request_id, move(transfer_lease_to_preserve));
     if (transfer_result.is_error()) {
         dbgln("RequestServer: Failed to transfer request {} from client {} to client {}: {}", source_request_id, source_client_id, client_id(), transfer_result.error());
-        source_connection->m_active_requests.set(current_request_id, request.release_value());
-        async_request_finished(target_request_id, 0, {}, Requests::NetworkError::Unknown);
+        if (is_browser_navigation) {
+            // transfer_to_client may have rebound client/request IDs before a later pipe/header send failed. Retire
+            // this restricted record and destroy the actual object rather than restoring a possibly changed object.
+            if (!(*request)->is_complete())
+                source_connection->async_request_finished(current_request_id, 0, {}, Requests::NetworkError::Unknown);
+            source_connection->async_request_transferred(current_request_id);
+            cancel_browser_navigation_lease(lease_key);
+        } else {
+            source_connection->m_active_requests.set(current_request_id, request.release_value());
+        }
+        fail_target();
         return;
+    }
+
+    if (is_browser_navigation) {
+        auto current_lease = m_request_transfer_leases.get(lease_key);
+        if (!current_lease.has_value() || !current_lease->browser_navigation.has_value()
+            || current_lease->owner.ptr() != source_connection.ptr() || current_lease->request_id != current_request_id) {
+            cancel_browser_navigation_lease(lease_key);
+            fail_target();
+            return;
+        }
     }
 
     auto should_remove_after_transfer = (*request)->is_complete() && !preserve_transfer_lease;
     m_active_requests.set(target_request_id, request.release_value());
     if (preserve_transfer_lease) {
-        transfer_lease->owner = *this;
-        transfer_lease->request_id = target_request_id;
+        auto current_lease = m_request_transfer_leases.get(lease_key);
+        if (current_lease.has_value()) {
+            current_lease->owner = *this;
+            current_lease->request_id = target_request_id;
+            if (is_browser_navigation && current_lease->browser_navigation->sealed
+                && current_lease->browser_navigation->final_consumer_client_id == client_id()) {
+                current_lease->browser_navigation->final_adopted = true;
+                if (current_lease->browser_navigation->expiry_timer)
+                    current_lease->browser_navigation->expiry_timer->stop();
+                current_lease->browser_navigation->expiry_timer = nullptr;
+            }
+        } else {
+            m_active_requests.remove(target_request_id);
+            fail_target();
+            return;
+        }
     } else {
         m_request_transfer_leases.remove(lease_key);
     }
@@ -419,6 +874,28 @@ void ConnectionFromClient::release_request_transfer_lease(int source_client_id, 
     auto lease = m_request_transfer_leases.get(lease_key);
     if (!lease.has_value() || lease->owner.ptr() != this)
         return;
+
+    if (lease->browser_navigation.has_value()) {
+        auto& broker = *lease->browser_navigation;
+        if (!broker.sealed || !broker.final_adopted || broker.final_consumer_client_id != client_id())
+            return;
+        auto request_id = lease->request_id;
+        if (broker.expiry_timer)
+            broker.expiry_timer->stop();
+        broker.expiry_timer = nullptr;
+        auto request = m_active_requests.get(request_id);
+        m_request_transfer_leases.remove(lease_key);
+        if (!request.has_value())
+            return;
+        (*request)->release_transfer_lease();
+        if ((*request)->is_complete()) {
+            Core::deferred_invoke([weak_self = make_weak_ptr<ConnectionFromClient>(), request_id] {
+                if (auto self = weak_self.strong_ref())
+                    self->m_active_requests.remove(request_id);
+            });
+        }
+        return;
+    }
 
     auto owner = lease->owner;
     auto request_id = lease->request_id;
@@ -741,20 +1218,62 @@ Messages::RequestServer::StopRequestResponse ConnectionFromClient::stop_request(
         return false;
     }
 
-    if ((*request)->transfer_lease().has_value())
-        m_request_transfer_leases.remove(*(*request)->transfer_lease());
+    (*request)->cancel_cname_observation({});
+
+    if ((*request)->transfer_lease().has_value()) {
+        auto lease_key = *(*request)->transfer_lease();
+        auto lease = m_request_transfer_leases.get(lease_key);
+        bool retained_redirect_metadata = false;
+        if (lease.has_value() && lease->browser_navigation.has_value()) {
+            auto& broker = *lease->browser_navigation;
+            auto status_code = (*request)->response_status_code();
+            auto response_url = (*request)->response_request_url();
+            auto serialized_response_url_size = response_url.serialize().bytes().size();
+            auto const& response_headers = (*request)->response_headers();
+            if (!broker.sealed && broker.permitted_consumer_client_id == client_id()
+                && lease->owner.ptr() == this && lease->request_id == request_id
+                && (*request)->response_headers_are_ready() && is_stopped_redirect_status(status_code)
+                && serialized_response_url_size <= max_browser_navigation_url_bytes
+                && bounded_header_bytes(response_headers).has_value()) {
+                broker.stopped_redirect_metadata = RequestTransferLease::BrowserNavigationRecord::StoppedRedirectMetadata {
+                    .url = move(response_url),
+                    .method = (*request)->response_request_method(),
+                    .status_code = status_code,
+                    .response_headers = response_headers,
+                    .cache_state = (*request)->response_cache_state(),
+                    .headers_ready = true,
+                    .complete = (*request)->is_complete(),
+                };
+                retained_redirect_metadata = true;
+            }
+            if (!retained_redirect_metadata) {
+                if (broker.expiry_timer)
+                    broker.expiry_timer->stop();
+                broker.expiry_timer = nullptr;
+            }
+        }
+        if (!retained_redirect_metadata)
+            m_request_transfer_leases.remove(lease_key);
+    }
 
     return true;
 }
 
 Messages::RequestServer::ExportRequestResponse ConnectionFromClient::export_request(u64 request_id)
 {
+    auto request = m_active_requests.get(request_id);
+
+    if (request.has_value() && (*request)->transfer_lease().has_value()) {
+        auto lease = m_request_transfer_leases.get(*(*request)->transfer_lease());
+        if (lease.has_value() && lease->browser_navigation.has_value())
+            return Optional<Requests::ExportedRequest> {};
+    }
+
     if (m_site_binding != SiteBinding::Unrestricted) {
         did_misbehave("export of a request by a bound client");
         return Optional<Requests::ExportedRequest> {};
     }
 
-    auto request = m_active_requests.get(request_id);
     if (!request.has_value())
         return Optional<Requests::ExportedRequest> {};
 
@@ -793,7 +1312,7 @@ void ConnectionFromClient::import_request(u64 request_id, Requests::ExportedRequ
     Optional<Requests::RequestTransferLeaseKey> transfer_lease;
     if (create_transfer_lease) {
         transfer_lease = Requests::RequestTransferLeaseKey { client_id(), request_id };
-        m_request_transfer_leases.set(*transfer_lease, RequestTransferLease { *this, request_id });
+        m_request_transfer_leases.set(*transfer_lease, RequestTransferLease { .owner = *this, .request_id = request_id, .browser_navigation = {} });
     }
 
     auto request = Request::import(request_id, m_disk_cache, *this, m_resolver, move(exported_request), transfer_lease);

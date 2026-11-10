@@ -2,6 +2,7 @@ set(SOURCES
     CacheSizes.cpp
     NetworkError.h
     NetworkUsage.cpp
+    ResponseBodyFilterBuffer.cpp
     Request.cpp
     RequestClient.cpp
     RequestControlClient.cpp

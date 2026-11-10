@@ -559,12 +559,30 @@ static ErrorOr<void> validate_entry_within_column_caps(Web::HTML::SessionHistory
     return {};
 }
 
-ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_statements(Database::Database& database)
+static ErrorOr<SessionHistorySnapshotStatementSet> prepare_session_history_snapshot_statement_set(Database::Database& database, SessionHistorySnapshotNamespace name_space)
 {
-    return SessionHistorySnapshotStatements {
-        .insert_history = TRY(database.prepare_statement(
+    auto prepare_statement = [&](StringView sql) -> ErrorOr<Database::StatementID> {
+        if (name_space == SessionHistorySnapshotNamespace::SessionTab)
+            return database.prepare_statement(sql);
+
+        // Namespacing is selected only by the closed enum above; SQL identifiers are never supplied by callers.
+        StringBuilder builder;
+        for (size_t index = 0; index < sql.length();) {
+            if (sql.substring_view(index).starts_with("Session"sv)) {
+                builder.append("HibernationCandidate"sv);
+                index += "Session"sv.length();
+            } else {
+                builder.append(sql[index]);
+                ++index;
+            }
+        }
+        return database.prepare_statement(TRY(builder.to_string()));
+    };
+
+    return SessionHistorySnapshotStatementSet {
+        .insert_history = TRY(prepare_statement(
             "INSERT INTO SessionHistories (tab_id) VALUES (:tab_id) RETURNING id;"sv)),
-        .insert_nested_history_link = TRY(database.prepare_statement(R"#(
+        .insert_nested_history_link = TRY(prepare_statement(R"#(
             INSERT INTO SessionNestedHistories (
                 parent_history_id, parent_entry_ordinal, nested_ordinal,
                 nested_history_namespace_id, nested_history_local_id, child_history_id)
@@ -572,7 +590,7 @@ ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_state
                 :parent_history_id, :parent_entry_ordinal, :nested_ordinal,
                 :nested_history_namespace_id, :nested_history_local_id, :child_history_id);
         )#"sv)),
-        .insert_entry = TRY(database.prepare_statement(R"#(
+        .insert_entry = TRY(prepare_statement(R"#(
             INSERT INTO SessionEntries (
                 history_id, entry_ordinal, step, url, document_state_namespace_id, document_state_local_id,
                 classic_state, navigation_state,
@@ -596,9 +614,9 @@ ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_state
                 :referrer_kind, :referrer_url, :referrer_policy, :resource_kind, :resource_string,
                 :about_base_url, :navigable_target_name, :ever_populated, :reload_pending, :user_agent_initiated);
         )#"sv)),
-        .insert_used_step = TRY(database.prepare_statement(
+        .insert_used_step = TRY(prepare_statement(
             "INSERT INTO SessionUsedSteps (tab_id, step_ordinal, step) VALUES (:tab_id, :step_ordinal, :step);"sv)),
-        .insert_policy_container = TRY(database.prepare_statement(R"#(
+        .insert_policy_container = TRY(prepare_statement(R"#(
             INSERT INTO SessionPolicyContainers (
                 history_id, entry_ordinal, referrer_policy, embedder_policy_value,
                 embedder_policy_report_only_value, embedder_policy_reporting_endpoint,
@@ -609,7 +627,7 @@ ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_state
                 :embedder_policy_report_only_reporting_endpoint, :force_load_at_top, :insecure_requests_policy)
             RETURNING id;
         )#"sv)),
-        .insert_csp_policy = TRY(database.prepare_statement(R"#(
+        .insert_csp_policy = TRY(prepare_statement(R"#(
             INSERT INTO SessionCspPolicies (
                 container_id, policy_ordinal, disposition, source,
                 self_origin_kind, self_origin_nonce, self_origin_scheme, self_origin_host,
@@ -620,15 +638,15 @@ ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_state
                 :self_origin_port, :self_origin_domain, :pre_parsed_policy_string)
             RETURNING id;
         )#"sv)),
-        .insert_csp_directive = TRY(database.prepare_statement(
+        .insert_csp_directive = TRY(prepare_statement(
             "INSERT INTO SessionCspDirectives (policy_id, directive_ordinal, name) VALUES (:policy_id, :directive_ordinal, :name) RETURNING id;"sv)),
-        .insert_csp_directive_value = TRY(database.prepare_statement(
+        .insert_csp_directive_value = TRY(prepare_statement(
             "INSERT INTO SessionCspDirectiveValues (directive_id, value_ordinal, value) VALUES (:directive_id, :value_ordinal, :value);"sv)),
-        .insert_upgrade_insecure_navigation = TRY(database.prepare_statement(
+        .insert_upgrade_insecure_navigation = TRY(prepare_statement(
             "INSERT INTO SessionUpgradeInsecureNavigations (container_id, tuple_ordinal, host, port) VALUES (:container_id, :tuple_ordinal, :host, :port);"sv)),
-        .select_histories = TRY(database.prepare_statement(
+        .select_histories = TRY(prepare_statement(
             "SELECT id FROM SessionHistories WHERE tab_id = :tab_id;"sv)),
-        .select_nested_history_links = TRY(database.prepare_statement(R"#(
+        .select_nested_history_links = TRY(prepare_statement(R"#(
             SELECT parent_history_id, parent_entry_ordinal, nested_ordinal,
                 nested_history_namespace_id, nested_history_local_id, child_history_id
             FROM SessionNestedHistories
@@ -636,7 +654,7 @@ ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_state
             INNER JOIN SessionHistories AS ChildHistories ON SessionNestedHistories.child_history_id = ChildHistories.id
             WHERE ParentHistories.tab_id = :tab_id OR ChildHistories.tab_id = :tab_id;
         )#"sv)),
-        .select_entries = TRY(database.prepare_statement(R"#(
+        .select_entries = TRY(prepare_statement(R"#(
             SELECT history_id, entry_ordinal, step, url, document_state_namespace_id, document_state_local_id,
                 classic_state, navigation_state,
                 navigation_api_key, navigation_api_id, scroll_restoration_mode,
@@ -651,9 +669,9 @@ ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_state
             INNER JOIN SessionHistories ON SessionEntries.history_id = SessionHistories.id
             WHERE SessionHistories.tab_id = :tab_id;
         )#"sv)),
-        .select_used_steps = TRY(database.prepare_statement(
+        .select_used_steps = TRY(prepare_statement(
             "SELECT step_ordinal, step FROM SessionUsedSteps WHERE tab_id = :tab_id;"sv)),
-        .select_policy_containers = TRY(database.prepare_statement(R"#(
+        .select_policy_containers = TRY(prepare_statement(R"#(
             SELECT SessionPolicyContainers.id AS id, history_id, entry_ordinal, referrer_policy,
                 embedder_policy_value, embedder_policy_report_only_value,
                 embedder_policy_reporting_endpoint, embedder_policy_report_only_reporting_endpoint,
@@ -662,7 +680,7 @@ ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_state
             INNER JOIN SessionHistories ON SessionPolicyContainers.history_id = SessionHistories.id
             WHERE SessionHistories.tab_id = :tab_id;
         )#"sv)),
-        .select_csp_policies = TRY(database.prepare_statement(R"#(
+        .select_csp_policies = TRY(prepare_statement(R"#(
             SELECT SessionCspPolicies.id AS id, container_id, policy_ordinal, disposition, source,
                 self_origin_kind, self_origin_nonce, self_origin_scheme, self_origin_host,
                 self_origin_port, self_origin_domain, pre_parsed_policy_string
@@ -671,7 +689,7 @@ ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_state
             INNER JOIN SessionHistories ON SessionPolicyContainers.history_id = SessionHistories.id
             WHERE SessionHistories.tab_id = :tab_id;
         )#"sv)),
-        .select_csp_directives = TRY(database.prepare_statement(R"#(
+        .select_csp_directives = TRY(prepare_statement(R"#(
             SELECT SessionCspDirectives.id AS id, policy_id, directive_ordinal, name
             FROM SessionCspDirectives
             INNER JOIN SessionCspPolicies ON SessionCspDirectives.policy_id = SessionCspPolicies.id
@@ -679,7 +697,7 @@ ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_state
             INNER JOIN SessionHistories ON SessionPolicyContainers.history_id = SessionHistories.id
             WHERE SessionHistories.tab_id = :tab_id;
         )#"sv)),
-        .select_csp_directive_values = TRY(database.prepare_statement(R"#(
+        .select_csp_directive_values = TRY(prepare_statement(R"#(
             SELECT directive_id, value_ordinal, value
             FROM SessionCspDirectiveValues
             INNER JOIN SessionCspDirectives ON SessionCspDirectiveValues.directive_id = SessionCspDirectives.id
@@ -688,22 +706,31 @@ ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_state
             INNER JOIN SessionHistories ON SessionPolicyContainers.history_id = SessionHistories.id
             WHERE SessionHistories.tab_id = :tab_id;
         )#"sv)),
-        .select_upgrade_insecure_navigations = TRY(database.prepare_statement(R"#(
+        .select_upgrade_insecure_navigations = TRY(prepare_statement(R"#(
             SELECT container_id, tuple_ordinal, host, port
             FROM SessionUpgradeInsecureNavigations
             INNER JOIN SessionPolicyContainers ON SessionUpgradeInsecureNavigations.container_id = SessionPolicyContainers.id
             INNER JOIN SessionHistories ON SessionPolicyContainers.history_id = SessionHistories.id
             WHERE SessionHistories.tab_id = :tab_id;
         )#"sv)),
-        .delete_histories = TRY(database.prepare_statement(
+        .delete_histories = TRY(prepare_statement(
             "DELETE FROM SessionHistories WHERE tab_id = :tab_id;"sv)),
-        .delete_used_steps = TRY(database.prepare_statement(
+        .delete_used_steps = TRY(prepare_statement(
             "DELETE FROM SessionUsedSteps WHERE tab_id = :tab_id;"sv)),
     };
 }
 
-ErrorOr<void> delete_session_history_snapshot(Database::Database& database, SessionHistorySnapshotStatements const& statements, i64 tab_id)
+ErrorOr<SessionHistorySnapshotStatements> prepare_session_history_snapshot_statements(Database::Database& database)
 {
+    return SessionHistorySnapshotStatements {
+        .session_tab = TRY(prepare_session_history_snapshot_statement_set(database, SessionHistorySnapshotNamespace::SessionTab)),
+        .hibernation_candidate = TRY(prepare_session_history_snapshot_statement_set(database, SessionHistorySnapshotNamespace::HibernationCandidate)),
+    };
+}
+
+ErrorOr<void> delete_session_history_snapshot(Database::Database& database, SessionHistorySnapshotStatements const& all_statements, i64 tab_id, SessionHistorySnapshotNamespace name_space)
+{
+    auto const& statements = all_statements.for_namespace(name_space);
     TRY(database.try_execute_bound_statement(statements.delete_histories, [&](auto& bind) -> ErrorOr<void> {
         return bind("tab_id"sv, tab_id);
     }));
@@ -720,7 +747,7 @@ static ErrorOr<i64> insert_row_returning_id(Database::Database& database, Databa
     });
 }
 
-static ErrorOr<void> store_policy_container(Database::Database& database, SessionHistorySnapshotStatements const& statements, i64 history_id, i64 entry_ordinal, Web::HTML::SerializedPolicyContainer const& container)
+static ErrorOr<void> store_policy_container(Database::Database& database, SessionHistorySnapshotStatementSet const& statements, i64 history_id, i64 entry_ordinal, Web::HTML::SerializedPolicyContainer const& container)
 {
     auto container_id = TRY(insert_row_returning_id(database, statements.insert_policy_container, [&](auto& bind) -> ErrorOr<void> {
         TRY(bind("history_id"sv, history_id));
@@ -840,7 +867,7 @@ ErrorOr<void> validate_session_history_snapshot_storable(SessionHistorySnapshot 
     return validate_snapshot_is_restorable(snapshot.entries, snapshot.used_steps, snapshot.current_used_step_index);
 }
 
-static ErrorOr<void> store_history_entries(Database::Database& database, SessionHistorySnapshotStatements const& statements, i64 tab_id, i64 history_id, Vector<Web::HTML::SessionHistoryEntryDescriptor> const& entries)
+static ErrorOr<void> store_history_entries(Database::Database& database, SessionHistorySnapshotStatementSet const& statements, i64 tab_id, i64 history_id, Vector<Web::HTML::SessionHistoryEntryDescriptor> const& entries)
 {
     i64 entry_ordinal = 0;
     for (auto const& entry : entries) {
@@ -925,8 +952,9 @@ static ErrorOr<void> store_history_entries(Database::Database& database, Session
     return {};
 }
 
-ErrorOr<void> store_session_history_snapshot(Database::Database& database, SessionHistorySnapshotStatements const& statements, i64 tab_id, SessionHistorySnapshot const& snapshot)
+ErrorOr<void> store_session_history_snapshot(Database::Database& database, SessionHistorySnapshotStatements const& all_statements, i64 tab_id, SessionHistorySnapshot const& snapshot, SessionHistorySnapshotNamespace name_space)
 {
+    auto const& statements = all_statements.for_namespace(name_space);
     TRY(validate_session_history_snapshot_storable(snapshot));
 
     i64 step_ordinal = 0;
@@ -1139,7 +1167,7 @@ static ErrorOr<Web::HTML::SerializedPolicyContainer> build_policy_container(Poli
     };
 }
 
-static ErrorOr<HashMap<i64, HashMap<i64, Web::HTML::SerializedPolicyContainer>>> load_policy_containers(Database::Database& database, SessionHistorySnapshotStatements const& statements, i64 tab_id, SnapshotRowTotals& totals)
+static ErrorOr<HashMap<i64, HashMap<i64, Web::HTML::SerializedPolicyContainer>>> load_policy_containers(Database::Database& database, SessionHistorySnapshotStatementSet const& statements, i64 tab_id, SnapshotRowTotals& totals)
 {
     auto container_rows = TRY(database.try_collect_bound_statement<PolicyContainerRow>(
         statements.select_policy_containers,
@@ -1378,8 +1406,9 @@ static ErrorOr<Vector<Web::HTML::SessionHistoryEntryDescriptor>> load_history_en
     return entries;
 }
 
-ErrorOr<SessionHistorySnapshot> load_session_history_snapshot(Database::Database& database, SessionHistorySnapshotStatements const& statements, i64 tab_id, size_t current_used_step_index)
+ErrorOr<SessionHistorySnapshot> load_session_history_snapshot(Database::Database& database, SessionHistorySnapshotStatements const& all_statements, i64 tab_id, size_t current_used_step_index, SessionHistorySnapshotNamespace name_space)
 {
+    auto const& statements = all_statements.for_namespace(name_space);
     SnapshotRowTotals totals;
     auto used_step_rows = TRY(database.try_collect_bound_statement<UsedStepRow>(
         statements.select_used_steps,

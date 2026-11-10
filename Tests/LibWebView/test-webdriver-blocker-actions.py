@@ -43,6 +43,14 @@ def run_test(webdriver_binary):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if self.path == "/strict/page":
+                body = b"<!doctype html><meta charset=utf-8><title>Strict-party fixture</title>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/csp-page":
                 body = b"<!doctype html><meta charset=utf-8><title>Author CSP fixture</title><img id=probe src=/ads/pixel.png>"
                 self.send_response(200)
@@ -59,12 +67,89 @@ def run_test(webdriver_binary):
                 self.end_headers()
                 self.wfile.write(image_body)
                 return
+            if self.path == "/strict/probe.png":
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(image_body)))
+                self.end_headers()
+                self.wfile.write(image_body)
+                return
+            if self.path == "/ads/empty.js":
+                response = b"window.emptyOriginalScriptRan = true;"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+                return
+            if self.path == "/empty-xhr":
+                response = b"original XHR body"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+                return
+            if self.path == "/empty-control":
+                response = b"unfiltered control body"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+                return
+            if self.path == "/denyallow/probe":
+                response = b"denyallow destination reached server"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+                return
+            if self.path == "/method-check":
+                response = b"unfiltered GET reached server"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+                return
+            if self.path.startswith("/track"):
+                response = b"GET rewrite reached server"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+                return
             self.send_error(404)
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             requests.append(("POST", self.path, body))
             response = b"rewrite reached server"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def do_PUT(self):
+            self._record_method_request()
+
+        def do_PATCH(self):
+            self._record_method_request()
+
+        def do_DELETE(self):
+            self._record_method_request()
+
+        def do_OPTIONS(self):
+            self._record_method_request()
+
+        def _record_method_request(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            requests.append((self.command, self.path, body))
+            response = b"method request reached server"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(response)))
@@ -92,9 +177,12 @@ def run_test(webdriver_binary):
         def log_message(self, format, *args):
             pass
 
-    cross_origin_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CrossOriginHandler)
+    # 127.0.0.2 is another loopback address, allowing exact-host tests without
+    # public DNS or external network access.
+    cross_origin_server = http.server.ThreadingHTTPServer(("127.0.0.2", 0), CrossOriginHandler)
     threading.Thread(target=cross_origin_server.serve_forever, daemon=True).start()
-    cross_origin_url = f"http://127.0.0.1:{cross_origin_server.server_port}/cors/target.png"
+    cross_origin_url = f"http://127.0.0.2:{cross_origin_server.server_port}/cors/target.png"
+    strict_alias_url = f"http://127.0.0.2:{cross_origin_server.server_port}/strict/probe.png"
     redirect_filter = f"|{base_url}/ads/pixel.png|$image,redirect=1x1.gif"
     noop_redirect_filter = f"|{base_url}/ads/noop.js|$script,redirect=empty"
     safe_redirect_filters = f"{redirect_filter}\n{noop_redirect_filter}"
@@ -199,6 +287,52 @@ def run_test(webdriver_binary):
             assert script_loaded.get("loaded") is True, f"Empty packaged JavaScript redirect did not load: {script_loaded}"
             assert not any(path == "/ads/noop.js" for _, path, _ in requests), requests
 
+            # `$empty` is the block-only shorthand for the same reviewed zero-byte JavaScript resource.
+            # Test both concrete URL patterns. The script path and XHR path are
+            # distinct requests, so each needs its own matching rule.
+            empty_rule = f"|{base_url}/ads/empty.js|$empty\n|{base_url}/empty-xhr|$empty"
+            set_filters(empty_rule)
+            command("url", {"url": f"{base_url}/page"})
+            before_empty_script = sum(path == "/ads/empty.js" for _, path, _ in requests)
+            empty_script = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                window.emptyOriginalScriptRan = false;
+                const script = document.createElement('script');
+                script.src = '/ads/empty.js';
+                script.onload = () => done({loaded: true, originalRan: window.emptyOriginalScriptRan});
+                script.onerror = () => done({loaded: false, originalRan: window.emptyOriginalScriptRan});
+                document.head.append(script);
+                """,
+                "args": [],
+            })
+            assert empty_script == {"loaded": True, "originalRan": False}, empty_script
+            assert sum(path == "/ads/empty.js" for _, path, _ in requests) == before_empty_script, requests
+
+            before_empty_xhr = sum(path == "/empty-xhr" for _, path, _ in requests)
+            empty_xhr = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/empty-xhr', {cache: 'no-store'})
+                    .then(async response => done({status: response.status, body: await response.text()}))
+                    .catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert empty_xhr == {"status": 200, "body": ""}, empty_xhr
+            assert sum(path == "/empty-xhr" for _, path, _ in requests) == before_empty_xhr, requests
+
+            empty_control = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/empty-control', {cache: 'no-store'})
+                    .then(async response => done({status: response.status, body: await response.text()}))
+                    .catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert empty_control == {"status": 200, "body": "unfiltered control body"}, empty_control
+
             # Author CSP still governs requests that the blocker could redirect.
             set_filters(redirect_filter)
             before_csp = pixel_request_count()
@@ -258,9 +392,172 @@ def run_test(webdriver_binary):
             assert redirect_rule_result.get("width") == 2, f"redirect-rule incorrectly redirected or blocked: {redirect_rule_result}"
             assert pixel_request_count() == before_redirect_rule + 1, requests
 
+            # A redirect-rule resource applies when another matching filter blocks.
+            # It reuses the same admitted inert pack and must not contact the origin.
+            blocking_redirect_rule = (
+                f"|{base_url}/ads/pixel.png|$image\n"
+                f"|{base_url}/ads/pixel.png|$image,redirect-rule=1x1.gif"
+            )
+            set_filters(blocking_redirect_rule)
+            before_blocking_redirect_rule = pixel_request_count()
+            blocked_redirect_rule_result = navigate_to_page()
+            assert blocked_redirect_rule_result.get("width") == 1, f"Blocking filter did not apply its redirect-rule resource: {blocked_redirect_rule_result}"
+            assert pixel_request_count() == before_blocking_redirect_rule, f"Blocking redirect-rule reached the original image server: {requests}"
+
             rewrite_filter = f"|{base_url}/track^$removeparam=utm_source"
             set_filters(rewrite_filter)
             command("url", {"url": f"{base_url}/page"})
+            get_rewrite_result = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                (async () => {
+                    const results = [];
+                    for (const url of [
+                        '/track?utm_source&id=1',
+                        '/track?utm_source=&keep=2&flag#section',
+                        '/track?source=x&keep=3&flag#section',
+                    ]) {
+                        const response = await fetch(url);
+                        results.push({status: response.status, body: await response.text()});
+                    }
+                    done(results);
+                })().catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert len(get_rewrite_result) == 3 and all(item.get("status") == 200 and item.get("body") == "GET rewrite reached server" for item in get_rewrite_result), get_rewrite_result
+            rewritten_gets = [path for method, path, _ in requests if method == "GET" and path.startswith("/track?")]
+            assert rewritten_gets == ["/track?id=1", "/track?keep=2&flag", "/track?source=x&keep=3&flag"], rewritten_gets
+
+            regex_filter = f"|{base_url}/track^$removeparam=/^utm_source=ad.offer$/i"
+            set_filters(regex_filter)
+            command("url", {"url": f"{base_url}/page"})
+            regex_result = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/track?UTM_SOURCE=ad%2Foffer&keep=&flag')
+                    .then(async response => done({status: response.status, body: await response.text()}))
+                    .catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert regex_result.get("status") == 200 and regex_result.get("body") == "GET rewrite reached server", regex_result
+            rewritten_regex_gets = [path for method, path, _ in requests if method == "GET" and path.startswith("/track?")]
+            assert rewritten_regex_gets[-1] == "/track?keep=&flag", rewritten_regex_gets
+
+            remove_all_filter = f"|{base_url}/track^$xmlhttprequest,removeparam"
+            set_filters(remove_all_filter)
+            command("url", {"url": f"{base_url}/page"})
+            before_remove_all = len(requests)
+            remove_all_result = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                (async () => {
+                    const results = [];
+                    for (const url of ['/track?a=1&flag&empty=#fragment', '/track?keep=2']) {
+                        const response = await fetch(url);
+                        results.push({status: response.status, body: await response.text()});
+                    }
+                    done(results);
+                })().catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert all(item.get("status") == 200 and item.get("body") == "GET rewrite reached server" for item in remove_all_result), remove_all_result
+            remove_all_gets = [(method, path) for method, path, _ in requests[before_remove_all:] if method == "GET" and path.startswith("/track")]
+            assert remove_all_gets == [("GET", "/track"), ("GET", "/track")], remove_all_gets
+
+            remove_all_post_filter = f"|{base_url}/track^$xmlhttprequest,removeparam,method=post"
+            set_filters(remove_all_post_filter)
+            command("url", {"url": f"{base_url}/page"})
+            before_remove_all_post = len(requests)
+            remove_all_post = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/track?a=1&flag', {method: 'POST', body: 'keep-post-body'})
+                    .then(async response => done({status: response.status, body: await response.text()}))
+                    .catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert remove_all_post.get("status") == 200 and remove_all_post.get("body") == "rewrite reached server", remove_all_post
+            remove_all_post_requests = [(method, path, body) for method, path, body in requests[before_remove_all_post:] if method == "POST"]
+            assert remove_all_post_requests == [("POST", "/track", b"keep-post-body")], remove_all_post_requests
+
+            negated_removeparam_filter = f"|{base_url}/track^$xmlhttprequest,removeparam=~keep"
+            set_filters(negated_removeparam_filter)
+            command("url", {"url": f"{base_url}/page"})
+            before_negated_get = len(requests)
+            negated_get = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/track?keep=one&drop=two&keep=&%6beep=encoded&=empty')
+                    .then(async response => done({status: response.status, body: await response.text()}))
+                    .catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert negated_get.get("status") == 200 and negated_get.get("body") == "GET rewrite reached server", negated_get
+            negated_get_requests = [(method, path) for method, path, _ in requests[before_negated_get:] if method == "GET" and path.startswith("/track")]
+            assert negated_get_requests == [("GET", "/track?keep=one&keep=")], negated_get_requests
+
+            before_negated_post = len(requests)
+            negated_post = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/track?keep=one&drop=two', {method: 'POST', body: 'preserve-negated-post-body'})
+                    .then(async response => done({status: response.status, body: await response.text()}))
+                    .catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert negated_post.get("status") == 200 and negated_post.get("body") == "rewrite reached server", negated_post
+            negated_post_requests = [(method, path, body) for method, path, body in requests[before_negated_post:] if method == "POST" and path.startswith("/track")]
+            assert negated_post_requests == [("POST", "/track?keep=one", b"preserve-negated-post-body")], negated_post_requests
+
+            negated_regex_filter = f"|{base_url}/track^$xmlhttprequest,removeparam=~/^utm_source=ad.offer$/i"
+            set_filters(negated_regex_filter)
+            command("url", {"url": f"{base_url}/page"})
+            before_negated_regex_get = len(requests)
+            negated_regex_get = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                (async () => {
+                    const matching = await fetch('/track?UTM_SOURCE=ad%2Foffer&tracking=1&keep=1');
+                    const nonmatching = await fetch('/track?utm_source=other&keep=1');
+                    done({
+                        matching: {status: matching.status, body: await matching.text()},
+                        nonmatching: {status: nonmatching.status, body: await nonmatching.text()},
+                    });
+                })().catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert negated_regex_get["matching"] == {"status": 200, "body": "GET rewrite reached server"}, negated_regex_get
+            assert negated_regex_get["nonmatching"] == {"status": 200, "body": "GET rewrite reached server"}, negated_regex_get
+            negated_regex_gets = [(method, path) for method, path, _ in requests[before_negated_regex_get:] if method == "GET" and path.startswith("/track")]
+            assert negated_regex_gets == [
+                ("GET", "/track?UTM_SOURCE=ad%2Foffer"),
+                ("GET", "/track"),
+            ], negated_regex_gets
+
+            before_negated_regex_post = len(requests)
+            negated_regex_post = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/track?utm_source=other&keep=1', {method: 'POST', body: 'preserve-negated-regex-post-body'})
+                    .then(async response => done({status: response.status, body: await response.text()}))
+                    .catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert negated_regex_post.get("status") == 200 and negated_regex_post.get("body") == "rewrite reached server", negated_regex_post
+            negated_regex_post_requests = [(method, path, body) for method, path, body in requests[before_negated_regex_post:] if method == "POST" and path.startswith("/track")]
+            assert negated_regex_post_requests == [("POST", "/track", b"preserve-negated-regex-post-body")], negated_regex_post_requests
+
+            set_filters(rewrite_filter)
+            command("url", {"url": f"{base_url}/page"})
+            before_named_post = len(requests)
             fetch_result = command("execute/async", {
                 "script": """
                 const done = arguments[0];
@@ -271,8 +568,308 @@ def run_test(webdriver_binary):
                 "args": [],
             })
             assert fetch_result.get("status") == 200 and fetch_result.get("body") == "rewrite reached server", fetch_result
-            rewritten_posts = [(path, body) for method, path, body in requests if method == "POST"]
+            rewritten_posts = [(path, body) for method, path, body in requests[before_named_post:] if method == "POST"]
             assert rewritten_posts == [("/track?id=1", b"preserve-this-body")], rewritten_posts
+
+            # fetch() is classified as an XMLHttpRequest by the blocker, even
+            # when the HTTP verb is not GET. Keep the resource-type constraint
+            # aligned with the actual request classification under test.
+            method_filter = f"|{base_url}/method-check|$xmlhttprequest,method=put|patch|delete|options"
+            set_filters(method_filter)
+            command("url", {"url": f"{base_url}/page"})
+            method_results = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                (async () => {
+                    const results = {};
+                    for (const method of ['PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+                        try {
+                            const response = await fetch('/method-check', {method});
+                            results[method] = {status: response.status};
+                        } catch (error) {
+                            results[method] = {blocked: true};
+                        }
+                    }
+                    const get = await fetch('/method-check');
+                    results.GET = {status: get.status, body: await get.text()};
+                    done(results);
+                })().catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert all(method_results.get(method, {}).get("blocked") for method in ["PUT", "PATCH", "DELETE", "OPTIONS"]), method_results
+            assert method_results.get("GET", {}).get("status") == 200, method_results
+            method_requests = [(method, path, body) for method, path, body in requests if path == "/method-check"]
+            assert method_requests == [("GET", "/method-check", b"")], method_requests
+
+            named_exception_filters = (
+                f"|{base_url}/track^$removeparam=utm_source\n"
+                f"@@|{base_url}/track^$removeparam=utm_source\n"
+                f"|{base_url}/track^$removeparam=fbclid"
+            )
+            set_filters(named_exception_filters)
+            command("url", {"url": f"{base_url}/page"})
+            named_exception_result = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/track?utm_source=ad&fbclid=1&keep=2')
+                    .then(async response => done({status: response.status, body: await response.text()}))
+                    .catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert named_exception_result.get("status") == 200, named_exception_result
+            named_exception_gets = [path for method, path, _ in requests if method == "GET" and path.startswith("/track?")]
+            assert named_exception_gets[-1] == "/track?utm_source=ad&keep=2", named_exception_gets
+
+            all_exception_filters = (
+                f"|{base_url}/track^$removeparam=utm_source\n"
+                f"@@|{base_url}/track^$removeparam"
+            )
+            set_filters(all_exception_filters)
+            command("url", {"url": f"{base_url}/page"})
+            all_exception_result = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/track?utm_source=ad&keep=2')
+                    .then(async response => done({status: response.status, body: await response.text()}))
+                    .catch(error => done({error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert all_exception_result.get("status") == 200, all_exception_result
+            all_exception_gets = [path for method, path, _ in requests if method == "GET" and path.startswith("/track?")]
+            assert all_exception_gets[-1] == "/track?utm_source=ad&keep=2", all_exception_gets
+
+            # `$domain=` scopes by the initiating document; `$denyallow=` excludes
+            # request destination hosts. The same request URL is blocked when its
+            # destination is absent from the deny list and reaches the server when
+            # its exact destination host is listed.
+            denied_destination_filter = f"|{base_url}/denyallow/probe|$xmlhttprequest,domain=127.0.0.1,denyallow=other.test"
+            set_filters(denied_destination_filter)
+            command("url", {"url": f"{base_url}/page"})
+            before_denyallow = sum(path == "/denyallow/probe" for _, path, _ in requests)
+            denied_destination_result = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/denyallow/probe')
+                    .then(() => done({outcome: 'resolved'}))
+                    .catch(error => done({outcome: 'rejected', error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert denied_destination_result.get("outcome") == "rejected", denied_destination_result
+            assert sum(path == "/denyallow/probe" for _, path, _ in requests) == before_denyallow, requests
+
+            allowed_destination_filter = f"|{base_url}/denyallow/probe|$xmlhttprequest,domain=127.0.0.1,denyallow=127.0.0.1"
+            set_filters(allowed_destination_filter)
+            command("url", {"url": f"{base_url}/page"})
+            allowed_destination_result = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/denyallow/probe')
+                    .then(async response => done({outcome: 'resolved', body: await response.text()}))
+                    .catch(error => done({outcome: 'rejected', error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert allowed_destination_result.get("outcome") == "resolved", allowed_destination_result
+            assert allowed_destination_result.get("body") == "denyallow destination reached server", allowed_destination_result
+            assert sum(path == "/denyallow/probe" for _, path, _ in requests) == before_denyallow + 1, requests
+
+            wrong_source_filter = f"|{base_url}/denyallow/probe|$xmlhttprequest,domain=other.test,denyallow=other.test"
+            set_filters(wrong_source_filter)
+            command("url", {"url": f"{base_url}/page"})
+            source_mismatch_result = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/denyallow/probe')
+                    .then(async response => done({outcome: 'resolved', body: await response.text()}))
+                    .catch(error => done({outcome: 'rejected', error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert source_mismatch_result.get("outcome") == "resolved", source_mismatch_result
+            assert sum(path == "/denyallow/probe" for _, path, _ in requests) == before_denyallow + 2, requests
+
+            # Entity source terms derive an entity from the initiating document
+            # hostname. The loopback IPv4 fixture host derives `127.*`, so the
+            # positive entity rule blocks without a server hit and the negative
+            # entity rule excludes that same request and reaches the local server.
+            positive_entity_filter = f"|{base_url}/denyallow/probe|$xmlhttprequest,domain=127.*"
+            set_filters(positive_entity_filter)
+            command("url", {"url": f"{base_url}/page"})
+            before_entity = sum(path == "/denyallow/probe" for _, path, _ in requests)
+            positive_entity_result = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/denyallow/probe')
+                    .then(() => done({outcome: 'resolved'}))
+                    .catch(error => done({outcome: 'rejected', error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert positive_entity_result.get("outcome") == "rejected", positive_entity_result
+            assert sum(path == "/denyallow/probe" for _, path, _ in requests) == before_entity, requests
+
+            negative_entity_filter = f"|{base_url}/denyallow/probe|$xmlhttprequest,domain=~127.*"
+            set_filters(negative_entity_filter)
+            command("url", {"url": f"{base_url}/page"})
+            negative_entity_result = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/denyallow/probe')
+                    .then(async response => done({outcome: 'resolved', body: await response.text()}))
+                    .catch(error => done({outcome: 'rejected', error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert negative_entity_result.get("outcome") == "resolved", negative_entity_result
+            assert negative_entity_result.get("body") == "denyallow destination reached server", negative_entity_result
+            assert sum(path == "/denyallow/probe" for _, path, _ in requests) == before_entity + 1, requests
+
+            # `$to=` is destination-host scoped and does not inherit `domain=`'s
+            # source-host meaning. The matching destination is blocked without a
+            # server request; a negated destination entry leaves this host allowed.
+            to_filter = f"|{base_url}/denyallow/probe|$xmlhttprequest,to=127.0.0.1"
+            set_filters(to_filter)
+            command("url", {"url": f"{base_url}/page"})
+            before_to = sum(path == "/denyallow/probe" for _, path, _ in requests)
+            to_blocked = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/denyallow/probe')
+                    .then(() => done({outcome: 'resolved'}))
+                    .catch(error => done({outcome: 'rejected', error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert to_blocked.get("outcome") == "rejected", to_blocked
+            assert sum(path == "/denyallow/probe" for _, path, _ in requests) == before_to, requests
+
+            negated_to_filter = f"|{base_url}/denyallow/probe|$xmlhttprequest,to=~127.0.0.1"
+            set_filters(negated_to_filter)
+            command("url", {"url": f"{base_url}/page"})
+            to_allowed = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/denyallow/probe')
+                    .then(async response => done({outcome: 'resolved', body: await response.text()}))
+                    .catch(error => done({outcome: 'rejected', error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert to_allowed.get("outcome") == "resolved", to_allowed
+            assert to_allowed.get("body") == "denyallow destination reached server", to_allowed
+            assert sum(path == "/denyallow/probe" for _, path, _ in requests) == before_to + 1, requests
+
+            # `$to=` and `$denyallow=` are independent conjunctive destination
+            # tests. An included destination blocks unless the same host is in
+            # denyallow; a source-domain mismatch still leaves the request alone.
+            combined_to_block_filter = f"|{base_url}/denyallow/probe|$xmlhttprequest,domain=127.0.0.1,to=127.0.0.1|other.test,denyallow=other.test"
+            set_filters(combined_to_block_filter)
+            command("url", {"url": f"{base_url}/page"})
+            before_combined = sum(path == "/denyallow/probe" for _, path, _ in requests)
+            combined_blocked = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/denyallow/probe')
+                    .then(() => done({outcome: 'resolved'}))
+                    .catch(error => done({outcome: 'rejected', error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert combined_blocked.get("outcome") == "rejected", combined_blocked
+            assert sum(path == "/denyallow/probe" for _, path, _ in requests) == before_combined, requests
+
+            combined_excluded_filter = f"|{base_url}/denyallow/probe|$xmlhttprequest,domain=127.0.0.1,to=127.0.0.1|other.test,denyallow=127.0.0.1"
+            set_filters(combined_excluded_filter)
+            command("url", {"url": f"{base_url}/page"})
+            combined_excluded = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/denyallow/probe')
+                    .then(async response => done({outcome: 'resolved', body: await response.text()}))
+                    .catch(error => done({outcome: 'rejected', error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert combined_excluded.get("outcome") == "resolved", combined_excluded
+            assert combined_excluded.get("body") == "denyallow destination reached server", combined_excluded
+            assert sum(path == "/denyallow/probe" for _, path, _ in requests) == before_combined + 1, requests
+
+            combined_wrong_source_filter = f"|{base_url}/denyallow/probe|$xmlhttprequest,domain=other.test,to=127.0.0.1,denyallow=other.test"
+            set_filters(combined_wrong_source_filter)
+            command("url", {"url": f"{base_url}/page"})
+            combined_source_mismatch = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                fetch('/denyallow/probe')
+                    .then(async response => done({outcome: 'resolved', body: await response.text()}))
+                    .catch(error => done({outcome: 'rejected', error: String(error)}));
+                """,
+                "args": [],
+            })
+            assert combined_source_mismatch.get("outcome") == "resolved", combined_source_mismatch
+            assert sum(path == "/denyallow/probe" for _, path, _ in requests) == before_combined + 2, requests
+
+            # strict1p/strict3p use exact normalized host equality, independent
+            # of port/scheme, and compose conjunctively with ordinary party bits.
+            command("url", {"url": f"{base_url}/strict/page"})
+            strict_same_host_filter = f"|{base_url}/strict/probe.png|$image,strict1p"
+            set_filters(strict_same_host_filter)
+            command("url", {"url": f"{base_url}/strict/page"})
+            before_strict_same = sum(path == "/strict/probe.png" for _, path, _ in requests)
+            same_host_blocked = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                const image = new Image();
+                image.onload = () => done({outcome: 'loaded'});
+                image.onerror = () => done({outcome: 'blocked'});
+                image.src = '/strict/probe.png';
+                """,
+                "args": [],
+            })
+            assert same_host_blocked.get("outcome") == "blocked", same_host_blocked
+            assert sum(path == "/strict/probe.png" for _, path, _ in requests) == before_strict_same, requests
+
+            # The alias is strict third-party even though it points at a local
+            # server; the browser must not resolve or contact it on a match.
+            strict_alias_filter = f"|{strict_alias_url}|$image,strict3p"
+            set_filters(strict_alias_filter)
+            command("url", {"url": f"{base_url}/strict/page"})
+            before_strict_alias = len(cross_origin_requests)
+            alias_blocked = command("execute/async", {
+                "script": """
+                const [url, done] = arguments;
+                const image = new Image();
+                image.onload = () => done({outcome: 'loaded'});
+                image.onerror = () => done({outcome: 'blocked'});
+                image.src = url;
+                """,
+                "args": [strict_alias_url],
+            })
+            assert alias_blocked.get("outcome") == "blocked", alias_blocked
+            assert len(cross_origin_requests) == before_strict_alias, cross_origin_requests
+
+            # strict1p must not treat a sibling loopback hostname as same-host;
+            # the same request is allowed and reaches the controlled server.
+            strict_alias_first_party_filter = f"|{strict_alias_url}|$image,strict-first-party"
+            set_filters(strict_alias_first_party_filter)
+            command("url", {"url": f"{base_url}/strict/page"})
+            before_strict_allowed = len(cross_origin_requests)
+            alias_allowed = command("execute/async", {
+                "script": """
+                const [url, done] = arguments;
+                const image = new Image();
+                image.onload = () => done({outcome: 'loaded'});
+                image.onerror = () => done({outcome: 'blocked'});
+                image.src = url;
+                """,
+                "args": [strict_alias_url],
+            })
+            assert alias_allowed.get("outcome") == "loaded", alias_allowed
+            assert len(cross_origin_requests) == before_strict_allowed + 1, cross_origin_requests
 
             status, payload, raw = helpers["request"](port, "DELETE", f"/session/{session}")
             assert status == 200 and payload == {"value": None}, f"Delete Session failed: {raw}"

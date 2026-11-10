@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 
 from pathlib import Path
 
@@ -140,9 +141,8 @@ def read_dashboard_stats(client):
     return json.loads(serialized)
 
 
-def request_dashboard_stats(client):
-    return client.evaluate(
-        """
+def request_dashboard_stats(client, include_stack_summaries=False):
+    script = """
         (() => {
             window.__qtTabRestoreStats ??= { count: 0, data: null };
             if (!window.__qtTabRestoreListenerInstalled) {
@@ -155,15 +155,16 @@ def request_dashboard_stats(client):
                 });
             }
             const previous = window.__qtTabRestoreStats.count;
-            ladybird.sendMessage('getDashboardStats');
+            ladybird.sendMessage('getDashboardStats', { includeStackSummaries: __INCLUDE_STACK_SUMMARIES__ });
             return previous;
         })()
         """
-    )
+    script = script.replace("__INCLUDE_STACK_SUMMARIES__", "true" if include_stack_summaries else "false")
+    return client.evaluate(script)
 
 
-def collect_stats(client):
-    previous = request_dashboard_stats(client)
+def collect_stats(client, include_stack_summaries=False):
+    previous = request_dashboard_stats(client, include_stack_summaries)
     if isinstance(previous, str):
         previous = json.loads(previous)
     wait_until(
@@ -175,6 +176,34 @@ def collect_stats(client):
         ),
     )
     return read_dashboard_stats(client)
+
+
+def request_stack_activation(client, payload):
+    script = """
+        (() => {
+            window.__qtStackActivationResults ??= {};
+            if (!window.__qtStackActivationListenerInstalled) {
+                window.__qtStackActivationListenerInstalled = true;
+                document.addEventListener('WebUIMessage', event => {
+                    if (event.detail?.name === 'dashboardStackActivationResult') {
+                        window.__qtStackActivationResults[event.detail.data.requestId] = event.detail.data;
+                    }
+                });
+            }
+            ladybird.sendMessage('activateDashboardStack', __PAYLOAD__);
+            return true;
+        })()
+        """.replace("__PAYLOAD__", json.dumps(payload))
+    client.evaluate(script)
+    request_id = payload["requestId"]
+    return wait_until(
+        f"dashboard stack activation result {request_id}",
+        lambda: (
+            json.loads(serialized)
+            if (serialized := client.evaluate(f"JSON.stringify(window.__qtStackActivationResults?.[{request_id}] ?? null)")) not in (None, "null")
+            else None
+        ),
+    )
 
 
 def list_devtools_tabs(client):
@@ -222,7 +251,7 @@ def run_restore_case(browser_binary, seed_binary, server, mode, tab_count):
 
         environment = os.environ.copy()
         environment["QT_QPA_PLATFORM"] = "offscreen"
-        process, client, _devtools_port, started = start_browser(browser_binary, profile, environment)
+        process, client, devtools_port, started = start_browser(browser_binary, profile, environment)
         try:
             wait_until(
                 "the restored about:newtab page",
@@ -276,7 +305,7 @@ def run_multi_window_case(browser_binary, seed_binary, server):
 
         environment = os.environ.copy()
         environment["QT_QPA_PLATFORM"] = "offscreen"
-        process, client, _devtools_port, started = start_browser(browser_binary, profile, environment)
+        process, client, devtools_port, started = start_browser(browser_binary, profile, environment)
         try:
             tabs = wait_until(
                 "both restored about:newtab DevTools targets",
@@ -322,21 +351,158 @@ def run_multi_window_case(browser_binary, seed_binary, server):
                 root_stack = stacks[root_item["id"]]
                 layouts_by_name[root_stack["name"]] = tuple(child["type"] for child in root_stack["children"])
             assert layouts_by_name == {
-                "First window root": ("stack",),
+                "First window root": ("tab", "stack"),
                 "Second window root": ("tab", "stack"),
             }, f"window stack topologies changed: {layouts_by_name}"
+
+            # Ask each real about:newtab document for its own window-scoped stack summaries.
+            # DevTools permits one client connection at a time, so close/reconnect before
+            # switching the watched top-level tab target. Actor names are connection-scoped;
+            # use the browser-owned browsingContextID (the stable view ID) across reconnects.
+            first_view_id = tabs[0]["browsingContextID"]
+            first_stack_stats = collect_stats(client, include_stack_summaries=True)
+            client.close()
+            client = DevToolsClient(devtools_port)
+            refreshed_tabs = wait_until(
+                "both dashboard targets after reconnect",
+                lambda: (
+                    current_tabs
+                    if len(current_tabs := list_devtools_tabs(client)) == 2 and all(tab.get("url") == "about:newtab" for tab in current_tabs)
+                    else None
+                ),
+            )
+            second_tab = next(tab for tab in refreshed_tabs if tab["browsingContextID"] != first_view_id)
+            watch_frame_target_for_tab(client, second_tab)
+            second_stack_stats = collect_stats(client, include_stack_summaries=True)
+
+            per_window_summaries = [first_stack_stats.get("stackSummaries"), second_stack_stats.get("stackSummaries")]
+            titles_by_window = {tuple(summary["title"] for summary in summaries): summaries for summaries in per_window_summaries}
+            expected_titles = {
+                ("First window root", "First window nested"),
+                ("Second window root", "Second window nested"),
+            }
+            assert set(titles_by_window) == expected_titles, f"dashboard stack summaries crossed or missed windows: {titles_by_window}"
+            window_ids = set()
+            for summaries in per_window_summaries:
+                assert len(summaries) == 2, summaries
+                assert [summary["depth"] for summary in summaries] == [0, 1], summaries
+                assert all(summary["windowId"] == summaries[0]["windowId"] for summary in summaries), summaries
+                assert all(isinstance(summary["id"], str) and summary["id"].isascii() and summary["id"].isdecimal() for summary in summaries), summaries
+                window_ids.add(summaries[0]["windowId"])
+            assert len(window_ids) == 2, f"dashboard summaries reused one window identity: {window_ids}"
+            seeded_window_ids = {int(window_id) for window_id in seeded_tab_ids}
+            assert {int(window_id) for window_id in window_ids} == seeded_window_ids, f"dashboard summary windows differ from seeded model windows: {window_ids} vs {seeded_window_ids}"
+            stack_ids = [summary["id"] for summaries in per_window_summaries for summary in summaries]
+            assert len(set(stack_ids)) == 4, f"dashboard summaries reused stack IDs across windows: {stack_ids}"
+            first_root = titles_by_window[("First window root", "First window nested")]
+            second_root = titles_by_window[("Second window root", "Second window nested")]
+            assert [item["directChildCount"] for item in first_root] == [2, 3], first_root
+            assert [item["directChildCount"] for item in second_root] == [2, 3], second_root
+            assert first_root[0]["id"] == "9007199254740992" and first_root[1]["id"] == "9007199254740993", first_root
+            assert all(stats["stackSummariesAvailable"] for stats in (first_stack_stats, second_stack_stats))
+            assert all(not stats["stackSummariesTruncated"] for stats in (first_stack_stats, second_stack_stats))
+
+            first_window_id = first_root[0]["windowId"]
+            second_window_id = second_root[0]["windowId"]
+            nested_stack = first_root[1]
+            first_window_snapshot = next(snapshot for snapshot in restored_snapshots if int(snapshot["window"]) == int(first_window_id))
+            persisted_nested = next(stack for stack in first_window_snapshot["stacks"] if int(stack["id"]) == int(nested_stack["id"]))
+            first_nested_child = persisted_nested["children"][0]
+            assert first_nested_child["type"] == "tab", first_nested_child
+            expected_target_id = persisted_nested.get("lastActiveTab", first_nested_child["id"])
+            expected_target = next(tab for tab in first_window_snapshot["tabs"] if tab["id"] == expected_target_id)
+            expected_request_path = urlsplit(expected_target["url"]).path
+            assert not server.request_snapshot(), f"restored dormant tabs loaded before stack activation: {server.request_snapshot()}"
+            first_tab = next(tab for tab in refreshed_tabs if tab["browsingContextID"] == first_view_id)
+            watch_frame_target_for_tab(client, first_tab)
+
+            unsafe_number_result = request_stack_activation(
+                client,
+                {
+                    "requestId": 9000,
+                    # This adjacent value cannot be represented exactly by a JS Number.
+                    # The native bridge must reject numeric IDs instead of guessing.
+                    "stackId": 9007199254740993,
+                    "windowId": first_window_id,
+                    "modelRevision": first_stack_stats["modelRevision"],
+                },
+            )
+            assert not unsafe_number_result["success"], f"unsafe numeric stack ID was accepted: {unsafe_number_result}"
+            numeric_revision_result = request_stack_activation(
+                client,
+                {
+                    "requestId": 9004,
+                    "stackId": nested_stack["id"],
+                    "windowId": first_window_id,
+                    "modelRevision": int(first_stack_stats["modelRevision"]),
+                },
+            )
+            assert not numeric_revision_result["success"], f"numeric model revision was accepted: {numeric_revision_result}"
+
+            foreign_result = request_stack_activation(
+                client,
+                {
+                    "requestId": 9001,
+                    "stackId": second_root[0]["id"],
+                    "windowId": first_window_id,
+                    "modelRevision": first_stack_stats["modelRevision"],
+                },
+            )
+            assert not foreign_result["success"], f"cross-window stack activation was accepted: {foreign_result}"
+            stale_result = request_stack_activation(
+                client,
+                {
+                    "requestId": 9002,
+                    "stackId": nested_stack["id"],
+                    "windowId": first_window_id,
+                    "modelRevision": str(max(0, int(first_stack_stats["modelRevision"]) - 1)),
+                },
+            )
+            assert not stale_result["success"], f"stale dashboard stack activation was accepted: {stale_result}"
+            removed_result = request_stack_activation(
+                client,
+                {
+                    "requestId": 9003,
+                    "stackId": 99999999,
+                    "windowId": first_window_id,
+                    "modelRevision": first_stack_stats["modelRevision"],
+                },
+            )
+            assert not removed_result["success"], f"removed stack activation was accepted: {removed_result}"
+            assert not server.request_snapshot(), f"rejected stack activation materialized a tab: {server.request_snapshot()}"
+
+            clicked = client.evaluate(
+                """
+                (() => {
+                    const row = [...document.querySelectorAll('.stack-summary-list li')]
+                        .find(item => item.querySelector('strong')?.textContent === 'First window nested');
+                    const button = row?.querySelector('.stack-open-button');
+                    if (!button || button.disabled) return false;
+                    button.click();
+                    return true;
+                })()
+                """
+            )
+            assert clicked in (True, "true"), f"Nested stack activation button was not available: {clicked}"
+            wait_until(
+                "only the last-active descendant of the selected stack to load",
+                lambda: expected_request_path in server.request_snapshot(),
+            )
+            time.sleep(0.5)
+            activated_requests = server.request_snapshot()
+            assert activated_requests == [expected_request_path], f"Stack activation loaded siblings: {activated_requests}, expected only {expected_request_path}"
 
             for _ in range(3):
                 collect_stats(client)
                 time.sleep(0.75)
             hits = server.request_snapshot()
-            assert not hits, f"multi-window: dormant pages generated HTTP requests: {hits[:20]} (total {len(hits)})"
+            assert hits == [expected_request_path], f"multi-window: stack activation loaded a sibling or unrelated tab: {hits}"
 
             rss_text = "unavailable" if rss_kib is None else f"{rss_kib} KiB"
             print(
                 f"PASS: ordinary Qt multi-window restore: 2 windows, 8 logical, 6 dormant, 2 hosts/views; "
                 f"distinct nested topology; startup-to-stats {restore_seconds:.2f}s; browser-tree RSS {rss_text}; "
-                "no dormant HTTP requests"
+                "only the selected nested-stack descendant loaded; siblings remained dormant"
             )
         finally:
             client.close()

@@ -9,6 +9,7 @@
 #include <LibCore/Directory.h>
 #include <LibCore/StandardPaths.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/ResultRow.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
@@ -87,6 +88,50 @@ static String make_tab_model_json(SessionWindowId window, Vector<SessionTabId> c
     return MUST(MUST(TabModelSnapshot::capture(model, window)).encode());
 }
 
+static TabModelSnapshot make_tab_model_snapshot(SessionWindowId window, Vector<SessionTabId> const& tab_ids, StringView title = "snapshot"sv)
+{
+    return MUST(TabModelSnapshot::decode(make_tab_model_json(window, tab_ids, title)));
+}
+
+static TabModelSnapshot make_release_snapshot(SessionWindowId window, SessionTabId tab_id, URL::URL url, TabLifecycle lifecycle, u64 generation)
+{
+    TabModel model;
+    MUST(model.insert_tab({
+        .id = tab_id,
+        .window_id = window,
+        .title = "release candidate"_string,
+        .url = move(url),
+        .lifecycle = lifecycle,
+        .generation = generation,
+    }));
+    return MUST(TabModelSnapshot::capture(model, window));
+}
+
+static void drop_hibernation_candidate_schema(Database::Database& database)
+{
+    for (auto trigger : { "GuardHibernationCandidateTabDelete"sv, "GuardHibernationCandidateTabUpdate"sv, "GuardHibernationCandidateWindowTabDelete"sv, "GuardHibernationCandidateWindowTabUpdate"sv, "GuardHibernationCandidateWindowInsert"sv, "GuardHibernationCandidateWindowDelete"sv, "GuardHibernationCandidateWindowKind"sv, "GuardHibernationCandidateWindowMetadata"sv, "GuardHibernationCandidateSnapshot"sv })
+        MUST(database.execute_raw(ByteString::formatted("DROP TRIGGER IF EXISTS {};", trigger)));
+    MUST(database.execute_raw("PRAGMA foreign_keys = OFF;"sv));
+    for (auto table : { "HibernationCandidateCspDirectiveValues"sv, "HibernationCandidateCspDirectives"sv, "HibernationCandidateCspPolicies"sv, "HibernationCandidateUpgradeInsecureNavigations"sv, "HibernationCandidatePolicyContainers"sv, "HibernationCandidateNestedHistories"sv, "HibernationCandidateEntries"sv, "HibernationCandidateHistories"sv, "HibernationCandidateUsedSteps"sv, "TabHibernationCandidates"sv })
+        MUST(database.execute_raw(ByteString::formatted("DROP TABLE IF EXISTS {};", table)));
+    MUST(database.execute_raw("PRAGMA foreign_keys = ON;"sv));
+}
+
+static void recreate_empty_v14_candidate_table(Database::Database& database)
+{
+    MUST(database.execute_raw("DROP TABLE TabHibernationCandidates;"sv));
+    MUST(database.execute_raw(R"SQL(CREATE TABLE TabHibernationCandidates ( tab_id INTEGER PRIMARY KEY REFERENCES SessionTabs(id) ON DELETE CASCADE, window_id INTEGER NOT NULL REFERENCES Sessions(id) ON DELETE CASCADE, source_generation INTEGER NOT NULL CHECK (typeof(source_generation) = 'integer' AND source_generation > 0 AND source_generation < 9223372036854775806), target_generation INTEGER NOT NULL CHECK (typeof(target_generation) = 'integer' AND target_generation = source_generation + 1 AND target_generation < 9223372036854775807), operation_nonce INTEGER NOT NULL CHECK (typeof(operation_nonce) = 'integer' AND operation_nonce > 0), source_boot_id TEXT NOT NULL CHECK (typeof(source_boot_id) = 'text' AND length(source_boot_id) > 0 AND length(source_boot_id) <= 128), source_pid INTEGER NOT NULL CHECK (typeof(source_pid) = 'integer' AND source_pid > 0), source_start_time_ticks INTEGER NOT NULL CHECK (typeof(source_start_time_ticks) = 'integer' AND source_start_time_ticks > 0), source_child_id INTEGER NOT NULL CHECK (typeof(source_child_id) = 'integer' AND source_child_id > 0), source_page_id INTEGER NOT NULL CHECK (typeof(source_page_id) = 'integer' AND source_page_id > 0), phase INTEGER NOT NULL CHECK (typeof(phase) = 'integer' AND phase BETWEEN 0 AND 3), storage_payload BLOB NOT NULL CHECK (typeof(storage_payload) = 'blob' AND length(storage_payload) > 0 AND length(storage_payload) <= 16777216), storage_digest TEXT NOT NULL CHECK (typeof(storage_digest) = 'text' AND length(storage_digest) = 64), history_current_used_step_index INTEGER, pending_window_snapshot TEXT, wake_nonce INTEGER, wake_target_generation INTEGER, wake_boot_id TEXT, wake_pid INTEGER, wake_start_time_ticks INTEGER, wake_child_id INTEGER, wake_page_id INTEGER, CHECK ((phase IN (0, 2) AND typeof(pending_window_snapshot) = 'text' AND length(CAST(pending_window_snapshot AS BLOB)) <= 16777216) OR (phase IN (1, 3) AND pending_window_snapshot IS NULL)), CHECK ((phase = 3 AND history_current_used_step_index IS NULL) OR (phase IN (0, 1, 2) AND typeof(history_current_used_step_index) = 'integer' AND history_current_used_step_index >= 0)), CHECK ((phase IN (0, 1) AND wake_nonce IS NULL AND wake_target_generation IS NULL AND wake_boot_id IS NULL AND wake_pid IS NULL AND wake_start_time_ticks IS NULL AND wake_child_id IS NULL AND wake_page_id IS NULL) OR (phase IN (2, 3) AND typeof(wake_nonce) = 'integer' AND wake_nonce > 0 AND typeof(wake_target_generation) = 'integer' AND wake_target_generation = target_generation + 1 AND ((wake_pid IS NULL AND wake_boot_id IS NULL AND wake_start_time_ticks IS NULL AND wake_child_id IS NULL AND wake_page_id IS NULL AND phase = 2) OR (wake_pid IS NOT NULL AND typeof(wake_pid) = 'integer' AND wake_pid > 0 AND typeof(wake_boot_id) = 'text' AND length(wake_boot_id) > 0 AND length(wake_boot_id) <= 128 AND wake_start_time_ticks IS NOT NULL AND typeof(wake_start_time_ticks) = 'integer' AND wake_start_time_ticks > 0 AND wake_child_id IS NOT NULL AND typeof(wake_child_id) = 'integer' AND wake_child_id > 0 AND wake_page_id IS NOT NULL AND typeof(wake_page_id) = 'integer' AND wake_page_id > 0)))) ))SQL"sv));
+    MUST(database.execute_raw("CREATE INDEX TabHibernationCandidatesByWindow ON TabHibernationCandidates(window_id, tab_id);"sv));
+    MUST(database.execute_raw("CREATE UNIQUE INDEX OneActiveHibernationCandidatePerWindow ON TabHibernationCandidates(window_id) WHERE phase IN (0, 2);"sv));
+    MUST(database.execute_raw("UPDATE SchemaVersions SET version = 14 WHERE store = 'Sessions';"sv));
+}
+
+static void create_legacy_pending_release_table(Database::Database& database)
+{
+    MUST(database.execute_raw("CREATE TABLE PendingTabReleases (operation_nonce INTEGER PRIMARY KEY CHECK (operation_nonce > 0), window_id INTEGER NOT NULL, tab_id INTEGER NOT NULL UNIQUE, host_generation INTEGER NOT NULL CHECK (host_generation > 0));"sv));
+    MUST(database.execute_raw("CREATE INDEX PendingTabReleasesByWindow ON PendingTabReleases(window_id, tab_id);"sv));
+}
+
 static ErrorOr<String> make_append_tab_model_snapshot(SessionWindowId window, Vector<SessionTabId> const& existing_ids, Vector<URL::URL> const& existing_urls, Vector<bool> const& existing_pins, Optional<SessionTabId> selected, Optional<SessionTabId> active, ReadonlySpan<SessionTabId> new_ids, Vector<URL::URL> const& new_urls, StackId new_stack_id, TabLifecycle new_lifecycle = TabLifecycle::Dormant, bool new_pinned = false, bool new_keep_awake = false, u64 new_generation = 0)
 {
     if (existing_ids.size() != existing_urls.size() || existing_ids.size() != existing_pins.size() || new_ids.size() != new_urls.size())
@@ -107,9 +152,23 @@ static ErrorOr<String> make_append_tab_model_snapshot(SessionWindowId window, Ve
     return TRY(MUST(TabModelSnapshot::capture(model, window)).encode());
 }
 
+static ErrorOr<TabModelSnapshot> make_append_tab_model_snapshot_typed(SessionWindowId window, Vector<SessionTabId> const& existing_ids, Vector<URL::URL> const& existing_urls, Vector<bool> const& existing_pins, Optional<SessionTabId> selected, Optional<SessionTabId> active, ReadonlySpan<SessionTabId> new_ids, Vector<URL::URL> const& new_urls, StackId new_stack_id, TabLifecycle new_lifecycle = TabLifecycle::Dormant)
+{
+    auto serialized = TRY(make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, selected, active, new_ids, new_urls, new_stack_id, new_lifecycle));
+    return TabModelSnapshot::decode(serialized.bytes_as_string_view());
+}
+
 // Takes the schema back to SESSIONS_SCHEMA_DOCUMENT_POLICY_VERSION, so every migration after it runs again.
 static void rewind_sessions_schema_to_version_4(Database::Database& database)
 {
+    drop_hibernation_candidate_schema(database);
+    MUST(database.execute_raw("DROP TRIGGER IF EXISTS GuardPendingReleaseTabDelete;"sv));
+    MUST(database.execute_raw("DROP TRIGGER IF EXISTS GuardPendingReleaseTabUpdate;"sv));
+    MUST(database.execute_raw("DROP TRIGGER IF EXISTS GuardPendingReleaseWindowDelete;"sv));
+    MUST(database.execute_raw("DROP TRIGGER IF EXISTS GuardPendingReleaseWindowKind;"sv));
+    MUST(database.execute_raw("DROP TRIGGER IF EXISTS GuardPendingReleaseSnapshot;"sv));
+    MUST(database.execute_raw("DROP TRIGGER IF EXISTS GuardPendingReleaseTabInsert;"sv));
+    MUST(database.execute_raw("DROP TABLE IF EXISTS PendingTabReleases;"sv));
     MUST(database.execute_raw("DROP TABLE SessionUpgradeInsecureNavigations;"sv));
     MUST(database.execute_raw("ALTER TABLE SessionPolicyContainers DROP COLUMN insecure_requests_policy;"sv));
     MUST(database.execute_raw("ALTER TABLE Sessions DROP COLUMN maximized;"sv));
@@ -139,22 +198,155 @@ TEST_CASE(fresh_database_migrates_to_the_latest_schema)
     auto database = TRY_OR_FAIL(Database::Database::create_memory_backed({ .foreign_keys = Database::Database::ForeignKeys::Yes }));
     EXPECT_EQ(TRY_OR_FAIL(WebView::SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
 
-    for (auto table : { "Sessions"sv, "SessionTabs"sv, "SessionUsedSteps"sv, "SessionHistories"sv, "SessionNestedHistories"sv, "SessionEntries"sv, "SessionUpgradeInsecureNavigations"sv })
+    for (auto table : { "Sessions"sv, "SessionTabs"sv, "SessionUsedSteps"sv, "SessionHistories"sv, "SessionNestedHistories"sv, "SessionEntries"sv, "SessionUpgradeInsecureNavigations"sv, "TabHibernationCandidates"sv, "HibernationCandidateUsedSteps"sv, "HibernationCandidateHistories"sv, "HibernationCandidateNestedHistories"sv, "HibernationCandidateEntries"sv })
         EXPECT(TRY_OR_FAIL(database->table_exists(table)));
-
-    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 10u });
+    EXPECT(!TRY_OR_FAIL(database->table_exists("PendingTabReleases"sv)));
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
 }
 
-TEST_CASE(version_9_database_migrates_the_tab_model_snapshot_column)
+TEST_CASE(version_9_database_migrates_to_the_latest_schema)
 {
     auto database = create_session_database();
+    drop_hibernation_candidate_schema(*database);
     TRY_OR_FAIL(database->execute_raw("ALTER TABLE Sessions DROP COLUMN tab_model_snapshot;"sv));
     TRY_OR_FAIL(database->execute_raw("UPDATE SchemaVersions SET version = 9 WHERE store = 'Sessions';"sv));
     EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
-    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 10u });
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
+    EXPECT(TRY_OR_FAIL(database->table_exists("TabHibernationCandidates"sv)));
+    EXPECT(!TRY_OR_FAIL(database->table_exists("PendingTabReleases"sv)));
 
     TRY_OR_FAIL(database->execute_raw("INSERT INTO Sessions (id, kind, closed_time, active_tab_index) VALUES (1, 0, 0, 0);"sv));
     EXPECT_EQ(select_i64(*database, "SELECT tab_model_snapshot IS NULL FROM Sessions WHERE id = 1;"_string), 1);
+}
+
+TEST_CASE(version_11_database_migrates_to_candidate_schema)
+{
+    auto database = create_session_database();
+    drop_hibernation_candidate_schema(*database);
+    create_legacy_pending_release_table(*database);
+    MUST(database->execute_raw("UPDATE SchemaVersions SET version = 11 WHERE store = 'Sessions';"sv));
+
+    EXPECT_EQ(MUST(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
+    EXPECT_EQ(MUST(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
+    EXPECT(TRY_OR_FAIL(database->table_exists("TabHibernationCandidates"sv)));
+    EXPECT(!TRY_OR_FAIL(database->table_exists("PendingTabReleases"sv)));
+}
+
+TEST_CASE(version_11_pending_release_blocks_migration_before_schema_changes)
+{
+    auto database = create_session_database();
+    drop_hibernation_candidate_schema(*database);
+    create_legacy_pending_release_table(*database);
+    MUST(database->execute_raw("UPDATE SchemaVersions SET version = 11 WHERE store = 'Sessions';"sv));
+
+    constexpr SessionWindowId window = 801;
+    constexpr SessionTabId tab = 901;
+    constexpr i64 generation = 17;
+    auto snapshot = MUST(make_release_snapshot(window, tab, parse_url("https://migrated-pending.example/"sv), TabLifecycle::Hibernating, generation).encode());
+    MUST(database->execute_raw(ByteString::formatted("INSERT INTO Sessions (id, kind, closed_time, active_tab_index, tab_model_snapshot) VALUES (801, 0, 0, 0, '{}');", snapshot)));
+    MUST(database->execute_raw("INSERT INTO SessionTabs (id, session_id, tab_ordinal, active_url, current_used_step_index, pinned) VALUES (901, 801, 0, 'https://migrated-pending.example/', 0, 0);"sv));
+    MUST(database->execute_raw("INSERT INTO PendingTabReleases (operation_nonce, window_id, tab_id, host_generation) VALUES (2049, 801, 901, 17);"sv));
+
+    EXPECT(SessionStore::migrate_schema(*database).is_error());
+    EXPECT_EQ(MUST(database->schema_version("Sessions"sv)), Optional<u32> { 11u });
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'TabHibernationCandidates';"_string), 0);
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM PendingTabReleases WHERE operation_nonce = 2049 AND window_id = 801 AND tab_id = 901 AND host_generation = 17;"_string), 1);
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM SessionTabs WHERE id = 901 AND session_id = 801;"_string), 1);
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE id = 801 AND kind = 0;"_string), 1);
+
+    EXPECT(SessionStore::create(*database).is_error());
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM PendingTabReleases WHERE operation_nonce = 2049 AND window_id = 801 AND tab_id = 901 AND host_generation = 17;"_string), 1);
+}
+
+TEST_CASE(malformed_legacy_pending_release_schema_blocks_migration)
+{
+    auto database = create_session_database();
+    drop_hibernation_candidate_schema(*database);
+    MUST(database->execute_raw("UPDATE SchemaVersions SET version = 10 WHERE store = 'Sessions';"sv));
+    MUST(database->execute_raw("CREATE VIEW PendingTabReleases AS SELECT 1 AS operation_nonce;"sv));
+
+    EXPECT(SessionStore::migrate_schema(*database).is_error());
+    EXPECT_EQ(MUST(database->schema_version("Sessions"sv)), Optional<u32> { 10u });
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'view' AND name = 'PendingTabReleases';"_string), 1);
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'TabHibernationCandidates';"_string), 0);
+}
+
+TEST_CASE(current_sessions_schema_rejects_malformed_candidate_objects)
+{
+    auto database = create_session_database();
+    MUST(database->execute_raw("DROP INDEX OneActiveHibernationCandidatePerWindow;"sv));
+    MUST(database->execute_raw("CREATE UNIQUE INDEX OneActiveHibernationCandidatePerWindow ON TabHibernationCandidates(window_id);"sv));
+
+    EXPECT(SessionStore::migrate_schema(*database).is_error());
+    EXPECT_EQ(MUST(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'OneActiveHibernationCandidatePerWindow' AND sql NOT LIKE '%WHERE phase IN (0, 2)%';"_string), 1);
+}
+
+TEST_CASE(current_sessions_schema_rejects_malformed_candidate_guard_trigger)
+{
+    auto database = create_session_database();
+    MUST(database->execute_raw("DROP TRIGGER GuardHibernationCandidateTabDelete;"sv));
+    MUST(database->execute_raw("CREATE TRIGGER GuardHibernationCandidateTabDelete BEFORE DELETE ON SessionTabs BEGIN SELECT 1; END;"sv));
+
+    EXPECT(SessionStore::migrate_schema(*database).is_error());
+    EXPECT_EQ(MUST(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'GuardHibernationCandidateTabDelete' AND sql LIKE '%SELECT 1%';"_string), 1);
+}
+
+TEST_CASE(current_sessions_schema_rejects_a_missing_candidate_membership_guard)
+{
+    auto database = create_session_database();
+    MUST(database->execute_raw("DROP TRIGGER GuardHibernationCandidateWindowTabUpdate;"sv));
+
+    EXPECT(SessionStore::migrate_schema(*database).is_error());
+    EXPECT_EQ(MUST(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM TabHibernationCandidates;"_string), 0);
+}
+
+TEST_CASE(empty_exact_v14_candidate_schema_migrates_to_verified_v15)
+{
+    auto database = create_session_database();
+    recreate_empty_v14_candidate_table(*database);
+
+    EXPECT_EQ(MUST(database->schema_version("Sessions"sv)), Optional<u32> { 14u });
+    EXPECT_EQ(MUST(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
+    EXPECT_EQ(MUST(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM TabHibernationCandidates;"_string), 0);
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM HibernationCandidateEntries;"_string), 0);
+}
+
+TEST_CASE(populated_exact_v14_candidate_schema_refuses_lossy_identity_migration)
+{
+    auto database = create_session_database();
+    SessionWindowId window = 0;
+    SessionTabId tab = 0;
+    {
+        auto store = MUST(SessionStore::create(*database));
+        window = MUST(store->window_opened());
+        tab = open_tab(*store, window, "https://v14-candidate.example/"sv);
+    }
+    recreate_empty_v14_candidate_table(*database);
+    MUST(database->execute_raw(ByteString::formatted("INSERT INTO TabHibernationCandidates (tab_id, window_id, source_generation, target_generation, operation_nonce, source_boot_id, source_pid, source_start_time_ticks, source_child_id, source_page_id, phase, storage_payload, storage_digest, history_current_used_step_index, pending_window_snapshot) VALUES ({}, {}, 3, 4, 9, 'legacy-boot-id', 4242, 100, 7, 99, 1, x'01', '{}', 0, NULL);", tab, window, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_string)));
+
+    EXPECT(SessionStore::migrate_schema(*database).is_error());
+    EXPECT_EQ(MUST(database->schema_version("Sessions"sv)), Optional<u32> { 14u });
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM TabHibernationCandidates WHERE tab_id = {} AND window_id = {} AND operation_nonce = 9 AND source_boot_id = 'legacy-boot-id';", tab, window))), 1);
+}
+
+TEST_CASE(version_4_database_migrates_to_candidate_schema)
+{
+    auto database = create_session_database();
+    TRY_OR_FAIL(database->execute_raw("INSERT INTO Sessions (id, kind, closed_time, active_tab_index) VALUES (1, 0, 0, 0);"sv));
+    TRY_OR_FAIL(database->execute_raw("INSERT INTO SessionTabs (id, session_id, tab_ordinal, active_url, current_used_step_index) VALUES (2, 1, 0, 'https://a.example/', 0);"sv));
+    rewind_sessions_schema_to_version_4(*database);
+
+    EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
+    EXPECT(TRY_OR_FAIL(database->table_exists("SessionUpgradeInsecureNavigations"sv)));
+    EXPECT(TRY_OR_FAIL(database->table_exists("TabHibernationCandidates"sv)));
+    EXPECT_EQ(select_i64(*database, "SELECT pinned FROM SessionTabs WHERE id = 2;"_string), 0);
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE id = 1 AND width IS NULL;"_string), 1);
+    EXPECT_EQ(select_i64(*database, "SELECT maximized FROM Sessions WHERE id = 1;"_string), 0);
 }
 
 TEST_CASE(deleting_a_session_cascades_through_its_tabs)
@@ -201,7 +393,7 @@ TEST_CASE(version_4_database_migrates_to_the_latest_schema)
     rewind_sessions_schema_to_version_4(*database);
 
     EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
-    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 10u });
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
     EXPECT(TRY_OR_FAIL(database->table_exists("SessionUpgradeInsecureNavigations"sv)));
     EXPECT_EQ(select_i64(*database, "SELECT pinned FROM SessionTabs WHERE id = 2;"_string), 0);
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE id = 1 AND width IS NULL;"_string), 1);
@@ -285,6 +477,406 @@ TEST_CASE(bulk_tab_append_persists_three_thousand_leaves_and_reopens_topology)
     auto reopened_model = MUST(MUST(TabModelSnapshot::decode(reopened_snapshot->bytes_as_string_view())).restore());
     EXPECT_EQ(reopened_model.tab_count(), 3000uz);
     EXPECT_EQ(reopened_model.descendant_count({ 500 }), 3000uz);
+}
+
+TEST_CASE(typed_bulk_tab_append_shares_validation_reentry_and_transaction_guards)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto first = open_tab(*store, window, "https://typed-first.example/"sv);
+    auto second = open_tab(*store, window, "https://typed-second.example/"sv);
+    MUST(store->tab_pinned_changed(first, true));
+    store->active_tab_changed(first);
+    Vector<SessionTabId> existing_ids { first, second };
+    Vector<URL::URL> existing_urls { parse_url("https://typed-first.example/"sv), parse_url("https://typed-second.example/"sv) };
+    Vector<bool> existing_pins { true, false };
+    Optional<SessionTabId> selected { second };
+    Optional<SessionTabId> active { first };
+    TabModel existing_model;
+    Vector<TabModelRecord> existing_records {
+        { .id = first, .window_id = window, .title = MUST(String::formatted("Existing {}", first)), .url = existing_urls[0], .pinned = true },
+        { .id = second, .window_id = window, .title = MUST(String::formatted("Existing {}", second)), .url = existing_urls[1] },
+    };
+    MUST(existing_model.insert_tabs(move(existing_records)));
+    MUST(existing_model.restore_window_state(window, selected, active));
+    auto initial_model_snapshot = MUST(TabModelSnapshot::capture(existing_model, window));
+    MUST(store->save_tab_model_snapshot(window, initial_model_snapshot));
+    auto baseline = MUST(store->load_tab_model_snapshot(window));
+    ASSERT(baseline.has_value());
+
+    Vector<URL::URL> new_urls { parse_url("https://typed-new-a.example/"sv), parse_url("https://typed-new-b.example/"sv) };
+    auto make_valid = [&](ReadonlySpan<SessionTabId> new_ids) {
+        return make_append_tab_model_snapshot_typed(window, existing_ids, existing_urls, existing_pins, selected, active, new_ids, new_urls, StackId { 760 });
+    };
+
+    MUST(database->execute_raw("CREATE TRIGGER FailTypedMidBatch BEFORE INSERT ON SessionTabs WHEN NEW.tab_ordinal = 3 BEGIN SELECT RAISE(ABORT, 'typed append failure'); END;"sv));
+    auto failed_transaction = store->append_tabs_with_typed_model_snapshot(window, new_urls, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&>) -> ErrorOr<TabModelSnapshot> { return make_valid(new_ids); });
+    EXPECT(failed_transaction.is_error());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 2);
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)).value(), baseline.value());
+    MUST(database->execute_raw("DROP TRIGGER FailTypedMidBatch;"sv));
+
+    auto rejected_shape = store->append_tabs_with_typed_model_snapshot(window, new_urls, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&>) -> ErrorOr<TabModelSnapshot> {
+        auto snapshot = TRY(make_valid(new_ids));
+        snapshot.tabs[2].record.lifecycle = TabLifecycle::Live;
+        return snapshot;
+    });
+    EXPECT(rejected_shape.is_error());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 2);
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)).value(), baseline.value());
+
+    auto rejected_membership = store->append_tabs_with_typed_model_snapshot(window, new_urls, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&>) -> ErrorOr<TabModelSnapshot> {
+        auto snapshot = TRY(make_valid(new_ids));
+        constexpr SessionTabId missing_tab_id = 999999;
+        snapshot.tabs[2].record.id = missing_tab_id;
+        snapshot.stacks[0].children[0] = ModelItemId::tab(missing_tab_id);
+        return snapshot;
+    });
+    EXPECT(rejected_membership.is_error());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 2);
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)).value(), baseline.value());
+
+    auto rejected_order = store->append_tabs_with_typed_model_snapshot(window, new_urls, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&>) -> ErrorOr<TabModelSnapshot> {
+        auto snapshot = TRY(make_valid(new_ids));
+        snapshot.stacks[0].children[0] = ModelItemId::tab(new_ids[1]);
+        snapshot.stacks[0].children[1] = ModelItemId::tab(new_ids[0]);
+        return snapshot;
+    });
+    EXPECT(rejected_order.is_error());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 2);
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)).value(), baseline.value());
+
+    bool received_exact_previous_snapshot = false;
+    bool reentrant_snapshot_write_was_rejected = false;
+    bool borrowed_snapshot_stayed_unchanged = false;
+    auto reentrant = store->append_tabs_with_typed_model_snapshot(window, new_urls, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&> previous_snapshot) -> ErrorOr<TabModelSnapshot> {
+        if (!previous_snapshot.has_value())
+            return Error::from_string_literal("Expected the validated previous tab model snapshot");
+        auto const& borrowed_snapshot = previous_snapshot.value();
+        auto before = TRY(borrowed_snapshot.encode());
+        received_exact_previous_snapshot = borrowed_snapshot.window_id == window && before == baseline.value();
+
+        auto changed_snapshot = borrowed_snapshot;
+        changed_snapshot.selected_tab = first;
+        reentrant_snapshot_write_was_rejected = store->save_tab_model_snapshot(window, changed_snapshot).is_error();
+        borrowed_snapshot_stayed_unchanged = TRY(borrowed_snapshot.encode()) == before;
+        store->active_tab_changed(first);
+        return make_valid(new_ids);
+    });
+    EXPECT(reentrant.is_error());
+    EXPECT(received_exact_previous_snapshot);
+    EXPECT(reentrant_snapshot_write_was_rejected);
+    EXPECT(borrowed_snapshot_stayed_unchanged);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 2);
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)).value(), baseline.value());
+
+    auto committed = MUST(store->append_tabs_with_typed_model_snapshot(window, new_urls, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&>) -> ErrorOr<TabModelSnapshot> { return make_valid(new_ids); }));
+    EXPECT_EQ(committed.size(), 2uz);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 4);
+    auto saved = MUST(store->load_tab_model_snapshot(window));
+    ASSERT(saved.has_value());
+    auto restored = MUST(MUST(TabModelSnapshot::decode(saved->bytes_as_string_view())).restore());
+    EXPECT_EQ(restored.children(window).last(), ModelItemId::stack(StackId { 760 }));
+    auto imported_children = restored.children(window, StackId { 760 });
+    ASSERT(imported_children.size() == 2uz);
+    EXPECT_EQ(imported_children[0], ModelItemId::tab(committed[0]));
+    EXPECT_EQ(imported_children[1], ModelItemId::tab(committed[1]));
+    EXPECT_EQ(restored.selected_tab(window), selected);
+    EXPECT_EQ(restored.active_tab(window), active);
+    EXPECT(restored.tab(first)->pinned);
+}
+
+TEST_CASE(typed_append_reuses_only_the_exact_persisted_snapshot)
+{
+    auto database = create_session_database();
+    SessionWindowId window { 0 };
+    String fourth_serialized;
+    {
+        auto store = MUST(SessionStore::create(*database));
+        window = MUST(store->window_opened());
+        auto first = open_tab(*store, window, "https://append-cache.example/first"sv);
+        store->active_tab_changed(first);
+
+        Vector<SessionTabId> existing_ids { first };
+        Vector<URL::URL> existing_urls { parse_url("https://append-cache.example/first"sv) };
+        Vector<bool> existing_pins { false };
+        auto selected = Optional<SessionTabId> { first };
+        auto active = Optional<SessionTabId> { first };
+        auto empty_snapshot = MUST(make_append_tab_model_snapshot_typed(window, existing_ids, existing_urls, existing_pins, selected, active, {}, {}, StackId { 790 }));
+        MUST(store->save_tab_model_snapshot(window, empty_snapshot));
+        auto initial_serialized = MUST(store->load_tab_model_snapshot(window)).value();
+
+        Vector<URL::URL> first_batch { parse_url("https://append-cache.example/a"sv) };
+        auto first_ids = MUST(store->append_tabs_with_typed_model_snapshot(window, first_batch, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&> previous) -> ErrorOr<TabModelSnapshot> {
+            if (!previous.has_value() || TRY(previous->encode()) != initial_serialized)
+                return Error::from_string_literal("First append did not receive its exact stored preimage");
+            return make_append_tab_model_snapshot_typed(window, existing_ids, existing_urls, existing_pins, selected, active, new_ids, first_batch, StackId { 791 });
+        }));
+        ASSERT(first_ids.size() == 1uz);
+        auto first_serialized = MUST(store->load_tab_model_snapshot(window)).value();
+
+        existing_ids.append(first_ids[0]);
+        existing_urls.append(first_batch[0]);
+        existing_pins.append(false);
+        Vector<URL::URL> second_batch { parse_url("https://append-cache.example/b"sv) };
+        bool failed_builder_received_exact_preimage = false;
+        auto failed_builder = store->append_tabs_with_typed_model_snapshot(window, second_batch, [&](ReadonlySpan<SessionTabId>, Optional<TabModelSnapshot const&> previous) -> ErrorOr<TabModelSnapshot> {
+            failed_builder_received_exact_preimage = previous.has_value() && TRY(previous->encode()) == first_serialized;
+            return Error::from_string_literal("Intentional builder failure");
+        });
+        EXPECT(failed_builder.is_error());
+        EXPECT(failed_builder_received_exact_preimage);
+
+        MUST(database->execute_raw("CREATE TRIGGER FailAppendCacheRetry BEFORE INSERT ON SessionTabs WHEN NEW.tab_ordinal = 2 BEGIN SELECT RAISE(ABORT, 'append cache retry failure'); END;"sv));
+        bool failed_transaction_received_exact_preimage = false;
+        auto failed_transaction = store->append_tabs_with_typed_model_snapshot(window, second_batch, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&> previous) -> ErrorOr<TabModelSnapshot> {
+            failed_transaction_received_exact_preimage = previous.has_value() && TRY(previous->encode()) == first_serialized;
+            return make_append_tab_model_snapshot_typed(window, existing_ids, existing_urls, existing_pins, selected, active, new_ids, second_batch, StackId { 792 });
+        });
+        EXPECT(failed_transaction.is_error());
+        EXPECT(failed_transaction_received_exact_preimage);
+        EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)).value(), first_serialized);
+        MUST(database->execute_raw("DROP TRIGGER FailAppendCacheRetry;"sv));
+
+        bool retry_received_exact_preimage = false;
+        auto second_ids = MUST(store->append_tabs_with_typed_model_snapshot(window, second_batch, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&> previous) -> ErrorOr<TabModelSnapshot> {
+            retry_received_exact_preimage = previous.has_value() && TRY(previous->encode()) == first_serialized;
+            return make_append_tab_model_snapshot_typed(window, existing_ids, existing_urls, existing_pins, selected, active, new_ids, second_batch, StackId { 792 });
+        }));
+        ASSERT(second_ids.size() == 1uz);
+        EXPECT(retry_received_exact_preimage);
+
+        existing_ids.append(second_ids[0]);
+        existing_urls.append(second_batch[0]);
+        existing_pins.append(false);
+        auto second_serialized = MUST(store->load_tab_model_snapshot(window)).value();
+        auto changed_topology = MUST(TabModelSnapshot::decode(second_serialized.bytes_as_string_view()));
+        changed_topology.selected_tab = Optional<SessionTabId> { first_ids[0] };
+        MUST(store->save_tab_model_snapshot(window, changed_topology));
+        auto changed_serialized = MUST(store->load_tab_model_snapshot(window)).value();
+        Vector<URL::URL> third_batch { parse_url("https://append-cache.example/c"sv) };
+        bool changed_bytes_were_decoded = false;
+        auto third_ids = MUST(store->append_tabs_with_typed_model_snapshot(window, third_batch, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&> previous) -> ErrorOr<TabModelSnapshot> {
+            changed_bytes_were_decoded = previous.has_value() && TRY(previous->encode()) == changed_serialized && previous->selected_tab == Optional<SessionTabId> { first_ids[0] };
+            return make_append_tab_model_snapshot_typed(window, existing_ids, existing_urls, existing_pins, Optional<SessionTabId> { first_ids[0] }, active, new_ids, third_batch, StackId { 793 });
+        }));
+        ASSERT(third_ids.size() == 1uz);
+        EXPECT(changed_bytes_were_decoded);
+        auto third_serialized = MUST(store->load_tab_model_snapshot(window)).value();
+
+        auto other_window = MUST(store->window_opened());
+        auto other_first = open_tab(*store, other_window, "https://append-cache.example/other"sv);
+        store->active_tab_changed(other_first);
+        Vector<SessionTabId> other_ids { other_first };
+        Vector<URL::URL> other_urls { parse_url("https://append-cache.example/other"sv) };
+        Vector<bool> other_pins { false };
+        auto other_selected = Optional<SessionTabId> { other_first };
+        auto other_baseline = MUST(make_append_tab_model_snapshot_typed(other_window, other_ids, other_urls, other_pins, other_selected, other_selected, {}, {}, StackId { 794 }));
+        MUST(store->save_tab_model_snapshot(other_window, other_baseline));
+        auto other_serialized = MUST(store->load_tab_model_snapshot(other_window)).value();
+        Vector<URL::URL> other_batch { parse_url("https://append-cache.example/other-new"sv) };
+        bool distinct_window_preimage = false;
+        auto other_inserted = MUST(store->append_tabs_with_typed_model_snapshot(other_window, other_batch, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&> previous) -> ErrorOr<TabModelSnapshot> {
+            distinct_window_preimage = previous.has_value() && previous->window_id == other_window && TRY(previous->encode()) == other_serialized;
+            return make_append_tab_model_snapshot_typed(other_window, other_ids, other_urls, other_pins, other_selected, other_selected, new_ids, other_batch, StackId { 795 });
+        }));
+        ASSERT(other_inserted.size() == 1uz);
+        EXPECT(distinct_window_preimage);
+
+        Vector<URL::URL> fourth_batch { parse_url("https://append-cache.example/d"sv) };
+        bool switched_back_to_exact_window_preimage = false;
+        auto fourth_ids = MUST(store->append_tabs_with_typed_model_snapshot(window, fourth_batch, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&> previous) -> ErrorOr<TabModelSnapshot> {
+            switched_back_to_exact_window_preimage = previous.has_value() && previous->window_id == window && TRY(previous->encode()) == third_serialized;
+            existing_ids.append(third_ids[0]);
+            existing_urls.append(third_batch[0]);
+            existing_pins.append(false);
+            return make_append_tab_model_snapshot_typed(window, existing_ids, existing_urls, existing_pins, Optional<SessionTabId> { first_ids[0] }, active, new_ids, fourth_batch, StackId { 796 });
+        }));
+        ASSERT(fourth_ids.size() == 1uz);
+        EXPECT(switched_back_to_exact_window_preimage);
+
+        auto serialized_after_fourth = MUST(store->load_tab_model_snapshot(window)).value();
+        MUST(database->execute_raw(ByteString::formatted("UPDATE Sessions SET tab_model_snapshot = 'not-json' WHERE id = {};"sv, window)));
+        bool malformed_snapshot_reached_builder = false;
+        Vector<URL::URL> fifth_batch { parse_url("https://append-cache.example/e"sv) };
+        auto malformed_preimage = store->append_tabs_with_typed_model_snapshot(window, fifth_batch, [&](ReadonlySpan<SessionTabId>, Optional<TabModelSnapshot const&>) -> ErrorOr<TabModelSnapshot> {
+            malformed_snapshot_reached_builder = true;
+            return Error::from_string_literal("Builder must not run for malformed stored bytes");
+        });
+        EXPECT(malformed_preimage.is_error());
+        EXPECT(!malformed_snapshot_reached_builder);
+
+        auto valid_fourth = MUST(TabModelSnapshot::decode(serialized_after_fourth.bytes_as_string_view()));
+        MUST(store->save_tab_model_snapshot(window, valid_fourth));
+        fourth_serialized = MUST(store->load_tab_model_snapshot(window)).value();
+    }
+
+    auto reopened_store = MUST(SessionStore::create(*database, SessionLaunchPolicy::Everything));
+    EXPECT_EQ(MUST(reopened_store->load_tab_model_snapshot(window)).value(), fourth_serialized);
+    auto launch_plan = reopened_store->take_launch_plan();
+    RestoredSessionWindow const* restored_window = nullptr;
+    for (auto const& candidate : launch_plan) {
+        if (candidate.window_id == window) {
+            restored_window = &candidate;
+            break;
+        }
+    }
+    ASSERT(restored_window);
+    Vector<SessionTabId> reopened_existing_ids;
+    Vector<URL::URL> reopened_existing_urls;
+    Vector<bool> reopened_existing_pins;
+    for (auto const& tab : restored_window->tabs) {
+        reopened_existing_ids.append(tab.tab_id);
+        reopened_existing_urls.append(tab.url);
+        reopened_existing_pins.append(tab.pinned);
+    }
+    auto reopened_previous = MUST(TabModelSnapshot::decode(fourth_serialized.bytes_as_string_view()));
+    Vector<URL::URL> reopened_batch { parse_url("https://append-cache.example/reopened"sv) };
+    bool reopened_builder_received_exact_preimage = false;
+    auto reopened_inserted = MUST(reopened_store->append_tabs_with_typed_model_snapshot(window, reopened_batch, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&> previous) -> ErrorOr<TabModelSnapshot> {
+        reopened_builder_received_exact_preimage = previous.has_value() && TRY(previous->encode()) == fourth_serialized;
+        return make_append_tab_model_snapshot_typed(window, reopened_existing_ids, reopened_existing_urls, reopened_existing_pins,
+            reopened_previous.selected_tab, reopened_previous.active_tab, new_ids, reopened_batch, StackId { 797 });
+    }));
+    ASSERT(reopened_inserted.size() == 1uz);
+    EXPECT(reopened_builder_received_exact_preimage);
+    auto reopened_after_append = MUST(reopened_store->load_tab_model_snapshot(window));
+    ASSERT(reopened_after_append.has_value());
+    EXPECT_EQ(MUST(TabModelSnapshot::decode(reopened_after_append->bytes_as_string_view())).tabs.size(), reopened_existing_ids.size() + 1uz);
+}
+
+TEST_CASE(typed_tab_append_builder_receives_an_explicitly_missing_preimage)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto existing_url = parse_url("https://typed-no-preimage.example/existing"sv);
+    auto existing_id = open_tab(*store, window, existing_url.serialize());
+    store->active_tab_changed(existing_id);
+    Vector<SessionTabId> existing_ids { existing_id };
+    Vector<URL::URL> existing_urls { existing_url };
+    Vector<bool> existing_pins { false };
+    auto new_url = parse_url("https://typed-no-preimage.example/new"sv);
+    Vector<URL::URL> new_urls { new_url };
+    bool observed_missing_preimage = false;
+
+    auto inserted = MUST(store->append_tabs_with_typed_model_snapshot(window, new_urls, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&> previous_snapshot) -> ErrorOr<TabModelSnapshot> {
+        observed_missing_preimage = !previous_snapshot.has_value();
+        if (!observed_missing_preimage)
+            return Error::from_string_literal("Expected no previous tab model snapshot");
+        return make_append_tab_model_snapshot_typed(window, existing_ids, existing_urls, existing_pins, existing_id, existing_id, new_ids, new_urls, StackId { 761 });
+    }));
+    EXPECT(observed_missing_preimage);
+    ASSERT(inserted.size() == 1uz);
+    auto serialized = MUST(store->load_tab_model_snapshot(window));
+    ASSERT(serialized.has_value());
+    auto restored = MUST(MUST(TabModelSnapshot::decode(serialized->bytes_as_string_view())).restore());
+    EXPECT_EQ(restored.children(window).last(), ModelItemId::stack(StackId { 761 }));
+}
+
+TEST_CASE(tab_append_validates_persisted_prefix_and_skips_redundant_placement_updates)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto first = open_tab(*store, window, "https://append-prefix-first.example/"sv);
+    auto second = open_tab(*store, window, "https://append-prefix-second.example/"sv);
+    MUST(store->tab_pinned_changed(first, true));
+    store->active_tab_changed(first);
+    Vector<SessionTabId> existing_ids { first, second };
+    Vector<URL::URL> existing_urls { parse_url("https://append-prefix-first.example/"sv), parse_url("https://append-prefix-second.example/"sv) };
+    Vector<bool> existing_pins { true, false };
+    auto baseline = MUST(make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, second, first, {}, {}, StackId { 782 }));
+    MUST(store->save_tab_model_snapshot(window, baseline));
+    auto new_url = parse_url("https://append-prefix-new.example/"sv);
+    Vector<URL::URL> new_urls { new_url };
+    auto append = [&] {
+        return store->append_tabs_with_typed_model_snapshot(window, new_urls, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&>) -> ErrorOr<TabModelSnapshot> {
+            return make_append_tab_model_snapshot_typed(window, existing_ids, existing_urls, existing_pins, second, first, new_ids, new_urls, StackId { 782 });
+        });
+    };
+    auto execute_formatted_sql = [&](String sql) { MUST(database->execute_raw(sql.bytes_as_string_view())); };
+    auto expect_stale_preimage_rejected = [&](i64 expected_row_count) {
+        EXPECT(append().is_error());
+        EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};"sv, window))), expected_row_count);
+        EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)).value(), baseline);
+    };
+
+    // An out-of-band pin mutation is not masked by the saved snapshot or in-memory model.
+    execute_formatted_sql(MUST(String::formatted("UPDATE SessionTabs SET pinned = 0 WHERE id = {};"sv, first)));
+    expect_stale_preimage_rejected(2);
+    execute_formatted_sql(MUST(String::formatted("UPDATE SessionTabs SET pinned = 1 WHERE id = {};"sv, first)));
+
+    // A unique but gapped ordinal is still a stale persisted prefix.
+    execute_formatted_sql(MUST(String::formatted("UPDATE SessionTabs SET tab_ordinal = 4 WHERE id = {};"sv, second)));
+    expect_stale_preimage_rejected(2);
+    execute_formatted_sql(MUST(String::formatted("UPDATE SessionTabs SET tab_ordinal = 1 WHERE id = {};"sv, second)));
+
+    // Missing and extra rows both fail closed before publication.
+    execute_formatted_sql(MUST(String::formatted("DELETE FROM SessionTabs WHERE id = {};"sv, second)));
+    expect_stale_preimage_rejected(1);
+    auto restore_second_sql = MUST(String::formatted("INSERT INTO SessionTabs (id, session_id, tab_ordinal, active_url, current_used_step_index, pinned) VALUES ({}, {}, 1, 'https://append-prefix-second.example/', 0, 0);"sv, second, window));
+    MUST(database->execute_raw(restore_second_sql.bytes_as_string_view()));
+    auto extra_row_sql = MUST(String::formatted("INSERT INTO SessionTabs (id, session_id, tab_ordinal, active_url, current_used_step_index, pinned) VALUES (1000000, {}, 2, 'https://append-prefix-extra.example/', 0, 0);"sv, window));
+    MUST(database->execute_raw(extra_row_sql.bytes_as_string_view()));
+    expect_stale_preimage_rejected(3);
+    MUST(database->execute_raw("DELETE FROM SessionTabs WHERE id = 1000000;"sv));
+
+    MUST(database->execute_raw("CREATE TABLE AppendPlacementUpdateCounter (count INTEGER NOT NULL); INSERT INTO AppendPlacementUpdateCounter VALUES (0);"sv));
+    MUST(database->execute_raw("CREATE TRIGGER CountAppendPlacementUpdates AFTER UPDATE OF session_id, tab_ordinal, pinned ON SessionTabs BEGIN UPDATE AppendPlacementUpdateCounter SET count = count + 1; END;"sv));
+    auto inserted = MUST(append());
+    ASSERT(inserted.size() == 1uz);
+    EXPECT_EQ(select_i64(*database, "SELECT count FROM AppendPlacementUpdateCounter;"_string), 0);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT tab_ordinal FROM SessionTabs WHERE id = {};"sv, first))), 0);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT tab_ordinal FROM SessionTabs WHERE id = {};"sv, second))), 1);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT tab_ordinal FROM SessionTabs WHERE id = {};"sv, inserted[0]))), 2);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT pinned FROM SessionTabs WHERE id = {};"sv, first))), 1);
+
+    // The optimized append path does not change ordinary dirty-order persistence.
+    store->tab_order_changed({ .window_id = window, .ordered_tabs = { inserted[0], second, first } });
+    store->flush_dirty_state();
+    EXPECT_EQ(select_i64(*database, "SELECT count FROM AppendPlacementUpdateCounter;"_string), 3);
+}
+
+TEST_CASE(tab_append_refuses_a_window_with_an_unresolved_tab_close)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto first = open_tab(*store, window, "https://append-pending-close-first.example/"sv);
+    auto closing = open_tab(*store, window, "https://append-pending-close-second.example/"sv);
+    store->active_tab_changed(first);
+    auto baseline = MUST(make_append_tab_model_snapshot(window,
+        { first, closing },
+        { parse_url("https://append-pending-close-first.example/"sv), parse_url("https://append-pending-close-second.example/"sv) },
+        { false, false }, first, first, {}, {}, StackId { 784 }));
+    MUST(store->save_tab_model_snapshot(window, baseline));
+    auto fail_close_trigger_sql = MUST(String::formatted("CREATE TRIGGER FailPendingAppendClose BEFORE UPDATE OF session_id ON SessionTabs WHEN OLD.id = {} AND NEW.session_id != OLD.session_id BEGIN SELECT RAISE(ABORT, 'pending close injected failure'); END;"sv, closing));
+    MUST(database->execute_raw(fail_close_trigger_sql.bytes_as_string_view()));
+    EXPECT(store->tab_closed({ .tab_id = closing, .closed_at = UnixDateTime::now() }).is_error());
+
+    Vector<SessionTabId> existing_ids { first };
+    Vector<URL::URL> existing_urls { parse_url("https://append-pending-close-first.example/"sv) };
+    Vector<bool> existing_pins { false };
+    Vector<URL::URL> new_urls { parse_url("https://append-pending-close-new.example/"sv) };
+    auto append = [&] {
+        return store->append_tabs_with_typed_model_snapshot(window, new_urls, [&](ReadonlySpan<SessionTabId> new_ids, Optional<TabModelSnapshot const&>) -> ErrorOr<TabModelSnapshot> {
+            return make_append_tab_model_snapshot_typed(window, existing_ids, existing_urls, existing_pins, first, first, new_ids, new_urls, StackId { 784 });
+        });
+    };
+    EXPECT(append().is_error());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};"sv, window))), 2);
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)).value(), baseline);
+
+    MUST(database->execute_raw("DROP TRIGGER FailPendingAppendClose;"sv));
+    store->flush_dirty_state();
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};"sv, window))), 1);
+    auto current_snapshot = MUST(make_append_tab_model_snapshot(window, existing_ids, existing_urls, existing_pins, first, first, {}, {}, StackId { 784 }));
+    MUST(store->save_tab_model_snapshot(window, current_snapshot));
+    auto inserted = MUST(append());
+    EXPECT_EQ(inserted.size(), 1uz);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};"sv, window))), 2);
 }
 
 TEST_CASE(bulk_tab_append_database_failures_roll_back_rows_order_and_snapshot_then_retry)
@@ -468,6 +1060,28 @@ TEST_CASE(tab_model_snapshot_rejects_window_and_tab_membership_mismatches)
     EXPECT(!MUST(store->load_tab_model_snapshot(window_id)).has_value());
 }
 
+TEST_CASE(typed_tab_model_snapshot_save_validates_and_round_trips)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window_id = MUST(store->window_opened());
+    auto tab_id = open_tab(*store, window_id, "https://typed.example/"sv);
+    auto serialized = make_tab_model_json(window_id, { tab_id }, "typed"sv);
+    auto snapshot = MUST(TabModelSnapshot::decode(serialized));
+
+    MUST(store->save_tab_model_snapshot(window_id, snapshot));
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window_id)).value(), MUST(snapshot.encode()));
+
+    auto wrong_window = snapshot;
+    wrong_window.window_id = window_id + 1000;
+    EXPECT(store->save_tab_model_snapshot(window_id, wrong_window).is_error());
+
+    auto invalid_version = snapshot;
+    invalid_version.version++;
+    EXPECT(store->save_tab_model_snapshot(window_id, invalid_version).is_error());
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window_id)).value(), MUST(snapshot.encode()));
+}
+
 TEST_CASE(snapshot_write_failures_do_not_publish_and_malformed_rows_are_retained)
 {
     auto database = create_session_database();
@@ -481,6 +1095,10 @@ TEST_CASE(snapshot_write_failures_do_not_publish_and_malformed_rows_are_retained
 
     MUST(database->execute_raw("CREATE TRIGGER SnapshotWriteFailure BEFORE UPDATE OF tab_model_snapshot ON Sessions BEGIN SELECT RAISE(ABORT, 'snapshot injected failure'); END;"sv));
     EXPECT(store->save_tab_model_snapshot(window_id, changed).is_error());
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window_id)).value(), original);
+
+    auto typed_changed = MUST(TabModelSnapshot::decode(changed));
+    EXPECT(store->save_tab_model_snapshot(window_id, typed_changed).is_error());
     EXPECT_EQ(MUST(store->load_tab_model_snapshot(window_id)).value(), original);
     MUST(database->execute_raw("DROP TRIGGER SnapshotWriteFailure;"sv));
 
@@ -500,6 +1118,289 @@ TEST_CASE(snapshot_write_failures_do_not_publish_and_malformed_rows_are_retained
         return {};
     });
     EXPECT_EQ(stored_value, "{"_string);
+}
+
+TEST_CASE(window_transfer_topology_is_atomic_across_placements_and_snapshots)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto source_window = MUST(store->window_opened());
+    auto target_window = MUST(store->window_opened());
+    auto moved = open_tab(*store, source_window, "https://moved.example/"sv);
+    auto remaining = open_tab(*store, source_window, "https://remaining.example/"sv);
+    auto target = open_tab(*store, target_window, "https://target.example/"sv);
+    auto old_source_snapshot = make_tab_model_json(source_window, { moved, remaining }, "before-source"sv);
+    auto old_target_snapshot = make_tab_model_json(target_window, { target }, "before-target"sv);
+    MUST(store->save_tab_model_snapshot(source_window, old_source_snapshot));
+    MUST(store->save_tab_model_snapshot(target_window, old_target_snapshot));
+    store->flush_dirty_state();
+
+    SessionStore::WindowTopologyCommit source_commit {
+        .id = source_window,
+        .ordered_tabs = { remaining },
+        .active_tab = {},
+        .snapshot = make_tab_model_snapshot(source_window, { remaining }, "after-source"sv),
+    };
+    SessionStore::WindowTopologyCommit target_commit {
+        .id = target_window,
+        .ordered_tabs = { target, moved },
+        .active_tab = {},
+        .snapshot = make_tab_model_snapshot(target_window, { target, moved }, "after-target"sv),
+    };
+
+    auto create_failure_trigger = MUST(String::formatted("CREATE TRIGGER TransferSnapshotFailure BEFORE UPDATE OF tab_model_snapshot ON Sessions WHEN NEW.id = {} BEGIN SELECT RAISE(ABORT, 'transfer snapshot failure'); END;", target_window));
+    MUST(database->execute_raw(create_failure_trigger.bytes_as_string_view()));
+    EXPECT(store->transfer_tabs_and_commit_topology({ moved }, source_commit, target_commit).is_error());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT session_id FROM SessionTabs WHERE id = {};", moved))), source_window);
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(source_window)).value(), old_source_snapshot);
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(target_window)).value(), old_target_snapshot);
+
+    MUST(database->execute_raw("DROP TRIGGER TransferSnapshotFailure;"sv));
+    // This succeeding call also proves the failed transaction left transient membership untouched.
+    MUST(store->transfer_tabs_and_commit_topology({ moved }, source_commit, target_commit));
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT session_id FROM SessionTabs WHERE id = {};", moved))), target_window);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT tab_ordinal FROM SessionTabs WHERE id = {};", moved))), 1);
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(source_window)).value(), MUST(source_commit.snapshot.encode()));
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(target_window)).value(), MUST(target_commit.snapshot.encode()));
+}
+
+TEST_CASE(window_transfer_rejects_invalid_typed_snapshots_before_mutating_state)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto source_window = MUST(store->window_opened());
+    auto target_window = MUST(store->window_opened());
+    auto moved = open_tab(*store, source_window, "https://moved.example/"sv);
+    auto remaining = open_tab(*store, source_window, "https://remaining.example/"sv);
+    auto target = open_tab(*store, target_window, "https://target.example/"sv);
+    store->flush_dirty_state();
+
+    SessionStore::WindowTopologyCommit valid_source {
+        .id = source_window,
+        .ordered_tabs = { remaining },
+        .active_tab = {},
+        .snapshot = make_tab_model_snapshot(source_window, { remaining }),
+    };
+    SessionStore::WindowTopologyCommit valid_target {
+        .id = target_window,
+        .ordered_tabs = { target, moved },
+        .active_tab = {},
+        .snapshot = make_tab_model_snapshot(target_window, { target, moved }),
+    };
+
+    auto mismatched_source = valid_source;
+    mismatched_source.ordered_tabs = { moved, remaining };
+    EXPECT(store->transfer_tabs_and_commit_topology({ moved }, mismatched_source, valid_target).is_error());
+
+    auto malformed_source = valid_source;
+    malformed_source.snapshot.root_children.append(ModelItemId::stack({ 999999 }));
+    EXPECT(store->transfer_tabs_and_commit_topology({ moved }, malformed_source, valid_target).is_error());
+
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT session_id FROM SessionTabs WHERE id = {};", moved))), source_window);
+    EXPECT(!MUST(store->load_tab_model_snapshot(source_window)).has_value());
+    EXPECT(!MUST(store->load_tab_model_snapshot(target_window)).has_value());
+}
+
+TEST_CASE(window_transfer_typed_flatten_matches_restored_nested_snapshot_with_active_and_selected_tabs)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto source_window = MUST(store->window_opened());
+    auto target_window = MUST(store->window_opened());
+    auto moved = open_tab(*store, source_window, "https://moved.example/"sv);
+    auto remaining = open_tab(*store, source_window, "https://remaining.example/"sv);
+    auto target = open_tab(*store, target_window, "https://target.example/"sv);
+    auto nested_leaf = open_tab(*store, target_window, "https://nested.example/"sv);
+    auto trailing = open_tab(*store, target_window, "https://trailing.example/"sv);
+    MUST(store->tab_pinned_changed(nested_leaf, true));
+
+    TabModel target_model;
+    MUST(target_model.insert_tab({ .id = target, .window_id = target_window, .url = parse_url("https://target.example/"sv) }));
+    auto root_stack = StackId { 7001 };
+    auto nested_stack = StackId { 7002 };
+    MUST(target_model.create_stack({ .id = root_stack, .window_id = target_window, .name = "Root"_string }));
+    MUST(target_model.create_stack({ .id = nested_stack, .window_id = target_window, .parent_stack = root_stack, .name = "Nested"_string }));
+    MUST(target_model.insert_tabs({
+        { .id = moved, .window_id = target_window, .parent_stack = nested_stack, .url = parse_url("https://moved.example/"sv) },
+        { .id = nested_leaf, .window_id = target_window, .parent_stack = nested_stack, .url = parse_url("https://nested.example/"sv), .pinned = true },
+        { .id = trailing, .window_id = target_window, .parent_stack = root_stack, .url = parse_url("https://trailing.example/"sv) },
+    }));
+    MUST(target_model.restore_window_state(target_window, nested_leaf, moved));
+    auto target_snapshot = MUST(TabModelSnapshot::capture(target_model, target_window));
+
+    // Independently derive the established restore-and-walk order used by the old
+    // validation path. The typed validation must accept precisely that same order.
+    auto restored = MUST(target_snapshot.restore());
+    Vector<SessionTabId> legacy_order;
+    Vector<ModelItemId> pending;
+    auto root_items = restored.children(target_window);
+    for (size_t index = root_items.size(); index > 0; --index)
+        pending.append(root_items[index - 1]);
+    while (!pending.is_empty()) {
+        auto item = pending.take_last();
+        if (item.kind == ModelItemId::Kind::Tab) {
+            legacy_order.append(item.value);
+            continue;
+        }
+        auto children = restored.children(target_window, StackId { item.value });
+        for (size_t index = children.size(); index > 0; --index)
+            pending.append(children[index - 1]);
+    }
+    EXPECT_EQ(legacy_order, (Vector<SessionTabId> { target, moved, nested_leaf, trailing }));
+    EXPECT_EQ(target_snapshot.selected_tab, Optional<SessionTabId> { nested_leaf });
+    EXPECT_EQ(target_snapshot.active_tab, Optional<SessionTabId> { moved });
+
+    SessionStore::WindowTopologyCommit source_commit {
+        .id = source_window,
+        .ordered_tabs = { remaining },
+        .active_tab = {},
+        .snapshot = make_tab_model_snapshot(source_window, { remaining }),
+    };
+    SessionStore::WindowTopologyCommit target_commit {
+        .id = target_window,
+        .ordered_tabs = legacy_order,
+        .active_tab = moved,
+        .snapshot = target_snapshot,
+    };
+    MUST(store->transfer_tabs_and_commit_topology({ moved }, source_commit, target_commit));
+
+    auto persisted = MUST(store->load_tab_model_snapshot(target_window));
+    VERIFY(persisted.has_value());
+    EXPECT_EQ(persisted.value(), MUST(target_snapshot.encode()));
+    auto persisted_snapshot = MUST(TabModelSnapshot::decode(persisted->bytes_as_string_view()));
+    EXPECT_EQ(persisted_snapshot.selected_tab, Optional<SessionTabId> { nested_leaf });
+    EXPECT_EQ(persisted_snapshot.active_tab, Optional<SessionTabId> { moved });
+    auto pinned_row = persisted_snapshot.tabs.find_if([&](auto const& row) { return row.record.id == nested_leaf; });
+    VERIFY(pinned_row != persisted_snapshot.tabs.end());
+    EXPECT(pinned_row->record.pinned);
+}
+
+TEST_CASE(large_window_transfer_preserves_exact_placement_and_rolls_back_mid_update_failure)
+{
+    constexpr size_t moved_tab_count = 260;
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto source_window = MUST(store->window_opened());
+    auto target_window = MUST(store->window_opened());
+
+    Vector<SessionTabId> moved_tabs;
+    for (size_t index = 0; index < moved_tab_count; ++index) {
+        auto url = MUST(String::formatted("https://source-{}.example/"sv, index));
+        moved_tabs.append(open_tab(*store, source_window, url.bytes_as_string_view()));
+    }
+    Vector<SessionTabId> existing_target_tabs;
+    for (size_t index = 0; index < 3; ++index) {
+        auto url = MUST(String::formatted("https://target-{}.example/"sv, index));
+        existing_target_tabs.append(open_tab(*store, target_window, url.bytes_as_string_view()));
+    }
+
+    HashTable<SessionTabId> pinned_tabs;
+    pinned_tabs.set(existing_target_tabs[0]);
+    MUST(store->tab_pinned_changed(existing_target_tabs[0], true));
+
+    auto make_snapshot = [&](SessionWindowId window_id, Vector<SessionTabId> const& ids) {
+        TabModel model;
+        for (auto id : ids) {
+            MUST(model.insert_tab({
+                .id = id,
+                .window_id = window_id,
+                .url = parse_url("https://snapshot.example/"sv),
+                .pinned = pinned_tabs.contains(id),
+            }));
+        }
+        return MUST(TabModelSnapshot::capture(model, window_id));
+    };
+
+    Vector<SessionTabId> target_order = existing_target_tabs;
+    target_order.extend(moved_tabs);
+    SessionStore::WindowTopologyCommit source_commit {
+        .id = source_window,
+        .ordered_tabs = {},
+        .active_tab = {},
+        .snapshot = make_snapshot(source_window, {}),
+    };
+    SessionStore::WindowTopologyCommit target_commit {
+        .id = target_window,
+        .ordered_tabs = target_order,
+        .active_tab = {},
+        .snapshot = make_snapshot(target_window, target_order),
+    };
+
+    struct Placement {
+        SessionTabId id;
+        SessionWindowId window_id;
+        i64 ordinal;
+        i64 pinned;
+        bool operator==(Placement const&) const = default;
+    };
+    auto read_placements = [&]() {
+        auto statement = MUST(database->prepare_statement("SELECT id, session_id, tab_ordinal, pinned FROM SessionTabs WHERE session_id IN (:source, :target) ORDER BY session_id, tab_ordinal;"sv));
+        Vector<Placement> placements;
+        MUST(database->try_execute_bound_statement(statement, [&](auto& bind) -> ErrorOr<void> {
+            TRY(bind("source"sv, source_window));
+            return bind("target"sv, target_window); }, [&](Database::ResultRow& row) -> ErrorOr<void> {
+            placements.append(Placement {
+                .id = TRY(row.read_integer<i64>("id"sv)),
+                .window_id = TRY(row.read_integer<i64>("session_id"sv)),
+                .ordinal = TRY(row.read_integer<i64>("tab_ordinal"sv)),
+                .pinned = TRY(row.read_integer<i64>("pinned"sv)),
+            });
+            return {}; }));
+        return placements;
+    };
+
+    auto original_placements = read_placements();
+    EXPECT_EQ(original_placements.size(), moved_tab_count + existing_target_tabs.size());
+    // Fail after many earlier placement updates have executed; the enclosing transfer
+    // transaction must leave every source/target row unchanged before the retry.
+    auto create_failure_trigger = MUST(String::formatted("CREATE TRIGGER TransferPlacementFailure BEFORE UPDATE OF tab_ordinal ON SessionTabs WHEN NEW.id = {} BEGIN SELECT RAISE(ABORT, 'transfer placement failure'); END;", moved_tabs[129]));
+    MUST(database->execute_raw(create_failure_trigger.bytes_as_string_view()));
+    EXPECT(store->transfer_tabs_and_commit_topology(moved_tabs, source_commit, target_commit).is_error());
+    EXPECT_EQ(read_placements(), original_placements);
+    EXPECT(!MUST(store->load_tab_model_snapshot(target_window)).has_value());
+
+    MUST(database->execute_raw("DROP TRIGGER TransferPlacementFailure;"sv));
+    MUST(store->transfer_tabs_and_commit_topology(moved_tabs, source_commit, target_commit));
+    auto committed_placements = read_placements();
+    EXPECT_EQ(committed_placements.size(), target_order.size());
+    for (size_t index = 0; index < target_order.size(); ++index) {
+        auto const& placement = committed_placements[index];
+        EXPECT_EQ(placement.id, target_order[index]);
+        EXPECT_EQ(placement.window_id, target_window);
+        EXPECT_EQ(placement.ordinal, static_cast<i64>(index));
+        EXPECT_EQ(placement.pinned, pinned_tabs.contains(target_order[index]) ? 1 : 0);
+    }
+    EXPECT(MUST(store->load_tab_model_snapshot(source_window)).has_value());
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(target_window)).value(), MUST(target_commit.snapshot.encode()));
+}
+
+TEST_CASE(window_transfer_topology_reopens_with_the_committed_order)
+{
+    auto database = create_session_database();
+    SessionWindowId source_window = 0;
+    SessionWindowId target_window = 0;
+    SessionTabId moved = 0;
+    TabModelSnapshot source_snapshot;
+    TabModelSnapshot target_snapshot;
+    {
+        auto store = MUST(SessionStore::create(*database));
+        source_window = MUST(store->window_opened());
+        target_window = MUST(store->window_opened());
+        moved = open_tab(*store, source_window, "https://moved.example/"sv);
+        auto remaining = open_tab(*store, source_window, "https://remaining.example/"sv);
+        auto target = open_tab(*store, target_window, "https://target.example/"sv);
+        source_snapshot = make_tab_model_snapshot(source_window, { remaining }, "reopened-source"sv);
+        target_snapshot = make_tab_model_snapshot(target_window, { target, moved }, "reopened-target"sv);
+        MUST(store->transfer_tabs_and_commit_topology({ moved },
+            { .id = source_window, .ordered_tabs = { remaining }, .active_tab = {}, .snapshot = source_snapshot },
+            { .id = target_window, .ordered_tabs = { target, moved }, .active_tab = {}, .snapshot = target_snapshot }));
+    }
+
+    auto reopened = MUST(SessionStore::create(*database));
+    EXPECT_EQ(MUST(reopened->load_tab_model_snapshot(source_window)).value(), MUST(source_snapshot.encode()));
+    EXPECT_EQ(MUST(reopened->load_tab_model_snapshot(target_window)).value(), MUST(target_snapshot.encode()));
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT session_id FROM SessionTabs WHERE id = {};", moved))), target_window);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT tab_ordinal FROM SessionTabs WHERE id = {};", moved))), 1);
 }
 
 TEST_CASE(private_snapshot_lifetime_and_session_row_cascade)
@@ -594,6 +1495,920 @@ TEST_CASE(commit_tab_state_acknowledges_only_after_persist_and_retries_latest_st
     auto private_window = MUST(private_store->window_opened());
     auto private_tab = open_tab(*private_store, private_window, "about:blank"sv);
     MUST(private_store->commit_tab_state({ .tab_id = private_tab, .history = latest, .url = parse_url("https://b.example/"sv) }));
+}
+
+static SessionStorageSnapshot make_candidate_storage_snapshot(StringView value = "saved value"sv)
+{
+    auto jar = StorageJar::create();
+    jar->set_item(StorageEndpointType::SessionStorage, "https://candidate.example"_string, "key"_utf16, Utf16String::from_utf8(value));
+    return MUST(jar->snapshot_session_storage());
+}
+
+static SessionStorageSnapshot make_item_delete_candidate_storage_snapshot()
+{
+    auto jar = StorageJar::create();
+    auto const& storage_key = "https://candidate.example"_string;
+    jar->set_item(StorageEndpointType::SessionStorage, storage_key, ""_utf16, "empty-key value"_utf16);
+    jar->set_item(StorageEndpointType::SessionStorage, storage_key, "remove"_utf16, "remove me"_utf16);
+    jar->set_item(StorageEndpointType::SessionStorage, storage_key, "keep"_utf16, "keep me"_utf16);
+    jar->set_item(StorageEndpointType::SessionStorage, storage_key, "other"_utf16, "other value"_utf16);
+    return MUST(jar->snapshot_session_storage());
+}
+
+static HibernationCandidateTicket make_candidate_ticket(SessionWindowId window, SessionTabId tab, u64 generation = 3, u64 nonce = 55)
+{
+    return {
+        .window_id = window,
+        .tab_id = tab,
+        .source_generation = generation,
+        .target_generation = generation + 1,
+        .operation_nonce = nonce,
+        .source_process = { .birth = { .boot_id = "01234567-89ab-cdef-0123-456789abcdef"_string, .pid = 4242, .start_time_ticks = 11000, .child_id = 77 }, .pidfs_inode = 0xfedcba9876543210ull },
+        .source_page_id = tab + 7000,
+    };
+}
+
+TEST_CASE(explicit_startup_recovery_normalizes_candidate_phases_and_rebases_live_history)
+{
+    auto database = create_session_database();
+    EXPECT(!MUST(SessionStore::has_persisted_hibernation_candidates(*database)));
+    SessionTabId awaiting_tab = 0;
+    SessionTabId pending_tab = 0;
+    SessionTabId live_tab = 0;
+    SessionTabId closed_tab = 0;
+    auto current_live_history = make_snapshot({ "https://startup-live.example/new-current"sv });
+    {
+        auto store = MUST(SessionStore::create(*database));
+        auto make_candidate = [&](StringView host, u64 generation, u64 nonce, bool release) {
+            auto window = MUST(store->window_opened());
+            auto url_text = MUST(String::formatted("https://{}/state"sv, host));
+            auto url = parse_url(url_text.bytes_as_string_view());
+            auto tab = open_tab(*store, window, url.serialize());
+            auto ticket = make_candidate_ticket(window, tab, generation, nonce);
+            auto history = make_snapshot({ url.serialize().bytes_as_string_view() });
+            MUST(store->save_tab_model_snapshot(window, make_release_snapshot(window, tab, url, TabLifecycle::Live, generation)));
+            MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket,
+                make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, generation), history, make_candidate_storage_snapshot()));
+            if (release)
+                MUST(store->finalize_hibernation_release(ticket, make_release_snapshot(window, tab, url, TabLifecycle::Hibernated, ticket.target_generation)));
+            return ticket;
+        };
+
+        auto awaiting = make_candidate("startup-awaiting.example"sv, 10, 101, false);
+        awaiting_tab = awaiting.tab_id;
+        auto pending = make_candidate("startup-pending.example"sv, 20, 102, true);
+        pending_tab = pending.tab_id;
+        auto pending_record = MUST(store->load_hibernation_candidate(pending_tab));
+        VERIFY(pending_record.has_value());
+        auto pending_url = parse_url("https://startup-pending.example/state"sv);
+        auto wake_pending = make_release_snapshot(pending.window_id, pending_tab, pending_url, TabLifecycle::Loading, pending.target_generation + 1);
+        MUST(store->begin_hibernation_wake(pending, { pending_record->candidate.storage_revision, pending_record->candidate.session_storage.digest }, 303, wake_pending));
+
+        auto live = make_candidate("startup-live.example"sv, 30, 103, true);
+        live_tab = live.tab_id;
+        auto live_record = MUST(store->load_hibernation_candidate(live_tab));
+        VERIFY(live_record.has_value());
+        auto live_url = parse_url("https://startup-live.example/state"sv);
+        auto live_wake_pending = make_release_snapshot(live.window_id, live_tab, live_url, TabLifecycle::Loading, live.target_generation + 1);
+        auto wake = MUST(store->begin_hibernation_wake(live, { live_record->candidate.storage_revision, live_record->candidate.session_storage.digest }, 404, live_wake_pending));
+        HibernationVerifiedProcessIdentity replacement_process { .birth = { .boot_id = "abcdef01-2345-6789-abcd-ef0123456789"_string, .pid = 4343, .start_time_ticks = 11200, .child_id = 78 }, .pidfs_inode = 0x80000000000000a1ull };
+        MUST(store->bind_hibernation_wake_process(wake, replacement_process, 9001));
+        MUST(store->finalize_hibernation_wake(wake, replacement_process, 9001, make_release_snapshot(live.window_id, live_tab, live_url, TabLifecycle::Live, wake.target_generation)));
+        MUST(store->commit_tab_state({ .tab_id = live_tab, .history = current_live_history, .url = live_url }));
+
+        auto closed = make_candidate("startup-closed.example"sv, 40, 104, true);
+        closed_tab = closed.tab_id;
+        MUST(store->window_closing({ .window_id = closed.window_id, .active_tab_index = 0, .closed_at = UnixDateTime::now() }));
+    }
+
+    // Existing callers remain fail-closed unless the exclusive-lock owner opts in.
+    EXPECT(MUST(SessionStore::has_persisted_hibernation_candidates(*database)));
+    EXPECT(SessionStore::create(*database).is_error());
+    auto recovered = MUST(SessionStore::create(*database, SessionLaunchPolicy::None, HibernationStartupRecoveryMode::RecoverCandidates));
+    auto candidates = MUST(recovered->hibernation_candidates());
+    EXPECT_EQ(candidates.size(), 4uz);
+    EXPECT(MUST(SessionStore::has_persisted_hibernation_candidates(*database)));
+    for (auto const& candidate : candidates)
+        EXPECT_EQ(candidate.phase, HibernationCandidatePhase::Hibernated);
+
+    auto recovered_live = MUST(recovered->load_hibernation_candidate(live_tab));
+    ASSERT(recovered_live.has_value());
+    EXPECT_EQ(recovered_live->candidate.ticket.source_generation, 32u);
+    EXPECT_EQ(recovered_live->candidate.ticket.target_generation, 33u);
+    EXPECT_EQ(recovered_live->candidate.ticket.operation_nonce, 404u);
+    ASSERT(recovered_live->candidate.history.has_value());
+    EXPECT_EQ(recovered_live->candidate.history->entries.size(), current_live_history.entries.size());
+    EXPECT_EQ(recovered_live->candidate.history->entries[0].url, current_live_history.entries[0].url);
+
+    auto recovered_closed = MUST(recovered->load_hibernation_candidate(closed_tab));
+    ASSERT(recovered_closed.has_value());
+    EXPECT_EQ(recovered_closed->candidate.phase, HibernationCandidatePhase::Hibernated);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT kind FROM Sessions WHERE id = (SELECT window_id FROM TabHibernationCandidates WHERE tab_id = {});", closed_tab))), 2);
+
+    auto recovered_awaiting = MUST(recovered->load_hibernation_candidate(awaiting_tab));
+    ASSERT(recovered_awaiting.has_value());
+    auto awaiting_tab_state = recovered_awaiting->current_window_topology.tabs.find_if([&](auto const& tab) { return tab.record.id == awaiting_tab; });
+    ASSERT(awaiting_tab_state != recovered_awaiting->current_window_topology.tabs.end());
+    EXPECT_EQ(awaiting_tab_state->record.lifecycle, TabLifecycle::Hibernated);
+}
+
+TEST_CASE(pinned_only_startup_recovery_reparents_stable_candidate_and_topology)
+{
+    auto database = create_session_database();
+    SessionWindowId original_window = 0;
+    SessionTabId tab_id = 0;
+    {
+        auto store = MUST(SessionStore::create(*database));
+        original_window = MUST(store->window_opened());
+        auto url = parse_url("https://startup-pinned.example/state"sv);
+        tab_id = open_tab(*store, original_window, url.serialize());
+        auto ticket = make_candidate_ticket(original_window, tab_id, 50, 505);
+        auto history = make_snapshot({ url.serialize().bytes_as_string_view() });
+        MUST(store->save_tab_model_snapshot(original_window, make_release_snapshot(original_window, tab_id, url, TabLifecycle::Live, ticket.source_generation)));
+        MUST(store->commit_hibernation_candidate({ .tab_id = tab_id, .history = history, .url = url }, ticket,
+            make_release_snapshot(original_window, tab_id, url, TabLifecycle::Hibernating, ticket.source_generation), history, make_candidate_storage_snapshot()));
+        MUST(store->finalize_hibernation_release(ticket, make_release_snapshot(original_window, tab_id, url, TabLifecycle::Hibernated, ticket.target_generation)));
+        MUST(store->tab_pinned_changed(tab_id, true));
+        MUST(store->window_closing({ .window_id = original_window, .active_tab_index = 0, .closed_at = UnixDateTime::now() }));
+    }
+
+    auto recovered = MUST(SessionStore::create(*database, SessionLaunchPolicy::PinnedOnly, HibernationStartupRecoveryMode::RecoverCandidates));
+    auto loaded = MUST(recovered->load_hibernation_candidate(tab_id));
+    ASSERT(loaded.has_value());
+    EXPECT(loaded->candidate.ticket.window_id != original_window);
+    EXPECT_EQ(loaded->current_window_topology.window_id, loaded->candidate.ticket.window_id);
+    EXPECT_EQ(loaded->current_window_topology.tabs.size(), 1uz);
+    ASSERT(!loaded->current_window_topology.tabs.is_empty());
+    EXPECT(loaded->current_window_topology.tabs[0].record.pinned);
+    EXPECT(!loaded->current_window_topology.tabs[0].record.parent_stack.has_value());
+    EXPECT_EQ(loaded->current_window_topology.tabs[0].record.url, parse_url("https://startup-pinned.example/state"sv));
+    EXPECT_EQ(loaded->current_window_topology.tabs[0].record.lifecycle, TabLifecycle::Hibernated);
+    EXPECT_EQ(loaded->current_window_topology.tabs[0].record.generation, loaded->candidate.ticket.target_generation);
+}
+
+TEST_CASE(bound_terminal_wake_abort_preserves_latest_cleared_candidate_storage)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto url = parse_url("https://terminal-wake-abort.example/state"sv);
+    auto tab_id = open_tab(*store, window, url.serialize());
+    auto ticket = make_candidate_ticket(window, tab_id, 60, 606);
+    auto history = make_snapshot({ url.serialize().bytes_as_string_view() });
+    MUST(store->save_tab_model_snapshot(window, make_release_snapshot(window, tab_id, url, TabLifecycle::Live, ticket.source_generation)));
+    MUST(store->commit_hibernation_candidate({ .tab_id = tab_id, .history = history, .url = url }, ticket,
+        make_release_snapshot(window, tab_id, url, TabLifecycle::Hibernating, ticket.source_generation), history, make_candidate_storage_snapshot()));
+    MUST(store->finalize_hibernation_release(ticket, make_release_snapshot(window, tab_id, url, TabLifecycle::Hibernated, ticket.target_generation)));
+    auto candidate = MUST(store->load_hibernation_candidate(tab_id));
+    VERIFY(candidate.has_value());
+    auto pending = make_release_snapshot(window, tab_id, url, TabLifecycle::Loading, ticket.target_generation + 1);
+    auto wake = MUST(store->begin_hibernation_wake(ticket, { candidate->candidate.storage_revision, candidate->candidate.session_storage.digest }, 707, pending));
+    HibernationVerifiedProcessIdentity replacement { .birth = { .boot_id = "abcdef01-2345-6789-abcd-ef0123456789"_string, .pid = 4343, .start_time_ticks = 11200, .child_id = 78 }, .pidfs_inode = 0x80000000000000a1ull };
+    MUST(store->bind_hibernation_wake_process(wake, replacement, 9002));
+    auto wrong_wake = wake;
+    ++wrong_wake.wake_nonce;
+    EXPECT(store->abort_hibernation_wake_after_terminal(wrong_wake).is_error());
+
+    // The clear operation intentionally advances retained content after this wake ticket was issued.
+    EXPECT_EQ(MUST(store->clear_hibernation_candidate_storage_key(tab_id, "https://candidate.example"_string)), 1uz);
+    MUST(store->abort_hibernation_wake_after_terminal(wake));
+    auto reset = MUST(store->load_hibernation_candidate(tab_id));
+    ASSERT(reset.has_value());
+    EXPECT_EQ(reset->candidate.phase, HibernationCandidatePhase::Hibernated);
+    EXPECT(reset->candidate.storage_revision > wake.content_identity.revision);
+    auto restored_jar = MUST(StorageJar::create_from_session_storage_snapshot(reset->candidate.session_storage));
+    EXPECT(!restored_jar->get_item(StorageEndpointType::SessionStorage, "https://candidate.example"_string, "key"_utf16).has_value());
+    auto tab = reset->current_window_topology.tabs.find_if([&](auto const& entry) { return entry.record.id == tab_id; });
+    ASSERT(tab != reset->current_window_topology.tabs.end());
+    EXPECT_EQ(tab->record.lifecycle, TabLifecycle::Hibernated);
+    EXPECT_EQ(tab->record.generation, ticket.target_generation);
+}
+
+TEST_CASE(hibernation_candidate_commit_release_and_wake_are_atomic_and_exact)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto url = parse_url("https://candidate.example/state"sv);
+    auto tab = open_tab(*store, window, url.serialize());
+    auto ticket = make_candidate_ticket(window, tab);
+    auto live_source = make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation);
+    MUST(store->save_tab_model_snapshot(window, live_source));
+    auto history = make_snapshot({ "https://candidate.example/state"sv, "https://candidate.example/prior"sv });
+    auto storage = make_candidate_storage_snapshot();
+    auto pending = make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation);
+    auto pending_text = MUST(pending.encode());
+
+    auto no_cookie_ticket = ticket;
+    no_cookie_ticket.source_process.pidfs_inode = 0;
+    EXPECT(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, no_cookie_ticket, pending, history, storage).is_error());
+    auto noncanonical_boot_ticket = ticket;
+    noncanonical_boot_ticket.source_process.birth.boot_id = "ABCDEF01-2345-6789-ABCD-EF0123456789"_string;
+    EXPECT(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, noncanonical_boot_ticket, pending, history, storage).is_error());
+
+    MUST(database->execute_raw("CREATE TRIGGER CandidateCommitFailure BEFORE INSERT ON TabHibernationCandidates BEGIN SELECT RAISE(ABORT, 'candidate insert failure'); END;"sv));
+    EXPECT(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, pending, history, storage).is_error());
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)), Optional<String> { MUST(live_source.encode()) });
+    EXPECT_EQ(count_entry_rows(*database, tab), 0);
+    EXPECT(MUST(store->hibernation_candidates()).is_empty());
+    MUST(database->execute_raw("DROP TRIGGER CandidateCommitFailure;"sv));
+
+    MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, pending, history, storage));
+    auto candidates = MUST(store->hibernation_candidates());
+    EXPECT_EQ(candidates.size(), 1uz);
+    EXPECT_EQ(candidates[0].ticket, ticket);
+    EXPECT_EQ(candidates[0].phase, HibernationCandidatePhase::AwaitingRelease);
+    EXPECT(candidates[0].history.has_value());
+    EXPECT_EQ(candidates[0].history->entries.size(), history.entries.size());
+    EXPECT_EQ(candidates[0].storage_revision, 1u);
+    EXPECT_EQ(candidates[0].ticket.source_process.pidfs_inode, 0xfedcba9876543210ull);
+    EXPECT_EQ(candidates[0].history_current_used_step_index, Optional<size_t> { history.current_used_step_index });
+    auto restored_jar = MUST(StorageJar::create_from_session_storage_snapshot(candidates[0].session_storage));
+    EXPECT_EQ(restored_jar->get_item(StorageEndpointType::SessionStorage, "https://candidate.example"_string, "key"_utf16), Optional<Utf16String> { "saved value"_utf16 });
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(window)), Optional<String> { pending_text });
+    EXPECT(store->tab_opened({ .window_id = window, .initial_url = url, .insertion_index = {}, .is_active = SessionStore::IsActive::No }).is_error());
+
+    auto wrong_ticket = ticket;
+    ++wrong_ticket.source_process.birth.child_id;
+    auto wrong_cookie_ticket = ticket;
+    wrong_cookie_ticket.source_process.pidfs_inode ^= 1;
+    auto finalized = make_release_snapshot(window, tab, url, TabLifecycle::Hibernated, ticket.target_generation);
+    EXPECT(store->finalize_hibernation_release(wrong_ticket, finalized).is_error());
+    EXPECT(store->finalize_hibernation_release(wrong_cookie_ticket, finalized).is_error());
+    MUST(store->finalize_hibernation_release(ticket, finalized));
+    candidates = MUST(store->hibernation_candidates());
+    EXPECT_EQ(candidates[0].phase, HibernationCandidatePhase::Hibernated);
+    EXPECT(candidates[0].history.has_value());
+    EXPECT(!MUST(store->load_tab_model_snapshot(window)).value().contains("Hibernating"sv));
+
+    auto wake_pending = make_release_snapshot(window, tab, url, TabLifecycle::Loading, ticket.target_generation + 1);
+    auto candidate_content = HibernationStorageContentIdentity { .revision = candidates[0].storage_revision, .digest = candidates[0].session_storage.digest };
+    auto wrong_revision = candidate_content;
+    ++wrong_revision.revision;
+    EXPECT(store->begin_hibernation_wake(ticket, wrong_revision, 990, wake_pending).is_error());
+    auto wrong_digest = candidate_content;
+    wrong_digest.digest = "0000000000000000000000000000000000000000000000000000000000000000"_string;
+    EXPECT(store->begin_hibernation_wake(ticket, wrong_digest, 990, wake_pending).is_error());
+    EXPECT_EQ(MUST(store->hibernation_candidates())[0].phase, HibernationCandidatePhase::Hibernated);
+    auto wake = MUST(store->begin_hibernation_wake(ticket, candidate_content, 991, wake_pending));
+    candidates = MUST(store->hibernation_candidates());
+    EXPECT_EQ(candidates[0].phase, HibernationCandidatePhase::PendingWake);
+    EXPECT(candidates[0].history.has_value());
+    EXPECT(!candidates[0].wake_process.has_value());
+    EXPECT(!candidates[0].wake_page_id.has_value());
+    EXPECT(store->bind_hibernation_wake_process(wake, ticket.source_process, 0).is_error());
+    auto wake_process = HibernationVerifiedProcessIdentity { .birth = { .boot_id = "abcdef01-2345-6789-abcd-ef0123456789"_string, .pid = 4343, .start_time_ticks = 11200, .child_id = 78 }, .pidfs_inode = 0x80000000000000a1ull };
+    auto wrong_wake_cookie = wake_process;
+    wrong_wake_cookie.pidfs_inode ^= 1;
+    MUST(store->bind_hibernation_wake_process(wake, wake_process, 9001));
+    EXPECT(store->bind_hibernation_wake_process(wake, wrong_wake_cookie, 9001).is_error());
+    candidates = MUST(store->hibernation_candidates());
+    EXPECT(candidates[0].wake_process.has_value());
+    EXPECT_EQ(candidates[0].wake_process->birth.boot_id, wake_process.birth.boot_id);
+    EXPECT_EQ(candidates[0].wake_process->birth.pid, wake_process.birth.pid);
+    EXPECT_EQ(candidates[0].wake_process->birth.start_time_ticks, wake_process.birth.start_time_ticks);
+    EXPECT_EQ(candidates[0].wake_process->birth.child_id, wake_process.birth.child_id);
+    EXPECT_EQ(candidates[0].wake_process->pidfs_inode, wake_process.pidfs_inode);
+    EXPECT_EQ(candidates[0].wake_page_id, Optional<i64> { 9001 });
+    EXPECT(store->abort_unbound_hibernation_wake(wake).is_error());
+    EXPECT(store->finalize_hibernation_wake(wake, wrong_wake_cookie, 9001, make_release_snapshot(window, tab, url, TabLifecycle::Live, wake.target_generation)).is_error());
+    MUST(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET storage_revision = 2 WHERE tab_id = {};", tab)));
+    EXPECT(store->finalize_hibernation_wake(wake, wake_process, 9001, make_release_snapshot(window, tab, url, TabLifecycle::Live, wake.target_generation)).is_error());
+    MUST(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET storage_revision = 1 WHERE tab_id = {};", tab)));
+    auto live = make_release_snapshot(window, tab, url, TabLifecycle::Live, wake.target_generation);
+    MUST(store->finalize_hibernation_wake(wake, wake_process, 9001, live));
+    candidates = MUST(store->hibernation_candidates());
+    EXPECT_EQ(candidates[0].phase, HibernationCandidatePhase::LiveCheckpoint);
+    EXPECT(!candidates[0].history.has_value());
+    EXPECT(!candidates[0].history_current_used_step_index.has_value());
+    EXPECT_EQ(candidates[0].wake_page_id, Optional<i64> { 9001 });
+    EXPECT(candidates[0].wake_process.has_value());
+    EXPECT_EQ(candidates[0].wake_process->pidfs_inode, wake_process.pidfs_inode);
+    EXPECT_EQ(MUST(StorageJar::create_from_session_storage_snapshot(candidates[0].session_storage))->get_item(StorageEndpointType::SessionStorage, "https://candidate.example"_string, "key"_utf16), Optional<Utf16String> { "saved value"_utf16 });
+
+    auto current_history = make_snapshot({ "https://candidate.example/new-live-history"sv });
+    MUST(store->commit_tab_state({ .tab_id = tab, .history = current_history, .url = url }));
+    auto replacement_ticket = make_candidate_ticket(window, tab, wake.target_generation, 992);
+    replacement_ticket.source_process = wake_process;
+    replacement_ticket.source_page_id = 9001;
+    auto replacement_pending = make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, replacement_ticket.source_generation);
+    auto replacement_storage = make_candidate_storage_snapshot("new checkpoint"sv);
+    EXPECT(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, replacement_ticket, replacement_pending, history, replacement_storage, wrong_ticket).is_error());
+    auto wrong_source_ticket = replacement_ticket;
+    ++wrong_source_ticket.source_process.birth.child_id;
+    EXPECT(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, wrong_source_ticket, replacement_pending, history, replacement_storage, ticket).is_error());
+    auto wrong_source_cookie_ticket = replacement_ticket;
+    wrong_source_cookie_ticket.source_process.pidfs_inode ^= 0x100;
+    EXPECT(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, wrong_source_cookie_ticket, replacement_pending, history, replacement_storage, ticket).is_error());
+    auto wrong_source_page_ticket = replacement_ticket;
+    ++wrong_source_page_ticket.source_page_id;
+    EXPECT(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, wrong_source_page_ticket, replacement_pending, history, replacement_storage, ticket).is_error());
+    MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, replacement_ticket, replacement_pending, history, replacement_storage, ticket));
+    candidates = MUST(store->hibernation_candidates());
+    EXPECT_EQ(candidates.size(), 1uz);
+    EXPECT_EQ(candidates[0].ticket, replacement_ticket);
+    EXPECT_EQ(candidates[0].phase, HibernationCandidatePhase::AwaitingRelease);
+    EXPECT_EQ(candidates[0].session_storage.digest, replacement_storage.digest);
+}
+
+TEST_CASE(v15_pidfs_cookie_columns_reject_numeric_affinity_and_preserve_decimal_hex_text)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto url = parse_url("https://candidate-cookie-affinity.example/"sv);
+    auto tab = open_tab(*store, window, url.serialize());
+    auto ticket = make_candidate_ticket(window, tab);
+    auto live_source = make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation);
+    MUST(store->save_tab_model_snapshot(window, live_source));
+    auto history = make_snapshot({ "https://candidate-cookie-affinity.example/"sv });
+    auto pending = make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation);
+    MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, pending, history, make_candidate_storage_snapshot()));
+    auto hibernated = make_release_snapshot(window, tab, url, TabLifecycle::Hibernated, ticket.target_generation);
+    MUST(store->finalize_hibernation_release(ticket, hibernated));
+
+    EXPECT(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET source_pidfs_inode = 1234567890123456 WHERE tab_id = {};", tab)).is_error());
+    EXPECT(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET source_pidfs_inode = 1234567890123456.0 WHERE tab_id = {};", tab)).is_error());
+    constexpr u64 decimal_cookie = 0x1234567890123456ull;
+    MUST(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET source_pidfs_inode = '1234567890123456' WHERE tab_id = {};", tab)));
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT typeof(source_pidfs_inode) = 'text' FROM TabHibernationCandidates WHERE tab_id = {};", tab))), 1);
+
+    auto candidates = MUST(store->hibernation_candidates());
+    EXPECT_EQ(candidates.size(), 1uz);
+    EXPECT_EQ(candidates[0].ticket.source_process.pidfs_inode, decimal_cookie);
+    auto rebound_ticket = candidates[0].ticket;
+    auto content = HibernationStorageContentIdentity { .revision = candidates[0].storage_revision, .digest = candidates[0].session_storage.digest };
+    auto wake_pending = make_release_snapshot(window, tab, url, TabLifecycle::Loading, rebound_ticket.target_generation + 1);
+    auto wake = MUST(store->begin_hibernation_wake(rebound_ticket, content, 2201, wake_pending));
+    auto wake_process = HibernationVerifiedProcessIdentity { .birth = { .boot_id = "abcdef01-2345-6789-abcd-ef0123456789"_string, .pid = 4343, .start_time_ticks = 11200, .child_id = 78 }, .pidfs_inode = 0x80000000000000a1ull };
+    MUST(store->bind_hibernation_wake_process(wake, wake_process, 2202));
+    EXPECT(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET wake_pidfs_inode = 1234567890123456 WHERE tab_id = {};", tab)).is_error());
+    EXPECT(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET wake_pidfs_inode = 1234567890123456.0 WHERE tab_id = {};", tab)).is_error());
+    MUST(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET wake_pidfs_inode = '1234567890123456' WHERE tab_id = {};", tab)));
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT typeof(wake_pidfs_inode) = 'text' FROM TabHibernationCandidates WHERE tab_id = {};", tab))), 1);
+    candidates = MUST(store->hibernation_candidates());
+    EXPECT_EQ(candidates.size(), 1uz);
+    EXPECT(candidates[0].wake_process.has_value());
+    EXPECT_EQ(candidates[0].wake_process->pidfs_inode, decimal_cookie);
+}
+
+TEST_CASE(hibernation_candidate_is_fail_closed_after_database_reopen)
+{
+    auto database_directory = ByteString::formatted("{}/ladybird-session-store-candidate-test-{}", Core::StandardPaths::tempfile_directory(), generate_random_uuid());
+    MUST(Core::Directory::create(database_directory, Core::Directory::CreateDirectories::Yes));
+    auto cleanup = ScopeGuard([&] { MUST(FileSystem::remove(database_directory, FileSystem::RecursionMode::Allowed)); });
+
+    SessionWindowId window_id = 0;
+    SessionTabId tab_id = 0;
+    HibernationCandidateTicket ticket;
+    String pending_text;
+    {
+        auto database = MUST(Database::Database::create(database_directory, "Sessions"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
+        MUST(SessionStore::migrate_schema(*database));
+        auto store = MUST(SessionStore::create(*database));
+        auto window = MUST(store->window_opened());
+        auto url = parse_url("https://candidate-reopen.example/state"sv);
+        auto tab = open_tab(*store, window, url.serialize());
+        window_id = window;
+        tab_id = tab;
+        ticket = make_candidate_ticket(window, tab, 12, 991);
+        auto baseline = make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation);
+        MUST(store->save_tab_model_snapshot(window, baseline));
+        auto pending = make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation);
+        pending_text = MUST(pending.encode());
+        auto history = make_snapshot({ "https://candidate-reopen.example/state"sv });
+        MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, pending, history, make_candidate_storage_snapshot()));
+    }
+    {
+        auto database = MUST(Database::Database::create(database_directory, "Sessions"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
+        EXPECT(SessionStore::migrate_schema(*database).is_error());
+        EXPECT_EQ(MUST(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
+        EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM TabHibernationCandidates WHERE tab_id = {} AND window_id = {} AND source_generation = 12 AND target_generation = 13 AND operation_nonce = 991 AND phase = 0;", tab_id, window_id))), 1);
+        EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE id = {} AND session_id = {};", tab_id, window_id))), 1);
+        auto snapshot = MUST(database->prepare_statement(MUST(String::formatted("SELECT tab_model_snapshot FROM Sessions WHERE id = {}", window_id))));
+        String actual;
+        database->execute_statement(snapshot, [&](auto id) -> ErrorOr<void> { actual = database->result_column<String>(id, 0); return {}; });
+        EXPECT_EQ(actual, pending_text);
+        EXPECT(SessionStore::create(*database).is_error());
+        EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM TabHibernationCandidates WHERE tab_id = {} AND operation_nonce = 991;", tab_id))), 1);
+    }
+}
+
+TEST_CASE(hibernation_candidate_reader_pages_metadata_and_loads_one_exact_candidate)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    constexpr size_t candidate_count = 240;
+    Vector<SessionTabId> tab_ids;
+    for (size_t index = 0; index < candidate_count; ++index) {
+        auto window = MUST(store->window_opened());
+        auto url_string = MUST(String::formatted("https://reader-{}.example/state"sv, index));
+        auto url = parse_url(url_string.bytes_as_string_view());
+        auto tab = open_tab(*store, window, url.serialize());
+        tab_ids.append(tab);
+        auto ticket = make_candidate_ticket(window, tab, 3, index + 1);
+        auto live = make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation);
+        MUST(store->save_tab_model_snapshot(window, live));
+        auto pending = make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation);
+        auto serialized_url = url.serialize();
+        auto history = make_snapshot({ serialized_url.bytes_as_string_view() });
+        MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, pending, history, make_candidate_storage_snapshot()));
+        auto hibernated = make_release_snapshot(window, tab, url, TabLifecycle::Hibernated, ticket.target_generation);
+        MUST(store->finalize_hibernation_release(ticket, hibernated));
+    }
+
+    auto reader = MUST(SessionStore::HibernationCandidateReader::open(database));
+    EXPECT_EQ(MUST(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
+    EXPECT(reader->read_page({}, 0).is_error());
+    EXPECT(reader->read_page({}, 101).is_error());
+    EXPECT(reader->read_page(-1, 10).is_error());
+
+    auto first_page = MUST(reader->read_page({}, 23));
+    EXPECT_EQ(first_page.candidates.size(), 23uz);
+    EXPECT_EQ(first_page.next_cursor, Optional<SessionTabId> { first_page.candidates.last().ticket.tab_id });
+    EXPECT_EQ(first_page.candidates[0].ticket.tab_id, 1);
+    auto first_loaded = MUST(reader->load(first_page.candidates[0]));
+    EXPECT_EQ(first_loaded.candidate.ticket.tab_id, 1);
+    auto selected = first_page.candidates[5];
+    auto loaded = MUST(reader->load(selected));
+    EXPECT_EQ(loaded.candidate.ticket, selected.ticket);
+    EXPECT_EQ(loaded.candidate.phase, HibernationCandidatePhase::Hibernated);
+    EXPECT(loaded.candidate.history.has_value());
+    EXPECT_EQ(loaded.candidate.history->current_used_step_index, selected.history_current_used_step_index.value());
+    EXPECT_EQ(loaded.current_window_topology.window_id, selected.ticket.window_id);
+
+    auto update_revision_sql = MUST(String::formatted("UPDATE TabHibernationCandidates SET storage_revision = storage_revision + 1 WHERE tab_id = {};"sv, selected.ticket.tab_id));
+    MUST(database->execute_raw(update_revision_sql.bytes_as_string_view()));
+    EXPECT(reader->load(selected).is_error());
+    auto refreshed_content_page = MUST(reader->read_page(selected.ticket.tab_id - 1, 1));
+    EXPECT_EQ(refreshed_content_page.candidates.size(), 1uz);
+    selected = refreshed_content_page.candidates[0];
+    EXPECT_EQ(selected.content_identity.revision, loaded.candidate.storage_revision + 1);
+    auto refreshed_content_load = MUST(reader->load(selected));
+    EXPECT_EQ(refreshed_content_load.candidate.storage_revision, selected.content_identity.revision);
+
+    // Deleting a row after the cursor is selected does not shift or duplicate later keyset pages.
+    auto deleted_tab = tab_ids[40];
+    MUST(store->tab_closed({ .tab_id = deleted_tab, .closed_at = UnixDateTime::now() }));
+    Vector<SessionTabId> observed;
+    for (auto cursor = first_page.next_cursor; cursor.has_value();) {
+        auto next_page = MUST(reader->read_page(cursor, 17));
+        for (auto const& candidate : next_page.candidates)
+            observed.append(candidate.ticket.tab_id);
+        if (!next_page.next_cursor.has_value())
+            break;
+        cursor = next_page.next_cursor;
+    }
+    for (auto tab : observed)
+        EXPECT(tab != deleted_tab);
+    for (size_t index = 1; index < observed.size(); ++index)
+        EXPECT(observed[index - 1] < observed[index]);
+    EXPECT_EQ(observed.size(), candidate_count - 23 - 1);
+
+    // A real phase/owner transition invalidates the selected summary. A freshly selected summary still loads.
+    auto selected_url_text = MUST(String::formatted("https://reader-{}.example/state"sv, selected.ticket.window_id - 1));
+    auto selected_url = parse_url(selected_url_text.bytes_as_string_view());
+    auto wake_pending = make_release_snapshot(selected.ticket.window_id, selected.ticket.tab_id, selected_url, TabLifecycle::Loading, selected.ticket.target_generation + 1);
+    auto wake = MUST(store->begin_hibernation_wake(selected.ticket, selected.content_identity, 9001, wake_pending));
+    auto wake_process = selected.ticket.source_process;
+    MUST(store->bind_hibernation_wake_process(wake, wake_process, selected.ticket.source_page_id + 1));
+    EXPECT(reader->load(selected).is_error());
+    auto refreshed_page = MUST(reader->read_page(selected.ticket.tab_id - 1, 1));
+    EXPECT_EQ(refreshed_page.candidates.size(), 1uz);
+    EXPECT_EQ(refreshed_page.candidates[0].phase, HibernationCandidatePhase::PendingWake);
+    auto refreshed_load = MUST(reader->load(refreshed_page.candidates[0]));
+    EXPECT(refreshed_load.candidate.wake_process.has_value());
+    EXPECT_EQ(refreshed_load.candidate.wake_process->pidfs_inode, wake_process.pidfs_inode);
+    EXPECT(SessionStore::create(*database).is_error());
+
+    MUST(database->execute_raw("PRAGMA ignore_check_constraints = ON; UPDATE TabHibernationCandidates SET storage_payload = zeroblob(length(storage_payload)) WHERE tab_id = 10;"sv));
+    auto bounded_but_corrupt_page = MUST(reader->read_page({}, 23));
+    auto corrupt_summary = bounded_but_corrupt_page.candidates.find_if([](auto const& candidate) { return candidate.ticket.tab_id == 10; });
+    EXPECT(corrupt_summary != bounded_but_corrupt_page.candidates.end());
+    if (corrupt_summary != bounded_but_corrupt_page.candidates.end())
+        EXPECT(reader->load(*corrupt_summary).is_error());
+    MUST(database->execute_raw("UPDATE TabHibernationCandidates SET storage_payload = 'not-a-blob' WHERE tab_id = 10;"sv));
+    EXPECT(reader->read_page({}, 23).is_error());
+}
+
+TEST_CASE(retained_hibernation_storage_key_clear_is_exact_and_invalidates_old_content)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto url = parse_url("https://candidate.example/state"sv);
+    auto tab = open_tab(*store, window, url.serialize());
+    auto ticket = make_candidate_ticket(window, tab, 8, 901);
+    MUST(store->save_tab_model_snapshot(window, make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation)));
+    auto history = make_snapshot({ "https://candidate.example/state"sv });
+    MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation), history, make_candidate_storage_snapshot()));
+    MUST(store->finalize_hibernation_release(ticket, make_release_snapshot(window, tab, url, TabLifecycle::Hibernated, ticket.target_generation)));
+
+    auto reader = MUST(SessionStore::HibernationCandidateReader::open(database));
+    auto summary = MUST(reader->read_page({}, 1)).candidates[0];
+    auto other_window = MUST(store->window_opened());
+    auto other_tab = open_tab(*store, other_window, url.serialize());
+    auto other_ticket = make_candidate_ticket(other_window, other_tab, 18, 902);
+    auto other_history = make_snapshot({ "https://candidate.example/state"sv });
+    MUST(store->save_tab_model_snapshot(other_window, make_release_snapshot(other_window, other_tab, url, TabLifecycle::Live, other_ticket.source_generation)));
+    MUST(store->commit_hibernation_candidate({ .tab_id = other_tab, .history = other_history, .url = url }, other_ticket, make_release_snapshot(other_window, other_tab, url, TabLifecycle::Hibernating, other_ticket.source_generation), other_history, make_candidate_storage_snapshot()));
+    EXPECT_EQ(MUST(store->clear_hibernation_candidate_storage_key(tab, "https://missing.example"_string)), 0uz);
+    EXPECT_EQ(MUST(store->clear_hibernation_candidate_storage_key(tab, "https://candidate.example"_string)), 1uz);
+    EXPECT(reader->load(summary).is_error());
+    auto refreshed = MUST(reader->read_page({}, 1)).candidates[0];
+    EXPECT_EQ(refreshed.phase, HibernationCandidatePhase::Hibernated);
+    EXPECT_EQ(refreshed.content_identity.revision, summary.content_identity.revision + 1);
+    auto loaded = MUST(reader->load(refreshed));
+    auto restored = MUST(StorageJar::create_from_session_storage_snapshot(loaded.candidate.session_storage));
+    EXPECT(restored->get_all_items(StorageEndpointType::SessionStorage, "https://candidate.example"_string).is_empty());
+    EXPECT_EQ(MUST(store->clear_hibernation_candidate_storage_key(tab, "https://candidate.example"_string)), 0uz);
+    EXPECT_EQ(MUST(store->clear_hibernation_candidate_storage_key(tab + 1000, "https://candidate.example"_string)), 0uz);
+    auto all_candidates = MUST(store->hibernation_candidates());
+    auto other_candidate = all_candidates.find_if([&](auto const& candidate) { return candidate.ticket.tab_id == other_tab; });
+    VERIFY(other_candidate != all_candidates.end());
+    auto other_jar = MUST(StorageJar::create_from_session_storage_snapshot(other_candidate->session_storage));
+    EXPECT_EQ(other_jar->get_all_items(StorageEndpointType::SessionStorage, "https://candidate.example"_string).size(), 1uz);
+    EXPECT(store->clear_hibernation_candidate_storage_key(0, "https://candidate.example"_string).is_error());
+    EXPECT(store->clear_hibernation_candidate_storage_key(tab, ""_string).is_error());
+}
+
+TEST_CASE(session_store_loads_only_the_exact_requested_hibernation_candidate)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+
+    auto create_candidate = [&](StringView host, u64 generation, u64 nonce) {
+        auto window = MUST(store->window_opened());
+        auto url_text = MUST(String::formatted("https://{}/state"sv, host));
+        auto url = parse_url(url_text.bytes_as_string_view());
+        auto tab = open_tab(*store, window, url.serialize());
+        auto ticket = make_candidate_ticket(window, tab, generation, nonce);
+        auto history = make_snapshot({ url.serialize().bytes_as_string_view() });
+        MUST(store->save_tab_model_snapshot(window, make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation)));
+        MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation), history, make_candidate_storage_snapshot()));
+        MUST(store->finalize_hibernation_release(ticket, make_release_snapshot(window, tab, url, TabLifecycle::Hibernated, ticket.target_generation)));
+        return tab;
+    };
+
+    auto first_tab = create_candidate("one-candidate.example"sv, 4, 1001);
+    auto missing_tab = MUST(store->reserve_untracked_tab_id());
+    auto later_tab = create_candidate("later-candidate.example"sv, 8, 1002);
+    EXPECT_EQ(missing_tab, first_tab + 1);
+    EXPECT_EQ(later_tab, missing_tab + 1);
+
+    EXPECT(store->load_hibernation_candidate(0).is_error());
+    EXPECT(store->load_hibernation_candidate(-1).is_error());
+    auto first = MUST(store->load_hibernation_candidate(first_tab));
+    ASSERT(first.has_value());
+    EXPECT_EQ(first->candidate.ticket.tab_id, first_tab);
+    auto later = MUST(store->load_hibernation_candidate(later_tab));
+    ASSERT(later.has_value());
+    EXPECT_EQ(later->candidate.ticket.tab_id, later_tab);
+    EXPECT_EQ(later->current_window_topology.window_id, later->candidate.ticket.window_id);
+
+    // The bounded one-row page may contain the next candidate, but an untracked ID must not return it.
+    auto missing = MUST(store->load_hibernation_candidate(missing_tab));
+    EXPECT(!missing.has_value());
+
+    auto transient_store = SessionStore::create();
+    EXPECT(transient_store->load_hibernation_candidate(first_tab).is_error());
+}
+
+TEST_CASE(retained_hibernation_storage_since_clear_preserves_each_candidate_phase)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    Vector<SessionTabId> tab_ids;
+    Vector<HibernationCandidatePhase> phases;
+    Optional<HibernationWakeTicket> bound_pending_wake;
+    for (size_t index = 0; index < 5; ++index) {
+        auto window = MUST(store->window_opened());
+        auto url_text = MUST(String::formatted("https://phase-{}.example/state"sv, index));
+        auto url = parse_url(url_text.bytes_as_string_view());
+        auto tab = open_tab(*store, window, url.serialize());
+        tab_ids.append(tab);
+        auto ticket = make_candidate_ticket(window, tab, 30 + index * 3, 1000 + index);
+        auto live = make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation);
+        MUST(store->save_tab_model_snapshot(window, live));
+        auto history = make_snapshot({ url_text.bytes_as_string_view() });
+        MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation), history, make_candidate_storage_snapshot()));
+        auto phase = HibernationCandidatePhase::AwaitingRelease;
+        if (index >= 1) {
+            MUST(store->finalize_hibernation_release(ticket, make_release_snapshot(window, tab, url, TabLifecycle::Hibernated, ticket.target_generation)));
+            phase = HibernationCandidatePhase::Hibernated;
+        }
+        if (index >= 2) {
+            auto candidate = MUST(store->hibernation_candidates());
+            auto selected = candidate.find_if([&](auto const& record) { return record.ticket.tab_id == tab; });
+            VERIFY(selected != candidate.end());
+            auto wake_pending = make_release_snapshot(window, tab, url, TabLifecycle::Loading, ticket.target_generation + 1);
+            auto wake = MUST(store->begin_hibernation_wake(ticket, { .revision = selected->storage_revision, .digest = selected->session_storage.digest }, 7000 + index, wake_pending));
+            phase = HibernationCandidatePhase::PendingWake;
+            if (index >= 3) {
+                MUST(store->bind_hibernation_wake_process(wake, ticket.source_process, ticket.source_page_id + 1));
+                if (index == 3)
+                    bound_pending_wake = wake;
+                else {
+                    auto final = make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.target_generation + 1);
+                    MUST(store->finalize_hibernation_wake(wake, ticket.source_process, ticket.source_page_id + 1, final));
+                    phase = HibernationCandidatePhase::LiveCheckpoint;
+                }
+            }
+        }
+        phases.append(phase);
+    }
+
+    EXPECT_EQ(MUST(store->clear_hibernation_candidate_storage_since(UnixDateTime::latest())), 0uz);
+    auto pre_clear_candidates = MUST(store->hibernation_candidates());
+    auto stale_hibernated = pre_clear_candidates.find_if([&](auto const& record) { return record.phase == HibernationCandidatePhase::Hibernated; });
+    VERIFY(stale_hibernated != pre_clear_candidates.end());
+    auto stale_ticket = stale_hibernated->ticket;
+    auto stale_content = HibernationStorageContentIdentity { stale_hibernated->storage_revision, stale_hibernated->session_storage.digest };
+    auto stale_url = parse_url("https://phase-1.example/state"sv);
+    EXPECT_EQ(MUST(store->clear_hibernation_candidate_storage_since(UnixDateTime::epoch())), 5uz);
+    auto stale_pending = make_release_snapshot(stale_ticket.window_id, stale_ticket.tab_id, stale_url, TabLifecycle::Loading, stale_ticket.target_generation + 1);
+    EXPECT(store->begin_hibernation_wake(stale_ticket, stale_content, 8888, stale_pending).is_error());
+    VERIFY(bound_pending_wake.has_value());
+    auto stale_final = make_release_snapshot(bound_pending_wake->candidate.window_id, bound_pending_wake->candidate.tab_id, parse_url("https://phase-3.example/state"sv), TabLifecycle::Live, bound_pending_wake->target_generation);
+    EXPECT(store->finalize_hibernation_wake(*bound_pending_wake, bound_pending_wake->candidate.source_process, bound_pending_wake->candidate.source_page_id + 1, stale_final).is_error());
+    auto records = MUST(store->hibernation_candidates());
+    EXPECT_EQ(records.size(), 5uz);
+    for (auto const& record : records) {
+        auto phase_index = tab_ids.find_first_index(record.ticket.tab_id);
+        VERIFY(phase_index.has_value());
+        EXPECT_EQ(record.phase, phases[*phase_index]);
+        auto jar = MUST(StorageJar::create_from_session_storage_snapshot(record.session_storage));
+        EXPECT(jar->get_all_items(StorageEndpointType::SessionStorage, "https://candidate.example"_string).is_empty());
+    }
+    EXPECT_EQ(MUST(store->clear_hibernation_candidate_storage_since(UnixDateTime::latest())), 0uz);
+}
+
+TEST_CASE(retained_hibernation_storage_clear_rolls_back_prior_rows_on_later_corrupt_payload)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    Vector<SessionTabId> tabs;
+    for (size_t index = 0; index < 2; ++index) {
+        auto window = MUST(store->window_opened());
+        auto url_text = MUST(String::formatted("https://rollback-{}.example/state"sv, index));
+        auto url = parse_url(url_text.bytes_as_string_view());
+        auto tab = open_tab(*store, window, url.serialize());
+        tabs.append(tab);
+        auto ticket = make_candidate_ticket(window, tab, 40, 2000 + index);
+        auto history = make_snapshot({ url_text.bytes_as_string_view() });
+        MUST(store->save_tab_model_snapshot(window, make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation)));
+        MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation), history, make_candidate_storage_snapshot()));
+    }
+    auto first_before = MUST(store->hibernation_candidates())[0];
+    auto first_payload_hex = [&] {
+        auto statement = MUST(database->prepare_statement(ByteString::formatted("SELECT hex(storage_payload) AS payload_hex FROM TabHibernationCandidates WHERE tab_id = {};", tabs[0])));
+        String value;
+        MUST(database->try_execute_bound_statement(statement, [](auto&) -> ErrorOr<void> { return {}; }, [&](Database::ResultRow& row) -> ErrorOr<void> {
+            value = TRY(row.read_text("payload_hex"sv, SessionStorageSnapshot::maximum_serialized_bytes * 2));
+            return {};
+        }));
+        return value;
+    }();
+    MUST(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET storage_payload = zeroblob(length(storage_payload)) WHERE tab_id = {};", tabs[1])));
+    EXPECT(store->clear_hibernation_candidate_storage_since(UnixDateTime::epoch()).is_error());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT storage_revision FROM TabHibernationCandidates WHERE tab_id = {};", tabs[0]))), static_cast<i64>(first_before.storage_revision));
+    auto first_payload_after = [&] {
+        auto statement = MUST(database->prepare_statement(ByteString::formatted("SELECT hex(storage_payload) AS payload_hex FROM TabHibernationCandidates WHERE tab_id = {};", tabs[0])));
+        String value;
+        MUST(database->try_execute_bound_statement(statement, [](auto&) -> ErrorOr<void> { return {}; }, [&](Database::ResultRow& row) -> ErrorOr<void> {
+            value = TRY(row.read_text("payload_hex"sv, SessionStorageSnapshot::maximum_serialized_bytes * 2));
+            return {};
+        }));
+        return value;
+    }();
+    EXPECT_EQ(first_payload_after, first_payload_hex);
+}
+
+TEST_CASE(retained_hibernation_storage_clear_refuses_revision_overflow_atomically)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto url = parse_url("https://overflow.example/state"sv);
+    auto tab = open_tab(*store, window, url.serialize());
+    auto ticket = make_candidate_ticket(window, tab, 50, 3001);
+    auto history = make_snapshot({ "https://overflow.example/state"sv });
+    MUST(store->save_tab_model_snapshot(window, make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation)));
+    MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation), history, make_candidate_storage_snapshot()));
+    MUST(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET storage_revision = {} WHERE tab_id = {};", NumericLimits<i64>::max(), tab)));
+    EXPECT(store->clear_hibernation_candidate_storage_key(tab, "https://candidate.example"_string).is_error());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT storage_revision FROM TabHibernationCandidates WHERE tab_id = {};", tab))), NumericLimits<i64>::max());
+    EXPECT(MUST(store->hibernation_candidates())[0].session_storage.payload.size() > 12);
+}
+
+TEST_CASE(retained_hibernation_storage_clear_does_not_skip_nonpositive_candidate_ids)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto url = parse_url("https://negative-id.example/state"sv);
+    auto tab = open_tab(*store, window, url.serialize());
+    auto ticket = make_candidate_ticket(window, tab, 60, 4001);
+    auto history = make_snapshot({ "https://negative-id.example/state"sv });
+    MUST(store->save_tab_model_snapshot(window, make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation)));
+    MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation), history, make_candidate_storage_snapshot()));
+    MUST(database->execute_raw("PRAGMA foreign_keys = OFF;"sv));
+    MUST(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET tab_id = -{} WHERE tab_id = {};", tab, tab)));
+    MUST(database->execute_raw("PRAGMA foreign_keys = ON;"sv));
+    EXPECT(store->clear_hibernation_candidate_storage_since(UnixDateTime::epoch()).is_error());
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM TabHibernationCandidates WHERE tab_id < 0;"_string), 1);
+}
+
+TEST_CASE(retained_hibernation_storage_item_delete_is_exact_and_preserves_untouched_content)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto url = parse_url("https://candidate.example/state"sv);
+    auto first_window = MUST(store->window_opened());
+    auto first_tab = open_tab(*store, first_window, url.serialize());
+    auto first_ticket = make_candidate_ticket(first_window, first_tab, 70, 5001);
+    auto first_history = make_snapshot({ "https://candidate.example/state"sv });
+    MUST(store->save_tab_model_snapshot(first_window, make_release_snapshot(first_window, first_tab, url, TabLifecycle::Live, first_ticket.source_generation)));
+    auto first_storage = make_item_delete_candidate_storage_snapshot();
+    MUST(store->commit_hibernation_candidate({ .tab_id = first_tab, .history = first_history, .url = url }, first_ticket, make_release_snapshot(first_window, first_tab, url, TabLifecycle::Hibernating, first_ticket.source_generation), first_history, first_storage));
+
+    auto second_window = MUST(store->window_opened());
+    auto second_tab = open_tab(*store, second_window, url.serialize());
+    auto second_ticket = make_candidate_ticket(second_window, second_tab, 80, 5002);
+    auto second_history = make_snapshot({ "https://candidate.example/state"sv });
+    MUST(store->save_tab_model_snapshot(second_window, make_release_snapshot(second_window, second_tab, url, TabLifecycle::Live, second_ticket.source_generation)));
+    auto second_storage = make_item_delete_candidate_storage_snapshot();
+    MUST(store->commit_hibernation_candidate({ .tab_id = second_tab, .history = second_history, .url = url }, second_ticket, make_release_snapshot(second_window, second_tab, url, TabLifecycle::Hibernating, second_ticket.source_generation), second_history, second_storage));
+
+    auto reader = MUST(SessionStore::HibernationCandidateReader::open(database));
+    auto original_summary = MUST(reader->read_page({}, 1)).candidates[0];
+    auto expected_jar = MUST(StorageJar::create_from_session_storage_snapshot(first_storage));
+    expected_jar->remove_item(StorageEndpointType::SessionStorage, "https://candidate.example"_string, "remove"_utf16);
+    auto expected_storage = MUST(expected_jar->snapshot_session_storage());
+
+    EXPECT_EQ(MUST(store->remove_hibernation_candidate_storage_item(first_tab, "https://candidate.example"_string, "remove"_utf16)), 1uz);
+    EXPECT(reader->load(original_summary).is_error());
+    auto updated_page = MUST(reader->read_page({}, 1));
+    auto updated_summary = updated_page.candidates[0];
+    EXPECT_EQ(updated_summary.content_identity.revision, original_summary.content_identity.revision + 1);
+    auto updated = MUST(reader->load(updated_summary));
+    EXPECT_EQ(updated.candidate.session_storage.payload.size(), expected_storage.payload.size());
+    EXPECT(__builtin_memcmp(updated.candidate.session_storage.payload.bytes().data(), expected_storage.payload.bytes().data(), expected_storage.payload.size()) == 0);
+    auto updated_jar = MUST(StorageJar::create_from_session_storage_snapshot(updated.candidate.session_storage));
+    EXPECT_EQ(updated_jar->get_item(StorageEndpointType::SessionStorage, "https://candidate.example"_string, ""_utf16), Optional<Utf16String> { "empty-key value"_utf16 });
+    EXPECT_EQ(updated_jar->get_item(StorageEndpointType::SessionStorage, "https://candidate.example"_string, "remove"_utf16), Optional<Utf16String> {});
+    EXPECT_EQ(updated_jar->get_item(StorageEndpointType::SessionStorage, "https://candidate.example"_string, "keep"_utf16), Optional<Utf16String> { "keep me"_utf16 });
+    EXPECT_EQ(updated_jar->get_item(StorageEndpointType::SessionStorage, "https://candidate.example"_string, "other"_utf16), Optional<Utf16String> { "other value"_utf16 });
+    EXPECT_EQ(MUST(store->remove_hibernation_candidate_storage_item(first_tab, "https://candidate.example"_string, "remove"_utf16)), 0uz);
+    auto unchanged_summary = MUST(reader->read_page({}, 1)).candidates[0];
+    EXPECT_EQ(unchanged_summary.content_identity, updated_summary.content_identity);
+    EXPECT_EQ(MUST(store->remove_hibernation_candidate_storage_item(first_tab, "https://candidate.example"_string, ""_utf16)), 1uz);
+    auto after_empty_key = MUST(reader->load(MUST(reader->read_page({}, 1)).candidates[0]));
+    auto empty_key_removed = MUST(StorageJar::create_from_session_storage_snapshot(after_empty_key.candidate.session_storage));
+    EXPECT_EQ(empty_key_removed->get_item(StorageEndpointType::SessionStorage, "https://candidate.example"_string, ""_utf16), Optional<Utf16String> {});
+
+    auto all_candidates = MUST(store->hibernation_candidates());
+    auto sibling = all_candidates.find_if([&](auto const& candidate) { return candidate.ticket.tab_id == second_tab; });
+    VERIFY(sibling != all_candidates.end());
+    auto sibling_jar = MUST(StorageJar::create_from_session_storage_snapshot(sibling->session_storage));
+    EXPECT_EQ(sibling->storage_revision, 1u);
+    EXPECT_EQ(sibling_jar->get_item(StorageEndpointType::SessionStorage, "https://candidate.example"_string, "remove"_utf16), Optional<Utf16String> { "remove me"_utf16 });
+
+    EXPECT(store->remove_hibernation_candidate_storage_item(0, "https://candidate.example"_string, "remove"_utf16).is_error());
+    EXPECT(store->remove_hibernation_candidate_storage_item(first_tab, ""_string, "remove"_utf16).is_error());
+    EXPECT_EQ(MUST(store->remove_hibernation_candidate_storage_item(first_tab + 1000, "https://candidate.example"_string, "remove"_utf16)), 0uz);
+    auto oversized_key = Utf16String::repeated('x', SessionStorageSnapshot::maximum_serialized_bytes / sizeof(u16) + 1);
+    auto transient_store = SessionStore::create();
+    EXPECT(transient_store->remove_hibernation_candidate_storage_item(1, "https://candidate.example"_string, oversized_key).is_error());
+}
+
+TEST_CASE(hibernation_candidates_block_active_mutation_but_stable_candidates_follow_tab_moves)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto source = MUST(store->window_opened());
+    auto target = MUST(store->window_opened());
+    auto unrelated = open_tab(*store, target, "https://candidate-unrelated.example/"sv);
+    auto url = parse_url("https://candidate-move.example/current"sv);
+    auto tab = open_tab(*store, source, url.serialize());
+    auto ticket = make_candidate_ticket(source, tab, 5, 88);
+    auto live = make_release_snapshot(source, tab, url, TabLifecycle::Live, ticket.source_generation);
+    MUST(store->save_tab_model_snapshot(source, live));
+    auto history = make_snapshot({ "https://candidate-move.example/prior"sv, "https://candidate-move.example/current"sv });
+    auto pending = make_release_snapshot(source, tab, url, TabLifecycle::Hibernating, ticket.source_generation);
+    MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, pending, history, make_candidate_storage_snapshot()));
+    EXPECT(database->execute_raw(ByteString::formatted("UPDATE SessionTabs SET session_id = {}, tab_ordinal = 1 WHERE id = {};", source, unrelated)).is_error());
+    EXPECT(database->execute_raw(ByteString::formatted("UPDATE Sessions SET tab_model_snapshot = NULL WHERE id = {};", source)).is_error());
+    EXPECT_EQ(MUST(store->load_tab_model_snapshot(source)).value(), MUST(pending.encode()));
+    EXPECT(database->execute_raw("INSERT INTO SessionTabs (id, session_id, tab_ordinal, active_url, current_used_step_index, pinned) VALUES (9999, 1, 1, 'https://direct-sql.example/', 0, 0);"sv).is_error());
+    EXPECT(store->tab_closed({ .tab_id = tab, .closed_at = UnixDateTime::now() }).is_error());
+
+    auto hibernated = make_release_snapshot(source, tab, url, TabLifecycle::Hibernated, ticket.target_generation);
+    MUST(store->finalize_hibernation_release(ticket, hibernated));
+
+    // The candidate history/index are independent of the mutable live SessionTabs history rows.
+    MUST(database->execute_raw(ByteString::formatted("UPDATE SessionTabs SET current_used_step_index = 0 WHERE id = {}", tab)));
+    auto candidates = MUST(store->hibernation_candidates());
+    EXPECT_EQ(candidates[0].history_current_used_step_index, Optional<size_t> { 1 });
+    EXPECT(candidates[0].history.has_value());
+    EXPECT_EQ(candidates[0].history->current_used_step_index, 1uz);
+
+    TabModel target_model;
+    MUST(target_model.insert_tab({ .id = unrelated, .window_id = target, .title = "unrelated"_string, .url = parse_url("https://candidate-unrelated.example/"sv) }));
+    MUST(target_model.insert_tab({ .id = tab, .window_id = target, .title = "candidate"_string, .url = url, .lifecycle = TabLifecycle::Hibernated, .generation = ticket.target_generation }));
+    auto target_snapshot = MUST(TabModelSnapshot::capture(target_model, target));
+    SessionStore::WindowTopologyCommit source_commit {
+        .id = source,
+        .ordered_tabs = {},
+        .active_tab = {},
+        .snapshot = make_tab_model_snapshot(source, {}),
+    };
+    SessionStore::WindowTopologyCommit target_commit {
+        .id = target,
+        .ordered_tabs = { unrelated, tab },
+        .active_tab = {},
+        .snapshot = target_snapshot,
+    };
+    MUST(store->transfer_tabs_and_commit_topology({ tab }, source_commit, target_commit));
+    candidates = MUST(store->hibernation_candidates());
+    EXPECT_EQ(candidates.size(), 1uz);
+    EXPECT_EQ(candidates[0].ticket.window_id, target);
+    EXPECT_EQ(candidates[0].ticket.tab_id, tab);
+    EXPECT_EQ(candidates[0].phase, HibernationCandidatePhase::Hibernated);
+    EXPECT_EQ(candidates[0].history_current_used_step_index, Optional<size_t> { 1 });
+    EXPECT_EQ(candidates[0].history->current_used_step_index, 1uz);
+    MUST(store->tab_closed({ .tab_id = tab, .closed_at = UnixDateTime::now() }));
+    EXPECT(MUST(store->hibernation_candidates()).is_empty());
+}
+
+TEST_CASE(closing_a_window_retains_stable_hibernation_candidates_for_startup)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto url = parse_url("https://candidate-window-close.example/"sv);
+    auto tab = open_tab(*store, window, url.serialize());
+    auto ticket = make_candidate_ticket(window, tab, 8, 108);
+    auto live = make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation);
+    MUST(store->save_tab_model_snapshot(window, live));
+    auto history = make_snapshot({ "https://candidate-window-close.example/"sv });
+    auto pending = make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation);
+    MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, pending, history, make_candidate_storage_snapshot()));
+    auto hibernated = make_release_snapshot(window, tab, url, TabLifecycle::Hibernated, ticket.target_generation);
+    MUST(store->finalize_hibernation_release(ticket, hibernated));
+
+    MUST(store->window_closing({ .window_id = window, .active_tab_index = 0, .closed_at = UnixDateTime::now() }));
+    auto candidate = MUST(store->load_hibernation_candidate(tab));
+    ASSERT(candidate.has_value());
+    EXPECT_EQ(candidate->candidate.phase, HibernationCandidatePhase::Hibernated);
+    EXPECT_EQ(candidate->candidate.ticket.window_id, window);
+    EXPECT(!candidate->candidate.session_storage.payload.is_empty());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT kind FROM Sessions WHERE id = {};", window))), 2);
+}
+
+TEST_CASE(candidate_enumeration_revalidates_phase_and_owner_constraints)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto url = parse_url("https://candidate-corruption.example/"sv);
+    auto tab = open_tab(*store, window, url.serialize());
+    auto ticket = make_candidate_ticket(window, tab, 10, 110);
+    auto live = make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation);
+    MUST(store->save_tab_model_snapshot(window, live));
+    auto history = make_snapshot({ "https://candidate-corruption.example/"sv });
+    auto pending = make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation);
+    MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, pending, history, make_candidate_storage_snapshot()));
+    auto hibernated = make_release_snapshot(window, tab, url, TabLifecycle::Hibernated, ticket.target_generation);
+    MUST(store->finalize_hibernation_release(ticket, hibernated));
+    EXPECT_EQ(MUST(store->hibernation_candidates()).size(), 1uz);
+    EXPECT(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET source_pidfs_inode = 'FFFFFFFFFFFFFFFF' WHERE tab_id = {};", tab)).is_error());
+
+    MUST(database->execute_raw("PRAGMA ignore_check_constraints = ON;"sv));
+    MUST(database->execute_raw(ByteString::formatted("UPDATE TabHibernationCandidates SET phase = 3, source_pidfs_inode = 'FFFFFFFFFFFFFFFF' WHERE tab_id = {};", tab)));
+    EXPECT(store->hibernation_candidates().is_error());
+}
+
+TEST_CASE(handoff_generation_boundary_keeps_the_checked_final_wake_generation_representable)
+{
+    auto database = create_session_database();
+    auto store = MUST(SessionStore::create(*database));
+    auto window = MUST(store->window_opened());
+    auto url = parse_url("https://candidate-generation-boundary.example/"sv);
+    auto tab = open_tab(*store, window, url.serialize());
+    constexpr u64 max_i64 = static_cast<u64>(NumericLimits<i64>::max());
+    auto ticket = make_candidate_ticket(window, tab, max_i64 - 2, 120);
+    auto live = make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation);
+    MUST(store->save_tab_model_snapshot(window, live));
+    auto history = make_snapshot({ "https://candidate-generation-boundary.example/"sv });
+    auto pending = make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation);
+    MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket, pending, history, make_candidate_storage_snapshot()));
+    auto hibernated = make_release_snapshot(window, tab, url, TabLifecycle::Hibernated, ticket.target_generation);
+    MUST(store->finalize_hibernation_release(ticket, hibernated));
+    auto wake_pending = make_release_snapshot(window, tab, url, TabLifecycle::Loading, max_i64);
+    auto candidate = MUST(store->hibernation_candidates())[0];
+    auto wake = MUST(store->begin_hibernation_wake(ticket, { .revision = candidate.storage_revision, .digest = candidate.session_storage.digest }, 121, wake_pending));
+    EXPECT_EQ(wake.target_generation, max_i64);
 }
 
 TEST_CASE(pushes_coalesce_and_clean_tabs_redirty_conservatively)
@@ -2451,6 +4266,38 @@ TEST_CASE(retention_keeps_the_newest_closed_units)
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE kind = 2;"_string), 5);
 
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM SessionTabs;"_string), 30);
+}
+
+TEST_CASE(closed_window_retention_retires_older_stable_candidates_but_keeps_last_restore_checkpoint)
+{
+    auto database = create_session_database();
+    Vector<SessionTabId> candidate_tabs;
+    {
+        auto store = MUST(SessionStore::create(*database));
+        for (size_t index = 0; index < 7; ++index) {
+            auto window = MUST(store->window_opened());
+            auto url = parse_url(MUST(String::formatted("https://checkpoint-{}.example/state", index)));
+            auto tab = open_tab(*store, window, url.serialize());
+            candidate_tabs.append(tab);
+            auto ticket = make_candidate_ticket(window, tab, 10 + index * 2, 700 + index);
+            auto history = make_snapshot({ url.serialize().bytes_as_string_view() });
+            MUST(store->save_tab_model_snapshot(window, make_release_snapshot(window, tab, url, TabLifecycle::Live, ticket.source_generation)));
+            MUST(store->commit_hibernation_candidate({ .tab_id = tab, .history = history, .url = url }, ticket,
+                make_release_snapshot(window, tab, url, TabLifecycle::Hibernating, ticket.source_generation), history, make_candidate_storage_snapshot()));
+            MUST(store->finalize_hibernation_release(ticket, make_release_snapshot(window, tab, url, TabLifecycle::Hibernated, ticket.target_generation)));
+            MUST(store->window_closing({ .window_id = window, .active_tab_index = 0, .closed_at = UnixDateTime::from_seconds_since_epoch(static_cast<i64>(100 + index)) }));
+        }
+    }
+
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE kind = 2;"_string), 5);
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM TabHibernationCandidates;"_string), 5);
+    auto recovered = MUST(SessionStore::create(*database, SessionLaunchPolicy::Everything, HibernationStartupRecoveryMode::RecoverCandidates));
+    EXPECT(!MUST(recovered->load_hibernation_candidate(candidate_tabs[0])).has_value());
+    auto last_checkpoint = MUST(recovered->load_hibernation_candidate(candidate_tabs.last()));
+    ASSERT(last_checkpoint.has_value());
+    EXPECT_EQ(last_checkpoint->candidate.phase, HibernationCandidatePhase::Hibernated);
+    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE kind = 0;"_string), 1);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT id FROM Sessions WHERE kind = 0;"))), last_checkpoint->candidate.ticket.window_id);
 }
 
 TEST_CASE(remove_entries_accessed_since_deletes_closed_units)

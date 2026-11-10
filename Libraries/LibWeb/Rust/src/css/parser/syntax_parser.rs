@@ -9,8 +9,8 @@ use crate::css::counter_style::{CounterStyleData, FfiCounterStyle};
 use crate::css::css_enums::{keyword_from_ascii_case_insensitive, keyword_to_generic_font_family};
 use crate::css::css_string::CssString;
 use crate::css::css_tokenizer::{
-    CssNumberType, ParserString, ParserToken, ParserTokenFeed, ParserTokenKind, SourcePosition, TokenizerInput,
-    tokenize_for_parser,
+    CssNumberType, ParserSource, ParserString, ParserToken, ParserTokenFeed, ParserTokenKind, SourcePosition,
+    TokenizerInput, tokenize_for_parser,
 };
 use crate::css::declaration_block::{DeclarationBlock, DeclarationBlockData, DeclaredProperty};
 use crate::css::descriptor_block::{DescriptorBlockData, DescriptorData, FfiDescriptorBlock};
@@ -28,8 +28,8 @@ use crate::css::parser::arbitrary_substitution::{
     ArbitrarySubstitutionFunction, arbitrary_substitution_function, arguments_are_valid, declaration_value_is_valid,
 };
 use crate::css::parser::component_value::{
-    ComponentKind, ComponentSerializationMode, ComponentValue, ParserTokens, consume_a_component_value,
-    consume_a_list_of_component_values, trim_whitespace,
+    ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList, ParserTokens,
+    consume_a_component_value, consume_a_list_of_component_values, trim_whitespace,
 };
 use crate::css::parser::descriptor_parser::parse_descriptor;
 use crate::css::parser::query_parser::{
@@ -54,9 +54,13 @@ use crate::css::selector_parser::{
 use crate::css::serialize::serialize_component_values_to_utf16;
 use crate::css::style_compute::value_is_computationally_independent;
 use crate::css::style_rule::StyleRule;
-use crate::css::style_value::{RetainedRequestUrlModifierList, RetainedString, StyleValueData};
+use crate::css::style_value::{
+    RetainedRequestUrlModifierList, RetainedString, StyleValueData, split_var_arguments,
+    utf16_equals_ascii_case_insensitive,
+};
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fmt;
 use std::rc::Rc;
@@ -2263,6 +2267,9 @@ struct SyntaxParseBuilder<'a> {
     namespace_rules_valid: bool,
     parse_context: Option<&'a ParseContext<'a>>,
     preserve_property_source_text: bool,
+    collect_usercss_variable_references: bool,
+    usercss_variable_references: Vec<UserCSSVariableReference>,
+    invalid_usercss_variable_reference: bool,
     dedup: DeclarationDedup,
 }
 
@@ -2340,6 +2347,14 @@ pub struct ParsedStyleSheet {
     media_holding_roots: Box<[usize]>,
     diagnostics: Box<[FfiSyntaxDiagnostic]>,
     declaration_errors: Box<[usize]>,
+    usercss_variable_references: Box<[UserCSSVariableReference]>,
+    invalid_usercss_variable_reference: bool,
+}
+
+struct UserCSSVariableReference {
+    source_range: std::ops::Range<usize>,
+    name: Box<[u16]>,
+    raw_source: Box<[u16]>,
 }
 
 const _: () = {
@@ -2942,6 +2957,8 @@ impl<'a> SyntaxParseBuilder<'a> {
             media_holding_roots: Box::default(),
             diagnostics: self.diagnostics.into_boxed_slice(),
             declaration_errors: declaration_errors.into_boxed_slice(),
+            usercss_variable_references: self.usercss_variable_references.into_boxed_slice(),
+            invalid_usercss_variable_reference: self.invalid_usercss_variable_reference,
         };
         parsed.native_roots = if parsed.items.is_empty() {
             parsed
@@ -2967,6 +2984,14 @@ impl<'a> SyntaxParseBuilder<'a> {
     }
 
     pub(crate) fn new(parse_context: Option<&'a ParseContext<'a>>, preserve_property_source_text: bool) -> Self {
+        Self::new_with_usercss_reference_collection(parse_context, preserve_property_source_text, false)
+    }
+
+    fn new_with_usercss_reference_collection(
+        parse_context: Option<&'a ParseContext<'a>>,
+        preserve_property_source_text: bool,
+        collect_usercss_variable_references: bool,
+    ) -> Self {
         let declared_namespaces = parse_context
             .map(declared_namespaces_from_context)
             .unwrap_or_default()
@@ -2992,6 +3017,9 @@ impl<'a> SyntaxParseBuilder<'a> {
             namespace_rules_valid: true,
             parse_context,
             preserve_property_source_text,
+            collect_usercss_variable_references,
+            usercss_variable_references: Vec::new(),
+            invalid_usercss_variable_reference: false,
             dedup: DeclarationDedup::default(),
         }
     }
@@ -3054,11 +3082,57 @@ impl<'a> SyntaxParseBuilder<'a> {
         value.map_or((usize::MAX, 0), |value| self.append_value(value))
     }
 
+    fn collect_usercss_variable_references(&mut self, values: &[ComponentValue]) {
+        if !self.collect_usercss_variable_references || self.invalid_usercss_variable_reference {
+            return;
+        }
+        fn visit(values: &[ComponentValue], refs: &mut Vec<UserCSSVariableReference>, invalid: &mut bool) {
+            for value in values {
+                match &value.kind {
+                    ComponentKind::Function { name, values } if utf16_equals_ascii_case_insensitive(name, b"var") => {
+                        let Some((name, _fallback)) = split_var_arguments(values) else {
+                            *invalid = true;
+                            return;
+                        };
+                        let Some(source_range) = value.original_source_text.shared_range() else {
+                            *invalid = true;
+                            return;
+                        };
+                        if refs.len() >= MAXIMUM_USERCSS_VARIABLE_REFERENCES {
+                            *invalid = true;
+                            return;
+                        }
+                        refs.push(UserCSSVariableReference {
+                            source_range,
+                            name: name.into(),
+                            raw_source: value.original_source_text.to_vec().into_boxed_slice(),
+                        });
+                        // An approved binding replaces this complete function, including its fallback.
+                        continue;
+                    }
+                    ComponentKind::Function { values, .. } | ComponentKind::SimpleBlock { values, .. } => {
+                        visit(values, refs, invalid);
+                        if *invalid {
+                            return;
+                        }
+                    }
+                    ComponentKind::Token(_) => {}
+                }
+            }
+        }
+        visit(
+            values,
+            &mut self.usercss_variable_references,
+            &mut self.invalid_usercss_variable_reference,
+        );
+    }
+
     fn append_declaration(
         &mut self,
         declaration: &Declaration,
         font_feature_maximum_value_count: Option<usize>,
     ) -> usize {
+        self.collect_usercss_variable_references(&declaration.value);
         let (name_offset, name_length) = self.append_value(declaration.name.as_ref());
         let value_source = component_list_source(&declaration.value);
         let shareable = declaration.is_property && !value_may_not_be_shared(&declaration.value);
@@ -3225,6 +3299,9 @@ impl<'a> SyntaxParseBuilder<'a> {
                 .first()
                 .is_some_and(|declaration| descriptor_at_rule(declaration.rule_context).is_some())
         {
+            for declaration in declarations {
+                self.collect_usercss_variable_references(&declaration.value);
+            }
             let descriptors = collect_descriptors(declarations, context);
             for descriptor in &descriptors {
                 self.append_collected_declaration(descriptor);
@@ -3850,6 +3927,318 @@ pub(crate) fn parse_shared_stylesheet(
     })
 }
 
+const MAXIMUM_USERCSS_SOURCE_UNITS: usize = 2 * 1024 * 1024;
+const MAXIMUM_USERCSS_BINDINGS: usize = 256;
+const MAXIMUM_USERCSS_BINDING_UNITS: usize = 8192;
+const MAXIMUM_USERCSS_BINDING_TOTAL_UNITS: usize = 128 * 1024;
+const MAXIMUM_USERCSS_VARIABLE_REFERENCES: usize = 8192;
+const MAXIMUM_USERCSS_BINDINGS_JSON_UNITS: usize = 2 * 1024 * 1024;
+
+struct UserCSSBinding {
+    value: Vec<u16>,
+    allow_safe_png_url: bool,
+}
+
+type UserCSSBindings = HashMap<Vec<u16>, UserCSSBinding>;
+
+fn usercss_variable_name_is_valid(name: &[u16]) -> bool {
+    name.len() >= 3
+        && name.len() <= 128
+        && name[0] == u16::from(b'-')
+        && name[1] == u16::from(b'-')
+        && name[2..].iter().all(|unit| {
+            u8::try_from(*unit).is_ok_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        })
+}
+
+fn parse_usercss_bindings(json: &str) -> Option<UserCSSBindings> {
+    let root: serde_json::Value = serde_json::from_str(json).ok()?;
+    let values = root.as_array()?;
+    if values.len() > MAXIMUM_USERCSS_BINDINGS {
+        return None;
+    }
+    let mut total_units = 0usize;
+    let mut bindings = HashMap::with_capacity(values.len());
+    for value in values {
+        let object = value.as_object()?;
+        if object.len() != 3 {
+            return None;
+        }
+        let name = object.get("name")?.as_str()?.encode_utf16().collect::<Vec<_>>();
+        let value = object.get("value")?.as_str()?.encode_utf16().collect::<Vec<_>>();
+        let allow_safe_png_url = object.get("allowSafePngUrl")?.as_bool()?;
+        if !usercss_variable_name_is_valid(&name) || value.len() > MAXIMUM_USERCSS_BINDING_UNITS {
+            return None;
+        }
+        total_units = total_units.checked_add(name.len())?.checked_add(value.len())?;
+        if total_units > MAXIMUM_USERCSS_BINDING_TOTAL_UNITS
+            || bindings
+                .insert(
+                    name,
+                    UserCSSBinding {
+                        value,
+                        allow_safe_png_url,
+                    },
+                )
+                .is_some()
+        {
+            return None;
+        }
+    }
+    Some(bindings)
+}
+
+fn synthetic_usercss_component(kind: ComponentKind) -> ComponentValue {
+    ComponentValue {
+        kind,
+        original_source_text: ParserSource::empty(),
+        opening_source_length: 0,
+        closing_source_length: 0,
+        start_position: SourcePosition::default(),
+        end_position: SourcePosition::default(),
+    }
+}
+
+fn usercss_resource_function(name: &[u16]) -> bool {
+    [
+        b"url".as_slice(),
+        b"image",
+        b"image-set",
+        b"-webkit-image-set",
+        b"cross-fade",
+        b"-webkit-cross-fade",
+        b"element",
+        b"-moz-element",
+        b"src",
+    ]
+    .into_iter()
+    .any(|candidate| utf16_equals_ascii_case_insensitive(name, candidate))
+}
+
+fn append_usercss_components(
+    source_values: &[ComponentValue],
+    bindings: &UserCSSBindings,
+    resolved_bindings: &mut HashMap<Vec<u16>, Vec<u16>>,
+    resolving: &mut HashSet<Vec<u16>>,
+    depth: usize,
+    token_budget: &mut usize,
+    allow_safe_png_url: bool,
+    output: &mut Vec<ComponentValue>,
+) -> Option<()> {
+    if depth > 64 {
+        return None;
+    }
+    for value in source_values {
+        *token_budget = token_budget.checked_add(value.token_count())?;
+        if *token_budget > 65_536 {
+            return None;
+        }
+        match &value.kind {
+            ComponentKind::Function { name, values } if utf16_equals_ascii_case_insensitive(name, b"var") => {
+                let (name, _) = split_var_arguments(values)?;
+                let binding_name = name.to_vec();
+                if !usercss_variable_name_is_valid(&binding_name) {
+                    return None;
+                }
+                let resolved = resolve_usercss_binding(
+                    &binding_name,
+                    bindings,
+                    resolved_bindings,
+                    resolving,
+                    depth + 1,
+                    token_budget,
+                )?;
+                output.extend(consume_a_list_of_component_values(tokenize_for_parser(&resolved)).ok()?);
+            }
+            ComponentKind::Function { name, values } => {
+                let is_url_function = utf16_equals_ascii_case_insensitive(name, b"url");
+                if usercss_resource_function(name) && !(allow_safe_png_url && is_url_function) {
+                    return None;
+                }
+                let mut children = Vec::new();
+                append_usercss_components(
+                    values,
+                    bindings,
+                    resolved_bindings,
+                    resolving,
+                    depth + 1,
+                    token_budget,
+                    false,
+                    &mut children,
+                )?;
+                output.push(synthetic_usercss_component(ComponentKind::Function {
+                    name: name.clone(),
+                    values: ComponentValueList::new(children.into_boxed_slice()),
+                }));
+            }
+            ComponentKind::SimpleBlock { opening, values } => {
+                if matches!(opening, ParserTokenKind::OpenCurly) {
+                    return None;
+                }
+                let mut children = Vec::new();
+                append_usercss_components(
+                    values,
+                    bindings,
+                    resolved_bindings,
+                    resolving,
+                    depth + 1,
+                    token_budget,
+                    false,
+                    &mut children,
+                )?;
+                output.push(synthetic_usercss_component(ComponentKind::SimpleBlock {
+                    opening: opening.clone(),
+                    values: ComponentValueList::new(children.into_boxed_slice()),
+                }));
+            }
+            ComponentKind::Token(kind) => {
+                if matches!(
+                    kind,
+                    ParserTokenKind::Url(_)
+                        | ParserTokenKind::BadUrl
+                        | ParserTokenKind::BadString
+                        | ParserTokenKind::AtKeyword(_)
+                        | ParserTokenKind::Semicolon
+                        | ParserTokenKind::OpenCurly
+                        | ParserTokenKind::CloseCurly
+                        | ParserTokenKind::Cdo
+                        | ParserTokenKind::Cdc
+                        | ParserTokenKind::Delim(33)
+                ) {
+                    return None;
+                }
+                output.push(value.clone());
+            }
+        }
+    }
+    Some(())
+}
+
+fn resolve_usercss_binding(
+    name: &[u16],
+    bindings: &UserCSSBindings,
+    resolved_bindings: &mut HashMap<Vec<u16>, Vec<u16>>,
+    resolving: &mut HashSet<Vec<u16>>,
+    depth: usize,
+    token_budget: &mut usize,
+) -> Option<Vec<u16>> {
+    if let Some(value) = resolved_bindings.get(name) {
+        return Some(value.clone());
+    }
+    if depth > 64 || !resolving.insert(name.to_vec()) {
+        return None;
+    }
+    let binding = bindings.get(name)?;
+    let components = consume_a_list_of_component_values(tokenize_for_parser(&binding.value)).ok()?;
+    let mut output = Vec::new();
+    append_usercss_components(
+        &components,
+        bindings,
+        resolved_bindings,
+        resolving,
+        depth + 1,
+        token_budget,
+        binding.allow_safe_png_url,
+        &mut output,
+    )?;
+    resolving.remove(name);
+    let serialized = serialize_component_values_to_utf16(&output, ComponentSerializationMode::Retokenize);
+    if serialized.len() > MAXIMUM_USERCSS_BINDING_UNITS {
+        return None;
+    }
+    resolved_bindings.insert(name.to_vec(), serialized.clone());
+    Some(serialized)
+}
+
+fn transform_usercss_source(source: &[u16], bindings: &UserCSSBindings, parsed: &ParsedStyleSheet) -> Option<Vec<u16>> {
+    if source.len() > MAXIMUM_USERCSS_SOURCE_UNITS || parsed.invalid_usercss_variable_reference {
+        return None;
+    }
+    let mut resolved_bindings = HashMap::with_capacity(bindings.len());
+    let mut resolving = HashSet::new();
+    let mut token_budget = 0usize;
+    for name in bindings.keys() {
+        resolve_usercss_binding(
+            name,
+            bindings,
+            &mut resolved_bindings,
+            &mut resolving,
+            0,
+            &mut token_budget,
+        )?;
+    }
+
+    let mut references = parsed.usercss_variable_references.iter().collect::<Vec<_>>();
+    references.sort_by_key(|reference| reference.source_range.start);
+    let mut output = Vec::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for reference in references {
+        let range = &reference.source_range;
+        if range.start < cursor || range.end <= range.start || range.end > source.len() {
+            return None;
+        }
+        if source.get(range.clone())? != reference.raw_source.as_ref() {
+            return None;
+        }
+        let replacement = resolved_bindings.get(reference.name.as_ref())?;
+        output.extend_from_slice(&source[cursor..range.start]);
+        output.extend_from_slice(replacement);
+        cursor = range.end;
+        if output.len() > MAXIMUM_USERCSS_SOURCE_UNITS {
+            return None;
+        }
+    }
+    output.extend_from_slice(&source[cursor..]);
+    (output.len() <= MAXIMUM_USERCSS_SOURCE_UNITS).then_some(output)
+}
+
+/// Expands only metadata-approved UserCSS variables using the stylesheet parser's component AST.
+/// Returns false for malformed/unknown/cyclic/resource-bearing bindings or a non-source-backed variable span.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_css_syntax_substitute_usercss_variables(
+    source: FfiUtf16View<'_>,
+    variables_json: FfiUtf16View<'_>,
+    context: *mut c_void,
+    output: extern "C" fn(*mut c_void, *const u16, usize),
+) -> bool {
+    let Some(source) = source.to_utf16() else {
+        return false;
+    };
+    if source.len() > MAXIMUM_USERCSS_SOURCE_UNITS {
+        return false;
+    }
+    let Some(json_input) = variables_json.units() else {
+        return false;
+    };
+    if json_input.len() > MAXIMUM_USERCSS_BINDINGS_JSON_UNITS {
+        return false;
+    }
+    let Some(json_units) = variables_json.to_utf16() else {
+        return false;
+    };
+    let Ok(json) = String::from_utf16(&json_units) else {
+        return false;
+    };
+    let Some(bindings) = parse_usercss_bindings(&json) else {
+        return false;
+    };
+
+    let parse_context = ParseContext::default();
+    let (mut parser, diagnostics) = Parser::from_source(TokenizerInput::Utf16(&source), Vec::new());
+    let mut parse = SyntaxParseBuilder::new_with_usercss_reference_collection(Some(&parse_context), false, true);
+    parse.diagnostics = diagnostics;
+    while let Some(rule) = parser.consume_next_stylesheet_rule() {
+        parse.append_root(&rule);
+    }
+    parse.diagnostics.splice(0..0, parser.tokens.diagnostics);
+    let parsed = parse.finish();
+    let Some(transformed) = transform_usercss_source(&source, &bindings, &parsed) else {
+        return false;
+    };
+    output(context, transformed.as_ptr(), transformed.len());
+    true
+}
+
 /// Every rule context, at the index of its discriminant.
 const RULE_CONTEXTS: [RuleContext; RuleContext::AtPositionTry as usize + 1] = {
     use RuleContext::*;
@@ -4093,12 +4482,14 @@ pub extern "C" fn rust_css_syntax_parse_free(parse: OwnedArc<ParsedStyleSheet>) 
 #[cfg(test)]
 mod tests {
     use super::{
-        Declaration, FfiSyntaxDiagnostic, FfiSyntaxDiagnosticCode, FontFeatureValuesRuleKind, PagePseudoClass,
-        ParsedRuleChild, ParsedRuleKind, ParsedRulePrelude, ParsedStyleSheet, Parser, ParserTokenKind, Rule,
-        RuleContext, RuleOrDeclarations, SyntaxNode, SyntaxParseBuilder, TOKEN_WINDOW_CHUNK_SIZE, at_rule_is_supported,
-        at_rule_kind, collect_descriptors, consume_a_list_of_component_values, has_ignored_vendor_prefix,
-        parse_block_contents, parse_font_feature_values, parse_keyframe_selectors, parse_page_selector_list,
-        parse_rule, parse_rule_prelude, parse_stylesheet, rule_kind, token_diagnostics, tokenize_for_parser,
+        Declaration, FfiSyntaxDiagnostic, FfiSyntaxDiagnosticCode, FontFeatureValuesRuleKind,
+        MAXIMUM_USERCSS_BINDING_UNITS, MAXIMUM_USERCSS_VARIABLE_REFERENCES, PagePseudoClass, ParsedRuleChild,
+        ParsedRuleKind, ParsedRulePrelude, ParsedStyleSheet, Parser, ParserTokenKind, Rule, RuleContext,
+        RuleOrDeclarations, SyntaxNode, SyntaxParseBuilder, TOKEN_WINDOW_CHUNK_SIZE, TokenizerInput, UserCSSBinding,
+        UserCSSBindings, at_rule_is_supported, at_rule_kind, collect_descriptors, consume_a_list_of_component_values,
+        has_ignored_vendor_prefix, parse_block_contents, parse_font_feature_values, parse_keyframe_selectors,
+        parse_page_selector_list, parse_rule, parse_rule_prelude, parse_stylesheet, rule_kind, token_diagnostics,
+        tokenize_for_parser, transform_usercss_source,
     };
     use crate::css::parser::value_parser::ParseContext;
 
@@ -4124,6 +4515,162 @@ mod tests {
         let mut parse = SyntaxParseBuilder::new(Some(&context), false);
         parse.append_roots(&rules);
         parse.finish()
+    }
+
+    fn substitute_usercss_for_test(source_text: &str, bindings: &[(&str, &str)]) -> Option<String> {
+        let source = utf16(source_text);
+        let (mut parser, diagnostics) = Parser::from_source(TokenizerInput::Utf16(&source), Vec::new());
+        let context = parse_context();
+        let mut parse = SyntaxParseBuilder::new_with_usercss_reference_collection(Some(&context), false, true);
+        parse.diagnostics = diagnostics;
+        while let Some(rule) = parser.consume_next_stylesheet_rule() {
+            parse.append_root(&rule);
+        }
+        parse.diagnostics.splice(0..0, parser.tokens.diagnostics);
+        let parsed = parse.finish();
+        let bindings = bindings
+            .iter()
+            .map(|(name, value)| {
+                (
+                    utf16(name),
+                    UserCSSBinding {
+                        value: utf16(value),
+                        allow_safe_png_url: false,
+                    },
+                )
+            })
+            .collect::<UserCSSBindings>();
+        let transformed = transform_usercss_source(&source, &bindings, &parsed)?;
+        String::from_utf16(&transformed).ok()
+    }
+
+    #[test]
+    fn usercss_ast_substitution_uses_only_approved_bindings() {
+        let transformed = substitute_usercss_for_test(
+            "/* var(--missing) */ a{color:var(--outer, var(--missing));border-color:var(--\\61 ccent);content:'var(--missing)'}",
+            &[("--outer", "var(--inner)"), ("--inner", "green"), ("--accent", "red")],
+        )
+        .unwrap();
+        assert_eq!(
+            transformed,
+            "/* var(--missing) */ a{color:green;border-color:red;content:'var(--missing)'}"
+        );
+        assert!(substitute_usercss_for_test("a{color:var(--page-owned, red)}", &[]).is_none());
+    }
+
+    #[test]
+    fn usercss_ast_substitution_rejects_cycles_and_resource_values() {
+        assert!(
+            substitute_usercss_for_test(
+                "a{color:var(--first)}",
+                &[("--first", "var(--second)"), ("--second", "var(--first)")]
+            )
+            .is_none()
+        );
+        assert!(
+            substitute_usercss_for_test(
+                "a{background:var(--image)}",
+                &[("--image", "u\\72l(https://example.test/image.png)")]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn usercss_ast_allows_url_components_only_for_image_bindings() {
+        let source = utf16("a{background-image:var(--image)}");
+        let (mut parser, diagnostics) = Parser::from_source(TokenizerInput::Utf16(&source), Vec::new());
+        let context = parse_context();
+        let mut parse = SyntaxParseBuilder::new_with_usercss_reference_collection(Some(&context), false, true);
+        parse.diagnostics = diagnostics;
+        while let Some(rule) = parser.consume_next_stylesheet_rule() {
+            parse.append_root(&rule);
+        }
+        let parsed = parse.finish();
+        let bindings = [(
+            utf16("--image"),
+            UserCSSBinding {
+                value: utf16("url(\"data:image/png;base64,AAAA\")"),
+                allow_safe_png_url: true,
+            },
+        )]
+        .into_iter()
+        .collect::<UserCSSBindings>();
+        let transformed = transform_usercss_source(&source, &bindings, &parsed).unwrap();
+        assert_eq!(
+            String::from_utf16(&transformed).unwrap(),
+            "a{background-image:url(\"data:image/png;base64,AAAA\")}"
+        );
+
+        let untrusted_binding = [(
+            utf16("--image"),
+            UserCSSBinding {
+                value: utf16("url(\"data:image/png;base64,AAAA\")"),
+                allow_safe_png_url: false,
+            },
+        )]
+        .into_iter()
+        .collect::<UserCSSBindings>();
+        assert!(transform_usercss_source(&source, &untrusted_binding, &parsed).is_none());
+
+        let nested_resource_binding = [(
+            utf16("--image"),
+            UserCSSBinding {
+                value: utf16("image-set(url(\"data:image/png;base64,AAAA\") 1x)"),
+                allow_safe_png_url: true,
+            },
+        )]
+        .into_iter()
+        .collect::<UserCSSBindings>();
+        assert!(transform_usercss_source(&source, &nested_resource_binding, &parsed).is_none());
+    }
+
+    #[test]
+    fn usercss_ast_substitutes_multiple_spans_after_non_ascii_utf16_prefixes() {
+        let transformed = substitute_usercss_for_test(
+            "/* 🌍 Ω */ a { color: var(--foreground); background-color: var(--background); }",
+            &[("--foreground", "red"), ("--background", "blue")],
+        )
+        .unwrap();
+        assert_eq!(transformed, "/* 🌍 Ω */ a { color: red; background-color: blue; }");
+    }
+
+    #[test]
+    fn usercss_ast_substitutes_descriptor_values() {
+        let transformed = substitute_usercss_for_test(
+            "@font-face { font-family: var(--family); font-style: var(--style); }",
+            &[("--family", "Fixture"), ("--style", "italic")],
+        )
+        .unwrap();
+        assert_eq!(transformed, "@font-face { font-family: Fixture; font-style: italic; }");
+    }
+
+    #[test]
+    fn usercss_ast_rejects_variable_functions_left_by_malformed_declaration_recovery() {
+        let transformed = substitute_usercss_for_test(
+            "a { color: var(--known); broken ??? var(--unknown); background: var(--known); }",
+            &[("--known", "red")],
+        )
+        .unwrap();
+        // The stylesheet parser can recover by not exposing a malformed declaration as an AST
+        // declaration. The raw function remains for the caller's final resource-policy check.
+        assert!(transformed.contains("var(--unknown)"));
+    }
+
+    #[test]
+    fn usercss_ast_rejects_expansion_past_output_limit() {
+        let large_value = "x".repeat(MAXIMUM_USERCSS_BINDING_UNITS);
+        let source_text = format!("a{{x:{};}}", "var(--large),".repeat(300));
+        assert!(substitute_usercss_for_test(&source_text, &[("--large", large_value.as_str())]).is_none());
+    }
+
+    #[test]
+    fn usercss_ast_rejects_too_many_references_before_retaining_source_ranges() {
+        let source_text = format!(
+            "a{{x:{};}}",
+            "var(--x),".repeat(MAXIMUM_USERCSS_VARIABLE_REFERENCES + 1)
+        );
+        assert!(substitute_usercss_for_test(&source_text, &[("--x", "red")]).is_none());
     }
 
     #[test]

@@ -91,6 +91,7 @@ public:
     // Returns no sequence when disabled. Disabled appends return before parsing/copying any supplied strings.
     ErrorOr<Optional<u64>> append(ContentBlockingLogInput const&);
     ErrorOr<ContentBlockingLogPage> page_after(Optional<u64> cursor, size_t limit = maximum_page_size) const;
+    Optional<ContentBlockingLogEntry> entry_for_sequence(u64) const;
     void clear();
 
     ContentBlockingLogTotals const& totals() const { return m_totals; }

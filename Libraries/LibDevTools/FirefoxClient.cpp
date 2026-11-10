@@ -307,6 +307,12 @@ bool FirefoxClient::is_running() const
 #endif
 }
 
+void FirefoxClient::notify_process_exited(pid_t pid)
+{
+    if (m_process_id == pid)
+        m_process_id = {};
+}
+
 ErrorOr<void> FirefoxClient::ensure_running(u16 port, u64 tab_id)
 {
     if (is_running())
@@ -377,6 +383,10 @@ ErrorOr<void> FirefoxClient::ensure_running(u16 port, u64 tab_id)
         .arguments = arguments,
     }));
     m_process_id = process.pid();
+#if defined(AK_OS_LINUX)
+    if (on_process_spawned)
+        on_process_spawned(process.pid());
+#endif
 
     return {};
 }

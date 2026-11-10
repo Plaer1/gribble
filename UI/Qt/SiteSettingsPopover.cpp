@@ -194,6 +194,28 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent)
     QObject::connect(m_blocked_row, &QPushButton::clicked, this, [this] { show_blocked_resources(true); });
     layout->addWidget(m_blocked_row);
 
+    // Element picker (saves a rule to the personal filters) and zapper (removes elements until the page reloads).
+    auto* element_links = new QHBoxLayout;
+    element_links->setContentsMargins(30, 0, 4, 0);
+    m_block_element_link = create_link(*m_site_page, "Block element…");
+    m_block_element_link->setAccessibleName("Block an element on this page");
+    QObject::connect(m_block_element_link, &QPushButton::clicked, this, [this] {
+        close();
+        if (on_pick_element)
+            on_pick_element();
+    });
+    element_links->addWidget(m_block_element_link);
+    m_zap_element_link = create_link(*m_site_page, "Zap elements");
+    m_zap_element_link->setAccessibleName("Temporarily remove elements from this page");
+    QObject::connect(m_zap_element_link, &QPushButton::clicked, this, [this] {
+        close();
+        if (on_zap_element)
+            on_zap_element();
+    });
+    element_links->addWidget(m_zap_element_link);
+    element_links->addStretch(1);
+    layout->addLayout(element_links);
+
     add_separator(*m_site_page, *layout, 6, 2);
 
     auto* links = new QHBoxLayout;
@@ -301,6 +323,8 @@ void SiteSettingsPopover::set_content_blocking(WebView::ContentBlockingSnapshot 
     m_blocked_count->setText(count);
     m_blocked_page_count->setText(count);
     m_blocked_row->setVisible(blocking.enabled());
+    m_block_element_link->setVisible(blocking.enabled());
+    m_zap_element_link->setVisible(blocking.enabled());
     if (!blocking.enabled())
         show_blocked_resources(false);
 

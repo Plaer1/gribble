@@ -10,6 +10,7 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullRawPtr.h>
+#include <AK/NumericLimits.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
 #include <AK/SourceLocation.h>
@@ -38,6 +39,7 @@
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/ApplyHistoryStep.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/FormStructureObservation.h>
 #include <LibWebCommon/HTML/FileFilter.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
@@ -47,6 +49,7 @@
 #include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
 #include <LibWebCommon/HTML/SelectItem.h>
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
+#include <LibWebCommon/HTML/SessionHistoryEntryIdentity.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
 #include <LibWebCommon/HTML/WebViewHints.h>
@@ -72,6 +75,200 @@ namespace WebView {
 
 class ViewImplementation;
 
+struct HibernationPrepareReply {
+    bool captured { false };
+    Optional<Web::HTML::SessionHistoryEntryPersistedState> viewport_state;
+    Web::HTML::FormStructureObservation::ActivityPageReply activity;
+    Web::HTML::FormStructureObservation::FormStatePageReply form_state;
+};
+
+enum class ContentBlockerSnapshotAcknowledgement {
+    Stale,
+    Applied,
+    Superseded,
+    Failed,
+};
+
+enum class ContentBlockerSnapshotSyncState {
+    Current,
+    Updating,
+    Degraded,
+};
+
+enum class ContentBlockerProceduralCosmeticStatus {
+    Unknown,
+    Updating,
+    Available,
+    Unavailable,
+};
+
+class ContentBlockerSnapshotTracker {
+public:
+    struct Snapshot {
+        u64 request_id { 0 };
+        u64 policy_revision { 0 };
+        bool debug_attribution { false };
+        u8 active_tag_mask { 0 };
+    };
+
+    using Acknowledgement = ContentBlockerSnapshotAcknowledgement;
+    using SyncState = ContentBlockerSnapshotSyncState;
+    static constexpr u8 maximum_retries = 3;
+
+    Optional<Snapshot> begin(u64 policy_revision, bool debug_attribution, u8 active_tag_mask, bool force)
+    {
+        bool desired_changed = !m_desired.has_value()
+            || m_desired->policy_revision != policy_revision
+            || m_desired->debug_attribution != debug_attribution
+            || m_desired->active_tag_mask != active_tag_mask;
+        if (desired_changed) {
+            m_desired = Snapshot { .policy_revision = policy_revision, .debug_attribution = debug_attribution, .active_tag_mask = active_tag_mask };
+            m_retry_count = 0;
+        }
+
+        // Keep only one snapshot in flight. Later settings replace the desired tuple
+        // and are sent with the latest retained buffers after this reply arrives.
+        if (m_pending.has_value())
+            return {};
+        if (!force && m_applied.has_value()
+            && m_applied->policy_revision == policy_revision
+            && m_applied->debug_attribution == debug_attribution
+            && m_applied->active_tag_mask == active_tag_mask)
+            return {};
+        if (m_next_request_id == NumericLimits<u64>::max())
+            return {};
+
+        Snapshot snapshot {
+            .request_id = ++m_next_request_id,
+            .policy_revision = policy_revision,
+            .debug_attribution = debug_attribution,
+            .active_tag_mask = active_tag_mask,
+        };
+        m_pending = snapshot;
+        return snapshot;
+    }
+
+    Optional<Snapshot> begin(u64 policy_revision, bool debug_attribution, bool force)
+    {
+        return begin(policy_revision, debug_attribution, 0, force);
+    }
+
+    Acknowledgement acknowledge(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation, u8 applied_tag_mask)
+    {
+        if (!m_pending.has_value()
+            || m_pending->request_id != request_id
+            || m_pending->policy_revision != requested_revision)
+            return Acknowledgement::Stale;
+
+        auto completed = *m_pending;
+        m_pending.clear();
+        m_applied = Snapshot { .policy_revision = applied_revision, .debug_attribution = applied_debug_attribution, .active_tag_mask = applied_tag_mask };
+        m_applied_engine_generation = engine_generation;
+        if (accepted && applied_revision == completed.policy_revision)
+            m_applied_procedural_snapshot = ProceduralSnapshot { .policy_revision = applied_revision, .incomplete = applied_procedural_snapshot_incomplete };
+
+        if (m_desired.has_value()
+            && (m_desired->policy_revision != completed.policy_revision
+                || m_desired->debug_attribution != completed.debug_attribution
+                || m_desired->active_tag_mask != completed.active_tag_mask))
+            return Acknowledgement::Superseded;
+
+        if (accepted && applied_revision == completed.policy_revision && applied_debug_attribution == completed.debug_attribution && applied_tag_mask == completed.active_tag_mask) {
+            m_retry_count = 0;
+            return Acknowledgement::Applied;
+        }
+        return Acknowledgement::Failed;
+    }
+
+    Acknowledgement acknowledge(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation)
+    {
+        return acknowledge(request_id, requested_revision, accepted, applied_revision, applied_debug_attribution, applied_procedural_snapshot_incomplete, engine_generation, 0);
+    }
+
+    bool expire(u64 request_id)
+    {
+        if (!m_pending.has_value() || m_pending->request_id != request_id)
+            return false;
+        m_pending.clear();
+        return true;
+    }
+
+    bool reserve_retry()
+    {
+        if (m_retry_count >= maximum_retries)
+            return false;
+        ++m_retry_count;
+        return true;
+    }
+
+    bool desired_matches(u64 policy_revision, bool debug_attribution, u8 active_tag_mask) const
+    {
+        return m_desired.has_value()
+            && m_desired->policy_revision == policy_revision
+            && m_desired->debug_attribution == debug_attribution
+            && m_desired->active_tag_mask == active_tag_mask;
+    }
+
+    bool has_pending_request() const { return m_pending.has_value(); }
+    Optional<Snapshot> const& pending_request() const { return m_pending; }
+    Optional<Snapshot> const& applied_snapshot() const { return m_applied; }
+    u64 applied_engine_generation() const { return m_applied_engine_generation; }
+    u8 retry_count() const { return m_retry_count; }
+
+    ContentBlockerProceduralCosmeticStatus procedural_cosmetic_status(u64 policy_revision) const
+    {
+        if (m_applied_procedural_snapshot.has_value() && m_applied_procedural_snapshot->policy_revision == policy_revision)
+            return m_applied_procedural_snapshot->incomplete ? ContentBlockerProceduralCosmeticStatus::Unavailable : ContentBlockerProceduralCosmeticStatus::Available;
+        if ((m_pending.has_value() && m_pending->policy_revision == policy_revision)
+            || (m_desired.has_value() && m_desired->policy_revision == policy_revision && m_retry_count < maximum_retries))
+            return ContentBlockerProceduralCosmeticStatus::Updating;
+        return ContentBlockerProceduralCosmeticStatus::Unknown;
+    }
+
+    SyncState sync_state(u64 policy_revision, bool debug_attribution, u8 active_tag_mask) const
+    {
+        if (m_pending.has_value())
+            return SyncState::Updating;
+        if (m_retry_count >= maximum_retries)
+            return SyncState::Degraded;
+        if (m_applied.has_value()
+            && m_applied->policy_revision == policy_revision
+            && m_applied->debug_attribution == debug_attribution
+            && m_applied->active_tag_mask == active_tag_mask)
+            return SyncState::Current;
+        return SyncState::Updating;
+    }
+
+    SyncState sync_state(u64 policy_revision, bool debug_attribution) const
+    {
+        return sync_state(policy_revision, debug_attribution, 0);
+    }
+
+    void reset()
+    {
+        m_pending.clear();
+        m_desired.clear();
+        m_applied.clear();
+        m_applied_procedural_snapshot.clear();
+        m_applied_engine_generation = 0;
+        m_retry_count = 0;
+    }
+
+private:
+    struct ProceduralSnapshot {
+        u64 policy_revision { 0 };
+        bool incomplete { false };
+    };
+
+    u64 m_next_request_id { 0 };
+    Optional<Snapshot> m_desired;
+    Optional<Snapshot> m_pending;
+    Optional<Snapshot> m_applied;
+    Optional<ProceduralSnapshot> m_applied_procedural_snapshot;
+    u64 m_applied_engine_generation { 0 };
+    u8 m_retry_count { 0 };
+};
+
 class WEBVIEW_API WebContentClient final
     : public IPC::ConnectionToServer<WebContentClientEndpoint, WebContentServerEndpoint, WebContentClientPageRoutingStub>
     , public WebContentClientEndpoint
@@ -90,12 +287,34 @@ public:
     virtual Messages::WebContentClient::DidAddBlobUrlEntryResponse did_add_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry) override;
     virtual void did_retain_blob_url_token(Web::HTML::CrossProcessId navigable_id, URL::BlobURLEntry::Token token) override;
     virtual Messages::WebContentClient::DidRequestBlobUrlEntryResponse did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token) override;
+    virtual Messages::WebContentClient::DidRequestBrowserNavigationResponse did_request_browser_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, String fingerprint) override;
 
-    WebContentClient(NonnullOwnPtr<IPC::Transport>, IsPrivate, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id);
+    WebContentClient(NonnullOwnPtr<IPC::Transport>, NonnullRefPtr<BrowsingSession>, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id);
     ~WebContentClient();
 
     IsPrivate is_private() const { return m_is_private; }
     BrowsingSession& session() const { return *m_session; }
+    u64 connection_incarnation() const { return m_connection_incarnation; }
+    ErrorOr<void> request_storage_write_drain(u64 operation_nonce);
+    ErrorOr<void> prepare_hibernation(Web::PageId, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+        Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity,
+        Function<void(HibernationPrepareReply)>, Function<void()> on_resumed);
+    // Call only after the exact child is terminal or the coordinator has completed the abort/resume handshake.
+    // This drops callbacks; it is not evidence that a renderer stopped, resumed, or was released.
+    void retire_hibernation_prepare(u64 operation_nonce);
+    // The coordinator may call this only after ProcessManager proves the exact child reached AbortResumed.
+    // The previous nonce remains a replay floor; the next prepare must use a greater nonce.
+    ErrorOr<void> rearm_hibernation_prepare_after_abort(u64 operation_nonce);
+    Function<void(WebContentClient&, u64 operation_nonce)> on_storage_write_drain_acknowledged;
+    bool has_enabled_content_blocking_log();
+    Optional<ContentBlockerSnapshotTracker::Snapshot> begin_content_blocker_snapshot(u64 policy_revision, bool debug_attribution, u8 active_tag_mask, bool force);
+    ContentBlockerSnapshotTracker::Acknowledgement acknowledge_content_blocker_snapshot(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation, u8 applied_tag_mask);
+    bool expire_content_blocker_snapshot(u64 request_id);
+    bool reserve_content_blocker_snapshot_retry() { return m_content_blocker_snapshot_tracker.reserve_retry(); }
+    ContentBlockerSnapshotTracker const& content_blocker_snapshot_tracker() const { return m_content_blocker_snapshot_tracker; }
+    void schedule_content_blocker_snapshot_retry();
+    void cancel_content_blocker_snapshot_retry();
+    void cancel_content_blocker_snapshot_ack_timeout();
 
     RequestServerSiteBindings& request_server_site_bindings() { return m_request_server_site_bindings; }
     void remove_blob_url_entries();
@@ -109,7 +328,7 @@ public:
         m_initial_top_level_history_entry = move(entry);
         m_initial_top_level_document_id = document_id;
     }
-    WebContentPage& open_initial_page_for_new_top_level_traversable();
+    WebContentPage& open_initial_page_for_new_top_level_traversable(Optional<NonnullOwnPtr<StorageJar>> initial_session_storage = {});
     WebContentPage& open_page_for_new_top_level_traversable(Web::PageId, CanonicalTraversable&);
     void discard_page_of_undisplayed_top_level_traversable(Web::PageId);
     void close_page_of_closed_tab(Web::PageId page_id);
@@ -152,7 +371,7 @@ public:
 
     Optional<u64> exclusive_performance_owner() const;
 
-    void did_lose_process();
+    void did_lose_process(bool expected_hibernation_release = false);
     void did_save_crash_report(ByteString const& report_name);
     // Whether a tab was told this process was lost, and so shows its crash.
     bool has_crashed_views() const { return !m_crashed_view_ids.is_empty(); }
@@ -204,6 +423,13 @@ private:
     virtual void set_storage_item(Web::StorageAPI::StorageAreaId, Utf16String key, Utf16String value, String url) override;
     virtual void remove_storage_item(Web::StorageAPI::StorageAreaId, Utf16String key, String url) override;
     virtual void clear_storage_area(Web::StorageAPI::StorageAreaId, String url) override;
+    virtual void did_drain_storage_writes(u64 operation_nonce) override;
+    virtual void did_prepare_hibernation(Web::PageId, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+        Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity,
+        bool captured, Optional<Web::HTML::SessionHistoryEntryPersistedState> viewport_state,
+        Optional<Web::HTML::FormStructureObservation::ActivityPageReply> activity, Optional<Web::HTML::FormStructureObservation::FormStatePageReply> form_state) override;
+    virtual void did_resume_hibernation(Web::PageId, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+        Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity) override;
 
     // StorageAreaListener: what the registry tells this process about the areas it mirrors.
     virtual void storage_area_changed(Web::StorageAPI::StorageAreaId, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url) override;
@@ -214,8 +440,10 @@ private:
     virtual Messages::WebContentClient::DidStartDownloadResponse did_start_download(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response) override;
     virtual Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab, Web::HTML::WebViewHints, Optional<Web::HTML::CrossProcessId> opener_navigable_id, Optional<URL::URL> opener_base_url, Utf16String target_name, Web::HTML::SandboxingFlagSet popup_sandboxing_flag_set) override;
     virtual Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) override;
+    virtual Messages::WebContentClient::DidRequestIdentityResponse did_request_identity(Web::PageId page_id, URL::URL top_level_url) override;
     virtual void did_update_cookie(HTTP::Cookie::Cookie) override;
     virtual void did_validate_content_blockers(u64 request_id, bool accepted, String error) override;
+    virtual void did_set_content_blockers(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation, u8 applied_tag_mask, String error) override;
     virtual Messages::WebContentClient::DidIsKnownHstsHostResponse did_is_known_hsts_host(String) override;
     virtual Messages::WebContentClient::DidLoseRequestServerConnectionResponse did_lose_request_server_connection(Optional<Utf16String> top_level_site) override;
     virtual Messages::WebContentClient::RequestMediaServerConnectionResponse request_media_server_connection() override;
@@ -248,6 +476,24 @@ private:
     HashMap<Web::CompositorContextId, Optional<Web::PageId>> m_compositor_contexts;
     Optional<i32> m_compositor_connection_id;
     Optional<Web::PageId> m_unassigned_initial_page_id;
+    u64 m_connection_incarnation { 0 };
+    struct PendingHibernationPrepare {
+        Web::PageId page_id;
+        i64 session_window_id { 0 };
+        i64 session_tab_id { 0 };
+        u64 host_generation { 0 };
+        u64 operation_nonce { 0 };
+        Web::HTML::CrossProcessId traversable_id;
+        Web::HTML::CrossProcessId document_id;
+        Web::HTML::SessionHistoryEntryIdentity entry_identity;
+        bool prepare_reply_received { false };
+        Function<void(HibernationPrepareReply)> on_prepared;
+        Function<void()> on_resumed;
+    };
+    Optional<PendingHibernationPrepare> m_pending_hibernation_prepare;
+    bool m_hibernation_prepare_attempted { false };
+    u64 m_last_hibernation_prepare_nonce { 0 };
+    u64 m_last_hibernation_resume_ack_nonce { 0 };
     Web::HTML::CrossProcessId m_root_navigable_id;
     Optional<Web::HTML::SessionHistoryEntryDescriptor> m_initial_top_level_history_entry;
     Web::HTML::CrossProcessId m_initial_top_level_document_id;
@@ -279,6 +525,9 @@ private:
     HashTable<Audio::PlaybackGroupId> m_muted_audio_playback_groups;
     AudioServerAudibility m_audio_server_audibility { [this](Audio::PlaybackGroupId group, Audio::Audibility audibility) { did_change_audio_playback_audibility(group, audibility); } };
     RefPtr<Core::Timer> m_detached_page_close_timer;
+    ContentBlockerSnapshotTracker m_content_blocker_snapshot_tracker;
+    RefPtr<Core::Timer> m_content_blocker_snapshot_retry_timer;
+    RefPtr<Core::Timer> m_content_blocker_snapshot_ack_timer;
 
     static HashTable<WebContentClient*>& clients();
 };

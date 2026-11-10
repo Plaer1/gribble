@@ -96,6 +96,7 @@ ErrorOr<void> TabCaptureReadiness::submit(u64 host_generation, u64 capture_epoch
         return Error::from_string_literal("Invalid tab capture acknowledgement state");
     }
     it->acknowledgements = acknowledgements;
+    m_participants_confirmed_after_latest_reply = false;
     return {};
 }
 
@@ -128,6 +129,7 @@ ErrorOr<void> TabCaptureReadiness::confirm_current_participants(u64 host_generat
             return Error::from_string_literal("Tab capture document identity changed");
         }
     }
+    m_participants_confirmed_after_latest_reply = true;
     return {};
 }
 
@@ -152,6 +154,9 @@ TabCaptureReadiness::Result TabCaptureReadiness::result() const
         if (!all_acknowledged(acknowledgements))
             return result;
     }
+
+    if (!m_participants_confirmed_after_latest_reply)
+        return result;
 
     result.complete = true;
     return result;

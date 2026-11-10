@@ -18,6 +18,7 @@ target/
 Toolchain/Tarballs
 Toolchain/Build
 Toolchain/Local
+/.clanker/
 .vscode
 .vs
 .ccls-cache

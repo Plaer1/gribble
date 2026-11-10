@@ -303,6 +303,18 @@ static void insert_tab_row(Database::Database& database, i64 tab_id)
     database.execute_statement(insert_tab, {}, tab_id, tab_id);
 }
 
+static void rewind_hibernation_candidate_schema(Database::Database& database)
+{
+    for (auto trigger : { "GuardHibernationCandidateTabDelete"sv, "GuardHibernationCandidateTabUpdate"sv, "GuardHibernationCandidateWindowTabDelete"sv, "GuardHibernationCandidateWindowTabUpdate"sv, "GuardHibernationCandidateWindowInsert"sv, "GuardHibernationCandidateWindowDelete"sv, "GuardHibernationCandidateWindowKind"sv, "GuardHibernationCandidateWindowMetadata"sv, "GuardHibernationCandidateSnapshot"sv })
+        MUST(database.execute_raw(ByteString::formatted("DROP TRIGGER IF EXISTS {};", trigger)));
+
+    MUST(database.execute_raw("PRAGMA foreign_keys = OFF;"sv));
+    for (auto table : { "HibernationCandidateCspDirectiveValues"sv, "HibernationCandidateCspDirectives"sv, "HibernationCandidateCspPolicies"sv, "HibernationCandidateUpgradeInsecureNavigations"sv, "HibernationCandidatePolicyContainers"sv, "HibernationCandidateNestedHistories"sv, "HibernationCandidateEntries"sv, "HibernationCandidateHistories"sv, "HibernationCandidateUsedSteps"sv, "TabHibernationCandidates"sv })
+        MUST(database.execute_raw(ByteString::formatted("DROP TABLE IF EXISTS {};", table)));
+    MUST(database.execute_raw("PRAGMA foreign_keys = ON;"sv));
+    MUST(database.execute_raw("ALTER TABLE Sessions DROP COLUMN tab_model_snapshot;"sv));
+}
+
 // The production inserts let the database assign ids, so corrupt-row tests place theirs directly.
 static void insert_history_row(Database::Database& database, i64 history_id, i64 tab_id)
 {
@@ -317,7 +329,7 @@ static Web::HTML::CrossProcessId frame_id(u64 local_id)
 
 static void insert_nested_history_link(Database::Database& database, SessionHistorySnapshotStatements const& statements, i64 parent_history_id, i64 parent_entry_ordinal, i64 nested_ordinal, i64 child_history_id)
 {
-    database.execute_statement(statements.insert_nested_history_link, {},
+    database.execute_statement(statements.session_tab.insert_nested_history_link, {},
         parent_history_id, parent_entry_ordinal, nested_ordinal, static_cast<i64>(1), static_cast<i64>(1), child_history_id);
 }
 
@@ -344,7 +356,7 @@ static void insert_minimal_entry(Database::Database& database, SessionHistorySna
     Optional<i32> const absent_scroll;
     Optional<u16> const absent_port;
 
-    database.execute_statement(statements.insert_entry, {},
+    database.execute_statement(statements.session_tab.insert_entry, {},
         history_id, entry_ordinal, static_cast<i64>(0), MUST(String::from_utf8("https://x.example/"sv)), static_cast<i64>(1), document_state_id,
         ByteString {}, ByteString {}, String {}, String {},
         static_cast<i64>(0), static_cast<i64>(0), static_cast<i64>(0), absent_text,
@@ -562,7 +574,8 @@ TEST_CASE(snapshot_entries_saved_before_the_user_agent_initiated_column_load_as_
 
     TRY_OR_FAIL(store_session_history_snapshot(*database, statements, 42, snapshot));
 
-    // Take the database back to the baseline schema, keeping the entry's row.
+    // Remove later candidate schema objects, then take the database back to the baseline schema, keeping the normal history rows.
+    rewind_hibernation_candidate_schema(*database);
     TRY_OR_FAIL(database->execute_raw(R"#(
         DROP TABLE SessionUpgradeInsecureNavigations;
         ALTER TABLE SessionPolicyContainers DROP COLUMN insecure_requests_policy;
@@ -584,7 +597,7 @@ TEST_CASE(snapshot_entries_saved_before_the_user_agent_initiated_column_load_as_
     )#"sv));
 
     auto migrated_statements = prepare_snapshot_tables(*database);
-    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 9u });
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
 
     auto loaded = TRY_OR_FAIL(load_session_history_snapshot(*database, migrated_statements, 42, 0));
     EXPECT_EQ(loaded.entries.size(), 1uz);
@@ -611,7 +624,8 @@ TEST_CASE(snapshot_policy_containers_saved_before_the_insecure_requests_policy_l
 
     TRY_OR_FAIL(store_session_history_snapshot(*database, statements, 27, snapshot));
 
-    // Take the database back to the schema before the insecure requests policy, keeping the container's row.
+    // Remove later candidate schema objects, then take the database back to the schema before the insecure requests policy, keeping normal history rows.
+    rewind_hibernation_candidate_schema(*database);
     TRY_OR_FAIL(database->execute_raw(R"#(
         DROP TABLE SessionUpgradeInsecureNavigations;
         ALTER TABLE SessionPolicyContainers DROP COLUMN insecure_requests_policy;
@@ -619,7 +633,7 @@ TEST_CASE(snapshot_policy_containers_saved_before_the_insecure_requests_policy_l
     )#"sv));
 
     auto migrated_statements = prepare_snapshot_tables(*database);
-    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 9u });
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 15u });
 
     auto loaded = TRY_OR_FAIL(load_session_history_snapshot(*database, migrated_statements, 27, 0));
     auto const* container = loaded.entries[0].document_state.history_policy_container.get_pointer<Web::HTML::SerializedPolicyContainer>();
@@ -638,7 +652,7 @@ TEST_CASE(snapshot_load_rejects_non_contiguous_entries)
 
     insert_tab_row(*database, 1);
     insert_history_row(*database, 1, 1);
-    database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
+    database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
     insert_minimal_entry(*database, statements, 1, 0);
     insert_minimal_entry(*database, statements, 1, 2);
 
@@ -654,7 +668,7 @@ TEST_CASE(snapshot_load_rejects_out_of_range_current_index)
 
     insert_tab_row(*database, 1);
     insert_history_row(*database, 1, 1);
-    database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
+    database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
     insert_minimal_entry(*database, statements, 1, 0);
 
     auto loaded = load_session_history_snapshot(*database, statements, 1, 5);
@@ -670,8 +684,8 @@ TEST_CASE(snapshot_load_rejects_inconsistent_used_steps)
     // One entry at step 0, but used_steps claims a step (1) that no entry provides.
     insert_tab_row(*database, 1);
     insert_history_row(*database, 1, 1);
-    database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
-    database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(1), static_cast<i64>(1));
+    database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
+    database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(1), static_cast<i64>(1));
     insert_minimal_entry(*database, statements, 1, 0);
 
     auto loaded = load_session_history_snapshot(*database, statements, 1, 0);
@@ -988,7 +1002,7 @@ TEST_CASE(snapshot_load_rejects_current_entry_without_document_state)
 
     insert_tab_row(*database, 1);
     insert_history_row(*database, 1, 1);
-    database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
+    database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
     insert_minimal_entry(*database, statements, 1, 0, 1, false);
 
     auto loaded = load_session_history_snapshot(*database, statements, 1, 0);
@@ -1032,7 +1046,7 @@ static void expect_load_error(Setup setup, StringView expected_message)
     auto statements = prepare_snapshot_tables(*database);
     insert_tab_row(*database, 1);
     insert_history_row(*database, 1, 1);
-    database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
+    database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
     insert_minimal_entry(*database, statements, 1, 0);
     setup(*database, statements);
 
@@ -1078,7 +1092,7 @@ TEST_CASE(snapshot_load_rejects_oversized_snapshot)
     insert_history_row(*database, 1, 1);
 
     for (i64 step = 0; step < 8; ++step) {
-        database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), step, step);
+        database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), step, step);
         insert_minimal_entry(*database, statements, 1, step, step + 1);
         TRY_OR_FAIL(database->execute_raw(ByteString::formatted("UPDATE SessionEntries SET step = {}, classic_state = zeroblob(8388608) WHERE history_id = 1 AND entry_ordinal = {};", step, step)));
     }
@@ -1095,7 +1109,7 @@ TEST_CASE(snapshot_loads_persisted_upgrade_insecure_navigations)
     auto statements = prepare_snapshot_tables(*database);
     insert_tab_row(*database, 1);
     insert_history_row(*database, 1, 1);
-    database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
+    database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
     insert_minimal_entry(*database, statements, 1, 0);
     insert_minimal_policy_container(*database, 1, 0);
     TRY_OR_FAIL(database->execute_raw(R"#(
@@ -1136,7 +1150,7 @@ TEST_CASE(snapshot_load_rejects_invalid_policy_container_rows)
         database.execute_statement(statement, {}, id, policy_id, directive_ordinal, "img-src"_string);
     };
     auto insert_value = [](Database::Database& database, SessionHistorySnapshotStatements const& statements, i64 directive_id, i64 value_ordinal) {
-        database.execute_statement(statements.insert_csp_directive_value, {}, directive_id, value_ordinal, "'none'"_string);
+        database.execute_statement(statements.session_tab.insert_csp_directive_value, {}, directive_id, value_ordinal, "'none'"_string);
     };
 
     expect_load_error([](auto& database, auto&) {
@@ -1211,7 +1225,7 @@ TEST_CASE(snapshot_load_rejects_policy_container_for_missing_entry)
     auto statements = prepare_snapshot_tables(*database);
 
     insert_history_row(*database, 1, 1);
-    database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
+    database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
     insert_minimal_entry(*database, statements, 1, 0);
     insert_minimal_policy_container(*database, 1, 5);
 
@@ -1437,7 +1451,7 @@ TEST_CASE(snapshot_load_rejects_nested_history_for_missing_parent_entry)
 
     insert_history_row(*database, 1, 1);
     insert_history_row(*database, 2, 1);
-    database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
+    database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
     insert_minimal_entry(*database, statements, 1, 0);
     insert_nested_history_link(*database, statements, 1, 5, 0, 2);
 
@@ -1453,7 +1467,7 @@ TEST_CASE(snapshot_load_rejects_a_negative_nested_history_ordinal)
 
     insert_history_row(*database, 1, 1);
     insert_history_row(*database, 2, 1);
-    database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
+    database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), static_cast<i64>(0), static_cast<i64>(0));
     insert_minimal_entry(*database, statements, 1, 0);
     insert_nested_history_link(*database, statements, 1, -1, 0, 2);
 
@@ -1555,7 +1569,7 @@ TEST_CASE(snapshot_load_rejects_an_over_budget_used_step_flood)
     insert_history_row(*database, 1, 1);
     insert_minimal_entry(*database, statements, 1, 0);
     for (i64 i = 0; i < 8193; ++i)
-        database->execute_statement(statements.insert_used_step, {}, static_cast<i64>(1), i, i);
+        database->execute_statement(statements.session_tab.insert_used_step, {}, static_cast<i64>(1), i, i);
 
     auto loaded = load_session_history_snapshot(*database, statements, 1, 0);
     EXPECT(loaded.is_error());

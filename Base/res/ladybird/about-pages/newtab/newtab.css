@@ -67,13 +67,24 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
 }
 .folder-picker { display: grid; gap: 0.25rem; color: var(--muted); font-size: 0.82rem; }
 .folder-picker select { min-width: min(14rem, 42vw); color: CanvasText; }
+.favorite-folder-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
+.favorite-folder-actions .status { flex-basis: 100%; }
 .favorites-strip {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+    display: flex;
+    width: max-content;
+    max-width: 100%;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-inline: contain;
+    scroll-snap-type: x proximity;
     gap: 0.65rem;
     margin-top: 1.25rem;
+    margin-inline: auto;
+    padding: 0.25rem;
 }
 .favorite-card {
+    flex: 0 0 8.5rem;
     display: grid;
     min-height: 7rem;
     place-items: center;
@@ -87,6 +98,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
     background: var(--surface);
     overflow-wrap: anywhere;
     text-align: center;
+    scroll-snap-align: start;
 }
 .favorite-card:hover { border-color: var(--accent); transform: translateY(-1px); }
 .favorite-card img, .favorite-icon {
@@ -128,6 +140,16 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
 .stat-list { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.35rem 1rem; margin: 0; }
 .stat-list dt { color: var(--muted); }
 .stat-list dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
+.resource-trend { margin-top: 1.25rem; }
+.resource-trend h4 { margin: 0 0 0.5rem; font-size: 0.95rem; }
+.resource-trend-metric { min-width: 0; margin: 0 0 0.75rem; }
+.resource-trend-metric figcaption { font-weight: 600; }
+.resource-sparkline { display: block; width: 100%; height: 3.5rem; overflow: visible; color: var(--accent); }
+.resource-trend-summary { margin: 0.2rem 0 0; color: var(--muted); font-size: 0.82rem; font-variant-numeric: tabular-nums; }
+.stack-summary-list { display: grid; gap: 0.55rem; margin: 0; padding: 0; list-style: none; }
+.stack-summary-list li { display: grid; gap: 0.2rem; margin-inline-start: min(calc(var(--stack-depth, 0) * 0.85rem), 4rem); }
+.stack-summary-list span { color: var(--muted); font-size: 0.85rem; }
+.stack-open-button { justify-self: start; padding: 0.35rem 0.6rem; font-size: 0.85rem; }
 .clock-value { font-size: clamp(1.8rem, 5vw, 3rem); font-variant-numeric: tabular-nums; letter-spacing: -0.04em; }
 .clock-date { color: var(--muted); }
 
@@ -135,7 +157,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
     main { width: min(100% - 1.25rem, 70rem); margin-top: 1.5rem; }
     .page-heading, .section-heading { align-items: flex-start; }
     .section-heading { flex-direction: column; }
-    .favorites-strip { grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr)); }
+    .favorite-card { flex-basis: 6.5rem; }
     .widget-grid { grid-template-columns: minmax(0, 1fr); }
     .widget.width-2 { grid-column: auto; }
 }

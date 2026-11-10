@@ -16,7 +16,20 @@ class WindowEnvironmentSettingsObject final : public EnvironmentSettingsObject {
     GC_DECLARE_ALLOCATOR(WindowEnvironmentSettingsObject);
 
 public:
+    enum class SensitiveActivity : u8 {
+        WebSocket = 1 << 0,
+        AudioContext = 1 << 1,
+        WebLock = 1 << 2,
+        MediaCapture = 1 << 3,
+        IndexedDB = 1 << 4,
+        UnsafeRequest = 1 << 5,
+    };
+
     static WEB_API void setup(Page&, URL::URL const& creation_url, NonnullOwnPtr<JS::ExecutionContext>, GC::Ptr<Environment>, URL::URL top_level_creation_url, URL::Origin top_level_origin, Optional<u64> agent_cluster_id, CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode);
+    // Marking is a no-op when the settings object has no associated Window environment. Querying is conservative:
+    // an unresolvable/non-window environment is treated as having sensitive activity.
+    static WEB_API void note_sensitive_activity(EnvironmentSettingsObject&, SensitiveActivity);
+    static WEB_API bool has_sensitive_activity(EnvironmentSettingsObject&, SensitiveActivity);
 
     virtual ~WindowEnvironmentSettingsObject() override;
 
@@ -32,12 +45,14 @@ public:
 
 private:
     WindowEnvironmentSettingsObject(Window&, NonnullOwnPtr<JS::ExecutionContext>);
+    static WindowEnvironmentSettingsObject* actual_window_environment(EnvironmentSettingsObject&);
 
     virtual void visit_edges(JS::Cell::Visitor&) override;
 
     GC::Ptr<Window> m_window;
     Optional<u64> m_agent_cluster_id;
     CrossOriginIsolationMode m_agent_cluster_cross_origin_isolation_mode { CrossOriginIsolationMode::None };
+    u8 m_sensitive_activity_flags { 0 };
 };
 
 }

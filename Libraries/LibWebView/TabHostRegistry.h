@@ -16,9 +16,14 @@
 
 namespace WebView {
 
+class ViewImplementation;
+class HibernationCoordinator;
+
 class TabHost {
 public:
     virtual ~TabHost() = default;
+    // Returns the view owned by this host adapter, if it represents one. The pointer is process-local and must not be retained.
+    virtual ViewImplementation const* view_implementation() const { return nullptr; }
 };
 
 class TabHostRegistry;
@@ -76,8 +81,17 @@ public:
     ErrorOr<TabHostBeginLoadResult> begin_load(SessionTabId);
     ErrorOr<void> complete(TabHostActivationTicket const&, NonnullOwnPtr<TabHost>);
     ErrorOr<void> fail(TabHostActivationTicket const&);
+    // Rolls back only an exact, unhosted Hibernated->Loading wake reservation after its durable wake claim was reset.
+    ErrorOr<void> rollback_hibernated_load(Badge<HibernationCoordinator>, TabHostActivationTicket const&, u64 hibernated_generation);
     // Explicit destructive invalidation releases a host; Live becomes Failed so callers can retry without claiming hibernation.
     ErrorOr<void> invalidate(SessionTabId);
+    // Hibernation is an explicit two-phase transition, distinct from invalidate(). begin_hibernate() moves a Live record
+    // to Hibernating while the registry keeps its host, so the owner can capture and persist state. abort_hibernate()
+    // returns it to Live. commit_hibernate() publishes Hibernated (generation + 1) before releasing the host, so a
+    // later begin_load() creates exactly one replacement host.
+    ErrorOr<void> begin_hibernate(SessionTabId, u64 expected_generation);
+    ErrorOr<void> abort_hibernate(SessionTabId, u64 expected_generation);
+    ErrorOr<void> commit_hibernate(SessionTabId, u64 expected_generation);
     // A move preserves the owned host; the owner calls this after reparenting its UI host.
     ErrorOr<void> rebind_to_current_window(SessionTabId, u64 expected_generation);
 

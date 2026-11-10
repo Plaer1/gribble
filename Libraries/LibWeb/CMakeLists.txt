@@ -3,6 +3,7 @@ include(libweb_generators)
 set(SOURCES
     Customization/ScriptWorld.cpp
     Customization/DocumentScriptRuntime.cpp
+    Customization/DocumentUserStyles.cpp
     Animations/Animatable.cpp
     Animations/Animation.cpp
     Animations/AnimationEffect.cpp
@@ -42,6 +43,8 @@ set(SOURCES
     Compositor/CompositorHost.cpp
     Compositor/NavigablePresenter.cpp
     Compositor/RenderClock.cpp
+    ContentBlocking/CosmeticScripts.cpp
+    ContentBlocking/DocumentCosmeticRuntime.cpp
     ContentBlocking/PackagedScriptletCatalog.cpp
     ContentBlocking/SelectorCandidate.cpp
     ContentSecurityPolicy/BlockingAlgorithms.cpp
@@ -420,6 +423,7 @@ set(SOURCES
     GPC/GlobalPrivacyControl.cpp
     HighResolutionTime/Performance.cpp
     HighResolutionTime/TimeOrigin.cpp
+    Identity/RuntimeIdentity.cpp
     HTML/AbstractWorker.cpp
     HTML/BitmapDecodedImageData.cpp
     HTML/AnimationFrameCallbackDriver.cpp
@@ -519,6 +523,7 @@ set(SOURCES
     HTML/HTMLIFrameElement.cpp
     HTML/HTMLImageElement.cpp
     HTML/HTMLInputElement.cpp
+    HTML/FormStateObservation.cpp
     HTML/HTMLInsertion.cpp
     HTML/HTMLLabelElement.cpp
     HTML/HTMLLegendElement.cpp
@@ -602,6 +607,7 @@ set(SOURCES
     HTML/NavigatorConcurrentHardware.cpp
     HTML/NavigatorDeviceMemory.cpp
     HTML/NavigatorID.cpp
+    HTML/NavigatorUAData.cpp
     HTML/Numbers.cpp
     HTML/OffscreenCanvas.cpp
     HTML/OffscreenCanvasRenderingContext2D.cpp

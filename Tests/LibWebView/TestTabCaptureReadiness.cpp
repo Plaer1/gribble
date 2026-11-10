@@ -123,13 +123,68 @@ TEST_CASE(current_participant_set_and_all_synthetic_acknowledgements_complete)
     current.append(participant(21, 211));
     auto readiness = MUST(TabCaptureReadiness::create(14, 9, 2, move(expected)));
 
-    MUST(readiness.confirm_current_participants(9, 2, current));
     MUST(readiness.submit(9, 2, participant(20, 201), fully_acknowledged()));
     MUST(readiness.submit(9, 2, participant(21, 211), fully_acknowledged()));
+    EXPECT(!readiness.result().complete);
+    MUST(readiness.confirm_current_participants(9, 2, current));
     auto result = readiness.result();
     EXPECT(result.complete);
     EXPECT(!result.contains_unsupported);
     EXPECT(result.may_proceed());
+}
+
+TEST_CASE(participant_confirmation_must_follow_latest_acknowledgement)
+{
+    Vector<TabCaptureReadiness::Participant> expected;
+    expected.append(participant(40, 401));
+    expected.append(participant(41, 411));
+    Vector<TabCaptureReadiness::Participant> current;
+    current.append(participant(40, 401));
+    current.append(participant(41, 411));
+    auto readiness = MUST(TabCaptureReadiness::create(16, 3, 7, move(expected)));
+
+    // An early inventory check cannot serve as the final check after replies arrive.
+    MUST(readiness.confirm_current_participants(3, 7, current));
+    MUST(readiness.submit(3, 7, participant(40, 401), fully_acknowledged()));
+    MUST(readiness.submit(3, 7, participant(41, 411), fully_acknowledged()));
+    EXPECT(!readiness.result().complete);
+    EXPECT(!readiness.result().may_proceed());
+
+    MUST(readiness.confirm_current_participants(3, 7, current));
+    EXPECT(readiness.result().may_proceed());
+}
+
+TEST_CASE(new_reply_after_inventory_confirmation_requires_reconfirmation)
+{
+    Vector<TabCaptureReadiness::Participant> expected;
+    expected.append(participant(50, 501));
+    expected.append(participant(51, 511));
+    Vector<TabCaptureReadiness::Participant> current;
+    current.append(participant(50, 501));
+    current.append(participant(51, 511));
+    auto readiness = MUST(TabCaptureReadiness::create(17, 4, 8, move(expected)));
+
+    MUST(readiness.submit(4, 8, participant(50, 501), fully_acknowledged()));
+    MUST(readiness.confirm_current_participants(4, 8, current));
+    EXPECT(!readiness.result().complete);
+    MUST(readiness.submit(4, 8, participant(51, 511), fully_acknowledged()));
+    EXPECT(!readiness.result().complete);
+    MUST(readiness.confirm_current_participants(4, 8, current));
+    EXPECT(readiness.result().may_proceed());
+}
+
+TEST_CASE(changed_inventory_after_replies_invalidates_readiness)
+{
+    Vector<TabCaptureReadiness::Participant> expected;
+    expected.append(participant(60, 601));
+    auto readiness = MUST(TabCaptureReadiness::create(18, 5, 9, move(expected)));
+    MUST(readiness.submit(5, 9, participant(60, 601), fully_acknowledged()));
+
+    Vector<TabCaptureReadiness::Participant> changed;
+    changed.append(participant(60, 602));
+    EXPECT(readiness.confirm_current_participants(5, 9, changed).is_error());
+    EXPECT_EQ(readiness.result().issue, TabCaptureReadiness::Issue::ParticipantSetChanged);
+    EXPECT(!readiness.result().may_proceed());
 }
 
 TEST_CASE(invalid_or_empty_identity_sets_are_rejected)

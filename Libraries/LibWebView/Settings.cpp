@@ -10,11 +10,17 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
+#include <AK/LexicalPath.h>
 #include <AK/Random.h>
+#include <AK/ScopeGuard.h>
+#include <AK/StringBuilder.h>
 #include <AK/Utf16String.h>
+#include <LibCore/Directory.h>
+#include <LibCore/File.h>
 #include <LibCore/GeolocationProvider.h>
 #include <LibCore/Resource.h>
 #include <LibCore/StandardPaths.h>
+#include <LibCore/System.h>
 #include <LibCrypto/Hash/SHA2.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
@@ -62,6 +68,54 @@ static constexpr auto VERTICAL_TABS_EXPANDED_KEY = "verticalTabsExpanded"sv;
 static constexpr auto VERTICAL_TABS_EXPAND_ON_HOVER_KEY = "verticalTabsExpandOnHover"sv;
 static constexpr auto VERTICAL_TABS_POSITION_KEY = "verticalTabsPosition"sv;
 static constexpr auto VERTICAL_TABS_EXPANDED_WIDTH_KEY = "verticalTabsExpandedWidth"sv;
+static constexpr auto TAB_STACK_PRESENTATION_KEY = "tabStackPresentation"sv;
+static constexpr auto AUTOMATIC_HIBERNATION_ENABLED_KEY = "automaticHibernationEnabled"sv;
+static constexpr auto AUTOMATIC_HIBERNATION_TIMEOUT_MINUTES_KEY = "automaticHibernationTimeoutMinutes"sv;
+static constexpr auto HIBERNATION_SITE_EXCLUSIONS_KEY = "hibernationSiteExclusions"sv;
+static constexpr size_t MAX_HIBERNATION_SITE_EXCLUSIONS = 256;
+static constexpr size_t MAX_HIBERNATION_SITE_BYTES = 512;
+
+static ErrorOr<void> write_settings_json_atomically(ByteString const& path, JsonValue const& value, Function<ErrorOr<void>()> before_replace)
+{
+#if defined(AK_OS_WINDOWS)
+    (void)path;
+    (void)value;
+    (void)before_replace;
+    return Error::from_string_literal("Atomic settings replacement is unavailable on this platform");
+#else
+    auto directory = LexicalPath { path }.parent();
+    TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
+
+    StringBuilder template_builder;
+    template_builder.append(path);
+    template_builder.append(".tmp.XXXXXX"sv);
+    auto template_text = TRY(template_builder.to_string());
+    auto template_length = template_text.bytes().size();
+    int temporary_fd = -1;
+    auto mutable_template = TRY(ByteString::create_and_overwrite(template_length + 1, [&](Bytes bytes) -> ErrorOr<void> {
+        memcpy(bytes.data(), template_text.bytes().data(), template_length);
+        bytes[template_length] = '\0';
+        temporary_fd = TRY(Core::System::mkstemp(Span<char> { reinterpret_cast<char*>(bytes.data()), bytes.size() }));
+        return {};
+    }));
+    auto temporary_path = StringView { mutable_template.bytes().data(), template_length };
+    ArmedScopeGuard remove_temporary = [&] {
+        if (temporary_fd >= 0)
+            (void)Core::System::close(temporary_fd);
+        (void)Core::System::unlink(temporary_path);
+    };
+    auto file = TRY(Core::File::adopt_fd(temporary_fd, Core::File::OpenMode::Write));
+    temporary_fd = -1;
+    auto serialized = value.serialized();
+    TRY(file->write_until_depleted(serialized.bytes()));
+    file->close();
+    if (before_replace)
+        TRY(before_replace());
+    TRY(Core::System::rename(temporary_path, path));
+    remove_temporary.disarm();
+    return {};
+#endif
+}
 
 static constexpr auto BROWSING_BEHAVIOR_KEY = "browsingBehavior"sv;
 static constexpr auto ENABLE_AUTOSCROLL_KEY = "enableAutoscroll"sv;
@@ -100,6 +154,7 @@ static constexpr auto CONTENT_BLOCKER_CUSTOM_SUBSCRIPTIONS_KEY = "customSubscrip
 static constexpr auto CONTENT_BLOCKER_LOCAL_LISTS_KEY = "localLists"sv;
 static constexpr auto CONTENT_BLOCKER_CUSTOM_FILTERS_KEY = "customFilters"sv;
 static constexpr auto CONTENT_BLOCKER_DYNAMIC_RULES_KEY = "dynamicRules"sv;
+static constexpr auto CONTENT_BLOCKER_SOCIAL_EMBED_TAGS_KEY = "socialEmbedTags"sv;
 static constexpr size_t maximum_dynamic_content_blocker_rules_size = Web::DynamicContentBlockingRules::maximum_import_bytes;
 static constexpr auto CONTENT_BLOCKER_IDENTIFIER_KEY = "identifier"sv;
 static constexpr auto CONTENT_BLOCKER_URL_KEY = "url"sv;
@@ -359,7 +414,7 @@ Settings Settings::create(ByteString settings_path, Vector<String> platform_lang
             settings.m_new_tab_page_url = parsed_new_tab_page_url.release_value();
     }
 
-    settings.m_restore_previous_session = settings_json.value().get_bool(RESTORE_PREVIOUS_SESSION_KEY).value_or(false);
+    settings.m_restore_previous_session = settings_json.value().get_bool(RESTORE_PREVIOUS_SESSION_KEY).value_or(true);
 
     if (auto languages = settings_json.value().get(LANGUAGES_KEY); languages.has_value())
         settings.m_languages = parse_json_languages(*languages);
@@ -464,6 +519,32 @@ Settings Settings::create(ByteString settings_path, Vector<String> platform_lang
         if (auto content_blocker_enabled = content_blockers->get_bool(CONTENT_BLOCKER_ENABLED_KEY); content_blocker_enabled.has_value())
             settings.m_content_blocker_enabled = *content_blocker_enabled;
 
+        if (auto tags = content_blockers->get_array(CONTENT_BLOCKER_SOCIAL_EMBED_TAGS_KEY); tags.has_value()) {
+            u8 tag_mask = 0;
+            bool valid = tags->values().size() <= 3;
+            for (auto const& value : tags->values()) {
+                if (!value.is_string()) {
+                    valid = false;
+                    break;
+                }
+                auto tag = parse_content_blocker_social_embed_tag(value.as_string());
+                if (!tag.has_value()) {
+                    valid = false;
+                    break;
+                }
+                auto bit = static_cast<u8>(*tag);
+                if (tag_mask & bit) {
+                    valid = false;
+                    break;
+                }
+                tag_mask |= bit;
+            }
+            if (valid)
+                settings.m_content_blocker_social_embed_tag_mask = tag_mask;
+            else
+                warnln("Ignoring invalid saved content blocker social embed tag set");
+        }
+
         if (auto sites = content_blockers->get_array(CONTENT_BLOCKER_DISABLED_SITES_KEY); sites.has_value()) {
             sites->for_each([&](JsonValue const& entry) {
                 if (!entry.is_string())
@@ -530,7 +611,7 @@ Settings Settings::create(ByteString settings_path, Vector<String> platform_lang
 
 Settings::Settings(ByteString settings_path)
     : m_settings_path(move(settings_path))
-    , m_new_tab_page_url(URL::about_blank())
+    , m_new_tab_page_url(URL::Parser::basic_parse("about:newtab"sv).release_value())
     , m_languages(Web::default_preferred_languages())
 {
     for (auto const& variable : config_variable_definitions()) {
@@ -586,6 +667,34 @@ Settings::Settings(ByteString settings_path)
 
 void Settings::merge_content_blocking_catalog(ContentBlockingCatalog const& catalog)
 {
+    // Catalog provenance is accumulated entry-by-entry (for example, Brave may list
+    // EasyPrivacy before uBlock Origin contributes its default-selection metadata).
+    // Snapshot eligibility before merging so the first matching default source can
+    // enable a legacy built-in exactly once without being hidden by earlier provenance.
+    // Settings::create applies saved enabled choices after the constructor's initial merge.
+    HashTable<String> initially_unassociated_built_in_ids;
+    for (auto const& list : m_content_blocker_lists) {
+        if (list.built_in && list.catalog_sources.is_empty())
+            initially_unassociated_built_in_ids.set(list.identifier);
+    }
+
+    auto is_default_subscription = [](ContentBlockingCatalogEntry const& entry) {
+        for (auto const& source : entry.provenance) {
+            if (source.ecosystem != ContentBlockingEcosystem::UBlockOrigin)
+                continue;
+            if (source.source_id.is_one_of(
+                    "easylist"sv,
+                    "easyprivacy"sv,
+                    "ublock-filters"sv,
+                    "ublock-badware"sv,
+                    "ublock-privacy"sv,
+                    "ublock-unbreak"sv,
+                    "ublock-quick-fixes"sv))
+                return true;
+        }
+        return false;
+    };
+
     for (auto const& entry : catalog.entries()) {
         auto matches_url = [&](URL::URL const& url) {
             if (url == entry.url)
@@ -600,9 +709,13 @@ void Settings::merge_content_blocking_catalog(ContentBlockingCatalog const& cata
             // Catalog URLs are not safe filenames. Keep identifiers opaque and compatible with saved settings.
             auto digest = encode_hex(Crypto::Hash::SHA256::hash(entry.stable_id.bytes()).bytes());
             auto identifier = MUST(String::formatted("catalog-{}", digest));
-            m_content_blocker_lists.append({ move(identifier), entry.title, entry.url, false, true,
+            m_content_blocker_lists.append({ move(identifier), entry.title, entry.url, is_default_subscription(entry), true,
                 entry.category == ContentBlockingCategory::Language });
             existing = m_content_blocker_lists.end() - 1;
+        } else if (existing->built_in && initially_unassociated_built_in_ids.contains(existing->identifier) && is_default_subscription(entry)) {
+            // The local snapshot distinguishes this first metadata merge from a later
+            // catalog refresh, preserving saved explicit opt-outs after Settings::create.
+            existing->enabled = true;
         }
         // Do not replace the original URL/identifier or the user's enabled choice when adding provenance.
         existing->recommended_by_upstream |= entry.recommended_by_upstream;
@@ -676,6 +789,24 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(VERTICAL_TABS_POSITION_KEY, vertical_tabs_position_to_string(m_tab_settings.vertical_tabs_position));
     if (m_tab_settings.vertical_tabs_expanded_width.has_value())
         tab_settings.set(VERTICAL_TABS_EXPANDED_WIDTH_KEY, *m_tab_settings.vertical_tabs_expanded_width);
+    switch (m_tab_settings.stack_presentation) {
+    case TabStackPresentation::TwoLevel:
+        tab_settings.set(TAB_STACK_PRESENTATION_KEY, "two-level"sv);
+        break;
+    case TabStackPresentation::Accordion:
+        tab_settings.set(TAB_STACK_PRESENTATION_KEY, "accordion"sv);
+        break;
+    case TabStackPresentation::Compact:
+        tab_settings.set(TAB_STACK_PRESENTATION_KEY, "compact"sv);
+        break;
+    }
+    tab_settings.set(AUTOMATIC_HIBERNATION_ENABLED_KEY, m_tab_settings.automatic_hibernation_enabled);
+    tab_settings.set(AUTOMATIC_HIBERNATION_TIMEOUT_MINUTES_KEY, m_tab_settings.automatic_hibernation_timeout_minutes);
+    JsonArray hibernation_site_exclusions;
+    hibernation_site_exclusions.ensure_capacity(m_tab_settings.hibernation_site_exclusions.size());
+    for (auto const& site : m_tab_settings.hibernation_site_exclusions)
+        hibernation_site_exclusions.must_append(site);
+    tab_settings.set(HIBERNATION_SITE_EXCLUSIONS_KEY, move(hibernation_site_exclusions));
     settings.set(TAB_SETTINGS_KEY, move(tab_settings));
 
     auto gesture_settings = MUST(Web::Interaction::encode_gesture_configuration(m_gesture_settings));
@@ -775,6 +906,12 @@ JsonValue Settings::serialize_json() const
     content_blockers.set(CONTENT_BLOCKER_LOCAL_LISTS_KEY, move(local_content_blocker_lists));
     content_blockers.set(CONTENT_BLOCKER_CUSTOM_FILTERS_KEY, m_custom_content_blocker_filters);
     content_blockers.set(CONTENT_BLOCKER_DYNAMIC_RULES_KEY, m_dynamic_content_blocking_rules);
+    JsonArray social_embed_tags;
+    for (auto tag : { ContentBlockerSocialEmbedTag::Facebook, ContentBlockerSocialEmbedTag::Twitter, ContentBlockerSocialEmbedTag::LinkedIn }) {
+        if (content_blocker_social_embed_tag_enabled(tag))
+            social_embed_tags.must_append(content_blocker_social_embed_tag_name(tag));
+    }
+    content_blockers.set(CONTENT_BLOCKER_SOCIAL_EMBED_TAGS_KEY, move(social_embed_tags));
     settings.set(CONTENT_BLOCKERS_KEY, move(content_blockers));
 
     // dnsSettings :: ({ mode: "system" } | { mode: "custom", server: string, port: u16, type: "udp" | "tls", forciblyEnabled: bool, dnssec: bool })
@@ -1028,17 +1165,109 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings)
     }
     if (auto vertical_tabs_expanded_width = settings.as_object().get_integer<u16>(VERTICAL_TABS_EXPANDED_WIDTH_KEY); vertical_tabs_expanded_width.has_value())
         tab_settings.vertical_tabs_expanded_width = *vertical_tabs_expanded_width;
+    if (auto presentation = settings.as_object().get_string(TAB_STACK_PRESENTATION_KEY); presentation.has_value()) {
+        if (*presentation == "accordion"sv)
+            tab_settings.stack_presentation = TabStackPresentation::Accordion;
+        else if (*presentation == "compact"sv)
+            tab_settings.stack_presentation = TabStackPresentation::Compact;
+        else
+            tab_settings.stack_presentation = TabStackPresentation::TwoLevel;
+    }
+    if (auto enabled = settings.as_object().get_bool(AUTOMATIC_HIBERNATION_ENABLED_KEY); enabled.has_value())
+        tab_settings.automatic_hibernation_enabled = *enabled;
+    if (auto timeout = settings.as_object().get_integer<u32>(AUTOMATIC_HIBERNATION_TIMEOUT_MINUTES_KEY); timeout.has_value())
+        tab_settings.automatic_hibernation_timeout_minutes = clamp(*timeout, TabSettings::minimum_automatic_hibernation_timeout_minutes, TabSettings::maximum_automatic_hibernation_timeout_minutes);
+    if (auto sites = settings.as_object().get_array(HIBERNATION_SITE_EXCLUSIONS_KEY); sites.has_value()) {
+        auto const count = min(sites->size(), MAX_HIBERNATION_SITE_EXCLUSIONS);
+        for (size_t i = 0; i < count; ++i) {
+            auto const& value = sites->at(i);
+            if (!value.is_string())
+                continue;
+            auto const& raw_site = value.as_string();
+            if (raw_site.bytes().size() > MAX_HIBERNATION_SITE_BYTES)
+                continue;
+            auto canonical_site = Web::canonical_content_blocking_host(raw_site);
+            if (canonical_site.has_value())
+                tab_settings.hibernation_site_exclusions.set(canonical_site.release_value());
+        }
+    }
 
     return tab_settings;
 }
 
 void Settings::set_tab_settings(TabSettings tab_settings)
 {
+    OrderedHashTable<String> canonical_sites;
+    size_t examined_sites = 0;
+    for (auto const& site : tab_settings.hibernation_site_exclusions) {
+        if (examined_sites++ >= MAX_HIBERNATION_SITE_EXCLUSIONS)
+            break;
+        if (canonical_sites.size() >= MAX_HIBERNATION_SITE_EXCLUSIONS)
+            break;
+        if (site.bytes().size() > MAX_HIBERNATION_SITE_BYTES)
+            continue;
+        auto canonical_site = Web::canonical_content_blocking_host(site);
+        if (canonical_site.has_value())
+            canonical_sites.set(canonical_site.release_value());
+    }
+    tab_settings.hibernation_site_exclusions = move(canonical_sites);
     m_tab_settings = tab_settings;
     persist_settings();
 
     for (auto& observer : m_observers)
         observer.tab_settings_changed();
+}
+
+bool Settings::is_hibernation_site_excluded(URL::URL const& url) const
+{
+    auto site = Web::content_blocking_site(url);
+    return site.has_value() && m_tab_settings.hibernation_site_exclusions.contains(site.value());
+}
+
+ErrorOr<void> Settings::set_hibernation_site_excluded(URL::URL const& url, bool excluded)
+{
+    return set_hibernation_site_excluded_impl(url, excluded, {});
+}
+
+ErrorOr<void> Settings::set_hibernation_site_excluded_impl(URL::URL const& url, bool excluded, Function<ErrorOr<void>()> before_replace)
+{
+    auto site = Web::content_blocking_site(url);
+    if (!site.has_value() || site->bytes().size() > MAX_HIBERNATION_SITE_BYTES)
+        return Error::from_string_literal("Site hibernation preferences require an HTTP or HTTPS URL with a bounded hostname");
+
+    auto settings = m_tab_settings;
+    if (excluded) {
+        if (!settings.hibernation_site_exclusions.contains(site.value()) && settings.hibernation_site_exclusions.size() >= MAX_HIBERNATION_SITE_EXCLUSIONS)
+            return Error::from_string_literal("Too many hibernation site exclusions");
+        if (settings.hibernation_site_exclusions.contains(site.value()))
+            return {};
+        settings.hibernation_site_exclusions.set(site.release_value());
+    } else if (settings.hibernation_site_exclusions.contains(site.value())) {
+        settings.hibernation_site_exclusions.remove(site.value());
+    } else {
+        return {};
+    }
+
+    // Prepare the replacement JSON without publishing the new in-memory preference first. Unlike
+    // the general settings setters, this API reports persistence failure to its UI caller.
+    auto serialized_settings = serialize_json();
+    auto tabs = serialized_settings.as_object().get_object(TAB_SETTINGS_KEY);
+    VERIFY(tabs.has_value());
+    JsonObject updated_tabs = tabs.value();
+    updated_tabs.set(HIBERNATION_SITE_EXCLUSIONS_KEY, [&] {
+        JsonArray values;
+        values.ensure_capacity(settings.hibernation_site_exclusions.size());
+        for (auto const& saved_site : settings.hibernation_site_exclusions)
+            values.must_append(saved_site);
+        return values;
+    }());
+    serialized_settings.as_object().set(TAB_SETTINGS_KEY, move(updated_tabs));
+    TRY(write_settings_json_atomically(m_settings_path, serialized_settings, move(before_replace)));
+
+    m_tab_settings = move(settings);
+    for (auto& observer : m_observers)
+        observer.tab_settings_changed();
+    return {};
 }
 
 ErrorOr<void> Settings::set_gesture_settings(Web::Interaction::GestureConfiguration gesture_settings)
@@ -1349,6 +1578,25 @@ void Settings::set_content_blocker_enabled(bool enabled)
         observer.content_blocker_settings_changed();
 }
 
+bool Settings::content_blocker_social_embed_tag_enabled(ContentBlockerSocialEmbedTag tag) const
+{
+    return (m_content_blocker_social_embed_tag_mask & static_cast<u8>(tag)) != 0;
+}
+
+void Settings::set_content_blocker_social_embed_tag_enabled(ContentBlockerSocialEmbedTag tag, bool enabled)
+{
+    auto bit = static_cast<u8>(tag);
+    VERIFY(bit != 0 && !(bit & (bit - 1)) && !(bit & ~all_content_blocker_social_embed_tags_mask));
+    auto new_mask = enabled ? m_content_blocker_social_embed_tag_mask | bit : m_content_blocker_social_embed_tag_mask & ~bit;
+    if (new_mask == m_content_blocker_social_embed_tag_mask)
+        return;
+
+    m_content_blocker_social_embed_tag_mask = new_mask;
+    persist_settings();
+    for (auto& observer : m_observers)
+        observer.content_blocker_settings_changed();
+}
+
 void Settings::set_content_blocker_list_enabled(StringView identifier, bool enabled)
 {
     for (auto& list : m_content_blocker_lists) {
@@ -1364,15 +1612,38 @@ void Settings::set_content_blocker_list_enabled(StringView identifier, bool enab
 
 String Settings::add_content_blocker_list(String name, Optional<URL::URL> url)
 {
-    String identifier;
-    do {
-        identifier = MUST(String::formatted("list-{:016x}", get_random<u64>()));
-    } while (content_blocker_list(identifier).has_value());
+    auto identifier = generate_content_blocker_list_identifier();
     m_content_blocker_lists.append({ identifier, move(name), move(url) });
     persist_settings();
     for (auto& observer : m_observers)
         observer.content_blocker_settings_changed();
     return identifier;
+}
+
+String Settings::generate_content_blocker_list_identifier() const
+{
+    String identifier;
+    do {
+        identifier = MUST(String::formatted("list-{:016x}", get_random<u64>()));
+    } while (content_blocker_list(identifier).has_value());
+    return identifier;
+}
+
+ErrorOr<void> Settings::add_content_blocker_list_checked(String identifier, String name, Optional<URL::URL> url)
+{
+    if (identifier.is_empty() || content_blocker_list(identifier).has_value())
+        return Error::from_string_literal("Content blocker list identifier is invalid or already in use");
+    if (name.is_empty() || name.bytes().size() > maximum_content_blocker_list_name_size)
+        return Error::from_string_literal("Content blocker list name is invalid or too long");
+
+    m_content_blocker_lists.append({ identifier, move(name), move(url) });
+    ArmedScopeGuard rollback = [&] { m_content_blocker_lists.remove_all_matching([&](auto const& list) { return list.identifier == identifier; }); };
+
+    TRY(write_settings_json_atomically(m_settings_path, serialize_json(), {}));
+    rollback.disarm();
+    for (auto& observer : m_observers)
+        observer.content_blocker_settings_changed();
+    return {};
 }
 
 bool Settings::remove_content_blocker_list(StringView identifier)

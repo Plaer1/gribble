@@ -218,6 +218,17 @@ ErrorOr<ContentBlockingLogPage> ContentBlockingLog::page_after(Optional<u64> cur
     return page;
 }
 
+Optional<ContentBlockingLogEntry> ContentBlockingLog::entry_for_sequence(u64 sequence) const
+{
+    if (sequence == 0)
+        return {};
+    for (size_t index = m_head_index; index < m_entries.size(); ++index) {
+        if (m_entries[index].sequence == sequence)
+            return m_entries[index];
+    }
+    return {};
+}
+
 size_t ContentBlockingLog::storage_text_bytes() const
 {
     size_t text_bytes = 0;

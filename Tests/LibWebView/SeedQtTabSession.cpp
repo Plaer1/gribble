@@ -30,16 +30,17 @@ static ErrorOr<void> seed_two_window_nested_topologies(WebView::SessionStore& st
         TRY(store.append_tabs_with_model_snapshot(window, move(urls), [&](ReadonlySpan<WebView::SessionTabId> new_ids) -> ErrorOr<String> {
             WebView::TabModel model;
             Vector<Variant<WebView::TabModelStack, WebView::TabModelRecord>> items;
-            WebView::StackId root_stack { 1 };
-            WebView::StackId nested_stack { 2 };
+            // Deliberately exceed JavaScript's exact integer range and keep the
+            // IDs adjacent. The browser-side dashboard must round-trip these as
+            // decimal strings without targeting the neighboring stack.
+            constexpr i64 large_stack_id = 9'007'199'254'740'992LL;
+            WebView::StackId root_stack { large_stack_id };
+            WebView::StackId nested_stack { large_stack_id + 1 };
             items.append(WebView::TabModelStack { .id = root_stack, .window_id = window, .name = window_index == 0 ? "First window root"_string : "Second window root"_string });
 
-            auto dashboard_parent = window_index == 0 ? nested_stack : root_stack;
-            if (window_index == 0)
-                items.append(WebView::TabModelStack { .id = nested_stack, .window_id = window, .parent_stack = root_stack, .name = "First window nested"_string });
+            auto dashboard_parent = root_stack;
             items.append(WebView::TabModelRecord { .id = dashboard_id, .window_id = window, .parent_stack = dashboard_parent, .title = "Dashboard"_string, .url = dashboard_url });
-            if (window_index == 1)
-                items.append(WebView::TabModelStack { .id = nested_stack, .window_id = window, .parent_stack = root_stack, .name = "Second window nested"_string });
+            items.append(WebView::TabModelStack { .id = nested_stack, .window_id = window, .parent_stack = root_stack, .name = window_index == 0 ? "First window nested"_string : "Second window nested"_string });
 
             for (size_t i = 0; i < new_ids.size(); ++i) {
                 items.append(WebView::TabModelRecord {
@@ -70,8 +71,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     if (!count.has_value() || *count < 2 || *count > 10000)
         return Error::from_string_literal("Fixture tab count must be between 2 and 10000");
     auto mode = arguments.strings[4];
-    if (!mode.is_one_of("flat"sv, "stack"sv, "multi"sv))
-        return Error::from_string_literal("Fixture mode must be flat, stack or multi");
+    if (!mode.is_one_of("flat"sv, "stack"sv, "multi"sv, "root-stack-scale"sv))
+        return Error::from_string_literal("Fixture mode must be flat, stack, multi or root-stack-scale");
     auto background = URL::Parser::basic_parse(arguments.strings[3]);
     if (!background.has_value() || !background->scheme().is_one_of("http"sv, "https"sv))
         return Error::from_string_literal("Fixture URL prefix must be HTTP(S)");
@@ -101,11 +102,45 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         WebView::TabModel model;
         Vector<Variant<WebView::TabModelStack, WebView::TabModelRecord>> items;
         Optional<WebView::StackId> parent;
+        Optional<WebView::StackId> nested_parent;
         if (mode == "stack"sv) {
             parent = WebView::StackId { 1 };
             items.append(WebView::TabModelStack { .id = *parent, .window_id = window, .name = "Three thousand tabs"_string });
+        } else if (mode == "root-stack-scale"sv) {
+            parent = WebView::StackId { 9'007'199'254'741'001LL };
+            nested_parent = WebView::StackId { 9'007'199'254'741'002LL };
+            // Keep the live dashboard as a separate root so moving the large
+            // stack does not activate or materialize any of its descendants.
+            items.append(WebView::TabModelRecord { .id = dashboard_id, .window_id = window, .title = "Dashboard"_string, .url = dashboard_url });
+            // The old dashboard tab precedes a batch append in SessionStore's
+            // flattened order, so its root item must precede the new stack.
+            items.append(WebView::TabModelStack { .id = *parent, .window_id = window, .name = "Three thousand tab transfer root"_string });
+            auto direct_count = ids.size() / 2;
+            for (size_t i = 0; i < direct_count; ++i) {
+                items.append(WebView::TabModelRecord {
+                    .id = ids[i],
+                    .window_id = window,
+                    .parent_stack = parent,
+                    .title = TRY(String::formatted("Scale direct tab {}", i)),
+                    .url = urls[i],
+                });
+            }
+            items.append(WebView::TabModelStack { .id = *nested_parent, .window_id = window, .parent_stack = parent, .name = "Three thousand tab transfer nested"_string });
+            for (size_t i = direct_count; i < ids.size(); ++i) {
+                items.append(WebView::TabModelRecord {
+                    .id = ids[i],
+                    .window_id = window,
+                    .parent_stack = nested_parent,
+                    .title = TRY(String::formatted("Scale nested tab {}", i - direct_count)),
+                    .url = urls[i],
+                });
+            }
+            TRY(model.insert_tree(move(items)));
+            TRY(model.restore_window_state(window, dashboard_id, dashboard_id));
+            return TRY(WebView::TabModelSnapshot::capture(model, window)).encode();
         }
-        items.append(WebView::TabModelRecord { .id = dashboard_id, .window_id = window, .parent_stack = parent, .title = "Dashboard"_string, .url = dashboard_url });
+        if (mode != "root-stack-scale"sv)
+            items.append(WebView::TabModelRecord { .id = dashboard_id, .window_id = window, .parent_stack = parent, .title = "Dashboard"_string, .url = dashboard_url });
         for (size_t i = 0; i < ids.size(); ++i) {
             items.append(WebView::TabModelRecord {
                 .id = ids[i],

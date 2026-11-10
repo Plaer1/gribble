@@ -36,6 +36,7 @@ public:
     QWidget* page_widget() const;
     QWidget* toolbar_widget() const;
     void set_logical_tabs_widget(LogicalTabWidget&);
+    WebView::ViewImplementation const* view_implementation() const override;
 
 private:
     WebView::SessionTabId m_tab_id { 0 };

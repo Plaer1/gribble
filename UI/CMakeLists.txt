@@ -135,6 +135,11 @@ if (TARGET TestTabHibernationFacts)
     target_include_directories(TestTabHibernationFacts PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
 endif()
 
+if (TARGET TestBrowserWindowHibernation)
+    target_link_libraries(TestBrowserWindowHibernation PRIVATE ${LADYBIRD_LIBS} LibDatabase OpenSSL::Crypto OpenSSL::SSL)
+    target_include_directories(TestBrowserWindowHibernation PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
+endif()
+
 if(WIN32)
     target_link_libraries(${LADYBIRD_TARGET} LibDevTools)
 endif()

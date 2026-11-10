@@ -29,6 +29,8 @@ static constexpr size_t MAX_PROPERTY_BYTES = 1024;
 static constexpr size_t MAX_BRANDS = 32;
 static constexpr size_t MAX_BRAND_NAME_BYTES = 256;
 static constexpr size_t MAX_BRAND_VERSION_BYTES = 128;
+static constexpr size_t MAX_FORM_FACTORS = 16;
+static constexpr size_t MAX_FORM_FACTOR_BYTES = 256;
 
 static Error invalid_profile_document()
 {
@@ -70,6 +72,56 @@ static ErrorOr<void> reject_unknown_fields(JsonObject const& object, ReadonlySpa
     });
     if (unknown)
         return invalid_profile_document();
+    return {};
+}
+
+static ErrorOr<void> reject_duplicate_profile_json_keys(StringView input)
+{
+    Vector<HashTable<String>> object_keys;
+    size_t cursor = 0;
+    while (cursor < input.bytes().size()) {
+        if (input[cursor] == '"') {
+            auto start = cursor++;
+            bool escaped = false;
+            while (cursor < input.bytes().size()) {
+                auto byte = input[cursor++];
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (byte == '\\') {
+                    escaped = true;
+                    continue;
+                }
+                if (byte == '"')
+                    break;
+            }
+            auto end = cursor;
+            auto after = cursor;
+            while (after < input.bytes().size() && (input[after] == ' ' || input[after] == '\n' || input[after] == '\r' || input[after] == '\t'))
+                ++after;
+            if (!object_keys.is_empty() && after < input.bytes().size() && input[after] == ':') {
+                auto parsed_key = TRY(JsonValue::from_string(input.substring_view(start, end - start)));
+                if (!parsed_key.is_string())
+                    return invalid_profile_document();
+                auto key = parsed_key.as_string();
+                auto& keys = object_keys.last();
+                if (keys.contains(key))
+                    return invalid_profile_document();
+                TRY(keys.try_set(move(key)));
+            }
+            cursor = after;
+            continue;
+        }
+        if (input[cursor] == '{') {
+            if (object_keys.size() >= 8)
+                return invalid_profile_document();
+            object_keys.append({});
+        } else if (input[cursor] == '}' && !object_keys.is_empty()) {
+            object_keys.take_last();
+        }
+        ++cursor;
+    }
     return {};
 }
 
@@ -178,10 +230,81 @@ static ErrorOr<Optional<Vector<IdentityProfileBrand>>> parse_brand_array(JsonObj
     return Optional<Vector<IdentityProfileBrand>> { move(brands) };
 }
 
+static ErrorOr<Optional<Vector<String>>> parse_form_factors(JsonObject const& object)
+{
+    if (!object.has("formFactors"sv))
+        return Optional<Vector<String>> {};
+    auto array = object.get_array("formFactors"sv);
+    if (!array.has_value() || array->size() > MAX_FORM_FACTORS)
+        return invalid_profile_document();
+    Vector<String> factors;
+    factors.ensure_capacity(array->size());
+    for (auto const& value : array->values()) {
+        if (!value.is_string())
+            return invalid_profile_document();
+        factors.append(value.as_string());
+    }
+    return Optional<Vector<String>> { move(factors) };
+}
+
+static bool valid_form_factors(Optional<Vector<String>> const& factors)
+{
+    if (!factors.has_value())
+        return true;
+    if (factors->size() > MAX_FORM_FACTORS)
+        return false;
+    for (auto const& factor : *factors) {
+        if (factor.is_empty() || !valid_text(factor, MAX_FORM_FACTOR_BYTES))
+            return false;
+        for (auto byte : factor.bytes()) {
+            if (byte == '"' || byte == '\\')
+                return false;
+        }
+    }
+    return true;
+}
+
 static void set_optional_string(JsonObject& object, StringView key, Optional<String> const& value)
 {
     if (value.has_value())
         object.set(key, JsonValue(*value));
+}
+
+static Optional<StringView> navigator_property_name(IdentityNavigatorProperty property)
+{
+    switch (property) {
+    case IdentityNavigatorProperty::AppVersion: return "appVersion"sv;
+    case IdentityNavigatorProperty::Platform: return "platform"sv;
+    case IdentityNavigatorProperty::Vendor: return "vendor"sv;
+    case IdentityNavigatorProperty::Product: return "product"sv;
+    case IdentityNavigatorProperty::Oscpu: return "oscpu"sv;
+    case IdentityNavigatorProperty::ProductSub: return "productSub"sv;
+    case IdentityNavigatorProperty::BuildID: return "buildID"sv;
+    case IdentityNavigatorProperty::UserAgent: return "userAgent"sv;
+    }
+    return {};
+}
+
+static ErrorOr<void> parse_navigator_property(JsonObject const& object, StringView key, IdentityNavigatorProperty property, size_t maximum_bytes, Optional<String>& value, Vector<IdentityNavigatorProperty>& deleted_properties)
+{
+    auto json_value = object.get(key);
+    if (!json_value.has_value())
+        return {};
+    if (json_value->is_null()) {
+        deleted_properties.append(property);
+        return {};
+    }
+    if (!json_value->is_string() || !valid_text(json_value->as_string(), maximum_bytes))
+        return invalid_profile_document();
+    value = json_value->as_string();
+    return {};
+}
+
+static bool has_navigator_overrides(IdentityNavigatorProperties const& navigator)
+{
+    return navigator.app_version.has_value() || navigator.platform.has_value() || navigator.vendor.has_value()
+        || navigator.product.has_value() || navigator.oscpu.has_value() || navigator.product_sub.has_value()
+        || navigator.build_id.has_value() || navigator.user_agent.has_value() || !navigator.deleted_properties.is_empty();
 }
 
 static void set_optional_bool(JsonObject& object, StringView key, Optional<bool> value)
@@ -200,6 +323,8 @@ static JsonObject serialize_profile(IdentityProfile const& profile)
         object.set("badge"sv, JsonValue(*profile.badge));
     object.set("mode"sv, JsonValue(*mode_to_string(profile.mode)));
     set_optional_string(object, "userAgent"sv, profile.user_agent);
+    if (profile.append_with_space)
+        object.set("appendWithSpace"sv, JsonValue(true));
 
     if (profile.navigator.has_value()) {
         JsonObject navigator;
@@ -208,6 +333,14 @@ static JsonObject serialize_profile(IdentityProfile const& profile)
         set_optional_string(navigator, "vendor"sv, profile.navigator->vendor);
         set_optional_string(navigator, "product"sv, profile.navigator->product);
         set_optional_string(navigator, "oscpu"sv, profile.navigator->oscpu);
+        set_optional_string(navigator, "productSub"sv, profile.navigator->product_sub);
+        set_optional_string(navigator, "buildID"sv, profile.navigator->build_id);
+        set_optional_string(navigator, "userAgent"sv, profile.navigator->user_agent);
+        for (auto property : profile.navigator->deleted_properties) {
+            auto key = navigator_property_name(property);
+            VERIFY(key.has_value());
+            navigator.set(*key, JsonValue {});
+        }
         object.set("navigator"sv, JsonValue(move(navigator)));
     }
     if (profile.client_hints.has_value()) {
@@ -221,6 +354,12 @@ static JsonObject serialize_profile(IdentityProfile const& profile)
         set_optional_string(hints, "bitness"sv, profile.client_hints->bitness);
         set_optional_string(hints, "model"sv, profile.client_hints->model);
         set_optional_bool(hints, "wow64"sv, profile.client_hints->wow64);
+        if (profile.client_hints->form_factors.has_value()) {
+            JsonArray factors;
+            for (auto const& factor : *profile.client_hints->form_factors)
+                factors.must_append(JsonValue(factor));
+            hints.set("formFactors"sv, JsonValue(move(factors)));
+        }
         object.set("clientHints"sv, JsonValue(move(hints)));
     }
     if (profile.compatibility_mode.has_value())
@@ -233,7 +372,7 @@ static ErrorOr<IdentityProfile> parse_profile(JsonValue const& value)
     if (!value.is_object())
         return invalid_profile_document();
     auto const& object = value.as_object();
-    static constexpr StringView allowed[] = { "id"sv, "label"sv, "group"sv, "badge"sv, "mode"sv, "userAgent"sv, "navigator"sv, "clientHints"sv, "compatibilityMode"sv };
+    static constexpr StringView allowed[] = { "id"sv, "label"sv, "group"sv, "badge"sv, "mode"sv, "userAgent"sv, "appendWithSpace"sv, "navigator"sv, "clientHints"sv, "compatibilityMode"sv };
     TRY(reject_unknown_fields(object, allowed));
 
     IdentityProfile profile;
@@ -253,19 +392,23 @@ static ErrorOr<IdentityProfile> parse_profile(JsonValue const& value)
         return invalid_profile_document();
     if ((profile.mode == IdentityProfileMode::Replace || profile.mode == IdentityProfileMode::Append) && !profile.user_agent.has_value())
         return invalid_profile_document();
+    profile.append_with_space = TRY(optional_bool(object, "appendWithSpace"sv)).value_or(false);
 
     if (object.has("navigator"sv)) {
         auto navigator_object = object.get_object("navigator"sv);
         if (!navigator_object.has_value())
             return invalid_profile_document();
-        static constexpr StringView navigator_allowed[] = { "appVersion"sv, "platform"sv, "vendor"sv, "product"sv, "oscpu"sv };
+        static constexpr StringView navigator_allowed[] = { "appVersion"sv, "platform"sv, "vendor"sv, "product"sv, "oscpu"sv, "productSub"sv, "buildID"sv, "userAgent"sv };
         TRY(reject_unknown_fields(*navigator_object, navigator_allowed));
         IdentityNavigatorProperties properties;
-        properties.app_version = TRY(optional_string(*navigator_object, "appVersion"sv, MAX_PROPERTY_BYTES));
-        properties.platform = TRY(optional_string(*navigator_object, "platform"sv, MAX_PROPERTY_BYTES));
-        properties.vendor = TRY(optional_string(*navigator_object, "vendor"sv, MAX_PROPERTY_BYTES));
-        properties.product = TRY(optional_string(*navigator_object, "product"sv, MAX_PROPERTY_BYTES));
-        properties.oscpu = TRY(optional_string(*navigator_object, "oscpu"sv, MAX_PROPERTY_BYTES));
+        TRY(parse_navigator_property(*navigator_object, "appVersion"sv, IdentityNavigatorProperty::AppVersion, MAX_PROPERTY_BYTES, properties.app_version, properties.deleted_properties));
+        TRY(parse_navigator_property(*navigator_object, "platform"sv, IdentityNavigatorProperty::Platform, MAX_PROPERTY_BYTES, properties.platform, properties.deleted_properties));
+        TRY(parse_navigator_property(*navigator_object, "vendor"sv, IdentityNavigatorProperty::Vendor, MAX_PROPERTY_BYTES, properties.vendor, properties.deleted_properties));
+        TRY(parse_navigator_property(*navigator_object, "product"sv, IdentityNavigatorProperty::Product, MAX_PROPERTY_BYTES, properties.product, properties.deleted_properties));
+        TRY(parse_navigator_property(*navigator_object, "oscpu"sv, IdentityNavigatorProperty::Oscpu, MAX_PROPERTY_BYTES, properties.oscpu, properties.deleted_properties));
+        TRY(parse_navigator_property(*navigator_object, "productSub"sv, IdentityNavigatorProperty::ProductSub, MAX_PROPERTY_BYTES, properties.product_sub, properties.deleted_properties));
+        TRY(parse_navigator_property(*navigator_object, "buildID"sv, IdentityNavigatorProperty::BuildID, MAX_PROPERTY_BYTES, properties.build_id, properties.deleted_properties));
+        TRY(parse_navigator_property(*navigator_object, "userAgent"sv, IdentityNavigatorProperty::UserAgent, MAX_USER_AGENT_BYTES, properties.user_agent, properties.deleted_properties));
         profile.navigator = move(properties);
     }
 
@@ -273,7 +416,7 @@ static ErrorOr<IdentityProfile> parse_profile(JsonValue const& value)
         auto hints_object = object.get_object("clientHints"sv);
         if (!hints_object.has_value())
             return invalid_profile_document();
-        static constexpr StringView hints_allowed[] = { "brands"sv, "fullVersionList"sv, "mobile"sv, "platform"sv, "platformVersion"sv, "architecture"sv, "bitness"sv, "model"sv, "wow64"sv };
+        static constexpr StringView hints_allowed[] = { "brands"sv, "fullVersionList"sv, "mobile"sv, "platform"sv, "platformVersion"sv, "architecture"sv, "bitness"sv, "model"sv, "wow64"sv, "formFactors"sv };
         TRY(reject_unknown_fields(*hints_object, hints_allowed));
         IdentityClientHints hints;
         hints.brands = TRY(parse_brand_array(*hints_object, "brands"sv));
@@ -285,6 +428,7 @@ static ErrorOr<IdentityProfile> parse_profile(JsonValue const& value)
         hints.bitness = TRY(optional_string(*hints_object, "bitness"sv, MAX_PROPERTY_BYTES));
         hints.model = TRY(optional_string(*hints_object, "model"sv, MAX_PROPERTY_BYTES));
         hints.wow64 = TRY(optional_bool(*hints_object, "wow64"sv));
+        hints.form_factors = TRY(parse_form_factors(*hints_object));
         profile.client_hints = move(hints);
     }
 
@@ -312,6 +456,8 @@ static ErrorOr<void> validate_profile(IdentityProfile const& profile)
         return invalid_profile_document();
     if ((profile.mode == IdentityProfileMode::Replace || profile.mode == IdentityProfileMode::Append) && !profile.user_agent.has_value())
         return invalid_profile_document();
+    if (profile.append_with_space && profile.mode != IdentityProfileMode::Append)
+        return invalid_profile_document();
     if (profile.user_agent.has_value() && !valid_text(*profile.user_agent, MAX_USER_AGENT_BYTES))
         return invalid_profile_document();
     if (profile.compatibility_mode.has_value() && !compatibility_mode_to_string(*profile.compatibility_mode).has_value())
@@ -323,7 +469,34 @@ static ErrorOr<void> validate_profile(IdentityProfile const& profile)
     if (profile.navigator.has_value()) {
         auto const& navigator = *profile.navigator;
         if (!validate_optional_property(navigator.app_version) || !validate_optional_property(navigator.platform)
-            || !validate_optional_property(navigator.vendor) || !validate_optional_property(navigator.product) || !validate_optional_property(navigator.oscpu))
+            || !validate_optional_property(navigator.vendor) || !validate_optional_property(navigator.product) || !validate_optional_property(navigator.oscpu)
+            || !validate_optional_property(navigator.product_sub) || !validate_optional_property(navigator.build_id)
+            || (navigator.user_agent.has_value() && !valid_text(*navigator.user_agent, MAX_USER_AGENT_BYTES)) || navigator.deleted_properties.size() > 8)
+            return invalid_profile_document();
+        HashTable<u8> seen_properties;
+        auto validate_set = [&](IdentityNavigatorProperty property, Optional<String> const& value) {
+            if (!value.has_value())
+                return true;
+            return !seen_properties.contains(static_cast<u8>(property)) && !seen_properties.try_set(static_cast<u8>(property)).is_error();
+        };
+        if (!validate_set(IdentityNavigatorProperty::AppVersion, navigator.app_version)
+            || !validate_set(IdentityNavigatorProperty::Platform, navigator.platform)
+            || !validate_set(IdentityNavigatorProperty::Vendor, navigator.vendor)
+            || !validate_set(IdentityNavigatorProperty::Product, navigator.product)
+            || !validate_set(IdentityNavigatorProperty::Oscpu, navigator.oscpu)
+            || !validate_set(IdentityNavigatorProperty::ProductSub, navigator.product_sub)
+            || !validate_set(IdentityNavigatorProperty::BuildID, navigator.build_id)
+            || !validate_set(IdentityNavigatorProperty::UserAgent, navigator.user_agent))
+            return invalid_profile_document();
+        for (auto property : navigator.deleted_properties) {
+            if (!navigator_property_name(property).has_value() || seen_properties.contains(static_cast<u8>(property)))
+                return invalid_profile_document();
+            TRY(seen_properties.try_set(static_cast<u8>(property)));
+        }
+        if ((profile.mode == IdentityProfileMode::Native || profile.mode == IdentityProfileMode::Empty)
+            && has_navigator_overrides(navigator))
+            return invalid_profile_document();
+        if (profile.mode == IdentityProfileMode::Replace && profile.user_agent.has_value() && profile.user_agent->bytes_as_string_view() == "empty"sv && has_navigator_overrides(navigator))
             return invalid_profile_document();
     }
     if (profile.client_hints.has_value()) {
@@ -343,6 +516,10 @@ static ErrorOr<void> validate_profile(IdentityProfile const& profile)
             return true;
         };
         if (!validate_brands(hints.brands) || !validate_brands(hints.full_version_list))
+            return invalid_profile_document();
+        if (!valid_form_factors(hints.form_factors))
+            return invalid_profile_document();
+        if (hints.form_factors.has_value() && (!hints.brands.has_value() || hints.brands->is_empty()))
             return invalid_profile_document();
     }
     auto encoded = serialize_profile(profile).serialized();
@@ -421,6 +598,7 @@ ErrorOr<Vector<IdentityProfile>> parse_identity_profiles(StringView serialized)
 {
     if (serialized.bytes().size() > MAX_DOCUMENT_BYTES)
         return invalid_profile_document();
+    TRY(reject_duplicate_profile_json_keys(serialized));
     auto root_value = TRY(JsonValue::from_string(serialized));
     if (!root_value.is_object())
         return invalid_profile_document();

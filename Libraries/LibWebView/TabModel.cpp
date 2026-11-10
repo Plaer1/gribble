@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/NumericLimits.h>
 #include <LibWebView/TabModel.h>
 
 namespace WebView {
@@ -365,6 +366,216 @@ ErrorOr<void> TabModel::create_stack(TabModelStack record)
     return {};
 }
 
+ErrorOr<void> TabModel::create_stack_with_tabs(TabModelStack record, Vector<SessionTabId> ordered_tab_ids)
+{
+    if (record.id.value <= 0 || m_stacks.contains(record.id.value) || record.window_id <= 0
+        || ordered_tab_ids.size() < 2 || ordered_tab_ids.size() > 100'000
+        || !parent_is_valid(record.window_id, record.parent_stack))
+        return invalid_input();
+
+    HashMap<SessionTabId, bool> selected;
+    for (auto id : ordered_tab_ids) {
+        auto* tab_record = tab(id);
+        if (id <= 0 || !tab_record || tab_record->window_id != record.window_id || tab_record->parent_stack != record.parent_stack
+            || tab_record->pinned || selected.contains(id))
+            return invalid_input();
+        selected.set(id, true);
+    }
+
+    auto siblings = children(record.window_id, record.parent_stack);
+    Optional<size_t> insertion_index;
+    size_t found_selected_count = 0;
+    for (size_t index = 0; index < siblings.size(); ++index) {
+        auto item = siblings[index];
+        if (item.kind != ModelItemId::Kind::Tab || !selected.contains(item.value))
+            continue;
+        insertion_index = insertion_index.has_value() ? min(insertion_index.value(), index) : index;
+        ++found_selected_count;
+    }
+    if (!insertion_index.has_value() || found_selected_count != ordered_tab_ids.size())
+        return invalid_input();
+
+    // Construct the exact new sibling order before changing any model state. The stack occupies
+    // the first selected row; unselected siblings retain their relative order.
+    Vector<ModelItemId> reordered_siblings;
+    reordered_siblings.ensure_capacity(siblings.size() - ordered_tab_ids.size() + 1);
+    bool inserted_stack = false;
+    for (auto item : siblings) {
+        if (item.kind == ModelItemId::Kind::Tab && selected.contains(item.value)) {
+            if (!inserted_stack) {
+                reordered_siblings.append(ModelItemId::stack(record.id));
+                inserted_stack = true;
+            }
+            continue;
+        }
+        reordered_siblings.append(item);
+    }
+    if (!inserted_stack)
+        return invalid_input();
+
+    record.descendant_count = ordered_tab_ids.size();
+    record.last_active_tab = {};
+    auto active = m_active_tabs.get(record.window_id);
+    if (active.has_value() && selected.contains(active.value()))
+        record.last_active_tab = active.value();
+    auto stack_id = record.id;
+    m_stacks.set(stack_id.value, move(record));
+    m_children_by_stack.set(stack_id.value, Vector<ModelItemId> {});
+    auto& stack_children = mutable_children(m_stacks.find(stack_id.value)->value.window_id, stack_id);
+    stack_children.ensure_capacity(ordered_tab_ids.size());
+    for (auto id : ordered_tab_ids) {
+        m_tabs.find(id)->value.parent_stack = stack_id;
+        stack_children.append(ModelItemId::tab(id));
+    }
+    mutable_children(m_stacks.find(stack_id.value)->value.window_id, m_stacks.find(stack_id.value)->value.parent_stack) = move(reordered_siblings);
+
+    TabModelDelta delta;
+    delta.inserted.append(ModelItemId::stack(stack_id));
+    for (auto id : ordered_tab_ids)
+        delta.moved.append(ModelItemId::tab(id));
+    notify_change(move(delta));
+    return {};
+}
+
+ErrorOr<void> TabModel::create_stack_with_dragged_tab(TabModelStack record, SessionTabId target_tab_id, SessionTabId dragged_tab_id)
+{
+    if (record.id.value <= 0 || m_stacks.contains(record.id.value) || record.window_id <= 0 || target_tab_id <= 0 || dragged_tab_id <= 0 || target_tab_id == dragged_tab_id)
+        return invalid_input();
+
+    auto* target = tab(target_tab_id);
+    auto* dragged = tab(dragged_tab_id);
+    if (!target || !dragged || target->window_id != record.window_id || dragged->window_id != record.window_id
+        || target->pinned || dragged->pinned || target->parent_stack != record.parent_stack || !parent_is_valid(record.window_id, record.parent_stack))
+        return invalid_input();
+
+    size_t stack_depth = 1;
+    auto ancestor = record.parent_stack;
+    while (ancestor.has_value()) {
+        auto const* parent = stack(ancestor.value());
+        if (!parent || parent->window_id != record.window_id || ++stack_depth > 64)
+            return invalid_input();
+        ancestor = parent->parent_stack;
+    }
+
+    auto target_parent = target->parent_stack;
+    auto dragged_parent = dragged->parent_stack;
+    auto target_siblings = children(record.window_id, target_parent);
+    auto target_index = target_siblings.find_first_index(ModelItemId::tab(target_tab_id));
+    if (!target_index.has_value())
+        return invalid_input();
+
+    Vector<ModelItemId> new_target_siblings;
+    new_target_siblings.ensure_capacity(target_siblings.size());
+    bool inserted_stack = false;
+    bool removed_dragged_from_target = false;
+    if (target_parent == dragged_parent) {
+        for (auto item : target_siblings) {
+            if (item == ModelItemId::tab(target_tab_id)) {
+                new_target_siblings.append(ModelItemId::stack(record.id));
+                inserted_stack = true;
+            } else if (item == ModelItemId::tab(dragged_tab_id)) {
+                removed_dragged_from_target = true;
+            } else {
+                new_target_siblings.append(item);
+            }
+        }
+    } else {
+        for (auto item : target_siblings) {
+            if (item == ModelItemId::tab(target_tab_id)) {
+                new_target_siblings.append(ModelItemId::stack(record.id));
+                inserted_stack = true;
+            } else {
+                new_target_siblings.append(item);
+            }
+        }
+    }
+    if (!inserted_stack)
+        return invalid_input();
+
+    Vector<ModelItemId> new_dragged_siblings;
+    if (target_parent != dragged_parent) {
+        auto dragged_siblings = children(record.window_id, dragged_parent);
+        if (!dragged_siblings.find_first_index(ModelItemId::tab(dragged_tab_id)).has_value())
+            return invalid_input();
+        new_dragged_siblings.ensure_capacity(dragged_siblings.size() - 1);
+        for (auto item : dragged_siblings) {
+            if (item != ModelItemId::tab(dragged_tab_id))
+                new_dragged_siblings.append(item);
+        }
+    } else if (!removed_dragged_from_target) {
+        return invalid_input();
+    }
+
+    // Preflight cached descendant arithmetic before changing either sibling vector.
+    HashMap<i64, i64> count_deltas;
+    auto add_ancestor_delta = [&](Optional<StackId> parent, i64 delta) -> bool {
+        while (parent.has_value()) {
+            auto const* ancestor_stack = stack(parent.value());
+            if (!ancestor_stack || ancestor_stack->window_id != record.window_id)
+                return false;
+            auto existing_delta = count_deltas.get(parent.value().value).value_or(0);
+            if ((delta > 0 && existing_delta == NumericLimits<i64>::max()) || (delta < 0 && existing_delta == NumericLimits<i64>::min()))
+                return false;
+            count_deltas.set(parent.value().value, existing_delta + delta);
+            parent = ancestor_stack->parent_stack;
+        }
+        return true;
+    };
+    if (!add_ancestor_delta(dragged_parent, -1) || !add_ancestor_delta(target_parent, 1))
+        return invalid_input();
+    for (auto const& entry : count_deltas) {
+        auto const* ancestor_stack = stack({ entry.key });
+        if (!ancestor_stack || (entry.value < 0 && ancestor_stack->descendant_count < static_cast<size_t>(-entry.value))
+            || (entry.value > 0 && ancestor_stack->descendant_count > NumericLimits<size_t>::max() - static_cast<size_t>(entry.value)))
+            return invalid_input();
+    }
+
+    Vector<StackId> affected_ancestors;
+    for (auto const& entry : count_deltas)
+        affected_ancestors.append({ entry.key });
+    HashMap<i64, Optional<SessionTabId>> previous_last_active;
+    for (auto id : affected_ancestors) {
+        auto const* ancestor_stack = stack(id);
+        previous_last_active.set(id.value, ancestor_stack->last_active_tab);
+    }
+
+    record.descendant_count = 2;
+    record.last_active_tab = {};
+    auto active = m_active_tabs.get(record.window_id);
+    if (active.has_value() && (active.value() == target_tab_id || active.value() == dragged_tab_id))
+        record.last_active_tab = active.value();
+    auto new_stack_id = record.id;
+
+    // No validation remains after this point. Publish the rewritten sibling vectors and metadata together.
+    mutable_children(record.window_id, target_parent) = move(new_target_siblings);
+    if (target_parent != dragged_parent)
+        mutable_children(record.window_id, dragged_parent) = move(new_dragged_siblings);
+    m_stacks.set(new_stack_id.value, move(record));
+    m_children_by_stack.set(new_stack_id.value, Vector<ModelItemId> { ModelItemId::tab(target_tab_id), ModelItemId::tab(dragged_tab_id) });
+    m_tabs.find(target_tab_id)->value.parent_stack = new_stack_id;
+    m_tabs.find(dragged_tab_id)->value.parent_stack = new_stack_id;
+    for (auto const& entry : count_deltas) {
+        auto stack_it = m_stacks.find(entry.key);
+        if (entry.value < 0)
+            stack_it->value.descendant_count -= static_cast<size_t>(-entry.value);
+        else
+            stack_it->value.descendant_count += static_cast<size_t>(entry.value);
+    }
+    repair_last_active(dragged_tab_id);
+
+    TabModelDelta delta;
+    delta.inserted.append(ModelItemId::stack(new_stack_id));
+    delta.moved.append(ModelItemId::tab(target_tab_id));
+    delta.moved.append(ModelItemId::tab(dragged_tab_id));
+    for (auto const& entry : count_deltas) {
+        auto const* ancestor_stack = stack({ entry.key });
+        if (entry.value != 0 || ancestor_stack->last_active_tab != previous_last_active.get(entry.key).value())
+            delta.updated.append(ModelItemId::stack({ entry.key }));
+    }
+    notify_change(move(delta));
+    return {};
+}
+
 ErrorOr<void> TabModel::set_tab_metadata(SessionTabId id, String title, URL::URL url)
 {
     auto it = m_tabs.find(id);
@@ -561,6 +772,7 @@ ErrorOr<void> TabModel::move_items(Vector<ModelItemId> const& items, SessionWind
     Vector<Optional<StackId>> source_parents;
     Vector<SessionWindowId> source_windows;
     Vector<SessionTabId> moved_leaf_tabs;
+    bool parent_chain_changed = false;
     Function<void(ModelItemId)> collect_leaves = [&](ModelItemId item) {
         if (item.kind == ModelItemId::Kind::Tab) {
             moved_leaf_tabs.append(item.value);
@@ -586,6 +798,7 @@ ErrorOr<void> TabModel::move_items(Vector<ModelItemId> const& items, SessionWind
             old_window = record->window_id;
             old_parent = record->parent_stack;
         }
+        parent_chain_changed |= old_parent != target_parent;
         bool known = false;
         for (size_t i = 0; i < source_parents.size(); ++i) {
             if (source_parents[i] == old_parent && source_windows[i] == old_window) {
@@ -622,8 +835,15 @@ ErrorOr<void> TabModel::move_items(Vector<ModelItemId> const& items, SessionWind
     // Rebuild destination after detaching when destination was also a source.
     auto& destination = mutable_children(target_window, target_parent);
     destination = move(target_order);
-    for (auto id : moved_leaf_tabs)
-        repair_last_active(id);
+    // Moving an item within the same direct parent preserves its complete stack
+    // ancestry. In particular, moving a root stack to another window's root does
+    // not invalidate any last-active references inside the subtree: its nested
+    // parent links are unchanged and it has no outer stack ancestors. Avoid
+    // rescanning every stack once per descendant leaf in that case.
+    if (parent_chain_changed) {
+        for (auto id : moved_leaf_tabs)
+            repair_last_active(id);
+    }
     HashMap<i64, bool> moved_leaf_set;
     for (auto id : moved_leaf_tabs)
         moved_leaf_set.set(id, true);
@@ -688,6 +908,26 @@ ErrorOr<void> TabModel::set_collapsed(StackId id, bool collapsed)
     delta.updated.append(ModelItemId::stack(id));
     notify_change(move(delta));
     return {};
+}
+
+ErrorOr<bool> TabModel::set_collapsed_for_window(SessionWindowId window_id, bool collapsed)
+{
+    if (window_id <= 0)
+        return invalid_input();
+
+    TabModelDelta delta;
+    for (auto& entry : m_stacks) {
+        auto& stack = entry.value;
+        if (stack.window_id != window_id || stack.collapsed == collapsed)
+            continue;
+        stack.collapsed = collapsed;
+        delta.updated.append(ModelItemId::stack(stack.id));
+    }
+
+    if (delta.updated.is_empty())
+        return false;
+    notify_change(move(delta));
+    return true;
 }
 
 ErrorOr<void> TabModel::ungroup_stack(StackId id)
@@ -812,6 +1052,24 @@ ErrorOr<void> TabModel::update_lifecycle(SessionTabId id, TabLifecycle state, u6
     return {};
 }
 
+ErrorOr<void> TabModel::rollback_hibernated_load(Badge<TabHostRegistry>, SessionTabId id, u64 loading_generation, u64 hibernated_generation)
+{
+    if (hibernated_generation == NumericLimits<u64>::max() || loading_generation != hibernated_generation + 1)
+        return invalid_input();
+    auto it = m_tabs.find(id);
+    if (it == m_tabs.end() || it->value.lifecycle != TabLifecycle::Loading || it->value.generation != loading_generation)
+        return invalid_input();
+
+    // This is only for an unhosted, unpublished wake reservation. The registry supplies the badge after checking its
+    // exact pending activation ticket and that it owns no host. Ordinary lifecycle changes remain monotonic.
+    it->value.lifecycle = TabLifecycle::Hibernated;
+    it->value.generation = hibernated_generation;
+    TabModelDelta delta;
+    delta.updated.append(ModelItemId::tab(id));
+    notify_change(move(delta));
+    return {};
+}
+
 TabModelRecord const* TabModel::tab(SessionTabId id) const
 {
     auto it = m_tabs.find(id);
@@ -836,6 +1094,114 @@ Vector<ModelItemId> TabModel::children(SessionWindowId window, Optional<StackId>
     if (it == m_windows.end())
         return {};
     return it->value;
+}
+
+TabModelChildPage TabModel::children_page(SessionWindowId window, Optional<StackId> parent, size_t offset, size_t limit) const
+{
+    Vector<ModelItemId> const* children = nullptr;
+    if (parent.has_value()) {
+        auto const* parent_record = stack(parent.value());
+        if (!parent_record || parent_record->window_id != window)
+            return {};
+        auto it = m_children_by_stack.find(parent.value().value);
+        if (it != m_children_by_stack.end())
+            children = &it->value;
+    } else {
+        auto it = m_windows.find(window);
+        if (it != m_windows.end())
+            children = &it->value;
+    }
+
+    if (!children || offset >= children->size() || limit == 0)
+        return { {}, children && offset < children->size() };
+
+    auto end = min(children->size(), offset + min(limit, children->size() - offset));
+    TabModelChildPage page;
+    page.items.ensure_capacity(end - offset);
+    for (size_t i = offset; i < end; ++i)
+        page.items.append((*children)[i]);
+    page.has_more = end < children->size();
+    return page;
+}
+
+size_t TabModel::child_count(SessionWindowId window, Optional<StackId> parent) const
+{
+    if (parent.has_value()) {
+        auto const* parent_record = stack(parent.value());
+        if (!parent_record || parent_record->window_id != window)
+            return 0;
+        auto it = m_children_by_stack.find(parent.value().value);
+        return it == m_children_by_stack.end() ? 0 : it->value.size();
+    }
+    auto it = m_windows.find(window);
+    return it == m_windows.end() ? 0 : it->value.size();
+}
+
+ErrorOr<Optional<SessionTabId>> TabModel::preferred_descendant(StackId id, size_t traversal_limit) const
+{
+    constexpr size_t maximum_depth = 64;
+    auto const* root = stack(id);
+    if (!root || root->window_id <= 0 || traversal_limit == 0)
+        return invalid_input();
+
+    auto is_descendant = [&](TabModelRecord const& record) {
+        if (record.window_id != root->window_id)
+            return false;
+        auto parent = record.parent_stack;
+        for (size_t depth = 0; parent.has_value() && depth < maximum_depth; ++depth) {
+            if (parent.value() == id)
+                return true;
+            auto const* current = stack(parent.value());
+            if (!current || current->window_id != root->window_id)
+                return false;
+            parent = current->parent_stack;
+        }
+        return false;
+    };
+
+    if (root->last_active_tab.has_value()) {
+        auto const* last_active = tab(*root->last_active_tab);
+        if (last_active && is_descendant(*last_active))
+            return root->last_active_tab;
+    }
+
+    struct SearchFrame {
+        StackId stack;
+        size_t next_child { 0 };
+        size_t depth { 0 };
+    };
+    Vector<SearchFrame> pending;
+    size_t visited = 0;
+    pending.append({ id, 0, 0 });
+    while (!pending.is_empty()) {
+        auto& frame = pending.last();
+        auto page = children_page(root->window_id, frame.stack, frame.next_child, 1);
+        if (page.items.is_empty()) {
+            pending.take_last();
+            continue;
+        }
+        if (visited >= traversal_limit)
+            return Error::from_string_literal("Stack descendant lookup exceeded its traversal limit");
+        ++frame.next_child;
+        ++visited;
+        auto item = page.items[0];
+        if (item.kind == ModelItemId::Kind::Tab) {
+            auto const* record = tab(item.value);
+            if (record && is_descendant(*record))
+                return record->id;
+            continue;
+        }
+        if (item.kind != ModelItemId::Kind::Stack)
+            continue;
+        StackId child_id { item.value };
+        auto const* child_stack = stack(child_id);
+        if (!child_stack || child_stack->window_id != root->window_id)
+            continue;
+        if (frame.depth >= maximum_depth && child_count(root->window_id, child_id) > 0)
+            return Error::from_string_literal("Stack descendant lookup exceeded its depth limit");
+        pending.append({ child_id, 0, frame.depth + 1 });
+    }
+    return Optional<SessionTabId> {};
 }
 
 Optional<SessionTabId> TabModel::selected_tab(SessionWindowId window) const

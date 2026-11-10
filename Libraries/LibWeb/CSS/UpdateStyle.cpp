@@ -1140,7 +1140,13 @@ void Document::drain_style_transaction_that_flew(Layout::BegunRead const& read)
     auto effects_beside = exchange(m_effects_needing_animated_style_update, {});
     bool needed_beside = exchange(m_needs_animated_style_update, false);
     bool forced_beside = exchange(m_force_throttled_animation_style_update, false);
-    CSS::update_style(read, *this, CSS::FlownStyleTransaction { m_flown_style_update_inputs.release_value() });
+    ++m_flown_style_update_drain_depth;
+    ScopeGuard leave_flown_style_update_drain = [&] {
+        VERIFY(m_flown_style_update_drain_depth > 0);
+        --m_flown_style_update_drain_depth;
+    };
+    auto inputs = m_flown_style_update_inputs.release_value();
+    CSS::update_style(read, *this, CSS::FlownStyleTransaction { move(inputs) });
     for (auto& effect : effects_beside)
         m_effects_needing_animated_style_update.set(effect);
     m_needs_animated_style_update |= needed_beside;

@@ -427,6 +427,36 @@ TEST_CASE(messages_sent_before_the_peer_closed_are_dispatched_before_shutdown)
     EXPECT(outcome.die_count > 0);
 }
 
+TEST_CASE(one_way_barrier_marker_is_dispatched_after_prior_async_messages)
+{
+    Core::EventLoop loop;
+
+    auto pair = TRY_OR_FAIL(IPC::Transport::create_paired());
+    auto receiver_transport = TRY_OR_FAIL(pair.remote_handle.create_transport());
+
+    CountingStub sender_stub;
+    auto sender = TestConnection::construct(sender_stub, move(pair.local));
+    CountingStub receiver_stub;
+    auto receiver = TestConnection::construct(receiver_stub, move(receiver_transport));
+
+    Vector<int> dispatch_order;
+    receiver_stub.on_message = [&](IPC::Message const& message) {
+        dispatch_order.append(message.message_id());
+    };
+
+    // Model storage writes followed by the proposed one-way drain marker on one real paired
+    // transport. The marker counts only when normal ConnectionBase dispatch reaches it.
+    MUST(sender->post_message(TestMessage { 100 }));
+    MUST(sender->post_message(TestMessage { 101 }));
+    MUST(sender->post_message(TestMessage { 102 }));
+
+    auto deadline = Core::ElapsedTimer::start_new();
+    while (receiver_stub.handle_count() < 3 && deadline.elapsed_milliseconds() < 10'000)
+        loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+
+    EXPECT_EQ(dispatch_order, (Vector<int> { 100, 101, 102 }));
+}
+
 // A helper process exists only to serve the process that owns it. Once that peer has closed the connection, the
 // handlers for whatever it sent before closing would run on a connection that's closed under them. So, the connection
 // drops those messages, and shuts down right away.

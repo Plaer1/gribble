@@ -13,6 +13,7 @@
 #include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
@@ -42,6 +43,11 @@ WebIDL::ExceptionOr<GC::Ref<OfflineAudioContext>> OfflineAudioContext::create_fo
     //         but these parameters should be validated for both constructors.
     // A NotSupportedError exception MUST be thrown if any of the arguments is negative, zero, or outside its nominal range.
     TRY(verify_audio_options_inside_nominal_range(context_options.number_of_channels, context_options.length, context_options.sample_rate));
+
+    if (is<HTML::Window>(*relevant_global_object)) {
+        auto& window = as<HTML::Window>(*relevant_global_object);
+        HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(window.relevant_settings_object(), HTML::WindowEnvironmentSettingsObject::SensitiveActivity::AudioContext);
+    }
 
     // Let c be a new OfflineAudioContext object. Initialize c as follows:
     auto c = GC::Heap::the().allocate<OfflineAudioContext>(relevant_global_object, context_options.number_of_channels, context_options.length, context_options.sample_rate);

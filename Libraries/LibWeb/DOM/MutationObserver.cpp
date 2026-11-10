@@ -116,6 +116,13 @@ WebIDL::ExceptionOr<void> MutationObserver::observe(Node& target, MutationObserv
     if (options.character_data_old_value.has_value() && options.character_data_old_value.value() && !options.character_data.value())
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "characterData must be true if characterDataOldValue is true."_utf16 };
 
+    // Extension-world callbacks may outlive their active document (for example while a document
+    // is retained in BFCache). Keep a weak world-owned inventory so detaching that world can
+    // disconnect every observer without entering its callback realm.
+    auto& callback_realm = m_callback->callback->shape().realm();
+    if (!Bindings::host_defined_wrapper_world(callback_realm).register_mutation_observer(*this))
+        return WebIDL::SimpleException { WebIDL::SimpleExceptionType::RangeError, "This extension world exceeded its mutation observer limit."_utf16 };
+
     // 7. Let registered be the registered observer in target’s registered observer list that is not a transient
     //    registered observer and whose observer is this, if any; otherwise null.
     GC::Ptr<RegisteredObserver> registered;
@@ -169,6 +176,9 @@ WebIDL::ExceptionOr<void> MutationObserver::observe(Node& target, Bindings::Muta
 // https://dom.spec.whatwg.org/#dom-mutationobserver-disconnect
 void MutationObserver::disconnect()
 {
+    auto& callback_realm = m_callback->callback->shape().realm();
+    Bindings::host_defined_wrapper_world(callback_realm).unregister_mutation_observer(*this);
+
     // 1. For each node of this’s node list, remove any registered observer from node’s registered observer list for which this is the observer.
     for (auto& node : m_node_list) {
         // FIXME: Is this correct?

@@ -83,6 +83,7 @@ public:
     void set_default_value(Utf16View);
 
     Utf16String value() const;
+    size_t api_value_length_without_allocation() const;
     virtual Utf16String form_value() const override { return value(); }
     void set_value(Utf16View);
     Utf16String value_binding() const { return value(); }
@@ -96,6 +97,7 @@ public:
     virtual WebIDL::ExceptionOr<void> set_relevant_value(Utf16View value) override;
 
     virtual void set_dirty_value_flag(bool flag) override { m_dirty_value = flag; }
+    bool dirty_value_flag() const { return m_dirty_value; }
 
     bool user_validity() const { return m_user_validity; }
     void set_user_validity(bool);

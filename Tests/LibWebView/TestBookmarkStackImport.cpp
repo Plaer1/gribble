@@ -218,6 +218,48 @@ TEST_CASE(database_failure_leaves_model_unchanged_and_retry_commits)
     EXPECT_EQ(select_i64(fixture.database(), "SELECT COUNT(*) FROM SessionTabs;"sv), 4);
 }
 
+TEST_CASE(import_defers_full_snapshot_validation_but_refuses_invalid_existing_model_before_publication)
+{
+    TemporarySessionStore fixture;
+    TabModel model;
+    auto valid_url = parse_url("https://existing.test/"sv);
+    auto existing_id = MUST(fixture.store().tab_opened({ .window_id = fixture.window_id(), .initial_url = valid_url, .insertion_index = {}, .is_active = SessionStore::IsActive::Yes }));
+    MUST(model.insert_tab({ .id = existing_id, .window_id = fixture.window_id(), .title = "Existing"_string, .url = valid_url }));
+    MUST(model.restore_window_state(fixture.window_id(), existing_id, existing_id));
+    auto last_good_snapshot = MUST(MUST(TabModelSnapshot::capture(model, fixture.window_id())).encode());
+    MUST(fixture.store().save_tab_model_snapshot(fixture.window_id(), last_good_snapshot));
+
+    MUST(model.set_tab_metadata(existing_id, "Invalid in-memory URL"_string, URL::URL {}));
+    auto invalid_model_revision = model.revision();
+    EXPECT(TabModelSnapshot::capture(model, fixture.window_id()).is_error());
+
+    size_t observed_deltas = 0;
+    model.set_change_callback([&](auto const&) { ++observed_deltas; });
+    BookmarkItem::Folder source { .title = "Would append"_string, .children = { bookmark("new"sv, "New"sv, "https://new.test/"sv) } };
+    auto refused = BookmarkStackImport::import_folder(model, fixture.store(), fixture.window_id(), source, BookmarkStackPlan::OpenMode::Background);
+    EXPECT(refused.is_error());
+    EXPECT_EQ(model.revision(), invalid_model_revision);
+    EXPECT_EQ(observed_deltas, 0uz);
+    EXPECT_EQ(model.tab_count(), 1uz);
+    EXPECT_EQ(model.stack_count(), 0uz);
+    EXPECT_EQ(select_i64(fixture.database(), "SELECT COUNT(*) FROM SessionTabs;"sv), 1);
+    auto persisted_after_refusal = MUST(fixture.store().load_tab_model_snapshot(fixture.window_id()));
+    ASSERT(persisted_after_refusal.has_value());
+    EXPECT_EQ(persisted_after_refusal.value(), last_good_snapshot);
+
+    MUST(model.set_tab_metadata(existing_id, "Existing"_string, valid_url));
+    observed_deltas = 0;
+    auto committed = MUST(BookmarkStackImport::import_folder(model, fixture.store(), fixture.window_id(), source, BookmarkStackPlan::OpenMode::Background));
+    EXPECT_EQ(committed.created_tab_ids.size(), 1uz);
+    EXPECT_EQ(observed_deltas, 1uz);
+    EXPECT_EQ(model.tab_count(), 2uz);
+    EXPECT_EQ(model.stack_count(), 1uz);
+    EXPECT_EQ(select_i64(fixture.database(), "SELECT COUNT(*) FROM SessionTabs;"sv), 2);
+    auto repaired_snapshot = MUST(fixture.store().load_tab_model_snapshot(fixture.window_id()));
+    ASSERT(repaired_snapshot.has_value());
+    EXPECT(!TabModelSnapshot::decode(repaired_snapshot->bytes_as_string_view()).is_error());
+}
+
 TEST_CASE(cancellation_foreign_window_and_invalid_urls_do_not_publish_partial_imports)
 {
     TemporarySessionStore fixture;

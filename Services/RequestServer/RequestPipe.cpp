@@ -65,4 +65,12 @@ ErrorOr<size_t> RequestPipe::write(ReadonlyBytes bytes)
     return Core::System::send(m_writer_fd, bytes, MSG_NOSIGNAL);
 }
 
+ErrorOr<void> RequestPipe::close_writer()
+{
+    if (m_writer_fd == -1)
+        return {};
+    auto writer_fd = exchange(m_writer_fd, -1);
+    return Core::System::close(writer_fd);
+}
+
 }

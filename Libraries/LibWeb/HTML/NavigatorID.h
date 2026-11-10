@@ -9,6 +9,7 @@
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <LibURL/URL.h>
+#include <LibWeb/Forward.h>
 
 namespace Web::HTML {
 
@@ -33,7 +34,7 @@ public:
     Utf16String platform() const;
 
     // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-product
-    Utf16FlyString product() const { return "Gecko"_utf16_fly_string; }
+    Utf16FlyString product() const;
 
     // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-productsub
     Utf16FlyString product_sub() const;
@@ -54,7 +55,10 @@ public:
     bool taint_enabled() const { return false; }
     Utf16String oscpu() const;
     // The build date every Gecko release reports since its build identifier was frozen.
-    Utf16FlyString build_id() const { return "20181001000000"_utf16_fly_string; }
+    Utf16FlyString build_id() const;
+
+    // The environment whose identity the navigator reports.
+    virtual EnvironmentSettingsObject& navigator_id_settings_object() const = 0;
 
 protected:
     virtual URL::URL navigator_id_url() const = 0;

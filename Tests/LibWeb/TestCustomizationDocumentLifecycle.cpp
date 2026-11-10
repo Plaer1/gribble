@@ -70,11 +70,25 @@ public:
         return m_descriptors;
     }
 
+    virtual void customization_apply_user_styles(Web::DOM::Document& document) override
+    {
+        ++m_style_apply_requests;
+        m_last_applied_style_generation = m_style_snapshot_generation;
+        if (m_reenter_style_hook) {
+            m_reenter_style_hook = false;
+            document.start_customization_scripts();
+        }
+    }
+
     Gfx::Palette m_palette;
     GC::Ptr<Web::Page> m_page;
     GC::Ptr<Web::DOM::Document> m_last_document;
     Vector<Web::Customization::WireDocumentScriptDescriptor> m_descriptors;
     size_t m_snapshot_requests { 0 };
+    size_t m_style_apply_requests { 0 };
+    u64 m_style_snapshot_generation { 1 };
+    u64 m_last_applied_style_generation { 0 };
+    bool m_reenter_style_hook { false };
     u64 m_next_cross_process_id { 1 };
 };
 
@@ -146,6 +160,7 @@ TEST_CASE(document_lifecycle_runs_start_before_author_end_before_dcl_and_idle_be
     auto bootstrap_realm = Web::Bindings::create_a_principal_javascript_realm();
     auto& vm = Web::Bindings::main_thread_vm();
     auto client = vm.heap().allocate<TestPageClient>();
+    client->m_reenter_style_hook = true;
     auto document = create_document(client);
     auto& bootstrap_settings = Web::Bindings::principal_host_defined_environment_settings_object(*bootstrap_realm);
     EXPECT(vm.pop_execution_context() == &bootstrap_settings.realm_execution_context());
@@ -161,7 +176,14 @@ TEST_CASE(document_lifecycle_runs_start_before_author_end_before_dcl_and_idle_be
         Web::HTML::ParserScriptingMode::Normal, "UTF-8"sv);
     parser->run_until_completion();
 
+    // The style hook can reenter before the script latch is set. Its own latch must still apply
+    // only the first cached snapshot to this Document.
+    client->m_style_snapshot_generation = 2;
+    document->start_customization_scripts();
+
     EXPECT(client->m_snapshot_requests == 1);
+    EXPECT(client->m_style_apply_requests == 1);
+    EXPECT(client->m_last_applied_style_generation == 1);
     EXPECT(client->m_last_document.ptr() == document.ptr());
     EXPECT(count_comment(*document, "S"sv) == 1);
     EXPECT(count_comment(*document, "A"sv) == 1);
@@ -192,6 +214,7 @@ TEST_CASE(document_write_parser_replacement_does_not_requery_or_repeat_start)
     parser->run_until_completion();
 
     EXPECT(count_comment(*document, "S"sv) == 1);
+    EXPECT(client->m_style_apply_requests == 1);
     auto check_replacement = [&] {
         auto check = Web::HTML::ClassicScript::create(ByteString { "document-write-check.js"sv }, "window.documentWriteReplacementRan === true;"_utf16,
             document->relevant_settings_object(), document->base_url());
@@ -200,6 +223,7 @@ TEST_CASE(document_write_parser_replacement_does_not_requery_or_repeat_start)
     };
     EXPECT(wait_until(event_loop, check_replacement));
     EXPECT(client->m_snapshot_requests == 1);
+    EXPECT(client->m_style_apply_requests == 1);
     EXPECT(count_comment(*document, "S"sv) == 0);
     auto check = Web::HTML::ClassicScript::create(ByteString { "document-write-check.js"sv }, "window.documentWriteReplacementRan === true;"_utf16,
         document->relevant_settings_object(), document->base_url());

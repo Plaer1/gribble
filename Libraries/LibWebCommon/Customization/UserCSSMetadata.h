@@ -31,6 +31,7 @@ enum class UserCSSVariableType : u8 {
     Color,
     Checkbox,
     Select,
+    Image,
     Number,
     Range,
 };

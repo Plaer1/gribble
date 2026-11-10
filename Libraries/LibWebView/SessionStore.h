@@ -21,14 +21,92 @@
 #include <LibDatabase/Database.h>
 #include <LibURL/URL.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/HibernationProcessIdentity.h>
 #include <LibWebView/SessionHistory.h>
 #include <LibWebView/SessionHistorySnapshotStorage.h>
+#include <LibWebView/SessionIds.h>
+#include <LibWebView/StorageJar.h>
+#include <LibWebView/TabModelSnapshot.h>
 
 namespace WebView {
 
-using SessionWindowId = i64;
-using SessionTabId = i64;
-using SessionCloseSequence = i64;
+struct WEBVIEW_API HibernationStorageContentIdentity {
+    u64 revision { 0 };
+    String digest;
+
+    bool operator==(HibernationStorageContentIdentity const&) const = default;
+};
+
+struct WEBVIEW_API HibernationCandidateTicket {
+    SessionWindowId window_id { 0 };
+    SessionTabId tab_id { 0 };
+    u64 source_generation { 0 };
+    u64 target_generation { 0 };
+    u64 operation_nonce { 0 };
+    HibernationVerifiedProcessIdentity source_process;
+    i64 source_page_id { 0 };
+    bool operator==(HibernationCandidateTicket const&) const = default;
+};
+
+enum class HibernationCandidatePhase : u8 {
+    AwaitingRelease,
+    Hibernated,
+    PendingWake,
+    LiveCheckpoint,
+};
+
+struct WEBVIEW_API HibernationCandidateRecord {
+    HibernationCandidateTicket ticket;
+    HibernationCandidatePhase phase { HibernationCandidatePhase::AwaitingRelease };
+    SessionStorageSnapshot session_storage;
+    u64 storage_revision { 0 };
+    Optional<size_t> history_current_used_step_index;
+    Optional<SessionHistorySnapshot> history;
+    Optional<u64> wake_nonce;
+    Optional<u64> wake_target_generation;
+    Optional<HibernationVerifiedProcessIdentity> wake_process;
+    Optional<i64> wake_page_id;
+};
+
+struct WEBVIEW_API HibernationCandidateSummary {
+    HibernationCandidateTicket ticket;
+    HibernationCandidatePhase phase { HibernationCandidatePhase::AwaitingRelease };
+    HibernationStorageContentIdentity content_identity;
+    size_t storage_payload_bytes { 0 };
+    Optional<size_t> history_current_used_step_index;
+    Optional<u64> wake_nonce;
+    Optional<u64> wake_target_generation;
+    Optional<HibernationVerifiedProcessIdentity> wake_process;
+    Optional<i64> wake_page_id;
+    Optional<i64> current_tab_window_id;
+    Optional<i64> current_window_kind;
+    String storage_payload_storage_class;
+    Optional<size_t> current_topology_bytes;
+    String current_topology_storage_class;
+    Optional<size_t> pending_topology_bytes;
+    String pending_topology_storage_class;
+    bool pending_topology_matches_current { false };
+
+    bool operator==(HibernationCandidateSummary const&) const = default;
+};
+
+struct WEBVIEW_API HibernationCandidatePage {
+    Vector<HibernationCandidateSummary> candidates;
+    Optional<SessionTabId> next_cursor;
+};
+
+struct WEBVIEW_API HibernationCandidateLoad {
+    HibernationCandidateRecord candidate;
+    TabModelSnapshot current_window_topology;
+};
+
+struct WEBVIEW_API HibernationWakeTicket {
+    HibernationCandidateTicket candidate;
+    u64 wake_nonce { 0 };
+    u64 target_generation { 0 };
+    HibernationStorageContentIdentity content_identity;
+    bool operator==(HibernationWakeTicket const&) const = default;
+};
 
 // A window's normal (not maximized) geometry, plus whether it's maximized.
 struct SessionWindowGeometry {
@@ -83,6 +161,13 @@ enum class SessionLaunchPolicy : u8 {
     Everything,
 };
 
+// Persisted candidate normalization is deliberately opt-in. Ordinary callers keep the historical
+// fail-closed behavior until the owning application has acquired its exclusive profile lock.
+enum class HibernationStartupRecoveryMode : u8 {
+    RefuseUnresolvedCandidates,
+    RecoverCandidates,
+};
+
 struct RestoredSessionTab {
     SessionTabId tab_id { 0 };
     URL::URL url;
@@ -106,6 +191,18 @@ class WEBVIEW_API SessionStore {
 
 public:
     AK_ALLOC_WITH_KMALLOC;
+
+    class HibernationCandidateReader;
+
+    // Complete durable topology for one side of a same-session window transfer.
+    // The typed snapshot is validated and serialized by SessionStore; membership
+    // and active-tab consistency are checked before transient or durable mutation.
+    struct WindowTopologyCommit {
+        SessionWindowId id { 0 };
+        Vector<SessionTabId> ordered_tabs;
+        Optional<SessionTabId> active_tab;
+        TabModelSnapshot snapshot;
+    };
 
     enum class IsActive {
         No,
@@ -154,8 +251,9 @@ public:
     };
 
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
+    static ErrorOr<bool> has_persisted_hibernation_candidates(Database::Database&);
 
-    static ErrorOr<NonnullOwnPtr<SessionStore>> create(Database::Database&, SessionLaunchPolicy = SessionLaunchPolicy::None);
+    static ErrorOr<NonnullOwnPtr<SessionStore>> create(Database::Database&, SessionLaunchPolicy = SessionLaunchPolicy::None, HibernationStartupRecoveryMode = HibernationStartupRecoveryMode::RefuseUnresolvedCandidates);
     static NonnullOwnPtr<SessionStore> create();
 
     ~SessionStore();
@@ -174,16 +272,36 @@ public:
     // Acknowledges that the caller captured this tab's renderer state and synchronously persisted it.
     // This does not capture renderer state or dispose a view.
     ErrorOr<void> commit_tab_state(TabStateUpdate);
+    // Durable candidate bookkeeping only: these APIs do not authorize, stop, or release a host.
+    ErrorOr<void> commit_hibernation_candidate(TabStateUpdate, HibernationCandidateTicket const&, TabModelSnapshot const&, SessionHistorySnapshot const&, SessionStorageSnapshot const&, Optional<HibernationCandidateTicket> replacing_live_checkpoint = {});
+    ErrorOr<void> finalize_hibernation_release(HibernationCandidateTicket const&, TabModelSnapshot const&);
+    ErrorOr<HibernationWakeTicket> begin_hibernation_wake(HibernationCandidateTicket const&, HibernationStorageContentIdentity const&, u64 wake_nonce, TabModelSnapshot const&);
+    ErrorOr<void> bind_hibernation_wake_process(HibernationWakeTicket const&, HibernationVerifiedProcessIdentity const&, i64 page_id);
+    ErrorOr<void> abort_unbound_hibernation_wake(HibernationWakeTicket const&);
+    ErrorOr<void> abort_hibernation_wake_after_terminal(HibernationWakeTicket const&);
+    ErrorOr<void> finalize_hibernation_wake(HibernationWakeTicket const&, HibernationVerifiedProcessIdentity const&, i64 page_id, TabModelSnapshot const&);
+    ErrorOr<Vector<HibernationCandidateRecord>> hibernation_candidates() const;
+    ErrorOr<Optional<HibernationCandidateLoad>> load_hibernation_candidate(SessionTabId) const;
+    ErrorOr<size_t> clear_hibernation_candidate_storage_since(UnixDateTime);
+    ErrorOr<size_t> clear_hibernation_candidate_storage_key(SessionTabId, String const& storage_key);
+    ErrorOr<size_t> remove_hibernation_candidate_storage_item(SessionTabId, String const& storage_key, Utf16String const& item_key);
     ErrorOr<void> tab_closed(TabClosed);
     void tab_detached(SessionTabId);
     void tab_moved(TabMoved);
+    ErrorOr<void> transfer_tabs_and_commit_topology(Vector<SessionTabId> const&, WindowTopologyCommit const& source, WindowTopologyCommit const& target);
     void tab_order_changed(TabOrderChanged);
     ErrorOr<void> save_tab_model_snapshot(SessionWindowId, StringView serialized_snapshot);
+    ErrorOr<void> save_tab_model_snapshot(SessionWindowId, TabModelSnapshot const& snapshot);
     ErrorOr<Optional<String>> load_tab_model_snapshot(SessionWindowId);
     using TabModelSnapshotBuilder = Function<ErrorOr<String>(ReadonlySpan<SessionTabId>)>;
-    // The callback receives allocated IDs and must build the full proposed topology without re-entering this store.
-    // This call commits database state before publishing any new in-memory tab membership; it never activates a tab.
+    using TypedTabModelSnapshotBuilder = Function<ErrorOr<TabModelSnapshot>(ReadonlySpan<SessionTabId>, Optional<TabModelSnapshot const&>)>;
+    // The legacy callback receives allocated IDs and returns the serialized full proposed topology. This call uses
+    // the guarded validation/commit path and publishes no new in-memory membership before the database commit.
     ErrorOr<Vector<SessionTabId>> append_tabs_with_model_snapshot(SessionWindowId, Vector<URL::URL> initial_urls, TabModelSnapshotBuilder);
+    // The typed callback receives allocated IDs and the validated, borrowed prior topology (if one exists), and must
+    // build the full proposed topology without retaining the snapshot reference or re-entering this store. It uses
+    // the same guarded validation/commit path as the legacy API and never activates a tab.
+    ErrorOr<Vector<SessionTabId>> append_tabs_with_typed_model_snapshot(SessionWindowId, Vector<URL::URL> initial_urls, TypedTabModelSnapshotBuilder);
 
     // A pin moves the tab into or out of the pinned tabs at the start of its window, so it's written at once, together
     // with the window's tab order: Launch restore depends on both. And a write that fails leaves the window's metadata
@@ -222,6 +340,8 @@ public:
     Function<void()> on_closed_units_changed;
 
 private:
+    ErrorOr<Vector<SessionTabId>> append_tabs_with_typed_model_snapshot_internal(SessionWindowId, Vector<URL::URL>, TypedTabModelSnapshotBuilder);
+
     // Monotonic within one serialized writer.
     class IdAllocator {
     public:
@@ -277,6 +397,34 @@ private:
         Database::StatementID select_snapshot_window;
         Database::StatementID update_tab_model_snapshot;
         Database::StatementID select_tab_model_snapshot;
+        Database::StatementID insert_hibernation_candidate;
+        Database::StatementID select_hibernation_candidates;
+        Database::StatementID select_hibernation_candidate;
+        Database::StatementID select_hibernation_candidate_for_reader;
+        Database::StatementID select_hibernation_candidate_page;
+        Database::StatementID select_hibernation_candidate_storage_clear_page;
+        Database::StatementID select_hibernation_candidate_storage_payload;
+        Database::StatementID select_hibernation_candidate_storage_payload_metadata;
+        Database::StatementID update_hibernation_candidate_storage;
+        Database::StatementID select_candidate_for_tab;
+        Database::StatementID select_candidate_for_window;
+        Database::StatementID select_stable_candidate_for_tab;
+        Database::StatementID select_any_hibernation_candidate;
+        Database::StatementID select_next_hibernation_candidate_tab;
+        Database::StatementID select_invalid_hibernation_candidate_key;
+        Database::StatementID update_session_topology_for_hibernation_recovery;
+        Database::StatementID insert_recovered_session_topology;
+        Database::StatementID reset_pending_hibernation_wake;
+        Database::StatementID rebase_live_hibernation_checkpoint;
+        Database::StatementID select_hibernation_tab_history_index;
+        Database::StatementID update_hibernation_release_finalize;
+        Database::StatementID update_hibernation_begin_wake;
+        Database::StatementID bind_hibernation_wake_process;
+        Database::StatementID abort_hibernation_wake;
+        Database::StatementID finalize_hibernation_wake;
+        Database::StatementID delete_hibernation_candidate;
+        Database::StatementID update_candidate_window;
+        Database::StatementID select_tab_window;
         SessionHistorySnapshotStatements snapshot_statements;
     };
 
@@ -441,6 +589,7 @@ private:
         ErrorOr<void> open_tab(OpenTabWrite const&);
         ErrorOr<void> flush_tab(TabWrite const&);
         ErrorOr<void> write_windows_metadata(Vector<WindowMetadataWrite> const&);
+        ErrorOr<void> transfer_tabs_and_save_snapshots(Vector<WindowMetadataWrite> const&, Vector<String> const& snapshots);
         ErrorOr<void> close_tab(ClosedTabWrite const&);
         ErrorOr<void> close_window(ClosedWindowWrite const&);
         ErrorOr<void> discard_tab(DiscardTabWrite const&);
@@ -451,6 +600,23 @@ private:
         ErrorOr<void> prune_closed_units(UnitKind, u32 max_units);
         ErrorOr<void> write_lifecycle(bool clean_exit, u32 consecutive_unclean_exits);
         ErrorOr<void> save_tab_model_snapshot(SessionWindowId, String const&);
+        ErrorOr<void> commit_hibernation_candidate(TabWrite const&, HibernationCandidateTicket const&, String const& expected_source_snapshot, String const& pending_snapshot, SessionHistorySnapshot const&, SessionStorageSnapshot const&, Optional<HibernationCandidateTicket> replacing_live_checkpoint = {});
+        ErrorOr<void> finalize_hibernation_release(HibernationCandidateTicket const&, String const& expected_pending_snapshot, String const& final_snapshot);
+        ErrorOr<void> begin_hibernation_wake(HibernationCandidateTicket const&, HibernationStorageContentIdentity const&, u64 wake_nonce, u64 target_generation, String const& expected_source_topology, String const& pending_topology);
+    ErrorOr<void> bind_hibernation_wake_process(HibernationWakeTicket const&, HibernationVerifiedProcessIdentity const&, i64 page_id);
+        ErrorOr<void> abort_unbound_hibernation_wake(HibernationWakeTicket const&);
+        ErrorOr<void> finalize_hibernation_wake(HibernationWakeTicket const&, HibernationVerifiedProcessIdentity const&, i64 page_id, String const& expected_pending_snapshot, String const& final_snapshot);
+        ErrorOr<Vector<HibernationCandidateRecord>> hibernation_candidates() const;
+        ErrorOr<size_t> clear_hibernation_candidate_storage_since(UnixDateTime);
+        ErrorOr<size_t> clear_hibernation_candidate_storage_key(SessionTabId, String const& storage_key);
+        ErrorOr<size_t> remove_hibernation_candidate_storage_item(SessionTabId, String const& storage_key, Utf16String const& item_key);
+        ErrorOr<size_t> clear_hibernation_candidate_storage_internal(Optional<UnixDateTime>, Optional<SessionTabId>, String const* storage_key, Utf16String const* item_key = nullptr);
+        ErrorOr<bool> has_hibernation_candidate_for_tab(SessionTabId) const;
+        ErrorOr<bool> has_hibernation_candidate_for_window(SessionWindowId) const;
+        ErrorOr<bool> has_stable_hibernation_candidate_for_tab(SessionTabId) const;
+        ErrorOr<bool> has_any_hibernation_candidate() const;
+        ErrorOr<void> recover_hibernation_candidates();
+        ErrorOr<void> reset_pending_hibernation_candidate(HibernationCandidateRecord const&, TabModelSnapshot const&);
         ErrorOr<void> append_tabs_with_model_snapshot(Vector<TabWrite> const&, WindowMetadataWrite const&, String const&);
         ErrorOr<Optional<String>> load_tab_model_snapshot(SessionWindowId);
 
@@ -474,6 +640,11 @@ private:
         ErrorOr<void> write_session_geometry(SessionWindowId, SessionWindowGeometry const&);
         ErrorOr<void> demote_to_startup_recovery_unit(SessionWindowId, UnixDateTime recovered_at, IdAllocator& close_sequence_allocator);
         ErrorOr<void> reopen_session(SessionWindowId);
+
+        ErrorOr<Vector<HibernationCandidateRecord>> load_hibernation_candidates_for_reader(Optional<SessionTabId>, Optional<TabModelSnapshot>* current_topology) const;
+
+        friend class SessionStore;
+        friend class HibernationCandidateReader;
     };
 
     // A close whose database write failed; the frontend tab or window is already gone, so the
@@ -517,6 +688,7 @@ private:
         void set_activation_sequence(SessionWindowId, i64);
         void set_geometry(SessionWindowId, SessionWindowGeometry);
         void set_tab_order(SessionWindowId, Vector<SessionTabId> const&);
+        void clear_active_tab(SessionWindowId);
         Optional<SessionWindowId> move_tab(SessionTabId, SessionWindowId, size_t ordinal);
         void remove_tab(SessionTabId);
         void remove_window(SessionWindowId);
@@ -567,6 +739,10 @@ private:
     ErrorOr<void> finish_tab_close(PendingTabClose const&);
     ErrorOr<void> finish_window_close(PendingWindowClose const&);
     ErrorOr<void> retry_pending_clear_closed_units();
+    ErrorOr<void> save_validated_tab_model_snapshot(SessionWindowId, TabModelSnapshot const&, StringView serialized_snapshot);
+    ErrorOr<void> validate_tab_model_snapshot_membership(SessionWindowId, TabModelSnapshot const&) const;
+    ErrorOr<bool> has_hibernation_candidate_for_tab(SessionTabId) const;
+    ErrorOr<bool> has_hibernation_candidate_for_window(SessionWindowId) const;
     void prune_transient_tab_model_snapshots();
     void append_closed_tab_unit(PendingTabClose const&);
     void append_closed_window_unit(PendingWindowClose const&);
@@ -585,6 +761,12 @@ private:
     u32 m_consecutive_unclean_exits { 0 };
     Vector<RestoredSessionWindow> m_launch_plan;
     HashMap<SessionWindowId, String> m_transient_tab_model_snapshots;
+    struct CachedAppendSnapshot {
+        SessionWindowId window_id;
+        String serialized;
+        TabModelSnapshot snapshot;
+    };
+    Optional<CachedAppendSnapshot> m_cached_append_snapshot;
     bool m_building_tab_model_snapshot { false };
     bool m_snapshot_builder_reentry_detected { false };
 
@@ -592,6 +774,25 @@ private:
     IdAllocator m_tab_id_allocator;
     IdAllocator m_close_sequence_allocator;
     IdAllocator m_activation_sequence_allocator;
+};
+
+// A deliberately separate, read-only view for future startup recovery code. It does not create a
+// SessionStore, perform migrations, or authorize any process or tab lifecycle transition.
+class WEBVIEW_API SessionStore::HibernationCandidateReader {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    static ErrorOr<NonnullOwnPtr<HibernationCandidateReader>> open(NonnullRefPtr<Database::Database>);
+
+    ErrorOr<HibernationCandidatePage> read_page(Optional<SessionTabId> after_tab_id, size_t limit) const;
+    ErrorOr<HibernationCandidateLoad> load(HibernationCandidateSummary const&) const;
+
+private:
+    HibernationCandidateReader(NonnullRefPtr<Database::Database>, PersistedStorage, Database::StatementID);
+
+    NonnullRefPtr<Database::Database> m_database;
+    PersistedStorage m_persisted_storage;
+    Database::StatementID m_page_statement;
 };
 
 }

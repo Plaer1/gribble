@@ -75,6 +75,7 @@
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/Loader/DocumentIdentity.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
@@ -102,6 +103,12 @@ namespace Web::Customization {
 
 class DocumentScriptRuntime;
 enum class DocumentScriptRunStage : u8;
+
+}
+
+namespace Web::ContentBlocking {
+
+class DocumentCosmeticRuntime;
 
 }
 
@@ -391,6 +398,8 @@ public:
 
     void set_url(URL::URL const& url);
     URL::URL url() const { return m_url; }
+    RefPtr<Web::Identity::SharedDocumentIdentity const> const& document_identity() const { return m_document_identity; }
+    void set_document_identity(RefPtr<Web::Identity::SharedDocumentIdentity const> identity) { m_document_identity = move(identity); }
     URL::URL fallback_base_url() const;
     URL::URL base_url() const;
     Optional<URL::URL> get_the_base_url() const;
@@ -548,8 +557,12 @@ public:
         if (m_flown_style_update_inputs.has_value()) [[unlikely]]
             drain_style_transaction_that_flew(read);
     }
-    // Whether a style transaction flew whose reactions no style update has drained yet.
-    bool has_flown_style_transaction() const { return m_flown_style_update_inputs.has_value(); }
+    // Whether a style transaction flew whose reactions have not finished draining yet. This includes the interval
+    // after its sealed inputs are taken out of m_flown_style_update_inputs and before the drain completes.
+    bool has_flown_style_transaction() const
+    {
+        return m_flown_style_update_inputs.has_value() || m_flown_style_update_drain_depth > 0;
+    }
     // Records what a style update records before it takes the document's style transaction, and lets the transaction
     // fly beside the event loop where `blocker` is none. The next style update takes its reactions in. Answers whether
     // the transaction flies.
@@ -985,6 +998,7 @@ public:
     void run_customization_scripts(Web::Customization::DocumentScriptRunStage);
     void queue_customization_idle_stage();
     void detach_customization_scripts();
+    void revoke_customization_installation(StringView installation_id, StringView installation_incarnation);
 
     static bool is_valid_name(Utf16View const&);
 
@@ -1059,6 +1073,8 @@ public:
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id
     Optional<Utf16String> const& during_loading_navigation_id_for_webdriver_bidi() const { return m_navigation_id; }
+    Utf16String const& customization_navigation_id() const { return m_customization_navigation_id; }
+    void set_customization_navigation_id(Utf16String navigation_id) { m_customization_navigation_id = move(navigation_id); }
     void set_during_loading_navigation_id_for_webdriver_bidi(Optional<Utf16String> navigation_id) { m_navigation_id = move(navigation_id); }
     void set_is_initial_about_blank(bool b) { m_is_initial_about_blank = b; }
 
@@ -1588,7 +1604,7 @@ public:
         bool unload_prompt_shown { false };
         bool unload_prompt_canceled { false };
     };
-    StepsToFireBeforeunloadResult steps_to_fire_beforeunload(bool unload_prompt_shown);
+    StepsToFireBeforeunloadResult steps_to_fire_beforeunload(bool unload_prompt_shown, Optional<HTML::CrossProcessId> handoff_operation_id = {});
 
     [[nodiscard]] WebIDL::CallbackType* onreadystatechange();
     void set_onreadystatechange(WebIDL::CallbackType*);
@@ -1734,6 +1750,8 @@ public:
     Utf16String const& content_blocker_style_sheet();
     void invalidate_content_blocker_style_sheet();
     bool content_blocker_style_sheet_may_need_refresh_for_class_or_id(Utf16FlyString const* id, ReadonlySpan<Utf16FlyString> class_names);
+    GC::Ptr<ContentBlocking::DocumentCosmeticRuntime> content_blocker_runtime() const { return m_content_blocker_runtime; }
+    void set_content_blocker_runtime(GC::Ptr<ContentBlocking::DocumentCosmeticRuntime> runtime) { m_content_blocker_runtime = runtime; }
 
     void exit_pointer_lock();
 
@@ -1872,6 +1890,7 @@ private:
     GC::Ptr<Web::Customization::DocumentScriptRuntime> m_customization_script_runtime;
     u64 m_customization_lifecycle_generation { 0 };
     bool m_customization_scripts_initialized { false };
+    bool m_customization_user_styles_initialized { false };
     bool m_customization_idle_stage_queued { false };
     GC::Ptr<CSS::StyleComputer> m_style_computer;
     GC::Ptr<CSS::FontComputer> m_font_computer;
@@ -1879,6 +1898,7 @@ private:
     GC::Ptr<Node> m_active_favicon;
     GC::Ptr<HTML::BrowsingContext> m_browsing_context;
     URL::URL m_url;
+    RefPtr<Web::Identity::SharedDocumentIdentity const> m_document_identity;
     mutable Optional<String> m_serialized_url;
     mutable Optional<String> m_serialized_base_url;
     mutable OwnPtr<ElementByIdMap> m_element_by_id;
@@ -2085,6 +2105,9 @@ private:
     Optional<u64> m_last_forced_throttled_animation_style_update_task_generation;
     // The inputs the style transaction that flew was sealed with, which its drain takes its reactions in against.
     Optional<CSS::StyleUpdateInputs> m_flown_style_update_inputs;
+    // A flown transaction remains active for mutation ordering throughout its synchronous drain, after its inputs have
+    // been moved out of m_flown_style_update_inputs.
+    size_t m_flown_style_update_drain_depth { 0 };
 
     HashTable<GC::Ptr<NodeIterator>> m_node_iterators;
 
@@ -2148,6 +2171,9 @@ private:
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id
     Optional<Utf16String> m_navigation_id;
+    // Stable across the document's loading lifecycle so bounded customization diagnostics can
+    // be correlated after the WebDriver-only loading navigation ID is cleared.
+    Utf16String m_customization_navigation_id;
 
     // AD-HOC: The main resource fetch is not part of the document's subresource fetch group, so retain its controller
     //         separately while the navigation fetch is ongoing.
@@ -2348,6 +2374,8 @@ private:
     // Class/id tokens already covered by the cached content blocker stylesheet.
     HashTable<Utf16FlyString> m_content_blocker_style_sheet_checked_classes;
     HashTable<Utf16FlyString> m_content_blocker_style_sheet_checked_ids;
+    // Scriptlets, procedural filters and the element picker for this document; detached when it is destroyed.
+    GC::Ptr<ContentBlocking::DocumentCosmeticRuntime> m_content_blocker_runtime;
 
     Optional<AK::UnixDateTime> m_last_modified;
 

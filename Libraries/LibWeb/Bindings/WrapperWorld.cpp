@@ -11,6 +11,7 @@
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/DOM/MutationObserver.h>
 
 namespace Web::Bindings {
 
@@ -50,11 +51,63 @@ void WrapperWorld::detach()
     if (m_detached)
         return;
     m_detached = true;
+    disconnect_mutation_observers();
     for (auto& wrappable : m_preserved_wrappables)
         wrappable.clear_preserved_wrappers(*this);
     m_preserved_wrappables.clear();
     m_wrappers.clear();
     m_rust_wrappers.clear();
+}
+
+void WrapperWorld::enable_mutation_observer_tracking()
+{
+    VERIFY(m_type == Type::Extension);
+    VERIFY(!m_detached);
+    m_tracks_mutation_observers = true;
+}
+
+bool WrapperWorld::register_mutation_observer(DOM::MutationObserver& observer)
+{
+    if (!m_tracks_mutation_observers)
+        return true;
+    if (m_detached)
+        return false;
+
+    constexpr size_t maximum_extension_world_mutation_observers = 1024;
+    m_mutation_observers.remove_all_matching([](auto const& weak_observer) { return !weak_observer; });
+    for (auto const& weak_observer : m_mutation_observers) {
+        if (weak_observer.ptr().ptr() == &observer)
+            return true;
+    }
+    if (m_mutation_observers.size() >= maximum_extension_world_mutation_observers)
+        return false;
+    m_mutation_observers.append(GC::Weak<DOM::MutationObserver> { observer });
+    return true;
+}
+
+void WrapperWorld::unregister_mutation_observer(DOM::MutationObserver& observer)
+{
+    if (!m_tracks_mutation_observers)
+        return;
+    m_mutation_observers.remove_all_matching([&](auto const& weak_observer) {
+        return weak_observer.ptr().ptr() == &observer;
+    });
+}
+
+void WrapperWorld::disconnect_mutation_observers()
+{
+    if (!m_tracks_mutation_observers || m_mutation_observers.is_empty())
+        return;
+
+    GC::RootVector<GC::Ref<DOM::MutationObserver>> observers;
+    for (auto const& weak_observer : m_mutation_observers) {
+        if (weak_observer)
+            observers.append(*weak_observer);
+    }
+    m_mutation_observers.clear();
+
+    for (auto observer : observers)
+        observer->disconnect();
 }
 
 void WrapperWorld::register_preserved_wrappable(GCAllocatedWrappable& wrappable)

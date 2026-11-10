@@ -41,12 +41,14 @@
 #include <LibRequests/Forward.h>
 #include <LibRequests/NetworkError.h>
 #include <LibURL/Origin.h>
+#include <LibURL/URL.h>
 #include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestPriority.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
 #include <LibWebCommon/HTML/FileFilter.h>
+#include <LibWebCommon/HTML/FormStructureObservation.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/MuteState.h>
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
@@ -79,7 +81,10 @@
 #include <LibWebView/SessionStore.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/SpellChecker.h>
+#include <LibWebView/TabFormCaptureTicket.h>
+#include <LibWebView/TabFormRestoreSnapshot.h>
 #include <LibWebView/TabPerformanceStats.h>
+#include <LibWebView/ViewportScrollCapture.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebDriverSessionConfig.h>
@@ -155,6 +160,9 @@ public:
     void load_from_user_input(StringView);
     void load_from_user_input(StringView, Optional<URL::URL> fallback_url);
     void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab);
+    // Opens an in-session tab and returns its native identity for tightly scoped browser-owned APIs.
+    // The default supports embedders whose create_view_for_new_tab_or_window returns the actual view.
+    virtual Optional<ViewImplementation&> open_url_in_new_tab_with_handle(URL::URL const&, Web::HTML::ActivateTab);
     void open_url_in_new_window(URL::URL const&, IsPrivate);
     void load(Web::HTML::PreparedNavigationDescriptor);
     void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab);
@@ -193,6 +201,24 @@ public:
 
     [[nodiscard]] SessionHistorySnapshot session_history_snapshot() const;
     [[nodiscard]] ErrorOr<void> restore_session_history_from_snapshot(SessionHistorySnapshot);
+
+    using CapturedViewportScrollState = WebView::CapturedViewportScrollState;
+    using ViewportScrollCaptureCallback = Function<void(ErrorOr<Vector<CapturedViewportScrollState>>)>;
+    void capture_viewport_scroll_state(u64 host_generation, u64 capture_epoch, ViewportScrollCaptureCallback);
+    ErrorOr<Vector<TabFormCaptureTicket>> issue_form_capture_tickets_for_current_live_tab();
+    using FormActivityCallback = Function<void(Optional<Web::HTML::FormStructureObservation::ActivityAggregate>)>;
+    // The callback may be abandoned if this view is destroyed while a capture is pending.
+    void observe_form_activity(u64 host_generation, FormActivityCallback);
+    using FormStructureCallback = Function<void(Optional<Web::HTML::FormStructureObservation::StructuralPageReply>)>;
+    // A value-free, single-WebContentPage structural observation. It is not a restore or eligibility signal.
+    void capture_form_structure_for_current_page(u64 host_generation, FormStructureCallback);
+    using FormStateCandidateCallback = Function<void(Optional<Web::HTML::FormStructureObservation::FormStatePageReply>)>;
+    // One-page in-memory candidate only. It does not persist state or authorize release of a live host.
+    void capture_form_candidate_for_current_page(u64 host_generation, FormStateCandidateCallback);
+    using RootFormSnapshotCandidateCallback = Function<void(Optional<TabFormRestoreSnapshot>)>;
+    // Converts only an exact, browser-verified single root participant into an in-memory candidate.
+    void capture_root_form_snapshot_candidate(u64 host_generation, RootFormSnapshotCandidateCallback);
+    void cancel_form_candidate_capture();
 
     Optional<SessionTabId> session_tab_id() const { return m_session_tab_id; }
     void set_session_tab_id(SessionTabId session_tab_id) { m_session_tab_id = session_tab_id; }
@@ -359,6 +385,7 @@ public:
     void set_listen_for_dom_mutations(bool);
     void did_connect_devtools_client();
     void did_disconnect_devtools_client();
+    bool has_devtools_client() const { return m_devtools_connected; }
     void get_dom_node_inner_html(Web::UniqueNodeID node_id);
     void get_dom_node_outer_html(Web::UniqueNodeID node_id);
     void set_dom_node_outer_html(Web::UniqueNodeID node_id, String const& html);
@@ -418,6 +445,8 @@ public:
 
     Web::HTML::MuteState page_mute_state() const { return m_mute_state; }
     void toggle_page_mute_state();
+    // Shows the content blocker's element picker, or with `zapper` its temporary element remover, on the page.
+    void start_content_blocker_element_picker(bool zapper);
 
     // The tab is audible while the AudioServer has recently heard any page of it, and for a while after a page leaves it
     // while heard. A page lost along with its process doesn't leave.
@@ -481,6 +510,7 @@ public:
 
     void request_close();
     void request_close_preflight(Function<void(bool)> on_complete);
+    Optional<Web::HTML::CrossProcessId> request_handoff_beforeunload_check(Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown)> on_complete);
     void did_complete_close_preflight(Badge<WebContentPage>, u64 request_id, bool approved);
     Function<void()> prepare_for_close_without_prompting();
     void force_close();
@@ -493,11 +523,15 @@ public:
     };
     u64 add_navigation_listener(NavigationListener);
     void remove_navigation_listener(u64 listener_id);
+    u64 add_close_listener(Function<void()>);
+    void remove_close_listener(u64 listener_id);
 
     Function<void()> on_ready_to_paint;
     Function<void(TabPerformanceStats const&)> on_performance_stats;
     Function<String(Web::HTML::ActivateTab, Web::HTML::WebViewHints, CanonicalTraversable&)> on_new_web_view;
     Function<void()> on_activate_tab;
+    Function<bool(BrowsingSession const&, SessionWindowId, SessionTabId)> on_activate_session_tab;
+    Function<ErrorOr<void>(BrowsingSession const&, SessionWindowId, SessionTabId, String const&, bool)> on_open_bookmark_folder_as_stack;
     Function<void()> on_close;
     Function<void(URL::URL const&)> on_link_hover;
     Function<void()> on_link_unhover;
@@ -519,6 +553,8 @@ public:
     Function<void(ContentBlockingSnapshot const&)> on_content_blocking_change;
     Function<void(Utf16String const& message)> on_request_alert;
     Function<void(String const& source, Function<void(bool)> on_complete)> on_request_before_unload;
+    Function<void(Web::HTML::CrossProcessId, String const& source, Function<bool()> on_prompt_shown, Function<void(bool)> on_complete)> on_request_handoff_before_unload;
+    Function<bool(Web::HTML::CrossProcessId)> on_cancel_handoff_before_unload;
     Function<void(Utf16String const& message)> on_request_confirm;
     Function<void(Utf16String const& message, Utf16String const& default_)> on_request_prompt;
     Function<void(Utf16String const& message)> on_request_set_prompt_text;
@@ -628,6 +664,9 @@ public:
     virtual Web::DevicePixelSize viewport_size() const = 0;
     virtual Gfx::IntPoint to_content_position(Gfx::IntPoint widget_position) const = 0;
     virtual Gfx::IntPoint to_widget_position(Gfx::IntPoint content_position) const = 0;
+
+ private:
+    void load_impl(Web::HTML::PreparedNavigationDescriptor, bool is_native_url_navigation);
 
 protected:
     void will_apply_history_traversal_step(Web::HTML::CrossProcessId operation_id);
@@ -1042,6 +1081,96 @@ protected:
 
     CanonicalTraversable* m_top_level_traversable { nullptr };
     Optional<SessionTabId> m_session_tab_id;
+    struct PendingViewportScrollCapture {
+        struct Participant {
+            Web::HTML::CrossProcessId navigable_id;
+            Web::HTML::CrossProcessId document_id;
+            Web::HTML::SessionHistoryEntryIdentity entry_identity;
+            URL::URL document_url;
+            URL::Origin document_origin { URL::Origin::create_opaque() };
+            u32 traversal_ordinal { 0 };
+        };
+        struct Page {
+            RefPtr<WebContentPage> page;
+            Vector<Participant> expected_participants;
+        };
+        struct TraversalEntry {
+            Web::PageId page_id;
+            Participant participant;
+        };
+        struct Inventory {
+            Vector<Page> pages;
+            Vector<TraversalEntry> flattened_signature;
+        };
+
+        SessionTabId tab_id { 0 };
+        u64 host_generation { 0 };
+        u64 capture_epoch { 0 };
+        u64 operation_nonce { 0 };
+        Vector<Page> pages;
+        Vector<TraversalEntry> flattened_signature;
+        ViewportScrollCaptureAccumulator accumulator;
+        ViewportScrollCaptureCallback callback;
+        RefPtr<Core::Timer> timeout;
+    };
+    struct PendingFormActivityCapture {
+        struct Page {
+            RefPtr<WebContentPage> page;
+            TabFormCaptureTicket ticket;
+            Web::HTML::FormStructureObservation::ActivityPageRequest request;
+            bool replied { false };
+        };
+        SessionTabId tab_id { 0 };
+        SessionWindowId window_id { 0 };
+        u64 host_generation { 0 };
+        u64 session_scope_id { 0 };
+        u64 operation_nonce { 0 };
+        Vector<PendingViewportScrollCapture::TraversalEntry> flattened_signature;
+        Vector<Page> pages;
+        Web::HTML::FormActivityObservationCollector collector;
+        FormActivityCallback callback;
+        RefPtr<Core::Timer> timeout;
+    };
+    struct PendingFormStructureCapture {
+        SessionTabId tab_id { 0 };
+        SessionWindowId window_id { 0 };
+        u64 host_generation { 0 };
+        u64 operation_nonce { 0 };
+        RefPtr<WebContentPage> page;
+        TabFormCaptureTicket ticket;
+        Web::HTML::FormStructureObservation::StructuralPageRequest request;
+        Vector<PendingViewportScrollCapture::TraversalEntry> flattened_signature;
+        FormStructureCallback callback;
+        RefPtr<Core::Timer> timeout;
+    };
+    struct PendingFormStateCapture {
+        SessionTabId tab_id { 0 };
+        SessionWindowId window_id { 0 };
+        u64 host_generation { 0 };
+        u64 operation_nonce { 0 };
+        RefPtr<WebContentPage> page;
+        TabFormCaptureTicket ticket;
+        Web::HTML::FormStructureObservation::StructuralPageRequest request;
+        Vector<PendingViewportScrollCapture::TraversalEntry> flattened_signature;
+        FormStateCandidateCallback callback;
+        RefPtr<Core::Timer> timeout;
+    };
+    void did_capture_tab_viewport_scroll(Badge<WebContentPage>, WebContentPage&, i64 session_tab_id, u64 host_generation, u64 capture_epoch, u64 operation_nonce, bool captured, Vector<Web::HTML::CrossProcessId> navigable_ids, Vector<Web::HTML::CrossProcessId> document_ids, Vector<Web::HTML::SessionHistoryEntryPersistedState> persisted_states);
+    void finish_viewport_scroll_capture(ErrorOr<Vector<CapturedViewportScrollState>>);
+    void did_capture_tab_form_activity(Badge<WebContentPage>, WebContentPage&, Web::HTML::FormStructureObservation::ActivityPageReply);
+    void finish_form_activity_capture(Optional<Web::HTML::FormStructureObservation::ActivityAggregate>);
+    void did_capture_tab_form_structure(Badge<WebContentPage>, WebContentPage&, Web::HTML::FormStructureObservation::StructuralPageReply);
+    void finish_form_structure_capture(Optional<Web::HTML::FormStructureObservation::StructuralPageReply>);
+    void did_capture_tab_form_state(Badge<WebContentPage>, WebContentPage&, Web::HTML::FormStructureObservation::FormStatePageReply);
+    void finish_form_state_capture(Optional<Web::HTML::FormStructureObservation::FormStatePageReply>);
+    ErrorOr<PendingViewportScrollCapture::Inventory> current_viewport_scroll_capture_inventory() const;
+    static bool same_viewport_traversal_signature(Vector<PendingViewportScrollCapture::TraversalEntry> const&, Vector<PendingViewportScrollCapture::TraversalEntry> const&);
+    bool is_current_viewport_capture_host(SessionTabId, u64 generation) const;
+    Optional<PendingViewportScrollCapture> m_pending_viewport_scroll_capture;
+    u64 m_next_viewport_scroll_capture_nonce { 1 };
+    Optional<PendingFormActivityCapture> m_pending_form_activity_capture;
+    Optional<PendingFormStructureCapture> m_pending_form_structure_capture;
+    Optional<PendingFormStateCapture> m_pending_form_state_capture;
     Optional<SessionHistorySnapshot> m_captured_session_history_snapshot_for_testing;
     RefPtr<Core::Promise<Empty>> m_pending_test_state_reset;
     RefPtr<Core::Promise<Empty>> m_pending_test_state_reset_queue_promise;
@@ -1117,6 +1246,9 @@ protected:
     Optional<u64> m_owner_view_id;
 
     HashMap<u64, NavigationListener> m_navigation_listeners;
+    HashMap<u64, Function<void()>> m_close_listeners;
+    u64 m_next_close_listener_id { 1 };
+    bool m_close_listeners_notified { false };
     u64 m_next_navigation_listener_id { 1 };
 
     Vector<BlockedResource> m_blocked_resources;

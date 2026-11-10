@@ -37,7 +37,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"<!doctype html><body><img id=probe src='/ads/pixel.png'>")
             return
-        if self.path == "/ads/pixel.png":
+        if self.path.split("?", 1)[0] == "/ads/pixel.png":
             image = b"\x89PNG\r\n\x1a\n"
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
@@ -45,6 +45,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(image)))
             self.end_headers()
             self.wfile.write(image)
+            return
+        if self.path == "/worker-script.js":
+            body = b"postMessage('imported')"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         if self.path == "/before-stall":
             release_downloads.wait()
@@ -96,7 +105,7 @@ with tempfile.TemporaryDirectory() as directory:
         )
     )
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    mutable_rule = b"||127.0.0.1^$image"
+    mutable_rule = b"||127.0.0.1^$image\n||127.0.0.1^$script\n||127.0.0.1^$replace=/before/after/"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = helpers["unused_port"]()
     process = subprocess.Popen(
@@ -142,6 +151,47 @@ with tempfile.TemporaryDirectory() as directory:
         status, payload, raw = request(port, "GET", f"/session/{session}/window")
         assert status == 200, raw
         settings_window = payload["value"]
+        command("window", {"handle": settings_window})
+        command("url", {"url": "about:about"})
+        command("url", {"url": "about:services"})
+        settings()
+        command("back", {})
+        assert command("execute/sync", {"script": "return location.href", "args": []}) == "about:about"
+        command("url", {"url": "about:blocking"})
+        state = settings()
+
+        # With only the settings WebContent client live, queue a policy change
+        # immediately after importing. The in-flight candidate must be rejected
+        # against the new revision, without writing its cache or settings row.
+        lists_directory = profile / "data" / "ContentBlocking" / "Lists"
+        lists_directory.mkdir(parents=True, exist_ok=True)
+        state_before_stale_candidate = settings()
+        filenames_before_stale_candidate = {path.name for path in lists_directory.glob("*.txt")}
+        stale_candidate_result = command("execute/async", {
+            "script": """
+                const done = arguments[0];
+                const receive = event => {
+                    if (event.detail.name !== 'contentBlockerResult' || event.detail.data.operation !== 'import') return;
+                    document.removeEventListener('WebUIMessage', receive);
+                    done(event.detail.data.message);
+                };
+                document.addEventListener('WebUIMessage', receive);
+                ladybird.sendMessage('importLocalContentBlockerList', {
+                    name: 'stale-candidate.txt',
+                    contents: '||127.0.0.1/ads/stale-candidate.png$image\\n',
+                });
+                ladybird.sendMessage('setCustomContentBlockerFilters', '! changed during candidate validation\\n');
+            """,
+            "args": [],
+        })
+        assert "settings changed during candidate validation" in stale_candidate_result, stale_candidate_result
+        state_after_stale_candidate = settings()
+        assert state_after_stale_candidate["contentBlockerLists"] == state_before_stale_candidate["contentBlockerLists"]
+        assert not any(item["name"] == "stale-candidate.txt" for item in state_after_stale_candidate["contentBlockerLists"])
+        assert {path.name for path in lists_directory.glob("*.txt")} == filenames_before_stale_candidate
+        command("execute/sync", {"script": "ladybird.sendMessage('setCustomContentBlockerFilters', ''); return true", "args": []})
+        state = settings()
+
         page_window = command("window/new", {"type": "tab"})["handle"]
         command("window", {"handle": page_window})
         command("url", {"url": f"http://127.0.0.1:{server.server_port}/page"})
@@ -160,13 +210,6 @@ with tempfile.TemporaryDirectory() as directory:
             },
         )
         command("window", {"handle": settings_window})
-        command("url", {"url": "about:about"})
-        command("url", {"url": "about:services"})
-        settings()
-        command("back", {})
-        assert command("execute/sync", {"script": "return location.href", "args": []}) == "about:about"
-        command("url", {"url": "about:blocking"})
-        state = settings()
         assert command(
             "execute/sync",
             {
@@ -281,6 +324,54 @@ with tempfile.TemporaryDirectory() as directory:
                 cached = profile / "data" / "ContentBlocking" / "Lists" / f"{item['identifier']}.txt"
                 assert cached.exists() == (not item["url"].endswith("/stall"))
 
+        # Keep a worker alive across a remote list update so the test exercises
+        # the worker policy channel, not just a newly launched worker.
+        command("window", {"handle": page_window})
+        command("url", {"url": f"http://127.0.0.1:{server.server_port}/page"})
+        worker_ready = command("execute/async", {
+            "script": """
+                const [done] = arguments;
+                const source = `onmessage = event => { try { importScripts(event.data); } catch (_) { postMessage('error'); } }; postMessage('ready');`;
+                window.__remoteListWorker = new Worker(URL.createObjectURL(new Blob([source], {type:'text/javascript'})));
+                const timer = setTimeout(() => done('timeout'), 10000);
+                window.__remoteListWorker.onmessage = event => { if (event.data !== 'ready') return; clearTimeout(timer); done('ready'); };
+            """,
+            "args": [],
+        })
+        assert worker_ready == "ready", worker_ready
+
+        def import_from_live_worker():
+            command("window", {"handle": page_window})
+            result = command("execute/async", {
+                "script": """
+                    const [url, done] = arguments;
+                    const worker = window.__remoteListWorker;
+                    const timer = setTimeout(() => done('timeout'), 10000);
+                    worker.onmessage = event => { clearTimeout(timer); done(event.data); };
+                    worker.postMessage(url);
+                """,
+                "args": [f"http://127.0.0.1:{server.server_port}/worker-script.js"],
+            })
+            command("window", {"handle": settings_window})
+            return result
+
+        def wait_for_live_worker_import(expected):
+            import time
+
+            deadline = time.monotonic() + 10
+            observed = []
+            while time.monotonic() < deadline:
+                result = import_from_live_worker()
+                observed.append(result)
+                if result == expected:
+                    return observed
+                time.sleep(0.1)
+            raise AssertionError(f"Live worker did not reach imported-script result {expected!r}: {observed}")
+
+        worker_script_hits_before = hits.count("/worker-script.js")
+        assert import_from_live_worker() == "imported", "Worker script control did not load before the list update"
+        assert hits.count("/worker-script.js") == worker_script_hits_before + 1, hits
+
         mutable_ids = {}
         for path in ("/mutable", "/empty", "/partial"):
             url = f"http://127.0.0.1:{server.server_port}{path}"
@@ -293,16 +384,18 @@ with tempfile.TemporaryDirectory() as directory:
             if path == "/mutable":
                 item = next(item for item in state["contentBlockerLists"] if item["identifier"] == identifier)
                 assert not item["lastUpdateError"], item
+                assert "Recognized unsupported-pattern sightings: 1 line(s)" in item["compatibilityWarning"], item
+                assert "replace= option tokens (response rewriting unavailable): 1" in item["compatibilityWarning"], item
 
         # A successful validator reply commits the exact candidate bytes and makes
         # the accepted filter visible to live requests without a browser rebuild.
-        pixel_hits_before_filter = hits.count("/ads/pixel.png")
+        pixel_hits_before_filter = hits.count("/ads/pixel.png?candidate=accepted")
         command("window", {"handle": page_window})
-        command("url", {"url": f"http://127.0.0.1:{server.server_port}/page"})
         image_result = command("execute/async", {
             "script": """
                 const done = arguments[0];
                 const image = document.querySelector('#probe');
+                image.src = '/ads/pixel.png?candidate=accepted';
                 const started = Date.now();
                 const poll = () => {
                     if (image?.complete) return done({complete: true, width: image.naturalWidth});
@@ -315,7 +408,11 @@ with tempfile.TemporaryDirectory() as directory:
         })
         assert image_result.get("complete"), image_result
         assert image_result.get("width") == 0, image_result
-        assert hits.count("/ads/pixel.png") == pixel_hits_before_filter, f"Validated candidate did not reach the live blocker: {hits}"
+        assert hits.count("/ads/pixel.png?candidate=accepted") == pixel_hits_before_filter, f"Validated candidate did not reach the live blocker: {hits}"
+        wait_for_live_worker_import("error")
+        worker_script_hits_before = hits.count("/worker-script.js")
+        assert import_from_live_worker() == "error", "Accepted remote list did not update the running worker"
+        assert hits.count("/worker-script.js") == worker_script_hits_before, "Blocked worker import reached the server"
         command("window", {"handle": settings_window})
 
         payload_overrides["/mutable"] = b"\xef\xbb\xbf  <!DOCTYPE html><html>error</html>"
@@ -330,6 +427,14 @@ with tempfile.TemporaryDirectory() as directory:
             assert cached.read_bytes() == expected, path
             item = next(item for item in failed_state["contentBlockerLists"] if item["identifier"] == identifier)
             assert item["lastUpdateError"], path
+            if path == "/mutable":
+                assert "Recognized unsupported-pattern sightings: 1 line(s)" in item["compatibilityWarning"], item
+                assert "replace= option tokens (response rewriting unavailable): 1" in item["compatibilityWarning"], item
+
+        wait_for_live_worker_import("error")
+        worker_script_hits_before = hits.count("/worker-script.js")
+        assert import_from_live_worker() == "error", "Rejected update replaced the worker's last accepted rules"
+        assert hits.count("/worker-script.js") == worker_script_hits_before, "Worker used a rejected list candidate"
 
         for character, count in (
             ("a", 64 * 1024 * 1024),
@@ -363,6 +468,57 @@ with tempfile.TemporaryDirectory() as directory:
                 status
             )
             settings()
+
+        # Exercise the real local-import path's aggregate-size rejection without
+        # allocating or sending hundreds of MiB. The accepted remote rule is
+        # already live in WebContent; sparsify its cached source after acceptance
+        # so candidate composition sees a near-limit existing input without
+        # materializing hundreds of MiB.
+        aggregate_cached_list = profile / "data" / "ContentBlocking" / "Lists" / f"{mutable_ids['/mutable']}.txt"
+        with aggregate_cached_list.open("wb") as cached:
+            cached.truncate(256 * 1024 * 1024 - 1)
+        before_aggregate_import = settings()
+        cached_filenames_before = {path.name for path in aggregate_cached_list.parent.glob("*.txt")}
+        rejected_import_state = settings(
+            "importLocalContentBlockerList",
+            {"name": "aggregate-rejected.txt", "contents": "!"},
+        )
+        import_status = command(
+            "execute/sync",
+            {"script": "return document.querySelector('#local-content-blocker-list-status').textContent", "args": []},
+        )
+        assert "Unable to compose candidate policy: Combined content blocker lists are too large" in import_status, import_status
+        assert rejected_import_state["contentBlockerLists"] == before_aggregate_import["contentBlockerLists"]
+        assert not any(item["name"] == "aggregate-rejected.txt" for item in rejected_import_state["contentBlockerLists"])
+        assert {path.name for path in aggregate_cached_list.parent.glob("*.txt")} == cached_filenames_before
+
+        # The pre-existing accepted policy still blocks the same request; the
+        # rejected import neither replaces the engine nor reaches the server.
+        command("window", {"handle": page_window})
+        retained_hits = hits.count("/ads/pixel.png?candidate=after-aggregate-rejection")
+        retained_result = command("execute/async", {
+            "script": """
+                const done = arguments[0];
+                const image = document.querySelector('#probe');
+                image.src = '/ads/pixel.png?candidate=after-aggregate-rejection';
+                const started = Date.now();
+                const poll = () => {
+                    if (image?.complete) return done({complete: true, width: image.naturalWidth});
+                    if (Date.now() - started > 5000) return done({timeout: true});
+                    setTimeout(poll, 25);
+                };
+                poll();
+            """,
+            "args": [],
+        })
+        assert retained_result == {"complete": True, "width": 0}, retained_result
+        assert hits.count("/ads/pixel.png?candidate=after-aggregate-rejection") == retained_hits, hits
+        # Restore the sparse test input before later successful imports. Keeping
+        # it near the aggregate limit would correctly make those imports fail
+        # admission and leave their status waiting for a success message.
+        aggregate_cached_list.write_bytes(mutable_rule)
+        command("window", {"handle": settings_window})
+
         lists_directory = profile / "data" / "ContentBlocking" / "Lists"
         backup_directory = lists_directory.with_name("Lists-backup")
         lists_directory.rename(backup_directory)
@@ -386,6 +542,187 @@ with tempfile.TemporaryDirectory() as directory:
             )
             == "edits made while saving"
         )
+
+        # Internal WebUI messages can bypass the file picker, so enforce a
+        # bounded persisted name at the Application boundary as well.
+        state_before_long_name = settings()
+        filenames_before_long_name = {path.name for path in lists_directory.glob("*.txt")}
+        overlong_name = "n" * 256
+        long_name_result = command("execute/async", {
+            "script": """
+                const [name, done] = arguments;
+                const receive = event => {
+                    if (event.detail.name !== 'contentBlockerResult' || event.detail.data.operation !== 'import') return;
+                    document.removeEventListener('WebUIMessage', receive);
+                    done(event.detail.data.message);
+                };
+                document.addEventListener('WebUIMessage', receive);
+                ladybird.sendMessage('importLocalContentBlockerList', {name, contents: '!'});
+            """,
+            "args": [overlong_name],
+        })
+        assert long_name_result == "Unable to import list: Content blocker list name must be between 1 and 255 UTF-8 bytes", long_name_result
+        state_after_long_name = settings()
+        assert state_after_long_name["contentBlockerLists"] == state_before_long_name["contentBlockerLists"]
+        assert {path.name for path in lists_directory.glob("*.txt")} == filenames_before_long_name
+
+        # Supported cosmetic exception modifiers are not warned about. Recognizable
+        # unsupported patterns receive a bounded token-sighting warning, not a claim
+        # that these lines were parsed or rejected.
+        compatibility_contents = (
+            "||127.0.0.1/ads/local-import.png$image\n"
+            "||compat.example^$generichide\n"
+            "||mixed.example^$ghide,shide\n"
+            "@@||specific.example^$specifichide\n"
+            "example.test##^script\n"
+            "example.test##.ad:has(:xpath(//div))\n"
+            "example.test##.ad:has-text(/track.*/)\n"
+            "example.test##+js(trusted-set-constant, foo, true)\n"
+            "||replace.example^$replace=/before/after/\n"
+        )
+        import_status = command(
+            "execute/async",
+            {
+                "script": """
+                const [name, contents, done] = arguments;
+                const status = document.querySelector('#local-content-blocker-list-status');
+                status.textContent = '';
+                const observer = new MutationObserver(() => {
+                    if (!status.textContent.includes(' imported.')) return;
+                    observer.disconnect();
+                    done(status.textContent);
+                });
+                observer.observe(status, {childList: true, characterData: true, subtree: true});
+                const files = new DataTransfer();
+                files.items.add(new File([contents], name));
+                const picker = document.querySelector('#local-content-blocker-list-picker');
+                picker.files = files.files;
+                picker.dispatchEvent(new Event('change'));
+            """,
+                "args": ["compatibility-fixture.txt", compatibility_contents],
+            },
+        )
+        assert "compatibility-fixture.txt imported." in import_status, import_status
+        assert "Compatibility:" in import_status and "Recognized unsupported-pattern sightings: 5 line(s)" in import_status, import_status
+        assert "replace= option tokens (response rewriting unavailable): 1" in import_status, import_status
+        assert "Token sightings only" in import_status, import_status
+        state = settings()
+        imported = next(item for item in state["contentBlockerLists"] if item["name"] == "compatibility-fixture.txt")
+        assert "Recognized unsupported-pattern sightings: 5 line(s)" in imported["compatibilityWarning"], imported
+        assert "replace= option tokens (response rewriting unavailable): 1" in imported["compatibilityWarning"], imported
+        assert "Token sightings only" in imported["compatibilityWarning"], imported
+        imported_cache = profile / "data" / "ContentBlocking" / "Lists" / f"{imported['identifier']}.txt"
+        assert imported_cache.read_bytes() == compatibility_contents.encode("utf-8")
+        assert command(
+            "execute/sync",
+            {
+                "script": "const row = document.getElementById('content-blocker-list-' + arguments[0])?.closest('.filter-list-row'); return row?.querySelector('.description')?.textContent.includes('Compatibility:') ?? true",
+                "args": [imported["identifier"]],
+            },
+        ), "Recognizable unsupported patterns were not shown in the list row"
+
+        # The validated byte snapshot is installed as active policy as well as
+        # persisted. The unique rule must block before the local server sees it.
+        command("window", {"handle": page_window})
+        local_import_hits = hits.count("/ads/local-import.png")
+        local_import_result = command("execute/async", {
+            "script": """
+                const done = arguments[0];
+                const image = document.querySelector('#probe');
+                image.src = '/ads/local-import.png';
+                const started = Date.now();
+                const poll = () => {
+                    if (image?.complete) return done({complete: true, width: image.naturalWidth});
+                    if (Date.now() - started > 5000) return done({timeout: true});
+                    setTimeout(poll, 25);
+                };
+                poll();
+            """,
+            "args": [],
+        })
+        assert local_import_result == {"complete": True, "width": 0}, local_import_result
+        assert hits.count("/ads/local-import.png") == local_import_hits, hits
+        command("window", {"handle": settings_window})
+
+        # Force the metadata commit to fail after candidate validation and cache
+        # staging: rename Settings.json aside and make its destination a
+        # directory. The transaction must remove the staged cache and keep the
+        # previously accepted policy active.
+        settings_file = profile / "config" / "Settings.json"
+        settings_backup = profile / "config" / "Settings-backup.json"
+        settings_file.rename(settings_backup)
+        settings_file.mkdir()
+        state_before_persist_failure = settings()
+        filenames_before_persist_failure = {path.name for path in lists_directory.glob("*.txt")}
+        persist_failure_result = command("execute/async", {
+            "script": """
+                const done = arguments[0];
+                const receive = event => {
+                    if (event.detail.name !== 'contentBlockerResult' || event.detail.data.operation !== 'import') return;
+                    document.removeEventListener('WebUIMessage', receive);
+                    done(event.detail.data.message);
+                };
+                document.addEventListener('WebUIMessage', receive);
+                ladybird.sendMessage('importLocalContentBlockerList', {
+                    name: 'persistence-failure.txt',
+                    contents: '||127.0.0.1/ads/should-not-commit.png$image\\n',
+                });
+            """,
+            "args": [],
+        })
+        assert persist_failure_result.startswith("Unable to import list: Unable to persist imported list settings:"), persist_failure_result
+        state_after_persist_failure = settings()
+        assert state_after_persist_failure["contentBlockerLists"] == state_before_persist_failure["contentBlockerLists"]
+        assert not any(item["name"] == "persistence-failure.txt" for item in state_after_persist_failure["contentBlockerLists"])
+        assert {path.name for path in lists_directory.glob("*.txt")} == filenames_before_persist_failure
+        assert not any(path.name.startswith("Settings.json.tmp.") for path in settings_file.parent.glob("Settings.json.tmp.*"))
+        command("window", {"handle": page_window})
+        prior_rule_hits = hits.count("/ads/local-import.png")
+        prior_rule_result = command("execute/async", {
+            "script": """
+                const done = arguments[0];
+                const image = document.querySelector('#probe');
+                image.src = '/ads/local-import.png?after-persistence-failure';
+                const started = Date.now();
+                const poll = () => {
+                    if (image?.complete) return done({complete: true, width: image.naturalWidth});
+                    if (Date.now() - started > 5000) return done({timeout: true});
+                    setTimeout(poll, 25);
+                };
+                poll();
+            """,
+            "args": [],
+        })
+        assert prior_rule_result == {"complete": True, "width": 0}, prior_rule_result
+        assert hits.count("/ads/local-import.png") == prior_rule_hits, hits
+        settings_file.rmdir()
+        settings_backup.rename(settings_file)
+        command("window", {"handle": settings_window})
+
+        # Restart with the same isolated profile: the warning is recomputed
+        # from the cached imported list.
+        request(port, "DELETE", f"/session/{session}")
+        session = None
+        process.terminate()
+        process.wait(timeout=10)
+        process = subprocess.Popen(
+            [sys.argv[1], "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", directory],
+            env={**os.environ, "LADYBIRD_CONTENT_BLOCKER_LIST_UPDATE_TIMEOUT_MS": "1000"},
+        )
+        helpers["wait_for_port"](port)
+        session = helpers["create_session"](port)
+        command("url", {"url": "about:blocking"})
+        restarted_state = settings()
+        restarted_import = next(item for item in restarted_state["contentBlockerLists"] if item["name"] == "compatibility-fixture.txt")
+        assert "Recognized unsupported-pattern sightings: 5 line(s)" in restarted_import["compatibilityWarning"], restarted_import
+        assert "replace= option tokens (response rewriting unavailable): 1" in restarted_import["compatibilityWarning"], restarted_import
+        assert command(
+            "execute/sync",
+            {
+                "script": "const row = document.getElementById('content-blocker-list-' + arguments[0])?.closest('.filter-list-row'); return row?.querySelector('.description')?.textContent.includes('Compatibility:') ?? true",
+                "args": [restarted_import["identifier"]],
+            },
+        ), "The restarted list row did not show the recomputed compatibility warning"
     finally:
         release_downloads.set()
         release_stall.set()

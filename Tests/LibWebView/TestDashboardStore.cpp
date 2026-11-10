@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/NumericLimits.h>
 #include <AK/Random.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
@@ -65,7 +66,7 @@ TEST_CASE(persists_settings_across_file_backed_reopen)
         auto& object = saved.as_object();
         object.set("notes"sv, "persisted notes"sv);
         object.set("favoritesFolderId"sv, "folder-123"sv);
-        MUST(store->save(saved));
+        MUST(store->save(saved, 0));
     }
 
     {
@@ -75,7 +76,38 @@ TEST_CASE(persists_settings_across_file_backed_reopen)
         auto loaded = MUST(store->load());
         EXPECT_EQ(loaded.get_string("notes"sv).value(), "persisted notes"_string);
         EXPECT_EQ(loaded.get_string("favoritesFolderId"sv).value(), "folder-123"_string);
+        EXPECT_EQ(MUST(store->load_state()).revision, 1u);
     }
+}
+
+TEST_CASE(v1_migration_preserves_settings_and_initializes_revision)
+{
+    auto database = MUST(Database::Database::create_memory_backed());
+    auto v1_migrations = to_array<Database::Migration>({
+        {
+            .version = 1,
+            .sql = R"#(
+                CREATE TABLE IF NOT EXISTS DashboardSettings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    settings_json TEXT NOT NULL
+                );
+            )#"sv,
+        },
+    });
+    MUST(database->migrate("Dashboard"sv, v1_migrations));
+    auto old_settings = DashboardStore::defaults();
+    old_settings.set("notes"sv, "saved before revision migration"sv);
+    auto statement = MUST(database->prepare_statement("INSERT INTO DashboardSettings (id, settings_json) VALUES (1, :settings);"sv));
+    auto serialized = old_settings.serialized();
+    MUST(database->try_execute_bound_statement(statement, [&](auto& bind) -> ErrorOr<void> {
+        return bind("settings"sv, serialized);
+    }));
+
+    MUST(DashboardStore::migrate_schema(*database));
+    auto store = create_store(database);
+    auto migrated = MUST(store->load_state());
+    EXPECT_EQ(migrated.revision, 0u);
+    EXPECT_EQ(migrated.settings.get_string("notes"sv).value(), "saved before revision migration"_string);
 }
 
 TEST_CASE(rejects_duplicate_unknown_and_invalid_widget_values_without_clobbering)
@@ -83,25 +115,25 @@ TEST_CASE(rejects_duplicate_unknown_and_invalid_widget_values_without_clobbering
     auto store = create_store(create_memory_database());
     auto valid = settings_value();
     valid.as_object().set("notes"sv, "last good"sv);
-    MUST(store->save(valid));
+    MUST(store->save(valid, 0));
 
     auto duplicate = settings_value();
     auto& widgets = duplicate.as_object().get_array("widgets"sv).value();
     auto second = widgets.at(1).as_object();
     second.set("kind"sv, "favorites"sv);
     widgets.set(1, move(second));
-    EXPECT(store->save(duplicate).is_error());
+    EXPECT(store->save(duplicate, 1).is_error());
 
     auto unknown = settings_value();
     unknown.as_object().set("unexpected"sv, true);
-    EXPECT(store->save(unknown).is_error());
+    EXPECT(store->save(unknown, 1).is_error());
 
     auto bad_width = settings_value();
     auto& bad_widgets = bad_width.as_object().get_array("widgets"sv).value();
     auto first = bad_widgets.at(0).as_object();
     first.set("width"sv, 3);
     bad_widgets.set(0, move(first));
-    EXPECT(store->save(bad_width).is_error());
+    EXPECT(store->save(bad_width, 1).is_error());
     EXPECT_EQ(MUST(store->load()).get_string("notes"sv).value(), "last good"_string);
 }
 
@@ -110,15 +142,15 @@ TEST_CASE(enforces_note_folder_and_document_size_limits)
     auto store = create_store(create_memory_database());
     auto at_note_limit = settings_value();
     at_note_limit.as_object().set("notes"sv, repeated_string('n', 16 * 1024));
-    MUST(store->save(at_note_limit));
+    MUST(store->save(at_note_limit, 0));
 
     auto too_many_notes = settings_value();
     too_many_notes.as_object().set("notes"sv, repeated_string('n', 16 * 1024 + 1));
-    EXPECT(store->save(too_many_notes).is_error());
+    EXPECT(store->save(too_many_notes, 1).is_error());
 
     auto too_long_folder = settings_value();
     too_long_folder.as_object().set("favoritesFolderId"sv, repeated_string('f', 129));
-    EXPECT(store->save(too_long_folder).is_error());
+    EXPECT(store->save(too_long_folder, 1).is_error());
 }
 
 TEST_CASE(failed_database_write_retains_previous_row)
@@ -127,7 +159,8 @@ TEST_CASE(failed_database_write_retains_previous_row)
     auto store = create_store(database);
     auto original = settings_value();
     original.as_object().set("notes"sv, "old"sv);
-    MUST(store->save(original));
+    auto original_update = MUST(store->save(original, 0));
+    EXPECT(original_update.updated);
     MUST(database->execute_raw(R"#(
         CREATE TRIGGER fail_dashboard_update BEFORE UPDATE ON DashboardSettings
         BEGIN SELECT RAISE(ABORT, 'test write failure'); END;
@@ -135,18 +168,103 @@ TEST_CASE(failed_database_write_retains_previous_row)
 
     auto replacement = settings_value();
     replacement.as_object().set("notes"sv, "new"sv);
-    EXPECT(store->save(replacement).is_error());
-    EXPECT_EQ(MUST(store->load()).get_string("notes"sv).value(), "old"_string);
+    EXPECT(store->save(replacement, original_update.revision).is_error());
+    EXPECT(store->reset(original_update.revision).is_error());
+    auto after_failure = MUST(store->load_state());
+    EXPECT_EQ(after_failure.settings.get_string("notes"sv).value(), "old"_string);
+    EXPECT_EQ(after_failure.revision, original_update.revision);
+    MUST(database->execute_raw("DROP TRIGGER fail_dashboard_update;"sv));
+    auto retry = MUST(store->save(replacement, after_failure.revision));
+    EXPECT(retry.updated);
+    EXPECT_EQ(retry.revision, after_failure.revision + 1);
+}
+
+TEST_CASE(independent_connections_reject_stale_compare_and_save)
+{
+    auto directory = ByteString::formatted("{}/ladybird-dashboard-cas-{}", Core::StandardPaths::tempfile_directory(), generate_random_uuid());
+    MUST(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
+    auto cleanup = ScopeGuard([&] { MUST(FileSystem::remove(directory, FileSystem::RecursionMode::Allowed)); });
+
+    auto first_database = MUST(Database::Database::create(directory, "Dashboard"sv));
+    MUST(DashboardStore::migrate_schema(*first_database));
+    auto second_database = MUST(Database::Database::create(directory, "Dashboard"sv));
+    MUST(DashboardStore::migrate_schema(*second_database));
+    auto first = create_store(first_database);
+    auto second = create_store(second_database);
+    auto first_loaded = MUST(first->load_state());
+    auto second_loaded = MUST(second->load_state());
+    EXPECT_EQ(first_loaded.revision, 0u);
+    EXPECT_EQ(second_loaded.revision, 0u);
+
+    auto first_settings = settings_value();
+    first_settings.as_object().set("notes"sv, "first page"sv);
+    auto first_saved = MUST(first->save(first_settings, first_loaded.revision));
+    EXPECT(first_saved.updated);
+    EXPECT_EQ(first_saved.revision, 1u);
+
+    auto stale_settings = settings_value();
+    stale_settings.as_object().set("notes"sv, "stale page must not overwrite"sv);
+    auto stale_saved = MUST(second->save(stale_settings, second_loaded.revision));
+    EXPECT(!stale_saved.updated);
+    EXPECT_EQ(stale_saved.revision, first_saved.revision);
+    EXPECT_EQ(MUST(second->load()).get_string("notes"sv).value(), "first page"_string);
+    auto stale_reset = MUST(second->reset(second_loaded.revision));
+    EXPECT(!stale_reset.updated);
+    EXPECT_EQ(stale_reset.revision, first_saved.revision);
+    EXPECT_EQ(MUST(second->load()).get_string("notes"sv).value(), "first page"_string);
+
+    auto retry_settings = settings_value();
+    retry_settings.as_object().set("notes"sv, "reviewed latest state"sv);
+    auto retry = MUST(second->save(retry_settings, stale_saved.revision));
+    EXPECT(retry.updated);
+    EXPECT_EQ(retry.revision, 2u);
+    auto reset = MUST(first->reset(retry.revision));
+    EXPECT(reset.updated);
+    EXPECT_EQ(reset.revision, 3u);
+    EXPECT_EQ(MUST(second->load()).get_string("notes"sv).value(), ""_string);
+}
+
+TEST_CASE(revisions_are_canonical_u64_text_and_stop_at_maximum)
+{
+    auto database = create_memory_database();
+    auto store = create_store(database);
+    auto original = settings_value();
+    original.as_object().set("notes"sv, "before"sv);
+    MUST(store->save(original, 0));
+
+    MUST(database->execute_raw("UPDATE DashboardSettings SET revision = '9007199254740992' WHERE id = 1;"sv));
+    auto large_revision = MUST(store->load_state());
+    EXPECT_EQ(large_revision.revision, 9'007'199'254'740'992ull);
+    auto replacement = settings_value();
+    replacement.as_object().set("notes"sv, "after adjacent large revision"sv);
+    auto updated = MUST(store->save(replacement, large_revision.revision));
+    EXPECT(updated.updated);
+    EXPECT_EQ(updated.revision, 9'007'199'254'740'993ull);
+
+    MUST(database->execute_raw("UPDATE DashboardSettings SET revision = '18446744073709551615' WHERE id = 1;"sv));
+    auto max_state = MUST(store->load_state());
+    EXPECT_EQ(max_state.revision, NumericLimits<u64>::max());
+    auto overflow = store->save(original, max_state.revision);
+    EXPECT(overflow.is_error());
+    auto unchanged = MUST(store->load_state());
+    EXPECT_EQ(unchanged.revision, max_state.revision);
+    EXPECT_EQ(unchanged.settings.get_string("notes"sv).value(), max_state.settings.get_string("notes"sv).value());
+    MUST(database->execute_raw("UPDATE DashboardSettings SET revision = '01' WHERE id = 1;"sv));
+    EXPECT(store->load_state().is_error());
+    EXPECT(store->current_revision().is_error());
 }
 
 TEST_CASE(corrupt_stored_state_requires_explicit_reset)
 {
     auto database = create_memory_database();
     auto store = create_store(database);
-    MUST(database->execute_raw("INSERT INTO DashboardSettings (id, settings_json) VALUES (1, 'not-json');"sv));
+    MUST(database->execute_raw("INSERT INTO DashboardSettings (id, settings_json, revision) VALUES (1, 'not-json', '7');"sv));
     EXPECT(store->load().is_error());
-    MUST(store->reset());
+    EXPECT_EQ(MUST(store->current_revision()), 7u);
+    auto reset = MUST(store->reset(7));
+    EXPECT(reset.updated);
     EXPECT_EQ(MUST(store->load()).get_string("notes"sv).value(), ""_string);
+    EXPECT_EQ(MUST(store->load_state()).revision, 8u);
 }
 
 TEST_CASE(explicit_reset_clears_saved_notes_and_layout)
@@ -154,9 +272,11 @@ TEST_CASE(explicit_reset_clears_saved_notes_and_layout)
     auto store = create_store(create_memory_database());
     auto saved = settings_value();
     saved.as_object().set("notes"sv, "must be cleared only by reset"sv);
-    MUST(store->save(saved));
+    auto saved_update = MUST(store->save(saved, 0));
+    EXPECT(saved_update.updated);
 
-    MUST(store->reset());
+    auto reset = MUST(store->reset(saved_update.revision));
+    EXPECT(reset.updated);
     auto restored = MUST(store->load());
     EXPECT_EQ(restored.get_string("notes"sv).value(), ""_string);
     EXPECT_EQ(restored.get_array("widgets"sv)->at(0).as_object().get_string("kind"sv).value(), "favorites"_string);
@@ -168,7 +288,10 @@ TEST_CASE(independent_memory_backed_sessions_do_not_share_notes)
     auto second = create_store(create_memory_database());
     auto private_settings = settings_value();
     private_settings.as_object().set("notes"sv, "private note"sv);
-    MUST(first->save(private_settings));
+    auto saved = MUST(first->save(private_settings, 0));
+    EXPECT(saved.updated);
     EXPECT_EQ(MUST(first->load()).get_string("notes"sv).value(), "private note"_string);
     EXPECT_EQ(MUST(second->load()).get_string("notes"sv).value(), ""_string);
+    EXPECT_EQ(MUST(first->load_state()).revision, 1u);
+    EXPECT_EQ(MUST(second->load_state()).revision, 0u);
 }

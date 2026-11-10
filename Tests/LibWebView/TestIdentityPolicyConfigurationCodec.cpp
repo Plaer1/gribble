@@ -17,6 +17,21 @@ static IdentityPolicyConfiguration sample_policy_configuration()
     configuration.default_profile_id = configuration.profiles[0].id;
     configuration.revision = 87;
     configuration.google_site_rules_override_context = true;
+    configuration.selector_mode = IdentitySelectorMode::Custom;
+    configuration.blacklist_hosts.append("blocked.example.test"_string);
+    configuration.whitelist_hosts.append("allowed.example.test"_string);
+    configuration.custom_pools.append({
+        .id = "desktop-group"_string,
+        .host_patterns = { "one.example.test"_string, "two.example.test"_string },
+        .profile_ids = { configuration.profiles[1].id, configuration.profiles[2].id },
+    });
+    configuration.custom_pools.append({
+        .id = "wildcard"_string,
+        .host_patterns = { "*"_string },
+        .profile_ids = { configuration.profiles[3].id },
+    });
+    configuration.custom_fallback_profile_ids.append(configuration.profiles[0].id);
+    configuration.protected_url_keywords.append("account.example.test/login"_string);
     configuration.window_overrides.append({ .context_id = 11, .action = IdentityPolicyAction::Profile, .profile_id = configuration.profiles[1].id });
     configuration.tab_overrides.append({ .context_id = 22, .action = IdentityPolicyAction::Native, .profile_id = {} });
     configuration.site_rules.append({
@@ -53,6 +68,14 @@ TEST_CASE(identity_policy_configuration_codec_round_trips_all_policy_fields)
     EXPECT_EQ(decoded.profiles.size(), configuration.profiles.size());
     EXPECT_EQ(decoded.default_profile_id, configuration.default_profile_id);
     EXPECT(decoded.google_site_rules_override_context);
+    EXPECT_EQ(decoded.selector_mode, IdentitySelectorMode::Custom);
+    EXPECT_EQ(decoded.blacklist_hosts, configuration.blacklist_hosts);
+    EXPECT_EQ(decoded.whitelist_hosts, configuration.whitelist_hosts);
+    EXPECT_EQ(decoded.custom_pools.size(), 2u);
+    EXPECT_EQ(decoded.custom_pools[0].host_patterns, configuration.custom_pools[0].host_patterns);
+    EXPECT_EQ(decoded.custom_pools[0].profile_ids, configuration.custom_pools[0].profile_ids);
+    EXPECT_EQ(decoded.custom_fallback_profile_ids, configuration.custom_fallback_profile_ids);
+    EXPECT_EQ(decoded.protected_url_keywords, configuration.protected_url_keywords);
     EXPECT_EQ(decoded.window_overrides.size(), 1u);
     EXPECT_EQ(decoded.window_overrides[0].context_id, 11);
     EXPECT_EQ(decoded.window_overrides[0].action, IdentityPolicyAction::Profile);
@@ -102,4 +125,14 @@ TEST_CASE(identity_policy_configuration_codec_rejects_invalid_documents_atomical
     oversized.append_repeated(' ', IdentityPolicyConfigurationCodec::maximum_document_bytes + 1);
     auto too_large = MUST(oversized.to_string());
     EXPECT(IdentityPolicyConfigurationCodec::decode(too_large.bytes_as_string_view()).is_error());
+}
+
+TEST_CASE(identity_policy_configuration_codec_keeps_legacy_structured_defaults)
+{
+    auto legacy = MUST(IdentityPolicyConfigurationCodec::decode(R"json({"version":1,"revision":1,"profiles":[],"googleSiteRulesOverrideContext":false,"windowOverrides":[],"tabOverrides":[],"siteRules":[]})json"sv));
+    EXPECT_EQ(legacy.selector_mode, IdentitySelectorMode::Structured);
+    EXPECT(legacy.protected_url_keywords == default_protected_url_keywords());
+
+    auto explicit_empty = MUST(IdentityPolicyConfigurationCodec::decode(R"json({"version":1,"revision":1,"profiles":[],"googleSiteRulesOverrideContext":false,"windowOverrides":[],"tabOverrides":[],"siteRules":[],"protectedUrlKeywords":[]})json"sv));
+    EXPECT(explicit_empty.protected_url_keywords.is_empty());
 }

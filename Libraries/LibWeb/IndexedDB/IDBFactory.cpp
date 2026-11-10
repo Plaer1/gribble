@@ -13,6 +13,7 @@
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/IndexedDB/IDBDatabase.h>
@@ -67,6 +68,8 @@ WebIDL::ExceptionOr<GC::Ref<IDBOpenDBRequest>> IDBFactory::open(Utf16String cons
     // 1. If version is 0 (zero), throw a TypeError.
     if (version.has_value() && version.value() == 0)
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "The version provided must not be 0"_utf16 };
+
+    HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(relevant_settings_object(), HTML::WindowEnvironmentSettingsObject::SensitiveActivity::IndexedDB);
 
     // 2. Let environment be this's relevant settings object.
     auto& environment = relevant_settings_object();
@@ -153,6 +156,8 @@ WebIDL::ExceptionOr<i8> IDBFactory::cmp(JS::Value first, JS::Value second)
 WebIDL::ExceptionOr<GC::Ref<IDBOpenDBRequest>> IDBFactory::delete_database(Utf16String const& name)
 {
     auto& realm = HTML::relevant_realm(relevant_global_object());
+
+    HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(relevant_settings_object(), HTML::WindowEnvironmentSettingsObject::SensitiveActivity::IndexedDB);
 
     // 1. Let environment be this's relevant settings object.
     auto& environment = relevant_settings_object();

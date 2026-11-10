@@ -5,8 +5,12 @@
  */
 
 #include <AK/HashMap.h>
+#include <AK/Format.h>
+#include <AK/Time.h>
 #include <LibWebView/BookmarkStackImport.h>
 #include <LibWebView/TabModelSnapshot.h>
+
+#include <stdlib.h>
 
 namespace WebView {
 
@@ -147,10 +151,106 @@ static ErrorOr<Vector<StackId>> allocate_stack_ids(TabModel const& model, Bookma
     return ids;
 }
 
+static ErrorOr<TabModelSnapshot> append_typed_tree_to_snapshot(TabModelSnapshot snapshot, Vector<Variant<TabModelStack, TabModelRecord>> tree)
+{
+    if (tree.is_empty() || !tree[0].has<TabModelStack>() || tree[0].get<TabModelStack>().parent_stack.has_value())
+        return Error::from_string_literal("Invalid appended tab model tree");
+
+    HashMap<i64, size_t> stack_indexes;
+    for (size_t index = 0; index < snapshot.stacks.size(); ++index)
+        stack_indexes.set(snapshot.stacks[index].stack.id.value, index);
+
+    for (auto& item : tree) {
+        if (item.has<TabModelStack>()) {
+            auto stack = move(item.get<TabModelStack>());
+            if (stack.id.value <= 0 || stack.window_id != snapshot.window_id || stack_indexes.contains(stack.id.value))
+                return Error::from_string_literal("Invalid appended stack record");
+            if (stack.parent_stack.has_value()) {
+                auto parent = stack_indexes.find(stack.parent_stack->value);
+                if (parent == stack_indexes.end())
+                    return Error::from_string_literal("Appended stack parent is missing");
+                snapshot.stacks[parent->value].children.append(ModelItemId::stack(stack.id));
+            } else {
+                snapshot.root_children.append(ModelItemId::stack(stack.id));
+            }
+            auto index = snapshot.stacks.size();
+            snapshot.stacks.append({ .stack = move(stack), .children = {} });
+            stack_indexes.set(snapshot.stacks.last().stack.id.value, index);
+            continue;
+        }
+
+        auto record = move(item.get<TabModelRecord>());
+        if (record.id <= 0 || record.window_id != snapshot.window_id || !record.parent_stack.has_value())
+            return Error::from_string_literal("Invalid appended tab record");
+        auto parent = stack_indexes.find(record.parent_stack->value);
+        if (parent == stack_indexes.end())
+            return Error::from_string_literal("Appended tab parent is missing");
+        snapshot.stacks[parent->value].children.append(ModelItemId::tab(record.id));
+        snapshot.tabs.append({ .record = move(record) });
+    }
+
+    // TabModelSnapshot::capture emits direct root tabs first, then visits root stacks in reverse order;
+    // within each stack it appends direct tabs and visits child stacks in reverse order. Reproduce that
+    // stable representation using indexes so the typed path does not depend on temporary model restore.
+    HashMap<i64, size_t> tab_indexes;
+    for (size_t index = 0; index < snapshot.tabs.size(); ++index)
+        tab_indexes.set(snapshot.tabs[index].record.id, index);
+
+    Vector<size_t> tab_order;
+    Vector<size_t> stack_order;
+    Vector<StackId> pending_stacks;
+    for (auto child : snapshot.root_children) {
+        if (child.kind == ModelItemId::Kind::Tab) {
+            auto tab = tab_indexes.find(child.value);
+            if (tab == tab_indexes.end())
+                return Error::from_string_literal("Snapshot root tab is missing");
+            tab_order.append(tab->value);
+        } else if (child.kind == ModelItemId::Kind::Stack) {
+            pending_stacks.append({ child.value });
+        } else {
+            return Error::from_string_literal("Invalid snapshot root item");
+        }
+    }
+    while (!pending_stacks.is_empty()) {
+        auto stack_id = pending_stacks.take_last();
+        auto stack_index = stack_indexes.find(stack_id.value);
+        if (stack_index == stack_indexes.end())
+            return Error::from_string_literal("Snapshot stack is missing");
+        stack_order.append(stack_index->value);
+        for (auto child : snapshot.stacks[stack_index->value].children) {
+            if (child.kind == ModelItemId::Kind::Tab) {
+                auto tab = tab_indexes.find(child.value);
+                if (tab == tab_indexes.end())
+                    return Error::from_string_literal("Snapshot stack tab is missing");
+                tab_order.append(tab->value);
+            } else if (child.kind == ModelItemId::Kind::Stack) {
+                pending_stacks.append({ child.value });
+            } else {
+                return Error::from_string_literal("Invalid snapshot stack item");
+            }
+        }
+    }
+    if (tab_order.size() != snapshot.tabs.size() || stack_order.size() != snapshot.stacks.size())
+        return Error::from_string_literal("Snapshot tree does not cover all records");
+
+    auto unordered_tabs = move(snapshot.tabs);
+    snapshot.tabs.ensure_capacity(unordered_tabs.size());
+    for (auto index : tab_order)
+        snapshot.tabs.append(move(unordered_tabs[index]));
+    auto unordered_stacks = move(snapshot.stacks);
+    snapshot.stacks.ensure_capacity(unordered_stacks.size());
+    for (auto index : stack_order)
+        snapshot.stacks.append(move(unordered_stacks[index]));
+    return snapshot;
+}
+
 ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel& model, SessionStore& store, SessionWindowId window_id, BookmarkItem::Folder const& folder, BookmarkStackPlan::OpenMode open_mode, Function<bool()> should_cancel)
 {
     if (window_id <= 0)
         return invalid_import();
+    auto* profile_environment = getenv("LADYBIRD_BOOKMARK_SCALE_PROFILE");
+    auto profile_phases = profile_environment && profile_environment[0] == '1' && profile_environment[1] == '\0';
+    auto plan_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     auto initial_revision = model.revision();
     bool cancellation_requested = false;
     bool cancellation_callback_changed_model = false;
@@ -179,17 +279,15 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
     if (plan_result.is_error())
         return plan_result.release_error();
     auto plan = plan_result.release_value();
+    auto plan_build_us = profile_phases ? (MonotonicTime::now() - plan_started_at).to_microseconds() : 0;
     TRY(check_cancel_and_revision());
     if (plan.nodes.is_empty() || plan.nodes[0].kind != BookmarkStackPlan::Node::Kind::Folder)
         return invalid_import();
 
-    auto initial_snapshot = TRY(TabModelSnapshot::capture(model, window_id));
-    auto persisted_snapshot = TRY(store.load_tab_model_snapshot(window_id));
-    if (persisted_snapshot.has_value()) {
-        auto decoded = TRY(TabModelSnapshot::decode(persisted_snapshot->bytes_as_string_view()));
-        if (!topology_matches(decoded, initial_snapshot))
-            return Error::from_string_literal("Current tab topology differs from the saved session topology; synchronize it before importing bookmarks");
-    }
+    auto preparation_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
+    // Defer whole-snapshot validation until SessionStore calls encode() on the proposed
+    // snapshot inside its transaction, before it writes rows or publishes the snapshot.
+    auto initial_snapshot = TRY(TabModelSnapshot::capture_for_import(model, window_id));
     auto stack_ids = TRY(allocate_stack_ids(model, plan));
     Vector<URL::URL> urls;
     size_t activation_leaf_ordinal = 0;
@@ -202,9 +300,16 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
         ++activation_leaf_ordinal;
         urls.append(plan.nodes[i].url);
     }
+    auto snapshot_and_ids_urls_us = profile_phases ? (MonotonicTime::now() - preparation_started_at).to_microseconds() : 0;
 
-    auto ids = TRY(store.append_tabs_with_model_snapshot(window_id, move(urls), [&](ReadonlySpan<SessionTabId> new_tab_ids) -> ErrorOr<String> {
+    auto typed_append_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
+    i64 typed_callback_us = 0;
+    i64 callback_tree_snapshot_us = 0;
+    auto ids = TRY(store.append_tabs_with_typed_model_snapshot(window_id, move(urls), [&](ReadonlySpan<SessionTabId> new_tab_ids, Optional<TabModelSnapshot const&> previous_snapshot) -> ErrorOr<TabModelSnapshot> {
+        auto callback_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
         TRY(check_cancel_and_revision());
+        if (previous_snapshot.has_value() && !topology_matches(previous_snapshot.value(), initial_snapshot))
+            return Error::from_string_literal("Current tab topology differs from the saved session topology; synchronize it before importing bookmarks");
         for (auto tab_id : new_tab_ids) {
             if (model.tab(tab_id))
                 return allocated_id_collision();
@@ -214,21 +319,11 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
                 return allocated_id_collision();
         }
 
-        auto candidate = TRY(initial_snapshot.restore());
+        auto callback_assembly_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
         auto candidate_tree = TRY(make_import_tree(plan, window_id, stack_ids, new_tab_ids));
-        TRY(candidate.insert_tree(move(candidate_tree)));
-        auto proposed_snapshot = TRY(TabModelSnapshot::capture(candidate, window_id));
-
-        // Snapshot restore deliberately demotes runtime hosts to Dormant. Preserve their current model metadata in
-        // this persistence proposal; the temporary candidate is only for validating the atomic insertion.
-        HashMap<SessionTabId, TabModelRecord const*> existing_records;
-        for (auto const& row : initial_snapshot.tabs)
-            existing_records.set(row.record.id, &row.record);
-        for (auto& row : proposed_snapshot.tabs) {
-            auto existing = existing_records.find(row.record.id);
-            if (existing != existing_records.end())
-                row.record = *existing->value;
-        }
+        auto proposed_snapshot = TRY(append_typed_tree_to_snapshot(move(initial_snapshot), move(candidate_tree)));
+        if (profile_phases)
+            callback_tree_snapshot_us = (MonotonicTime::now() - callback_assembly_started_at).to_microseconds();
         TRY(check_cancel_and_revision());
         for (auto tab_id : new_tab_ids) {
             if (model.tab(tab_id))
@@ -238,14 +333,19 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
             if (stack_id.value > 0 && model.stack(stack_id))
                 return allocated_id_collision();
         }
-        return proposed_snapshot.encode();
+        if (profile_phases)
+            typed_callback_us = (MonotonicTime::now() - callback_started_at).to_microseconds();
+        return proposed_snapshot;
     }));
+    auto typed_append_us = profile_phases ? (MonotonicTime::now() - typed_append_started_at).to_microseconds() : 0;
 
     // The callback's reentrancy guard only protects SessionStore. Cancellation callbacks are checked for model
     // mutations before the database commit; no event loop is yielded between commit and publication.
     VERIFY(model.revision() == initial_revision);
+    auto publication_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     auto published_tree = MUST(make_import_tree(plan, window_id, stack_ids, ids));
     MUST(model.insert_tree(move(published_tree)));
+    auto publication_us = profile_phases ? (MonotonicTime::now() - publication_started_at).to_microseconds() : 0;
 
     Result result {
         .root_stack_id = stack_ids[0],
@@ -255,6 +355,10 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
     };
     if (requested_activation_leaf_ordinal.has_value())
         result.activation_candidate = result.created_tab_ids[*requested_activation_leaf_ordinal];
+    if (profile_phases) {
+        outln(stderr, "bookmark import phases (microseconds): plan={} snapshot+ids+urls={} typed_append={} typed_callback={} callback_tree+snapshot={} postcommit_publication={}",
+            plan_build_us, snapshot_and_ids_urls_us, typed_append_us, typed_callback_us, callback_tree_snapshot_us, publication_us);
+    }
     return result;
 }
 

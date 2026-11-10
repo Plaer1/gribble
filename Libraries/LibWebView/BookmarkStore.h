@@ -7,6 +7,8 @@
 #pragma once
 
 #include <AK/HashTable.h>
+#include <AK/Function.h>
+#include <AK/Error.h>
 #include <AK/JsonValue.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
@@ -62,6 +64,10 @@ class WEBVIEW_API BookmarkStore : public Weakable<BookmarkStore> {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
+    // Bound the conservative JSON size estimate for a bulk stack export. JSON
+    // escaping can expand a UTF-8 byte to six ASCII bytes.
+    static constexpr size_t maximum_bulk_folder_serialized_bytes = 32 * 1024 * 1024;
+
     static BookmarkStore create(ByteString bookmarks_path);
 
     Vector<BookmarkItem> const& root_items() const { return m_items; }
@@ -75,6 +81,7 @@ public:
 
     void add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id = {});
     String add_folder(Optional<String> title, Optional<String const&> target_folder_id = {});
+    ErrorOr<String> add_folder_with_bookmarks(Optional<String> title, Vector<BookmarkItem::Bookmark> bookmarks, Optional<String const&> target_folder_id = {});
 
     void edit_bookmark(StringView id, URL::URL url, Optional<String> title);
     void edit_folder(StringView id, Optional<String> title);
@@ -91,7 +98,11 @@ public:
     void remove_observer(Badge<BookmarkStoreObserver>, BookmarkStoreObserver&);
 
 private:
+    friend class BookmarkStoreTestAccess;
+
     explicit BookmarkStore(ByteString bookmarks_path);
+
+    ErrorOr<String> add_folder_with_bookmarks_impl(Optional<String> title, Vector<BookmarkItem::Bookmark> bookmarks, Optional<String const&> target_folder_id, Function<ErrorOr<void>()> before_replace);
 
     Optional<BookmarkItem&> find_mutable_item_by_id(StringView id);
     Optional<Vector<BookmarkItem>&> find_containing_item_list(StringView id);

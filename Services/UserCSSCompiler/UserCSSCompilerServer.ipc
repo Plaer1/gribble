@@ -1,0 +1,4 @@
+endpoint UserCSSCompilerServer
+{
+    compile(u64 request_id, [MaxBytes=2097152] String source, [MaxBytes=131072] String modify_vars_json) =|
+}

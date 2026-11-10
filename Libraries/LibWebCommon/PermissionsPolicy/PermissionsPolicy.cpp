@@ -38,6 +38,8 @@ StringView policy_controlled_feature_token(PolicyControlledFeature feature)
         return "picture-in-picture"sv;
     case PolicyControlledFeature::WindowManagement:
         return "window-management"sv;
+    case PolicyControlledFeature::ChUaHighEntropyValues:
+        return "ch-ua-high-entropy-values"sv;
     }
     VERIFY_NOT_REACHED();
 }
@@ -78,6 +80,8 @@ DefaultAllowlist default_allowlist(PolicyControlledFeature feature)
     case PolicyControlledFeature::Gamepad:
     // https://w3c.github.io/picture-in-picture/#permissions-policy
     case PolicyControlledFeature::PictureInPicture:
+    // https://wicg.github.io/ua-client-hints/#permissions-policy-integration
+    case PolicyControlledFeature::ChUaHighEntropyValues:
         return DefaultAllowlist::Star;
     }
     VERIFY_NOT_REACHED();

@@ -7,10 +7,38 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
+#include <AK/Atomic.h>
+#include <AK/Checked.h>
+#include <AK/Format.h>
+#include <AK/StringBuilder.h>
+#include <AK/Time.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/TabModelSnapshot.h>
 
+#include <stdlib.h>
+
 namespace WebView {
+
+static bool snapshot_phase_profile_enabled()
+{
+    auto* environment = getenv("LADYBIRD_BOOKMARK_SCALE_PROFILE");
+    return environment && environment[0] == '1' && environment[1] == '\0';
+}
+
+static i64 elapsed_microseconds(MonotonicTime start, bool enabled)
+{
+    return enabled ? (MonotonicTime::now() - start).to_microseconds() : 0;
+}
+
+static bool should_emit_snapshot_phase_profile(size_t record_count)
+{
+    constexpr size_t minimum_record_count = 256;
+    constexpr u32 maximum_profile_lines = 16;
+    static Atomic<u32> emitted_lines { 0 };
+    if (record_count < minimum_record_count)
+        return false;
+    return emitted_lines.fetch_add(1) < maximum_profile_lines;
+}
 
 static Error invalid_snapshot()
 {
@@ -113,13 +141,330 @@ static bool is_valid_lifecycle(TabLifecycle lifecycle)
     return false;
 }
 
-static ErrorOr<void> append_item(JsonArray& array, ModelItemId item)
+static ErrorOr<void> append_json_string(StringBuilder& builder, StringView value)
 {
-    JsonObject object;
-    object.set("type"sv, item.kind == ModelItemId::Kind::Tab ? "tab"sv : "stack"sv);
-    object.set("id"sv, TRY(decimal_string(item.value)));
-    TRY(array.append(move(object)));
+    TRY(builder.try_append('"'));
+    bool needs_escaping = false;
+    for (auto byte : value.bytes()) {
+        if (byte < 0x20 || byte == '"' || byte == '\\') {
+            needs_escaping = true;
+            break;
+        }
+    }
+    if (needs_escaping)
+        TRY(builder.try_append_escaped_for_json(value));
+    else
+        TRY(builder.try_append(value));
+    TRY(builder.try_append('"'));
     return {};
+}
+
+static ErrorOr<void> append_json_field_prefix(StringBuilder& builder, StringView key, bool& is_first)
+{
+    if (!is_first)
+        TRY(builder.try_append(','));
+    is_first = false;
+    // Every caller passes a fixed ASCII schema key (never model/user data), so these bytes need
+    // no JSON escaping. Keep arbitrary values on append_json_string().
+    TRY(builder.try_append('"'));
+    TRY(builder.try_append(key));
+    TRY(builder.try_append('"'));
+    return builder.try_append(':');
+}
+
+static ErrorOr<void> append_json_unsigned_digits(StringBuilder& builder, u64 value)
+{
+    char digits[20];
+    size_t length = 0;
+    do {
+        digits[length++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value != 0);
+    for (size_t index = 0; index < length / 2; ++index)
+        swap(digits[index], digits[length - index - 1]);
+    return builder.try_append(StringView { digits, length });
+}
+
+static ErrorOr<void> append_json_signed_digits(StringBuilder& builder, i64 value)
+{
+    if (value >= 0)
+        return append_json_unsigned_digits(builder, static_cast<u64>(value));
+    TRY(builder.try_append('-'));
+    // Avoid negating INT64_MIN directly.
+    auto magnitude = static_cast<u64>(-(value + 1)) + 1;
+    return append_json_unsigned_digits(builder, magnitude);
+}
+
+static ErrorOr<void> append_json_string_field(StringBuilder& builder, StringView key, StringView value, bool& is_first)
+{
+    TRY(append_json_field_prefix(builder, key, is_first));
+    return append_json_string(builder, value);
+}
+
+static ErrorOr<void> append_json_signed_decimal_field(StringBuilder& builder, StringView key, i64 value, bool& is_first)
+{
+    TRY(append_json_field_prefix(builder, key, is_first));
+    TRY(builder.try_append('"'));
+    TRY(append_json_signed_digits(builder, value));
+    return builder.try_append('"');
+}
+
+static ErrorOr<void> append_json_unsigned_decimal_field(StringBuilder& builder, StringView key, u64 value, bool& is_first)
+{
+    TRY(append_json_field_prefix(builder, key, is_first));
+    TRY(builder.try_append('"'));
+    TRY(append_json_unsigned_digits(builder, value));
+    return builder.try_append('"');
+}
+
+static ErrorOr<void> append_json_unsigned_number_field(StringBuilder& builder, StringView key, u64 value, bool& is_first)
+{
+    TRY(append_json_field_prefix(builder, key, is_first));
+    return append_json_unsigned_digits(builder, value);
+}
+
+static ErrorOr<void> append_json_boolean_field(StringBuilder& builder, StringView key, bool value, bool& is_first)
+{
+    TRY(append_json_field_prefix(builder, key, is_first));
+    return builder.try_append(value ? "true"sv : "false"sv);
+}
+
+static ErrorOr<void> append_item_json(StringBuilder& builder, ModelItemId item)
+{
+    TRY(builder.try_append('{'));
+    bool is_first = true;
+    TRY(append_json_string_field(builder, "type"sv, item.kind == ModelItemId::Kind::Tab ? "tab"sv : "stack"sv, is_first));
+    TRY(append_json_signed_decimal_field(builder, "id"sv, item.value, is_first));
+    return builder.try_append('}');
+}
+
+static ErrorOr<void> append_items_array_json(StringBuilder& builder, ReadonlySpan<ModelItemId> items)
+{
+    TRY(builder.try_append('['));
+    bool is_first = true;
+    for (auto item : items) {
+        if (!is_first)
+            TRY(builder.try_append(','));
+        is_first = false;
+        TRY(append_item_json(builder, item));
+    }
+    return builder.try_append(']');
+}
+
+// Keep this byte counter in step with JsonObjectSerializer/StringBuilder's compact JSON output.
+// String escaping is counted byte-for-byte: multibyte UTF-8 passes through unchanged, the five
+// short escapes take two bytes, and other C0 controls take six bytes as "\\u00xx".
+class SnapshotJsonSizeCounter {
+public:
+    ErrorOr<void> raw(StringView text)
+    {
+        return add(text.length());
+    }
+
+    ErrorOr<void> quoted(StringView text)
+    {
+        TRY(add(2)); // surrounding quotes
+        for (char ch : text) {
+            switch (ch) {
+            case '\b':
+            case '\n':
+            case '\t':
+            case '"':
+            case '\\':
+                TRY(add(2));
+                break;
+            default:
+                TRY(add(static_cast<unsigned char>(ch) < 0x20 ? 6 : 1));
+                break;
+            }
+        }
+        return {};
+    }
+
+    ErrorOr<void> quoted_signed(i64 value)
+    {
+        return add(2 + signed_decimal_digits(value));
+    }
+
+    ErrorOr<void> quoted_unsigned(u64 value)
+    {
+        return add(2 + unsigned_decimal_digits(value));
+    }
+
+    ErrorOr<void> number_unsigned(u64 value)
+    {
+        return add(unsigned_decimal_digits(value));
+    }
+
+    ErrorOr<void> boolean(bool value)
+    {
+        return raw(value ? "true"sv : "false"sv);
+    }
+
+    ErrorOr<void> field_prefix(StringView key, bool& is_first)
+    {
+        if (!is_first)
+            TRY(raw(","sv));
+        is_first = false;
+        TRY(quoted(key));
+        return raw(":"sv);
+    }
+
+    ErrorOr<void> field_string(StringView key, StringView value, bool& is_first)
+    {
+        TRY(field_prefix(key, is_first));
+        return quoted(value);
+    }
+
+    ErrorOr<void> field_signed_decimal(StringView key, i64 value, bool& is_first)
+    {
+        TRY(field_prefix(key, is_first));
+        return quoted_signed(value);
+    }
+
+    ErrorOr<void> field_unsigned_decimal(StringView key, u64 value, bool& is_first)
+    {
+        TRY(field_prefix(key, is_first));
+        return quoted_unsigned(value);
+    }
+
+    ErrorOr<void> field_unsigned_number(StringView key, u64 value, bool& is_first)
+    {
+        TRY(field_prefix(key, is_first));
+        return number_unsigned(value);
+    }
+
+    ErrorOr<void> field_boolean(StringView key, bool value, bool& is_first)
+    {
+        TRY(field_prefix(key, is_first));
+        return boolean(value);
+    }
+
+    size_t size() const { return m_size; }
+
+private:
+    ErrorOr<void> add(size_t amount)
+    {
+        if (amount > TabModelSnapshot::maximum_serialized_bytes - m_size)
+            return invalid_snapshot();
+        Checked<size_t> checked { m_size };
+        checked += amount;
+        if (checked.has_overflow())
+            return invalid_snapshot();
+        m_size = checked.value();
+        return {};
+    }
+
+    static size_t unsigned_decimal_digits(u64 value)
+    {
+        size_t digits = 1;
+        while (value >= 10) {
+            value /= 10;
+            ++digits;
+        }
+        return digits;
+    }
+
+    static size_t signed_decimal_digits(i64 value)
+    {
+        if (value >= 0)
+            return unsigned_decimal_digits(static_cast<u64>(value));
+        // Avoid negating INT64_MIN directly.
+        auto magnitude_minus_one = static_cast<u64>(-(value + 1));
+        return 1 + unsigned_decimal_digits(magnitude_minus_one + 1);
+    }
+
+    size_t m_size { 0 };
+};
+
+static ErrorOr<void> count_item_json(SnapshotJsonSizeCounter& counter, ModelItemId item)
+{
+    TRY(counter.raw("{"sv));
+    bool is_first = true;
+    TRY(counter.field_string("type"sv, item.kind == ModelItemId::Kind::Tab ? "tab"sv : "stack"sv, is_first));
+    TRY(counter.field_signed_decimal("id"sv, item.value, is_first));
+    return counter.raw("}"sv);
+}
+
+static ErrorOr<void> count_items_array_json(SnapshotJsonSizeCounter& counter, ReadonlySpan<ModelItemId> items)
+{
+    TRY(counter.raw("["sv));
+    bool is_first = true;
+    for (auto item : items) {
+        if (!is_first)
+            TRY(counter.raw(","sv));
+        is_first = false;
+        TRY(count_item_json(counter, item));
+    }
+    return counter.raw("]"sv);
+}
+
+static ErrorOr<size_t> encoded_json_size(TabModelSnapshot const& snapshot)
+{
+    SnapshotJsonSizeCounter counter;
+    TRY(counter.raw("{"sv));
+    bool is_first = true;
+    TRY(counter.field_unsigned_number("version"sv, snapshot.version, is_first));
+    TRY(counter.field_signed_decimal("window"sv, snapshot.window_id, is_first));
+    if (snapshot.selected_tab.has_value())
+        TRY(counter.field_signed_decimal("selected"sv, snapshot.selected_tab.value(), is_first));
+    if (snapshot.active_tab.has_value())
+        TRY(counter.field_signed_decimal("active"sv, snapshot.active_tab.value(), is_first));
+
+    TRY(counter.field_prefix("children"sv, is_first));
+    TRY(count_items_array_json(counter, snapshot.root_children));
+
+    TRY(counter.field_prefix("tabs"sv, is_first));
+    TRY(counter.raw("["sv));
+    bool first_tab = true;
+    for (auto const& row : snapshot.tabs) {
+        if (!first_tab)
+            TRY(counter.raw(","sv));
+        first_tab = false;
+        auto const& record = row.record;
+        TRY(counter.raw("{"sv));
+        bool first_field = true;
+        TRY(counter.field_signed_decimal("id"sv, record.id, first_field));
+        TRY(counter.field_signed_decimal("window"sv, record.window_id, first_field));
+        if (record.parent_stack.has_value())
+            TRY(counter.field_signed_decimal("parent"sv, record.parent_stack->value, first_field));
+        TRY(counter.field_string("title"sv, record.title.bytes_as_string_view(), first_field));
+        TRY(counter.field_string("url"sv, record.url.serialize().bytes_as_string_view(), first_field));
+        TRY(counter.field_boolean("pinned"sv, record.pinned, first_field));
+        TRY(counter.field_boolean("keepAwake"sv, record.keep_awake, first_field));
+        TRY(counter.field_string("lifecycle"sv, lifecycle_name(record.lifecycle), first_field));
+        TRY(counter.field_unsigned_decimal("generation"sv, record.generation, first_field));
+        TRY(counter.field_signed_decimal("lastActive"sv, record.last_active.milliseconds_since_epoch(), first_field));
+        TRY(counter.raw("}"sv));
+    }
+    TRY(counter.raw("]"sv));
+
+    TRY(counter.field_prefix("stacks"sv, is_first));
+    TRY(counter.raw("["sv));
+    bool first_stack = true;
+    for (auto const& row : snapshot.stacks) {
+        if (!first_stack)
+            TRY(counter.raw(","sv));
+        first_stack = false;
+        auto const& stack = row.stack;
+        TRY(counter.raw("{"sv));
+        bool first_field = true;
+        TRY(counter.field_signed_decimal("id"sv, stack.id.value, first_field));
+        TRY(counter.field_signed_decimal("window"sv, stack.window_id, first_field));
+        if (stack.parent_stack.has_value())
+            TRY(counter.field_signed_decimal("parent"sv, stack.parent_stack->value, first_field));
+        TRY(counter.field_string("name"sv, stack.name.bytes_as_string_view(), first_field));
+        TRY(counter.field_string("color"sv, stack.color.bytes_as_string_view(), first_field));
+        TRY(counter.field_boolean("collapsed"sv, stack.collapsed, first_field));
+        TRY(counter.field_boolean("keepAwake"sv, stack.keep_awake, first_field));
+        if (stack.last_active_tab.has_value())
+            TRY(counter.field_signed_decimal("lastActiveTab"sv, stack.last_active_tab.value(), first_field));
+        TRY(counter.field_prefix("children"sv, first_field));
+        TRY(count_items_array_json(counter, row.children));
+        TRY(counter.raw("}"sv));
+    }
+    TRY(counter.raw("]}"sv));
+    return counter.size();
 }
 
 static ErrorOr<Vector<ModelItemId>> decode_items(JsonObject const& object, StringView key)
@@ -193,8 +538,6 @@ static ErrorOr<void> validate_snapshot(TabModelSnapshot const& snapshot)
     HashMap<i64, bool> placed_stacks;
     size_t placement_count = 0;
     auto validate_child_list = [&](Vector<ModelItemId> const& children, Optional<StackId> parent) -> ErrorOr<void> {
-        HashMap<i64, bool> local_tabs;
-        HashMap<i64, bool> local_stacks;
         for (auto child : children) {
             if (child.kind != ModelItemId::Kind::Tab && child.kind != ModelItemId::Kind::Stack)
                 return invalid_snapshot();
@@ -203,22 +546,20 @@ static ErrorOr<void> validate_snapshot(TabModelSnapshot const& snapshot)
                 return invalid_snapshot();
             if (child.kind == ModelItemId::Kind::Tab) {
                 auto it = tab_indexes.find(child.value);
-                if (it == tab_indexes.end() || placed_tabs.contains(child.value) || local_tabs.contains(child.value))
+                if (it == tab_indexes.end() || placed_tabs.contains(child.value))
                     return invalid_snapshot();
                 auto const& tab_record = snapshot.tabs[it->value];
                 if (tab_record.record.parent_stack != parent)
                     return invalid_snapshot();
                 placed_tabs.set(child.value, true);
-                local_tabs.set(child.value, true);
             } else {
-                if (!stack_indexes.contains(child.value) || placed_stacks.contains(child.value) || local_stacks.contains(child.value))
+                if (!stack_indexes.contains(child.value) || placed_stacks.contains(child.value))
                     return invalid_snapshot();
                 auto stack_index = stack_indexes.find(child.value);
                 auto const& stack_record = snapshot.stacks[stack_index->value];
                 if (stack_record.stack.parent_stack != parent)
                     return invalid_snapshot();
                 placed_stacks.set(child.value, true);
-                local_stacks.set(child.value, true);
             }
         }
         return {};
@@ -272,6 +613,13 @@ static ErrorOr<void> validate_snapshot(TabModelSnapshot const& snapshot)
 
 ErrorOr<TabModelSnapshot> TabModelSnapshot::capture(TabModel const& model, SessionWindowId window)
 {
+    auto snapshot = TRY(capture_for_import(model, window));
+    TRY(validate_snapshot(snapshot));
+    return snapshot;
+}
+
+ErrorOr<TabModelSnapshot> TabModelSnapshot::capture_for_import(TabModel const& model, SessionWindowId window)
+{
     if (window <= 0)
         return invalid_snapshot();
     TabModelSnapshot snapshot;
@@ -296,7 +644,7 @@ ErrorOr<TabModelSnapshot> TabModelSnapshot::capture(TabModel const& model, Sessi
             pending.append({ { item.value }, 1 });
         else {
             auto* record = model.tab(item.value);
-            if (!record)
+            if (!record || record->window_id != window)
                 return invalid_snapshot();
             snapshot.tabs.append({ *record });
         }
@@ -306,7 +654,7 @@ ErrorOr<TabModelSnapshot> TabModelSnapshot::capture(TabModel const& model, Sessi
         if (current.depth > maximum_depth || snapshot.tabs.size() + snapshot.stacks.size() >= maximum_nodes)
             return invalid_snapshot();
         auto* stack = model.stack(current.id);
-        if (!stack)
+        if (!stack || stack->window_id != window)
             return invalid_snapshot();
         auto children = model.children(window, current.id);
         snapshot.stacks.append({ *stack, children });
@@ -319,84 +667,109 @@ ErrorOr<TabModelSnapshot> TabModelSnapshot::capture(TabModel const& model, Sessi
                 pending.append({ { child.value }, current.depth + 1 });
             else {
                 auto* record = model.tab(child.value);
-                if (!record)
+                if (!record || record->window_id != window)
                     return invalid_snapshot();
                 snapshot.tabs.append({ *record });
             }
         }
     }
-    TRY(validate_snapshot(snapshot));
     return snapshot;
 }
 
 ErrorOr<String> TabModelSnapshot::encode() const
 {
+    auto profile_phases = snapshot_phase_profile_enabled();
+    auto validation_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     TRY(validate_snapshot(*this));
-    JsonObject root;
-    root.set("version"sv, version);
-    root.set("window"sv, TRY(decimal_string(window_id)));
+    auto validation_us = elapsed_microseconds(validation_started_at, profile_phases);
+    // Count the exact serialized form before allocating the output string. The same schema order
+    // and Json serializer escaping are used below, without building an intermediate Json tree.
+    auto size_count_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
+    auto expected_size = TRY(encoded_json_size(*this));
+    auto size_count_us = elapsed_microseconds(size_count_started_at, profile_phases);
+    auto emission_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
+    StringBuilder builder(expected_size);
+    TRY(builder.try_append('{'));
+    bool first_root_field = true;
+    TRY(append_json_unsigned_number_field(builder, "version"sv, version, first_root_field));
+    TRY(append_json_signed_decimal_field(builder, "window"sv, window_id, first_root_field));
     if (selected_tab.has_value())
-        root.set("selected"sv, TRY(decimal_string(selected_tab.value())));
+        TRY(append_json_signed_decimal_field(builder, "selected"sv, selected_tab.value(), first_root_field));
     if (active_tab.has_value())
-        root.set("active"sv, TRY(decimal_string(active_tab.value())));
+        TRY(append_json_signed_decimal_field(builder, "active"sv, active_tab.value(), first_root_field));
 
-    JsonArray root_children;
-    for (auto item : this->root_children)
-        TRY(append_item(root_children, item));
-    root.set("children"sv, move(root_children));
+    TRY(append_json_field_prefix(builder, "children"sv, first_root_field));
+    TRY(append_items_array_json(builder, root_children));
 
-    JsonArray tabs_array;
-    tabs_array.ensure_capacity(tabs.size());
+    TRY(append_json_field_prefix(builder, "tabs"sv, first_root_field));
+    TRY(builder.try_append('['));
+    bool first_tab = true;
     for (auto const& row : tabs) {
+        if (!first_tab)
+            TRY(builder.try_append(','));
+        first_tab = false;
         auto const& record = row.record;
-        JsonObject object;
-        object.set("id"sv, TRY(decimal_string(record.id)));
-        object.set("window"sv, TRY(decimal_string(record.window_id)));
+        TRY(builder.try_append('{'));
+        bool first_field = true;
+        TRY(append_json_signed_decimal_field(builder, "id"sv, record.id, first_field));
+        TRY(append_json_signed_decimal_field(builder, "window"sv, record.window_id, first_field));
         if (record.parent_stack.has_value())
-            object.set("parent"sv, TRY(decimal_string(record.parent_stack->value)));
-        object.set("title"sv, record.title);
-        object.set("url"sv, record.url.serialize());
-        object.set("pinned"sv, record.pinned);
-        object.set("keepAwake"sv, record.keep_awake);
-        object.set("lifecycle"sv, lifecycle_name(record.lifecycle));
-        object.set("generation"sv, TRY(decimal_string(record.generation)));
-        object.set("lastActive"sv, TRY(decimal_string(record.last_active.milliseconds_since_epoch())));
-        TRY(tabs_array.append(move(object)));
+            TRY(append_json_signed_decimal_field(builder, "parent"sv, record.parent_stack->value, first_field));
+        TRY(append_json_string_field(builder, "title"sv, record.title.bytes_as_string_view(), first_field));
+        TRY(append_json_string_field(builder, "url"sv, record.url.serialize().bytes_as_string_view(), first_field));
+        TRY(append_json_boolean_field(builder, "pinned"sv, record.pinned, first_field));
+        TRY(append_json_boolean_field(builder, "keepAwake"sv, record.keep_awake, first_field));
+        TRY(append_json_string_field(builder, "lifecycle"sv, lifecycle_name(record.lifecycle), first_field));
+        TRY(append_json_unsigned_decimal_field(builder, "generation"sv, record.generation, first_field));
+        TRY(append_json_signed_decimal_field(builder, "lastActive"sv, record.last_active.milliseconds_since_epoch(), first_field));
+        TRY(builder.try_append('}'));
     }
-    root.set("tabs"sv, move(tabs_array));
+    TRY(builder.try_append(']'));
 
-    JsonArray stacks_array;
-    stacks_array.ensure_capacity(stacks.size());
+    TRY(append_json_field_prefix(builder, "stacks"sv, first_root_field));
+    TRY(builder.try_append('['));
+    bool first_stack = true;
     for (auto const& row : stacks) {
+        if (!first_stack)
+            TRY(builder.try_append(','));
+        first_stack = false;
         auto const& item = row.stack;
-        JsonObject object;
-        object.set("id"sv, TRY(decimal_string(item.id.value)));
-        object.set("window"sv, TRY(decimal_string(item.window_id)));
+        TRY(builder.try_append('{'));
+        bool first_field = true;
+        TRY(append_json_signed_decimal_field(builder, "id"sv, item.id.value, first_field));
+        TRY(append_json_signed_decimal_field(builder, "window"sv, item.window_id, first_field));
         if (item.parent_stack.has_value())
-            object.set("parent"sv, TRY(decimal_string(item.parent_stack->value)));
-        object.set("name"sv, item.name);
-        object.set("color"sv, item.color);
-        object.set("collapsed"sv, item.collapsed);
-        object.set("keepAwake"sv, item.keep_awake);
+            TRY(append_json_signed_decimal_field(builder, "parent"sv, item.parent_stack->value, first_field));
+        TRY(append_json_string_field(builder, "name"sv, item.name.bytes_as_string_view(), first_field));
+        TRY(append_json_string_field(builder, "color"sv, item.color.bytes_as_string_view(), first_field));
+        TRY(append_json_boolean_field(builder, "collapsed"sv, item.collapsed, first_field));
+        TRY(append_json_boolean_field(builder, "keepAwake"sv, item.keep_awake, first_field));
         if (item.last_active_tab.has_value())
-            object.set("lastActiveTab"sv, TRY(decimal_string(item.last_active_tab.value())));
-        JsonArray children;
-        for (auto child : row.children)
-            TRY(append_item(children, child));
-        object.set("children"sv, move(children));
-        TRY(stacks_array.append(move(object)));
+            TRY(append_json_signed_decimal_field(builder, "lastActiveTab"sv, item.last_active_tab.value(), first_field));
+        TRY(append_json_field_prefix(builder, "children"sv, first_field));
+        TRY(append_items_array_json(builder, row.children));
+        TRY(builder.try_append('}'));
     }
-    root.set("stacks"sv, move(stacks_array));
-    auto serialized = root.serialized();
-    if (serialized.byte_count() > maximum_serialized_bytes)
+    TRY(builder.try_append("]}"sv));
+    auto serialized = TRY(builder.to_string());
+    auto emission_us = elapsed_microseconds(emission_started_at, profile_phases);
+    auto final_check_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
+    if (serialized.byte_count() != expected_size || serialized.byte_count() > maximum_serialized_bytes)
         return invalid_snapshot();
+    auto final_check_us = elapsed_microseconds(final_check_started_at, profile_phases);
+    if (profile_phases && should_emit_snapshot_phase_profile(tabs.size() + stacks.size())) {
+        outln(stderr, "tab snapshot encode (microseconds): validate={} size_count={} emission={} final_check={} tabs={} stacks={} root_items={} output_bytes={}",
+            validation_us, size_count_us, emission_us, final_check_us, tabs.size(), stacks.size(), root_children.size(), serialized.byte_count());
+    }
     return serialized;
 }
 
 ErrorOr<TabModelSnapshot> TabModelSnapshot::decode(StringView serialized)
 {
+    auto profile_phases = snapshot_phase_profile_enabled();
     if (serialized.is_empty() || serialized.length() > maximum_serialized_bytes)
         return invalid_snapshot();
+    auto depth_scan_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     size_t nesting_depth = 0;
     bool in_string = false;
     bool escaped = false;
@@ -419,7 +792,11 @@ ErrorOr<TabModelSnapshot> TabModelSnapshot::decode(StringView serialized)
             --nesting_depth;
         }
     }
+    auto depth_scan_us = elapsed_microseconds(depth_scan_started_at, profile_phases);
+    auto json_parse_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     auto json = TRY(JsonValue::from_string(serialized));
+    auto json_parse_us = elapsed_microseconds(json_parse_started_at, profile_phases);
+    auto typed_reconstruction_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     if (!json.is_object())
         return invalid_snapshot();
     auto const& root = json.as_object();
@@ -499,7 +876,14 @@ ErrorOr<TabModelSnapshot> TabModelSnapshot::decode(StringView serialized)
             stack.last_active_tab = last_active_tab.value();
         snapshot.stacks.append({ move(stack), children.release_value() });
     }
+    auto typed_reconstruction_us = elapsed_microseconds(typed_reconstruction_started_at, profile_phases);
+    auto final_validation_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     TRY(validate_snapshot(snapshot));
+    auto final_validation_us = elapsed_microseconds(final_validation_started_at, profile_phases);
+    if (profile_phases && should_emit_snapshot_phase_profile(snapshot.tabs.size() + snapshot.stacks.size())) {
+        outln(stderr, "tab snapshot decode (microseconds): depth_scan={} json_parse={} typed_reconstruction={} final_validation={} tabs={} stacks={} root_items={} input_bytes={}",
+            depth_scan_us, json_parse_us, typed_reconstruction_us, final_validation_us, snapshot.tabs.size(), snapshot.stacks.size(), snapshot.root_children.size(), serialized.length());
+    }
     return snapshot;
 }
 

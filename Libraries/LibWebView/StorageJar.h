@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/ByteBuffer.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/String.h>
@@ -61,6 +62,18 @@ struct StorageItem {
     Utf16String value;
 };
 
+// A canonical, bounded snapshot of one traversable's session-storage shed. The digest is a
+// deterministic identity for the payload; it is not an authentication token.
+struct SessionStorageSnapshot {
+    static constexpr u32 version = 2;
+    static constexpr size_t maximum_serialized_bytes = 16 * 1024 * 1024;
+    static constexpr size_t maximum_shelves = 1024;
+    static constexpr size_t maximum_items = 65536;
+
+    ByteBuffer payload;
+    String digest;
+};
+
 class WEBVIEW_API StorageJar {
     AK_MAKE_NONCOPYABLE(StorageJar);
     AK_MAKE_NONMOVABLE(StorageJar);
@@ -94,7 +107,14 @@ public:
 
     void clone_from(StorageJar const&);
 
+    // Export only a transient, session-only jar. Import constructs a new jar privately and
+    // publishes it only after the complete payload has passed validation and quota checks.
+    ErrorOr<SessionStorageSnapshot> snapshot_session_storage() const;
+    static ErrorOr<NonnullOwnPtr<StorageJar>> create_from_session_storage_snapshot(SessionStorageSnapshot const&);
+
 private:
+    friend struct StorageJarTestAccess;
+
     struct Statements {
         Database::StatementID get_item { 0 };
         Database::StatementID set_item { 0 };
@@ -126,7 +146,13 @@ private:
         u64 bottle_usage(StorageEndpointType storage_endpoint, String const& storage_key);
         Requests::CacheSizes estimate_storage_size_accessed_since(UnixDateTime since) const;
 
+        ErrorOr<SessionStorageSnapshot> snapshot_session_storage() const;
+        static ErrorOr<TransientStorage> create_from_session_storage_snapshot(SessionStorageSnapshot const&);
+        bool contains_only_session_storage() const;
+
     private:
+        friend struct StorageJarTestAccess;
+
         struct Entry {
             Utf16String value;
             UnixDateTime last_access_time;

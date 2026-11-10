@@ -20,6 +20,9 @@
 #include <LibCore/Process.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
+#if defined(AK_OS_LINUX)
+#    include <LibWebView/Application.h>
+#endif
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/ProcessManager.h>
@@ -441,11 +444,18 @@ static ErrorOr<void> open_with_system_handler(ByteString const& path)
 #    if defined(AK_OS_MACOS)
     TRY(Core::Process::spawn("/usr/bin/open"sv, arguments));
 #    else
-    TRY(Core::Process::spawn({
+    auto process = TRY(Core::Process::spawn({
         .executable = "xdg-open"sv,
         .search_for_executable_in_path = true,
         .arguments = arguments,
     }));
+#        if defined(AK_OS_LINUX)
+    if (Application::is_initialized()) {
+        auto registration = Application::process_manager().register_auxiliary_child(process.pid(), [](Optional<int>) { });
+        if (registration.is_error())
+            warnln("Could not register xdg-open process for exit observation: {}", registration.error());
+    }
+#        endif
 #    endif
     return {};
 }

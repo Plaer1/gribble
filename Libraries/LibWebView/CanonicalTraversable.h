@@ -16,11 +16,13 @@
 #include <AK/RefCounted.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
+#include <AK/Time.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <AK/WeakPtr.h>
 #include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
+#include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/ApplyHistoryStep.h>
@@ -30,7 +32,14 @@
 #include <LibWebView/SessionHistoryTraversalQueue.h>
 #include <LibWebView/WebContentPage.h>
 
+namespace Core {
+class Timer;
+}
+
 namespace WebView {
+
+class BrowserOwnedNavigation;
+class HibernationCoordinator;
 
 // NB: The HTML Standard spells this algorithm argument "checkForCancelation".
 enum class CheckForCancelation : u8 {
@@ -51,8 +60,17 @@ enum class BypassCache : bool {
 class WEBVIEW_API CanonicalTraversable final : public CanonicalNavigable {
     friend class ApplyHistoryStep;
 
+    struct WakeHistoryRestoreIntent {
+        u64 operation_nonce { 0 };
+        SessionHistorySnapshot snapshot;
+        Web::HTML::SessionHistoryEntryIdentity entry_identity;
+        i32 target_step { 0 };
+        Web::HTML::BrowserOwnedHistoryNavigationContext context;
+        RefPtr<BrowserOwnedNavigation> owner;
+    };
+
 public:
-    CanonicalTraversable(Web::HTML::CrossProcessId id, NonnullRefPtr<CanonicalSessionHistoryEntry> initial_history_entry);
+    CanonicalTraversable(Web::HTML::CrossProcessId id, NonnullRefPtr<CanonicalSessionHistoryEntry> initial_history_entry, Optional<NonnullOwnPtr<StorageJar>> initial_session_storage = {});
     virtual ~CanonicalTraversable() override;
 
     virtual bool is_top_level_traversable() const override { return true; }
@@ -69,6 +87,18 @@ public:
         Stage stage { Stage::ApplyingInWebContent };
     };
 
+    // Observation only, queried on the canonical UI thread. This revision can report that canonical
+    // page/document membership changed after a caller's snapshot; it does not freeze admission, certify quiescence,
+    // or authorize closing/transferring storage.
+    struct HandoffMutationObservation {
+        Web::HTML::CrossProcessId traversable_id;
+        u64 revision { 0 };
+        WeakPtr<CanonicalNavigable> source;
+    };
+
+    HandoffMutationObservation begin_handoff_mutation_observation() const;
+    bool is_handoff_mutation_observation_current(HandoffMutationObservation const&) const;
+
     // Apply-the-history-step coordination. Operations serialize on the traversable's session history traversal
     // queue; the algorithm runs here and dispatches its per-navigable jobs to the processes hosting the documents.
     void enqueue_history_operation(Web::HTML::CrossProcessId operation_id, Web::HistoryOperationParameters, RefPtr<WebContentPage> requesting_page);
@@ -83,9 +113,14 @@ public:
 
     void revoke_history_operation(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id);
     void did_receive_beforeunload_check_result(WebContentPage& source_page, Web::HTML::CrossProcessId check_id, Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown);
+    void did_receive_handoff_beforeunload_check_result(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown);
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
     Optional<Web::HTML::CrossProcessId> check_if_unloading_is_canceled(Vector<Web::HTML::CrossProcessId> navigables_that_need_before_unload, RefPtr<CanonicalSessionHistoryEntry> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, RefPtr<WebContentPage> skipped_endpoint, Web::HTML::UnloadPromptShown, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown)> on_complete);
+    Optional<Web::HTML::CrossProcessId> start_handoff_beforeunload_check(Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown)> on_complete);
+    bool is_current_handoff_beforeunload_check(WebContentPage const&, Web::HTML::CrossProcessId operation_id) const;
+    bool did_show_handoff_beforeunload_prompt(WebContentPage&, Web::HTML::CrossProcessId operation_id);
+    void cancel_handoff_beforeunload_check(Web::HTML::CrossProcessId operation_id);
     bool is_handing_navigable_to_another_page(CanonicalNavigable const&) const;
     void did_receive_changing_navigable_history_job_ready(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition, bool update_only, Optional<Web::HTML::CrossProcessId> target_document_id);
     void did_finish_history_navigation_params_creation(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryNavigationPopulation);
@@ -147,6 +182,12 @@ public:
     bool is_created_by_web_content() const { return m_is_created_by_web_content; }
     void set_is_created_by_web_content(bool value) { m_is_created_by_web_content = value; }
 
+    // Monotonic within this logical tab. Once a child navigable, worker, or related top-level context has been
+    // admitted, its renderer state may outlive the visible root tree and this traversable is no longer in the
+    // initial root-only hibernation set.
+    void note_hibernation_unsafe_activity() { m_has_hibernation_unsafe_activity = true; }
+    bool has_hibernation_unsafe_activity() const { return m_has_hibernation_unsafe_activity; }
+
     Web::HTML::VisibilityState system_visibility_state() const { return m_system_visibility_state; }
     void set_system_visibility_state(Web::HTML::VisibilityState);
 
@@ -166,8 +207,9 @@ public:
 
     void reload(BypassCache, Optional<Utf16String> navigation_id = {});
     void stop_loading();
-    static CanonicalTraversable& create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id);
+    static CanonicalTraversable& create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id, Optional<NonnullOwnPtr<StorageJar>> initial_session_storage = {});
     static bool is_origin_held_by_a_document(URL::Origin const&);
+    static void clear_session_storage_items_accessed_since(UnixDateTime);
     static CanonicalTraversable* traversable_containing(Web::HTML::CrossProcessId navigable_id);
     static CanonicalNavigable* navigable_with_active_browsing_context(CanonicalBrowsingContext const&);
     static void remove_from_user_agent_top_level_traversable_set(CanonicalTraversable&);
@@ -181,6 +223,9 @@ public:
     void traverse_the_history_to_step(i32 step, CheckForCancelation, Function<void()> on_ready = nullptr);
     void reconstruct_the_history_to_step(i32 step);
     ErrorOr<URL::URL> restore_session_history_from_ui_snapshot(SessionHistorySnapshot);
+    ErrorOr<void> arm_wake_history_restore(Badge<HibernationCoordinator>, u64 operation_nonce, SessionHistorySnapshot const&, Web::HTML::BrowserOwnedHistoryNavigationContext, NonnullRefPtr<BrowserOwnedNavigation>);
+    RefPtr<BrowserOwnedNavigation> browser_owned_history_navigation_for_request(WebContentPage const&, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id) const;
+    bool has_pending_browser_owned_history_navigation() const;
     void recover_from_web_content_process_crash();
     void reset_session_history_for_testing(Web::HTML::SessionHistoryEntryDescriptor);
     bool initialize_session_history_for_testing(Vector<Web::HTML::SessionHistoryEntryDescriptor>, Vector<i32> used_steps, size_t current_used_step_index);
@@ -188,7 +233,11 @@ public:
     static StringView browser_history_traversal_stage_to_string(BrowserHistoryTraversalDiagnostic::Stage);
 
 private:
+    friend class CanonicalDocument;
+    friend class CanonicalNavigable;
+
     ViewImplementation* m_view { nullptr };
+    void note_handoff_mutation();
     void session_history_changed();
     void check_if_unloading_is_canceled(ApplyHistoryStep&, Vector<Web::HTML::CrossProcessId> navigables_that_need_before_unload, NonnullRefPtr<CanonicalSessionHistoryEntry> target_entry, Web::HTML::UserNavigationInvolvement user_involvement_for_navigate_event, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult)> on_complete);
     void queue_navigation_api_state_clear_task(ApplyHistoryStep&, ChangingNavigable&);
@@ -219,7 +268,7 @@ private:
     void perform_a_navigation_api_traversal_at_queue_position(HistoryOperation&, Web::NavigationAPITraverseHistoryOperationParameters const&);
     void finalize_a_same_document_navigation(HistoryOperation&, Web::FinalizeSameDocumentNavigationHistoryOperationParameters const&);
     void enqueue_browser_history_traversal(i32 target_step, bool check_for_cancelation);
-    void run_browser_history_traversal_at_queue_position(i32 target_step, bool check_for_cancelation, u64 sequence_number, Function<void()> on_ready, NonnullRefPtr<Core::Promise<Empty>>);
+    void run_browser_history_traversal_at_queue_position(i32 target_step, bool check_for_cancelation, u64 sequence_number, Function<void()> on_ready, NonnullRefPtr<Core::Promise<Empty>>, Optional<WakeHistoryRestoreIntent> = {});
     void did_attempt_to_populate_the_history_entry_document(WebContentPage& source_page, Web::FinalizeCrossDocumentNavigationHistoryOperationParameters const&);
     void finalize_a_cross_document_navigation(HistoryOperation&);
     void apply_history_step(HistoryOperation&, i32 step, bool check_for_cancelation, Optional<Web::HTML::CrossProcessId> initiator_to_check, Web::HTML::UserNavigationInvolvement, Optional<Web::Bindings::NavigationType>, Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot_params = {});
@@ -246,6 +295,8 @@ private:
     // https://storage.spec.whatwg.org/#storage-sheds
     // A traversable navigable's storage shed holds all session storage data.
     NonnullOwnPtr<StorageJar> m_session_storage;
+    u64 m_handoff_mutation_revision { 1 };
+    bool m_handoff_mutation_revision_exhausted { false };
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#tn-session-history-traversal-queue
     SessionHistoryTraversalQueue m_history_traversal_queue;
@@ -261,6 +312,8 @@ private:
     // The traversal from the browser's UI among the operations, if any.
     HistoryOperation* m_browser_history_traversal { nullptr };
     RefPtr<WebContentPage> m_page_standing_in_for_lost_document;
+
+    Optional<WakeHistoryRestoreIntent> m_armed_wake_history_restore;
 
     // What runs once the page hosting a document has run the task step 6 of unload a document and its descendants
     // queues for it, keyed by the ID the page replies with.
@@ -280,12 +333,19 @@ private:
         Vector<BeforeunloadGroup> groups;
         Web::HTML::UnloadPromptShown unload_prompt_shown { Web::HTML::UnloadPromptShown::No };
         Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown)> on_complete;
+        Optional<HandoffMutationObservation> handoff_observation;
+        RefPtr<WebContentPage> current_endpoint;
+        u64 current_client_incarnation { 0 };
+        RefPtr<Core::Timer> timeout;
     };
     HashMap<Web::HTML::CrossProcessId, PendingBeforeunloadCheck> m_pending_beforeunload_checks;
     void dispatch_next_beforeunload_group(Web::HTML::CrossProcessId check_id);
+    Optional<Web::HTML::CrossProcessId> check_if_unloading_is_canceled(Vector<Web::HTML::CrossProcessId>, RefPtr<CanonicalSessionHistoryEntry>, Optional<Web::HTML::UserNavigationInvolvement>, RefPtr<WebContentPage>, Web::HTML::UnloadPromptShown, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown)>, Optional<HandoffMutationObservation>);
+    void time_out_handoff_beforeunload_check(Web::HTML::CrossProcessId operation_id);
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#is-created-by-web-content
     bool m_is_created_by_web_content { false };
+    bool m_has_hibernation_unsafe_activity { false };
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#system-visibility-state
     Web::HTML::VisibilityState m_system_visibility_state { Web::HTML::VisibilityState::Hidden };

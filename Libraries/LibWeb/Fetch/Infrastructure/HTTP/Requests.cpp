@@ -247,6 +247,9 @@ NonnullRefPtr<Request> Request::clone() const
     new_request->set_user_agent_initiated(m_user_agent_initiated);
     new_request->set_form_submission(m_form_submission);
     new_request->set_render_blocking(m_render_blocking);
+    if (m_document_identity_resolved)
+        new_request->set_document_identity(m_document_identity);
+    new_request->set_browser_navigation_correlation(m_browser_navigation_correlation);
     new_request->set_url_list(m_url_list);
     new_request->set_redirect_count(m_redirect_count);
     new_request->set_response_tainting(m_response_tainting);

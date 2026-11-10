@@ -72,6 +72,7 @@ public:
 
     virtual WebIDL::ExceptionOr<void> cloned(Node&, bool) const override;
 
+    Utf16View script_text_for_content_blocking() const { return m_script_text.utf16_view(); }
     void set_string_text(Utf16View value) { m_script_text = Utf16String::from_utf16(value); }
 
 protected:

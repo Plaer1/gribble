@@ -84,11 +84,62 @@ if (BUILD_TESTING AND NOT WIN32)
     )
     set_tests_properties(TestWebDriverContentBlockers PROPERTIES TIMEOUT 180)
 
+    if (APPLE OR LINUX)
+        add_test(
+            NAME TestWebDriverContentBlockerValidatorLoss
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-content-blocker-validator-loss.py $<TARGET_FILE:WebDriver>
+        )
+        set_tests_properties(TestWebDriverContentBlockerValidatorLoss PROPERTIES TIMEOUT 120)
+    endif()
+
     add_test(
         NAME TestWebDriverContentBlockerWebSocket
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-content-blocker-websocket.py $<TARGET_FILE:WebDriver>
     )
     set_tests_properties(TestWebDriverContentBlockerWebSocket PROPERTIES TIMEOUT 180)
+    add_test(
+        NAME TestWebDriverContentBlockerPopup
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-content-blocker-popup.py $<TARGET_FILE:WebDriver>
+    )
+    set_tests_properties(TestWebDriverContentBlockerPopup PROPERTIES TIMEOUT 180)
+
+    add_test(
+        NAME TestWebDriverCustomizationManagerSmoke
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-customization-manager-smoke.py $<TARGET_FILE:WebDriver>
+    )
+    set_tests_properties(TestWebDriverCustomizationManagerSmoke PROPERTIES TIMEOUT 60)
+
+    add_test(
+        NAME TestWebDriverCustomizationLess
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-customization-less.py $<TARGET_FILE:WebDriver>
+    )
+    set_tests_properties(TestWebDriverCustomizationLess PROPERTIES TIMEOUT 240)
+
+    if (LINUX)
+        add_test(
+            NAME TestWebDriverCustomizationStylus
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-customization-stylus.py $<TARGET_FILE:WebDriver>
+        )
+        set_tests_properties(TestWebDriverCustomizationStylus PROPERTIES TIMEOUT 240)
+    endif()
+
+    add_test(
+        NAME TestWebDriverUserCSSImageBudget
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-usercss-image-budget.py $<TARGET_FILE:WebDriver>
+    )
+    set_tests_properties(TestWebDriverUserCSSImageBudget PROPERTIES TIMEOUT 90)
+
+    add_test(
+        NAME TestWebDriverCustomizationMatchPreview
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-customization-match-preview.py $<TARGET_FILE:WebDriver>
+    )
+    set_tests_properties(TestWebDriverCustomizationMatchPreview PROPERTIES TIMEOUT 45)
+
+    add_test(
+        NAME TestWebDriverContentBlockerCosmetics
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-content-blocker-cosmetics.py $<TARGET_FILE:WebDriver>
+    )
+    set_tests_properties(TestWebDriverContentBlockerCosmetics PROPERTIES TIMEOUT 180)
 
     add_test(
         NAME TestWebDriverDashboard
@@ -145,6 +196,12 @@ if (BUILD_TESTING AND NOT WIN32)
     set_tests_properties(TestWebDriverBiDi PROPERTIES TIMEOUT 120)
 
     add_test(
+        NAME TestWebDriverIdentityRayImport
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-identity-ray-import.py $<TARGET_FILE:WebDriver>
+    )
+    set_tests_properties(TestWebDriverIdentityRayImport PROPERTIES TIMEOUT 180)
+
+    add_test(
         NAME TestWebDriverErrorKeepAlive
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-error-keep-alive.py $<TARGET_FILE:WebDriver>
     )
@@ -169,6 +226,7 @@ set(TEST_SOURCES
     TestBookmarkStackImport.cpp
     TestContentBlockingSettings.cpp
     TestContentBlockingLog.cpp
+    TestContentBlockerPicker.cpp
     TestScriptletAdmission.cpp
     TestDashboardStore.cpp
     TestCrashReportDiagnostics.cpp
@@ -176,6 +234,7 @@ set(TEST_SOURCES
     TestCustomizationDocumentScriptSnapshot.cpp
     TestCustomizationDependencyPlan.cpp
     TestCustomizationDependencyBatch.cpp
+    TestCustomizationRuntimePolicy.cpp
     TestCustomizationManager.cpp
     TestCustomizationValueBroker.cpp
     TestCustomizationStore.cpp
@@ -191,6 +250,8 @@ set(TEST_SOURCES
     TestIdentityProfile.cpp
     TestIdentityPolicy.cpp
     TestGoogleIdentityConfiguration.cpp
+    TestGoogleConfigurationImport.cpp
+    TestRayConfigurationImport.cpp
     TestIdentityNativeTemplate.cpp
     TestIdentityNavigatorOverrides.cpp
     TestIdentityPolicyConfigurationCodec.cpp
@@ -207,17 +268,24 @@ set(TEST_SOURCES
     TestSessionHistorySnapshotStorage.cpp
     TestSessionHistoryTraversalQueue.cpp
     TestSessionStore.cpp
+    TestSessionStoreLock.cpp
     TestSiteCompatibilityDataLoading.cpp
     TestStartupSettings.cpp
     TestStorageAreaRegistry.cpp
     TestStorageJar.cpp
+    TestStorageWriteBarrier.cpp
     TestTabPerformanceStats.cpp
     TestTabActivitySnapshot.cpp
     TestTabCaptureReadiness.cpp
+    TestTabFormCaptureTicket.cpp
     TestTabModel.cpp
     TestTabHostRegistry.cpp
+    TestTraversableCloseBarrier.cpp
     TestTabHibernationPolicy.cpp
+    TestTabFormRestoreSnapshot.cpp
+    TestTabFormRestoreTargetMatcher.cpp
     TestTabModelSnapshot.cpp
+    TestViewportScrollCapture.cpp
     TestUserscriptMetadata.cpp
     TestWebDriverBiDiNetwork.cpp
     TestWebViewURL.cpp
@@ -232,6 +300,8 @@ if (APPLE)
 endif()
 
 if (LINUX)
+    list(APPEND TEST_SOURCES TestProcessMonitor.cpp)
+    list(APPEND TEST_SOURCES TestHibernationProcessHandle.cpp)
     list(APPEND TEST_SOURCES TestAudioDaemonSocket.cpp)
 endif()
 
@@ -250,11 +320,14 @@ endif()
 
 foreach(source IN LISTS TEST_SOURCES)
     set(test_libraries LibDatabase LibWebView LibURL)
-    if (source STREQUAL "TestDynamicContentBlockingRules.cpp" OR source STREQUAL "TestCustomizationURLMatcher.cpp" OR source STREQUAL "TestCustomizationDocumentScriptSnapshot.cpp" OR source STREQUAL "TestIdentityDocumentResolver.cpp" OR source STREQUAL "TestTabActivitySnapshot.cpp" OR source STREQUAL "TestTabCaptureReadiness.cpp" OR source STREQUAL "TestUserCSSMetadata.cpp" OR source STREQUAL "TestUserCSSSections.cpp")
+    if (source STREQUAL "TestDynamicContentBlockingRules.cpp" OR source STREQUAL "TestContentBlockingSettings.cpp" OR source STREQUAL "TestCustomizationURLMatcher.cpp" OR source STREQUAL "TestCustomizationDocumentScriptSnapshot.cpp" OR source STREQUAL "TestCustomizationRuntimePolicy.cpp" OR source STREQUAL "TestIdentityDocumentResolver.cpp" OR source STREQUAL "TestTabActivitySnapshot.cpp" OR source STREQUAL "TestTabCaptureReadiness.cpp" OR source STREQUAL "TestTabFormCaptureTicket.cpp" OR source STREQUAL "TestTabFormRestoreSnapshot.cpp" OR source STREQUAL "TestTabFormRestoreTargetMatcher.cpp" OR source STREQUAL "TestUserCSSMetadata.cpp" OR source STREQUAL "TestUserCSSSections.cpp" OR source STREQUAL "TestViewportScrollCapture.cpp")
         list(APPEND test_libraries LibWebCommon)
     endif()
-    if (source STREQUAL "TestProfile.cpp" OR source STREQUAL "TestDownloadSegmentation.cpp")
+    if (source STREQUAL "TestProfile.cpp" OR source STREQUAL "TestDownloadSegmentation.cpp" OR source STREQUAL "TestCustomizationRuntimePolicy.cpp")
         list(APPEND test_libraries LibHTTP)
+    endif()
+    if (source STREQUAL "TestStorageJar.cpp" OR source STREQUAL "TestCustomizationStore.cpp")
+        list(APPEND test_libraries LibCrypto)
     endif()
     if (source STREQUAL "TestAudioServerAudibility.cpp")
         list(APPEND test_libraries LibAudio LibIPC)
@@ -267,6 +340,12 @@ foreach(source IN LISTS TEST_SOURCES)
     endif()
     ladybird_test("${source}" LibWebView LIBS ${test_libraries})
 endforeach()
+
+# Small process helper used by TestSessionStoreLock to exercise OS lock
+# exclusion and process-death cleanup without relying on an inherited fd.
+add_executable(SessionStoreLockTestHelper SessionStoreLockTestHelper.cpp)
+target_link_libraries(SessionStoreLockTestHelper PRIVATE AK LibCore LibFileSystem LibWebView)
+add_dependencies(TestSessionStoreLock SessionStoreLockTestHelper)
 
 target_compile_definitions(TestContentBlockingSettings PRIVATE TEST_RESOURCE_ROOT="${LADYBIRD_SOURCE_DIR}/Base/res")
 
@@ -351,7 +430,7 @@ if (NOT WIN32)
 
     add_executable(TestFileDownloader TestFileDownloader.cpp)
     add_dependencies(TestFileDownloader ${ladybird_helper_processes})
-    target_link_libraries(TestFileDownloader PRIVATE AK LibCore LibDiff LibFileSystem LibGfx LibImageDecoders LibImageDecoderClient LibIPC LibJS LibMain LibRequests LibThreading LibURL LibWeb LibWebView)
+    target_link_libraries(TestFileDownloader PRIVATE AK LibCore LibDiff LibFileSystem LibGfx LibHTTP LibImageDecoders LibImageDecoderClient LibIPC LibJS LibMain LibRequests LibThreading LibURL LibWeb LibWebView)
     if (APPLE)
         target_compile_definitions(TestFileDownloader PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
     endif()
@@ -368,6 +447,13 @@ if (NOT WIN32)
     target_link_libraries(TestBrowserHistoryTraversal PRIVATE AK LibCore LibDiff LibFileSystem LibGfx LibHTTP LibImageDecoders LibImageDecoderClient LibIPC LibJS LibMain LibRequests LibURL LibWeb LibWebView)
     if (APPLE)
         target_compile_definitions(TestBrowserHistoryTraversal PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
+    endif()
+
+    add_executable(TestCustomizationSnapshotIssueIntegration TestCustomizationSnapshotIssueIntegration.cpp)
+    add_dependencies(TestCustomizationSnapshotIssueIntegration ladybird_build_resource_files ${ladybird_helper_processes})
+    target_link_libraries(TestCustomizationSnapshotIssueIntegration PRIVATE AK LibCore LibDatabase LibDiff LibFileSystem LibGfx LibHTTP LibImageDecoders LibImageDecoderClient LibIPC LibJS LibMain LibRequests LibURL LibWeb LibWebCommon LibWebView)
+    if (APPLE)
+        target_compile_definitions(TestCustomizationSnapshotIssueIntegration PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
     endif()
 
     add_executable(TestBeforeUnload TestBeforeUnload.cpp)
@@ -481,6 +567,12 @@ if (NOT WIN32)
         target_compile_definitions(TestRequestServerClientSessions PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
     endif()
 
+    if (LINUX)
+        add_executable(TestUserCSSCompilerDispatcher TestUserCSSCompilerDispatcher.cpp)
+        add_dependencies(TestUserCSSCompilerDispatcher ladybird_build_resource_files Compositor RequestServer UserCSSCompiler)
+        target_link_libraries(TestUserCSSCompilerDispatcher PRIVATE AK LibCore LibFileSystem LibIPC LibMain LibWebView)
+    endif()
+
     add_executable(TestTabPerformanceMonitor TestTabPerformanceMonitor.cpp)
     add_dependencies(TestTabPerformanceMonitor ladybird_build_resource_files ${ladybird_helper_processes})
     target_link_libraries(TestTabPerformanceMonitor PRIVATE AK LibCore LibDiff LibFileSystem LibGfx LibImageDecoders LibImageDecoderClient LibIPC LibJS LibMain LibRequests LibURL LibWeb LibWebView)
@@ -511,6 +603,9 @@ if (BUILD_TESTING AND NOT WIN32)
 
     add_test(NAME TestBrowserHistoryTraversal COMMAND $<TARGET_FILE:TestBrowserHistoryTraversal>)
     set_tests_properties(TestBrowserHistoryTraversal PROPERTIES TIMEOUT 60 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
+
+    add_test(NAME TestCustomizationSnapshotIssueIntegration COMMAND $<TARGET_FILE:TestCustomizationSnapshotIssueIntegration>)
+    set_tests_properties(TestCustomizationSnapshotIssueIntegration PROPERTIES TIMEOUT 60 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
 
     add_test(NAME TestBeforeUnload COMMAND $<TARGET_FILE:TestBeforeUnload>)
     set_tests_properties(TestBeforeUnload PROPERTIES TIMEOUT 60 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
@@ -552,6 +647,10 @@ if (BUILD_TESTING AND NOT WIN32)
     set_tests_properties(TestWebCompatReport PROPERTIES TIMEOUT 60 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
     add_test(NAME TestRequestServerClientSessions COMMAND $<TARGET_FILE:TestRequestServerClientSessions>)
     set_tests_properties(TestRequestServerClientSessions PROPERTIES TIMEOUT 60 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
+    if (LINUX)
+        add_test(NAME TestUserCSSCompilerDispatcher COMMAND $<TARGET_FILE:TestUserCSSCompilerDispatcher>)
+        set_tests_properties(TestUserCSSCompilerDispatcher PROPERTIES TIMEOUT 120 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
+    endif()
     add_test(NAME TestTabPerformanceMonitor COMMAND $<TARGET_FILE:TestTabPerformanceMonitor>)
     set_tests_properties(TestTabPerformanceMonitor PROPERTIES TIMEOUT 60 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
 endif()

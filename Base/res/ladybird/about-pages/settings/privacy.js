@@ -23,6 +23,7 @@ const clearBrowsingDataRemoveData = document.querySelector("#clear-browsing-data
 const clearBrowsingDataSiteData = document.querySelector("#clear-browsing-data-site-data");
 const clearBrowsingDataSiteDataSize = document.querySelector("#clear-browsing-data-site-data-size");
 const clearBrowsingDataTimeRange = document.querySelector("#clear-browsing-data-time-range");
+const clearBrowsingDataStatus = document.querySelector("#clear-browsing-data-status");
 
 const globalPrivacyControlToggle = document.querySelector("#global-privacy-control-toggle");
 
@@ -30,6 +31,7 @@ const MiB = 1024 * 1024;
 const GiB = MiB * 1024;
 
 let BROWSING_DATA = {};
+let clearBrowsingDataPending = false;
 
 function loadSettings(settings) {
     if (Object.hasOwn(settings, "globalPrivacyControl")) {
@@ -148,6 +150,7 @@ clearBrowsingDataTimeRange.addEventListener("change", () => {
 
 function setRemoveDataEnabledState() {
     clearBrowsingDataRemoveData.disabled =
+        clearBrowsingDataPending ||
         !clearBrowsingDataCachedFiles.checked &&
         !clearBrowsingDataHistory.checked &&
         !clearBrowsingDataDownloadHistory.checked &&
@@ -160,6 +163,15 @@ clearBrowsingDataDownloadHistory.addEventListener("change", setRemoveDataEnabled
 clearBrowsingDataSiteData.addEventListener("change", setRemoveDataEnabledState);
 
 clearBrowsingDataRemoveData.addEventListener("click", () => {
+    if (clearBrowsingDataPending) {
+        return;
+    }
+
+    clearBrowsingDataPending = true;
+    clearBrowsingDataStatus.textContent = "Removing the selected data…";
+    clearBrowsingDataStatus.hidden = false;
+    setRemoveDataEnabledState();
+
     const since = computeTimeRange();
 
     ladybird.sendMessage("clearBrowsingData", {
@@ -169,8 +181,6 @@ clearBrowsingDataRemoveData.addEventListener("click", () => {
         downloadHistory: clearBrowsingDataDownloadHistory.checked,
         siteData: clearBrowsingDataSiteData.checked,
     });
-
-    browsingDataSettingsDialog.close();
 });
 
 globalPrivacyControlToggle.addEventListener("change", () => {
@@ -183,6 +193,16 @@ document.addEventListener("WebUIMessage", event => {
     } else if (event.detail.name === "estimatedBrowsingDataSizes") {
         updateBrowsingDataSizes(event.detail.data);
     } else if (event.detail.name === "clearedBrowsingData") {
+        clearBrowsingDataPending = false;
+        clearBrowsingDataStatus.textContent = "";
+        clearBrowsingDataStatus.hidden = true;
+        setRemoveDataEnabledState();
+        browsingDataSettingsDialog.close();
         estimateBrowsingDataSizes();
+    } else if (event.detail.name === "clearBrowsingDataFailed") {
+        clearBrowsingDataPending = false;
+        clearBrowsingDataStatus.textContent = "Some data may already have been removed. The selected data could not all be cleared. You can retry.";
+        clearBrowsingDataStatus.hidden = false;
+        setRemoveDataEnabledState();
     }
 });

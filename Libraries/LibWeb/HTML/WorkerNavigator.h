@@ -14,6 +14,7 @@
 #include <LibWeb/HTML/NavigatorID.h>
 #include <LibWeb/HTML/NavigatorLanguage.h>
 #include <LibWeb/HTML/NavigatorOnLine.h>
+#include <LibWeb/HTML/NavigatorUAData.h>
 #include <LibWeb/MediaCapabilitiesAPI/MediaCapabilities.h>
 #include <LibWeb/Serial/Serial.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
@@ -48,10 +49,13 @@ public:
 
     [[nodiscard]] GC::Ref<PermissionsAPI::Permissions> permissions();
 
+    [[nodiscard]] GC::Ref<NavigatorUAData> user_agent_data();
+
 private:
     explicit WorkerNavigator(WorkerGlobalScope&);
 
     virtual URL::URL navigator_id_url() const override;
+    virtual EnvironmentSettingsObject& navigator_id_settings_object() const override { return navigator_storage_settings_object(); }
 
     virtual void visit_edges(GC::Cell::Visitor&) override;
 
@@ -74,6 +78,9 @@ private:
 
     // https://w3c.github.io/permissions/#navigator-and-workernavigator-extension
     GC::Ptr<PermissionsAPI::Permissions> m_permissions;
+
+    // https://wicg.github.io/ua-client-hints/#dom-navigatorua-useragentdata
+    GC::Ptr<NavigatorUAData> m_user_agent_data;
 };
 
 }

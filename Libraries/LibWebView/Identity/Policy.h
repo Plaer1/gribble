@@ -30,7 +30,29 @@ enum class IdentityProvenance : u8 {
     ProfileDefault,
     NativeFallback,
     EvaluationLimit,
+    ProtectedUrl,
+    SelectorMode,
 };
+
+enum class IdentitySelectorMode : u8 {
+    Structured,
+    Blacklist,
+    Whitelist,
+    Custom,
+};
+
+struct WEBVIEW_API IdentityCustomPool {
+    String id;
+    Vector<String> host_patterns;
+    Vector<String> profile_ids;
+};
+
+struct WEBVIEW_API IdentityPoolChoice {
+    String pool_id;
+    String profile_id;
+};
+
+WEBVIEW_API Vector<String> default_protected_url_keywords();
 
 struct WEBVIEW_API IdentityOverride {
     i64 context_id { 0 };
@@ -57,6 +79,12 @@ struct WEBVIEW_API IdentityPolicyConfiguration {
     Vector<IdentityOverride> tab_overrides;
     Vector<IdentitySiteRule> site_rules;
     bool google_site_rules_override_context { false };
+    IdentitySelectorMode selector_mode { IdentitySelectorMode::Structured };
+    Vector<String> blacklist_hosts;
+    Vector<String> whitelist_hosts;
+    Vector<IdentityCustomPool> custom_pools;
+    Vector<String> custom_fallback_profile_ids;
+    Vector<String> protected_url_keywords;
     u64 revision { 0 };
 };
 
@@ -78,8 +106,12 @@ public:
     static constexpr size_t maximum_path_glob_bytes = 512;
     static constexpr size_t maximum_resolution_url_bytes = 16 * 1024;
     static constexpr size_t maximum_glob_comparisons_per_resolution = 4 * 1024 * 1024;
+    static constexpr size_t maximum_selector_hosts = 1024;
+    static constexpr size_t maximum_custom_pools = 256;
+    static constexpr size_t maximum_pool_profiles = 256;
+    static constexpr size_t maximum_protected_keywords = 256;
 
-    static ErrorOr<IdentityPolicy> create(IdentityPolicyConfiguration);
+    static ErrorOr<IdentityPolicy> create(IdentityPolicyConfiguration, Vector<IdentityPoolChoice> pool_choices = {});
 
     IdentityPolicy(IdentityPolicy&&) = default;
     IdentityPolicy& operator=(IdentityPolicy&&) = default;
@@ -96,6 +128,12 @@ public:
         size_t path_specificity { 0 };
     };
 
+    struct CompiledCustomPool {
+        IdentityCustomPool pool;
+        Vector<CompiledSiteRule> host_patterns;
+        Optional<String> selected_profile_id;
+    };
+
 private:
     IdentityPolicy() = default;
 
@@ -109,6 +147,13 @@ private:
     HashMap<i64, IdentityOverride> m_tab_overrides;
     Vector<CompiledSiteRule> m_site_rules;
     bool m_google_site_rules_override_context { false };
+    IdentitySelectorMode m_selector_mode { IdentitySelectorMode::Structured };
+    Vector<CompiledSiteRule> m_blacklist_hosts;
+    Vector<CompiledSiteRule> m_whitelist_hosts;
+    Vector<CompiledCustomPool> m_custom_pools;
+    Vector<String> m_custom_fallback_profile_ids;
+    Optional<String> m_selected_fallback_profile_id;
+    Vector<String> m_protected_url_keywords;
     u64 m_revision { 0 };
 };
 

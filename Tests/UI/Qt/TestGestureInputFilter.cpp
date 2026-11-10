@@ -161,6 +161,56 @@ TEST_CASE(explicit_cancel_drops_buffered_press)
     EXPECT_EQ(fixture.commands, 0);
 }
 
+TEST_CASE(lost_mouse_grab_cancels_buffered_right_press_and_swallows_late_release)
+{
+    Fixture fixture;
+    send_press(fixture.target, Qt::RightButton, Qt::RightButton);
+
+    QEvent ungrab { QEvent::UngrabMouse };
+    QApplication::sendEvent(&fixture.target, &ungrab);
+    send_release(fixture.target, Qt::RightButton);
+    QContextMenuEvent context_menu { QContextMenuEvent::Mouse, QPoint { 5, 7 }, QPoint { 5, 7 } };
+    QApplication::sendEvent(&fixture.target, &context_menu);
+
+    EXPECT_EQ(fixture.target.presses, 0);
+    EXPECT_EQ(fixture.target.releases, 0);
+    EXPECT_EQ(fixture.target.context_menus, 0);
+    EXPECT_EQ(fixture.commands, 0);
+    EXPECT_EQ(fixture.cancellations, 0);
+}
+
+TEST_CASE(lost_mouse_grab_cancels_forwarded_rocker_press_once)
+{
+    Fixture fixture;
+    send_press(fixture.target, Qt::LeftButton, Qt::LeftButton);
+    EXPECT_EQ(fixture.target.presses, 1);
+
+    QEvent ungrab { QEvent::UngrabMouse };
+    QApplication::sendEvent(&fixture.target, &ungrab);
+    send_release(fixture.target, Qt::LeftButton);
+
+    EXPECT_EQ(fixture.target.presses, 1);
+    EXPECT_EQ(fixture.target.releases, 0);
+    EXPECT_EQ(fixture.cancellations, 1);
+    EXPECT_EQ(fixture.commands, 0);
+}
+
+TEST_CASE(ungrab_after_completed_click_does_not_cancel_or_duplicate_it)
+{
+    Fixture fixture;
+    send_press(fixture.target, Qt::RightButton, Qt::RightButton);
+    send_release(fixture.target, Qt::RightButton);
+
+    QEvent ungrab { QEvent::UngrabMouse };
+    QApplication::sendEvent(&fixture.target, &ungrab);
+
+    EXPECT_EQ(fixture.target.presses, 1);
+    EXPECT_EQ(fixture.target.releases, 1);
+    EXPECT_EQ(fixture.target.context_menus, 0);
+    EXPECT_EQ(fixture.cancellations, 0);
+    EXPECT_EQ(fixture.commands, 0);
+}
+
 TEST_CASE(reconfigure_during_stroke_consumes_original_release)
 {
     Fixture fixture;

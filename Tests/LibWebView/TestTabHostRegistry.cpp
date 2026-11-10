@@ -283,6 +283,79 @@ TEST_CASE(moved_pending_load_is_canceled_and_live_host_requires_explicit_rebind)
     EXPECT_EQ(hosts_alive, 1uz);
 }
 
+TEST_CASE(same_window_reparent_preserves_pending_load_and_dormant_lifecycle)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .lifecycle = TabLifecycle::Dormant },
+        { .id = 2, .window_id = 1, .lifecycle = TabLifecycle::Dormant },
+    }));
+    TabHostRegistry registry(model);
+    model.set_change_callback([&](TabModelDelta const& delta) { EXPECT(!registry.reconcile(delta).is_error()); });
+
+    auto pending = MUST(registry.begin_load(1));
+    ASSERT(pending.ticket.has_value());
+    auto revision_before_move = model.revision();
+    MUST(model.create_stack_with_tabs({ .id = { 10 }, .window_id = 1, .name = "same window"_string }, { 1, 2 }));
+
+    EXPECT_EQ(model.revision(), revision_before_move + 1);
+    EXPECT(registry.has_pending_load(1));
+    EXPECT_EQ(model.tab(1)->lifecycle, TabLifecycle::Loading);
+    EXPECT_EQ(model.tab(1)->generation, pending.ticket->generation);
+    EXPECT_EQ(model.tab(2)->lifecycle, TabLifecycle::Dormant);
+    EXPECT_EQ(model.tab(2)->generation, 0u);
+
+    size_t hosts_alive = 0;
+    MUST(registry.complete(*pending.ticket, make_counted_host(hosts_alive)));
+    EXPECT_EQ(model.tab(1)->lifecycle, TabLifecycle::Live);
+    EXPECT_EQ(hosts_alive, 1uz);
+}
+
+TEST_CASE(reparenting_three_thousand_pending_loads_emits_only_the_structure_delta)
+{
+    TabModel model;
+    Vector<TabModelRecord> records;
+    records.ensure_capacity(3000);
+    for (SessionTabId id = 1; id <= 3000; ++id)
+        records.append({ .id = id, .window_id = 1 });
+    MUST(model.insert_tabs(AK::move(records)));
+
+    TabHostRegistry registry(model);
+    model.set_change_callback([&](TabModelDelta const& delta) { EXPECT(!registry.reconcile(delta).is_error()); });
+    Optional<TabHostActivationTicket> first_ticket;
+    for (SessionTabId id = 1; id <= 3000; ++id) {
+        auto pending = MUST(registry.begin_load(id));
+        ASSERT(pending.ticket.has_value());
+        if (id == 1)
+            first_ticket = pending.ticket.value();
+    }
+
+    size_t delivered_deltas = 0;
+    auto observer_id = MUST(model.add_change_observer([&](TabModelDelta const&) { ++delivered_deltas; }));
+    Vector<SessionTabId> ids;
+    ids.ensure_capacity(3000);
+    for (SessionTabId id = 1; id <= 3000; ++id)
+        ids.append(id);
+    auto revision_before_move = model.revision();
+    MUST(model.create_stack_with_tabs({ .id = { 10 }, .window_id = 1, .name = "large same-window move"_string }, AK::move(ids)));
+    model.remove_change_observer(observer_id);
+
+    EXPECT_EQ(delivered_deltas, 1uz);
+    EXPECT_EQ(model.revision(), revision_before_move + 1);
+    EXPECT_EQ(model.children(1, StackId { 10 }).size(), 3000uz);
+    EXPECT_EQ(registry.pending_load_count(), 3000uz);
+    for (SessionTabId id = 1; id <= 3000; ++id) {
+        EXPECT_EQ(model.tab(id)->lifecycle, TabLifecycle::Loading);
+        EXPECT_EQ(model.tab(id)->generation, 1u);
+    }
+
+    ASSERT(first_ticket.has_value());
+    size_t hosts_alive = 0;
+    MUST(registry.complete(first_ticket.value(), make_counted_host(hosts_alive)));
+    EXPECT_EQ(model.tab(1)->lifecycle, TabLifecycle::Live);
+    EXPECT(registry.has_pending_load(2));
+}
+
 TEST_CASE(close_and_same_id_recreation_cannot_resurrect_a_stale_completion)
 {
     TabModel model;
@@ -360,4 +433,66 @@ TEST_CASE(registry_destruction_blocks_host_destructor_reentry_and_releases_each_
     }
     EXPECT(destructing_seen);
     EXPECT_EQ(hosts_alive, 0uz);
+}
+
+TEST_CASE(hibernation_releases_one_host_and_wake_creates_exactly_one_replacement)
+{
+    TabModel model;
+    Vector<TabModelRecord> records;
+    for (SessionTabId id = 1; id <= 3000; ++id)
+        records.append({ .id = id, .window_id = 1 });
+    MUST(model.insert_tabs(move(records)));
+    TabHostRegistry registry(model);
+    model.set_change_callback([&](TabModelDelta const& delta) { EXPECT(!registry.reconcile(delta).is_error()); });
+
+    size_t hosts_alive = 0;
+    auto started = MUST(registry.begin_load(42));
+    ASSERT(started.ticket.has_value());
+    MUST(registry.complete(*started.ticket, make_counted_host(hosts_alive)));
+    auto live_generation = model.tab(42)->generation;
+    EXPECT_EQ(hosts_alive, 1uz);
+
+    // Stale generations and non-live records are rejected without touching the host.
+    EXPECT(registry.begin_hibernate(42, live_generation + 1).is_error());
+    EXPECT(registry.begin_hibernate(7, 0).is_error());
+    EXPECT(registry.commit_hibernate(42, live_generation).is_error());
+
+    // An aborted hibernation leaves the live host usable, and host lookups during the transition keep it.
+    MUST(registry.begin_hibernate(42, live_generation));
+    EXPECT_EQ(model.tab(42)->lifecycle, TabLifecycle::Hibernating);
+    EXPECT(registry.host(42) != nullptr);
+    EXPECT(registry.begin_load(42).is_error());
+    MUST(registry.abort_hibernate(42, live_generation));
+    EXPECT_EQ(model.tab(42)->lifecycle, TabLifecycle::Live);
+    EXPECT_EQ(hosts_alive, 1uz);
+
+    for (size_t cycle = 0; cycle < 3; ++cycle) {
+        live_generation = model.tab(42)->generation;
+        MUST(registry.begin_hibernate(42, live_generation));
+        MUST(registry.commit_hibernate(42, live_generation));
+        EXPECT_EQ(hosts_alive, 0uz);
+        EXPECT_EQ(registry.host_count(), 0uz);
+        EXPECT_EQ(model.tab(42)->lifecycle, TabLifecycle::Hibernated);
+        EXPECT_EQ(model.tab(42)->generation, live_generation + 1);
+        EXPECT_EQ(model.lifecycle_counts().hibernated_tab_count, 1uz);
+        EXPECT_EQ(model.lifecycle_counts().dormant_tab_count, 2999uz);
+
+        // Repeated activation reserves one ticket; the second request sees it pending.
+        auto wake = MUST(registry.begin_load(42));
+        EXPECT_EQ(wake.outcome, TabHostBeginLoadResult::Outcome::Started);
+        auto repeated = MUST(registry.begin_load(42));
+        EXPECT_EQ(repeated.outcome, TabHostBeginLoadResult::Outcome::AlreadyPending);
+        MUST(registry.complete(*wake.ticket, make_counted_host(hosts_alive)));
+        EXPECT_EQ(hosts_alive, 1uz);
+        EXPECT_EQ(registry.host_count(), 1uz);
+    }
+
+    // Closing during a hibernation releases the host and cannot resurrect the record.
+    live_generation = model.tab(42)->generation;
+    MUST(registry.begin_hibernate(42, live_generation));
+    (void)MUST(model.close_snapshot({ 42 }));
+    EXPECT_EQ(hosts_alive, 0uz);
+    EXPECT(registry.commit_hibernate(42, live_generation).is_error());
+    EXPECT(registry.abort_hibernate(42, live_generation).is_error());
+    EXPECT(!model.tab(42));
 }

@@ -10,6 +10,7 @@ import hashlib
 import json
 import runpy
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -22,6 +23,8 @@ helpers = runpy.run_path(str(Path(__file__).with_name("test-webdriver-delete-ses
 
 def run_test(webdriver_binary):
     websocket_requests = []
+    secure_websocket_requests = []
+    tls_handshakes = []
     http_requests = []
     requests_lock = threading.Lock()
 
@@ -53,7 +56,7 @@ def run_test(webdriver_binary):
                 self.send_error(400)
                 return
             with requests_lock:
-                websocket_requests.append(self.path)
+                (secure_websocket_requests if getattr(self.server, "is_secure", False) else websocket_requests).append(self.path)
             key = self.headers.get("Sec-WebSocket-Key")
             if not key:
                 self.send_error(400)
@@ -74,12 +77,42 @@ def run_test(webdriver_binary):
     base_url = f"http://127.0.0.1:{server.server_port}"
     ws_base = f"ws://127.0.0.1:{server.server_port}"
 
+    class TLSThreadingHTTPServer(ThreadingHTTPServer):
+        def __init__(self, address, handler, context):
+            self.context = context
+            self.is_secure = True
+            super().__init__(address, handler)
+
+        def get_request(self):
+            connection, address = super().get_request()
+            try:
+                connection = self.context.wrap_socket(connection, server_side=True)
+            except ssl.SSLError:
+                connection.close()
+                raise
+            with requests_lock:
+                tls_handshakes.append(address)
+            return connection, address
+
     with tempfile.TemporaryDirectory(prefix="ladybird-blocker-websocket-") as directory:
+        certificate = Path(directory) / "wss-test-certificate.pem"
+        private_key = Path(directory) / "wss-test-private-key.pem"
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-keyout", str(private_key), "-out", str(certificate), "-subj", "/CN=127.0.0.1",
+            "-addext", "subjectAltName=IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "extendedKeyUsage=serverAuth",
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_context.load_cert_chain(certificate, private_key)
+        tls_server = TLSThreadingHTTPServer(("127.0.0.1", 0), Handler, tls_context)
+        threading.Thread(target=tls_server.serve_forever, daemon=True).start()
+        wss_base = f"wss://127.0.0.1:{tls_server.server_port}"
         config = Path(directory) / "config"
         config.mkdir()
         (config / "Settings.json").write_text(json.dumps({"contentBlockers": {"enabled": True, "builtInLists": {"easyList": False}}}))
         port = helpers["unused_port"]()
-        process = subprocess.Popen([webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", directory])
+        process = subprocess.Popen([webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", directory, "--certificate", str(certificate)])
         session = None
         try:
             helpers["wait_for_port"](port)
@@ -172,7 +205,33 @@ def run_test(webdriver_binary):
                 command("url", {"url": f"{base_url}/page"})
                 return result
 
-            def attempt(path):
+            social_settings_handle = None
+
+            def set_social_embed_tag(tag, enabled, expect_accepted=True):
+                nonlocal social_settings_handle
+                return_handle = current_window_handle()
+                if social_settings_handle is None:
+                    social_settings_handle = create_tab()
+                switch_window(social_settings_handle)
+                command("url", {"url": "about:settings#blocking"})
+                result = command("execute/async", {
+                    "script": """
+                    const [tag, enabled, done] = arguments;
+                    const receive = event => {
+                        if (event.detail.name !== 'contentBlockerSocialEmbedTagResult') return;
+                        document.removeEventListener('WebUIMessage', receive);
+                        done(event.detail.data);
+                    };
+                    document.addEventListener('WebUIMessage', receive);
+                    ladybird.sendMessage('setContentBlockerSocialEmbedTag', {tag, enabled});
+                    """,
+                    "args": [tag, enabled],
+                })
+                assert result.get("accepted") is expect_accepted, f"Unexpected social embed setting result: {result}"
+                switch_window(return_handle)
+                return result
+
+            def attempt(path, base=ws_base):
                 return command("execute/async", {
                     "script": """
                     const [url, done] = arguments;
@@ -195,7 +254,7 @@ def run_test(webdriver_binary):
                         finish('timeout');
                     }, 8000);
                     """,
-                    "args": [f"{ws_base}{path}"],
+                    "args": [f"{base}{path}"],
                 })
 
             def requests_snapshot():
@@ -332,6 +391,73 @@ def run_test(webdriver_binary):
             assert worker_operation(worker_socket_script, f"{ws_base}{worker_socket_path}") == "open"
             assert requests_snapshot() == before_ws + [worker_socket_path], requests_snapshot()
 
+            # A profile-wide reviewed tag remains off until explicitly enabled, then
+            # activates a tagged exception in a live worker only after its policy snapshot is accepted.
+            tagged_worker_path = "/socket/tagged-worker"
+            tagged_worker_filter = f"|{ws_base}{tagged_worker_path}|$websocket\n@@|{ws_base}{tagged_worker_path}|$websocket,tag=fb-embeds"
+            set_policy(tagged_worker_filter, "")
+            set_site_enabled(True)
+            set_social_embed_tag("unreviewed-tag", True, expect_accepted=False)
+            tagged_worker_script = """
+                onmessage = event => {
+                    const socket = new WebSocket(event.data);
+                    socket.onopen = () => { socket.close(); postMessage('open'); };
+                    socket.onerror = () => postMessage('error');
+                };
+                postMessage('ready');
+            """
+            command("url", {"url": f"{base_url}/page"})
+            command("execute/async", {
+                "script": """
+                const [source, done] = arguments;
+                const worker = window.__taggedPolicyWorker = new Worker(URL.createObjectURL(new Blob([source], {type:'text/javascript'})));
+                const timer = setTimeout(() => done('timeout'), 10000);
+                worker.onmessage = event => { if (event.data !== 'ready') return; clearTimeout(timer); done('ready'); };
+                """,
+                "args": [tagged_worker_script],
+            })
+
+            def persistent_worker_socket(target_url):
+                return command("execute/async", {
+                    "script": """
+                    const [target, done] = arguments;
+                    const worker = window.__taggedPolicyWorker;
+                    if (!worker) { done('missing-worker'); return; }
+                    const timer = setTimeout(() => done('timeout'), 8000);
+                    worker.onmessage = event => { clearTimeout(timer); done(event.data); };
+                    worker.postMessage(target);
+                    """,
+                    "args": [target_url],
+                })
+
+            def wait_for_worker_socket(target_url, expected):
+                deadline = time.monotonic() + 10
+                observed = []
+                while time.monotonic() < deadline:
+                    result = persistent_worker_socket(target_url)
+                    observed.append(result)
+                    if result == expected:
+                        return observed
+                    time.sleep(0.1)
+                raise AssertionError(f"Running worker did not reach tagged policy result {expected!r}: {observed}")
+
+            before_ws = requests_snapshot()
+            assert persistent_worker_socket(f"{ws_base}{tagged_worker_path}") == "error", "Tagged allow exception was active by default"
+            assert requests_snapshot() == before_ws, requests_snapshot()
+            set_social_embed_tag("unreviewed-tag", True, expect_accepted=False)
+            assert persistent_worker_socket(f"{ws_base}{tagged_worker_path}") == "error", "Unknown tag changed the current policy"
+            assert requests_snapshot() == before_ws, requests_snapshot()
+            set_social_embed_tag("fb-embeds", True)
+            wait_for_worker_socket(f"{ws_base}{tagged_worker_path}", "open")
+            before_ws = requests_snapshot()
+            assert persistent_worker_socket(f"{ws_base}{tagged_worker_path}") == "open", "Accepted social tag did not update the live worker"
+            assert requests_snapshot() == before_ws + [tagged_worker_path], "Tagged exception did not reach the server"
+            set_social_embed_tag("fb-embeds", False)
+            wait_for_worker_socket(f"{ws_base}{tagged_worker_path}", "error")
+            before_ws = requests_snapshot()
+            assert persistent_worker_socket(f"{ws_base}{tagged_worker_path}") == "error"
+            assert requests_snapshot() == before_ws, "Disabled tagged exception still reached the server"
+
             # Shared workers never inherit a first owner's site exemption. If the runtime
             # implements SharedWorker, a site-disabled creator still must not authorize it.
             shared_socket_path = "/socket/shared-worker-site-disabled"
@@ -453,6 +579,30 @@ def run_test(webdriver_binary):
             assert http_requests_snapshot() == before_http + ["/worker-fetch?nested=1"], http_requests_snapshot()
             set_site_enabled(True)
 
+            # The WSS blocker check must run before TCP/TLS and the HTTP Upgrade handshake.
+            secure_block_path = "/socket/wss-blocked"
+            set_policy(f"|{wss_base}{secure_block_path}|$websocket", "")
+            with requests_lock:
+                before_handshakes = len(tls_handshakes)
+                before_secure_requests = list(secure_websocket_requests)
+            assert attempt(secure_block_path, wss_base) in ("error", "closed"), "Static WSS block did not fail the connection"
+            with requests_lock:
+                assert len(tls_handshakes) == before_handshakes, f"Blocked WSS reached TLS: {tls_handshakes}"
+                assert secure_websocket_requests == before_secure_requests, f"Blocked WSS reached HTTP Upgrade: {secure_websocket_requests}"
+
+            secure_exception_path = "/socket/wss-exception"
+            set_policy(
+                f"|{wss_base}{secure_exception_path}|$websocket\n@@|{wss_base}{secure_exception_path}|$websocket",
+                "",
+            )
+            with requests_lock:
+                before_handshakes = len(tls_handshakes)
+                before_secure_requests = list(secure_websocket_requests)
+            assert attempt(secure_exception_path, wss_base) == "open", "Static WSS exception did not complete the trusted TLS/WebSocket handshake"
+            with requests_lock:
+                assert len(tls_handshakes) == before_handshakes + 1, f"Allowed WSS did not make exactly one TLS connection: {tls_handshakes}"
+                assert secure_websocket_requests == before_secure_requests + [secure_exception_path], f"Allowed WSS did not reach exactly one HTTP Upgrade: {secure_websocket_requests}"
+
             status, payload, raw = helpers["request"](port, "DELETE", f"/session/{session}")
             assert status == 200 and payload == {"value": None}, f"Delete Session failed: {raw}"
             session = None
@@ -468,6 +618,8 @@ def run_test(webdriver_binary):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+            tls_server.shutdown()
+            tls_server.server_close()
             server.shutdown()
             server.server_close()
 

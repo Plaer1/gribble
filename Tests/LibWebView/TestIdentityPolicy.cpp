@@ -225,3 +225,91 @@ TEST_CASE(identity_policy_resolution_owns_its_profile_snapshot)
     EXPECT_EQ(snapshot.revision, 42u);
     EXPECT_EQ(snapshot.provenance, IdentityProvenance::ProfileDefault);
 }
+
+TEST_CASE(identity_policy_blacklist_whitelist_and_protected_literals)
+{
+    auto blacklist_configuration = base_configuration();
+    blacklist_configuration.selector_mode = IdentitySelectorMode::Blacklist;
+    blacklist_configuration.blacklist_hosts.append("*.private.test"_string);
+    blacklist_configuration.tab_overrides.append(profile_override(33, "tab"sv));
+    blacklist_configuration.protected_url_keywords.append("login.example.test/secure"_string);
+    blacklist_configuration.site_rules.append(profile_rule("login-rule"sv, 1, "login.example.test"sv, "site"sv));
+    auto blacklist = make_policy(move(blacklist_configuration));
+
+    EXPECT_EQ(blacklist.resolve("https://public.test/"sv).profile.id, "default"_string);
+    EXPECT_EQ(blacklist.resolve("https://sub.private.test/"sv).profile.mode, IdentityProfileMode::Native);
+    EXPECT_EQ(blacklist.resolve("https://sub.private.test/"sv, {}, 33).profile.id, "tab"_string);
+    auto protected_match = blacklist.resolve("https://login.example.test/secure/profile"sv, {}, 33);
+    EXPECT_EQ(protected_match.profile.mode, IdentityProfileMode::Native);
+    EXPECT_EQ(protected_match.provenance, IdentityProvenance::ProtectedUrl);
+    EXPECT_EQ(blacklist.resolve("https://login.example.test/Secure/profile"sv, {}, 33).profile.id, "tab"_string);
+
+    auto whitelist_configuration = base_configuration();
+    whitelist_configuration.selector_mode = IdentitySelectorMode::Whitelist;
+    whitelist_configuration.whitelist_hosts.append("allowed.test"_string);
+    auto whitelist = make_policy(move(whitelist_configuration));
+    EXPECT_EQ(whitelist.resolve("https://allowed.test/"sv).profile.id, "default"_string);
+    EXPECT_EQ(whitelist.resolve("https://child.allowed.test/"sv).profile.mode, IdentityProfileMode::Native);
+    EXPECT_EQ(whitelist.resolve("https://other.test/"sv).profile.mode, IdentityProfileMode::Native);
+}
+
+TEST_CASE(identity_policy_custom_groups_use_service_choices_and_wildcard_fallback)
+{
+    auto configuration = base_configuration();
+    configuration.selector_mode = IdentitySelectorMode::Custom;
+    configuration.custom_pools.append({
+        .id = "shared-group"_string,
+        .host_patterns = { "one.test"_string, "two.test"_string },
+        .profile_ids = { "window"_string, "site"_string },
+    });
+    configuration.custom_pools.append({
+        .id = "wildcard"_string,
+        .host_patterns = { "*"_string },
+        .profile_ids = { "tab"_string, "site"_string },
+    });
+    configuration.custom_fallback_profile_ids = { "window"_string, "default"_string };
+    configuration.site_rules.append(profile_rule("explicit-site"sv, 0, "explicit.test"sv, "site"sv));
+    Vector<IdentityPoolChoice> choices {
+        { "shared-group"_string, "site"_string },
+        { "wildcard"_string, "tab"_string },
+        { ""_string, "default"_string },
+    };
+    auto policy = MUST(IdentityPolicy::create(move(configuration), move(choices)));
+
+    auto one = policy.resolve("https://one.test/"sv);
+    auto two = policy.resolve("https://two.test/"sv);
+    EXPECT_EQ(one.profile.id, "site"_string);
+    EXPECT_EQ(two.profile.id, "site"_string);
+    EXPECT_EQ(one.matched_rule_id, Optional<String> { "shared-group"_string });
+    EXPECT_EQ(policy.resolve("https://other.test/"sv).profile.id, "tab"_string);
+    EXPECT_EQ(policy.resolve("https://explicit.test/"sv).profile.id, "site"_string);
+
+    auto global_fallback_configuration = base_configuration();
+    global_fallback_configuration.selector_mode = IdentitySelectorMode::Custom;
+    global_fallback_configuration.custom_pools.append({
+        .id = "one-host"_string,
+        .host_patterns = { "one.test"_string },
+        .profile_ids = { "site"_string },
+    });
+    global_fallback_configuration.custom_fallback_profile_ids = { "window"_string, "tab"_string };
+    auto global_fallback = MUST(IdentityPolicy::create(move(global_fallback_configuration), Vector<IdentityPoolChoice> { { ""_string, "window"_string } }));
+    EXPECT_EQ(global_fallback.resolve("https://other.test/"sv).profile.id, "window"_string);
+
+    auto invalid = base_configuration();
+    invalid.selector_mode = IdentitySelectorMode::Custom;
+    invalid.custom_pools.append({
+        .id = "bad-wildcard"_string,
+        .host_patterns = { "*"_string, "one.test"_string },
+        .profile_ids = { "site"_string },
+    });
+    EXPECT(IdentityPolicy::create(move(invalid)).is_error());
+
+    auto duplicate_candidates = base_configuration();
+    duplicate_candidates.selector_mode = IdentitySelectorMode::Custom;
+    duplicate_candidates.custom_pools.append({
+        .id = "duplicates"_string,
+        .host_patterns = { "one.test"_string },
+        .profile_ids = { "site"_string, "site"_string },
+    });
+    EXPECT(IdentityPolicy::create(move(duplicate_candidates)).is_error());
+}

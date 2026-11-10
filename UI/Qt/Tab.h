@@ -16,6 +16,7 @@
 #include <LibAudio/Audibility.h>
 #include <LibWakeLock/DisplaySleepInhibitor.h>
 #include <LibWebCommon/Page/PageId.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/SessionStore.h>
@@ -104,6 +105,7 @@ public:
         VERIFY(m_view);
         return *m_view;
     }
+    WebView::ViewImplementation* open_url_in_new_tab_for_view(URL::URL const&, Web::HTML::ActivateTab);
     WebContentView const& view() const
     {
         VERIFY(m_view);
@@ -183,6 +185,15 @@ public:
     bool is_pinned() const { return m_is_pinned; }
     // BrowserWindow pins and unpins tabs, since it keeps each window's pinned tabs at the start of its strip.
     void set_pinned(bool);
+
+    // Activity facts that protect a background page from hibernation. They are conservative: input typed into an
+    // editable field or a granted/pending permission holds until the next top-level navigation.
+    bool has_unsaved_user_input() const { return m_has_unsaved_user_input; }
+    bool has_capture_permission_activity() const { return m_permission_granted_for_document || !m_pending_permission_requests.is_empty(); }
+    bool has_open_dialog() const;
+
+    void rewind_to_first_page_of_site();
+    void fast_forward_to_next_page();
 
     bool url_is_hidden() const { return m_location_edit->url_is_hidden(); }
     void set_url_is_hidden(bool url_is_hidden) { m_location_edit->set_url_is_hidden(url_is_hidden); }
@@ -321,6 +332,8 @@ private:
 
     JavaScriptDialog* m_javascript_dialog { nullptr };
     Function<void(bool)> m_before_unload_completion;
+    Optional<Web::HTML::CrossProcessId> m_handoff_before_unload_operation_id;
+    Function<void(bool)> m_handoff_before_unload_completion;
     QPointer<QColorDialog> m_color_picker_dialog;
     QPointer<QFileDialog> m_file_picker_dialog;
     QPointer<QMessageBox> m_external_url_confirmation_dialog;
@@ -330,6 +343,8 @@ private:
         Vector<Function<void(bool granted)>> on_decided;
     };
     HashMap<String, PendingPermissionRequests> m_pending_permission_requests;
+    bool m_has_unsaved_user_input { false };
+    bool m_permission_granted_for_document { false };
 
     bool m_suppress_javascript_dialogs_until_navigation { false };
     // The dialogs the current document has shown, and whether the user stopped it from showing more.

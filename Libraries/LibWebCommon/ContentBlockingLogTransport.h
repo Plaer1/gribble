@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/NumericLimits.h>
+#include <AK/Optional.h>
 
 namespace WebCommon {
 
@@ -135,6 +136,36 @@ public:
 
 private:
     u64 m_in_flight_batch_id { 0 };
+};
+
+// The browser accepts only monotonic cumulative Block counts for the current
+// session statistics epoch. Epoch changes establish a fresh zero baseline.
+class ReportedContentBlockingCountSequence {
+public:
+    Optional<u64> accept_delta(u64 expected_epoch, u64 epoch, u64 cumulative_count)
+    {
+        if (expected_epoch == 0 || epoch == 0 || epoch != expected_epoch)
+            return {};
+
+        if (m_epoch != epoch) {
+            m_epoch = epoch;
+            m_last_count = 0;
+        }
+
+        if (cumulative_count <= m_last_count)
+            return {};
+
+        auto delta = cumulative_count - m_last_count;
+        m_last_count = cumulative_count;
+        return delta;
+    }
+
+    u64 epoch() const { return m_epoch; }
+    u64 last_count() const { return m_last_count; }
+
+private:
+    u64 m_epoch { 0 };
+    u64 m_last_count { 0 };
 };
 
 }

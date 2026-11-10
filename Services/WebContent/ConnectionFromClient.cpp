@@ -15,12 +15,14 @@
 #include <AK/Math.h>
 #include <AK/OwnPtr.h>
 #include <AK/QuickSort.h>
+#include <AK/Time.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibCompositing/FontServiceClient.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
+#include <LibCore/System.h>
 #include <LibDevTools/IndexedDBSerialization.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
@@ -110,6 +112,10 @@
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentCompositorHost.h>
 #include <WebContent/WebDriverBiDi.h>
+#if defined(AK_OS_LINUX)
+#    include <pthread.h>
+#    include <signal.h>
+#endif
 
 namespace WebContent {
 
@@ -141,6 +147,104 @@ void ConnectionFromClient::did_destroy_compositor_context(Web::CompositorContext
 void ConnectionFromClient::die()
 {
     Core::Process::terminate_immediately(0);
+}
+
+void ConnectionFromClient::request_storage_write_drain(u64 operation_nonce)
+{
+    if (operation_nonce == 0)
+        return;
+    // This sends the acknowledgement on the same transport after the drain request has been dispatched. Normal
+    // ordered browser dispatch therefore sees prior storage writes from this connection before the acknowledgement.
+    async_did_drain_storage_writes(operation_nonce);
+}
+
+void ConnectionFromClient::prepare_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+    Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity)
+{
+    auto refuse = [&] {
+        async_did_prepare_hibernation(page_id, session_window_id, session_tab_id, host_generation, operation_nonce, traversable_id, document_id, entry_identity, false, {}, {}, {});
+    };
+
+    if (session_window_id <= 0 || session_tab_id <= 0 || host_generation == 0 || operation_nonce == 0
+        || traversable_id.namespace_id == 0 || traversable_id.local_id == 0 || document_id.namespace_id == 0 || document_id.local_id == 0
+        || entry_identity.document_state_id.namespace_id == 0 || entry_identity.document_state_id.local_id == 0 || entry_identity.navigation_api_id.is_empty()
+        || operation_nonce <= m_last_hibernation_prepare_nonce
+        || m_hibernation_prepare_attempted || m_hibernation_preparation.has_value()) {
+        refuse();
+        return;
+    }
+
+#if defined(AK_OS_LINUX)
+    m_hibernation_prepare_attempted = true;
+    m_last_hibernation_prepare_nonce = operation_nonce;
+    m_hibernation_preparation = HibernationPreparationBinding {
+        .page_id = page_id,
+        .session_window_id = session_window_id,
+        .session_tab_id = session_tab_id,
+        .host_generation = host_generation,
+        .operation_nonce = operation_nonce,
+        .traversable_id = traversable_id,
+        .document_id = document_id,
+        .entry_identity = entry_identity,
+    };
+
+    PageClient::HibernationCapture capture;
+    auto source_page = page(page_id);
+    if (source_page.has_value() && !source_page->has_active_devtools_client()) {
+        size_t page_count = 0;
+        PageClient* only_page = nullptr;
+        m_page_host->for_each_page([&](PageClient& candidate) {
+            ++page_count;
+            if (candidate.id() == page_id)
+                only_page = &candidate;
+        });
+        if (page_count == 1 && only_page == &source_page.value()) {
+            capture = source_page->capture_hibernation_state(session_window_id, session_tab_id, host_generation, operation_nonce,
+                traversable_id, document_id, entry_identity);
+        }
+    }
+
+    auto captured = capture.captured;
+    Optional<Web::HTML::FormStructureObservation::ActivityPageReply> activity;
+    Optional<Web::HTML::FormStructureObservation::FormStatePageReply> form_state;
+    if (captured) {
+        activity = move(capture.activity);
+        form_state = move(capture.form_state);
+    }
+    async_did_prepare_hibernation(page_id, session_window_id, session_tab_id, host_generation, operation_nonce, traversable_id, document_id, entry_identity,
+        captured, captured ? move(capture.viewport_state) : Optional<Web::HTML::SessionHistoryEntryPersistedState> {},
+        move(activity), move(form_state));
+
+    // This proves only that the prepared message left this connection's local queue. The browser must also receive the
+    // tagged reply and observe this exact child's SIGSTOP before it may commit anything.
+    auto flush_result = transport().flush_until(MonotonicTime::now() + AK::Duration::from_seconds(2));
+    if (flush_result != IPC::TransportSocket::FlushResult::Drained)
+        dbgln("Unable to flush tagged hibernation prepare reply before self-stop; stopping conservatively for abort");
+
+    // Deliberately stop before returning to the WebContent dispatch loop. If the browser aborts, SIGCONT resumes this
+    // same handler stack and its tagged acknowledgement is queued before any later author work can be dispatched.
+    auto stop_result = pthread_kill(pthread_self(), SIGSTOP);
+    if (stop_result != 0) {
+        dbgln("Unable to self-stop WebContent for a tagged hibernation prepare: {}", stop_result);
+        Core::Process::terminate_immediately(1);
+    }
+
+    if (!m_hibernation_preparation.has_value())
+        return;
+    auto binding = m_hibernation_preparation.release_value();
+    async_did_resume_hibernation(binding.page_id, binding.session_window_id, binding.session_tab_id, binding.host_generation,
+        binding.operation_nonce, binding.traversable_id, binding.document_id, move(binding.entry_identity));
+    if (transport().flush_until(MonotonicTime::now() + AK::Duration::from_seconds(2)) != IPC::TransportSocket::FlushResult::Drained) {
+        dbgln("Unable to flush tagged hibernation resume acknowledgement; terminating exact WebContent child");
+        Core::Process::terminate_immediately(1);
+    }
+    // The exact tagged acknowledgement is now on the transport, and the coordinator separately requires the
+    // matching ProcessManager AbortResumed proof before rearming its own latch.
+    m_hibernation_prepare_attempted = false;
+#else
+    // The exact stop/continue protocol is currently implemented only for Linux ProcessMonitor observations.
+    refuse();
+#endif
 }
 
 void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
@@ -508,6 +612,22 @@ TestConnection* ConnectionFromClient::test_connection()
     return m_test_connection;
 }
 
+ErrorOr<void> ConnectionFromClient::hold_content_blocker_validation_for_testing()
+{
+    if (!test_connection())
+        return Error::from_string_literal("Content blocker validation hold is available only on the test-only WebContent endpoint");
+    m_hold_content_blocker_validation_for_testing = true;
+    m_content_blocker_validation_was_held_for_testing = false;
+    return {};
+}
+
+ErrorOr<bool> ConnectionFromClient::content_blocker_validation_was_held_for_testing()
+{
+    if (!test_connection())
+        return Error::from_string_literal("Content blocker validation hold is available only on the test-only WebContent endpoint");
+    return m_content_blocker_validation_was_held_for_testing;
+}
+
 void ConnectionFromClient::connect_to_test_endpoint(IPC::TransportHandle handle)
 {
     auto transport = MUST(handle.create_transport());
@@ -540,7 +660,7 @@ void ConnectionFromClient::update_screen_rects(Web::PageId page_id, Vector<Web::
         page->set_screen_rects(rects, available_rects, main_screen);
 }
 
-void ConnectionFromClient::populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulationRequest request, Web::HTML::NavigationPopulationResult result, String document_script_snapshot)
+void ConnectionFromClient::populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulationRequest request, Web::HTML::NavigationPopulationResult result, String document_script_snapshot, ByteBuffer document_script_values)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -548,7 +668,19 @@ void ConnectionFromClient::populate_navigation(Web::PageId page_id, Web::HTML::N
         return;
     }
 
-    page->populate_navigation(move(request), move(result), move(document_script_snapshot));
+    page->populate_navigation(move(request), move(result), move(document_script_snapshot), move(document_script_values));
+}
+
+void ConnectionFromClient::customization_gm_dispatch(Web::PageId page_id, String token, String installation_id, String payload)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->customization_gm_dispatch(token, installation_id, payload);
+}
+
+void ConnectionFromClient::set_customization_user_styles(Web::PageId page_id, String encoded_styles)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->set_customization_user_styles(encoded_styles);
 }
 
 void ConnectionFromClient::stop_loading(Web::PageId page_id)
@@ -574,6 +706,70 @@ void ConnectionFromClient::run_beforeunload_check(Web::PageId page_id, Web::HTML
     page->page().history_executor().run_ui_beforeunload_check(move(navigable_ids), move(target_entry), user_involvement_for_navigate_event, unload_prompt_shown, GC::create_function(Web::HTML::main_thread_event_loop().heap(), [this, page_id, check_id](Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown unload_prompt_shown) {
         async_beforeunload_check_result(page_id, check_id, result, unload_prompt_shown);
     }));
+}
+
+void ConnectionFromClient::run_handoff_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Vector<Web::HTML::CrossProcessId> navigable_ids)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value()) {
+        async_handoff_beforeunload_check_result(page_id, operation_id, Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload, Web::HTML::UnloadPromptShown::No);
+        return;
+    }
+
+    page->page().history_executor().run_ui_handoff_beforeunload_check(operation_id, move(navigable_ids), GC::create_function(Web::HTML::main_thread_event_loop().heap(), [this, page_id, operation_id](Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown unload_prompt_shown) {
+        async_handoff_beforeunload_check_result(page_id, operation_id, result, unload_prompt_shown);
+    }));
+}
+
+void ConnectionFromClient::cancel_handoff_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId operation_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().cancel_active_handoff_beforeunload_check(operation_id, false);
+}
+
+void ConnectionFromClient::handoff_before_unload_closed(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, bool accepted)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().handoff_before_unload_closed(operation_id, accepted);
+}
+
+void ConnectionFromClient::capture_tab_viewport_scroll(Web::PageId page_id, i64 session_tab_id, u64 host_generation, u64 capture_epoch, u64 operation_nonce,
+    Vector<Web::HTML::CrossProcessId> expected_navigable_ids,
+    Vector<Web::HTML::CrossProcessId> expected_document_ids,
+    Vector<Web::HTML::SessionHistoryEntryIdentity> expected_entry_identities)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value()) {
+        async_did_capture_tab_viewport_scroll(page_id, session_tab_id, host_generation, capture_epoch, operation_nonce, false, {}, {}, {});
+        return;
+    }
+    page->capture_tab_viewport_scroll(session_tab_id, host_generation, capture_epoch, operation_nonce, move(expected_navigable_ids), move(expected_document_ids), move(expected_entry_identities));
+}
+
+void ConnectionFromClient::capture_tab_form_activity(Web::PageId page_id, Web::HTML::FormStructureObservation::ActivityPageRequest request)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        // No reply is synthesized for an absent page. The browser's bounded
+        // timeout leaves the missing participant protected.
+        return;
+    page->capture_tab_form_activity(move(request));
+}
+
+void ConnectionFromClient::capture_tab_form_structure(Web::PageId page_id, Web::HTML::FormStructureObservation::StructuralPageRequest request)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+    page->capture_tab_form_structure(move(request));
+}
+
+void ConnectionFromClient::capture_tab_form_state(Web::PageId page_id, Web::HTML::FormStructureObservation::StructuralPageRequest request)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+    page->capture_tab_form_state(move(request));
 }
 
 void ConnectionFromClient::unload_check_result(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Web::HTML::CheckIfUnloadingIsCanceledResult result)
@@ -617,7 +813,7 @@ void ConnectionFromClient::queue_navigation_api_state_clear_task(Web::PageId pag
     navigable->queue_navigation_api_state_clear_task();
 }
 
-void ConnectionFromClient::continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation population, String document_script_snapshot)
+void ConnectionFromClient::continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation population, String document_script_snapshot, ByteBuffer document_script_values)
 {
     auto page = this->page(page_id);
     auto navigable_id = population.request.navigable_id;
@@ -626,20 +822,20 @@ void ConnectionFromClient::continue_history_navigation_population(Web::PageId pa
         return;
     }
     if (population.result.document_id.has_value())
-        page->admit_document_script_snapshot(navigable_id, population.request.navigation_id, *population.result.document_id, move(document_script_snapshot));
+        page->admit_document_script_snapshot(navigable_id, population.request.navigation_id, *population.result.document_id, move(document_script_snapshot), move(document_script_values));
 
     auto& history_executor = page->page().history_executor();
     if (history_executor.resume_history_navigation_population(operation_id, move(population)))
         return;
     auto user_involvement = population.request.user_involvement;
-    history_executor.run_ui_changing_navigable_history_job(operation_id, navigable_id, move(target_entry), user_involvement, navigation_type, {}, ongoing_navigation_is_traversal, {},
+    history_executor.run_ui_changing_navigable_history_job(operation_id, navigable_id, move(target_entry), user_involvement, navigation_type, {}, ongoing_navigation_is_traversal, {}, {},
         GC::create_function(Web::HTML::main_thread_event_loop().heap(), [this, page_id, operation_id, navigable_id](Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only, Optional<Web::HTML::CrossProcessId> target_document_id) {
             async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, disposition, update_only, target_document_id);
         }),
         move(population));
 }
 
-void ConnectionFromClient::run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot_params)
+void ConnectionFromClient::run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot_params, Optional<Web::HTML::BrowserOwnedHistoryNavigationContext> browser_owned_history_context)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -647,7 +843,7 @@ void ConnectionFromClient::run_changing_navigable_history_job(Web::PageId page_i
         return;
     }
 
-    page->page().history_executor().run_ui_changing_navigable_history_job(operation_id, navigable_id, move(target_entry), user_involvement, navigation_type, move(finalized_navigation_id), ongoing_navigation_is_traversal, move(source_snapshot_params), GC::create_function(Web::HTML::main_thread_event_loop().heap(), [this, page_id, operation_id, navigable_id](Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only, Optional<Web::HTML::CrossProcessId> target_document_id) {
+    page->page().history_executor().run_ui_changing_navigable_history_job(operation_id, navigable_id, move(target_entry), user_involvement, navigation_type, move(finalized_navigation_id), ongoing_navigation_is_traversal, move(source_snapshot_params), move(browser_owned_history_context), GC::create_function(Web::HTML::main_thread_event_loop().heap(), [this, page_id, operation_id, navigable_id](Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only, Optional<Web::HTML::CrossProcessId> target_document_id) {
         async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, disposition, update_only, target_document_id);
     }));
 }
@@ -3147,10 +3343,11 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     async_did_update_input_method_state(page_id, caret_rect, is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor));
 }
 
-void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites, bool log_enabled, u64 log_capture_epoch)
+void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites, bool log_enabled, u64 log_capture_epoch, u64 statistics_epoch)
 {
     if (auto page = this->page(page_id); page.has_value()) {
         page->page().set_content_blocking_policy(enabled, disabled_sites);
+        page->set_content_blocking_statistics_epoch(statistics_epoch);
         page->set_content_blocking_log_capture(log_enabled, log_capture_epoch);
     }
 }
@@ -3161,23 +3358,45 @@ void ConnectionFromClient::acknowledge_content_blocking_log_batch(Web::PageId pa
         page->acknowledge_content_blocking_log_batch(log_capture_epoch, batch_id);
 }
 
-void ConnectionFromClient::set_content_blockers(Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer, Core::AnonymousBuffer dynamic_rules_buffer)
+void ConnectionFromClient::start_content_blocker_element_picker(Web::PageId page_id, bool zapper)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        (void)page->start_content_blocker_element_picker(zapper);
+}
+
+void ConnectionFromClient::set_content_blockers(u64 request_id, u64 policy_revision, Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer, Core::AnonymousBuffer dynamic_rules_buffer, bool debug_attribution, u8 active_tag_mask)
 {
     auto& blocker = Web::ContentBlocker::the();
-    auto had_cosmetic_rules = blocker.has_cosmetic_rules();
-    auto result = blocker.set_policy_from_bytes(patterns_buffer.bytes(), resource_pack_buffer.bytes(), dynamic_rules_buffer.bytes());
-    if (result.is_error()) {
-        dbgln("Failed to set content blockers: {}", result.error());
+    bool accepted = request_id > m_last_content_blocker_snapshot_request_id && policy_revision >= m_content_blocker_snapshot_revision;
+    auto error = String {};
+    if (!accepted) {
+        error = "Stale content blocker snapshot"_string;
+    } else {
+        auto had_cosmetic_rules = blocker.has_cosmetic_rules();
+        auto result = blocker.set_policy_from_source_bundle(patterns_buffer.bytes(), resource_pack_buffer.bytes(), dynamic_rules_buffer.bytes(), debug_attribution, active_tag_mask);
+        if (result.is_error()) {
+            error = MUST(String::formatted("{}", result.error()));
+            accepted = false;
+        } else {
+            m_last_content_blocker_snapshot_request_id = request_id;
+            m_content_blocker_snapshot_revision = policy_revision;
+            if (had_cosmetic_rules || blocker.has_cosmetic_rules())
+                m_page_host->invalidate_user_style();
+        }
+    }
+
+    async_did_set_content_blockers(request_id, policy_revision, accepted, m_content_blocker_snapshot_revision, blocker.debug_attribution_enabled(), blocker.procedural_cosmetic_snapshot_incomplete(), blocker.generation(), blocker.active_social_embed_tag_mask(), move(error));
+}
+
+void ConnectionFromClient::validate_content_blockers(u64 request_id, Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer, Core::AnonymousBuffer dynamic_rules_buffer, u8 active_tag_mask)
+{
+    if (m_hold_content_blocker_validation_for_testing) {
+        m_content_blocker_validation_was_held_for_testing = true;
         return;
     }
 
-    if (had_cosmetic_rules || blocker.has_cosmetic_rules())
-        m_page_host->invalidate_user_style();
-}
-
-void ConnectionFromClient::validate_content_blockers(u64 request_id, Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer, Core::AnonymousBuffer dynamic_rules_buffer)
-{
-    auto result = Web::ContentBlocker::the().validate_policy_from_bytes(patterns_buffer.bytes(), resource_pack_buffer.bytes(), dynamic_rules_buffer.bytes());
+    auto& blocker = Web::ContentBlocker::the();
+    auto result = blocker.validate_policy_source_bundle(patterns_buffer.bytes(), resource_pack_buffer.bytes(), dynamic_rules_buffer.bytes(), blocker.debug_attribution_enabled(), active_tag_mask);
     if (result.is_error()) {
         async_did_validate_content_blockers(request_id, false, MUST(String::formatted("{}", result.error())));
         return;
@@ -3689,6 +3908,15 @@ void ConnectionFromClient::request_close_preflight(Web::PageId page_id, u64 requ
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
+        async_did_complete_close_preflight(page_id, request_id, false);
+        return;
+    }
+
+    if (auto active_check = page->page().active_handoff_beforeunload_check(); active_check && active_check->handoff_operation_id().has_value()) {
+        // This page may have a RemoteNavigable as its root, so the LocalTraversable
+        // preflight below cannot see the cross-process handoff reservation. Reject
+        // the ordinary close and cancel the exact tagged prompt before responding.
+        page->page().cancel_active_handoff_beforeunload_check(*active_check->handoff_operation_id(), true);
         async_did_complete_close_preflight(page_id, request_id, false);
         return;
     }

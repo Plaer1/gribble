@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Array.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/JsonValue.h>
@@ -20,6 +21,7 @@
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWebCommon/Interaction/GestureConfiguration.h>
 #include <LibWebCommon/WebView/BrowsingBehavior.h>
+#include <LibWebCommon/WebView/ContentBlockerSocialEmbedTags.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/Options.h>
 #include <LibWebView/SearchEngine.h>
@@ -64,12 +66,29 @@ enum class VerticalTabsPosition : u8 {
     Right,
 };
 
+enum class TabStackPresentation : u8 {
+    TwoLevel,
+    Accordion,
+    Compact,
+};
+
 struct TabSettings {
     bool vertical_tabs_enabled { false };
     bool vertical_tabs_expanded { true };
     bool vertical_tabs_expand_on_hover { false };
     VerticalTabsPosition vertical_tabs_position { VerticalTabsPosition::Left };
     Optional<u16> vertical_tabs_expanded_width;
+
+    // Automatic hibernation of background tabs stays off until the user enables it. Balanced is 4 hours.
+    static constexpr u32 default_automatic_hibernation_timeout_minutes = 240;
+    static constexpr u32 minimum_automatic_hibernation_timeout_minutes = 1;
+    static constexpr u32 maximum_automatic_hibernation_timeout_minutes = 7 * 24 * 60;
+    TabStackPresentation stack_presentation { TabStackPresentation::TwoLevel };
+    bool automatic_hibernation_enabled { false };
+    u32 automatic_hibernation_timeout_minutes { default_automatic_hibernation_timeout_minutes };
+    // Exact canonical HTTP(S) hostnames protected from automatic and manual hibernation.
+    // These are user preferences, not browsing history, and are never modified by private windows.
+    OrderedHashTable<String> hibernation_site_exclusions;
 };
 
 struct SearchEngineSettings {
@@ -109,6 +128,10 @@ struct ContentBlockerList {
     Vector<URL::URL> mirrors {};
     bool recommended_by_upstream { false };
 };
+
+// Local list names are persisted metadata and may also arrive through internal
+// WebUI messages. Keep them within a conventional filename-component bound.
+inline constexpr size_t maximum_content_blocker_list_name_size = 255;
 
 class ContentBlockingCatalog;
 
@@ -207,6 +230,8 @@ public:
     static TabSettings parse_tab_settings(JsonValue const&);
     TabSettings const& tab_settings() const { return m_tab_settings; }
     void set_tab_settings(TabSettings);
+    bool is_hibernation_site_excluded(URL::URL const&) const;
+    ErrorOr<void> set_hibernation_site_excluded(URL::URL const&, bool excluded);
 
     Web::Interaction::GestureConfiguration const& gesture_settings() const { return m_gesture_settings; }
     ErrorOr<void> set_gesture_settings(Web::Interaction::GestureConfiguration);
@@ -247,6 +272,9 @@ public:
 
     bool content_blocker_enabled() const { return m_content_blocker_enabled; }
     void set_content_blocker_enabled(bool);
+    u8 content_blocker_social_embed_tag_mask() const { return m_content_blocker_social_embed_tag_mask; }
+    bool content_blocker_social_embed_tag_enabled(ContentBlockerSocialEmbedTag) const;
+    void set_content_blocker_social_embed_tag_enabled(ContentBlockerSocialEmbedTag, bool);
 
     HashTable<String> const& content_blocker_disabled_sites() const { return m_content_blocker_disabled_sites; }
     bool content_blocker_enabled_for_site(StringView) const;
@@ -256,6 +284,8 @@ public:
     // Merge data-only catalog entries before reading saved enabled states. Existing identifiers remain stable.
     void merge_content_blocking_catalog(ContentBlockingCatalog const&);
     Optional<ContentBlockerList const&> content_blocker_list(StringView identifier) const;
+    String generate_content_blocker_list_identifier() const;
+    ErrorOr<void> add_content_blocker_list_checked(String identifier, String name, Optional<URL::URL> = {});
     String add_content_blocker_list(String name, Optional<URL::URL> = {});
     void set_content_blocker_list_enabled(StringView identifier, bool);
     bool remove_content_blocker_list(StringView identifier);
@@ -287,9 +317,12 @@ public:
     void remove_observer(Badge<SettingsObserver>, SettingsObserver&);
 
 private:
+    friend class SettingsTestAccess;
+
     explicit Settings(ByteString settings_path);
 
     void persist_settings();
+    ErrorOr<void> set_hibernation_site_excluded_impl(URL::URL const&, bool excluded, Function<ErrorOr<void>()> before_replace);
 
     ByteString m_settings_path;
     bool m_first_run_complete { false };
@@ -297,7 +330,7 @@ private:
     WindowSettings m_window_settings;
 
     URL::URL m_new_tab_page_url;
-    bool m_restore_previous_session { false };
+    bool m_restore_previous_session { true };
     Vector<String> m_languages;
 
     Appearance m_appearance;
@@ -316,8 +349,9 @@ private:
     GlobalPrivacyControl m_global_privacy_control { GlobalPrivacyControl::No };
 
     bool m_background_networking_enabled { true };
-    bool m_filter_list_updates_enabled { false };
-    bool m_content_blocker_enabled { false };
+    bool m_filter_list_updates_enabled { true };
+    bool m_content_blocker_enabled { true };
+    u8 m_content_blocker_social_embed_tag_mask { 0 };
     HashTable<String> m_content_blocker_disabled_sites;
     Vector<ContentBlockerList> m_content_blocker_lists;
     String m_custom_content_blocker_filters;

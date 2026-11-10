@@ -32,6 +32,8 @@ public:
 
     ErrorOr<Optional<Value>> get(CapabilityToken const&, ExecutionOwner const&, StringView key);
     ErrorOr<void> set(CapabilityToken const&, ExecutionOwner const&, StringView key, StringView data);
+    ErrorOr<Vector<String>> set_many(CapabilityToken const&, ExecutionOwner const&, ReadonlySpan<ValueMutation>);
+    ErrorOr<Vector<String>> remove_many(CapabilityToken const&, ExecutionOwner const&, ReadonlySpan<ValueMutation>);
     ErrorOr<BrokerValueKeyPage> list(CapabilityToken const&, ExecutionOwner const&, size_t offset, size_t limit);
     ErrorOr<void> remove(CapabilityToken const&, ExecutionOwner const&, StringView key);
 

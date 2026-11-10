@@ -74,14 +74,14 @@ void ControlConnectionFromClient::die()
         Core::EventLoop::current().quit(0);
 }
 
-ErrorOr<ControlConnectionFromClient::ClientSocket> ControlConnectionFromClient::create_client_socket(IsPrivate is_private, SiteBinding site_binding)
+ErrorOr<ControlConnectionFromClient::ClientSocket> ControlConnectionFromClient::create_client_socket(IsPrivate is_private, SiteBinding site_binding, ClientRole client_role)
 {
     auto paired = TRY(IPC::Transport::create_paired());
     auto handle = move(paired.remote_handle);
     auto disk_cache = is_private == IsPrivate::Yes ? Optional<HTTP::DiskCache&> {} : m_disk_cache;
 
     // Note: A ref is stored in the m_connections map
-    auto client = adopt_ref(*new RequestServer::ConnectionFromClient(move(paired.local), is_private, site_binding, m_connections, m_request_transfer_leases, disk_cache));
+    auto client = adopt_ref(*new RequestServer::ConnectionFromClient(move(paired.local), is_private, site_binding, m_connections, m_request_transfer_leases, disk_cache, client_role));
 
     return ClientSocket { .handle = move(handle), .client_id = client->client_id() };
 }
@@ -131,6 +131,22 @@ Messages::RequestServerControl::ConnectNewClientsResponse ControlConnectionFromC
     }
 
     return { move(handles), move(client_ids) };
+}
+
+Messages::RequestServerControl::ConnectBrowserClientResponse ControlConnectionFromClient::connect_browser_client(IsPrivate is_private)
+{
+    if (is_private != IsPrivate::No && is_private != IsPrivate::Yes) {
+        did_misbehave("connect_browser_client: invalid private-session value");
+        return { IPC::TransportHandle {}, -1 };
+    }
+
+    auto client_socket = create_client_socket(is_private, SiteBinding::Unrestricted, ClientRole::BrowserUI);
+    if (client_socket.is_error()) {
+        dbgln("Failed to create browser client socket: {}", client_socket.error());
+        return { IPC::TransportHandle {}, -1 };
+    }
+
+    return { move(client_socket.value().handle), client_socket.value().client_id };
 }
 
 void ControlConnectionFromClient::bind_client_to_site(int client_id, Utf16String top_level_site, Optional<Utf16String> frame_site)

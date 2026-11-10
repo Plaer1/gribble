@@ -5,11 +5,18 @@
  */
 
 #include <AK/Base64.h>
+#include <AK/Checked.h>
 #include <AK/Enumerate.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/Random.h>
+#include <AK/LexicalPath.h>
+#include <AK/Platform.h>
+#include <AK/ScopeGuard.h>
+#include <AK/StringBuilder.h>
+#include <LibCore/Directory.h>
 #include <LibCore/File.h>
+#include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
@@ -33,6 +40,50 @@ static constexpr auto LAST_MODIFIED_KEY = "lastModified"sv;
 
 static constexpr auto TYPE_BOOKMARK = "bookmark"sv;
 static constexpr auto TYPE_FOLDER = "folder"sv;
+static constexpr size_t MAX_BOOKMARKS_PER_STACK_FOLDER = 100'000;
+
+static ErrorOr<void> write_bookmarks_json_atomically(ByteString const& path, JsonValue const& value, Function<ErrorOr<void>()> before_replace)
+{
+#if defined(AK_OS_WINDOWS)
+    (void)path;
+    (void)value;
+    (void)before_replace;
+    return Error::from_string_literal("Atomic bookmark replacement is unavailable on this platform");
+#else
+    auto directory = LexicalPath { path }.parent();
+    TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
+
+    StringBuilder template_builder;
+    template_builder.append(path);
+    template_builder.append(".tmp.XXXXXX"sv);
+    auto template_text = TRY(template_builder.to_string());
+    auto template_length = template_text.bytes().size();
+    int temporary_fd = -1;
+    auto mutable_template = TRY(ByteString::create_and_overwrite(template_length + 1, [&](Bytes bytes) -> ErrorOr<void> {
+        memcpy(bytes.data(), template_text.bytes().data(), template_length);
+        bytes[template_length] = '\0';
+        temporary_fd = TRY(Core::System::mkstemp(Span<char> { reinterpret_cast<char*>(bytes.data()), bytes.size() }));
+        return {};
+    }));
+    auto temporary_path = StringView { mutable_template.bytes().data(), template_length };
+    ArmedScopeGuard remove_temporary = [&] {
+        if (temporary_fd >= 0)
+            (void)Core::System::close(temporary_fd);
+        (void)Core::System::unlink(temporary_path);
+    };
+
+    auto file = TRY(Core::File::adopt_fd(temporary_fd, Core::File::OpenMode::Write));
+    temporary_fd = -1;
+    auto serialized = value.serialized();
+    TRY(file->write_until_depleted(serialized.bytes()));
+    file->close();
+    if (before_replace)
+        TRY(before_replace());
+    TRY(Core::System::rename(temporary_path, path));
+    remove_temporary.disarm();
+    return {};
+#endif
+}
 
 static Vector<BookmarkItem> parse_bookmark_items(JsonArray const& array)
 {
@@ -305,6 +356,86 @@ String BookmarkStore::add_folder(Optional<String> title, Optional<String const&>
     persist_bookmarks();
     notify_observers();
     return id;
+}
+
+ErrorOr<String> BookmarkStore::add_folder_with_bookmarks(Optional<String> title, Vector<BookmarkItem::Bookmark> bookmarks, Optional<String const&> target_folder_id)
+{
+    return add_folder_with_bookmarks_impl(move(title), move(bookmarks), target_folder_id, {});
+}
+
+ErrorOr<String> BookmarkStore::add_folder_with_bookmarks_impl(Optional<String> title, Vector<BookmarkItem::Bookmark> bookmarks, Optional<String const&> target_folder_id, Function<ErrorOr<void>()> before_replace)
+{
+    if (bookmarks.size() > MAX_BOOKMARKS_PER_STACK_FOLDER)
+        return Error::from_string_literal("Stack contains too many bookmarks to save");
+
+    Checked<size_t> estimated_serialized_bytes { 0 };
+    auto account_string = [&](StringView string) {
+        // JSON string escaping uses at most six output bytes for each UTF-8
+        // input byte (a control character becomes `\\u00XX`).
+        estimated_serialized_bytes += Checked<size_t> { string.bytes().size() } * Checked<size_t> { 6 };
+    };
+    if (title.has_value())
+        account_string(*title);
+    for (auto const& bookmark : bookmarks) {
+        account_string(bookmark.url.serialize());
+        if (bookmark.title.has_value())
+            account_string(*bookmark.title);
+        // Allow for the bookmark object's keys, type, UUID, timestamps and separators.
+        estimated_serialized_bytes += 256;
+        if (estimated_serialized_bytes.has_overflow() || estimated_serialized_bytes.value() > maximum_bulk_folder_serialized_bytes)
+            return Error::from_string_literal("Stack bookmark metadata exceeds the export size limit");
+    }
+    estimated_serialized_bytes += 512;
+    if (estimated_serialized_bytes.has_overflow() || estimated_serialized_bytes.value() > maximum_bulk_folder_serialized_bytes)
+        return Error::from_string_literal("Stack bookmark metadata exceeds the export size limit");
+
+    if (target_folder_id.has_value()) {
+        auto target = find_item_by_id_impl(m_items, *target_folder_id);
+        if (!target.has_value() || !target->is_folder())
+            return Error::from_string_literal("Bookmark destination folder is unavailable");
+    }
+
+    auto now = UnixDateTime::now();
+    Vector<BookmarkItem> children;
+    children.ensure_capacity(bookmarks.size());
+    for (auto& bookmark : bookmarks) {
+        children.append({
+            .id = generate_random_uuid(),
+            .date_added = now,
+            .last_modified = now,
+            .data = move(bookmark),
+        });
+    }
+
+    BookmarkItem folder {
+        .id = generate_random_uuid(),
+        .date_added = now,
+        .last_modified = now,
+        .data = BookmarkItem::Folder {
+            .title = move(title),
+            .children = move(children),
+        },
+    };
+    auto folder_id = folder.id;
+
+    // Build and serialize a complete replacement before touching the current in-memory tree. If writing or rename
+    // fails, observers and callers continue to see the old state.
+    auto replacement_items = m_items;
+    find_target_folder(replacement_items, target_folder_id).append(move(folder));
+
+    JsonArray serialized_items;
+    serialized_items.ensure_capacity(replacement_items.size());
+    for (auto const& item : replacement_items)
+        serialized_items.must_append(serialize_bookmark_item(item, {}));
+
+    JsonObject root;
+    root.set(VERSION_KEY, 2);
+    root.set(ITEMS_KEY, move(serialized_items));
+    TRY(write_bookmarks_json_atomically(m_bookmarks_path, root, move(before_replace)));
+
+    m_items = move(replacement_items);
+    notify_observers();
+    return folder_id;
 }
 
 void BookmarkStore::import_items(JsonArray const& items_array)

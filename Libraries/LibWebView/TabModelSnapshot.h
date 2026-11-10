@@ -15,6 +15,8 @@
 
 namespace WebView {
 
+class BookmarkStackImport;
+
 struct WEBVIEW_API TabModelSnapshotTab {
     TabModelRecord record {};
 };
@@ -42,6 +44,10 @@ struct WEBVIEW_API TabModelSnapshot {
     static ErrorOr<TabModelSnapshot> decode(StringView);
     ErrorOr<String> encode() const;
     ErrorOr<TabModel> restore() const;
+
+private:
+    friend class BookmarkStackImport;
+    static ErrorOr<TabModelSnapshot> capture_for_import(TabModel const&, SessionWindowId);
 };
 
 }

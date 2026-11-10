@@ -34,6 +34,7 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/Internals/Internals.h>
 #include <LibWeb/Loader/GeneratedPagesLoader.h>
 #include <LibWeb/Loader/ResourceLoader.h>
@@ -277,6 +278,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     Web::HTML::Window::set_enable_test_mode(enable_test_mode);
     Web::HTML::Window::set_internals_object_exposed(expose_internals_object);
     Web::HTML::WindowOrWorkerGlobalScopeMixin::set_experimental_interfaces_exposed(expose_experimental_interfaces);
+
+    // A page's identity comes from the browser, which resolves it from the user's identity policy.
+    Web::Identity::set_identity_resolver([](Web::Page& page, URL::URL const& top_level_url) -> RefPtr<Web::Identity::SharedDocumentIdentity const> {
+        if (auto* page_client = dynamic_cast<WebContent::PageClient*>(&page.client()))
+            return page_client->resolve_identity(top_level_url);
+        return nullptr;
+    });
 
     Web::Bindings::initialize_main_thread_vm(Web::HTML::AgentType::SimilarOriginWindow);
     if (stats_log)

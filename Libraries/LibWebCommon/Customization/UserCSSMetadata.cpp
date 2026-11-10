@@ -281,7 +281,7 @@ static Vector<DirectiveLine> extract_directives(StringView source, CommentBounds
                 auto value_offset = static_cast<size_t>(content.characters_without_null_termination() - full_line.characters_without_null_termination()) + static_cast<size_t>(value.characters_without_null_termination() - content.characters_without_null_termination());
                 size_t directive_end = line_end;
                 StringBuilder multiline_value;
-                if (key == "var"sv && (value.starts_with("select "sv) || value.starts_with("number "sv) || value.starts_with("range "sv))) {
+                if (key == "var"sv && (value.starts_with("select "sv) || value.starts_with("dropdown "sv) || value.starts_with("image "sv) || value.starts_with("number "sv) || value.starts_with("range "sv))) {
                     // JSON arrays/objects may span lines. Accumulate only while delimiters remain open.
                     int square_depth = 0;
                     int brace_depth = 0;
@@ -686,6 +686,15 @@ static Optional<UserCSSVariableType> parse_variable_type(StringView type)
         return UserCSSVariableType::Checkbox;
     if (type == "select"sv)
         return UserCSSVariableType::Select;
+    // Stylus' UserCSS format treats `dropdown` as the same option-backed control as `select`.
+    // Keep the parsed representation normalized so validation, storage and the manager control
+    // share the existing bounded option path.
+    if (type == "dropdown"sv)
+        return UserCSSVariableType::Select;
+    // Image options use the same bounded option syntax as select, but resolve only to the
+    // safe raster PNG component accepted by UserCSSResourcePolicy.
+    if (type == "image"sv)
+        return UserCSSVariableType::Image;
     if (type == "number"sv)
         return UserCSSVariableType::Number;
     if (type == "range"sv)
@@ -759,7 +768,7 @@ static Optional<UserCSSVariable> parse_variable(StringView value, UserCSSDirecti
             return {};
         }
         variable.default_value = MUST(String::from_utf8(value_rest));
-    } else if (*type == UserCSSVariableType::Select) {
+    } else if (*type == UserCSSVariableType::Select || *type == UserCSSVariableType::Image) {
         JsonCursor cursor(value_rest);
         Optional<String> selected_default;
         if (!cursor.parse_select(variable.options, selected_default)) {

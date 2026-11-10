@@ -46,6 +46,14 @@ struct NavigationStartRequest {
     Optional<String> directive_state_value;
 };
 
+// UI-issued, one-operation context for repopulating a wake-restored history entry through the browser-owned GET seam.
+// The renderer receives only correlation and resolved identity data; authority remains in the matching UI history op.
+struct BrowserOwnedHistoryNavigationContext {
+    Utf16String navigation_id;
+    String document_identity;
+    bool browser_owned_get_network_seam { true };
+};
+
 // The serializable inputs needed to continue the navigate algorithm in the process selected to
 // populate the pending session history entry's document.
 struct NavigationPopulationRequest {
@@ -57,6 +65,12 @@ struct NavigationPopulationRequest {
     Bindings::NavigationHistoryBehavior history_handling;
     UserNavigationInvolvement user_involvement;
     Utf16String navigation_id;
+    // Browser-resolved document identity for this population. This value is issued by the UI process and is retained
+    // by NavigationLoader; the renderer's returned descriptor is never authoritative for the committed document.
+    Optional<String> document_identity {};
+    // Set only by the browser for an admitted source-less navigation whose
+    // actual Fetch request may rendezvous with a browser-owned request.
+    bool browser_owned_get_network_seam { false };
 };
 
 // The result of running population through step 4. The UI process applies the redirect
@@ -90,6 +104,12 @@ WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationStartRequest c
 
 template<>
 WEBCOMMON_API ErrorOr<Web::HTML::NavigationStartRequest> decode(Decoder&);
+
+template<>
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::BrowserOwnedHistoryNavigationContext const&);
+
+template<>
+WEBCOMMON_API ErrorOr<Web::HTML::BrowserOwnedHistoryNavigationContext> decode(Decoder&);
 
 template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationPopulationRequest const&);

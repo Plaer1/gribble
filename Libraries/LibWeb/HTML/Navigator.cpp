@@ -86,6 +86,7 @@ void Navigator::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_geolocation);
     visitor.visit(m_serial);
     visitor.visit(m_user_activation);
+    visitor.visit(m_user_agent_data);
     visitor.visit(m_service_worker_container);
     visitor.visit(m_media_capabilities);
     visitor.visit(m_media_devices);
@@ -127,6 +128,14 @@ GC::Ref<Serial::Serial> Navigator::serial()
     if (!m_serial)
         m_serial = Serial::Serial::create();
     return *m_serial;
+}
+
+// https://wicg.github.io/ua-client-hints/#dom-navigatorua-useragentdata
+GC::Ref<NavigatorUAData> Navigator::user_agent_data()
+{
+    if (!m_user_agent_data)
+        m_user_agent_data = NavigatorUAData::create(navigator_id_settings_object(), navigator_id_url());
+    return *m_user_agent_data;
 }
 
 GC::Ref<UserActivation> Navigator::user_activation()

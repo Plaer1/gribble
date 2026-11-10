@@ -582,6 +582,8 @@ WebIDL::ExceptionOr<void> HTMLInputElement::run_input_activation_behavior(DOM::E
 void HTMLInputElement::did_edit_text_node(Utf16FlyString const& input_type, Optional<Utf16String> const& data)
 {
     m_dirty_value = true;
+    if (type_state() == TypeAttributeState::Password)
+        m_password_value_was_dirty = true;
     m_has_uncommitted_changes = true;
 
     CSS::Invalidation::invalidate_style_after_validity_change(*this);
@@ -711,6 +713,23 @@ Utf16String HTMLInputElement::value() const
     VERIFY_NOT_REACHED();
 }
 
+size_t HTMLInputElement::value_length_without_allocation() const
+{
+    switch (value_attribute_mode()) {
+    case ValueAttributeMode::Value:
+        return m_value.length_in_code_units();
+    case ValueAttributeMode::Default:
+    case ValueAttributeMode::DefaultOn:
+    case ValueAttributeMode::Filename:
+        for (auto const& attribute : attribute_list()) {
+            if (attribute.name.local_name() == HTML::AttributeNames::value)
+                return attribute.value.length_in_code_units();
+        }
+        return value_attribute_mode() == ValueAttributeMode::DefaultOn ? 2 : 0;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 Optional<Utf16String> HTMLInputElement::optional_value() const
 {
     switch (m_type) {
@@ -773,6 +792,8 @@ WebIDL::ExceptionOr<void> HTMLInputElement::set_value(Utf16View value)
 
         // 3. Set the element's dirty value flag to true.
         m_dirty_value = true;
+        if (type_state() == TypeAttributeState::Password)
+            m_password_value_was_dirty = true;
 
         // 4. Invoke the value sanitization algorithm, if the element's type attribute's current state defines one.
         auto sanitized_value = value_sanitization_algorithm(value);
@@ -1732,6 +1753,9 @@ void HTMLInputElement::type_attribute_changed(TypeAttributeState old_state, Type
     if (old_state == new_state)
         return;
 
+    if (new_state == TypeAttributeState::Password && m_dirty_value)
+        m_password_value_was_dirty = true;
+
     auto was_default = SelectorMatching::element_matches_state(*this, CSS::PseudoClass::Default);
     auto was_read_write = SelectorMatching::element_matches_state(*this, CSS::PseudoClass::ReadWrite);
     auto new_value_attribute_mode = value_attribute_mode_for_type_state(new_state);
@@ -2514,6 +2538,7 @@ WebIDL::ExceptionOr<void> HTMLInputElement::cloned(DOM::Node& copy, bool subtree
     auto& input_clone = as<HTMLInputElement>(copy);
     input_clone.m_value = m_value;
     input_clone.m_dirty_value = m_dirty_value;
+    input_clone.m_password_value_was_dirty = m_password_value_was_dirty;
     input_clone.m_checked = m_checked;
     input_clone.m_dirty_checkedness = m_dirty_checkedness;
     input_clone.m_indeterminateness = m_indeterminateness;

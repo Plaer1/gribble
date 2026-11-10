@@ -27,6 +27,10 @@ struct SerializedDocument {
     URL::URL url;
     bool relevant_settings_object_is_secure_context { false };
     SerializedPolicyContainer relevant_settings_object_policy_container;
+    // Effective owner permission for high-entropy User-Agent Client Hints.
+    // This is copied into worker owner sets so workers cannot outlive the
+    // policy decision of the document that created/connected them.
+    bool ch_ua_high_entropy_values_allowed { false };
 };
 
 struct SerializedWindow {
@@ -39,6 +43,8 @@ struct SerializedWindow {
 struct SerializedWorkerGlobalScope {
     bool relevant_settings_object_is_secure_context { false };
     SerializedPolicyContainer relevant_settings_object_policy_container;
+    // Effective permission inherited from this worker's owner set.
+    bool ch_ua_high_entropy_values_allowed { false };
 
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#concept-AnimationFrameProvider-supported
     // Whether the serialized global is a DedicatedWorkerGlobalScope that is a supported

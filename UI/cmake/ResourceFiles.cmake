@@ -40,6 +40,7 @@ set(CONTENT_BLOCKING_RESOURCES
     redirect-resources-provenance.json
     redirect-resources-README.txt
     redirect-resources-ublock-origin-LICENSE.txt
+    scriptlet-resources.json
 )
 list(TRANSFORM CONTENT_BLOCKING_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/content-blocking/")
 
@@ -56,6 +57,8 @@ set(ABOUT_PAGES
     bookmarks.html
     downloads.html
     history.html
+    identity.html
+    identity.js
     newtab.html
     customization.html
     customization.js

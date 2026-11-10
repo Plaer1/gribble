@@ -14,6 +14,7 @@
 #include <AK/Queue.h>
 #include <AK/SinglyLinkedList.h>
 #include <AK/SinglyLinkedListSizePolicy.h>
+#include <AK/Time.h>
 #include <LibCore/Socket.h>
 #include <LibIPC/Attachment.h>
 #include <LibIPC/AutoCloseFileDescriptor.h>
@@ -55,6 +56,7 @@ public:
     };
     BytesAndFds peek(size_t max_bytes);
     void discard(size_t bytes_count, size_t fds_count);
+    bool is_drained();
     void wait_until_drained();
     // Called when the IO thread stops, so that a waiter is not left waiting for a write that will never happen.
     void release_drain_waiters();
@@ -107,6 +109,15 @@ public:
 
     // Wait until everything posted so far has been written to the socket.
     void flush();
+
+    // Wait until everything posted so far has been written to the socket, or the absolute monotonic deadline is
+    // reached. Drained means the local send queue is empty; it does not prove that the peer received or processed data.
+    enum class FlushResult {
+        Drained,
+        TimedOut,
+        Disconnected,
+    };
+    FlushResult flush_until(MonotonicTime deadline);
 
     // Wait until everything the peer has already written has been parsed into the incoming queue.
     void wait_until_incoming_is_current();

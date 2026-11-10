@@ -40,6 +40,15 @@ void WorkerNavigator::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_serial);
     visitor.visit(m_service_worker_container);
     visitor.visit(m_permissions);
+    visitor.visit(m_user_agent_data);
+}
+
+// https://wicg.github.io/ua-client-hints/#dom-navigatorua-useragentdata
+GC::Ref<NavigatorUAData> WorkerNavigator::user_agent_data()
+{
+    if (!m_user_agent_data)
+        m_user_agent_data = NavigatorUAData::create(navigator_id_settings_object(), navigator_id_url());
+    return *m_user_agent_data;
 }
 
 EnvironmentSettingsObject& WorkerNavigator::navigator_storage_settings_object() const

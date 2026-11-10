@@ -57,6 +57,7 @@ private:
     Web::WebDriver::Response fullscreen_window();
     Web::WebDriver::Response consume_user_activation();
     void crash_current_page();
+    Web::WebDriver::Response start_element_picker(JsonValue const& payload);
     Web::WebDriver::Response find_element(JsonValue payload);
     Web::WebDriver::Response find_elements(JsonValue payload);
     Web::WebDriver::Response find_element_from_element(JsonValue payload, String element_id);

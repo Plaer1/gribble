@@ -13,6 +13,7 @@
 #include <AK/Forward.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
+#include <AK/RefPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/String.h>
 #include <AK/Time.h>
@@ -35,6 +36,8 @@
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestReferrer.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebCommon/Loader/DocumentIdentity.h>
+#include <LibWebCommon/Loader/BrowserNavigationSeam.h>
 
 namespace Web::WebDriver::BiDi {
 
@@ -288,6 +291,19 @@ public:
     [[nodiscard]] bool render_blocking() const { return m_render_blocking; }
     void set_render_blocking(bool render_blocking) { m_render_blocking = render_blocking; }
 
+    // A top-level navigation resolves identity once. A null value is an explicit native identity when the
+    // resolved flag is set, rather than a request to resolve again after a redirect.
+    [[nodiscard]] bool has_resolved_document_identity() const { return m_document_identity_resolved; }
+    [[nodiscard]] RefPtr<Identity::SharedDocumentIdentity const> document_identity() const { return m_document_identity; }
+    void set_document_identity(RefPtr<Identity::SharedDocumentIdentity const> identity)
+    {
+        m_document_identity = move(identity);
+        m_document_identity_resolved = true;
+    }
+
+    [[nodiscard]] Optional<Loader::BrowserNavigationCorrelation> const& browser_navigation_correlation() const { return m_browser_navigation_correlation; }
+    void set_browser_navigation_correlation(Optional<Loader::BrowserNavigationCorrelation> correlation) { m_browser_navigation_correlation = move(correlation); }
+
     [[nodiscard]] Vector<URL::URL> const& url_list() const { return m_url_list; }
     [[nodiscard]] Vector<URL::URL>& url_list() { return m_url_list; }
     void set_url_list(Vector<URL::URL> url_list) { m_url_list = move(url_list); }
@@ -531,6 +547,12 @@ private:
     // https://fetch.spec.whatwg.org/#request-render-blocking
     // A request has an associated boolean render-blocking. Unless stated otherwise, it is false.
     bool m_render_blocking { false };
+
+    // An immutable, browser-authorized identity snapshot for the lifetime of a top-level navigation. The bool
+    // distinguishes an explicitly resolved native identity (null pointer) from an unresolved request.
+    RefPtr<Identity::SharedDocumentIdentity const> m_document_identity;
+    bool m_document_identity_resolved { false };
+    Optional<Loader::BrowserNavigationCorrelation> m_browser_navigation_correlation;
 
     // https://fetch.spec.whatwg.org/#concept-request-url-list
     // A request has an associated URL list (a list of one or more URLs). Unless stated otherwise, it is a list

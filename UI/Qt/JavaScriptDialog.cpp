@@ -166,6 +166,25 @@ void JavaScriptDialog::show_before_unload(QString const& title)
     open(Type::BeforeUnload, title, "Leave this page? Your changes may not be saved.");
 }
 
+bool JavaScriptDialog::show_handoff_before_unload(Web::HTML::CrossProcessId operation_id, QString const& title)
+{
+    if (operation_id.namespace_id == 0 || operation_id.local_id == 0 || m_type.has_value())
+        return false;
+
+    m_handoff_before_unload_operation_id = operation_id;
+    open(Type::BeforeUnload, title, "Leave this page? Your changes may not be saved.");
+    return m_type == Type::BeforeUnload && m_handoff_before_unload_operation_id == operation_id;
+}
+
+bool JavaScriptDialog::dismiss_handoff_before_unload(Web::HTML::CrossProcessId operation_id)
+{
+    if (m_type != Type::BeforeUnload || m_handoff_before_unload_operation_id != operation_id)
+        return false;
+
+    complete(false);
+    return true;
+}
+
 void JavaScriptDialog::show_confirm(QString const& title, QString const& message, OfferToBlockFurtherDialogs offer_to_block_further_dialogs)
 {
     open(Type::Confirm, title, message, {}, offer_to_block_further_dialogs);
@@ -270,6 +289,14 @@ void JavaScriptDialog::reset()
     if (!m_type.has_value())
         return;
 
+    // A tagged operation must not be left waiting if its prompt is reset (for
+    // example, because its owning renderer disappeared). Ordinary dialogs keep
+    // the historical silent-reset behavior below.
+    if (m_handoff_before_unload_operation_id.has_value()) {
+        complete(false);
+        return;
+    }
+
     m_type.clear();
     restore_focus_after_close();
 }
@@ -277,8 +304,17 @@ void JavaScriptDialog::reset()
 void JavaScriptDialog::complete(bool accepted)
 {
     auto type = m_type.release_value();
+    auto handoff_operation_id = m_handoff_before_unload_operation_id;
+    m_handoff_before_unload_operation_id.clear();
     auto prompt_text = m_prompt_text->text();
     restore_focus_after_close();
+
+    if (handoff_operation_id.has_value()) {
+        VERIFY(type == Type::BeforeUnload);
+        if (on_handoff_before_unload_complete)
+            on_handoff_before_unload_complete(*handoff_operation_id, accepted ? HandoffBeforeUnloadResult::Accepted : HandoffBeforeUnloadResult::Canceled);
+        return;
+    }
 
     if (on_complete)
         on_complete(type, accepted, prompt_text);

@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>Identity</title>
+        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
+        <style>
+            body {
+                max-width: 960px;
+                padding: 30px 24px;
+            }
+
+            .row {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 8px;
+                margin: 6px 0;
+            }
+
+            .row label {
+                min-width: 150px;
+            }
+
+            .row input[type="text"],
+            .row select,
+            .row textarea {
+                flex: 1;
+                min-width: 220px;
+            }
+
+            textarea {
+                width: 100%;
+                min-height: 120px;
+                font-family: monospace;
+            }
+
+            table {
+                width: 100%;
+                border-collapse: collapse;
+            }
+
+            th,
+            td {
+                text-align: left;
+                padding: 4px 6px;
+                border-bottom: 1px solid var(--border-color);
+                vertical-align: top;
+                word-break: break-all;
+            }
+
+            th {
+                word-break: normal;
+                white-space: nowrap;
+            }
+
+            .ua {
+                font-family: monospace;
+                font-size: 12px;
+            }
+
+            .status {
+                min-height: 1.4em;
+                color: var(--secondary-text-color);
+            }
+
+            .status.error {
+                color: #c0392b;
+            }
+
+            .note {
+                color: var(--secondary-text-color);
+                font-size: 13px;
+            }
+
+            #identity-controls {
+                border: 0;
+                margin: 0;
+                min-width: 0;
+                padding: 0;
+            }
+        </style>
+    </head>
+    <body>
+        <header>
+            <h1>Identity</h1>
+        </header>
+        <p class="note">
+            Identity switching changes how Ladybird identifies itself to websites (the User-Agent header, client hints and
+            the navigator object). It does not change the rendering engine, so sites can still tell Ladybird apart.
+        </p>
+        <p id="status" class="status" role="status" aria-live="polite"></p>
+        <button id="reload-policy" type="button">Reload policy and discard local edits</button>
+
+        <fieldset id="identity-controls" disabled>
+        <div class="card-title">Tabs</div>
+        <div class="card">
+            <div class="card-body">
+                <div class="row">
+                    <label for="tab-select">Tab</label>
+                    <select id="tab-select"></select>
+                </div>
+                <div class="row">
+                    <label for="tab-profile">Identity for this tab</label>
+                    <select id="tab-profile"></select>
+                    <button id="tab-apply" type="button">Apply and reload tab</button>
+                </div>
+                <h3>Effective identity</h3>
+                <table id="diagnostics"></table>
+            </div>
+        </div>
+
+        <div class="card-title">Default identity</div>
+        <div class="card">
+            <div class="card-body">
+                <div class="row">
+                    <label for="default-profile">Every site</label>
+                    <select id="default-profile"></select>
+                </div>
+                <div class="row">
+                    <label for="site-precedence">
+                        <input id="site-precedence" type="checkbox" />
+                        Site rules take precedence over a tab's own choice
+                    </label>
+                </div>
+                <p class="description">New choices apply to pages loaded afterwards; open tabs keep their identity until they reload.</p>
+            </div>
+        </div>
+
+        <div class="card-title">Site selection mode</div>
+        <div class="card">
+            <div class="card-body">
+                <div class="row">
+                    <label for="selector-mode">Select identities by</label>
+                    <select id="selector-mode">
+                        <option value="structured">Structured rules (current behavior)</option>
+                        <option value="blacklist">Blacklist</option>
+                        <option value="whitelist">Whitelist</option>
+                        <option value="custom">Custom host pools</option>
+                    </select>
+                </div>
+                <p id="selector-mode-note" class="note" aria-live="polite"></p>
+                <div id="blacklist-fields" class="hidden">
+                    <label for="blacklist-hosts">Hosts that use the native identity</label>
+                    <textarea id="blacklist-hosts" placeholder="example.com, *.internal.example"></textarea>
+                </div>
+                <div id="whitelist-fields" class="hidden">
+                    <label for="whitelist-hosts">Hosts that use the default profile</label>
+                    <textarea id="whitelist-hosts" placeholder="example.com, *.example.org"></textarea>
+                </div>
+                <section id="custom-pool-fields" class="hidden" aria-labelledby="custom-pool-title">
+                    <h3 id="custom-pool-title">Custom host pools</h3>
+                    <p class="note">A group gets one stable profile choice per browsing session. Rotate changes future documents only. Put a single “*” host group last to provide a wildcard fallback.</p>
+                    <table id="custom-pools"></table>
+                    <div class="row"><label for="custom-pool-id">Group ID</label><input id="custom-pool-id" type="text" /></div>
+                    <div class="row"><label for="custom-pool-hosts">Hosts (comma separated)</label><input id="custom-pool-hosts" type="text" placeholder="example.com, *.example.org" /></div>
+                    <div class="row"><label for="custom-pool-profiles">Candidate profiles</label><select id="custom-pool-profiles" multiple size="5"></select></div>
+                    <div class="row">
+                        <button id="custom-pool-save" type="button">Save host pool</button>
+                        <button id="custom-pool-clear" type="button">Clear pool form</button>
+                    </div>
+                    <div class="row"><label for="custom-fallback-profiles">Wildcard/global fallback candidates</label><select id="custom-fallback-profiles" multiple size="5"></select></div>
+                    <div class="row"><button id="rotate-custom-pools" type="button">Rotate choices for future documents</button><span id="pool-choice-status" aria-live="polite"></span></div>
+                </section>
+                <div class="row"><label for="protected-url-keywords">Protected URL keywords (one per line)</label><textarea id="protected-url-keywords" placeholder="accounts.example.com/sign-in"></textarea></div>
+                <p class="note">A protected keyword forces the native identity before site, tab, or window choices. Matching is literal and case sensitive.</p>
+                <div class="row">
+                    <button id="reset-global-identity" type="button">Reset global/default identity</button>
+                    <button id="clear-tab-identity-overrides" type="button">Clear all temporary tab overrides</button>
+                </div>
+                <p class="note">Global reset preserves named profiles, explicit site rules, custom host groups, protected keywords, and temporary tab overrides.</p>
+            </div>
+        </div>
+
+        <div class="card-title">Site rules and exceptions</div>
+        <div class="card">
+            <div class="card-body">
+                <table id="rules"></table>
+                <h3 id="rule-form-title">Add a site rule</h3>
+                <div class="row">
+                    <label for="rule-host">Host</label>
+                    <input id="rule-host" type="text" placeholder="example.com, *.example.com or *" />
+                </div>
+                <div class="row">
+                    <label for="rule-path">Path</label>
+                    <input id="rule-path" type="text" value="*" />
+                </div>
+                <div class="row">
+                    <label for="rule-scheme">Scheme</label>
+                    <select id="rule-scheme">
+                        <option value="">Any</option>
+                        <option value="https">https</option>
+                        <option value="http">http</option>
+                    </select>
+                </div>
+                <div class="row">
+                    <label for="rule-action">Identity</label>
+                    <select id="rule-action"></select>
+                </div>
+                <div class="row">
+                    <button id="rule-save" type="button">Save rule</button>
+                    <button id="rule-cancel" type="button">Clear form</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="card-title">
+            Profiles
+            <input id="profile-search" type="search" placeholder="Search profiles" />
+        </div>
+        <div class="card">
+            <div class="card-body">
+                <table id="profiles"></table>
+                <h3 id="profile-form-title">Add a custom profile</h3>
+                <input id="profile-id" type="hidden" />
+                <div class="row"><label for="profile-label">Name</label><input id="profile-label" type="text" /></div>
+                <div class="row"><label for="profile-group">Group</label><input id="profile-group" type="text" value="Custom" /></div>
+                <div class="row">
+                    <label for="profile-mode">HTTP User-Agent mode</label>
+                    <select id="profile-mode">
+                        <option value="native">Native (no override)</option>
+                        <option value="replace">Replace with</option>
+                        <option value="append">Append to Ladybird's</option>
+                        <option value="empty">Send an empty string</option>
+                    </select>
+                </div>
+                <div class="row"><label for="profile-ua">HTTP User-Agent string</label><input id="profile-ua" type="text" class="ua" placeholder="Mozilla/5.0 (...) — ${platform} and ${userAgent} expand" /></div>
+                <div id="profile-append-space-row" class="row hidden"><label for="profile-append-space"><input id="profile-append-space" type="checkbox" /> Add one space between Ladybird's User-Agent and this suffix</label></div>
+                <p id="profile-mode-note" class="note" aria-live="polite"></p>
+                <div class="row"><label for="profile-platform-state">navigator.platform</label><select id="profile-platform-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-platform" type="text" placeholder="derived from the string" /></div>
+                <div class="row"><label for="profile-vendor-state">navigator.vendor</label><select id="profile-vendor-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-vendor" type="text" placeholder="derived from the string" /></div>
+                <div class="row"><label for="profile-appversion-state">navigator.appVersion</label><select id="profile-appversion-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-appversion" type="text" placeholder="derived from the string" /></div>
+                <div class="row"><label for="profile-oscpu-state">navigator.oscpu</label><select id="profile-oscpu-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-oscpu" type="text" /></div>
+                <div class="row"><label for="profile-product-state">navigator.product</label><select id="profile-product-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-product" type="text" placeholder="Gecko" /></div>
+                <div class="row"><label for="profile-productsub-state">navigator.productSub</label><select id="profile-productsub-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-productsub" type="text" /></div>
+                <div class="row"><label for="profile-buildid-state">navigator.buildID</label><select id="profile-buildid-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-buildid" type="text" /></div>
+                <div class="row"><label for="profile-jsua-state">navigator.userAgent (JavaScript only)</label><select id="profile-jsua-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-jsua" type="text" /></div>
+                <div class="row">
+                    <label for="profile-compat">Navigator flavour</label>
+                    <select id="profile-compat">
+                        <option value="">Derived from the string</option>
+                        <option value="chrome">Chrome</option>
+                        <option value="gecko">Firefox (Gecko)</option>
+                        <option value="webkit">Safari (WebKit)</option>
+                    </select>
+                </div>
+                <div class="row">
+                    <label for="profile-hints">Client hints</label>
+                    <select id="profile-hints">
+                        <option value="derive">Derived from the string (Chromium only)</option>
+                        <option value="none">Never send (no navigator.userAgentData)</option>
+                        <option value="explicit">These values</option>
+                    </select>
+                </div>
+                <div id="hints-fields" class="hidden">
+                    <div class="row"><label for="hints-brands">Brands</label><input id="hints-brands" type="text" placeholder="Chromium;140, Google Chrome;140" /></div>
+                    <div class="row"><label for="hints-full">Full versions</label><input id="hints-full" type="text" placeholder="Chromium;140.0.7339.80" /></div>
+                    <div class="row"><label for="hints-platform">Platform</label><input id="hints-platform" type="text" placeholder="Windows" /></div>
+                    <div class="row"><label for="hints-platform-version">Platform version</label><input id="hints-platform-version" type="text" /></div>
+                    <div class="row"><label for="hints-model">Model</label><input id="hints-model" type="text" /></div>
+                    <div class="row"><label for="hints-mobile"><input id="hints-mobile" type="checkbox" /> Mobile</label></div>
+                </div>
+                <div class="row">
+                    <button id="profile-save" type="button">Save profile</button>
+                    <button id="profile-cancel" type="button">Clear form</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="card-title">Test a URL</div>
+        <div class="card">
+            <div class="card-body">
+                <div class="row">
+                    <input id="preview-url" type="text" placeholder="https://example.com/" />
+                    <button id="preview-run" type="button">Show identity</button>
+                </div>
+                <table id="preview"></table>
+            </div>
+        </div>
+
+        <div class="card-title">Import and export</div>
+        <div class="card">
+            <div class="card-body">
+                <textarea id="transfer" spellcheck="false" placeholder="Identity policy JSON"></textarea>
+                <div class="row">
+                    <button id="export" type="button">Export</button>
+                    <button id="import" type="button">Import (replaces profiles and rules)</button>
+                </div>
+                <section aria-labelledby="google-import-title">
+                    <h3 id="google-import-title">Append supported Google User-Agent profiles</h3>
+                    <p class="note">Preview parses this JSON without changing your policy. Apply appends eligible replacement and supported space-separated suffix profiles to the current profiles and keeps existing rules and settings. Managed, schema-level append, unknown, and unsupported sections are omitted and listed below. This is a bounded import, not full addon compatibility.</p>
+                    <div class="row">
+                        <button id="google-import-preview" type="button">Preview Google JSON</button>
+                        <button id="google-import-apply" type="button" disabled>Append previewed profiles</button>
+                    </div>
+                    <div id="google-import-preview-result" aria-live="polite"></div>
+                </section>
+                <section aria-labelledby="ray-import-title">
+                    <h3 id="ray-import-title">Append supported personas from a Ray backup</h3>
+                    <p class="note">Preview converts bounded literal personas from a Ray preferences backup. Apply appends supported standalone User-Agent profiles and preserves this policy. Ray defaults, site scopes, random selection, remote and managed settings, templates, deletion semantics, and unsupported parser properties are not applied.</p>
+                    <div class="row">
+                        <button id="ray-import-preview" type="button">Preview Ray backup</button>
+                        <button id="ray-import-apply" type="button" disabled>Append previewed personas</button>
+                    </div>
+                    <div id="ray-import-preview-result" aria-live="polite"></div>
+                </section>
+                <section aria-labelledby="google-export-title">
+                    <h3 id="google-export-title">Export compatible profiles for Google User-Agent Switcher</h3>
+                    <p class="note">Exports only literal replacement profiles. Append, empty/native, templated, and profiles with navigator or Client Hints overrides are skipped. Site rules, tab choices, and defaults are not exported.</p>
+                    <div class="row">
+                        <button id="google-export" type="button">Export supported profiles as Google JSON</button>
+                    </div>
+                    <div id="google-export-result" aria-live="polite"></div>
+                </section>
+            </div>
+        </div>
+
+        <div class="card-title">Review a remote native policy</div>
+        <div class="card">
+            <div class="card-body">
+                <p class="note">Enter a native identity-policy JSON endpoint. Fetch only downloads a preview; it does not change settings. Apply replaces the current profiles, default, selector mode, host pools, protected URL keywords, and site rules. Requests do not send cookies or credentials, redirects are rejected, and the endpoint is not saved. Existing tabs are not reloaded. Remote policies with window or tab overrides are rejected.</p>
+                <div class="row">
+                    <label for="remote-policy-endpoint">HTTP(S) endpoint</label>
+                    <input id="remote-policy-endpoint" type="url" autocomplete="off" spellcheck="false" />
+                    <button id="remote-policy-fetch" type="button">Fetch for review</button>
+                    <button id="remote-policy-cancel" type="button" disabled>Cancel</button>
+                </div>
+                <div id="remote-policy-preview" aria-live="polite"></div>
+                <div class="row">
+                    <button id="remote-policy-apply" type="button" disabled>Apply reviewed policy</button>
+                </div>
+            </div>
+        </div>
+        </fieldset>
+
+        <script type="module" src="resource://ladybird/about-pages/identity.js"></script>
+    </body>
+</html>

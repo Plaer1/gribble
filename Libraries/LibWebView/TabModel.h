@@ -7,16 +7,21 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/Badge.h>
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
+#include <AK/Time.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
+#include <LibURL/URL.h>
 #include <LibWebView/Export.h>
-#include <LibWebView/SessionStore.h>
+#include <LibWebView/SessionIds.h>
 
 namespace WebView {
+
+class TabHostRegistry;
 
 struct StackId {
     i64 value { 0 };
@@ -74,6 +79,11 @@ struct TabModelDelta {
     Vector<ModelItemId> updated;
 };
 
+struct TabModelChildPage {
+    Vector<ModelItemId> items;
+    bool has_more { false };
+};
+
 struct TabLifecycleCounts {
     size_t logical_tab_count { 0 };
     size_t dormant_tab_count { 0 };
@@ -103,6 +113,8 @@ public:
     ErrorOr<void> insert_tabs(Vector<TabModelRecord>);
     ErrorOr<void> insert_tree(Vector<Variant<TabModelStack, TabModelRecord>>);
     ErrorOr<void> create_stack(TabModelStack);
+    ErrorOr<void> create_stack_with_tabs(TabModelStack, Vector<SessionTabId> ordered_tab_ids);
+    ErrorOr<void> create_stack_with_dragged_tab(TabModelStack, SessionTabId target_tab_id, SessionTabId dragged_tab_id);
     ErrorOr<void> set_tab_metadata(SessionTabId, String title, URL::URL);
     ErrorOr<void> set_pinned(SessionTabId, bool);
     ErrorOr<void> set_keep_awake(ModelItemId, bool);
@@ -112,15 +124,20 @@ public:
     ErrorOr<void> reorder(ModelItemId, size_t index);
     ErrorOr<void> rename_stack(StackId, String name, String color);
     ErrorOr<void> set_collapsed(StackId, bool);
+    ErrorOr<bool> set_collapsed_for_window(SessionWindowId, bool);
     ErrorOr<void> ungroup_stack(StackId);
     ErrorOr<Vector<TabModelRecord>> close_snapshot(Vector<SessionTabId> const&);
     ErrorOr<void> select_tab(SessionTabId);
     ErrorOr<void> activate_tab(SessionTabId);
     ErrorOr<void> update_lifecycle(SessionTabId, TabLifecycle, u64 expected_generation, u64 new_generation);
+    ErrorOr<void> rollback_hibernated_load(Badge<TabHostRegistry>, SessionTabId, u64 loading_generation, u64 hibernated_generation);
 
     TabModelRecord const* tab(SessionTabId) const;
     TabModelStack const* stack(StackId) const;
     Vector<ModelItemId> children(SessionWindowId, Optional<StackId> = {}) const;
+    TabModelChildPage children_page(SessionWindowId, Optional<StackId>, size_t offset, size_t limit) const;
+    size_t child_count(SessionWindowId, Optional<StackId> = {}) const;
+    ErrorOr<Optional<SessionTabId>> preferred_descendant(StackId, size_t traversal_limit) const;
     Optional<SessionTabId> selected_tab(SessionWindowId) const;
     Optional<SessionTabId> active_tab(SessionWindowId) const;
     size_t tab_count() const { return m_tabs.size(); }

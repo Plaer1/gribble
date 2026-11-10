@@ -41,6 +41,34 @@ static Optional<IdentityPolicyAction> parse_action(StringView action)
     return {};
 }
 
+static Optional<StringView> selector_mode_name(IdentitySelectorMode mode)
+{
+    switch (mode) {
+    case IdentitySelectorMode::Structured:
+        return "structured"sv;
+    case IdentitySelectorMode::Blacklist:
+        return "blacklist"sv;
+    case IdentitySelectorMode::Whitelist:
+        return "whitelist"sv;
+    case IdentitySelectorMode::Custom:
+        return "custom"sv;
+    }
+    return {};
+}
+
+static Optional<IdentitySelectorMode> parse_selector_mode(StringView mode)
+{
+    if (mode == "structured"sv)
+        return IdentitySelectorMode::Structured;
+    if (mode == "blacklist"sv)
+        return IdentitySelectorMode::Blacklist;
+    if (mode == "whitelist"sv)
+        return IdentitySelectorMode::Whitelist;
+    if (mode == "custom"sv)
+        return IdentitySelectorMode::Custom;
+    return {};
+}
+
 static ErrorOr<void> reject_unknown_fields(JsonObject const& object, ReadonlySpan<StringView> allowed)
 {
     bool unknown = false;
@@ -154,6 +182,32 @@ ErrorOr<String> IdentityPolicyConfigurationCodec::encode(IdentityPolicyConfigura
     if (configuration.default_profile_id.has_value())
         root.set("defaultProfileId"sv, *configuration.default_profile_id);
     root.set("googleSiteRulesOverrideContext"sv, configuration.google_site_rules_override_context);
+    if (configuration.selector_mode != IdentitySelectorMode::Structured)
+        root.set("selectorMode"sv, *selector_mode_name(configuration.selector_mode));
+    auto serialize_strings = [](Vector<String> const& values) {
+        JsonArray array;
+        for (auto const& value : values)
+            array.must_append(value);
+        return array;
+    };
+    if (!configuration.blacklist_hosts.is_empty())
+        root.set("blacklistHosts"sv, serialize_strings(configuration.blacklist_hosts));
+    if (!configuration.whitelist_hosts.is_empty())
+        root.set("whitelistHosts"sv, serialize_strings(configuration.whitelist_hosts));
+    if (!configuration.custom_fallback_profile_ids.is_empty())
+        root.set("customFallbackProfileIds"sv, serialize_strings(configuration.custom_fallback_profile_ids));
+    root.set("protectedUrlKeywords"sv, serialize_strings(configuration.protected_url_keywords));
+    if (!configuration.custom_pools.is_empty()) {
+        JsonArray pools;
+        for (auto const& pool : configuration.custom_pools) {
+            JsonObject item;
+            item.set("id"sv, pool.id);
+            item.set("hosts"sv, serialize_strings(pool.host_patterns));
+            item.set("profileIds"sv, serialize_strings(pool.profile_ids));
+            pools.must_append(move(item));
+        }
+        root.set("customPools"sv, move(pools));
+    }
 
     JsonArray window_overrides;
     for (auto const& override : configuration.window_overrides)
@@ -264,7 +318,7 @@ ErrorOr<IdentityPolicyConfiguration> IdentityPolicyConfigurationCodec::decode(St
     if (!parsed.is_object())
         return invalid_policy_document();
     auto const& root = parsed.as_object();
-    static constexpr StringView allowed[] { "version"sv, "revision"sv, "profiles"sv, "defaultProfileId"sv, "googleSiteRulesOverrideContext"sv, "windowOverrides"sv, "tabOverrides"sv, "siteRules"sv };
+    static constexpr StringView allowed[] { "version"sv, "revision"sv, "profiles"sv, "defaultProfileId"sv, "googleSiteRulesOverrideContext"sv, "windowOverrides"sv, "tabOverrides"sv, "siteRules"sv, "selectorMode"sv, "blacklistHosts"sv, "whitelistHosts"sv, "customPools"sv, "customFallbackProfileIds"sv, "protectedUrlKeywords"sv };
     TRY(reject_unknown_fields(root, allowed));
     auto version = root.get_integer<i64>("version"sv);
     auto revision = root.get_integer<i64>("revision"sv);
@@ -292,6 +346,73 @@ ErrorOr<IdentityPolicyConfiguration> IdentityPolicyConfigurationCodec::decode(St
     configuration.window_overrides = move(window_overrides);
     configuration.tab_overrides = move(tab_overrides);
     configuration.site_rules = move(site_rules);
+    auto parse_strings = [&](StringView key, Vector<String>& output, size_t maximum) -> ErrorOr<void> {
+        if (!root.has(key))
+            return {};
+        auto value = root.get_array(key);
+        if (!value.has_value() || value->size() > maximum)
+            return invalid_policy_document();
+        output.ensure_capacity(value->size());
+        for (auto const& item : value->values()) {
+            if (!item.is_string() || item.as_string().bytes().size() > IdentityPolicy::maximum_host_pattern_bytes)
+                return invalid_policy_document();
+            output.append(item.as_string());
+        }
+        return {};
+    };
+    if (root.has("selectorMode"sv)) {
+        auto mode_text = root.get_string("selectorMode"sv);
+        auto mode = mode_text.has_value() ? parse_selector_mode(mode_text->bytes_as_string_view()) : Optional<IdentitySelectorMode> {};
+        if (!mode.has_value())
+            return invalid_policy_document();
+        configuration.selector_mode = *mode;
+    }
+    TRY(parse_strings("blacklistHosts"sv, configuration.blacklist_hosts, IdentityPolicy::maximum_selector_hosts));
+    TRY(parse_strings("whitelistHosts"sv, configuration.whitelist_hosts, IdentityPolicy::maximum_selector_hosts));
+    TRY(parse_strings("customFallbackProfileIds"sv, configuration.custom_fallback_profile_ids, IdentityPolicy::maximum_pool_profiles));
+    if (root.has("protectedUrlKeywords"sv))
+        TRY(parse_strings("protectedUrlKeywords"sv, configuration.protected_url_keywords, IdentityPolicy::maximum_protected_keywords));
+    else
+        configuration.protected_url_keywords = default_protected_url_keywords();
+    size_t total_selector_hosts = configuration.blacklist_hosts.size() + configuration.whitelist_hosts.size();
+    if (total_selector_hosts > IdentityPolicy::maximum_selector_hosts)
+        return invalid_policy_document();
+    if (root.has("customPools"sv)) {
+        auto pools = root.get_array("customPools"sv);
+        if (!pools.has_value() || pools->size() > IdentityPolicy::maximum_custom_pools)
+            return invalid_policy_document();
+        configuration.custom_pools.ensure_capacity(pools->size());
+        for (auto const& row : pools->values()) {
+            if (!row.is_object())
+                return invalid_policy_document();
+            auto const& object = row.as_object();
+            static constexpr StringView pool_allowed[] { "id"sv, "hosts"sv, "profileIds"sv };
+            TRY(reject_unknown_fields(object, pool_allowed));
+            auto id = object.get_string("id"sv);
+            auto hosts_value = object.get_array("hosts"sv);
+            if (!id.has_value() || !hosts_value.has_value() || hosts_value->size() > IdentityPolicy::maximum_selector_hosts - total_selector_hosts)
+                return invalid_policy_document();
+            total_selector_hosts += hosts_value->size();
+            IdentityCustomPool pool;
+            pool.id = *id;
+            // Parse pool-local arrays without accepting unrelated top-level data.
+            auto parse_pool_strings = [&](StringView key, Vector<String>& output) -> ErrorOr<void> {
+                auto value = object.get_array(key);
+                if (!value.has_value() || value->size() > IdentityPolicy::maximum_pool_profiles)
+                    return invalid_policy_document();
+                output.ensure_capacity(value->size());
+                for (auto const& item : value->values()) {
+                    if (!item.is_string() || item.as_string().bytes().size() > IdentityPolicy::maximum_host_pattern_bytes)
+                        return invalid_policy_document();
+                    output.append(item.as_string());
+                }
+                return {};
+            };
+            TRY(parse_pool_strings("hosts"sv, pool.host_patterns));
+            TRY(parse_pool_strings("profileIds"sv, pool.profile_ids));
+            configuration.custom_pools.append(move(pool));
+        }
+    }
     if (root.has("defaultProfileId"sv)) {
         auto default_id = root.get_string("defaultProfileId"sv);
         if (!default_id.has_value())

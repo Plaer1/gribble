@@ -173,7 +173,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto navigation_view = create_view();
     auto& navigation_client = navigation_view->page().client();
     auto& navigation_stub = static_cast<WebContentClientStub&>(navigation_client);
-    auto loader = WebView::NavigationLoader::create(navigation_client.is_private(), Web::HTML::NavigationPopulationRequest {
+    auto loader = WebView::NavigationLoader::create(navigation_client.session(), Web::HTML::NavigationPopulationRequest {
                                                                                         .navigable_id = navigation_view->traversable().id(),
                                                                                         .history_entry = {},
                                                                                         .source_snapshot_params = Web::HTML::create_navigation_source_snapshot_without_a_source_document(),
