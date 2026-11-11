@@ -1199,6 +1199,39 @@ TEST_CASE(file_scheme_fallback)
     EXPECT(!blocker.is_filtered(url("file:///home/user/public.txt"sv)));
 }
 
+TEST_CASE(third_party_site_comparison_uses_native_public_suffix_database)
+{
+    Vector<String> rules = {
+        { "||ads.foo.co.uk^$third-party"_string },
+        { "||ads.tenant.github.io^$third-party"_string },
+        { "||ads.a.b.ck^$third-party"_string },
+        { "||ads.www.ck^$third-party"_string },
+        { "||ads.xn--bcher-kva.de^$third-party"_string },
+        { "||ads.example.com.^$third-party"_string },
+        { "||127.0.0.1^$third-party"_string },
+    };
+    auto& blocker = make_blocker(move(rules));
+    auto blocked = [&](StringView destination, StringView source) {
+        return blocker.query(url(destination), url(source), ContentBlocker::ResourceType::Image, "GET"sv).should_block;
+    };
+
+    // ICANN multi-label suffix, private suffix, wildcard and exception rules.
+    EXPECT(!blocked("https://ads.foo.co.uk/pixel"sv, "https://news.foo.co.uk/"sv));
+    EXPECT(blocked("https://ads.foo.co.uk/pixel"sv, "https://news.bar.co.uk/"sv));
+    EXPECT(!blocked("https://ads.tenant.github.io/pixel"sv, "https://news.tenant.github.io/"sv));
+    EXPECT(blocked("https://ads.tenant.github.io/pixel"sv, "https://news.other.github.io/"sv));
+    EXPECT(!blocked("https://ads.a.b.ck/pixel"sv, "https://news.x.a.b.ck/"sv));
+    EXPECT(!blocked("https://ads.www.ck/pixel"sv, "https://news.x.www.ck/"sv));
+    EXPECT(blocked("https://ads.www.ck/pixel"sv, "https://news.other.ck/"sv));
+
+    // URL host parsing supplies IDNA ASCII serialization; the resolver returns a range
+    // within that exact host. A root dot is preserved, while IP addresses use whole-host fallback.
+    EXPECT(!blocked("https://ads.bücher.de/pixel"sv, "https://news.bücher.de/"sv));
+    EXPECT(!blocked("https://ads.example.com./pixel"sv, "https://news.example.com./"sv));
+    EXPECT(!blocked("https://127.0.0.1/pixel"sv, "https://127.0.0.1/"sv));
+    EXPECT(blocked("https://127.0.0.1/pixel"sv, "https://127.0.0.2/"sv));
+}
+
 TEST_CASE(third_party_option)
 {
     Vector<String> rules = {

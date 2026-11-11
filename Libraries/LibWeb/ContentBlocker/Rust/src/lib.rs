@@ -43,6 +43,34 @@ const SCRIPTLET_RESOURCE_MANIFEST: &str = include_str!("../scriptlet-resource-ma
 
 static REVIEWED_SCRIPTLET_RESOURCES: OnceLock<Option<HashMap<String, serde_json::Value>>> = OnceLock::new();
 
+// Production installs the host URL library's Public Suffix List implementation before creating
+// an engine. Rust-only tests leave the callback unset and use adblock's embedded test fallback.
+struct NativeDomainResolver {
+    callback: unsafe extern "C" fn(*const u8, usize, *mut usize, *mut usize) -> bool,
+}
+
+impl adblock::url_parser::ResolvesDomain for NativeDomainResolver {
+    fn get_host_domain(&self, host: &str) -> (usize, usize) {
+        let mut start = 0;
+        let mut end = host.len();
+        let valid = unsafe { (self.callback)(host.as_ptr(), host.len(), &mut start, &mut end) };
+        if !valid || start > end || end > host.len() || !host.is_char_boundary(start) || !host.is_char_boundary(end) {
+            return (0, host.len());
+        }
+        (start, end)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_set_native_domain_resolver(
+    callback: unsafe extern "C" fn(*const u8, usize, *mut usize, *mut usize) -> bool,
+) -> bool {
+    static RESOLVER_INITIALIZED: OnceLock<bool> = OnceLock::new();
+    *RESOLVER_INITIALIZED.get_or_init(|| {
+        adblock::url_parser::set_domain_resolver(Box::new(NativeDomainResolver { callback })).is_ok()
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 enum PolicySourceKind {

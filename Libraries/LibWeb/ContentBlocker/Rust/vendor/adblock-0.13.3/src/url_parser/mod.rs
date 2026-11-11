@@ -2,10 +2,10 @@
 //! implementation if the `embedded-domain-resolver` feature is disabled.
 
 mod parser;
+#[cfg(feature = "embedded-domain-resolver")]
 mod public_suffix;
 // mod parser_regex;
 
-#[cfg(not(feature = "embedded-domain-resolver"))]
 static DOMAIN_RESOLVER: std::sync::OnceLock<Box<dyn ResolvesDomain>> = std::sync::OnceLock::new();
 
 /// Sets the library's domain resolver implementation.
@@ -14,14 +14,14 @@ static DOMAIN_RESOLVER: std::sync::OnceLock<Box<dyn ResolvesDomain>> = std::sync
 /// used without this having been set, panics may occur!
 ///
 /// Will return the resolver if it has already been previously set.
-#[cfg(not(feature = "embedded-domain-resolver"))]
 pub fn set_domain_resolver(
     resolver: Box<dyn ResolvesDomain>,
 ) -> Result<(), Box<dyn ResolvesDomain>> {
     DOMAIN_RESOLVER.set(resolver)
 }
 
-/// Default resolver backed by the pinned Mozilla Public Suffix List snapshot.
+/// Test-only fallback backed by the fork's frozen historical PSL snapshot.
+/// Production installs an external resolver and takes precedence above.
 #[cfg(feature = "embedded-domain-resolver")]
 struct DefaultResolver;
 
@@ -87,12 +87,15 @@ impl RequestUrl {
 
 /// Return the start and end indices of the domain of the given hostname.
 pub fn get_host_domain(host: &str) -> (usize, usize) {
-    #[cfg(not(feature = "embedded-domain-resolver"))]
-    let domain_resolver = DOMAIN_RESOLVER.get().expect("An external domain resolver must be set when the `embedded-domain-resolver` feature is disabled.");
-    #[cfg(feature = "embedded-domain-resolver")]
-    let domain_resolver = DefaultResolver;
+    if let Some(domain_resolver) = DOMAIN_RESOLVER.get() {
+        return domain_resolver.get_host_domain(host);
+    }
 
-    domain_resolver.get_host_domain(host)
+    #[cfg(feature = "embedded-domain-resolver")]
+    return DefaultResolver.get_host_domain(host);
+
+    #[cfg(not(feature = "embedded-domain-resolver"))]
+    panic!("An external domain resolver must be set when the `embedded-domain-resolver` feature is disabled.");
 }
 
 /// Return the string representation of the host (domain or IP address) for

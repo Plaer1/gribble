@@ -75,3 +75,35 @@ source test/benchmark files remain in the vendor tree. `autotests`, `autobenches
 and `autoexamples` remain disabled. The root workspace excludes the vendor path;
 Cargo still reports this path dependency as a workspace member, but removing its
 non-runtime targets keeps those extra dependencies out of `Cargo.lock`.
+
+
+## Runtime public-suffix authority
+
+The production `libweb_content_blocker_rust` dependency disables adblock's
+`embedded-domain-resolver` default feature and retains `full-regex-handling`
+and `single-thread`. Before any production engine is created,
+`Web::ContentBlocker` installs adblock's supported `ResolvesDomain` callback.
+The callback delegates host parsing and registrable-domain lookup to
+`URL::Parser::parse_host` / `URL::Host::registrable_domain`; it returns a
+bounded suffix range into the input, or the documented whole-host fallback for
+IP addresses and hosts without a registrable domain. Existing adblock matching
+continues to own entity, denyallow, and third-party decisions.
+
+This intentionally changes production PSL data authority from the vendored
+Mozilla snapshot to Ladybird's existing `libpsl` built-in data. In the reviewed
+release build this is libpsl 0.21.5 with libidn2 2.3.7, built-in PSL SHA-1
+`07d1cf9ff42e87e0239458be97a2b904ba613e98`, from
+`Build/vcpkg-release/downloads/libpsl-public_suffix_list-0ed17e.dat`. This is
+not a byte-for-byte version-parity claim with the vendored October 22 snapshot.
+The vendored resolver source and table are fork-local additions retained as a
+frozen historical test fixture, not upstream adblock code and not production
+authority. Adblock's resolver registration API is available with either feature
+selection. When a callback is installed it takes precedence; otherwise the
+embedded implementation is available only when `embedded-domain-resolver` is
+enabled, and the original panic contract remains when neither resolver is
+available. Production Rust registers the native callback before creating an
+engine. Rust-only tests leave it unset and use adblock's embedded fallback via
+the dev-dependency feature, so no C++ symbol is needed in those test binaries.
+The actual C++ content-blocker tests exercise the production callback. The
+historical fork-local test data is not independently updated and does not track
+production libpsl.

@@ -7,6 +7,7 @@
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <AK/Vector.h>
+#include <LibURL/Host.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/ContentBlockerRustFFI.h>
 #include <LibWeb/Loader/ContentBlocker.h>
@@ -17,6 +18,32 @@ namespace Web {
 
 static constexpr auto empty_resource_pack_json = R"({"version":1,"resources":[]})"sv;
 static constexpr size_t maximum_content_blocker_resource_pack_size = 16 * MiB;
+
+static bool resolve_registrable_domain_with_liburl(u8 const* host_bytes, size_t host_length, size_t* start, size_t* end)
+{
+    if (!host_bytes || !start || !end)
+        return false;
+
+    auto host = StringView { reinterpret_cast<char const*>(host_bytes), host_length };
+    auto parsed_host = URL::Parser::parse_host(host);
+    if (!parsed_host.has_value() || !parsed_host->is_domain())
+        return false;
+
+    auto registrable_domain = parsed_host->registrable_domain();
+    if (!registrable_domain.has_value())
+        return false;
+
+    auto suffix = registrable_domain->bytes_as_string_view();
+    if (suffix.length() > host.length())
+        return false;
+    auto suffix_start = host.length() - suffix.length();
+    if (!host.substring_view(suffix_start).equals_ignoring_ascii_case(suffix))
+        return false;
+
+    *start = suffix_start;
+    *end = host.length();
+    return true;
+}
 
 ContentBlocker& ContentBlocker::the()
 {
@@ -33,7 +60,10 @@ bool ContentBlocker::procedural_cosmetic_snapshot_incomplete() const
     return ContentBlocking::FFI::rust_content_blocker_procedural_snapshot_incomplete(engine);
 }
 
-ContentBlocker::ContentBlocker() = default;
+ContentBlocker::ContentBlocker()
+{
+    VERIFY(ContentBlocking::FFI::rust_content_blocker_set_native_domain_resolver(resolve_registrable_domain_with_liburl));
+}
 
 ContentBlocker::~ContentBlocker()
 {
