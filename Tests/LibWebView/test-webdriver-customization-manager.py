@@ -463,12 +463,12 @@ def run_test(webdriver_binary):
                                     await waitFor(() => rows().length === 2 && !!rowNamed("Ordering companion"), "cleared name search");
                                     rowNamed("Ordering companion").querySelector(".item-select").click();
                                     await waitFor(() => document.querySelector("#editor-context").textContent.includes("Editing Ordering companion"), "existing import target selection");
-                                    const draft = editor.value + "\n// draft survives candidate cancellation\n";
+                                    const draft = editor.value + "\\n// draft survives candidate cancellation\\n";
                                     editor.value = draft;
                                     editor.dispatchEvent(new Event("input", {bubbles: true}));
                                     document.querySelector("#stage-source").click();
                                     await waitFor(() => !document.querySelector("#review-panel").hidden, "first existing-installation review");
-                                    const newerDraft = draft + "// newer edit cancels the staged candidate\n";
+                                    const newerDraft = draft + "// newer edit cancels the staged candidate\\n";
                                     editor.value = newerDraft;
                                     editor.dispatchEvent(new Event("input", {bubbles: true}));
                                     await waitFor(() => document.querySelector("#review-panel").hidden, "stale candidate cancellation");
