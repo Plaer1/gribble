@@ -153,6 +153,118 @@ MenuCommandInvokeResult Application::invoke_menu_command(u64 view_id, String tok
     return { true, {} };
 }
 
+bool Application::identity_menu_is_available(View const& view) const
+{
+    auto const& state = view.current_state();
+    if (!view.logical_tab_identity().has_value() || !view.logical_tab_identity()->is_valid())
+        return false;
+    if (state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed
+        || state.candidate_wake_retry_ready
+        || state.hibernation_status != HibernationStatus::Idle
+        || (m_hibernation_coordinator && m_hibernation_coordinator->has_active_operation_for_view(view.view_id())))
+        return false;
+    auto* identity_service = view.session().identity_service_if_initialized();
+    return identity_service && identity_service->view_belongs_to_session(view.view_id(), view.session());
+}
+
+IdentityMenuState Application::identity_menu_state(u64 view_id) const
+{
+    IdentityMenuState result;
+    auto fail = [&](StringView message) {
+        result.error_message = MUST(String::from_utf8(message));
+        return result;
+    };
+
+    auto* view = find_view(view_id);
+    if (!view)
+        return fail("The tab is no longer available"sv);
+    if (!identity_menu_is_available(*view))
+        return fail("Identity settings are unavailable while this tab is restoring or changing state"sv);
+
+    auto* service = view->session().identity_service_if_initialized();
+    VERIFY(service);
+    result.revision = service->revision();
+    auto const& configuration = service->configuration();
+    result.profiles.ensure_capacity(configuration.profiles.size());
+    for (auto const& profile : configuration.profiles) {
+        result.profiles.append({
+            .id = profile.id,
+            .label = profile.label,
+            .group = profile.group,
+        });
+    }
+
+    auto override = service->tab_override(view_id);
+    if (!override.has_value()) {
+        result.follows_settings = true;
+        return result;
+    }
+
+    result.follows_settings = false;
+    if (override->action == WebView::IdentityPolicyAction::Native) {
+        result.native_override = true;
+        return result;
+    }
+    if (override->action != WebView::IdentityPolicyAction::Profile || !override->profile_id.has_value())
+        return fail("The tab's identity selection is invalid"sv);
+    auto profile_exists = configuration.profiles.contains_slow([&](auto const& profile) { return profile.id == *override->profile_id; });
+    if (!profile_exists)
+        return fail("The selected identity profile is no longer available"sv);
+    result.selected_profile_id = override->profile_id;
+    return result;
+}
+
+IdentityMenuApplyResult Application::apply_tab_identity(u64 view_id, u64 expected_revision, bool follow_settings, Optional<String> profile_id)
+{
+    auto failure = [](StringView message) {
+        return IdentityMenuApplyResult { false, MUST(String::from_utf8(message)) };
+    };
+    auto* view = find_view(view_id);
+    if (!view)
+        return failure("The tab is no longer available"sv);
+    if (!identity_menu_is_available(*view))
+        return failure("Identity settings are unavailable while this tab is restoring or changing state"sv);
+
+    auto* service = view->session().identity_service_if_initialized();
+    VERIFY(service);
+    auto* original_service = service;
+    auto original_identity = *view->logical_tab_identity();
+    if (service->revision() != expected_revision)
+        return failure("Identity settings changed; reopen the menu and try again"sv);
+
+    Optional<WebView::IdentityOverride> override;
+    if (!follow_settings) {
+        WebView::IdentityOverride selected;
+        if (!profile_id.has_value()) {
+            selected.action = WebView::IdentityPolicyAction::Native;
+        } else {
+            auto const& profiles = service->configuration().profiles;
+            if (!profiles.contains_slow([&](auto const& profile) { return profile.id == *profile_id; }))
+                return failure("The selected identity profile is no longer available"sv);
+            selected.action = WebView::IdentityPolicyAction::Profile;
+            selected.profile_id = move(profile_id);
+        }
+        override = move(selected);
+    } else if (profile_id.has_value()) {
+        return failure("Follow settings cannot include a profile selection"sv);
+    }
+
+    auto applied = service->set_tab_override(view_id, move(override));
+    if (applied.is_error())
+        return failure(applied.error().string_literal());
+
+    // The identity service can notify listeners while applying the override. Reacquire the exact view and its
+    // session association before reloading so a stale menu action cannot affect a replacement view.
+    auto* current_view = find_view(view_id);
+    if (!current_view || !current_view->logical_tab_identity().has_value()
+        || *current_view->logical_tab_identity() != original_identity
+        || current_view->session().identity_service_if_initialized() != original_service
+        || !identity_menu_is_available(*current_view))
+        return { true, MUST(String::from_utf8("The selection was saved, but the tab changed before it could reload"sv)) };
+    current_view->reload(WebView::BypassCache::No);
+    return { true, {} };
+}
+
 void Application::create_platform_arguments(Core::ArgsParser& args_parser)
 {
     args_parser.add_option(m_encoded_ui_info, "What the UI tells the Hub to start with", "ui-info", 0, "hex");

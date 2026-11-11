@@ -5,6 +5,7 @@
  */
 
 #include <AK/Hex.h>
+#include <AK/Vector.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/Environment.h>
@@ -19,9 +20,8 @@
 #include <LibIPC/Transport.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/URL.h>
+#include <Hub/IdentityMenu.h>
 #include <LibWebView/BrowsingSession.h>
-#include <LibWebView/Identity/Service.h>
-#include <LibWebView/Identity/Menu.h>
 #include <UI/Qt/SessionStore.h>
 #include <LibWebCommon/WebView/Utilities.h>
 #include <LibWebView/AutocompleteService.h>
@@ -110,6 +110,7 @@
 #include <QMimeData>
 #include <QMimeDatabase>
 #include <QPointer>
+#include <QSharedPointer>
 #include <QSaveFile>
 #include <QScreen>
 #include <QShortcut>
@@ -2840,70 +2841,152 @@ void Application::on_recently_closed_entries_changed() const
     update_reopen_recently_closed_actions();
 }
 
-static void refresh_identity_profile_menu(QMenu& menu)
+struct IdentityMenuContext {
+    QPointer<WebContentView> target;
+    Optional<u64> view_id;
+    u64 revision { 0 };
+};
+
+static Optional<WebContentView*> capture_identity_menu_target(IdentityMenuContext& context, QMenu& menu)
+{
+    context.target.clear();
+    context.view_id.clear();
+    auto* tab = Application::the().active_tab();
+    if (!tab || !tab->is_loaded())
+        return {};
+    auto* target = &tab->view();
+    auto view_id = target->view_id();
+    if (!view_id) {
+        QMessageBox::warning(&menu, "Gribble", "The selected page is not ready for identity controls.");
+        return {};
+    }
+    context.target = target;
+    context.view_id = view_id;
+    return target;
+}
+
+static Hub::IdentityMenuState fetch_identity_menu_state(u64 view_id)
+{
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    return HubConnection::the().view_identity_menu_state(view_id).state;
+#else
+    return Hub::Application::the().identity_menu_state(view_id);
+#endif
+}
+
+static Hub::IdentityMenuApplyResult apply_identity_menu_choice(u64 view_id, u64 revision, bool follow_settings, Optional<String> profile_id)
+{
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    auto response = HubConnection::the().view_apply_tab_identity(view_id, revision, follow_settings, move(profile_id));
+    return { .applied = response.applied, .error_message = move(response.error_message) };
+#else
+    return Hub::Application::the().apply_tab_identity(view_id, revision, follow_settings, move(profile_id));
+#endif
+}
+
+static void report_identity_menu_error(QWidget* parent, StringView error)
+{
+    auto message = error.is_empty() ? "The selected page's identity settings changed. Reopen the menu and try again."_string : MUST(String::from_utf8(error));
+    QMessageBox::warning(parent, "Gribble", qstring_from_ak_string(message));
+}
+
+static void refresh_identity_menu(QMenu& menu, QSharedPointer<IdentityMenuContext> const& context)
 {
     menu.clear();
+    auto target = capture_identity_menu_target(*context, menu);
+    if (!target.has_value()) {
+        auto* unavailable = menu.addAction("Select a loaded tab to change its identity");
+        unavailable->setEnabled(false);
+        menu.addMenu("This Tab: Use Profile")->addAction("No identity profiles available")->setEnabled(false);
+        return;
+    }
 
+    auto view_id = context->view_id.value();
+    auto state = fetch_identity_menu_state(view_id);
+    context->revision = state.revision;
+    if (!state.error_message.is_empty()) {
+        auto* unavailable = menu.addAction(qstring_from_ak_string(state.error_message));
+        unavailable->setEnabled(false);
+        menu.addMenu("This Tab: Use Profile")->addAction("Identity profiles are unavailable")->setEnabled(false);
+        return;
+    }
+
+    auto* settings_action = menu.addAction("Identity Settings and Diagnostics…");
+    QObject::connect(settings_action, &QAction::triggered, settings_action, [context, view_id] {
+        auto* target = context->target.data();
+        if (!target || !context->view_id.has_value() || context->view_id.value() != view_id || target->view_id() != view_id)
+            return;
+        auto url_text = MUST(String::formatted("about:identity?tab={}", view_id));
+        auto parsed = URL::Parser::basic_parse(url_text.bytes_as_string_view());
+        if (parsed.has_value())
+            target->open_url_in_new_tab(parsed.release_value(), Web::HTML::ActivateTab::Yes);
+    });
+
+    menu.addSeparator();
+    auto* follow_action = menu.addAction("This Tab: Follow Identity Settings");
+    follow_action->setCheckable(true);
+    follow_action->setChecked(state.follows_settings);
+    QObject::connect(follow_action, &QAction::triggered, follow_action, [context, view_id] {
+        QPointer<WebContentView> target = context->target;
+        if (!target || !context->view_id.has_value() || context->view_id.value() != view_id || target->view_id() != view_id)
+            return;
+        auto result = apply_identity_menu_choice(view_id, context->revision, true, {});
+        if (!target)
+            return;
+        if (!result.applied || !result.error_message.is_empty())
+            report_identity_menu_error(target.data(), result.error_message);
+    });
+
+    auto* native_action = menu.addAction("This Tab: Native (Gribble)");
+    native_action->setCheckable(true);
+    native_action->setChecked(state.native_override);
+    QObject::connect(native_action, &QAction::triggered, native_action, [context, view_id] {
+        QPointer<WebContentView> target = context->target;
+        if (!target || !context->view_id.has_value() || context->view_id.value() != view_id || target->view_id() != view_id)
+            return;
+        auto result = apply_identity_menu_choice(view_id, context->revision, false, {});
+        if (!target)
+            return;
+        if (!result.applied || !result.error_message.is_empty())
+            report_identity_menu_error(target.data(), result.error_message);
+    });
+
+    auto* profiles_menu = menu.addMenu("This Tab: Use Profile");
     struct ProfileGroupMenu {
-        String group_name;
+        String name;
         QMenu* menu { nullptr };
     };
     Vector<ProfileGroupMenu> groups;
+    if (state.profiles.is_empty()) {
+        profiles_menu->addAction("No identity profiles available")->setEnabled(false);
+        return;
+    }
 
-    auto add_profiles_from_session = [&](WebView::BrowsingSession& session) {
-        auto const& profiles = session.identity_service().configuration().profiles;
-        if (profiles.is_empty()) {
-            auto* empty_action = menu.addAction("No identity profiles available");
-            empty_action->setEnabled(false);
-            return;
+    for (auto const& profile : state.profiles) {
+        auto group = groups.first_matching([&](auto const& candidate) { return candidate.name == profile.group; });
+        QMenu* group_menu = nullptr;
+        if (group.has_value()) {
+            group_menu = group->menu;
+        } else {
+            group_menu = profiles_menu->addMenu(qstring_from_ak_string(profile.group));
+            groups.append({ .name = profile.group, .menu = group_menu });
         }
 
-        for (auto const& profile : profiles) {
-            auto group = groups.first_matching([&](auto const& candidate) { return candidate.group_name == profile.group; });
-            QMenu* group_menu = nullptr;
-            if (group.has_value()) {
-                group_menu = group->menu;
-            } else {
-                group_menu = menu.addMenu(qstring_from_ak_string(profile.group));
-                groups.append({ .group_name = profile.group, .menu = group_menu });
-            }
-
-            auto* action = group_menu->addAction(qstring_from_ak_string(profile.label));
-            auto profile_id = profile.id;
-            QObject::connect(action, &QAction::triggered, action, [profile_id = move(profile_id)] {
-                auto& application = Application::the();
-                auto* active_tab = application.active_tab();
-                if (!active_tab) {
-                    QMessageBox::warning(nullptr, "Gribble", "Select a tab before choosing an identity profile");
-                    return;
-                }
-
-                auto& view = active_tab->view();
-                auto& service = view.session().identity_service();
-                if (!service.configuration().profiles.first_matching([&](auto const& current_profile) { return current_profile.id == profile_id; }).has_value()) {
-                    QMessageBox::warning(&view, "Gribble", "That identity profile changed; reopen the profile menu and try again");
-                    return;
-                }
-
-                if (auto result = service.set_tab_override(view.view_id(), WebView::IdentityOverride {
-                        .context_id = 0,
-                        .action = WebView::IdentityPolicyAction::Profile,
-                        .profile_id = profile_id,
-                    }); result.is_error()) {
-                    auto message = MUST(String::formatted("Unable to switch the tab's identity: {}", result.error()));
-                    QMessageBox::warning(&view, "Gribble", qstring_from_ak_string(message));
-                    return;
-                }
-                view.reload();
-            });
-        }
-    };
-
-    auto& application = Application::the();
-    if (auto* active_tab = application.active_tab())
-        add_profiles_from_session(active_tab->view().session());
-    else
-        add_profiles_from_session(WebView::Application::default_session());
+        auto* action = group_menu->addAction(qstring_from_ak_string(profile.label));
+        action->setCheckable(true);
+        action->setChecked(state.selected_profile_id.has_value() && state.selected_profile_id.value() == profile.id);
+        auto profile_id = profile.id;
+        QObject::connect(action, &QAction::triggered, action, [context, view_id, profile_id = move(profile_id)] {
+            QPointer<WebContentView> target = context->target;
+            if (!target || !context->view_id.has_value() || context->view_id.value() != view_id || target->view_id() != view_id)
+                return;
+            auto result = apply_identity_menu_choice(view_id, context->revision, false, profile_id);
+            if (!target)
+                return;
+            if (!result.applied || !result.error_message.is_empty())
+                report_identity_menu_error(target.data(), result.error_message);
+        });
+    }
 }
 
 QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_window, BrowserWindow* browser_window)
@@ -2995,12 +3078,11 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
     view_menu->addMenu(create_application_menu(*view_menu, application.contrast_menu()));
     view_menu->addMenu(create_application_menu(*view_menu, application.motion_menu()));
     view_menu->addSeparator();
-    auto* identity_menu = create_application_menu(*view_menu, WebView::Identity::identity_menu());
-    auto* identity_profiles_menu = identity_menu->addMenu("This Tab: Use Profile");
-    QObject::connect(identity_profiles_menu, &QMenu::aboutToShow, identity_profiles_menu, [identity_profiles_menu] {
-        refresh_identity_profile_menu(*identity_profiles_menu);
+    auto* identity_menu = view_menu->addMenu("&Identity");
+    auto identity_menu_context = QSharedPointer<IdentityMenuContext>::create();
+    QObject::connect(identity_menu, &QMenu::aboutToShow, identity_menu, [identity_menu, identity_menu_context] {
+        refresh_identity_menu(*identity_menu, identity_menu_context);
     });
-    view_menu->addMenu(identity_menu);
 
     if constexpr (show_menu_bar_option_available()) {
         view_menu->addSeparator();

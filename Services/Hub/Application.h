@@ -9,6 +9,7 @@
 #include <Hub/View.h>
 #include <Hub/HibernationJournal.h>
 #include <Hub/HibernationCoordinator.h>
+#include <Hub/IdentityMenu.h>
 #include <Hub/MenuCommand.h>
 #include <LibCore/Promise.h>
 #include <LibMain/Main.h>
@@ -67,6 +68,8 @@ public:
     ErrorOr<u64> begin_hibernation(u64 view_id, Function<void(HibernationCoordinator::Result)> on_complete);
     MenuCommandList menu_commands(u64 view_id);
     MenuCommandInvokeResult invoke_menu_command(u64 view_id, String token, String command_id);
+    IdentityMenuState identity_menu_state(u64 view_id) const;
+    IdentityMenuApplyResult apply_tab_identity(u64 view_id, u64 expected_revision, bool follow_settings, Optional<String> profile_id);
     HibernationCoordinator& hibernation_coordinator();
     void destroy_all_views() { m_views.clear(); }
 
@@ -98,6 +101,7 @@ private:
     explicit Application(ApplicationHost*);
     ErrorOr<NonnullRefPtr<HibernationJournal>> hibernation_journal_for_session(WebView::BrowsingSession&);
     View* find_view(u64 view_id) const;
+    bool identity_menu_is_available(View const&) const;
 
     // ^WebView::Application
     virtual Core::EventLoop& create_platform_event_loop() override;

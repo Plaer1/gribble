@@ -70,7 +70,6 @@ set(SOURCES
     Identity/PolicyConfigurationCodec.cpp
     Identity/PolicyStore.cpp
     Identity/DocumentIdentityResolver.cpp
-    Identity/Menu.cpp
     Identity/Service.cpp
     ImageDecoderControlClient.cpp
     ImageDecoderManager.cpp

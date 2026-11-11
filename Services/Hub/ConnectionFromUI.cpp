@@ -643,6 +643,17 @@ Messages::HubServer::ViewInvokeMenuCommandResponse ConnectionFromUI::view_invoke
     return { result.invoked, move(result.error_message) };
 }
 
+Messages::HubServer::ViewIdentityMenuStateResponse ConnectionFromUI::view_identity_menu_state(u64 view_id)
+{
+    return { Application::the().identity_menu_state(view_id) };
+}
+
+Messages::HubServer::ViewApplyTabIdentityResponse ConnectionFromUI::view_apply_tab_identity(u64 view_id, u64 expected_revision, bool follow_settings, Optional<String> profile_id)
+{
+    auto result = Application::the().apply_tab_identity(view_id, expected_revision, follow_settings, move(profile_id));
+    return { result.applied, move(result.error_message) };
+}
+
 Messages::HubServer::ViewDescriptionResponse ConnectionFromUI::view_description(u64 view_id)
 {
     // NB: The UI can ask about a view that the Hub has let go of already, and must not take the Hub down by that.
