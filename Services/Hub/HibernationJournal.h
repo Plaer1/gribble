@@ -88,7 +88,6 @@ private:
     struct Statements {
         Database::StatementID insert_anchor;
         Database::StatementID insert_candidate;
-        Database::StatementID delete_history;
         Database::StatementID select_candidate;
         Database::StatementID update_phase;
         Database::StatementID begin_wake;

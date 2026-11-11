@@ -277,7 +277,6 @@ ErrorOr<NonnullRefPtr<HibernationJournal>> HibernationJournal::create(ByteString
     Statements statements {
         .insert_anchor = TRY(database->prepare_statement("INSERT INTO SessionTabs(id) VALUES (:tab_id) ON CONFLICT(id) DO NOTHING;"sv)),
         .insert_candidate = TRY(database->prepare_statement("INSERT INTO HibernationCandidates (tab_id, incarnation, source_generation, target_generation, operation_nonce, source_boot_id, source_pid, source_start_time_ticks, source_child_id, source_pidfs_inode, source_page_id, phase, storage_revision, storage_payload, storage_digest, history_current_used_step_index, current_same_site_status) VALUES (:tab_id, :incarnation, :source_generation, :target_generation, :operation_nonce, :source_boot_id, :source_pid, :source_start_time_ticks, :source_child_id, :source_pidfs_inode, :source_page_id, 0, 1, :storage_payload, :storage_digest, :history_index, :same_site_status);"sv)),
-        .delete_history = TRY(database->prepare_statement("DELETE FROM SessionHistories WHERE tab_id = :tab_id;"sv)),
         .select_candidate = TRY(database->prepare_statement("SELECT tab_id, incarnation, source_generation, target_generation, operation_nonce, source_boot_id, source_pid, source_start_time_ticks, source_child_id, source_pidfs_inode, source_page_id, phase, storage_revision, storage_payload, storage_digest, history_current_used_step_index, current_same_site_status, wake_nonce, wake_target_generation, wake_boot_id, wake_pid, wake_start_time_ticks, wake_child_id, wake_pidfs_inode, wake_page_id FROM HibernationCandidates WHERE tab_id = :tab_id;"sv)),
         .update_phase = TRY(database->prepare_statement("UPDATE HibernationCandidates SET phase = :phase WHERE tab_id = :tab_id AND incarnation = :incarnation AND source_generation = :source_generation AND target_generation = :target_generation AND operation_nonce = :operation_nonce AND source_boot_id = :source_boot_id AND source_pid = :source_pid AND source_start_time_ticks = :source_start_time_ticks AND source_child_id = :source_child_id AND source_pidfs_inode = :source_pidfs_inode AND source_page_id = :source_page_id AND phase = :expected_phase RETURNING tab_id;"sv)),
         .begin_wake = TRY(database->prepare_statement("UPDATE HibernationCandidates SET phase = 2, wake_nonce = :wake_nonce, wake_target_generation = :wake_target_generation WHERE tab_id = :tab_id AND incarnation = :incarnation AND source_generation = :source_generation AND target_generation = :target_generation AND operation_nonce = :operation_nonce AND source_boot_id = :source_boot_id AND source_pid = :source_pid AND source_start_time_ticks = :source_start_time_ticks AND source_child_id = :source_child_id AND source_pidfs_inode = :source_pidfs_inode AND source_page_id = :source_page_id AND phase = 1 AND storage_revision = :storage_revision AND storage_digest = :storage_digest RETURNING tab_id;"sv)),
@@ -568,9 +567,7 @@ ErrorOr<void> HibernationJournal::complete_wake(Badge<HibernationCoordinator>, H
         }, [&](Database::ResultRow&) -> ErrorOr<void> { ++changed; return {}; }));
         if (changed != 1)
             return Error::from_string_literal("The exact bound wake is stale or its candidate changed");
-        TRY(m_database->try_execute_bound_statement(m_statements.delete_history, [&](auto& bind) -> ErrorOr<void> {
-            return bind("tab_id"sv, wake.candidate.logical_tab.tab_id);
-        }));
+        TRY(Ladybird::delete_session_history_snapshot(*m_database, m_snapshot_statements, wake.candidate.logical_tab.tab_id));
         return {};
     });
 }
