@@ -251,7 +251,8 @@ ErrorOr<void> DocumentIdentityCodec::validate_custom_navigator_properties(Readon
         }
         TRY(encoded_properties.append(move(encoded_property)));
     }
-    if (encoded_properties.serialized().bytes().size() > maximum_custom_navigator_properties_bytes)
+    auto serialized_properties = encoded_properties.serialized();
+    if (serialized_properties.bytes().size() > maximum_custom_navigator_properties_bytes)
         return invalid_document_identity();
     return {};
 }
