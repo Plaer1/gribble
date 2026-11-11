@@ -257,7 +257,7 @@ def start(args: argparse.Namespace) -> dict[str, Any]:
         if xvfb_authority is not None:
             environment["XAUTHORITY"] = str(xvfb_authority)
         webdriver_process = subprocess.Popen(
-            [webdriver_path, "--listen-address", "127.0.0.1", "--port", "0", "--profile-path", str(temporary_root / "profile")],
+            [webdriver_path, "--listen-address", "127.0.0.1", "--port", "0", "--force-cpu-painting", "--profile-path", str(temporary_root / "profile")],
             stdin=subprocess.DEVNULL,
             stdout=webdriver_output,
             stderr=subprocess.STDOUT,
