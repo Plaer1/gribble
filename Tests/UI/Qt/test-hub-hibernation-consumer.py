@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import http.server
+import json
 import os
 import re
 import signal
@@ -127,6 +128,12 @@ def terminate_owned_process_group(process):
         except ProcessLookupError:
             pass
         process.wait()
+    try:
+        os.killpg(process.pid, 0)
+        group_alive = True
+    except ProcessLookupError:
+        group_alive = False
+    return {"exit": process.returncode, "process_group_alive": group_alive}
 
 
 def main():
@@ -167,6 +174,7 @@ def main():
             durable_sources = []
             live_wakes = []
             output = []
+            cleanup_observations = {}
             try:
                 assert process.stdout
                 for line in process.stdout:
@@ -197,7 +205,17 @@ def main():
                 return_code = process.wait(timeout=5)
             finally:
                 timer.cancel()
-                terminate_owned_process_group(process)
+                cleanup_observations = terminate_owned_process_group(process)
+                with server.request_lock:
+                    request_counts = dict(Counter(server.requests))
+                print(json.dumps({
+                    "pid": process.pid,
+                    "exit": process.returncode,
+                    "requests": request_counts,
+                    "durable_sources": durable_sources,
+                    "live_wakes": live_wakes,
+                    "cleanup_observations": cleanup_observations,
+                }, sort_keys=True), flush=True)
 
             text = "".join(output)
             assert return_code == 0, f"Hub hibernation consumer exited {return_code}"

@@ -451,7 +451,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             }
 
             if (nested_seed) {
-                window.flush_tab_model_snapshot();
                 auto snapshot = canonical_stack_snapshot(window);
                 auto receipt_path = ak_string_from_qstring(qEnvironmentVariable("NATIVE_TAB_FIXTURE_TREE_RECEIPT"));
                 if (snapshot.is_error() || receipt_path.is_empty() || save_tree_receipt(receipt_path.bytes_as_string_view(), snapshot.value().bytes_as_string_view()).is_error()) {

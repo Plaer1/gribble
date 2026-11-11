@@ -4,6 +4,7 @@
 
 import collections
 import http.server
+import json
 import os
 import signal
 import subprocess
@@ -80,28 +81,33 @@ def main():
                 start_new_session=True,
             )
             group_terminated = False
+            timed_out = False
             try:
                 stdout, stderr = process.communicate(timeout=100)
             except subprocess.TimeoutExpired:
                 terminate_owned_process_group(process)
                 group_terminated = True
                 stdout, stderr = process.communicate()
-                if stdout:
-                    print(stdout, end="")
-                if stderr:
-                    print(stderr, file=sys.stderr, end="")
-                raise AssertionError(f"native tab fixture mode {mode} exceeded 100 seconds; owned process group was terminated")
+                timed_out = True
             finally:
                 if not group_terminated:
                     terminate_owned_process_group(process)
 
+            with server.request_lock:
+                requests = list(server.requests[request_start:])
+            print(json.dumps({
+                "mode": mode,
+                "pid": process.pid,
+                "exit": process.returncode,
+                "requests": requests,
+            }, sort_keys=True), flush=True)
             if stdout:
                 print(stdout, end="")
             if stderr:
                 print(stderr, file=sys.stderr, end="")
+            if timed_out:
+                raise AssertionError(f"native tab fixture mode {mode} exceeded 100 seconds; owned process group was terminated")
             assert process.returncode == 0, f"native tab fixture mode {mode} exited {process.returncode}"
-            with server.request_lock:
-                requests = list(server.requests[request_start:])
             return stdout, requests
 
         def fresh_profile_case(mode):
