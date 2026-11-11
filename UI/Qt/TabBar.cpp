@@ -5163,11 +5163,11 @@ void TabWidget::rebuild_layout_for_vertical_tabs()
 
     if (m_tab_stack_strip)
         m_vertical_tab_bar_column_layout->addWidget(m_tab_stack_strip, 1);
-    else {
+    else
         m_vertical_tab_bar_column_layout->addWidget(m_tab_bar);
-        m_vertical_tab_bar_column_layout->addStretch(1);
-    }
     m_vertical_tab_bar_column_layout->addWidget(m_new_tab_button, 0, vertical_tabs_are_on_right() ? Qt::AlignRight : Qt::AlignLeft);
+    if (!m_tab_stack_strip)
+        m_vertical_tab_bar_column_layout->addStretch(1);
     // The toolbar's other buttons sit at the bottom of the sidebar that holds it.
     if (m_vertical_tabs_expanded && toolbar_is_in_sidebar() && !toggle_moves_toolbar())
         m_vertical_tab_bar_column_layout->addWidget(&m_toolbar->sidebar_footer());
