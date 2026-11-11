@@ -875,7 +875,7 @@ void TabStackStrip::update_projections_and_selection()
 void TabStackStrip::update_breadcrumb_controls()
 {
     auto const& path = m_breadcrumb_path;
-    if (m_mode != Mode::Horizontal || !m_shown_stack.has_value()) {
+    if (m_mode != Mode::Horizontal || !m_shown_stack.has_value() || path.size() <= 1) {
         m_up_button->hide();
         for (auto* button : m_breadcrumb_buttons)
             button->hide();
