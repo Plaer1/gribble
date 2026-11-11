@@ -64,9 +64,12 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QResizeEvent>
+#include <QStatusBar>
+#include <QStylePainter>
 #include <QTimeEdit>
 #include <QTimer>
 #include <QToolButton>
+#include <QVariantAnimation>
 #include <QVBoxLayout>
 
 namespace Ladybird {
@@ -377,6 +380,9 @@ void Tab::initialize(Optional<u64> hub_view_id)
         .display_id = m_window->display_id(),
         .owner_view_id = {},
         .is_tab = true,
+        .logical_tab_identity = {},
+        .logical_window_id = {},
+        .restore_failure_message = {},
     };
 
     if (m_session_tab_id.has_value()) {
@@ -387,7 +393,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         } else {
             // Hub validates identities before releasing a renderer's first navigation. An invalid
             // identity is deliberately passed through so the Hub returns a visible fail-closed view.
-            view_initial_state.logical_tab_identity = WebView::LogicalTabIdentity { .tab_id = *m_session_tab_id };
+            view_initial_state.logical_tab_identity = WebView::LogicalTabIdentity { .tab_id = *m_session_tab_id, .incarnation = {} };
             view_initial_state.logical_window_id = m_window->session_window_id().value_or(0);
             view_initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
             view_initial_state.restore_failure_message = "This tab could not be attached to its saved session identity."_string;
@@ -395,7 +401,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
     } else {
         // A UI-managed tab without a native row must never be treated as an ordinary
         // renderer-created view. The Hub rejects this malformed identity before navigation.
-        view_initial_state.logical_tab_identity = WebView::LogicalTabIdentity {};
+        view_initial_state.logical_tab_identity = WebView::LogicalTabIdentity { .tab_id = 0, .incarnation = {} };
         view_initial_state.logical_window_id = 0;
         view_initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
         view_initial_state.restore_failure_message = "This tab has no saved session identity and cannot be loaded safely."_string;
@@ -883,7 +889,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         update_permission_prompts();
         auto weak_tab = QPointer<Tab> { this };
         auto tracked_outcome = [weak_tab, on_outcome = AK::move(on_outcome)](Web::Permissions::PromptOutcome outcome) mutable {
-            if (weak_tab && outcome.is_one_of(Web::Permissions::PromptOutcome::AllowAlways, Web::Permissions::PromptOutcome::AllowOnce))
+            if (weak_tab && (outcome == Web::Permissions::PromptOutcome::AllowAlways || outcome == Web::Permissions::PromptOutcome::AllowOnce))
                 weak_tab->m_permission_granted_for_document = true;
             on_outcome(outcome);
         };
@@ -1340,7 +1346,7 @@ void Tab::ensure_loaded()
     Optional<WebView::SessionHistorySnapshot> history;
     if (m_session_tab_id.has_value())
         history = m_window->session().load_tab_history(*m_session_tab_id);
-    restore_native_session_history(move(history), deferred_url);
+    restore_native_session_history(AK::move(history), deferred_url);
 }
 
 void Tab::restore_native_session_history(Optional<WebView::SessionHistorySnapshot> history, URL::URL const& fallback_url)
@@ -1793,16 +1799,7 @@ void Tab::fast_forward_to_next_page()
 {
     // Like Vivaldi's Fast Forward: follow the page's own "next" link, or go forward when there is none.
     // AD-HOC: The page is asked for its rel=next link in its own context; it can only navigate where it already links.
-    view().run_javascript(R"~~~(
-(() => {
-    const next = document.querySelector("link[rel~=next][href], a[rel~=next][href]");
-    if (next && /^https?:/.test(next.href)) {
-        location.href = next.href;
-        return;
-    }
-    history.forward();
-})();
-)~~~"_string);
+    view().fast_forward_to_next_page();
 }
 
 bool Tab::has_open_dialog() const

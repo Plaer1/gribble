@@ -148,7 +148,8 @@ static void append_favorites(ReadonlySpan<BookmarkItem> items, JsonArray& favori
 
 static bool message_within_limit(JsonObject const& message)
 {
-    return message.serialized().bytes().size() <= MAX_DASHBOARD_MESSAGE_BYTES;
+    auto serialized = message.serialized();
+    return serialized.bytes().size() <= MAX_DASHBOARD_MESSAGE_BYTES;
 }
 
 static void append_stack_summaries(JsonObject& stats, WebView::TabModel const& model, WebView::SessionWindowId window_id)
@@ -590,9 +591,14 @@ void NewTabPage::activate_stack(JsonValue const& data)
     }
     auto& session = owner->window->session();
     auto& model = session.tab_model();
+    auto current_window_id = owner->window->session_window_id();
+    if (!current_window_id.has_value() || *current_window_id <= 0 || *current_window_id != owner->window_id || *current_window_id != *expected_window_id) {
+        send_result(false, "The stack's owner window changed; refresh the dashboard"sv);
+        return;
+    }
     auto tab_id = owner->tab->session_tab_id();
     auto const* requester = tab_id.has_value() ? model.tab(*tab_id) : nullptr;
-    if (!requester || requester->window_id != *expected_window_id || owner->window_id != *expected_window_id || model.revision() != *expected_revision) {
+    if (!requester || requester->window_id != *current_window_id || model.revision() != *expected_revision) {
         send_result(false, "The stack changed or belongs to another window; refresh the dashboard"sv);
         return;
     }
@@ -604,10 +610,6 @@ void NewTabPage::activate_stack(JsonValue const& data)
     auto target = model.preferred_descendant(stack->id, MAX_DASHBOARD_STACK_SCAN_ITEMS);
     if (target.is_error() || !target.value().has_value()) {
         send_result(false, "This stack has no safely available tab to open"sv);
-        return;
-    }
-    if (!window_id.has_value()) {
-        send_result(false, "The stack's window is no longer available"sv);
         return;
     }
     for (int i = 0; i < owner->window->tab_count(); ++i) {
