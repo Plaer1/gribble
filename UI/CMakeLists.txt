@@ -135,6 +135,11 @@ if (TARGET TestCopyPageURLContextMenu)
     target_include_directories(TestCopyPageURLContextMenu PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
 endif()
 
+if (TARGET TestNativeTabConsumer)
+    target_link_libraries(TestNativeTabConsumer PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
+    target_include_directories(TestNativeTabConsumer PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
+endif()
+
 
 if(WIN32)
     target_link_libraries(${LADYBIRD_TARGET} LibDevTools)

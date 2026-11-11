@@ -49,3 +49,21 @@ endforeach()
 qt_import_plugins(TestCopyPageURLContextMenu INCLUDE Qt6::QOffscreenIntegrationPlugin)
 add_dependencies(TestCopyPageURLContextMenu ladybird)
 # Explicitly run Tests/LibWebView/test-copy-page-url-context-menu.py with this binary.
+
+# Actual native-tab consumer check for ordinary background loading and bulk dormant stacks.
+# This remains manually invoked so its temporary profile and loopback HTTP receipts are explicit.
+qt_add_executable(TestNativeTabConsumer
+    "${LADYBIRD_SOURCE_DIR}/Tests/UI/Qt/TestNativeTabConsumer.cpp"
+    ${browser_window_test_absolute_sources}
+)
+set_target_properties(TestNativeTabConsumer PROPERTIES AUTOMOC ON AUTORCC ON AUTOUIC ON)
+target_link_libraries(TestNativeTabConsumer PRIVATE ladybird_impl)
+foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS)
+    get_target_property(value ladybird ${property})
+    if (value)
+        set_property(TARGET TestNativeTabConsumer PROPERTY ${property} "${value}")
+    endif()
+endforeach()
+qt_import_plugins(TestNativeTabConsumer INCLUDE Qt6::QOffscreenIntegrationPlugin)
+add_dependencies(TestNativeTabConsumer ladybird)
+# Explicitly run Tests/UI/Qt/test-native-tab-consumer.py with this binary.
