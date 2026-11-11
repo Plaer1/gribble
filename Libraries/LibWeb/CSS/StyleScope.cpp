@@ -324,7 +324,8 @@ ErrorOr<void> StyleScope::replace_customization_user_style_sheets(ReadonlySpan<C
                 return Error::from_string_literal("Customization user style installation IDs must be unique");
         }
 
-        auto source_bytes = input.css_text.utf16_view().bytes().size();
+        auto source_utf8 = input.css_text.to_utf8();
+        auto source_bytes = source_utf8.bytes().size();
         if (source_bytes > maximum_customization_user_style_source_bytes)
             return Error::from_string_literal("Customization user style source exceeds 2 MiB");
         if (source_bytes > maximum_customization_user_style_total_bytes - min(aggregate_source_bytes, maximum_customization_user_style_total_bytes))
@@ -370,6 +371,10 @@ ErrorOr<void> StyleScope::replace_customization_user_style_sheets(ReadonlySpan<C
     m_customization_user_style_sheets = move(replacement);
     invalidate_style_cache();
     invalidate_counter_style_cache();
+    if (auto* style_computer = document().style_computer_if_created()) {
+        style_computer->non_author_style_sheets_key() = {};
+        record_non_author_stylesheets(document());
+    }
     return {};
 }
 
@@ -391,6 +396,10 @@ bool StyleScope::remove_customization_user_style_sheet(StringView installation_i
     m_customization_user_style_sheets.remove(*index);
     invalidate_style_cache();
     invalidate_counter_style_cache();
+    if (auto* style_computer = document().style_computer_if_created()) {
+        style_computer->non_author_style_sheets_key() = {};
+        record_non_author_stylesheets(document());
+    }
     return true;
 }
 

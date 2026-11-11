@@ -955,13 +955,13 @@ void Document::queue_customization_idle_stage()
 
     m_customization_idle_stage_queued = true;
     auto generation = m_customization_lifecycle_generation;
-    HTML::queue_global_task(HTML::Task::Source::IdleTask, HTML::relevant_global_object(*this), GC::create_function(GC::Heap::the(), [document = GC::Ref(*this), generation] {
-        if (document->m_customization_lifecycle_generation != generation)
+    HTML::queue_global_task(HTML::Task::Source::IdleTask, HTML::relevant_global_object(*this), GC::create_function(GC::Heap::the(), GC::captures(*this, generation), [](auto& document, auto& generation) {
+        if (document.m_customization_lifecycle_generation != generation)
             return;
-        document->m_customization_idle_stage_queued = false;
-        if (document->has_been_destroyed() || !document->is_fully_active())
+        document.m_customization_idle_stage_queued = false;
+        if (document.has_been_destroyed() || !document.is_fully_active())
             return;
-        document->run_customization_scripts(Web::Customization::DocumentScriptRunStage::Idle);
+        document.run_customization_scripts(Web::Customization::DocumentScriptRunStage::Idle);
     }),
         HTML::Task::Priority::Idle);
 }

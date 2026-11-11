@@ -16,7 +16,6 @@
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/Customization/DocumentUserStyles.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/ValueParserRustFFI.h>
@@ -305,7 +304,7 @@ void apply_user_styles_to_document(DOM::Document& document, ReadonlySpan<UserSty
                     break;
                 }
 
-                auto output_bytes = transformed.utf16_view().bytes().size();
+                auto output_bytes = transformed_utf8.bytes().size();
                 if (output_bytes > maximum_user_style_aggregate_output_bytes - min(installation_output_bytes, maximum_user_style_aggregate_output_bytes)) {
                     dbgln("Customization: skipping user style {} for {}: output exceeds limit", record.installation_id, document.url());
                     installation_is_valid = false;
@@ -337,12 +336,6 @@ void apply_user_styles_to_document(DOM::Document& document, ReadonlySpan<UserSty
         dbgln("Customization: user styles were not applied to {}: {}", document.url(), result.error());
         return;
     }
-    // Publish the complete accepted set before invalidating style caches. This path is shared by
-    // initial document population and later browser-owned updates to open documents.
-    document.for_each_shadow_root([](auto& shadow_root) {
-        shadow_root.record_style_environment_change();
-    });
-    document.record_style_environment_change();
 }
 
 void apply_user_styles_to_page(Page& page, ReadonlySpan<UserStyleRecord> records)
