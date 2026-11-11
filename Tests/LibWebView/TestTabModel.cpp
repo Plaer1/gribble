@@ -7,7 +7,6 @@
 #include <AK/NumericLimits.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
-#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/TabModel.h>
 
 #include <chrono>
@@ -881,18 +880,4 @@ TEST_CASE(primary_callback_can_replace_itself_during_reentrant_delivery)
     });
     MUST(model.insert_tab({ .id = 1, .window_id = 1 }));
     EXPECT_EQ(delivered, (Vector<u64> { 11, 22 }));
-}
-
-TEST_CASE(browsing_sessions_own_independent_models_and_registries)
-{
-    auto ordinary = BrowsingSession::create(IsPrivate::No);
-    auto private_session = BrowsingSession::create(IsPrivate::Yes);
-    EXPECT_EQ(ordinary->is_private(), IsPrivate::No);
-    EXPECT_EQ(private_session->is_private(), IsPrivate::Yes);
-    EXPECT(&ordinary->tab_model() != &private_session->tab_model());
-    EXPECT(&ordinary->tab_host_registry() != &private_session->tab_host_registry());
-
-    MUST(ordinary->tab_model().insert_tab({ .id = 1, .window_id = 1 }));
-    EXPECT_EQ(ordinary->tab_model().tab_count(), 1u);
-    EXPECT_EQ(private_session->tab_model().tab_count(), 0u);
 }

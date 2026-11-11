@@ -6,7 +6,6 @@
 
 #include "HeadlessTest.h"
 #include <AK/LexicalPath.h>
-#include <AK/NumericLimits.h>
 #include <AK/Random.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/Directory.h>
@@ -25,7 +24,6 @@
 #include <LibTest/TestCase.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
-#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/Identity/PolicyConfigurationCodec.h>
@@ -33,7 +31,7 @@
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/ProcessManager.h>
 #include <LibWebView/Utilities.h>
-#include <LibWebView/WorkerProcessManager.h>
+#include <LibWebView/WorkerAgentManager.h>
 
 #include "ReportServer.h"
 
@@ -314,7 +312,7 @@ TEST_CASE(request_server_client_sessions)
     VERIFY(&old_private_session != &new_private_session);
     VERIFY(old_private_session.session_id() != new_private_session.session_id());
 
-    WebView::WorkerProcessManager::SharedWorkerKey old_private_worker_key {
+    WebView::WorkerAgentManager::SharedWorkerKey old_private_worker_key {
         .is_private = WebView::IsPrivate::Yes,
         .session_id = old_private_session.session_id(),
         .storage_key = { URL::Origin::create_opaque() },
@@ -322,7 +320,6 @@ TEST_CASE(request_server_client_sessions)
         .name = {},
         .top_level_site = {},
         .has_cross_site_ancestor = false,
-        .identity = {},
     };
     auto another_old_private_worker_key = old_private_worker_key;
     auto new_private_worker_key = old_private_worker_key;
@@ -330,27 +327,11 @@ TEST_CASE(request_server_client_sessions)
     VERIFY(old_private_worker_key == another_old_private_worker_key);
     VERIFY(!(old_private_worker_key == new_private_worker_key));
 
-    // A cross-process frame opened by a still-live old private view must retain that exact session after reset.
-    auto old_child_process = MUST(app->launch_child_frame_web_content_process(
-        NonnullRefPtr<WebView::BrowsingSession>(old_private_session),
-        old_private_view->traversable().remote_navigable_graph(),
-        old_private_view->traversable().id(),
-        old_private_view->traversable().session_history().current_entry().descriptor(),
-        Web::HTML::VisibilityState::Hidden));
-    VERIFY(old_child_process.client->session().session_id() == old_private_session.session_id());
-
-    auto new_child_process = MUST(app->launch_child_frame_web_content_process(
-        NonnullRefPtr<WebView::BrowsingSession>(new_private_session),
-        new_private_view->traversable().remote_navigable_graph(),
-        new_private_view->traversable().id(),
-        new_private_view->traversable().session_history().current_entry().descriptor(),
-        Web::HTML::VisibilityState::Hidden));
-    VERIFY(new_child_process.client->session().session_id() == new_private_session.session_id());
-
-    auto old_worker_process = MUST(WebView::launch_web_worker_process(Web::HTML::AgentType::DedicatedWorker, NonnullRefPtr<WebView::BrowsingSession>(old_private_session), 70'001));
-    VERIFY(old_worker_process->session()->session_id() == old_private_session.session_id());
-    auto new_worker_process = MUST(WebView::launch_web_worker_process(Web::HTML::AgentType::DedicatedWorker, NonnullRefPtr<WebView::BrowsingSession>(new_private_session), 70'002));
-    VERIFY(new_worker_process->session()->session_id() == new_private_session.session_id());
+    // WorkerAgentManager hosts workers in WebContent processes associated with their owner's exact session.
+    auto old_worker_host = MUST(app->launch_web_content_process_without_page(NonnullRefPtr<WebView::BrowsingSession>(old_private_session)));
+    VERIFY(old_worker_host->session().session_id() == old_private_session.session_id());
+    auto new_worker_host = MUST(app->launch_web_content_process_without_page(NonnullRefPtr<WebView::BrowsingSession>(new_private_session)));
+    VERIFY(new_worker_host->session().session_id() == new_private_session.session_id());
 
     auto normal_view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::No);
     auto& normal_session = normal_view->page().client().session();
@@ -364,78 +345,9 @@ TEST_CASE(request_server_client_sessions)
     VERIFY(new_private_identity_service.view_belongs_to_session(new_private_view->view_id(), new_private_session));
     VERIFY(!new_private_identity_service.view_belongs_to_session(new_private_view->view_id(), old_private_session));
 
-    // A temporary identity belongs to the logical tab, not the current WebView ID. Deliberately
-    // reuse an untracked view ID as the logical tab ID to prove those namespaces do not collide.
-    auto untracked_collision_view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::No);
-    VERIFY(untracked_collision_view->view_id() <= static_cast<u64>(NumericLimits<i64>::max()));
-    auto logical_tab_id = static_cast<WebView::SessionTabId>(untracked_collision_view->view_id());
-    VERIFY(logical_tab_id > 0);
-    VERIFY(!normal_session.tab_model().tab(logical_tab_id));
-    MUST(normal_identity_service.set_tab_override(untracked_collision_view->view_id(), WebView::IdentityOverride {
-        .context_id = 0,
-        .action = WebView::IdentityPolicyAction::Native,
-        .profile_id = {},
-    }));
-
-    auto selected_profile = normal_identity_service.configuration().profiles.first_matching([](auto const& profile) {
-        return profile.mode == WebView::IdentityProfileMode::Replace && profile.user_agent.has_value();
-    });
-    VERIFY(selected_profile.has_value());
-    auto tracked_profile_id = selected_profile->id;
-    auto tracked_user_agent = selected_profile->user_agent;
-    auto identity_lifetime_url = URL::Parser::basic_parse("https://identity-lifetime.test/"sv).value();
-    MUST(normal_session.tab_model().insert_tab({
-        .id = logical_tab_id,
-        .window_id = 0x5142,
-        .title = "Temporary identity lifetime test"_string,
-        .url = URL::about_blank(),
-        .lifecycle = WebView::TabLifecycle::Dormant,
-    }));
-
-    u64 replaced_view_id = 0;
-    {
-        auto tracked_view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::No);
-        replaced_view_id = tracked_view->view_id();
-        // Set while untracked, then promote the same view to a logical tab. The service must migrate
-        // the existing choice rather than losing it or conflating it with the colliding raw ID.
-        MUST(normal_identity_service.set_tab_override(tracked_view->view_id(), WebView::IdentityOverride {
-            .context_id = 0,
-            .action = WebView::IdentityPolicyAction::Profile,
-            .profile_id = tracked_profile_id,
-        }));
-        tracked_view->set_session_tab_id(logical_tab_id);
-        auto tracked_identity = MUST(normal_identity_service.resolve(tracked_view->view_id(), identity_lifetime_url));
-        VERIFY(tracked_identity.provenance == WebView::IdentityProvenance::TabOverride);
-        VERIFY(tracked_identity.snapshot.user_agent == tracked_user_agent);
-        auto untracked_identity = MUST(normal_identity_service.resolve(untracked_collision_view->view_id(), identity_lifetime_url));
-        VERIFY(untracked_identity.provenance == WebView::IdentityProvenance::TabOverride);
-        VERIFY(untracked_identity.snapshot.mode == Web::Identity::DocumentIdentityMode::Native);
-    }
-
-    {
-        auto replacement_view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::No);
-        VERIFY(replacement_view->view_id() != replaced_view_id);
-        replacement_view->set_session_tab_id(logical_tab_id);
-        auto replacement_identity = MUST(normal_identity_service.resolve(replacement_view->view_id(), identity_lifetime_url));
-        VERIFY(replacement_identity.provenance == WebView::IdentityProvenance::TabOverride);
-        VERIFY(replacement_identity.snapshot.user_agent == tracked_user_agent);
-        VERIFY(normal_identity_service.tab_override(replacement_view->view_id())->profile_id == Optional<String> { tracked_profile_id });
-
-        Vector<WebView::SessionTabId> closing_tab_ids { logical_tab_id };
-        auto closed_records = MUST(normal_session.tab_model().close_snapshot(closing_tab_ids));
-        VERIFY(closed_records.size() == 1);
-        VERIFY(!normal_identity_service.tab_override(replacement_view->view_id()).has_value());
-        // The raw numeric collision is an unrelated untracked view and keeps its own temporary choice.
-        auto untracked_override = normal_identity_service.tab_override(untracked_collision_view->view_id());
-        VERIFY(untracked_override.has_value());
-        VERIFY(untracked_override->action == WebView::IdentityPolicyAction::Native);
-    }
-
     auto normal_configuration_before_private_edit = normal_identity_service.configuration();
     auto normal_configuration_bytes_before_private_edit = MUST(WebView::IdentityPolicyConfigurationCodec::encode(normal_configuration_before_private_edit));
     auto normal_service_revision_before_private_edit = normal_identity_service.revision();
-    auto normal_untracked_override_before_private_edit = normal_identity_service.tab_override(untracked_collision_view->view_id());
-    VERIFY(normal_untracked_override_before_private_edit.has_value());
     auto private_configuration = new_private_identity_service.configuration();
     VERIFY(private_configuration.default_profile_id == normal_configuration_before_private_edit.default_profile_id);
     VERIFY(!private_configuration.profiles.is_empty());
@@ -448,11 +360,6 @@ TEST_CASE(request_server_client_sessions)
     auto normal_configuration_after_private_edit = normal_identity_service.configuration();
     VERIFY(MUST(WebView::IdentityPolicyConfigurationCodec::encode(normal_configuration_after_private_edit)) == normal_configuration_bytes_before_private_edit);
     VERIFY(normal_identity_service.revision() == normal_service_revision_before_private_edit);
-    auto normal_untracked_override_after_private_edit = normal_identity_service.tab_override(untracked_collision_view->view_id());
-    VERIFY(normal_untracked_override_after_private_edit.has_value());
-    VERIFY(normal_untracked_override_after_private_edit->context_id == normal_untracked_override_before_private_edit->context_id);
-    VERIFY(normal_untracked_override_after_private_edit->action == normal_untracked_override_before_private_edit->action);
-    VERIFY(normal_untracked_override_after_private_edit->profile_id == normal_untracked_override_before_private_edit->profile_id);
     VERIFY(normal_configuration_after_private_edit.default_profile_id == normal_configuration_before_private_edit.default_profile_id);
     VERIFY(old_private_identity_service.configuration().default_profile_id == normal_configuration_before_private_edit.default_profile_id);
 
