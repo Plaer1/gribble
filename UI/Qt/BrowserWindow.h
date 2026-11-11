@@ -392,6 +392,8 @@ private:
     void initialize_tab_buttons(Tab*);
     void create_menu_bar_window_controls();
     void update_tab_button_icons();
+    QIcon icon_for_page_mute_state(Tab&) const;
+    QString tool_tip_for_page_mute_state(Tab&) const;
     void update_menu_bar_visibility();
     void update_menu_bar_window_control_icons();
     void update_tab_chrome_window_control_icons();

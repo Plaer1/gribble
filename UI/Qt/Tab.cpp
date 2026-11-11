@@ -65,6 +65,7 @@
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QStatusBar>
+#include <QStyleOptionToolButton>
 #include <QStylePainter>
 #include <QTimeEdit>
 #include <QTimer>

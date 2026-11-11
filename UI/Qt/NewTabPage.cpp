@@ -258,7 +258,7 @@ Optional<NewTabPage::Owner> NewTabPage::resolve_owner() const
     return {};
 }
 
-ErrorOr<WebView::DashboardStore&> NewTabPage::ensure_dashboard_store() const
+ErrorOr<WebView::DashboardStore*> NewTabPage::ensure_dashboard_store() const
 {
     return Application::dashboard_store(m_is_private);
 }
@@ -317,7 +317,7 @@ void NewTabPage::bookmarks_changed()
     auto store = ensure_dashboard_store();
     if (store.is_error())
         return;
-    auto settings = store.value().load();
+    auto settings = store.value()->load();
     if (settings.is_error())
         return;
     JsonObject favorites;
@@ -333,11 +333,11 @@ void NewTabPage::load_dashboard()
         send_message("dashboardError"_string, error_text("Unable to initialize dashboard settings"sv, store.error()));
         return;
     }
-    auto state = store.value().load_state();
+    auto state = store.value()->load_state();
     if (state.is_error()) {
         JsonObject error;
         error.set("message"sv, error_text("Unable to load dashboard settings; use Reset to recover"sv, state.error()));
-        if (auto revision = store.value().current_revision(); !revision.is_error())
+        if (auto revision = store.value()->current_revision(); !revision.is_error())
             error.set("storeRevision"sv, MUST(String::formatted("{}", revision.value())));
         send_message("dashboardError"_string, move(error));
         return;
@@ -383,7 +383,7 @@ void NewTabPage::save_dashboard(JsonValue const& data)
             return;
         }
     }
-    auto result = store.value().save(*settings, *expected_revision);
+    auto result = store.value()->save(*settings, *expected_revision);
     if (result.is_error()) {
         send_message("dashboardError"_string, revisioned_error(*revision, error_text("Unable to save dashboard settings"sv, result.error())));
         return;
@@ -428,7 +428,7 @@ void NewTabPage::reset_dashboard(JsonValue const& data)
         send_message("dashboardError"_string, revisioned_error(revision.value_or(0), "Dashboard reset request is stale"_string));
         return;
     }
-    auto result = store.value().reset(*expected_revision);
+    auto result = store.value()->reset(*expected_revision);
     if (result.is_error()) {
         send_message("dashboardError"_string, revisioned_error(*revision, error_text("Unable to reset dashboard settings"sv, result.error())));
         return;

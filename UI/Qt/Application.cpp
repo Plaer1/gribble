@@ -1498,7 +1498,7 @@ SessionStore& Application::session_store(WebView::IsPrivate is_private)
     return *s_the->m_private_session_store;
 }
 
-ErrorOr<WebView::DashboardStore&> Application::dashboard_store(WebView::IsPrivate is_private)
+ErrorOr<WebView::DashboardStore*> Application::dashboard_store(WebView::IsPrivate is_private)
 {
     auto& application = *s_the;
     auto& store = is_private == WebView::IsPrivate::Yes ? application.m_private_dashboard_store : application.m_dashboard_store;
@@ -1513,7 +1513,7 @@ ErrorOr<WebView::DashboardStore&> Application::dashboard_store(WebView::IsPrivat
             return Error::from_string_literal("Dashboard database was created by a newer version");
         store = TRY(WebView::DashboardStore::create(database.release_value()));
     }
-    return *store;
+    return store.ptr();
 }
 
 void Application::did_clear_history_since(UnixDateTime since)

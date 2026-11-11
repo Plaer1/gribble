@@ -399,6 +399,13 @@ bool WorkerAgentManager::hosts_shared_worker(WebContentClient const& process) co
     });
 }
 
+bool WorkerAgentManager::hosts_worker_for_hibernation(WebContentClient const& process) const
+{
+    return any_of(m_clients, [&](auto const& client) {
+        return client->host() == &process;
+    });
+}
+
 void WorkerAgentManager::for_each_client_with_inside_settings(Function<IterationDecision(WebWorkerClient&, CanonicalWorkerEnvironmentSettingsObject const&)> const& callback)
 {
     auto clients = m_clients;

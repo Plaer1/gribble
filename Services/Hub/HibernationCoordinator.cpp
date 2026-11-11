@@ -11,7 +11,7 @@
 #include <Hub/HibernationCoordinator.h>
 #include <Hub/View.h>
 #include <LibCore/EventLoop.h>
-#include <LibWeb/HTML/SessionHistoryEntry.h>
+#include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
 #include <LibWebCommon/HTML/FormStructureObservation.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowserOwnedNavigation.h>
@@ -20,6 +20,7 @@
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/Identity/Service.h>
+#include <LibWebView/WorkerAgentManager.h>
 #include <LibWebCommon/Loader/BrowserNavigationRequest.h>
 #include <LibWebCommon/Loader/LoaderConfigSnapshot.h>
 #include <LibWebCommon/Loader/SiteCompatibility.h>
@@ -147,7 +148,8 @@ bool HibernationCoordinator::source_is_supported_for_hibernation(View const& vie
         return false;
     auto const& page = view.page();
     if (!page.is_open() || !page.displays_tab() || view.has_devtools_client() || page.traversable().id() != traversable.id()
-        || page.client().is_private() == WebView::IsPrivate::Yes || !page.client().is_open())
+        || page.client().is_private() == WebView::IsPrivate::Yes || !page.client().is_open()
+        || WebView::WorkerAgentManager::the().hosts_worker_for_hibernation(page.client()))
         return false;
     size_t traversable_pages = 0;
     bool exact_traversable_page = false;

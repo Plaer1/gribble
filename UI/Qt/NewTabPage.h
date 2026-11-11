@@ -36,7 +36,7 @@ private:
     };
 
     Optional<Owner> resolve_owner() const;
-    ErrorOr<WebView::DashboardStore&> ensure_dashboard_store() const;
+    ErrorOr<WebView::DashboardStore*> ensure_dashboard_store() const;
 
     void load_dashboard();
     void save_dashboard(JsonValue const&);

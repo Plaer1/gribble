@@ -94,7 +94,7 @@ public:
     static WebView::Settings& settings() { return *s_the->m_settings; }
     static Bookmarks& bookmarks() { return *s_the->m_bookmarks; }
     static BookmarkStore& bookmark_store() { return *s_the->m_bookmark_store; }
-    static ErrorOr<WebView::DashboardStore&> dashboard_store(WebView::IsPrivate);
+    static ErrorOr<WebView::DashboardStore*> dashboard_store(WebView::IsPrivate);
     Vector<WebView::ProcessSnapshot> process_snapshots_for_dashboard();
 
     // The windows and tabs of each kind of window, which this run keeps for the next one unless they are private.

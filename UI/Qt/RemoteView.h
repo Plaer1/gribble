@@ -97,9 +97,9 @@ public:
     void fast_forward_to_next_page();
     void start_content_blocker_element_picker(bool zapper);
     ErrorOr<UserScriptMenuCommands> user_script_menu_commands() const;
-    ErrorOr<void> invoke_user_script_menu_command(String const& token, String const& command_id) const;
+    ErrorOr<void, String> invoke_user_script_menu_command(String const& token, String const& command_id) const;
     bool update_logical_tab_window(WebView::LogicalTabIdentity const&, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id);
-    ErrorOr<u64> begin_hibernation(Function<void(u64, Hub::HibernationOutcome, String)> on_complete);
+    ErrorOr<u64, String> begin_hibernation(Function<void(u64, Hub::HibernationOutcome, String)> on_complete);
     bool cancel_hibernation(u64 operation_nonce);
     void did_finish_hibernation(u64 operation_nonce, Hub::HibernationOutcome, String message);
     Utf16String const& title() const { return m_state.title; }

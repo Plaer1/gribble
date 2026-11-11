@@ -2575,8 +2575,8 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
     Vector<WebView::SessionTabId> close_other_ids;
     {
         auto initial_target_index = m_tabs_container->index_of(tab_id);
-        for (size_t i = 0; i < m_tabs_container->count(); ++i) {
-            auto id = m_tabs_container->id_at_index(i);
+        for (int i = 0; i < m_tabs_container->count(); ++i) {
+            auto id = m_tabs_container->id_at_index(static_cast<size_t>(i));
             if (!id.has_value() || id.value() == tab_id)
                 continue;
             if (initial_target_index.has_value() && i < initial_target_index.value())
@@ -5472,7 +5472,6 @@ WebView::TabHibernationPolicy::Reason BrowserWindow::evaluate_hibernation(WebVie
     WebView::TabHibernationPolicy::Input input {
         .lifecycle = record->lifecycle,
         .host_generation = record->generation,
-        .manual_request = request == HibernationRequest::Manual,
         .active = tab == m_current_tab || model.active_tab(m_logical_window_id) == id,
         .audible = tab->view().tab_indicator_visible(WebView::TabIndicator::PlayingAudio),
         .capturing = tab->has_capture_permission_activity(),
@@ -5483,6 +5482,7 @@ WebView::TabHibernationPolicy::Reason BrowserWindow::evaluate_hibernation(WebVie
         .keep_awake_stack = ancestor_keep_awake,
         .keep_awake_site = Application::settings().is_hibernation_site_excluded(record->url),
         .transition_pending = tab->view().hibernation_status() != Hub::HibernationStatus::Idle,
+        .manual_request = request == HibernationRequest::Manual,
         .pinned = record->pinned,
         .dialog = tab->has_open_dialog(),
         .loading = tab->is_loading(),

@@ -166,17 +166,17 @@ ErrorOr<RemoteView::UserScriptMenuCommands> RemoteView::user_script_menu_command
 #endif
 }
 
-ErrorOr<void> RemoteView::invoke_user_script_menu_command(String const& token, String const& command_id) const
+ErrorOr<void, String> RemoteView::invoke_user_script_menu_command(String const& token, String const& command_id) const
 {
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     auto response = HubConnection::the().view_invoke_menu_command(m_view_id, token, command_id);
     if (!response.invoked())
-        return Error::from_string_view(response.error_message());
+        return response.error_message();
     return {};
 #else
     auto result = Hub::Application::the().invoke_menu_command(m_view_id, token, command_id);
     if (!result.invoked)
-        return Error::from_string_view(result.error_message);
+        return result.error_message;
     return {};
 #endif
 }
@@ -199,10 +199,10 @@ void RemoteView::start_content_blocker_element_picker(bool zapper)
 #endif
 }
 
-ErrorOr<u64> RemoteView::begin_hibernation(Function<void(u64, Hub::HibernationOutcome, String)> on_complete)
+ErrorOr<u64, String> RemoteView::begin_hibernation(Function<void(u64, Hub::HibernationOutcome, String)> on_complete)
 {
     if (m_hibernation_operation_nonce != 0 || m_hibernation_begin_in_flight)
-        return Error::from_string_literal("A hibernation operation is already active for this page");
+        return "A hibernation operation is already active for this page"_string;
 
     m_hibernation_begin_in_flight = true;
     m_early_hibernation_completion.clear();
@@ -213,7 +213,7 @@ ErrorOr<u64> RemoteView::begin_hibernation(Function<void(u64, Hub::HibernationOu
     if (!response.accepted()) {
         m_hibernation_begin_in_flight = false;
         m_early_hibernation_completion.clear();
-        return Error::from_string_view(response.error_message());
+        return response.error_message();
     }
     operation_nonce = response.operation_nonce();
 #else
@@ -243,7 +243,7 @@ ErrorOr<u64> RemoteView::begin_hibernation(Function<void(u64, Hub::HibernationOu
     if (response.is_error()) {
         m_hibernation_begin_in_flight = false;
         m_early_hibernation_completion.clear();
-        return response.release_error();
+        return MUST(String::from_utf8(response.error().string_literal()));
     }
     operation_nonce = response.release_value();
 #endif
@@ -251,7 +251,7 @@ ErrorOr<u64> RemoteView::begin_hibernation(Function<void(u64, Hub::HibernationOu
     if (operation_nonce == 0) {
         m_hibernation_begin_in_flight = false;
         m_early_hibernation_completion.clear();
-        return Error::from_string_literal("The Hub returned an invalid hibernation operation identifier");
+        return "The Hub returned an invalid hibernation operation identifier"_string;
     }
     m_hibernation_operation_nonce = operation_nonce;
     m_on_hibernation_complete = move(on_complete);

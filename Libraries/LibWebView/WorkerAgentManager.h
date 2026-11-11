@@ -93,6 +93,8 @@ public:
 
     // A process goes on without pages for as long as it runs a shared worker, as the worker's owners can be anywhere.
     bool hosts_shared_worker(WebContentClient const&) const;
+    // Hibernation requires that no worker connection remains hosted in the renderer.
+    bool hosts_worker_for_hibernation(WebContentClient const&) const;
 
     size_t client_count() const { return m_agents.size(); }
 
