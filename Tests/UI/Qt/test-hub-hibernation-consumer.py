@@ -190,7 +190,8 @@ def main():
                             assert source[4] != durable_sources[0][4], "the two release operations reused a child identity"
                             assert source[7] != durable_sources[0][7], "the two Hub operations reused an operation nonce"
                             assert source[8] != durable_sources[0][8], "the two releases reused a source page identity"
-                            assert source[12] == durable_sources[0][12], "the restored candidate changed its exact history-entry identity"
+                            assert source[12][:2] != durable_sources[0][12][:2], "cycle two did not use the fresh canonical document-state identity created by history restoration"
+                            assert source[12][2] == durable_sources[0][12][2], "cycle two changed the stable history-entry Navigation API ID"
                     elif "HIBERNATION_WAKE_1_LIVE" in line or "HIBERNATION_WAKE_2_LIVE" in line:
                         match = re.search(r"HIBERNATION_WAKE_(\d)_LIVE pid=(\d+)", line)
                         assert match, f"malformed wake marker: {line!r}"
