@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Exercise explicit loopback fetch, review, apply, rejection, cancellation and restart."""
+"""Exercise manual native and Ray remote review, sparse merge, rejection and restart."""
 
 import argparse
 import http.server
@@ -27,6 +27,8 @@ def run_test(webdriver_binary):
     release_slow = threading.Event()
     slow_finished = threading.Event()
     remote_policy = None
+    ray_preferences = None
+    ray_preferences_noop = None
     override_policy = None
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -48,11 +50,21 @@ def run_test(webdriver_binary):
 
         def do_GET(self):
             path = urlsplit(self.path).path
-            record = {"path": path, "userAgent": self.headers.get("User-Agent"), "cookie": self.headers.get("Cookie")}
+            record = {
+                "path": path,
+                "userAgent": self.headers.get("User-Agent"),
+                "cookie": self.headers.get("Cookie"),
+                "authorization": self.headers.get("Authorization"),
+                "proxyAuthorization": self.headers.get("Proxy-Authorization"),
+            }
             with records_lock:
                 records.append(record)
             if path == "/policy":
                 self.respond(json.dumps(remote_policy))
+            elif path == "/ray":
+                self.respond(json.dumps(ray_preferences))
+            elif path == "/ray-noop":
+                self.respond(json.dumps(ray_preferences_noop))
             elif path == "/overrides":
                 self.respond(json.dumps(override_policy))
             elif path == "/invalid":
@@ -85,14 +97,11 @@ def run_test(webdriver_binary):
 
     with tempfile.TemporaryDirectory(prefix="ladybird-identity-remote-") as profile:
         (Path(profile) / "config").mkdir()
-        webdriver_port = helpers["unused_port"]()
 
         def start_webdriver():
-            process = subprocess.Popen([webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(webdriver_port), "--profile-path", profile])
-            helpers["wait_for_port"](webdriver_port)
-            return process
+            return helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", profile)
 
-        process = start_webdriver()
+        process, webdriver_port = start_webdriver()
         session = None
         try:
             session = helpers["create_session"](webdriver_port)
@@ -154,11 +163,33 @@ def run_test(webdriver_binary):
             remote_policy["defaultProfileId"] = target_profile["id"]
             remote_policy["tabOverrides"] = []
             remote_policy["windowOverrides"] = []
+            preserved_rule = {
+                "id": "u04-remote-preserved-rule",
+                "order": 0,
+                "enabled": True,
+                "hostPattern": "preserved.example",
+                "pathGlob": "*",
+                "action": "profile",
+                "profileId": target_profile["id"],
+            }
+            remote_policy["siteRules"] = [preserved_rule]
+            ray_preferences = {
+                "ua": "Remote-Ray-Policy/2",
+                "mode": "blacklist",
+                "blacklist": ["remote.example"],
+                "protected": ["/ray-protected/"],
+                "remote-address": base_url + "/remote-config",
+                "managed": {"mode": "whitelist"},
+            }
+            ray_preferences_noop = {
+                "remote-address": base_url + "/remote-config",
+                "managed": {"mode": "blacklist"},
+            }
             override_policy = json.loads(json.dumps(remote_policy))
             override_policy["windowOverrides"] = [{"contextId": 999999, "action": "native"}]
 
             with records_lock:
-                remote_paths = {"/policy", "/overrides", "/invalid", "/redirect", "/slow"}
+                remote_paths = {"/policy", "/ray", "/ray-noop", "/remote-config", "/overrides", "/invalid", "/redirect", "/slow"}
                 assert not [record for record in records if record["path"] in remote_paths], records
             initial_default = command("execute/sync", {"script": "return document.getElementById('default-profile').value;", "args": []})
             command("execute/sync", {"script": f"""
@@ -173,16 +204,37 @@ def run_test(webdriver_binary):
             assert after_preview["revision"] == state["revision"] and after_preview["configuration"] == state["configuration"], after_preview
             with records_lock:
                 policy_requests = [record for record in records if record["path"] == "/policy"]
-            assert len(policy_requests) == 1 and policy_requests[0]["cookie"] is None, policy_requests
+            assert len(policy_requests) == 1 and policy_requests[0]["cookie"] is None and policy_requests[0]["authorization"] is None and policy_requests[0]["proxyAuthorization"] is None, policy_requests
 
+            command("execute/sync", {"script": """
+                const format = document.getElementById('remote-policy-format');
+                format.value = 'ray-preferences';
+                format.dispatchEvent(new Event('change', {bubbles:true}));
+            """, "args": []})
+            invalidated_format = wait_for_js("document.getElementById('remote-policy-apply').disabled && document.getElementById('remote-policy-preview').textContent === ''", "format invalidates remote preview")
+            assert "error" not in invalidated_format, invalidated_format
+            with records_lock:
+                assert len([record for record in records if record["path"] == "/policy"]) == 1, records
+                assert not [record for record in records if record["path"] == "/ray"], records
+
+            command("execute/sync", {"script": """
+                const format = document.getElementById('remote-policy-format');
+                format.value = 'native-policy';
+                format.dispatchEvent(new Event('change', {bubbles:true}));
+            """, "args": []})
+            command("execute/sync", {"script": f"""
+                const input = document.getElementById('remote-policy-endpoint');
+                input.value = {json.dumps(base_url + '/invalid')};
+                input.dispatchEvent(new Event('input', {{bubbles:true}}));
+            """, "args": []})
+            invalidated = wait_for_js("document.getElementById('remote-policy-apply').disabled && document.getElementById('remote-policy-preview').textContent === ''", "endpoint edit invalidates preview")
+            assert "error" not in invalidated, invalidated
             command("execute/sync", {"script": f"""
                 const input = document.getElementById('remote-policy-endpoint');
                 input.value = {json.dumps(base_url + '/policy')};
                 input.dispatchEvent(new Event('input', {{bubbles:true}}));
+                document.getElementById('remote-policy-fetch').click();
             """, "args": []})
-            invalidated = wait_for_js("document.getElementById('remote-policy-apply').disabled && document.getElementById('remote-policy-preview').textContent === ''", "draft invalidates preview")
-            assert "error" not in invalidated, invalidated
-            command("execute/sync", {"script": "document.getElementById('remote-policy-fetch').click();", "args": []})
             second_preview = wait_for_js("document.getElementById('remote-policy-preview').textContent.includes('Review ready')", "refetched preview")
             assert "error" not in second_preview, second_preview
 
@@ -194,12 +246,167 @@ def run_test(webdriver_binary):
             applied_state = identity_state()
             applied_revision = applied_state["revision"]
             assert next(profile for profile in applied_state["configuration"]["profiles"] if profile["id"] == target_profile["id"])["userAgent"] == target_profile["userAgent"], applied_state
+            assert applied_state["configuration"]["siteRules"] == [preserved_rule], applied_state
+
+            # A Ray remote source merges only supported fields, binds the selected format into review/CAS,
+            # and treats remote-address/managed metadata as inert diagnostics.
+            def fetch_remote_preview(format_name, path):
+                return command("execute/async", {
+                    "script": f"""
+                    const done = arguments[0];
+                    const receive = event => {{
+                        if (event.detail.name !== 'identityRemotePreview') return;
+                        document.removeEventListener('WebUIMessage', receive);
+                        done(event.detail.data);
+                    }};
+                    document.addEventListener('WebUIMessage', receive);
+                    const format = document.getElementById('remote-policy-format');
+                    format.value = {json.dumps(format_name)};
+                    format.dispatchEvent(new Event('change', {{bubbles:true}}));
+                    const input = document.getElementById('remote-policy-endpoint');
+                    input.value = {json.dumps(base_url + path)};
+                    input.dispatchEvent(new Event('input', {{bubbles:true}}));
+                    document.getElementById('remote-policy-fetch').click();
+                    """,
+                    "args": [],
+                })
+
+            ray_preview = fetch_remote_preview("ray-preferences", "/ray")
+            assert ray_preview["format"] == "ray-preferences" and ray_preview["selectorMode"] == "blacklist", ray_preview
+            assert ray_preview["proposedConfiguration"]["blacklistHosts"] == ["remote.example"], ray_preview
+            assert any(item["path"] == "remote-address" for item in ray_preview["diagnostics"]), ray_preview
+            assert any(item["path"] == "managed" for item in ray_preview["diagnostics"]), ray_preview
+            with records_lock:
+                ray_requests = [record for record in records if record["path"] == "/ray"]
+                assert len(ray_requests) == 1 and ray_requests[0]["cookie"] is None and ray_requests[0]["authorization"] is None and ray_requests[0]["proxyAuthorization"] is None, records
+                assert not [record for record in records if record["path"] == "/remote-config"], records
+            baseline_before_ray = identity_state()
+            assert baseline_before_ray["revision"] == applied_revision, baseline_before_ray
+            assert baseline_before_ray["configuration"] == applied_state["configuration"], baseline_before_ray
+            assert baseline_before_ray["configuration"]["siteRules"] == [preserved_rule], baseline_before_ray
+
+            wrong_format = command("execute/async", {
+                "script": f"""
+                const done = arguments[0];
+                const requestId = 987654324;
+                const receive = event => {{
+                    if (event.detail.name !== 'identityError' || event.detail.data.requestId !== requestId) return;
+                    document.removeEventListener('WebUIMessage', receive);
+                    done(event.detail.data);
+                }};
+                document.addEventListener('WebUIMessage', receive);
+                ladybird.sendMessage('applyRemoteIdentityConfiguration', {{
+                    requestId,
+                    token: {ray_preview['token']},
+                    expectedRevision: {ray_preview['revision']},
+                    draftGeneration: {ray_preview['draftGeneration']},
+                    endpoint: {json.dumps(ray_preview['endpoint'])},
+                    format: 'native-policy',
+                    tabId: 0,
+                }});
+                """,
+                "args": [],
+            })
+            assert "stale" in wrong_format["message"], wrong_format
+
+            # Simulate another valid policy writer after preview, then submit the captured exact token.
+            # The service CAS must reject it without applying the remote candidate or fetching again.
+            ray_stale_configuration = json.loads(json.dumps(baseline_before_ray["configuration"]))
+            ray_stale_configuration["protectedUrlKeywords"].append("/concurrent-local-edit/")
+            concurrent_update = command("execute/async", {
+                "script": f"""
+                const done = arguments[0];
+                const requestId = 987654322;
+                const receive = event => {{
+                    if (event.detail.name !== 'identityState' || event.detail.data.requestId !== requestId) return;
+                    document.removeEventListener('WebUIMessage', receive);
+                    done(event.detail.data);
+                }};
+                document.addEventListener('WebUIMessage', receive);
+                ladybird.sendMessage('saveIdentityConfiguration', {{
+                    requestId,
+                    configuration: {json.dumps(ray_stale_configuration)},
+                    expectedRevision: {ray_preview['revision']},
+                    tabId: 0,
+                }});
+                """,
+                "args": [],
+            })
+            assert concurrent_update["configuration"]["protectedUrlKeywords"][-1] == "/concurrent-local-edit/", concurrent_update
+            stale_remote = command("execute/async", {
+                "script": f"""
+                const done = arguments[0];
+                const requestId = 987654323;
+                const receive = event => {{
+                    if (event.detail.name !== 'identityError' || event.detail.data.requestId !== requestId) return;
+                    document.removeEventListener('WebUIMessage', receive);
+                    done(event.detail.data);
+                }};
+                document.addEventListener('WebUIMessage', receive);
+                ladybird.sendMessage('applyRemoteIdentityConfiguration', {{
+                    requestId,
+                    token: {ray_preview['token']},
+                    expectedRevision: {ray_preview['revision']},
+                    draftGeneration: {ray_preview['draftGeneration']},
+                    endpoint: {json.dumps(ray_preview['endpoint'])},
+                    format: {json.dumps(ray_preview['format'])},
+                    tabId: 0,
+                }});
+                """,
+                "args": [],
+            })
+            assert "changed after preview" in stale_remote["message"], stale_remote
+            after_stale_ray = identity_state()
+            assert after_stale_ray["revision"] == concurrent_update["revision"], after_stale_ray
+            assert after_stale_ray["configuration"] == concurrent_update["configuration"], after_stale_ray
+            command("execute/sync", {"script": "document.getElementById('reload-policy').click();", "args": []})
+            reloaded = wait_for_js("document.getElementById('status').textContent.includes('Reloaded the current identity policy')", "reload current policy after stale remote CAS")
+            assert "error" not in reloaded, reloaded
+            reloaded_state = identity_state()
+            assert reloaded_state["revision"] == concurrent_update["revision"], reloaded_state
+
+            no_op_preview = fetch_remote_preview("ray-preferences", "/ray-noop")
+            assert no_op_preview["format"] == "ray-preferences" and no_op_preview["hasChanges"] is False, no_op_preview
+            assert "token" not in no_op_preview, no_op_preview
+            assert any(item["path"] == "remote-address" for item in no_op_preview["diagnostics"]), no_op_preview
+            assert any(item["path"] == "managed" for item in no_op_preview["diagnostics"]), no_op_preview
+            no_op_text = command("execute/sync", {"script": "return document.getElementById('remote-policy-preview').textContent;", "args": []})
+            assert "No supported Ray settings changed" in no_op_text and "remote-address" in no_op_text and "managed" in no_op_text, no_op_text
+            assert command("execute/sync", {"script": "return document.getElementById('remote-policy-apply').disabled;", "args": []}) is True
+            unchanged_after_noop = identity_state()
+            assert unchanged_after_noop["revision"] == reloaded_state["revision"] and unchanged_after_noop["configuration"] == reloaded_state["configuration"], unchanged_after_noop
+            with records_lock:
+                noop_requests = [record for record in records if record["path"] == "/ray-noop"]
+                assert len(noop_requests) == 1 and noop_requests[0]["cookie"] is None and noop_requests[0]["authorization"] is None and noop_requests[0]["proxyAuthorization"] is None, records
+                assert not [record for record in records if record["path"] == "/remote-config"], records
+
+            ray_preview = fetch_remote_preview("ray-preferences", "/ray")
+            assert ray_preview["format"] == "ray-preferences", ray_preview
+            preview_text = command("execute/sync", {"script": "return document.getElementById('remote-policy-preview').textContent;", "args": []})
+            assert "Ray preferences merge" in preview_text and "remote.example" in preview_text and "Remote-Ray-Policy/2" in preview_text, preview_text
+            assert "remote-address" in preview_text and "managed" in preview_text, preview_text
+            command("execute/sync", {"script": "document.getElementById('remote-policy-apply').click();", "args": []})
+            ray_applied = wait_for_js("document.getElementById('status').textContent.includes('Applied the reviewed remote Ray preferences')", "apply remote Ray preferences")
+            assert "error" not in ray_applied, ray_applied
+            ray_state = identity_state()
+            assert ray_state["configuration"]["selectorMode"] == "blacklist", ray_state
+            assert ray_state["configuration"]["blacklistHosts"] == ["remote.example"], ray_state
+            assert ray_state["configuration"]["siteRules"] == [preserved_rule], ray_state
+            assert "/concurrent-local-edit/" in ray_state["configuration"]["protectedUrlKeywords"], ray_state
+            ray_profile = next(profile for profile in ray_state["configuration"]["profiles"] if profile["userAgent"] == "Remote-Ray-Policy/2")
+            new_default = f"profile:{ray_profile['id']}"
+            applied_revision = ray_state["revision"]
+            assert command("execute/sync", {"script": "return document.getElementById('default-profile').value;", "args": []}) == new_default
+            with records_lock:
+                ray_requests = [record for record in records if record["path"] == "/ray"]
+                assert len(ray_requests) == 2 and all(record["cookie"] is None and record["authorization"] is None and record["proxyAuthorization"] is None for record in ray_requests), records
+                assert not [record for record in records if record["path"] == "/remote-config"], records
 
             command("url", {"url": base_url + "/identity-check"})
             with records_lock:
                 identity_record = [record for record in records if record["path"] == "/identity-check"]
-            assert len(identity_record) == 1 and identity_record[0]["userAgent"] == target_profile["userAgent"], identity_record
-            assert command("execute/sync", {"script": "return navigator.userAgent;", "args": []}) == target_profile["userAgent"]
+            assert len(identity_record) == 1 and identity_record[0]["userAgent"] == "Remote-Ray-Policy/2", identity_record
+            assert command("execute/sync", {"script": "return navigator.userAgent;", "args": []}) == "Remote-Ray-Policy/2"
 
             # Invalid content, redirects, credential URLs, fragments and forbidden live overrides leave the active policy intact.
             for endpoint, expected in [
@@ -213,6 +420,9 @@ def run_test(webdriver_binary):
                 ui_ready = wait_for_js("!document.getElementById('identity-controls').disabled", "identity UI ready")
                 assert "error" not in ui_ready, ui_ready
                 command("execute/sync", {"script": f"""
+                    const format = document.getElementById('remote-policy-format');
+                    format.value = 'native-policy';
+                    format.dispatchEvent(new Event('change', {{bubbles:true}}));
                     const input = document.getElementById('remote-policy-endpoint');
                     input.value = {json.dumps(endpoint)};
                     input.dispatchEvent(new Event('input', {{bubbles:true}}));
@@ -252,7 +462,7 @@ def run_test(webdriver_binary):
             session = None
             process.terminate()
             process.wait(timeout=10)
-            process = start_webdriver()
+            process, webdriver_port = start_webdriver()
             session = helpers["create_session"](webdriver_port)
             command("url", {"url": "about:identity"})
             persisted = wait_for_js("!document.getElementById('identity-controls').disabled && document.getElementById('default-profile').value !== ''", "restarted identity policy")
@@ -261,8 +471,13 @@ def run_test(webdriver_binary):
             assert command("execute/sync", {"script": "return document.getElementById('remote-policy-endpoint').value;", "args": []}) == ""
             with records_lock:
                 policy_requests = [record for record in records if record["path"] == "/policy"]
-                assert len(policy_requests) == 2 and all(record["cookie"] is None for record in policy_requests), records
-            print("PASS: explicit remote policy review/apply, rejection, cancellation and same-profile restart")
+                ray_requests = [record for record in records if record["path"] == "/ray"]
+                noop_requests = [record for record in records if record["path"] == "/ray-noop"]
+                assert len(noop_requests) == 1 and all(record["cookie"] is None and record["authorization"] is None and record["proxyAuthorization"] is None for record in noop_requests), records
+                assert len(policy_requests) == 2 and all(record["cookie"] is None and record["authorization"] is None and record["proxyAuthorization"] is None for record in policy_requests), records
+                assert len(ray_requests) == 2 and all(record["cookie"] is None and record["authorization"] is None for record in ray_requests), records
+                assert not [record for record in records if record["path"] == "/remote-config"], records
+            print("PASS: native and Ray remote review/apply, no-op refusal, sparse merge, stale CAS, no-credentials/one-fetch-per-review, rejection, cancellation and same-profile restart")
         finally:
             release_slow.set()
             if session is not None:

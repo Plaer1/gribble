@@ -38,7 +38,10 @@ struct IdentityUI::RemotePolicyState {
     RefPtr<Core::Timer> timeout;
     WeakPtr<BrowsingSession> session;
     String endpoint;
+    String format;
     Optional<IdentityPolicyConfiguration> candidate;
+    Vector<RayIdentityImportDiagnostic> diagnostics;
+    size_t appended_profile_count { 0 };
     u64 request_id { 0 };
     u64 draft_generation { 0 };
     u64 expected_revision { 0 };
@@ -1005,6 +1008,9 @@ void IdentityUI::cancel_remote_configuration(JsonValue const&)
     }
     state.session.clear();
     state.endpoint = {};
+    state.format = {};
+    state.diagnostics.clear();
+    state.appended_profile_count = 0;
 }
 
 void IdentityUI::fetch_remote_configuration(JsonValue const& data)
@@ -1021,11 +1027,13 @@ void IdentityUI::fetch_remote_configuration(JsonValue const& data)
         return;
     }
     auto endpoint = data.as_object().get_string("endpoint"sv);
+    auto format = data.as_object().get_string("format"sv);
     auto expected_revision = data.as_object().get_integer<u64>("expectedRevision"sv);
     auto draft_generation = data.as_object().get_integer<u64>("draftGeneration"sv);
-    if (!request_id.has_value() || !endpoint.has_value() || !expected_revision.has_value() || !draft_generation.has_value()
+    if (!request_id.has_value() || !endpoint.has_value() || !format.has_value() || (*format != "native-policy"sv && *format != "ray-preferences"sv)
+        || !expected_revision.has_value() || !draft_generation.has_value()
         || *draft_generation > MAX_REMOTE_DRAFT_GENERATION || endpoint->bytes().is_empty() || endpoint->bytes().size() > MAX_REMOTE_ENDPOINT_BYTES) {
-        send_error("remote policy preview"sv, "Enter a valid HTTP(S) endpoint and reload the policy before fetching"sv, request_id);
+        send_error("remote policy preview"sv, "Choose a supported format, enter an HTTP(S) endpoint, and reload the policy before fetching"sv, request_id);
         return;
     }
     auto& service = session->identity_service();
@@ -1054,6 +1062,7 @@ void IdentityUI::fetch_remote_configuration(JsonValue const& data)
     auto serial = ++state.operation_serial;
     state.session = session->make_weak_ptr();
     state.endpoint = *endpoint;
+    state.format = *format;
     state.request_id = *request_id;
     state.draft_generation = *draft_generation;
     state.expected_revision = *expected_revision;
@@ -1119,46 +1128,103 @@ void IdentityUI::fetch_remote_configuration(JsonValue const& data)
             ui.send_error("remote policy preview"sv, "The endpoint response is not valid UTF-8"sv, request_id);
             return;
         }
-        auto candidate = IdentityPolicyConfigurationCodec::decode(body.value());
-        if (candidate.is_error()) {
+        IdentityPolicyConfiguration accepted;
+        bool has_changes = true;
+        if (state.format == "ray-preferences"sv) {
+            auto ray_preview = RayConfigurationImport::preview_backup(body.value(), service.configuration());
+            if (ray_preview.is_error()) {
+                auto request_id = state.request_id;
+                ui.cancel_remote_configuration({});
+                ui.send_error("remote Ray preferences preview"sv, ray_preview.error().string_literal(), request_id);
+                return;
+            }
+            auto converted = ray_preview.release_value();
+            accepted = move(converted.proposed_configuration);
+            state.diagnostics = move(converted.diagnostics);
+            state.appended_profile_count = converted.appended_profile_count;
+            has_changes = converted.has_changes;
+        } else {
+            auto candidate = IdentityPolicyConfigurationCodec::decode(body.value());
+            if (candidate.is_error()) {
+                auto request_id = state.request_id;
+                ui.cancel_remote_configuration({});
+                ui.send_error("remote policy preview"sv, "The endpoint did not return a valid native identity policy"sv, request_id);
+                return;
+            }
+            accepted = candidate.release_value();
+            if (!accepted.window_overrides.is_empty() || !accepted.tab_overrides.is_empty()) {
+                auto request_id = state.request_id;
+                ui.cancel_remote_configuration({});
+                ui.send_error("remote policy preview"sv, "Remote policies cannot set live window or tab overrides"sv, request_id);
+                return;
+            }
+        }
+
+        auto encoded_candidate = IdentityPolicyConfigurationCodec::encode(accepted);
+        if (encoded_candidate.is_error()) {
             auto request_id = state.request_id;
             ui.cancel_remote_configuration({});
-            ui.send_error("remote policy preview"sv, "The endpoint did not return a valid native identity policy"sv, request_id);
+            ui.send_error("remote policy preview"sv, "The complete proposed identity policy could not be encoded"sv, request_id);
             return;
         }
-        auto accepted = candidate.release_value();
-        if (!accepted.window_overrides.is_empty() || !accepted.tab_overrides.is_empty()) {
+        auto proposed_configuration = JsonValue::from_string(encoded_candidate.value());
+        if (proposed_configuration.is_error()) {
             auto request_id = state.request_id;
             ui.cancel_remote_configuration({});
-            ui.send_error("remote policy preview"sv, "Remote policies cannot set live window or tab overrides"sv, request_id);
+            ui.send_error("remote policy preview"sv, "The complete proposed identity policy could not be displayed"sv, request_id);
             return;
         }
-        state.candidate = move(accepted);
-        state.preview_token = serial;
+        if (has_changes)
+            state.preview_token = serial;
         JsonObject preview;
         preview.set("requestId"sv, state.request_id);
         preview.set("draftGeneration"sv, state.draft_generation);
         preview.set("revision"sv, state.expected_revision);
         preview.set("endpoint"sv, state.endpoint);
-        preview.set("token"sv, state.preview_token);
-        preview.set("profileCount"sv, state.candidate->profiles.size());
-        preview.set("ruleCount"sv, state.candidate->site_rules.size());
+        preview.set("format"sv, state.format);
+        if (has_changes)
+            preview.set("token"sv, state.preview_token);
+        preview.set("hasChanges"sv, has_changes);
+        preview.set("profileCount"sv, accepted.profiles.size());
+        preview.set("ruleCount"sv, accepted.site_rules.size());
+        preview.set("proposedConfiguration"sv, proposed_configuration.release_value());
         StringView selector_mode = "structured"sv;
-        switch (state.candidate->selector_mode) {
-        case IdentitySelectorMode::Structured: selector_mode = "structured"sv; break;
-        case IdentitySelectorMode::Blacklist: selector_mode = "blacklist"sv; break;
-        case IdentitySelectorMode::Whitelist: selector_mode = "whitelist"sv; break;
-        case IdentitySelectorMode::Custom: selector_mode = "custom"sv; break;
+        switch (accepted.selector_mode) {
+        case IdentitySelectorMode::Structured:
+            selector_mode = "structured"sv;
+            break;
+        case IdentitySelectorMode::Blacklist:
+            selector_mode = "blacklist"sv;
+            break;
+        case IdentitySelectorMode::Whitelist:
+            selector_mode = "whitelist"sv;
+            break;
+        case IdentitySelectorMode::Custom:
+            selector_mode = "custom"sv;
+            break;
         }
         preview.set("selectorMode"sv, selector_mode);
-        preview.set("customPoolCount"sv, state.candidate->custom_pools.size());
-        preview.set("protectedKeywordCount"sv, state.candidate->protected_url_keywords.size());
+        preview.set("customPoolCount"sv, accepted.custom_pools.size());
+        preview.set("protectedKeywordCount"sv, accepted.protected_url_keywords.size());
+        preview.set("appendedProfileCount"sv, state.appended_profile_count);
+        JsonArray diagnostics;
+        for (auto const& diagnostic : state.diagnostics) {
+            JsonObject item;
+            item.set("path"sv, diagnostic.path);
+            item.set("message"sv, diagnostic.message);
+            diagnostics.must_append(move(item));
+        }
+        preview.set("diagnostics"sv, move(diagnostics));
         String default_label = "Ladybird (native identity)"_string;
-        if (state.candidate->default_profile_id.has_value()) {
-            if (auto profile = state.candidate->profiles.first_matching([&](auto const& item) { return item.id == *state.candidate->default_profile_id; }); profile.has_value())
+        if (accepted.default_profile_id.has_value()) {
+            if (auto profile = accepted.profiles.first_matching([&](auto const& item) { return item.id == *accepted.default_profile_id; }); profile.has_value())
                 default_label = profile->label;
         }
         preview.set("defaultLabel"sv, default_label);
+        if (has_changes)
+            state.candidate = move(accepted);
+        else
+            ui.cancel_remote_configuration({});
         ui.async_send_message("identityRemotePreview"sv, preview);
     });
     if (fetch.is_error()) {
@@ -1201,9 +1267,10 @@ void IdentityUI::apply_remote_configuration(JsonValue const& data)
     auto expected_revision = object.get_integer<u64>("expectedRevision"sv);
     auto draft_generation = object.get_integer<u64>("draftGeneration"sv);
     auto endpoint = object.get_string("endpoint"sv);
-    if (!request_id.has_value() || !token.has_value() || !expected_revision.has_value() || !draft_generation.has_value() || !endpoint.has_value()
+    auto format = object.get_string("format"sv);
+    if (!request_id.has_value() || !token.has_value() || !expected_revision.has_value() || !draft_generation.has_value() || !endpoint.has_value() || !format.has_value()
         || *token != state.preview_token || *expected_revision != state.expected_revision || *draft_generation != state.draft_generation
-        || *endpoint != state.endpoint || !state.session || state.session.ptr() != session) {
+        || *endpoint != state.endpoint || *format != state.format || !state.session || state.session.ptr() != session) {
         send_error("remote policy apply"sv, "This remote review is stale; fetch the policy again"sv, request_id);
         return;
     }

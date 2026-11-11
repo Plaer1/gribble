@@ -44,14 +44,10 @@ def run_test(webdriver_binary):
 
     with tempfile.TemporaryDirectory(prefix="ladybird-identity-ray-") as profile:
         (Path(profile) / "config").mkdir()
-        port = helpers["unused_port"]()
-
         def start_driver():
-            process = subprocess.Popen([webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", profile])
-            helpers["wait_for_port"](port)
-            return process
+            return helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", profile)
 
-        process = start_driver()
+        process, port = start_driver()
         session = None
         try:
             session = helpers["create_session"](port)
@@ -268,7 +264,7 @@ def run_test(webdriver_binary):
             session = None
             process.terminate()
             process.wait(timeout=10)
-            process = start_driver()
+            process, port = start_driver()
             session = helpers["create_session"](port)
             command("url", {"url": "about:identity"})
             persisted = wait_js("!document.getElementById('identity-controls').disabled && Array.from(document.querySelectorAll('#profiles tr')).some(row=>row.textContent.includes('Ray-Browser/9.1'))", "restart retention")

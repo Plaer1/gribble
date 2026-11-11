@@ -359,8 +359,13 @@
         <div class="card-title">Review a remote native policy</div>
         <div class="card">
             <div class="card-body">
-                <p class="note">Enter a native identity-policy JSON endpoint. Fetch only downloads a preview; it does not change settings. Apply replaces the current profiles, default, selector mode, host pools, protected URL keywords, and site rules. Requests do not send cookies or credentials, redirects are rejected, and the endpoint is not saved. Existing tabs are not reloaded. Remote policies with window or tab overrides are rejected.</p>
+                <p class="note">Choose a native policy or Ray preferences format, then enter its HTTP(S) endpoint. Fetch only downloads a preview; it does not change settings. Native policy replaces supported global policy fields. Ray preferences merge supported fields into the current native policy and leave unspecified fields intact. The complete candidate and ignored fields are shown before Apply. Requests do not send cookies or credentials, redirects are rejected, and the endpoint is not saved. Existing tabs are not reloaded. Remote native policies with window or tab overrides are rejected; Ray managed and remote endpoint values are never authority and are not followed.</p>
                 <div class="row">
+                    <label for="remote-policy-format">Format</label>
+                    <select id="remote-policy-format">
+                        <option value="native-policy">Native identity policy</option>
+                        <option value="ray-preferences">Ray preferences</option>
+                    </select>
                     <label for="remote-policy-endpoint">HTTP(S) endpoint</label>
                     <input id="remote-policy-endpoint" type="url" autocomplete="off" spellcheck="false" />
                     <button id="remote-policy-fetch" type="button">Fetch for review</button>

@@ -333,8 +333,9 @@ function clearRemotePolicyReview({ cancel = true } = {}) {
 
 function beginRemotePolicyFetch() {
     const endpoint = $("remote-policy-endpoint").value.trim();
-    if (!endpoint || policyRevision === null) {
-        setStatus("Load the identity policy and enter an endpoint before fetching.", true);
+    const format = $("remote-policy-format").value;
+    if (!endpoint || policyRevision === null || !["native-policy", "ray-preferences"].includes(format)) {
+        setStatus("Load the identity policy, choose a format, and enter an endpoint before fetching.", true);
         return;
     }
     clearRemotePolicyReview();
@@ -343,13 +344,14 @@ function beginRemotePolicyFetch() {
         return;
     }
     const requestId = ++nextRequestId;
-    remotePolicyRequest = { requestId, endpoint, draftGeneration: localDraftGeneration };
+    remotePolicyRequest = { requestId, endpoint, format, draftGeneration: localDraftGeneration };
     $("remote-policy-fetch").disabled = true;
     $("remote-policy-cancel").disabled = false;
     setStatus("Fetching a policy for review; current settings are unchanged.");
     ladybird.sendMessage("fetchRemoteIdentityConfiguration", {
         requestId,
         endpoint,
+        format,
         expectedRevision: policyRevision,
         draftGeneration: localDraftGeneration,
     });
@@ -358,6 +360,7 @@ function beginRemotePolicyFetch() {
 function applyRemotePolicyReview() {
     const preview = remotePolicyPreview;
     if (!preview || preview.endpoint !== $("remote-policy-endpoint").value.trim()
+        || preview.format !== $("remote-policy-format").value
         || preview.draftGeneration !== localDraftGeneration || preview.revision !== policyRevision) {
         clearRemotePolicyReview();
         setStatus("This remote review is stale. Fetch the endpoint again.", true);
@@ -368,6 +371,7 @@ function applyRemotePolicyReview() {
         expectedRevision: preview.revision,
         draftGeneration: preview.draftGeneration,
         endpoint: preview.endpoint,
+        format: preview.format,
         tabId: selectedTabId ?? 0,
     });
     if (requestId === null) return;
@@ -1226,17 +1230,51 @@ document.addEventListener("WebUIMessage", event => {
         const request = remotePolicyRequest;
         if (!request || data.requestId !== request.requestId) return;
         if (request.draftGeneration !== localDraftGeneration || request.endpoint !== $("remote-policy-endpoint").value.trim()
+            || request.format !== $("remote-policy-format").value || data.format !== request.format
             || data.draftGeneration !== request.draftGeneration || data.endpoint !== request.endpoint || data.revision !== policyRevision) {
             clearRemotePolicyReview();
             setStatus("The policy changed while the endpoint was loading. Fetch again to review the current policy.", true);
             return;
         }
         remotePolicyRequest = null;
+        if (data.hasChanges === false) {
+            remotePolicyPreview = null;
+            const summary = document.createElement("p");
+            summary.textContent = "No supported Ray settings changed the current policy. Nothing was applied.";
+            const exact = document.createElement("details");
+            const exactSummary = document.createElement("summary");
+            exactSummary.textContent = "Review the unchanged proposed native policy";
+            const exactValues = document.createElement("pre");
+            exactValues.textContent = JSON.stringify(data.proposedConfiguration, null, 2);
+            exact.append(exactSummary, exactValues);
+            const contents = [summary, exact];
+            if (data.diagnostics?.length) {
+                const heading = document.createElement("p");
+                heading.textContent = "Unapplied Ray fields:";
+                const diagnostics = document.createElement("ul");
+                for (const diagnostic of data.diagnostics) {
+                    const row = document.createElement("li");
+                    row.textContent = `${diagnostic.path ? `${diagnostic.path}: ` : ""}${diagnostic.message}`;
+                    diagnostics.append(row);
+                }
+                contents.push(heading, diagnostics);
+            }
+            $("remote-policy-preview").replaceChildren(...contents);
+            $("remote-policy-apply").disabled = true;
+            $("remote-policy-cancel").disabled = true;
+            $("remote-policy-fetch").disabled = false;
+            setStatus("No supported Ray settings changed; current settings are unchanged.");
+            return;
+        }
         remotePolicyPreview = {
             token: data.token,
             endpoint: data.endpoint,
+            format: data.format,
             draftGeneration: data.draftGeneration,
             revision: data.revision,
+            proposedConfiguration: data.proposedConfiguration,
+            diagnostics: data.diagnostics ?? [],
+            appendedProfileCount: data.appendedProfileCount ?? 0,
             profileCount: data.profileCount,
             ruleCount: data.ruleCount,
             selectorMode: data.selectorMode,
@@ -1245,8 +1283,27 @@ document.addEventListener("WebUIMessage", event => {
             defaultLabel: data.defaultLabel,
         };
         const summary = document.createElement("p");
-        summary.textContent = `Review ready: ${data.profileCount} profile(s), ${data.ruleCount} site rule(s), ${data.customPoolCount} host pool(s), ${data.protectedKeywordCount} protected URL keyword(s), selector mode ${data.selectorMode}, default “${data.defaultLabel}”. Applying replaces these global settings; no changes have been made yet.`;
-        $("remote-policy-preview").replaceChildren(summary);
+        const formatLabel = data.format === "ray-preferences" ? "Ray preferences merge" : "Native policy replacement";
+        summary.textContent = `Review ready: ${formatLabel}; ${data.profileCount} profile(s), ${data.ruleCount} site rule(s), ${data.customPoolCount} host pool(s), ${data.protectedKeywordCount} protected URL keyword(s), selector mode ${data.selectorMode}, default “${data.defaultLabel}”. No changes have been made yet.`;
+        const exact = document.createElement("details");
+        const exactSummary = document.createElement("summary");
+        exactSummary.textContent = "Review the complete proposed native identity policy";
+        const exactValues = document.createElement("pre");
+        exactValues.textContent = JSON.stringify(data.proposedConfiguration, null, 2);
+        exact.append(exactSummary, exactValues);
+        const contents = [summary, exact];
+        if (data.diagnostics?.length) {
+            const heading = document.createElement("p");
+            heading.textContent = "Unapplied or semantically different Ray fields:";
+            const diagnostics = document.createElement("ul");
+            for (const diagnostic of data.diagnostics) {
+                const row = document.createElement("li");
+                row.textContent = `${diagnostic.path ? `${diagnostic.path}: ` : ""}${diagnostic.message}`;
+                diagnostics.append(row);
+            }
+            contents.push(heading, diagnostics);
+        }
+        $("remote-policy-preview").replaceChildren(...contents);
         $("remote-policy-apply").disabled = false;
         $("remote-policy-cancel").disabled = false;
         $("remote-policy-fetch").disabled = false;
@@ -1305,8 +1362,11 @@ document.addEventListener("WebUIMessage", event => {
         $("identity-controls").disabled = false;
         const appliedRemotePolicy = remotePolicyPreview?.applyRequestId === request.requestId;
         if (appliedRemotePolicy) {
+            const appliedFormat = remotePolicyPreview.format;
             clearRemotePolicyReview({ cancel: false });
-            pendingStatus = "Applied the reviewed remote identity policy.";
+            pendingStatus = appliedFormat === "ray-preferences"
+                ? "Applied the reviewed remote Ray preferences."
+                : "Applied the reviewed remote identity policy.";
         }
         if (pendingStatus) setStatus(pendingStatus);
         pendingStatus = null;
