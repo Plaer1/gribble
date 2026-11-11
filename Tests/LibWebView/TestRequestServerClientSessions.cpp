@@ -226,7 +226,7 @@ TEST_CASE(request_server_client_sessions)
     VERIFY(retained_request);
     bool retained_lease_completed = false;
     bool retained_lease_succeeded = false;
-    retained_request->set_buffered_request_finished_callback([&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error, NonnullRefPtr<HTTP::HeaderList>, Optional<u32> response_code, Optional<String> const&, Optional<Core::ImmutableBytes>, Optional<u64>, Requests::CacheState, Core::ImmutableBytes payload) {
+    retained_request->set_buffered_request_finished_callback([&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error, NonnullRefPtr<HTTP::HeaderList>, Optional<u32> response_code, Optional<String>, Requests::CacheState, Core::ImmutableBytes payload) {
         retained_lease_completed = true;
         retained_lease_succeeded = !network_error.has_value()
             && response_code.has_value()

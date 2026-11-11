@@ -1677,8 +1677,10 @@ TEST_CASE(file_downloader)
     auto app = TRY_OR_FAIL(environment.create_application());
 
     if (auto* selected_case = getenv("LADYBIRD_FILE_DOWNLOADER_TEST_CASE")) {
-        if (StringView { selected_case, strlen(selected_case) } != "owned-context"sv)
-            return Error::from_string_literal("Unknown FileDownloader test case");
+        auto is_owned_context_case = StringView { selected_case, strlen(selected_case) } == "owned-context"sv;
+        EXPECT(is_owned_context_case);
+        if (!is_owned_context_case)
+            return;
 
         expect_download_context_preserves_empty_ua_and_ordered_headers(test_directory);
         outln("download context preserves empty User-Agent and captured headers");
@@ -1704,7 +1706,7 @@ TEST_CASE(file_downloader)
             VERIFY(server.request_count() == 1);
         }
         outln("legacy context-free download control remains unchanged");
-        return 0;
+        return;
     }
 
     expect_download_allocation_callback_precedes_synchronous_failure(test_directory);
