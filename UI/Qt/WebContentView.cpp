@@ -141,6 +141,7 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
                                   .requires_logical_tab_identity_binding = initial_state.requires_logical_tab_identity_binding,
                                   .tab_restore_disposition = initial_state.tab_restore_disposition,
                                   .restore_failure_message = initial_state.restore_failure_message,
+                                  .initial_session_storage = {},
                               })
 {
     auto profile_phases = qEnvironmentVariable("LADYBIRD_BOOKMARK_SCALE_PROFILE") == QStringLiteral("1");
@@ -391,10 +392,8 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     };
 
     if (profile_phases)
-        dbgln("[bookmark-web-content-view-constructor-profile] presentation_setup_us={} pre_initialize_setup_us={} initialize_tab_us={} remaining_setup_us={}",
+        dbgln("[bookmark-web-content-view-constructor-profile] presentation_setup_us={} post_presentation_setup_us={}",
             presentation_setup_us,
-            pre_initialize_setup_us,
-            initialize_tab_us,
             (MonotonicTime::now() - phase_started_at).to_microseconds());
 }
 
