@@ -316,6 +316,8 @@ private:
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
     Optional<WebView::SessionTabId> create_logical_tab_record(URL::URL const&, String title, bool pinned, bool active, Optional<WebView::SessionTabId> existing_id = {}, Optional<WebView::SessionTabId>* persisted_id = nullptr);
+    bool begin_tab_host_materialization(WebView::SessionTabId, bool allow_failed_retry = false);
+    void update_tab_lifecycle_from_view(Tab&);
     Tab& materialize_tab(WebView::SessionTabId);
     Tab* try_materialize_tab(WebView::SessionTabId);
     Tab* wake_hibernated_tab(WebView::SessionTabId);

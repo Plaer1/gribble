@@ -409,6 +409,11 @@ void Tab::initialize(Optional<u64> hub_view_id)
     }
 
     m_view = new WebContentView(this, hub_view_id, AK::move(view_initial_state));
+    // Eager native tabs already own a persisted session row before their Hub view is created.
+    // Publish that same row association immediately; ensure_loaded() repeats this idempotently
+    // for DeferredTab instances after it creates their view.
+    if (m_session_tab_id.has_value())
+        m_view->set_session_tab_id(*m_session_tab_id);
     if (m_view->tab_restore_disposition() == WebView::TabRestoreDisposition::FailedClosed
         && !m_view->restore_failure_message().is_empty())
         m_window->statusBar()->showMessage(qstring_from_ak_string(m_view->restore_failure_message()), 10000);
@@ -902,6 +907,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
 
     view().on_state_change = [this](Hub::ViewState const& previous_state) {
+        m_window->update_tab_lifecycle_from_view(*this);
         if (previous_state.page_mute_state != view().page_mute_state())
             emit audio_state_changed(tab_index());
         if (!previous_state.candidate_wake_retry_ready && view().candidate_wake_retry_ready())
@@ -1340,7 +1346,7 @@ void Tab::ensure_loaded()
     initialize({});
     m_deferred_tab.clear();
 
-    if (m_session_tab_id.has_value())
+    if (m_session_tab_id.has_value() && view().session_tab_id() != m_session_tab_id)
         view().set_session_tab_id(*m_session_tab_id);
     emit loaded();
 

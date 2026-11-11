@@ -1455,6 +1455,7 @@ Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int 
         return *tab;
     }
 
+    VERIFY(begin_tab_host_materialization(restored.tab_id));
     auto* tab = new Tab(this, {}, restored.tab_id);
     tab->set_pinned(restored.pinned);
 
@@ -1476,6 +1477,7 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, Optional
 
     auto logical_id = create_logical_tab_record(URL::about_blank(), "New Tab"_string, false, activate_tab == Web::HTML::ActivateTab::Yes);
     VERIFY(logical_id.has_value());
+    VERIFY(begin_tab_host_materialization(*logical_id));
     auto* tab = new Tab(this, hub_view_id, *logical_id);
     tab->set_logical_tab_id(*logical_id);
     tab->set_pinned(false);
@@ -1531,12 +1533,8 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocat
     insertion_index = constrain_insertion_index(insertion_index, false);
     auto logical_id = create_logical_tab_record(URL::about_blank(), "New Tab"_string, false, activate_tab == Web::HTML::ActivateTab::Yes);
     VERIFY(logical_id.has_value());
-    auto* tab = new Tab(this, DeferredTab {
-        .session_tab_id = *logical_id,
-        .url = URL::about_blank(),
-        .title = QStringLiteral("New Tab"),
-        .favicon = {},
-    });
+    VERIFY(begin_tab_host_materialization(*logical_id));
+    auto* tab = new Tab(this, {}, *logical_id);
     tab->set_logical_tab_id(*logical_id);
     tab->set_pinned(false);
     (void)session().tab_model().reorder(WebView::ModelItemId::tab(*logical_id), static_cast<size_t>(insertion_index));
@@ -2106,9 +2104,11 @@ ErrorOr<WebView::SessionTabId> BrowserWindow::create_tab_in_stack(WebView::Stack
         return moved.release_error();
     }
     persist_stack_mutation();
-    auto& tab = materialize_tab(id.value());
+    auto* tab = try_materialize_tab(id.value());
+    if (!tab)
+        return Error::from_string_literal("Unable to create the new tab host");
     if (activate) {
-        set_current_tab(&tab);
+        set_current_tab(tab);
     }
     return id.value();
 }
@@ -3020,10 +3020,16 @@ Tab* BrowserWindow::try_materialize_tab(WebView::SessionTabId id)
     auto const* record = m_session->tab_model().tab(id);
     if (!record || record->window_id != m_logical_window_id || !m_session_window_id.has_value())
         return nullptr;
-    if (!tab)
+    if (!tab) {
+        if (record->lifecycle == WebView::TabLifecycle::Failed)
+            return nullptr;
         tab = &materialize_tab(id);
-    if (!tab->is_loaded())
+    }
+    if (!tab->is_loaded()) {
+        if (!begin_tab_host_materialization(id))
+            return nullptr;
         tab->ensure_loaded();
+    }
     return tab;
 }
 
@@ -3044,7 +3050,7 @@ bool BrowserWindow::retry_candidate_wake(WebView::SessionTabId id)
     auto* failed_tab = tab_host_for_id(id);
     auto const* record = m_session->tab_model().tab(id);
     if (!failed_tab || !failed_tab->is_loaded() || !record || record->window_id != m_logical_window_id
-        || record->lifecycle == WebView::TabLifecycle::Hibernating
+        || record->lifecycle != WebView::TabLifecycle::Failed
         || (hibernation_tab_is_blocked(id) && !failed_tab->view().candidate_wake_retry_ready()))
         return false;
 
@@ -3055,7 +3061,11 @@ bool BrowserWindow::retry_candidate_wake(WebView::SessionTabId id)
     auto index = m_tabs_container->index_of(id);
     if (!index.has_value())
         return false;
+    if (record->generation == NumericLimits<u64>::max())
+        return false;
     if (!failed_tab->view().retire_candidate_wake_for_retry())
+        return false;
+    if (!begin_tab_host_materialization(id, true))
         return false;
     bool was_current = failed_tab == m_current_tab;
     auto title = qstring_from_ak_string(record->title);
@@ -3160,6 +3170,70 @@ Tab& BrowserWindow::materialize_tab(WebView::SessionTabId id)
     return *tab;
 }
 
+bool BrowserWindow::begin_tab_host_materialization(WebView::SessionTabId id, bool allow_failed_retry)
+{
+    auto const* record = m_session->tab_model().tab(id);
+    if (!record || record->window_id != m_logical_window_id)
+        return false;
+    if (record->lifecycle == WebView::TabLifecycle::Loading || record->lifecycle == WebView::TabLifecycle::Live)
+        return true;
+    if (record->lifecycle == WebView::TabLifecycle::Hibernating
+        || (record->lifecycle == WebView::TabLifecycle::Failed && !allow_failed_retry))
+        return false;
+    if (record->lifecycle != WebView::TabLifecycle::Dormant
+        && record->lifecycle != WebView::TabLifecycle::Hibernated
+        && record->lifecycle != WebView::TabLifecycle::Failed)
+        return false;
+    if (record->generation == NumericLimits<u64>::max())
+        return false;
+    return !m_session->tab_model().update_lifecycle(id, WebView::TabLifecycle::Loading, record->generation, record->generation + 1).is_error();
+}
+
+void BrowserWindow::update_tab_lifecycle_from_view(Tab& tab)
+{
+    if (!tab.is_loaded() || tab.window() != this)
+        return;
+    auto id = tab.session_tab_id();
+    if (!id.has_value())
+        return;
+    auto mapped_id = m_logical_id_by_tab.get(&tab);
+    auto const* record = m_session->tab_model().tab(*id);
+    if (!mapped_id.has_value() || mapped_id.value() != *id || !record || record->window_id != m_logical_window_id)
+        return;
+
+    // Terminal hibernation transitions belong to the Hub outcome callback. A late view-state
+    // notification from the old source must not resurrect a Hibernating or Hibernated record.
+    if (record->lifecycle == WebView::TabLifecycle::Hibernating || record->lifecycle == WebView::TabLifecycle::Hibernated
+        || record->lifecycle == WebView::TabLifecycle::Failed)
+        return;
+
+    auto identity = m_session->logical_tab_identity(*id);
+    auto expected_window_id = m_session_window_id.value_or(m_logical_window_id);
+    auto view_window_id = tab.view().logical_window_id();
+    bool binding_is_exact = !identity.is_error() && identity.value().has_value()
+        && tab.view().logical_tab_identity() == identity.value()
+        && view_window_id.has_value() && view_window_id.value() == expected_window_id;
+    if (!binding_is_exact || tab.view().tab_restore_disposition() == WebView::TabRestoreDisposition::FailedClosed) {
+        if (record->lifecycle == WebView::TabLifecycle::Loading)
+            (void)m_session->tab_model().update_lifecycle(*id, WebView::TabLifecycle::Failed, record->generation, record->generation);
+        return;
+    }
+
+    // The Hub owns candidate wake even after its one-shot initial restore has completed. It is
+    // safe to publish Live only once that exact view is idle and still has the checked binding.
+    if (tab.view().hibernation_status() != Hub::HibernationStatus::Idle)
+        return;
+    if (record->lifecycle == WebView::TabLifecycle::Dormant) {
+        if (!begin_tab_host_materialization(*id))
+            return;
+        record = m_session->tab_model().tab(*id);
+        if (!record)
+            return;
+    }
+    if (record->lifecycle == WebView::TabLifecycle::Loading)
+        (void)m_session->tab_model().update_lifecycle(*id, WebView::TabLifecycle::Live, record->generation, record->generation);
+}
+
 void BrowserWindow::initialize_tab_view(Tab* tab)
 {
     auto session_tab_id = tab->session_tab_id();
@@ -3168,6 +3242,7 @@ void BrowserWindow::initialize_tab_view(Tab* tab)
     auto const* record = session().tab_model().tab(tab_id);
     VERIFY(record && record->window_id == m_logical_window_id);
     m_logical_id_by_tab.set(tab, tab_id);
+    update_tab_lifecycle_from_view(*tab);
 
     QObject::connect(&tab->view(), &WebContentView::urls_dropped, this, [this, tab](auto& urls) {
         if (hibernation_tab_is_blocked(tab->logical_tab_id()))
@@ -3813,6 +3888,10 @@ void BrowserWindow::set_current_tab(Tab* tab)
         return;
 
     // A restored tab loads only once it's selected.
+    if (tab && !tab->is_loaded() && !begin_tab_host_materialization(tab->logical_tab_id())) {
+        statusBar()->showMessage("This saved tab could not start safely", 8000);
+        return;
+    }
     if (tab)
         tab->ensure_loaded();
 
