@@ -633,6 +633,16 @@ Messages::HubServer::ViewCancelHibernationResponse ConnectionFromUI::view_cancel
     return { !Application::the().hibernation_coordinator().cancel(view_id, operation_nonce).is_error() };
 }
 
+void ConnectionFromUI::view_fast_forward(u64 view_id)
+{
+    Application::the().fast_forward_view(view_id);
+}
+
+void ConnectionFromUI::view_start_content_blocker_element_picker(u64 view_id, bool zapper)
+{
+    Application::the().start_element_picker(view_id, zapper);
+}
+
 Messages::HubServer::ViewMenuCommandsResponse ConnectionFromUI::view_menu_commands(u64 view_id)
 {
     auto result = Application::the().menu_commands(view_id);

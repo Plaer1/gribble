@@ -66,6 +66,8 @@ public:
     bool forget_logical_tab_identity(WebView::IsPrivate, WebView::LogicalTabIdentity const&);
     bool logical_tab_identity_is_bound(WebView::LogicalTabIdentity const&, WebView::BrowsingSession const&, Optional<u64> except_view_id = {}) const;
     ErrorOr<u64> begin_hibernation(u64 view_id, Function<void(HibernationCoordinator::Result)> on_complete);
+    void fast_forward_view(u64 view_id);
+    void start_element_picker(u64 view_id, bool zapper);
     MenuCommandList menu_commands(u64 view_id);
     MenuCommandInvokeResult invoke_menu_command(u64 view_id, String token, String command_id);
     IdentityMenuState identity_menu_state(u64 view_id) const;

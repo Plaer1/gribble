@@ -63,6 +63,8 @@ private:
     virtual Messages::HubServer::ForgetLogicalTabIdentityResponse forget_logical_tab_identity(WebView::IsPrivate is_private, WebView::LogicalTabIdentity identity) override;
     virtual Messages::HubServer::ViewBeginHibernationResponse view_begin_hibernation(u64 view_id) override;
     virtual Messages::HubServer::ViewCancelHibernationResponse view_cancel_hibernation(u64 view_id, u64 operation_nonce) override;
+    virtual void view_fast_forward(u64 view_id) override;
+    virtual void view_start_content_blocker_element_picker(u64 view_id, bool zapper) override;
     virtual Messages::HubServer::ViewMenuCommandsResponse view_menu_commands(u64 view_id) override;
     virtual Messages::HubServer::ViewInvokeMenuCommandResponse view_invoke_menu_command(u64 view_id, String token, String command_id) override;
     virtual Messages::HubServer::ViewIdentityMenuStateResponse view_identity_menu_state(u64 view_id) override;

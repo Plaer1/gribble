@@ -4,6 +4,7 @@
 #include <LibHTTP/Header.h>
 #include <AK/StringUtils.h>
 #include <Hub/HubClientEndpoint.h>
+#include <Hub/TabIdentityCodecs.h>
 #include <Hub/IdentityMenu.h>
 #include <Hub/MenuCommand.h>
 #include <LibCore/AnonymousBuffer.h>
@@ -106,12 +107,6 @@ struct WebView::ProcessSnapshot {
     Vector<WebView::ProcessFrameSnapshot> frames;
 }
 
-[ExistingCpp]
-struct WebView::LogicalTabIdentity {
-    WebView::SessionTabId tab_id;
-    String incarnation;
-}
-
 // What it takes to make a view, which the UI asks for when the user opens a tab.
 struct Hub::NewViewRequest {
     WebView::IsPrivate is_private;
@@ -169,6 +164,8 @@ endpoint HubServer
     forget_logical_tab_identity(WebView::IsPrivate is_private, WebView::LogicalTabIdentity identity) => (bool forgotten)
     view_begin_hibernation(u64 view_id) => (bool accepted, u64 operation_nonce, String error_message)
     view_cancel_hibernation(u64 view_id, u64 operation_nonce) => (bool canceled)
+    view_fast_forward(u64 view_id) =|
+    view_start_content_blocker_element_picker(u64 view_id, bool zapper) =|
     view_menu_commands(u64 view_id) => (Vector<Hub::MenuCommandRow> rows, u64 omitted_count)
     view_invoke_menu_command(u64 view_id, String token, String command_id) => (bool invoked, String error_message)
     view_identity_menu_state(u64 view_id) => (Hub::IdentityMenuState state)

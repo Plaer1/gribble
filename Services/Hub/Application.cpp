@@ -109,6 +109,55 @@ ErrorOr<u64> Application::begin_hibernation(u64 view_id, Function<void(Hibernati
     return m_hibernation_coordinator->begin(view_id, move(on_complete));
 }
 
+void Application::fast_forward_view(u64 view_id)
+{
+    auto* view = find_view(view_id);
+    if (!view || !view->has_traversable())
+        return;
+    auto page = view->traversable().display_page();
+    if (!page || !page->is_open() || !page->client().is_open())
+        return;
+
+    auto const state = view->current_state();
+    if (state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed
+        || state.candidate_wake_retry_ready
+        || state.hibernation_status != HibernationStatus::Idle
+        || (m_hibernation_coordinator && m_hibernation_coordinator->has_active_operation_for_view(view_id)))
+        return;
+
+    // Like Vivaldi's Fast Forward: follow the page's own rel=next link, or go forward when there is none.
+    // The fixed script runs only in this exact view's page and accepts only its own HTTP(S) link.
+    view->run_javascript(R"~~~(
+(() => {
+    const next = document.querySelector("link[rel~=next][href], a[rel~=next][href]");
+    if (next && /^https?:/.test(next.href)) {
+        location.href = next.href;
+        return;
+    }
+    history.forward();
+})();
+)~~~"_string);
+}
+
+void Application::start_element_picker(u64 view_id, bool zapper)
+{
+    auto* view = find_view(view_id);
+    if (!view || !view->has_traversable())
+        return;
+    auto page = view->traversable().display_page();
+    if (!page || !page->is_open() || !page->client().is_open())
+        return;
+
+    auto const state = view->current_state();
+    if (state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed
+        || state.candidate_wake_retry_ready
+        || state.hibernation_status != HibernationStatus::Idle
+        || (m_hibernation_coordinator && m_hibernation_coordinator->has_active_operation_for_view(view_id)))
+        return;
+
+    view->start_content_blocker_element_picker(zapper);
+}
+
 MenuCommandList Application::menu_commands(u64 view_id)
 {
     MenuCommandList result;

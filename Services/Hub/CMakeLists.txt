@@ -3,6 +3,7 @@ set(CMAKE_AUTORCC OFF)
 set(CMAKE_AUTOUIC OFF)
 
 set(SOURCES)
+compile_ipc(TabIdentity.ipc TabIdentityCodecs.h)
 compile_ipc(HubClient.ipc HubClientEndpoint.h)
 compile_ipc(HubServer.ipc HubServerEndpoint.h)
 

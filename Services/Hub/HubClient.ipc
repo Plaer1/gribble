@@ -12,6 +12,7 @@
 #include <LibGfx/Size.h>
 #include <LibURL/Origin.h>
 #include <LibWebCommon/NotificationsAPI/NotificationData.h>
+#include <Hub/TabIdentityCodecs.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
@@ -108,12 +109,6 @@ struct WebView::FileDownloader::SegmentProgress {
     u64 start_offset;
     u64 end_offset;
     u64 next_offset;
-}
-
-[ExistingCpp]
-struct WebView::LogicalTabIdentity {
-    WebView::SessionTabId tab_id;
-    String incarnation;
 }
 
 struct Hub::DownloadState {

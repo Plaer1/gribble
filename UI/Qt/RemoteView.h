@@ -94,6 +94,8 @@ public:
     bool candidate_wake_retry_ready() const { return m_state.candidate_wake_retry_ready && m_state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed; }
     bool retire_hub_view_preserving_identity();
     bool retire_candidate_wake_for_retry();
+    void fast_forward_to_next_page();
+    void start_content_blocker_element_picker(bool zapper);
     ErrorOr<UserScriptMenuCommands> user_script_menu_commands() const;
     ErrorOr<void> invoke_user_script_menu_command(String const& token, String const& command_id) const;
     bool update_logical_tab_window(WebView::LogicalTabIdentity const&, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id);

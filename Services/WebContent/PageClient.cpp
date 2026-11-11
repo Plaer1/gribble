@@ -3096,7 +3096,7 @@ PageClient::HibernationCapture PageClient::capture_hibernation_state(i64 session
     // The exact document's fetch group must be quiescent. This is observation only; it does not cancel requests.
     size_t fetch_records_seen = 0;
     for (auto& fetch_record : environment.fetch_group()) {
-        if (++fetch_records_seen > observer_limits.max_visited_nodes_per_frame || !fetch_record.request().done())
+        if (++fetch_records_seen > observer_limits.max_nodes || !fetch_record.request().done())
             return result;
     }
 
@@ -3104,7 +3104,7 @@ PageClient::HibernationCapture PageClient::capture_hibernation_state(i64 session
     size_t visited_nodes = 0;
     bool has_child_navigable_or_exceeded_limit = false;
     document->for_each_shadow_including_descendant([&](Web::DOM::Node& node) {
-        if (++visited_nodes > observer_limits.max_visited_nodes_per_frame) {
+        if (++visited_nodes > observer_limits.max_nodes) {
             has_child_navigable_or_exceeded_limit = true;
             return Web::TraversalDecision::Break;
         }

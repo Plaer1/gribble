@@ -159,7 +159,7 @@ ErrorOr<RemoteView::UserScriptMenuCommands> RemoteView::user_script_menu_command
 {
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     auto response = HubConnection::the().view_menu_commands(m_view_id);
-    return UserScriptMenuCommands { move(response.rows), response.omitted_count };
+    return UserScriptMenuCommands { move(response.rows()), response.omitted_count() };
 #else
     auto commands = Hub::Application::the().menu_commands(m_view_id);
     return UserScriptMenuCommands { move(commands.rows), commands.omitted_count };
@@ -170,14 +170,32 @@ ErrorOr<void> RemoteView::invoke_user_script_menu_command(String const& token, S
 {
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     auto response = HubConnection::the().view_invoke_menu_command(m_view_id, token, command_id);
-    if (!response.invoked)
-        return Error::from_string_view(response.error_message);
+    if (!response.invoked())
+        return Error::from_string_view(response.error_message());
     return {};
 #else
     auto result = Hub::Application::the().invoke_menu_command(m_view_id, token, command_id);
     if (!result.invoked)
         return Error::from_string_view(result.error_message);
     return {};
+#endif
+}
+
+void RemoteView::fast_forward_to_next_page()
+{
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    HubConnection::the().async_view_fast_forward(m_view_id);
+#else
+    Hub::Application::the().fast_forward_view(m_view_id);
+#endif
+}
+
+void RemoteView::start_content_blocker_element_picker(bool zapper)
+{
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    HubConnection::the().async_view_start_content_blocker_element_picker(m_view_id, zapper);
+#else
+    Hub::Application::the().start_element_picker(m_view_id, zapper);
 #endif
 }
 
@@ -192,12 +210,12 @@ ErrorOr<u64> RemoteView::begin_hibernation(Function<void(u64, Hub::HibernationOu
     u64 operation_nonce = 0;
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     auto response = HubConnection::the().view_begin_hibernation(m_view_id);
-    if (!response.accepted) {
+    if (!response.accepted()) {
         m_hibernation_begin_in_flight = false;
         m_early_hibernation_completion.clear();
-        return Error::from_string_view(response.error_message);
+        return Error::from_string_view(response.error_message());
     }
-    operation_nonce = response.operation_nonce;
+    operation_nonce = response.operation_nonce();
 #else
     auto view_id = m_view_id;
     auto response = Hub::Application::the().begin_hibernation(m_view_id, [view_id](Hub::HibernationCoordinator::Result result) {
