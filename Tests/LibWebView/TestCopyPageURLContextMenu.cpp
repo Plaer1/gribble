@@ -85,8 +85,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
     auto application = TRY(Ladybird::Application::create(arguments));
-    if (application->should_exit_after_profile_coordination())
-        return Error::from_string_literal("Browser profile unexpectedly coordinated to another process");
 
     auto expected_url_text = ak_string_from_qstring(qEnvironmentVariable("LADYBIRD_COPY_PAGE_URL"));
     auto parsed_url = URL::Parser::basic_parse(expected_url_text.bytes_as_string_view());
@@ -115,7 +113,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     Vector<URL::URL> initial_urls;
     initial_urls.append(parsed_url.release_value());
-    auto& window = application->new_window(initial_urls, {}, Ladybird::BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, nullptr, {}, Ladybird::ShowWindow::Yes);
+    auto& window = application->new_window(initial_urls, {}, Ladybird::BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, Ladybird::ShowWindow::Yes);
     auto* timeout_timer = new QTimer(&window);
     timeout_timer->setSingleShot(true);
     bool context_click_sent = false;

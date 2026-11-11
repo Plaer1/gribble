@@ -350,8 +350,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
     auto application = TRY(Ladybird::Application::create(arguments));
-    if (application->should_exit_after_profile_coordination())
-        return Error::from_string_literal("Browser profile unexpectedly coordinated to another process");
 
     auto first_url_text = ak_string_from_qstring(qEnvironmentVariable("LADYBIRD_GESTURE_FIRST_URL"));
     auto second_url_text = ak_string_from_qstring(qEnvironmentVariable("LADYBIRD_GESTURE_SECOND_URL"));
@@ -381,7 +379,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     Vector<URL::URL> initial_urls;
     initial_urls.append(first_url.release_value());
-    auto& window = application->new_window(initial_urls, {}, Ladybird::BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, nullptr, {}, Ladybird::ShowWindow::Yes);
+    auto& window = application->new_window(initial_urls, {}, Ladybird::BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, Ladybird::ShowWindow::Yes);
     bool const use_native_pointer = qEnvironmentVariable("LADYBIRD_GESTURE_NATIVE_POINTER") == QStringLiteral("1");
     if (use_native_pointer) {
         window.resize(1100, 760);
