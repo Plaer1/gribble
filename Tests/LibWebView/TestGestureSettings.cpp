@@ -13,6 +13,7 @@
 #include <LibTest/TestCase.h>
 #include <LibWebCommon/Interaction/GestureConfiguration.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/Utilities.h>
 
 static ByteString settings_path()
 {
@@ -74,9 +75,68 @@ TEST_CASE(gesture_settings_write_failure_keeps_previous_value)
     auto previous = settings.gesture_settings();
     auto updated = previous;
     updated.enabled = false;
+    size_t persist_count = 0;
+    settings.on_persist = [&](JsonValue const&) { ++persist_count; };
+    struct Observer : WebView::SettingsObserver {
+        explicit Observer(WebView::Settings& settings)
+            : SettingsObserver(settings)
+        {
+        }
+        virtual void gesture_settings_changed() override { ++changes; }
+        size_t changes { 0 };
+    } observer(settings);
+
     auto result = settings.set_gesture_settings(move(updated));
     EXPECT(result.is_error());
     EXPECT(settings.gesture_settings().enabled);
+    EXPECT_EQ(persist_count, 0u);
+    EXPECT_EQ(observer.changes, 0u);
+}
+
+TEST_CASE(gesture_settings_mirror_submits_candidate_without_file_path)
+{
+    auto empty_json = MUST(JsonValue::from_string("{}"sv));
+    auto settings = WebView::Settings::create_from_json(empty_json);
+    auto updated = settings.gesture_settings();
+    updated.enabled = false;
+    updated.threshold = 31.0;
+
+    size_t persist_count = 0;
+    JsonValue submitted_settings;
+    settings.on_persist = [&](JsonValue const& candidate) {
+        ++persist_count;
+        submitted_settings = candidate;
+    };
+    struct Observer : WebView::SettingsObserver {
+        explicit Observer(WebView::Settings& settings)
+            : SettingsObserver(settings)
+        {
+        }
+        virtual void gesture_settings_changed() override { ++changes; }
+        size_t changes { 0 };
+    } observer(settings);
+
+    MUST(settings.set_gesture_settings(move(updated)));
+
+    EXPECT(!settings.gesture_settings().enabled);
+    EXPECT_EQ(settings.gesture_settings().threshold, 31.0);
+    EXPECT_EQ(persist_count, 1u);
+    EXPECT_EQ(observer.changes, 1u);
+    auto serialized_gestures = submitted_settings.as_object().get("gestures"sv);
+    EXPECT(serialized_gestures.has_value());
+    if (serialized_gestures.has_value()) {
+        auto decoded = Web::Interaction::decode_gesture_configuration(serialized_gestures->serialized());
+        EXPECT(!decoded.is_error());
+        if (!decoded.is_error()) {
+            EXPECT(!decoded.value().enabled);
+            EXPECT_EQ(decoded.value().threshold, 31.0);
+        }
+    }
+}
+
+TEST_CASE(write_json_file_rejects_empty_path)
+{
+    EXPECT(WebView::write_json_file({}, JsonValue {}).is_error());
 }
 
 TEST_CASE(invalid_stored_gesture_settings_fall_back_to_defaults)
