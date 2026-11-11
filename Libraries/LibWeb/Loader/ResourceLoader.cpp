@@ -831,19 +831,6 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(LoadRequest cons
                     .same_site_context = request.same_site_context(),
                     .network_isolation_key = network_isolation_key,
                 };
-                // TEMPORARY: Correlated native GETs include wake-history traffic. Keep this tuple trace metadata-only:
-                // it must not disclose URLs, header values, identity, or request bodies.
-                dbgln("HIBERNATION_WAKE_TUPLE_DIAG: correlated GET same_site=({},{},{}) cache_mode={} nik_flags=({},{},{}) header_count={} sec_fetch_user_present={} initial_site_match={}",
-                    to_underlying(fingerprint_request.same_site_context.status),
-                    fingerprint_request.same_site_context.is_top_level_navigation,
-                    fingerprint_request.same_site_context.is_safe_method,
-                    to_underlying(fingerprint_request.cache_mode),
-                    fingerprint_request.network_isolation_key.is_subframe_document,
-                    fingerprint_request.network_isolation_key.is_cross_site_main_frame_navigation,
-                    fingerprint_request.network_isolation_key.has_cross_site_ancestor,
-                    fingerprint_request.headers.size(),
-                    headers->contains("Sec-Fetch-User"sv),
-                    network_isolation_key.top_level_site == *initial_top_level_site);
                 auto computed_fingerprint = Loader::browser_navigation_request_fingerprint(fingerprint_request);
                 if (!computed_fingerprint.is_error())
                     fingerprint = computed_fingerprint.release_value();

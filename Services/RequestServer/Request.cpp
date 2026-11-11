@@ -2150,7 +2150,6 @@ ErrorOr<void> Request::transfer_to_client(ConnectionFromClient& client, u64 requ
     auto was_complete = is_complete();
     auto& previous_client = *m_client;
     auto previous_request_id = m_request_id;
-    dbgln("REQUESTSERVER_HANDOFF_DIAG pid={} event=transfer from_client={} from_id={} to_client={} to_id={} complete={} resend_pipe={} resend_headers={} resend_file={} preserve_lease={}", Core::System::getpid(), previous_client.client_id(), previous_request_id, client.client_id(), request_id, was_complete, m_client_request_pipe.has_value(), m_sent_response_headers_to_client, m_transferred_body_file.has_value(), transfer_lease.has_value());
 
     if (was_complete) {
         TRY(detach_curl_handle_from_multi());

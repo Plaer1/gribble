@@ -100,16 +100,13 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
 {
     NonnullRefPtr protector { *this };
     if (m_state == State::Declined) {
-        dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: owner was already declined before request");
         return { NetworkDisposition::Declined };
     }
     if (m_state != State::Pending && m_state != State::Issued) {
-        dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: owner entered request in unexpected state={}", to_underlying(m_state));
         return { NetworkDisposition::Failed };
     }
 
     if (native_process_id <= 0 || native_page_id == 0) {
-        dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: owner rejected native caller identity");
         if (m_state == State::Pending)
             m_state = State::Declined;
         else
@@ -117,7 +114,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
         return { m_state == State::Declined ? NetworkDisposition::Declined : NetworkDisposition::Failed };
     }
     if (m_state == State::Pending && fingerprint != m_request_fingerprint) {
-        dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: fingerprint mismatch expected={} received={} cache_mode={} same_site=({},{},{}) nik_flags=({},{},{}) header_count={}", m_request_fingerprint, fingerprint, to_underlying(m_request_data.cache_mode), to_underlying(m_request_data.same_site_context.status), m_request_data.same_site_context.is_top_level_navigation, m_request_data.same_site_context.is_safe_method, m_request_data.network_isolation_key.is_subframe_document, m_request_data.network_isolation_key.is_cross_site_main_frame_navigation, m_request_data.network_isolation_key.has_cross_site_ancestor, m_request_data.headers.size());
         m_state = State::Declined;
         return { NetworkDisposition::Declined };
     }
@@ -126,7 +122,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
     if (!source_session || source_session->is_private() != IsPrivate::No
         || &server.session() != source_session || server.is_retired()
         || !server.has_client(permitted_consumer_client_id)) {
-        dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: exact session/server/consumer admission failed (session_present={}, private={}, same_session={}, retired={}, consumer={})", !!source_session, source_session ? to_underlying(source_session->is_private()) : -1, source_session && &server.session() == source_session, server.is_retired(), server.has_client(permitted_consumer_client_id));
         if (m_state == State::Pending)
             m_state = State::Declined;
         else
@@ -136,7 +131,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
 
     auto target_site = URL::Site::serialize_for_partitioning(m_request_data.url.origin());
     if (!target_site.has_value() || (server.site().has_value() && *server.site() != *target_site)) {
-        dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: request-server site admission failed (target_site_present={}, server_site_present={}, site_equal={})", target_site.has_value(), server.site().has_value(), target_site.has_value() && server.site().has_value() && *server.site() == *target_site);
         if (m_state == State::Pending)
             m_state = State::Declined;
         else
@@ -160,13 +154,11 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
             native_page_id,
             &rejected_before_start);
         if (m_state != State::Admitting) {
-            dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: admission state changed during synchronous RequestServer call");
             if (!request.is_error() && request.value())
                 (void)server.ui_client().cancel_browser_navigation(request.value()->id());
             return { NetworkDisposition::Failed };
         }
         if (request.is_error() || !request.value()) {
-            dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: RequestServer start rejected_or_failed (explicit_rejection={}, error={}, request_present={})", rejected_before_start, request.is_error(), !request.is_error() && static_cast<bool>(request.value()));
             m_state = rejected_before_start ? State::Declined : State::Failed;
             return { rejected_before_start ? NetworkDisposition::Declined : NetworkDisposition::Failed };
         }
@@ -186,7 +178,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
     // normal Fetch continuation is permitted for a redirect or Misdirected Request response.
     if (m_request_server.ptr() != &server || m_permitted_consumer_client_id != permitted_consumer_client_id
         || m_native_process_id != native_process_id || m_native_page_id != native_page_id || !m_original_request_id.has_value()) {
-        dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: issued request caller/server association mismatch");
         fail_capture();
         return { NetworkDisposition::Failed };
     }
@@ -195,7 +186,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
     if (m_state != State::Classifying)
         return { NetworkDisposition::Failed };
     if (metadata.is_error() || !metadata.value().has_value()) {
-        dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: exact original RequestServer metadata unavailable (error={}, metadata_present={})", metadata.is_error(), !metadata.is_error() && metadata.value().has_value());
         fail_capture();
         return { NetworkDisposition::Failed };
     }
@@ -206,7 +196,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
         cancel_original_request();
         return { NetworkDisposition::Declined };
     }
-    dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: issued response was not an admitted redirect or 421");
     fail_capture();
     return { NetworkDisposition::Failed };
 }

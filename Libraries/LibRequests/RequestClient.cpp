@@ -196,7 +196,6 @@ ErrorOr<bool> RequestClient::finish_browser_navigation_as_download(u64 original_
 RefPtr<Request> RequestClient::adopt_request(int source_client_id, u64 source_request_id, TransferLease transfer_lease)
 {
     auto request_id = m_next_request_id++;
-    dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=adopt_begin source_client={} source_id={} target_id={} preserve_lease={} map_before={}", Core::System::getpid(), m_request_server_client_id, source_client_id, source_request_id, request_id, transfer_lease == TransferLease::Yes, m_requests.contains(request_id));
 
     auto transfer_lease_key = transfer_lease == TransferLease::Yes
         ? Optional<RequestTransferLeaseKey> { { source_client_id, source_request_id } }
@@ -204,7 +203,6 @@ RefPtr<Request> RequestClient::adopt_request(int source_client_id, u64 source_re
     IPCProxy::async_adopt_request(source_client_id, source_request_id, request_id, transfer_lease_key.has_value());
     auto request = Request::create_from_id({}, *this, request_id, move(transfer_lease_key));
     m_requests.set(request_id, request);
-    dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=adopt_registered source_client={} source_id={} target_id={} preserve_lease={} map_after={}", Core::System::getpid(), m_request_server_client_id, source_client_id, source_request_id, request_id, transfer_lease == TransferLease::Yes, m_requests.contains(request_id));
     return request;
 }
 
@@ -238,9 +236,7 @@ RefPtr<Request> RequestClient::import_request(ExportedRequest exported, Transfer
 bool RequestClient::stop_request(Badge<Request>, Request& request)
 {
     auto request_id = request.id();
-    dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=stop_begin id={} map_before={}", Core::System::getpid(), m_request_server_client_id, request_id, m_requests.contains(request_id));
     auto stopped_request = m_requests.take(request_id);
-    dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=stop_removed id={} map_after={} removed={}", Core::System::getpid(), m_request_server_client_id, request_id, m_requests.contains(request_id), stopped_request.has_value());
     if (!stopped_request.has_value())
         return false;
 
@@ -256,9 +252,7 @@ void RequestClient::release_request_transfer_lease(Badge<Request>, Request& requ
 
     // A request that has finished stays registered only for the sake of its lease — so it goes along with the lease.
     if (request.is_finished()) {
-        dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=lease_release_remove_begin id={} map_before={}", Core::System::getpid(), m_request_server_client_id, request.id(), m_requests.contains(request.id()));
         m_requests.remove(request.id());
-        dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=lease_release_remove_done id={} map_after={}", Core::System::getpid(), m_request_server_client_id, request.id(), m_requests.contains(request.id()));
     }
 }
 
@@ -305,7 +299,6 @@ void RequestClient::request_upload_progress(u64 request_id, u64 bytes_sent)
 void RequestClient::request_started(u64 request_id, IPC::File response_file)
 {
     auto request = m_requests.get(request_id);
-    dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=request_started id={} map_contains={}", Core::System::getpid(), m_request_server_client_id, request_id, request.has_value());
     if (!request.has_value()) {
         warnln("Received response for non-existent request {}", request_id);
         return;
@@ -342,7 +335,6 @@ void RequestClient::request_cached_body_file_available(u64 request_id, IPC::File
 void RequestClient::request_finished(u64 request_id, u64 total_size, RequestTimingInfo timing_info, Optional<NetworkError> network_error)
 {
     RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
-    dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=request_finished id={} map_contains={} leased={}", Core::System::getpid(), m_request_server_client_id, request_id, !!request, request && request->has_transfer_lease());
     if (!request)
         return;
 
@@ -355,14 +347,12 @@ void RequestClient::request_finished(u64 request_id, u64 total_size, RequestTimi
     // request until the one notification telling it to let go — and nothing tears it down before that notification.
     if (!request->has_transfer_lease()) {
         m_requests.remove(request_id);
-        dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=request_finished_remove id={} reason=no_transfer_lease map_after={}", Core::System::getpid(), m_request_server_client_id, request_id, m_requests.contains(request_id));
     }
 }
 
 void RequestClient::headers_became_available(u64 request_id, URL::URL server_request_url, Vector<HTTP::Header> response_headers, Optional<u32> status_code, Optional<String> reason_phrase, CacheState cache_state, ByteString http_version)
 {
     RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
-    dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=headers id={} map_contains={}", Core::System::getpid(), m_request_server_client_id, request_id, !!request);
     if (request)
         request->did_receive_headers({}, move(server_request_url), HTTP::HeaderList::create(move(response_headers)), status_code, reason_phrase, cache_state, move(http_version));
     else
@@ -372,9 +362,7 @@ void RequestClient::headers_became_available(u64 request_id, URL::URL server_req
 void RequestClient::request_transferred(u64 request_id)
 {
     m_exports_in_progress.remove(request_id);
-    dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=transferred_begin id={} map_before={}", Core::System::getpid(), m_request_server_client_id, request_id, m_requests.contains(request_id));
     auto request = m_requests.take(request_id);
-    dbgln("REQUESTCLIENT_HANDOFF_DIAG pid={} client={} event=transferred_removed id={} map_after={} removed={}", Core::System::getpid(), m_request_server_client_id, request_id, m_requests.contains(request_id), request.has_value());
     if (!request.has_value())
         return;
 

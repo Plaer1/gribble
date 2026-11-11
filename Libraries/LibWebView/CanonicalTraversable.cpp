@@ -1648,28 +1648,23 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
 
 void CanonicalTraversable::did_finish_history_navigation_params_creation(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::NavigationPopulationResult result)
 {
-    dbgln("HIBERNATION_CORE_STAGE: params_result page={} operation={} navigable={}", source_page.id(), operation_id, navigable_id);
     auto* operation = find_history_operation(operation_id);
     auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
     auto* creating = changing_navigable ? changing_navigable->population.get_pointer<ChangingNavigable::CreatingNavigationParams>() : nullptr;
     if (!creating || !source_page.take_owed_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id })) {
-        dbgln("HIBERNATION_CORE_STAGE: params_result_stale page={} operation={} navigable={} creating={}", source_page.id(), operation_id, navigable_id, creating != nullptr);
         NavigationLoader::discard(source_page.client().session(), result);
         return;
     }
     auto loader = creating->loader;
     changing_navigable->population = ChangingNavigable::AcquiringResponseBody { loader };
     auto normalized = loader->did_finish_navigation_params_creation(move(result));
-    dbgln("HIBERNATION_CORE_STAGE: normalize page={} operation={} navigable={} succeeded={}", source_page.id(), operation_id, navigable_id, !normalized.is_error());
     if (normalized.is_error()) {
         if (auto owner = loader->browser_owned_navigation())
             owner->cancel();
         did_fail_history_navigation_population(*operation, *changing_navigable);
         return;
     }
-    dbgln("HIBERNATION_CORE_STAGE: acquire_begin page={} operation={} navigable={}", source_page.id(), operation_id, navigable_id);
     loader->acquire_response_body([this, operation_id, navigable_id](bool succeeded) {
-        dbgln("HIBERNATION_CORE_STAGE: acquire_result operation={} navigable={} succeeded={}", operation_id, navigable_id, succeeded);
         auto* operation = find_history_operation(operation_id);
         auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
         if (!changing_navigable)
@@ -1726,8 +1721,6 @@ void CanonicalTraversable::continue_history_navigation_population(HistoryOperati
         return;
     }
     auto host = host_or_error.release_value();
-    if (operation.browser_owned_history_owner)
-        dbgln("HIBERNATION_CORE_STAGE: selected_host operation={} navigable={} job_page={} host_page={} same_page={}", operation_id, navigable_id, job_page->id(), host.page->id(), host.page.ptr() == job_page.ptr());
     if (operation.browser_owned_history_owner && host.page.ptr() != job_page.ptr()) {
         // The wake request was admitted by the exact page that started this history job. Site isolation can
         // otherwise select a different page (and even a process shared with another tab) for the response.
@@ -1748,10 +1741,8 @@ void CanonicalTraversable::continue_history_navigation_population(HistoryOperati
         auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
         auto* populating = changing_navigable ? changing_navigable->population.get_pointer<ChangingNavigable::Populating>() : nullptr;
         if (!populating || !weak_loader || populating->loader.ptr() != weak_loader.ptr()) {
-            dbgln("HIBERNATION_CORE_STAGE: handoff_callback_stale operation={} navigable={} populating={} loader={}", operation_id, navigable_id, populating != nullptr, !!weak_loader);
             return;
         }
-        dbgln("HIBERNATION_CORE_STAGE: handoff_result operation={} navigable={} succeeded={} endpoint_open={}", operation_id, navigable_id, succeeded, endpoint->is_open());
         if (!succeeded || !endpoint->is_open()) {
             did_fail_history_navigation_population(*operation, *changing_navigable);
             return;
@@ -1768,7 +1759,6 @@ void CanonicalTraversable::continue_history_navigation_population(HistoryOperati
                 return;
             }
             auto completed = operation->browser_owned_history_on_response_ready();
-            dbgln("HIBERNATION_CORE_STAGE: candidate_commit operation={} navigable={} succeeded={}", operation_id, navigable_id, !completed.is_error());
             if (completed.is_error()) {
                 operation->browser_owned_history_owner->cancel();
                 did_fail_history_navigation_population(*operation, *changing_navigable);
@@ -1790,7 +1780,6 @@ void CanonicalTraversable::continue_history_navigation_population(HistoryOperati
         auto script_snapshot = serialized_document_script_snapshot(*endpoint, navigable_id, population.request.navigation_id, population.result.document_id, destination_url, response_document.has_value(), destination_is_browser_owned);
         endpoint->owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
         if (endpoint == job_page) {
-            dbgln("HIBERNATION_CORE_STAGE: native_continue_sent operation={} navigable={} page={} mode=same-page", operation_id, navigable_id, endpoint->id());
             endpoint->async_continue_history_navigation_population(operation_id, move(population), move(script_snapshot.descriptors_json), move(script_snapshot.stored_values));
             return;
         }
@@ -3324,7 +3313,6 @@ void CanonicalTraversable::run_after_document_populated(ChangingNavigable& chang
 
 void CanonicalTraversable::did_receive_changing_navigable_history_job_ready(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only)
 {
-    dbgln("HIBERNATION_CORE_STAGE: native_job_ready page={} operation={} navigable={} disposition={} update_only={}", source_page.id(), operation_id, navigable_id, to_underlying(disposition), update_only);
     if (!source_page.take_owed_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id }))
         return;
     auto* operation = find_history_operation(operation_id);
