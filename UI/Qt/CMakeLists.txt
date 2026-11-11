@@ -160,6 +160,7 @@ if (APPLE)
         MicrophoneAuthorizerMacOS.mm
         NativeTextEditingBindings.mm
         Menu.mm
+        PlatformColorsMac.mm
         ScrollbarPreferencesMac.mm
         SpellCheckerMac.mm
         SystemAppearanceMac.mm
@@ -171,6 +172,7 @@ if (APPLE)
     set_source_files_properties(
         LadybirdAccessibilityElement.mm
         MicrophoneAuthorizerMacOS.mm
+        PlatformColorsMac.mm
         SpellCheckerMac.mm
         TranslateIconMac.mm
         TranslatorMac.mm
