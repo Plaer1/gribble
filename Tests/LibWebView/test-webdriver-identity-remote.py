@@ -588,7 +588,8 @@ def run_test(webdriver_binary):
             assert "error" not in persisted, persisted
             assert command("execute/sync", {"script": "return document.getElementById('default-profile').value !== '';", "args": []}) is True
             assert command("execute/sync", {"script": "return document.getElementById('remote-policy-endpoint').value;", "args": []}) == ""
-            startup_auto = wait_for_automatic_status("updated")
+            # The saved native-policy response was already applied before restart, so startup refresh is a no-op.
+            startup_auto = wait_for_automatic_status("no supported changes")
             assert startup_auto["endpoint"] == base_url + "/auto-native" and startup_auto["automaticRefresh"] is True, startup_auto
             restarted_state = identity_state()
             assert restarted_state["configuration"]["defaultProfileId"] == auto_native_profile["id"], restarted_state

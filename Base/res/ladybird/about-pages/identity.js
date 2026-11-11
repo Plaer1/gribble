@@ -1193,7 +1193,7 @@ document.addEventListener("WebUILoaded", () => {
     });
     $("reset-global-identity").addEventListener("click", () => {
         if (!window.confirm("Reset the global/default selector to the native identity? Named profiles, site rules, custom host groups, protected URL keywords, and temporary tab overrides will be kept.")) return;
-        configuration.defaultProfileId = undefined;
+        delete configuration.defaultProfileId;
         configuration.selectorMode = "structured";
         configuration.blacklistHosts = [];
         configuration.whitelistHosts = [];
