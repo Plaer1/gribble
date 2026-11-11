@@ -164,7 +164,7 @@ def start_owned_xvfb(temporary_root: Path, screen: str) -> tuple[subprocess.Pope
         write_xauthority(auth_path, display_number)
         log = (temporary_root / f"xvfb-{display_number}.log").open("wb")
         process = subprocess.Popen(
-            [xvfb_path, f":{display_number}", "-auth", str(auth_path), "-screen", "0", screen, "-nolisten", "tcp"],
+            [xvfb_path, f":{display_number}", "-auth", str(auth_path), "-screen", "0", screen, "-nolisten", "tcp", "-s", "0"],
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
