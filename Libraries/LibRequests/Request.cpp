@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Assertions.h>
 #include <AK/Checked.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
@@ -11,6 +12,7 @@
 #include <LibCore/System.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
+#include <stdlib.h>
 
 namespace Requests {
 
@@ -69,6 +71,13 @@ int Request::request_server_client_id() const
 
 bool Request::stop()
 {
+    if (m_transfer_lease.has_value()) {
+        if (auto* trace = ::getenv("GRIBBLE_WAKE_TRACE_REQUEST_STOPS"); trace && trace[0] == '1' && trace[1] == '\0') {
+            auto client = m_client.strong_ref();
+            dbgln("GRIBBLE_WAKE_REQUEST_STOP pid={} client={} request={}", Core::System::getpid(), client ? client->request_server_client_id() : -1, m_request_id);
+            dump_backtrace(1, 32);
+        }
+    }
     RefPtr keep_alive = *this;
 
     // The client may already be gone if the RequestServer connection was lost while this request was in flight.
