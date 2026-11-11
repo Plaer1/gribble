@@ -27,15 +27,24 @@
 #include <QAction>
 #include <QApplication>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QMenu>
 #include <QTimer>
+
+#include <cstdio>
 
 #include <fstream>
 #include <iterator>
 #include <string>
 
 using namespace Ladybird;
+
+static void log_fixture_phase(QElapsedTimer const& clock, StringView phase)
+{
+    outln(stderr, "[native-tab-consumer-phase] {} elapsed_ms={}", phase, clock.elapsed());
+    fflush(stderr);
+}
 
 static bool source_menu_has_stack_action(Menu const& menu, ActionID id, StringView label)
 {
@@ -53,7 +62,7 @@ static bool source_menu_has_stack_action(Menu const& menu, ActionID id, StringVi
     return false;
 }
 
-static bool invoke_bookmark_folder_stack_context_action(BrowserWindow& window, BookmarkItem const& folder, ActionID id, QString const& label)
+static bool invoke_bookmark_folder_stack_context_action(BrowserWindow& window, BookmarkItem const& folder, ActionID id, QString const& label, QElapsedTimer const& phase_clock)
 {
     auto& source_menu = Application::bookmarks().bookmark_folder_context_menu();
     auto foreground_label = "Open Folder as Tab Stack"sv;
@@ -66,13 +75,17 @@ static bool invoke_bookmark_folder_stack_context_action(BrowserWindow& window, B
     bool triggered = false;
     Optional<BookmarkItem const&> selected_folder { folder };
     Optional<String const&> target_folder_id { folder.id };
+    log_fixture_phase(phase_clock, "before-context-menu-open"sv);
     window.bookmarks_bar().show_context_menu(window.mapToGlobal(QPoint { 16, 16 }), selected_folder, target_folder_id, {});
+    log_fixture_phase(phase_clock, "context-menu-open-scheduled"sv);
     QTimer::singleShot(0, &action_loop, [&] {
         auto* native_menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
         if (!native_menu) {
+            log_fixture_phase(phase_clock, "context-menu-not-visible"sv);
             action_loop.exit(1);
             return;
         }
+        log_fixture_phase(phase_clock, "context-menu-visible"sv);
         auto const& selected_target = window.bookmarks_bar().selected_bookmark_menu_target_folder_id();
         if (window.bookmarks_bar().selected_bookmark_menu_item_id() != folder.id
             || !selected_target.has_value() || selected_target.value() != folder.id) {
@@ -101,12 +114,17 @@ static bool invoke_bookmark_folder_stack_context_action(BrowserWindow& window, B
             action_loop.exit(1);
             return;
         }
+        log_fixture_phase(phase_clock, "action-trigger-begin-import-synchronous"sv);
         selected_action->trigger();
+        log_fixture_phase(phase_clock, "action-trigger-returned-import-finished"sv);
         native_menu->close();
+        log_fixture_phase(phase_clock, "context-menu-closed"sv);
         triggered = true;
         action_loop.quit();
     });
+    log_fixture_phase(phase_clock, "nested-action-loop-begin"sv);
     action_loop.exec();
+    log_fixture_phase(phase_clock, "nested-action-loop-returned"sv);
     return triggered;
 }
 
@@ -277,6 +295,8 @@ static bool nested_tree_matches(WebView::TabModel const& model, WebView::Session
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
+    QElapsedTimer phase_clock;
+    phase_clock.start();
     auto application = TRY(Application::create(arguments));
     auto base_url = ak_string_from_qstring(qEnvironmentVariable("NATIVE_TAB_FIXTURE_BASE"));
     if (base_url.is_empty())
@@ -463,11 +483,17 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                         break;
                 }
             } else if (bulk_foreground) {
+                log_fixture_phase(phase_clock, "dashboard-foreground-import-begin"sv);
                 import_result = window.open_bookmark_folder_as_stack_from_dashboard(identity, folder_id.value(), true);
+                log_fixture_phase(phase_clock, "dashboard-foreground-import-returned"sv);
             } else {
                 auto folder = Application::bookmark_store().find_item_by_id(folder_id.value());
+                poll_timer->stop();
+                log_fixture_phase(phase_clock, "background-context-dispatch-begin"sv);
                 bool dispatched = folder.has_value() && folder->is_folder()
-                    && invoke_bookmark_folder_stack_context_action(window, *folder, ActionID::OpenBookmarkFolderAsStackBackground, QStringLiteral("Open Folder as Background Tab Stack"));
+                    && invoke_bookmark_folder_stack_context_action(window, *folder, ActionID::OpenBookmarkFolderAsStackBackground, QStringLiteral("Open Folder as Background Tab Stack"), phase_clock);
+                log_fixture_phase(phase_clock, "background-context-dispatch-returned"sv);
+                poll_timer->start();
                 if (!dispatched) {
                     model.remove_change_observer(observer_id.value());
                     observer_id.clear();
@@ -482,6 +508,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 return;
             }
 
+            log_fixture_phase(phase_clock, "post-import-model-validation-begin"sv);
             size_t loaded_tab_hosts = 0;
             for (int index = 0; index < window.tab_count(); ++index) {
                 auto* tab = window.tab_at(index);
@@ -531,6 +558,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 && inserted_item_count == expected_inserted
                 && removed_item_count == 0
                 && moved_item_count == 0;
+            log_fixture_phase(phase_clock, valid ? "post-import-model-validation-pass"sv : "post-import-model-validation-fail"sv);
 
             if (!valid) {
                 warnln("native-scale state: widgets={} rows={} stacks={} dormant={} loaded_hosts={} structural_deltas={} inserted={} removed={} moved={}",

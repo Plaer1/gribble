@@ -66,6 +66,8 @@ def main():
             environment["QT_QPA_PLATFORM"] = environment.get("NATIVE_TAB_FIXTURE_QPA_PLATFORM", "offscreen")
             environment["NATIVE_TAB_FIXTURE_BASE"] = f"http://127.0.0.1:{server.server_port}"
             environment["NATIVE_TAB_FIXTURE_MODE"] = mode
+            if mode in ("baseline", "bulk-background"):
+                environment["LADYBIRD_BOOKMARK_SCALE_PROFILE"] = "1"
             environment.pop("NATIVE_TAB_FIXTURE_TREE_RECEIPT", None)
             if tree_receipt is not None:
                 environment["NATIVE_TAB_FIXTURE_TREE_RECEIPT"] = str(tree_receipt)
