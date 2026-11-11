@@ -516,10 +516,11 @@ void CanonicalTraversable::set_page_standing_in_for_lost_document(Badge<ViewImpl
 void CanonicalTraversable::did_activate_document_in(Badge<CanonicalNavigable>, WebContentPage& host)
 {
     // The page that stood in for the lost document is done, unless the document activated in it.
-    if (m_page_standing_in_for_lost_document)
-    auto stand_in_page = move(m_page_standing_in_for_lost_document);
-    if (stand_in_page && stand_in_page != &host && stand_in_page->is_open())
-        stop_hosting_in_page(*this, stand_in_page.release_nonnull());
+    if (m_page_standing_in_for_lost_document) {
+        auto stand_in_page = move(m_page_standing_in_for_lost_document);
+        if (stand_in_page && stand_in_page != &host && stand_in_page->is_open())
+            stop_hosting_in_page(*this, stand_in_page.release_nonnull());
+    }
 }
 
 ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalTraversable::obtain_page_to_host_traversable(RefPtr<WebContentClient> host)
@@ -544,7 +545,7 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalTraversable::obtain_page_to_host
         host->register_embedded_page(page_id, *this);
         represent_group_in(*host);
     } else {
-        auto process = TRY(Application::the().launch_child_frame_web_content_process(view->session(), remote_navigable_graph(), id(), current_entry_descriptor, system_visibility_state()));
+        auto process = TRY(Application::the().launch_child_frame_web_content_process(NonnullRefPtr<BrowsingSession> { view->session() }, remote_navigable_graph(), id(), current_entry_descriptor, system_visibility_state()));
         host = move(process.client);
         page_id = process.page_id;
         host->register_embedded_page(page_id, *this);
@@ -1611,7 +1612,10 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
     if (operation->browser_owned_history_owner) {
         auto const& context = operation->browser_owned_history_context;
         auto target_identity = changing_navigable->target_entry->identity();
-        auto request_entry_identity = Web::HTML::session_history_entry_identity(request.history_entry);
+        Web::HTML::SessionHistoryEntryIdentity request_entry_identity {
+            .document_state_id = request.history_entry.document_state.id,
+            .navigation_api_id = request.history_entry.navigation_api_id,
+        };
         auto const& target_entry = *changing_navigable->target_entry;
         if (!context.has_value() || !operation->browser_owned_history_entry_identity.has_value()
             || !changing_navigable->navigable().is_top_level_traversable()
@@ -1762,16 +1766,25 @@ void CanonicalTraversable::continue_history_navigation_population(HistoryOperati
             operation->browser_owned_history_on_failure = {};
         }
         auto& loader = *populating->loader;
+        auto response_document = loader.response_document();
+        Optional<URL::URL> destination_url;
+        if (response_document.has_value())
+            destination_url = response_document->response_url;
+        auto browser_owned_navigation = loader.browser_owned_navigation();
+        bool destination_is_browser_owned = loader.response_is_browser_owned() && browser_owned_navigation && browser_owned_navigation->has_owned_response()
+            && response_document.has_value() && !response_document->is_inline_content && destination_url.has_value()
+            && *destination_url == browser_owned_navigation->request_data().url;
         Web::HTML::HistoryNavigationPopulation population { loader.request(), loader.take_result() };
+        auto script_snapshot = serialized_document_script_snapshot(*endpoint, navigable_id, population.request.navigation_id, population.result.document_id, destination_url, response_document.has_value(), destination_is_browser_owned);
         endpoint->owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
         if (endpoint == job_page) {
-            endpoint->async_continue_history_navigation_population(operation_id, move(population));
+            endpoint->async_continue_history_navigation_population(operation_id, move(population), move(script_snapshot.descriptors_json), move(script_snapshot.stored_values));
             return;
         }
         // NB: The job's steps ran in the process displaying the navigable's document. Another process hosts the document
         //     the population creates, and creates it there.
         endpoint->async_populate_history_entry_document(operation_id, changing_navigable->target_entry_descriptor(), operation->algorithm->navigation_type(),
-            changing_navigable->navigable().ongoing_navigation().has<CanonicalNavigable::Traversal>(), move(population));
+            changing_navigable->navigable().ongoing_navigation().has<CanonicalNavigable::Traversal>(), move(population), move(script_snapshot.descriptors_json), move(script_snapshot.stored_values));
     };
     loader->move_response_body_to(endpoint->client(), move(finish_handoff));
 }

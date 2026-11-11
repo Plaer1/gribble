@@ -1082,7 +1082,7 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host_i
         host->register_embedded_page(page_id, traversable);
         traversable.represent_group_in(*host);
     } else {
-        auto process = TRY(Application::the().launch_child_frame_web_content_process(reporting_page()->client().session(), traversable.remote_navigable_graph(), id(), current_entry_descriptor(), traversable.system_visibility_state()));
+        auto process = TRY(Application::the().launch_child_frame_web_content_process(NonnullRefPtr<BrowsingSession> { reporting_page()->client().session() }, traversable.remote_navigable_graph(), id(), current_entry_descriptor(), traversable.system_visibility_state()));
         host = move(process.client);
         page_id = process.page_id;
         host->register_embedded_page(page_id, traversable);
@@ -1589,8 +1589,6 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
                 : ongoing_navigation->sequence_number < operation_sequence_number);
 
     auto active_document_changed = !active_document_is(entry);
-    auto changes_active_entry = m_active_session_history_entry != &entry;
-    auto clears_history_job_state = m_document_state_populated_by_history_job == entry.document_state;
     NonnullRefPtr previous_document = active_document();
 
     // The document populated for the entry becomes its document state's document below.

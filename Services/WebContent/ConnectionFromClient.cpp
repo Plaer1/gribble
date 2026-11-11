@@ -792,15 +792,22 @@ void ConnectionFromClient::queue_navigation_api_state_clear_task(Web::PageId pag
     navigable->queue_navigation_api_state_clear_task();
 }
 
-void ConnectionFromClient::continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryNavigationPopulation population)
+void ConnectionFromClient::continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryNavigationPopulation population, String document_script_snapshot, ByteBuffer document_script_values)
 {
     auto navigable_id = population.request.navigable_id;
-    if (auto page = this->page(page_id); page.has_value() && page->page().history_executor().resume_history_navigation_population(operation_id, move(population)))
-        return;
+    auto document_id = population.result.document_id;
+    if (auto page = this->page(page_id); page.has_value()) {
+        if (document_id.has_value())
+            page->admit_document_script_snapshot(navigable_id, population.request.navigation_id, *document_id, move(document_script_snapshot), move(document_script_values));
+        if (page->page().history_executor().resume_history_navigation_population(operation_id, move(population)))
+            return;
+        if (document_id.has_value())
+            page->discard_document_script_descriptors_for_document(*document_id);
+    }
     async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition::Skipped, false);
 }
 
-void ConnectionFromClient::populate_history_entry_document(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation population)
+void ConnectionFromClient::populate_history_entry_document(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation population, String document_script_snapshot, ByteBuffer document_script_values)
 {
     auto navigable_id = population.request.navigable_id;
     auto page = this->page(page_id);
@@ -808,10 +815,17 @@ void ConnectionFromClient::populate_history_entry_document(Web::PageId page_id, 
         async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition::Skipped, false);
         return;
     }
+    if (population.result.document_id.has_value())
+        page->admit_document_script_snapshot(navigable_id, population.request.navigation_id, *population.result.document_id, move(document_script_snapshot), move(document_script_values));
+    auto document_id = population.result.document_id;
     page->page().history_executor().populate_ui_history_entry_document(operation_id, move(target_entry), navigation_type, ongoing_navigation_is_traversal, move(population),
-        GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only) {
+        GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id, document_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, auto& document_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only) {
             if (!connection)
                 return;
+            if (disposition != Web::HTML::ChangingNavigableHistoryStepJobDisposition::Ready && document_id.has_value()) {
+                if (auto page = connection->page(page_id); page.has_value())
+                    page->discard_document_script_descriptors_for_document(*document_id);
+            }
             connection->async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, disposition, update_only);
         }));
 }
