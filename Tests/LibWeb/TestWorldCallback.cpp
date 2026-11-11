@@ -54,17 +54,17 @@ TEST_CASE(extension_world_callback_uses_principal_settings_object)
     install_test_host_defined(extension_realm, Web::Bindings::WrapperWorld::Type::Extension, *principal_realm);
     vm.push_execution_context(*extension_execution_context);
 
-    size_t callback_call_count = 0;
-    auto callback_function = JS::NativeFunction::create(extension_realm, [&](JS::VM&) {
-        ++callback_call_count;
-        return JS::js_undefined(); }, 0);
+    auto callback_call = make_ref_counted<ListenerCall>();
+    auto callback_function = JS::NativeFunction::create(extension_realm, GC::create_function(GC::Heap::the(), GC::captures(callback_call), [](auto& callback_call, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+        ++callback_call->count;
+        return JS::js_undefined(); }), 0);
     auto& principal_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
     auto callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*callback_function, extension_realm);
     EXPECT(callback->callback_context.ptr() == &principal_settings);
 
     auto completion = Web::WebIDL::invoke_callback(*callback, {}, Web::WebIDL::ExceptionBehavior::Rethrow, {});
     EXPECT(!completion.is_abrupt());
-    EXPECT_EQ(callback_call_count, 1u);
+    EXPECT_EQ(callback_call->count, 1u);
 
     auto setup_script = JS::Script::parse("globalThis.getterCalled = false; globalThis.operationCalled = false; globalThis.constructCalled = false; globalThis.operationObject = { get handleEvent() { getterCalled = true; return function() { operationCalled = true; }; } }; globalThis.CallbackConstructor = class { constructor() { constructCalled = true; } };"_utf16, extension_realm);
     VERIFY(!setup_script.is_error());
@@ -83,7 +83,7 @@ TEST_CASE(extension_world_callback_uses_principal_settings_object)
     auto refused_invocation = Web::WebIDL::invoke_callback(*callback, {}, Web::WebIDL::ExceptionBehavior::Rethrow, {});
     EXPECT(refused_invocation.is_abrupt());
     EXPECT(&refused_invocation.value().as_object().shape().realm() == principal_realm.ptr());
-    EXPECT_EQ(callback_call_count, 1u);
+    EXPECT_EQ(callback_call->count, 1u);
     auto refused_operation = Web::WebIDL::call_user_object_operation(*operation_callback, "handleEvent"_utf16_fly_string, {}, {}, Web::WebIDL::RefuseCallbackFromInactiveWindow::No);
     EXPECT(refused_operation.is_abrupt());
     EXPECT(&refused_operation.value().as_object().shape().realm() == principal_realm.ptr());
@@ -162,7 +162,6 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
         EXPECT(Web::Bindings::impl_from<Web::DOM::EventTarget>(&current_target.as_object()) == event_target.ptr());
 
         return JS::js_undefined(); }), 1);
-    auto& principal_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
     auto callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*callback_function, extension_realm);
     EXPECT(callback->callback_context.ptr() == &principal_settings);
     auto listener = Web::DOM::IDLEventListener::create(*callback);
@@ -184,7 +183,7 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
 
     auto detached_target = Web::DOM::EventTarget::create();
     auto detached_target_listener_call = make_ref_counted<ListenerCall>();
-    auto detached_callback_function = JS::NativeFunction::create(extension_realm, GC::create_function(GC::Heap::the(), GC::captures(detached_target_listener_call), [](auto& detached_target_listener_call, JS::VM&) {
+    auto detached_callback_function = JS::NativeFunction::create(extension_realm, GC::create_function(GC::Heap::the(), GC::captures(detached_target_listener_call), [](auto& detached_target_listener_call, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
         detached_target_listener_call->value = true;
         return JS::js_undefined(); }), 0);
     auto detached_callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*detached_callback_function, extension_realm);

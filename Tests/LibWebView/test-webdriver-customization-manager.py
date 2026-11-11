@@ -553,7 +553,7 @@ def run_test(webdriver_binary):
                             command("window", {"handle": handle})
 
                         def page_state():
-                            return execute("return [window.__authorSawCustomizationOrder, getComputedStyle(document.querySelector('#ordering-style-probe')).color]")
+                            return execute("return {scriptOrder: [...document.childNodes].filter(node => node.nodeType === Node.COMMENT_NODE).map(node => node.data).filter(value => value.startsWith('customization-order-')).join(','), styleColor: getComputedStyle(document.querySelector('#ordering-style-probe')).color, url: location.href}")
 
                         def wait_for_page_state(expected, label):
                             deadline = time.monotonic() + 20
@@ -565,8 +565,11 @@ def run_test(webdriver_binary):
                                 time.sleep(0.05)
                             raise AssertionError(f"Timed out waiting for {label}: observed={observed!r}, expected={expected!r}")
 
-                        initial = ["customization-order-A,customization-order-B", "rgb(0, 0, 255)"]
-                        reordered = ["customization-order-B,customization-order-A", "rgb(255, 0, 0)"]
+                        initial = {"scriptOrder": "customization-order-A,customization-order-B", "styleColor": "rgb(0, 0, 255)", "url": page_url}
+                        reordered = {"scriptOrder": "customization-order-B,customization-order-A", "styleColor": "rgb(255, 0, 0)", "url": page_url + "?reordered"}
+                        reversed_state = {"scriptOrder": "customization-order-A,customization-order-B", "styleColor": "rgb(0, 0, 255)", "url": page_url + "?reversed"}
+                        first_reorder_live_state = {"scriptOrder": initial["scriptOrder"], "styleColor": "rgb(255, 0, 0)", "url": page_url}
+                        second_reorder_live_state = {"scriptOrder": reordered["scriptOrder"], "styleColor": "rgb(0, 0, 255)", "url": page_url + "?reordered"}
 
                         def move_item(tab_selector, item_name, direction):
                             switch(manager_handle)
@@ -633,16 +636,16 @@ def run_test(webdriver_binary):
                         move_item("#tab-script", "<img src=x onerror=globalThis.injected=true>", "later")
                         move_item("#tab-style", "Ordering style A", "later")
                         switch(page_handle)
-                        assert page_state() == initial, "reordering changed the already-loaded document"
+                        wait_for_page_state(first_reorder_live_state, "live stylesheet update without rerunning scripts")
                         command("url", {"url": page_url + "?reordered"})
                         wait_for_page_state(reordered, "reordered script and stylesheet order")
 
                         move_item("#tab-script", "<img src=x onerror=globalThis.injected=true>", "earlier")
                         move_item("#tab-style", "Ordering style A", "earlier")
                         switch(page_handle)
-                        assert page_state() == reordered, "reverse reordering changed the already-loaded document"
+                        wait_for_page_state(second_reorder_live_state, "reversed live stylesheet update without rerunning scripts")
                         command("url", {"url": page_url + "?reversed"})
-                        wait_for_page_state(initial, "reversed script and stylesheet order")
+                        wait_for_page_state(reversed_state, "reversed script and stylesheet order")
                         switch(manager_handle)
                         execute("document.querySelector('#tab-script').click(); true")
                         deadline = time.monotonic() + 15
@@ -1142,8 +1145,9 @@ def run_test(webdriver_binary):
                         page_handle = command("window/new", {"type": "tab"})["handle"]
                         command("window", {"handle": page_handle})
                         command("url", {"url": page_url + "?after-restart"})
-                        state = execute("return [window.__authorSawCustomizationOrder, getComputedStyle(document.querySelector('#ordering-style-probe')).color]")
-                        assert state == ["customization-order-A,customization-order-B", "rgb(0, 0, 255)"], f"runtime order did not persist across restart: {state!r}"
+                        expected_restart_state = {"scriptOrder": "customization-order-A,customization-order-B", "styleColor": "rgb(0, 0, 255)", "url": page_url + "?after-restart"}
+                        state = wait_for_page_state(expected_restart_state, "runtime order after restart")
+                        assert state == expected_restart_state, f"runtime order did not persist across restart: expected={expected_restart_state!r}, observed={state!r}"
                 finally:
                     try:
                         helpers["request"](port, "DELETE", f"/session/{session}", {})

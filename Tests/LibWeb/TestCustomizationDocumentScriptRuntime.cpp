@@ -148,7 +148,7 @@ static bool has_comment(Web::DOM::Document& document, StringView comment)
 static GC::Ref<Web::WebIDL::CallbackType> make_reentrant_listener(Web::DOM::Document& document)
 {
     auto& realm = document.window()->principal_realm();
-    auto function = JS::NativeFunction::create(realm, [](JS::VM&) {
+    auto function = JS::NativeFunction::create(realm, [](JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
         if (s_reentrant_test_client && s_reentrant_test_client->m_runtime) {
             if (s_reentrant_test_client->m_detach_on_revoke) {
                 // The outer revoke has dropped its entry's world edge before detaching. Drop the

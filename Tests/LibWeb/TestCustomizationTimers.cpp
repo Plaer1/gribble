@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/RefCounted.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibGC/CellAllocator.h>
+#include <LibGC/Function.h>
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibTest/TestCase.h>
@@ -29,6 +31,11 @@
 #include <LibWeb/WebIDL/CallbackType.h>
 
 namespace {
+
+struct TimerCallbackCount : RefCounted<TimerCallbackCount> {
+    GC_HOLDS_NO_CELL_EDGES;
+    size_t value { 0 };
+};
 
 class TestPageClient final : public Web::PageClient {
     GC_CELL(TestPageClient, Web::PageClient);
@@ -207,11 +214,13 @@ TEST_CASE(isolated_timer_strings_functions_and_detachment)
     VERIFY(!self_detaching_world_result.is_exception());
     IGNORE_USE_IN_ESCAPING_LAMBDA auto self_detaching_world = self_detaching_world_result.release_value();
     auto& principal_realm = document->window()->principal_realm();
-    IGNORE_USE_IN_ESCAPING_LAMBDA size_t detach_event_count = 0;
-    auto detach_listener_function = JS::NativeFunction::create(principal_realm, [&](JS::VM&) {
-        ++detach_event_count;
-        self_detaching_world->detach();
-        return JS::js_undefined(); }, 0, "detach-isolated-world"_utf16_fly_string, GC::Ptr<JS::Realm> { &principal_realm });
+    IGNORE_USE_IN_ESCAPING_LAMBDA auto detach_event_count = make_ref_counted<TimerCallbackCount>();
+    auto detach_listener_function = JS::NativeFunction::create(principal_realm,
+        GC::create_function(GC::Heap::the(), GC::captures(detach_event_count, self_detaching_world), [](auto& detach_event_count, auto& self_detaching_world, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+            ++detach_event_count->value;
+            self_detaching_world->detach();
+            return JS::js_undefined(); }),
+        0, "detach-isolated-world"_utf16_fly_string, GC::Ptr<JS::Realm> { &principal_realm });
     auto& principal_settings = document->relevant_settings_object();
     auto detach_callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*detach_listener_function, principal_settings);
     auto detach_listener = Web::DOM::IDLEventListener::create(*detach_callback);
@@ -221,7 +230,7 @@ TEST_CASE(isolated_timer_strings_functions_and_detachment)
     VERIFY(self_detach_interval.value().type() != JS::Completion::Type::Throw);
     EXPECT(wait_until(loop, [&] { return root->get_attribute("data-self-detach-count"_utf16_fly_string).has_value(); }));
     EXPECT(self_detaching_world->is_detached());
-    EXPECT_EQ(detach_event_count, 1uz);
+    EXPECT_EQ(detach_event_count->value, 1uz);
 
     bool allow_repeating_interval_to_fire = false;
     auto self_detach_settle = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(160), [&] { allow_repeating_interval_to_fire = true; });
@@ -237,13 +246,15 @@ TEST_CASE(isolated_timer_strings_functions_and_detachment)
     IGNORE_USE_IN_ESCAPING_LAMBDA auto callback_wrapper_world = vm.heap().allocate<Web::Bindings::WrapperWorld>(Web::Bindings::WrapperWorld::Type::Extension);
     auto callback_intrinsics = callback_realm.create<Web::Bindings::Intrinsics>(callback_realm);
     callback_realm.set_host_defined(vm.heap().allocate<Web::Bindings::HostDefined>(callback_intrinsics, *callback_wrapper_world, principal_realm));
-    IGNORE_USE_IN_ESCAPING_LAMBDA size_t cross_world_interval_calls = 0;
-    auto extension_timer_function = JS::NativeFunction::create(callback_realm, [&](JS::VM& callback_vm) {
-        ++cross_world_interval_calls;
-        EXPECT(callback_vm.this_value().is_object());
-        EXPECT(&callback_vm.this_value().as_object().shape().realm() == &callback_realm);
-        callback_wrapper_world->detach();
-        return JS::js_undefined(); }, 0, "detach-callback-world"_utf16_fly_string, GC::Ptr<JS::Realm> { &callback_realm });
+    IGNORE_USE_IN_ESCAPING_LAMBDA auto cross_world_interval_calls = make_ref_counted<TimerCallbackCount>();
+    auto extension_timer_function = JS::NativeFunction::create(callback_realm,
+        GC::create_function(GC::Heap::the(), GC::captures(cross_world_interval_calls, callback_wrapper_world, callback_realm), [](auto& cross_world_interval_calls, auto& callback_wrapper_world, auto& callback_realm, JS::VM& callback_vm) -> JS::ThrowCompletionOr<JS::Value> {
+            ++cross_world_interval_calls->value;
+            EXPECT(callback_vm.this_value().is_object());
+            EXPECT(&callback_vm.this_value().as_object().shape().realm() == &callback_realm);
+            callback_wrapper_world->detach();
+            return JS::js_undefined(); }),
+        0, "detach-callback-world"_utf16_fly_string, GC::Ptr<JS::Realm> { &callback_realm });
     auto& document_settings = document->relevant_settings_object();
     auto callback_context = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*extension_timer_function, document_settings);
     vm.push_execution_context(document_settings.realm_execution_context());
@@ -251,17 +262,19 @@ TEST_CASE(isolated_timer_strings_functions_and_detachment)
         auto pop_execution_context = ScopeGuard([&] {
             VERIFY(vm.pop_execution_context() == &document_settings.realm_execution_context());
         });
-        auto cross_world_interval = document->window()->set_interval(Web::HTML::TimerHandler { callback_context }, 50, {});
+        Web::HTML::TimerHandler timer_handler { Utf16String {} };
+        timer_handler.set<GC::Ref<Web::WebIDL::CallbackType>>(callback_context);
+        auto cross_world_interval = document->window()->set_interval(move(timer_handler), 50, {});
         VERIFY(!cross_world_interval.is_exception());
     }
-    EXPECT(wait_until(loop, [&] { return cross_world_interval_calls > 0; }));
+    EXPECT(wait_until(loop, [&] { return cross_world_interval_calls->value > 0; }));
     EXPECT(callback_wrapper_world->is_detached());
 
     bool principal_owner_interval_has_elapsed = false;
     auto principal_owner_settle = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(160), [&] { principal_owner_interval_has_elapsed = true; });
     principal_owner_settle->start();
     loop.spin_until([&] { return principal_owner_interval_has_elapsed; });
-    EXPECT_EQ(cross_world_interval_calls, 1uz);
+    EXPECT_EQ(cross_world_interval_calls->value, 1uz);
 
     world->detach();
     EXPECT(vm.execution_context_stack().is_empty());
