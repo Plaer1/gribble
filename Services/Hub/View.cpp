@@ -123,6 +123,10 @@ View::InitialState View::initial_state_for_related_view() const
         .owner_view_id = {},
         .websites_prefer_dark = m_websites_prefer_dark,
         .is_tab = true,
+        .logical_tab_identity = {},
+        .logical_window_id = {},
+        .restore_failure_message = {},
+        .initial_session_storage = {},
     };
 }
 

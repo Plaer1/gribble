@@ -101,7 +101,8 @@ private:
 
     explicit Application(ApplicationHost*);
     ErrorOr<NonnullRefPtr<HibernationJournal>> hibernation_journal_for_session(WebView::BrowsingSession&);
-    View* find_view(u64 view_id) const;
+    View* find_view(u64 view_id);
+    View const* find_view(u64 view_id) const;
     bool identity_menu_is_available(View const&) const;
 
     // ^WebView::Application

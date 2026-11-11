@@ -19,6 +19,7 @@
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalTraversable.h>
+#include <LibWebView/Identity/Service.h>
 #include <LibWebCommon/Loader/BrowserNavigationRequest.h>
 #include <LibWebCommon/Loader/LoaderConfigSnapshot.h>
 #include <LibWebCommon/Loader/SiteCompatibility.h>
@@ -29,6 +30,11 @@ namespace Hub {
 static constexpr auto prepare_timeout = AK::Duration::from_seconds(15);
 static constexpr auto abort_timeout = AK::Duration::from_seconds(5);
 static constexpr auto terminal_timeout = AK::Duration::from_seconds(5);
+
+static bool same_child_identity(WebView::ChildIdentity const& left, WebView::ChildIdentity const& right)
+{
+    return left.child_id == right.child_id && left.pid == right.pid;
+}
 
 static u64 allocate_nonce()
 {
@@ -224,7 +230,7 @@ ErrorOr<u64> HibernationCoordinator::begin(u64 view_id, Function<void(Result)> o
         .process_ticket = process_ticket,
         .process_handle = move(handle),
         .client = &view->page().client(),
-        .journal = journal.value(),
+        .journal = journal,
         .page_id = page_id,
         .traversable_id = traversable_id,
         .document_id = document_id,
@@ -345,7 +351,7 @@ ErrorOr<Optional<HibernationCoordinator::WakePreparation>> HibernationCoordinato
         .window_id = window_id,
         .candidate = candidate->ticket,
         .wake_ticket = wake_ticket,
-        .journal = journal.release_value(),
+        .journal = move(journal),
         .storage_snapshot = candidate->session_storage,
         .history = candidate->history,
     });
@@ -463,7 +469,7 @@ ErrorOr<void> HibernationCoordinator::finish_wake_bootstrap(u64 view_id, u64 non
         auto aborted = protector->abort_wake_bootstrap(view_id, nonce);
         if (aborted.is_error()) {
             if (auto* failed_view = protector->m_application.find_view(view_id))
-                failed_view->set_hibernation_status(nonce, HibernationStatus::RecoveryRequired, aborted.error().string_literal());
+                failed_view->set_hibernation_status(nonce, HibernationStatus::RecoveryRequired, MUST(String::from_utf8(aborted.error().string_literal())));
         }
     };
     auto finish_callback = [weak_this, view_id, nonce, wake_ticket = move(wake_ticket), process_identity = move(process_identity), journal = move(journal), wake_page_id, wake_page]() mutable -> ErrorOr<void> {
@@ -480,7 +486,7 @@ ErrorOr<void> HibernationCoordinator::finish_wake_bootstrap(u64 view_id, u64 non
             if (wake_view) {
                 wake_view->set_tab_restore_disposition(WebView::TabRestoreDisposition::FailedClosed,
                     "The restored page is waiting for its exact recovery state to be reconciled."_string);
-                wake_view->set_hibernation_status(nonce, HibernationStatus::RecoveryRequired, completed.error().string_literal());
+                wake_view->set_hibernation_status(nonce, HibernationStatus::RecoveryRequired, MUST(String::from_utf8(completed.error().string_literal())));
             }
             return completed.release_error();
         }
@@ -492,7 +498,7 @@ ErrorOr<void> HibernationCoordinator::finish_wake_bootstrap(u64 view_id, u64 non
         protector->m_wake_operations.remove(view_id);
         return {};
     };
-    TRY(view->traversable().arm_wake_history_restore(Badge<Hub::HibernationCoordinator> {}, nonce, operation.history, move(history_context), owner.release_value(), move(finish_callback), move(fail_callback)));
+    TRY(view->traversable().arm_wake_history_restore(Badge<Hub::HibernationCoordinator> {}, nonce, operation.history, move(history_context), move(owner), move(finish_callback), move(fail_callback)));
     auto restored = view->restore_session_history_from_snapshot(operation.history);
     if (restored.is_error())
         return restored.release_error();
@@ -618,7 +624,7 @@ void HibernationCoordinator::did_receive_resume_ack(u64 nonce)
 
 void HibernationCoordinator::process_state_observed(WebView::ProcessManager::ProcessStateObservation const& observation)
 {
-    if (!m_operation.has_value() || m_operation->process_ticket.child != observation.child)
+    if (!m_operation.has_value() || !same_child_identity(m_operation->process_ticket.child, observation.child))
         return;
     if (m_operation->phase == Operation::Phase::Preparing && observation.kind == WebView::ProcessManager::ProcessStateObservation::Kind::Stopped) {
         auto phase = WebView::Application::process_manager().hibernation_operation_phase(m_operation->process_ticket);
@@ -742,7 +748,7 @@ void HibernationCoordinator::commit_and_release(u64 nonce)
 
 void HibernationCoordinator::process_exited(WebView::ChildIdentity child, Optional<int>)
 {
-    if (m_operation.has_value() && m_operation->process_ticket.child == child) {
+    if (m_operation.has_value() && same_child_identity(m_operation->process_ticket.child, child)) {
         auto nonce = m_operation->nonce;
         m_operation->terminal_observed = true;
         if (m_operation->candidate_committed)
@@ -755,7 +761,7 @@ void HibernationCoordinator::process_exited(WebView::ChildIdentity child, Option
     Optional<u64> failed_wake_view_id;
     Optional<u64> failed_wake_nonce;
     for (auto const& [view_id, operation] : m_wake_operations) {
-        if (operation.child == Optional<WebView::ChildIdentity> { child }) {
+        if (operation.child.has_value() && same_child_identity(*operation.child, child)) {
             failed_wake_view_id = view_id;
             failed_wake_nonce = operation.nonce;
             break;
@@ -776,7 +782,7 @@ void HibernationCoordinator::process_exited(WebView::ChildIdentity child, Option
 void HibernationCoordinator::process_observation_lost(WebView::ChildIdentity child, int)
 {
     for (auto const& [view_id, operation] : m_wake_operations) {
-        if (operation.child != Optional<WebView::ChildIdentity> { child })
+        if (!operation.child.has_value() || !same_child_identity(*operation.child, child))
             continue;
         if (auto* view = m_application.find_view(view_id)) {
             view->set_tab_restore_disposition(WebView::TabRestoreDisposition::FailedClosed,
@@ -786,7 +792,7 @@ void HibernationCoordinator::process_observation_lost(WebView::ChildIdentity chi
         }
         return;
     }
-    if (!m_operation.has_value() || m_operation->process_ticket.child != child)
+    if (!m_operation.has_value() || !same_child_identity(m_operation->process_ticket.child, child))
         return;
     auto nonce = m_operation->nonce;
     if (m_operation->candidate_committed)
@@ -909,7 +915,7 @@ void HibernationCoordinator::settle(u64 nonce, Outcome outcome, StringView messa
 bool HibernationCoordinator::matches_expected_source_exit(WebView::ChildIdentity child) const
 {
     return m_operation.has_value() && m_operation->candidate_committed && m_operation->expected_exit_registered
-        && m_operation->process_ticket.child == child;
+        && same_child_identity(m_operation->process_ticket.child, child);
 }
 
 bool HibernationCoordinator::operation_is_current(u64 nonce) const

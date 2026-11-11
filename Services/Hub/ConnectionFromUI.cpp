@@ -576,6 +576,8 @@ Messages::HubServer::CreateViewResponse ConnectionFromUI::create_view(Hub::NewVi
         .logical_tab_identity = move(request.logical_tab_identity),
         .logical_window_id = request.logical_window_id,
         .requires_logical_tab_identity_binding = request.requires_logical_tab_identity_binding,
+        .restore_failure_message = {},
+        .initial_session_storage = {},
     });
     return { view.view_id(), view.current_state() };
 }
@@ -622,7 +624,7 @@ Messages::HubServer::ViewBeginHibernationResponse ConnectionFromUI::view_begin_h
         ui->async_view_hibernation_finished(view_id, result.operation_nonce, outcome, move(result.message));
     });
     if (operation.is_error())
-        return { false, 0, operation.error().string_literal() };
+        return { false, 0, MUST(String::from_utf8(operation.error().string_literal())) };
     return { true, operation.release_value(), {} };
 }
 

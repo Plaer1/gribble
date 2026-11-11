@@ -86,10 +86,14 @@ bool Application::is_expected_hibernation_process_exit(WebView::ChildIdentity ch
     return true;
 }
 
-View* Application::find_view(u64 view_id) const
+View* Application::find_view(u64 view_id)
 {
-    auto view = m_views.get(view_id);
-    return view.has_value() ? view->ptr() : nullptr;
+    return m_views.get(view_id).value_or(nullptr);
+}
+
+View const* Application::find_view(u64 view_id) const
+{
+    return m_views.get(view_id).value_or(nullptr);
 }
 
 HibernationCoordinator& Application::hibernation_coordinator()
@@ -212,7 +216,7 @@ IdentityMenuState Application::identity_menu_state(u64 view_id) const
     }
     if (override->action != WebView::IdentityPolicyAction::Profile || !override->profile_id.has_value())
         return fail("The tab's identity selection is invalid"sv);
-    auto profile_exists = configuration.profiles.contains_slow([&](auto const& profile) { return profile.id == *override->profile_id; });
+    auto profile_exists = configuration.profiles.first_matching([&](auto const& profile) { return profile.id == *override->profile_id; }).has_value();
     if (!profile_exists)
         return fail("The selected identity profile is no longer available"sv);
     result.selected_profile_id = override->profile_id;
@@ -244,7 +248,7 @@ IdentityMenuApplyResult Application::apply_tab_identity(u64 view_id, u64 expecte
             selected.action = WebView::IdentityPolicyAction::Native;
         } else {
             auto const& profiles = service->configuration().profiles;
-            if (!profiles.contains_slow([&](auto const& profile) { return profile.id == *profile_id; }))
+            if (!profiles.first_matching([&](auto const& profile) { return profile.id == *profile_id; }).has_value())
                 return failure("The selected identity profile is no longer available"sv);
             selected.action = WebView::IdentityPolicyAction::Profile;
             selected.profile_id = move(profile_id);
@@ -324,24 +328,24 @@ View& Application::create_view(View::InitialState initial_state, Optional<WebVie
         initial_state.logical_tab_identity.clear();
         initial_state.logical_window_id.clear();
         initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
-        initial_state.restore_failure_message = "This tab could not be attached to its native session identity.";
+        initial_state.restore_failure_message = "This tab could not be attached to its native session identity."_string;
     } else if (initial_state.logical_tab_identity.has_value()) {
         auto session = WebView::Application::session_for_new_view(initial_state.is_private);
         if (logical_tab_identity_is_bound(*initial_state.logical_tab_identity, *session)) {
             initial_state.logical_tab_identity.clear();
             initial_state.logical_window_id.clear();
             initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
-            initial_state.restore_failure_message = "This native tab identity is already attached to another live view.";
+            initial_state.restore_failure_message = "This native tab identity is already attached to another live view."_string;
         } else {
             auto journal = hibernation_journal_for_session(*session);
             if (journal.is_error()) {
                 initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
-                initial_state.restore_failure_message = "This tab's saved recovery state could not be checked safely.";
+                initial_state.restore_failure_message = "This tab's saved recovery state could not be checked safely."_string;
             } else {
                 auto candidate = journal.value()->load(*initial_state.logical_tab_identity);
                 if (candidate.is_error()) {
                     initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
-                    initial_state.restore_failure_message = "This tab's saved recovery state is damaged or does not match its native identity.";
+                    initial_state.restore_failure_message = "This tab's saved recovery state is damaged or does not match its native identity."_string;
                 } else if (candidate.value().has_value()) {
                     candidate_wake = true;
                     wake_session = *session;
