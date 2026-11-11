@@ -19,6 +19,7 @@
 using namespace WebView;
 using Ladybird::BookmarkItem;
 using Ladybird::BookmarkStackImport;
+using Ladybird::BookmarkStackPlan;
 using Ladybird::SessionStore;
 
 static URL::URL parse_url(StringView input)
@@ -106,7 +107,8 @@ static String encode_stack_snapshot(TabModel const& model, SessionStore const& s
         VERIFY(identity.has_value());
         identities.append(identity.release_value());
     }
-    return MUST(TabModelStackSnapshot::from_snapshot(model_snapshot, identities).encode());
+    auto stack_snapshot = MUST(TabModelStackSnapshot::from_snapshot(model_snapshot, identities));
+    return MUST(stack_snapshot.encode());
 }
 
 TEST_CASE(nested_import_preserves_existing_live_pinned_and_duplicate_metadata)
@@ -152,7 +154,7 @@ TEST_CASE(nested_import_preserves_existing_live_pinned_and_duplicate_metadata)
     ASSERT(children.size() == 3uz);
     EXPECT_EQ(children[0], ModelItemId::tab(result.created_tab_ids[0]));
     EXPECT_EQ(children[1].kind, ModelItemId::Kind::Stack);
-    EXPECT_EQ(model.descendant_count({ children[1].value }), 0uz);
+    EXPECT_EQ(model.descendant_count(StackId { children[1].value }), 0uz);
     EXPECT_EQ(children[2].kind, ModelItemId::Kind::Stack);
     auto nested_children = model.children(fixture.window_id(), StackId { children[2].value });
     ASSERT(nested_children.size() == 2uz);

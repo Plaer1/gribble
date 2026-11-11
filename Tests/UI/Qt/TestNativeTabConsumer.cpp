@@ -40,9 +40,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
     auto application = TRY(Application::create(arguments));
-    if (application->should_exit_after_profile_coordination())
-        return Error::from_string_literal("Native tab consumer fixture profile unexpectedly coordinated to another process");
-
     auto base_url = ak_string_from_qstring(qEnvironmentVariable("NATIVE_TAB_FIXTURE_BASE"));
     if (base_url.is_empty())
         return Error::from_string_literal("NATIVE_TAB_FIXTURE_BASE is required");
@@ -73,7 +70,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto* timeout_timer = new QTimer(&window);
     timeout_timer->setSingleShot(true);
     QObject::connect(timeout_timer, &QTimer::timeout, &window, [] {
-        fail_fixture("timed out waiting for actual normal and bulk tab operations");
+        fail_fixture("timed out waiting for actual normal and bulk tab operations"sv);
     });
     timeout_timer->start(60000);
 
@@ -101,7 +98,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
             ordinary_background_tab = window.try_new_tab_from_url(ordinary_background_url, Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
             if (!ordinary_background_tab) {
-                fail_fixture("the ordinary background tab request was refused");
+                fail_fixture("the ordinary background tab request was refused"sv);
                 return;
             }
             ordinary_tab_started = true;
@@ -113,13 +110,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 || ordinary_background_tab->view().title().to_utf8() != "Ordinary background tab"sv)
                 return;
             if (window.current_tab() != original_tab) {
-                fail_fixture("ordinary background navigation changed the active tab");
+                fail_fixture("ordinary background navigation changed the active tab"sv);
                 return;
             }
 
             auto identity_result = window.session().logical_tab_identity(original_tab->logical_tab_id());
             if (identity_result.is_error() || !identity_result.value().has_value()) {
-                fail_fixture("the selected native tab has no persisted logical identity");
+                fail_fixture("the selected native tab has no persisted logical identity"sv);
                 return;
             }
             auto identity = identity_result.value().value();
@@ -136,7 +133,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 moved_item_count += delta.moved.size();
             });
             if (observer_result.is_error()) {
-                fail_fixture("could not observe the real session model publication");
+                fail_fixture("could not observe the real session model publication"sv);
                 return;
             }
             observer_id = observer_result.release_value();
@@ -146,7 +143,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             if (import_result.is_error()) {
                 model.remove_change_observer(observer_id.value());
                 observer_id.clear();
-                fail_fixture("the native bookmark-folder stack import failed");
+                fail_fixture("the native bookmark-folder stack import failed"sv);
                 return;
             }
 
@@ -160,7 +157,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             auto counts = model.lifecycle_counts();
             auto window_id = window.session_window_id();
             if (!window_id.has_value()) {
-                fail_fixture("the browser window has no native session identity");
+                fail_fixture("the browser window has no native session identity"sv);
                 return;
             }
             auto active_tab = model.active_tab(window_id.value());
@@ -183,7 +180,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 warnln("native-scale state: widgets={} rows={} stacks={} dormant={} loaded_hosts={} structural_deltas={} inserted={} removed={} moved={}",
                     window.tab_count(), model.tab_count(), model.stack_count(), counts.dormant_tab_count,
                     loaded_tab_hosts, structural_delta_count, inserted_item_count, removed_item_count, moved_item_count);
-                fail_fixture("ordinary background behavior or the 3000-row dormant stack invariants did not hold");
+                fail_fixture("ordinary background behavior or the 3000-row dormant stack invariants did not hold"sv);
                 return;
             }
 
@@ -225,7 +222,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                     warnln("settled native-scale state: widgets={} rows={} stacks={} dormant={} loaded_hosts={} structural_deltas={} inserted={} removed={} moved={}",
                         window.tab_count(), observed_model->tab_count(), observed_model->stack_count(), settled_counts.dormant_tab_count,
                         settled_loaded_tab_hosts, structural_delta_count, inserted_item_count, removed_item_count, moved_item_count);
-                    fail_fixture("a queued UI turn changed the ordinary hosts, selection, or dormant stack state");
+                    fail_fixture("a queued UI turn changed the ordinary hosts, selection, or dormant stack state"sv);
                     return;
                 }
 
