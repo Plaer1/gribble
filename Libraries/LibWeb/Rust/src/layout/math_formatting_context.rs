@@ -613,6 +613,8 @@ fn intrinsic_stretch_axis(code_point: u32) -> StretchAxis {
 #[derive(Clone, Copy)]
 struct Child {
     node: Node,
+    /// The sizes and box sides of the child, as its layout left them.
+    cells: used_values::RootInputCells,
     inline_size: CssPixels,
     ascent: CssPixels,
     descent: CssPixels,
@@ -1402,25 +1404,28 @@ struct OperatorGlyph {
 /// Lays out an <mo> whose text was laid out in a block formatting context with the glyph it is drawn with instead,
 /// if it is stretched or a large operator.
 // https://w3c.github.io/mathml-core/#layout-of-operators
-pub(super) fn layout_operator(run: &FormattingContextRun<'_>, input: &LayoutInput, result: &mut ChildLayoutResult) {
-    let context = MathFormattingContext::new(run);
+/// Lays out the root of `run`, an operator, where it is drawn with a stretched or large glyph, and answers what it
+/// paints where the run builds fragments.
+pub(super) fn layout_operator(
+    run: &FormattingContextRun<'_>,
+    input: &LayoutInput,
+    result: &mut ChildLayoutResult,
+    root: &mut used_values::RootInputCells,
+) -> Option<std::sync::Arc<MathPaintData>> {
+    let context = MathFormattingContext::new(run, *root);
     let operator = run.box_;
     if context.kind(operator) != MathLayoutKind::Mo {
-        return;
+        return None;
     }
-    let Some(OperatorGlyph { glyph, baseline_shift }) =
-        context.operator_glyph(operator, input.sizing.math_stretch_size_constraint)
-    else {
-        return;
-    };
+    let OperatorGlyph { glyph, baseline_shift } =
+        context.operator_glyph(operator, input.sizing.math_stretch_size_constraint)?;
     let glyphs = glyph;
     let ascent = glyphs.ascent - baseline_shift;
     let descent = glyphs.descent + baseline_shift;
     let inline_size = glyphs.advance;
-    let used = run.records.used_values(operator);
     // NB: The math content box sizes the content box, unless the width property gives it a size.
     if sizing_context::is_plain_auto(context.style(operator).width()) {
-        used.content_inline_size.set(inline_size);
+        root.content_inline_size = inline_size;
     }
     result.automatic_content_block_size = ascent + descent;
     result.baselines = DerivedBaselines {
@@ -1428,28 +1433,24 @@ pub(super) fn layout_operator(run: &FormattingContextRun<'_>, input: &LayoutInpu
         first: Some(ascent),
         last: Some(ascent),
     };
-    if run.fragments.is_none() {
-        return;
-    }
-    let content = MathContent {
-        inline_size,
-        ascent,
-        descent,
-        glyph_runs: vec![PlacedGlyphRun {
-            line_left_offset: CssPixels::default(),
-            baseline_shift,
-            glyphs,
-        }],
-        ..MathContent::default()
-    };
-    let is_rtl = context.style(operator).direction() == direction::RTL;
-    let paint_data = MathPaintData {
-        replaces_text: true,
-        ..content.paint_data(CssPixels::default(), inline_size, is_rtl)
-    };
-    run.update_fragment_payloads_of(operator, |payloads| {
-        payloads.math_paint_data = Some(std::sync::Arc::new(paint_data));
-    });
+    run.fragments.is_some().then(|| {
+        let content = MathContent {
+            inline_size,
+            ascent,
+            descent,
+            glyph_runs: vec![PlacedGlyphRun {
+                line_left_offset: CssPixels::default(),
+                baseline_shift,
+                glyphs,
+            }],
+            ..MathContent::default()
+        };
+        let is_rtl = context.style(operator).direction() == direction::RTL;
+        std::sync::Arc::new(MathPaintData {
+            replaces_text: true,
+            ..content.paint_data(CssPixels::default(), inline_size, is_rtl)
+        })
+    })
 }
 
 pub(super) struct MathFormattingContext<'pass> {
@@ -1457,35 +1458,90 @@ pub(super) struct MathFormattingContext<'pass> {
     content: MathContent,
     derived_baselines_of_root_box: DerivedBaselines,
     /// What the layout of each child hands its placement, which places the children once their positions are known.
-    fragment_arrivals_of_children: RefCell<Vec<fragment_tree::ChildFragmentArrival>>,
+    fragment_arrivals_of_children: RefCell<Vec<fragment_tree::RunRootFragment>>,
+    /// What placing each child takes of the box its latest layout handed back.
+    placed_children: RefCell<HashMap<Node, formatting_context::PlacedChild>>,
+    /// The cells in which this context sizes the run's root, in the frame the root lays its contents out in.
+    root_cells: Cell<used_values::RootInputCells>,
+    /// What the run's root paints, where the run builds fragments.
+    root_paint_data: Option<std::sync::Arc<MathPaintData>>,
+}
+
+impl<'pass> formatting_context::FormattingContextAlgorithm<'pass> for MathFormattingContext<'pass> {
+    fn lay_out(
+        &mut self,
+        run: &FormattingContextRun<'pass>,
+        input: formatting_context::AlgorithmInput<'_>,
+    ) -> formatting_context::AlgorithmOutput {
+        self.run(run, input.body_input);
+        let mut root_payload = fragment_tree::PendingPayload::default();
+        if let Some(paint_data) = self.root_paint_data.take() {
+            root_payload.set(fragment_tree::FcPayload::Math(paint_data));
+        }
+        formatting_context::AlgorithmOutput::of_root(
+            ChildLayoutResult {
+                automatic_content_block_size: self.automatic_content_block_size(),
+                baselines: self.derived_baselines_of_root_box,
+                ..ChildLayoutResult::default()
+            },
+            self.root_cells(),
+        )
+        .with_root_payload(root_payload)
+    }
+
+    fn after_root_is_dimensioned(
+        &self,
+        _run: &FormattingContextRun<'pass>,
+        root_cells_in_own_frame: used_values::RootInputCells,
+    ) -> formatting_context::AfterDimensioning {
+        self.parent_did_dimension(root_cells_in_own_frame);
+        formatting_context::AfterDimensioning::LaysOutAbsposContainedByRoot
+    }
 }
 
 impl<'pass> MathFormattingContext<'pass> {
-    fn take_fragment_arrival_of_child(&self, child: Node) -> Option<fragment_tree::ChildFragmentArrival> {
+    #[track_caller]
+    fn placed_child(&self, child: Node) -> formatting_context::PlacedChild {
+        self.placed_children
+            .borrow()
+            .get(&child)
+            .cloned()
+            .expect("a math child is laid out before it is placed")
+    }
+
+    fn take_fragment_arrival_of_child(&self, child: Node) -> Option<fragment_tree::RunRootFragment> {
         let mut arrivals = self.fragment_arrivals_of_children.borrow_mut();
-        let index = arrivals.iter().position(|arrival| arrival.node() == child)?;
+        let index = arrivals.iter().position(|arrival| arrival.fragment.node == child)?;
         Some(arrivals.swap_remove(index))
     }
 
-    pub(super) fn new(run: &FormattingContextRun<'pass>) -> Self {
+    pub(super) fn new(run: &FormattingContextRun<'pass>, root_cells: used_values::RootInputCells) -> Self {
         Self {
             run: run.clone(),
             content: MathContent::default(),
             derived_baselines_of_root_box: DerivedBaselines::default(),
             fragment_arrivals_of_children: RefCell::new(Vec::new()),
+            placed_children: RefCell::new(HashMap::default()),
+            root_cells: Cell::new(root_cells),
+            root_paint_data: None,
         }
     }
 
+    /// The cells of the run's root as this context left them.
+    pub(super) fn root_cells(&self) -> used_values::RootInputCells {
+        self.root_cells.get()
+    }
+
     fn style(&self, node: Node) -> StyleValues<'pass> {
-        StyleValues::for_node(&self.run.callbacks, node)
+        StyleValues::for_node(&self.run.pass, node)
     }
 
     fn facts(&self, node: Node) -> NodeFacts<'_> {
-        NodeFacts::new(&self.run.callbacks, node)
+        NodeFacts::new(&self.run.pass, node)
     }
 
     fn kind(&self, node: Node) -> MathLayoutKind {
-        self.run.callbacks.arena().math_layout_kind(node)
+        self.run.pass.arena().math_layout_kind(node)
     }
 
     fn in_flow_children(&self) -> Vec<Node> {
@@ -1497,13 +1553,13 @@ impl<'pass> MathFormattingContext<'pass> {
         // The float property does not create floating of elements whose parent's computed display value is block
         // math or inline math, and does not take them out-of-flow.
         self.run
-            .callbacks
+            .pass
             .children(parent)
             .filter(|&child| {
                 let facts = self.facts(child);
                 facts.is_box()
                     && !facts.is_absolutely_positioned()
-                    && !self.run.callbacks.can_skip_is_anonymous_text_run(child)
+                    && !self.run.pass.can_skip_is_anonymous_text_run(child)
             })
             .collect()
     }
@@ -1568,13 +1624,13 @@ impl<'pass> MathFormattingContext<'pass> {
 
     /// The text of an operator that contains only text content.
     fn operator_text_content(&self, operator: Node) -> Option<Vec<u16>> {
-        let callbacks = &self.run.callbacks;
+        let pass = &self.run.pass;
         let mut content = Vec::new();
-        for child in callbacks.children(operator) {
-            if !node_facts::kind_is_text(callbacks.node_data(child).kind.get()) {
+        for child in pass.children(operator) {
+            if !node_facts::kind_is_text(pass.node_data(child).kind.get()) {
                 return Option::None;
             }
-            content.extend_from_slice(&callbacks.text_content(child).text);
+            content.extend_from_slice(&pass.text_content(child).text);
         }
         let is_whitespace = |unit: &u16| *unit <= 0x7f && (*unit as u8).is_ascii_whitespace();
         let start = content
@@ -1657,7 +1713,7 @@ impl<'pass> MathFormattingContext<'pass> {
         first_and_last_non_space_like: Option<(usize, usize)>,
     ) -> Option<OperatorProperties> {
         let core_operator = self.core_operator(siblings[index])?;
-        let attributes = self.run.callbacks.arena().math_attribute_facts(core_operator);
+        let attributes = self.run.pass.arena().math_attribute_facts(core_operator);
         // 2. Otherwise, run the algorithm for determining the form of an embellished operator.
         let explicit_form = OperatorForm::from_attribute(attributes.form);
         let form = explicit_form
@@ -1722,17 +1778,17 @@ impl<'pass> MathFormattingContext<'pass> {
     /// The properties of an operator, as the core operator of the outermost embellished operator it is the core
     /// operator of.
     fn core_operator_properties(&self, operator: Node) -> Option<OperatorProperties> {
-        let callbacks = &self.run.callbacks;
+        let pass = &self.run.pass;
         let lays_out_math = |node: Node| !node.is_invalid() && self.kind(node).uses_math_layout();
         let mut embellished_operator = operator;
         loop {
-            let parent = callbacks.parent(embellished_operator);
+            let parent = pass.parent(embellished_operator);
             if !lays_out_math(parent) || self.core_operator(parent) != Some(operator) {
                 break;
             }
             embellished_operator = parent;
         }
-        let parent = callbacks.parent(embellished_operator);
+        let parent = pass.parent(embellished_operator);
         if lays_out_math(parent) {
             let siblings = self.in_flow_children_of(parent);
             if let Some(index) = siblings.iter().position(|&sibling| sibling == embellished_operator) {
@@ -1838,7 +1894,7 @@ impl<'pass> MathFormattingContext<'pass> {
             //    maxsize:
             // NB: Font-relative lengths for minsize and maxsize rely on the font style of the core operator. The
             //     dictionary sets minsize to 100% and maxsize to ∞, which is represented by `None`.
-            let attributes = self.run.callbacks.arena().math_attribute_facts(operator);
+            let attributes = self.run.pass.arena().math_attribute_facts(operator);
             let glyph_metrics = font.glyph_metrics(glyph_id);
             let glyph_height = CssPixels::nearest_value_for_f32(glyph_metrics.ascent + glyph_metrics.descent);
             let mut minsize = attributes.minsize.resolve(&style, glyph_height).unwrap_or(glyph_height);
@@ -2131,7 +2187,7 @@ impl<'pass> MathFormattingContext<'pass> {
         stretch_size_constraint: Option<MathStretchSizeConstraint>,
     ) -> Child {
         let run = &self.run;
-        let child_cells = run.records.keep_child_for_its_run(&run.callbacks, child, constraints);
+        let child_cells = used_values::cells_before_sizing(&run.pass, child, constraints);
         // NB: MathML layout does not break lines, so each child is laid out at its max-content inline size, as an
         //     atomic box whose block size follows from its content.
         let mut input = LayoutInput::new(
@@ -2143,19 +2199,24 @@ impl<'pass> MathFormattingContext<'pass> {
             ParticipationInParentFormattingContext::AtomicInline,
         );
         input.sizing.math_stretch_size_constraint = stretch_size_constraint;
-        let formatting_context::ChildLayout {
-            outcome,
-            fragment_arrival,
-        } = formatting_context::layout_inside_child_with_input_cells(run, None, None, child, input, child_cells, true);
-        if let Some(fragment_arrival) = fragment_arrival {
+        let laid_out = formatting_context::layout_inside_child_with_input_cells(
+            run,
+            None,
+            None,
+            child,
+            input,
+            child_cells,
+            None,
+            true,
+            run.percentage_block_insets_of_root_children_have_definite_basis(&self.root_cells),
+        );
+        laid_out.report_percentage_block_size_dependency_of(run, child);
+        let metrics = laid_out.cells();
+        let baselines = laid_out.baselines();
+        self.placed_children.borrow_mut().insert(child, laid_out.placed_child());
+        if let Some(fragment_arrival) = laid_out.into_fragment_arrival(run) {
             self.fragment_arrivals_of_children.borrow_mut().push(fragment_arrival);
         }
-        outcome.report_percentage_block_size_dependency_of(run, child);
-        let metrics = run.records.box_metrics_of(child);
-        let baselines = match outcome {
-            ChildLayoutOutcome::Created(result) => result.baselines,
-            ChildLayoutOutcome::ReenterCurrent | ChildLayoutOutcome::Skipped { .. } => metrics.content_baselines(),
-        };
         let collapsed = metrics.uses_collapsing_borders_model();
         let block_size = metrics.margin_box_block_size(collapsed);
         // NB: A box without a baseline is aligned by its line-under margin edge.
@@ -2164,18 +2225,21 @@ impl<'pass> MathFormattingContext<'pass> {
             .map_or(block_size, |baseline| metrics.margin_box_top(collapsed) + baseline);
         Child {
             node: child,
+            cells: metrics,
             inline_size: metrics.margin_box_inline_size(collapsed),
             ascent,
             descent: block_size - ascent,
         }
     }
 
-    pub(super) fn run(&mut self, run: &FormattingContextRun<'pass>, layout_input: LayoutInput) {
+    fn run(&mut self, run: &FormattingContextRun<'pass>, layout_input: LayoutInput) {
         let root = run.box_;
         let kind = self.kind(root);
-        let constraints = run
-            .sizing()
-            .constraints_for_child_context(root, layout_input.containing_block_constraints);
+        let constraints = run.sizing().constraints_for_child_context(
+            root,
+            &self.root_cells,
+            layout_input.containing_block_constraints,
+        );
         let nodes = self.in_flow_children();
         let children = self.layout_children(
             &nodes,
@@ -2248,8 +2312,7 @@ impl<'pass> MathFormattingContext<'pass> {
         // If a different size is specified for the content box, that size is used instead and the inline-start and
         // block-start edges of the math content box are aligned with the ones of the content box, unless otherwise
         // specified in a specific layout algorithm.
-        let root_used = run.records.used_values(root);
-        let content_box_inline_size = root_used.content_inline_size.get();
+        let content_box_inline_size = self.root_cells.content_inline_size();
         let centers_math_content = match kind {
             // If the computed display property is equal to block math then that math content box is rendered
             // horizontally centered within the content box.
@@ -2259,10 +2322,10 @@ impl<'pass> MathFormattingContext<'pass> {
             MathLayoutKind::Mfrac | MathLayoutKind::Munder | MathLayoutKind::Mover | MathLayoutKind::Munderover => true,
             _ => false,
         };
-        let content_box_is_known = root_used.has_definite_inline_size();
+        let content_box_is_known = self.root_cells.has_definite_inline_size();
         // NB: A MathML box measured for its content inline sizes takes the inline size of its math content.
         if !content_box_is_known {
-            root_used.set_content_inline_size(content.inline_size);
+            self.root_cells.set_content_inline_size(content.inline_size);
         }
         let is_rtl = root_style.direction() == direction::RTL;
         let mut math_content_line_left = CssPixels::default();
@@ -2275,7 +2338,7 @@ impl<'pass> MathFormattingContext<'pass> {
         }
 
         for (child, position) in children.iter().zip(content.positions.iter()) {
-            let metrics = run.records.box_metrics_of(child.node);
+            let metrics = child.cells;
             let collapsed = metrics.uses_collapsing_borders_model();
             let line_left_offset = if is_rtl {
                 content.inline_size - position.line_left_offset - child.inline_size
@@ -2291,10 +2354,15 @@ impl<'pass> MathFormattingContext<'pass> {
                 y: margin_box_top + metrics.margin_box_top(collapsed),
             };
             let fragment_arrival = self.take_fragment_arrival_of_child(child.node);
-            formatting_context::place_laid_out_child(run, child.node, offset, None, fragment_arrival);
+            let placed_child = self.placed_child(child.node);
+            formatting_context::place_child(run, child.node, placed_child, offset, None, fragment_arrival);
         }
         for fragment_arrival in self.fragment_arrivals_of_children.take() {
-            formatting_context::leave_child_unplaced(run, Some(fragment_arrival));
+            formatting_context::leave_child_unplaced(
+                run,
+                self.placed_child(fragment_arrival.fragment.node),
+                Some(fragment_arrival),
+            );
         }
 
         if run.fragments.is_some() && (!content.rules.is_empty() || !content.glyph_runs.is_empty()) {
@@ -2303,10 +2371,11 @@ impl<'pass> MathFormattingContext<'pass> {
             } else {
                 content.inline_size
             };
-            let paint_data = content.paint_data(math_content_line_left, bar_inline_size, is_rtl);
-            run.update_fragment_payloads_of(run.box_, |payloads| {
-                payloads.math_paint_data = Some(std::sync::Arc::new(paint_data));
-            });
+            self.root_paint_data = Some(std::sync::Arc::new(content.paint_data(
+                math_content_line_left,
+                bar_inline_size,
+                is_rtl,
+            )));
         }
 
         self.derived_baselines_of_root_box = DerivedBaselines {
@@ -2410,7 +2479,7 @@ impl<'pass> MathFormattingContext<'pass> {
     /// Whether the accentunder and accent attributes of an <munder>, <mover> or <munderover> are a match to true.
     // https://w3c.github.io/mathml-core/#dfn-accent
     fn accents(&self, node: Node) -> (bool, bool) {
-        let attributes = self.run.callbacks.arena().math_attribute_facts(node);
+        let attributes = self.run.pass.arena().math_attribute_facts(node);
         (
             attributes.accentunder == math_boolean::TRUE,
             attributes.accent == math_boolean::TRUE,
@@ -2419,7 +2488,7 @@ impl<'pass> MathFormattingContext<'pass> {
 
     // https://w3c.github.io/mathml-core/#adjust-space-around-content-mpadded
     fn layout_padded(&self, inner: MathContent, style: &StyleValues<'_>) -> MathContent {
-        let attributes = self.run.callbacks.arena().math_attribute_facts(self.run.box_);
+        let attributes = self.run.pass.arena().math_attribute_facts(self.run.box_);
         let resolve = |length: FfiMathLength| {
             (!length.is_percentage())
                 .then(|| length.resolve(style, CssPixels::default()))
@@ -2468,7 +2537,7 @@ impl<'pass> MathFormattingContext<'pass> {
     fn layout_space(&self, style: &StyleValues<'_>) -> MathContent {
         // If the height attribute is absent, invalid or a percentage then the requested line-ascent is 0. Otherwise
         // the requested line-ascent is the resolved value of the height attribute, clamping negative values to 0.
-        let height = self.run.callbacks.arena().math_attribute_facts(self.run.box_).height;
+        let height = self.run.pass.arena().math_attribute_facts(self.run.box_).height;
         let requested_line_ascent = if height.is_percentage() {
             CssPixels::default()
         } else {
@@ -2496,7 +2565,7 @@ impl<'pass> MathFormattingContext<'pass> {
         // value. A negative value is interpreted as 0.
         let line_thickness = self
             .run
-            .callbacks
+            .pass
             .arena()
             .math_attribute_facts(self.run.box_)
             .linethickness
@@ -2599,9 +2668,8 @@ impl<'pass> MathFormattingContext<'pass> {
         }
     }
 
-    pub(super) fn parent_did_dimension(&self) {
-        let root_used = self.run.records.used_values(self.run.box_);
-        for child in self.run.callbacks.children(self.run.box_) {
+    fn parent_did_dimension(&self, root_after_epilogue: used_values::RootInputCells) {
+        for child in self.run.pass.children(self.run.box_) {
             let facts = self.facts(child);
             if !facts.is_box() || !facts.is_absolutely_positioned() {
                 continue;
@@ -2610,18 +2678,17 @@ impl<'pass> MathFormattingContext<'pass> {
                 rect: geometry::LogicalRect {
                     offset: Default::default(),
                     size: geometry::LogicalSize {
-                        inline_size: root_used.content_inline_size.get(),
-                        block_size: root_used.content_block_size.get(),
+                        inline_size: root_after_epilogue.content_inline_size,
+                        block_size: root_after_epilogue.content_block_size,
                     },
                 },
-                inline_alignment: abspos_inputs::StaticPositionAlignment::Start,
-                block_alignment: abspos_inputs::StaticPositionAlignment::Start,
+                inline_alignment: AxisEdge::Start,
+                block_alignment: AxisEdge::Start,
                 alignment_derives_from_own_computed_values: false,
-                is_known: true,
             };
             formatting_context::register_contained_abspos_child(
-                &self.run.callbacks,
-                self.run.fragments.as_deref(),
+                &self.run.pass,
+                self.run.fragments,
                 self.run.box_,
                 child,
                 static_position_rect,
@@ -2630,11 +2697,7 @@ impl<'pass> MathFormattingContext<'pass> {
         }
     }
 
-    pub(super) fn derived_baselines_of_root_box(&self) -> DerivedBaselines {
-        self.derived_baselines_of_root_box
-    }
-
-    pub(super) fn automatic_content_block_size(&self) -> CssPixels {
+    fn automatic_content_block_size(&self) -> CssPixels {
         self.content.ascent + self.content.descent
     }
 }

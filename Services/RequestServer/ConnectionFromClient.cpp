@@ -288,12 +288,6 @@ static bool is_fetchable_url(URL::URL const& url)
     return !url.port().has_value() || !HTTP::is_bad_port(*url.port());
 }
 
-// IPC does not validate enum values; the cache requires a known associated-data kind.
-static bool is_valid_associated_data(HTTP::CacheEntryAssociatedData associated_data)
-{
-    return HTTP::CACHE_ENTRY_ASSOCIATED_DATA_TYPES.contains_slow(associated_data);
-}
-
 // Headers go verbatim on the wire; newlines would allow request injection.
 static bool are_valid_headers(Vector<HTTP::Header> const& headers)
 {
@@ -356,7 +350,19 @@ bool ConnectionFromClient::is_live_request_id(u64 request_id) const
     return m_active_requests.contains(request_id) || m_request_transfer_leases.contains({ client_id(), request_id });
 }
 
-void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> request_headers, ByteBuffer request_body, HTTP::CacheMode cache_mode, Optional<HTTP::NetworkIsolationKey> network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, bool inspect_cname_chain, bool observe_cname_chain, i32 originating_process_id, u64 originating_page_id)
+static bool is_valid_same_site_context(HTTP::Cookie::SameSiteContext const& context)
+{
+    return context.status == HTTP::Cookie::SameSiteStatus::CrossSite || context.status == HTTP::Cookie::SameSiteStatus::SameSite;
+}
+
+static bool same_site_contexts_match(HTTP::Cookie::SameSiteContext const& lhs, HTTP::Cookie::SameSiteContext const& rhs)
+{
+    return lhs.status == rhs.status
+        && lhs.is_top_level_navigation == rhs.is_top_level_navigation
+        && lhs.is_safe_method == rhs.is_safe_method;
+}
+
+void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> request_headers, ByteBuffer request_body, HTTP::CacheMode cache_mode, Optional<HTTP::NetworkIsolationKey> network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, i32 originating_process_id, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context)
 {
     note_event_tick("ipc-start-request"sv);
     dbgln_if(REQUESTSERVER_DEBUG, "RequestServer: start_request({}, {})", request_id, url);
@@ -380,16 +386,12 @@ void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL:
 
     // Validate again at the boundary that grants network access.
     if (!is_fetchable_url(url)) {
-        if (observe_cname_chain)
-            async_cname_observation(request_id, Requests::CnameObservationOutcome::Failed, {}, 0);
         async_request_finished(request_id, 0, {}, Requests::NetworkError::MalformedUrl);
         return;
     }
 
     if (network_isolation_key.has_value() && !may_use_network_isolation_key(*network_isolation_key, &url)) {
         dbgln("RequestServer: Client {} is not bound to the network isolation key of its request for {}", client_id(), url);
-        if (observe_cname_chain)
-            async_cname_observation(request_id, Requests::CnameObservationOutcome::Failed, {}, 0);
         async_request_finished(request_id, 0, {}, Requests::NetworkError::Unknown);
         return;
     }
@@ -412,7 +414,7 @@ void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL:
     auto transfer_lease = create_transfer_lease
         ? Optional<Requests::RequestTransferLeaseKey> { lease_key }
         : Optional<Requests::RequestTransferLeaseKey> {};
-    auto request = Request::fetch(request_id, m_disk_cache, move(network_isolation_key), cache_mode, *this, m_curl_multi, m_resolver, move(url), move(method), HTTP::HeaderList::create(move(request_headers)), move(request_body), include_credentials, transfer_lease, address_selection_hint, notify_on_cache_miss, inspect_cname_chain, observe_cname_chain);
+    auto request = Request::fetch(request_id, m_disk_cache, move(network_isolation_key), cache_mode, *this, m_curl_multi, m_resolver, move(url), move(method), HTTP::HeaderList::create(move(request_headers)), move(request_body), include_credentials, same_site_context, transfer_lease, address_selection_hint, notify_on_cache_miss);
     request->set_performance_origin(originating_process_id, originating_page_id);
     m_active_requests.set(request_id, move(request));
 
@@ -420,7 +422,7 @@ void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL:
         m_request_transfer_leases.set(*transfer_lease, RequestTransferLease { .owner = *this, .request_id = request_id, .browser_navigation = {} });
 }
 
-Messages::RequestServer::StartBrowserNavigationResponse ConnectionFromClient::start_browser_navigation(u64 request_id, URL::URL url, Vector<HTTP::Header> request_headers, HTTP::CacheMode cache_mode, HTTP::NetworkIsolationKey network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, int permitted_client_id, i32 originating_process_id, u64 originating_page_id)
+Messages::RequestServer::StartBrowserNavigationResponse ConnectionFromClient::start_browser_navigation(u64 request_id, URL::URL url, Vector<HTTP::Header> request_headers, HTTP::CacheMode cache_mode, HTTP::NetworkIsolationKey network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, HTTP::Cookie::SameSiteContext same_site_context, int permitted_client_id, i32 originating_process_id, u64 originating_page_id)
 {
     // The increasing request ID belongs to this authenticated BrowserUI connection. Consume it before doing any
     // admission work so a rejected or malformed ID cannot later name a different restricted object.
@@ -439,7 +441,7 @@ Messages::RequestServer::StartBrowserNavigationResponse ConnectionFromClient::st
         return { false };
 
     if (!is_fetchable_url(url) || !url.username().is_empty() || !url.password().is_empty() || !is_valid_cache_mode(cache_mode)
-        || !is_valid_include_credentials(include_credentials) || !are_valid_headers(request_headers))
+        || !is_valid_include_credentials(include_credentials) || !is_valid_same_site_context(same_site_context) || !are_valid_headers(request_headers))
         return { false };
 
     auto serialized_url = url.serialize();
@@ -475,7 +477,7 @@ Messages::RequestServer::StartBrowserNavigationResponse ConnectionFromClient::st
     auto retained_request_url = url;
     auto retained_network_isolation_key = network_isolation_key;
     auto request = Request::create_pending_browser_navigation_fetch(request_id, m_disk_cache, move(network_isolation_key), cache_mode,
-        *this, m_curl_multi, m_resolver, move(url), HTTP::HeaderList::create(move(request_headers)), include_credentials);
+        *this, m_curl_multi, m_resolver, move(url), HTTP::HeaderList::create(move(request_headers)), include_credentials, same_site_context);
     request->set_performance_origin(originating_process_id, originating_page_id);
     m_active_requests.set(request_id, move(request));
 
@@ -492,6 +494,7 @@ Messages::RequestServer::StartBrowserNavigationResponse ConnectionFromClient::st
         .permitted_consumer_client_id = permitted_client_id,
         .request_url = move(retained_request_url),
         .network_isolation_key = move(retained_network_isolation_key),
+        .same_site_context = same_site_context,
         .expires_at = expiry,
         .expiry_timer = move(expiry_timer),
         .stopped_redirect_metadata = {},
@@ -550,7 +553,8 @@ Messages::RequestServer::SealBrowserNavigationResponse ConnectionFromClient::sea
         return { false };
 
     auto request = m_active_requests.get(lease->request_id);
-    if (!request.has_value() || !(*request)->transfer_lease().has_value() || *(*request)->transfer_lease() != lease_key)
+    if (!request.has_value() || !(*request)->transfer_lease().has_value() || *(*request)->transfer_lease() != lease_key
+        || !same_site_contexts_match((*request)->same_site_context(), broker.same_site_context))
         return { false };
     if (!(*request)->response_headers_are_ready() || !(*request)->response_status_code().has_value())
         return { false };
@@ -601,6 +605,7 @@ Messages::RequestServer::FinishBrowserNavigationAsDownloadResponse ConnectionFro
         return { false };
     auto request = m_active_requests.get(lease->request_id);
     if (!request.has_value() || !(*request)->transfer_lease().has_value() || *(*request)->transfer_lease() != lease_key
+        || !same_site_contexts_match((*request)->same_site_context(), broker.same_site_context)
         || !(*request)->response_headers_are_ready() || !(*request)->response_status_code().has_value())
         return { false };
     auto response_url_size = (*request)->response_request_url().serialize().bytes().size();
@@ -647,6 +652,11 @@ Messages::RequestServer::BrowserNavigationMetadataResponse ConnectionFromClient:
 
     auto request = lease->owner->m_active_requests.get(lease->request_id);
     if (!request.has_value()) {
+        cancel_browser_navigation_lease(lease_key);
+        return { false, false, {}, {}, {}, {}, Requests::CacheState::NotCached, false, false };
+    }
+
+    if (!same_site_contexts_match((*request)->same_site_context(), broker.same_site_context)) {
         cancel_browser_navigation_lease(lease_key);
         return { false, false, {}, {}, {}, {}, Requests::CacheState::NotCached, false, false };
     }
@@ -724,14 +734,6 @@ void ConnectionFromClient::browser_navigation_lease_expired(Requests::RequestTra
     cancel_browser_navigation_lease(lease_key);
 }
 
-void ConnectionFromClient::continue_after_cname_candidate(u64 request_id, u64 nonce)
-{
-    auto request = m_active_requests.get(request_id);
-    if (!request.has_value())
-        return;
-    // A response from an old, stopped, already-timed-out, or replayed request is ignored.
-    (void)(*request)->continue_after_cname_candidate({}, nonce);
-}
 
 void ConnectionFromClient::adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease)
 {
@@ -913,14 +915,14 @@ void ConnectionFromClient::release_request_transfer_lease(int source_client_id, 
     }
 }
 
-void ConnectionFromClient::start_revalidation_request(Badge<Request>, HTTP::NetworkIsolationKey network_isolation_key, ByteString method, URL::URL url, NonnullRefPtr<HTTP::HeaderList> request_headers, ByteBuffer request_body, HTTP::Cookie::IncludeCredentials include_credentials)
+void ConnectionFromClient::start_revalidation_request(Badge<Request>, HTTP::NetworkIsolationKey network_isolation_key, ByteString method, URL::URL url, NonnullRefPtr<HTTP::HeaderList> request_headers, ByteBuffer request_body, HTTP::Cookie::IncludeCredentials include_credentials, HTTP::Cookie::SameSiteContext same_site_context)
 {
     note_event_tick("ipc-start-revalidation"sv);
     auto request_id = m_next_revalidation_request_id++;
 
     dbgln_if(REQUESTSERVER_DEBUG, "RequestServer: start_revalidation_request({}, {})", request_id, url);
 
-    auto request = Request::revalidate(request_id, m_disk_cache, move(network_isolation_key), *this, m_curl_multi, m_resolver, move(url), move(method), move(request_headers), move(request_body), include_credentials);
+    auto request = Request::revalidate(request_id, m_disk_cache, move(network_isolation_key), *this, m_curl_multi, m_resolver, move(url), move(method), move(request_headers), move(request_body), include_credentials, same_site_context);
     m_active_revalidation_requests.set(request_id, move(request));
 }
 
@@ -1218,8 +1220,6 @@ Messages::RequestServer::StopRequestResponse ConnectionFromClient::stop_request(
         return false;
     }
 
-    (*request)->cancel_cname_observation({});
-
     if ((*request)->transfer_lease().has_value()) {
         auto lease_key = *(*request)->transfer_lease();
         auto lease = m_request_transfer_leases.get(lease_key);
@@ -1232,6 +1232,7 @@ Messages::RequestServer::StopRequestResponse ConnectionFromClient::stop_request(
             auto const& response_headers = (*request)->response_headers();
             if (!broker.sealed && broker.permitted_consumer_client_id == client_id()
                 && lease->owner.ptr() == this && lease->request_id == request_id
+                && same_site_contexts_match((*request)->same_site_context(), broker.same_site_context)
                 && (*request)->response_headers_are_ready() && is_stopped_redirect_status(status_code)
                 && serialized_response_url_size <= max_browser_navigation_url_bytes
                 && bounded_header_bytes(response_headers).has_value()) {
@@ -1319,6 +1320,32 @@ void ConnectionFromClient::import_request(u64 request_id, Requests::ExportedRequ
     m_active_requests.set(request_id, move(request));
 }
 
+void ConnectionFromClient::resolve_host(u64 lookup_id, ByteString host)
+{
+    // Whatever connects to the host would bypass a proxy, and a proxy that resolves names would never see this lookup,
+    // so nothing is looked up while one is configured.
+    if (!proxy_configuration().is_empty() || host.is_empty() || host.length() > 253) {
+        async_host_resolved(lookup_id, {});
+        return;
+    }
+
+    auto weak_self = make_weak_ptr<ConnectionFromClient>();
+    m_resolver->dns.lookup(host, DNS::Messages::Class::IN, { DNS::Messages::ResourceType::A, DNS::Messages::ResourceType::AAAA }, { .validate_dnssec_locally = DNSInfo::the().validate_dnssec_locally })
+        ->when_rejected([weak_self, lookup_id](auto const&) {
+            if (auto self = weak_self.strong_ref())
+                self->async_host_resolved(lookup_id, {});
+        })
+        .when_resolved([weak_self, lookup_id](auto const& dns_result) {
+            auto self = weak_self.strong_ref();
+            if (!self)
+                return;
+            Vector<ByteString> addresses;
+            for (auto const& address : dns_result->cached_addresses())
+                addresses.append(address.visit([](auto const& address) { return ByteString { MUST(address.to_string()) }; }));
+            self->async_host_resolved(lookup_id, move(addresses));
+        });
+}
+
 void ConnectionFromClient::ensure_connection(u64 request_id, URL::URL url, ::RequestServer::CacheLevel cache_level)
 {
     if (is_live_request_id(request_id)) {
@@ -1331,81 +1358,6 @@ void ConnectionFromClient::ensure_connection(u64 request_id, URL::URL url, ::Req
 
     auto request = Request::connect(request_id, *this, m_curl_multi, m_resolver, move(url), cache_level);
     m_active_requests.set(request_id, move(request));
-}
-
-// The partition of this RequestServer's disk cache that a key reaches, if any.
-static Optional<Utf16String> disk_cache_partition_for(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key)
-{
-    if (!network_isolation_key.has_value() || !process_keeps_responses_under(network_isolation_key->top_level_site))
-        return {};
-    return network_isolation_key->disk_cache_partition();
-}
-
-Messages::RequestServer::StoreCacheAssociatedDataResponse ConnectionFromClient::store_cache_associated_data(Optional<HTTP::NetworkIsolationKey> network_isolation_key, URL::URL url, ByteString method, Vector<HTTP::Header> request_headers, Optional<u64> vary_key, HTTP::CacheEntryAssociatedData associated_data, Core::AnonymousBuffer data)
-{
-    if (!is_valid_associated_data(associated_data)) {
-        did_misbehave("invalid cache associated data kind");
-        return { Optional<IPC::File> {}, 0 };
-    }
-
-    if (!are_valid_headers(request_headers)) {
-        did_misbehave("invalid request header");
-        return { Optional<IPC::File> {}, 0 };
-    }
-
-    if (network_isolation_key.has_value() && !may_use_network_isolation_key(*network_isolation_key))
-        return { Optional<IPC::File> {}, 0 };
-
-    auto partition = disk_cache_partition_for(network_isolation_key);
-    if (!m_disk_cache.has_value() || !partition.has_value() || !data.is_valid())
-        return { Optional<IPC::File> {}, 0 };
-
-    auto result = m_disk_cache->store_associated_data(*partition, url, method, *HTTP::HeaderList::create(move(request_headers)), vary_key, associated_data, data.bytes());
-    if (result.is_error()) {
-        dbgln("Failed to store cache associated data for {}: {}", url, result.error());
-        return { Optional<IPC::File> {}, 0 };
-    }
-
-    if (!result.value().has_value())
-        return { Optional<IPC::File> {}, 0 };
-    return { IPC::File::adopt_fd(result.value()->fd), result.value()->size };
-}
-
-Messages::RequestServer::RetrieveCacheAssociatedDataResponse ConnectionFromClient::retrieve_cache_associated_data(Optional<HTTP::NetworkIsolationKey> network_isolation_key, URL::URL url, ByteString method, Vector<HTTP::Header> request_headers, Optional<u64> vary_key, HTTP::CacheEntryAssociatedData associated_data)
-{
-    if (!is_valid_associated_data(associated_data)) {
-        did_misbehave("invalid cache associated data kind");
-        return Optional<Core::AnonymousBuffer> {};
-    }
-
-    if (!are_valid_headers(request_headers)) {
-        did_misbehave("invalid request header");
-        return Optional<Core::AnonymousBuffer> {};
-    }
-
-    if (network_isolation_key.has_value() && !may_use_network_isolation_key(*network_isolation_key))
-        return Optional<Core::AnonymousBuffer> {};
-
-    auto partition = disk_cache_partition_for(network_isolation_key);
-    if (!m_disk_cache.has_value() || !partition.has_value())
-        return Optional<Core::AnonymousBuffer> {};
-
-    auto data = m_disk_cache->retrieve_associated_data(*partition, url, method, *HTTP::HeaderList::create(move(request_headers)), vary_key, associated_data);
-    if (data.is_error()) {
-        dbgln("Failed to retrieve cache associated data for {}: {}", url, data.error());
-        return Optional<Core::AnonymousBuffer> {};
-    }
-    if (!data.value().has_value())
-        return Optional<Core::AnonymousBuffer> {};
-
-    auto buffer = Core::AnonymousBuffer::create_with_size(data.value()->size());
-    if (buffer.is_error()) {
-        dbgln("Failed to allocate cache associated data buffer for {}: {}", url, buffer.error());
-        return Optional<Core::AnonymousBuffer> {};
-    }
-
-    memcpy(buffer.value().data<void>(), data.value()->data(), data.value()->size());
-    return Optional<Core::AnonymousBuffer> { buffer.release_value() };
 }
 
 size_t ConnectionFromClient::websocket_count() const
@@ -1421,7 +1373,7 @@ size_t ConnectionFromClient::total_websocket_count() const
     return count;
 }
 
-void ConnectionFromClient::websocket_connect(u64 websocket_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString origin, Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> additional_request_headers)
+void ConnectionFromClient::websocket_connect(u64 websocket_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString origin, Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> additional_request_headers, HTTP::Cookie::SameSiteContext same_site_context)
 {
     if (m_pending_websockets.contains(websocket_id) || m_websockets.contains(websocket_id)) {
         did_misbehave("reused live WebSocket ID");
@@ -1490,7 +1442,7 @@ void ConnectionFromClient::websocket_connect(u64 websocket_id, URL::URL url, Opt
     Optional<HTTP::Cookie::PartitionContext> partition_context;
     if (network_isolation_key.has_value())
         partition_context = HTTP::Cookie::PartitionContext { network_isolation_key->top_level_site, network_isolation_key->has_cross_site_ancestor };
-    control_connection->async_retrieve_http_cookie(client_id(), websocket_id, RequestType::WebSocket, cookie_request_id, url, move(partition_context));
+    control_connection->async_retrieve_http_cookie(client_id(), websocket_id, RequestType::WebSocket, cookie_request_id, url, move(partition_context), same_site_context);
 }
 
 bool ConnectionFromClient::websocket_retrieved_http_cookie(Badge<ControlConnectionFromClient>, u64 websocket_id, u64 cookie_request_id, String cookie)

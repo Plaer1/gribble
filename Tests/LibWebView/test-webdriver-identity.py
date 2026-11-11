@@ -1539,6 +1539,166 @@ def run_test(webdriver_binary, form_factors_only=False):
             assert restarted_effect["shared"]["echo"]["userAgent"] == expected_restarted_ua, restarted_effect["shared"]
             assert all(record["userAgent"] == expected_restarted_ua for record in restarted_effect["requests"]), restarted_effect["requests"]
 
+            # Google PermanentSpoofs use a distinct review/apply path from the persona-only append action.
+            # This checks native hostname boundaries, canonical exact-URL export, ignore-case regex resolution,
+            # and stale-revision rejection without mutating the existing persona import flow.
+            selector_source = json.dumps({
+                "PermanentSpoofs": [
+                    {"domain": "selector.example.test", "user_agent": {"title": "Host selector persona", "ua_string": "HostSelector/1"}},
+                    {"domain": f"http://user:secret@127.0.0.1:{server_port}/Exact/Case?Query=Yes#ignored", "user_agent": {"title": "Exact selector persona", "ua_string": "ExactSelector/1"}},
+                    {"domain": f"^http://127\\.0\\.0\\.1:{server_port}/regex/.*$", "user_agent": {"title": "Regex selector persona", "ua_string": "RegexSelector/1"}},
+                ],
+            })
+            before_selectors = state()
+            selector_apply = command("execute/async", {
+                "script": """
+                const [source, expectedRevision, done] = arguments;
+                const deadline = Date.now() + 15000;
+                const waitForPolicy = () => {
+                    if (document.getElementById('identity-controls')?.disabled) {
+                        if (Date.now() >= deadline) return done({ error: 'identity controls did not load for selector import' });
+                        setTimeout(waitForPolicy, 20);
+                        return;
+                    }
+                    const textarea = document.getElementById('transfer');
+                    textarea.value = source;
+                    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+                    window.confirm = () => true;
+                    const waitForPreview = () => {
+                        const text = document.getElementById('google-selector-import-preview-result').textContent;
+                        const button = document.getElementById('google-selector-import-apply');
+                        if (!text.includes('3 site selector(s)') || !text.includes('credentials and fragment are ignored') || button.disabled) {
+                            if (Date.now() >= deadline) return done({ error: 'selector preview did not become applicable', text });
+                            setTimeout(waitForPreview, 20);
+                            return;
+                        }
+                        const receive = event => {
+                            if (event.detail.name !== 'identityState') return;
+                            const data = event.detail.data;
+                            if (data.revision !== expectedRevision + 1) return;
+                            if (!data.configuration?.siteRules?.some(rule => rule.matchKind === 'regex' && rule.selector?.includes('/regex/'))) return;
+                            document.removeEventListener('WebUIMessage', receive);
+                            done({ text, data });
+                        };
+                        document.addEventListener('WebUIMessage', receive);
+                        button.click();
+                    };
+                    document.getElementById('google-selector-import-preview').click();
+                    waitForPreview();
+                };
+                waitForPolicy();
+                """,
+                "args": [selector_source, before_selectors["revision"]],
+            })
+            assert "error" not in selector_apply, selector_apply
+            selector_state = selector_apply["data"]
+            assert selector_state["revision"] == before_selectors["revision"] + 1, selector_state
+            assert len(selector_state["configuration"]["siteRules"]) == len(before_selectors["configuration"]["siteRules"]) + 3, selector_state["configuration"]["siteRules"]
+            host_rule = next(rule for rule in selector_state["configuration"]["siteRules"] if rule.get("profileId") == "google-permanent-spoof-0")
+            exact_rule = next(rule for rule in selector_state["configuration"]["siteRules"] if rule.get("profileId") == "google-permanent-spoof-1")
+            regex_rule = next(rule for rule in selector_state["configuration"]["siteRules"] if rule.get("profileId") == "google-permanent-spoof-2")
+            assert host_rule["matchKind"] == "hostPath" and host_rule["hostPattern"] == "*.selector.example.test", host_rule
+            assert exact_rule["matchKind"] == "exactUrl" and exact_rule["selector"] == f"http://127.0.0.1:{server_port}/Exact/Case?Query=Yes", exact_rule
+            assert regex_rule["matchKind"] == "regex", regex_rule
+
+            # Editing a typed imported rule must keep its selector family, imported priority,
+            # enabled state, and identity action while changing only the requested selector.
+            edited_exact_selector = f"http://127.0.0.1:{server_port}/Exact/Edited?Query=Yes"
+            edit_selector_result = command("execute/async", {
+                "script": """
+                const [ruleId, selector, expectedRevision, done] = arguments;
+                const deadline = Date.now() + 15000;
+                const row = [...document.querySelectorAll('#rules tr')].find(item => item.textContent.includes(selector));
+                if (!row) return done(JSON.stringify({ error: `typed rule row for ${selector} was not rendered` }));
+                row.querySelector('button').click();
+                const kind = document.getElementById('rule-match-kind');
+                const field = document.getElementById('rule-selector');
+                if (kind.value !== 'exactUrl' || field.value !== selector) return done(JSON.stringify({ error: 'typed rule editor did not load its exact selector', kind: kind.value, selector: field.value }));
+                field.value = selector.replace('/Exact/Case', '/Exact/Edited');
+                field.dispatchEvent(new Event('input', { bubbles: true }));
+                let timeout = null;
+                let settled = false;
+                const receive = event => {
+                    if (settled || event.detail.name !== 'identityState' || event.detail.data.revision !== expectedRevision + 1) return;
+                    const saved = event.detail.data.configuration?.siteRules?.find(rule => rule.id === ruleId);
+                    if (!saved) return;
+                    settled = true;
+                    document.removeEventListener('WebUIMessage', receive);
+                    clearTimeout(timeout);
+                    done(JSON.stringify({ data: event.detail.data, saved, revision: event.detail.data.revision }));
+                };
+                document.addEventListener('WebUIMessage', receive);
+                timeout = setTimeout(() => {
+                    settled = true;
+                    document.removeEventListener('WebUIMessage', receive);
+                    done(JSON.stringify({ error: 'typed rule edit did not receive the saved policy' }));
+                }, Math.max(0, deadline - Date.now()));
+                document.getElementById('rule-save').click();
+                """,
+                "args": [exact_rule["id"], exact_rule["selector"], selector_state["revision"]],
+            })
+            edit_selector_result = json.loads(edit_selector_result)
+            assert "error" not in edit_selector_result, edit_selector_result
+            edited_rule = edit_selector_result["saved"]
+            assert edited_rule["matchKind"] == "exactUrl" and edited_rule["selector"] == edited_exact_selector, edited_rule
+            assert edited_rule["ordering"] == "importedSourceOrder" and edited_rule["enabled"] == exact_rule["enabled"], edited_rule
+            assert edited_rule["order"] == exact_rule["order"] and edited_rule["profileId"] == exact_rule["profileId"], edited_rule
+            selector_state = edit_selector_result["data"]
+            exact_rule = edited_rule
+
+            exact_resolution = identity_message("previewIdentity", {"url": edited_exact_selector}, "identityPreview")
+            assert exact_resolution.get("profileId") == "google-permanent-spoof-1", exact_resolution
+            wrong_case_resolution = identity_message("previewIdentity", {"url": f"http://127.0.0.1:{server_port}/Exact/Edited?Query=no"}, "identityPreview")
+            assert wrong_case_resolution.get("profileId") != "google-permanent-spoof-1", wrong_case_resolution
+            regex_resolution = identity_message("previewIdentity", {"url": f"http://127.0.0.1:{server_port}/REGEX/path"}, "identityPreview")
+            assert regex_resolution.get("profileId") == "google-permanent-spoof-2", regex_resolution
+            host_resolution = identity_message("previewIdentity", {"url": "https://sub.selector.example.test/"}, "identityPreview")
+            assert host_resolution.get("profileId") == "google-permanent-spoof-0", host_resolution
+            prefix_resolution = identity_message("previewIdentity", {"url": "https://badselector.example.test/"}, "identityPreview")
+            assert prefix_resolution.get("profileId") != "google-permanent-spoof-0", prefix_resolution
+
+            exported_policy = identity_message("exportIdentityConfiguration", {}, "identityExport")
+            native_export = json.loads(exported_policy["json"])
+            assert native_export["version"] == 2, native_export
+            exported_selector_rules = {rule["matchKind"]: rule for rule in native_export["siteRules"] if rule.get("id") in {host_rule["id"], exact_rule["id"], regex_rule["id"]}}
+            assert exported_selector_rules["hostPath"]["hostPattern"] == "*.selector.example.test", exported_selector_rules
+            assert exported_selector_rules["exactUrl"]["selector"] == exact_rule["selector"], exported_selector_rules
+            assert exported_selector_rules["regex"]["selector"] == regex_rule["selector"], exported_selector_rules
+            assert all(rule.get("ordering") == "importedSourceOrder" for rule in exported_selector_rules.values()), exported_selector_rules
+
+            supported_google_ui = command("execute/async", {
+                "script": """
+                const done = arguments[0];
+                const deadline = Date.now() + 10000;
+                const check = () => {
+                    const result = document.getElementById('google-supported-export-result').textContent;
+                    const source = document.getElementById('transfer').value;
+                    if (result.includes('3 permanent selector(s)')) return done(JSON.stringify({ json: source, summary: result }));
+                    if (Date.now() >= deadline) return done(JSON.stringify({ error: `native Google export UI did not complete: ${result}` }));
+                    setTimeout(check, 25);
+                };
+                document.getElementById('google-supported-export').click();
+                check();
+                """,
+                "args": [],
+            })
+            supported_google_ui = json.loads(supported_google_ui)
+            assert "error" not in supported_google_ui, supported_google_ui
+            assert "3 permanent selector(s)" in supported_google_ui["summary"], supported_google_ui
+            supported_google = json.loads(supported_google_ui["json"])
+            assert supported_google["OtherSettings"]["spoof_override"] is True, supported_google
+            assert [item["domain"] for item in supported_google["PermanentSpoofs"]] == [
+                "selector.example.test",
+                exact_rule["selector"],
+                regex_rule["selector"],
+            ], supported_google
+            assert len(supported_google["PermanentSpoofs"]) == 3, supported_google
+
+            stale_selector = identity_message("applyGoogleSelectorImport", {"json": selector_source, "expectedRevision": before_selectors["revision"]}, "identityError")
+            assert "error" in stale_selector and stale_selector["error"]["operation"] == "Google selector import", stale_selector
+            after_stale_selectors = state()
+            assert after_stale_selectors["configuration"] == selector_state["configuration"], after_stale_selectors
+
             status, payload, raw = helpers["request"](port, "DELETE", f"/session/{session}")
             assert status == 200, f"Delete Session failed: {raw}"
             session = None

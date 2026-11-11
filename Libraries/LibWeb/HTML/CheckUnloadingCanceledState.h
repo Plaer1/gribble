@@ -27,19 +27,17 @@ public:
     static constexpr int TIMEOUT_MS = 15000;
 
     CheckUnloadingCanceledState(
+        GC::Ref<Page>,
         GC::Ptr<LocalTraversableNavigable> owner,
         GC::Ptr<LocalTraversableNavigable> traversable,
         Optional<UserNavigationInvolvement> user_involvement,
         UnloadPromptShown unload_prompt_shown,
-        GC::Ref<GC::Function<void(Result, UnloadPromptShown)>> callback,
-        Optional<CrossProcessId> handoff_operation_id = {});
+        GC::Ref<GC::Function<void(Result, UnloadPromptShown)>> callback);
 
     virtual void visit_edges(Visitor&) override;
 
     void adopt_for_close(GC::Ref<GC::Function<void(bool)>> callback);
     void start(Vector<GC::Root<LocalNavigable>> const& navigables_that_need_before_unload, RefPtr<SessionHistoryEntry> target_entry);
-    void cancel_handoff_beforeunload_check(CrossProcessId operation_id, bool request_ui_cancel = false);
-    Optional<CrossProcessId> handoff_operation_id() const { return m_handoff_operation_id; }
 
 private:
     bool document_was_already_fired(DOM::Document const&) const;
@@ -55,8 +53,8 @@ private:
     Result m_final_status { Result::Continue };
     UnloadPromptShown m_unload_prompt_shown { UnloadPromptShown::No };
     bool m_completed { false };
+    GC::Ref<Page> m_page;
     GC::Ptr<LocalTraversableNavigable> m_owner;
-    GC::Ptr<Page> m_participant_page;
     bool m_needs_beforeunload { false };
     size_t m_remaining_phase2_tasks { 0 };
     Vector<GC::Ref<DOM::Document>> m_phase2_documents;
@@ -70,10 +68,6 @@ private:
     u64 m_phase2_generation { 0 };
     bool m_adopted_for_close { false };
     bool m_running_adopted_close { false };
-    Optional<CrossProcessId> m_handoff_operation_id;
-    GC::Ptr<DOM::Document> m_current_beforeunload_document;
-    bool m_is_firing_beforeunload { false };
-    bool m_handoff_cancel_requested { false };
 };
 
 }

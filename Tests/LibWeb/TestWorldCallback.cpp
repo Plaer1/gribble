@@ -5,7 +5,9 @@
  */
 
 #include <LibCore/EventLoop.h>
+#include <AK/RefCounted.h>
 #include <LibGC/CellAllocator.h>
+#include <LibGC/Function.h>
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibJS/Runtime/Promise.h>
 #include <LibJS/Script.h>
@@ -35,6 +37,13 @@ static void install_test_host_defined(JS::Realm& realm, Web::Bindings::WrapperWo
     auto wrapper_world = realm.heap().allocate<Web::Bindings::WrapperWorld>(world_type);
     realm.set_host_defined(realm.heap().allocate<Web::Bindings::HostDefined>(intrinsics, *wrapper_world, principal_realm));
 }
+
+struct ListenerCall : RefCounted<ListenerCall> {
+    GC_HOLDS_NO_CELL_EDGES;
+
+    bool value { false };
+    size_t count { 0 };
+};
 
 TEST_CASE(extension_world_callback_uses_principal_settings_object)
 {
@@ -133,9 +142,9 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
     vm.push_execution_context(*extension_execution_context);
 
     IGNORE_USE_IN_ESCAPING_LAMBDA auto event_target = Web::DOM::EventTarget::create();
-    IGNORE_USE_IN_ESCAPING_LAMBDA size_t listener_call_count = 0;
-    auto callback_function = JS::NativeFunction::create(extension_realm, [&](JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-        ++listener_call_count;
+    auto listener_call = make_ref_counted<ListenerCall>();
+    auto callback_function = JS::NativeFunction::create(extension_realm, GC::create_function(GC::Heap::the(), GC::captures(event_target, extension_realm, listener_call), [](auto& event_target, auto& extension_realm, auto& listener_call, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
+        ++listener_call->count;
 
         auto this_value = vm.this_value();
         EXPECT(this_value.is_object());
@@ -152,16 +161,17 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
         EXPECT(&current_target.as_object().shape().realm() == &extension_realm);
         EXPECT(Web::Bindings::impl_from<Web::DOM::EventTarget>(&current_target.as_object()) == event_target.ptr());
 
-        return JS::js_undefined(); }, 1);
+        return JS::js_undefined(); }), 1);
+    auto& principal_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
     auto callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*callback_function, extension_realm);
     EXPECT(callback->callback_context.ptr() == &principal_settings);
     auto listener = Web::DOM::IDLEventListener::create(*callback);
     event_target->add_event_listener_without_options("world-callback-test"_utf16_fly_string, *listener);
 
-    IGNORE_USE_IN_ESCAPING_LAMBDA size_t principal_listener_call_count = 0;
-    auto principal_callback_function = JS::NativeFunction::create(*principal_realm, [&](JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
-        ++principal_listener_call_count;
-        return JS::js_undefined(); }, 1, "principal-listener"_utf16_fly_string, GC::Ptr<JS::Realm> { principal_realm.ptr() });
+    auto principal_listener_call = make_ref_counted<ListenerCall>();
+    auto principal_callback_function = JS::NativeFunction::create(*principal_realm, GC::create_function(GC::Heap::the(), GC::captures(principal_listener_call), [](auto& principal_listener_call, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+        ++principal_listener_call->count;
+        return JS::js_undefined(); }), 1, "principal-listener"_utf16_fly_string, GC::Ptr<JS::Realm> { principal_realm.ptr() });
     EXPECT(principal_callback_function->realm() == principal_realm.ptr());
     auto principal_callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*principal_callback_function, principal_settings);
     auto principal_listener = Web::DOM::IDLEventListener::create(*principal_callback);
@@ -169,14 +179,14 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
 
     auto event = Web::DOM::Event::create("world-callback-test"_fly_string, 0);
     EXPECT(event_target->dispatch_event(*event));
-    EXPECT_EQ(listener_call_count, 1u);
-    EXPECT_EQ(principal_listener_call_count, 1u);
+    EXPECT_EQ(listener_call->count, 1u);
+    EXPECT_EQ(principal_listener_call->count, 1u);
 
-    IGNORE_USE_IN_ESCAPING_LAMBDA bool detached_target_listener_was_called = false;
     auto detached_target = Web::DOM::EventTarget::create();
-    auto detached_callback_function = JS::NativeFunction::create(extension_realm, [&](JS::VM&) {
-        detached_target_listener_was_called = true;
-        return JS::js_undefined(); }, 0);
+    auto detached_target_listener_call = make_ref_counted<ListenerCall>();
+    auto detached_callback_function = JS::NativeFunction::create(extension_realm, GC::create_function(GC::Heap::the(), GC::captures(detached_target_listener_call), [](auto& detached_target_listener_call, JS::VM&) {
+        detached_target_listener_call->value = true;
+        return JS::js_undefined(); }), 0);
     auto detached_callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*detached_callback_function, extension_realm);
     auto detached_listener = Web::DOM::IDLEventListener::create(*detached_callback);
     detached_target->add_event_listener_without_options("world-callback-test"_utf16_fly_string, *detached_listener);
@@ -187,11 +197,11 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
 
     auto event_after_detach = Web::DOM::Event::create("world-callback-test"_fly_string, 0);
     EXPECT(event_target->dispatch_event(*event_after_detach));
-    EXPECT_EQ(listener_call_count, 1u);
-    EXPECT_EQ(principal_listener_call_count, 2u);
+    EXPECT_EQ(listener_call->count, 1u);
+    EXPECT_EQ(principal_listener_call->count, 2u);
     auto event_for_detached_target = Web::DOM::Event::create("world-callback-test"_fly_string, 0);
     EXPECT(detached_target->dispatch_event(*event_for_detached_target));
-    EXPECT(!detached_target_listener_was_called);
+    EXPECT(!detached_target_listener_call->value);
     EXPECT(!detached_target->has_event_listener("world-callback-test"_utf16_fly_string));
     EXPECT(!wrapper_world.wrapper_for(*detached_target, extension_realm));
 

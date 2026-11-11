@@ -10,6 +10,7 @@
 #include <AK/String.h>
 #include <AK/Vector.h>
 #include <LibHTTP/Cache/CacheMode.h>
+#include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Cookie/IncludeCredentials.h>
 #include <LibHTTP/Header.h>
 #include <LibHTTP/NetworkIsolationKey.h>
@@ -27,14 +28,15 @@ struct WEBCOMMON_API BrowserNavigationRequest {
     Vector<HTTP::Header> headers;
     HTTP::CacheMode cache_mode { HTTP::CacheMode::Default };
     HTTP::Cookie::IncludeCredentials include_credentials { HTTP::Cookie::IncludeCredentials::No };
+    HTTP::Cookie::SameSiteContext same_site_context;
     HTTP::NetworkIsolationKey network_isolation_key;
 };
 
 // This bounded digest is only a comparison fingerprint. It is not a ticket, capability, or navigation authority.
 WEBCOMMON_API ErrorOr<String> browser_navigation_request_fingerprint(BrowserNavigationRequest const&);
 
-// Build the captured header/cache/partition tuple for a source-less top-level GET. This constructs data only and does
-// not issue a request or grant navigation authority.
-WEBCOMMON_API ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL const&, LoaderConfig const&, Identity::SharedDocumentIdentity const* = nullptr);
+// Build the captured header/cache/partition/SameSite tuple for a source-less top-level GET. The caller supplies native
+// navigation context explicitly. This constructs data only and does not issue a request or grant navigation authority.
+WEBCOMMON_API ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL const&, LoaderConfig const&, HTTP::Cookie::SameSiteContext same_site_context, Identity::SharedDocumentIdentity const* = nullptr);
 
 }

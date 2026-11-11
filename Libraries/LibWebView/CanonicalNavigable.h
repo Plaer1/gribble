@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/HashTable.h>
 #include <AK/IterationDecision.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/NonnullRefPtr.h>
@@ -30,6 +31,7 @@
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
 #include <LibWebCommon/HTML/SameDocumentNavigationEntry.h>
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
+#include <LibWebCommon/HTML/WindowType.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebCommon/PixelUnits.h>
@@ -125,6 +127,8 @@ public:
     void navigate(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     Web::HTML::PreparedNavigationDescriptor prepare_navigation(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     void begin_navigation(Web::HTML::PreparedNavigationDescriptor, NativeURLNavigation = NativeURLNavigation::No);
+    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, RefPtr<WebContentPage> source_page);
+    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, NativeURLNavigation, RefPtr<WebContentPage> source_page);
 
     CanonicalBrowsingContext::BrowsingContextAndDocument obtain_a_browsing_context_to_use_for_a_navigation_response(NavigationLoader::ResponseDocument const&);
     NonnullRefPtr<CanonicalDocument> create_and_initialize_a_document(NavigationLoader::ResponseDocument const&);
@@ -132,8 +136,16 @@ public:
     CanonicalNavigable& append_child(NonnullOwnPtr<CanonicalNavigable>);
     NonnullOwnPtr<CanonicalNavigable> remove_child(CanonicalNavigable&);
     bool is_ancestor_of(CanonicalNavigable const&) const;
+    bool active_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention() const;
+    void run_activation_notification_steps_for_active_document(HashTable<Web::HTML::CrossProcessId>& notified_document_ids) const;
     bool allowed_by_sandboxing_to_navigate(CanonicalNavigable const& target, Web::InitiatorSourceSnapshot const& source_snapshot_params) const;
     bool is_familiar_with(CanonicalNavigable const&) const;
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+    struct ChosenTopLevelTraversable {
+        CanonicalTraversable& traversable;
+        Web::HTML::WindowType window_type;
+    };
+    ChosenTopLevelTraversable choose_a_new_top_level_traversable(WebContentPage& current_page, Utf16View name, bool no_opener, Optional<URL::URL> current_document_base_url, Web::HTML::CrossProcessId id, Web::HTML::CrossProcessId document_id);
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#snapshotting-target-snapshot-params
     Web::HTML::TargetSnapshotParams snapshot_target_snapshot_params() const;
 
@@ -213,8 +225,6 @@ public:
     RefPtr<CanonicalSessionHistoryEntry> const& current_session_history_entry() const { return m_current_session_history_entry; }
     void set_current_session_history_entry(RefPtr<CanonicalSessionHistoryEntry> entry)
     {
-        if (m_current_session_history_entry != entry)
-            note_handoff_mutation_if_attached();
         m_current_session_history_entry = move(entry);
     }
 
@@ -222,8 +232,6 @@ public:
     RefPtr<CanonicalSessionHistoryEntry> const& active_session_history_entry() const { return m_active_session_history_entry; }
     void set_active_session_history_entry(RefPtr<CanonicalSessionHistoryEntry> entry)
     {
-        if (m_active_session_history_entry != entry)
-            note_handoff_mutation_if_attached();
         m_active_session_history_entry = move(entry);
     }
 
@@ -232,6 +240,7 @@ public:
 
     // A history operation activated the entry. It commits the navigation it names, or with none named, the ongoing
     // navigation admitted before the operation's sequence number.
+    void apply_populated_history_entry(CanonicalSessionHistoryEntry&, Web::HTML::PendingSessionHistoryEntryDescriptor const&);
     void did_commit_navigation(CanonicalSessionHistoryEntry&, Web::HTML::HostedNavigableState, u64 operation_sequence_number, Optional<Utf16String const&> navigation_id, RefPtr<WebContentPage> host);
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#ongoing-navigation
@@ -270,7 +279,6 @@ public:
 
 private:
     void send_completely_finished_loading_to_container() const;
-    void note_handoff_mutation_if_attached();
 
     Web::HTML::CrossProcessId m_id;
     CanonicalNavigable* m_parent { nullptr };

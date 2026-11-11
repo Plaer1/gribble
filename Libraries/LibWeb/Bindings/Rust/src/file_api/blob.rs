@@ -12,7 +12,7 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::{Utf16String, Utf16StringUnits};
-use libjs_rust::api::{MarkedVec, RawNativeFunctionResult, Trace};
+use libjs_rust::api::{MarkedVec, Trace};
 
 use super::file::File;
 use crate::bindings::conversions::{BufferSource, UsvString};
@@ -20,6 +20,7 @@ use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_from_a
 use crate::bindings::promise::{WebIdlPromise, promise_from_abi};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::{CallContext, WebIdlResult};
+use crate::encoding::text_decoder_stream::TextDecoderStream;
 use crate::streams::readable_stream::ReadableStream;
 
 unsafe extern "C" {
@@ -28,10 +29,6 @@ unsafe extern "C" {
     fn web_blob_text(realm: *mut c_void, bytes: ak::Span<'_, u8>) -> *mut c_void;
     fn web_blob_array_buffer(realm: *mut c_void, bytes: ak::Span<'_, u8>) -> *mut c_void;
     fn web_blob_bytes(realm: *mut c_void, bytes: ak::Span<'_, u8>) -> *mut c_void;
-    fn web_blob_deserialize_byte_sequence(
-        serialized: *mut c_void,
-        out_bytes: &mut ForeignBytesAbi,
-    ) -> RawNativeFunctionResult;
 }
 
 /// The enumeration EndingType of FileAPI/Blob.idl.
@@ -275,7 +272,9 @@ pub(crate) fn process_blob_parts(blob_parts: &MarkedVec<'_, BlobPart>, options: 
 
 fn is_basic_latin(string: &Utf16String) -> bool {
     match string.as_units() {
-        Utf16StringUnits::Ascii(bytes) => bytes.iter().all(|&byte| (0x20..=0x7E).contains(&byte)),
+        Utf16StringUnits::Ascii(bytes) | Utf16StringUnits::Latin1(bytes) => {
+            bytes.iter().all(|&byte| (0x20..=0x7E).contains(&byte))
+        }
         Utf16StringUnits::Utf16(code_units) => code_units.iter().all(|&code_unit| (0x20..=0x7E).contains(&code_unit)),
     }
 }
@@ -495,6 +494,27 @@ impl Blob {
         })
     }
 
+    // https://w3c.github.io/FileAPI/#dom-blob-textstream
+    pub(crate) fn text_stream(&self, cx: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+        // 1. Let stream be the result of calling get stream on this.
+        let stream = self.stream(cx)?;
+
+        // 2. Let decoder be a new TextDecoderStream in this's relevant realm.
+        // 3. Set up decoder with UTF-8.
+        let decoder = TextDecoderStream::set_up(cx, encoding_rs::UTF_8, false, false);
+
+        // 4. Return the result of calling stream, piped through decoder.
+        Ok(ReadableStream::piped_through(
+            stream,
+            cx.vm(),
+            decoder.transform(),
+            false,
+            false,
+            false,
+            None,
+        ))
+    }
+
     // https://w3c.github.io/FileAPI/#dom-blob-bytes
     pub(crate) fn bytes(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
         // SAFETY: The realm is live, LibWeb copies the bytes, and it returns a new promise.
@@ -525,16 +545,7 @@ impl Blob {
         let r#type = serialized.read_utf16_string()?;
 
         // 2. Set value’s underlying byte sequence to serialized.[[ByteSequence]].
-        let mut bytes = ForeignBytesAbi {
-            owner: core::ptr::null_mut(),
-            data: core::ptr::null(),
-            length: 0,
-        };
-        // SAFETY: The reader is lent for the steps.
-        unsafe { web_blob_deserialize_byte_sequence(serialized.as_raw(), &mut bytes) }.into_completion()?;
-
-        // SAFETY: C++ hands over the bytes it decoded.
-        Ok(unsafe { Self::with_foreign_bytes(bytes, r#type) })
+        Ok(Self::new(serialized.read_bytes()?, r#type))
     }
 }
 

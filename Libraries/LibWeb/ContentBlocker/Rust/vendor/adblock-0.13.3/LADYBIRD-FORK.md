@@ -62,3 +62,16 @@ engine fork separately gates its own procedural actions. Scriptlets remain
 independent of both hide flags. The Rust FFI/C++ page-resource result currently
 exposes `generichide`; C++ tests cover local procedural suppression, but the
 full linked native/browser suite has not yet been rerun for this integration.
+
+## Cargo workspace packaging
+
+The vendored normalized `Cargo.toml` keeps the upstream runtime dependencies,
+features, library metadata and workspace lint inheritance. Its test, benchmark,
+and development-dependency entries are omitted in the Ladybird path-dependency
+manifest: those targets are not part of the browser build, and Cargo otherwise
+resolves their benchmarking/network-only dependency graph into the application
+lockfile. The original upstream manifest is retained as `Cargo.toml.orig` and
+source test/benchmark files remain in the vendor tree. `autotests`, `autobenches`
+and `autoexamples` remain disabled. The root workspace excludes the vendor path;
+Cargo still reports this path dependency as a workspace member, but removing its
+non-runtime targets keeps those extra dependencies out of `Cargo.lock`.

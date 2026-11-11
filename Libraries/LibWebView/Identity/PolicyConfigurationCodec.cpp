@@ -41,6 +41,50 @@ static Optional<IdentityPolicyAction> parse_action(StringView action)
     return {};
 }
 
+static Optional<StringView> site_rule_match_kind_name(IdentitySiteRuleMatchKind kind)
+{
+    switch (kind) {
+    case IdentitySiteRuleMatchKind::HostAndPath:
+        return "hostPath"sv;
+    case IdentitySiteRuleMatchKind::ExactURL:
+        return "exactUrl"sv;
+    case IdentitySiteRuleMatchKind::RegularExpression:
+        return "regex"sv;
+    }
+    return {};
+}
+
+static Optional<IdentitySiteRuleMatchKind> parse_site_rule_match_kind(StringView kind)
+{
+    if (kind == "hostPath"sv)
+        return IdentitySiteRuleMatchKind::HostAndPath;
+    if (kind == "exactUrl"sv)
+        return IdentitySiteRuleMatchKind::ExactURL;
+    if (kind == "regex"sv)
+        return IdentitySiteRuleMatchKind::RegularExpression;
+    return {};
+}
+
+static Optional<StringView> site_rule_ordering_name(IdentitySiteRuleOrdering ordering)
+{
+    switch (ordering) {
+    case IdentitySiteRuleOrdering::NativeSpecificity:
+        return "nativeSpecificity"sv;
+    case IdentitySiteRuleOrdering::ImportedSourceOrder:
+        return "importedSourceOrder"sv;
+    }
+    return {};
+}
+
+static Optional<IdentitySiteRuleOrdering> parse_site_rule_ordering(StringView ordering)
+{
+    if (ordering == "nativeSpecificity"sv)
+        return IdentitySiteRuleOrdering::NativeSpecificity;
+    if (ordering == "importedSourceOrder"sv)
+        return IdentitySiteRuleOrdering::ImportedSourceOrder;
+    return {};
+}
+
 static Optional<StringView> selector_mode_name(IdentitySelectorMode mode)
 {
     switch (mode) {
@@ -155,6 +199,11 @@ static ErrorOr<void> serialize_site_rule(JsonArray& array, IdentitySiteRule cons
         item.set("port"sv, *rule.port);
     item.set("pathGlob"sv, rule.path_glob);
     item.set("action"sv, *action_name(rule.action));
+    item.set("matchKind"sv, *site_rule_match_kind_name(rule.match_kind));
+    if (rule.selector.has_value())
+        item.set("selector"sv, *rule.selector);
+    if (rule.ordering != IdentitySiteRuleOrdering::NativeSpecificity)
+        item.set("ordering"sv, *site_rule_ordering_name(rule.ordering));
     if (rule.profile_id.has_value())
         item.set("profileId"sv, *rule.profile_id);
     TRY(array.append(move(item)));
@@ -169,7 +218,7 @@ ErrorOr<String> IdentityPolicyConfigurationCodec::encode(IdentityPolicyConfigura
     (void)validated;
 
     JsonObject root;
-    root.set("version"sv, 1);
+    root.set("version"sv, 2);
     root.set("revision"sv, static_cast<i64>(configuration.revision));
     auto profile_json = TRY(serialize_identity_profiles(configuration.profiles.span()));
     auto profile_document = TRY(JsonValue::from_string(profile_json.bytes_as_string_view()));
@@ -257,7 +306,7 @@ static ErrorOr<Vector<IdentityOverride>> parse_overrides(JsonValue const& value)
     return overrides;
 }
 
-static ErrorOr<Vector<IdentitySiteRule>> parse_site_rules(JsonValue const& value)
+static ErrorOr<Vector<IdentitySiteRule>> parse_site_rules(JsonValue const& value, i64 version)
 {
     if (!value.is_array() || value.as_array().size() > IdentityPolicy::maximum_site_rules)
         return invalid_policy_document();
@@ -267,8 +316,12 @@ static ErrorOr<Vector<IdentitySiteRule>> parse_site_rules(JsonValue const& value
         if (!row.is_object())
             return invalid_policy_document();
         auto const& object = row.as_object();
-        static constexpr StringView allowed[] { "id"sv, "order"sv, "enabled"sv, "hostPattern"sv, "scheme"sv, "port"sv, "pathGlob"sv, "action"sv, "profileId"sv };
+        static constexpr StringView allowed[] { "id"sv, "order"sv, "enabled"sv, "hostPattern"sv, "scheme"sv, "port"sv, "pathGlob"sv, "action"sv, "profileId"sv, "matchKind"sv, "selector"sv, "ordering"sv };
         TRY(reject_unknown_fields(object, allowed));
+        if (version == 1 && (object.has("matchKind"sv) || object.has("selector"sv)))
+            return invalid_policy_document();
+        if (version == 1 && object.has("ordering"sv))
+            return invalid_policy_document();
         auto id = object.get_string("id"sv);
         auto order = object.get_integer<u32>("order"sv);
         auto enabled = object.get_bool("enabled"sv);
@@ -285,6 +338,26 @@ static ErrorOr<Vector<IdentitySiteRule>> parse_site_rules(JsonValue const& value
         rule.host_pattern = *host;
         rule.path_glob = *path;
         rule.action = *action;
+        if (object.has("matchKind"sv)) {
+            auto match_kind_text = object.get_string("matchKind"sv);
+            auto match_kind = match_kind_text.has_value() ? parse_site_rule_match_kind(match_kind_text->bytes_as_string_view()) : Optional<IdentitySiteRuleMatchKind> {};
+            if (!match_kind.has_value())
+                return invalid_policy_document();
+            rule.match_kind = *match_kind;
+        }
+        if (object.has("selector"sv)) {
+            auto selector = object.get_string("selector"sv);
+            if (!selector.has_value())
+                return invalid_policy_document();
+            rule.selector = *selector;
+        }
+        if (object.has("ordering"sv)) {
+            auto ordering_text = object.get_string("ordering"sv);
+            auto ordering = ordering_text.has_value() ? parse_site_rule_ordering(ordering_text->bytes_as_string_view()) : Optional<IdentitySiteRuleOrdering> {};
+            if (!ordering.has_value())
+                return invalid_policy_document();
+            rule.ordering = *ordering;
+        }
         if (object.has("scheme"sv)) {
             auto scheme = object.get_string("scheme"sv);
             if (!scheme.has_value())
@@ -327,7 +400,7 @@ ErrorOr<IdentityPolicyConfiguration> IdentityPolicyConfigurationCodec::decode(St
     auto window_value = root.get("windowOverrides"sv);
     auto tab_value = root.get("tabOverrides"sv);
     auto site_value = root.get("siteRules"sv);
-    if (!version.has_value() || version.value() != 1 || !revision.has_value() || revision.value() < 0 || !profiles.has_value() || !google_override.has_value() || !window_value.has_value() || !tab_value.has_value() || !site_value.has_value())
+    if (!version.has_value() || (version.value() != 1 && version.value() != 2) || !revision.has_value() || revision.value() < 0 || !profiles.has_value() || !google_override.has_value() || !window_value.has_value() || !tab_value.has_value() || !site_value.has_value())
         return invalid_policy_document();
 
     JsonObject profile_document;
@@ -337,7 +410,7 @@ ErrorOr<IdentityPolicyConfiguration> IdentityPolicyConfigurationCodec::decode(St
     auto parsed_profiles = TRY(parse_identity_profiles(profiles_string.bytes_as_string_view()));
     auto window_overrides = TRY(parse_overrides(*window_value));
     auto tab_overrides = TRY(parse_overrides(*tab_value));
-    auto site_rules = TRY(parse_site_rules(*site_value));
+    auto site_rules = TRY(parse_site_rules(*site_value, version.value()));
 
     IdentityPolicyConfiguration configuration;
     configuration.revision = static_cast<u64>(revision.value());

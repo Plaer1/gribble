@@ -22,6 +22,7 @@
 #include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <LibHTTP/Cache/CacheMode.h>
+#include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
@@ -52,6 +53,8 @@ class Response;
 // https://fetch.spec.whatwg.org/#concept-request
 class WEB_API Request final : public RefCounted<Request> {
 public:
+    GC_HOLDS_NO_CELL_EDGES;
+
     enum class CredentialsMode {
         Omit,
         SameOrigin,
@@ -204,6 +207,9 @@ public:
     [[nodiscard]] RefPtr<ClientContextSnapshot const> const& client_snapshot() const { return m_client_snapshot; }
     void set_client_snapshot(RefPtr<ClientContextSnapshot const> client_snapshot) { m_client_snapshot = move(client_snapshot); }
 
+    [[nodiscard]] Optional<HTML::RemoteClientNavigation> const& remote_client_navigation() const { return m_remote_client_navigation; }
+    void set_remote_client_navigation(Optional<HTML::RemoteClientNavigation> remote_client_navigation) { m_remote_client_navigation = move(remote_client_navigation); }
+
     [[nodiscard]] RefPtr<ReservedClientContextSnapshot const> const& reserved_client_snapshot() const { return m_reserved_client_snapshot; }
     void set_reserved_client_snapshot(RefPtr<ReservedClientContextSnapshot const> reserved_client_snapshot) { m_reserved_client_snapshot = move(reserved_client_snapshot); }
 
@@ -233,6 +239,10 @@ public:
 
     [[nodiscard]] OriginType const& origin() const { return m_origin; }
     void set_origin(OriginType origin) { m_origin = move(origin); }
+
+    [[nodiscard]] HTTP::Cookie::SameSiteStatus same_site_status() const;
+    [[nodiscard]] HTTP::Cookie::SameSiteContext same_site_context() const;
+    void set_reloaded_document_same_site_status(HTTP::Cookie::SameSiteStatus status) { m_reloaded_document_same_site_status = status; }
 
     [[nodiscard]] Optional<URL::Origin> const& top_level_navigation_initiator_origin() const { return m_top_level_navigation_initiator_origin; }
     void set_top_level_navigation_initiator_origin(Optional<URL::Origin> top_level_navigation_initiator_origin) { m_top_level_navigation_initiator_origin = move(top_level_navigation_initiator_origin); }
@@ -398,6 +408,10 @@ private:
     // What fetching reads from the client, null when the client is.
     RefPtr<ClientContextSnapshot const> m_client_snapshot;
 
+    // The navigation of a navigation request whose client another process hosts, through which the UI process finds that
+    // client.
+    Optional<HTML::RemoteClientNavigation> m_remote_client_navigation;
+
     // https://fetch.spec.whatwg.org/#concept-request-reserved-client
     // A request has an associated reserved client (null, an environment, or an environment settings object). Unless
     // stated otherwise it is null.
@@ -453,6 +467,8 @@ private:
     // https://fetch.spec.whatwg.org/#concept-request-origin
     // A request has an associated origin, which is "client" or an origin. Unless stated otherwise it is "client".
     OriginType m_origin { Origin::Client };
+
+    Optional<HTTP::Cookie::SameSiteStatus> m_reloaded_document_same_site_status;
 
     // https://fetch.spec.whatwg.org/#request-top-level-navigation-initiator-origin
     // A request has an associated top-level navigation initiator origin, which is an origin or null. Unless stated otherwise it is null.
@@ -578,7 +594,8 @@ private:
     // A request has an associated done flag. Unless stated otherwise, it is unset.
     bool m_done { false };
 
-    // Counts this request's body against its client's keepalive quota until its done flag is set or its body is null.
+    // Counts this request's body against its client's keepalive quota until its done flag is set, its body is null or
+    // it is destroyed.
     Optional<KeepaliveQuotaAccountant::Reservation> m_keepalive_quota_reservation;
 
     // https://fetch.spec.whatwg.org/#timing-allow-failed

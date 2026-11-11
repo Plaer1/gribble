@@ -47,6 +47,8 @@ pub struct SetPrototype {
 
 define_object_class!(SetPrototype, extends: [Object], methods: {
     initialize: SetPrototype::initialize,
+    // NB: The field of the prototype only caches its values function.
+    has_internal_slots: Some(false),
     ..ORDINARY_OBJECT_METHODS
 });
 
@@ -64,7 +66,8 @@ impl SetPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
-                realm.object_prototype(),
+                realm,
+                Some(realm.object_prototype()),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
             values_function: Cell::new(None),

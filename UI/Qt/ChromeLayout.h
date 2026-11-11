@@ -16,9 +16,16 @@ static constexpr int NATIVE_MACOS_WINDOW_CONTROLS_INSET = 12;
 // The three traffic lights, with the room after the last one.
 static constexpr int NATIVE_MACOS_WINDOW_CONTROLS_WIDTH = 56;
 static constexpr int NATIVE_MACOS_WINDOW_CONTROLS_GAP = 14;
-// The Ladybird button keeps 28 px clear to the traffic lights before it.
-// NB: The traffic lights reach a little past the room kept for them.
-static constexpr int LADYBIRD_BUTTON_TRAFFIC_LIGHTS_GAP = 30;
+// The Ladybird button keeps 24 px clear to the traffic lights before it.
+// NB: The traffic lights reach 3 px past the room kept for them.
+static constexpr int LADYBIRD_BUTTON_TRAFFIC_LIGHTS_GAP = 27;
+// The Ladybird button leaves this much room on either side of its tile for the tile's focus ring. Where the button is
+// placed, the room on its leading side comes off the gap before it, so the tile stays put.
+static constexpr int LADYBIRD_BUTTON_FOCUS_RING_ROOM = 3;
+// The toolbar's contents start this far in from its leading edge.
+static constexpr int TOOLBAR_HORIZONTAL_MARGIN = 8;
+// Empty parts of a widget with this property move the window, and a double click on them maximizes it.
+static constexpr auto WINDOW_DRAG_REGION_PROPERTY = "LadybirdWindowDragRegion";
 
 static constexpr bool use_native_macos_window_controls()
 {

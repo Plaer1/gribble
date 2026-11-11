@@ -5,7 +5,7 @@
  */
 
 #include <AK/NeverDestroyed.h>
-#include <LibGC/ConservativeVector.h>
+#include <LibGC/RootVector.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/StyleValues/BackgroundSizeStyleValue.h>
@@ -32,6 +32,11 @@
 #include <LibWeb/Painting/BoxViews.h>
 
 namespace Web::PaintTiming {
+
+void PendingImageRecord::visit_edges(GC::Cell::Visitor& visitor) const
+{
+    visitor.visit(element);
+}
 
 static Utf16String const& first_paint_name()
 {
@@ -125,6 +130,7 @@ static bool svg_has_rendered_descendants(Layout::Node const& svg_box)
 // NB: This answers the question for the box of an element, or for a text node's box, which stands for the element
 //     the text node is a child of. Generated content has boxes of its own, so a pseudo-element's content is found
 //     the same way as an element's.
+// NB: A box this can answer yes for must also make layout_rows_may_be_contentful() answer yes.
 static bool is_contentful(Layout::Node const& node)
 {
     // An element target is contentful when one or more of the following apply:
@@ -143,8 +149,6 @@ static bool is_contentful(Layout::Node const& node)
     if (!node_with_style)
         return false;
 
-    auto const* dom_node = node.dom_node();
-
     switch (node.kind()) {
     // - target is a replaced element representing an available image.
     case Layout::RustFFI::NodeKind::ImageBox:
@@ -156,13 +160,13 @@ static bool is_contentful(Layout::Node const& node)
     }
     // - target is a canvas with its context mode set to any value other than none.
     case Layout::RustFFI::NodeKind::CanvasBox:
-        if (auto const* canvas = as_if<HTML::HTMLCanvasElement>(dom_node); canvas && !canvas->context().has<Empty>())
+        if (auto const* canvas = as_if<HTML::HTMLCanvasElement>(node.dom_node()); canvas && !canvas->context().has<Empty>())
             return true;
         break;
     // - target is a video element that represents its poster frame or the first video frame and the frame is
     //   available.
     case Layout::RustFFI::NodeKind::VideoBox:
-        if (auto const* video = as_if<HTML::HTMLVideoElement>(dom_node)) {
+        if (auto const* video = as_if<HTML::HTMLVideoElement>(node.dom_node())) {
             auto representation = video->current_representation();
             if (representation == HTML::HTMLVideoElement::Representation::PosterFrame && video->poster_frame().has_value())
                 return true;
@@ -178,7 +182,7 @@ static bool is_contentful(Layout::Node const& node)
     // - target is an input element with a non-empty value attribute.
     // NB: The value is what the control renders, which the value attribute only provides the default for.
     case Layout::RustFFI::NodeKind::TextInputBox:
-        if (auto const* input = as_if<HTML::HTMLInputElement>(dom_node)) {
+        if (auto const* input = as_if<HTML::HTMLInputElement>(node.dom_node())) {
             auto value = input->value();
             if (is_non_empty(value.utf16_view()))
                 return true;
@@ -237,17 +241,17 @@ static bool paints_non_default_content(Layout::Node const& node)
     return border_is_painted(node_with_style->border_left()) || border_is_painted(node_with_style->border_top()) || border_is_painted(node_with_style->border_right()) || border_is_painted(node_with_style->border_bottom());
 }
 
-CSSPixelRect client_rect_of_box(Layout::Node const& node, Layout::RustFFI::FfiRectToViewportTransform const& rect_to_viewport_transform)
+CSSPixelRect client_rect_of_box(Layout::Node const& node, Layout::RustFFI::FfiViewportMapping const& viewport_mapping)
 {
     if (!node.is_text_node())
-        return Painting::bounding_client_rect(node, rect_to_viewport_transform);
+        return Painting::bounding_client_rect(node, viewport_mapping);
 
     // NB: The client rect of a text box is the union of the rects of its fragments.
     CSSPixelRect united_rect;
     Layout::RustFFI::layout_script_text_range_rects(
         node.document_host(), Layout::Node::slot_id(&node),
         to_underlying(Painting::SelectionState::Full), 0, 0, 0, NumericLimits<size_t>::max(),
-        rect_to_viewport_transform, &united_rect, [](void* context, CSSPixelRect rect) {
+        viewport_mapping, &united_rect, [](void* context, CSSPixelRect rect) {
             auto& united_rect = *static_cast<CSSPixelRect*>(context);
             if (rect.is_empty())
                 return;
@@ -276,8 +280,7 @@ public:
         m_scrolling_area = Painting::scrollable_overflow_rect(*m_viewport);
         m_scroll_offset = navigable->viewport_scroll_offset();
 
-        document.update_paint_and_hit_testing_properties_if_needed();
-        m_rect_to_viewport_transform = Painting::rect_to_viewport_transform(document, document.visual_context_tree());
+        m_viewport_mapping = Painting::viewport_mapping(document);
     }
 
     Layout::BegunRead const& read() const { return m_read; }
@@ -316,7 +319,7 @@ public:
         // - el's paintable bounding rect intersects with the scrolling area of the document.
         // https://w3c.github.io/paint-timing/#paintable-bounding-rect
         // 1. Let boundingRect be the result of running the getBoundingClientRect() on target.
-        auto bounding_rect = client_rect_of_box(node, m_rect_to_viewport_transform).translated(m_scroll_offset);
+        auto bounding_rect = client_rect_of_box(node, m_viewport_mapping).translated(m_scroll_offset);
 
         // 2. Clip boundingRect with the document's scrolling area.
         // 3. Return boundingRect.
@@ -329,7 +332,7 @@ private:
     Layout::Viewport const* m_viewport { nullptr };
     Optional<CSSPixelRect> m_scrolling_area;
     CSSPixelPoint m_scroll_offset;
-    Layout::RustFFI::FfiRectToViewportTransform m_rect_to_viewport_transform { Painting::identity_rect_to_viewport_transform() };
+    Layout::RustFFI::FfiViewportMapping m_viewport_mapping {};
 };
 
 struct PaintedContent {
@@ -346,6 +349,11 @@ static PaintedContent find_painted_content(PaintableChecker const& checker, Pain
 
     auto const* viewport = checker.viewport();
     if (!viewport)
+        return result;
+
+    // OPTIMIZATION: This runs every frame until first contentful paint is reported, which a document with nothing that
+    //               can be contentful never does, so its boxes are not walked.
+    if (result.has_non_default_content && !Layout::RustFFI::layout_rows_may_be_contentful(viewport->document_host(), &checker.read()))
         return result;
 
     viewport->for_each_in_inclusive_subtree([&](Layout::Node const& node) {
@@ -470,7 +478,7 @@ void mark_paint_timing(DOM::Document& document)
     };
 
     // 3. Let paintedImages be a new ordered set
-    GC::ConservativeVector<PendingImageRecord> painted_images;
+    GC::RootVector<PendingImageRecord> painted_images;
 
     // 4. Let paintedTextNodes be a new ordered set
     PaintedTextNodes painted_text_nodes;
@@ -496,18 +504,16 @@ void mark_paint_timing(DOM::Document& document)
     });
 
     // NB: This is when the user agent paints a Text node for the first time.
-    GC::ConservativeVector<GC::Ref<DOM::Text>> text_nodes_no_longer_pending;
+    GC::RootVector<GC::Ref<DOM::Text>> text_nodes_no_longer_pending;
     auto is_no_longer_pending = [&](GC::Ref<DOM::Text> text) {
         if (!text->is_connected() || &text->document() != &document)
             return true;
         auto const* text_box = text->layout_node(checker.read());
-        if (!text_box) {
-            // OPTIMIZATION: Text that is all white space paints nothing, and is not looked at again until its data
-            //               changes to something else.
+        if (!text_box || !checker.is_paintable(*text_box, PaintableChecker::CheckAncestorOpacity::Yes)) {
+            // OPTIMIZATION: Text that is all white space and paints nothing, often in a box without fragments, is not
+            //               looked at again until its data changes to something else.
             return !is_non_empty(text->data().utf16_view());
         }
-        if (!checker.is_paintable(*text_box, PaintableChecker::CheckAncestorOpacity::Yes))
-            return false;
 
         // https://w3c.github.io/paint-timing/#sec-modifications-dom
         // When the user agent paints a Text node text for the first time, it should execute the following steps:
@@ -657,8 +663,6 @@ void DocumentPaintTimingState::visit_edges(GC::Cell::Visitor& visitor)
     for (auto& record : images_pending_rendering)
         visitor.visit(record.element);
     visitor.visit(text_nodes_pending_first_paint);
-    if (current_largest_contentful_paint_candidate.has_value())
-        visitor.visit(current_largest_contentful_paint_candidate->element);
 }
 
 }

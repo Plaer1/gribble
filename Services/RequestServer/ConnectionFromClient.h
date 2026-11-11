@@ -84,6 +84,7 @@ public:
             int final_consumer_client_id { -1 };
             URL::URL request_url;
             HTTP::NetworkIsolationKey network_isolation_key;
+            HTTP::Cookie::SameSiteContext same_site_context;
             MonotonicTime expires_at;
             RefPtr<Core::Timer> expiry_timer;
             Optional<StoppedRedirectMetadata> stopped_redirect_metadata;
@@ -107,7 +108,7 @@ public:
     // frame site of nothing stands for documents with opaque origins.
     void bind_to_site(Badge<ControlConnectionFromClient>, Utf16String const& top_level_site, Optional<Utf16String> const& frame_site);
 
-    void start_revalidation_request(Badge<Request>, HTTP::NetworkIsolationKey, ByteString method, URL::URL, NonnullRefPtr<HTTP::HeaderList> request_headers, ByteBuffer request_body, HTTP::Cookie::IncludeCredentials);
+    void start_revalidation_request(Badge<Request>, HTTP::NetworkIsolationKey, ByteString method, URL::URL, NonnullRefPtr<HTTP::HeaderList> request_headers, ByteBuffer request_body, HTTP::Cookie::IncludeCredentials, HTTP::Cookie::SameSiteContext);
     void request_complete(Badge<Request>, Request const&);
     void fetch_aia_intermediate(Badge<Request>, ByteString const& url, u64 for_request_id);
 
@@ -118,8 +119,8 @@ private:
 
     virtual Messages::RequestServer::IsSupportedProtocolResponse is_supported_protocol(ByteString) override;
     virtual Messages::RequestServer::GetClientIdResponse get_client_id() override;
-    virtual void start_request(u64 request_id, ByteString, URL::URL, Vector<HTTP::Header>, ByteBuffer, HTTP::CacheMode, Optional<HTTP::NetworkIsolationKey>, HTTP::Cookie::IncludeCredentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, bool inspect_cname_chain, bool observe_cname_chain, i32 originating_process_id, u64 originating_page_id) override;
-    virtual Messages::RequestServer::StartBrowserNavigationResponse start_browser_navigation(u64 request_id, URL::URL, Vector<HTTP::Header>, HTTP::CacheMode, HTTP::NetworkIsolationKey, HTTP::Cookie::IncludeCredentials, int permitted_client_id, i32 originating_process_id, u64 originating_page_id) override;
+    virtual void start_request(u64 request_id, ByteString, URL::URL, Vector<HTTP::Header>, ByteBuffer, HTTP::CacheMode, Optional<HTTP::NetworkIsolationKey>, HTTP::Cookie::IncludeCredentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, i32 originating_process_id, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context) override;
+    virtual Messages::RequestServer::StartBrowserNavigationResponse start_browser_navigation(u64 request_id, URL::URL, Vector<HTTP::Header>, HTTP::CacheMode, HTTP::NetworkIsolationKey, HTTP::Cookie::IncludeCredentials, HTTP::Cookie::SameSiteContext, int permitted_client_id, i32 originating_process_id, u64 originating_page_id) override;
     virtual Messages::RequestServer::SealBrowserNavigationResponse seal_browser_navigation(u64 original_request_id, int final_client_id) override;
     virtual Messages::RequestServer::FinishBrowserNavigationAsDownloadResponse finish_browser_navigation_as_download(u64 original_request_id) override;
     virtual Messages::RequestServer::BrowserNavigationMetadataResponse browser_navigation_metadata(u64 original_request_id) override;
@@ -127,15 +128,12 @@ private:
     virtual void adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease) override;
     virtual void release_request_transfer_lease(int source_client_id, u64 source_request_id) override;
     virtual Messages::RequestServer::StopRequestResponse stop_request(u64 request_id) override;
-    virtual void continue_after_cname_candidate(u64 request_id, u64 nonce) override;
     virtual Messages::RequestServer::ExportRequestResponse export_request(u64 request_id) override;
     virtual void import_request(u64 request_id, Requests::ExportedRequest, bool create_transfer_lease) override;
     virtual void ensure_connection(u64 request_id, URL::URL url, ::RequestServer::CacheLevel cache_level) override;
+    virtual void resolve_host(u64 lookup_id, ByteString host) override;
 
-    virtual Messages::RequestServer::StoreCacheAssociatedDataResponse store_cache_associated_data(Optional<HTTP::NetworkIsolationKey>, URL::URL, ByteString method, Vector<HTTP::Header> request_headers, Optional<u64> vary_key, HTTP::CacheEntryAssociatedData, Core::AnonymousBuffer) override;
-    virtual Messages::RequestServer::RetrieveCacheAssociatedDataResponse retrieve_cache_associated_data(Optional<HTTP::NetworkIsolationKey>, URL::URL, ByteString method, Vector<HTTP::Header> request_headers, Optional<u64> vary_key, HTTP::CacheEntryAssociatedData) override;
-
-    virtual void websocket_connect(u64 websocket_id, URL::URL, Optional<HTTP::NetworkIsolationKey>, ByteString, Vector<ByteString>, Vector<ByteString>, Vector<HTTP::Header>) override;
+    virtual void websocket_connect(u64 websocket_id, URL::URL, Optional<HTTP::NetworkIsolationKey>, ByteString, Vector<ByteString>, Vector<ByteString>, Vector<HTTP::Header>, HTTP::Cookie::SameSiteContext) override;
     virtual void websocket_send(u64 websocket_id, bool, ByteBuffer) override;
     virtual void websocket_send_shared(u64 websocket_id, bool, Core::AnonymousBuffer) override;
     virtual void websocket_close(u64 websocket_id, u16, ByteString) override;

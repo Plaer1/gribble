@@ -4,20 +4,17 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include "HeadlessTest.h"
 #include "ReportServer.h"
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
-#include <AK/Random.h>
-#include <AK/ScopeGuard.h>
-#include <LibCore/Directory.h>
+#include <LibCore/BrowserVersion.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
-#include <LibCore/StandardPaths.h>
 #include <LibCore/Timer.h>
-#include <LibFileSystem/FileSystem.h>
-#include <LibMain/Main.h>
+#include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/WebCompatReport.h>
 
@@ -110,20 +107,14 @@ void verify_diagnostics()
 
 }
 
-ErrorOr<int> ladybird_main(Main::Arguments arguments)
+TEST_CASE(web_compat_report)
 {
-    auto test_directory = ByteString::formatted("{}/Ladybird-TestWebCompatReport-{}", Core::StandardPaths::tempfile_directory(), generate_random_uuid());
-    TRY(Core::Directory::create(test_directory, Core::Directory::CreateDirectories::Yes));
-    auto cleanup_test_directory = ScopeGuard([&] {
-        MUST(FileSystem::remove(test_directory, FileSystem::RecursionMode::Allowed));
-    });
+    Test::HeadlessTestEnvironment environment { "TestWebCompatReport"sv };
+    auto const& test_directory = environment.directory();
+
     MUST(Core::Environment::set("XDG_CONFIG_HOME"sv, LexicalPath::join(test_directory, "config"sv).string(), Core::Environment::Overwrite::Yes));
 
-#if defined(LADYBIRD_BINARY_PATH)
-    auto app = TRY(TestApplication::create(arguments, LADYBIRD_BINARY_PATH));
-#else
-    auto app = TRY(TestApplication::create(arguments, OptionalNone {}));
-#endif
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
     verify_validation();
     verify_diagnostics();
@@ -159,7 +150,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     auto manifest = JsonValue::from_string(manifest_text).release_value().as_object();
     VERIFY(manifest.get_string("kind"sv) == "web_compat"sv);
-    VERIFY(manifest.get_string("client_version"sv) == "1.0"sv);
+    VERIFY(manifest.get_string("client_version"sv) == BROWSER_VERSION ""sv);
     VERIFY(manifest_field(manifest, "description"sv)->as_string() == "The menu does not open"sv);
     VERIFY(manifest_field(manifest, "url"sv)->as_string() == "https://example.com/broken?query"sv);
     VERIFY(manifest_field(manifest, "user_agent"sv)->as_string() == "Mozilla/5.0 Ladybird/1.0"sv);
@@ -227,5 +218,4 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     VERIFY(server.requests.size() == 1);
 
     outln("PASS: Web compatibility reports reach the report server in the format it expects");
-    return 0;
 }

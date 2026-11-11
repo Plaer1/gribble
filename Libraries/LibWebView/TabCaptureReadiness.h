@@ -12,7 +12,7 @@
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/Export.h>
-#include <LibWebView/SessionStore.h>
+#include <LibWebView/SessionIds.h>
 
 namespace WebView {
 

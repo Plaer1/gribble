@@ -7,7 +7,7 @@
 use crate::layout::LayoutNodeArena;
 use crate::layout::abspos_inputs::AbsposLayoutInputs;
 use crate::layout::formatting_context::{FormattingContextType, formatting_context_type_created_by_node_data};
-use crate::layout::layout_node_arena::AncestorInvalidation;
+use crate::layout::layout_node_arena::{AncestorIntrinsicSizes, AncestorInvalidation};
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::painting::paint_read::PaintRead;
@@ -34,8 +34,6 @@ impl PartialRelayoutBoundaryRoots {
         }
     }
 }
-
-crate::render_state::held_node_entries!();
 
 pub(crate) struct LayoutTreeUpdateClassification {
     pub(crate) marks_partial_relayout_boundary_self_only: bool,
@@ -71,7 +69,7 @@ impl LayoutNodeArena {
     /// anonymous siblings; otherwise a node under an anonymous parent escalates the rebuild
     /// to the nearest non-anonymous ancestor.
     pub(crate) fn classify_layout_tree_update(
-        &self,
+        &mut self,
         node: NodeSlotId,
         reason_is_structural_boundary_self_rebuild: bool,
     ) -> LayoutTreeUpdateClassification {
@@ -130,6 +128,8 @@ impl LayoutNodeArena {
         false
     }
 
+    /// A partial relayout boundary is a box whose subtree can be re-laid out in isolation: its own used size and position
+    /// are guaranteed not to change when layout is invalidated somewhere inside its subtree.
     pub(crate) fn node_is_partial_relayout_boundary(&self, node: NodeSlotId) -> bool {
         let data = self.data(node);
 
@@ -168,7 +168,7 @@ impl LayoutNodeArena {
         if node_facts::has_flag(data, NodeFlag::IsDocumentElement) {
             return false;
         }
-        if self.saved_abspos_layout_inputs(data).is_none() {
+        if self.saved_abspos_layout_inputs(node).is_none() {
             return false;
         }
 
@@ -189,9 +189,8 @@ impl LayoutNodeArena {
         //       boundary triggers ancestor scrollable overflow recomputation after commit.
 
         let parent_style = (!data.parent.get().is_invalid())
-            .then(|| self.style_payloads(data.parent.get()))
-            .flatten()
-            .map(|payloads| crate::css::computed_value_views::ComputedValuesView::new(&payloads.groups));
+            .then(|| self.style_view(data.parent.get()))
+            .flatten();
         matches!(
             formatting_context_type_created_by_node_data(
                 data,
@@ -208,10 +207,10 @@ impl LayoutNodeArena {
         )
     }
 
-    pub(crate) fn register_partial_relayout_boundary_root(&self, node: NodeSlotId) {
+    pub(crate) fn register_partial_relayout_boundary_root(&mut self, node: NodeSlotId) {
         let kind = self.data(node).kind.get();
         assert!(node_facts::kind_is_box(kind));
-        let mut roots = self.partial_relayout_boundary_roots.borrow_mut();
+        let mut roots = std::mem::take(&mut self.partial_relayout_boundary_roots);
         if roots.freed != 0 {
             roots.roots.retain(|candidate| self.slot_is_live(*candidate));
             roots.registered.retain(|candidate| self.slot_is_live(*candidate));
@@ -220,26 +219,26 @@ impl LayoutNodeArena {
         if roots.registered.insert(node) {
             roots.roots.push(node);
         }
+        self.partial_relayout_boundary_roots = roots;
     }
 
     /// Counts stale entries for freed nodes on purpose: the C++ side treats a nonempty
     /// root set as "layout is not up to date", and a freed boundary still attributes a
     /// pending update, exactly as a nulled-out weak pointer did.
     pub(crate) fn has_partial_relayout_boundary_roots(&self) -> bool {
-        !self.partial_relayout_boundary_roots.borrow().roots.is_empty()
+        !self.partial_relayout_boundary_roots.roots.is_empty()
     }
 
-    pub(crate) fn take_partial_relayout_boundary_roots(&self) -> Vec<NodeSlotId> {
-        std::mem::take(&mut *self.partial_relayout_boundary_roots.borrow_mut()).roots
+    pub(crate) fn take_partial_relayout_boundary_roots(&mut self) -> Vec<NodeSlotId> {
+        std::mem::take(&mut self.partial_relayout_boundary_roots).roots
     }
 
-    pub(crate) fn record_partial_relayout_escape(&self) {
-        self.pending_updates_escape_partial_relayout.set(true);
-        self.set_needs_full_scrollable_overflow_recalculation();
+    pub(crate) fn record_partial_relayout_escape(&mut self) {
+        self.pending_updates_escape_partial_relayout = true;
     }
 
-    pub(crate) fn clear_partial_relayout_escape(&self) {
-        self.pending_updates_escape_partial_relayout.set(false);
+    pub(crate) fn clear_partial_relayout_escape(&mut self) {
+        self.pending_updates_escape_partial_relayout = false;
     }
 
     pub(crate) fn node_needs_layout_update(&self, node: NodeSlotId) -> bool {
@@ -249,7 +248,7 @@ impl LayoutNodeArena {
     /// Plans a partial relayout against the subtree roots the last layout tree build left
     /// pending, consuming them.
     pub(crate) fn plan_partial_relayout_with_pending_rebuilt_roots(
-        &self,
+        &mut self,
         root: NodeSlotId,
         registered_root_slots: &[NodeSlotId],
     ) -> Option<Vec<PlannedBoundary>> {
@@ -274,8 +273,8 @@ impl LayoutNodeArena {
     ) -> bool {
         !(root.is_invalid()
             || self.needs_full_layout_tree_update()
-            || self.pending_updates_escape_partial_relayout.get()
-            || (registered_root_slots.is_empty() && self.deferred_child_list_insertion_parents.borrow().is_empty())
+            || self.pending_updates_escape_partial_relayout
+            || (registered_root_slots.is_empty() && self.deferred_child_list_insertion_parents.is_empty())
             || self.node_needs_layout_update(root)
             || facts.container_query_evaluation_is_pending
             || facts.should_collect_devtools_layout_data)
@@ -283,20 +282,21 @@ impl LayoutNodeArena {
 
     /// Selects the boundary subtrees to relay out after the layout tree build. Consumes the
     /// escape bit either way: a refusal here is followed by a full layout pass in the same
-    /// update, which re-derives every fact the bit stands in for.
+    /// update.
     pub(crate) fn plan_partial_relayout(
-        &self,
+        &mut self,
         root: NodeSlotId,
         registered_root_slots: &[NodeSlotId],
         rebuilt_subtree_root_slots: &[NodeSlotId],
         layout_tree_update_escaped_rebuild_roots: bool,
     ) -> Option<Vec<PlannedBoundary>> {
-        let pending_updates_escaped =
-            self.pending_updates_escape_partial_relayout.replace(false) || layout_tree_update_escaped_rebuild_roots;
-        if pending_updates_escaped {
-            self.set_needs_full_scrollable_overflow_recalculation();
-        }
-        if self.node_needs_layout_update(root) || pending_updates_escaped {
+        let pending_updates_escaped = std::mem::replace(&mut self.pending_updates_escape_partial_relayout, false)
+            || layout_tree_update_escaped_rebuild_roots;
+        // NB: A build can replace the root, which leaves nothing laid out around the boundaries, and no mark on the new box.
+        if self.node_needs_layout_update(root)
+            || pending_updates_escaped
+            || !self.paintable_rows().paintable_row_is_populated(root)
+        {
             return None;
         }
         self.collect_partial_relayout_roots(registered_root_slots, rebuilt_subtree_root_slots)
@@ -436,22 +436,26 @@ impl LayoutNodeArena {
     fn containing_block_the_commit_stands_in(&self, node: NodeSlotId) -> Option<NodeSlotId> {
         let data = self.data(node);
         let committed = if node_facts::node_style_view(data).is_some_and(|style| style.is_absolutely_positioned()) {
-            self.saved_abspos_layout_inputs(data)?.containing_block
+            self.saved_abspos_layout_inputs(node)?.containing_block
         } else {
-            self.with_committed_fragment_link(node, |link| link.map(|link| link.containing_block))?
+            self.with_committed_fragment_link(node, |link| link.map(|link| link.placement.containing_block))?
         };
         (!committed.is_invalid() && committed == self.containing_block_by_walking_ancestors(node)).then_some(committed)
     }
 
     pub(crate) fn node_can_replay_saved_abspos_layout_inputs_after_style_change(&self, node: NodeSlotId) -> bool {
         let data = self.data(node);
-        let Some(inputs) = self.saved_abspos_layout_inputs(data) else {
+        let Some(inputs) = self.saved_abspos_layout_inputs(node) else {
             return false;
         };
         if inputs.containing_block.is_invalid() || !self.slot_is_live(inputs.containing_block) {
             return false;
         }
-        if inputs.containing_block_info.derives_from_own_computed_values {
+        if inputs.containing_block_info.derives_from_own_computed_values() {
+            return false;
+        }
+        // What the box's anchor functions resolved to last time says nothing of the style it has now.
+        if inputs.resolved_anchor_insets.is_some() {
             return false;
         }
 
@@ -459,11 +463,19 @@ impl LayoutNodeArena {
             return false;
         };
         let inset = &style.surround().inset;
-        let uses_static_position =
-            (inset.left.is_auto() && inset.right.is_auto()) || (inset.top.is_auto() && inset.bottom.is_auto());
-        if uses_static_position
-            && (!inputs.static_position_rect.is_known
-                || inputs.static_position_rect.alignment_derives_from_own_computed_values)
+        let inline_uses_static_position = inset.left.is_auto() && inset.right.is_auto();
+        let block_uses_static_position = inset.top.is_auto() && inset.bottom.is_auto();
+        // NB: The saved inputs hold no static position in an axis the box's insets placed it in. Once it falls back to
+        //     its static position there, that has to be computed.
+        let (inline_placed_by_insets, block_placed_by_insets) =
+            inputs.containing_block_info.axes_placed_by_own_insets();
+        if (inline_uses_static_position && inline_placed_by_insets)
+            || (block_uses_static_position && block_placed_by_insets)
+        {
+            return false;
+        }
+        if (inline_uses_static_position || block_uses_static_position)
+            && inputs.static_position_rect.alignment_derives_from_own_computed_values
         {
             return false;
         }
@@ -473,27 +485,24 @@ impl LayoutNodeArena {
 
     /// Hold back the layout invalidation of a box whose child list gained children until the
     /// layout tree build has attached them.
-    pub(crate) fn defer_child_list_insertion_layout_update(&self, parent: NodeSlotId) {
+    pub(crate) fn defer_child_list_insertion_layout_update(&mut self, parent: NodeSlotId) {
         let grandparent = self.data(parent).parent.get();
-        self.deferred_child_list_insertion_parents
-            .borrow_mut()
-            .push((parent, grandparent));
+        self.deferred_child_list_insertion_parents.push((parent, grandparent));
+        self.deferred_child_list_insertion_parent_slots.insert(parent);
     }
 
-    /// Invalidate what the children attached by a layout tree build reach. `attached_roots` are the
-    /// roots of every subtree the build attached.
+    /// Invalidate what the children attached by a layout tree build reach. `inserted_children` are
+    /// the children the build attached to the deferred parents, each with the parent it was attached to.
     ///
     /// A child that is absolutely positioned against the box it was inserted into, with both axes
     /// placed by insets, changes neither that box nor anything around it: its containing block
     /// is the box's committed padding box, and it is laid out on its own from there. Only the
     /// cached runs above it have to forget their children. Any other insertion invalidates the
     /// box as the mutation did before the build.
-    pub(crate) fn resolve_deferred_child_list_insertions(
-        &self,
-        attached_roots: &crate::css::style::fast_hash::FastSet<NodeSlotId>,
-    ) {
-        self.confined_abspos_layout_inputs.borrow_mut().clear();
-        let mut parents = std::mem::take(&mut *self.deferred_child_list_insertion_parents.borrow_mut());
+    pub(crate) fn resolve_deferred_child_list_insertions(&mut self, inserted_children: &[(NodeSlotId, NodeSlotId)]) {
+        self.confined_abspos_layout_inputs.clear();
+        self.deferred_child_list_insertion_parent_slots.clear();
+        let mut parents = std::mem::take(&mut self.deferred_child_list_insertion_parents);
         parents.sort_unstable_by_key(|(parent, _)| parent.index);
         parents.dedup_by_key(|(parent, _)| *parent);
         for (parent, grandparent) in parents {
@@ -509,11 +518,15 @@ impl LayoutNodeArena {
                 }
                 continue;
             }
-            let inserted: Vec<NodeSlotId> = attached_roots
+            let mut inserted: Vec<NodeSlotId> = inserted_children
                 .iter()
-                .copied()
-                .filter(|&root| self.slot_is_live(root) && self.data(root).parent.get() == parent)
+                .filter(|&&(inserted_parent, child)| {
+                    inserted_parent == parent && self.slot_is_live(child) && self.data(child).parent.get() == parent
+                })
+                .map(|&(_, child)| child)
                 .collect();
+            inserted.sort_unstable_by_key(|child| child.index);
+            inserted.dedup();
             let confined_inputs: Option<Vec<(NodeSlotId, AbsposLayoutInputs)>> = (!inserted.is_empty()
                 && !self.node_needs_layout_update(parent))
             .then(|| {
@@ -526,7 +539,7 @@ impl LayoutNodeArena {
             match confined_inputs {
                 Some(confined_inputs) => {
                     self.note_contained_child_list_change(parent);
-                    self.confined_abspos_layout_inputs.borrow_mut().extend(confined_inputs);
+                    self.confined_abspos_layout_inputs.extend(confined_inputs);
                 }
                 None => self.set_needs_layout_update(parent, true),
             }
@@ -537,8 +550,9 @@ impl LayoutNodeArena {
     /// geometry, when nothing but that geometry and the box's own style places it.
     fn abspos_layout_inputs_confined_to_parent(&self, node: NodeSlotId) -> Option<AbsposLayoutInputs> {
         use crate::css::css_enums::positioning;
+        use crate::layout::AxisEdge;
         use crate::layout::abspos_inputs::{
-            AbsposAxisMode, AbsposContainingBlockInfo, StaticPositionAlignment, StaticPositionRect,
+            AbsposAxisMode, AbsposContainingBlockInfo, AxisPlacement, StaticPositionRect,
         };
         use crate::layout::geometry::{LogicalOffset, LogicalRect, LogicalSize};
 
@@ -558,7 +572,7 @@ impl LayoutNodeArena {
         }
         let style = node_facts::node_style_view(data)?;
         let anchor = style.anchor();
-        if style.box_values().position != positioning::ABSOLUTE
+        if style.position() != positioning::ABSOLUTE
             || style.has_position_anchor()
             || anchor.position_area.length != 0
             || anchor.position_try_fallbacks.length != 0
@@ -566,9 +580,6 @@ impl LayoutNodeArena {
             return None;
         }
         // Anchor functions resolve against anchors this path does not look up.
-        let size_contains_anchor_function = |size: &crate::layout::ComputedSize| {
-            size.is_length_percentage() && size.length_percentage().contains_anchor_function()
-        };
         let side_contains_anchor_function = |side: &crate::layout::ComputedLengthPercentageOrAuto| {
             side.length_percentage()
                 .is_some_and(|length_percentage| length_percentage.contains_anchor_function())
@@ -583,7 +594,7 @@ impl LayoutNodeArena {
             style.max_height(),
         ]
         .into_iter()
-        .any(size_contains_anchor_function)
+        .any(crate::layout::ComputedSize::contains_anchor_function)
             || [&surround.inset, &surround.margin].into_iter().any(|sides| {
                 [&sides.top, &sides.right, &sides.bottom, &sides.left]
                     .into_iter()
@@ -610,9 +621,8 @@ impl LayoutNodeArena {
         let parent_style = node_facts::node_style_view(parent_data);
         let grandparent = parent_data.parent.get();
         let grandparent_style = (!grandparent.is_invalid())
-            .then(|| self.style_payloads(grandparent))
-            .flatten()
-            .map(|payloads| crate::css::computed_value_views::ComputedValuesView::new(&payloads.groups));
+            .then(|| self.style_view(grandparent))
+            .flatten();
         if !matches!(
             formatting_context_type_created_by_node_data(
                 parent_data,
@@ -625,6 +635,10 @@ impl LayoutNodeArena {
             return None;
         }
 
+        let placed_by_insets = AxisPlacement {
+            mode: AbsposAxisMode::InsetFromRect,
+            alignment: None,
+        };
         let padding = crate::painting::paintable_geometry::committed_padding(self, parent);
         let content_size = crate::painting::paintable_geometry::committed_content_size(&self.paintable_rows(), parent);
         Some(AbsposLayoutInputs {
@@ -632,10 +646,9 @@ impl LayoutNodeArena {
             inline_containing_block: NodeSlotId::INVALID,
             static_position_rect: StaticPositionRect {
                 rect: LogicalRect::default(),
-                inline_alignment: StaticPositionAlignment::Start,
-                block_alignment: StaticPositionAlignment::Start,
+                inline_alignment: AxisEdge::Start,
+                block_alignment: AxisEdge::Start,
                 alignment_derives_from_own_computed_values: false,
-                is_known: false,
             },
             containing_block_info: AbsposContainingBlockInfo {
                 rect: LogicalRect {
@@ -648,23 +661,21 @@ impl LayoutNodeArena {
                         block_size: content_size.height + padding.top + padding.bottom,
                     },
                 },
-                inline_axis_mode: AbsposAxisMode::InsetFromRect,
-                block_axis_mode: AbsposAxisMode::InsetFromRect,
-                inline_alignment: None,
-                block_alignment: None,
-                derives_from_own_computed_values: false,
+                inline_placement: placed_by_insets,
+                block_placement: placed_by_insets,
                 is_position_area: false,
             },
             resolved_anchor_insets: None,
             resolved_anchor_sizes: Default::default(),
             position_option: Default::default(),
+            frame: crate::layout::geometry::Frame::PHYSICAL,
         })
     }
 
     /// An absolutely positioned child is leaving `parent`, which is its containing block.
     /// Unless the removed subtree affects anchor positioning, only the cached runs that still
     /// describe it and the scrollable overflow it contributed to are invalidated.
-    pub(crate) fn note_contained_abspos_child_removal(&self, parent: NodeSlotId, child: NodeSlotId) {
+    pub(crate) fn note_contained_abspos_child_removal(&mut self, parent: NodeSlotId, child: NodeSlotId) {
         let parent_data = self.data(parent);
         if !node_facts::kind_is_box(parent_data.kind.get())
             || !self.paintable_rows().paintable_row_is_populated(parent)
@@ -674,16 +685,16 @@ impl LayoutNodeArena {
             return;
         }
         self.note_contained_child_list_change(parent);
-        self.schedule_scrollable_overflow_recalculation(parent);
+        self.request_fragment_overflow_recalculation(parent);
     }
 
     /// What a box that is not laid out again still owes a child list change that stays inside its
     /// children: the cached runs that describe the old list, and the paint that depends on it.
-    fn note_contained_child_list_change(&self, parent: NodeSlotId) {
+    fn note_contained_child_list_change(&mut self, parent: NodeSlotId) {
         use crate::layout::node_data::DomPaintFact;
         use crate::painting::record::damage::PaintDamage;
 
-        self.bump_fragment_cache_epoch_of_self_and_ancestors(parent);
+        self.invalidate_fragments_of_self_and_ancestors_for_change_that_sizes_no_box(parent);
         // A committed row plans its children's paint, and an empty editable box is a caret target
         // only while it has nothing to paint in it.
         let mut damage = PaintDamage::ORDER;
@@ -695,40 +706,42 @@ impl LayoutNodeArena {
         self.push_paint_damage(parent, damage);
     }
 
-    pub(crate) fn reset_cached_intrinsic_sizes_of_self_and_ancestors(&self, node: NodeSlotId) {
-        let node_kind = self.data(node).kind.get();
-        if node_facts::kind_is_box(node_kind) {
-            self.reset_cached_intrinsic_sizes(node);
-        }
-        self.reset_cached_intrinsic_sizes_of_ancestors(node);
-    }
-
-    // Reset intrinsic size caches for ancestors up to abspos or SVG root boundary.
-    fn reset_cached_intrinsic_sizes_of_ancestors(&self, node: NodeSlotId) {
-        let mut ancestor = self.data(node).parent.get();
-        while !ancestor.is_invalid() {
-            if node_facts::kind_is_box(self.data(ancestor).kind.get()) {
-                self.reset_cached_intrinsic_sizes(ancestor);
-                if self.content_does_not_size_box(ancestor) {
-                    break;
+    /// Marks for layout every box whose style renders in one of the font cascades of `font_lists`, which loads filled
+    /// faces into in place: as with a font fallback list resolving a loaded face, the styles stay, and only what lays
+    /// their text out runs again.
+    pub(crate) fn relayout_users_of_font_lists(&mut self, font_lists: &[u64]) {
+        let mut users = Vec::new();
+        let mut node = self.bound_viewport_row();
+        while !node.is_invalid() {
+            if self
+                .node_style_if_live(node)
+                .is_some_and(|style| font_lists.contains(&(style.font().font_cascade_list.as_raw() as u64)))
+            {
+                users.push(node);
+            }
+            let data = self.data(node);
+            node = data.first_child.get();
+            if node.is_invalid() {
+                let mut current = data;
+                loop {
+                    node = current.next_sibling.get();
+                    if !node.is_invalid() {
+                        break;
+                    }
+                    let parent = current.parent.get();
+                    if parent.is_invalid() {
+                        break;
+                    }
+                    current = self.data(parent);
                 }
             }
-            ancestor = self.data(ancestor).parent.get();
+        }
+        for user in users {
+            self.set_needs_layout_update(user, true);
         }
     }
 
-    /// Whether a change inside the box leaves the intrinsic sizes of its ancestors as they are.
-    /// Absolutely positioned elements don't contribute to ancestor intrinsic sizes. SVG root
-    /// elements have intrinsic sizes determined solely by their own attributes (width, height,
-    /// viewBox), not by their children.
-    fn content_does_not_size_box(&self, node: NodeSlotId) -> bool {
-        self.data(node).kind.get() == NodeKind::SVGSVGBox
-            || self
-                .node_style_if_live(node)
-                .is_some_and(|style| style.is_absolutely_positioned())
-    }
-
-    pub(crate) fn set_needs_layout_update(&self, node: NodeSlotId, propagate_through_ancestors: bool) {
+    pub(crate) fn set_needs_layout_update(&mut self, node: NodeSlotId, propagate_through_ancestors: bool) {
         self.invalidate_one(node, AncestorInvalidation::ContentChange);
 
         let data = self.data(node);
@@ -740,6 +753,12 @@ impl LayoutNodeArena {
                 data.parent.get(),
             )
         };
+        let ancestor_intrinsic_sizes_after_change =
+            if node_is_box && self.box_contributes_to_no_ancestor_intrinsic_size(node) {
+                AncestorIntrinsicSizes::Kept
+            } else {
+                AncestorIntrinsicSizes::Reset
+            };
 
         // A dirty node normally implies dirty ancestors, but the walk that marked a partial
         // relayout boundary stopped there and left its ancestors clean, so a through-ancestors
@@ -748,9 +767,17 @@ impl LayoutNodeArena {
             && propagate_through_ancestors
             && !(node_is_box && self.node_is_partial_relayout_boundary(node))
         {
-            // NB: A dirty node does not imply its whole ancestor chain was bumped for the current epoch values, and
-            //     over-bumping is free.
-            self.bump_fragment_cache_epoch_of_self_and_ancestors(parent);
+            // NB: A dirty node does not imply that its whole ancestor chain was bumped for the current epoch values or
+            //     had its intrinsic sizes reset: the walk that dirtied it may have stopped resetting below it. Doing
+            //     either again is free.
+            if node_is_box {
+                self.reset_cached_intrinsic_sizes(node);
+            }
+            self.invalidate_ancestors_for_change_below(
+                node,
+                AncestorInvalidation::ContentChange,
+                ancestor_intrinsic_sizes_after_change,
+            );
             return;
         }
 
@@ -781,10 +808,18 @@ impl LayoutNodeArena {
         }
 
         let mut marks_ancestors_for_layout_update = propagate_through_ancestors;
-        let mut resets_ancestor_intrinsic_sizes = propagate_through_ancestors;
+        let mut ancestor_intrinsic_sizes = if propagate_through_ancestors {
+            ancestor_intrinsic_sizes_after_change
+        } else {
+            AncestorIntrinsicSizes::Kept
+        };
         let mut ancestor = parent;
         while !ancestor.is_invalid() {
-            self.invalidate_one(ancestor, AncestorInvalidation::ContentChange);
+            ancestor_intrinsic_sizes = self.invalidate_ancestor_for_change_below(
+                ancestor,
+                AncestorInvalidation::ContentChange,
+                ancestor_intrinsic_sizes,
+            );
             let ancestor_data = self.data(ancestor);
             let (ancestor_is_box, ancestor_is_dirty, ancestor_parent) = {
                 (
@@ -804,10 +839,6 @@ impl LayoutNodeArena {
                     }
                 }
             }
-            if resets_ancestor_intrinsic_sizes && ancestor_is_box {
-                self.reset_cached_intrinsic_sizes(ancestor);
-                resets_ancestor_intrinsic_sizes = !self.content_does_not_size_box(ancestor);
-            }
             ancestor = ancestor_parent;
         }
 
@@ -815,16 +846,6 @@ impl LayoutNodeArena {
             self.register_partial_relayout_boundary_root(node);
         }
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_node_is_partial_relayout_boundary(
-    host: &crate::render_state::DocumentHost,
-    node: NodeSlotId,
-) -> bool {
-    super::shell_reads::read_arena(host, node_read(), node, |arena, node| {
-        arena.node_is_partial_relayout_boundary(node)
-    })
 }
 
 /// The facts the host owns that take an update off the partial relayout path.
@@ -838,8 +859,12 @@ pub(crate) struct FfiPartialRelayoutHostFacts {
 mod tests {
     use super::FfiPartialRelayoutHostFacts;
     use crate::css::style::tree::StyleNodeID;
-    use crate::layout::layout_node_arena::{LayoutNodeArena, NodeAllocation};
+    use crate::layout::CssPixels;
+    use crate::layout::layout_node_arena::{
+        FirstLineMaxContent, IntrinsicInlineSizeMeasurement, IntrinsicSizeCacheKey, LayoutNodeArena, NodeAllocation,
+    };
     use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
+    use crate::layout::run_state::LayoutScratch;
 
     fn allocate_box_with_a_dummy_shell(arena: &mut LayoutNodeArena) -> NodeAllocation {
         let allocation = arena.allocate_for_test();
@@ -906,23 +931,49 @@ mod tests {
         arena.data(allocation.slot).flags.get() & NodeFlag::NeedsLayoutUpdate as u32 != 0
     }
 
-    fn intrinsic_cache_epoch(arena: &LayoutNodeArena, allocation: &NodeAllocation) -> u16 {
-        arena.data(allocation.slot).intrinsic_cache_epoch.get()
+    fn store_intrinsic_sizes(scratch: &LayoutScratch, allocations: &[&NodeAllocation]) {
+        for allocation in allocations {
+            scratch
+                .intrinsic_size_caches
+                .intrinsic_inline_size_measurement_cache_put(
+                    allocation.slot,
+                    IntrinsicSizeCacheKey::default(),
+                    IntrinsicInlineSizeMeasurement {
+                        min_content_inline_size: CssPixels::from_raw(10),
+                        max_content_inline_size: CssPixels::from_raw(20),
+                        first_line_max_content: FirstLineMaxContent::default(),
+                        depends_on_percentage_block_size: false,
+                        depends_on_percentage_inline_basis: false,
+                        depends_on_block_size: false,
+                    },
+                );
+        }
+    }
+
+    fn intrinsic_sizes_are_kept(scratch: &LayoutScratch, allocation: &NodeAllocation) -> bool {
+        scratch
+            .intrinsic_size_caches
+            .intrinsic_inline_size_measurement_cache_get(allocation.slot, IntrinsicSizeCacheKey::default())
+            .is_some()
     }
 
     #[test]
-    fn marking_a_node_marks_clean_ancestors_and_bumps_their_intrinsic_epochs() {
+    fn marking_a_node_marks_clean_ancestors_and_drops_their_intrinsic_sizes() {
         let mut arena = LayoutNodeArena::new();
+        let mut scratch = LayoutScratch::default();
         let parent = allocate_box_with_a_dummy_shell(&mut arena);
         let child = allocate_box_with_a_dummy_shell(&mut arena);
         arena.insert_child(parent.slot, child.slot, NodeSlotId::INVALID);
+        scratch.apply_memo_invalidations(&mut arena);
+        store_intrinsic_sizes(&scratch, &[&parent, &child]);
 
         arena.set_needs_layout_update(child.slot, true);
+        scratch.apply_memo_invalidations(&mut arena);
 
         assert!(node_is_dirty(&arena, &child));
         assert!(node_is_dirty(&arena, &parent));
-        assert_eq!(intrinsic_cache_epoch(&arena, &child), 1);
-        assert_eq!(intrinsic_cache_epoch(&arena, &parent), 1);
+        assert!(!intrinsic_sizes_are_kept(&scratch, &child));
+        assert!(!intrinsic_sizes_are_kept(&scratch, &parent));
         free_node(&mut arena, &parent);
     }
 
@@ -944,17 +995,22 @@ mod tests {
     }
 
     #[test]
-    fn remarking_a_dirty_non_boundary_node_leaves_its_parent_clean() {
+    fn remarking_a_dirty_non_boundary_node_leaves_its_parent_clean_and_drops_their_intrinsic_sizes() {
         let mut arena = LayoutNodeArena::new();
+        let mut scratch = LayoutScratch::default();
         let parent = allocate_box_with_a_dummy_shell(&mut arena);
         let child = allocate_box_with_a_dummy_shell(&mut arena);
         arena.insert_child(parent.slot, child.slot, NodeSlotId::INVALID);
         arena.set_node_flag(child.slot, NodeFlag::NeedsLayoutUpdate, true);
+        scratch.apply_memo_invalidations(&mut arena);
+        store_intrinsic_sizes(&scratch, &[&parent, &child]);
 
         arena.set_needs_layout_update(child.slot, true);
+        scratch.apply_memo_invalidations(&mut arena);
 
         assert!(!node_is_dirty(&arena, &parent));
-        assert_eq!(intrinsic_cache_epoch(&arena, &parent), 0);
+        assert!(!intrinsic_sizes_are_kept(&scratch, &child));
+        assert!(!intrinsic_sizes_are_kept(&scratch, &parent));
         free_node(&mut arena, &parent);
     }
 
@@ -1009,21 +1065,21 @@ mod tests {
         arena.write_shape(svg_root.slot).set_kind(NodeKind::SVGSVGBox);
         arena.insert_child(parent.slot, svg_root.slot, NodeSlotId::INVALID);
         arena.populate_paintable_row(svg_root.slot);
-        let plan_with_committed_containing_block = |arena: &LayoutNodeArena, containing_block| {
+        let plan_with_committed_containing_block = |arena: &mut LayoutNodeArena, containing_block| {
             let mut link = crate::layout::fragment_tree::FragmentLink::for_test(svg_root.slot);
-            link.containing_block = containing_block;
+            link.placement.containing_block = containing_block;
             arena.set_committed_fragment_link(svg_root.slot, link, None);
             arena.collect_partial_relayout_roots(&[svg_root.slot], &[])
         };
 
         assert_eq!(
-            plan_with_committed_containing_block(&arena, parent.slot),
+            plan_with_committed_containing_block(&mut arena, parent.slot),
             Some(vec![super::PlannedBoundary {
                 root: svg_root.slot,
                 containing_block: parent.slot,
             }])
         );
-        assert_eq!(plan_with_committed_containing_block(&arena, earlier_tree_box), None);
+        assert_eq!(plan_with_committed_containing_block(&mut arena, earlier_tree_box), None);
         free_node(&mut arena, &parent);
     }
 
@@ -1049,7 +1105,7 @@ mod tests {
         arena.set_style_node_for_test(grandparent.slot, StyleNodeID::from_raw(7));
 
         let classification = arena.classify_layout_tree_update(child.slot, false);
-        assert!(!arena.pending_updates_escape_partial_relayout.get());
+        assert!(!arena.pending_updates_escape_partial_relayout);
         assert!(!classification.marks_partial_relayout_boundary_self_only);
         assert_eq!(classification.escalation_target, Some(7));
 
@@ -1057,7 +1113,7 @@ mod tests {
         assert_eq!(parent_classification.escalation_target, None);
 
         arena.classify_layout_tree_update(grandparent.slot, false);
-        assert!(arena.pending_updates_escape_partial_relayout.get());
+        assert!(arena.pending_updates_escape_partial_relayout);
         free_node(&mut arena, &grandparent);
     }
 
@@ -1090,7 +1146,7 @@ mod tests {
         assert!(!arena.partial_relayout_may_be_attempted(parent.slot, &registered, facts));
 
         assert_eq!(arena.plan_partial_relayout(parent.slot, &registered, &[], false), None);
-        assert!(!arena.pending_updates_escape_partial_relayout.get());
+        assert!(!arena.pending_updates_escape_partial_relayout);
         assert!(arena.partial_relayout_may_be_attempted(parent.slot, &registered, facts));
         free_node(&mut arena, &parent);
     }
@@ -1099,7 +1155,7 @@ mod tests {
     fn planning_refuses_when_the_build_escaped_its_rebuild_roots() {
         let (mut arena, parent, registered) = arena_with_a_registered_child_root();
         assert_eq!(arena.plan_partial_relayout(parent.slot, &registered, &[], true), None);
-        assert!(!arena.pending_updates_escape_partial_relayout.get());
+        assert!(!arena.pending_updates_escape_partial_relayout);
         free_node(&mut arena, &parent);
     }
 
@@ -1157,23 +1213,6 @@ mod tests {
         assert!(node_is_dirty(&arena, &child));
         assert!(!node_is_dirty(&arena, &parent));
         assert_eq!(arena.take_partial_relayout_boundary_roots(), vec![child.slot]);
-        free_node(&mut arena, &parent);
-    }
-
-    #[test]
-    fn a_length_resolved_without_its_container_marks_its_node_and_ancestors_for_layout_once() {
-        let mut arena = LayoutNodeArena::new();
-        let parent = allocate_box_with_a_dummy_shell(&mut arena);
-        let child = allocate_box_with_a_dummy_shell(&mut arena);
-        arena.insert_child(parent.slot, child.slot, NodeSlotId::INVALID);
-
-        arena.note_unresolved_container_lengths(child.slot);
-        arena.note_unresolved_container_lengths(child.slot);
-
-        assert!(arena.mark_unresolved_container_lengths_for_layout());
-        assert!(node_is_dirty(&arena, &child));
-        assert!(node_is_dirty(&arena, &parent));
-        assert!(!arena.mark_unresolved_container_lengths_for_layout());
         free_node(&mut arena, &parent);
     }
 }

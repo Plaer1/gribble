@@ -20,9 +20,12 @@
 #include <LibWebView/Identity/DocumentIdentityResolver.h>
 #include <LibWebView/Identity/Policy.h>
 #include <LibWebView/Identity/PolicyStore.h>
+#include <LibWebView/SessionIds.h>
 
 namespace WebView {
+
 class BrowsingSession;
+
 }
 
 namespace WebView::Identity {
@@ -56,7 +59,7 @@ public:
     // Sets (or with no value, clears) the temporary override of one tab. Tab overrides are never persisted.
     ErrorOr<void> set_tab_override(u64 view_id, Optional<IdentityOverride>);
     void forget_tab(u64 view_id);
-    void forget_logical_tabs(Vector<i64> const& tab_ids);
+    void forget_logical_tabs(Vector<LogicalTabIdentity> const& identities);
     ErrorOr<void> clear_all_tab_overrides();
     bool view_belongs_to_session(u64 view_id, BrowsingSession const&) const;
 
@@ -82,6 +85,7 @@ private:
         };
         Kind kind { Kind::UntrackedView };
         u64 value { 0 };
+        String incarnation;
         bool operator==(TabOverrideKey const&) const = default;
     };
 
@@ -108,8 +112,8 @@ private:
 
     IdentityPolicyStore m_store;
     // A view can be replaced while its logical tab remains alive. Keep logical
-    // and untracked view identities in distinct namespaces; resolver context IDs
-    // are service-local, unique IDs and are never the raw IDs from either space.
+    // `{tab_id, incarnation}` and untracked view identities in distinct namespaces;
+    // resolver context IDs are service-local and never raw IDs from either space.
     mutable Vector<TabOverrideEntry> m_tab_overrides;
     Vector<CachedPoolChoice> m_pool_choices;
     u64 m_pool_selection_seed { 0 };

@@ -14,14 +14,9 @@ set(32x32_ICONS
 set(48x48_ICONS
     app-browser.png
 )
-set(128x128_ICONS
-    app-browser.png
-    app-browser-dark.png
-)
 list(TRANSFORM 16x16_ICONS PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/icons/16x16/")
 list(TRANSFORM 32x32_ICONS PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/icons/32x32/")
 list(TRANSFORM 48x48_ICONS PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/icons/48x48/")
-list(TRANSFORM 128x128_ICONS PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/icons/128x128/")
 
 set(INTERNAL_RESOURCES
     ladybird.css
@@ -45,9 +40,9 @@ set(CONTENT_BLOCKING_RESOURCES
 list(TRANSFORM CONTENT_BLOCKING_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/content-blocking/")
 
 set(SITE_COMPATIBILITY_RESOURCES
-    aljazeera.com.json
     cnn.com.json
     nytimes.com.json
+    twitch.tv.json
 )
 list(TRANSFORM SITE_COMPATIBILITY_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/WebCompat/")
 
@@ -55,6 +50,7 @@ set(ABOUT_PAGES
     about.html
     blocking.html
     bookmarks.html
+    crashes.html
     downloads.html
     history.html
     identity.html
@@ -86,14 +82,18 @@ set(ABOUT_SETTINGS_RESOURCES
     browsing-behavior.js
     content.js
     dialog-deep-link.js
+    feedback.js
     geolocation.js
     gestures.js
     languages.js
     network.js
+    microphone.js
+    notifications.js
     permissions.js
     privacy.js
     search.js
     services.js
+    site-permissions.js
     startup.js
     tabs.js
 )
@@ -111,34 +111,36 @@ set(THEMES
 )
 list(TRANSFORM THEMES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/themes/")
 
-# pdf.js viewer assets installed by the pdfjs vcpkg port.
-# Only populated when building with vcpkg and pdfjs is installed.
+# PDF.js viewer assets are optional for builds without the PDF.js distribution.
 set(PDFJS_BUILD_FILES "")
 set(PDFJS_WEB_BASE_FILES "")
 set(PDFJS_WEB_IMAGE_FILES "")
+set(PDFJS_WEB_WASM_FILES "")
 set(PDFJS_WEB_LOCALE_JSON "")
 set(PDFJS_WEB_LOCALE_EN_US "")
 set(PDFJS_VIEWER_HTML "")
-if (NOT "${VCPKG_INSTALLED_DIR}" STREQUAL "" AND NOT "${VCPKG_TARGET_TRIPLET}" STREQUAL "")
-    set(_pdfjs_vcpkg_dir "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/pdfjs")
-    if (EXISTS "${_pdfjs_vcpkg_dir}/build/pdf.mjs")
-        file(GLOB PDFJS_BUILD_FILES "${_pdfjs_vcpkg_dir}/build/*.mjs")
-        set(_pdfjs_ladybird_dir "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/pdfjs")
-        set(PDFJS_WEB_BASE_FILES
-            "${_pdfjs_ladybird_dir}/pdfjs-ladybird-transport.mjs"
-            "${_pdfjs_vcpkg_dir}/web/viewer.mjs"
-            "${_pdfjs_vcpkg_dir}/web/viewer.css"
-        )
-        file(GLOB PDFJS_WEB_IMAGE_FILES "${_pdfjs_vcpkg_dir}/web/images/*")
-        set(PDFJS_WEB_LOCALE_JSON "${_pdfjs_vcpkg_dir}/web/locale/locale.json")
-        set(PDFJS_WEB_LOCALE_EN_US "${_pdfjs_vcpkg_dir}/web/locale/en-US/viewer.ftl")
-        set(PDFJS_VIEWER_HTML "${_pdfjs_vcpkg_dir}/web/viewer.html")
-    endif()
+if (PDFJS_FOUND)
+    file(GLOB PDFJS_BUILD_FILES "${PDFJS_DIR}/build/*.mjs")
+    set(_pdfjs_ladybird_dir "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/pdfjs")
+    set(PDFJS_WEB_BASE_FILES
+        "${_pdfjs_ladybird_dir}/pdfjs-ladybird-transport.mjs"
+        "${PDFJS_DIR}/web/viewer.mjs"
+        "${PDFJS_DIR}/web/viewer.css"
+    )
+    file(GLOB PDFJS_WEB_IMAGE_FILES "${PDFJS_DIR}/web/images/*")
+    file(GLOB PDFJS_WEB_WASM_FILES "${PDFJS_DIR}/web/wasm/*")
+    set(PDFJS_WEB_LOCALE_JSON "${PDFJS_DIR}/web/locale/locale.json")
+    set(PDFJS_WEB_LOCALE_EN_US "${PDFJS_DIR}/web/locale/en-US/viewer.ftl")
+    set(PDFJS_VIEWER_HTML "${PDFJS_DIR}/web/viewer.html")
 endif()
 
 function(copy_resource_set subdir)
     cmake_parse_arguments(PARSE_ARGV 1 "COPY" "" "TARGET;DESTINATION" "RESOURCES")
     set(inputs ${COPY_RESOURCES})
+
+    if (NOT inputs)
+        return()
+    endif()
 
     if (APPLE)
         target_sources(${COPY_TARGET} PRIVATE ${inputs})
@@ -188,13 +190,15 @@ function(copy_resources_to_build base_directory bundle_target)
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
 
-    copy_resource_set(icons/128x128 RESOURCES ${128x128_ICONS}
-        DESTINATION ${base_directory} TARGET ${bundle_target}
-    )
-
     copy_resource_set(themes RESOURCES ${THEMES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
+
+    if (APPLE AND LADYBIRD_ICU_DATA_FILE)
+        copy_resource_set(icu RESOURCES ${LADYBIRD_ICU_DATA_FILE}
+            DESTINATION ${base_directory} TARGET ${bundle_target}
+        )
+    endif()
 
     copy_resource_set(ladybird RESOURCES ${INTERNAL_RESOURCES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
@@ -234,6 +238,9 @@ function(copy_resources_to_build base_directory bundle_target)
         copy_resource_set(ladybird/pdfjs/web/images RESOURCES ${PDFJS_WEB_IMAGE_FILES}
             DESTINATION ${base_directory} TARGET ${bundle_target}
         )
+        copy_resource_set(ladybird/pdfjs/web/wasm RESOURCES ${PDFJS_WEB_WASM_FILES}
+            DESTINATION ${base_directory} TARGET ${bundle_target}
+        )
         copy_resource_set(ladybird/pdfjs/web/locale RESOURCES ${PDFJS_WEB_LOCALE_JSON}
             DESTINATION ${base_directory} TARGET ${bundle_target}
         )
@@ -250,8 +257,10 @@ function(install_ladybird_resources destination component)
     install(FILES ${16x16_ICONS} DESTINATION "${destination}/icons/16x16" COMPONENT ${component})
     install(FILES ${32x32_ICONS} DESTINATION "${destination}/icons/32x32" COMPONENT ${component})
     install(FILES ${48x48_ICONS} DESTINATION "${destination}/icons/48x48" COMPONENT ${component})
-    install(FILES ${128x128_ICONS} DESTINATION "${destination}/icons/128x128" COMPONENT ${component})
     install(FILES ${THEMES} DESTINATION "${destination}/themes" COMPONENT ${component})
+    if (LADYBIRD_ICU_DATA_FILE)
+        install(FILES ${LADYBIRD_ICU_DATA_FILE} DESTINATION "${destination}/icu" COMPONENT ${component})
+    endif()
     install(FILES ${INTERNAL_RESOURCES} DESTINATION "${destination}/ladybird" COMPONENT ${component})
     install(FILES ${SITE_COMPATIBILITY_RESOURCES} DESTINATION "${destination}/ladybird/site-compatibility" COMPONENT ${component})
     install(FILES ${CONTENT_BLOCKING_RESOURCES} DESTINATION "${destination}/ladybird/content-blocking" COMPONENT ${component})
@@ -263,6 +272,7 @@ function(install_ladybird_resources destination component)
         install(FILES ${PDFJS_BUILD_FILES} DESTINATION "${destination}/ladybird/pdfjs/build" COMPONENT ${component})
         install(FILES ${PDFJS_WEB_BASE_FILES} ${PDFJS_VIEWER_HTML} DESTINATION "${destination}/ladybird/pdfjs/web" COMPONENT ${component})
         install(FILES ${PDFJS_WEB_IMAGE_FILES} DESTINATION "${destination}/ladybird/pdfjs/web/images" COMPONENT ${component})
+        install(FILES ${PDFJS_WEB_WASM_FILES} DESTINATION "${destination}/ladybird/pdfjs/web/wasm" COMPONENT ${component})
         install(FILES ${PDFJS_WEB_LOCALE_JSON} DESTINATION "${destination}/ladybird/pdfjs/web/locale" COMPONENT ${component})
         install(FILES ${PDFJS_WEB_LOCALE_EN_US} DESTINATION "${destination}/ladybird/pdfjs/web/locale/en-US" COMPONENT ${component})
     endif()

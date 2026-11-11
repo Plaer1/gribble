@@ -42,7 +42,7 @@ static Optional<CSSPixelRect> scrollport_rect_in_viewport(Layout::Node const& la
 
     // The viewport's scrollport is already in viewport coordinates.
     if (!Painting::is_viewport_paintable(layout_node))
-        scrollport = Painting::transform_rect_to_viewport(layout_node, scrollport);
+        scrollport = Painting::rect_to_viewport(layout_node, scrollport, Layout::RustFFI::ViewportSpace::VisualViewport);
 
     // A scrollport smaller than a pixel has no point the mouse can be constrained to.
     if (scrollport.width() < 1 || scrollport.height() < 1)
@@ -87,6 +87,14 @@ void AutoScrollHandler::visit_edges(JS::Cell::Visitor& visitor) const
 {
     visitor.visit(m_navigable);
     visitor.visit(m_container_element);
+}
+
+Optional<CSSPixelRect> AutoScrollHandler::scrollport_in_viewport(Layout::BegunRead const& read) const
+{
+    auto* layout_node = auto_scroll_layout_node(read, m_container_element);
+    if (!layout_node)
+        return {};
+    return scrollport_rect_in_viewport(*layout_node);
 }
 
 CSSPixelPoint AutoScrollHandler::process(CSSPixelPoint mouse_position)

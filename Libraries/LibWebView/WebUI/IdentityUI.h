@@ -40,6 +40,9 @@ private:
     void import_configuration(JsonValue const&);
     void preview_google_import(JsonValue const&);
     void apply_google_import(JsonValue const&);
+    void preview_google_selector_import(JsonValue const&);
+    void apply_google_selector_import(JsonValue const&);
+    void export_google_supported_configuration(JsonValue const&);
     void preview_ray_import(JsonValue const&);
     void apply_ray_import(JsonValue const&);
     void export_configuration(JsonValue const&);

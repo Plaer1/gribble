@@ -104,9 +104,9 @@ impl GridFormattingContext<'_> {
         match value.style_value() {
             // normal: Resolves to a used value of 1em in grid lanes layout and a used value of 0 in all other layout
             //         modes.
-            None => Some(self.style(self.run.box_).font_size()),
+            None => Some(self.container_style.font_size()),
             Some(StyleValueData::Keyword { keyword }) if *keyword == keyword::NORMAL => {
-                Some(self.style(self.run.box_).font_size())
+                Some(self.container_style.font_size())
             }
             // infinite: Specifies an infinite tie threshold.
             Some(StyleValueData::Keyword { keyword }) if *keyword == keyword::INFINITE => None,
@@ -133,7 +133,7 @@ impl GridFormattingContext<'_> {
     // properties’ syntax. Auto-placement, however, uses the Grid Lanes Layout and Placement Algorithm, placing each
     // item with an automatic grid position into the “shortest” track available.
     pub(super) fn place_grid_lanes_items(&mut self, lanes: GridLanes) {
-        let (nodes, inputs) = self.collect_grid_items();
+        let inputs = self.collect_grid_items();
         let grid_axis = lanes.grid_axis;
         let resolved = |input: &PlacementInput| grid_axis.select(input.column, input.row);
         let subgridded = self.container_is_subgridded(grid_axis);
@@ -173,7 +173,7 @@ impl GridFormattingContext<'_> {
             if subgridded {
                 Self::clamp_area_to_subgrid(&mut start, &mut span, track_count);
             }
-            let mut item = self.new_grid_item(nodes[input.id]);
+            let mut item = self.new_grid_item(input.id);
             item.set_position(grid_axis, start, span);
             item.set_position(lanes.stacking_axis(), 0, 1);
             item.is_auto_placed_in_grid_lanes = placement.start.is_none();
@@ -279,7 +279,7 @@ impl GridFormattingContext<'_> {
                 }
                 continue;
             }
-            let is_scroll_container = self.facts(item.box_).is_scroll_container();
+            let is_scroll_container = self.item_facts(item).is_scroll_container();
             let group_index = match groups
                 .iter()
                 .position(|group| group.span == span && group.is_scroll_container == is_scroll_container)
@@ -355,7 +355,7 @@ impl GridFormattingContext<'_> {
             .iter()
             .map(|track| track.is_collapsed)
             .collect::<Vec<_>>();
-        let dense = self.style(self.run.box_).grid_auto_flow_dense();
+        let dense = self.container_style.grid_auto_flow_dense();
         let mut skipped_spaces = vec![Vec::<SkippedSpace>::new(); track_count];
 
         // For each of the tracks in the grid axis, keep a running position initialized to zero. Maintain also a
@@ -557,11 +557,11 @@ impl GridFormattingContext<'_> {
 
     /// The alignment of an item in the stacking axis, where Start and End are the left/top and right/bottom sides of
     /// its alignment container.
-    pub(super) fn grid_lanes_stacking_axis_item_alignment(&self, item: GridItem, axis: Axis) -> Alignment {
-        let start = if self.axis_is_reversed(axis) {
-            Alignment::End
-        } else {
-            Alignment::Start
+    pub(super) fn grid_lanes_stacking_axis_item_alignment(&self, item: GridItem, axis: Axis) -> SelfAlignment {
+        let alignment = self.item_physical_alignment(item, axis);
+        let start = SelfAlignment {
+            position: SelfPosition::Edge(alignment.container_start),
+            ..alignment
         };
         if !item
             .grid_lanes_stacking_area
@@ -569,13 +569,13 @@ impl GridFormattingContext<'_> {
         {
             return start;
         }
-        match self.item_physical_alignment_for_node(item.box_, axis) {
+        match alignment.position {
             // https://drafts.csswg.org/css-grid-3/#grid-lanes-baseline-alignment
             // Baseline alignment is not supported in the stacking axis. The baseline alignment values of the
             // self-alignment properties on grid items are treated as their fallback alignment in this axis.
             // NB: Normal alignment does not stretch an item in the stacking axis.
-            Alignment::Normal | Alignment::Baseline => start,
-            alignment => alignment,
+            SelfPosition::Normal | SelfPosition::Baseline => start,
+            _ => alignment,
         }
     }
 
@@ -609,21 +609,15 @@ impl GridFormattingContext<'_> {
                 }
             }
         }
-        let container_writing_mode = self.style(self.run.box_).writing_mode();
+        let container_writing_mode = self.container_style.writing_mode();
         let baselines = items_by_track.into_iter().flatten().filter_map(|(_, item)| {
             // NB: An item in another writing mode has no baseline in the grid's inline axis.
-            let source = if self.style(item.box_).writing_mode() != container_writing_mode {
+            let source = if self.item_style(item).writing_mode() != container_writing_mode {
                 formatting_context::ChildBaselineSource::Synthesized
             } else {
                 formatting_context::ChildBaselineSource::OwnOrSynthesized
             };
-            formatting_context::baseline_of_child(
-                self.run.records,
-                &self.run.callbacks,
-                item.box_,
-                baseline_set,
-                source,
-            )
+            self.baseline_of_placed_item(item, baseline_set, source)
         });
         match baseline_set {
             formatting_context::BaselineSet::First => baselines.min(),
@@ -652,11 +646,7 @@ impl GridFormattingContext<'_> {
         // https://drafts.csswg.org/css-grid-3/#stacking-content-alignment
         // In the stacking axis, content-distribution is applied to the content as a whole, similarly to how it behaves
         // in block containers. More specifically, the alignment subject is the stacking range.
-        let start = content_start_offset(
-            self.content_alignment(axis),
-            self.grid_container_alignment_size(axis),
-            self.track_sum(axis),
-        );
+        let start = self.content_start_offset(axis, self.grid_container_alignment_size(axis));
         (start + area.offset, area.size)
     }
 }

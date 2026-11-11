@@ -88,6 +88,14 @@ static ErrorOr<GoogleIdentityImportPreview> make_google_import_preview(StringVie
     return GoogleConfigurationImport::preview(source, current.profiles);
 }
 
+static ErrorOr<GoogleIdentitySelectorImportPreview> make_google_selector_import_preview(StringView json, IdentityPolicyConfiguration const& current)
+{
+    if (json.bytes().size() > GoogleIdentityConfiguration::maximum_document_bytes)
+        return Error::from_string_literal("Google configuration exceeds its 8 MiB limit");
+    auto source = TRY(GoogleIdentityConfiguration::parse(json));
+    return GoogleConfigurationImport::preview_with_selectors(source, current);
+}
+
 static JsonObject google_import_preview_to_json(GoogleIdentityImportPreview const& preview)
 {
     JsonArray profiles;
@@ -129,6 +137,39 @@ static JsonObject google_import_preview_to_json(GoogleIdentityImportPreview cons
     JsonObject result;
     result.set("profiles"sv, move(profiles));
     result.set("diagnostics"sv, move(diagnostics));
+    return result;
+}
+
+static JsonObject google_selector_import_preview_to_json(GoogleIdentitySelectorImportPreview const& preview)
+{
+    auto result = google_import_preview_to_json({ preview.profiles, preview.diagnostics, {} });
+    JsonArray rules;
+    for (auto const& rule : preview.site_rules) {
+        JsonObject item;
+        item.set("id"sv, rule.id);
+        item.set("order"sv, rule.order);
+        item.set("ordering"sv, "importedSourceOrder"sv);
+        item.set("hostPattern"sv, rule.host_pattern);
+        item.set("pathGlob"sv, rule.path_glob);
+        item.set("profileId"sv, rule.profile_id.value_or(""_string));
+        switch (rule.match_kind) {
+        case IdentitySiteRuleMatchKind::HostAndPath:
+            item.set("matchKind"sv, "hostPath"sv);
+            break;
+        case IdentitySiteRuleMatchKind::ExactURL:
+            item.set("matchKind"sv, "exactUrl"sv);
+            item.set("selector"sv, rule.selector.value_or(""_string));
+            break;
+        case IdentitySiteRuleMatchKind::RegularExpression:
+            item.set("matchKind"sv, "regex"sv);
+            item.set("selector"sv, rule.selector.value_or(""_string));
+            break;
+        }
+        rules.must_append(move(item));
+    }
+    result.set("siteRules"sv, move(rules));
+    if (preview.google_site_rules_override_context.has_value())
+        result.set("googleSiteRulesOverrideContext"sv, *preview.google_site_rules_override_context);
     return result;
 }
 
@@ -180,6 +221,15 @@ void IdentityUI::register_interfaces()
     });
     register_interface("applyGoogleIdentityImport"sv, [this](auto const& data) {
         apply_google_import(data);
+    });
+    register_interface("previewGoogleSelectorImport"sv, [this](auto const& data) {
+        preview_google_selector_import(data);
+    });
+    register_interface("applyGoogleSelectorImport"sv, [this](auto const& data) {
+        apply_google_selector_import(data);
+    });
+    register_interface("exportGoogleSupportedConfiguration"sv, [this](auto const& data) {
+        export_google_supported_configuration(data);
     });
     register_interface("previewRayIdentityImport"sv, [this](auto const& data) {
         preview_ray_import(data);
@@ -544,6 +594,115 @@ void IdentityUI::apply_google_import(JsonValue const& data)
         return;
     }
     send_state(tab_id_from(data), request_id);
+}
+
+void IdentityUI::preview_google_selector_import(JsonValue const& data)
+{
+    auto request_id = request_id_from(data);
+    auto* session = browsing_session();
+    if (!session) {
+        send_error("Google selector preview"sv, "The browsing session is no longer available"sv, request_id);
+        return;
+    }
+    if (!data.is_object() || !data.as_object().get_string("json"sv).has_value()) {
+        send_error("Google selector preview"sv, "No Google configuration JSON was given"sv, request_id);
+        return;
+    }
+
+    auto const& service = session->identity_service();
+    auto preview = make_google_selector_import_preview(*data.as_object().get_string("json"sv), service.configuration());
+    if (preview.is_error()) {
+        send_error("Google selector preview"sv, preview.error().string_literal(), request_id);
+        return;
+    }
+    auto result = google_selector_import_preview_to_json(preview.value());
+    result.set("revision"sv, service.revision());
+    if (request_id.has_value())
+        result.set("requestId"sv, *request_id);
+    async_send_message("identityGoogleSelectorImportPreview"sv, result);
+}
+
+void IdentityUI::apply_google_selector_import(JsonValue const& data)
+{
+    auto request_id = request_id_from(data);
+    auto* session = browsing_session();
+    if (!session) {
+        send_error("Google selector import"sv, "The browsing session is no longer available"sv, request_id);
+        return;
+    }
+    if (!data.is_object() || !data.as_object().get_string("json"sv).has_value()) {
+        send_error("Google selector import"sv, "No Google configuration JSON was given"sv, request_id);
+        return;
+    }
+    auto expected_revision = data.as_object().get_integer<u64>("expectedRevision"sv);
+    if (!expected_revision.has_value()) {
+        send_error("Google selector import"sv, "The identity policy revision is missing; preview again before applying"sv, request_id);
+        return;
+    }
+
+    auto& service = session->identity_service();
+    if (*expected_revision != service.revision()) {
+        send_error("Google selector import"sv, "The identity policy changed after preview; preview the Google selector proposal again"sv, request_id, service.revision());
+        return;
+    }
+    auto preview = make_google_selector_import_preview(*data.as_object().get_string("json"sv), service.configuration());
+    if (preview.is_error()) {
+        send_error("Google selector import"sv, preview.error().string_literal(), request_id);
+        return;
+    }
+    auto converted = preview.release_value();
+    if (converted.profiles.is_empty() && converted.site_rules.is_empty() && !converted.google_site_rules_override_context.has_value()) {
+        send_error("Google selector import"sv, "No supported persona, permanent selector, or precedence setting was found; the policy was not changed"sv, request_id);
+        return;
+    }
+
+    auto candidate = service.configuration();
+    for (auto& profile : converted.profiles)
+        candidate.profiles.append(move(profile));
+    for (auto& rule : converted.site_rules)
+        candidate.site_rules.append(move(rule));
+    if (converted.google_site_rules_override_context.has_value())
+        candidate.google_site_rules_override_context = *converted.google_site_rules_override_context;
+
+    if (auto applied = service.replace_configuration(move(candidate), *expected_revision); applied.is_error()) {
+        auto is_stale = *expected_revision != service.revision();
+        send_error("Google selector import"sv, applied.error().string_literal(), request_id, is_stale ? Optional<u64> { service.revision() } : Optional<u64> {});
+        return;
+    }
+    send_state(tab_id_from(data), request_id);
+}
+
+void IdentityUI::export_google_supported_configuration(JsonValue const& data)
+{
+    auto request_id = request_id_from(data);
+    auto* session = browsing_session();
+    if (!session) {
+        send_error("Google export"sv, "The browsing session is no longer available"sv, request_id);
+        return;
+    }
+
+    auto exported = GoogleConfigurationImport::export_supported_configuration(session->identity_service().configuration());
+    if (exported.is_error()) {
+        send_error("Google export"sv, exported.error().string_literal(), request_id);
+        return;
+    }
+
+    auto result = JsonObject {};
+    result.set("json"sv, exported->json);
+    result.set("profileCount"sv, exported->profile_count);
+    result.set("selectorCount"sv, exported->selector_count);
+    JsonArray diagnostics;
+    for (auto const& diagnostic : exported->diagnostics) {
+        JsonObject item;
+        item.set("kind"sv, import_diagnostic_kind_name(diagnostic.kind));
+        item.set("path"sv, diagnostic.path);
+        item.set("message"sv, diagnostic.message);
+        diagnostics.must_append(move(item));
+    }
+    result.set("diagnostics"sv, move(diagnostics));
+    if (request_id.has_value())
+        result.set("requestId"sv, *request_id);
+    async_send_message("identityGoogleSupportedExport"sv, result);
 }
 
 static JsonObject ray_import_preview_to_json(RayIdentityImportPreview const& preview)

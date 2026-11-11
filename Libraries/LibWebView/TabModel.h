@@ -21,7 +21,6 @@
 
 namespace WebView {
 
-class TabHostRegistry;
 
 struct StackId {
     i64 value { 0 };
@@ -130,7 +129,6 @@ public:
     ErrorOr<void> select_tab(SessionTabId);
     ErrorOr<void> activate_tab(SessionTabId);
     ErrorOr<void> update_lifecycle(SessionTabId, TabLifecycle, u64 expected_generation, u64 new_generation);
-    ErrorOr<void> rollback_hibernated_load(Badge<TabHostRegistry>, SessionTabId, u64 loading_generation, u64 hibernated_generation);
 
     TabModelRecord const* tab(SessionTabId) const;
     TabModelStack const* stack(StackId) const;

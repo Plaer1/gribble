@@ -44,6 +44,9 @@ static IdentityPolicyConfiguration sample_policy_configuration()
         .path_glob = "/account/*"_string,
         .action = IdentityPolicyAction::Exclude,
         .profile_id = {},
+        .match_kind = IdentitySiteRuleMatchKind::HostAndPath,
+        .selector = {},
+        .ordering = IdentitySiteRuleOrdering::NativeSpecificity,
     });
     configuration.site_rules.append({
         .id = "site-rule-two"_string,
@@ -55,10 +58,12 @@ static IdentityPolicyConfiguration sample_policy_configuration()
         .path_glob = "*"_string,
         .action = IdentityPolicyAction::Profile,
         .profile_id = configuration.profiles[2].id,
+        .match_kind = IdentitySiteRuleMatchKind::HostAndPath,
+        .selector = {},
+        .ordering = IdentitySiteRuleOrdering::NativeSpecificity,
     });
     return configuration;
 }
-
 TEST_CASE(identity_policy_configuration_codec_round_trips_all_policy_fields)
 {
     auto configuration = sample_policy_configuration();
@@ -88,6 +93,41 @@ TEST_CASE(identity_policy_configuration_codec_round_trips_all_policy_fields)
     EXPECT_EQ(decoded.site_rules[0].port, 8443);
     EXPECT(!decoded.site_rules[1].enabled);
     EXPECT_EQ(decoded.site_rules[1].profile_id, configuration.site_rules[1].profile_id);
+    (void)MUST(IdentityPolicy::create(decoded));
+}
+
+TEST_CASE(identity_policy_configuration_codec_round_trips_exact_and_regex_selectors)
+{
+    auto configuration = sample_policy_configuration();
+    auto exact = configuration.site_rules[1];
+    exact.id = "exact-selector"_string;
+    exact.order = 3;
+    exact.host_pattern = "*"_string;
+    exact.path_glob = "*"_string;
+    exact.match_kind = IdentitySiteRuleMatchKind::ExactURL;
+    exact.selector = "https://example.test/Case?Q=1"_string;
+    exact.ordering = IdentitySiteRuleOrdering::ImportedSourceOrder;
+    configuration.site_rules.append(move(exact));
+    auto regex = configuration.site_rules[1];
+    regex.id = "regex-selector"_string;
+    regex.order = 4;
+    regex.host_pattern = "*"_string;
+    regex.path_glob = "*"_string;
+    regex.match_kind = IdentitySiteRuleMatchKind::RegularExpression;
+    regex.selector = R"(^https://example\.test/.*$)"_string;
+    configuration.site_rules.append(move(regex));
+
+    auto encoded = MUST(IdentityPolicyConfigurationCodec::encode(configuration));
+    EXPECT(encoded.bytes_as_string_view().contains("\"version\":2"sv));
+    auto decoded = MUST(IdentityPolicyConfigurationCodec::decode(encoded.bytes_as_string_view()));
+    EXPECT_EQ(decoded.site_rules.size(), 4u);
+    if (decoded.site_rules.size() == 4) {
+        EXPECT_EQ(decoded.site_rules[2].match_kind, IdentitySiteRuleMatchKind::ExactURL);
+        EXPECT_EQ(decoded.site_rules[2].selector.value(), "https://example.test/Case?Q=1"_string);
+        EXPECT_EQ(decoded.site_rules[2].ordering, IdentitySiteRuleOrdering::ImportedSourceOrder);
+        EXPECT_EQ(decoded.site_rules[3].match_kind, IdentitySiteRuleMatchKind::RegularExpression);
+        EXPECT_EQ(decoded.site_rules[3].selector.value(), R"(^https://example\.test/.*$)"_string);
+    }
     (void)MUST(IdentityPolicy::create(decoded));
 }
 
@@ -131,8 +171,19 @@ TEST_CASE(identity_policy_configuration_codec_keeps_legacy_structured_defaults)
 {
     auto legacy = MUST(IdentityPolicyConfigurationCodec::decode(R"json({"version":1,"revision":1,"profiles":[],"googleSiteRulesOverrideContext":false,"windowOverrides":[],"tabOverrides":[],"siteRules":[]})json"sv));
     EXPECT_EQ(legacy.selector_mode, IdentitySelectorMode::Structured);
+    EXPECT(legacy.site_rules.is_empty());
     EXPECT(legacy.protected_url_keywords == default_protected_url_keywords());
 
     auto explicit_empty = MUST(IdentityPolicyConfigurationCodec::decode(R"json({"version":1,"revision":1,"profiles":[],"googleSiteRulesOverrideContext":false,"windowOverrides":[],"tabOverrides":[],"siteRules":[],"protectedUrlKeywords":[]})json"sv));
     EXPECT(explicit_empty.protected_url_keywords.is_empty());
+}
+
+TEST_CASE(identity_policy_configuration_codec_reads_version_one_site_rules_as_host_path)
+{
+    auto legacy = MUST(IdentityPolicyConfigurationCodec::decode(R"json({"version":1,"revision":1,"profiles":[],"googleSiteRulesOverrideContext":false,"windowOverrides":[],"tabOverrides":[],"siteRules":[{"id":"legacy","order":0,"enabled":true,"hostPattern":"*.example.test","pathGlob":"/account/*","action":"native"}]})json"sv));
+    EXPECT_EQ(legacy.site_rules.size(), 1u);
+    if (!legacy.site_rules.is_empty()) {
+        EXPECT_EQ(legacy.site_rules[0].match_kind, IdentitySiteRuleMatchKind::HostAndPath);
+        EXPECT(!legacy.site_rules[0].selector.has_value());
+    }
 }

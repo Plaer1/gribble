@@ -10,10 +10,12 @@ let localDraftGeneration = 0;
 let tabs = [];
 let selectedTabId = Number(new URLSearchParams(location.search).get("tab")) || null;
 let editingRuleId = null;
+let editingRuleOriginal = null;
 let editingPoolId = null;
 let editingProfileMode = "replace";
 let editingProfileHintsMode = null;
 let googleImportPreview = null;
+let googleSelectorImportPreview = null;
 let rayImportPreview = null;
 let remotePolicyPreview = null;
 let remotePolicyRequest = null;
@@ -276,7 +278,7 @@ function render(state) {
 
     const rules = $("rules");
     rules.replaceChildren();
-    addRow(rules, ["On", "Host", "Path", "Scheme", "Identity", ""], true);
+    addRow(rules, ["On", "Match / selector", "Host", "Path", "Scheme", "Identity", "Priority", ""], true);
     for (const rule of [...configuration.siteRules].sort((a, b) => a.order - b.order)) {
         const enabled = document.createElement("input");
         enabled.type = "checkbox";
@@ -294,9 +296,13 @@ function render(state) {
                 save("Rule deleted");
             }),
         );
-        addRow(rules, [enabled, rule.hostPattern, rule.pathGlob, rule.scheme ?? "any", identity, actions]);
+        const matchKind = rule.matchKind ?? "hostPath";
+        const selector = matchKind === "hostPath" ? `${rule.hostPattern}${rule.pathGlob && rule.pathGlob !== "*" ? rule.pathGlob : ""}` : rule.selector;
+        const matchLabel = matchKind === "hostPath" ? "Host + path" : matchKind === "exactUrl" ? "Exact URL" : "Regex URL";
+        const priority = rule.ordering === "importedSourceOrder" ? `Imported source #${rule.order}` : "Native specificity";
+        addRow(rules, [enabled, `${matchLabel}: ${selector}`, rule.hostPattern, rule.pathGlob, rule.scheme ?? "any", identity, priority, actions]);
     }
-    if (!configuration.siteRules.length) addRow(rules, ["", "No site rules yet.", "", "", "", ""]);
+    if (!configuration.siteRules.length) addRow(rules, ["", "No site rules yet.", "", "", "", "", "", ""]);
 
     renderProfiles();
 }
@@ -636,41 +642,69 @@ function updateNavigatorScalarVisibility(inputId) {
 
 function editRule(rule) {
     editingRuleId = rule.id;
-    $("rule-form-title").textContent = `Edit rule for ${rule.hostPattern}`;
+    editingRuleOriginal = { ...rule };
+    const matchKind = rule.matchKind ?? "hostPath";
+    $("rule-form-title").textContent = matchKind === "hostPath" ? `Edit rule for ${rule.hostPattern}` : `Edit ${matchKind === "exactUrl" ? "exact URL" : "URL regex"} selector`;
+    $("rule-match-kind").value = matchKind;
+    $("rule-selector").value = matchKind === "hostPath" ? "" : rule.selector;
     $("rule-host").value = rule.hostPattern;
     $("rule-path").value = rule.pathGlob;
     $("rule-scheme").value = rule.scheme ?? "";
-    $("rule-action").value = rule.action === "profile" ? `profile:${rule.profileId}` : rule.action;
+    profileOptions($("rule-action"), { includeExclude: true, value: rule.action === "profile" ? `profile:${rule.profileId}` : rule.action });
+    updateRuleMatchVisibility();
 }
 
 function clearRuleForm() {
     editingRuleId = null;
+    editingRuleOriginal = null;
     $("rule-form-title").textContent = "Add a site rule";
+    $("rule-match-kind").value = "hostPath";
+    $("rule-selector").value = "";
     $("rule-host").value = "";
     $("rule-path").value = "*";
     $("rule-scheme").value = "";
+    updateRuleMatchVisibility();
+}
+
+function updateRuleMatchVisibility() {
+    const isHostPath = $("rule-match-kind").value === "hostPath";
+    $("rule-host-row").classList.toggle("hidden", !isHostPath);
+    $("rule-path-row").classList.toggle("hidden", !isHostPath);
+    $("rule-scheme-row").classList.toggle("hidden", !isHostPath);
+    $("rule-selector-row").classList.toggle("hidden", isHostPath);
+    $("rule-host").disabled = !isHostPath;
+    $("rule-path").disabled = !isHostPath;
+    $("rule-scheme").disabled = !isHostPath;
 }
 
 function saveRuleFromForm() {
-    const hostPattern = $("rule-host").value.trim().toLowerCase();
-    if (!hostPattern) {
-        setStatus("A site rule needs a host.", true);
-        return;
-    }
+    const matchKind = $("rule-match-kind").value;
+    const previous = editingRuleOriginal;
+    const hostPattern = matchKind === "hostPath" ? $("rule-host").value.trim().toLowerCase() : "*";
+    const rawSelector = $("rule-selector").value;
+    const selector = matchKind === "hostPath" ? null : matchKind === "exactUrl" ? rawSelector.trim() : rawSelector;
+    if (matchKind === "hostPath" && !hostPattern) return setStatus("A site rule needs a host.", true);
+    if (matchKind !== "hostPath" && !selector.trim()) return setStatus("A typed URL selector cannot be empty.", true);
     const value = $("rule-action").value;
     const rule = {
         id: editingRuleId ?? `rule-${Date.now().toString(36)}`,
-        order: editingRuleId ? configuration.siteRules.find(rule => rule.id === editingRuleId).order : Math.max(0, ...configuration.siteRules.map(rule => rule.order + 1)),
-        enabled: true,
+        order: previous?.order ?? Math.max(0, ...configuration.siteRules.map(rule => rule.order + 1)),
+        enabled: previous?.enabled ?? true,
         hostPattern,
-        pathGlob: $("rule-path").value.trim() || "*",
+        pathGlob: matchKind === "hostPath" ? $("rule-path").value.trim() || "*" : "*",
         action: value.startsWith("profile:") ? "profile" : value,
     };
-    if ($("rule-scheme").value) rule.scheme = $("rule-scheme").value;
+    if (matchKind === "hostPath" && $("rule-scheme").value) rule.scheme = $("rule-scheme").value;
+    if (matchKind !== "hostPath") {
+        rule.matchKind = matchKind;
+        rule.selector = selector;
+    }
+    if (previous?.ordering) rule.ordering = previous.ordering;
+    if (matchKind === "hostPath" && previous?.port !== undefined) rule.port = previous.port;
     if (rule.action === "profile") rule.profileId = value.slice("profile:".length);
     configuration.siteRules = configuration.siteRules.filter(other => other.id !== rule.id);
     configuration.siteRules.push(rule);
-    save(`Saved rule for ${hostPattern}`);
+    save(matchKind === "hostPath" ? `Saved rule for ${hostPattern}` : `Saved ${matchKind === "exactUrl" ? "exact URL" : "URL regex"} selector`);
     clearRuleForm();
 }
 
@@ -686,6 +720,7 @@ function save(message) {
 let pendingStatus = null;
 
 function load() {
+    clearGoogleSelectorImportPreview();
     clearRayImportPreview();
     $("identity-controls").disabled = true;
     setStatus("Loading identity policy…");
@@ -696,6 +731,12 @@ function clearGoogleImportPreview() {
     googleImportPreview = null;
     $("google-import-apply").disabled = true;
     $("google-import-preview-result").replaceChildren();
+}
+
+function clearGoogleSelectorImportPreview() {
+    googleSelectorImportPreview = null;
+    $("google-selector-import-apply").disabled = true;
+    $("google-selector-import-preview-result").replaceChildren();
 }
 
 function clearRayImportPreview() {
@@ -775,6 +816,50 @@ function renderGoogleImportPreview(data, source, draftGeneration) {
     $("google-import-apply").disabled = !data.profiles.length || data.revision !== policyRevision;
 }
 
+function renderGoogleSelectorImportPreview(data, source, draftGeneration) {
+    const container = $("google-selector-import-preview-result");
+    container.replaceChildren();
+    const profiles = data.profiles ?? [];
+    const rules = data.siteRules ?? [];
+    const hasPrecedence = typeof data.googleSiteRulesOverrideContext === "boolean";
+    const heading = document.createElement("p");
+    heading.textContent = `${profiles.length} eligible persona(s), ${rules.length} site selector(s)${hasPrecedence ? `, and ${data.googleSiteRulesOverrideContext ? "site-over-context precedence enabled" : "site-over-context precedence disabled"}` : ""} can be appended to the current policy.`;
+    container.append(heading);
+    if (profiles.length) {
+        const list = document.createElement("ul");
+        for (const profile of profiles) {
+            const item = document.createElement("li");
+            item.textContent = `${profile.mode === "append" && profile.appendWithSpace ? "Space-separated suffix" : "Replacement"} — ${profile.label}: ${profile.userAgent || "(empty User-Agent)"}`;
+            list.append(item);
+        }
+        container.append(list);
+    }
+    if (rules.length) {
+        const list = document.createElement("ul");
+        for (const rule of rules) {
+            const item = document.createElement("li");
+            const selector = rule.matchKind === "hostPath" ? rule.hostPattern : rule.selector;
+            item.textContent = `Imported priority ${rule.order}: ${rule.matchKind}: ${selector} → ${rule.profileId}`;
+            list.append(item);
+        }
+        container.append(list);
+    }
+    const diagnostics = document.createElement("ul");
+    for (const diagnostic of data.diagnostics ?? []) {
+        const item = document.createElement("li");
+        item.textContent = `${diagnostic.path ? `${diagnostic.path}: ` : ""}${diagnostic.message}`;
+        diagnostics.append(item);
+    }
+    if (diagnostics.childElementCount) {
+        const label = document.createElement("p");
+        label.textContent = "Unsupported or normalized source data:";
+        container.append(label, diagnostics);
+    }
+    const count = profiles.length + rules.length + (hasPrecedence ? 1 : 0);
+    googleSelectorImportPreview = { source, revision: data.revision, draftGeneration, count };
+    $("google-selector-import-apply").disabled = !count || data.revision !== policyRevision;
+}
+
 function exportGoogleCompatibleProfiles() {
     if (!configuration) {
         setStatus("Load the identity policy before exporting.", true);
@@ -842,6 +927,7 @@ function exportGoogleCompatibleProfiles() {
 
     $("transfer").value = output;
     clearGoogleImportPreview();
+    clearGoogleSelectorImportPreview();
     const result = $("google-export-result");
     result.replaceChildren();
     const summary = document.createElement("p");
@@ -864,9 +950,16 @@ function exportGoogleCompatibleProfiles() {
     setStatus(userAgents.length ? "Exported compatible Google JSON below; unsupported settings were omitted." : "No compatible profiles were exported.", !userAgents.length);
 }
 
+function exportGoogleSupportedConfiguration() {
+    const result = $("google-supported-export-result");
+    result.replaceChildren();
+    sendRequest("exportGoogleSupportedConfiguration");
+}
+
 document.addEventListener("WebUILoaded", () => {
     document.addEventListener("input", () => {
         localDraftGeneration++;
+        clearGoogleSelectorImportPreview();
         clearRayImportPreview();
         if (remotePolicyRequest || remotePolicyPreview) {
             clearRemotePolicyReview();
@@ -875,6 +968,7 @@ document.addEventListener("WebUILoaded", () => {
     }, true);
     document.addEventListener("change", () => {
         localDraftGeneration++;
+        clearGoogleSelectorImportPreview();
         clearRayImportPreview();
         if (remotePolicyRequest || remotePolicyPreview) {
             clearRemotePolicyReview();
@@ -963,6 +1057,8 @@ document.addEventListener("WebUILoaded", () => {
     });
     $("rule-save").addEventListener("click", saveRuleFromForm);
     $("rule-cancel").addEventListener("click", clearRuleForm);
+    $("rule-match-kind").addEventListener("change", updateRuleMatchVisibility);
+    updateRuleMatchVisibility();
     $("profile-save").addEventListener("click", saveProfileFromForm);
     $("profile-cancel").addEventListener("click", clearProfileForm);
     $("profile-mode").addEventListener("change", () => {
@@ -1001,6 +1097,7 @@ document.addEventListener("WebUILoaded", () => {
         sendRequest("importIdentityConfiguration", { json: $("transfer").value, expectedRevision: policyRevision, tabId: selectedTabId ?? 0 }, { changesDraft: true });
     });
     $("transfer").addEventListener("input", clearGoogleImportPreview);
+    $("transfer").addEventListener("input", clearGoogleSelectorImportPreview);
     $("transfer").addEventListener("input", clearRayImportPreview);
     $("google-import-preview").addEventListener("click", () => {
         const source = $("transfer").value;
@@ -1023,6 +1120,25 @@ document.addEventListener("WebUILoaded", () => {
         sendRequest("applyGoogleIdentityImport", { json: preview.source, expectedRevision: preview.revision, tabId: selectedTabId ?? 0 }, { changesDraft: true });
         clearGoogleImportPreview();
     });
+    $("google-selector-import-preview").addEventListener("click", () => {
+        const source = $("transfer").value;
+        clearGoogleSelectorImportPreview();
+        const requestId = sendRequest("previewGoogleSelectorImport", { json: source, tabId: selectedTabId ?? 0 });
+        if (requestId !== null)
+            pendingRequest.source = source;
+    });
+    $("google-selector-import-apply").addEventListener("click", () => {
+        const preview = googleSelectorImportPreview;
+        if (!preview || preview.source !== $("transfer").value || preview.draftGeneration !== localDraftGeneration || preview.revision !== policyRevision || preview.count === 0) {
+            clearGoogleSelectorImportPreview();
+            setStatus("Preview the current Google selector JSON again before applying it.", true);
+            return;
+        }
+        if (!window.confirm(`Apply the reviewed Google selector proposal (${preview.count} profile, selector, or precedence change(s)) while preserving the rest of the current policy?`)) return;
+        pendingStatus = "Applied the reviewed Google permanent selectors and eligible personas";
+        sendRequest("applyGoogleSelectorImport", { json: preview.source, expectedRevision: preview.revision, tabId: selectedTabId ?? 0 }, { changesDraft: true });
+        clearGoogleSelectorImportPreview();
+    });
     $("ray-import-preview").addEventListener("click", () => {
         const source = $("transfer").value;
         clearRayImportPreview();
@@ -1041,6 +1157,7 @@ document.addEventListener("WebUILoaded", () => {
         clearRayImportPreview();
     });
     $("google-export").addEventListener("click", exportGoogleCompatibleProfiles);
+    $("google-supported-export").addEventListener("click", exportGoogleSupportedConfiguration);
     $("remote-policy-fetch").addEventListener("click", beginRemotePolicyFetch);
     $("remote-policy-cancel").addEventListener("click", cancelRemotePolicyFetch);
     $("remote-policy-apply").addEventListener("click", applyRemotePolicyReview);
@@ -1118,6 +1235,8 @@ document.addEventListener("WebUIMessage", event => {
         if (Number.isSafeInteger(data.revision)) policyRevision = Math.max(policyRevision ?? 0, data.revision);
         if (googleImportPreview && googleImportPreview.revision !== policyRevision)
             clearGoogleImportPreview();
+        if (googleSelectorImportPreview && googleSelectorImportPreview.revision !== policyRevision)
+            clearGoogleSelectorImportPreview();
         if (rayImportPreview && rayImportPreview.revision !== policyRevision)
             clearRayImportPreview();
         if (request.draftGeneration !== localDraftGeneration) {
@@ -1145,6 +1264,7 @@ document.addEventListener("WebUIMessage", event => {
             $("identity-controls").disabled = false;
         }
         clearGoogleImportPreview();
+        clearGoogleSelectorImportPreview();
         clearRayImportPreview();
         if (data.operation === "load") {
             $("identity-controls").disabled = true;
@@ -1164,6 +1284,15 @@ document.addEventListener("WebUIMessage", event => {
         if (Number.isSafeInteger(data.revision)) policyRevision = Math.max(policyRevision ?? 0, data.revision);
         renderGoogleImportPreview(data, request.source, request.draftGeneration);
         setStatus(data.profiles.length ? "Google JSON preview is ready; no policy changes have been made." : "Preview found no supported profiles; no policy changes have been made.", !data.profiles.length);
+    } else if (name === "identityGoogleSelectorImportPreview") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
+        const request = pendingRequest;
+        pendingRequest = null;
+        if (request.draftGeneration !== localDraftGeneration || request.source !== $("transfer").value) return;
+        if (Number.isSafeInteger(data.revision)) policyRevision = Math.max(policyRevision ?? 0, data.revision);
+        renderGoogleSelectorImportPreview(data, request.source, request.draftGeneration);
+        const count = (data.profiles?.length ?? 0) + (data.siteRules?.length ?? 0) + (typeof data.googleSiteRulesOverrideContext === "boolean" ? 1 : 0);
+        setStatus(count ? "Google permanent-selector preview is ready; no policy changes have been made." : "Preview found no supported personas or selectors; no policy changes have been made.", !count);
     } else if (name === "identityRayImportPreview") {
         if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
         const request = pendingRequest;
@@ -1176,6 +1305,43 @@ document.addEventListener("WebUIMessage", event => {
         if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
         pendingRequest = null;
         $("transfer").value = JSON.stringify(JSON.parse(data.json), null, 2);
+        clearGoogleImportPreview();
+        clearGoogleSelectorImportPreview();
+        clearRayImportPreview();
         setStatus("Exported the identity policy below.");
+    } else if (name === "identityGoogleSupportedExport") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
+        pendingRequest = null;
+        let parsed;
+        try {
+            parsed = JSON.parse(data.json);
+        } catch (error) {
+            setStatus(`The native Google export was not valid JSON: ${String(error)}`, true);
+            return;
+        }
+        $("transfer").value = JSON.stringify(parsed, null, 2);
+        clearGoogleImportPreview();
+        clearGoogleSelectorImportPreview();
+        clearRayImportPreview();
+        const result = $("google-supported-export-result");
+        result.replaceChildren();
+        const summary = document.createElement("p");
+        summary.textContent = `Exported ${data.profileCount} profile(s) and ${data.selectorCount} permanent selector(s); ${data.diagnostics.length} limitation(s) are listed.`;
+        result.append(summary);
+        if (data.diagnostics.length) {
+            const list = document.createElement("ul");
+            for (const diagnostic of data.diagnostics.slice(0, 128)) {
+                const item = document.createElement("li");
+                item.textContent = `${diagnostic.path ? `${diagnostic.path}: ` : ""}${diagnostic.message}`;
+                list.append(item);
+            }
+            if (data.diagnostics.length > 128) {
+                const item = document.createElement("li");
+                item.textContent = `${data.diagnostics.length - 128} additional limitation(s) not listed.`;
+                list.append(item);
+            }
+            result.append(list);
+        }
+        setStatus("Exported the supported native policy as Google JSON; review listed omissions.");
     }
 });

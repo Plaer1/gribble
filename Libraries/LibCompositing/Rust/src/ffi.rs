@@ -61,6 +61,9 @@ pub unsafe extern "C" fn display_list_compute_damage(
     canvases_with_new_content_len: usize,
     video_sinks_with_new_frames: *const crate::display_list::commands::VideoSinkResourceId,
     video_sinks_with_new_frames_len: usize,
+    image_frames_with_new_pixels: *const crate::display_list::commands::ImageFrameResourceId,
+    image_frames_with_new_pixels_len: usize,
+    forced_damage_rect: libgfx_rust::IntRect,
     out_damage_rect: *mut libgfx_rust::IntRect,
 ) -> bool {
     // SAFETY: The caller guarantees live handles and valid slices for the duration of the call.
@@ -79,6 +82,8 @@ pub unsafe extern "C" fn display_list_compute_damage(
         crate::display_list::damage::LiveContentChanges {
             canvases: ak::slice_from_raw_parts(canvases_with_new_content, canvases_with_new_content_len),
             video_sinks: ak::slice_from_raw_parts(video_sinks_with_new_frames, video_sinks_with_new_frames_len),
+            image_frames: ak::slice_from_raw_parts(image_frames_with_new_pixels, image_frames_with_new_pixels_len),
+            forced_damage_rect,
         }
     };
     let damage = crate::display_list::damage::compute_display_list_damage(
@@ -146,6 +151,7 @@ pub unsafe extern "C" fn display_list_animated_content_may_affect_viewport(
 pub unsafe extern "C" fn display_list_replay(
     tree: *const c_void,
     storage: *const c_void,
+    root_group_color: libgfx_rust::Color,
     scroll_offsets: *const libgfx_rust::FloatPoint,
     scroll_offsets_len: usize,
     callbacks: *const crate::host::FfiDisplayListReplayCallbacks,
@@ -165,6 +171,7 @@ pub unsafe extern "C" fn display_list_replay(
         storage.bytes(),
         storage.command_runs(),
         storage.effect_clip_plan(tree),
+        root_group_color,
         scroll_offsets,
         &mut painter,
     );
@@ -194,7 +201,9 @@ pub unsafe extern "C" fn display_list_replay_records(
     };
     // SAFETY: The caller guarantees `callbacks` is live for the call.
     let mut painter = unsafe { *callbacks };
-    crate::display_list::replay::replay_records(records, scroll_offsets, &mut painter);
+    // NB: Nested records share the context of the command they are nested in, and none of their inline clips has a
+    //     space of its own.
+    crate::display_list::replay::replay_records(records, scroll_offsets, &|_| None, &mut painter);
 }
 
 /// # Safety
@@ -303,23 +312,56 @@ pub unsafe extern "C" fn display_list_references_only_live_visual_context_nodes(
 
 /// # Safety
 ///
-/// `tree` must be a live retained tree handle; `scroll_offsets` must address `scroll_offsets_len`
-/// points and `out_local_point` must be writable.
+/// `world` must be a live handle from `world_transforms_create`.
+pub unsafe fn world_transforms_from_handle<'a>(world: *const c_void) -> &'a crate::visual_context::WorldTransforms {
+    // SAFETY: The caller guarantees `world` is a live handle.
+    unsafe { &*world.cast::<crate::visual_context::WorldTransforms>() }
+}
+
+/// The world transforms of `tree` under the scroll offsets, in the layout viewport's space, until
+/// `world_transforms_destroy` frees them.
+///
+/// # Safety
+///
+/// `tree` must be a live retained tree handle; `scroll_offsets` must address `scroll_offsets_len` points.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn visual_context_tree_transform_point_for_hit_test(
+pub unsafe extern "C" fn world_transforms_create(
     tree: *const c_void,
-    context: crate::display_list::commands::ContextRef,
-    screen_point: libgfx_rust::FloatPoint,
     scroll_offsets: *const libgfx_rust::FloatPoint,
     scroll_offsets_len: usize,
-    respect_clip: bool,
-    out_local_point: *mut libgfx_rust::FloatPoint,
-) -> bool {
+) -> *mut c_void {
     let tree = unsafe { tree_from_handle(tree) };
     // SAFETY: The caller guarantees the offsets address `scroll_offsets_len` points.
     let scroll_offsets = unsafe { ak::slice_from_raw_parts(scroll_offsets, scroll_offsets_len) };
+    let world = crate::visual_context::WorldTransforms::new(tree, scroll_offsets, None);
+    Box::into_raw(Box::new(world)).cast()
+}
+
+/// # Safety
+///
+/// `world` must be a handle from `world_transforms_create` that nothing uses afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn world_transforms_destroy(world: *mut c_void) {
+    // SAFETY: The caller hands over the handle `world_transforms_create` made.
+    drop(unsafe { Box::from_raw(world.cast::<crate::visual_context::WorldTransforms>()) });
+}
+
+/// # Safety
+///
+/// `tree` must be a live retained tree handle, `world` a live handle made from it, and `out_local_point` must be
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn visual_context_tree_transform_point_for_hit_test(
+    tree: *const c_void,
+    world: *const c_void,
+    context: crate::display_list::commands::ContextRef,
+    screen_point: libgfx_rust::FloatPoint,
+    respect_clip: bool,
+    out_local_point: *mut libgfx_rust::FloatPoint,
+) -> bool {
+    let (tree, world) = unsafe { (tree_from_handle(tree), world_transforms_from_handle(world)) };
     let clip_behavior = crate::visual_context::ClipBehavior::from_respect_clip(respect_clip);
-    match tree.transform_point_for_hit_test(context, screen_point, scroll_offsets, clip_behavior) {
+    match tree.transform_point_for_hit_test(world, context, screen_point, clip_behavior) {
         Some(local_point) => {
             // SAFETY: The caller guarantees `out_local_point` is writable.
             unsafe { *out_local_point = local_point };
@@ -327,19 +369,6 @@ pub unsafe extern "C" fn visual_context_tree_transform_point_for_hit_test(
         }
         None => false,
     }
-}
-
-/// # Safety
-///
-/// `tree` must be a live retained tree handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn visual_context_tree_inverse_transform_point(
-    tree: *const c_void,
-    spatial: SpatialNodeIndex,
-    screen_point: libgfx_rust::FloatPoint,
-    out: &mut libgfx_rust::FloatPoint,
-) {
-    *out = unsafe { tree_from_handle(tree) }.inverse_transform_point(spatial, screen_point);
 }
 
 fn include_visual_viewport_transform_from(include: bool) -> crate::visual_context::IncludeVisualViewportTransform {
@@ -352,62 +381,44 @@ fn include_visual_viewport_transform_from(include: bool) -> crate::visual_contex
 
 /// # Safety
 ///
-/// `tree` must be a live retained tree handle; `scroll_offsets` must address `scroll_offsets_len` points.
+/// `world` must be a live handle from `world_transforms_create`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn visual_context_tree_transform_rect_to_viewport(
-    tree: *const c_void,
+pub unsafe extern "C" fn world_transforms_transform_rect_to_viewport(
+    world: *const c_void,
     spatial: SpatialNodeIndex,
     rect: libgfx_rust::FloatRect,
-    scroll_offsets: *const libgfx_rust::FloatPoint,
-    scroll_offsets_len: usize,
     include_visual_viewport_transform: bool,
     out: &mut libgfx_rust::FloatRect,
 ) {
-    let tree = unsafe { tree_from_handle(tree) };
-    // SAFETY: The caller guarantees the offsets address `scroll_offsets_len` points.
-    let scroll_offsets = unsafe { ak::slice_from_raw_parts(scroll_offsets, scroll_offsets_len) };
-    *out = tree.transform_rect_to_viewport(
+    *out = unsafe { world_transforms_from_handle(world) }.transform_rect_to_viewport(
         spatial,
         rect,
-        scroll_offsets,
         include_visual_viewport_transform_from(include_visual_viewport_transform),
     );
 }
 
 /// # Safety
 ///
-/// `tree` must be a live retained tree handle; `scroll_offsets` must address `scroll_offsets_len` points.
+/// `world` must be a live handle from `world_transforms_create`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn visual_context_tree_cumulative_scroll_chain_offset(
-    tree: *const c_void,
+pub unsafe extern "C" fn world_transforms_translations_snap_to_device_pixels(
+    world: *const c_void,
     spatial: SpatialNodeIndex,
-    scroll_offsets: *const libgfx_rust::FloatPoint,
-    scroll_offsets_len: usize,
-    out: &mut libgfx_rust::FloatPoint,
-) {
-    let tree = unsafe { tree_from_handle(tree) };
-    // SAFETY: The caller guarantees the offsets address `scroll_offsets_len` points.
-    let scroll_offsets = unsafe { ak::slice_from_raw_parts(scroll_offsets, scroll_offsets_len) };
-    *out = tree.cumulative_scroll_chain_offset(spatial, scroll_offsets);
+) -> bool {
+    unsafe { world_transforms_from_handle(world) }.translations_snap_to_device_pixels(spatial)
 }
 
 /// # Safety
 ///
-/// `tree` must be a live retained tree handle; `scroll_offsets` must address `scroll_offsets_len` points.
+/// `world` must be a live handle from `world_transforms_create`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn visual_context_tree_accumulated_matrix(
-    tree: *const c_void,
+pub unsafe extern "C" fn world_transforms_accumulated_matrix(
+    world: *const c_void,
     spatial: SpatialNodeIndex,
-    scroll_offsets: *const libgfx_rust::FloatPoint,
-    scroll_offsets_len: usize,
     include_visual_viewport_transform: bool,
 ) -> libgfx_rust::FloatMatrix4x4 {
-    let tree = unsafe { tree_from_handle(tree) };
-    // SAFETY: The caller guarantees the offsets address `scroll_offsets_len` points.
-    let scroll_offsets = unsafe { ak::slice_from_raw_parts(scroll_offsets, scroll_offsets_len) };
-    tree.accumulated_matrix(
+    unsafe { world_transforms_from_handle(world) }.to_viewport_matrix(
         spatial,
-        scroll_offsets,
         include_visual_viewport_transform_from(include_visual_viewport_transform),
     )
 }
@@ -506,6 +517,23 @@ pub unsafe extern "C" fn visual_context_tree_has_active_visual_animation_at(
 
 /// # Safety
 ///
+/// `tree` must be a live retained tree handle, and `scroll_offsets` must address `scroll_offsets_len` points.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn visual_context_tree_running_transform_animation_covers_point(
+    tree: *const c_void,
+    sample_time_ns: i64,
+    screen_point: libgfx_rust::FloatPoint,
+    scroll_offsets: *const libgfx_rust::FloatPoint,
+    scroll_offsets_len: usize,
+) -> bool {
+    let tree = unsafe { tree_from_handle(tree) };
+    // SAFETY: The caller guarantees the offsets address `scroll_offsets_len` points.
+    let scroll_offsets = unsafe { ak::slice_from_raw_parts(scroll_offsets, scroll_offsets_len) };
+    tree.running_transform_animation_covers_point(sample_time_ns, screen_point, scroll_offsets)
+}
+
+/// # Safety
+///
 /// `tree` must be a live retained tree handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn visual_context_tree_visual_animation_summary(
@@ -589,6 +617,7 @@ pub unsafe extern "C" fn visual_context_tree_test_builder_create() -> *mut c_voi
         role: crate::visual_context::TransformDataRole::CssTransform,
         synthetic_plane: false,
         establishes_sorting_context: false,
+        bounds: libgfx_rust::FloatRect::default(),
     });
     Box::into_raw(Box::new(tree)).cast()
 }
@@ -621,6 +650,7 @@ pub unsafe extern "C" fn visual_context_tree_test_builder_append_transform(
             role: crate::visual_context::TransformDataRole::CssTransform,
             synthetic_plane: false,
             establishes_sorting_context: false,
+            bounds: libgfx_rust::FloatRect::default(),
         }),
         SpatialNodeIndex(parent),
     )
@@ -637,7 +667,6 @@ pub unsafe extern "C" fn visual_context_tree_test_builder_append_scroll(builder:
         crate::visual_context::SpatialData::Scroll(crate::visual_context::ScrollData {
             state_slot: crate::visual_context::scroll_state::NO_SCROLL_STATE_SLOT,
             owner_paintable: NodeSlotId::INVALID,
-            registry_parent_node: SpatialNodeIndex(parent),
         }),
         SpatialNodeIndex(parent),
     )
@@ -673,11 +702,6 @@ pub unsafe extern "C" fn visual_context_tree_test_builder_append_sticky(
             inset_left: inset(constraints.inset_left),
             state_slot: crate::visual_context::scroll_state::NO_SCROLL_STATE_SLOT,
             owner_paintable: NodeSlotId::INVALID,
-            registry_parent_node: if constraints.has_parent_sticky {
-                SpatialNodeIndex(constraints.parent_sticky)
-            } else {
-                SpatialNodeIndex(constraints.scroller)
-            },
         }),
         SpatialNodeIndex(parent),
     )

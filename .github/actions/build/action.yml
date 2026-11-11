@@ -27,21 +27,14 @@ inputs:
     description: 'Access token that lets builds on master write to the vcpkg binary cache'
     required: false
     default: ''
+  use_caches:
+    description: 'Whether to restore and save caches of downloaded files and build artifacts'
+    required: false
+    default: 'true'
 
 runs:
   using: 'composite'
   steps:
-    # FIXME: The kernel of our Linux runners is built without Landlock, and helpers refuse to run without it. Remove this
-    #        once the runners have Landlock, so that CI tests the sandbox that users get.
-    - name: Check for Landlock
-      if: ${{ inputs.os == 'Linux' }}
-      shell: bash
-      run: |
-        if ! python3 -c 'import ctypes, sys; sys.exit(0 if ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1) > 0 else 1)'; then
-          echo "::warning::This kernel has no Landlock, so the helpers run without file system confinement. The rest of the sandbox still applies."
-          echo "LADYBIRD_UNSAFE_ALLOW_MISSING_LANDLOCK=1" >> "$GITHUB_ENV"
-        fi
-
     - name: Set Up Environment
       uses: ./.github/actions/setup
       id: 'setup'
@@ -50,6 +43,7 @@ runs:
         arch: ${{ inputs.arch }}
         toolchain: ${{ inputs.toolchain }}
         build_preset: ${{ inputs.build_preset }}
+        use_caches: ${{ inputs.use_caches }}
 
     # Use the compiler version for the ccache compiler hash. Otherwise, if plugins are enabled, the plugin .so files
     # are included in the hash. This results in clean builds on every run as the .so files are rebuilt.
@@ -98,6 +92,7 @@ runs:
         echo "cmake_options=$CMAKE_OPTIONS" >> "$GITHUB_OUTPUT"
 
     - name: Restore Caches
+      if: ${{ inputs.use_caches == 'true' }}
       uses: ./.github/actions/cache-restore
       id: 'cache-restore'
       with:
@@ -109,11 +104,12 @@ runs:
         sccache_path: ${{ steps.setup.outputs.sccache_path }}
         vcpkg_cache_path: ${{ steps.setup.outputs.vcpkg_cache_path }}
 
-    - name: Cache the WebAssembly spec test suite
-      if: ${{ inputs.os != 'Windows' }}
-      uses: actions/cache@v6
+    - name: Restore the WebAssembly spec test suite
+      id: 'wasm-spec-tests-cache'
+      if: ${{ inputs.use_caches == 'true' && inputs.os != 'Windows' }}
+      uses: actions/cache/restore@v6
       with:
-        path: ${{ github.workspace }}/caches/WasmSpecTests
+        path: ${{ github.workspace }}/Build/caches/WasmSpecTests
         key: wasm-spec-test-suite | ${{ hashFiles('Meta/CMake/wasm_spec_tests.cmake') }}
 
     - name: Set dynamic environment variables
@@ -177,7 +173,15 @@ runs:
       shell: bash
       run: cmake --install . --strip --prefix "${{ github.workspace }}/Install"
 
+    - name: Save the WebAssembly spec test suite
+      if: ${{ github.ref == 'refs/heads/master' && inputs.use_caches == 'true' && inputs.os != 'Windows' && steps.wasm-spec-tests-cache.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/Build/caches/WasmSpecTests
+        key: ${{ steps.wasm-spec-tests-cache.outputs.cache-primary-key }}
+
     - name: Save Caches
+      if: ${{ inputs.use_caches == 'true' }}
       uses: ./.github/actions/cache-save
       with:
         arch: ${{ inputs.arch }}

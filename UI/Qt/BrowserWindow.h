@@ -10,18 +10,18 @@
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
 #include <AK/kmalloc.h>
-#include <LibAudio/Audibility.h>
+#include <Hub/HubClientEndpoint.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/BookmarkStore.h>
 #include <LibWebView/Forward.h>
-#include <LibWebView/SessionStore.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/TabHibernationPolicy.h>
 #include <UI/Qt/FullscreenDebounce.h>
-#include <UI/Qt/LogicalTabWidget.h>
+#include <UI/Qt/MacWindow.h>
+#include <UI/Qt/SessionStore.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WindowCloseCoordinator.h>
 #include <UI/Qt/WindowScreenObserver.h>
@@ -91,9 +91,11 @@ public:
         WebContent,
     };
 
-    void exit(ExitInitiatedBy);
+    // A page asking to leave names its tab, so a tab that already lost fullscreen can't end another tab's.
+    void exit(ExitInitiatedBy, Tab const* requesting_tab = nullptr);
     void enter(Tab* tab);
-    // Called after a window change event that has identifed the current window state to be fullscreen.
+    // Called after a window change event that has identifed the current window state to be fullscreen. Tells the tab
+    // that asked for fullscreen that it has it.
     void entered_fullscreen();
     bool is_api_fullscreen() const;
     void tab_destroyed(Tab*);
@@ -161,22 +163,26 @@ public:
         int m_index { 0 };
     };
 
-    BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow is_popup_window = IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Tab* parent_tab = nullptr, Optional<WebView::CanonicalTraversable&> traversable = {}, Optional<WebView::SessionWindowId> restored_session_window_id = {});
+    BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow is_popup_window = IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, Optional<SessionWindowId> restored_session_window_id = {});
     virtual ~BrowserWindow() override;
 
     WebContentView& view() const { return m_current_tab->view(); }
     WebView::IsPrivate is_private() const { return m_is_private; }
-    WebView::BrowsingSession& session() const { return *m_session; }
-    Optional<WebView::SessionWindowId> session_window_id() const { return m_session_window_id; }
+    SessionStore& session() const;
+    Optional<SessionWindowId> session_window_id() const { return m_session_window_id; }
     Tab* try_create_new_tab(Web::HTML::ActivateTab, TabLocation);
     Tab* try_new_tab_from_url(URL::URL const&, Web::HTML::ActivateTab, TabLocation);
+    Optional<WebView::HistoryEntry> history_entry_for_url(URL::URL const&) const;
 
     int tab_count() const { return static_cast<int>(m_tabs_container->count()); }
     int tab_index(Tab*);
-    Tab* tab_at(int index) const;
+    Tab* tab_at(int index) const { return m_tabs_container->tab(index); }
     URL::URL logical_tab_url_at(int index) const;
     String logical_tab_title_at(int index) const;
     bool logical_tab_is_pinned_at(int index) const;
+    TabWidget& tab_widget() const { return *m_tabs_container; }
+    WindowToolbar& toolbar() const { return m_tabs_container->toolbar(); }
+    BookmarksBar& bookmarks_bar() const { return m_tabs_container->bookmarks_bar(); }
     // Closes a tab that isn't worth reopening, such as an empty tab that other tabs took the place of.
     void close_tab_without_keeping_it(int index);
 
@@ -189,14 +195,14 @@ public:
     void activate_first_unpinned_tab();
 
     Tab& create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation);
-    void duplicate_tab(Tab&);
     void duplicate_tab_at(int index);
-    void open_history_entry_in_new_tab(Tab&, int delta);
+    void open_bookmark_folder_as_stack(String const& folder_id, WebView::BookmarkFolderStackOpenMode);
+    ErrorOr<void> open_bookmark_folder_as_stack_from_dashboard(WebView::LogicalTabIdentity const& expected_owner, String const& folder_id, bool foreground);
+    void duplicate_tab(Tab&, Web::HTML::ActivateTab = Web::HTML::ActivateTab::Yes, Optional<i32> history_step = {});
+    void open_history_entry_in_new_tab(Tab&, int delta, Web::HTML::ActivateTab);
     void update_tab_audio_button(Tab&);
     // Opens a window's restored tabs, keeping the session rows the store re-adopted for them.
-    void restore_tabs(Vector<WebView::RestoredSessionTab> const&, i64 active_tab_index);
-    void open_bookmark_folder_as_stack(String const& folder_id, WebView::BookmarkFolderStackOpenMode);
-    ErrorOr<void> open_bookmark_folder_as_stack_from_dashboard(WebView::BrowsingSession const&, WebView::SessionWindowId, WebView::SessionTabId, String const& folder_id, bool foreground);
+    void restore_tabs(Vector<RestoredSessionTab> const&, i64 active_tab_index);
     Tab* current_tab() const { return m_current_tab; }
     Tab* activate_tab_with_url(URL::URL const&, URL::ExcludeFragment);
     // Asks every tab's page if the window may close, without closing it, and reports the answer. Once the pages agree,
@@ -204,10 +210,16 @@ public:
     void request_close_preflight(Function<void(bool approved)> on_complete);
     // Brings the window forward for a page's beforeunload prompt during an application-wide close check.
     void raise_for_close_prompt();
+    // Unminimizes, raises and activates the window, so the user sees it in front.
+    void bring_to_front();
+    // The tab showing this view, if it's one of this window's.
+    Tab* tab_for_view(RemoteView const&) const;
+    Tab& create_new_tab(Web::HTML::ActivateTab, Optional<u64> hub_view_id);
     bool is_window_close_approved() const { return m_window_close_approved; }
     void report_activation_to_session_store();
     void cancel_window_close_preflight();
     void on_tab_load_start(Tab&);
+    void on_tab_navigated_by_user(Tab&);
     FullscreenMode& fullscreen_mode();
 
     LadybirdButton& ladybird_button() const { return *m_ladybird_button; }
@@ -236,7 +248,6 @@ public:
     BrowserWindow& detach_tab_to_new_window(int index, QPoint global_position, DetachedWindowFollowsPointer = DetachedWindowFollowsPointer::No);
     void move_tab_to_window(int index, BrowserWindow& target_window, int target_index);
     void move_root_stack_to_window(WebView::StackId, BrowserWindow& target_window);
-    void adopt_tab(Tab&, int index);
 
     // A download that failed marks the downloads button until the downloads are looked at.
     void set_failed_download_count(size_t);
@@ -271,7 +282,7 @@ public:
 public slots:
     void tab_title_changed(int index, QString const&);
     void tab_favicon_changed(int index, QIcon const& icon);
-    void tab_audibility_changed(int index, Audio::Audibility);
+    void tab_audio_state_changed(int index);
     Tab& new_tab_from_url(URL::URL const&, Web::HTML::ActivateTab, TabLocation);
     void open_new_tab();
     QAction* open_customizations_action() const { return m_open_customizations_action; }
@@ -294,7 +305,7 @@ private:
     friend class Tab;
     friend class BrowserWindowTabTestHarness;
 
-    bool close_tab(int index, WebView::SessionStore::KeepForReopening);
+    bool close_tab(int index, SessionStore::KeepForReopening);
     virtual bool event(QEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;
     virtual void resizeEvent(QResizeEvent*) override;
@@ -307,11 +318,11 @@ private:
     virtual void appearance_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
-    Tab& create_new_tab(Web::HTML::ActivateTab, Optional<WebView::CanonicalTraversable&>);
     Optional<WebView::SessionTabId> create_logical_tab_record(URL::URL const&, String title, bool pinned, bool active, Optional<WebView::SessionTabId> existing_id = {}, Optional<WebView::SessionTabId>* persisted_id = nullptr);
-    Tab& materialize_tab(WebView::SessionTabId, Optional<WebView::RestoredSessionTab> = {}, Optional<WebView::CanonicalTraversable&> = {});
-    Tab* try_materialize_tab(WebView::SessionTabId, Optional<WebView::RestoredSessionTab> = {});
+    Tab& materialize_tab(WebView::SessionTabId);
+    Tab* try_materialize_tab(WebView::SessionTabId);
     Tab* wake_hibernated_tab(WebView::SessionTabId);
+    bool retry_candidate_wake(WebView::SessionTabId);
     Tab* tab_host_for_id(WebView::SessionTabId) const;
     Optional<WebView::SessionTabId> tab_id_at_index(int) const;
     int current_tab_index() const;
@@ -319,11 +330,10 @@ private:
     void flush_tab_model_snapshot();
     WebView::TabHibernationPolicy::Reason evaluate_hibernation(WebView::SessionTabId, HibernationRequest, Optional<WebView::SessionHistorySnapshot>* snapshot) const;
     bool begin_hibernation_operation(WebView::SessionTabId, HibernationRequest, Function<void(bool hibernated)> on_complete = {});
+    bool hibernation_tab_is_blocked(WebView::SessionTabId) const;
     void continue_hibernation_batch();
     void finish_hibernation_batch();
-    ErrorOr<void> flush_live_tab_model_snapshot_for_hibernation();
-    bool hibernation_mutation_is_blocked() const { return m_hibernation_operation_pending || m_hibernation_topology_fenced; }
-    void finish_hibernation_ui_state(bool hibernated, bool keep_blocked = false);
+    void finish_hibernation_ui_state(WebView::SessionTabId, u64 operation_epoch, Hub::HibernationOutcome, String message);
     void report_hibernation_batch(HibernationBatchResult const&);
     void update_automatic_hibernation_timer();
     void run_automatic_hibernation();
@@ -334,6 +344,7 @@ private:
     void apply_stack_presentation_setting();
     virtual void tab_settings_changed() override;
     void show_model_item_context_menu(WebView::ModelItemId, QPoint);
+    bool show_tab_context_menu(Tab&, QPoint);
     void reorder_tab_by_keyboard(WebView::ModelItemId, int direction);
     void handle_tab_stack_drop_intent(TabStackDragIntent::DropIntent const&);
     ErrorOr<WebView::StackId> create_stack_for_tab(WebView::SessionTabId, String name);
@@ -346,6 +357,7 @@ private:
     ErrorOr<void> import_bookmark_folder_as_stack(String const& folder_id, WebView::BookmarkFolderStackOpenMode);
     Optional<WebView::StackId> unused_stack_id() const;
     void persist_stack_mutation();
+    Tab& create_restored_tab(RestoredSessionTab const&, int index, bool defer);
     void initialize_tab(Tab*);
     void initialize_tab_view(Tab*);
     void uninitialize_tab(Tab*);
@@ -355,10 +367,8 @@ private:
     void begin_window_close_preflight(Function<void(bool approved)> on_complete = {});
 
     void set_current_tab(Tab* tab);
-    bool activate_session_tab(WebView::BrowsingSession const& requesting_session, WebView::SessionWindowId expected_window, WebView::SessionTabId target_tab);
     Qt::Edges resize_edges_for_position(QPoint const&) const;
     Optional<Qt::CursorShape> resize_cursor_for_edges(Qt::Edges) const;
-    bool filter_native_window_event(QWindow&, QEvent&);
     void update_resize_cursor(QPoint const&);
     void refresh_resize_cursor_at_current_position(bool force_reapply = false);
     void clear_resize_cursor();
@@ -372,6 +382,7 @@ private:
     void initialize_ladybird_menu();
     void update_user_script_commands_menu();
     QAction* create_ladybird_menu_zoom_row();
+    void update_ladybird_menu_zoom_icons();
     void update_ladybird_menu_zoom_level();
     void initialize_window_context_menu();
 
@@ -395,13 +406,13 @@ private:
     WindowScreenObserver* m_screen_observer { nullptr };
 
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
-    NonnullRefPtr<WebView::BrowsingSession> m_session;
 
-    LogicalTabWidget* m_tabs_container { nullptr };
+    SessionStore* m_session { nullptr };
+    TabWidget* m_tabs_container { nullptr };
     QPushButton* m_new_tab_button { nullptr };
     LadybirdButton* m_ladybird_button { nullptr };
     Tab* m_current_tab { nullptr };
-    HashMap<Tab*, WebView::SessionTabId> m_logical_id_by_tab;
+    Vector<QPointer<Tab>> m_background_tabs_from_current_tab;
     DevToolsBanner* m_devtools_banner { nullptr };
 
     QWidget* m_menu_bar_window_controls { nullptr };
@@ -421,21 +432,26 @@ private:
     QMenu* m_ladybird_menu { nullptr };
     QMenu* m_user_script_commands_menu { nullptr };
     QAction* m_open_customizations_action { nullptr };
+    QWidget* m_ladybird_menu_zoom_row { nullptr };
+    QPushButton* m_ladybird_menu_zoom_out { nullptr };
     QPushButton* m_ladybird_menu_zoom_level { nullptr };
+    QPushButton* m_ladybird_menu_zoom_in { nullptr };
 
     QMenu* m_window_context_menu { nullptr };
     QAction* m_reopen_closed_tab_action { nullptr };
     QAction* m_always_on_top_action { nullptr };
-    QAction* m_toggle_vertical_tabs_action { nullptr };
+    QActionGroup* m_tab_layout_actions { nullptr };
 
     IsPopupWindow m_is_popup_window { IsPopupWindow::No };
 
-    Optional<WebView::SessionWindowId> m_session_window_id;
-    WebView::SessionWindowId m_logical_window_id { 0 };
+    Optional<SessionWindowId> m_session_window_id;
+    SessionWindowId m_logical_window_id { 0 };
+    Optional<WebView::TabModel::ChangeObserverId> m_tab_model_observer_id;
     HashMap<WebView::SessionTabId, bool> m_untracked_tab_ids;
     size_t m_failed_download_count { 0 };
     size_t m_acknowledged_failed_download_count { 0 };
     Optional<i64> m_window_close_active_tab_index;
+    bool m_window_was_fullscreen_before_page { false };
     QPointer<Tab> m_window_close_original_active_tab;
     QPointer<Tab> m_window_close_current_preflight_tab;
     Vector<QPointer<Tab>> m_window_close_approved_tabs;
@@ -446,28 +462,22 @@ private:
     ExitFullscreenButton* m_exit_button { nullptr };
     FullscreenMode* m_fullscreen_mode { nullptr };
     // Determine if window should restore to maximized or normal, when exiting fullscreen.
-    bool m_restore_to_maximized { false };
     bool m_resize_cursor_active { false };
-
     static constexpr int TAB_MODEL_SNAPSHOT_COALESCE_INTERVAL_MS = 250;
     bool m_tab_model_snapshot_flush_pending { false };
     bool m_tab_model_snapshot_writes_closed { false };
+    // A corrupt/stale hierarchy DTO may have contained keep-awake preferences. Until it is reconciled, automatic
+    // hibernation and metadata rewrites must not treat those preferences as known-false.
+    bool m_stack_protection_metadata_available { true };
 
     // One timer per window drives automatic hibernation over its materialized tabs only; dormant records have no timer.
     QTimer* m_automatic_hibernation_timer { nullptr };
     HashMap<WebView::SessionTabId, MonotonicTime> m_background_since;
 
-    struct DeferredHibernationTabMetadata {
-        WebView::SessionTabId tab_id { 0 };
-        String title;
-        URL::URL url;
-    };
-    Vector<DeferredHibernationTabMetadata> m_deferred_hibernation_tab_metadata;
     Optional<WebView::SessionTabId> m_hibernation_operation_tab_id;
     Optional<u64> m_hibernation_operation_nonce;
     bool m_hibernation_operation_pending { false };
-    bool m_hibernation_topology_fenced { false };
-    bool m_hibernation_recovery_required { false };
+    u64 m_hibernation_operation_epoch { 0 };
     struct PendingHibernationBatch {
         Vector<WebView::SessionTabId> tab_ids;
         size_t next_index { 0 };
@@ -479,6 +489,15 @@ private:
     static constexpr size_t AUTOMATIC_HIBERNATIONS_PER_TICK = 4;
     // Favicons outlive a tab's live host so a hibernated or dormant tab keeps its icon in the strip.
     HashMap<WebView::SessionTabId, QIcon> m_tab_favicons;
+    // The widget the last left button press in the window landed on, so a double click can tell whether its first
+    // click landed on the same widget as its second.
+    QPointer<QWidget> m_last_left_press_widget;
+    u64 m_last_left_press_timestamp { 0 };
+    u64 m_last_double_click_timestamp { 0 };
+    bool m_double_click_started_elsewhere { false };
+#if defined(AK_OS_MACOS)
+    Optional<AppKitWindowChromeSnapshots> m_window_chrome_snapshots;
+#endif
 };
 
 }

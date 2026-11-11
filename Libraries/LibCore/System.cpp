@@ -226,15 +226,6 @@ ErrorOr<void> decommit_memory(void* address, size_t size, MemoryTag tag)
     return {};
 }
 
-ErrorOr<void> map_shared_memory_fixed(void* address, size_t size, int fd)
-{
-    auto* ptr = ::mmap(address, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
-    if (ptr == MAP_FAILED)
-        return Error::from_syscall("mmap"sv, errno);
-    VERIFY(ptr == address);
-    return {};
-}
-
 ErrorOr<void> release_address_space(void* address, size_t size)
 {
     if (::munmap(address, size) < 0)
@@ -374,7 +365,10 @@ ErrorOr<struct stat> lstat(StringView path)
 
 ErrorOr<size_t> read(int fd, Bytes buffer)
 {
-    auto rc = ::read(fd, buffer.data(), buffer.size());
+    ssize_t rc;
+    do {
+        rc = ::read(fd, buffer.data(), buffer.size());
+    } while (rc < 0 && errno == EINTR);
     if (rc < 0)
         return Error::from_syscall("read"sv, errno);
     return rc;
@@ -382,7 +376,10 @@ ErrorOr<size_t> read(int fd, Bytes buffer)
 
 ErrorOr<size_t> write(int fd, ReadonlyBytes buffer)
 {
-    auto rc = ::write(fd, buffer.data(), buffer.size());
+    ssize_t rc;
+    do {
+        rc = ::write(fd, buffer.data(), buffer.size());
+    } while (rc < 0 && errno == EINTR);
     if (rc < 0)
         return Error::from_syscall("write"sv, errno);
     return rc;

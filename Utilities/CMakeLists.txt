@@ -7,10 +7,6 @@ ladybird_utility(wasm SOURCES wasm.cpp LIBS LibFileSystem LibWasm LibMain LibJSS
 ladybird_utility(xml SOURCES xml.cpp LIBS LibFileSystem LibMain LibXML LibURL)
 ladybird_utility(dns SOURCES dns.cpp LIBS LibDNS LibMain LibTLS LibCrypto)
 
-if (ENABLE_GUI_TARGETS)
-    ladybird_utility(image SOURCES image.cpp LIBS LibGfx LibImageDecoders LibMain)
-endif()
-
 # FIXME: Increase support for building targets on Windows
 if (WIN32)
     return()
@@ -60,4 +56,9 @@ if (NOT CMAKE_SKIP_INSTALL_RULES)
 
     install(TARGETS wasm COMPONENT wasm)
     install(FILES "${GIT_COMMIT_FILE}" COMPONENT wasm DESTINATION .)
+
+    if (LADYBIRD_ICU_DATA_FILE)
+        install(FILES "${LADYBIRD_ICU_DATA_FILE}" COMPONENT js DESTINATION "${CMAKE_INSTALL_DATADIR}/Lagom/icu")
+        install(FILES "${LADYBIRD_ICU_DATA_FILE}" COMPONENT wasm DESTINATION "${CMAKE_INSTALL_DATADIR}/Lagom/icu")
+    endif()
 endif()

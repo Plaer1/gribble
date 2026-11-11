@@ -10,9 +10,10 @@
 #include <AK/Optional.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
-#include <LibGC/ConservativeHashMap.h>
-#include <LibGC/ConservativeVector.h>
 #include <LibGC/Ptr.h>
+#include <LibGC/RootHashMap.h>
+#include <LibGC/RootVector.h>
+#include <LibGC/Weak.h>
 #include <LibWeb/Forward.h>
 #include <LibWebCommon/HighResolutionTime/DOMHighResTimeStamp.h>
 #include <LibWebCommon/PixelUnits.h>
@@ -39,12 +40,15 @@ struct PendingImageRecord {
 
     // loadTime, a DOMHighResTimeStamp
     HighResolutionTime::DOMHighResTimeStamp load_time { 0 };
+
+    void visit_edges(GC::Cell::Visitor&) const;
 };
 
 // https://w3c.github.io/largest-contentful-paint/#largest-contentful-paint-candidate
 struct LargestContentfulPaintCandidate {
     // element, an element
-    GC::Ref<DOM::Element> element;
+    // NB: Held weakly, as only the size of the current candidate is read once its element is removed.
+    GC::Weak<DOM::Element> element;
 
     // size, a number
     double size { 0 };
@@ -64,7 +68,7 @@ struct LargestContentfulPaintCandidate {
 
 // NB: The elements that get a text node in their set of owned text nodes for the first time as a frame is painted,
 //     with those text nodes.
-using PaintedTextNodes = GC::OrderedConservativeHashMap<GC::Ref<DOM::Element>, GC::ConservativeVector<GC::Ref<DOM::Text>>>;
+using PaintedTextNodes = GC::OrderedRootHashMap<GC::Ref<DOM::Element>, GC::RootVector<GC::Ref<DOM::Text>>>;
 
 struct DocumentPaintTimingState {
     // https://w3c.github.io/paint-timing/#set-of-previously-reported-paints

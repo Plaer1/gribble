@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Optional.h>
+#include <AK/Span.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
 #include <AK/Types.h>
@@ -48,6 +49,42 @@ struct WEBVIEW_API TabModelSnapshot {
 private:
     friend class BookmarkStackImport;
     static ErrorOr<TabModelSnapshot> capture_for_import(TabModel const&, SessionWindowId);
+};
+
+// The native Qt SessionStore owns ordinary tab rows, order, pin state, URL and history. This
+// companion snapshot persists only the additional stack hierarchy and presentation metadata.
+struct WEBVIEW_API TabModelStackSnapshotTab {
+    LogicalTabIdentity identity;
+    Optional<StackId> parent_stack;
+    bool keep_awake { false };
+};
+
+struct WEBVIEW_API TabModelStackSnapshotStack {
+    StackId id {};
+    Optional<StackId> parent_stack;
+    String name;
+    String color;
+    bool collapsed { false };
+    bool keep_awake { false };
+    Optional<SessionTabId> last_active_tab;
+    Vector<ModelItemId> children;
+};
+
+struct WEBVIEW_API TabModelStackSnapshot {
+    static constexpr u32 current_version = 1;
+    static constexpr size_t maximum_serialized_bytes = 16 * 1024 * 1024;
+
+    u32 version { current_version };
+    SessionWindowId window_id { 0 };
+    Vector<ModelItemId> root_children;
+    Vector<TabModelStackSnapshotTab> tabs;
+    Vector<TabModelStackSnapshotStack> stacks;
+
+    static ErrorOr<TabModelStackSnapshot> from_snapshot(TabModelSnapshot const&, ReadonlySpan<LogicalTabIdentity>);
+    static ErrorOr<TabModelStackSnapshot> decode(StringView);
+    ErrorOr<String> encode() const;
+    ErrorOr<Vector<SessionTabId>> ordered_tab_ids() const;
+    ErrorOr<TabModelSnapshot> apply_to(TabModelSnapshot, ReadonlySpan<LogicalTabIdentity>) const;
 };
 
 }

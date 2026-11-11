@@ -5,25 +5,18 @@
  */
 
 #include <LibCore/EventLoop.h>
-#include <LibCore/StandardPaths.h>
-#include <LibCore/System.h>
 #include <LibCore/Timer.h>
 #include <AK/HashMap.h>
 #include <LibHTTP/Cache/DiskCache.h>
 #include <LibHTTP/NetworkIsolationKey.h>
 #include <LibIPC/Transport.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <RequestServer/CURL.h>
 #include <RequestServer/ConnectionFromClient.h>
 #include <RequestServer/ControlConnectionFromClient.h>
 #include <RequestServer/ResourceSubstitutionMap.h>
-
-namespace RequestServer {
-
-OwnPtr<ResourceSubstitutionMap> g_resource_substitution_map;
-
-}
 
 namespace {
 
@@ -53,8 +46,8 @@ struct TestServer {
         }();
         (void)libcurl_initialized;
 
-        auto cache_root = LexicalPath::join(Core::StandardPaths::cache_directory(), "Ladybird"sv);
-        disk_cache = MUST(HTTP::DiskCache::create(HTTP::DiskCache::Mode::Testing, cache_root));
+        static Test::TemporaryDirectory const cache_root { "TestSiteBinding"sv };
+        disk_cache = MUST(HTTP::DiskCache::create(HTTP::DiskCache::Mode::Testing, cache_root.path()));
 
         auto control_pair = MUST(IPC::Transport::create_paired());
         control_remote_transport = MUST(control_pair.remote_handle.create_transport());
@@ -100,17 +93,12 @@ struct TestServer {
         return response.data().has_value();
     }
 
-    void start_request(u64 request_id, StringView url, HTTP::NetworkIsolationKey const& network_isolation_key, bool observe_cname = false)
+    void start_request(u64 request_id, StringView url, HTTP::NetworkIsolationKey const& network_isolation_key)
     {
         auto message = make<Messages::RequestServer::StartRequest>(
             request_id, ByteString { "GET" }, URL::Parser::basic_parse(url).release_value(), Vector<HTTP::Header> {}, ByteBuffer {},
-            HTTP::CacheMode::NoStore, network_isolation_key, HTTP::Cookie::IncludeCredentials::No, false, Optional<u32> {}, false, observe_cname, observe_cname, 0, 0);
+            HTTP::CacheMode::NoStore, network_isolation_key, HTTP::Cookie::IncludeCredentials::No, false, Optional<u32> {}, false, 0, 0, HTTP::Cookie::SameSiteContext {});
         VERIFY(!MUST(static_cast<RequestServerEndpoint::Stub&>(*connection).handle(move(message))));
-    }
-
-    Optional<Requests::CnameObservationOutcome> take_cname_observation(u64 request_id)
-    {
-        return m_cname_observations.take(request_id);
     }
 
     // Runs the event loop until RequestServer reports the request as finished, and returns its network error.
@@ -124,11 +112,6 @@ struct TestServer {
         event_loop.spin_until([&] {
             (void)remote_transport->read_as_many_messages_as_possible_without_blocking([&](auto&& raw_message) {
                 auto message = MUST(RequestClientEndpoint::decode_message(raw_message.bytes.bytes(), raw_message.attachments));
-                if (message->message_id() == Messages::RequestClient::CnameObservation::static_message_id()) {
-                    auto& observation = static_cast<Messages::RequestClient::CnameObservation&>(*message);
-                    m_cname_observations.set(observation.request_id(), observation.outcome());
-                    return;
-                }
                 if (message->message_id() != Messages::RequestClient::RequestFinished::static_message_id())
                     return;
                 auto& finished = static_cast<Messages::RequestClient::RequestFinished&>(*message);
@@ -148,27 +131,34 @@ struct TestServer {
     RefPtr<RequestServer::ControlConnectionFromClient> control_connection;
     OwnPtr<IPC::Transport> remote_transport;
     RefPtr<RequestServer::ConnectionFromClient> connection;
-    HashMap<u64, Requests::CnameObservationOutcome> m_cname_observations;
 };
 
 }
 
-TEST_CASE(bound_client_uses_only_the_cache_partitions_of_its_sites)
+TEST_CASE(bound_client_uses_only_the_network_isolation_keys_of_its_sites)
 {
     TestServer server;
+    u64 request_id = 0;
 
-    EXPECT(!server.can_use_cache_partition(key("https://a.example"sv, "https://a.example"sv)));
+    // NB: Port 2 has no listener, so a request the client may make fails to connect, and one it may not make fails
+    //     before that.
+    auto can_use_key = [&](HTTP::NetworkIsolationKey const& network_isolation_key) {
+        server.start_request(++request_id, "http://localhost:2/"sv, network_isolation_key);
+        return server.wait_for_request_finished(request_id) == Requests::NetworkError::UnableToConnect;
+    };
+
+    EXPECT(!can_use_key(key("https://a.example"sv, "https://a.example"sv)));
 
     server.bind_to_site("https://a.example"sv, "https://a.example"sv);
-    EXPECT(server.can_use_cache_partition(key("https://a.example"sv, "https://a.example"sv)));
+    EXPECT(can_use_key(key("https://a.example"sv, "https://a.example"sv)));
 
     // Neither another top-level site nor another frame site under the bound one is reachable.
-    EXPECT(!server.can_use_cache_partition(key("https://b.example"sv, "https://b.example"sv)));
-    EXPECT(!server.can_use_cache_partition(key("https://b.example"sv, "https://a.example"sv)));
-    EXPECT(!server.can_use_cache_partition(key("https://a.example"sv, "https://b.example"sv)));
+    EXPECT(!can_use_key(key("https://b.example"sv, "https://b.example"sv)));
+    EXPECT(!can_use_key(key("https://b.example"sv, "https://a.example"sv)));
+    EXPECT(!can_use_key(key("https://a.example"sv, "https://b.example"sv)));
 
     server.bind_to_site("https://a.example"sv, "https://b.example"sv);
-    EXPECT(server.can_use_cache_partition(key("https://a.example"sv, "https://b.example"sv)));
+    EXPECT(can_use_key(key("https://a.example"sv, "https://b.example"sv)));
 }
 
 TEST_CASE(bound_client_requests_only_for_its_sites)
@@ -181,9 +171,8 @@ TEST_CASE(bound_client_requests_only_for_its_sites)
     EXPECT(server.wait_for_request_finished(1) == Requests::NetworkError::UnableToConnect);
 
     // A subresource request for a site the client is not bound to is refused.
-    server.start_request(2, "http://localhost:2/"sv, key("https://b.example"sv, "https://c.example"sv), true);
+    server.start_request(2, "http://localhost:2/"sv, key("https://b.example"sv, "https://c.example"sv));
     EXPECT(server.wait_for_request_finished(2) == Requests::NetworkError::Unknown);
-    EXPECT(server.take_cname_observation(2) == Optional<Requests::CnameObservationOutcome> { Requests::CnameObservationOutcome::Failed });
 
     // A cross-site navigation request may be made for the site of its URL, as the process of the navigating document
     // makes it.

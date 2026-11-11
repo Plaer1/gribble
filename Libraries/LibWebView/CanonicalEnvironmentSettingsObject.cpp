@@ -44,11 +44,12 @@ Optional<String> CanonicalWindowEnvironmentSettingsObject::document_identity() c
     return m_window.associated_document().document_identity();
 }
 
-CanonicalWorkerEnvironmentSettingsObject::CanonicalWorkerEnvironmentSettingsObject(URL::Origin origin, Optional<URL::Origin> top_level_origin, Optional<URL::URL> content_blocking_site_url, bool has_cross_site_ancestor, Web::HTML::EnvironmentId id)
+CanonicalWorkerEnvironmentSettingsObject::CanonicalWorkerEnvironmentSettingsObject(URL::Origin origin, Optional<URL::Origin> top_level_origin, Optional<URL::URL> content_blocking_site_url, Optional<String> document_identity, bool has_cross_site_ancestor, Web::HTML::EnvironmentId id)
     : CanonicalEnvironmentSettingsObject(move(id))
     , m_origin(move(origin))
     , m_top_level_origin(move(top_level_origin))
     , m_content_blocking_site_url(move(content_blocking_site_url))
+    , m_document_identity(move(document_identity))
     , m_has_cross_site_ancestor(has_cross_site_ancestor)
 {
 }

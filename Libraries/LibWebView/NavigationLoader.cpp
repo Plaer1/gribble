@@ -32,11 +32,6 @@
 
 namespace WebView {
 
-NonnullRefPtr<NavigationLoader> NavigationLoader::create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request)
-{
-    return create(source_session, move(request), RefPtr<BrowserOwnedNavigation> {});
-}
-
 NonnullRefPtr<NavigationLoader> NavigationLoader::create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation)
 {
     return adopt_ref(*new NavigationLoader(source_session, move(request), move(browser_owned_navigation)));
@@ -103,6 +98,15 @@ Optional<NavigationLoader::ResponseDocument> NavigationLoader::response_document
     //    sourceSnapshotParams, and entry's document state's initiator origin.
     if (fetched_navigation_params.response.status == 204 || fetched_navigation_params.response.status == 205)
         return {};
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+    // 7.1. Let oacHeader be the result of getting a structured field value given `Origin-Agent-Cluster` and "item"
+    //      from navigationParams's response's header list.
+    auto header_list = m_response_header_list ? NonnullRefPtr { *m_response_header_list } : HTTP::HeaderList::create(fetched_navigation_params.response.headers);
+    auto oac_header = header_list->get_structured_field_value<HTTP::StructuredFields::Item>("Origin-Agent-Cluster"sv);
+
+    // 7.2. Let requestsOAC be true if oacHeader is not null and oacHeader[0] is the boolean true; otherwise false.
+    auto requests_oac = oac_header.has_value() && oac_header->bare_item.has<bool>() && oac_header->bare_item.get<bool>();
+
     return ResponseDocument {
         .is_inline_content = false,
         .coop_enforcement_result = fetched_navigation_params.coop_enforcement_result,
@@ -120,6 +124,7 @@ Optional<NavigationLoader::ResponseDocument> NavigationLoader::response_document
         .document_id = {},
         .permissions_policy = fetched_navigation_params.permissions_policy,
         .document_identity = m_request.document_identity,
+        .requests_oac = requests_oac,
     };
 }
 
@@ -422,10 +427,6 @@ void NavigationLoader::acquire_response_body(Function<void(bool)> completion_ste
                     params->response.status_message = ByteString::copy(owner->response_reason_phrase()->bytes());
 
                 loader->m_response_header_list = headers;
-                loader->m_server_response_observation = ServerResponseObservation {
-                    .server_request_url = owner->request_data().url,
-                    .status_code = params->response.status,
-                };
                 loader->m_response_body_request_server = server;
                 loader->m_response_body_request_server_client_id = server->ui_client().request_server_client_id();
                 loader->m_response_body_request_server_request_id = *original_request_id;
@@ -469,19 +470,10 @@ void NavigationLoader::acquire_response_body(Function<void(bool)> completion_ste
 void NavigationLoader::set_response_body_callbacks(Requests::Request& request)
 {
     auto weak_this = make_weak_ptr();
-    auto weak_request = request.make_weak_ptr();
     request.set_unbuffered_request_callbacks(
-        [weak_this, weak_request](NonnullRefPtr<HTTP::HeaderList> response_header_list, Optional<u32>, Optional<String> const&, Optional<Core::ImmutableBytes>, Optional<u64>, Requests::CacheState) {
+        [weak_this](NonnullRefPtr<HTTP::HeaderList> response_header_list, Optional<u32>, Optional<String> const&, Requests::CacheState) {
             if (auto* loader = weak_this.ptr()) {
                 loader->m_response_header_list = move(response_header_list);
-                if (!loader->m_server_response_observation.has_value()) {
-                    if (auto* request = weak_request.ptr(); request && request->server_response_request_url().has_value()) {
-                        loader->m_server_response_observation = ServerResponseObservation {
-                            .server_request_url = *request->server_response_request_url(),
-                            .status_code = request->server_response_status_code(),
-                        };
-                    }
-                }
                 loader->did_acquire(true);
             }
         },
@@ -649,7 +641,7 @@ Web::HTML::NavigationPopulationResult const& NavigationLoader::result() const
 // The document the result creates takes the UI process's id for it. Its window takes over the navigation params'
 // reserved environment's id, which the UI process generates, and is in the agent cluster of the agent the UI process
 // obtained for it. A navigation without a reserved environment gets one with the id.
-void NavigationLoader::set_document(CanonicalDocument& document, CanonicalNavigable const& navigable)
+void NavigationLoader::set_document(CanonicalDocument const& document, CanonicalNavigable const& navigable)
 {
     VERIFY(m_result.has_value());
     m_result->document_id = document.id();
@@ -671,6 +663,7 @@ void NavigationLoader::set_document(CanonicalDocument& document, CanonicalNaviga
     }
     navigation_params->reserved_environment->id = window.relevant_settings_object().id();
     navigation_params->agent_cluster_id = window.agent().agent_cluster_id();
+    navigation_params->agent_cluster_is_origin_keyed = window.agent().agent_cluster_is_origin_keyed();
     navigation_params->agent_cluster_cross_origin_isolation_mode = window.agent().agent_cluster_cross_origin_isolation_mode();
 
     if (&document.browsing_context() != &navigable.active_browsing_context())
@@ -709,26 +702,21 @@ void NavigationLoader::release_response_body()
         if (m_browser_owned_navigation)
             m_browser_owned_navigation->cancel();
         m_response_body_request = nullptr;
-        m_server_response_observation.clear();
         return;
     }
-    if (!m_response_body_request) {
-        m_server_response_observation.clear();
+    if (!m_response_body_request)
         return;
-    }
 
     // Once the descriptor has been sent, the destination is responsible for adopting the request. Dropping our
     // local reference before that IPC is handled must not release the lease or cancel the request being transferred.
     if (m_response_body_was_handed_off) {
         m_response_body_request = nullptr;
-        m_server_response_observation.clear();
         return;
     }
 
     m_response_body_request->release_transfer_lease();
     m_response_body_request->stop();
     m_response_body_request = nullptr;
-    m_server_response_observation.clear();
 }
 
 }

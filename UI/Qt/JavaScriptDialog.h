@@ -9,7 +9,6 @@
 #include <AK/Function.h>
 #include <AK/Optional.h>
 #include <AK/kmalloc.h>
-#include <LibWebCommon/HTML/CrossProcessId.h>
 
 #include <QPointer>
 #include <QWidget>
@@ -43,11 +42,6 @@ public:
         Yes,
     };
 
-    enum class HandoffBeforeUnloadResult {
-        Accepted,
-        Canceled,
-    };
-
     explicit JavaScriptDialog(QWidget* parent);
 
     bool is_open() const { return m_type.has_value(); }
@@ -55,9 +49,6 @@ public:
 
     void show_alert(QString const& title, QString const& message, OfferToBlockFurtherDialogs = OfferToBlockFurtherDialogs::No);
     void show_before_unload(QString const& title);
-    bool show_handoff_before_unload(Web::HTML::CrossProcessId operation_id, QString const& title);
-    Optional<Web::HTML::CrossProcessId> handoff_before_unload_operation_id() const { return m_handoff_before_unload_operation_id; }
-    bool dismiss_handoff_before_unload(Web::HTML::CrossProcessId operation_id);
     void show_confirm(QString const& title, QString const& message, OfferToBlockFurtherDialogs = OfferToBlockFurtherDialogs::No);
     void show_prompt(QString const& title, QString const& message, QString const& default_text, OfferToBlockFurtherDialogs = OfferToBlockFurtherDialogs::No);
     void set_prompt_text(QString const& text);
@@ -70,7 +61,6 @@ public:
     void reset();
 
     Function<void(Type, bool accepted, QString const& prompt_text)> on_complete;
-    Function<void(Web::HTML::CrossProcessId, HandoffBeforeUnloadResult)> on_handoff_before_unload_complete;
     // Dims the page under the dialog, from 0 for not at all to 1 for fully.
     Function<void(qreal)> on_page_dim_change;
 
@@ -94,7 +84,6 @@ private:
     void update_geometry_constraints();
 
     Optional<Type> m_type;
-    Optional<Web::HTML::CrossProcessId> m_handoff_before_unload_operation_id;
     QFrame* m_panel { nullptr };
 #if defined(AK_OS_MACOS)
     QWidget* m_panel_floating_shadow { nullptr };

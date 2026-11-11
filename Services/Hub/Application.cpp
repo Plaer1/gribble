@@ -1,0 +1,880 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/Hex.h>
+#include <AK/MemoryStream.h>
+#include <AK/Queue.h>
+#include <Hub/Application.h>
+#include <Hub/ConnectionFromUI.h>
+#include <Hub/HibernationJournal.h>
+#include <Hub/Proxies.h>
+#include <LibCore/ArgsParser.h>
+#include <LibCore/EventLoop.h>
+#include <LibIPC/Decoder.h>
+#include <LibWebView/Identity/Service.h>
+#include <LibWebView/Customization/Manager.h>
+#include <LibWebView/Customization/Runtime.h>
+#include <LibWebView/WebContentPage.h>
+
+namespace Hub {
+
+Application::Application(ApplicationHost* host)
+    : m_host(host)
+{
+}
+
+Application::~Application()
+{
+    if (m_hibernation_coordinator)
+        m_hibernation_coordinator->shutdown();
+    // Keep the Hub override and exact expected-exit registry alive while ProcessManager tears down its children.
+    if (m_hibernation_coordinator)
+        WebView::Application::process_manager().remove_all_processes();
+    // Session destruction callbacks target this registry. Clear them before the derived registry is destroyed; the
+    // base WebView::Application releases its browsing sessions after this destructor body.
+    for (auto& [_, state] : m_hibernation_journals) {
+        if (auto session = state.session.strong_ref())
+            session->on_destroy = {};
+    }
+}
+
+ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
+{
+    TRY(WebView::Application::initialize(arguments));
+    m_hibernation_coordinator = HibernationCoordinator::create(*this);
+
+    auto& process_manager = WebView::Application::process_manager();
+    auto prior_state_observer = move(process_manager.on_process_state_observed);
+    process_manager.on_process_state_observed = [this, prior = move(prior_state_observer)](WebView::ProcessManager::ProcessStateObservation const& observation) mutable {
+        if (prior)
+            prior(observation);
+        if (m_hibernation_coordinator)
+            m_hibernation_coordinator->process_state_observed(observation);
+    };
+    auto prior_lost_observer = move(process_manager.on_process_observation_lost);
+    process_manager.on_process_observation_lost = [this, prior = move(prior_lost_observer)](WebView::ChildIdentity child, int error_code) mutable {
+        if (prior)
+            prior(child, error_code);
+        if (m_hibernation_coordinator)
+            m_hibernation_coordinator->process_observation_lost(child, error_code);
+    };
+    return {};
+}
+
+void Application::process_did_exit(WebView::Process&& process, Optional<int> exit_status)
+{
+    WebView::ChildIdentity child { process.child_id(), process.pid() };
+    if (m_hibernation_coordinator)
+        m_hibernation_coordinator->process_exited(child, exit_status);
+    WebView::Application::process_did_exit(move(process), exit_status);
+}
+
+bool Application::is_expected_hibernation_process_exit(WebView::ChildIdentity child)
+{
+    auto expected = m_expected_hibernation_source_exits.get(child.child_id);
+    if (!expected.has_value() || expected->birth.child_id != child.child_id || expected->birth.pid != child.pid)
+        return false;
+    m_expected_hibernation_source_exits.remove(child.child_id);
+    return true;
+}
+
+View* Application::find_view(u64 view_id) const
+{
+    auto view = m_views.get(view_id);
+    return view.has_value() ? view->ptr() : nullptr;
+}
+
+HibernationCoordinator& Application::hibernation_coordinator()
+{
+    VERIFY(m_hibernation_coordinator);
+    return *m_hibernation_coordinator;
+}
+
+ErrorOr<u64> Application::begin_hibernation(u64 view_id, Function<void(HibernationCoordinator::Result)> on_complete)
+{
+    if (!m_hibernation_coordinator)
+        return Error::from_string_literal("Hub hibernation is not initialized");
+    return m_hibernation_coordinator->begin(view_id, move(on_complete));
+}
+
+MenuCommandList Application::menu_commands(u64 view_id)
+{
+    MenuCommandList result;
+    auto* view = find_view(view_id);
+    if (!view)
+        return result;
+    auto* manager = view->session().customization_manager_if_initialized();
+    if (!manager)
+        return result;
+
+    size_t omitted_count = 0;
+    auto commands = manager->runtime(view->session()).menu_commands_for_page(view->page(), &omitted_count);
+    result.rows.ensure_capacity(commands.size());
+    for (auto& command : commands) {
+        result.rows.append({
+            .token = move(command.token),
+            .command_id = move(command.command_id),
+            .script_name = move(command.script_name),
+            .name = move(command.name),
+        });
+    }
+    result.omitted_count = static_cast<u64>(omitted_count);
+    return result;
+}
+
+MenuCommandInvokeResult Application::invoke_menu_command(u64 view_id, String token, String command_id)
+{
+    auto failure = [](StringView message) {
+        return MenuCommandInvokeResult { false, MUST(String::from_utf8(message)) };
+    };
+    if (token.is_empty() || token.bytes().size() > 256 || command_id.is_empty() || command_id.bytes().size() > 4096)
+        return failure("The menu command identifier is invalid"sv);
+
+    auto* view = find_view(view_id);
+    if (!view)
+        return failure("The command's originating page is no longer available"sv);
+    auto* manager = view->session().customization_manager_if_initialized();
+    if (!manager)
+        return failure("No userscript menu commands are available for this page"sv);
+
+    auto& runtime = manager->runtime(view->session());
+    auto commands = runtime.menu_commands_for_page(view->page());
+    auto still_present = commands.find_if([&](auto const& command) {
+        return command.token == token && command.command_id == command_id;
+    });
+    if (still_present == commands.end())
+        return failure("The menu command is no longer registered for this page"sv);
+    auto invoked = runtime.invoke_menu_command(token, command_id);
+    if (invoked.is_error())
+        return failure(invoked.error().string_literal());
+    return { true, {} };
+}
+
+void Application::create_platform_arguments(Core::ArgsParser& args_parser)
+{
+    args_parser.add_option(m_encoded_ui_info, "What the UI tells the Hub to start with", "ui-info", 0, "hex");
+    args_parser.add_option(m_ui_mach_server_name, "Mach server to get the connection to the UI from", "ui-mach-server", 0, "name");
+}
+
+Hub::UIInfo const* Application::ui_info() const
+{
+    if (!m_ui_info.has_value() && !m_encoded_ui_info.is_empty()) {
+        auto bytes = decode_hex(m_encoded_ui_info);
+        if (bytes.is_error())
+            return nullptr;
+        FixedMemoryStream stream { bytes.value().bytes() };
+        Queue<IPC::Attachment> attachments;
+        IPC::Decoder decoder { stream, attachments };
+        auto info = decoder.decode<Hub::UIInfo>();
+        if (info.is_error())
+            return nullptr;
+        m_ui_info = info.release_value();
+    }
+    return m_ui_info.has_value() ? &*m_ui_info : nullptr;
+}
+
+bool Application::ui_has_location_source() const
+{
+    auto const* info = ui_info();
+    return info && info->has_location_source;
+}
+
+bool Application::ui_has_translator() const
+{
+    auto const* info = ui_info();
+    return info && info->has_translator;
+}
+
+void Application::set_ui_info(Hub::UIInfo info)
+{
+    auto scrollbar_track_press_jumps_changed = !m_ui_info.has_value() || m_ui_info->scrollbar_track_press_jumps != info.scrollbar_track_press_jumps;
+    m_ui_info = move(info);
+    if (scrollbar_track_press_jumps_changed)
+        platform_scrollbar_track_press_behavior_changed();
+}
+
+View& Application::create_view(View::InitialState initial_state, Optional<WebView::CanonicalTraversable&> traversable)
+{
+    bool candidate_wake = false;
+    Optional<WebView::BrowsingSession&> wake_session;
+    if (initial_state.logical_tab_identity.has_value() != initial_state.logical_window_id.has_value()
+        || (initial_state.requires_logical_tab_identity_binding && initial_state.logical_tab_identity.has_value())
+        || (initial_state.logical_window_id.has_value() && *initial_state.logical_window_id <= 0)
+        || (initial_state.logical_tab_identity.has_value() && !initial_state.logical_tab_identity->is_valid())) {
+        initial_state.logical_tab_identity.clear();
+        initial_state.logical_window_id.clear();
+        initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
+        initial_state.restore_failure_message = "This tab could not be attached to its native session identity.";
+    } else if (initial_state.logical_tab_identity.has_value()) {
+        auto session = WebView::Application::session_for_new_view(initial_state.is_private);
+        if (logical_tab_identity_is_bound(*initial_state.logical_tab_identity, *session)) {
+            initial_state.logical_tab_identity.clear();
+            initial_state.logical_window_id.clear();
+            initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
+            initial_state.restore_failure_message = "This native tab identity is already attached to another live view.";
+        } else {
+            auto journal = hibernation_journal_for_session(*session);
+            if (journal.is_error()) {
+                initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
+                initial_state.restore_failure_message = "This tab's saved recovery state could not be checked safely.";
+            } else {
+                auto candidate = journal.value()->load(*initial_state.logical_tab_identity);
+                if (candidate.is_error()) {
+                    initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
+                    initial_state.restore_failure_message = "This tab's saved recovery state is damaged or does not match its native identity.";
+                } else if (candidate.value().has_value()) {
+                    candidate_wake = true;
+                    wake_session = *session;
+                }
+            }
+        }
+    }
+
+    auto view = make<View>(move(initial_state));
+    auto& view_reference = *view;
+    m_views.set(view->view_id(), move(view));
+
+    Optional<u64> wake_nonce;
+    if (candidate_wake && wake_session.has_value()) {
+        auto prepared = hibernation_coordinator().prepare_wake(*wake_session, *view_reference.logical_tab_identity(), *view_reference.logical_window_id(), view_reference.view_id());
+        if (prepared.is_error() || !prepared.value().has_value()) {
+            view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::FailedClosed,
+                "This tab's saved recovery state could not be restored safely; it was not loaded as an ordinary tab."_string);
+        } else {
+            auto wake = prepared.release_value().release_value();
+            wake_nonce = wake.operation_nonce;
+            view_reference.set_initial_session_storage(move(wake.session_storage));
+            view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::HubCandidateWake, {});
+            view_reference.set_hibernation_status(wake_nonce, HibernationStatus::Waking, {});
+        }
+    }
+    view_reference.initialize(traversable);
+    if (wake_nonce.has_value()) {
+        if (auto result = hibernation_coordinator().finish_wake_bootstrap(view_reference.view_id(), *wake_nonce); result.is_error()) {
+            auto cleanup = hibernation_coordinator().abort_wake_bootstrap(view_reference.view_id(), *wake_nonce);
+            view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::FailedClosed,
+                "This tab's saved recovery state could not be restored safely; no ordinary navigation was started."_string);
+            if (cleanup.is_error()) {
+                view_reference.set_hibernation_status(wake_nonce, HibernationStatus::RecoveryRequired,
+                    MUST(String::formatted("{}; exact wake cleanup remains pending: {}", result.error(), cleanup.error())));
+            } else {
+                view_reference.set_hibernation_status({}, HibernationStatus::Idle, {});
+            }
+        }
+    }
+    return view_reference;
+}
+
+ErrorOr<NonnullRefPtr<HibernationJournal>> Application::hibernation_journal_for_session(WebView::BrowsingSession& session)
+{
+    auto key = &session;
+    if (auto it = m_hibernation_journals.find(key); it != m_hibernation_journals.end()) {
+        auto live_session = it->value.session.strong_ref();
+        if (live_session && live_session.ptr() == key)
+            return it->value.journal;
+        m_hibernation_journals.remove(key);
+    }
+
+    auto journal = TRY(HibernationJournal::create(WebView::Application::profile().paths().data, session.is_private() == WebView::IsPrivate::Yes));
+    m_hibernation_journals.set(key, { session.make_weak_ptr(), journal });
+    session.on_destroy = [this](WebView::BrowsingSession& destroyed_session) {
+        m_hibernation_journals.remove(&destroyed_session);
+    };
+    return journal;
+}
+
+ErrorOr<void> Application::clear_hibernated_session_storage_accessed_since(WebView::BrowsingSession& session, UnixDateTime since)
+{
+    auto journal = TRY(hibernation_journal_for_session(session));
+    return journal->clear_session_storage_accessed_since(Badge<Hub::Application> {}, since);
+}
+
+ErrorOr<void> Application::ensure_devtools_session_storage_mutation_allowed(WebView::ViewImplementation const& view) const
+{
+    auto* hub_view = find_view(view.view_id());
+    if (!hub_view || !hub_view->allows_session_storage_mutation())
+        return Error::from_string_literal("Session storage cannot be edited while this tab's recovery state is pending");
+    if (m_hibernation_coordinator && m_hibernation_coordinator->has_active_operation_for_view(view.view_id()))
+        return Error::from_string_literal("Session storage cannot be edited while this tab's recovery state is pending");
+    return {};
+}
+
+bool Application::logical_tab_identity_is_bound(WebView::LogicalTabIdentity const& identity, WebView::BrowsingSession const& session, Optional<u64> except_view_id) const
+{
+    if (!identity.is_valid())
+        return false;
+
+    for (auto const& [view_id, view] : m_views) {
+        if (except_view_id.has_value() && view_id == *except_view_id)
+            continue;
+        if (&view->session() != &session)
+            continue;
+        if (view->logical_tab_identity().has_value() && *view->logical_tab_identity() == identity)
+            return true;
+    }
+    return false;
+}
+
+bool Application::bind_view_logical_tab_identity(u64 view_id, WebView::LogicalTabIdentity const& identity, WebView::SessionWindowId window_id)
+{
+    if (!identity.is_valid() || window_id <= 0)
+        return false;
+    auto view_it = m_views.find(view_id);
+    if (view_it == m_views.end())
+        return false;
+    auto& view = *view_it->value;
+    if (logical_tab_identity_is_bound(identity, view.session(), view_id))
+        return false;
+
+    auto disposition = WebView::TabRestoreDisposition::NativeSessionRestore;
+    String failure_message;
+    auto journal = hibernation_journal_for_session(view.session());
+    if (journal.is_error()) {
+        disposition = WebView::TabRestoreDisposition::FailedClosed;
+        failure_message = "This tab's saved recovery state could not be checked safely."_string;
+    } else {
+        auto candidate = journal.value()->load(identity);
+        if (candidate.is_error()) {
+            disposition = WebView::TabRestoreDisposition::FailedClosed;
+            failure_message = "This tab's saved recovery state is damaged or does not match its native identity."_string;
+        } else if (candidate.value().has_value()) {
+            disposition = WebView::TabRestoreDisposition::FailedClosed;
+            failure_message = "This tab has a saved recovery candidate that requires Hub recovery before it can be loaded."_string;
+        }
+    }
+    return view.bind_logical_tab_identity(identity, window_id, disposition, move(failure_message));
+}
+
+bool Application::update_view_logical_tab_window(u64 view_id, WebView::LogicalTabIdentity const& identity, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id)
+{
+    if (!identity.is_valid() || expected_window_id <= 0 || new_window_id <= 0)
+        return false;
+    auto view_it = m_views.find(view_id);
+    if (view_it == m_views.end())
+        return false;
+    return view_it->value->update_logical_tab_window(identity, expected_window_id, new_window_id);
+}
+
+bool Application::forget_logical_tab_identity(WebView::IsPrivate is_private, WebView::LogicalTabIdentity const& identity)
+{
+    if (!identity.is_valid())
+        return false;
+
+    auto session = WebView::Application::existing_session(is_private);
+    if (session) {
+        auto journal = hibernation_journal_for_session(*session);
+        if (journal.is_error() || journal.value()->forget(Badge<Application> {}, identity).is_error())
+            return false;
+        if (auto* identity_service = session->identity_service_if_initialized()) {
+            Vector<WebView::LogicalTabIdentity> identities;
+            identities.append(identity);
+            identity_service->forget_logical_tabs(identities);
+        }
+        if (auto* manager = session->customization_manager_if_initialized())
+            manager->runtime(*session).forget_logical_tab_identity(identity);
+    }
+    return true;
+}
+
+void Application::notify_webdriver_window_created(String const& handle)
+{
+    // NB: WebDriver drives a window from the moment it hears of it. So, it must not hear of one before the UI has asked for
+    //     what its windows start out showing, or that would replace the page WebDriver went to.
+    if (ConnectionFromUI::the() && !m_ui_did_start) {
+        m_webdriver_windows_awaiting_ui.append(handle);
+        return;
+    }
+    WebView::Application::notify_webdriver_window_created(handle);
+}
+
+void Application::ui_did_start()
+{
+    m_ui_did_start = true;
+    for (auto const& handle : m_webdriver_windows_awaiting_ui)
+        WebView::Application::notify_webdriver_window_created(handle);
+    m_webdriver_windows_awaiting_ui.clear();
+}
+
+void Application::set_active_view(Optional<u64> view_id)
+{
+    m_active_view_id = view_id;
+}
+
+Optional<WebView::ViewImplementation&> Application::active_web_view() const
+{
+    if (!m_active_view_id.has_value())
+        return {};
+    return WebView::ViewImplementation::find_view_by_id(*m_active_view_id);
+}
+
+Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* related_view) const
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui)
+        return WebView::Application::open_blank_new_tab(activate_tab, related_view);
+
+    // NB: A tab opened for a page starts out like that page's view, with its privacy, whichever view is active by now.
+    View::InitialState initial_state;
+    if (related_view)
+        initial_state = static_cast<View const&>(*related_view).initial_state_for_related_view();
+    else if (auto active_view = active_web_view(); active_view.has_value())
+        initial_state = static_cast<View&>(*active_view).initial_state_for_related_view();
+    // The renderer creates about:blank before the native UI has assigned its persistent tab
+    // identity. Keep the first real navigation as an undispatched descriptor until the UI binds it.
+    initial_state.requires_logical_tab_identity_binding = true;
+    auto& view = const_cast<Application&>(*this).create_view(move(initial_state));
+    Optional<u64> source_view_id;
+    if (related_view)
+        source_view_id = related_view->view_id();
+    ui->async_app_open_view_in_new_tab(view.view_id(), source_view_id, view.is_private(), activate_tab);
+    return view;
+}
+
+// NB: Which window a tab goes to must not depend on what is active once the UI reads the message. A tab must stay in
+//     the browsing session of the page that opened it. With no such page, the active view here is the one that was
+//     active when the UI sent what led to this, since the UI's messages arrive in order.
+Application::NewTabSource Application::new_tab_source(WebView::ViewImplementation const* source_view) const
+{
+    auto active_view = active_web_view();
+    if (!source_view && active_view.has_value())
+        source_view = &*active_view;
+    if (!source_view)
+        return {};
+    return { source_view->view_id(), source_view->is_private() };
+}
+
+void Application::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* source_view) const
+{
+    if (auto* ui = ConnectionFromUI::the()) {
+        auto source = new_tab_source(source_view);
+        ui->async_app_open_url_in_new_tab(url, activate_tab, source.view_id, source.is_private);
+    } else {
+        WebView::Application::open_url_in_new_tab(url, activate_tab, source_view);
+    }
+}
+
+void Application::activate_or_open_tab_with_url(URL::URL const& url) const
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_activate_or_open_tab_with_url(url);
+    else
+        WebView::Application::activate_or_open_tab_with_url(url);
+}
+
+void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui) {
+        WebView::Application::open_urls_in_new_tabs(urls);
+        return;
+    }
+    Vector<URL::URL> urls_to_open;
+    urls_to_open.append(urls.data(), urls.size());
+    ui->async_app_open_urls_in_new_tabs(move(urls_to_open));
+}
+
+void Application::open_url_in_new_window(URL::URL const& url, WebView::IsPrivate is_private)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_open_url_in_new_window(url, is_private);
+}
+
+void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* source_view) const
+{
+    if (auto* ui = ConnectionFromUI::the()) {
+        auto source = new_tab_source(source_view);
+        ui->async_app_open_navigation_in_new_tab(move(navigation), activate_tab, source.view_id, source.is_private);
+    } else {
+        WebView::Application::open_navigation_in_new_tab(move(navigation), activate_tab, source_view);
+    }
+}
+
+void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_open_navigation_in_new_window(move(navigation), is_private);
+}
+
+NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path(ByteString const& file) const
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui)
+        return WebView::Application::ask_user_for_download_path(file);
+
+    auto promise = Core::Promise<ByteString>::construct();
+    auto request_id = m_next_ui_request_id++;
+    m_pending_download_paths.set(request_id, promise);
+    ui->async_app_ask_user_for_download_path(request_id, file);
+    return promise;
+}
+
+void Application::did_get_download_path(u64 request_id, Optional<ByteString> path)
+{
+    auto promise = m_pending_download_paths.take(request_id);
+    if (!promise.has_value())
+        return;
+    if (path.has_value())
+        (*promise)->resolve(path.release_value());
+    else
+        (*promise)->reject(Error::from_errno(ECANCELED));
+}
+
+void Application::display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_display_download_confirmation_dialog(MUST(String::from_utf8(download_name)), path.string());
+    else
+        WebView::Application::display_download_confirmation_dialog(download_name, path);
+}
+
+void Application::display_error_dialog(StringView error_message) const
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_display_error_dialog(MUST(String::from_utf8(error_message)));
+    else
+        WebView::Application::display_error_dialog(error_message);
+}
+
+void Application::set_clipboard_text(String text, ClipboardType type)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_set_clipboard_text(move(text), type);
+    else
+        WebView::Application::set_clipboard_text(move(text), type);
+}
+
+void Application::insert_clipboard_item(Web::Clipboard::SystemClipboardItem item)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_insert_clipboard_item(move(item));
+    else
+        WebView::Application::insert_clipboard_item(move(item));
+}
+
+void Application::read_clipboard_text(ClipboardType type, Function<void(Utf16String)> on_read) const
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui) {
+        WebView::Application::read_clipboard_text(type, move(on_read));
+        return;
+    }
+    auto request_id = m_next_ui_request_id++;
+    m_pending_clipboard_text_reads.set(request_id, move(on_read));
+    ui->async_app_read_clipboard_text(request_id, type);
+}
+
+void Application::did_read_clipboard_text(u64 request_id, Utf16String text)
+{
+    if (auto on_read = m_pending_clipboard_text_reads.take(request_id); on_read.has_value())
+        (*on_read)(move(text));
+}
+
+void Application::read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)> on_read) const
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui) {
+        WebView::Application::read_clipboard_item(move(on_read));
+        return;
+    }
+    auto request_id = m_next_ui_request_id++;
+    m_pending_clipboard_item_reads.set(request_id, move(on_read));
+    ui->async_app_read_clipboard_item(request_id);
+}
+
+void Application::did_read_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem item)
+{
+    if (auto on_read = m_pending_clipboard_item_reads.take(request_id); on_read.has_value())
+        (*on_read)(move(item));
+}
+
+void Application::update_tabs_display() const
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_update_tabs_display();
+}
+
+void Application::did_clear_history_since(UnixDateTime since) const
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_did_clear_history_since(since);
+}
+
+void Application::quit_for_signal()
+{
+    // NB: The UI keeps the session, so it is the UI that quits. We end along with it.
+    if (auto* ui = ConnectionFromUI::the()) {
+        ui->async_app_quit_for_signal();
+        return;
+    }
+    WebView::Application::quit_for_signal();
+}
+
+void Application::destroy_view(u64 view_id)
+{
+    if (m_hibernation_coordinator)
+        m_hibernation_coordinator->view_will_be_destroyed(view_id);
+    m_views.remove(view_id);
+}
+
+Core::EventLoop& Application::create_platform_event_loop()
+{
+    // Headless mode has no UI to show anything in.
+    if (browser_options().headless_mode.has_value())
+        detach_from_host();
+
+    if (m_host)
+        m_host->will_create_event_loop(arguments());
+    auto& event_loop = WebView::Application::create_platform_event_loop();
+    if (m_host)
+        m_host->did_create_event_loop(event_loop);
+    return event_loop;
+}
+
+NonnullOwnPtr<WebView::MicrophoneAuthorizer> Application::create_microphone_authorizer()
+{
+    // NB: The UI tells of no authorization where the system has no say over the microphone.
+    if (auto const* info = ui_info(); info && info->microphone_authorization.has_value())
+        return make<MicrophoneAuthorizerInUI>(*info->microphone_authorization);
+    return WebView::Application::create_microphone_authorizer();
+}
+
+NonnullOwnPtr<WebView::NotificationBackend> Application::create_notification_backend()
+{
+    if (ConnectionFromUI::the())
+        return make<NotificationBackendInUI>();
+    return WebView::Application::create_notification_backend();
+}
+
+void Application::on_devtools_enabled() const
+{
+    WebView::Application::on_devtools_enabled();
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_did_enable_devtools();
+}
+
+void Application::on_devtools_disabled() const
+{
+    WebView::Application::on_devtools_disabled();
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_did_disable_devtools();
+}
+
+void Application::create_platform_actions()
+{
+    if (m_host)
+        m_host->create_platform_actions();
+    else
+        WebView::Application::create_platform_actions();
+}
+
+Optional<String> Application::ui_font_family() const
+{
+    if (m_host)
+        return m_host->ui_font_family();
+    if (auto const* info = ui_info())
+        return info->ui_font_family;
+    return WebView::Application::ui_font_family();
+}
+
+Web::CSS::PreferredColorScheme Application::interface_color_scheme() const
+{
+    if (m_host)
+        return m_host->interface_color_scheme();
+    if (auto const* info = ui_info())
+        return info->interface_color_scheme;
+    return WebView::Application::interface_color_scheme();
+}
+
+Optional<String> Application::system_font_family() const
+{
+    if (m_host)
+        return m_host->system_font_family();
+    if (auto const* info = ui_info())
+        return info->system_font_family;
+    return WebView::Application::system_font_family();
+}
+
+bool Application::supports_picture_in_picture() const
+{
+    if (m_host)
+        return m_host->supports_picture_in_picture();
+    if (auto const* info = ui_info())
+        return info->supports_picture_in_picture;
+    return WebView::Application::supports_picture_in_picture();
+}
+
+OwnPtr<WebView::PictureInPictureWindow> Application::create_picture_in_picture_window(WebView::WebContentPage& requesting_page, WebView::CanonicalTraversable& traversable, Gfx::IntSize video_size)
+{
+    if (!ConnectionFromUI::the())
+        return WebView::Application::create_picture_in_picture_window(requesting_page, traversable, video_size);
+
+    auto& owner_view = static_cast<View&>(requesting_page.view());
+    auto initial_state = owner_view.initial_state_for_related_view();
+    initial_state.owner_view_id = owner_view.view_id();
+    initial_state.is_tab = false;
+    auto screen_size = owner_view.screen_size();
+    auto& view = create_view(move(initial_state), traversable);
+    return make<PictureInPictureWindowInUI>(view, owner_view.view_id(), video_size, WebView::PictureInPictureWindow::initial_size(video_size, screen_size));
+}
+
+void Application::focus_page_from_notification(WebView::WebContentPage& page)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_focus_view_from_notification(page.view().view_id());
+}
+
+void Application::open_url_in_new_tab_from_notification(URL::URL const& url, Web::PageId, WebView::CanonicalTraversable* canonical_traversable, WebView::IsPrivate is_private)
+{
+    Optional<u64> view_id;
+    if (canonical_traversable) {
+        if (auto view = canonical_traversable->view(); view.has_value())
+            view_id = view->view_id();
+    }
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_app_open_url_in_new_tab_from_notification(url, view_id, is_private);
+}
+
+void Application::resolve_external_url_handler(URL::URL const& url, WebView::ExternalURLHandlerCallback callback) const
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui) {
+        WebView::Application::resolve_external_url_handler(url, move(callback));
+        return;
+    }
+    auto request_id = m_next_ui_request_id++;
+    m_pending_external_url_handlers.set(request_id, move(callback));
+    ui->async_external_url_resolve_handler(request_id, url);
+}
+
+void Application::did_resolve_external_url_handler(u64 request_id, Optional<u64> handler_id, String application_name, bool is_ladybird)
+{
+    auto callback = m_pending_external_url_handlers.take(request_id);
+    if (!callback.has_value())
+        return;
+    if (handler_id.has_value())
+        (*callback)(adopt_ref(*new ExternalURLHandlerInUI(*handler_id, move(application_name), is_ladybird)));
+    else
+        (*callback)(nullptr);
+}
+
+void Application::launch_external_url(u64 handler_id, URL::URL const& url, Function<void(bool)> callback) const
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui) {
+        callback(false);
+        return;
+    }
+    auto request_id = m_next_ui_request_id++;
+    m_pending_external_url_launches.set(request_id, move(callback));
+    ui->async_external_url_launch(handler_id, request_id, url);
+}
+
+void Application::did_launch_external_url(u64 request_id, bool launched)
+{
+    if (auto callback = m_pending_external_url_launches.take(request_id); callback.has_value())
+        (*callback)(launched);
+}
+
+bool Application::supports_clipboard_type(WebView::Application::ClipboardType type) const
+{
+    if (m_host)
+        return m_host->supports_clipboard_type(type);
+    if (auto const* info = ui_info())
+        return type == ClipboardType::Text || info->supports_selection_clipboard;
+    return WebView::Application::supports_clipboard_type(type);
+}
+
+bool Application::supports_system_menu_bar() const
+{
+    if (m_host)
+        return m_host->supports_system_menu_bar();
+    if (auto const* info = ui_info())
+        return info->supports_system_menu_bar;
+    return WebView::Application::supports_system_menu_bar();
+}
+
+bool Application::supports_vertical_tabs() const
+{
+    if (m_host)
+        return m_host->supports_vertical_tabs();
+    if (auto const* info = ui_info())
+        return info->supports_vertical_tabs;
+    return WebView::Application::supports_vertical_tabs();
+}
+
+bool Application::supports_private_browsing_windows() const
+{
+    if (m_host)
+        return m_host->supports_private_browsing_windows();
+    if (auto const* info = ui_info())
+        return info->supports_private_browsing_windows;
+    return WebView::Application::supports_private_browsing_windows();
+}
+
+bool Application::supports_client_side_window_decorations() const
+{
+    if (m_host)
+        return m_host->supports_client_side_window_decorations();
+    if (auto const* info = ui_info())
+        return info->supports_client_side_window_decorations;
+    return WebView::Application::supports_client_side_window_decorations();
+}
+
+bool Application::platform_reports_scroll_momentum() const
+{
+    if (m_host)
+        return m_host->platform_reports_scroll_momentum();
+    if (auto const* info = ui_info())
+        return info->reports_scroll_momentum;
+    return WebView::Application::platform_reports_scroll_momentum();
+}
+
+bool Application::platform_scrolls_elastically() const
+{
+    if (m_host)
+        return m_host->platform_scrolls_elastically();
+    if (auto const* info = ui_info())
+        return info->scrolls_elastically;
+    return WebView::Application::platform_scrolls_elastically();
+}
+
+bool Application::platform_scrollbar_track_press_jumps() const
+{
+    if (m_host)
+        return m_host->platform_scrollbar_track_press_jumps();
+    if (auto const* info = ui_info())
+        return info->scrollbar_track_press_jumps;
+    return WebView::Application::platform_scrollbar_track_press_jumps();
+}
+
+Vector<String> Application::platform_preferred_languages() const
+{
+    if (m_host)
+        return m_host->platform_preferred_languages();
+    if (auto const* info = ui_info())
+        return info->preferred_languages;
+    return WebView::Application::platform_preferred_languages();
+}
+
+Optional<Gfx::GpuDeviceIdentity> Application::platform_presentation_gpu_device() const
+{
+    if (m_host)
+        return m_host->platform_presentation_gpu_device();
+    if (auto const* info = ui_info())
+        return info->presentation_gpu_device;
+    return WebView::Application::platform_presentation_gpu_device();
+}
+
+Vector<u64> Application::platform_presentation_drm_format_modifiers() const
+{
+    if (m_host)
+        return m_host->platform_presentation_drm_format_modifiers();
+    if (auto const* info = ui_info())
+        return info->presentation_drm_format_modifiers;
+    return WebView::Application::platform_presentation_drm_format_modifiers();
+}
+
+}

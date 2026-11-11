@@ -25,6 +25,32 @@ pub(crate) struct GlyphData {
     pub(crate) width: f32,
     /// Whether the glyphs are set upright in vertical text, one em apart along the inline axis.
     pub(crate) is_upright: bool,
+    /// Where merging more glyphs into the run last left it.
+    pub(crate) derived_placements_end: Option<libgfx_rust::text_layout::DerivedPlacementsEnd>,
+}
+
+/// The glyphs of a text item and the font they are set in, which a line merges into a fragment or makes one of.
+pub(crate) struct ItemGlyphRun<'run> {
+    pub(crate) glyphs: std::borrow::Cow<'run, libgfx_rust::text_layout::GlyphBuffer>,
+    pub(crate) font: &'run libgfx_rust::font::FontHandle,
+    pub(crate) text_type: u8,
+    pub(crate) width: f32,
+    pub(crate) is_upright: bool,
+}
+
+impl ItemGlyphRun<'_> {
+    /// The glyph run of a fragment made of these glyphs alone, which shares them with the shape they came from until
+    /// merging more into it changes them.
+    pub(crate) fn into_glyph_data(self) -> GlyphData {
+        GlyphData {
+            glyphs: self.glyphs.into_owned(),
+            font: self.font.clone(),
+            text_type: self.text_type,
+            width: self.width,
+            is_upright: self.is_upright,
+            derived_placements_end: None,
+        }
+    }
 }
 
 // The advance of a run's trailing whitespace, recorded at shaping time so that trimming it subtracts exactly what
@@ -35,19 +61,27 @@ pub(crate) struct TrailingWhitespace {
     pub(crate) inline_size: CssPixels,
 }
 
+impl std::ops::AddAssign for TrailingWhitespace {
+    fn add_assign(&mut self, other: Self) {
+        self.length_in_code_units += other.length_in_code_units;
+        self.inline_size += other.inline_size;
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct LineBoxFragmentData {
     pub(crate) record: inline_content::FragmentRecord,
     pub(crate) glyphs: Option<GlyphData>,
     pub(crate) insert_position: f32,
     pub(crate) current_insert_direction: u8,
-    pub(crate) has_trailing_whitespace: bool,
     pub(crate) has_text_overflow_ellipsis: bool,
     pub(crate) has_soft_wrap_opportunity_after: bool,
     pub(crate) is_fully_truncated: bool,
     pub(crate) trailing_whitespace: TrailingWhitespace,
     pub(crate) text_utf16: *const u16,
     pub(crate) text_length_in_code_units: usize,
+    /// For the fragment of an element item, the sizes and box sides of its box, as the item carries them.
+    pub(crate) box_cells: Option<used_values::RootInputCells>,
 }
 
 #[derive(Clone, Copy)]
@@ -111,7 +145,7 @@ impl LineBoxFragmentData {
             dom_start_offset_in_node: 0,
             dom_end_offset_in_node: 0,
             dom_end_offset_with_trailing_whitespace: 0,
-            trailing_whitespace_length_in_code_units: 0,
+            trimmed_trailing_whitespace: TrailingWhitespace::default(),
             glyph_run: None,
         };
         let mut fragment = Self::with_record(record, glyphs);
@@ -126,13 +160,13 @@ impl LineBoxFragmentData {
             glyphs,
             insert_position: 0.0,
             current_insert_direction: direction::LTR,
-            has_trailing_whitespace: false,
             has_text_overflow_ellipsis: false,
             has_soft_wrap_opportunity_after: false,
             is_fully_truncated: false,
             trailing_whitespace: TrailingWhitespace::default(),
             text_utf16: std::ptr::null(),
             text_length_in_code_units: 0,
+            box_cells: None,
         };
         if let Some(glyphs) = &fragment.glyphs {
             fragment.current_insert_direction = fragment.resolve_glyph_run_direction(glyphs.text_type);
@@ -141,6 +175,13 @@ impl LineBoxFragmentData {
             }
         }
         fragment
+    }
+
+    /// The sizes and box sides of the box of the fragment of an element item.
+    #[track_caller]
+    pub(crate) fn box_cells(&self) -> used_values::RootInputCells {
+        self.box_cells
+            .expect("the fragment of an element item carries the cells of its box")
     }
 
     pub(crate) fn text(&self) -> &[u16] {
@@ -171,7 +212,7 @@ impl LineBoxFragmentData {
         }
     }
 
-    pub(crate) fn append_glyph_run(&mut self, run: GlyphData, run_inline_size: CssPixels, text_offset: usize) {
+    pub(crate) fn append_glyph_run(&mut self, run: &ItemGlyphRun<'_>, run_inline_size: CssPixels, text_offset: usize) {
         let text_offset = u32::try_from(text_offset).expect("text offset fits a shaping cluster index");
         match self.direction {
             direction::LTR => self.append_glyph_run_ltr(run, run_inline_size, text_offset),
@@ -180,7 +221,7 @@ impl LineBoxFragmentData {
         }
     }
 
-    fn append_glyph_run_ltr(&mut self, run: GlyphData, run_inline_size: CssPixels, text_offset: u32) {
+    fn append_glyph_run_ltr(&mut self, run: &ItemGlyphRun<'_>, run_inline_size: CssPixels, text_offset: u32) {
         let run_direction = self.resolve_glyph_run_direction(run.text_type);
         let inline_offset = self.inline_length.to_double() as f32;
 
@@ -191,32 +232,44 @@ impl LineBoxFragmentData {
             self.current_insert_direction = run_direction;
         }
 
-        let existing = self
-            .glyphs
-            .as_mut()
-            .expect("merged fragment must have a glyph run")
-            .glyphs
-            .to_mut();
+        let insert_position = self.insert_position;
+        let glyph_data = self.glyphs.as_mut().expect("merged fragment must have a glyph run");
+        if run_direction == direction::LTR
+            && glyph_data.glyphs.append_keeping_placements_derived(
+                &mut glyph_data.derived_placements_end,
+                &run.glyphs,
+                inline_offset,
+                text_offset,
+            )
+        {
+            self.inline_length += run_inline_size;
+            return;
+        }
+        let existing = &mut glyph_data.glyphs;
         existing.reserve(run.glyphs.len());
         match run_direction {
             direction::LTR => {
-                for mut glyph in run.glyphs.iter().copied() {
-                    glyph.x += inline_offset;
-                    glyph.cluster_start += text_offset;
-                    existing.push(glyph);
+                for placed in run.glyphs.placed() {
+                    existing.push_placed(libgfx_rust::text_layout::PlacedGlyph {
+                        x: placed.x + inline_offset,
+                        cluster_start: placed.cluster_start + text_offset,
+                        ..placed
+                    });
                 }
             }
             direction::RTL => {
                 let run_offset = run_inline_size.to_double() as f32;
-                for glyph in existing.iter_mut() {
-                    if glyph.x >= self.insert_position {
-                        glyph.x += run_offset;
+                existing.update_positions(|_, x, _| {
+                    if *x >= insert_position {
+                        *x += run_offset;
                     }
-                }
-                for mut glyph in run.glyphs.iter().copied() {
-                    glyph.x += self.insert_position;
-                    glyph.cluster_start += text_offset;
-                    existing.push(glyph);
+                });
+                for placed in run.glyphs.placed() {
+                    existing.push_placed(libgfx_rust::text_layout::PlacedGlyph {
+                        x: placed.x + insert_position,
+                        cluster_start: placed.cluster_start + text_offset,
+                        ..placed
+                    });
                 }
             }
             _ => unreachable!(),
@@ -224,7 +277,7 @@ impl LineBoxFragmentData {
         self.inline_length += run_inline_size;
     }
 
-    fn append_glyph_run_rtl(&mut self, run: GlyphData, run_inline_size: CssPixels, text_offset: u32) {
+    fn append_glyph_run_rtl(&mut self, run: &ItemGlyphRun<'_>, run_inline_size: CssPixels, text_offset: u32) {
         let run_direction = self.resolve_glyph_run_direction(run.text_type);
         let run_offset = run_inline_size.to_double() as f32;
 
@@ -235,35 +288,37 @@ impl LineBoxFragmentData {
             self.current_insert_direction = run_direction;
         }
 
-        let existing = self
+        let insert_position = self.insert_position;
+        let existing = &mut self
             .glyphs
             .as_mut()
             .expect("merged fragment must have a glyph run")
-            .glyphs
-            .to_mut();
+            .glyphs;
         existing.reserve(run.glyphs.len());
         match run_direction {
             direction::LTR => {
-                for glyph in existing.iter_mut() {
-                    if glyph.x >= self.insert_position {
-                        glyph.x += run_offset;
+                existing.update_positions(|_, x, _| {
+                    if *x >= insert_position {
+                        *x += run_offset;
                     }
-                }
-                for mut glyph in run.glyphs.iter().copied() {
-                    glyph.x += self.insert_position;
-                    glyph.cluster_start += text_offset;
-                    existing.push(glyph);
+                });
+                for placed in run.glyphs.placed() {
+                    existing.push_placed(libgfx_rust::text_layout::PlacedGlyph {
+                        x: placed.x + insert_position,
+                        cluster_start: placed.cluster_start + text_offset,
+                        ..placed
+                    });
                 }
             }
             direction::RTL => {
                 if run.text_type != GLYPH_TEXT_TYPE_END_PADDING {
-                    for glyph in existing.iter_mut() {
-                        glyph.x += run_offset;
-                    }
+                    existing.update_positions(|_, x, _| *x += run_offset);
                 }
-                for mut glyph in run.glyphs.iter().copied() {
-                    glyph.cluster_start += text_offset;
-                    existing.push(glyph);
+                for placed in run.glyphs.placed() {
+                    existing.push_placed(libgfx_rust::text_layout::PlacedGlyph {
+                        cluster_start: placed.cluster_start + text_offset,
+                        ..placed
+                    });
                 }
             }
             _ => unreachable!(),

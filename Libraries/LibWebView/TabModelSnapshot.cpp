@@ -611,6 +611,375 @@ static ErrorOr<void> validate_snapshot(TabModelSnapshot const& snapshot)
     return {};
 }
 
+static ErrorOr<void> validate_stack_snapshot(TabModelStackSnapshot const& snapshot)
+{
+    if (snapshot.version != TabModelStackSnapshot::current_version || snapshot.window_id <= 0
+        || snapshot.tabs.size() + snapshot.stacks.size() > TabModelSnapshot::maximum_nodes
+        || snapshot.root_children.size() > TabModelSnapshot::maximum_nodes)
+        return invalid_snapshot();
+
+    HashMap<SessionTabId, TabModelStackSnapshotTab const*> tabs;
+    HashMap<String, bool> incarnations;
+    HashMap<i64, TabModelStackSnapshotStack const*> stacks;
+    for (auto const& tab : snapshot.tabs) {
+        if (!tab.identity.is_valid() || tab.identity.tab_id <= 0 || tabs.contains(tab.identity.tab_id) || incarnations.contains(tab.identity.incarnation))
+            return invalid_snapshot();
+        tabs.set(tab.identity.tab_id, &tab);
+        incarnations.set(tab.identity.incarnation, true);
+    }
+    for (auto const& stack : snapshot.stacks) {
+        if (stack.id.value <= 0 || stacks.contains(stack.id.value)
+            || stack.name.byte_count() > 4096 || stack.color.byte_count() > 256
+            || stack.children.size() > TabModelSnapshot::maximum_nodes)
+            return invalid_snapshot();
+        stacks.set(stack.id.value, &stack);
+    }
+
+    for (auto const& stack : snapshot.stacks) {
+        HashMap<i64, bool> seen;
+        auto parent = stack.parent_stack;
+        size_t depth = 0;
+        while (parent.has_value()) {
+            if (++depth > TabModelSnapshot::maximum_depth || seen.contains(parent->value))
+                return invalid_snapshot();
+            seen.set(parent->value, true);
+            auto parent_stack = stacks.find(parent->value);
+            if (parent_stack == stacks.end())
+                return invalid_snapshot();
+            parent = parent_stack->value->parent_stack;
+        }
+    }
+
+    HashMap<SessionTabId, bool> placed_tabs;
+    HashMap<i64, bool> placed_stacks;
+    size_t placement_count = 0;
+    auto validate_children = [&](ReadonlySpan<ModelItemId> children, Optional<StackId> parent) -> ErrorOr<void> {
+        for (auto child : children) {
+            if (++placement_count > TabModelSnapshot::maximum_nodes)
+                return invalid_snapshot();
+            if (child.kind == ModelItemId::Kind::Tab) {
+                auto tab = tabs.find(child.value);
+                if (tab == tabs.end() || placed_tabs.contains(child.value) || tab->value->parent_stack != parent)
+                    return invalid_snapshot();
+                placed_tabs.set(child.value, true);
+            } else if (child.kind == ModelItemId::Kind::Stack) {
+                auto stack = stacks.find(child.value);
+                if (stack == stacks.end() || placed_stacks.contains(child.value) || stack->value->parent_stack != parent)
+                    return invalid_snapshot();
+                placed_stacks.set(child.value, true);
+            } else {
+                return invalid_snapshot();
+            }
+        }
+        return {};
+    };
+    TRY(validate_children(snapshot.root_children, {}));
+    for (auto const& stack : snapshot.stacks)
+        TRY(validate_children(stack.children, stack.id));
+    if (placed_tabs.size() != tabs.size() || placed_stacks.size() != stacks.size())
+        return invalid_snapshot();
+
+    for (auto const& stack : snapshot.stacks) {
+        if (!stack.last_active_tab.has_value())
+            continue;
+        auto tab = tabs.find(stack.last_active_tab.value());
+        if (tab == tabs.end())
+            return invalid_snapshot();
+        auto parent = tab->value->parent_stack;
+        bool descendant = false;
+        size_t depth = 0;
+        while (parent.has_value()) {
+            if (++depth > TabModelSnapshot::maximum_depth)
+                return invalid_snapshot();
+            if (parent.value() == stack.id) {
+                descendant = true;
+                break;
+            }
+            auto ancestor = stacks.find(parent->value);
+            if (ancestor == stacks.end())
+                return invalid_snapshot();
+            parent = ancestor->value->parent_stack;
+        }
+        if (!descendant)
+            return invalid_snapshot();
+    }
+    return {};
+}
+
+ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::from_snapshot(TabModelSnapshot const& snapshot, ReadonlySpan<LogicalTabIdentity> identities)
+{
+    TRY(validate_snapshot(snapshot));
+    if (identities.size() != snapshot.tabs.size())
+        return invalid_snapshot();
+
+    HashMap<SessionTabId, LogicalTabIdentity> identity_by_id;
+    for (auto const& identity : identities) {
+        if (!identity.is_valid() || identity_by_id.contains(identity.tab_id))
+            return invalid_snapshot();
+        identity_by_id.set(identity.tab_id, identity);
+    }
+
+    TabModelStackSnapshot result;
+    result.window_id = snapshot.window_id;
+    result.root_children = snapshot.root_children;
+    result.tabs.ensure_capacity(snapshot.tabs.size());
+    for (auto const& row : snapshot.tabs) {
+        auto identity = identity_by_id.find(row.record.id);
+        if (identity == identity_by_id.end())
+            return invalid_snapshot();
+        result.tabs.append({ .identity = identity->value, .parent_stack = row.record.parent_stack, .keep_awake = row.record.keep_awake });
+    }
+    result.stacks.ensure_capacity(snapshot.stacks.size());
+    for (auto const& row : snapshot.stacks) {
+        auto const& stack = row.stack;
+        result.stacks.append({
+            .id = stack.id,
+            .parent_stack = stack.parent_stack,
+            .name = stack.name,
+            .color = stack.color,
+            .collapsed = stack.collapsed,
+            .keep_awake = stack.keep_awake,
+            .last_active_tab = stack.last_active_tab,
+            .children = row.children,
+        });
+    }
+    TRY(validate_stack_snapshot(result));
+    return result;
+}
+
+ErrorOr<String> TabModelStackSnapshot::encode() const
+{
+    TRY(validate_stack_snapshot(*this));
+    StringBuilder builder;
+    TRY(builder.try_append('{'));
+    bool first_root_field = true;
+    TRY(append_json_unsigned_number_field(builder, "version"sv, version, first_root_field));
+    TRY(append_json_signed_decimal_field(builder, "window"sv, window_id, first_root_field));
+    TRY(append_json_field_prefix(builder, "children"sv, first_root_field));
+    TRY(append_items_array_json(builder, root_children));
+    TRY(append_json_field_prefix(builder, "tabs"sv, first_root_field));
+    TRY(builder.try_append('['));
+    bool first_tab = true;
+    for (auto const& tab : tabs) {
+        if (!first_tab)
+            TRY(builder.try_append(','));
+        first_tab = false;
+        TRY(builder.try_append('{'));
+        bool first_field = true;
+        TRY(append_json_signed_decimal_field(builder, "id"sv, tab.identity.tab_id, first_field));
+        TRY(append_json_string_field(builder, "incarnation"sv, tab.identity.incarnation.bytes_as_string_view(), first_field));
+        if (tab.parent_stack.has_value())
+            TRY(append_json_signed_decimal_field(builder, "parent"sv, tab.parent_stack->value, first_field));
+        TRY(append_json_boolean_field(builder, "keepAwake"sv, tab.keep_awake, first_field));
+        TRY(builder.try_append('}'));
+    }
+    TRY(builder.try_append(']'));
+    TRY(append_json_field_prefix(builder, "stacks"sv, first_root_field));
+    TRY(builder.try_append('['));
+    bool first_stack = true;
+    for (auto const& stack : stacks) {
+        if (!first_stack)
+            TRY(builder.try_append(','));
+        first_stack = false;
+        TRY(builder.try_append('{'));
+        bool first_field = true;
+        TRY(append_json_signed_decimal_field(builder, "id"sv, stack.id.value, first_field));
+        if (stack.parent_stack.has_value())
+            TRY(append_json_signed_decimal_field(builder, "parent"sv, stack.parent_stack->value, first_field));
+        TRY(append_json_string_field(builder, "name"sv, stack.name.bytes_as_string_view(), first_field));
+        TRY(append_json_string_field(builder, "color"sv, stack.color.bytes_as_string_view(), first_field));
+        TRY(append_json_boolean_field(builder, "collapsed"sv, stack.collapsed, first_field));
+        TRY(append_json_boolean_field(builder, "keepAwake"sv, stack.keep_awake, first_field));
+        if (stack.last_active_tab.has_value())
+            TRY(append_json_signed_decimal_field(builder, "lastActiveTab"sv, stack.last_active_tab.value(), first_field));
+        TRY(append_json_field_prefix(builder, "children"sv, first_field));
+        TRY(append_items_array_json(builder, stack.children));
+        TRY(builder.try_append('}'));
+        if (builder.length() > maximum_serialized_bytes)
+            return invalid_snapshot();
+    }
+    TRY(builder.try_append("]}"sv));
+    if (builder.length() > maximum_serialized_bytes)
+        return invalid_snapshot();
+    return builder.to_string();
+}
+
+ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::decode(StringView serialized)
+{
+    if (serialized.is_empty() || serialized.length() > maximum_serialized_bytes)
+        return invalid_snapshot();
+    size_t depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (auto ch : serialized) {
+        if (in_string) {
+            if (escaped)
+                escaped = false;
+            else if (ch == '\\')
+                escaped = true;
+            else if (ch == '"')
+                in_string = false;
+            continue;
+        }
+        if (ch == '"')
+            in_string = true;
+        else if (ch == '{' || ch == '[') {
+            if (++depth > TabModelSnapshot::maximum_depth)
+                return invalid_snapshot();
+        } else if ((ch == '}' || ch == ']') && depth > 0) {
+            --depth;
+        }
+    }
+    auto json = TRY(JsonValue::from_string(serialized));
+    if (!json.is_object())
+        return invalid_snapshot();
+    auto const& root = json.as_object();
+    auto version = root.get_integer<u32>("version"sv);
+    if (!version.has_value() || version.value() != current_version)
+        return invalid_snapshot();
+
+    TabModelStackSnapshot snapshot;
+    snapshot.version = version.value();
+    snapshot.window_id = TRY(parse_decimal(root, "window"sv, true));
+    snapshot.root_children = TRY(decode_items(root, "children"sv));
+    auto tabs = root.get_array("tabs"sv);
+    auto stacks = root.get_array("stacks"sv);
+    if (!tabs.has_value() || !stacks.has_value() || tabs->size() + stacks->size() > TabModelSnapshot::maximum_nodes)
+        return invalid_snapshot();
+    snapshot.tabs.ensure_capacity(tabs->size());
+    for (auto const& value : tabs->values()) {
+        if (!value.is_object())
+            return invalid_snapshot();
+        auto const& object = value.as_object();
+        TabModelStackSnapshotTab tab;
+        tab.identity.tab_id = TRY(parse_decimal(object, "id"sv, true));
+        auto incarnation = object.get_string("incarnation"sv);
+        auto keep_awake = object.get_bool("keepAwake"sv);
+        if (!incarnation.has_value() || !keep_awake.has_value())
+            return invalid_snapshot();
+        tab.identity.incarnation = incarnation.value();
+        tab.keep_awake = keep_awake.value();
+        if (auto parent = TRY(parse_optional_decimal(object, "parent"sv, true)); parent.has_value())
+            tab.parent_stack = StackId { parent.value() };
+        snapshot.tabs.append(move(tab));
+    }
+    snapshot.stacks.ensure_capacity(stacks->size());
+    for (auto const& value : stacks->values()) {
+        if (!value.is_object())
+            return invalid_snapshot();
+        auto const& object = value.as_object();
+        TabModelStackSnapshotStack stack;
+        stack.id = { TRY(parse_decimal(object, "id"sv, true)) };
+        if (auto parent = TRY(parse_optional_decimal(object, "parent"sv, true)); parent.has_value())
+            stack.parent_stack = StackId { parent.value() };
+        auto name = object.get_string("name"sv);
+        auto color = object.get_string("color"sv);
+        auto collapsed = object.get_bool("collapsed"sv);
+        auto keep_awake = object.get_bool("keepAwake"sv);
+        if (!name.has_value() || !color.has_value() || !collapsed.has_value() || !keep_awake.has_value())
+            return invalid_snapshot();
+        stack.name = name.value();
+        stack.color = color.value();
+        stack.collapsed = collapsed.value();
+        stack.keep_awake = keep_awake.value();
+        if (auto last_active = TRY(parse_optional_decimal(object, "lastActiveTab"sv, true)); last_active.has_value())
+            stack.last_active_tab = last_active.value();
+        stack.children = TRY(decode_items(object, "children"sv));
+        snapshot.stacks.append(move(stack));
+    }
+    TRY(validate_stack_snapshot(snapshot));
+    return snapshot;
+}
+
+ErrorOr<Vector<SessionTabId>> TabModelStackSnapshot::ordered_tab_ids() const
+{
+    TRY(validate_stack_snapshot(*this));
+    HashMap<i64, TabModelStackSnapshotStack const*> stacks_by_id;
+    for (auto const& stack : stacks)
+        stacks_by_id.set(stack.id.value, &stack);
+
+    struct Frame {
+        ReadonlySpan<ModelItemId> children;
+        size_t index { 0 };
+    };
+    Vector<Frame> frames;
+    frames.append({ root_children, 0 });
+    Vector<SessionTabId> tab_ids;
+    tab_ids.ensure_capacity(tabs.size());
+    while (!frames.is_empty()) {
+        auto& frame = frames.last();
+        if (frame.index == frame.children.size()) {
+            frames.take_last();
+            continue;
+        }
+        auto child = frame.children[frame.index++];
+        if (child.kind == ModelItemId::Kind::Tab) {
+            tab_ids.append(child.value);
+            continue;
+        }
+        auto stack = stacks_by_id.find(child.value);
+        if (stack == stacks_by_id.end())
+            return invalid_snapshot();
+        frames.append({ stack->value->children, 0 });
+    }
+    if (tab_ids.size() != tabs.size())
+        return invalid_snapshot();
+    return tab_ids;
+}
+
+ErrorOr<TabModelSnapshot> TabModelStackSnapshot::apply_to(TabModelSnapshot native_snapshot, ReadonlySpan<LogicalTabIdentity> native_identities) const
+{
+    TRY(validate_stack_snapshot(*this));
+    TRY(validate_snapshot(native_snapshot));
+    if (native_snapshot.window_id != window_id || native_snapshot.tabs.size() != tabs.size() || native_identities.size() != tabs.size())
+        return invalid_snapshot();
+
+    HashMap<SessionTabId, LogicalTabIdentity> expected_identities;
+    for (auto const& tab : tabs)
+        expected_identities.set(tab.identity.tab_id, tab.identity);
+    HashMap<SessionTabId, bool> seen_native_identities;
+    for (auto const& identity : native_identities) {
+        auto expected = expected_identities.find(identity.tab_id);
+        if (!identity.is_valid() || expected == expected_identities.end() || expected->value != identity || seen_native_identities.contains(identity.tab_id))
+            return invalid_snapshot();
+        seen_native_identities.set(identity.tab_id, true);
+    }
+    if (seen_native_identities.size() != expected_identities.size())
+        return invalid_snapshot();
+
+    HashMap<SessionTabId, TabModelStackSnapshotTab const*> metadata_by_tab;
+    for (auto const& tab : tabs)
+        metadata_by_tab.set(tab.identity.tab_id, &tab);
+    for (auto& tab : native_snapshot.tabs) {
+        auto metadata = metadata_by_tab.find(tab.record.id);
+        if (metadata == metadata_by_tab.end())
+            return invalid_snapshot();
+        tab.record.parent_stack = metadata->value->parent_stack;
+        tab.record.keep_awake = metadata->value->keep_awake;
+    }
+
+    native_snapshot.root_children = root_children;
+    native_snapshot.stacks.clear_with_capacity();
+    native_snapshot.stacks.ensure_capacity(stacks.size());
+    for (auto const& stack : stacks) {
+        native_snapshot.stacks.append({
+            .stack = {
+                .id = stack.id,
+                .window_id = window_id,
+                .parent_stack = stack.parent_stack,
+                .name = stack.name,
+                .color = stack.color,
+                .collapsed = stack.collapsed,
+                .keep_awake = stack.keep_awake,
+                .last_active_tab = stack.last_active_tab,
+            },
+            .children = stack.children,
+        });
+    }
+    TRY(validate_snapshot(native_snapshot));
+    return native_snapshot;
+}
+
 ErrorOr<TabModelSnapshot> TabModelSnapshot::capture(TabModel const& model, SessionWindowId window)
 {
     auto snapshot = TRY(capture_for_import(model, window));

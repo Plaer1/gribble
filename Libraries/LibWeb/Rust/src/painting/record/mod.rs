@@ -54,11 +54,14 @@ pub struct RecordingOutput {
     pub(crate) root_background_canvas_rect: CssPixelRect,
     // The bytes before the viewport's scope: the canvas, recorded outside the tree.
     pub(crate) prologue_bytes: u32,
+    pub root_group_color: libgfx_rust::Color,
     pub hit_test_list: HitTestList,
     pub display_list: Arc<RecordedDisplayList>,
     pub has_blocking_wheel_event_listeners: bool,
     pub wheel_event_listener_state_generation: u64,
     pub is_identical_to_published_recording: bool,
+    // Whether the window was focused, which the output of the producers that read it reflects.
+    pub(crate) window_is_focused: bool,
     pub(crate) capture_log: Option<trace::CaptureLog>,
     /// The SVG images whose display lists, which the host rendered, the recording draws, and the ids of those lists.
     pub(crate) vector_image_display_lists: Vec<(vector_images::VectorImageRenderRequest, u64)>,
@@ -114,6 +117,8 @@ pub struct PaintRecorder<'a, O: Observer> {
     pub(crate) source_items: Option<Arc<PublishedHitTestItems>>,
     // Set while a producer records output that must record again every frame.
     live_producer: bool,
+    // Set while a producer records output that depends on whether the window is focused.
+    producer_reads_window_focus: std::cell::Cell<bool>,
     // Rows of the layout subtrees whose root moved: every producer of theirs records again.
     pub(crate) moved_expansion: FastSet<NodeSlotId>,
     pub(crate) blocking_wheel_event_region_count: u32,
@@ -141,6 +146,12 @@ pub(crate) struct BasePaintFacts {
 impl<O: Observer> PaintRecorder<'_, O> {
     pub(crate) fn mark_live_producer(&mut self) {
         self.live_producer = true;
+    }
+
+    /// Whether the window is focused. The producer that asks records again when that changes.
+    pub(crate) fn window_is_focused(&self) -> bool {
+        self.producer_reads_window_focus.set(true);
+        self.inputs.window_is_focused
     }
 
     pub(crate) fn line_root_positions(
@@ -297,6 +308,8 @@ impl<O: Observer> PaintRecorder<'_, O> {
         &mut self,
         node: crate::layout::node_data::NodeSlotId,
     ) -> Arc<paint::text::SelectionStyleAnswer> {
+        // Read before the cache, so that each producer asking notes that it depends on it.
+        let window_is_focused = self.window_is_focused();
         let key = node.index;
         if let Some(answer) = self.scratch.selection_style_cache.get(&key) {
             return answer.clone();
@@ -305,7 +318,9 @@ impl<O: Observer> PaintRecorder<'_, O> {
         let committed = self.first_non_anonymous_ancestor_row(node).and_then(|element_row| {
             self.committed_highlight_pseudo_style(HighlightPseudoElement::Selection, node, element_row)
         });
-        let answer = Self::highlight_style_answer(committed, || self.default_selection_style(node, style_source));
+        let answer = Self::highlight_style_answer(committed, || {
+            self.default_selection_style(node, style_source, window_is_focused)
+        });
         self.scratch.selection_style_cache.insert(key, answer.clone());
         answer
     }
@@ -314,13 +329,16 @@ impl<O: Observer> PaintRecorder<'_, O> {
         &mut self,
         element_row: crate::layout::node_data::NodeSlotId,
     ) -> Arc<paint::text::SelectionStyleAnswer> {
+        let window_is_focused = self.window_is_focused();
         let key = element_row.index;
         if let Some(answer) = self.scratch.selection_style_cache.get(&key) {
             return answer.clone();
         }
         let committed =
             self.committed_highlight_pseudo_style(HighlightPseudoElement::Selection, element_row, element_row);
-        let answer = Self::highlight_style_answer(committed, || self.default_selection_style(element_row, element_row));
+        let answer = Self::highlight_style_answer(committed, || {
+            self.default_selection_style(element_row, element_row, window_is_focused)
+        });
         self.scratch.selection_style_cache.insert(key, answer.clone());
         answer
     }
@@ -372,13 +390,39 @@ impl<O: Observer> PaintRecorder<'_, O> {
         let answer = Self::highlight_style_answer(committed, || paint::text::SelectionStyleAnswer {
             facts: crate::painting::host::FfiSelectionStyleFacts::default(),
             shadows: Vec::new(),
+            decoration_metrics: None,
         });
         self.scratch.spelling_error_style_cache.insert(key, answer.clone());
         answer
     }
 
-    /// A committed style that authored neither color takes the paired default colors and keeps
-    /// its shadows and decorations.
+    pub(crate) fn custom_highlight_style(
+        &mut self,
+        node: crate::layout::node_data::NodeSlotId,
+        layer: u32,
+    ) -> Option<Arc<paint::text::SelectionStyleAnswer>> {
+        let name = *self.paint_state.custom_highlights.layers.get(layer as usize)?;
+        let key = (node.index, name);
+        if let Some(answer) = self.scratch.custom_highlight_style_cache.get(&key) {
+            return answer.clone();
+        }
+        // https://drafts.csswg.org/css-highlight-api-1/#default-styles
+        // UAs must not define any default UA stylesheet rules or paired default highlight colors for any custom
+        // highlight pseudo-elements.
+        let answer = self
+            .paint_state
+            .custom_highlight_pseudo_styles
+            .get(&name)
+            .and_then(|styles| {
+                let element_row = self.first_non_anonymous_ancestor_row(node)?;
+                self.committed_highlight_pseudo_style_in(styles, node, element_row)
+            });
+        self.scratch.custom_highlight_style_cache.insert(key, answer.clone());
+        answer
+    }
+
+    /// A committed style that authored neither color takes the paired default colors (the text color among them) and
+    /// keeps its shadows and decorations.
     fn highlight_style_answer(
         committed: Option<Arc<paint::text::SelectionStyleAnswer>>,
         defaults: impl FnOnce() -> paint::text::SelectionStyleAnswer,
@@ -391,10 +435,12 @@ impl<O: Observer> PaintRecorder<'_, O> {
                 defaults.facts = crate::painting::host::FfiSelectionStyleFacts {
                     background_color: defaults.facts.background_color,
                     background_color_is_current_color: defaults.facts.background_color_is_current_color,
+                    text_color: defaults.facts.text_color,
                     wash_color: defaults.facts.wash_color,
                     ..answer.facts
                 };
                 defaults.shadows = answer.shadows.clone();
+                defaults.decoration_metrics = answer.decoration_metrics;
                 Arc::new(defaults)
             }
         }
@@ -406,7 +452,15 @@ impl<O: Observer> PaintRecorder<'_, O> {
         node: crate::layout::node_data::NodeSlotId,
         element_row: crate::layout::node_data::NodeSlotId,
     ) -> Option<Arc<paint::text::SelectionStyleAnswer>> {
-        let styles = self.paint_state.highlight_pseudo_styles(highlight);
+        self.committed_highlight_pseudo_style_in(self.paint_state.highlight_pseudo_styles(highlight), node, element_row)
+    }
+
+    fn committed_highlight_pseudo_style_in(
+        &self,
+        styles: &crate::painting::paint_state::SelectionPseudoStyles,
+        node: crate::layout::node_data::NodeSlotId,
+        element_row: crate::layout::node_data::NodeSlotId,
+    ) -> Option<Arc<paint::text::SelectionStyleAnswer>> {
         if let Some(answer) = styles.get(&node) {
             return Some(answer.clone());
         }
@@ -441,16 +495,56 @@ impl<O: Observer> PaintRecorder<'_, O> {
         &self,
         node: crate::layout::node_data::NodeSlotId,
         style_source: crate::layout::node_data::NodeSlotId,
+        window_is_focused: bool,
     ) -> paint::text::SelectionStyleAnswer {
-        let background_color = self.default_selection_background(node, style_source, self.inputs.window_is_focused);
+        let background_color = self.default_selection_background(node, style_source, window_is_focused);
         paint::text::SelectionStyleAnswer {
             facts: crate::painting::host::FfiSelectionStyleFacts {
                 background_color,
+                text_color: self
+                    .readable_selection_text_color(node, style_source, background_color)
+                    .into(),
                 wash_color: background_color,
                 ..Default::default()
             },
             shadows: Vec::new(),
+            decoration_metrics: None,
         }
+    }
+
+    /// The color the default selection draws its text in, where the text's own color would be hard to read on the
+    /// selection: black or white, whichever stands out more. The text otherwise keeps its own color.
+    fn readable_selection_text_color(
+        &self,
+        node: crate::layout::node_data::NodeSlotId,
+        style_source: crate::layout::node_data::NodeSlotId,
+        selection_background: libgfx_rust::Color,
+    ) -> Option<libgfx_rust::Color> {
+        use libgfx_rust::Color;
+        // The contrast WCAG asks of normal-size text.
+        const MINIMUM_CONTRAST_RATIO: f64 = 4.5;
+
+        let style = self.source.node_style_if_live(style_source)?;
+        let text_color = Color(style.inherited_text().webkit_text_fill_color);
+        let uncaptured = &self.inputs.uncaptured;
+        let backdrop = crate::painting::chrome_geometry::estimated_backdrop_color(
+            self.source,
+            node,
+            uncaptured.root_background_source,
+            uncaptured.canvas_color.blend(uncaptured.background_color),
+        );
+        let behind_text = backdrop.blend(selection_background);
+        if behind_text.contrast_ratio(behind_text.blend(text_color)) >= MINIMUM_CONTRAST_RATIO {
+            return None;
+        }
+        let (black, white) = (Color::from_rgb(0, 0, 0), Color::from_rgb(255, 255, 255));
+        Some(
+            if behind_text.contrast_ratio(black) >= behind_text.contrast_ratio(white) {
+                black
+            } else {
+                white
+            },
+        )
     }
 
     fn default_search_text_style(
@@ -468,6 +562,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
                     ..Default::default()
                 },
                 shadows: Vec::new(),
+                decoration_metrics: None,
             };
         }
         let background_color = libgfx_rust::Color::from_rgb(255, 255, 0);
@@ -479,6 +574,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
                 ..Default::default()
             },
             shadows: Vec::new(),
+            decoration_metrics: None,
         }
     }
 
@@ -649,10 +745,6 @@ impl<O: Observer> PaintRecorder<'_, O> {
         self.paintable_facts(paintable).visible_for_hit_testing
     }
 
-    fn is_replaced_box(&self, paintable: NodeSlotId) -> bool {
-        crate::painting::style_queries::is_replaced_box(self.source, paintable)
-    }
-
     pub(crate) fn with_context<R>(&mut self, context: ContextRef, paint: impl FnOnce(&mut Self) -> R) -> R {
         let previous_context = self.recorder.accumulated_visual_context();
         self.recorder.set_accumulated_visual_context(context);
@@ -699,14 +791,8 @@ impl<O: Observer> PaintRecorder<'_, O> {
                 height: transform.y_scale(),
             };
         }
-        let tree = self
-            .paint_state
-            .visual_context_tree
-            .as_deref()
-            .expect("recording runs against a visual context tree");
-        tree.accumulated_2d_scale(
+        self.paint_state.unscrolled_world_transforms().accumulated_2d_scale(
             spatial,
-            &[],
             crate::painting::visual_context::IncludeVisualViewportTransform::No,
         )
     }

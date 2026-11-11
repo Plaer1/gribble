@@ -61,17 +61,12 @@ HighResolutionTime::DOMHighResTimeStamp LargestContentfulPaint::render_time() co
 GC::Ptr<DOM::Element> LargestContentfulPaint::element() const
 {
     // 1. If this's element is not exposed for paint timing given null, return null.
-    if (!m_element || !PaintTiming::is_exposed_for_paint_timing(*m_element, nullptr))
+    auto element = m_element.ptr();
+    if (!element || !PaintTiming::is_exposed_for_paint_timing(*element, nullptr))
         return nullptr;
 
     // 2. Return this's element.
-    return m_element;
-}
-
-void LargestContentfulPaint::visit_edges(GC::Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_element);
+    return element;
 }
 
 // https://w3c.github.io/largest-contentful-paint/#effective-visual-size-result
@@ -245,7 +240,7 @@ static Optional<PaintTiming::LargestContentfulPaintCandidate> compute_a_new_larg
 
     // 5. For each textNode of paintedTextNodes,
     Layout::ForcedReadScope read { document };
-    auto rect_to_viewport_transform = Painting::rect_to_viewport_transform(document, document.visual_context_tree());
+    auto viewport_mapping = Painting::viewport_mapping(document);
     for (auto const& [text_node, owned_text_nodes] : painted_text_nodes) {
         // 1. If textNode is not exposed for paint timing, given document, continue.
         if (!PaintTiming::is_exposed_for_paint_timing(*text_node, document))
@@ -270,7 +265,7 @@ static Optional<PaintTiming::LargestContentfulPaintCandidate> compute_a_new_larg
             auto const* text_layout_node = text->layout_node(read);
             if (!text_layout_node)
                 continue;
-            auto rect = PaintTiming::client_rect_of_box(*text_layout_node, rect_to_viewport_transform);
+            auto rect = PaintTiming::client_rect_of_box(*text_layout_node, viewport_mapping);
             if (rect.is_empty())
                 continue;
             text_rect = text_rect.is_empty() ? rect : text_rect.united(rect);
@@ -343,7 +338,7 @@ static GC::Ref<LargestContentfulPaint> create_a_largest_contentful_paint_entry(P
     auto size = static_cast<WebIDL::UnsignedLong>(clamp(candidate.size, 0.0, static_cast<double>(NumericLimits<WebIDL::UnsignedLong>::max())));
 
     // 4. Return entry.
-    return LargestContentfulPaint::create(paint_timing_info, size, move(url), move(id), candidate.load_time, candidate.element);
+    return LargestContentfulPaint::create(paint_timing_info, size, move(url), move(id), candidate.load_time, *candidate.element.ptr());
 }
 
 // https://w3c.github.io/largest-contentful-paint/#report-largest-contentful-paint

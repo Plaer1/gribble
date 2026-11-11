@@ -188,7 +188,7 @@ void DocumentCosmeticRuntime::start_for_document(DOM::Document& document)
         builder.append(resources.injected_script);
         builder.append("\n})();\n"sv);
         auto source = Utf16String::from_utf8(builder.string_view());
-        auto script = HTML::ClassicScript::create("ladybird-content-blocker-scriptlets.js"sv, source.utf16_view(), document.relevant_settings_object(), document.base_url());
+        auto script = HTML::ClassicScript::create("ladybird-content-blocker-scriptlets.js"sv, move(source), document.relevant_settings_object(), document.base_url());
         (void)script->run();
     }
 

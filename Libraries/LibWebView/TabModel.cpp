@@ -1052,24 +1052,6 @@ ErrorOr<void> TabModel::update_lifecycle(SessionTabId id, TabLifecycle state, u6
     return {};
 }
 
-ErrorOr<void> TabModel::rollback_hibernated_load(Badge<TabHostRegistry>, SessionTabId id, u64 loading_generation, u64 hibernated_generation)
-{
-    if (hibernated_generation == NumericLimits<u64>::max() || loading_generation != hibernated_generation + 1)
-        return invalid_input();
-    auto it = m_tabs.find(id);
-    if (it == m_tabs.end() || it->value.lifecycle != TabLifecycle::Loading || it->value.generation != loading_generation)
-        return invalid_input();
-
-    // This is only for an unhosted, unpublished wake reservation. The registry supplies the badge after checking its
-    // exact pending activation ticket and that it owns no host. Ordinary lifecycle changes remain monotonic.
-    it->value.lifecycle = TabLifecycle::Hibernated;
-    it->value.generation = hibernated_generation;
-    TabModelDelta delta;
-    delta.updated.append(ModelItemId::tab(id));
-    notify_change(move(delta));
-    return {};
-}
-
 TabModelRecord const* TabModel::tab(SessionTabId id) const
 {
     auto it = m_tabs.find(id);

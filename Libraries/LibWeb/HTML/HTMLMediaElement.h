@@ -17,6 +17,7 @@
 #include <LibCompositing/DisplayList/DisplayListResourceIds.h>
 #include <LibCompositing/Video/VideoFrameHold.h>
 #include <LibCore/Forward.h>
+#include <LibGC/Function.h>
 #include <LibGC/RootVector.h>
 #include <LibGfx/Rect.h>
 #include <LibJS/Forward.h>
@@ -73,8 +74,7 @@ public:
         return meets_focusable_area_rendering_requirements();
     }
 
-    // NOTE: The function is wrapped in a GC::HeapFunction immediately.
-    void queue_a_media_element_task(Function<void(HTMLMediaElement&)>);
+    void queue_a_media_element_task(GC::Ref<GC::Function<void(HTMLMediaElement&)>>);
     Task::Source media_element_event_task_source() const { return m_media_element_event_task_source.source; }
 
     void cancel_the_fetching_process();
@@ -157,6 +157,8 @@ public:
 
     GC::Ref<AudioTrackList> audio_tracks() const { return *m_audio_tracks; }
     GC::Ref<VideoTrackList> video_tracks() const { return *m_video_tracks; }
+
+    GC::Ptr<MediaSourceExtensions::MediaSource> attached_media_source() const { return m_attached_media_source; }
     GC::Ref<TextTrackList> text_tracks() const { return *m_text_tracks; }
     enum class TimeMarchesOnReason : u8 {
         NormalPlayback,
@@ -234,6 +236,7 @@ protected:
     virtual void finalize() override;
     virtual void visit_edges(Cell::Visitor&) override;
 
+    virtual WebIDL::ExceptionOr<void> cloned(DOM::Node&, bool) const override;
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
     virtual void removed_from(IsSubtreeRoot, DOM::Node* old_ancestor, DOM::Node& old_root) override;
     virtual void adopted_from(DOM::Document&) override;
@@ -257,9 +260,9 @@ private:
     void select_resource_for_current_load();
     void promote_current_resource_selection_to_explicit();
 
-    void load_url_resource(URL::URL const&, ESCAPING Function<void(Utf16String)> failure_callback);
+    void load_url_resource(URL::URL const&, GC::Ref<GC::Function<void(Utf16String)>> failure_callback);
     void load_remote_resource(ByteRange const&);
-    void load_local_resource(MediaProvider const&, ESCAPING Function<void(Utf16String)> failure_callback);
+    void load_local_resource(MediaProvider const&, GC::Ref<GC::Function<void(Utf16String)>> failure_callback);
     bool preload_attribute_is_in_none_state() const;
     bool preload_attribute_is_in_automatic_state() const;
     bool should_suspend_the_download() const;
@@ -274,15 +277,15 @@ private:
     void add_current_video_sink(Media::VideoSinkHandle);
     void release_active_video_sink();
 
-    Optional<Utf16String> verify_response_or_get_failure_reason(GC::Ref<Fetch::Infrastructure::Response>, ByteRange const&);
+    Optional<Utf16String> verify_response_or_get_failure_reason(GC::Ref<Fetch::Infrastructure::ResponseView>, ByteRange const&);
     bool should_hold_screen_wake_lock() const;
     void update_screen_wake_lock();
 
     void handle_data_request(Optional<u64> offset);
 
     void set_up_playback_manager_for_remote();
-    void set_up_playback_manager_for_local(Function<void(Utf16String)> failure_callback);
-    void set_up_playback_manager_error_handler(Function<void(Utf16String)> failure_callback);
+    void set_up_playback_manager_for_local(GC::Ref<GC::Function<void(Utf16String)>> failure_callback);
+    void set_up_playback_manager_error_handler(GC::Ref<GC::Function<void(Utf16String)>> failure_callback);
     void handle_playback_manager_error(Media::DecoderError&&);
     enum class FetchingStatus : u8 {
         Ongoing,
@@ -335,6 +338,12 @@ private:
 
     bool is_eligible_for_autoplay() const;
     bool is_allowed_to_play() const;
+
+    void set_network_state(NetworkState);
+    void set_can_autoplay(bool);
+    void set_delaying_the_load_event(bool);
+    bool should_be_kept_alive() const;
+    void update_pending_activity();
 
     enum class PlaybackDirection : u8 {
         Forwards,
@@ -480,7 +489,8 @@ private:
     bool m_current_resource_selection_is_explicit { false };
 
     OwnPtr<MediaClient::RemotePlaybackManager> m_playback_manager;
-    Function<void(Utf16String)> m_playback_manager_failure_callback;
+    OwnPtr<MediaStreamPlayback> m_media_stream_playback;
+    GC::Ptr<GC::Function<void(Utf16String)>> m_playback_manager_failure_callback;
 
     RefPtr<Core::Timer> m_playback_position_update_timer;
     GC::Ptr<VideoTrack> m_selected_video_track;
@@ -498,6 +508,10 @@ private:
 };
 
 }
+
+GC_UNTRACED_CAPTURE(Web::HTML::HTMLMediaElement::EntireResource);
+
+GC_UNTRACED_CAPTURE(Web::HTML::HTMLMediaElement::UntilEnd);
 
 namespace Web::DOM {
 

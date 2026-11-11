@@ -205,42 +205,40 @@ if (ENABLE_INSTALL_FREEDESKTOP_FILES OR LINUX)
         set(METAINFO_RELEASE_VERSION "${CMAKE_PROJECT_VERSION}-snapshot-${GIT_HASH}")
         set(METAINFO_RELEASE_TYPE "snapshot")
         set(METAINFO_RELEASE_DESCRIPTION "Development snapshot.")
-    elseif (LADYBIRD_VERSION MATCHES "\\.alpha$")
-        set(METAINFO_RELEASE_VERSION "${LADYBIRD_PACKAGE_VERSION}")
-        set(METAINFO_RELEASE_TYPE "development")
-        set(METAINFO_RELEASE_DESCRIPTION "Alpha release.")
-    elseif (LADYBIRD_VERSION MATCHES "\\.beta$")
-        set(METAINFO_RELEASE_VERSION "${LADYBIRD_PACKAGE_VERSION}")
-        set(METAINFO_RELEASE_TYPE "development")
-        set(METAINFO_RELEASE_DESCRIPTION "Beta release.")
-    else()
+    elseif (LADYBIRD_RELEASE_STAGE STREQUAL "")
         set(METAINFO_RELEASE_VERSION "${LADYBIRD_VERSION}")
         set(METAINFO_RELEASE_TYPE "stable")
         set(METAINFO_RELEASE_DESCRIPTION "Stable release.")
+    else()
+        set(METAINFO_RELEASE_VERSION "${LADYBIRD_VERSION}")
+        set(METAINFO_RELEASE_TYPE "development")
+        set(METAINFO_RELEASE_DESCRIPTION "${LADYBIRD_RELEASE_STAGE} release.")
     endif()
     configure_file("${FREEDESKTOP_RESOURCE_DIR}/org.ladybird.Ladybird.metainfo.xml.in" "${CMAKE_CURRENT_BINARY_DIR}/org.ladybird.Ladybird.metainfo.xml" @ONLY)
 endif()
 
+# The archives and Linux packages leave these out: an archive can be unpacked anywhere, and the Linux packages carry
+# copies in /usr that point at the installed command.
 if (ENABLE_INSTALL_FREEDESKTOP_FILES)
     install(FILES
         "${FREEDESKTOP_RESOURCE_DIR}/org.ladybird.Ladybird.svg"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps"
-        COMPONENT ladybird_Runtime
+        COMPONENT ladybird_Freedesktop
     )
     install(FILES
         "${FREEDESKTOP_RESOURCE_DIR}/org.ladybird.Ladybird.desktop"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/applications"
-        COMPONENT ladybird_Runtime
+        COMPONENT ladybird_Freedesktop
     )
     install(FILES
         "${FREEDESKTOP_RESOURCE_DIR}/org.ladybird.Ladybird.service"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/dbus-1/services"
-        COMPONENT ladybird_Runtime
+        COMPONENT ladybird_Freedesktop
     )
     install(FILES
         "${CMAKE_CURRENT_BINARY_DIR}/org.ladybird.Ladybird.metainfo.xml"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/metainfo"
-        COMPONENT ladybird_Runtime
+        COMPONENT ladybird_Freedesktop
     )
 endif()
 
@@ -251,7 +249,7 @@ if (LINUX)
     set(packaged_ladybird "${LADYBIRD_PACKAGE_INSTALL_PREFIX}/bin/Ladybird")
     foreach (file IN ITEMS org.ladybird.Ladybird.desktop org.ladybird.Ladybird.service)
         file(READ "${FREEDESKTOP_RESOURCE_DIR}/${file}" contents)
-        string(REPLACE "Exec=Ladybird " "Exec=${packaged_ladybird} " contents "${contents}")
+        string(REGEX REPLACE "Exec=Ladybird( |\n|$)" "Exec=${packaged_ladybird}\\1" contents "${contents}")
         file(WRITE "${system_integration_dir}/${file}" "${contents}")
     endforeach()
     file(MAKE_DIRECTORY "${system_integration_dir}/bin")

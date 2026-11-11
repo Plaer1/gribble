@@ -50,6 +50,8 @@ pub struct MapPrototype {
 
 define_object_class!(MapPrototype, extends: [Object], methods: {
     initialize: MapPrototype::initialize,
+    // NB: The field of the prototype only caches its entries function.
+    has_internal_slots: Some(false),
     ..ORDINARY_OBJECT_METHODS
 });
 
@@ -63,7 +65,8 @@ impl MapPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
-                realm.object_prototype(),
+                realm,
+                Some(realm.object_prototype()),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
             entries_function: Cell::new(None),

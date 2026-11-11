@@ -7,16 +7,37 @@
 #pragma once
 
 #include <AK/JsonObject.h>
+#include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/PermissionManager.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/WebUI.h>
 
 namespace WebView {
 
+class SettingsUI;
+
+// Tells a settings page of every change to the sites' permissions, whatever made it.
+class SettingsUISitePermissionsObserver final : public PermissionManagerObserver {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    explicit SettingsUISitePermissionsObserver(SettingsUI&);
+    virtual ~SettingsUISitePermissionsObserver() override;
+
+private:
+    virtual void permissions_changed(PermissionManager const&) override;
+
+    SettingsUI& m_settings_ui;
+    WeakPtr<PermissionManager> m_manager;
+};
+
 class WEBVIEW_API SettingsUI final
     : public WebUI
-    , public SettingsObserver {
+    , public SettingsObserver
+    , public CrashReportOutboxObserver {
     WEB_UI(SettingsUI);
+    friend class SettingsUISitePermissionsObserver;
 
 private:
     virtual void register_interfaces() override;
@@ -33,6 +54,8 @@ private:
     virtual void autoplay_settings_changed() override { broadcast_settings_change(); }
     virtual void browsing_data_settings_changed() override { broadcast_settings_change(); }
     virtual void global_privacy_control_changed() override { broadcast_settings_change(); }
+    virtual void crash_report_sending_changed() override { broadcast_settings_change(); }
+    virtual void crash_reports_changed() override;
     virtual void dns_settings_changed() override { broadcast_settings_change(); }
     virtual void config_variable_changed(ConfigVariableID) override { broadcast_settings_change(); }
     virtual void geolocation_settings_changed() override { broadcast_settings_change(); }
@@ -52,6 +75,7 @@ private:
     void set_languages(JsonValue const&);
     void set_appearance(JsonValue const&);
     void set_content_settings(JsonValue const&);
+    void reset_force_dark_for_host(JsonValue const&);
     void set_tab_settings(JsonValue const&);
     void set_gesture_settings(JsonValue const&);
     void set_browsing_behavior(JsonValue const&);
@@ -67,12 +91,18 @@ private:
     void add_site_setting_filter(JsonValue const&);
     void remove_site_setting_filter(JsonValue const&);
     void remove_all_site_setting_filters(JsonValue const&);
-    void set_geolocation_enabled(JsonValue const&);
+    void set_location_policy(JsonValue const&);
+    void set_microphone_policy(JsonValue const&);
+    void set_notifications_policy(JsonValue const&);
+    void set_site_permission(JsonValue const&);
+
+    OwnPtr<SettingsUISitePermissionsObserver> m_site_permissions_observer;
 
     void estimate_browsing_data_sizes(JsonValue const&);
     void set_browsing_data_settings(JsonValue const&);
     void clear_browsing_data(JsonValue const&);
     void set_global_privacy_control(JsonValue const&);
+    void set_crash_report_sending(JsonValue const&);
 
     void set_services_network_access_enabled(JsonValue const&);
     void set_filter_list_updates_enabled(JsonValue const&);

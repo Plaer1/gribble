@@ -62,12 +62,6 @@ Request::~Request()
         (void)Core::System::close(m_fd);
 }
 
-void Request::acknowledge_cname_candidate(u64 nonce)
-{
-    if (auto client = m_client.strong_ref())
-        client->async_continue_after_cname_candidate(m_request_id, nonce);
-}
-
 int Request::request_server_client_id() const
 {
     return m_client->request_server_client_id();
@@ -82,10 +76,6 @@ bool Request::stop()
     auto had_active_request = client && client->stop_request({}, *this);
     if (!had_active_request)
         release_transfer_lease();
-    // Remove the server request before invoking observer code. The completion guard is set
-    // before the callback, so reentrant stop and a queued server terminal event remain one-shot.
-    if (had_active_request)
-        notify_cname_observation(CnameObservationOutcome::Canceled);
     auto on_stop = move(m_on_stop);
     auto teardown = move(on_teardown);
 
@@ -94,24 +84,11 @@ bool Request::stop()
     if (had_active_request && on_stop)
         on_stop();
     if (teardown)
-        teardown();
+        teardown(TeardownReason::Stopped);
 
     return had_active_request;
 }
 
-void Request::notify_cname_observation(CnameObservationOutcome outcome, Vector<ByteString> canonical_chain, u32 minimum_record_ttl_seconds)
-{
-    if (m_cname_observation_completed || !on_cname_observation)
-        return;
-    m_cname_observation_completed = true;
-    auto callback = move(on_cname_observation);
-    callback(outcome, move(canonical_chain), minimum_record_ttl_seconds);
-}
-
-void Request::did_observe_cname(Badge<RequestClient>, CnameObservationOutcome outcome, Vector<ByteString> canonical_chain, u32 minimum_record_ttl_seconds)
-{
-    notify_cname_observation(outcome, move(canonical_chain), minimum_record_ttl_seconds);
-}
 
 void Request::set_body_delivery_paused(bool paused)
 {
@@ -294,12 +271,10 @@ void Request::set_buffered_request_finished_callback(BufferedRequestFinished on_
 
     m_internal_buffered_data = make<InternalBufferedData>();
 
-    on_headers_received = [this](auto headers, auto response_code, auto const& reason_phrase, auto javascript_bytecode, auto javascript_bytecode_cache_vary_key, auto cache_state) {
+    on_headers_received = [this](auto headers, auto response_code, auto const& reason_phrase, auto cache_state) {
         m_internal_buffered_data->response_headers = move(headers);
         m_internal_buffered_data->response_code = move(response_code);
         m_internal_buffered_data->reason_phrase = reason_phrase;
-        m_internal_buffered_data->javascript_bytecode = move(javascript_bytecode);
-        m_internal_buffered_data->javascript_bytecode_cache_vary_key = javascript_bytecode_cache_vary_key;
         m_internal_buffered_data->cache_state = cache_state;
     };
 
@@ -320,8 +295,6 @@ void Request::set_buffered_request_finished_callback(BufferedRequestFinished on_
             m_internal_buffered_data->response_headers,
             m_internal_buffered_data->response_code,
             m_internal_buffered_data->reason_phrase,
-            move(m_internal_buffered_data->javascript_bytecode),
-            m_internal_buffered_data->javascript_bytecode_cache_vary_key,
             m_internal_buffered_data->cache_state,
             move(payload));
     };
@@ -358,13 +331,13 @@ void Request::did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo
         on_finish(total_size, timing_info, effective_network_error);
 }
 
-void Request::did_receive_headers(Badge<RequestClient>, URL::URL server_request_url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes> javascript_bytecode, Optional<u64> javascript_bytecode_cache_vary_key, CacheState cache_state, ByteString http_version)
+void Request::did_receive_headers(Badge<RequestClient>, URL::URL server_request_url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version)
 {
     m_server_response_request_url = move(server_request_url);
     m_server_response_status_code = response_code;
     m_http_version = move(http_version);
     if (on_headers_received)
-        on_headers_received(move(response_headers), response_code, reason_phrase, move(javascript_bytecode), javascript_bytecode_cache_vary_key, cache_state);
+        on_headers_received(move(response_headers), response_code, reason_phrase, cache_state);
 }
 
 void Request::did_transfer(Badge<RequestClient>)
@@ -378,7 +351,7 @@ void Request::did_transfer(Badge<RequestClient>)
     if (on_stop)
         on_stop();
     if (teardown)
-        teardown();
+        teardown(TeardownReason::Transferred);
 }
 
 void Request::defer_teardown()
@@ -389,6 +362,7 @@ void Request::defer_teardown()
     Core::deferred_invoke([self = NonnullRefPtr(*this)] {
         self->on_headers_received = nullptr;
         self->on_finish = nullptr;
+        self->on_upload_progress = nullptr;
         self->m_internal_buffered_data = nullptr;
         self->m_internal_stream_data = nullptr;
     });
@@ -442,13 +416,19 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
 
     m_internal_stream_data->read_notifier->on_activation = [this]() {
         static constexpr size_t buffer_size = 256 * KiB;
-        static thread_local char buffer[buffer_size];
+        // NB: The buffer lives on the heap, as a thread_local array this large would be static TLS that every thread
+        //     of the process zeroes as it starts, reading requests or not. It is allocated the first time a thread
+        //     reads a response and kept for the life of that thread's event loop.
+        static thread_local u8* buffer = nullptr;
 
         // If the request was stopped while this IPC was in-flight, just bail.
         if (!m_internal_stream_data || !m_internal_stream_data->read_stream)
             return;
 
         NonnullRefPtr protector { *this };
+
+        if (!buffer)
+            buffer = new u8[buffer_size];
 
         do {
             auto bytes_to_read = buffer_size;

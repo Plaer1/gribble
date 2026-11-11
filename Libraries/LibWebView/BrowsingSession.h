@@ -8,6 +8,7 @@
 
 #include <AK/ByteString.h>
 #include <AK/Error.h>
+#include <AK/Function.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
@@ -22,8 +23,6 @@
 #include <LibWebView/ContentBlockingLog.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
-#include <LibWebView/TabHostRegistry.h>
-#include <LibWebView/TabModel.h>
 
 namespace WebView {
 
@@ -71,11 +70,12 @@ public:
     static NonnullRefPtr<BrowsingSession> create(IsPrivate);
     ~BrowsingSession();
 
+    // The owning browser shell may keep session-scoped, in-memory state outside this object. It must discard that state
+    // when the actual session lifetime ends, without assigning a second persistent identity to private sessions.
+    Function<void(BrowsingSession&)> on_destroy;
+
     IsPrivate is_private() const { return m_is_private; }
     u64 session_id() const { return m_session_id; }
-    TabModel& tab_model() { return m_tab_model; }
-    TabModel const& tab_model() const { return m_tab_model; }
-    TabHostRegistry& tab_host_registry() { return m_tab_host_registry; }
     ContentBlockingLog& content_blocking_log() { return m_content_blocking_log; }
     ContentBlockingLog const& content_blocking_log() const { return m_content_blocking_log; }
     u64 content_blocking_log_capture_epoch() const { return m_content_blocking_log_capture_epoch; }
@@ -118,13 +118,13 @@ public:
     OwnPtr<HSTSStore> hsts_store;
     OwnPtr<FaviconStore> favicon_store;
     OwnPtr<HistoryStore> history_store;
-    OwnPtr<SessionStore> session_store;
     OwnPtr<DashboardStore> dashboard_store;
 
     Identity::IdentityService& identity_service();
     Identity::IdentityService const& identity_service() const;
     Identity::IdentityService* identity_service_if_initialized() { return m_identity_service.ptr(); }
     void set_identity_service(NonnullOwnPtr<Identity::IdentityService>);
+    OwnPtr<PermissionManager> permission_manager;
 
 private:
     explicit BrowsingSession(IsPrivate, u64 session_id);
@@ -139,10 +139,7 @@ private:
     u64 m_temporary_dynamic_blocking_rule_revision { 1 };
     Vector<TemporaryDynamicBlockingRule> m_temporary_dynamic_blocking_rules;
     Optional<Core::AnonymousBuffer> m_effective_dynamic_blocking_rules_buffer;
-    TabModel m_tab_model;
-    TabHostRegistry m_tab_host_registry;
     ContentBlockingLog m_content_blocking_log;
-    Optional<TabModel::ChangeObserverId> m_identity_cleanup_observer_id;
     u64 m_content_blocking_log_capture_epoch { 1 };
     u64 m_content_blocking_statistics_epoch { 1 };
     u64 m_reported_blocked_decision_count { 0 };

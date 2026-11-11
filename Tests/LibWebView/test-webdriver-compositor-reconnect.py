@@ -42,10 +42,12 @@ def descendants_named(root_pid, process_name):
     found = []
     while pending:
         for pid, command in children.get(pending.pop(), []):
-            pending.append(pid)
             arguments = shlex.split(command)
+            # A helper's own children, such as its file broker, carry the helper's command line but are not the helper.
             if arguments and Path(arguments[0]).name == process_name:
                 found.append(pid)
+            else:
+                pending.append(pid)
     return found
 
 
@@ -74,13 +76,8 @@ def run_test(webdriver_binary):
             ("XDG_CACHE_HOME", "cache"),
         ):
             environment[variable] = str(Path(temporary) / directory)
-        port = webdriver_helpers.unused_port()
-        webdriver = subprocess.Popen(
-            [webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(port)],
-            env=environment,
-        )
+        webdriver, port = webdriver_helpers.launch_webdriver(webdriver_binary, "--headless", env=environment)
         try:
-            webdriver_helpers.wait_for_port(port)
             session = webdriver_helpers.create_session(port)
             status, _, body = webdriver_helpers.request(port, "POST", f"/session/{session}/url", {"url": PAGE})
             assert status == 200, body

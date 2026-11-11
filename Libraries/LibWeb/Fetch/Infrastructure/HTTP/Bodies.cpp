@@ -11,6 +11,7 @@
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Infrastructure/IncrementalReadLoopReadRequest.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
+#include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Streams/ReadableStream.h>
@@ -26,68 +27,53 @@ FetchBody::FetchBody(Optional<Core::ImmutableBytes> source, Optional<u64> length
 {
 }
 
-void FetchBody::set_source(Core::ImmutableBytes source, Optional<u64> length)
+ResponseBody::ResponseBody(Bytes bytes, Optional<u64> length)
+    : m_bytes(move(bytes))
+    , m_length(length)
 {
-    m_source = move(source);
-    m_length = length;
 }
 
-void FetchBody::append_sniff_bytes(ReadonlyBytes bytes)
+ResponseBody ResponseBody::from_bytes(Core::ImmutableBytes bytes)
 {
-    if (m_sniff_outcome.has_value())
-        return;
-
-    size_t space_remaining = MAX_SNIFF_BYTES - m_sniff_bytes.size();
-    if (space_remaining == 0) {
-        set_sniff_bytes_complete();
-        return;
-    }
-
-    size_t to_append = min(bytes.size(), space_remaining);
-    m_sniff_bytes.append(bytes.slice(0, to_append));
-
-    if (m_sniff_bytes.size() >= MAX_SNIFF_BYTES)
-        set_sniff_bytes_complete();
+    auto length = bytes.size();
+    return ResponseBody { move(bytes), length };
 }
 
-void FetchBody::set_sniff_bytes_complete()
+ResponseBody ResponseBody::from_extracted_body(Body const& body)
 {
-    if (!m_sniff_outcome.has_value())
-        m_sniff_outcome = SniffOutcome::Complete;
+    if (auto const& source = body.source(); source.has_value())
+        return ResponseBody { *source, body.length() };
+    return ResponseBody { ReadThroughStream {}, body.length() };
 }
 
-void FetchBody::set_sniff_bytes_failed()
+Optional<Core::ImmutableBytes const&> ResponseBody::source() const
 {
-    if (!m_sniff_outcome.has_value())
-        m_sniff_outcome = SniffOutcome::Failed;
-}
-
-Optional<FetchBody::SniffBytes> FetchBody::sniff_bytes_if_available() const
-{
-    // Non-streaming body: source has bytes
-    if (m_source.has_value()) {
-        auto bytes = m_source->bytes();
-        return SniffBytes { bytes.slice(0, min(bytes.size(), MAX_SNIFF_BYTES)) };
-    }
-
-    // Streaming body: bytes captured during fetch
-    if (m_sniff_outcome.has_value())
-        return SniffBytes { m_sniff_bytes, *m_sniff_outcome };
-
-    // Still waiting for bytes
+    if (auto const* bytes = m_bytes.get_pointer<Core::ImmutableBytes>())
+        return *bytes;
     return {};
 }
 
 GC::Ref<Body> Body::create(GC::Ref<Streams::ReadableStream> stream, FetchBody fetch_body)
 {
-    return GC::Heap::the().allocate<Body>(stream, move(fetch_body));
+    return GC::Heap::the().allocate<Body>(stream, move(fetch_body), NeverSniffed {});
 }
 
-// NB: Source-backed bodies are complete even when their streams still have queued bytes.
-Body::Body(GC::Ref<Streams::ReadableStream> stream, FetchBody fetch_body)
+GC::Ref<Body> Body::create_over_bytes(JS::Realm& realm, Core::ImmutableBytes bytes)
+{
+    auto [extracted_body, _] = safely_extract_body(realm, bytes);
+    auto resource_header = bytes.slice(0, min(bytes.size(), MAX_SNIFF_BYTES));
+    return GC::Heap::the().allocate<Body>(extracted_body->stream(), FetchBody {}, ReadResourceHeader { move(resource_header) });
+}
+
+GC::Ref<Body> Body::create_over_arriving_bytes(GC::Ref<Streams::ReadableStream> stream, ResourceHeaderReader reader)
+{
+    return GC::Heap::the().allocate<Body>(stream, FetchBody {}, UnreadResourceHeader { reader });
+}
+
+Body::Body(GC::Ref<Streams::ReadableStream> stream, FetchBody fetch_body, ResourceHeader resource_header)
     : m_stream(stream)
     , m_fetch_body(move(fetch_body))
-    , m_network_complete(m_fetch_body.source().has_value() || stream->is_closed())
+    , m_resource_header(move(resource_header))
 {
 }
 
@@ -95,32 +81,17 @@ void Body::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_stream);
+    if (auto const* unread = m_resource_header.get_pointer<UnreadResourceHeader>())
+        visitor.visit(unread->reader);
     visitor.visit(m_sniff_bytes_callback);
-    visitor.visit(m_network_complete_callback);
 }
 
-void Body::set_source(Core::ImmutableBytes source, Optional<u64> length)
+Optional<Body::SniffBytes> Body::sniff_bytes_if_available() const
 {
-    m_fetch_body.set_source(move(source), length);
-    notify_sniff_bytes_waiter();
-}
-
-void Body::append_sniff_bytes(ReadonlyBytes bytes)
-{
-    m_fetch_body.append_sniff_bytes(bytes);
-    notify_sniff_bytes_waiter();
-}
-
-void Body::set_sniff_bytes_complete()
-{
-    m_fetch_body.set_sniff_bytes_complete();
-    notify_sniff_bytes_waiter();
-}
-
-void Body::set_sniff_bytes_failed()
-{
-    m_fetch_body.set_sniff_bytes_failed();
-    notify_sniff_bytes_waiter();
+    VERIFY(!m_resource_header.has<NeverSniffed>());
+    if (auto const* read = m_resource_header.get_pointer<ReadResourceHeader>())
+        return SniffBytes { read->bytes.bytes(), read->outcome };
+    return {};
 }
 
 void Body::wait_for_sniff_bytes(SniffBytesCallback on_ready)
@@ -130,36 +101,29 @@ void Body::wait_for_sniff_bytes(SniffBytesCallback on_ready)
         return;
     }
 
-    // Wait for bytes to arrive
+    VERIFY(!m_sniff_bytes_callback);
     m_sniff_bytes_callback = on_ready;
+
+    auto const* unread = m_resource_header.get_pointer<UnreadResourceHeader>();
+    if (!unread)
+        return;
+    auto reader = unread->reader;
+    m_resource_header = ReadingResourceHeader {};
+    reader->function()(GC::create_function(heap(), GC::captures(*this), [](Body& body, Core::ImmutableBytes bytes, SniffOutcome outcome) {
+        body.did_read_resource_header(move(bytes), outcome);
+    }));
 }
 
-void Body::notify_sniff_bytes_waiter()
+void Body::did_read_resource_header(Core::ImmutableBytes bytes, SniffOutcome outcome)
 {
-    if (!m_sniff_bytes_callback)
-        return;
-    auto sniff_bytes = sniff_bytes_if_available();
-    if (!sniff_bytes.has_value())
-        return;
-    auto callback = exchange(m_sniff_bytes_callback, nullptr);
-    callback->function()(sniff_bytes.value());
-}
+    VERIFY(m_resource_header.has<ReadingResourceHeader>());
+    m_resource_header = ReadResourceHeader { move(bytes), outcome };
 
-void Body::when_network_complete(ProcessEndOfBodyCallback callback)
-{
-    if (m_network_complete) {
-        callback->function()();
-        return;
-    }
-    VERIFY(!m_network_complete_callback);
-    m_network_complete_callback = callback;
-}
-
-void Body::set_network_complete()
-{
-    m_network_complete = true;
-    if (auto callback = exchange(m_network_complete_callback, nullptr))
-        callback->function()();
+    auto steps = GC::create_function(heap(), GC::captures(*this), [](Body& body) {
+        auto callback = exchange(body.m_sniff_bytes_callback, nullptr);
+        callback->function()(*body.sniff_bytes_if_available());
+    });
+    HTML::queue_a_task(HTML::Task::Source::Networking, HTML::current_event_loop(), nullptr, steps);
 }
 
 // https://fetch.spec.whatwg.org/#concept-body-clone
@@ -188,19 +152,19 @@ void Body::fully_read(JS::Realm& realm, Web::Fetch::Infrastructure::Body::Proces
         task_destination = HTML::ParallelQueue::create();
 
     // 2. Let successSteps given a byte sequence bytes be to queue a fetch task to run processBody given bytes, with taskDestination.
-    auto success_steps = [process_body, task_destination](ByteBuffer bytes) {
-        queue_fetch_task(task_destination, GC::create_function(GC::Heap::the(), [process_body, bytes = move(bytes)]() mutable {
+    auto success_steps = GC::create_function(GC::Heap::the(), GC::captures(process_body, task_destination), [](ProcessBodyCallback process_body, TaskDestination const& task_destination, ByteBuffer bytes) {
+        queue_fetch_task(task_destination, GC::create_function(GC::Heap::the(), GC::captures(process_body, move(bytes)), [](ProcessBodyCallback process_body, ByteBuffer& bytes) {
             process_body->function()(move(bytes));
         }));
-    };
+    });
 
     // 3. Let errorSteps optionally given an exception exception be to queue a fetch task to run processBodyError given
     //    exception, with taskDestination.
-    auto error_steps = [process_body_error, task_destination](JS::Value exception) {
-        queue_fetch_task(task_destination, GC::create_function(GC::Heap::the(), [process_body_error, exception]() {
+    auto error_steps = GC::create_function(GC::Heap::the(), GC::captures(process_body_error, task_destination), [](ProcessBodyErrorCallback process_body_error, TaskDestination const& task_destination, JS::Value exception) {
+        queue_fetch_task(task_destination, GC::create_function(GC::Heap::the(), GC::captures(process_body_error, exception), [](ProcessBodyErrorCallback process_body_error, JS::Value exception) {
             process_body_error->function()(exception);
         }));
-    };
+    });
 
     // 4. Let reader be the result of getting a reader for body’s stream. If that threw an exception, then run errorSteps
     //    with that exception and return.
@@ -208,12 +172,12 @@ void Body::fully_read(JS::Realm& realm, Web::Fetch::Infrastructure::Body::Proces
 
     if (reader.is_exception()) {
         auto throw_completion = WebIDL::exception_to_throw_completion(realm.vm(), realm, reader.release_error());
-        error_steps(throw_completion.release_value());
+        error_steps->function()(throw_completion.release_value());
         return;
     }
 
     // 5. Read all bytes from reader, given successSteps and errorSteps.
-    reader.value()->read_all_bytes(GC::create_function(GC::Heap::the(), move(success_steps)), GC::create_function(GC::Heap::the(), move(error_steps)));
+    reader.value()->read_all_bytes(success_steps, error_steps);
 }
 
 // https://fetch.spec.whatwg.org/#body-incrementally-read
@@ -257,6 +221,13 @@ GC::Ref<Body> byte_sequence_as_body(JS::Realm& realm, ReadonlyBytes bytes)
     // To get a byte sequence bytes as a body, return the body of the result of safely extracting bytes.
     auto [body, _] = safely_extract_body(realm, bytes);
     return body;
+}
+
+// https://fetch.spec.whatwg.org/#byte-sequence-as-a-body
+// NB: Each view of the body makes its stream from these bytes.
+ResponseBody byte_sequence_as_response_body(ReadonlyBytes bytes)
+{
+    return ResponseBody::from_bytes(MUST(Core::ImmutableBytes::copy(bytes)));
 }
 
 void cancel_incremental_read(Streams::ReadableStreamDefaultReader& reader)

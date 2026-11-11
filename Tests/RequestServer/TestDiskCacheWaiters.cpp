@@ -13,7 +13,6 @@
 #include <LibCore/File.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Socket.h>
-#include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibCore/TCPServer.h>
@@ -25,6 +24,7 @@
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/NetworkIsolationKey.h>
 #include <LibIPC/Transport.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <RequestServer/CURL.h>
@@ -32,12 +32,6 @@
 #include <RequestServer/Request.h>
 #include <RequestServer/Resolver.h>
 #include <RequestServer/ResourceSubstitutionMap.h>
-
-namespace RequestServer {
-
-OwnPtr<ResourceSubstitutionMap> g_resource_substitution_map;
-
-}
 
 namespace {
 
@@ -241,18 +235,6 @@ struct FinishedRequest {
     ByteString cache_status;
 };
 
-struct CnameCandidateEvent {
-    u64 nonce { 0 };
-    Vector<ByteString> chain;
-    u32 minimum_record_ttl_seconds { 0 };
-};
-
-struct CnameObservationEvent {
-    Requests::CnameObservationOutcome outcome { Requests::CnameObservationOutcome::Failed };
-    Vector<ByteString> chain;
-    u32 minimum_record_ttl_seconds { 0 };
-};
-
 class TestConnection {
 public:
     TestConnection(TestServer& server, HTTP::DiskCache& disk_cache)
@@ -277,7 +259,7 @@ public:
             m_connection->shutdown();
     }
 
-    void start_request(u64 request_id, URL::URL url, ByteString method = "GET", bool inspect_cname_chain = false, HTTP::CacheMode cache_mode = HTTP::CacheMode::Default, bool only_if_cached_header = false)
+    void start_request(u64 request_id, URL::URL url, ByteString method = "GET", HTTP::CacheMode cache_mode = HTTP::CacheMode::Default, bool only_if_cached_header = false)
     {
         // The disk cache only stores responses to requests that opt in while it runs in test mode.
         Vector<HTTP::Header> request_headers {
@@ -286,41 +268,9 @@ public:
         if (only_if_cached_header)
             request_headers.append({ "Cache-Control"sv, "only-if-cached"sv });
 
-        auto message = make<Messages::RequestServer::StartRequest>(request_id, move(method), move(url), move(request_headers), ByteBuffer {}, cache_mode, test_network_isolation_key(), HTTP::Cookie::IncludeCredentials::No, false, Optional<u32> {}, false, inspect_cname_chain, inspect_cname_chain, 0, 0);
+        auto message = make<Messages::RequestServer::StartRequest>(request_id, move(method), move(url), move(request_headers), ByteBuffer {}, cache_mode, test_network_isolation_key(), HTTP::Cookie::IncludeCredentials::No, false, Optional<u32> {}, false, 0, 0, HTTP::Cookie::SameSiteContext {});
         auto response = MUST(static_cast<RequestServerEndpoint::Stub&>(*m_connection).handle(move(message)));
         VERIFY(!response);
-    }
-
-    Optional<CnameCandidateEvent> wait_for_cname_candidate(u64 request_id, AK::Duration budget)
-    {
-        auto deadline = MonotonicTime::now() + budget;
-        while (MonotonicTime::now() < deadline) {
-            m_server.event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
-            drain_client_messages();
-            if (auto event = m_cname_candidates.take(request_id); event.has_value())
-                return event.release_value();
-        }
-        return {};
-    }
-
-    Optional<CnameObservationEvent> wait_for_cname_observation(u64 request_id, AK::Duration budget)
-    {
-        auto deadline = MonotonicTime::now() + budget;
-        while (MonotonicTime::now() < deadline) {
-            m_server.event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
-            drain_client_messages();
-            if (auto event = m_cname_observations.take(request_id); event.has_value())
-                return event.release_value();
-        }
-        return {};
-    }
-
-    bool has_cname_candidate(u64 request_id) const { return m_cname_candidates.contains(request_id); }
-
-    void acknowledge_cname_candidate(u64 request_id, u64 nonce)
-    {
-        auto message = make<Messages::RequestServer::ContinueAfterCnameCandidate>(request_id, nonce);
-        VERIFY(!MUST(static_cast<RequestServerEndpoint::Stub&>(*m_connection).handle(move(message))));
     }
 
     void disconnect()
@@ -340,25 +290,12 @@ public:
     // Pumps the event loop until the request finishes or the budget runs out — reading every response as it comes.
     Optional<FinishedRequest> wait_for_request_to_finish(u64 request_id, AK::Duration budget)
     {
-        return wait_for_request_to_finish_reading_slowly(request_id, budget, 64 * KiB, AK::Duration {});
-    }
-
-    // Pumps the event loop until the request finishes or the budget runs out — reading a bounded amount of every
-    // response, no more often than every interval: A client that's slow to consume what it asked for, but never stops.
-    // Reading less than RequestServer has ready leaves it holding the rest.
-    Optional<FinishedRequest> wait_for_request_to_finish_reading_slowly(u64 request_id, AK::Duration budget, size_t bytes_per_read, AK::Duration interval)
-    {
         auto deadline = MonotonicTime::now() + budget;
-        auto next_read = MonotonicTime::now();
 
         while (MonotonicTime::now() < deadline) {
             m_server.event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
             drain_client_messages();
-
-            if (MonotonicTime::now() >= next_read) {
-                read_from_response_sockets(bytes_per_read);
-                next_read = MonotonicTime::now() + interval;
-            }
+            read_from_response_sockets();
 
             if (auto finished = m_finished_requests.get(request_id); finished.has_value())
                 return *finished;
@@ -367,14 +304,18 @@ public:
         return {};
     }
 
-private:
-    void read_from_response_sockets(size_t max_bytes_per_socket)
-    {
-        if (m_response_read_buffer.size() < max_bytes_per_socket)
-            m_response_read_buffer = MUST(ByteBuffer::create_uninitialized(max_bytes_per_socket));
+    void never_read_response_of(u64 request_id) { m_unread_requests.set(request_id); }
 
-        for (auto& response_socket : m_response_sockets)
-            (void)response_socket.value->read_some(m_response_read_buffer.span().slice(0, max_bytes_per_socket));
+private:
+    void read_from_response_sockets()
+    {
+        u8 buffer[64 * KiB];
+
+        for (auto& response_socket : m_response_sockets) {
+            if (m_unread_requests.contains(response_socket.key))
+                continue;
+            (void)response_socket.value->read_some({ buffer, sizeof(buffer) });
+        }
     }
 
     void drain_client_messages()
@@ -391,16 +332,6 @@ private:
                 auto response_socket = MUST(Core::LocalSocket::adopt_fd(started.fd().take_fd()));
                 response_socket->set_notifications_enabled(false);
                 m_response_sockets.set(started.request_id(), move(response_socket));
-            }
-
-            if (message->message_id() == Messages::RequestClient::CnameCandidate::static_message_id()) {
-                auto& candidate = static_cast<Messages::RequestClient::CnameCandidate&>(*message);
-                m_cname_candidates.set(candidate.request_id(), CnameCandidateEvent { candidate.nonce(), candidate.canonical_chain(), candidate.minimum_record_ttl_seconds() });
-            }
-
-            if (message->message_id() == Messages::RequestClient::CnameObservation::static_message_id()) {
-                auto& observation = static_cast<Messages::RequestClient::CnameObservation&>(*message);
-                m_cname_observations.set(observation.request_id(), CnameObservationEvent { observation.outcome(), observation.canonical_chain(), observation.minimum_record_ttl_seconds() });
             }
 
             if (message->message_id() == Messages::RequestClient::HeadersBecameAvailable::static_message_id()) {
@@ -426,16 +357,14 @@ private:
     HashMap<u64, ByteString> m_cache_statuses;
     HashMap<u64, u32> m_status_codes;
     HashMap<u64, NonnullOwnPtr<Core::LocalSocket>> m_response_sockets;
-    ByteBuffer m_response_read_buffer;
+    HashTable<u64> m_unread_requests;
     HashMap<u64, FinishedRequest> m_finished_requests;
-    HashMap<u64, CnameCandidateEvent> m_cname_candidates;
-    HashMap<u64, CnameObservationEvent> m_cname_observations;
 };
 
 HTTP::DiskCache create_test_disk_cache()
 {
-    auto cache_root = LexicalPath::join(Core::StandardPaths::cache_directory(), "Ladybird"sv);
-    return MUST(HTTP::DiskCache::create(HTTP::DiskCache::Mode::Testing, cache_root)).release_value();
+    static Test::TemporaryDirectory const cache_root { "TestDiskCacheWaiters"sv };
+    return MUST(HTTP::DiskCache::create(HTTP::DiskCache::Mode::Testing, cache_root.path())).release_value();
 }
 
 void expect_finished_without_error(Optional<FinishedRequest> const& finished, StringView expected_cache_status)
@@ -449,267 +378,6 @@ void expect_finished_without_error(Optional<FinishedRequest> const& finished, St
     EXPECT_EQ(finished->cache_status, expected_cache_status);
 }
 
-}
-
-TEST_CASE(cname_observation_is_opt_in_cache_miss_only_and_request_preserving)
-{
-    auto& dns_info = RequestServer::DNSInfo::the();
-    auto previous_dns_server = dns_info.server_address;
-    auto previous_dns_hostname = dns_info.server_hostname;
-    auto previous_dns_port = dns_info.port;
-    auto previous_dns_tls = dns_info.use_dns_over_tls;
-    auto previous_loopback_domains = dns_info.loopback_domains;
-    auto previous_proxy_configuration = RequestServer::proxy_configuration();
-
-    TestServer server;
-    auto dns_server = Core::UDPServer::construct();
-    EXPECT(dns_server->bind(IPv4Address { 127, 0, 0, 1 }, 0));
-    auto dns_port = dns_server->local_port().value();
-    size_t dns_query_count = 0;
-    dns_server->on_ready_to_receive = [&] {
-        sockaddr_in from {};
-        auto query_bytes = MUST(dns_server->receive(4096, from));
-        ++dns_query_count;
-
-        FixedMemoryStream stream { query_bytes.bytes() };
-        auto query = MUST(DNS::Messages::Message::from_raw(stream));
-        DNS::Messages::Message response;
-        response.header.id = query.header.id;
-        response.header.options.set_is_question(false);
-        response.header.question_count = query.questions.size();
-        response.questions = move(query.questions);
-
-        auto owner = response.questions.first().name;
-        auto canonical = DNS::Messages::DomainName::from_string("cname-origin.test"sv);
-        bool has_alias = owner.to_string().contains("alias-"sv);
-        bool return_empty_result = owner.to_string().contains("empty-"sv);
-        if (has_alias)
-            response.answers.append({ owner, DNS::Messages::ResourceType::CNAME, DNS::Messages::Class::IN, 45,
-                DNS::Messages::Records::CNAME { canonical }, {} });
-        if (response.questions.first().type == DNS::Messages::ResourceType::A && !return_empty_result) {
-            response.answers.append({ has_alias ? canonical : owner, DNS::Messages::ResourceType::A, DNS::Messages::Class::IN, 45,
-                DNS::Messages::Records::A { IPv4Address { 127, 0, 0, 1 } }, {} });
-        }
-        response.header.answer_count = response.answers.size();
-        ByteBuffer response_bytes;
-        MUST(response.to_raw(response_bytes));
-        MUST(dns_server->send(response_bytes.bytes(), from));
-    };
-
-    dns_info.server_address = Core::SocketAddress { IPv4Address { 127, 0, 0, 1 }, dns_port };
-    dns_info.server_hostname.clear();
-    dns_info.port = dns_port;
-    dns_info.use_dns_over_tls = false;
-    dns_info.loopback_domains.clear();
-    RequestServer::set_proxy_configuration({});
-
-    {
-        auto disk_cache = create_test_disk_cache();
-        TestConnection connection { server, disk_cache };
-        auto alias_label = ByteString::formatted("alias-{:x}.test", AK::get_random<u32>());
-        auto alias_host = alias_label.view();
-        StallingServer http_server { [](size_t) -> Optional<ServerResponse> {
-            return ServerResponse::at_once(http_response("max-age=60"sv, "ok"sv));
-        } };
-        auto url = http_server.url_for_host_path(alias_host, "/first"sv);
-
-        // Substitutions and cache-only misses terminate CNAME observation without performing a DNS lookup.
-        auto temporary_directory = MUST(String::formatted("{}/ladybird-cname-observation-{:016x}", Core::StandardPaths::tempfile_directory(), AK::get_random<u64>()));
-        MUST(Core::Directory::create(temporary_directory.to_byte_string(), Core::Directory::CreateDirectories::Yes));
-        ScopeGuard cleanup_directory = [&] {
-            MUST(FileSystem::remove(temporary_directory.to_byte_string(), FileSystem::RecursionMode::Allowed));
-        };
-        auto substitution_file_path = ByteString::formatted("{}/substitution.txt", temporary_directory);
-        auto substitution_map_path = ByteString::formatted("{}/resources.json", temporary_directory);
-        auto substitution_url = http_server.url_for_host_path(alias_host, "/substituted"sv);
-        auto substitution_file = MUST(Core::File::open(substitution_file_path, Core::File::OpenMode::Write));
-        MUST(substitution_file->write_until_depleted("local substitution"sv.bytes()));
-        auto substitution_map_file = MUST(Core::File::open(substitution_map_path, Core::File::OpenMode::Write));
-        auto substitution_map_json = ByteString::formatted(
-            "{{\"substitutions\":[{{\"url\":\"{}\",\"file\":\"{}\"}}]}}",
-            substitution_url.serialize(), substitution_file_path);
-        MUST(substitution_map_file->write_until_depleted(substitution_map_json.bytes()));
-        auto previous_substitution_map = move(RequestServer::g_resource_substitution_map);
-        ScopeGuard restore_substitution_map = [&] {
-            RequestServer::g_resource_substitution_map = move(previous_substitution_map);
-        };
-        RequestServer::g_resource_substitution_map = MUST(RequestServer::ResourceSubstitutionMap::load_from_file(substitution_map_path));
-
-        auto dns_queries_before_substitution = dns_query_count;
-        connection.start_request(110, substitution_url, ByteString { "GET" }, true);
-        auto substitution_finished = connection.wait_for_request_to_finish(110, AK::Duration::from_seconds(5));
-        EXPECT(substitution_finished.has_value());
-        if (substitution_finished.has_value()) {
-            EXPECT(!substitution_finished->network_error.has_value());
-            EXPECT_EQ(substitution_finished->status_code, Optional<u32> { 200 });
-        }
-        auto substitution_outcome = connection.wait_for_cname_observation(110, AK::Duration::from_seconds(1));
-        EXPECT(substitution_outcome.has_value());
-        if (substitution_outcome.has_value())
-            EXPECT_EQ(substitution_outcome->outcome, Requests::CnameObservationOutcome::ResourceSubstitutionSkipped);
-        EXPECT_EQ(dns_query_count, dns_queries_before_substitution);
-        EXPECT_EQ(http_server.connection_count(), 0u);
-
-        auto cache_only_miss_url = http_server.url_for_host_path(alias_host, "/cache-only-miss"sv);
-        auto dns_queries_before_cache_only_miss = dns_query_count;
-        connection.start_request(111, cache_only_miss_url, ByteString { "GET" }, true, HTTP::CacheMode::Default, true);
-        auto cache_only_miss_finished = connection.wait_for_request_to_finish(111, AK::Duration::from_seconds(5));
-        EXPECT(cache_only_miss_finished.has_value());
-        if (cache_only_miss_finished.has_value()) {
-            EXPECT(!cache_only_miss_finished->network_error.has_value());
-            EXPECT_EQ(cache_only_miss_finished->status_code, Optional<u32> { 504 });
-        }
-        auto cache_only_miss_outcome = connection.wait_for_cname_observation(111, AK::Duration::from_seconds(1));
-        EXPECT(cache_only_miss_outcome.has_value());
-        if (cache_only_miss_outcome.has_value())
-            EXPECT_EQ(cache_only_miss_outcome->outcome, Requests::CnameObservationOutcome::CacheOnlyMiss);
-        EXPECT_EQ(dns_query_count, dns_queries_before_cache_only_miss);
-        EXPECT_EQ(http_server.connection_count(), 0u);
-
-        connection.start_request(112, URL::Parser::basic_parse("http://localhost:6667/"sv).release_value(), ByteString { "GET" }, true);
-        auto malformed_url_finished = connection.wait_for_request_to_finish(112, AK::Duration::from_seconds(5));
-        EXPECT(malformed_url_finished.has_value());
-        if (malformed_url_finished.has_value())
-            EXPECT(malformed_url_finished->network_error == Requests::NetworkError::MalformedUrl);
-        auto malformed_url_outcome = connection.wait_for_cname_observation(112, AK::Duration::from_seconds(1));
-        EXPECT(malformed_url_outcome.has_value());
-        if (malformed_url_outcome.has_value())
-            EXPECT_EQ(malformed_url_outcome->outcome, Requests::CnameObservationOutcome::Failed);
-
-        // An opted-in cache miss sees the CNAME from the same A/AAAA result, before any HTTP hit.
-        connection.start_request(101, url, ByteString { "GET" }, true);
-        auto candidate = connection.wait_for_cname_candidate(101, AK::Duration::from_seconds(5));
-        EXPECT(candidate.has_value());
-        if (candidate.has_value()) {
-            EXPECT_EQ(candidate->chain.size(), 2u);
-            EXPECT_EQ(candidate->chain[0], alias_label);
-            EXPECT_EQ(candidate->chain[1], "cname-origin.test"sv);
-            EXPECT_EQ(candidate->minimum_record_ttl_seconds, 45u);
-            connection.acknowledge_cname_candidate(101, candidate->nonce);
-        }
-        auto first_finished = connection.wait_for_request_to_finish(101, AK::Duration::from_seconds(5));
-        EXPECT(first_finished.has_value());
-        if (first_finished.has_value())
-            EXPECT(!first_finished->network_error.has_value());
-        auto candidate_outcome = connection.wait_for_cname_observation(101, AK::Duration::from_seconds(1));
-        EXPECT(candidate_outcome.has_value());
-        if (candidate_outcome.has_value()) {
-            EXPECT_EQ(candidate_outcome->outcome, Requests::CnameObservationOutcome::Candidate);
-            EXPECT_EQ(candidate_outcome->chain.size(), 2u);
-            EXPECT_EQ(candidate_outcome->minimum_record_ttl_seconds, 45u);
-        }
-        EXPECT_EQ(http_server.connection_count(), 1u);
-        EXPECT(http_server.request_contains(0, ByteString::formatted("Host: {}:{}"sv, alias_host, http_server.port())));
-        auto query_count_after_miss = dns_query_count;
-        EXPECT(query_count_after_miss > 0);
-
-        // The same URL is now served from the HTTP cache; opt-in must not trigger DNS or a candidate callback.
-        connection.start_request(102, url, ByteString { "GET" }, true);
-        auto cache_hit = connection.wait_for_request_to_finish(102, AK::Duration::from_seconds(5));
-        EXPECT(!connection.has_cname_candidate(102));
-        EXPECT(cache_hit.has_value());
-        if (cache_hit.has_value())
-            EXPECT(!cache_hit->network_error.has_value());
-        auto cache_outcome = connection.wait_for_cname_observation(102, AK::Duration::from_seconds(1));
-        EXPECT(cache_outcome.has_value());
-        if (cache_outcome.has_value())
-            EXPECT_EQ(cache_outcome->outcome, Requests::CnameObservationOutcome::CacheHit);
-        EXPECT_EQ(http_server.connection_count(), 1u);
-        EXPECT_EQ(dns_query_count, query_count_after_miss);
-
-        // A new URL with the default-off flag makes the ordinary request but no callback.
-        connection.start_request(103, http_server.url_for_host_path(alias_host, "/opt-out"sv));
-        auto opted_out = connection.wait_for_request_to_finish(103, AK::Duration::from_seconds(5));
-        EXPECT(!connection.has_cname_candidate(103));
-        EXPECT(opted_out.has_value());
-        if (opted_out.has_value())
-            EXPECT(!opted_out->network_error.has_value());
-        EXPECT_EQ(http_server.connection_count(), 2u);
-
-        auto no_alias_host = ByteString::formatted("plain-{:x}.test", AK::get_random<u32>());
-        connection.start_request(108, http_server.url_for_host_path(no_alias_host, "/no-alias"sv), ByteString { "GET" }, true);
-        auto no_alias_finished = connection.wait_for_request_to_finish(108, AK::Duration::from_seconds(5));
-        EXPECT(no_alias_finished.has_value());
-        auto no_alias_outcome = connection.wait_for_cname_observation(108, AK::Duration::from_seconds(1));
-        EXPECT(no_alias_outcome.has_value());
-        if (no_alias_outcome.has_value())
-            EXPECT_EQ(no_alias_outcome->outcome, Requests::CnameObservationOutcome::NoCandidate);
-
-        auto empty_result_host = ByteString::formatted("empty-{:x}.test", AK::get_random<u32>());
-        connection.start_request(109, http_server.url_for_host_path(empty_result_host, "/empty-dns"sv), ByteString { "GET" }, true);
-        auto empty_result_finished = connection.wait_for_request_to_finish(109, AK::Duration::from_seconds(5));
-        EXPECT(empty_result_finished.has_value());
-        if (empty_result_finished.has_value())
-            EXPECT(empty_result_finished->network_error.has_value());
-        auto empty_result_outcome = connection.wait_for_cname_observation(109, AK::Duration::from_seconds(1));
-        EXPECT(empty_result_outcome.has_value());
-        if (empty_result_outcome.has_value())
-            EXPECT_EQ(empty_result_outcome->outcome, Requests::CnameObservationOutcome::Failed);
-
-        // No acknowledgment is fail-open after the bounded wait; the original authority is still fetched.
-        connection.start_request(104, http_server.url_for_host_path(alias_host, "/timeout"sv), ByteString { "GET" }, true);
-        auto timeout_candidate = connection.wait_for_cname_candidate(104, AK::Duration::from_seconds(5));
-        EXPECT(timeout_candidate.has_value());
-        auto timeout_finished = connection.wait_for_request_to_finish(104, AK::Duration::from_seconds(5));
-        EXPECT(timeout_finished.has_value());
-        if (timeout_finished.has_value())
-            EXPECT(!timeout_finished->network_error.has_value());
-        auto timeout_outcome = connection.wait_for_cname_observation(104, AK::Duration::from_seconds(1));
-        EXPECT(timeout_outcome.has_value());
-        if (timeout_outcome.has_value())
-            EXPECT_EQ(timeout_outcome->outcome, Requests::CnameObservationOutcome::TimedOut);
-        EXPECT_EQ(http_server.connection_count(), 4u);
-
-        // Stop and disconnect both invalidate the candidate; late acknowledgment cannot open a connection.
-        connection.start_request(105, http_server.url_for_host_path(alias_host, "/stopped"sv), ByteString { "GET" }, true);
-        auto stopped_candidate = connection.wait_for_cname_candidate(105, AK::Duration::from_seconds(5));
-        EXPECT(stopped_candidate.has_value());
-        if (stopped_candidate.has_value()) {
-            connection.stop_request(105);
-            connection.acknowledge_cname_candidate(105, stopped_candidate->nonce);
-        }
-        auto canceled_outcome = connection.wait_for_cname_observation(105, AK::Duration::from_seconds(1));
-        EXPECT(canceled_outcome.has_value());
-        if (canceled_outcome.has_value())
-            EXPECT_EQ(canceled_outcome->outcome, Requests::CnameObservationOutcome::Canceled);
-        connection.start_request(106, http_server.url_for_host_path(alias_host, "/disconnected"sv), ByteString { "GET" }, true);
-        EXPECT(connection.wait_for_cname_candidate(106, AK::Duration::from_seconds(5)).has_value());
-        connection.disconnect();
-        auto settle_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(900), [&] { server.event_loop.quit(0); });
-        settle_timer->start();
-        server.event_loop.exec();
-        EXPECT_EQ(http_server.connection_count(), 4u);
-
-        // A hostname-resolving HTTP proxy is used without direct DNS or CNAME callback.
-        StallingServer proxy_server { [](size_t) -> Optional<ServerResponse> {
-            return ServerResponse::at_once(http_response("no-store"sv, "proxy"sv));
-        } };
-        auto proxy = HTTP::Proxy { .type = HTTP::Proxy::Type::HTTP, .host = ByteString { "127.0.0.1" }, .port = proxy_server.port(), .userinfo = {} };
-        EXPECT(proxy.resolves_hostnames());
-        RequestServer::set_proxy_configuration(HTTP::ProxyConfiguration { Optional<HTTP::Proxy> { move(proxy) }, {}, {} });
-        TestConnection proxied_connection { server, disk_cache };
-        auto query_count_before_proxy_request = dns_query_count;
-        proxied_connection.start_request(107, http_server.url_for_host_path(alias_host, "/proxy"sv), ByteString { "GET" }, true);
-        auto proxy_finished = proxied_connection.wait_for_request_to_finish(107, AK::Duration::from_seconds(5));
-        EXPECT(!proxied_connection.has_cname_candidate(107));
-        EXPECT(proxy_finished.has_value());
-        if (proxy_finished.has_value())
-            EXPECT(!proxy_finished->network_error.has_value());
-        auto proxy_outcome = proxied_connection.wait_for_cname_observation(107, AK::Duration::from_seconds(1));
-        EXPECT(proxy_outcome.has_value());
-        if (proxy_outcome.has_value())
-            EXPECT_EQ(proxy_outcome->outcome, Requests::CnameObservationOutcome::ProxySkipped);
-        EXPECT_EQ(dns_query_count, query_count_before_proxy_request);
-        EXPECT_EQ(proxy_server.connection_count(), 1u);
-        EXPECT(proxy_server.request_contains(0, ByteString::formatted("http://{}:{}"sv, alias_host, http_server.port())));
-    }
-
-    RequestServer::set_proxy_configuration(move(previous_proxy_configuration));
-    dns_info.server_address = move(previous_dns_server);
-    dns_info.server_hostname = move(previous_dns_hostname);
-    dns_info.port = previous_dns_port;
-    dns_info.use_dns_over_tls = previous_dns_tls;
-    dns_info.loopback_domains = move(previous_loopback_domains);
 }
 
 // A request whose cache entry is held open by a request that never completes must not wait forever: it goes to
@@ -830,12 +498,13 @@ TEST_CASE(request_waiting_on_a_cache_entry_writer_that_stopped_receiving_data_by
     EXPECT_EQ(http_server.connection_count_when_finished(0).value_or(0), 1u);
 }
 
-// A request whose cache entry is held open by a transfer that's over on the wire, but whose bytes are still going out
-// to a slow client, keeps waiting: The entry is still filling — however slowly — so fetching a second copy would waste
-// a request on a response that's already on its way to disk.
-TEST_CASE(request_waiting_on_a_cache_entry_a_slow_client_is_still_filling_keeps_waiting)
+// A request waiting on a cache entry depends only on the transfer filling it. Once that's over on the wire the entry is
+// complete, however far behind the client of that transfer is. A client may never read its response at all: Fetching a
+// resource and dropping the unread response is a common way to warm a cache.
+TEST_CASE(request_waiting_on_a_cache_entry_is_not_held_up_by_a_client_that_never_reads_its_response)
 {
-    RequestServer::Request::set_wait_for_cache_timeout(AK::Duration::from_seconds(1));
+    // NB: Long enough that waiting it out can't be what finishes the second request.
+    RequestServer::Request::set_wait_for_cache_timeout(AK::Duration::from_seconds(60));
     RequestServer::Request::set_revalidation_stall_timeout(AK::Duration::from_seconds(60));
 
     TestServer server;
@@ -850,23 +519,42 @@ TEST_CASE(request_waiting_on_a_cache_entry_a_slow_client_is_still_filling_keeps_
     } };
 
     auto url = http_server.url_for_path("/resource"sv);
-    auto started_at = MonotonicTime::now();
+    connection.never_read_response_of(1);
     connection.start_request(1, url);
     connection.start_request(2, url);
 
-    // The client takes 64 KiB every 25ms: three wait limits or so for the whole body, with the entry filling the whole
-    // way through — and the request waiting on it has to sit through all of it. And that pace isn't arbitrary:
-    // RequestServer writes to the entry only as the pipe takes bytes, and Linux reports a stream socket writable again
-    // only once three quarters of its send buffer have drained. So, the client has to take a few hundred KiB well within
-    // one limit — or the entry goes quiet for a whole one, and the waiting request rightly gives up on it.
-    auto finished = connection.wait_for_request_to_finish_reading_slowly(1, AK::Duration::from_seconds(30), 64 * KiB, AK::Duration::from_milliseconds(25));
-    expect_finished_without_error(finished, "written-to-cache"sv);
-
-    // NB: A pipe that could hold the whole body would end the transfer at once — and leave the wait untested.
-    EXPECT(MonotonicTime::now() - started_at >= AK::Duration::from_seconds(2));
-
     expect_finished_without_error(connection.wait_for_request_to_finish(2, AK::Duration::from_seconds(10)), "read-from-cache"sv);
     EXPECT_EQ(http_server.connection_count(), 1u);
+}
+
+TEST_CASE(request_waiting_on_a_cache_entry_is_not_held_up_by_a_failed_transfer_nobody_read)
+{
+    // NB: Long enough that waiting it out can't be what finishes the second request.
+    RequestServer::Request::set_wait_for_cache_timeout(AK::Duration::from_seconds(60));
+    RequestServer::Request::set_revalidation_stall_timeout(AK::Duration::from_seconds(60));
+
+    TestServer server;
+    auto disk_cache = create_test_disk_cache();
+    TestConnection connection { server, disk_cache };
+
+    // The first connection closes halfway through a body too large for the client pipe to hold.
+    auto partial_body = ByteString::repeated('x', 8 * MiB);
+    StallingServer http_server { [&](size_t connection_index) -> Optional<ServerResponse> {
+        if (connection_index == 0) {
+            auto response = chunked_http_response("max-age=60"sv, partial_body, 32 * KiB, AK::Duration::from_milliseconds(2));
+            response.pieces[0] = http_response_head("max-age=60"sv, 16 * MiB);
+            return response;
+        }
+        return ServerResponse::at_once(http_response("max-age=60"sv, "hello"sv));
+    } };
+
+    auto url = http_server.url_for_path("/resource"sv);
+    connection.never_read_response_of(1);
+    connection.start_request(1, url);
+    connection.start_request(2, url);
+
+    expect_finished_without_error(connection.wait_for_request_to_finish(2, AK::Duration::from_seconds(10)), "written-to-cache"sv);
+    EXPECT_EQ(http_server.connection_count(), 2u);
 }
 
 TEST_CASE(not_modified_response_that_changes_vary_fails_revalidation)

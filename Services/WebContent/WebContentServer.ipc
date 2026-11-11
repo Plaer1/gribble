@@ -14,6 +14,7 @@
 #include <LibWebCommon/CSS/StyleSheetIdentifier.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/NavigationType.h>
+#include <LibWebCommon/ContentSecurityPolicy/RemoteViolationDirective.h>
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/Gamepad/GamepadStateBuffer.h>
@@ -42,6 +43,7 @@
 #include <LibWebCommon/HTML/VisibilityState.h>
 #include <LibWebCommon/HTML/WorkerAgentForward.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
+#include <LibWebCommon/HTML/WorkerTypes.h>
 #include <LibWebCommon/Page/ContextMenuForInputEventsTarget.h>
 #include <LibWebCommon/Page/DragEvent.h>
 #include <LibWebCommon/Page/InputEvent.h>
@@ -50,6 +52,7 @@
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Page/PendingDialog.h>
 #include <LibWebCommon/Page/SpellingError.h>
+#include <LibWebCommon/Page/Translation.h>
 #include <LibWebCommon/Page/WritingSuggestion.h>
 #include <LibWebCommon/Page/ViewportIsFullscreen.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
@@ -64,6 +67,7 @@
 #include <LibWebCommon/WebView/DOMNodeProperties.h>
 #include <LibWebCommon/WebView/Debugger.h>
 #include <LibWebCommon/WebView/DictionaryLookup.h>
+#include <LibWebCommon/Permissions/Permissions.h>
 #include <LibWebCommon/WebView/Geolocation.h>
 #include <LibWebCommon/WebView/PageInfo.h>
 #include <LibWebCommon/WebView/StorageSetResult.h>
@@ -86,6 +90,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     content_navigable_completely_finished_loading(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     update_local_root_container_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedContainerState state) =|
     close_server() =|
+    [NotRouted] start_worker_thread(IPC::TransportHandle worker_transport, Web::HTML::AgentType agent_type) =|
 
     [NotRouted] get_window_handle(Web::PageId page_id) => (String handle)
     set_window_handle(Web::PageId page_id, String handle) =|
@@ -99,10 +104,11 @@ endpoint WebContentServer routed by Web::PageId page_id
     connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle) =|
     connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) =|
     connect_to_test_endpoint(IPC::TransportHandle handle) =|
-    connect_to_image_decoder(IPC::TransportHandle handle) =|
+    disconnect_from_image_decoder() =|
     connect_to_compositor_process(IPC::TransportHandle handle, IPC::TransportHandle render_clock_handle) =|
     compositor_process_reconnected() =|
     set_site_compatibility_data(JsonValue data) =|
+    set_permission_snapshot(Web::Permissions::PermissionSnapshot snapshot) =|
 
     update_system_theme(Web::PageId page_id, Core::AnonymousBuffer theme_buffer) =|
     update_screen_rects(Web::PageId page_id, Vector<Web::DevicePixelRect> rects, Vector<Web::DevicePixelRect> available_rects, u32 main_screen_index) =|
@@ -119,6 +125,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     create_navigation_params(Web::PageId page_id, Web::HTML::NavigationPopulationRequest request) =|
     cancel_navigation_params_creation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     deliver_posted_message(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::MessageDescriptor message) =|
+    report_violation_of_environment(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective directive, URL::URL resource) =|
     close_traversable_from_script(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     run_focusing_steps_for_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::FocusTrigger focus_trigger) =|
     focus_window_of_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
@@ -130,20 +137,15 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_rendering_stats_displayed(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, bool displayed) =|
     set_hosted_root_viewport(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::DevicePixelSize size, Web::DevicePixelRect viewport_intersection, double device_pixel_ratio) =|
     run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
-    run_handoff_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Vector<Web::HTML::CrossProcessId> navigable_ids) =|
-    cancel_handoff_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId operation_id) =|
-    handoff_before_unload_closed(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, bool accepted) =|
-    capture_tab_viewport_scroll(Web::PageId page_id, i64 session_tab_id, u64 host_generation, u64 capture_epoch, u64 operation_nonce, Vector<Web::HTML::CrossProcessId> expected_navigable_ids, Vector<Web::HTML::CrossProcessId> expected_document_ids, Vector<Web::HTML::SessionHistoryEntryIdentity> expected_entry_identities) =|
-    capture_tab_form_activity(Web::PageId page_id, Web::HTML::FormStructureObservation::ActivityPageRequest request) =|
-    capture_tab_form_structure(Web::PageId page_id, Web::HTML::FormStructureObservation::StructuralPageRequest request) =|
-    capture_tab_form_state(Web::PageId page_id, Web::HTML::FormStructureObservation::StructuralPageRequest request) =|
     discard_embedded_page(Web::PageId page_id) =|
     queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
-    continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation population, [MaxBytes=33554432] String document_script_snapshot, [MaxBytes=33554432] ByteBuffer document_script_values) =|
-    run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot_params, Optional<Web::HTML::BrowserOwnedHistoryNavigationContext> browser_owned_history_context) =|
+    continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryNavigationPopulation population) =|
+    populate_history_entry_document(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation population) =|
+    run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, bool needs_population) =|
+    create_history_navigation_params(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::NavigationPopulationRequest request, bool allow_POST) =|
     clear_ongoing_history_traversal(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id) =|
-    apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api) =|
-    unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api) =|
+    apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, bool clear_classic_history_api_state, bool clear_navigable_target_name) =|
+    unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, bool clear_classic_history_api_state, bool clear_navigable_target_name) =|
     run_descendant_unload_task(Web::PageId page_id, Web::HTML::CrossProcessId unload_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChildNavigableDestruction child_navigable_destruction, Web::HTML::StopHostingAfterUnload stop_hosting_after_unload) =|
     continue_child_navigable_destruction(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     abort_navigable_document(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
@@ -165,6 +167,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     key_event(Web::PageId page_id, Web::KeyEvent event) =|
     mouse_event(Web::PageId page_id, Web::MouseEvent event) =|
     mouse_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::MouseEvent event) =|
+    pinch_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::PinchEvent event) =|
     drag_event(Web::PageId page_id, Web::DragEvent event) =|
     pinch_event(Web::PageId page_id, Web::PinchEvent event) =|
 
@@ -204,6 +207,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     get_node_id_at_position(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position) =|
 
     js_console_input(Web::PageId page_id, String js_source) =|
+    complete_js_console_input(Web::PageId page_id, u64 request_id, String input) =|
     run_javascript(Web::PageId page_id, String js_source) =|
 
     list_style_sheets(Web::PageId page_id) =|
@@ -220,12 +224,13 @@ endpoint WebContentServer routed by Web::PageId page_id
     remove_debugger_breakpoint(Web::PageId page_id, u64 request_id, WebView::DebuggerBreakpointLocation location) =|
     get_debugger_environments(Web::PageId page_id, u64 request_id, u64 frame_id) =|
     evaluate_javascript_in_debugger_frame(Web::PageId page_id, u64 request_id, u64 frame_id, Utf16String source_text) =|
-    get_debugger_object_properties(Web::PageId page_id, u64 request_id, u64 object_id) =|
+    get_debugger_object_properties(Web::PageId page_id, u64 request_id, u64 object_id, WebView::DebuggerObjectScope scope) =|
     get_debugger_source_positions(Web::PageId page_id, u64 request_id, Web::HTML::ScriptRegistryIdentifier source_id) =|
     resolve_dom_node_url(Web::PageId page_id, u64 request_id, Optional<Web::UniqueNodeID> node_id, String url) =|
 
     set_listen_for_dom_mutations(Web::PageId page_id, bool listen_for_dom_mutations) =|
     set_has_devtools_client(Web::PageId page_id, bool has_devtools_client) =|
+    start_sending_console_output(Web::PageId page_id, bool messages, bool errors) =|
     get_dom_node_inner_html(Web::PageId page_id, Web::UniqueNodeID node_id) =|
     get_dom_node_outer_html(Web::PageId page_id, Web::UniqueNodeID node_id) =|
     set_dom_node_outer_html(Web::PageId page_id, Web::UniqueNodeID node_id, String html) =|
@@ -253,7 +258,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     undo(Web::PageId page_id) =|
     redo(Web::PageId page_id) =|
     paste(Web::PageId page_id, Utf16String text) =|
-    paste_from_clipboard(Web::PageId page_id) =|
+    paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data) =|
     set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) =|
     commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
     unmark_text_from_input_method(Web::PageId page_id) =|
@@ -269,6 +274,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     validate_content_blockers(u64 request_id, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack, Core::AnonymousBuffer dynamic_rules, u8 active_tag_mask) =|
     set_content_blockers(u64 request_id, u64 policy_revision, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack, Core::AnonymousBuffer dynamic_rules, bool debug_attribution, u8 active_tag_mask) =|
 
+    set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host) =|
     set_autoplay_settings(Web::PageId page_id, Web::HTML::AutoplayPolicy policy, Vector<Utf16String> allowlist) =|
     set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme color_scheme) =|
     set_preferred_contrast(Web::PageId page_id, Web::CSS::PreferredContrast contrast) =|
@@ -280,10 +286,15 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_writing_suggestions_available(Web::PageId page_id, bool available) =|
     set_geolocation_emulated_position(Web::PageId page_id, WebView::GeolocationPositionData position, Optional<u16> error_code) =|
     geolocation_position_response(Web::PageId page_id, u64 request_id, WebView::GeolocationPositionData position, Optional<u16> error_code) =|
-    permission_request_completed(Web::PageId page_id, u64 request_id, bool granted) =|
+    permission_request_completed(Web::PageId page_id, u64 request_id, Web::Permissions::EffectiveState state) =|
+    notification_shown(Web::PageId page_id, u64 notification_id) =|
+    notification_show_failed(Web::PageId page_id, u64 notification_id) =|
+    notification_clicked(Web::PageId page_id, u64 notification_id) =|
+    notification_closed(Web::PageId page_id, u64 notification_id, bool by_user) =|
     set_has_focus(Web::PageId page_id, bool has_focus) =|
     set_focused_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     consume_user_activation(Web::PageId page_id, Web::HTML::UserActivationConsumption consumption) =|
+    notify_about_user_activation(Web::PageId page_id, Web::HTML::CrossProcessId document_id) =|
     set_is_scripting_enabled(Web::PageId page_id, bool is_scripting_enabled) =|
     set_zoom_level(Web::PageId page_id, double zoom_level) =|
     set_maximum_frames_per_second(Web::PageId page_id, double maximum_frames_per_second) =|
@@ -307,12 +318,17 @@ endpoint WebContentServer routed by Web::PageId page_id
     confirm_closed(Web::PageId page_id, bool accepted) =|
     prompt_closed(Web::PageId page_id, Optional<Utf16String> response) =|
     color_picker_update(Web::PageId page_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
+    date_picker_closed(Web::PageId page_id, Optional<Utf16String> picked_value) =|
     file_picker_closed(Web::PageId page_id, Vector<Web::HTML::SelectedFile> selected_files) =|
     select_dropdown_closed(Web::PageId page_id, Optional<u32> selected_item_id) =|
 
     retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem> items) =|
     did_check_spelling(Web::PageId page_id, u64 request_id, Vector<Web::SpellingError> errors) =|
     did_get_writing_suggestion(Web::PageId page_id, u64 request_id, Optional<Web::WritingSuggestion> suggestion) =|
+    request_translation_language_sample(Web::PageId page_id, u64 request_id) =|
+    start_translation(Web::PageId page_id, String source_language, String target_language) =|
+    stop_translation(Web::PageId page_id) =|
+    did_translate(Web::PageId page_id, Web::TranslatedUnit unit) =|
     replace_context_menu_misspelling(Web::PageId page_id, Utf16String replacement) =|
     accept_spelling_word(Web::PageId page_id, Utf16String word) =|
     forget_accepted_spelling_words(Web::PageId page_id) =|
@@ -334,7 +350,6 @@ endpoint WebContentServer routed by Web::PageId page_id
     broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) =|
 
     did_worker_agent_fail_loading_script(Web::HTML::WorkerAgentOwnerToken owner_token) =|
-    did_worker_agent_report_exception(Web::HTML::WorkerAgentOwnerToken owner_token, Utf16String message, Utf16String filename, u32 lineno, u32 colno) =|
     did_worker_agent_report_content_security_policy_violation(Web::HTML::WorkerAgentOwnerToken owner_token, u64 policy_index, String effective_directive, URL::URL resource) =|
     did_worker_agent_close(Web::HTML::WorkerAgentOwnerToken owner_token) =|
     did_worker_agent_die(Web::HTML::WorkerAgentOwnerToken owner_token) =|

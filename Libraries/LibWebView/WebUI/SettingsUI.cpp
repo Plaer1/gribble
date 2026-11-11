@@ -8,6 +8,7 @@
 #include <AK/Platform.h>
 #include <AK/StringBuilder.h>
 #include <AK/Utf16String.h>
+#include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/GeolocationProvider.h>
 #include <LibCore/Promise.h>
@@ -15,9 +16,11 @@
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWebCommon/Loader/DynamicContentBlockingRules.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ContentBlockingLog.h>
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportStore.h>
+#include <LibWebView/PermissionManager.h>
 #include <LibWebView/SearchEngine.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
@@ -48,6 +51,11 @@ static StringView config_variable_type_to_string(JsonValue::Type type)
 
 static bool should_show_config_variable(ConfigVariableID id)
 {
+    // NB: The Debug menu has the toggle for this one.
+    if (id == ConfigVariableID::ShowTabPerformanceMonitor)
+        return false;
+    if (id == ConfigVariableID::ShowFeedbackButton)
+        return !BROWSER_IS_FINAL_RELEASE;
     if (id == ConfigVariableID::UseClientSideWindowDecorations)
         return Application::the().supports_client_side_window_decorations();
     if (id == ConfigVariableID::VerticalTabsHoverExpandDelay || id == ConfigVariableID::VerticalTabsHoverExpandAnimationDuration)
@@ -55,8 +63,32 @@ static bool should_show_config_variable(ConfigVariableID id)
     return true;
 }
 
+SettingsUISitePermissionsObserver::SettingsUISitePermissionsObserver(SettingsUI& settings_ui)
+    : m_settings_ui(settings_ui)
+    , m_manager(*Application::the().default_session().permission_manager)
+{
+    m_manager->register_observer(*this);
+}
+
+// The settings page can outlive the browsing session at shutdown.
+SettingsUISitePermissionsObserver::~SettingsUISitePermissionsObserver()
+{
+    if (auto* manager = m_manager.ptr())
+        manager->unregister_observer(*this);
+}
+
+void SettingsUISitePermissionsObserver::permissions_changed(PermissionManager const&)
+{
+    m_settings_ui.broadcast_settings_change();
+}
+
 void SettingsUI::register_interfaces()
 {
+    m_site_permissions_observer = make<SettingsUISitePermissionsObserver>(*this);
+
+    register_interface("setSitePermission"sv, [this](auto const& data) {
+        set_site_permission(data);
+    });
     register_interface("loadFeatures"sv, [this](auto const&) {
         load_features();
     });
@@ -94,6 +126,9 @@ void SettingsUI::register_interfaces()
     register_interface("setFilterListUpdatesEnabled"sv, [this](auto const& data) {
         set_filter_list_updates_enabled(data);
     });
+    register_interface("setAppearance"sv, [this](auto const& data) {
+        set_appearance(data);
+    });
 
     if (host() == "welcome"sv) {
         register_interface("completeFirstRun"sv, [this](auto const& data) {
@@ -102,6 +137,9 @@ void SettingsUI::register_interfaces()
         return;
     }
 
+    register_interface("loadCrashReportsWaiting"sv, [this](auto const&) {
+        crash_reports_changed();
+    });
     register_interface("showCrashReports"sv, [this](auto const&) {
         if (!CrashReport::is_supported()) {
             async_send_message("crashReportsStatus"sv, "Crash reporting is not available on this platform yet."_string);
@@ -120,8 +158,8 @@ void SettingsUI::register_interfaces()
     register_interface("setLanguages"sv, [this](auto const& data) {
         set_languages(data);
     });
-    register_interface("setAppearance"sv, [this](auto const& data) {
-        set_appearance(data);
+    register_interface("resetForceDarkForHost"sv, [this](auto const& data) {
+        reset_force_dark_for_host(data);
     });
     register_interface("setContentSettings"sv, [this](auto const& data) {
         set_content_settings(data);
@@ -155,8 +193,14 @@ void SettingsUI::register_interfaces()
     register_interface("removeAllSiteSettingFilters"sv, [this](auto const& data) {
         remove_all_site_setting_filters(data);
     });
-    register_interface("setGeolocationEnabled"sv, [this](auto const& data) {
-        set_geolocation_enabled(data);
+    register_interface("setLocationPolicy"sv, [this](auto const& data) {
+        set_location_policy(data);
+    });
+    register_interface("setMicrophonePolicy"sv, [this](auto const& data) {
+        set_microphone_policy(data);
+    });
+    register_interface("setNotificationsPolicy"sv, [this](auto const& data) {
+        set_notifications_policy(data);
     });
 
     register_interface("estimateBrowsingDataSizes"sv, [this](auto const& data) {
@@ -170,6 +214,9 @@ void SettingsUI::register_interfaces()
     });
     register_interface("setGlobalPrivacyControl"sv, [this](auto const& data) {
         set_global_privacy_control(data);
+    });
+    register_interface("setCrashReportSending"sv, [this](auto const& data) {
+        set_crash_report_sending(data);
     });
 
     register_interface("setServicesNetworkAccessEnabled"sv, [this](auto const& data) {
@@ -233,6 +280,31 @@ void SettingsUI::load_features()
 JsonObject SettingsUI::serialize_settings() const
 {
     auto settings = Application::settings().serialize_json();
+    settings.as_object().set("forceDarkSitesReadOnly"sv, !has_client() || client().is_private() == IsPrivate::Yes);
+
+    // The sites the user allowed or blocked, for each permission.
+    JsonObject site_permissions;
+    for (auto name : { Web::Permissions::PermissionName::Geolocation, Web::Permissions::PermissionName::Microphone, Web::Permissions::PermissionName::Notifications }) {
+        JsonArray sites;
+        for (auto const& site : Application::the().default_session().permission_manager->site_decisions(name)) {
+            JsonObject entry;
+            entry.set("origin"sv, site.origin.serialize());
+            switch (site.decision) {
+            case PermissionDecision::Allow:
+                entry.set("decision"sv, "allow"_string);
+                break;
+            case PermissionDecision::AllowOnce:
+                entry.set("decision"sv, "allow-once"_string);
+                break;
+            case PermissionDecision::Block:
+                entry.set("decision"sv, "block"_string);
+                break;
+            }
+            sites.must_append(move(entry));
+        }
+        site_permissions.set(Web::Permissions::to_string(name), move(sites));
+    }
+    settings.as_object().set("sitePermissions"sv, move(site_permissions));
 
     JsonArray config_variables;
     for (auto const& variable : config_variable_definitions()) {
@@ -394,8 +466,17 @@ void SettingsUI::set_content_settings(JsonValue const& content_settings)
 
     // Zoom-per-host is not controlled by the settings UI. Don't overwrite it.
     parsed_content_settings.zoom_per_host = current_content_settings.zoom_per_host;
+    // Host choices change through their own controls, independently of edits to the default.
+    parsed_content_settings.force_dark_per_host = current_content_settings.force_dark_per_host;
 
     Application::settings().set_content_settings(move(parsed_content_settings));
+}
+
+void SettingsUI::reset_force_dark_for_host(JsonValue const& host)
+{
+    if (!host.is_string() || !has_client() || client().is_private() == IsPrivate::Yes)
+        return;
+    Application::settings().reset_force_dark_for_host(host.as_string());
 }
 
 void SettingsUI::set_tab_settings(JsonValue const& tab_settings)
@@ -407,6 +488,10 @@ void SettingsUI::set_tab_settings(JsonValue const& tab_settings)
     // Collapsed/expanded vertical tabs and their width are not controlled by the settings UI. Don't overwrite them.
     parsed_tab_settings.vertical_tabs_expanded = current_tab_settings.vertical_tabs_expanded;
     parsed_tab_settings.vertical_tabs_expanded_width = current_tab_settings.vertical_tabs_expanded_width;
+
+    // NB: A sidebar layout picked on the welcome page opens expanded, so the choice shows in the window at once.
+    if (host() == "welcome"sv && parsed_tab_settings.vertical_tabs_enabled)
+        parsed_tab_settings.vertical_tabs_expanded = true;
 
     settings.set_tab_settings(parsed_tab_settings);
 }
@@ -633,12 +718,65 @@ void SettingsUI::remove_all_site_setting_filters(JsonValue const& site_setting)
     }
 }
 
-void SettingsUI::set_geolocation_enabled(JsonValue const& enabled)
+void SettingsUI::set_site_permission(JsonValue const& data)
 {
-    if (!enabled.is_bool())
+    if (!data.is_object())
+        return;
+    auto const& object = data.as_object();
+
+    auto name = object.get_string("permission"sv).map([](auto const& string) { return Web::Permissions::permission_name_from_string(string); });
+    auto origin_string = object.get_string("origin"sv);
+    if (!name.has_value() || !name->has_value() || !origin_string.has_value())
         return;
 
-    Application::settings().set_geolocation_enabled(enabled.as_bool());
+    auto url = URL::Parser::basic_parse(*origin_string);
+    if (!url.has_value() || url->origin().is_opaque())
+        return;
+
+    Optional<PermissionDecision> decision;
+    if (auto value = object.get_string("decision"sv); value.has_value()) {
+        if (*value == "allow"sv)
+            decision = PermissionDecision::Allow;
+        else if (*value == "block"sv)
+            decision = PermissionDecision::Block;
+        else
+            return;
+    }
+
+    Application::the().default_session().permission_manager->set_decision(**name, url->origin(), decision);
+}
+
+void SettingsUI::set_location_policy(JsonValue const& policy)
+{
+    if (!policy.is_string())
+        return;
+
+    if (policy.as_string() == "ask"sv)
+        Application::settings().set_location_policy(LocationPolicy::Ask);
+    else if (policy.as_string() == "block"sv)
+        Application::settings().set_location_policy(LocationPolicy::Block);
+}
+
+void SettingsUI::set_microphone_policy(JsonValue const& policy)
+{
+    if (!policy.is_string())
+        return;
+
+    if (policy.as_string() == "ask"sv)
+        Application::settings().set_microphone_policy(MicrophonePolicy::Ask);
+    else if (policy.as_string() == "block"sv)
+        Application::settings().set_microphone_policy(MicrophonePolicy::Block);
+}
+
+void SettingsUI::set_notifications_policy(JsonValue const& policy)
+{
+    if (!policy.is_string())
+        return;
+
+    if (policy.as_string() == "ask"sv)
+        Application::settings().set_notifications_policy(NotificationsPolicy::Ask);
+    else if (policy.as_string() == "block"sv)
+        Application::settings().set_notifications_policy(NotificationsPolicy::Block);
 }
 
 void SettingsUI::estimate_browsing_data_sizes(JsonValue const& options)
@@ -723,6 +861,24 @@ void SettingsUI::set_global_privacy_control(JsonValue const& global_privacy_cont
         return;
 
     Application::settings().set_global_privacy_control(global_privacy_control.as_bool() ? GlobalPrivacyControl::Yes : GlobalPrivacyControl::No);
+}
+
+void SettingsUI::crash_reports_changed()
+{
+    if (has_client())
+        async_send_message("crashReportsWaiting"sv, CrashReportOutbox::the().waiting_report_count());
+}
+
+void SettingsUI::set_crash_report_sending(JsonValue const& crash_report_sending)
+{
+    if (!crash_report_sending.is_string())
+        return;
+
+    auto sending = crash_report_sending_from_string(crash_report_sending.as_string());
+    Application::settings().set_crash_report_sending(sending);
+
+    if (sending == CrashReportSending::NeverSend)
+        CrashReportOutbox::the().discard_all();
 }
 
 void SettingsUI::set_services_network_access_enabled(JsonValue const& enabled)

@@ -22,19 +22,15 @@ set(SOURCES
     Font/WOFF/Loader.cpp
     Font/WOFF2/Loader.cpp
     FontCascadeList.cpp
+    GlyphOutlines.cpp
     GpuDeviceIdentity.cpp
     LinuxDmaBufHandle.cpp
     DecodedImageFrame.cpp
     RustProcessState.cpp
-    ImageFormats/BMPWriter.cpp
     ImageFormats/JPEGWriter.cpp
     ImageFormats/PNGWriter.cpp
-    ImageFormats/WebPSharedLossless.cpp
-    ImageFormats/WebPWriter.cpp
-    ImageFormats/WebPWriterLossless.cpp
-    PaintStyle.cpp
     Palette.cpp
-    Path.cpp
+    PathData.cpp
     Point.cpp
     Rect.cpp
     SharedImage.cpp

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/JsonArray.h>
 #include <AK/LexicalPath.h>
 #include <AK/NeverDestroyed.h>
@@ -313,10 +314,9 @@ Optional<IdentityService::TabOverrideKey> IdentityService::tab_override_key_for_
         if (session.identity_service_if_initialized() != this)
             return {};
 
-        if (auto session_tab_id = view->session_tab_id(); session_tab_id.has_value() && *session_tab_id > 0
-            && session.tab_model().tab(*session_tab_id)) {
-            TabOverrideKey logical_key { TabOverrideKey::Kind::LogicalTab, static_cast<u64>(*session_tab_id) };
-            TabOverrideKey view_key { TabOverrideKey::Kind::UntrackedView, view_id };
+        if (auto identity = view->logical_tab_identity(); identity.has_value() && identity->is_valid()) {
+            TabOverrideKey logical_key { TabOverrideKey::Kind::LogicalTab, static_cast<u64>(identity->tab_id), identity->incarnation };
+            TabOverrideKey view_key { TabOverrideKey::Kind::UntrackedView, view_id, {} };
             auto logical_index = tab_override_index(logical_key);
             auto view_index = tab_override_index(view_key);
             if (view_index.has_value()) {
@@ -334,7 +334,7 @@ Optional<IdentityService::TabOverrideKey> IdentityService::tab_override_key_for_
         }
     }
 
-    return TabOverrideKey { TabOverrideKey::Kind::UntrackedView, view_id };
+    return TabOverrideKey { TabOverrideKey::Kind::UntrackedView, view_id, {} };
 }
 
 ErrorOr<void> IdentityService::set_tab_override(u64 view_id, Optional<IdentityOverride> override)
@@ -421,15 +421,17 @@ void IdentityService::forget_tab(u64 view_id)
     MUST(rebuild_policy());
 }
 
-void IdentityService::forget_logical_tabs(Vector<i64> const& tab_ids)
+void IdentityService::forget_logical_tabs(Vector<LogicalTabIdentity> const& identities)
 {
-    if (tab_ids.is_empty())
+    if (identities.is_empty())
         return;
     bool did_remove = false;
     for (size_t index = 0; index < m_tab_overrides.size();) {
         auto const& key = m_tab_overrides[index].key;
         if (key.kind == TabOverrideKey::Kind::LogicalTab
-            && tab_ids.contains_slow(static_cast<i64>(key.value))) {
+            && any_of(identities, [&](auto const& identity) {
+                   return identity.tab_id == static_cast<i64>(key.value) && identity.incarnation == key.incarnation;
+               })) {
             m_tab_overrides.remove(index);
             did_remove = true;
             continue;
@@ -471,9 +473,10 @@ DocumentIdentityResolverInput IdentityService::resolver_input(Optional<u64> view
         if (auto view = ViewImplementation::find_view_by_id(*view_id); view.has_value()) {
             auto& session = view->session();
             if (session.identity_service_if_initialized() == this) {
-                if (auto session_tab_id = view->session_tab_id(); session_tab_id.has_value() && *session_tab_id > 0) {
-                    if (auto const* record = session.tab_model().tab(*session_tab_id); record && record->window_id > 0)
-                        window_id = record->window_id;
+                auto logical_identity = view->logical_tab_identity();
+                if (logical_identity.has_value() && logical_identity->is_valid()) {
+                    if (auto bound_window_id = view->logical_window_id(); bound_window_id.has_value() && *bound_window_id > 0)
+                        window_id = *bound_window_id;
                 }
             }
         }

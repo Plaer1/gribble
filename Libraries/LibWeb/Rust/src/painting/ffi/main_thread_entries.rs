@@ -40,44 +40,6 @@ pub extern "C" fn layout_row_paintable_physical_resize_axes(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn layout_row_paintable_compute_scrollbar_data(
-    host: &crate::render_state::DocumentHost,
-    slot: NodeSlotId,
-    direction: ScrollDirection,
-    metrics: FfiChromeMetrics,
-    enlarged: bool,
-    has_device_scroll_offset: bool,
-    device_scroll_offset: f32,
-    device_pixels_per_css_pixel: f64,
-    out: &mut FfiOptionalScrollbarData,
-) {
-    let data = read_measured_rows(host, super::node_read(), |rows| {
-        crate::painting::chrome_geometry::ChromeGeometry { arena: rows, metrics }.compute_scrollbar_data(
-            slot,
-            direction,
-            enlarged,
-            has_device_scroll_offset.then_some(crate::painting::chrome_geometry::ScrollbarScrollState {
-                device_scroll_offset,
-                device_pixels_per_css_pixel,
-            }),
-        )
-    });
-    let Some(data) = data else {
-        *out = FfiOptionalScrollbarData::default();
-        return;
-    };
-    *out = FfiOptionalScrollbarData {
-        has_value: true,
-        value: FfiScrollbarData {
-            gutter_rect: data.gutter_rect.into(),
-            thumb_rect: data.thumb_rect.into(),
-            track_rect: data.track_rect.into(),
-            thumb_travel_to_scroll_ratio: data.thumb_travel_to_scroll_ratio.to_double(),
-        },
-    };
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn layout_row_paintable_minimum_scroll_offset(
     host: &crate::render_state::DocumentHost,
     slot: NodeSlotId,
@@ -177,7 +139,7 @@ pub extern "C" fn render_state_scroll_target_for_text_position(
             super::node_read(),
             (text, offset, affinity_is_downstream, scroll_block_axis),
             |arena, (text, offset, affinity_is_downstream, scroll_block_axis)| {
-                arena.measure_scrollable_overflow();
+                arena.settle_scrollable_overflow();
                 crate::painting::scroll_chain::scroll_target_for_text_position(
                     &arena.paintable_rows(),
                     text,
@@ -193,66 +155,6 @@ pub extern "C" fn render_state_scroll_target_for_text_position(
     };
     *offset_out = scroll_offset.into();
     container
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_scrolling_box_for_scroll_step(
-    host: &crate::render_state::DocumentHost,
-    target: NodeSlotId,
-    viewport: NodeSlotId,
-    delta: FfiCssPixelPoint,
-) -> NodeSlotId {
-    read_arena(
-        host,
-        super::node_read(),
-        (target, viewport, delta),
-        |arena, (target, viewport, delta)| {
-            arena.measure_scrollable_overflow();
-            crate::painting::scroll_chain::scrolling_box_for_scroll_step(
-                &arena.paintable_rows(),
-                target,
-                viewport,
-                delta.into(),
-            )
-        },
-    )
-}
-
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread. The host callback receives the slots of live rows.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_for_each_wheel_scrollable_box_in_containing_block_chain(
-    host: &crate::render_state::DocumentHost,
-    start: NodeSlotId,
-    wheel_delta_x: f64,
-    wheel_delta_y: f64,
-    context: *mut c_void,
-    push_scrollable_box: unsafe extern "C" fn(*mut c_void, NodeSlotId, f64, f64),
-) {
-    let boxes = {
-        read_arena(
-            host,
-            super::node_read(),
-            (start, wheel_delta_x, wheel_delta_y),
-            |arena, (start, wheel_delta_x, wheel_delta_y)| {
-                arena.measure_scrollable_overflow();
-                let mut boxes = Vec::new();
-                crate::painting::scroll_chain::for_each_wheel_scrollable_box_in_containing_block_chain(
-                    &arena.paintable_rows(),
-                    start,
-                    wheel_delta_x,
-                    wheel_delta_y,
-                    |node, accepted_delta_x, accepted_delta_y| boxes.push((node, accepted_delta_x, accepted_delta_y)),
-                );
-                boxes
-            },
-        )
-    };
-    for (node, accepted_delta_x, accepted_delta_y) in boxes {
-        // SAFETY: The C++ callback appends the slot and deltas to a caller-owned collection.
-        unsafe { push_scrollable_box(context, node, accepted_delta_x, accepted_delta_y) };
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -278,7 +180,7 @@ pub extern "C" fn render_state_first_wheel_scrollable_box_in_containing_block_ch
     start: NodeSlotId,
 ) -> NodeSlotId {
     read_arena(host, node_read(), start, |arena, start| {
-        arena.measure_scrollable_overflow();
+        arena.settle_scrollable_overflow();
         crate::painting::scroll_chain::first_wheel_scrollable_box_in_containing_block_chain(
             &arena.paintable_rows(),
             start,
@@ -377,7 +279,7 @@ pub extern "C" fn render_state_publish_compositor_animations(
     }
     run_paint_pass(read, host, PassEffect::KeepsPaintPreparation, |arena| {
         crate::painting::visual_context::publish_compositor_animations(
-            &mut arena.paint_state().borrow_mut().visual_context,
+            &mut arena.paint_state_mut().visual_context,
             animations,
         )
     })
@@ -545,9 +447,7 @@ pub unsafe extern "C" fn render_state_take_recording_trace(
     let Some(pending) = host.recording().take_pending_recording_trace() else {
         return false;
     };
-    let recording = read_arena(host, read, (), |arena, ()| {
-        arena.paint_state().borrow().last_recording.clone()
-    });
+    let recording = read_arena(host, read, (), |arena, ()| arena.paint_state().last_recording.clone());
     let Some(recording) = recording else {
         return false;
     };
@@ -571,40 +471,6 @@ pub unsafe extern "C" fn render_state_take_recording_trace(
     // SAFETY: the host copies the text synchronously.
     unsafe { append_text(context, text.as_ptr(), text.len()) };
     true
-}
-
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_for_each_subtree_fragment_rect(
-    host: &crate::render_state::DocumentHost,
-    root: NodeSlotId,
-    context: *mut c_void,
-    consume: unsafe extern "C" fn(*mut c_void, NodeSlotId, FfiCssPixelRect),
-) {
-    let rects = {
-        read_arena(host, super::node_read(), root, |arena, root| {
-            let paintable_rows = arena.paintable_rows();
-            let mut rects = Vec::new();
-            if !paintable_rows.paintable_row_is_populated(root) {
-                return rects;
-            }
-            crate::painting::paint_order::for_each_in_paint_subtree(&paintable_rows, root, |current| {
-                for fragment in arena.committed_side_data(current).fragments() {
-                    rects.push((
-                        fragment.layout_node,
-                        crate::painting::text_fragment::absolute_rect(&paintable_rows, fragment).into(),
-                    ));
-                }
-            });
-            rects
-        })
-    };
-    for (layout_node, rect) in rects {
-        // SAFETY: The consumer copies its plain-data arguments synchronously.
-        unsafe { consume(context, layout_node, rect) };
-    }
 }
 
 /// The recorder state of `host`'s document, for a recording to take, once the last recording was published.
@@ -791,6 +657,20 @@ pub extern "C" fn render_state_hold_next_recording_for_testing() {
     crate::painting::recording_slot::hold_next_recording_for_testing();
 }
 
+/// Keeps the Render thread from claiming the next style update that flies, until the test releases it or the host waits
+/// for it, which then takes it back.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_hold_next_style_flight_claim_for_testing() {
+    crate::painting::recording_slot::hold_next_style_flight_claim_for_testing();
+}
+
+/// Holds the next style update that flies before it reads anything, until the test releases it or the host waits
+/// for it.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_hold_next_style_flight_for_testing() {
+    crate::painting::recording_slot::hold_next_style_flight_for_testing();
+}
+
 /// Lets the recording held for the test go.
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_release_held_recording_for_testing() {
@@ -940,25 +820,9 @@ fn with_hit_test_list_items_only<R>(
     with_hit_test_list(host, read, default, |_, _| {}, |list, _, source| query(list, source))
 }
 
-fn with_hit_test_list_and_caret_lines<R>(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    default: R,
-    query: impl FnOnce(&crate::painting::hit_test::HitTestList, &crate::painting::paint_read::PaintSource<'_>) -> R,
-) -> R {
-    with_hit_test_list(
-        host,
-        read,
-        default,
-        |list, source| list.build_caret_lines_if_needed(source),
-        |list, _, source| query(list, source),
-    )
-}
-
 fn with_hit_test_list_spatial_indexes_and_visual_context_tree<R>(
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
-    needs_caret_lines: bool,
     default: R,
     query: impl FnOnce(
         &crate::painting::hit_test::HitTestList,
@@ -970,18 +834,28 @@ fn with_hit_test_list_spatial_indexes_and_visual_context_tree<R>(
         host,
         read,
         None,
-        |list, source| {
-            list.build_spatial_indexes_if_needed();
-            if needs_caret_lines {
-                list.build_caret_lines_if_needed(source);
-            }
-        },
+        |list, _| list.build_spatial_indexes_if_needed(),
         |list, rows, source| {
             let tree = rows.visual_context_tree.as_deref()?;
             Some(query(list, tree, source))
         },
     )
     .unwrap_or(default)
+}
+
+/// `tree` with the compositor's animations sampled at the time the query reads them at, where it reads them so, kept in
+/// `sampled`; otherwise `tree` itself.
+fn tree_as_the_query_reads_it<'tree>(
+    tree: &'tree crate::painting::visual_context::VisualContextTree,
+    callbacks: &crate::painting::host::FfiHitTestQueryCallbacks,
+    sampled: &'tree mut Option<crate::painting::visual_context::VisualContextTree>,
+) -> &'tree crate::painting::visual_context::VisualContextTree {
+    match callbacks.visual_animation_sample_time_ns() {
+        Some(sample_time_ns) if tree.has_visual_animations() => {
+            sampled.insert(tree.with_visual_animation_samples(sample_time_ns))
+        }
+        _ => tree,
+    }
 }
 
 fn ffi_topmost(item: Option<crate::painting::hit_test::query::TopmostItem>) -> crate::painting::host::FfiTopmostItem {
@@ -1053,11 +927,9 @@ pub extern "C" fn layout_hit_test_item_facts(
             "exporting a hit-test item that names a non-live paintable"
         );
         Some(crate::painting::host::FfiHitTestItemExport {
-            can_produce_caret_position: item.can_produce_caret_position,
             paintable: item.paintable,
             hit_node: item.hit_node,
             chrome_widget_kind: item.chrome_widget_kind,
-            caret_rect: item.caret_rect.into(),
             context: item.context,
         })
     })
@@ -1090,9 +962,13 @@ pub unsafe extern "C" fn layout_hit_test_find_topmost_item(
     *out = with_hit_test_list_spatial_indexes_and_visual_context_tree(
         host,
         read,
-        false,
         Default::default(),
-        |list, tree, arena| ffi_topmost(list.find_topmost_item(arena, tree, &callbacks, point.into())),
+        |list, tree, arena| {
+            let mut sampled = None;
+            let tree = tree_as_the_query_reads_it(tree, &callbacks, &mut sampled);
+            let world = callbacks.build_world_transforms(tree);
+            ffi_topmost(list.find_topmost_item(arena, tree, &callbacks.with_world_transforms(&world), point.into()))
+        },
     );
 }
 
@@ -1106,158 +982,46 @@ pub unsafe extern "C" fn layout_hit_test_all(
     callbacks: crate::painting::host::FfiHitTestQueryCallbacks,
     point: FfiCssPixelPoint,
     push_context: *mut c_void,
-    push: unsafe extern "C" fn(*mut c_void, usize),
+    push: unsafe extern "C" fn(*mut c_void, usize, FfiCssPixelPoint),
 ) {
-    let indices = with_hit_test_list_spatial_indexes_and_visual_context_tree(
-        host,
-        read,
-        false,
-        Vec::new(),
-        |list, tree, arena| list.hit_test_all(arena, tree, &callbacks, point.into()),
-    );
-    for index in indices {
-        // SAFETY: The C++ sink consumes the index synchronously.
-        unsafe { push(push_context, index) };
+    let hits =
+        with_hit_test_list_spatial_indexes_and_visual_context_tree(host, read, Vec::new(), |list, tree, arena| {
+            let mut sampled = None;
+            let tree = tree_as_the_query_reads_it(tree, &callbacks, &mut sampled);
+            let world = callbacks.build_world_transforms(tree);
+            list.hit_test_all(arena, tree, &callbacks.with_world_transforms(&world), point.into())
+        });
+    for hit in hits {
+        // SAFETY: The C++ sink consumes the hit synchronously.
+        unsafe { push(push_context, hit.index, hit.local_point.into()) };
     }
 }
 
-/// The caret position at `point`, constrained to `constraint_scope` when it names a node.
+/// The caret position at `point`, or where `constraint_scope` is a box, the one that box gives it.
 ///
 /// # Safety
 ///
-/// `host` must be a live document host, on its document's thread; the callbacks must stay valid for this synchronous
-/// call.
+/// `host` must be a live document host, on its document's thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layout_hit_test_caret_position_from_point(
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
     callbacks: crate::painting::host::FfiHitTestQueryCallbacks,
     point: FfiCssPixelPoint,
-    mode: u8,
-    constraint_scope: crate::painting::host::FfiNodeIdentity,
+    constraint_scope: NodeSlotId,
     out: &mut FfiCaretAt,
 ) {
-    // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
-    let mode = crate::painting::hit_test::caret::CaretPositionMode::from_u8(mode);
-    *out = with_hit_test_list_spatial_indexes_and_visual_context_tree(host, read, true, None, |list, tree, arena| {
+    *out = with_hit_test_list_spatial_indexes_and_visual_context_tree(host, read, None, |list, tree, arena| {
+        let world = callbacks.build_world_transforms(tree);
         list.caret_position_from_point(
-            &main_thread,
             arena,
             tree,
-            &callbacks,
+            &callbacks.with_world_transforms(&world),
             point.into(),
-            mode,
             constraint_scope,
         )
     })
     .unwrap_or_else(FfiCaretAt::none);
-}
-
-/// The caret position at the start (`edge` 1) or end (`edge` 2) of the painted line holding the position `query`
-/// describes.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread; the query must stay valid for this synchronous call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_hit_test_caret_at_line_edge(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    callbacks: crate::painting::host::FfiHitTestQueryCallbacks,
-    query: crate::painting::host::FfiCaretPositionQuery,
-    offset: usize,
-    affinity_is_downstream: bool,
-    edge: u8,
-    physical: bool,
-    scope: crate::painting::host::FfiNodeIdentity,
-    out: &mut FfiCaretAt,
-) {
-    let edge = crate::painting::hit_test::caret::CaretPositionType::from_u8(edge);
-    // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
-    *out = with_hit_test_list_and_caret_lines(host, read, None, |list, arena| {
-        list.caret_at_line_edge(
-            &main_thread,
-            arena,
-            &callbacks,
-            &query,
-            offset,
-            affinity_is_downstream,
-            edge,
-            physical,
-            scope,
-        )
-    })
-    .unwrap_or_else(FfiCaretAt::none);
-}
-
-/// The caret position on the line visually after (`direction` 1) or before (`direction` 0) the line holding the
-/// position `query` describes, among the lines inside `scope`.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread; the query and callbacks must stay valid for this
-/// synchronous call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_hit_test_caret_on_adjacent_line(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    callbacks: crate::painting::host::FfiHitTestQueryCallbacks,
-    query: crate::painting::host::FfiCaretPositionQuery,
-    offset: usize,
-    affinity_is_downstream: bool,
-    direction: u8,
-    inline_coordinate: i32,
-    scope: crate::painting::host::FfiNodeIdentity,
-    out: &mut FfiCaretAt,
-) {
-    let direction = if direction == 1 {
-        crate::painting::hit_test::caret::CaretLineDirection::Next
-    } else {
-        crate::painting::hit_test::caret::CaretLineDirection::Previous
-    };
-    // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
-    *out = with_hit_test_list_and_caret_lines(host, read, None, |list, arena| {
-        list.caret_on_adjacent_line(
-            &main_thread,
-            arena,
-            &callbacks,
-            &query,
-            offset,
-            affinity_is_downstream,
-            direction,
-            CssPixels::from_raw(inline_coordinate),
-            scope,
-        )
-    })
-    .unwrap_or_else(FfiCaretAt::none);
-}
-
-/// The block-axis middle of the painted line holding the position `query` describes, if a line holds it.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread; the query must stay valid for this synchronous call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_hit_test_caret_line_block_coordinate(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    query: crate::painting::host::FfiCaretPositionQuery,
-    offset: usize,
-    affinity_is_downstream: bool,
-    out_coordinate: &mut i32,
-) -> bool {
-    let coordinate = with_hit_test_list_and_caret_lines(host, read, None, |list, arena| {
-        let line_index = list.caret_line_for_position(arena, &query, offset, affinity_is_downstream)?;
-        Some(list.line_block_coordinate(line_index))
-    });
-    let Some(coordinate) = coordinate else {
-        return false;
-    };
-    *out_coordinate = coordinate.raw_value();
-    true
 }
 
 /// The style-tree identity of the first `<area>` of the image's map, in tree order, whose shape

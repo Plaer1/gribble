@@ -22,8 +22,8 @@ function(create_ladybird_bundle target_name)
     set_target_properties(${target_name} PROPERTIES
         OUTPUT_NAME "Ladybird"
         MACOSX_BUNDLE_GUI_IDENTIFIER org.ladybird.Ladybird
-        MACOSX_BUNDLE_BUNDLE_VERSION ${LADYBIRD_BUNDLE_VERSION}
-        MACOSX_BUNDLE_SHORT_VERSION_STRING ${LADYBIRD_BUNDLE_VERSION}
+        MACOSX_BUNDLE_BUNDLE_VERSION ${LADYBIRD_BROWSER_VERSION}
+        MACOSX_BUNDLE_SHORT_VERSION_STRING ${LADYBIRD_BROWSER_VERSION}
         MACOSX_BUNDLE_INFO_PLIST "${LADYBIRD_SOURCE_DIR}/UI/Info.plist"
         MACOSX_BUNDLE TRUE
         WIN32_EXECUTABLE TRUE
@@ -62,7 +62,11 @@ function(create_ladybird_bundle target_name)
             set(asset_catalog_dir "${CMAKE_CURRENT_BINARY_DIR}/${target_name}_asset_catalog")
             add_custom_command(TARGET ${target_name} POST_BUILD
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${asset_catalog_dir}"
-                COMMAND xcrun actool "${icon_composer_icon}" --compile "${asset_catalog_dir}"
+                COMMAND "${CMAKE_COMMAND}"
+                    "-DLOG=${CMAKE_CURRENT_BINARY_DIR}/${target_name}-actool.log"
+                    -P "${LADYBIRD_SOURCE_DIR}/Meta/CMake/run_quiet.cmake"
+                    --
+                    xcrun actool "${icon_composer_icon}" --compile "${asset_catalog_dir}"
                     --app-icon AppIcon --platform macosx --target-device mac
                     --minimum-deployment-target "${CMAKE_OSX_DEPLOYMENT_TARGET}"
                     --output-partial-info-plist "${asset_catalog_dir}/partial.plist"
@@ -107,18 +111,19 @@ else()
     set(LADYBIRD_TARGET ladybird PRIVATE)
 endif()
 
-set(LADYBIRD_LIBS AK LibCore LibGfx LibIPC LibMain LibWebView LibURL LibWakeLock)
+set(LADYBIRD_LIBS AK LibCore LibGfx LibIPC LibMain LibThreading LibWebView LibURL LibWakeLock LibGamepad hubipc)
+# NB: Where the Hub is a process of its own, the UI must not be able to reach into it.
+if (LINUX OR APPLE)
+    target_compile_definitions(${LADYBIRD_TARGET} LADYBIRD_HUB_IN_OWN_PROCESS)
+else()
+    list(APPEND LADYBIRD_LIBS hubservice)
+endif()
 target_link_libraries(${LADYBIRD_TARGET} ${LADYBIRD_LIBS})
 target_link_libraries(${LADYBIRD_TARGET} OpenSSL::Crypto OpenSSL::SSL)
 
 target_include_directories(${LADYBIRD_TARGET} ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(${LADYBIRD_TARGET} ${LADYBIRD_SOURCE_DIR})
 target_include_directories(${LADYBIRD_TARGET} ${LADYBIRD_SOURCE_DIR}/Services/)
-
-if (TARGET TestBrowserWindowTabs)
-    target_link_libraries(TestBrowserWindowTabs PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
-    target_include_directories(TestBrowserWindowTabs PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
-endif()
 
 if (TARGET TestBrowserWindowGestures)
     target_link_libraries(TestBrowserWindowGestures PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
@@ -130,15 +135,6 @@ if (TARGET TestCopyPageURLContextMenu)
     target_include_directories(TestCopyPageURLContextMenu PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
 endif()
 
-if (TARGET TestTabHibernationFacts)
-    target_link_libraries(TestTabHibernationFacts PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
-    target_include_directories(TestTabHibernationFacts PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
-endif()
-
-if (TARGET TestBrowserWindowHibernation)
-    target_link_libraries(TestBrowserWindowHibernation PRIVATE ${LADYBIRD_LIBS} LibDatabase OpenSSL::Crypto OpenSSL::SSL)
-    target_include_directories(TestBrowserWindowHibernation PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
-endif()
 
 if(WIN32)
     target_link_libraries(${LADYBIRD_TARGET} LibDevTools)

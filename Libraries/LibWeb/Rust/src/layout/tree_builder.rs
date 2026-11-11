@@ -8,11 +8,12 @@ use super::*;
 
 use crate::css::css_enums::{content_visibility, float, positioning, white_space_collapse};
 use crate::css::style::RecordDemand;
-use crate::css::style::StyleEngine;
+use crate::css::style::RetainedState;
 use crate::css::style::bridge::{
     ElementBoxKind, FfiDemandedPseudoElement, FfiPseudoElementRecordDemand, answer_record_demand,
     element_adjustment_fact,
 };
+use crate::css::style::index::StyleAtomID;
 use crate::css::style::layout_style::{AnonymousStyleKind, AnonymousStyleOverrides, DerivedStyleRecord, LayoutStyle};
 use crate::css::style::tree::StyleNodeID;
 use crate::layout::layout_node_arena::{LayoutNodeArena, OwedImageResources, StaleWalkFacts};
@@ -20,17 +21,26 @@ use crate::layout::node_data::{
     GENERATED_FOR_AFTER, GENERATED_FOR_BACKDROP, GENERATED_FOR_BEFORE, GENERATED_FOR_FIRST_LETTER,
     GENERATED_FOR_MARKER, NodeData, NodeFlag, NodeKind, NodeSlotId, pseudo_kind_of,
 };
+use crate::layout::quote_depth::{QuoteDepthCursor, box_subtree_moves_quote_depth};
 use crate::layout::text_chunker::{GraphemeSegmenter, code_point_at, code_unit_length_for_code_point};
 use crate::layout::tree_mutation::{HostCalls, OwedHostWork, UnplacedLayoutNode};
 use crate::layout::tree_update_marks::layout_tree_update_reuse_reason;
 use crate::layout::{ComputedValuesView, FfiDisplay};
 use crate::painting::paint_read::PaintRead;
 
+mod whitespace_text_boxes;
+
+use whitespace_text_boxes::{
+    predicted_whitespace_text_needs_box, starts_with_whitespace_text, whitespace_text_needs_box,
+};
+
 type LayoutNode = NodeSlotId;
 
 pub(crate) struct TreeBuilderState {
     pub(crate) ancestor_stack: Vec<LayoutNode>,
     pub(crate) quote_nesting_level: u32,
+    quote_depth_cursor: Option<QuoteDepthCursor>,
+    built_quote_owner_count: usize,
     // Partial-rebuild bookkeeping: boxes replaced in place become rebuild roots, and any tree
     // restructuring that reaches outside every rebuild root downgrades the update to a full one.
     current_rebuild_root: LayoutNode,
@@ -42,6 +52,9 @@ pub(crate) struct TreeBuilderState {
     /// The elements a finished build asks the document to rebuild. `None` asks for the whole tree:
     /// the container the box escaped into stands for no element.
     layout_tree_rebuild_requests: Vec<Option<StyleNodeID>>,
+    /// The elements whose kept child lists hold a white space text whose box the build could not add or take away in
+    /// place, for the document to have their child lists built again. `None` names the document.
+    whitespace_text_box_rebuild_requests: Vec<Option<StyleNodeID>>,
     /// Whether the build reached an element no style update settled, which it built no box for.
     reached_unstyled_element: bool,
     /// What the build found out that the document has to be told, in the order it found it out.
@@ -54,6 +67,8 @@ pub(crate) struct TreeBuilderState {
     /// The document's style, which the build is handed before it starts when it may build the
     /// viewport, held until the viewport's row takes it or the build ends without one.
     pub(super) document_style: Option<DerivedStyleRecord>,
+    /// The run of new siblings the walk is placing in DOM order, if the last insertion started or continued one.
+    dom_order_run: Option<DomOrderRun>,
 }
 
 impl Default for TreeBuilderState {
@@ -61,6 +76,8 @@ impl Default for TreeBuilderState {
         Self {
             ancestor_stack: Vec::new(),
             quote_nesting_level: 0,
+            quote_depth_cursor: None,
+            built_quote_owner_count: 0,
             current_rebuild_root: NodeSlotId::INVALID,
             rebuilt_subtree_roots: Vec::new(),
             reused_child_list_update_roots: Vec::new(),
@@ -68,23 +85,25 @@ impl Default for TreeBuilderState {
             layout_tree_update_escaped_rebuild_roots: false,
             new_subtree_root: NodeSlotId::INVALID,
             layout_tree_rebuild_requests: Vec::new(),
+            whitespace_text_box_rebuild_requests: Vec::new(),
             reached_unstyled_element: false,
             reports: Vec::new(),
             pinned_style_records: Vec::new(),
             document_style: None,
+            dom_order_run: None,
         }
     }
 }
 
 impl TreeBuilderState {
     /// Holds `record` until the build ends.
-    fn pin_style_record_for_build(&mut self, arena: &LayoutNodeArena, record: u64) {
+    fn pin_style_record_for_build(&mut self, arena: &mut LayoutNodeArena, record: u64) {
         arena.with_style_engine(|engine| engine.pin_layout_style_record(record));
         self.pinned_style_records.push(record);
     }
 
     /// Lets go of every record the build held, once the build is over.
-    pub(super) fn release_pinned_style_records(&mut self, arena: &LayoutNodeArena) {
+    pub(super) fn release_pinned_style_records(&mut self, arena: &mut LayoutNodeArena) {
         let unused_document_style = self.document_style.take().map(|document_style| document_style.record);
         if self.pinned_style_records.is_empty() && unused_document_style.is_none() {
             return;
@@ -148,7 +167,7 @@ pub enum FfiElementLayoutKind {
 
 fn apply_replaced_display_adjustment(
     host_calls: HostCalls<'_>,
-    arena: &LayoutNodeArena,
+    arena: &mut LayoutNodeArena,
     node: NodeSlotId,
     adjustment: FfiReplacedElementDisplayAdjustment,
 ) {
@@ -158,13 +177,13 @@ fn apply_replaced_display_adjustment(
         FfiReplacedElementDisplayAdjustment::Inline => display_outside::INLINE,
         FfiReplacedElementDisplayAdjustment::None => return,
     };
-    arena.update_layout_style(host_calls, node, |style| {
+    arena.update_layout_style(host_calls, node, |style, _| {
         style.set_display(FfiDisplay::outside_and_inside(outside, display_inside::FLOW, false));
     });
 }
 
 /// The kind of box a computed display asks for, or none for a display that generates no box.
-fn node_kind_for_display(display: FfiDisplay) -> Option<NodeKind> {
+pub(crate) fn node_kind_for_display(display: FfiDisplay) -> Option<NodeKind> {
     if display.is_none() || display.is_contents() {
         return None;
     }
@@ -206,7 +225,7 @@ fn node_kind_for_display(display: FfiDisplay) -> Option<NodeKind> {
         return Some(NodeKind::Box);
     }
     // FIXME: We don't actually support `display: block ruby`, this treats it as a block.
-    if display.is_flow_inside() || display.is_flow_root_inside() || display.is_ruby_inside() {
+    if display.is_flow_inside() || display.is_flow_root_inside() {
         return Some(NodeKind::BlockContainer);
     }
     Some(NodeKind::InlineNode)
@@ -229,7 +248,8 @@ fn node_kind_for_element_box_kind(box_kind: ElementBoxKind, display: FfiDisplay,
         ElementBoxKind::Audio => NodeKind::AudioBox,
         ElementBoxKind::Video => NodeKind::VideoBox,
         ElementBoxKind::Canvas => NodeKind::CanvasBox,
-        ElementBoxKind::NavigableContainerViewport => NodeKind::NavigableContainerViewport,
+        ElementBoxKind::NavigableContainerViewport | ElementBoxKind::Frame => NodeKind::NavigableContainerViewport,
+        ElementBoxKind::FrameSet => NodeKind::FrameSetBox,
         ElementBoxKind::TextArea => NodeKind::TextAreaBox,
         ElementBoxKind::Image => NodeKind::ImageBox,
         ElementBoxKind::SvgGraphics => NodeKind::SVGGraphicsBox,
@@ -377,9 +397,8 @@ fn svg_resource_box_survives(
         return true;
     };
     arena.with_style_store(|engine| {
-        let tree = engine.tree();
         // The document holds every node a row stands for.
-        let root_is_document = tree.is_relation_only(cleared_subtree_root);
+        let root_is_document = engine.is_relation_only(cleared_subtree_root);
         let mut ancestor = arena.data(layout_node).parent.get();
         while !ancestor.is_invalid() {
             let data = arena.data(ancestor);
@@ -388,7 +407,7 @@ fn svg_resource_box_survives(
                     root_is_document
                 } else {
                     arena.node_style_node(ancestor).is_some_and(|style_node| {
-                        root_is_document || tree.is_in_shadow_including_subtree_of(style_node, cleared_subtree_root)
+                        root_is_document || engine.is_in_shadow_including_subtree_of(style_node, cleared_subtree_root)
                     })
                 };
                 if inside {
@@ -497,13 +516,6 @@ pub(crate) fn principal_box_placement_decision(
     }
 }
 
-/// Which way a sibling walk runs.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SiblingDirection {
-    Previous,
-    Next,
-}
-
 /// Whether the box an element already has can take the children that were just inserted under it,
 /// rather than being rebuilt around them.
 ///
@@ -512,15 +524,12 @@ enum SiblingDirection {
 /// arena. Every rejection is a shape the incremental insertion cannot produce the same tree for.
 struct ChildListInsertionReuse<'a, 'host> {
     layout: &'a TreeBuilderHost<'host>,
-    engine: &'a StyleEngine,
+    engine: &'a RetainedState,
     element: StyleNodeID,
     layout_node: LayoutNode,
     /// Whether a `::first-letter` owner styles the first letter of this subtree, whose source
     /// range only a full build can find again.
     has_first_letter_owner: bool,
-    /// The last layout child, when it is an anonymous inline run that an inserted text node would
-    /// have to join.
-    trailing_inline_wrapper: LayoutNode,
 }
 
 /// Which narrower rebuilds the build settled on for one node.
@@ -528,11 +537,15 @@ struct ChildListInsertionReuse<'a, 'host> {
 pub(crate) struct LayoutNodeReuse {
     pub insert_children: bool,
     pub update_pseudo_elements: bool,
+    /// The box stays, and its child list is built again around the boxes its clean children keep.
+    pub rebuild_child_list: bool,
 }
 
 /// Settles which of the narrower rebuilds the node's marks asked for the build can actually take.
 /// Neither is available unless every mark the node collected permits it, because a rebuild that
-/// only updates the pseudo-elements leaves the child list alone, and the other way round.
+/// only updates the pseudo-elements leaves the child list alone, and the other way round. When
+/// children were inserted and neither is available, the build can still keep the box and build
+/// its child list again, which also regenerates its pseudo-elements.
 fn resolve_layout_node_reuse(
     host: &TreeBuilderHost<'_>,
     kind: PrincipalNodeKind,
@@ -553,9 +566,21 @@ fn resolve_layout_node_reuse(
     });
     let may_reuse = (reasons & layout_tree_update_reuse_reason::PSEUDO_ELEMENT_CHANGE == 0 || update_pseudo_elements)
         && (reasons & layout_tree_update_reuse_reason::CHILD_LIST_INSERTION == 0 || insert_children);
+    if may_reuse {
+        return LayoutNodeReuse {
+            insert_children,
+            update_pseudo_elements,
+            rebuild_child_list: false,
+        };
+    }
+    let rebuild_child_list = reasons & layout_tree_update_reuse_reason::CHILD_LIST_INSERTION != 0
+        && host
+            .arena()
+            .with_style_store(|engine| may_rebuild_child_list(host, engine, kind, element));
     LayoutNodeReuse {
-        insert_children: may_reuse && insert_children,
-        update_pseudo_elements: may_reuse && update_pseudo_elements,
+        insert_children: false,
+        update_pseudo_elements: false,
+        rebuild_child_list,
     }
 }
 
@@ -586,7 +611,7 @@ pub(crate) fn build_keeps_box(arena: &mut LayoutNodeArena, element: StyleNodeID,
 /// tree around it, which only a full build resolves.
 fn may_update_pseudo_elements_in_place(
     layout: &TreeBuilderHost<'_>,
-    engine: &StyleEngine,
+    engine: &RetainedState,
     kind: PrincipalNodeKind,
     element: StyleNodeID,
 ) -> bool {
@@ -595,7 +620,7 @@ fn may_update_pseudo_elements_in_place(
     if !kind.is_element()
         || layout_node.is_invalid()
         || layout.data(layout_node).kind.get() != NodeKind::BlockContainer
-        || engine.tree().shadow_root_of(element).is_some()
+        || engine.shadow_root_of(element).is_some()
         || engine.element_adjustment_facts(element) & element_adjustment_fact::RENDERED_IN_TOP_LAYER != 0
     {
         return false;
@@ -623,7 +648,9 @@ fn may_update_pseudo_elements_in_place(
         child = layout.next_sibling(child);
     }
 
-    if first_letter_owner_covers_subtree(layout, engine, element, layout_node) {
+    if first_letter_owner_covers_subtree(layout, engine, element, layout_node)
+        || starts_with_whitespace_text(engine, element)
+    {
         return false;
     }
 
@@ -671,7 +698,7 @@ fn may_update_pseudo_elements_in_place(
 /// See `DOM::Node::first_letter_owner_for_layout_subtree_from`.
 fn first_letter_owner_covers_subtree(
     layout: &TreeBuilderHost<'_>,
-    engine: &StyleEngine,
+    engine: &RetainedState,
     element: StyleNodeID,
     layout_node: LayoutNode,
 ) -> bool {
@@ -686,17 +713,14 @@ fn first_letter_owner_covers_subtree(
         }
         // The node's parent, or the host of the shadow root it is a child of: the ancestry a
         // `::first-letter` owner is looked for along.
-        ancestor = engine
-            .tree()
-            .parent(current)
-            .map(|parent| engine.tree().host_of(parent).unwrap_or(parent));
+        ancestor = engine.parent_element_or_host(current);
     }
     false
 }
 
 fn may_reuse_layout_node_for_child_list_insertion(
     layout: &TreeBuilderHost<'_>,
-    engine: &StyleEngine,
+    engine: &RetainedState,
     kind: PrincipalNodeKind,
     element: StyleNodeID,
 ) -> bool {
@@ -704,23 +728,12 @@ fn may_reuse_layout_node_for_child_list_insertion(
     let layout_node = arena.bound_row(element);
     if !kind.is_element()
         || layout_node.is_invalid()
-        || engine.tree().shadow_root_of(element).is_some()
+        || engine.shadow_root_of(element).is_some()
         || engine.element_is_slot(element)
         || engine.element_counter_reset_has_reversed_counter(element)
     {
         return false;
     }
-
-    let last_layout_child = layout.last_child(layout_node);
-    let trailing_inline_wrapper = if !last_layout_child.is_invalid()
-        && node_facts::has_flag(layout.data(last_layout_child), NodeFlag::Anonymous)
-        && node_facts::has_flag(layout.data(last_layout_child), NodeFlag::ChildrenAreInline)
-        && !node_is_generated_for_pseudo_element(layout.data(last_layout_child))
-    {
-        last_layout_child
-    } else {
-        NodeSlotId::INVALID
-    };
 
     let mut test = ChildListInsertionReuse {
         layout,
@@ -728,10 +741,59 @@ fn may_reuse_layout_node_for_child_list_insertion(
         element,
         layout_node,
         has_first_letter_owner: false,
-        trailing_inline_wrapper,
     };
     test.has_first_letter_owner = first_letter_owner_covers_subtree(layout, engine, element, layout_node);
     test.run()
+}
+
+/// Whether `node` is an anonymous block that only wraps a run of inline-level children, which a build makes again
+/// whenever it places such a run.
+fn is_anonymous_inline_run_wrapper(host: &TreeBuilderHost<'_>, node: LayoutNode) -> bool {
+    let data = host.data(node);
+    data.kind.get() == NodeKind::BlockContainer
+        && node_facts::has_flag(data, NodeFlag::Anonymous)
+        && node_facts::has_flag(data, NodeFlag::ChildrenAreInline)
+        && !node_is_generated_for_pseudo_element(data)
+}
+
+/// Whether the build can keep the element's box and build its child list again: free its anonymous wrappers and
+/// generated boxes, place the boxes of its clean children again in DOM order, and build boxes for the others. The
+/// box has to be a block, list item, flex or grid container whose child list holds nothing but those three kinds of
+/// boxes, and no generated content may depend on what the rebuild leaves alone.
+fn may_rebuild_child_list(
+    layout: &TreeBuilderHost<'_>,
+    engine: &RetainedState,
+    kind: PrincipalNodeKind,
+    element: StyleNodeID,
+) -> bool {
+    let arena = layout.arena();
+    let layout_node = arena.bound_row(element);
+    if !kind.is_element()
+        || layout_node.is_invalid()
+        || layout.parent(layout_node).is_invalid()
+        || engine.shadow_root_of(element).is_some()
+        || engine.element_is_slot(element)
+        || engine.element_counter_reset_has_reversed_counter(element)
+        || engine.element_box_kind(element) != ElementBoxKind::FromDisplay
+        || engine.element_adjustment_facts(element)
+            & (element_adjustment_fact::RENDERED_IN_TOP_LAYER
+                | element_adjustment_fact::IS_SVG_ELEMENT
+                | element_adjustment_fact::IS_SVG_CONTAINER
+                | element_adjustment_fact::REQUIRES_SVG_CONTAINER
+                | element_adjustment_fact::IS_SVG_FOREIGN_OBJECT_ELEMENT)
+            != 0
+        || first_letter_owner_covers_subtree(layout, engine, element, layout_node)
+    {
+        return false;
+    }
+    let test = ChildListInsertionReuse {
+        layout,
+        engine,
+        element,
+        layout_node,
+        has_first_letter_owner: false,
+    };
+    test.child_list_can_be_rebuilt()
 }
 
 impl ChildListInsertionReuse<'_, '_> {
@@ -751,151 +813,62 @@ impl ChildListInsertionReuse<'_, '_> {
         self.arena().needs_layout_tree_update(node)
     }
 
-    fn is_out_of_flow(&self, node: LayoutNode) -> bool {
-        let data = self.layout.data(node);
-        node_kind_is_node_with_style(data.kind.get()) && node_is_out_of_flow(self.layout, node)
+    /// Whether the white space text `text` has a box once the inserted children are built, or `None` where an inserted
+    /// child's box is not certain before it is built.
+    fn whitespace_text_needs_box_after_insertion(&self, text: StyleNodeID) -> Option<bool> {
+        predicted_whitespace_text_needs_box(self.layout, self.engine, self.layout_node, text)
     }
 
-    fn parent_collapses_whitespace(&self) -> bool {
-        self.layout
-            .style(self.layout_node)
-            .is_some_and(|style| style.white_space_collapse() == white_space_collapse::COLLAPSE)
+    /// Whether every white space text child that is not being inserted keeps having a box, or keeps having none, once
+    /// the inserted children are built. A text that has to gain or lose its box changes the anonymous wrappers around
+    /// it, which only a build of the child list places right.
+    fn whitespace_text_boxes_stay(&self) -> bool {
+        self.dom_children().all(|child| {
+            if child.text_index().is_none() || !self.engine.text_is_ascii_whitespace(child) {
+                return true;
+            }
+            let has_box = !self.box_of(child).is_invalid();
+            if !has_box && self.needs_layout_tree_update(child) {
+                return true;
+            }
+            self.whitespace_text_needs_box_after_insertion(child) == Some(has_box)
+        })
     }
 
-    /// Whether a text node holding only collapsing whitespace can be spliced in where it sits,
-    /// which needs the boxes on both sides of it to be children of this box.
-    fn collapsing_whitespace_can_be_inserted(&self, text: StyleNodeID) -> bool {
-        let mut will_join_trailing_inline_wrapper = false;
-        if !self.can_place_next_to_sibling(
-            self.engine.tree().previous_sibling_in_dom_order(text),
-            SiblingDirection::Previous,
-            &mut will_join_trailing_inline_wrapper,
-        ) || !self.can_place_next_to_sibling(
-            self.engine.tree().next_sibling_in_dom_order(text),
-            SiblingDirection::Next,
-            &mut will_join_trailing_inline_wrapper,
-        ) {
-            return false;
+    /// Whether the box has an anonymous child other than one of its generated boxes, as table fixup makes around
+    /// table-internal children.
+    fn has_anonymous_child_box(&self) -> bool {
+        let mut child = self.layout.first_child(self.layout_node);
+        while !child.is_invalid() {
+            let data = self.layout.data(child);
+            if node_facts::has_flag(data, NodeFlag::Anonymous) && !node_is_generated_for_pseudo_element(data) {
+                return true;
+            }
+            child = self.layout.next_sibling(child);
         }
-
-        // Incremental inline insertion always reuses a trailing anonymous inline wrapper. If the
-        // whitespace belongs to a different run, only a full rebuild can place it correctly.
-        self.trailing_inline_wrapper.is_invalid() || will_join_trailing_inline_wrapper
+        false
     }
 
-    fn can_place_next_to_layout_node(
-        &self,
-        sibling_layout_node: LayoutNode,
-        direction: SiblingDirection,
-        pseudo_element: Option<u8>,
-        will_join_trailing_inline_wrapper: &mut bool,
-    ) -> bool {
-        if sibling_layout_node.is_invalid() {
-            return true;
-        }
-        if self.is_out_of_flow(sibling_layout_node) && (pseudo_element.is_some() || direction == SiblingDirection::Next)
-        {
-            return false;
-        }
-
-        let mut sibling_layout_node = sibling_layout_node;
-        loop {
-            let parent = self.layout.parent(sibling_layout_node);
-            if parent.is_invalid() || parent == self.layout_node {
-                break;
-            }
-            sibling_layout_node = parent;
-        }
-        if self.layout.parent(sibling_layout_node) != self.layout_node {
-            return false;
-        }
-        let children_are_inline = node_facts::has_flag(self.layout.data(self.layout_node), NodeFlag::ChildrenAreInline);
-        if let Some(generated_for) = pseudo_element {
-            // ::after cannot anchor a newly appended anonymous wrapper. In normal flow,
-            // inline ::before content also has to remain in its existing inline run, while
-            // blockified flex/grid pseudo-elements remain separate items.
-            if direction == SiblingDirection::Next {
-                return children_are_inline;
-            }
-
-            let pseudo_display = self
-                .engine
-                .pseudo_published_box_facts(self.element, pseudo_kind_of(generated_for))
-                .map(|facts| facts.display);
-            let parent_display = self.layout.display(self.layout_node);
-            let pseudo_belongs_to_inline_run = pseudo_display
-                .is_some_and(|display| display.is_inline_outside() || display.is_contents())
-                && !parent_display.is_flex_inside()
-                && !parent_display.is_grid_inside();
-            return children_are_inline || !pseudo_belongs_to_inline_run;
-        }
-        if node_facts::has_flag(self.layout.data(sibling_layout_node), NodeFlag::Anonymous) {
-            if sibling_layout_node != self.trailing_inline_wrapper {
-                return false;
-            }
-            *will_join_trailing_inline_wrapper = true;
-        }
-        true
-    }
-
-    fn can_place_next_to_sibling(
-        &self,
-        sibling: Option<StyleNodeID>,
-        direction: SiblingDirection,
-        will_join_trailing_inline_wrapper: &mut bool,
-    ) -> bool {
-        let mut sibling = sibling;
-        while let Some(current) = sibling {
-            if self
-                .published_display(current)
-                .is_some_and(|display| display.is_contents())
-            {
-                return false;
-            }
-            let sibling_layout_node = self.box_of(current);
-            if !sibling_layout_node.is_invalid() {
-                return self.can_place_next_to_layout_node(
-                    sibling_layout_node,
-                    direction,
-                    None,
-                    will_join_trailing_inline_wrapper,
-                );
-            }
-            sibling = match direction {
-                SiblingDirection::Next => self.engine.tree().next_sibling_in_dom_order(current),
-                SiblingDirection::Previous => self.engine.tree().previous_sibling_in_dom_order(current),
-            };
-        }
-
-        let generated_for = match direction {
-            SiblingDirection::Previous => GENERATED_FOR_BEFORE,
-            SiblingDirection::Next => GENERATED_FOR_AFTER,
-        };
-        self.can_place_next_to_layout_node(
-            self.arena().bound_pseudo_element_row(self.element, generated_for),
-            direction,
-            Some(generated_for),
-            will_join_trailing_inline_wrapper,
-        )
+    /// Whether the inserted text `text` renders nothing: white space that gets no box.
+    fn inserted_text_gets_no_box(&self, text: StyleNodeID) -> bool {
+        self.engine.text_is_ascii_whitespace(text)
+            && self.whitespace_text_needs_box_after_insertion(text) == Some(false)
     }
 
     fn dom_children(&self) -> impl Iterator<Item = StyleNodeID> + '_ {
-        let mut next = self.engine.tree().dom_children(self.element).next();
+        let mut next = self.engine.dom_children(self.element).next();
         std::iter::from_fn(move || {
             let current = next?;
-            next = self.engine.tree().next_sibling_in_dom_order(current);
+            next = self.engine.next_sibling_in_dom_order(current);
             Some(current)
         })
     }
 
     /// Whether every child that has no box yet can be spliced in without the parent's own box
-    /// being rebuilt: a collapsing whitespace text node, or an element that renders nothing.
+    /// being rebuilt: white space that gets no box, or an element with display: none.
     fn pending_children_can_preserve_parent(&self) -> bool {
-        let collapses_whitespace = self.parent_collapses_whitespace();
-        let mut has_pending_collapsing_whitespace = false;
         for child in self.dom_children() {
             if !self.box_of(child).is_invalid() {
-                has_pending_collapsing_whitespace = false;
                 if self.needs_layout_tree_update(child) || self.arena().child_needs_layout_tree_update(Some(child)) {
                     return false;
                 }
@@ -904,19 +877,10 @@ impl ChildListInsertionReuse<'_, '_> {
             if !self.needs_layout_tree_update(child) {
                 continue;
             }
-            if child.text_index().is_some()
-                && self.engine.tree().text_is_ascii_whitespace(child)
-                && collapses_whitespace
-                && !self.has_first_letter_owner
-                && self.collapsing_whitespace_can_be_inserted(child)
-            {
-                if has_pending_collapsing_whitespace {
-                    return false;
-                }
-                has_pending_collapsing_whitespace = true;
-                continue;
-            }
             if child.text_index().is_some() {
+                if self.inserted_text_gets_no_box(child) {
+                    continue;
+                }
                 return false;
             }
             if !self.published_display(child).is_some_and(|display| display.is_none()) {
@@ -926,37 +890,183 @@ impl ChildListInsertionReuse<'_, '_> {
         true
     }
 
-    /// Whether a row inserted between two existing rows would make the table fixup wrap whitespace
-    /// that sits at the edge of a row group today.
-    fn has_table_row_sibling(&self, sibling: Option<StyleNodeID>, direction: SiblingDirection) -> bool {
-        let mut sibling = sibling;
-        while let Some(current) = sibling {
-            let sibling_layout_node = self.box_of(current);
-            if !sibling_layout_node.is_invalid() {
-                return self.layout.parent(sibling_layout_node) == self.layout_node
-                    && node_kind_is_node_with_style(self.layout.data(sibling_layout_node).kind.get())
-                    && self.layout.display(sibling_layout_node).is_table_row();
-            }
+    /// Whether a child before `inserted_child` resets a counter that counts down from its last item. The start value
+    /// of such a counter counts every increment in its scope, which includes the inserted child.
+    fn earlier_child_counts_a_counter_down(&self, inserted_child: StyleNodeID) -> bool {
+        self.dom_children()
+            .take_while(|&child| child != inserted_child)
+            .any(|child| {
+                child.element_index().is_some() && self.engine.element_counter_reset_has_reversed_counter(child)
+            })
+    }
 
-            if !current.text_index().is_some() {
-                let Some(sibling_display) = self.published_display(current) else {
-                    return false;
-                };
-                if !sibling_display.is_none() {
-                    return self.needs_layout_tree_update(current) && sibling_display.is_table_row();
+    /// Whether `node`, a box in the parent's child list, is one that a rebuild of that list keeps: the box of a DOM
+    /// node, or the table wrapper around one, which it places again; or one of the parent's own generated boxes,
+    /// which it regenerates.
+    fn is_box_a_child_list_rebuild_keeps(&self, node: LayoutNode) -> bool {
+        let data = self.layout.data(node);
+        if node_is_generated_for_pseudo_element(data) {
+            let generated_for = data.generated_for.get();
+            return matches!(
+                generated_for,
+                GENERATED_FOR_BEFORE | GENERATED_FOR_AFTER | GENERATED_FOR_MARKER
+            ) && self.arena().bound_pseudo_element_row(self.element, generated_for) == node;
+        }
+        if data.kind.get() == NodeKind::TableWrapper {
+            let mut wrapped = self.layout.first_child(node);
+            while !wrapped.is_invalid() {
+                if self.is_bound_box_of_dom_node(wrapped) {
+                    return true;
                 }
-            } else if !self.engine.tree().text_is_ascii_whitespace(current) {
+                wrapped = self.layout.next_sibling(wrapped);
+            }
+            return false;
+        }
+        self.is_bound_box_of_dom_node(node)
+    }
+
+    /// Whether `node` is the one box its DOM node is bound to. A `::first-letter` or a writing suggestion splits a
+    /// text node's box, and the other slices are not bound.
+    fn is_bound_box_of_dom_node(&self, node: LayoutNode) -> bool {
+        let arena = self.arena();
+        arena
+            .dom_node_style_node(node)
+            .is_some_and(|dom_node| arena.bound_row(dom_node) == node)
+            && !(self.layout.data(node).kind.get() == NodeKind::TextNode && arena.text_has_source_range(node))
+    }
+
+    /// See [`may_rebuild_child_list`].
+    fn child_list_can_be_rebuilt(&self) -> bool {
+        let data = self.layout.data(self.layout_node);
+        let display = self.layout.display(self.layout_node);
+        let lays_out_flow = display.is_flow_inside() || display.is_flow_root_inside();
+        let lays_out_flex_or_grid = display.is_flex_inside() || display.is_grid_inside();
+        let is_ordinary_container = match data.kind.get() {
+            NodeKind::BlockContainer | NodeKind::ListItemBox => lays_out_flow || lays_out_flex_or_grid,
+            NodeKind::Box => lays_out_flex_or_grid,
+            _ => false,
+        };
+        if !is_ordinary_container
+            || node_facts::has_flag(data, NodeFlag::IsReplacedElement)
+            || node_facts::has_flag(data, NodeFlag::UsesButtonLayout)
+        {
+            return false;
+        }
+        // An inline box keeps its in-flow block children in its own child list, and table fixup wraps the boxes of a
+        // table-internal display in anonymous table boxes.
+        let display_before_box_type_transformation =
+            self.layout.display_before_box_type_transformation(self.layout_node);
+        let parent_of_layout_node = self.layout.parent(self.layout_node);
+        if (display.is_inline_outside() && display.is_flow_inside())
+            || display_before_box_type_transformation.is_internal_table()
+            || display_before_box_type_transformation.is_table_inside()
+            || display_before_box_type_transformation.is_table_caption()
+            || (node_facts::has_flag(self.layout.data(parent_of_layout_node), NodeFlag::Anonymous)
+                && !is_anonymous_inline_run_wrapper(self.layout, parent_of_layout_node))
+        {
+            return false;
+        }
+        if self
+            .engine
+            .element_published_box_facts(self.element)
+            .is_none_or(|facts| facts.content_visibility != content_visibility::VISIBLE)
+            || self
+                .arena()
+                .writing_suggestion()
+                .is_some_and(|suggestion| self.engine.text_parent(suggestion.text) == Some(self.element))
+        {
+            return false;
+        }
+        // Regenerating these can move the quote depth that the boxes the rebuild keeps were resolved at.
+        for generated_for in [GENERATED_FOR_BEFORE, GENERATED_FOR_AFTER, GENERATED_FOR_MARKER] {
+            if self
+                .engine
+                .pseudo_published_content_facts(self.element, pseudo_kind_of(generated_for))
+                .is_some_and(|content| content.opens_or_closes_quotes)
+            {
                 return false;
             }
-            sibling = match direction {
-                SiblingDirection::Next => self.engine.tree().next_sibling_in_dom_order(current),
-                SiblingDirection::Previous => self.engine.tree().previous_sibling_in_dom_order(current),
-            };
         }
-        false
+
+        let mut kept_dom_node_box_count = 0usize;
+        let mut child = self.layout.first_child(self.layout_node);
+        while !child.is_invalid() {
+            let mut kept_box = child;
+            let mut end_of_run = NodeSlotId::INVALID;
+            if is_anonymous_inline_run_wrapper(self.layout, child) {
+                kept_box = self.layout.first_child(child);
+            } else {
+                end_of_run = self.layout.next_sibling(child);
+            }
+            while kept_box != end_of_run {
+                if !self.is_box_a_child_list_rebuild_keeps(kept_box) {
+                    return false;
+                }
+                if !node_is_generated_for_pseudo_element(self.layout.data(kept_box)) {
+                    kept_dom_node_box_count += 1;
+                }
+                kept_box = self.layout.next_sibling(kept_box);
+            }
+            child = self.layout.next_sibling(child);
+        }
+
+        // Every DOM child with a box has to own one of the boxes counted above.
+        let mut boxed_dom_child_count = 0usize;
+        let mut first_inserted_child_touching_counters = None;
+        let mut inserted_subtree_increments_or_sets_counters = false;
+        for child in self.dom_children() {
+            let is_element = child.element_index().is_some();
+            if is_element {
+                if self
+                    .published_display(child)
+                    .is_some_and(|display| display.is_contents())
+                {
+                    return false;
+                }
+                // A top-layer box is a child of the viewport.
+                if self.engine.element_adjustment_facts(child) & element_adjustment_fact::RENDERED_IN_TOP_LAYER != 0 {
+                    continue;
+                }
+            }
+            if !self.box_of(child).is_invalid() {
+                // A counter that an inserted subtree touches is read by the boxes after it, which the rebuild keeps.
+                if first_inserted_child_touching_counters.is_some() {
+                    return false;
+                }
+                boxed_dom_child_count += 1;
+                continue;
+            }
+            if !self.needs_layout_tree_update(child) {
+                // A text without a box is built again, which gives it one where it renders.
+                continue;
+            }
+            if !is_element || self.published_display(child).is_none_or(|display| display.is_none()) {
+                continue;
+            }
+            let generated_content_effects = self.engine.subtree_generated_content_effects(child);
+            if generated_content_effects.has_element_with_unbalanced_quotes {
+                return false;
+            }
+            if (generated_content_effects.resets_counters || generated_content_effects.increments_or_sets_counters)
+                && first_inserted_child_touching_counters.is_none()
+            {
+                first_inserted_child_touching_counters = Some(child);
+            }
+            inserted_subtree_increments_or_sets_counters |= generated_content_effects.increments_or_sets_counters;
+        }
+        if let Some(first_inserted_child_touching_counters) = first_inserted_child_touching_counters
+            && inserted_subtree_increments_or_sets_counters
+            && self.earlier_child_counts_a_counter_down(first_inserted_child_touching_counters)
+        {
+            return false;
+        }
+        boxed_dom_child_count == kept_dom_node_box_count
     }
 
     fn run(&self) -> bool {
+        if !self.whitespace_text_boxes_stay() {
+            return false;
+        }
         if self.pending_children_can_preserve_parent() {
             // An empty set means every insertion was canceled before layout. Moves are marked dirty
             // at their destination, so they still enter one of the rejection paths above.
@@ -974,6 +1084,11 @@ impl ChildListInsertionReuse<'_, '_> {
         let parent_lays_out_inline_children =
             parent_lays_out_flow && (parent_children_are_inline || !parent_has_children);
         let parent_lays_out_block_children = parent_lays_out_flow && !parent_children_are_inline;
+        // An inline box, and a block container of nothing but inline-level boxes, lay out their inline content as their
+        // own children, so inserted text lands among them where it sits in the DOM.
+        let parent_holds_its_inline_content = (parent_lays_out_inline_children
+            || (parent_display.is_inline_outside() && parent_display.is_flow_inside()))
+            && !self.has_anonymous_child_box();
         let parent_lays_out_table_rows = parent_display.is_table_row_group()
             || parent_display.is_table_header_group()
             || parent_display.is_table_footer_group();
@@ -988,30 +1103,6 @@ impl ChildListInsertionReuse<'_, '_> {
             return false;
         }
 
-        if parent_lays_out_table_rows {
-            // NB: Table fixup discards whitespace at the edge of a row group. Inserting a row outside
-            //     that whitespace makes it interior, so only a rebuild can create its anonymous table-row box.
-            for child in self.dom_children() {
-                if !child.text_index().is_some()
-                    || !self.box_of(child).is_invalid()
-                    || self.needs_layout_tree_update(child)
-                    || !self.engine.tree().text_is_ascii_whitespace(child)
-                {
-                    continue;
-                }
-                if self.has_table_row_sibling(
-                    self.engine.tree().previous_sibling_in_dom_order(child),
-                    SiblingDirection::Previous,
-                ) && self.has_table_row_sibling(
-                    self.engine.tree().next_sibling_in_dom_order(child),
-                    SiblingDirection::Next,
-                ) {
-                    return false;
-                }
-            }
-        }
-
-        let collapses_whitespace = self.parent_collapses_whitespace();
         let mut will_insert_inline_child = false;
         let mut will_insert_block_child = false;
         let mut all_inserted_block_children_are_in_flow = true;
@@ -1023,11 +1114,16 @@ impl ChildListInsertionReuse<'_, '_> {
         // A fieldset keeps its content in a structural anonymous content box that appended children must also enter.
         let mut all_indirect_existing_children_are_in_text_run_wrappers =
             self.layout.data(self.layout_node).kind.get() != NodeKind::FieldSetBox;
-        let mut has_pending_collapsing_whitespace = false;
+        // Counters are resolved from the boxes before a box, so an inserted subtree that touches one changes only what
+        // comes after it.
+        let mut first_inserted_child_touching_counters = None;
+        let mut inserted_subtree_increments_or_sets_counters = false;
         for child in self.dom_children() {
             let child_layout_node = self.box_of(child);
             if !child_layout_node.is_invalid() {
-                has_pending_collapsing_whitespace = false;
+                if first_inserted_child_touching_counters.is_some() {
+                    return false;
+                }
                 has_existing_child_after_insertion |= has_inserted_child;
                 if self.layout.parent(child_layout_node) != self.layout_node {
                     let wrapper = self.layout.parent(child_layout_node);
@@ -1049,17 +1145,27 @@ impl ChildListInsertionReuse<'_, '_> {
 
             if child.text_index().is_some() {
                 if !self.needs_layout_tree_update(child) {
-                    has_unboxed_existing_text = true;
+                    // White space without a box keeps having none, as whitespace_text_boxes_stay() found.
+                    has_unboxed_existing_text |= !self.engine.text_is_ascii_whitespace(child);
                     continue;
                 }
-                let collapsed_whitespace_can_be_inserted = self.engine.tree().text_is_ascii_whitespace(child)
-                    && collapses_whitespace
-                    && !self.has_first_letter_owner
-                    && self.collapsing_whitespace_can_be_inserted(child);
-                if !collapsed_whitespace_can_be_inserted || has_pending_collapsing_whitespace {
+                if self.inserted_text_gets_no_box(child) {
+                    continue;
+                }
+                if parent_holds_its_inline_content && self.engine.text_is_ascii_whitespace(child) {
+                    if will_insert_block_child {
+                        return false;
+                    }
+                    will_insert_inline_child = true;
+                    has_inserted_child = true;
+                    continue;
+                }
+                // Text that renders is inline-level content, which is appended as an inline element is.
+                if !parent_lays_out_block_children || will_insert_block_child {
                     return false;
                 }
-                has_pending_collapsing_whitespace = true;
+                will_insert_inline_child = true;
+                has_inserted_child = true;
                 continue;
             }
 
@@ -1073,9 +1179,16 @@ impl ChildListInsertionReuse<'_, '_> {
             if !self.needs_layout_tree_update(child) || child_display.is_none() {
                 continue;
             }
-            if self.engine.subtree_affects_generated_content_state(child) {
+            let generated_content_effects = self.engine.subtree_generated_content_effects(child);
+            if generated_content_effects.has_element_with_unbalanced_quotes {
                 return false;
             }
+            if (generated_content_effects.resets_counters || generated_content_effects.increments_or_sets_counters)
+                && first_inserted_child_touching_counters.is_none()
+            {
+                first_inserted_child_touching_counters = Some(child);
+            }
+            inserted_subtree_increments_or_sets_counters |= generated_content_effects.increments_or_sets_counters;
             if self.layout.data(self.layout_node).kind.get() == NodeKind::FieldSetBox
                 && self.engine.element_box_kind(child) == ElementBoxKind::Legend
             {
@@ -1094,12 +1207,6 @@ impl ChildListInsertionReuse<'_, '_> {
                 && child_facts.position != positioning::FIXED
                 && child_facts.float_ == float::NONE;
             if parent_lays_out_flex_or_grid_children {
-                if has_pending_collapsing_whitespace
-                    && (child_facts.position != positioning::STATIC || child_facts.float_ != float::NONE)
-                {
-                    return false;
-                }
-                has_pending_collapsing_whitespace = false;
                 has_inserted_child = true;
                 continue;
             }
@@ -1107,12 +1214,6 @@ impl ChildListInsertionReuse<'_, '_> {
                 continue;
             }
             if parent_lays_out_block_children && child_display.is_block_outside() {
-                if has_pending_collapsing_whitespace
-                    && (child_facts.position != positioning::STATIC || child_facts.float_ != float::NONE)
-                {
-                    return false;
-                }
-                has_pending_collapsing_whitespace = false;
                 has_inserted_child = true;
                 will_insert_block_child = true;
                 if !child_is_in_flow {
@@ -1151,9 +1252,6 @@ impl ChildListInsertionReuse<'_, '_> {
                 && !will_insert_block_child
                 && (child_facts.position == positioning::ABSOLUTE || child_facts.position == positioning::FIXED)
             {
-                if has_pending_collapsing_whitespace {
-                    return false;
-                }
                 will_insert_inline_child = true;
                 has_inserted_child = true;
                 continue;
@@ -1161,6 +1259,13 @@ impl ChildListInsertionReuse<'_, '_> {
             return false;
         }
         let after = self.arena().bound_pseudo_element_row(self.element, GENERATED_FOR_AFTER);
+        if let Some(first_inserted_child_touching_counters) = first_inserted_child_touching_counters
+            && (!after.is_invalid()
+                || (inserted_subtree_increments_or_sets_counters
+                    && self.earlier_child_counts_a_counter_down(first_inserted_child_touching_counters)))
+        {
+            return false;
+        }
         let after_is_in_inline_run = !after.is_invalid() && self.layout.parent(after) != self.layout_node;
         // OPTIMIZATION: Appended inline and out-of-flow children can join the trailing inline run. Do not
         //               reuse a run across generated content or text that a rebuild may need to make visible.
@@ -1185,8 +1290,7 @@ impl ChildListInsertionReuse<'_, '_> {
                 && all_indirect_existing_children_are_in_text_run_wrappers);
         let can_append_after_indirect_existing_children =
             appends_independent_children && !has_indirect_existing_child_after_insertion;
-        (!has_indirect_existing_child || can_append_after_indirect_existing_children)
-            && !has_pending_collapsing_whitespace
+        !has_indirect_existing_child || can_append_after_indirect_existing_children
     }
 }
 
@@ -1198,7 +1302,10 @@ pub(crate) fn principal_node_entry_decision(
     context: &TreeBuilderContext,
 ) -> PrincipalNodeEntryDecision {
     let should_create_layout_node = facts.must_create_subtree
-        || (facts.needs_layout_tree_update && !reuse.insert_children && !reuse.update_pseudo_elements)
+        || (facts.needs_layout_tree_update
+            && !reuse.insert_children
+            && !reuse.update_pseudo_elements
+            && !reuse.rebuild_child_list)
         || context.document_needs_full_layout_tree_update
         || (kind.is_document() && !facts.has_layout_node);
 
@@ -1232,6 +1339,29 @@ pub(crate) fn principal_node_entry_decision(
         top_layer,
         svg,
     }
+}
+
+/// Whether an empty text produces a line box fragment: a child of an editing host, or text in a text control, which
+/// the caret anchors in and the control takes its baseline from.
+fn text_produces_line_box_fragment_when_empty(
+    engine: &RetainedState,
+    text: StyleNodeID,
+    is_in_user_agent_shadow_tree: bool,
+) -> bool {
+    use crate::css::style::bridge::element_construction_fact::{IS_EDITING_HOST, IS_HTML_INPUT_ELEMENT};
+    let parent = engine.text_parent(text);
+    let parent_is_editing_host = parent
+        .filter(|parent| parent.element_index().is_some())
+        .is_some_and(|parent| engine.element_construction_facts(parent) & IS_EDITING_HOST != 0);
+    // NB: Tree relations are keyed by element identity, so the walk to the host starts at the text's parent.
+    let is_in_text_control = is_in_user_agent_shadow_tree
+        && parent
+            .and_then(|parent| engine.shadow_host_of(parent))
+            .is_some_and(|host| {
+                engine.element_construction_facts(host) & IS_HTML_INPUT_ELEMENT != 0
+                    || engine.element_box_kind(host) == ElementBoxKind::TextArea
+            });
+    parent_is_editing_host || is_in_text_control
 }
 
 impl TreeBuilderHost<'_> {
@@ -1319,6 +1449,8 @@ pub(crate) struct TreeBuildAnswer {
     pub(crate) reports: Vec<crate::layout::commit::FfiCommitMessage>,
     /// The scroll containers the build gave a style.
     pub(crate) built_scroll_containers: Vec<super::formatting_context::FfiBuiltScrollContainer>,
+    /// Whether the build built the whole tree again, rather than only the subtrees it was asked to.
+    pub(crate) rebuilt_whole_tree: bool,
 }
 
 impl TreeBuildAnswer {
@@ -1352,13 +1484,13 @@ impl TreeBuildJob {
             work,
         };
         let document_identity = self.document_style_node;
-        host.arena().set_document_style_node(document_identity);
+        host.arena_mut().set_document_style_node(document_identity);
         let mut state = TreeBuilderState::default();
         // The viewport's style is the document's, which the host makes rather than publishes, so a
         // build that may build the viewport is handed it before it starts.
         if let Some(record) = self.document_style_record {
             state.document_style = Some(
-                host.arena()
+                host.arena_mut()
                     .with_style_engine(|engine| DerivedStyleRecord::pin(engine, record)),
             );
         }
@@ -1368,6 +1500,9 @@ impl TreeBuildJob {
         };
         // Whether the document already had a viewport, read before the build replaces it.
         let document_had_layout_node = !host.arena().layout_root().is_invalid();
+        if document_had_layout_node && !context.document_needs_full_layout_tree_update {
+            state.quote_depth_cursor = Some(QuoteDepthCursor::new(host.arena(), document_identity));
+        }
 
         update_layout_tree_from(
             host,
@@ -1380,10 +1515,13 @@ impl TreeBuildJob {
         );
 
         let document_layout_node = host.arena().layout_root();
+        // NB: A build that escaped its rebuild roots still skipped every clean subtree, so it did not build the
+        //     whole tree again.
+        let rebuilt_whole_tree = !document_layout_node.is_invalid()
+            && (context.document_needs_full_layout_tree_update || !document_had_layout_node);
         let rebuilt_subtrees_were_updated_individually = !document_layout_node.is_invalid()
-            && !(context.document_needs_full_layout_tree_update
-                || !document_had_layout_node
-                || state.layout_tree_update_escaped_rebuild_roots);
+            && !rebuilt_whole_tree
+            && !state.layout_tree_update_escaped_rebuild_roots;
         if !document_layout_node.is_invalid() {
             if rebuilt_subtrees_were_updated_individually {
                 fixup_tables_in_rebuilt_subtrees(
@@ -1393,12 +1531,11 @@ impl TreeBuildJob {
                     &state.additional_table_fixup_roots,
                 );
             } else {
-                host.arena().set_needs_full_scrollable_overflow_recalculation();
                 fixup_tables(host, document_layout_node);
             }
 
             // https://drafts.csswg.org/css-scrollbars/#scrollbar-width
-            // UAs must apply the scrollbar-color value set on the root element to the viewport.
+            // UAs must apply the scrollbar-width value set on the root element to the viewport.
             // The document element is the document's only DOM child the style mirror holds: a doctype, a
             // comment and a processing instruction hold no place in its child sequence, and a document
             // can have no text child.
@@ -1411,36 +1548,53 @@ impl TreeBuildJob {
                 let scrollbar_width = host
                     .style(root_layout_node)
                     .expect("the document element's box publishes its style during the build")
-                    .misc_reset()
+                    .misc_interaction()
                     .scrollbar_width;
-                host.arena()
-                    .update_layout_style(host.host_calls(), document_layout_node, |style| {
+                let host_calls = host.host_calls();
+                host.arena_mut()
+                    .update_layout_style(host_calls, document_layout_node, |style, _| {
                         style.set_scrollbar_width(scrollbar_width);
                     });
             }
         }
 
-        for &element in &state.layout_tree_rebuild_requests {
+        let rebuild_requests = state
+            .layout_tree_rebuild_requests
+            .iter()
+            .map(|&element| {
+                (
+                    element,
+                    crate::layout::commit::FfiCommitMessageKind::LayoutTreeRebuildRequested,
+                )
+            })
+            .chain(state.whitespace_text_box_rebuild_requests.iter().map(|&element| {
+                (
+                    element,
+                    crate::layout::commit::FfiCommitMessageKind::WhitespaceTextBoxesStale,
+                )
+            }))
+            .collect::<Vec<_>>();
+        for (element, kind) in rebuild_requests {
             // A request that names no element asks for the whole tree, which the arena answers itself.
             let Some(element) = element else {
-                host.arena().set_needs_full_layout_tree_update(true);
+                host.arena_mut().set_needs_full_layout_tree_update(true);
                 continue;
             };
-            state.reports.push(crate::layout::commit::FfiCommitMessage::new(
-                element.raw(),
-                crate::layout::commit::FfiCommitMessageKind::LayoutTreeRebuildRequested,
-            ));
+            state
+                .reports
+                .push(crate::layout::commit::FfiCommitMessage::new(element.raw(), kind));
         }
 
-        let built_scroll_containers = host.arena().take_built_scroll_containers();
-        let arena = host.arena();
+        let built_scroll_containers = host.arena_mut().take_built_scroll_containers();
+        let arena = host.arena_mut();
+        let children_inserted_under_deferred_parents =
+            std::mem::take(&mut arena.children_inserted_under_deferred_parents);
         if rebuilt_subtrees_were_updated_individually {
-            let attached_roots = arena.derive_facts_after_tree_update(&state.rebuilt_subtree_roots);
-            arena.resolve_deferred_child_list_insertions(&attached_roots);
+            arena.resolve_deferred_child_list_insertions(&children_inserted_under_deferred_parents);
         } else {
-            // NB: The full layout entry must derive the facts of this tree.
+            // NB: A tree that was not rebuilt subtree by subtree is beyond what a partial relayout plan covers.
             arena.record_partial_relayout_escape();
-            arena.resolve_deferred_child_list_insertions(&Default::default());
+            arena.resolve_deferred_child_list_insertions(&[]);
         }
 
         // Table fixup can free a rebuilt root after it was recorded, such as whitespace at the edge of a
@@ -1463,12 +1617,15 @@ impl TreeBuildJob {
             viewport,
             rebuilt_subtree_root_count,
             layout_tree_update_escaped_rebuild_roots: state.layout_tree_update_escaped_rebuild_roots,
-            needs_another_build_pass: !state.layout_tree_rebuild_requests.is_empty() || state.reached_unstyled_element,
+            needs_another_build_pass: !state.layout_tree_rebuild_requests.is_empty()
+                || !state.whitespace_text_box_rebuild_requests.is_empty()
+                || state.reached_unstyled_element,
         };
         TreeBuildAnswer {
             outcome,
             reports: state.reports,
             built_scroll_containers,
+            rebuilt_whole_tree,
         }
     }
 }
@@ -1482,12 +1639,90 @@ fn update_layout_tree_for_dom_children(
     must_create_subtree: bool,
     insertion_mode: FfiInsertionMode,
 ) {
+    let keeps_layout_parent = !must_create_subtree && !context.document_needs_full_layout_tree_update;
     let mut node = host.first_dom_child(parent);
     while let Some(current) = node {
-        if !keeps_its_box_as_it_is(host, current, context, must_create_subtree) {
+        if keeps_layout_parent && settle_whitespace_text_in_kept_child_list(host, state, current, insertion_mode) {
+            node = host.next_dom_sibling(current);
+            continue;
+        }
+        if insertion_mode == FfiInsertionMode::InDomOrder && host.arena().bound_row(current).is_invalid() {
+            update_layout_tree_for_spliced_child(host, state, current, context, must_create_subtree, insertion_mode);
+        } else if !keeps_its_box_as_it_is(host, current, context, must_create_subtree) {
             update_layout_tree(host, state, current, context, must_create_subtree, insertion_mode);
         }
         node = host.next_dom_sibling(current);
+    }
+}
+
+fn layout_parent_is_frameset(host: &TreeBuilderHost<'_>, parent: LayoutNode) -> bool {
+    !parent.is_invalid() && host.data(parent).kind.get() == NodeKind::FrameSetBox
+}
+
+/// https://html.spec.whatwg.org/multipage/rendering.html#frames-and-framesets
+/// A frameset's grid holds only the frame and frameset elements that are its children.
+fn frameset_refuses_child(host: &TreeBuilderHost<'_>, parent: LayoutNode, child_box_kind: ElementBoxKind) -> bool {
+    layout_parent_is_frameset(host, parent)
+        && !matches!(child_box_kind, ElementBoxKind::Frame | ElementBoxKind::FrameSet)
+}
+
+/// A walk that keeps the box of a white space text's layout parent never gives the text a box or takes its box away
+/// where it sits: the anonymous wrappers around the text, and the boxes after it, would have to change with it, which
+/// only a build of the parent's child list gets right. Asks for that build when the text's box has to change, and
+/// answers whether the walk is done with the text.
+fn settle_whitespace_text_in_kept_child_list(
+    host: &mut TreeBuilderHost<'_>,
+    state: &mut TreeBuilderState,
+    node: StyleNodeID,
+    insertion_mode: FfiInsertionMode,
+) -> bool {
+    if node.text_index().is_none() || !host.arena().text_is_ascii_whitespace(Some(node)) {
+        return false;
+    }
+    let layout_parent = state.current_parent();
+    let has_box = !host.arena().bound_row(node).is_invalid();
+    let needs_box = whitespace_text_needs_box(host, layout_parent, node);
+    let is_marked = host.arena().needs_layout_tree_update(node);
+    if needs_box == has_box {
+        // A text that renders nothing and holds no mark is done; any other takes the usual path.
+        return !has_box && !is_marked;
+    }
+    // A child list insertion places an inserted text where it renders, as it places any inserted text.
+    if needs_box && is_marked && insertion_mode == FfiInsertionMode::InDomOrder {
+        return false;
+    }
+    let mut container = layout_parent;
+    while node_facts::has_flag(host.data(container), NodeFlag::Anonymous) {
+        container = host.parent(container);
+    }
+    let element = host
+        .arena()
+        .commit_message_style_node(container)
+        .and_then(StyleNodeID::from_raw)
+        .filter(|style_node| style_node.element_index().is_some());
+    if !state.whitespace_text_box_rebuild_requests.contains(&element) {
+        state.whitespace_text_box_rebuild_requests.push(element);
+    }
+    host.arena_mut().clear_layout_tree_update_marks(Some(node));
+    true
+}
+
+fn update_layout_tree_for_spliced_child(
+    host: &mut TreeBuilderHost<'_>,
+    state: &mut TreeBuilderState,
+    child: StyleNodeID,
+    context: &mut TreeBuilderContext,
+    must_create_subtree: bool,
+    insertion_mode: FfiInsertionMode,
+) {
+    let built_quote_owner_count = state.built_quote_owner_count;
+    update_layout_tree(host, state, child, context, must_create_subtree, insertion_mode);
+    if state.built_quote_owner_count == built_quote_owner_count {
+        return;
+    }
+    let row = host.arena().bound_row(child);
+    if row.is_invalid() || box_subtree_moves_quote_depth(host.arena(), row) {
+        state.layout_tree_rebuild_requests.push(None);
     }
 }
 
@@ -1539,7 +1774,7 @@ fn update_layout_tree_for_shadow_root_children(
         must_create_subtree,
         FfiInsertionMode::Append,
     );
-    host.arena().clear_layout_tree_update_marks(Some(shadow_root));
+    host.arena_mut().clear_layout_tree_update_marks(Some(shadow_root));
 }
 
 /// Updates a slot's assigned nodes in flat-tree order.
@@ -1552,8 +1787,13 @@ fn update_layout_tree_for_assigned_slottables(
 ) {
     // The style mirror holds the assigned nodes in flat-tree order, and the list does not change while the build
     // walks it.
+    let keeps_layout_parent = !must_create_subtree && !context.document_needs_full_layout_tree_update;
     for index in 0..host.arena().assigned_node_count(Some(slot)) {
         let node = host.arena().assigned_node_at(slot, index);
+        if keeps_layout_parent && settle_whitespace_text_in_kept_child_list(host, state, node, FfiInsertionMode::Append)
+        {
+            continue;
+        }
         update_layout_tree(
             host,
             state,
@@ -1891,7 +2131,7 @@ fn update_layout_tree_for_display_contents(
         assert!(placed.is_none());
     }
 
-    host.arena().clear_layout_tree_update_marks(Some(style_node));
+    host.arena_mut().clear_layout_tree_update_marks(Some(style_node));
 
     if clear_layout_top_layer_for_descendants {
         context.layout_top_layer = true;
@@ -2022,6 +2262,7 @@ struct PrincipalDescendantUpdate {
     element_type_facts: u32,
     should_create_layout_node: bool,
     update_pseudo_elements_in_place: bool,
+    rebuild_child_list: bool,
     must_create_subtree: bool,
     insertion_mode: FfiInsertionMode,
 }
@@ -2056,8 +2297,11 @@ fn update_principal_node_descendants(
         )
     };
     let prior_quote_nesting_level = state.quote_nesting_level;
+    let kept_child_boxes = update
+        .rebuild_child_list
+        .then(|| detach_child_list_for_rebuild(host, update.mirror_identity, layout_node));
 
-    if should_create_layout_node || update.update_pseudo_elements_in_place {
+    if should_create_layout_node || update.update_pseudo_elements_in_place || update.rebuild_child_list {
         // Resolve counters now that we exist in the layout tree.
         if should_create_layout_node && update.kind.is_element() {
             resolve_counters(host, update.mirror_identity, FfiPseudoElement::None);
@@ -2066,6 +2310,7 @@ fn update_principal_node_descendants(
         // Add the ::before pseudo-element before walking normal children.
         if update.kind.is_element()
             && layout_node_can_have_children
+            && box_can_have_generated_children(host, update.mirror_identity, layout_node)
             && !content_visibility_hidden
             && !context.has_svg_root
         {
@@ -2091,6 +2336,7 @@ fn update_principal_node_descendants(
     }
 
     if (should_create_layout_node
+        || update.rebuild_child_list
         || host
             .arena()
             .child_needs_layout_tree_update(Some(update.mirror_identity)))
@@ -2126,6 +2372,8 @@ fn update_principal_node_descendants(
                     context,
                     should_create_layout_node,
                 );
+            } else if let Some(kept_child_boxes) = &kept_child_boxes {
+                rebuild_child_list_from_dom_children(host, state, update.mirror_identity, context, kept_child_boxes);
             } else {
                 update_layout_tree_for_dom_children(
                     host,
@@ -2246,34 +2494,13 @@ fn update_principal_node_descendants(
             && !content_visibility_hidden
             && !context.has_svg_root
         {
-            state.ancestor_stack.push(layout_node);
-            if host.data(layout_node).kind.get() == NodeKind::ListItemBox {
-                let placed = create_pseudo_element(
-                    host,
-                    state,
-                    update.mirror_identity,
-                    FfiPseudoElement::Marker,
-                    Some(FfiInsertionMode::Prepend),
-                );
-                assert!(placed.is_none());
-            }
-            let placed = create_pseudo_element(
-                host,
-                state,
-                update.mirror_identity,
-                FfiPseudoElement::After,
-                Some(FfiInsertionMode::Append),
-            );
-            assert!(placed.is_none());
-            assert!(state.ancestor_stack.pop().is_some());
+            create_marker_and_after_boxes(host, state, update.mirror_identity, layout_node);
 
             if node_facts::kind_is_block_container(host.data(layout_node).kind.get())
                 && host.has_first_letter_style(layout_node)
+                && let FirstLetterSearch::Found(target) = find_first_letter_in_block(host, layout_node)
             {
-                let target = find_first_letter_in_block(host, layout_node);
-                if target.found {
-                    create_first_letter_boxes(host, update.mirror_identity, target);
-                }
+                create_first_letter_boxes(host, update.mirror_identity, target);
             }
 
             create_writing_suggestion_boxes(host, update.mirror_identity, layout_node);
@@ -2283,7 +2510,22 @@ fn update_principal_node_descendants(
         wrap_button_contents_if_needed(host, layout_node);
     }
 
-    if update.update_pseudo_elements_in_place && !should_create_layout_node {
+    if let Some(kept_child_boxes) = kept_child_boxes {
+        create_marker_and_after_boxes(host, state, update.mirror_identity, layout_node);
+        // A kept box that the walk did not place again belongs to no DOM child any more.
+        for kept_box in kept_child_boxes {
+            if host.arena().slot_is_live(kept_box) && host.parent(kept_box).is_invalid() {
+                let host_calls = host.host_calls();
+                super::layout_node_arena::prepare_subtree_for_detach(host_calls, host.arena_mut(), kept_box);
+                host.free_subtree(kept_box);
+            }
+        }
+    }
+
+    if update.update_pseudo_elements_in_place
+        && !should_create_layout_node
+        && box_can_have_generated_children(host, update.mirror_identity, layout_node)
+    {
         state.ancestor_stack.push(layout_node);
         let placed = create_pseudo_element(
             host,
@@ -2306,8 +2548,157 @@ fn update_principal_node_descendants(
         state.quote_nesting_level = prior_quote_nesting_level;
     }
 
-    host.arena()
+    host.arena_mut()
         .clear_layout_tree_update_marks(Some(update.mirror_identity));
+}
+
+/// Adds the `::marker` of a list item box and the `::after` of an element's box, once its children are in place.
+fn create_marker_and_after_boxes(
+    host: &mut TreeBuilderHost<'_>,
+    state: &mut TreeBuilderState,
+    element: StyleNodeID,
+    layout_node: LayoutNode,
+) {
+    state.ancestor_stack.push(layout_node);
+    if host.data(layout_node).kind.get() == NodeKind::ListItemBox {
+        let placed = create_pseudo_element(
+            host,
+            state,
+            element,
+            FfiPseudoElement::Marker,
+            Some(FfiInsertionMode::Prepend),
+        );
+        assert!(placed.is_none());
+    }
+    if box_can_have_generated_children(host, element, layout_node) {
+        let placed = create_pseudo_element(
+            host,
+            state,
+            element,
+            FfiPseudoElement::After,
+            Some(FfiInsertionMode::Append),
+        );
+        assert!(placed.is_none());
+    }
+    assert!(state.ancestor_stack.pop().is_some());
+}
+
+/// Whether the box of `element` can hold the boxes of its ::before and ::after pseudo-elements. A form control whose
+/// content the user agent supplies holds none: a text control, a range input, an input element shown as a button, or a
+/// select.
+fn box_can_have_generated_children(host: &TreeBuilderHost<'_>, element: StyleNodeID, layout_node: LayoutNode) -> bool {
+    use crate::css::style::bridge::element_construction_fact::IS_HTML_SELECT_ELEMENT;
+    let data = host.data(layout_node);
+    if matches!(
+        data.kind.get(),
+        NodeKind::TextInputBox | NodeKind::TextAreaBox | NodeKind::RangeInputBox
+    ) {
+        return false;
+    }
+    if node_facts::has_flag(data, NodeFlag::IsHtmlInputElement)
+        && node_facts::has_flag(data, NodeFlag::UsesButtonLayout)
+    {
+        return false;
+    }
+    !host
+        .arena()
+        .with_style_store(|engine| engine.element_construction_facts(element) & IS_HTML_SELECT_ELEMENT != 0)
+}
+
+/// Empties the child list of a box that keeps its place while its children are placed again: frees the element's
+/// `::before`, `::after` and `::marker` boxes and the anonymous wrappers around inline runs, and detaches every other
+/// box, which [`may_rebuild_child_list`] made sure belongs to a DOM child. Those boxes keep their subtrees, and
+/// detaching a box leaves its own subtree's layout state alone. Answers the boxes it detached.
+fn detach_child_list_for_rebuild(
+    host: &mut TreeBuilderHost<'_>,
+    element: StyleNodeID,
+    layout_node: LayoutNode,
+) -> HashSet<LayoutNode> {
+    let host_calls = host.host_calls();
+    for generated_for in [GENERATED_FOR_BEFORE, GENERATED_FOR_AFTER, GENERATED_FOR_MARKER] {
+        free_pseudo_element_box(host_calls, host.arena_mut(), element, generated_for);
+    }
+    let mut kept_child_boxes = HashSet::default();
+    loop {
+        let child = host.first_child(layout_node);
+        if child.is_invalid() {
+            break;
+        }
+        host.arena_mut().detach_child(layout_node, child);
+        if !is_anonymous_inline_run_wrapper(host, child) {
+            kept_child_boxes.insert(child);
+            continue;
+        }
+        loop {
+            let wrapped = host.first_child(child);
+            if wrapped.is_invalid() {
+                break;
+            }
+            host.arena_mut().detach_child(child, wrapped);
+            kept_child_boxes.insert(wrapped);
+        }
+        super::layout_node_arena::prepare_subtree_for_detach(host_calls, host.arena_mut(), child);
+        host.free_subtree(child);
+    }
+    host.set_children_are_inline(layout_node, false);
+    kept_child_boxes
+}
+
+/// Places the children of a box whose child list [`detach_child_list_for_rebuild`] emptied again, in DOM order, as a
+/// full build would. A child that keeps its box is placed again as a whole, so the anonymous wrappers it needs are
+/// made again around it; a child whose box goes is built again, as are the children that had none.
+fn rebuild_child_list_from_dom_children(
+    host: &mut TreeBuilderHost<'_>,
+    state: &mut TreeBuilderState,
+    parent: StyleNodeID,
+    context: &mut TreeBuilderContext,
+    kept_child_boxes: &HashSet<LayoutNode>,
+) {
+    let mut node = host.first_dom_child(parent);
+    while let Some(child) = node {
+        // A table's box is kept inside its table wrapper.
+        let mut kept_box = host.arena().bound_row(child);
+        while !kept_box.is_invalid() && !kept_child_boxes.contains(&kept_box) {
+            kept_box = host.parent(kept_box);
+        }
+        if kept_box.is_invalid() {
+            // A text without a box is built again, which gives it one where it renders.
+            let is_text = child.text_index().is_some();
+            update_layout_tree_for_spliced_child(host, state, child, context, is_text, FfiInsertionMode::Append);
+        } else if host.arena().text_is_ascii_whitespace(Some(child))
+            && !whitespace_text_needs_box(host, state.current_parent(), child)
+        {
+            // The kept box goes once nothing holds it.
+            clear_stale_subtree(host, child, StaleSubtreeClearScope::Inclusive);
+        } else if host.arena().needs_layout_tree_update(child)
+            && (host.arena().layout_tree_update_reuse_reasons(child) == 0
+                || host.data(kept_box).kind.get() == NodeKind::TableWrapper)
+        {
+            // The child's box is built again from its new style, so the box it had goes. A table's box may be built
+            // again too, and table fixup moves its outer properties to the wrapper only when it makes the wrapper.
+            let host_calls = host.host_calls();
+            super::layout_node_arena::prepare_subtree_for_detach(host_calls, host.arena_mut(), kept_box);
+            host.free_subtree(kept_box);
+            update_layout_tree(host, state, child, context, true, FfiInsertionMode::Append);
+        } else {
+            let is_inline_outside = node_is_inline_outside(host, kept_box);
+            let kept_box = host.created(kept_box);
+            let parent_layout_node = state.current_parent();
+            insert_node_into_inline_or_block_ancestor(
+                host,
+                state,
+                parent_layout_node,
+                kept_box,
+                is_inline_outside,
+                FfiInsertionMode::Append,
+                Some(child),
+            );
+            if !keeps_its_box_as_it_is(host, child, context, false) {
+                update_layout_tree(host, state, child, context, false, FfiInsertionMode::Append);
+            }
+        }
+        node = host.next_dom_sibling(child);
+    }
 }
 
 struct PrincipalNodeUpdate<'host, 'callbacks, 'state, 'context> {
@@ -2391,7 +2782,7 @@ fn construct_principal_layout_node(
                 update.state.layout_tree_update_escaped_rebuild_roots = true;
                 let backdrop_parent = host.parent(old_backdrop);
                 assert!(!backdrop_parent.is_invalid());
-                host.arena().detach_child(backdrop_parent, old_backdrop);
+                host.arena_mut().detach_child(backdrop_parent, old_backdrop);
                 host.free_subtree(old_backdrop);
             }
         }
@@ -2399,9 +2790,10 @@ fn construct_principal_layout_node(
         if should_create_layout_node {
             // The box is built again from scratch, so every pseudo-element box it holds goes.
             clear_synthetic_pseudo_element_boxes(host.host_calls(), host.arena, element);
-        } else if host.arena().layout_tree_update_reuse_reasons(element)
-            & layout_tree_update_reuse_reason::PSEUDO_ELEMENT_CHANGE
-            != 0
+        } else if !update.reuse.rebuild_child_list
+            && host.arena().layout_tree_update_reuse_reasons(element)
+                & layout_tree_update_reuse_reason::PSEUDO_ELEMENT_CHANGE
+                != 0
         {
             // The box stays and only its generated content is regenerated, which is the ::before
             // and ::after boxes and nothing else.
@@ -2435,11 +2827,17 @@ fn construct_principal_layout_node(
             return PrincipalBoxConstruction::none();
         };
         // The record the box is built from is held for the whole build.
-        update.state.pin_style_record_for_build(host.arena(), record);
+        update.state.pin_style_record_for_build(host.arena_mut(), record);
         let display = host.published_display(update.style_node);
         let generation = principal_box_generation_decision(
             true,
-            should_create_layout_node && display.is_none(),
+            should_create_layout_node
+                && (display.is_none()
+                    || frameset_refuses_child(
+                        host,
+                        update.state.current_parent(),
+                        host.arena().element_box_kind(update.style_node),
+                    )),
             display.is_contents(),
         );
         if generation == PrincipalBoxGenerationDecision::Suppress {
@@ -2487,7 +2885,18 @@ fn construct_principal_layout_node(
                 FfiElementLayoutKind::SvgClipPath => Some(NodeKind::SVGClipBox),
                 FfiElementLayoutKind::SvgPattern => Some(NodeKind::SVGPatternBox),
                 FfiElementLayoutKind::Normal => {
-                    node_kind_for_element_box_kind(box_kind, facts.display, facts.appearance)
+                    use crate::css::style::bridge::element_construction_fact::USES_BUTTON_LAYOUT;
+                    let uses_button_layout = host
+                        .arena()
+                        .with_style_store(|engine| engine.element_construction_facts(update.identity))
+                        & USES_BUTTON_LAYOUT
+                        != 0;
+                    // NB: The anonymous button content box holds all the children of a box in button layout, which
+                    //     leaves no place for an outside marker beside them, so such a box is not a list item.
+                    match node_kind_for_element_box_kind(box_kind, facts.display, facts.appearance) {
+                        Some(NodeKind::ListItemBox) if uses_button_layout => Some(NodeKind::BlockContainer),
+                        kind => kind,
+                    }
                 }
             };
             if let Some(kind) = kind {
@@ -2520,11 +2929,20 @@ fn construct_principal_layout_node(
             layout_node = created;
             created_box = Some(host.created(created));
         } else if update.kind.is_text() {
+            if layout_parent_is_frameset(host, update.state.current_parent()) {
+                return PrincipalBoxConstruction::none();
+            }
+            let text_is_ascii_whitespace = host.arena().text_is_ascii_whitespace(update.style_node);
+            if text_is_ascii_whitespace
+                && !whitespace_text_needs_box(host, update.state.current_parent(), update.identity)
+            {
+                return PrincipalBoxConstruction::none();
+            }
             let facts = host.arena().text_style_parent_facts(update.style_node);
             let needs_style_wrapper = display_contents_text_needs_style_wrapper(
                 facts.has_style_parent,
                 facts.parent_display_is_contents,
-                host.arena().text_is_ascii_whitespace(update.style_node),
+                text_is_ascii_whitespace,
                 facts.parent_collapses_whitespace,
             );
             let text_layout_node = host.create_text_box(update.identity);
@@ -2536,6 +2954,9 @@ fn construct_principal_layout_node(
                     NodeKind::InlineNode,
                 );
                 let wrapper_slot = wrapper.slot();
+                if let Some(text) = update.style_node {
+                    host.arena_mut().note_display_contents_text_wrapper(wrapper_slot, text);
+                }
                 host.set_children_are_inline(wrapper_slot, true);
                 host.attach_child(wrapper_slot, host.created(text_layout_node), NodeSlotId::INVALID);
                 layout_node = wrapper_slot;
@@ -2561,7 +2982,7 @@ fn construct_principal_layout_node(
 // and inline-box-piece lists held by the containing block of a node that participated in inline
 // layout carry over to it; a subtree relayout that skips the containing block never rebuilds them.
 fn transfer_fragments_to_replacement_box(
-    arena: &LayoutNodeArena,
+    arena: &mut LayoutNodeArena,
     old_layout_node: LayoutNode,
     new_layout_node: LayoutNode,
 ) {
@@ -2602,7 +3023,7 @@ fn update_principal_node_after_entry(
     if !construction.layout_node.is_invalid() {
         let layout_node = construction.layout_node;
         if update.kind.is_element() || update.kind.is_document() {
-            host.arena().owe_image_resources(
+            host.arena_mut().owe_image_resources(
                 layout_node,
                 OwedImageResources::StyleResources {
                     owns_content_replacement_image: construction.owns_content_replacement_image,
@@ -2622,7 +3043,7 @@ fn update_principal_node_after_entry(
         }
         let adjustment = replaced_element_display_adjustment(host, layout_node);
         if adjustment != FfiReplacedElementDisplayAdjustment::None {
-            apply_replaced_display_adjustment(host.host_calls(), host.arena(), layout_node, adjustment);
+            apply_replaced_display_adjustment(host.host_calls(), host.arena_mut(), layout_node, adjustment);
         }
 
         let old_layout_node = update.old_layout_node;
@@ -2643,8 +3064,15 @@ fn update_principal_node_after_entry(
         let placement =
             principal_box_placement_decision(placement_facts, layout_node_is_svg_box, prior_layout_top_layer);
 
+        // A box whose child list is built again is a rebuild root as a replaced box is: every box the rebuild places
+        // is inside it.
+        let rebuilds_child_list = entry_facts.needs_layout_tree_update
+            && update.reuse.rebuild_child_list
+            && !entry_decision.should_create_layout_node;
+        let starts_rebuild_root =
+            placement.start_rebuild_root || (rebuilds_child_list && update.state.current_rebuild_root.is_invalid());
         let mut prior_rebuild_root = NodeSlotId::INVALID;
-        if placement.start_rebuild_root {
+        if starts_rebuild_root {
             prior_rebuild_root = update.state.current_rebuild_root;
             update.state.current_rebuild_root = layout_node;
             update.state.rebuilt_subtree_roots.push(layout_node);
@@ -2715,18 +3143,19 @@ fn update_principal_node_after_entry(
                 );
             }
             FfiPrincipalBoxPlacement::ReplaceExisting => {
-                let arena = host.arena();
+                let host_calls = host.host_calls();
+                let arena = host.arena_mut();
                 let old_data = arena.data(old_layout_node);
                 let new_data = arena.data(layout_node);
                 if node_facts::kind_is_box(old_data.kind.get())
                     && node_facts::kind_is_box(new_data.kind.get())
-                    && let Some(link) = arena.take_committed_fragment_link(old_data)
+                    && let Some(link) = arena.take_committed_fragment_link(old_layout_node)
                 {
                     arena.set_committed_fragment_link(layout_node, link, None);
                 }
                 transfer_fragments_to_replacement_box(arena, old_layout_node, layout_node);
-                super::layout_node_arena::prepare_subtree_for_detach(host.host_calls(), arena, old_layout_node);
-                let old_parent = host.parent(old_layout_node);
+                super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, old_layout_node);
+                let old_parent = arena.data(old_layout_node).parent.get();
                 assert!(!old_parent.is_invalid());
                 let replaced_old_box = arena.replace_child(
                     old_parent,
@@ -2736,7 +3165,7 @@ fn update_principal_node_after_entry(
                 host.free_subtree(replaced_old_box);
             }
             FfiPrincipalBoxPlacement::DocumentRoot => {
-                host.arena().set_layout_root(layout_node);
+                host.arena_mut().set_layout_root(layout_node);
                 if let Some(viewport) = created_box.take() {
                     viewport.placed_as_layout_root();
                 }
@@ -2756,6 +3185,7 @@ fn update_principal_node_after_entry(
                 should_create_layout_node: entry_decision.should_create_layout_node,
                 update_pseudo_elements_in_place: update.reuse.update_pseudo_elements
                     && !entry_decision.should_create_layout_node,
+                rebuild_child_list: rebuilds_child_list,
                 must_create_subtree: update.must_create_subtree,
                 insertion_mode: if update.reuse.insert_children {
                     FfiInsertionMode::InDomOrder
@@ -2768,7 +3198,7 @@ fn update_principal_node_after_entry(
         if placement.clear_layout_top_layer_for_descendants {
             context.layout_top_layer = prior_layout_top_layer;
         }
-        if placement.start_rebuild_root {
+        if starts_rebuild_root {
             update.state.current_rebuild_root = prior_rebuild_root;
         }
         if starts_new_subtree {
@@ -3032,12 +3462,12 @@ pub(crate) fn pseudo_element_decision(facts: PseudoElementFacts) -> FfiPseudoEle
 /// Resolves the CSS counters set of `element`, or of one of its pseudo-elements, now that its box
 /// is in the layout tree, and answers whose set it is.
 fn resolve_counters(
-    host: &TreeBuilderHost<'_>,
+    host: &mut TreeBuilderHost<'_>,
     element: StyleNodeID,
     pseudo_element: FfiPseudoElement,
 ) -> crate::layout::counters::CounterOwner {
     let owner = counter_owner_of_pseudo_element(element, pseudo_element);
-    crate::layout::counters::resolve_counters(host.arena(), owner);
+    crate::layout::counters::resolve_counters(host.arena_mut(), owner);
     owner
 }
 
@@ -3171,14 +3601,15 @@ fn stamp_pseudo_element_box_row(
             .and_then(node_kind_for_display)?,
     };
     let slot = host.arena.allocate_unbound();
-    host.arena()
+    host.arena_mut()
         .stamp_pseudo_element_row(slot, kind, generator, generated_for);
     if decision == FfiPseudoElementDecision::Contents {
-        host.arena()
-            .make_display_contents_pseudo_element_box_inline(host.host_calls(), slot);
+        let host_calls = host.host_calls();
+        host.arena_mut()
+            .make_display_contents_pseudo_element_box_inline(host_calls, slot);
     }
     if is_list_item_marker {
-        host.arena()
+        host.arena_mut()
             .set_node_flag(slot, NodeFlag::ListMarkerIsInside, facts.marker_position_is_inside);
     }
     host.note_style_of_built_row(slot, None);
@@ -3193,8 +3624,11 @@ fn stamp_nested_list_marker_row(
     generator: StyleNodeID,
     pseudo_element: FfiPseudoElement,
     list_item_box: NodeSlotId,
-) -> NodeSlotId {
-    let derived = host.arena().with_style_engine(|engine| {
+) -> Option<NodeSlotId> {
+    let list_item_shows_its_type = host
+        .style(list_item_box)
+        .is_some_and(|style| !style.list_style_type_is_none());
+    let derived = host.arena_mut().with_style_engine(|engine| {
         // The generator's own `::marker` record, which the engine derives for this read alone where the generator
         // holds none. It answers one for every list item; should it not, the marker takes the generator's style.
         let record = engine
@@ -3203,34 +3637,43 @@ fn stamp_nested_list_marker_row(
                 let demand = RecordDemand::PseudoElement(
                     FfiPseudoElementRecordDemand::ReadOnly,
                     FfiDemandedPseudoElement::Marker,
+                    StyleAtomID::NONE,
                 );
                 let record = answer_record_demand(engine, generator, demand).record.style_record;
                 (record != 0).then_some(record)
             })
             .or_else(|| engine.element_published_style_record(generator))
             .expect("a list item the build reaches has published its style");
+        // As for an element's ::marker, the marker shows its own list-style-image, or else the list item's
+        // list-style-type, which shows nothing where it's none. Where neither shows anything, there's no marker.
+        let marker_shows_its_image = engine
+            .style_record_view(record)
+            .is_some_and(|view| ComputedValuesView::of(view.payloads).list_style_image_is_set());
+        if !marker_shows_its_image && !list_item_shows_its_type {
+            return None;
+        }
         // NB: Republishing the generator's own `::marker` record can retire its animation record while the nested
         //     marker still refers to it. The marker takes a record of its own, copied from it.
-        LayoutStyle::from_record(engine, record).intern(engine)
-    });
+        Some(LayoutStyle::from_record(engine, record).intern(engine))
+    })?;
     let slot = host.arena.allocate_unbound();
-    host.arena()
+    host.arena_mut()
         .stamp_anonymous_box(slot, NodeKind::ListItemMarkerBox, derived);
-    host.arena()
+    host.arena_mut()
         .set_node_generated_for(slot, generated_for_of(pseudo_element), Some(generator));
     let marker_position_is_inside = host
         .style(list_item_box)
         .is_some_and(ComputedValuesView::list_style_position_is_inside);
-    host.arena()
+    host.arena_mut()
         .set_node_flag(slot, NodeFlag::ListMarkerIsInside, marker_position_is_inside);
     host.note_style_of_built_row(slot, None);
-    host.arena().owe_image_resources(
+    host.arena_mut().owe_image_resources(
         slot,
         OwedImageResources::StyleResources {
             owns_content_replacement_image: false,
         },
     );
-    slot
+    Some(slot)
 }
 
 /// The row one item of a pseudo-element's generated content is built in, and its layout node. An
@@ -3247,7 +3690,7 @@ fn create_generated_content_item(
     let image = match item {
         ContentItem::Text(text) => {
             let slot = host.stamp_generated_text_box(&text);
-            host.arena()
+            host.arena_mut()
                 .set_node_generated_for(slot, generated_for_of(pseudo_element), Some(generator));
             return slot;
         }
@@ -3264,8 +3707,9 @@ fn create_generated_content_item(
     };
     // https://drafts.csswg.org/css-content-3/#content-property
     // For <image>, this is an inline anonymous replaced element.
-    let derived = host.arena().derive_style_record_with_display(
-        host.arena().node_style_record(style_box),
+    let style_box_record = host.arena().node_style_record(style_box);
+    let derived = host.arena_mut().derive_style_record_with_display(
+        style_box_record,
         FfiDisplay::outside_and_inside(
             crate::css::css_enums::display_outside::INLINE,
             crate::css::css_enums::display_inside::FLOW,
@@ -3273,10 +3717,10 @@ fn create_generated_content_item(
         ),
     );
     let slot = host.arena.allocate_unbound();
-    host.arena().stamp_anonymous_box(slot, NodeKind::ImageBox, derived);
-    host.arena()
+    host.arena_mut().stamp_anonymous_box(slot, NodeKind::ImageBox, derived);
+    host.arena_mut()
         .set_node_generated_for(slot, generated_for_of(pseudo_element), Some(generator));
-    host.arena().owe_image_resources(
+    host.arena_mut().owe_image_resources(
         slot,
         OwedImageResources::GeneratedImage {
             generator,
@@ -3285,6 +3729,31 @@ fn create_generated_content_item(
         },
     );
     slot
+}
+
+fn quote_nesting_level_before(
+    host: &TreeBuilderHost<'_>,
+    state: &mut TreeBuilderState,
+    element: StyleNodeID,
+    pseudo_element: FfiPseudoElement,
+    layout_node: LayoutNode,
+) -> u32 {
+    if !host
+        .style(layout_node)
+        .is_some_and(|style| style.content_opens_or_closes_quotes())
+    {
+        return state.quote_nesting_level;
+    }
+    state.built_quote_owner_count += 1;
+    let Some(cursor) = state.quote_depth_cursor.as_mut() else {
+        return state.quote_nesting_level;
+    };
+    if let Some(depth) = cursor.depth_before(host.arena(), element, generated_for_of(pseudo_element)) {
+        return depth;
+    }
+    state.quote_depth_cursor = None;
+    state.layout_tree_rebuild_requests.push(None);
+    state.quote_nesting_level
 }
 
 fn create_pseudo_element(
@@ -3299,12 +3768,15 @@ fn create_pseudo_element(
         engine.pseudo_published_style_record(element_identity, pseudo_kind_of(generated_for_of(pseudo_element)))
     });
     if let Some(record) = record {
-        state.pin_style_record_for_build(host.arena(), record);
+        state.pin_style_record_for_build(host.arena_mut(), record);
     }
     // The pseudo-element gives up the box it holds from an earlier build before the walk decides
     // whether it gets a new one.
-    host.arena()
+    host.arena_mut()
         .clear_pseudo_element_box(element_identity, generated_for_of(pseudo_element));
+    if host.arena().element_box_kind(Some(element_identity)) == ElementBoxKind::FrameSet {
+        return None;
+    }
     let facts = published_pseudo_element_facts(host, element_identity, pseudo_element);
     let decision = pseudo_element_decision(facts);
     if decision == FfiPseudoElementDecision::None {
@@ -3326,9 +3798,9 @@ fn create_pseudo_element(
         host.attach_child(list_item_box, unplaced_box.take().expect("the marker box"), first_child);
     }
 
-    host.arena()
+    host.arena_mut()
         .stamp_pseudo_element_box(layout_node, element_identity, generated_for_of(pseudo_element));
-    host.arena().owe_image_resources(
+    host.arena_mut().owe_image_resources(
         layout_node,
         OwedImageResources::StyleResources {
             owns_content_replacement_image: decision == FfiPseudoElementDecision::ContentReplacement,
@@ -3337,11 +3809,12 @@ fn create_pseudo_element(
     if decision == FfiPseudoElementDecision::ContentReplacement {
         let adjustment = replaced_element_display_adjustment(host, layout_node);
         if adjustment != FfiReplacedElementDisplayAdjustment::None {
-            apply_replaced_display_adjustment(host.host_calls(), host.arena(), layout_node, adjustment);
+            apply_replaced_display_adjustment(host.host_calls(), host.arena_mut(), layout_node, adjustment);
         }
     }
 
-    let initial_quote_nesting_level = state.quote_nesting_level;
+    let initial_quote_nesting_level =
+        quote_nesting_level_before(host, state, element_identity, pseudo_element, layout_node);
     let layout_node_kind = host.data(layout_node).kind.get();
     let is_outside_marker = layout_node_kind == NodeKind::ListItemMarkerBox && !facts.marker_position_is_inside;
     if let Some(insertion_mode) = insertion_mode
@@ -3362,13 +3835,15 @@ fn create_pseudo_element(
     let owner = resolve_counters(host, element_identity, pseudo_element);
 
     // FIXME: This code actually computes style for element::marker, and shouldn't for element::pseudo::marker.
-    if layout_node_kind == NodeKind::ListItemBox {
-        let marker_slot = stamp_nested_list_marker_row(host, element_identity, pseudo_element, layout_node);
+    let nested_marker_slot = (layout_node_kind == NodeKind::ListItemBox)
+        .then(|| stamp_nested_list_marker_row(host, element_identity, pseudo_element, layout_node))
+        .flatten();
+    if let Some(marker_slot) = nested_marker_slot {
         let marker = host.created(marker_slot);
         let first_child = host.first_child(layout_node);
         host.attach_child(layout_node, marker, first_child);
         let marker_content = crate::layout::generated_content::resolve_nested_marker_content(
-            host.arena(),
+            host.arena_mut(),
             owner,
             marker_slot,
             layout_node,
@@ -3390,7 +3865,7 @@ fn create_pseudo_element(
         (layout_node, facts.originating_list_box)
     });
     let resolved_content = crate::layout::generated_content::resolve_content(
-        host.arena(),
+        host.arena_mut(),
         owner,
         marker_and_list_box,
         initial_quote_nesting_level,
@@ -3477,6 +3952,7 @@ pub struct FirstLetterTarget {
     pub letter_end: usize,
     pub source_length: usize,
     pub found: bool,
+    blocked_by_preserved_line_break: bool,
 }
 
 impl FirstLetterTarget {
@@ -3486,6 +3962,7 @@ impl FirstLetterTarget {
             letter_end: 0,
             source_length: 0,
             found: false,
+            blocked_by_preserved_line_break: false,
         }
     }
 }
@@ -3547,6 +4024,30 @@ pub(crate) fn node_kind_is_node_with_style(kind: NodeKind) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn layout_node_kind_is_replaced_box(kind: NodeKind) -> bool {
     node_facts::kind_is_replaced_box(kind)
+}
+
+/// Whether a box of `kind`, built for an element whose style was `built_for`, can show the style `style` as it is. A box
+/// whose kind its display decided can't show a display that asks for another kind of box: the layout tree update that
+/// the display change marks replaces it, and until then it keeps the style it was built for.
+///
+/// # Safety
+/// Each of `built_for` and `style` is null or the groups of a style record the caller keeps alive for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn layout_box_can_show_style(
+    kind: NodeKind,
+    built_for: *const std::ffi::c_void,
+    style: *const std::ffi::c_void,
+) -> bool {
+    use super::node_data::LayoutStyleRef;
+    // SAFETY: Guaranteed by the caller.
+    let (Some(built_for), Some(style)) = (unsafe { LayoutStyleRef::from_raw(built_for) }, unsafe {
+        LayoutStyleRef::from_raw(style)
+    }) else {
+        return true;
+    };
+    // SAFETY: Guaranteed by the caller.
+    let (built_for, style) = unsafe { (built_for.view().display(), style.view().display()) };
+    node_kind_for_display(built_for) != Some(kind) || node_kind_for_display(style) == Some(kind)
 }
 
 #[unsafe(no_mangle)]
@@ -3615,9 +4116,7 @@ impl<'a> TreeBuilderHost<'a> {
 
     fn style(&self, node: LayoutNode) -> Option<ComputedValuesView<'_>> {
         assert!(!node.is_invalid());
-        self.arena
-            .style_payloads(node)
-            .map(|payloads| ComputedValuesView::new(&payloads.groups))
+        self.arena.style_view(node)
     }
 
     fn display(&self, node: LayoutNode) -> FfiDisplay {
@@ -3630,12 +4129,16 @@ impl<'a> TreeBuilderHost<'a> {
         })
     }
 
-    fn set_children_are_inline(&self, node: LayoutNode, children_are_inline: bool) {
-        self.arena()
+    fn set_children_are_inline(&mut self, node: LayoutNode, children_are_inline: bool) {
+        self.arena_mut()
             .set_node_flag(node, NodeFlag::ChildrenAreInline, children_are_inline);
     }
 
     fn arena(&self) -> &LayoutNodeArena {
+        self.arena
+    }
+
+    fn arena_mut(&mut self) -> &mut LayoutNodeArena {
         self.arena
     }
 
@@ -3647,7 +4150,12 @@ impl<'a> TreeBuilderHost<'a> {
     /// record the element published. A fieldset and a media element adjust their box as it is built.
     fn create_element_box(&mut self, element: StyleNodeID, kind: NodeKind, record: u64) -> NodeSlotId {
         let slot = self.stamp_dom_box(kind, Some(element));
-        self.arena().stamp_published_style(slot, record);
+        self.arena_mut().stamp_published_style(slot, record);
+        if kind == NodeKind::ImageBox {
+            self.arena_mut()
+                .paint_state_mut()
+                .bump_custom_highlight_row_generation();
+        }
         match kind {
             // https://html.spec.whatwg.org/multipage/rendering.html#the-fieldset-and-legend-elements
             // If the computed outer display type is inline, the fieldset is expected to behave as inline-block.
@@ -3655,7 +4163,8 @@ impl<'a> TreeBuilderHost<'a> {
             NodeKind::FieldSetBox => {
                 let display = self.style(slot).map(|style| style.display());
                 if let Some(display) = display.filter(FfiDisplay::is_flow_inside) {
-                    self.arena().update_layout_style(self.host_calls(), slot, |style| {
+                    let host_calls = self.host_calls();
+                    self.arena_mut().update_layout_style(host_calls, slot, |style, _| {
                         style.set_display(FfiDisplay::outside_and_inside(
                             display.outside,
                             crate::css::css_enums::display_inside::FLOW_ROOT,
@@ -3667,7 +4176,7 @@ impl<'a> TreeBuilderHost<'a> {
             // A media element renders the children of its shadow root, such as its controls.
             NodeKind::AudioBox | NodeKind::VideoBox => {
                 let has_shadow_root = self.arena().shadow_root_of(element).is_some();
-                self.arena()
+                self.arena_mut()
                     .set_node_flag(slot, NodeFlag::ReplacedBoxCanHaveChildren, has_shadow_root);
             }
             _ => {}
@@ -3689,8 +4198,8 @@ impl<'a> TreeBuilderHost<'a> {
     /// row.
     fn stamp_dom_box(&mut self, kind: NodeKind, style_node: Option<StyleNodeID>) -> NodeSlotId {
         let slot = self.arena.allocate_unbound();
-        self.arena().stamp_dom_row(slot, kind, style_node);
-        self.arena().take_over_rows_of_bound_node(slot);
+        self.arena_mut().stamp_dom_row(slot, kind, style_node);
+        self.arena_mut().take_over_rows_of_bound_node(slot);
         slot
     }
 
@@ -3698,6 +4207,9 @@ impl<'a> TreeBuilderHost<'a> {
     fn create_text_box(&mut self, style_node: StyleNodeID) -> NodeSlotId {
         let slot = self.stamp_dom_box(NodeKind::TextNode, Some(style_node));
         self.stamp_text_row_facts(slot, style_node);
+        self.arena_mut()
+            .paint_state_mut()
+            .bump_custom_highlight_row_generation();
         slot
     }
 
@@ -3705,19 +4217,19 @@ impl<'a> TreeBuilderHost<'a> {
     /// snapping may happen in, with the root element's box standing in for the viewport, and what
     /// an element's highlight pseudo-element styles paint highlighted text with. None of it needs
     /// the row's layout node.
-    fn note_style_of_built_row(&self, slot: NodeSlotId, element: Option<StyleNodeID>) {
+    fn note_style_of_built_row(&mut self, slot: NodeSlotId, element: Option<StyleNodeID>) {
         if let Some(element) = element
             && self.holds_highlight_style(element)
         {
-            crate::painting::selection::note_built_row_highlight_pseudo_styles(self.arena(), slot, element);
+            crate::painting::selection::note_built_row_highlight_pseudo_styles(self.arena_mut(), slot, element);
         }
         if self.arena().node_flags(slot) & NodeFlag::IsDocumentElement as u32 != 0 {
             let viewport = self.arena().bound_viewport_row();
             if !viewport.is_invalid() {
-                self.arena().note_built_scroll_container(viewport);
+                self.arena_mut().note_built_scroll_container(viewport);
             }
         } else if node_facts::kind_and_style_make_scroll_container(self.data(slot).kind.get(), self.style(slot)) {
-            self.arena().note_built_scroll_container(slot);
+            self.arena_mut().note_built_scroll_container(slot);
         }
     }
 
@@ -3726,28 +4238,18 @@ impl<'a> TreeBuilderHost<'a> {
     /// metrics, giving the caret an anchor to paint at and the control its baseline. The document
     /// restamps it when editability changes. Under an element with a highlight pseudo-element style
     /// and no box of its own, the row takes that style's paint facts itself.
-    fn stamp_text_row_facts(&self, slot: NodeSlotId, text: StyleNodeID) {
-        use crate::css::style::bridge::element_construction_fact::{IS_EDITING_HOST, IS_HTML_INPUT_ELEMENT};
+    fn stamp_text_row_facts(&mut self, slot: NodeSlotId, text: StyleNodeID) {
         let is_in_user_agent_shadow_tree =
             self.arena().node_flags(slot) & NodeFlag::IsInUserAgentShadowTree as u32 != 0;
         let (produces_line_box_fragment_when_empty, parent_element) = self.arena().with_style_store(|engine| {
-            let tree = engine.tree();
-            let parent = tree.text_parent(text);
-            let parent_element = parent.filter(|parent| parent.element_index().is_some());
-            let parent_is_editing_host =
-                parent_element.is_some_and(|parent| engine.element_construction_facts(parent) & IS_EDITING_HOST != 0);
-            // NB: Tree relations are keyed by element identity, so the walk to the host starts at the
-            //     text's parent.
-            let is_in_text_control = is_in_user_agent_shadow_tree
-                && parent
-                    .and_then(|parent| tree.shadow_host_of(parent))
-                    .is_some_and(|host| {
-                        engine.element_construction_facts(host) & IS_HTML_INPUT_ELEMENT != 0
-                            || engine.element_box_kind(host) == ElementBoxKind::TextArea
-                    });
-            (parent_is_editing_host || is_in_text_control, parent_element)
+            (
+                text_produces_line_box_fragment_when_empty(engine, text, is_in_user_agent_shadow_tree),
+                engine
+                    .text_parent(text)
+                    .filter(|parent| parent.element_index().is_some()),
+            )
         });
-        self.arena().set_node_flag(
+        self.arena_mut().set_node_flag(
             slot,
             NodeFlag::ProducesLineBoxFragmentWhenEmpty,
             produces_line_box_fragment_when_empty,
@@ -3756,7 +4258,7 @@ impl<'a> TreeBuilderHost<'a> {
             && self.holds_highlight_style(parent)
             && self.arena().bound_row(parent).is_invalid()
         {
-            crate::painting::selection::note_built_row_highlight_pseudo_styles(self.arena(), slot, parent);
+            crate::painting::selection::note_built_row_highlight_pseudo_styles(self.arena_mut(), slot, parent);
         }
     }
 
@@ -3772,6 +4274,7 @@ impl<'a> TreeBuilderHost<'a> {
                         .pseudo_published_style_record(element, highlight.pseudo_kind())
                         .is_some()
                 })
+                || !engine.pseudo_published_custom_highlight_records(element).is_empty()
         })
     }
 
@@ -3785,14 +4288,15 @@ impl<'a> TreeBuilderHost<'a> {
             .arena()
             .document_style_node()
             .expect("a build names the document it lays out");
-        self.arena().stamp_dom_paint_facts(slot, document);
+        self.arena_mut().stamp_dom_paint_facts(slot, document);
         let unique_node_id = self
             .arena()
             .with_style_store(|engine| engine.element_unique_node_id(document));
-        self.arena().unique_node_ids().publish(slot, unique_node_id);
-        self.arena()
-            .apply_reinherited_style_record(self.host_calls(), slot, document_style);
-        self.arena().note_built_scroll_container(slot);
+        self.arena_mut().unique_node_ids_mut().publish(slot, unique_node_id);
+        let host_calls = self.host_calls();
+        self.arena_mut()
+            .apply_reinherited_style_record(host_calls, slot, document_style);
+        self.arena_mut().note_built_scroll_container(slot);
         slot
     }
 
@@ -3819,14 +4323,14 @@ impl<'a> TreeBuilderHost<'a> {
         node_kind: NodeKind,
     ) -> UnplacedLayoutNode {
         let derived = self
-            .arena()
+            .arena_mut()
             .derive_anonymous_style_record(parent_style_record, style_kind, overrides);
         let slot = self.arena.allocate_unbound();
-        self.arena().stamp_anonymous_box(slot, node_kind, derived);
-        self.arena().refresh_insets_use_anchor_functions_flag(slot);
+        self.arena_mut().stamp_anonymous_box(slot, node_kind, derived);
+        self.arena_mut().refresh_insets_use_anchor_functions_flag(slot);
         // An anonymous inline box takes its style from its parent, so it may name images too.
         if node_kind == NodeKind::InlineNode {
-            self.arena().owe_image_resources(
+            self.arena_mut().owe_image_resources(
                 slot,
                 OwedImageResources::StyleResources {
                     owns_content_replacement_image: false,
@@ -3845,12 +4349,12 @@ impl<'a> TreeBuilderHost<'a> {
         )
     }
 
-    fn attach_child(&self, parent: LayoutNode, child: UnplacedLayoutNode, before: LayoutNode) {
-        self.arena().attach_child(parent, child, before);
+    fn attach_child(&mut self, parent: LayoutNode, child: UnplacedLayoutNode, before: LayoutNode) {
+        self.arena_mut().attach_child(parent, child, before);
     }
 
-    fn move_child(&self, child: LayoutNode, new_parent: LayoutNode, before: LayoutNode) {
-        self.arena().move_child(child, new_parent, before);
+    fn move_child(&mut self, child: LayoutNode, new_parent: LayoutNode, before: LayoutNode) {
+        self.arena_mut().move_child(child, new_parent, before);
     }
 
     fn free_unplaced(&mut self, node: UnplacedLayoutNode) {
@@ -3931,7 +4435,7 @@ impl<'a> TreeBuilderHost<'a> {
         for &node in nodes {
             let parent = self.parent(node);
             assert!(!parent.is_invalid());
-            self.arena().detach_child(parent, node);
+            self.arena_mut().detach_child(parent, node);
         }
         for &node in nodes {
             self.free_subtree(node);
@@ -3968,7 +4472,7 @@ impl<'a> TreeBuilderHost<'a> {
         self.attach_child(parent, wrapper, nearest_sibling);
         // The wrapper takes the place of the run in its parent. A table-row, table-cell or table box is block-level,
         // so a parent whose inline content it replaced entirely (a table-row-group or table around text, a table-row
-        // around text or inline boxes) no longer has inline children. A stale flag would make derive_baselines() look
+        // around text or inline boxes) no longer has inline children. A stale flag would make baseline derivation look
         // for line boxes the parent does not have, leaving it and every box that derives its baseline from it (a cell
         // around a nested table, an inline-table in a line) without a baseline. A parent that keeps inline-level
         // children next to the wrapper (text around an anonymous table generated for out-of-flow row groups, which
@@ -4073,34 +4577,49 @@ fn is_out_of_flow_table_internal_child_of_table_root(
         && is_table_non_root_box_with_display(host.display_before_box_type_transformation(child))
 }
 
-fn create_anonymous_wrapper(host: &mut TreeBuilderHost<'_>, parent: LayoutNode) -> LayoutNode {
+fn create_anonymous_wrapper(host: &mut TreeBuilderHost<'_>, parent: LayoutNode, before: LayoutNode) -> LayoutNode {
     let wrapper = host.create_anonymous_wrapper_box(parent);
     let wrapper_slot = wrapper.slot();
-    host.attach_child(parent, wrapper, NodeSlotId::INVALID);
+    host.attach_child(parent, wrapper, before);
     wrapper_slot
 }
 
-fn last_child_creating_anonymous_wrapper_if_needed(host: &mut TreeBuilderHost<'_>, parent: LayoutNode) -> LayoutNode {
-    let last_child = host.last_child(parent);
-    if last_child.is_invalid() {
-        return create_anonymous_wrapper(host, parent);
+/// The anonymous wrapper at the end of the parent's children that an inline-level node joins, or at their start if
+/// the node is being prepended (as an inside ::marker is) — creating one there if the child at that end isn't one.
+fn edge_child_creating_anonymous_wrapper_if_needed(
+    host: &mut TreeBuilderHost<'_>,
+    parent: LayoutNode,
+    mode: FfiInsertionMode,
+) -> LayoutNode {
+    let (edge_child, insert_wrapper_before) = if mode == FfiInsertionMode::Prepend {
+        let first_child = host.first_child(parent);
+        (first_child, first_child)
+    } else {
+        (host.last_child(parent), NodeSlotId::INVALID)
+    };
+    if edge_child.is_invalid() {
+        return create_anonymous_wrapper(host, parent, insert_wrapper_before);
     }
-    let data = host.data(last_child);
+    let data = host.data(edge_child);
     if !node_facts::has_flag(data, NodeFlag::Anonymous)
         || !node_facts::has_flag(data, NodeFlag::ChildrenAreInline)
         || node_is_generated_for_pseudo_element(data)
     {
-        return create_anonymous_wrapper(host, parent);
+        return create_anonymous_wrapper(host, parent, insert_wrapper_before);
     }
-    last_child
+    edge_child
 }
 
 // The insertion_parent_for_*() functions maintain the invariant that the in-flow children of
 // block-level boxes must be either all block-level or all inline-level.
-fn insertion_parent_for_inline_node(host: &mut TreeBuilderHost<'_>, parent: LayoutNode) -> LayoutNode {
+fn insertion_parent_for_inline_node(
+    host: &mut TreeBuilderHost<'_>,
+    parent: LayoutNode,
+    mode: FfiInsertionMode,
+) -> LayoutNode {
     let data = host.data(parent);
     if matches!(data.kind.get(), NodeKind::FieldSetBox | NodeKind::SVGForeignObjectBox) {
-        return last_child_creating_anonymous_wrapper_if_needed(host, parent);
+        return edge_child_creating_anonymous_wrapper_if_needed(host, parent, mode);
     }
 
     // SVG layout ignores the inline/block distinction, and an anonymous wrapper would only hide
@@ -4115,7 +4634,7 @@ fn insertion_parent_for_inline_node(host: &mut TreeBuilderHost<'_>, parent: Layo
     }
 
     if parent_display.is_some_and(|display| display.is_flex_inside() || display.is_grid_inside()) {
-        return last_child_creating_anonymous_wrapper_if_needed(host, parent);
+        return edge_child_creating_anonymous_wrapper_if_needed(host, parent, mode);
     }
 
     if !has_in_flow_block_children(host, parent) || node_facts::has_flag(data, NodeFlag::ChildrenAreInline) {
@@ -4123,7 +4642,7 @@ fn insertion_parent_for_inline_node(host: &mut TreeBuilderHost<'_>, parent: Layo
     }
 
     // Parent has block-level children, insert into an anonymous wrapper block (and create it first if needed)
-    last_child_creating_anonymous_wrapper_if_needed(host, parent)
+    edge_child_creating_anonymous_wrapper_if_needed(host, parent, mode)
 }
 
 fn nearest_rebuildable_container(host: &TreeBuilderHost<'_>, node: LayoutNode) -> LayoutNode {
@@ -4298,8 +4817,55 @@ fn wrap_children_in_anonymous_wrapper(
     }
 }
 
+/// A run of new siblings that a walk places in DOM order. Every one of them goes before the same box: the first of the
+/// run looked past the siblings after it for a box of `parent`, and a walk reaches those siblings in DOM order, so none
+/// of the ones it looked past has gained such a box since. Without this, placing N new siblings looks past O(N) siblings
+/// N times, which stalls a large document that arrives in a few chunks.
+#[derive(Clone, Copy)]
+struct DomOrderRun {
+    parent: LayoutNode,
+    last_placed: StyleNodeID,
+    /// The sibling whose box the run goes before, where it goes before a sibling's box.
+    next_sibling_with_box: Option<StyleNodeID>,
+    before: LayoutNode,
+}
+
+impl DomOrderRun {
+    /// The siblings between two children of a run that have no box of their own, such as the white space between two
+    /// elements. A longer gap ends the run, which costs one more look past the siblings after it.
+    const MAX_SKIPPED_SIBLINGS: usize = 8;
+
+    fn continues_with(&self, host: &TreeBuilderHost<'_>, parent: LayoutNode, identity: StyleNodeID) -> bool {
+        // NB: The walk may have replaced the box, whose slot then holds nothing or another box.
+        if self.parent != parent
+            || (!self.before.is_invalid()
+                && (!host.arena().slot_is_live(self.before) || host.parent(self.before) != parent))
+        {
+            return false;
+        }
+        if identity == self.last_placed {
+            return true;
+        }
+        let mut sibling = self.last_placed;
+        for _ in 0..=Self::MAX_SKIPPED_SIBLINGS {
+            let Some(next) = host.next_dom_sibling(sibling) else {
+                return false;
+            };
+            if Some(next) == self.next_sibling_with_box {
+                return false;
+            }
+            if next == identity {
+                return true;
+            }
+            sibling = next;
+        }
+        false
+    }
+}
+
 fn insert_child_in_dom_order(
-    host: &TreeBuilderHost<'_>,
+    host: &mut TreeBuilderHost<'_>,
+    state: &mut TreeBuilderState,
     parent: LayoutNode,
     child: UnplacedLayoutNode,
     identity: StyleNodeID,
@@ -4328,12 +4894,36 @@ fn insert_child_in_dom_order(
         }
     }
 
+    if let Some(run) = state.dom_order_run.as_mut()
+        && run.continues_with(host, parent, identity)
+    {
+        run.last_placed = identity;
+        host.attach_child(parent, child, run.before);
+        return;
+    }
+
+    let (before, next_sibling_with_box) = box_to_place_dom_child_before(host, parent, identity);
+    state.dom_order_run = Some(DomOrderRun {
+        parent,
+        last_placed: identity,
+        next_sibling_with_box,
+        before,
+    });
+    host.attach_child(parent, child, before);
+}
+
+/// The child of `parent` that a new box of `identity` goes before, or an invalid node for the end of the child list,
+/// and the sibling of `identity` that child is the box of, if it is one.
+fn box_to_place_dom_child_before(
+    host: &TreeBuilderHost<'_>,
+    parent: LayoutNode,
+    identity: StyleNodeID,
+) -> (LayoutNode, Option<StyleNodeID>) {
     let mut sibling = host.next_dom_sibling(identity);
     while let Some(current) = sibling {
         let sibling_layout_node = host.arena().bound_row(current);
         if !sibling_layout_node.is_invalid() && host.parent(sibling_layout_node) == parent {
-            host.attach_child(parent, child, sibling_layout_node);
-            return;
+            return (sibling_layout_node, Some(current));
         }
         sibling = host.next_dom_sibling(current);
     }
@@ -4345,20 +4935,41 @@ fn insert_child_in_dom_order(
             after_layout_child = host.parent(after_layout_child);
         }
         if host.parent(after_layout_child) == parent {
-            host.attach_child(parent, child, after_layout_child);
-            return;
+            return (after_layout_child, None);
         }
     }
 
     let mut layout_child = host.first_child(parent);
     while !layout_child.is_invalid() {
         if host.data(layout_child).generated_for.get() == GENERATED_FOR_AFTER {
-            host.attach_child(parent, child, layout_child);
-            return;
+            return (layout_child, None);
         }
         layout_child = host.next_sibling(layout_child);
     }
-    host.attach_child(parent, child, NodeSlotId::INVALID);
+    (NodeSlotId::INVALID, None)
+}
+
+/// Whether `node` is an absolutely positioned box that would be inline-level in flow, laid out among the inline content
+/// of `parent`: its static position is where an inline box would sit in a line, after the floats and with the line's
+/// alignment, which only an inline formatting context gives it.
+/// https://www.w3.org/TR/CSS2/visudet.html#abs-non-replaced-width
+/// A flex, grid or MathML container positions its out-of-flow children itself, table fixup sees them as inline content
+/// already, SVG lays out its children without lines, and the viewport holds the top layer's members as boxes of their
+/// own.
+fn is_inline_level_absolutely_positioned_box_in_flow_layout(
+    host: &TreeBuilderHost<'_>,
+    parent: LayoutNode,
+    node: LayoutNode,
+) -> bool {
+    let parent_kind = host.data(parent).kind.get();
+    node_kind_is_node_with_style(host.data(node).kind.get())
+        && host.style(node).is_some_and(|style| {
+            style.is_absolutely_positioned() && style.display_before_box_type_transformation().is_inline_outside()
+        })
+        && !lays_out_each_child_as_its_own_box(host, parent)
+        && !is_tabular_container(host, parent)
+        && !node_facts::kind_is_svg_box(parent_kind)
+        && !matches!(parent_kind, NodeKind::SVGSVGBox | NodeKind::Viewport)
 }
 
 fn insert_node_into_inline_or_block_ancestor(
@@ -4372,18 +4983,18 @@ fn insert_node_into_inline_or_block_ancestor(
 ) {
     assert!(!nearest_insertion_ancestor.is_invalid());
     let node_slot = node.slot();
+    let is_inline_outside = is_inline_outside
+        || is_inline_level_absolutely_positioned_box_in_flow_layout(host, nearest_insertion_ancestor, node_slot);
 
     let insertion_point = if is_inline_outside {
-        insertion_parent_for_inline_node(host, nearest_insertion_ancestor)
+        insertion_parent_for_inline_node(host, nearest_insertion_ancestor, mode)
     } else {
         insertion_parent_for_block_node(host, state, nearest_insertion_ancestor, node_slot, mode, identity)
     };
-    host.arena().note_inline_box_lifted_out_of(
-        node_slot,
-        (insertion_point != nearest_insertion_ancestor
-            && host.data(nearest_insertion_ancestor).kind.get() == NodeKind::InlineNode)
-            .then_some(nearest_insertion_ancestor),
-    );
+    let lifted_out_of = (insertion_point != nearest_insertion_ancestor
+        && host.data(nearest_insertion_ancestor).kind.get() == NodeKind::InlineNode)
+        .then_some(nearest_insertion_ancestor);
+    host.arena_mut().note_inline_box_lifted_out_of(node_slot, lifted_out_of);
 
     // Insertion parents can be above the subtree being rebuilt in place: inline ancestors are
     // skipped, and out-of-flow boxes can join a trailing anonymous sibling. InDomOrder is selected
@@ -4400,6 +5011,7 @@ fn insert_node_into_inline_or_block_ancestor(
         }
         FfiInsertionMode::InDomOrder => insert_child_in_dom_order(
             host,
+            state,
             insertion_point,
             node,
             identity.expect("an insertion in DOM order names its node"),
@@ -4439,7 +5051,10 @@ pub(crate) fn find_first_letter_in_text(
         // When white-space preserves segment breaks, a newline before any letter puts the letter on a later line, so
         // the first formatted line is empty and ::first-letter must not match.
         if preserves_segment_breaks && (starting_code_point == b'\n' as u32 || starting_code_point == b'\r' as u32) {
-            return FirstLetterTarget::not_found();
+            return FirstLetterTarget {
+                blocked_by_preserved_line_break: true,
+                ..FirstLetterTarget::not_found()
+            };
         }
 
         let starting_facts = code_point_facts(starting_code_point);
@@ -4474,6 +5089,7 @@ pub(crate) fn find_first_letter_in_text(
                 letter_end: cursor,
                 source_length: code_units,
                 found: true,
+                blocked_by_preserved_line_break: false,
             };
         }
         let letter_facts = code_point_facts(code_point_at(text, cursor));
@@ -4510,6 +5126,7 @@ pub(crate) fn find_first_letter_in_text(
             letter_end,
             source_length: code_units,
             found: true,
+            blocked_by_preserved_line_break: false,
         };
     }
     FirstLetterTarget::not_found()
@@ -4524,8 +5141,7 @@ fn find_first_letter_in_layout_text(host: &TreeBuilderHost<'_>, node: LayoutNode
     let preserves_segment_breaks = matches!(
         host.style(host.parent(node))
             .expect("text parent has style")
-            .inherited_text()
-            .white_space_collapse,
+            .white_space_collapse(),
         white_space_collapse::PRESERVE | white_space_collapse::PRESERVE_BREAKS | white_space_collapse::BREAK_SPACES
     );
     let mut target = find_first_letter_in_text(
@@ -4552,8 +5168,9 @@ fn create_first_letter_boxes(host: &mut TreeBuilderHost<'_>, element: StyleNodeI
         let text = host.arena().node_style_node(text_node);
         let remainder_slice = host.stamp_dom_box(NodeKind::TextNode, text);
         let first_letter_slice = host.arena.allocate_unbound();
-        host.arena().stamp_dom_row(first_letter_slice, NodeKind::TextNode, text);
-        host.arena()
+        host.arena_mut()
+            .stamp_dom_row(first_letter_slice, NodeKind::TextNode, text);
+        host.arena_mut()
             .note_rows_share_dom_node(remainder_slice, first_letter_slice);
         (first_letter_slice, remainder_slice)
     } else {
@@ -4565,7 +5182,8 @@ fn create_first_letter_boxes(host: &mut TreeBuilderHost<'_>, element: StyleNodeI
             host.stamp_generated_text_box(&source[letter_end..]),
         )
     };
-    if let Some(text) = host.arena().node_style_node(first_letter_slice) {
+    let text = host.arena().node_style_node(first_letter_slice);
+    if let Some(text) = text {
         for slice in [first_letter_slice, remainder_slice] {
             host.stamp_text_row_facts(slice, text);
         }
@@ -4575,15 +5193,22 @@ fn create_first_letter_boxes(host: &mut TreeBuilderHost<'_>, element: StyleNodeI
     let first_letter_slice = host.created(first_letter_slice);
     let remainder_slice = host.created(remainder_slice);
 
+    let derived = text.and_then(|text| host.arena_mut().derive_first_letter_style_record(element, text));
     let wrapper_kind = host
         .arena()
         .with_style_store(|engine| {
-            engine
-                .pseudo_published_style_view(element, pseudo_kind_of(GENERATED_FOR_FIRST_LETTER))
-                .map(|view| view.display())
+            match derived {
+                Some(derived) => engine.published_record_view(derived.record),
+                None => engine.pseudo_published_style_view(element, pseudo_kind_of(GENERATED_FOR_FIRST_LETTER)),
+            }
+            .map(|view| view.display())
         })
         .and_then(node_kind_for_display);
     let Some(wrapper_kind) = wrapper_kind else {
+        if let Some(derived) = derived {
+            host.arena_mut()
+                .with_style_engine(|engine| engine.unpin_layout_style_record(derived.record));
+        }
         // A `::first-letter` whose display generates no box leaves the text it matched alone.
         host.free_unplaced(first_letter_slice);
         host.free_unplaced(remainder_slice);
@@ -4600,18 +5225,26 @@ fn create_first_letter_boxes(host: &mut TreeBuilderHost<'_>, element: StyleNodeI
     }
 
     let wrapper_slot = host.arena.allocate_unbound();
-    host.arena()
+    host.arena_mut()
         .stamp_pseudo_element_row(wrapper_slot, wrapper_kind, element, GENERATED_FOR_FIRST_LETTER);
+    if let Some(derived) = derived {
+        host.arena_mut()
+            .replace_arena_pinned_style_record(wrapper_slot, derived);
+    }
+    if let Some(text) = text {
+        host.arena_mut()
+            .note_first_letter_parent_style(wrapper_slot, element, text);
+    }
     host.note_style_of_built_row(wrapper_slot, None);
-    host.arena().owe_image_resources(
+    host.arena_mut().owe_image_resources(
         wrapper_slot,
         OwedImageResources::StyleResources {
             owns_content_replacement_image: false,
         },
     );
-    host.arena()
+    host.arena_mut()
         .clear_pseudo_element_box(element, GENERATED_FOR_FIRST_LETTER);
-    host.arena()
+    host.arena_mut()
         .stamp_pseudo_element_box(wrapper_slot, element, GENERATED_FOR_FIRST_LETTER);
     let wrapper = host.created(wrapper_slot);
     let parent = host.parent(text_node);
@@ -4620,7 +5253,7 @@ fn create_first_letter_boxes(host: &mut TreeBuilderHost<'_>, element: StyleNodeI
     host.attach_child(wrapper_slot, first_letter_slice, NodeSlotId::INVALID);
     host.attach_child(parent, wrapper, text_node);
     host.attach_child(parent, remainder_slice, text_node);
-    host.arena().detach_child(parent, text_node);
+    host.arena_mut().detach_child(parent, text_node);
     host.free_subtree(text_node);
 }
 
@@ -4633,7 +5266,7 @@ fn create_writing_suggestion_boxes(host: &mut TreeBuilderHost<'_>, element: Styl
         return;
     };
     let is_child_text = host.arena().with_style_store(|engine| {
-        if engine.tree().text_parent(suggestion.text) != Some(element) {
+        if engine.text_parent(suggestion.text) != Some(element) {
             return false;
         }
         // Text that a `::first-letter` may already split is left alone, so the two splits never meet.
@@ -4642,10 +5275,7 @@ fn create_writing_suggestion_boxes(host: &mut TreeBuilderHost<'_>, element: Styl
             if engine.has_published_first_letter_style(current) {
                 return false;
             }
-            ancestor = engine
-                .tree()
-                .parent(current)
-                .map(|parent| engine.tree().host_of(parent).unwrap_or(parent));
+            ancestor = engine.parent_element_or_host(current);
         }
         true
     });
@@ -4674,9 +5304,9 @@ fn create_writing_suggestion_boxes(host: &mut TreeBuilderHost<'_>, element: Styl
     // becoming the row the node is bound to.
     let trailing_slice = host.stamp_dom_box(NodeKind::TextNode, Some(suggestion.text));
     let leading_slice = host.arena.allocate_unbound();
-    host.arena()
+    host.arena_mut()
         .stamp_dom_row(leading_slice, NodeKind::TextNode, Some(suggestion.text));
-    host.arena().note_rows_share_dom_node(trailing_slice, leading_slice);
+    host.arena_mut().note_rows_share_dom_node(trailing_slice, leading_slice);
     for slice in [leading_slice, trailing_slice] {
         host.stamp_text_row_facts(slice, suggestion.text);
     }
@@ -4700,7 +5330,7 @@ fn create_writing_suggestion_boxes(host: &mut TreeBuilderHost<'_>, element: Styl
     host.attach_child(parent, leading_slice, text_node);
     host.attach_child(parent, wrapper, text_node);
     host.attach_child(parent, trailing_slice, text_node);
-    host.arena().detach_child(parent, text_node);
+    host.arena_mut().detach_child(parent, text_node);
     host.free_subtree(text_node);
 }
 
@@ -4708,12 +5338,18 @@ fn is_marker_content(data: &NodeData) -> bool {
     data.kind.get() == NodeKind::ListItemMarkerBox || data.generated_for.get() == GENERATED_FOR_MARKER
 }
 
+enum FirstLetterSearch {
+    NotFound,
+    Blocked,
+    Found(FirstLetterTarget),
+}
+
 // https://drafts.csswg.org/css-pseudo-4/#first-letter-application
-fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode) -> FirstLetterTarget {
+fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode) -> FirstLetterSearch {
     // NB: This walks a block container's inline descendants looking for the first-letter text. If the block has block
     //     children instead of inline, recurses into each in-flow block child in turn.
     if node_facts::has_flag(host.data(block), NodeFlag::ChildrenAreInline) {
-        let mut result = FirstLetterTarget::not_found();
+        let mut result = FirstLetterSearch::NotFound;
         let mut is_root = true;
         host.for_each_in_inclusive_subtree(block, |host, node| {
             if is_root {
@@ -4725,16 +5361,24 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
                 return TraversalDecision::SkipChildrenAndContinue;
             }
             if node_facts::kind_is_text(data.kind.get()) {
-                result = find_first_letter_in_layout_text(host, node);
-                return if result.found {
-                    TraversalDecision::Break
-                } else {
-                    TraversalDecision::Continue
-                };
+                let target = find_first_letter_in_layout_text(host, node);
+                if target.blocked_by_preserved_line_break {
+                    result = FirstLetterSearch::Blocked;
+                    return TraversalDecision::Break;
+                }
+                if target.found {
+                    result = FirstLetterSearch::Found(target);
+                    return TraversalDecision::Break;
+                }
+                return TraversalDecision::Continue;
             }
             if node_is_fragmented_inline(host, node) {
                 return TraversalDecision::Continue;
             }
+            // https://drafts.csswg.org/css-pseudo-4/#first-letter-application
+            // if it is not preceded by any other in-flow content (such as images or inline tables) on its line.
+            // NB: An atomic inline occupies the first formatted line even when it supplies no first-letter text.
+            result = FirstLetterSearch::Blocked;
             TraversalDecision::Break
         });
         return result;
@@ -4758,16 +5402,16 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
         if !is_anonymous && host.has_first_letter_style(child) {
             break;
         }
-        let target = find_first_letter_in_block(host, child);
-        if target.found {
-            return target;
+        match find_first_letter_in_block(host, child) {
+            FirstLetterSearch::NotFound => {}
+            result => return result,
         }
         if !is_anonymous {
             break;
         }
         child = host.next_sibling(child);
     }
-    FirstLetterTarget::not_found()
+    FirstLetterSearch::NotFound
 }
 
 fn wrap_button_contents_if_needed(host: &mut TreeBuilderHost<'_>, layout_node: LayoutNode) {
@@ -4855,12 +5499,13 @@ fn wrap_fieldset_contents_if_needed(host: &mut TreeBuilderHost<'_>, layout_node:
 
         let style = node_facts::node_style_view(host.data(layout_node)).expect("fieldset style");
         let overrides = AnonymousStyleOverrides {
-            overflow_x: style.box_values().overflow_x,
-            overflow_y: style.box_values().overflow_y,
+            overflow_x: style.overflow_x(),
+            overflow_y: style.overflow_y(),
             columns_from_parent: true,
         };
-        host.arena()
-            .update_layout_style(host.host_calls(), layout_node, |style| {
+        let host_calls = host.host_calls();
+        host.arena_mut()
+            .update_layout_style(host_calls, layout_node, |style, _| {
                 style.set_overflow(
                     crate::css::css_enums::overflow::VISIBLE,
                     crate::css::css_enums::overflow::VISIBLE,
@@ -4898,10 +5543,12 @@ fn display_for_table_fixup(host: &TreeBuilderHost<'_>, node: LayoutNode) -> FfiD
     // For the purposes of these rules, out-of-flow elements are represented as inline elements of zero width and
     // height. Their containing blocks are chosen accordingly.
     //
-    // AD-HOC: Table-internal boxes can be blockified before fixup. Use the pre-transformation display for ordinary
+    // AD-HOC: Table-internal boxes can be blockified before fixup. Use the pre-transformation display for out-of-flow
     // authored boxes so an out-of-flow table-header-group is still recognized as a proper table child during fixup.
+    // An in-flow box blockified as a flex or grid item is a block, though, and not a proper table child.
     // Element-specific display adjustments for replaced elements and buttons take precedence over that display.
-    if node_has_replaced_element_table_display_adjustment(host, node)
+    if !node_is_out_of_flow(host, node)
+        || node_has_replaced_element_table_display_adjustment(host, node)
         || node_facts::has_flag(host.data(node), NodeFlag::Anonymous)
         || node_facts::has_flag(host.data(node), NodeFlag::UsesButtonLayout)
     {
@@ -5271,8 +5918,9 @@ fn generate_missing_parents(host: &mut TreeBuilderHost<'_>, root: LayoutNode) ->
                 AnonymousStyleOverrides::default(),
                 NodeKind::TableWrapper,
             );
-            host.arena()
-                .reset_table_box_style_used_by_wrapper(host.host_calls(), table_root);
+            let host_calls = host.host_calls();
+            host.arena_mut()
+                .reset_table_box_style_used_by_wrapper(host_calls, table_root);
             let wrapper_slot = wrapper.slot();
             host.move_child(table_root, wrapper_slot, NodeSlotId::INVALID);
             host.attach_child(parent, wrapper, nearest_sibling);
@@ -5317,7 +5965,7 @@ fn fixup_row(
             AnonymousStyleOverrides::default(),
             NodeKind::BlockContainer,
         );
-        host.arena()
+        host.arena_mut()
             .set_node_flag(cell.slot(), NodeFlag::IsMissingTableCell, true);
         host.attach_child(row, cell, NodeSlotId::INVALID);
     }
@@ -5562,7 +6210,7 @@ mod tests {
             work: &work,
         };
         assert!(!host.clear_stale_layout_node(element, None));
-        work.resolve(&arena).pay(&main_thread);
+        work.resolve(&mut arena).pay(&main_thread);
 
         assert!(!arena.slot_is_live(element_box));
         assert!(!arena.slot_is_live(before_box));
@@ -5638,7 +6286,7 @@ mod tests {
         let decision = principal_node_entry_decision(facts, update.reuse, update.kind, 0, update.context);
         assert!(!decision.should_create_layout_node);
         super::update_principal_node_after_entry(&mut update, facts, decision);
-        work.resolve(&arena).pay(&MainThread::for_test());
+        work.resolve(&mut arena).pay(&MainThread::for_test());
 
         assert!(state.reached_unstyled_element);
         assert_eq!(state.reports.len(), 1);
@@ -5694,6 +6342,59 @@ mod tests {
             adjusted_table_display_for_replaced_element(false, false, false, false),
             FfiReplacedElementDisplayAdjustment::None
         );
+    }
+
+    #[test]
+    fn preserved_break_in_an_earlier_text_node_blocks_first_letter_search() {
+        use crate::css::css_enums::white_space_collapse;
+        use crate::css::style::layout_style::LayoutScratchStyle;
+        use crate::layout::layout_node_arena::LayoutNodeArena;
+        use crate::layout::node_data::{NodeFlag, NodeKind};
+        use crate::layout::tree_mutation::OwedHostWork;
+
+        for (prefix, collapse, blocked) in [
+            ("\n", white_space_collapse::PRESERVE, true),
+            ("  \n", white_space_collapse::PRESERVE_BREAKS, true),
+            ("\r", white_space_collapse::BREAK_SPACES, true),
+            ("  ", white_space_collapse::PRESERVE, false),
+            ("\n", white_space_collapse::COLLAPSE, false),
+        ] {
+            let style = LayoutScratchStyle::over_defaults(|style| style.set_white_space_collapse(collapse));
+            let mut arena = LayoutNodeArena::new();
+            let block = arena.allocate_for_test().slot;
+            arena.write_shape(block).set_kind(NodeKind::BlockContainer);
+            arena.set_node_flag(block, NodeFlag::ChildrenAreInline, true);
+            arena.set_node_style(block, 0, Some(style.style()));
+            let first = arena.allocate_unbound();
+            let second = arena.allocate_unbound();
+            arena.stamp_generated_text_row(
+                first,
+                ak::Utf16String::from_utf16(&prefix.encode_utf16().collect::<Vec<_>>()),
+            );
+            arena.stamp_generated_text_row(
+                second,
+                ak::Utf16String::from_utf16(&"Text".encode_utf16().collect::<Vec<_>>()),
+            );
+            arena.insert_child(block, first, NodeSlotId::INVALID);
+            arena.insert_child(block, second, NodeSlotId::INVALID);
+            let work = OwedHostWork::default();
+            let mut host = super::TreeBuilderHost {
+                arena: &mut arena,
+                work: &work,
+            };
+            let result = super::find_first_letter_in_block(&mut host, block);
+            if blocked {
+                assert!(
+                    matches!(result, super::FirstLetterSearch::Blocked),
+                    "preserved break must stop the actual subtree walk"
+                );
+            } else {
+                assert!(matches!(result, super::FirstLetterSearch::Found(target) if target.text_layout_node == second));
+            }
+            arena
+                .free_subtree(block)
+                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        }
     }
 
     #[test]
@@ -5876,6 +6577,28 @@ mod tests {
         assert!(!decision.should_create_layout_node);
         assert_eq!(decision.top_layer, TopLayerEntryDecision::Continue);
         assert_eq!(decision.svg, SvgEntryDecision::Continue);
+
+        facts.needs_layout_tree_update = true;
+        let decision = principal_node_entry_decision(
+            facts,
+            LayoutNodeReuse::default(),
+            PrincipalNodeKind::Element,
+            element_type_facts,
+            &context,
+        );
+        assert!(decision.should_create_layout_node);
+        let decision = principal_node_entry_decision(
+            facts,
+            LayoutNodeReuse {
+                rebuild_child_list: true,
+                ..LayoutNodeReuse::default()
+            },
+            PrincipalNodeKind::Element,
+            element_type_facts,
+            &context,
+        );
+        assert!(!decision.should_create_layout_node);
+        facts.needs_layout_tree_update = false;
 
         facts.layout_node_is_attached = false;
         element_type_facts = element_adjustment_fact::RENDERED_IN_TOP_LAYER;

@@ -85,7 +85,9 @@ ErrorOr<NonnullRefPtr<NetworkFetch>> NetworkFetch::start(Request request, Progre
         request.headers->set({ "User-Agent"sv, Web::default_user_agent });
 
     auto credentials = request.include_credentials ? HTTP::Cookie::IncludeCredentials::Yes : HTTP::Cookie::IncludeCredentials::No;
-    auto started = client->start_request(request.method, request.url, *request.headers, request.body.bytes(), HTTP::CacheMode::NoStore, credentials);
+    // NetworkFetch is a browser-owned privileged request service with no document client context. Match the native
+    // no-client fetch context explicitly; this does not claim to model the requesting website's SameSite context.
+    auto started = client->start_request(request.method, request.url, HTTP::Cookie::SameSiteContext::same_site(), *request.headers, request.body.bytes(), HTTP::CacheMode::NoStore, credentials);
     if (!started)
         return Error::from_string_literal("RequestServer refused the request");
     fetch->m_request = started;

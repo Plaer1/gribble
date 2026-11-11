@@ -80,10 +80,6 @@ pub(crate) fn is_horizontal(fragment: &FragmentRecord) -> bool {
     fragment.writing_mode == crate::css::css_enums::writing_mode::HORIZONTAL_TB
 }
 
-pub(crate) fn fragment_is_horizontal(fragment: &FragmentRecord) -> bool {
-    is_horizontal(fragment)
-}
-
 fn primary_size(rect: CssPixelRect, horizontal: bool) -> CssPixels {
     if horizontal { rect.width } else { rect.height }
 }
@@ -112,9 +108,7 @@ pub(crate) fn range_rect(
         start_offset_in_code_units,
         end_offset_in_code_units,
     ) {
-        Some(offsets) => rect_for_selection_offsets(layout_arena, fragment, offsets, || {
-            first_available_font(layout_arena, fragment)
-        }),
+        Some(offsets) => rect_for_selection_offsets(layout_arena, fragment, offsets),
         None => CssPixelRect::default(),
     }
 }
@@ -127,7 +121,7 @@ pub(crate) fn compute_selection_offsets(
     end_offset_in_code_units: usize,
 ) -> Option<SelectionOffsets> {
     let length_with_trailing_whitespace =
-        fragment.length_in_code_units + fragment.trailing_whitespace_length_in_code_units;
+        fragment.length_in_code_units + fragment.trimmed_trailing_whitespace.length_in_code_units;
     let dom_start = fragment.dom_start_offset_in_node;
     let dom_end = fragment.dom_end_offset_with_trailing_whitespace;
     let rendered_offset_for_dom_offset = |dom_offset, boundary| {
@@ -177,15 +171,25 @@ pub(crate) fn for_each_fragment_of_nodes(
     node_slots: &[NodeSlotId],
     mut callback: impl FnMut(NodeSlotId, u32, &FragmentRecord) -> bool,
 ) {
+    // OPTIMIZATION: Up to this many fragments, a scan costs less than building an index would.
+    const MAX_FRAGMENTS_TO_SCAN: usize = 32;
+
     for &node in node_slots {
         let Some(block) = containing_block_paintable_of_node(layout_arena, node) else {
             continue;
         };
-        for (index, fragment) in layout_arena.committed_side_data(block).fragments().iter().enumerate() {
-            if fragment.layout_node != node {
-                continue;
+        let side_data = layout_arena.committed_side_data(block);
+        let fragments = side_data.fragments();
+        if fragments.len() <= MAX_FRAGMENTS_TO_SCAN {
+            for (index, fragment) in fragments.iter().enumerate() {
+                if fragment.layout_node == node && !callback(block, index as u32, fragment) {
+                    return;
+                }
             }
-            if !callback(block, index as u32, fragment) {
+            continue;
+        }
+        for &index in side_data.fragment_indices_of(node) {
+            if !callback(block, index, &fragments[index as usize]) {
                 return;
             }
         }
@@ -218,7 +222,7 @@ pub(crate) fn selection_offsets_for_dom_range(
     end_offset_in_code_units: usize,
 ) -> Option<SelectionOffsets> {
     let length_with_trailing_whitespace =
-        fragment.length_in_code_units + fragment.trailing_whitespace_length_in_code_units;
+        fragment.length_in_code_units + fragment.trimmed_trailing_whitespace.length_in_code_units;
     let dom_start = fragment.dom_start_offset_in_node;
     let dom_end = fragment.dom_end_offset_with_trailing_whitespace;
     if dom_start > end_offset_in_code_units || dom_end < start_offset_in_code_units {
@@ -240,42 +244,48 @@ pub(crate) fn selection_offsets_for_dom_range(
     })
 }
 
-fn for_each_cluster_in_glyph_run(
-    glyphs: &[libgfx_rust::text_layout::DrawGlyph],
-    fragment_length_in_code_units: usize,
-    mut callback: impl FnMut(usize, usize, f32) -> bool,
+/// Calls `callback` with each DOM offset (in UTF-16 code units) that the horizontal `fragment` renders, from its first
+/// offset through the one past its last, along with the document-absolute x coordinate of the caret in front of that
+/// offset's character (or, for the last one, where the fragment's text ends), read from the fragment's shaped glyphs.
+pub(crate) fn for_each_dom_offset_x(
+    layout_arena: &impl PaintRead,
+    fragment: &FragmentRecord,
+    mut callback: impl FnMut(usize, f32),
 ) {
-    let mut cursor = 0usize;
-    for glyph in glyphs {
-        if glyph.glyph_width == 0.0 {
-            continue;
-        }
-        let cluster_start = cursor;
-        let cluster_end = (cursor + glyph.length_in_code_units).min(fragment_length_in_code_units);
-        cursor = cluster_end;
-        if cluster_end <= cluster_start {
-            continue;
-        }
-        if !callback(cluster_start, cluster_end, glyph.glyph_width) {
-            return;
-        }
+    if !is_horizontal(fragment) {
+        return;
     }
+    let Some(run) = &fragment.glyph_run else {
+        return;
+    };
+    let Some(rendered_text) = layout_arena.rendered_text(fragment.layout_node) else {
+        return;
+    };
+    let geometry = run.cluster_geometry();
+    let length = fragment.length_in_code_units;
+    let x = absolute_rect(layout_arena, fragment).x.to_float();
+    rendered_text.for_each_rendered_text_offset_of_dom_offsets(
+        fragment.dom_start_offset_in_node,
+        fragment.dom_end_offset_in_node,
+        crate::layout::RenderedTextBoundary::End,
+        |dom_offset, rendered_offset| {
+            let offset_in_fragment = rendered_offset.clamp(fragment.start, fragment.start + length) - fragment.start;
+            let inline_x = geometry
+                .x_for_offset(offset_in_fragment, true)
+                .unwrap_or_else(|| geometry.end_x(length));
+            callback(dom_offset, x + inline_x);
+        },
+    );
 }
 
 pub(crate) fn rect_for_selection_offsets(
     layout_arena: &impl PaintRead,
     fragment: &FragmentRecord,
     offsets: SelectionOffsets,
-    first_available_font: impl FnOnce() -> Option<libgfx_rust::font::FontHandle>,
 ) -> CssPixelRect {
     let horizontal = is_horizontal(fragment);
     let mut rect = absolute_rect(layout_arena, fragment);
     let length = fragment.length_in_code_units;
-
-    let font = match &fragment.glyph_run {
-        Some(run) => Some(run.font.clone()),
-        None => first_available_font(),
-    };
 
     let start_in_text = offsets.start.min(length);
     let end_in_text = offsets.end.min(length);
@@ -286,40 +296,24 @@ pub(crate) fn rect_for_selection_offsets(
         pixel_offset = CssPixels::from_raw(0);
         pixel_width = primary_size(rect, horizontal);
     } else {
-        let mut offset_accumulator = 0.0f32;
-        let mut width_accumulator = 0.0f32;
-        if let Some(run) = &fragment.glyph_run {
-            for_each_cluster_in_glyph_run(&run.glyphs, length, |cluster_start, cluster_end, cluster_width| {
-                if cluster_end <= start_in_text {
-                    offset_accumulator += cluster_width;
-                    return true;
-                }
-                if cluster_start >= end_in_text {
-                    return true;
-                }
-                let per_unit_advance = cluster_width / (cluster_end - cluster_start) as f32;
-                if cluster_start < start_in_text {
-                    offset_accumulator += per_unit_advance * (start_in_text - cluster_start) as f32;
-                }
-                let in_sel_start = cluster_start.max(start_in_text);
-                let in_sel_end = cluster_end.min(end_in_text);
-                width_accumulator += per_unit_advance * (in_sel_end - in_sel_start) as f32;
-                true
-            });
-        }
-        pixel_offset = CssPixels::nearest_value_for_f32(offset_accumulator);
-        pixel_width = CssPixels::nearest_value_for_f32(width_accumulator);
+        let (left, right) = fragment.glyph_run.as_ref().map_or((0.0, 0.0), |run| {
+            run.cluster_geometry().range_extent(start_in_text, end_in_text, length)
+        });
+        pixel_offset = CssPixels::nearest_value_for_f32(left);
+        pixel_width = CssPixels::nearest_value_for_f32(right - left);
     }
 
-    if offsets.start > length || offsets.end > length {
-        let space_width = match &font {
-            Some(font) => CssPixels::nearest_value_for_f32(font.glyph_width(' ' as u32)),
-            None => CssPixels::from_raw(0),
+    let trimmed = fragment.trimmed_trailing_whitespace;
+    if trimmed.length_in_code_units > 0 {
+        let trimmed_advance_of = |offset: usize| {
+            let units = offset.saturating_sub(length).min(trimmed.length_in_code_units);
+            CssPixels::from_raw(
+                (i64::from(trimmed.inline_size.raw_value()) * units as i64 / trimmed.length_in_code_units as i64)
+                    as i32,
+            )
         };
-        let trailing_units_before_start = offsets.start.saturating_sub(length);
-        let trailing_units_before_end = offsets.end.saturating_sub(length);
-        pixel_offset += space_width * trailing_units_before_start;
-        pixel_width += space_width * (trailing_units_before_end - trailing_units_before_start);
+        pixel_offset += trimmed_advance_of(offsets.start);
+        pixel_width += trimmed_advance_of(offsets.end) - trimmed_advance_of(offsets.start);
     }
 
     if offsets.start == offsets.end {
@@ -334,35 +328,53 @@ pub(crate) fn rect_for_selection_offsets(
         rect.height = pixel_width;
     }
 
-    if let Some(font) = &font {
-        let ascent_f = font.facts().ascent;
-        let descent_f = font.facts().descent;
-        if ascent_f > 0.0 || descent_f > 0.0 {
-            let ascent = CssPixels::nearest_value_for_f32(ascent_f);
-            let descent = CssPixels::nearest_value_for_f32(descent_f);
-            let zero = CssPixels::from_raw(0);
-            let overflow_top = (ascent - fragment.baseline).max(zero);
-            let overflow_bottom = (descent - secondary_size(rect, horizontal) + fragment.baseline).max(zero);
-            if horizontal {
-                rect.inflate(overflow_top, zero, overflow_bottom, zero);
-            } else {
-                rect.inflate(zero, overflow_bottom, zero, overflow_top);
-            }
+    if let Some(run) = &fragment.glyph_run {
+        let zero = CssPixels::from_raw(0);
+        let overflow_top = (run.ascent - fragment.baseline).max(zero);
+        let overflow_bottom = (run.descent - secondary_size(rect, horizontal) + fragment.baseline).max(zero);
+        if horizontal {
+            rect.inflate(overflow_top, zero, overflow_bottom, zero);
+        } else {
+            rect.inflate(zero, overflow_bottom, zero, overflow_top);
         }
     }
     rect
 }
 
-pub(crate) fn whole_range_rect(
+/// Like `rect_for_selection_offsets()`, but with one rect for each visually separate piece of the range: Code units
+/// that are adjacent in the text can be apart on the line when the fragment mixes directions.
+pub(crate) fn rects_for_selection_offsets(
     layout_arena: &impl PaintRead,
     fragment: &FragmentRecord,
-    first_available_font: impl FnOnce() -> Option<libgfx_rust::font::FontHandle>,
-) -> CssPixelRect {
-    let offsets = SelectionOffsets {
-        start: 0,
-        end: fragment.length_in_code_units,
-    };
-    rect_for_selection_offsets(layout_arena, fragment, offsets, first_available_font)
+    offsets: SelectionOffsets,
+) -> Vec<CssPixelRect> {
+    let rect = rect_for_selection_offsets(layout_arena, fragment, offsets);
+    let length = fragment.length_in_code_units;
+    let extents = fragment.glyph_run.as_ref().map_or_else(Vec::new, |run| {
+        run.cluster_geometry()
+            .range_extents(offsets.start.min(length), offsets.end.min(length), length)
+    });
+    if extents.len() < 2 {
+        return vec![rect];
+    }
+    let horizontal = is_horizontal(fragment);
+    let origin = absolute_rect(layout_arena, fragment);
+    extents
+        .into_iter()
+        .map(|(start, end)| {
+            let mut piece = rect;
+            let offset = CssPixels::nearest_value_for_f32(start);
+            let size = CssPixels::nearest_value_for_f32(end - start);
+            if horizontal {
+                piece.x = origin.x + offset;
+                piece.width = size;
+            } else {
+                piece.y = origin.y + offset;
+                piece.height = size;
+            }
+            piece
+        })
+        .collect()
 }
 
 pub(crate) fn is_block_level_box(layout_arena: &impl PaintRead, fragment: &FragmentRecord) -> bool {
@@ -375,107 +387,20 @@ pub(crate) fn style_source(_layout_arena: &impl PaintRead, fragment: &FragmentRe
     fragment.style_source
 }
 
-pub(crate) fn first_available_font(
-    layout_arena: &impl PaintRead,
-    fragment: &FragmentRecord,
-) -> Option<libgfx_rust::font::FontHandle> {
-    let source = style_source(layout_arena, fragment);
-    layout_arena
-        .node_style_if_live(source)
-        .map(|style| style.first_available_font())
-}
-
-struct GraphemeEdgeTracker {
-    target_width: f32,
-    left_edge: usize,
-    right_edge: usize,
-    width_to_left_edge: f32,
-    width_to_right_edge: f32,
-}
-
-impl GraphemeEdgeTracker {
-    fn new(target_width: f32) -> Self {
-        Self {
-            target_width,
-            left_edge: 0,
-            right_edge: 0,
-            width_to_left_edge: 0.0,
-            width_to_right_edge: 0.0,
-        }
-    }
-
-    fn update(&mut self, grapheme_length_in_code_units: usize, grapheme_width: f32) -> bool {
-        if grapheme_width == 0.0 {
-            return true;
-        }
-        self.right_edge += grapheme_length_in_code_units;
-        self.width_to_right_edge += grapheme_width;
-        if self.width_to_right_edge >= self.target_width {
-            return false;
-        }
-        self.left_edge = self.right_edge;
-        self.width_to_left_edge = self.width_to_right_edge;
-        true
-    }
-
-    fn resolve(&self) -> usize {
-        if (self.target_width - self.width_to_left_edge) < (self.width_to_right_edge - self.target_width) {
-            return self.left_edge;
-        }
-        self.right_edge
-    }
-}
-
 pub(crate) fn physical_edge_offset(
     arena: &impl PaintRead,
     fragment: &FragmentRecord,
     left: bool,
 ) -> Option<(usize, bool)> {
-    let run = fragment.glyph_run.as_ref()?;
-    let glyph = run
-        .glyphs
-        .iter()
-        .filter(|glyph| glyph.length_in_code_units > 0 && glyph.glyph_width > 0.0)
-        .min_by(|a, b| {
-            if left {
-                a.x.total_cmp(&b.x)
-            } else {
-                (b.x + b.glyph_width).total_cmp(&(a.x + a.glyph_width))
-            }
-        })?;
-    let boundary = glyph.cluster_start as usize
-        + if left == glyph.is_rtl {
-            glyph.length_in_code_units
-        } else {
-            0
-        };
+    let (boundary, at_cluster_end) = fragment.glyph_run.as_ref()?.cluster_geometry().edge_offset(left)?;
     Some((
         arena.dom_offset_for_rendered_text_offset(
             fragment.layout_node,
             fragment.start + boundary,
             crate::layout::RenderedTextBoundary::End,
         ),
-        left == glyph.is_rtl,
+        at_cluster_end,
     ))
-}
-
-pub(crate) fn caret_inline_offset(fragment: &FragmentRecord, offset: usize, downstream: bool) -> Option<f32> {
-    let run = fragment.glyph_run.as_ref()?;
-    let mut fallback = None;
-    for glyph in run.glyphs.iter().filter(|glyph| glyph.length_in_code_units > 0) {
-        let start = glyph.cluster_start as usize;
-        let end = start + glyph.length_in_code_units;
-        if offset < start || offset > end {
-            continue;
-        }
-        let fraction = (offset - start) as f32 / glyph.length_in_code_units as f32;
-        let coordinate = glyph.x + glyph.glyph_width * if glyph.is_rtl { 1.0 - fraction } else { fraction };
-        if (offset > start && offset < end) || (downstream && offset == start) || (!downstream && offset == end) {
-            return Some(coordinate);
-        }
-        fallback = Some(coordinate);
-    }
-    fallback
 }
 
 pub(crate) fn index_in_node_for_point(
@@ -489,69 +414,28 @@ pub(crate) fn index_in_node_for_point(
     {
         return 0;
     }
-
     let rect = absolute_rect(layout_arena, fragment);
-    let relative_inline_offset = if is_horizontal(fragment) {
+    let x = if is_horizontal(fragment) {
         (position.x - rect.x).to_float()
     } else {
         (position.y - rect.y).to_float()
     };
-    if relative_inline_offset < 0.0 {
-        return 0;
-    }
-
-    let mut tracker = GraphemeEdgeTracker::new(relative_inline_offset);
-    let mut reached_target = false;
-
-    if let Some(run) = &fragment.glyph_run {
-        layout_arena.with_grapheme_segmenter(fragment.layout_node, |segmenter| {
-            for_each_cluster_in_glyph_run(
-                &run.glyphs,
-                fragment.length_in_code_units,
-                |cluster_start, cluster_end, cluster_width| {
-                    let per_unit_advance = cluster_width / (cluster_end - cluster_start) as f32;
-                    let mut grapheme_start = fragment.start + cluster_start;
-                    let cluster_absolute_end = fragment.start + cluster_end;
-                    while grapheme_start < cluster_absolute_end {
-                        let grapheme_end = segmenter
-                            .next_boundary(grapheme_start, false)
-                            .unwrap_or(cluster_absolute_end)
-                            .min(cluster_absolute_end);
-                        if grapheme_end <= grapheme_start {
-                            break;
-                        }
-                        let grapheme_units = grapheme_end - grapheme_start;
-                        let grapheme_width = per_unit_advance * grapheme_units as f32;
-                        if !tracker.update(grapheme_units, grapheme_width) {
-                            reached_target = true;
-                            return false;
-                        }
-                        grapheme_start = grapheme_end;
-                    }
-                    true
-                },
-            );
-        });
-    }
-
-    if !reached_target && fragment.trailing_whitespace_length_in_code_units > 0 {
-        let font = match &fragment.glyph_run {
-            Some(run) => Some(run.font.clone()),
-            None => first_available_font(layout_arena, fragment),
-        };
-        if let Some(font) = font {
-            let space_width = font.glyph_width(' ' as u32);
-            for _ in 0..fragment.trailing_whitespace_length_in_code_units {
-                if !tracker.update(1, space_width) {
-                    break;
-                }
-            }
-        }
-    }
-
+    // NB: A point past the end of the text takes the offset in front of the whitespace the line trimmed.
+    let offset = fragment.glyph_run.as_ref().map_or(0, |run| {
+        layout_arena
+            .with_grapheme_segmenter(fragment.layout_node, |segmenter| {
+                run.cluster_geometry()
+                    .offset_for_x(x, fragment.length_in_code_units, |offset| {
+                        segmenter
+                            .next_boundary(fragment.start + offset, false)
+                            .map(|boundary| boundary - fragment.start)
+                    })
+            })
+            .unwrap_or_default()
+    });
     layout_arena.dom_offset_for_rendered_text_offset(
         fragment.layout_node,
-        fragment.start + tracker.resolve(),
+        fragment.start + offset,
         crate::layout::RenderedTextBoundary::End,
     )
 }

@@ -4,12 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use ak::Utf16FlyString;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::ops::Range;
 #[cfg(test)]
 use std::ptr;
 use std::sync::Arc;
+
+use crate::css::serialize::trim_ascii_whitespace_start;
 
 const REPLACEMENT_CHARACTER: u32 = 0xFFFD;
 const TOKENIZER_EOF: u32 = u32::MAX;
@@ -114,25 +118,25 @@ pub(crate) struct Token {
 
 #[derive(Clone, Copy)]
 pub(crate) enum TokenizerInput<'a> {
-    Ascii(&'a [u8]),
+    Latin1(&'a [u8]),
     Utf16(&'a [u16]),
 }
 
 impl Default for TokenizerInput<'_> {
     fn default() -> Self {
-        Self::Ascii(&[])
+        Self::Latin1(&[])
     }
 }
 
 impl TokenizerInput<'_> {
     /// # Safety
     /// Exactly one non-empty input pointer must identify `length` readable units.
-    pub(crate) unsafe fn from_raw_parts(ascii: *const u8, utf16: *const u16, length: usize) -> Option<Self> {
+    pub(crate) unsafe fn from_raw_parts(latin1: *const u8, utf16: *const u16, length: usize) -> Option<Self> {
         if length == 0 {
-            return Some(Self::Ascii(&[]));
+            return Some(Self::Latin1(&[]));
         }
-        match (ascii.is_null(), utf16.is_null()) {
-            (false, true) => Some(Self::Ascii(unsafe { ak::slice_from_raw_parts(ascii, length) })),
+        match (latin1.is_null(), utf16.is_null()) {
+            (false, true) => Some(Self::Latin1(unsafe { ak::slice_from_raw_parts(latin1, length) })),
             (true, false) => Some(Self::Utf16(unsafe { ak::slice_from_raw_parts(utf16, length) })),
             _ => None,
         }
@@ -140,7 +144,7 @@ impl TokenizerInput<'_> {
 
     pub(crate) fn len(self) -> usize {
         match self {
-            Self::Ascii(units) => units.len(),
+            Self::Latin1(units) => units.len(),
             Self::Utf16(units) => units.len(),
         }
     }
@@ -151,21 +155,21 @@ impl TokenizerInput<'_> {
 
     pub(crate) fn code_unit_at(self, index: usize) -> u16 {
         match self {
-            Self::Ascii(units) => u16::from(units[index]),
+            Self::Latin1(units) => u16::from(units[index]),
             Self::Utf16(units) => units[index],
         }
     }
 
     pub(crate) fn slice(self, range: Range<usize>) -> Self {
         match self {
-            Self::Ascii(units) => Self::Ascii(&units[range]),
+            Self::Latin1(units) => Self::Latin1(&units[range]),
             Self::Utf16(units) => Self::Utf16(&units[range]),
         }
     }
 
     pub(crate) fn append_to(self, output: &mut Vec<u16>) {
         match self {
-            Self::Ascii(units) => output.extend(units.iter().copied().map(u16::from)),
+            Self::Latin1(units) => output.extend(units.iter().copied().map(u16::from)),
             Self::Utf16(units) => output.extend_from_slice(units),
         }
     }
@@ -187,7 +191,7 @@ impl FilteredTokenizerInput<'_> {
 
 fn filter_code_points(input: TokenizerInput<'_>) -> FilteredTokenizerInput<'_> {
     let needs_filtering = match input {
-        TokenizerInput::Ascii(units) => units.iter().any(|unit| matches!(unit, b'\r' | b'\x0c' | b'\0')),
+        TokenizerInput::Latin1(units) => units.iter().any(|unit| matches!(unit, b'\r' | b'\x0c' | b'\0')),
         TokenizerInput::Utf16(units) => {
             let mut index = 0;
             let mut needs_filtering = false;
@@ -223,7 +227,7 @@ fn filter_code_points(input: TokenizerInput<'_>) -> FilteredTokenizerInput<'_> {
     let mut last_was_carriage_return = false;
     while index < input.len() {
         let (code_point, length) = match input {
-            TokenizerInput::Ascii(units) => (u32::from(units[index]), 1),
+            TokenizerInput::Latin1(units) => (u32::from(units[index]), 1),
             TokenizerInput::Utf16(units) => {
                 let first = units[index];
                 if (0xd800..=0xdbff).contains(&first)
@@ -272,16 +276,17 @@ fn filter_code_points(input: TokenizerInput<'_>) -> FilteredTokenizerInput<'_> {
         last_was_carriage_return = false;
     }
 
-    // NB: The former C++ RustTokenizer::normalize_input() did not flush a
-    // trailing carriage return. Keep that observable behavior while moving
-    // filtering across the FFI boundary.
+    if last_was_carriage_return {
+        output.push(u16::from(b'\n'));
+    }
+
     FilteredTokenizerInput::Owned(output)
 }
 
 impl<'a> From<ak::Utf16StringUnits<'a>> for TokenizerInput<'a> {
     fn from(value: ak::Utf16StringUnits<'a>) -> Self {
         match value {
-            ak::Utf16StringUnits::Ascii(units) => Self::Ascii(units),
+            ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => Self::Latin1(units),
             ak::Utf16StringUnits::Utf16(units) => Self::Utf16(units),
         }
     }
@@ -290,7 +295,7 @@ impl<'a> From<ak::Utf16StringUnits<'a>> for TokenizerInput<'a> {
 impl<'a> From<&'a [u8]> for TokenizerInput<'a> {
     fn from(value: &'a [u8]) -> Self {
         assert!(value.is_ascii());
-        Self::Ascii(value)
+        Self::Latin1(value)
     }
 }
 
@@ -322,15 +327,41 @@ impl<'a> From<&'a Vec<u16>> for TokenizerInput<'a> {
 pub(crate) enum ParserString {
     Inline(SmallVec<[u16; 16]>),
     Owned(Box<[u16]>),
-    Shared { storage: Arc<[u16]>, range: Range<usize> },
+    Shared {
+        storage: Arc<[u16]>,
+        range: Range<usize>,
+    },
+    Interned {
+        storage: Arc<[u16]>,
+        range: Range<usize>,
+        value: Utf16FlyString,
+    },
     Pending(Range<usize>),
 }
 
 impl ParserString {
+    fn intern(&mut self) {
+        let value = Utf16FlyString::from_utf16(self);
+        let original = std::mem::replace(self, Self::Inline(SmallVec::new()));
+        let (storage, range) = match original {
+            Self::Shared { storage, range } => (storage, range),
+            string => (string.as_ref().into(), 0..string.len()),
+        };
+        *self = Self::Interned { storage, range, value };
+    }
+
+    pub(crate) fn fly_string(&self) -> Cow<'_, Utf16FlyString> {
+        match self {
+            Self::Interned { value, .. } => Cow::Borrowed(value),
+            _ => Cow::Owned(Utf16FlyString::from_utf16(self)),
+        }
+    }
+
     /// Moves the string out of the storage it shares with the other strings of its tokens (see `TextDetacher`).
     pub(crate) fn detach(&mut self, detacher: &mut TextDetacher) {
-        if let Self::Shared { storage, range } = self {
-            detacher.string(storage, range);
+        match self {
+            Self::Shared { storage, range } | Self::Interned { storage, range, .. } => detacher.string(storage, range),
+            _ => {}
         }
     }
 
@@ -350,7 +381,7 @@ impl AsRef<[u16]> for ParserString {
         match self {
             Self::Inline(value) => value,
             Self::Owned(value) => value,
-            Self::Shared { storage, range } => &storage[range.clone()],
+            Self::Shared { storage, range } | Self::Interned { storage, range, .. } => &storage[range.clone()],
             Self::Pending(_) => unreachable!(),
         }
     }
@@ -366,7 +397,10 @@ impl std::ops::Deref for ParserString {
 
 impl PartialEq for ParserString {
     fn eq(&self, other: &Self) -> bool {
-        self.as_ref() == other.as_ref()
+        match (self, other) {
+            (Self::Interned { value: a, .. }, Self::Interned { value: b, .. }) => a == b,
+            _ => self.as_ref() == other.as_ref(),
+        }
     }
 }
 
@@ -430,6 +464,9 @@ impl ParserTokenKind {
         if let Some(string) = self.string_mut() {
             string.finish_shared(storage, offset);
         }
+        if let Self::Ident(name) = self {
+            name.intern();
+        }
     }
 
     fn string_mut(&mut self) -> Option<&mut ParserString> {
@@ -466,29 +503,34 @@ pub(crate) enum ParserSource {
 
 #[derive(Debug)]
 pub(crate) enum SourceStorage {
-    Ascii(Box<[u8]>),
+    Latin1(Box<[u8]>),
     Utf16(Box<[u16]>),
 }
 
 impl SourceStorage {
     fn from_input(input: TokenizerInput<'_>) -> Self {
         match input {
-            TokenizerInput::Ascii(units) => Self::Ascii(units.into()),
+            TokenizerInput::Latin1(units) => Self::Latin1(units.into()),
             TokenizerInput::Utf16(units) => Self::Utf16(units.into()),
         }
     }
 
     fn as_input(&self) -> TokenizerInput<'_> {
         match self {
-            Self::Ascii(units) => TokenizerInput::Ascii(units),
+            Self::Latin1(units) => TokenizerInput::Latin1(units),
             Self::Utf16(units) => TokenizerInput::Utf16(units),
         }
+    }
+
+    fn len(&self) -> usize {
+        self.as_input().len()
     }
 }
 
 /// Moves the text that values outliving their parse keep out of the storage they share with the rest of the sheet, so
 /// that keeping them does not keep the whole sheet's text alive. The values are walked twice: once to find the span of
-/// each storage they keep, and once to point them into one copy of that span.
+/// each storage they keep, and once to point them into one copy of that span (or the storage itself, when they keep all
+/// of it).
 #[derive(Default)]
 pub(crate) struct TextDetacher {
     sources: DetachedSpans<SourceStorage>,
@@ -504,13 +546,21 @@ impl TextDetacher {
         let mut detacher = Self::default();
         walk(&mut detacher);
         for (storage, span, copy) in &mut detacher.sources {
-            *copy = Some(Arc::new(match storage.as_ref() {
-                SourceStorage::Ascii(units) => SourceStorage::Ascii(units[span.clone()].into()),
-                SourceStorage::Utf16(units) => SourceStorage::Utf16(units[span.clone()].into()),
-            }));
+            *copy = Some(if *span == (0..storage.len()) {
+                Arc::clone(storage)
+            } else {
+                Arc::new(match storage.as_ref() {
+                    SourceStorage::Latin1(units) => SourceStorage::Latin1(units[span.clone()].into()),
+                    SourceStorage::Utf16(units) => SourceStorage::Utf16(units[span.clone()].into()),
+                })
+            });
         }
         for (storage, span, copy) in &mut detacher.strings {
-            *copy = Some(storage[span.clone()].into());
+            *copy = Some(if *span == (0..storage.len()) {
+                Arc::clone(storage)
+            } else {
+                storage[span.clone()].into()
+            });
         }
         walk(&mut detacher);
     }
@@ -617,7 +667,7 @@ impl ParserSource {
             Self::Empty => ParserSourceIter::Empty,
             Self::Owned(source) => ParserSourceIter::Owned(source.iter()),
             Self::Shared { storage, range } => match storage.as_ref() {
-                SourceStorage::Ascii(source) => ParserSourceIter::Ascii(source[range.clone()].iter()),
+                SourceStorage::Latin1(source) => ParserSourceIter::Ascii(source[range.clone()].iter()),
                 SourceStorage::Utf16(source) => ParserSourceIter::Utf16(source[range.clone()].iter()),
             },
         }
@@ -628,7 +678,7 @@ impl ParserSource {
             Self::Empty => {}
             Self::Owned(source) => target.extend_from_slice(source),
             Self::Shared { storage, range } => match storage.as_ref() {
-                SourceStorage::Ascii(source) => target.extend(source[range.clone()].iter().copied().map(u16::from)),
+                SourceStorage::Latin1(source) => target.extend(source[range.clone()].iter().copied().map(u16::from)),
                 SourceStorage::Utf16(source) => target.extend_from_slice(&source[range.clone()]),
             },
         }
@@ -650,10 +700,24 @@ impl PartialEq for ParserSource {
 impl Eq for ParserSource {}
 
 pub(crate) fn tokenize_for_parser<'a>(input: impl Into<TokenizerInput<'a>>) -> Vec<ParserToken> {
-    let input = input.into();
+    tokenize_for_parser_with_comments(input.into(), Comments::AsWhitespace)
+}
+
+/// The tokens of `input`, whose comments tokenize as `comments` says.
+pub(crate) fn tokenize_for_parser_with_comments(input: TokenizerInput<'_>, comments: Comments) -> Vec<ParserToken> {
     let mut tokens = Vec::with_capacity(input.len() / 3);
-    ParserTokenFeed::new(input).fill(&mut tokens, usize::MAX);
+    ParserTokenFeed::with_comments(input, comments).fill(&mut tokens, usize::MAX);
     tokens
+}
+
+/// What a comment between two tokens tokenizes as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Comments {
+    /// A whitespace token, as in text an author wrote, for serializing custom properties as written.
+    AsWhitespace,
+    /// Nothing: in text the engine serialized from tokens, a comment only keeps two tokens apart
+    /// that would otherwise tokenize as one.
+    Separating,
 }
 
 pub(crate) fn tokenize_for_parser_without_source<'a>(input: impl Into<TokenizerInput<'a>>) -> SmallParserTokenList {
@@ -671,7 +735,11 @@ fn tokenize_for_parser_without_source_internal<'a>(input: impl Into<TokenizerInp
         }
         let string = |value: &TokenString| ParserString::Inline(value.clone());
         let kind = match &token.token_type {
-            TokenType::Ident { value } => ParserTokenKind::Ident(string(value)),
+            TokenType::Ident { value } => {
+                let mut name = string(value);
+                name.intern();
+                ParserTokenKind::Ident(name)
+            }
             TokenType::Function { name } => ParserTokenKind::Function(string(name)),
             TokenType::AtKeyword { name } => ParserTokenKind::AtKeyword(string(name)),
             TokenType::Hash { hash_type, value } => ParserTokenKind::Hash {
@@ -800,8 +868,14 @@ pub(crate) struct ParserTokenFeed {
 
 impl ParserTokenFeed {
     pub(crate) fn new(input: TokenizerInput<'_>) -> Self {
+        Self::with_comments(input, Comments::AsWhitespace)
+    }
+
+    fn with_comments(input: TokenizerInput<'_>, comments: Comments) -> Self {
         let source = Arc::new(SourceStorage::from_input(filter_code_points(input).as_input()));
-        let cursor = Tokenizer::new(source.as_input()).cursor();
+        let mut tokenizer = Tokenizer::new(source.as_input());
+        tokenizer.comments = comments;
+        let cursor = tokenizer.cursor();
         Self {
             source,
             cursor: Some(cursor),
@@ -917,6 +991,63 @@ where
     Tokenizer::new(filtered_input.as_input()).tokenize(callback);
 }
 
+pub(crate) fn trim_component_value_boundary_whitespace(source: &[u16]) -> &[u16] {
+    let source = trim_ascii_whitespace_start(source);
+    let is_ascii_whitespace = |unit: &u16| matches!(*unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20);
+    if !source.last().is_some_and(is_ascii_whitespace) {
+        return source;
+    }
+
+    let mut source_end = source.len();
+    let code_points = filter_code_points(source.into());
+    let input = code_points.as_input();
+    let mut tokenizer = Tokenizer::new(input);
+    let mut expected_closings = SmallVec::<[CssTokenType; 8]>::new();
+    let mut trailing_whitespace_length = 0;
+    let mut follows_backslash = false;
+
+    loop {
+        let token = tokenizer.next_token();
+        let token_type = token.as_syntax_ffi().token_type;
+        match token_type {
+            CssTokenType::EndOfFile => break,
+            CssTokenType::Function | CssTokenType::OpenParen => expected_closings.push(CssTokenType::CloseParen),
+            CssTokenType::OpenSquare => expected_closings.push(CssTokenType::CloseSquare),
+            CssTokenType::OpenCurly => expected_closings.push(CssTokenType::CloseCurly),
+            token_type if expected_closings.last() == Some(&token_type) => {
+                expected_closings.pop();
+            }
+            _ => {}
+        }
+        // Comments are emitted as whitespace tokens whose source starts with '/'.
+        if token_type == CssTokenType::Whitespace
+            && is_whitespace(u32::from(input.code_unit_at(token.original_source_range.start)))
+        {
+            trailing_whitespace_length += token.original_source_range.len();
+        } else {
+            trailing_whitespace_length = 0;
+            follows_backslash = matches!(token.token_type, TokenType::Delim { value } if value == u32::from(b'\\'));
+        }
+    }
+
+    // Whitespace inside an unclosed function or block belongs to that component value.
+    if !expected_closings.is_empty() {
+        return &source[..source_end];
+    }
+
+    // Token source lengths count CRLF as a single code point after input preprocessing.
+    for _ in 0..trailing_whitespace_length {
+        let is_crlf = source[..source_end].ends_with(&[0x0d, 0x0a]);
+        source_end -= if is_crlf { 2 } else { 1 };
+    }
+
+    if follows_backslash {
+        // Preserve the newline required to serialize a U+005C delimiter.
+        source_end += 1;
+    }
+    &source[..source_end]
+}
+
 struct Tokenizer<'a> {
     input: TokenizerInput<'a>,
     index: usize,
@@ -924,6 +1055,7 @@ struct Tokenizer<'a> {
     current_code_point: u32,
     position: SourcePosition,
     prev_position: SourcePosition,
+    comments: Comments,
 }
 
 // The state a tokenizer resumes from, at the start of its next token.
@@ -934,14 +1066,11 @@ struct TokenizerCursor {
     current_code_point: u32,
     position: SourcePosition,
     prev_position: SourcePosition,
+    comments: Comments,
 }
 
 impl<'a> Tokenizer<'a> {
     fn new(input: TokenizerInput<'a>) -> Self {
-        // Checked once here, not per code point: that made debug builds quadratic in the input length.
-        if let TokenizerInput::Ascii(units) = input {
-            debug_assert!(units.is_ascii(), "an ASCII tokenizer input holds only ASCII bytes");
-        }
         Self {
             input,
             index: 0,
@@ -949,6 +1078,7 @@ impl<'a> Tokenizer<'a> {
             current_code_point: TOKENIZER_EOF,
             position: SourcePosition::default(),
             prev_position: SourcePosition::default(),
+            comments: Comments::AsWhitespace,
         }
     }
 
@@ -960,6 +1090,7 @@ impl<'a> Tokenizer<'a> {
             current_code_point: cursor.current_code_point,
             position: cursor.position,
             prev_position: cursor.prev_position,
+            comments: cursor.comments,
         }
     }
 
@@ -970,6 +1101,7 @@ impl<'a> Tokenizer<'a> {
             current_code_point: self.current_code_point,
             position: self.position,
             prev_position: self.prev_position,
+            comments: self.comments,
         }
     }
 
@@ -1038,7 +1170,7 @@ impl<'a> Tokenizer<'a> {
 
     fn code_point_at(&self, index: usize) -> Option<(u32, usize)> {
         match self.input {
-            TokenizerInput::Ascii(units) => units.get(index).map(|unit| (u32::from(*unit), 1)),
+            TokenizerInput::Latin1(units) => units.get(index).map(|unit| (u32::from(*unit), 1)),
             TokenizerInput::Utf16(units) => {
                 let first = *units.get(index)?;
                 if (0xD800..=0xDBFF).contains(&first)
@@ -1612,7 +1744,7 @@ impl<'a> Tokenizer<'a> {
         // This section describes how to consume a token from a stream of code points.
         // It will return a single token of any type.
 
-        let start_byte_offset = self.current_byte_offset();
+        let mut start_byte_offset = self.current_byte_offset();
 
         // Consume comments.
         self.consume_comments();
@@ -1620,7 +1752,12 @@ impl<'a> Tokenizer<'a> {
         // AD-HOC: Preserve comments as whitespace tokens, for serializing custom properties.
         let after_comments_byte_offset = self.current_byte_offset();
         if after_comments_byte_offset != start_byte_offset {
-            return Token::create(TokenType::Whitespace, start_byte_offset..self.current_byte_offset());
+            match self.comments {
+                Comments::AsWhitespace => {
+                    return Token::create(TokenType::Whitespace, start_byte_offset..self.current_byte_offset());
+                }
+                Comments::Separating => start_byte_offset = after_comments_byte_offset,
+            }
         }
 
         // Consume the next input code point.
@@ -2154,7 +2291,7 @@ mod tests {
 
     fn debug_token(token: &Token, input: TokenizerInput<'_>) -> String {
         let source = match input {
-            TokenizerInput::Ascii(units) => units[token.original_source_range.clone()]
+            TokenizerInput::Latin1(units) => units[token.original_source_range.clone()]
                 .iter()
                 .copied()
                 .map(u16::from)
@@ -2332,8 +2469,8 @@ mod tests {
     #[test]
     fn clean_input_is_not_copied_by_code_point_filtering() {
         let input = b"color: red";
-        let FilteredTokenizerInput::Borrowed(TokenizerInput::Ascii(filtered)) =
-            filter_code_points(TokenizerInput::Ascii(input))
+        let FilteredTokenizerInput::Borrowed(TokenizerInput::Latin1(filtered)) =
+            filter_code_points(TokenizerInput::Latin1(input))
         else {
             panic!("clean input should remain borrowed");
         };
@@ -2341,13 +2478,13 @@ mod tests {
     }
 
     #[test]
-    fn filtering_preserves_trailing_carriage_return_oracle_behavior() {
+    fn filtering_converts_a_trailing_carriage_return_to_a_newline() {
         let FilteredTokenizerInput::Owned(filtered) =
             filter_code_points(TokenizerInput::Utf16(&[b'a' as u16, b'\r' as u16]))
         else {
             panic!("a carriage return should require filtering");
         };
-        assert_eq!(filtered, vec![b'a' as u16]);
+        assert_eq!(filtered, vec![b'a' as u16, b'\n' as u16]);
     }
 
     #[test]
@@ -2356,7 +2493,7 @@ mod tests {
         let ParserSource::Shared { storage, range } = &ascii_tokens[0].source else {
             panic!("token source should use shared storage");
         };
-        assert!(matches!(storage.as_ref(), SourceStorage::Ascii(_)));
+        assert!(matches!(storage.as_ref(), SourceStorage::Latin1(_)));
         assert_eq!(range.clone(), 0..5);
 
         let utf16 = "café".encode_utf16().collect::<Vec<_>>();

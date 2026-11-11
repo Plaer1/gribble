@@ -18,9 +18,8 @@
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/Identity/Service.h>
-#include <LibWebView/SessionStore.h>
+#include <LibWebView/PermissionManager.h>
 #include <LibWebView/StorageJar.h>
-#include <LibWebView/TabHostRegistry.h>
 
 namespace WebView {
 
@@ -29,35 +28,21 @@ BrowsingSession::BrowsingSession(IsPrivate is_private, u64 session_id)
     , m_session_id(session_id)
     , m_content_blocking_log_action_nonce(AK::generate_random_uuid())
     , m_temporary_dynamic_blocking_rule_nonce(AK::generate_random_uuid())
-    , m_tab_host_registry(m_tab_model)
 {
     VERIFY(m_session_id > 0);
-    m_tab_model.set_change_callback([this](TabModelDelta const& delta) {
-        auto result = m_tab_host_registry.reconcile(delta);
-        if (result.is_error())
-            warnln("Unable to reconcile tab hosts after a model change: {}", result.error());
-    });
-    m_identity_cleanup_observer_id = MUST(m_tab_model.add_change_observer([this](TabModelDelta const& delta) {
-        if (!m_identity_service)
-            return;
-        Vector<i64> removed_tab_ids;
-        for (auto item : delta.removed) {
-            if (item.kind == ModelItemId::Kind::Tab)
-                removed_tab_ids.append(item.value);
-        }
-        m_identity_service->forget_logical_tabs(removed_tab_ids);
-    }));
 }
 
 BrowsingSession::~BrowsingSession()
 {
+    if (on_destroy) {
+        auto callback = move(on_destroy);
+        callback(*this);
+    }
+
     // A private session can be destroyed while the browser is live; its queued compiler jobs must be settled before
     // the session's Manager/Runtime members are destroyed. During Application teardown the dispatcher has already
     // been shut down and makes this a no-op without touching the dead process manager or event loop.
     Customization::UserCSSCompilerDispatcher::the().cancel_session(m_session_id);
-    if (m_identity_cleanup_observer_id.has_value())
-        m_tab_model.remove_change_observer(*m_identity_cleanup_observer_id);
-    m_tab_model.set_change_callback({});
 }
 
 ErrorOr<String> BrowsingSession::content_blocking_log_action_handle(u64 sequence) const
@@ -345,9 +330,6 @@ NonnullRefPtr<BrowsingSession> BrowsingSession::create(IsPrivate is_private)
         session->storage_jar = StorageJar::create();
         session->blob_url_store = make<BlobURLStore>();
         session->hsts_store = HSTSStore::create();
-        session->favicon_store = FaviconStore::create();
-        session->history_store = HistoryStore::create_disabled();
-        session->session_store = SessionStore::create();
     }
 
     return session;

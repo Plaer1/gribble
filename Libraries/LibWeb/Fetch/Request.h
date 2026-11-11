@@ -40,6 +40,7 @@ public:
     virtual ~Request() override;
 
     // ^BodyMixin
+    virtual GC::Cell const& this_impl() const override { return *this; }
     virtual Optional<MimeSniff::MimeType> mime_type_impl() const override;
     virtual GC::Ptr<Infrastructure::Body> body_impl() override;
     virtual GC::Ptr<Infrastructure::Body const> body_impl() const override;
@@ -80,7 +81,7 @@ private:
     // A Request object has an associated request (a request).
     NonnullRefPtr<Infrastructure::Request> m_request;
 
-    // The body of this's request, with its stream.
+    // The body this object was created with, with its stream.
     GC::Ptr<Infrastructure::Body> m_body;
 
     // https://fetch.spec.whatwg.org/#request-headers

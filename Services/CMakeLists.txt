@@ -1,5 +1,9 @@
+add_library(session_history_snapshot_storage STATIC ../UI/Qt/SessionHistorySnapshotStorage.cpp)
+target_link_libraries(session_history_snapshot_storage PUBLIC LibDatabase LibURL LibWebView)
+
 add_subdirectory(AudioServer)
 add_subdirectory(Compositor)
+add_subdirectory(Hub)
 add_subdirectory(ImageDecoder)
 add_subdirectory(MediaServer)
 if (APPLE)
@@ -10,7 +14,7 @@ add_subdirectory(UserCSSCompiler)
 add_subdirectory(VideoDecoderServer)
 add_subdirectory(WebContent)
 add_subdirectory(WebDriver)
-add_subdirectory(WebWorker)
+add_subdirectory(WebRTCClient)
 
 if (LINUX)
     foreach (helper IN LISTS ladybird_helper_processes)

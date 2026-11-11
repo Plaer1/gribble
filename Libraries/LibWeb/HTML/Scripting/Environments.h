@@ -208,7 +208,7 @@ private:
     // https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map
     // An environment settings object has a service worker registration object map,
     // a map where the keys are service worker registrations and the values are ServiceWorkerRegistration objects.
-    HashMap<ServiceWorker::RegistrationKey, GC::Ref<ServiceWorker::ServiceWorkerRegistration>> m_service_worker_registration_object_map;
+    HashMap<ServiceWorker::Registration const*, GC::Ref<ServiceWorker::ServiceWorkerRegistration>> m_service_worker_registration_object_map;
 
     // https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map
     // An environment settings object has a service worker object map,
@@ -234,6 +234,7 @@ WEB_API bool module_type_allowed(EnvironmentSettingsObject const&, Utf16View mod
 WEB_API void add_module_to_resolved_module_set(EnvironmentSettingsObject&, Utf16View serialized_base_url, Utf16View normalized_specifier, Optional<URL::URL> const& as_url);
 
 WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(EnvironmentSettingsObjectAddress);
+WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(EnvironmentId const&);
 
 WEB_API EnvironmentSettingsObject& incumbent_settings_object();
 WEB_API JS::Realm& incumbent_realm();

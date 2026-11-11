@@ -16,6 +16,7 @@
 #include <AK/SourceLocation.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
+#include <AK/Time.h>
 #include <AK/WeakPtr.h>
 #include <LibAudio/Audibility.h>
 #include <LibAudio/PlaybackGroupId.h>
@@ -60,7 +61,7 @@
 #include <LibWebCommon/Page/ViewportIsFullscreen.h>
 #include <LibWebCommon/StorageAPI/StorageEndpoint.h>
 #include <LibWebCommon/WebView/Debugger.h>
-#include <LibWebView/AudioServerAudibility.h>
+#include <LibWebView/AudioServerActivity.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ChildIdentity.h>
@@ -285,6 +286,8 @@ public:
     static Optional<WebContentClient&> client_for_compositor_context_id(Web::CompositorContextId);
 
     virtual Messages::WebContentClient::DidAddBlobUrlEntryResponse did_add_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry) override;
+    virtual void did_remove_blob_url_entries(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls) override;
+    virtual void close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token) override;
     virtual void did_retain_blob_url_token(Web::HTML::CrossProcessId navigable_id, URL::BlobURLEntry::Token token) override;
     virtual Messages::WebContentClient::DidRequestBlobUrlEntryResponse did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token) override;
     virtual Messages::WebContentClient::DidRequestBrowserNavigationResponse did_request_browser_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, String fingerprint) override;
@@ -340,6 +343,12 @@ public:
     static bool renderers_may_access_cookies_like_http();
     static bool renderers_may_synthesize_input();
     bool may_read_local_files() const;
+    // Documents with no site, such as those of an opaque origin, come with whatever made them, so they do not count.
+    void did_host_document_of_site(Utf16String site);
+
+    // Connects a client to the ImageDecoder of this process, for its main thread or for a worker on a thread of it.
+    Optional<IPC::TransportHandle> connect_new_image_decoder_client(Optional<u64>& client_generation);
+
     // A process that has hosted local file content may read local files. Site isolation gives such content processes
     // of its own, which host nothing else.
     bool has_hosted_local_file_content() const { return m_has_hosted_local_file_content; }
@@ -348,6 +357,13 @@ public:
     // documents processes of their own, which host nothing else.
     Optional<String> const& hosted_web_ui() const { return m_hosted_web_ui; }
     void set_hosted_web_ui(String host) { m_hosted_web_ui = move(host); }
+    // A process can take in a tab of an origin only if all it has ever hosted, and so may still hold, is tabs of that
+    // origin with their same-site and data: URL iframes. An origin-keyed tab keeps apart from the other origins of
+    // its site, so it only joins origin-keyed tabs of its origin, in a process that has not hosted iframes of those
+    // other origins.
+    void note_hosted_document(CanonicalDocument const&);
+    bool has_hosted_only_tabs_like(CanonicalDocument const&) const;
+    bool has_hosted_only_tabs_unlike(CanonicalDocument const&) const;
     void register_embedded_page(Web::PageId page_id, CanonicalTraversable&);
     void unregister_embedded_page(Web::PageId page_id);
     Optional<Web::PageId> page_id_for_traversable(CanonicalTraversable const&) const;
@@ -373,15 +389,23 @@ public:
 
     void did_lose_process(bool expected_hibernation_release = false);
     void did_save_crash_report(ByteString const& report_name);
-    // Whether a tab was told this process was lost, and so shows its crash.
-    bool has_crashed_views() const { return !m_crashed_view_ids.is_empty(); }
     ErrorOr<void> reconnect_to_compositor_process(Badge<Application>);
     ErrorOr<void> recreate_compositor_contexts(Badge<Application>);
     // The user let the page at the URL capture audio. The process's AudioServer hears of the permission before this
     // returns, so a page told afterwards finds it in place.
-    ErrorOr<void> grant_audio_capture(URL::URL const&);
+    // A file: page's microphone grant, which has no origin to be kept for; every other site's is the PermissionManager's.
+    ErrorOr<void> grant_audio_capture_to_file(URL::URL const&);
+
+    // The sites this process asked for the permissions of, which the UI process keeps it up to date on.
+    Vector<URL::Origin> const& permission_origins() const { return m_permission_origins; }
+    // Keeps the process up to date on a site's permissions from now on.
+    void add_permission_origin(URL::Origin const&);
     // The permission follows the origins the process's open pages show, so it goes with a navigation away.
     void update_audio_capture_permission();
+    u64 audio_capture_decision_count() const { return m_audio_capture_decision_count; }
+    u64 audio_capture_refusal_count() const { return m_audio_capture_refusal_count; }
+    // Stands in for the AudioServer reporting a capture stream with the given label, which the renderer chooses.
+    void report_audio_capture_for_testing(Web::PageId labelled_page_id, bool capturing);
     // The process's AudioServer plays the page's sound while the page is authorized. It hears of an authorization
     // before this returns, so a document the page goes on to run is heard from its start.
     void authorize_audio_playback(Web::PageId);
@@ -395,13 +419,13 @@ public:
     Web::CompositorContextId allocate_compositor_context(Web::PageId page_id, Web::PagePresentationRegistration);
     Optional<Web::PageId> page_id_for_compositor_context_id(Web::CompositorContextId) const;
     bool has_requested_close() const { return m_requested_close; }
+    void close_server_if_unused();
 
     pid_t pid() const { return m_child_identity.pid; }
     u64 child_id() const { return m_child_identity.child_id; }
     void set_child_identity(ChildIdentity identity) { m_child_identity = identity; }
 
 private:
-    void close_server_if_unused();
     bool forget_compositor_context(Web::CompositorContextId);
     void destroy_all_compositor_contexts();
     void cancel_navigation_transactions();
@@ -414,7 +438,9 @@ private:
     virtual void did_destroy_compositor_context(Web::CompositorContextId) override;
     virtual Messages::WebContentClient::DidRequestAllCookiesWebdriverResponse did_request_all_cookies_webdriver(URL::URL, Optional<HTTP::Cookie::PartitionContext>) override;
     virtual Messages::WebContentClient::DidRequestAllCookiesCookiestoreResponse did_request_all_cookies_cookiestore(Web::PageId page_id, Web::HTML::EnvironmentId, URL::URL) override;
+    virtual Messages::WebContentClient::DidRequestPermissionSnapshotResponse did_request_permission_snapshot(Web::PageId, URL::Origin top_level_origin) override;
     virtual Messages::WebContentClient::DidRequestNamedCookieResponse did_request_named_cookie(URL::URL, String) override;
+    virtual Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse did_request_notifications_state_for_testing(Web::PageId) override;
     virtual Messages::WebContentClient::DidRequestCookieResponse did_request_cookie(Web::PageId page_id, Optional<Web::HTML::EnvironmentId>, URL::URL, HTTP::Cookie::Source) override;
     virtual void did_close_browsing_context(Web::PageId page_id) override;
     virtual Messages::WebContentClient::DidRequestStorageUsageResponse did_request_storage_usage(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
@@ -437,10 +463,11 @@ private:
     virtual void storage_area_write_refused(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
     virtual void storage_area_reset(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
     virtual Messages::WebContentClient::DidStartDownloadWithoutRequestResponse did_start_download_without_request(Web::PageId page_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size) override;
-    virtual Messages::WebContentClient::DidStartDownloadResponse did_start_download(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response) override;
-    virtual Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab, Web::HTML::WebViewHints, Optional<Web::HTML::CrossProcessId> opener_navigable_id, Optional<URL::URL> opener_base_url, Utf16String target_name, Web::HTML::SandboxingFlagSet popup_sandboxing_flag_set) override;
+    virtual Messages::WebContentClient::DidStartDownloadResponse did_start_download(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response) override;
+    virtual Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab, Web::HTML::WebViewHints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url) override;
     virtual Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) override;
     virtual Messages::WebContentClient::DidRequestIdentityResponse did_request_identity(Web::PageId page_id, URL::URL top_level_url) override;
+    virtual void register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) override;
     virtual void did_update_cookie(HTTP::Cookie::Cookie) override;
     virtual void did_validate_content_blockers(u64 request_id, bool accepted, String error) override;
     virtual void did_set_content_blockers(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation, u8 applied_tag_mask, String error) override;
@@ -448,8 +475,10 @@ private:
     virtual Messages::WebContentClient::DidLoseRequestServerConnectionResponse did_lose_request_server_connection(Optional<Utf16String> top_level_site) override;
     virtual Messages::WebContentClient::RequestMediaServerConnectionResponse request_media_server_connection() override;
     virtual Messages::WebContentClient::RequestAudioServerConnectionResponse request_audio_server_connection() override;
+    virtual Messages::WebContentClient::RequestWebrtcClientConnectionResponse request_webrtc_client_connection() override;
+    virtual Messages::WebContentClient::RequestImageDecoderConnectionResponse request_image_decoder_connection() override;
+    virtual void did_release_image_decoder() override;
     virtual void request_video_presentation_channel() override;
-    virtual void did_start_using_gamepads() override;
     virtual void gamepad_play_effect(Web::Gamepad::GamepadHandle handle, Web::Gamepad::GamepadEffect effect) override;
     virtual void gamepad_stop_effects(Web::Gamepad::GamepadHandle handle) override;
 
@@ -463,8 +492,15 @@ private:
     RequestServerSiteBindings m_request_server_site_bindings;
     bool m_requested_close { false };
     bool m_rejected_ipc { false };
+    // The site of the documents this process hosts, if it has only hosted those of one.
+    Optional<Utf16String> m_site_of_hosted_documents;
+    Optional<u64> m_image_decoder_client_generation;
+    bool m_has_hosted_documents_of_several_sites { false };
     bool m_has_hosted_local_file_content { false };
     Optional<String> m_hosted_web_ui;
+    Optional<URL::Origin> m_origin_of_hosted_tabs;
+    bool m_hosted_tabs_are_origin_keyed { false };
+    bool m_has_hosted_more_than_tabs_of_one_origin { false };
     Vector<u64> m_crashed_view_ids;
 
     WebContentPage& open_page(Web::PageId, CanonicalTraversable&);
@@ -507,8 +543,13 @@ private:
     ErrorOr<void> tell_audio_server_of_playback_authorization(Audio::PlaybackGroupId);
     void did_change_audio_playback_audibility(Audio::PlaybackGroupId, Audio::Audibility);
     static String audio_capture_permission_key(URL::URL const&);
-    bool audio_capture_permitted() const;
-    void decide_audio_capture_request(u64 request_id);
+    bool audio_capture_permitted() const { return page_permitting_audio_capture(); }
+    WebContentPage* page_permitting_audio_capture() const;
+    bool page_permits_audio_capture(WebContentPage const&) const;
+    bool page_may_capture_audio(WebContentPage const&) const;
+    void decide_audio_capture_request(u64 request_id, Audio::PlaybackGroupId);
+    void send_audio_capture_decision(u64 request_id, bool allowed);
+    void update_audio_capture_indicators();
 
     // The controller connections to the MediaServer and AudioServer spawned for this process, from its first media use
     // until it exits. The AudioServer mixes for this process alone, so a compromised one hears only its own site.
@@ -519,15 +560,24 @@ private:
     // The pages the user let capture audio, and whether an open page is one of them; the AudioServer is told of the latter,
     // again whenever it relaunches, and rules on nothing itself.
     HashTable<String> m_audio_capture_grants;
+    Vector<URL::Origin> m_permission_origins;
     bool m_audio_capture_permitted { false };
+    u64 m_audio_capture_decision_count { 0 };
+    u64 m_audio_capture_refusal_count { 0 };
     // Likewise, the AudioServer is told again of the groups it may play, and of those the user has muted.
     HashTable<Audio::PlaybackGroupId> m_authorized_audio_playback_groups;
     HashTable<Audio::PlaybackGroupId> m_muted_audio_playback_groups;
-    AudioServerAudibility m_audio_server_audibility { [this](Audio::PlaybackGroupId group, Audio::Audibility audibility) { did_change_audio_playback_audibility(group, audibility); } };
+    AudioServerActivity m_audio_server_activity {
+        [this](Audio::PlaybackGroupId group, Audio::Audibility audibility) { did_change_audio_playback_audibility(group, audibility); },
+        [this] { update_audio_capture_indicators(); },
+    };
     RefPtr<Core::Timer> m_detached_page_close_timer;
     ContentBlockerSnapshotTracker m_content_blocker_snapshot_tracker;
     RefPtr<Core::Timer> m_content_blocker_snapshot_retry_timer;
     RefPtr<Core::Timer> m_content_blocker_snapshot_ack_timer;
+
+    // When this process last got a WebRTCClient, so that it can't make us spawn them in a loop.
+    Vector<MonotonicTime> m_webrtc_client_launch_times;
 
     static HashTable<WebContentClient*>& clients();
 };

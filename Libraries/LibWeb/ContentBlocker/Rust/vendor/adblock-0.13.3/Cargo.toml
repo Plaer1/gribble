@@ -62,54 +62,6 @@ name = "adblock"
 path = "src/lib.rs"
 bench = false
 
-[[test]]
-name = "cosmetic_hide_exceptions"
-path = "tests/cosmetic_hide_exceptions.rs"
-
-[[test]]
-name = "denyallow"
-path = "tests/denyallow.rs"
-
-[[bench]]
-name = "bench_cosmetic_matching"
-path = "benches/bench_cosmetic_matching.rs"
-harness = false
-
-[[bench]]
-name = "bench_matching"
-path = "benches/bench_matching.rs"
-harness = false
-
-[[bench]]
-name = "bench_memory"
-path = "benches/bench_memory.rs"
-harness = false
-
-[[bench]]
-name = "bench_redirect_performance"
-path = "benches/bench_redirect_performance.rs"
-harness = false
-
-[[bench]]
-name = "bench_regex"
-path = "benches/bench_regex.rs"
-harness = false
-
-[[bench]]
-name = "bench_rules"
-path = "benches/bench_rules.rs"
-harness = false
-
-[[bench]]
-name = "bench_serialization"
-path = "benches/bench_serialization.rs"
-harness = false
-
-[[bench]]
-name = "bench_url"
-path = "benches/bench_url.rs"
-harness = false
-
 [dependencies.addr]
 version = "0.15"
 features = ["psl"]
@@ -177,28 +129,6 @@ version = "1.0"
 
 [dependencies.url]
 version = "2.5"
-
-[dev-dependencies.criterion]
-version = "=0.8.2"
-
-[dev-dependencies.csv]
-version = "=1.3.0"
-
-[dev-dependencies.futures]
-version = "=0.3.31"
-
-[dev-dependencies.mock_instant]
-version = "=0.5.1"
-
-[dev-dependencies.reqwest]
-version = "=0.13.3"
-
-[dev-dependencies.sha2]
-version = "=0.9.9"
-
-[dev-dependencies.tokio]
-version = "=1.47.4"
-features = ["rt-multi-thread"]
 
 [lints.clippy]
 len_zero = "allow"

@@ -1408,24 +1408,6 @@ pub extern "C" fn rust_content_blocker_matches_with_method(
     })
 }
 
-/// Check `$cname` exceptions against the original document URL. This does not
-/// query an alias URL or enable CNAME blocking by itself.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_content_blocker_check_cname_exception(
-    engine: Option<&ContentBlockerEngine>,
-    original_document_url: ak::Span<'_, u8>,
-) -> bool {
-    abort_on_panic(|| {
-        let Some(engine) = engine else {
-            return false;
-        };
-        let Some(original_document_url) = as_str(original_document_url) else {
-            return false;
-        };
-        engine.engine.check_cname_exception(original_document_url)
-    })
-}
-
 /// C++ frees the returned string with `rust_content_blocker_free_string`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_content_blocker_cosmetic_css(
@@ -5595,89 +5577,6 @@ mod tests {
         assert_eq!(decision.matched_filter, 0);
         assert_eq!(decision.matched_exception, 0);
         unsafe { rust_content_blocker_free_decision(decision) };
-    }
-
-    #[test]
-    fn cname_exception_is_exception_only_and_uses_original_document_url() {
-        use adblock::filters::network::NetworkFilter;
-
-        assert!(NetworkFilter::parse("@@||document.example^$cname", false, Default::default()).is_ok());
-        assert!(
-            NetworkFilter::parse(
-                "@@||document.example^$cname,domain=site.example",
-                false,
-                Default::default()
-            )
-            .is_ok()
-        );
-        for invalid in [
-            "||document.example^$cname",
-            "@@||document.example^$~cname",
-            "@@||document.example^$cname=alias",
-            "@@||document.example^$cname,script",
-            "@@||document.example^$cname,method=post",
-            "@@||document.example^$cname,redirect=missing",
-            "@@||document.example^$cname,important",
-        ] {
-            assert!(
-                NetworkFilter::parse(invalid, false, Default::default()).is_err(),
-                "unexpected parse acceptance: {invalid}"
-            );
-        }
-
-        let cname = engine("@@||document.example^$cname", false);
-        assert!(rust_content_blocker_check_cname_exception(
-            Some(&cname),
-            bytes(b"https://document.example/page")
-        ));
-        assert!(!rust_content_blocker_check_cname_exception(
-            Some(&cname),
-            bytes(b"https://alias.example/page")
-        ));
-        assert!(!rust_content_blocker_matches(
-            Some(&cname),
-            bytes(b"https://document.example/page"),
-            bytes(b"https://document.example/page"),
-            bytes(b"document")
-        ));
-
-        // Invalid forms are ignored by the filter-set parser and cannot create
-        // a CNAME exception or affect normal request matching.
-        for rule in [
-            "||document.example^$cname",
-            "@@||document.example^$~cname",
-            "@@||document.example^$cname=alias",
-            "@@||document.example^$cname,script",
-            "@@||document.example^$cname,method=post",
-            "@@||document.example^$cname,redirect=missing",
-        ] {
-            let engine = engine(rule, false);
-            assert!(
-                !rust_content_blocker_check_cname_exception(Some(&engine), bytes(b"https://document.example/page")),
-                "unexpected CNAME exception from {rule}"
-            );
-            let ordinary = check(
-                &engine,
-                "https://document.example/page",
-                "https://document.example/page",
-                "document",
-                "GET",
-            );
-            assert_eq!(ordinary.should_block, 0, "ordinary request affected by {rule}");
-            unsafe { rust_content_blocker_free_decision(ordinary) };
-        }
-
-        let important = engine("||alias.example^$script,important\n@@||document.example^$cname", false);
-        let ordinary = check(
-            &important,
-            "https://alias.example/ad.js",
-            "https://document.example/page",
-            "script",
-            "GET",
-        );
-        assert_eq!(ordinary.should_block, 1);
-        assert_eq!(ordinary.important, 1);
-        unsafe { rust_content_blocker_free_decision(ordinary) };
     }
 
     #[test]

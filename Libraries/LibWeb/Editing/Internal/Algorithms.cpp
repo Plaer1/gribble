@@ -1001,18 +1001,18 @@ struct ResolvedWhiteSpace {
             && first_is_one_of(*collapse, CSS::Keyword::Preserve, CSS::Keyword::PreserveBreaks, CSS::Keyword::BreakSpaces);
     }
 
-    Optional<StringView> white_space_value() const
+    Optional<Utf16View> white_space_value() const
     {
         if (!collapse.has_value() || !wrap_mode.has_value())
             return {};
         auto nowrap = *wrap_mode == CSS::Keyword::Nowrap;
         switch (*collapse) {
         case CSS::Keyword::Collapse:
-            return nowrap ? "nowrap"sv : "normal"sv;
+            return nowrap ? u"nowrap"sv : u"normal"sv;
         case CSS::Keyword::Preserve:
-            return nowrap ? "pre"sv : "pre-wrap"sv;
+            return nowrap ? u"pre"sv : u"pre-wrap"sv;
         case CSS::Keyword::PreserveBreaks:
-            return nowrap ? OptionalNone {} : Optional<StringView> { "pre-line"sv };
+            return nowrap ? OptionalNone {} : Optional<Utf16View> { u"pre-line"sv };
         default:
             return {};
         }
@@ -1022,6 +1022,8 @@ struct ResolvedWhiteSpace {
 struct RecordedWhiteSpace {
     GC::Ref<DOM::Node> node;
     ResolvedWhiteSpace white_space;
+
+    void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(node); }
 };
 
 }
@@ -1140,13 +1142,10 @@ static bool author_style_sheet_sets_white_space(DOM::Element& element)
         return false;
     };
 
-    auto& style_sheets = element.document().style_sheets();
-    for (size_t index = 0; index < style_sheets.length(); ++index) {
-        auto* style_sheet = style_sheets.item(index);
-        if (!style_sheet || style_sheet->disabled())
+    for (auto const& style_sheet : element.document().style_scope().style_sheets()) {
+        if (style_sheet->disabled() || !style_sheet->is_origin_clean())
             continue;
-        auto rules = style_sheet->css_rules();
-        if (!rules.is_error() && rule_list_sets_white_space(rule_list_sets_white_space, *rules.value()))
+        if (rule_list_sets_white_space(rule_list_sets_white_space, style_sheet->rules()))
             return true;
     }
     return false;
@@ -1177,9 +1176,9 @@ bool element_changes_formatting(DOM::Element& element)
 }
 
 // Record the white-space style of nodes, which are about to be joined into another block.
-static GC::ConservativeVector<RecordedWhiteSpace> record_white_space_of_nodes(GC::RootVector<GC::Ref<DOM::Node>>& nodes)
+static GC::RootVector<RecordedWhiteSpace> record_white_space_of_nodes(GC::RootVector<GC::Ref<DOM::Node>>& nodes)
 {
-    GC::ConservativeVector<RecordedWhiteSpace> recorded;
+    GC::RootVector<RecordedWhiteSpace> recorded;
     GC::RootVector<GC::Ref<DOM::Node>> new_nodes;
     for (auto node : nodes) {
         auto white_space = resolved_white_space(node);
@@ -1589,8 +1588,8 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
         remove_node(*start_block->first_child());
 
     // 32. If start block is an ancestor of end block:
-    GC::ConservativeVector<RecordedNodeValue> values;
-    GC::ConservativeVector<RecordedWhiteSpace> recorded_white_space;
+    GC::RootVector<RecordedNodeValue> values;
+    GC::RootVector<RecordedWhiteSpace> recorded_white_space;
     if (start_block->is_ancestor_of(*end_block)) {
         // 1. Let reference node be end block.
         auto reference_node = end_block;
@@ -3999,7 +3998,16 @@ void push_down_values(Utf16FlyString const& command, GC::Ref<DOM::Node> node, Op
 
     // 10. If the effective command value of command is not loosely equivalent to new value on the parent of the last
     //     member of ancestor list, and new value is not null, abort this algorithm.
-    if (new_value.has_value() && ancestor_list.last()->parent()
+    // INTEROP: Replace simple inline font size wrappers even when no ancestor already has the requested size.
+    //          Keep container styles intact.
+    auto can_replace_inline_font_size = command == CommandNames::fontSize
+        && all_of(ancestor_list, [](auto const& ancestor) {
+               if (!is_simple_modifiable_element(ancestor))
+                   return false;
+               auto display = resolved_display(ancestor);
+               return display.has_value() && display->is_inline_outside() && display->is_flow_inside();
+           });
+    if (!can_replace_inline_font_size && new_value.has_value() && ancestor_list.last()->parent()
         && !values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(ancestor_list.last()->parent(), command)), new_value))
         return;
 
@@ -4061,11 +4069,9 @@ Vector<RecordedOverride> record_current_overrides(DOM::Document const& document)
 
     // 3. For each command in the list "bold", "italic", "strikethrough", "subscript", "superscript", "underline", in
     //    order: if there is a state override for command, add (command, command's state override) to overrides.
-    for (auto const& command : { CommandNames::bold, CommandNames::italic, CommandNames::strikethrough,
-             CommandNames::subscript, CommandNames::superscript, CommandNames::underline }) {
-        if (auto override = document.command_state_override(command); override.has_value())
-            overrides.empend(command, override.release_value());
-    }
+    // INTEROP: Preserve the order in which inline styles were enabled so reconstructed typing style has the same nesting.
+    for (auto const& entry : document.command_state_overrides())
+        overrides.empend(entry.key, entry.value);
 
     // 4. For each command in the list "fontName", "fontSize", "foreColor", "hiliteColor", in order: if there is a value
     //    override for command, add (command, command's value override) to overrides.
@@ -4122,10 +4128,10 @@ Vector<RecordedOverride> record_current_states_and_values(DOM::Document const& d
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#record-the-values
-GC::ConservativeVector<RecordedNodeValue> record_the_values_of_nodes(Vector<GC::Ref<DOM::Node>> const& node_list)
+GC::RootVector<RecordedNodeValue> record_the_values_of_nodes(Vector<GC::Ref<DOM::Node>> const& node_list)
 {
     // 1. Let values be a list of (node, command, specified command value) triples, initially empty.
-    GC::ConservativeVector<RecordedNodeValue> values;
+    GC::RootVector<RecordedNodeValue> values;
 
     // 2. For each node in node list, for each command in the list "subscript", "bold", "fontName",
     //    "fontSize", "foreColor", "hiliteColor", "italic", "strikethrough", and "underline" in that
@@ -4289,8 +4295,20 @@ void restore_states_and_values(DOM::Document& document, Vector<RecordedOverride>
 
     // 2. If node is not null,
     if (node) {
+        // INTEROP: Applying a state wraps the previously styled content. Reconstruct the innermost state first so
+        //          earlier enabled styles remain outside later ones, while font values keep their existing order.
+        Vector<RecordedOverride, 6> state_overrides;
+        for (auto const& override : overrides) {
+            if (override.value.has<bool>())
+                state_overrides.append(override);
+        }
+        auto remaining_state_overrides = state_overrides.size();
+
         // then for each (command, override) pair in overrides, in order:
         for (auto override : overrides) {
+            if (override.value.has<bool>())
+                override = state_overrides[--remaining_state_overrides];
+
             // 1. If override is a boolean, and queryCommandState(command) returns something different from override,
             //    take the action for command, with value equal to the empty string.
             if (override.value.has<bool>() && MUST(document.query_command_state(override.command)) != override.value.get<bool>()) {
@@ -5302,7 +5320,8 @@ bool values_are_loosely_equivalent(Utf16FlyString const& command, Optional<Utf16
 GC::Ptr<DOM::Node> wrap(
     GC::RootVector<GC::Ref<DOM::Node>> node_list,
     Function<bool(GC::Ref<DOM::Node>)> sibling_criteria,
-    Function<GC::Ptr<DOM::Node>()> new_parent_instructions)
+    Function<GC::Ptr<DOM::Node>()> new_parent_instructions,
+    PreservePrecedingLineBreak preserve_preceding_line_break)
 {
     VERIFY(!node_list.is_empty());
 
@@ -5479,7 +5498,10 @@ GC::Ptr<DOM::Node> wrap(
     }
 
     // 16. Remove extraneous line breaks from new parent.
-    remove_extraneous_line_breaks_from_a_node(*new_parent);
+    // INTEROP: Inserting a paragraph keeps the line break before its newly wrapped content.
+    if (preserve_preceding_line_break == PreservePrecedingLineBreak::No)
+        remove_extraneous_line_breaks_before_node(*new_parent);
+    remove_extraneous_line_breaks_at_the_end_of_node(*new_parent);
 
     // 17. Return new parent.
     return new_parent;
@@ -5519,15 +5541,8 @@ CSSPixels font_size_to_pixel_size(Utf16View const& font_size)
     if (!keyword.has_value())
         return pixel_size;
 
-    // Convert the keyword to an absolute-size
-    auto absolute_size = CSS::keyword_to_absolute_size(keyword.value());
-
-    // If that failed - give up
-    if (!absolute_size.has_value())
-        return pixel_size;
-
-    // Return scaled pixel size
-    return CSS::StyleComputer::absolute_size_mapping(absolute_size.value(), pixel_size);
+    // Return scaled pixel size, or give up if the keyword is not an absolute-size
+    return CSSPixels::from_raw(CSS::ComputedValuesFFI::rust_absolute_size_font_mapping(to_underlying(keyword.value()), pixel_size.raw_value()));
 }
 
 void for_each_node_effectively_contained_in_range(GC::Ptr<DOM::Range> range, Function<TraversalDecision(GC::Ref<DOM::Node>)> callback)

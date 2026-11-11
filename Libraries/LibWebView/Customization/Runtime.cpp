@@ -347,7 +347,8 @@ bool Runtime::is_context_current(ExecutionContext const& context) const
             continue;
 
         auto const& page = *record.page;
-        if (!page.is_open() || &page.view().session() != session || context.tab_id != static_cast<i64>(page.view().view_id()) + 1)
+        auto tab_id = tab_storage_numeric_id(page.view());
+        if (!page.is_open() || &page.view().session() != session || !tab_id.has_value() || context.tab_id != *tab_id)
             return false;
         if (context.frame_id != record.navigable_id || !page.view().has_traversable())
             return false;
@@ -359,6 +360,30 @@ bool Runtime::is_context_current(ExecutionContext const& context) const
         return active_document.id() == context.document_id && active_document.host().ptr() == &page;
     }
     return false;
+}
+
+Optional<Runtime::TabStorageEntry::Identity> Runtime::tab_storage_identity(ViewImplementation const& view) const
+{
+    using Identity = TabStorageEntry::Identity;
+    if (auto logical_identity = view.logical_tab_identity(); logical_identity.has_value()) {
+        if (!logical_identity->is_valid())
+            return {};
+        return Identity { .kind = Identity::Kind::LogicalTab, .logical_tab = *logical_identity };
+    }
+    return Identity { .kind = Identity::Kind::UntrackedView, .view_id = view.view_id() };
+}
+
+Optional<i64> Runtime::tab_storage_numeric_id(ViewImplementation const& view) const
+{
+    constexpr u64 maximum_safe_javascript_tab_id = 9007199254740991ULL;
+    if (auto logical_identity = view.logical_tab_identity(); logical_identity.has_value()) {
+        if (!logical_identity->is_valid() || static_cast<u64>(logical_identity->tab_id) > maximum_safe_javascript_tab_id)
+            return {};
+        return logical_identity->tab_id;
+    }
+    if (view.view_id() >= maximum_safe_javascript_tab_id)
+        return {};
+    return static_cast<i64>(view.view_id() + 1);
 }
 
 bool Runtime::is_token_current(StringView token_hex)
@@ -497,10 +522,10 @@ void Runtime::opened_tab_closed(u64 view_id)
     }
 }
 
-void Runtime::clear_tab_storage_for_view(u64 view_id)
+void Runtime::clear_tab_storage_for_untracked_view(u64 view_id)
 {
     m_tab_storage.remove_all_matching([&](auto const& entry) {
-        if (entry.view_id != view_id)
+        if (entry.identity.kind != TabStorageEntry::Identity::Kind::UntrackedView || entry.identity.view_id != view_id)
             return false;
         m_tab_storage_bytes -= entry.serialized_tab.bytes().size();
         return true;
@@ -508,22 +533,35 @@ void Runtime::clear_tab_storage_for_view(u64 view_id)
     m_tab_storage_close_listener_ids.remove(view_id);
 }
 
+void Runtime::forget_logical_tab_identity(LogicalTabIdentity const& identity)
+{
+    if (!identity.is_valid())
+        return;
+    m_tab_storage.remove_all_matching([&](auto const& entry) {
+        if (entry.identity.kind != TabStorageEntry::Identity::Kind::LogicalTab || !(entry.identity.logical_tab == identity))
+            return false;
+        m_tab_storage_bytes -= entry.serialized_tab.bytes().size();
+        return true;
+    });
+}
+
 void Runtime::clear_tab_storage_for_installation(StringView installation_id)
 {
-    Vector<u64> changed_view_ids;
     m_tab_storage.remove_all_matching([&](auto const& entry) {
         if (entry.installation_id != installation_id)
             return false;
         m_tab_storage_bytes -= entry.serialized_tab.bytes().size();
-        if (!changed_view_ids.contains_slow(entry.view_id))
-            changed_view_ids.append(entry.view_id);
         return true;
     });
-
-    for (auto view_id : changed_view_ids) {
-        bool still_has_data = m_tab_storage.find_if([&](auto const& entry) { return entry.view_id == view_id; }) != m_tab_storage.end();
-        if (still_has_data)
-            continue;
+    Vector<u64> empty_listener_views;
+    for (auto const& listener : m_tab_storage_close_listener_ids) {
+        bool still_has_data = m_tab_storage.find_if([&](auto const& entry) {
+            return entry.identity.kind == TabStorageEntry::Identity::Kind::UntrackedView && entry.identity.view_id == listener.key;
+        }) != m_tab_storage.end();
+        if (!still_has_data)
+            empty_listener_views.append(listener.key);
+    }
+    for (auto view_id : empty_listener_views) {
         auto listener_id = m_tab_storage_close_listener_ids.take(view_id);
         if (listener_id.has_value()) {
             if (auto view = ViewImplementation::find_view_by_id(view_id); view.has_value())
@@ -535,10 +573,13 @@ void Runtime::clear_tab_storage_for_installation(StringView installation_id)
 void Runtime::ensure_tab_storage_close_listener(WebContentPage& page)
 {
     auto view_id = page.view().view_id();
+    auto identity = tab_storage_identity(page.view());
+    if (!identity.has_value() || identity->kind != TabStorageEntry::Identity::Kind::UntrackedView)
+        return;
     if (m_tab_storage_close_listener_ids.contains(view_id))
         return;
     auto listener_id = page.view().add_close_listener([this, view_id] {
-        clear_tab_storage_for_view(view_id);
+        clear_tab_storage_for_untracked_view(view_id);
     });
     m_tab_storage_close_listener_ids.set(view_id, listener_id);
 }
@@ -1025,8 +1066,13 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
             auto capabilities = capabilities_for_grants(grants);
             if (!capabilities.is_empty() && document_id.has_value()) {
                 auto& owner = owner_for(host.client());
+                auto tab_id = tab_storage_numeric_id(host.view());
+                if (!tab_id.has_value()) {
+                    skip("browser tab identity is invalid"sv);
+                    continue;
+                }
                 ExecutionContext context {
-                    .tab_id = static_cast<i64>(host.view().view_id()) + 1,
+                    .tab_id = *tab_id,
                     .frame_id = navigable_id,
                     .document_id = *document_id,
                     .generation = 0,
@@ -1543,16 +1589,29 @@ void Runtime::handle_gm_request(WebContentPage& page, String const& token_hex, u
     auto const& payload = parsed_payload.value().as_object();
 
     if (operation == "getTabs"sv) {
-        auto current_view_id = record.page->view().view_id();
+        auto current_identity = tab_storage_identity(record.page->view());
+        auto current_tab_id = tab_storage_numeric_id(record.page->view());
         constexpr u64 maximum_safe_javascript_tab_id = 9007199254740991ULL;
-        if (record.context.tab_id <= 0 || current_view_id >= maximum_safe_javascript_tab_id || current_view_id + 1 != static_cast<u64>(record.context.tab_id)) {
+        if (!current_identity.has_value() || !current_tab_id.has_value() || record.context.tab_id <= 0 || *current_tab_id != record.context.tab_id) {
             fail("The current browser tab identity is unavailable"sv);
             return;
         }
 
+        auto public_key_for_identity = [&](TabStorageEntry::Identity const& identity) -> Optional<String> {
+            if (identity.kind == TabStorageEntry::Identity::Kind::LogicalTab) {
+                if (!identity.logical_tab.is_valid() || static_cast<u64>(identity.logical_tab.tab_id) > maximum_safe_javascript_tab_id)
+                    return {};
+                return String::number(identity.logical_tab.tab_id);
+            }
+            if (identity.view_id >= maximum_safe_javascript_tab_id)
+                return {};
+            return String::number(identity.view_id + 1);
+        };
+
         JsonObject tabs;
         Checked<size_t> estimated_response_bytes = 512;
         size_t matching_entries = 0;
+        HashTable<String> public_keys;
 
         // Validate and size the entire snapshot before constructing it. Each stored tab object is
         // already bounded, but parsing then serializing it may change its spelling; the explicit
@@ -1560,10 +1619,12 @@ void Runtime::handle_gm_request(WebContentPage& page, String const& token_hex, u
         for (auto const& entry : m_tab_storage) {
             if (entry.installation_id != record.installation_id)
                 continue;
-            if (entry.view_id >= maximum_safe_javascript_tab_id || matching_entries >= maximum_tab_storage_entries) {
+            auto public_key = public_key_for_identity(entry.identity);
+            if (!public_key.has_value() || matching_entries >= maximum_tab_storage_entries || public_keys.contains(*public_key)) {
                 fail("GM_getTabs encountered an unsafe tab identity or entry count"sv);
                 return;
             }
+            public_keys.set(*public_key);
             ++matching_entries;
             auto parsed = JsonValue::from_string(entry.serialized_tab);
             if (parsed.is_error() || !parsed.value().is_object()) {
@@ -1586,23 +1647,24 @@ void Runtime::handle_gm_request(WebContentPage& page, String const& token_hex, u
                 continue;
             auto parsed = JsonValue::from_string(entry.serialized_tab);
             VERIFY(!parsed.is_error() && parsed.value().is_object());
-            auto tab_id = entry.view_id + 1;
-            auto key = String::number(tab_id);
-            tabs.set(key, parsed.release_value());
+            auto key = public_key_for_identity(entry.identity);
+            VERIFY(key.has_value());
+            tabs.set(*key, parsed.release_value());
         }
         send_response(page, token_hex, request_id, JsonValue { move(tabs) });
         return;
     }
 
     if (operation == "getTab"sv || operation == "saveTab"sv) {
-        if (record.context.tab_id <= 0 || record.page->view().view_id() + 1 != static_cast<u64>(record.context.tab_id)) {
+        auto identity = tab_storage_identity(record.page->view());
+        auto tab_id = tab_storage_numeric_id(record.page->view());
+        if (!identity.has_value() || !tab_id.has_value() || record.context.tab_id <= 0 || *tab_id != record.context.tab_id) {
             fail("The current browser tab identity is unavailable"sv);
             return;
         }
 
-        auto view_id = record.page->view().view_id();
         auto entry = m_tab_storage.find_if([&](auto const& candidate) {
-            return candidate.view_id == view_id && candidate.installation_id == record.installation_id;
+            return candidate.identity == *identity && candidate.installation_id == record.installation_id;
         });
 
         if (operation == "getTab"sv) {
@@ -1643,7 +1705,7 @@ void Runtime::handle_gm_request(WebContentPage& page, String const& token_hex, u
         }
         ensure_tab_storage_close_listener(*record.page);
         if (entry == m_tab_storage.end()) {
-            m_tab_storage.append({ view_id, record.installation_id, move(serialized) });
+            m_tab_storage.append({ *identity, record.installation_id, move(serialized) });
         } else {
             entry->serialized_tab = move(serialized);
         }

@@ -9,8 +9,10 @@
 #include <AK/Error.h>
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
+#include <LibRegex/ECMAScriptRegex.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Identity/Profile.h>
 
@@ -20,6 +22,17 @@ enum class IdentityPolicyAction : u8 {
     Native,
     Exclude,
     Profile,
+};
+
+enum class IdentitySiteRuleMatchKind : u8 {
+    HostAndPath,
+    ExactURL,
+    RegularExpression,
+};
+
+enum class IdentitySiteRuleOrdering : u8 {
+    NativeSpecificity,
+    ImportedSourceOrder,
 };
 
 enum class IdentityProvenance : u8 {
@@ -70,6 +83,9 @@ struct WEBVIEW_API IdentitySiteRule {
     String path_glob { "*"_string };
     IdentityPolicyAction action { IdentityPolicyAction::Native };
     Optional<String> profile_id;
+    IdentitySiteRuleMatchKind match_kind { IdentitySiteRuleMatchKind::HostAndPath };
+    Optional<String> selector;
+    IdentitySiteRuleOrdering ordering { IdentitySiteRuleOrdering::NativeSpecificity };
 };
 
 struct WEBVIEW_API IdentityPolicyConfiguration {
@@ -104,6 +120,9 @@ public:
     static constexpr size_t maximum_rule_id_bytes = 128;
     static constexpr size_t maximum_host_pattern_bytes = 512;
     static constexpr size_t maximum_path_glob_bytes = 512;
+    static constexpr size_t maximum_exact_url_selector_bytes = 16 * 1024;
+    static constexpr size_t maximum_regex_selector_bytes = 512;
+    static constexpr size_t maximum_regex_site_rules = 16;
     static constexpr size_t maximum_resolution_url_bytes = 16 * 1024;
     static constexpr size_t maximum_glob_comparisons_per_resolution = 4 * 1024 * 1024;
     static constexpr size_t maximum_selector_hosts = 1024;
@@ -126,6 +145,7 @@ public:
         u8 host_kind { 0 };
         size_t host_specificity { 0 };
         size_t path_specificity { 0 };
+        OwnPtr<regex::ECMAScriptRegex> regex;
     };
 
     struct CompiledCustomPool {
@@ -146,6 +166,8 @@ private:
     HashMap<i64, IdentityOverride> m_window_overrides;
     HashMap<i64, IdentityOverride> m_tab_overrides;
     Vector<CompiledSiteRule> m_site_rules;
+    bool m_has_exact_url_rules { false };
+    bool m_has_regex_rules { false };
     bool m_google_site_rules_override_context { false };
     IdentitySelectorMode m_selector_mode { IdentitySelectorMode::Structured };
     Vector<CompiledSiteRule> m_blacklist_hosts;

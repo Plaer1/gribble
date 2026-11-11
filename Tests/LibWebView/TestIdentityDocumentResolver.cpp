@@ -84,6 +84,9 @@ TEST_CASE(document_identity_resolver_preserves_policy_precedence_and_context_iso
         .path_glob = "*"_string,
         .action = IdentityPolicyAction::Profile,
         .profile_id = "site"_string,
+        .match_kind = IdentitySiteRuleMatchKind::HostAndPath,
+        .selector = {},
+        .ordering = IdentitySiteRuleOrdering::NativeSpecificity,
     });
     auto policy = create_policy(move(configuration));
 
@@ -257,6 +260,9 @@ TEST_CASE(document_identity_resolver_maps_native_exclusion_and_fallback_without_
         .path_glob = "*"_string,
         .action = IdentityPolicyAction::Exclude,
         .profile_id = {},
+        .match_kind = IdentitySiteRuleMatchKind::HostAndPath,
+        .selector = {},
+        .ordering = IdentitySiteRuleOrdering::NativeSpecificity,
     });
     auto policy = create_policy(move(configuration));
 
@@ -450,6 +456,9 @@ TEST_CASE(document_identity_resolver_preserves_policy_evaluation_diagnostic)
             .path_glob = pattern,
             .action = IdentityPolicyAction::Profile,
             .profile_id = "site"_string,
+            .match_kind = IdentitySiteRuleMatchKind::HostAndPath,
+            .selector = {},
+            .ordering = IdentitySiteRuleOrdering::NativeSpecificity,
         });
     }
     auto policy = create_policy(move(configuration));

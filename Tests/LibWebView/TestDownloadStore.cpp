@@ -5,9 +5,9 @@
  */
 
 #include <AK/NumericLimits.h>
+#include <LibDatabase/Database.h>
 #include <LibHTTP/Cookie/IncludeCredentials.h>
 #include <LibHTTP/Header.h>
-#include <LibDatabase/Database.h>
 #include <LibTest/TestCase.h>
 #include <LibWebView/DownloadStore.h>
 
@@ -37,6 +37,7 @@ static WebView::DownloadRecord example_download(i64 id = 7)
         .created_time = UnixDateTime::from_seconds_since_epoch(1000),
         .can_restart_from_zero = true,
         .may_replace_destination = true,
+        .same_site_context = { .status = HTTP::Cookie::SameSiteStatus::CrossSite, .is_top_level_navigation = true, .is_safe_method = true },
     };
 }
 
@@ -62,6 +63,9 @@ TEST_CASE(downloads_round_trip)
     EXPECT_EQ(download.created_time, UnixDateTime::from_seconds_since_epoch(1000));
     EXPECT(download.can_restart_from_zero);
     EXPECT(download.may_replace_destination);
+    EXPECT_EQ(download.same_site_context.status, HTTP::Cookie::SameSiteStatus::CrossSite);
+    EXPECT(download.same_site_context.is_top_level_navigation);
+    EXPECT(download.same_site_context.is_safe_method);
 
     EXPECT_EQ(download.segments.size(), 2u);
     EXPECT_EQ(download.segments[0].start_offset, 0u);
@@ -126,6 +130,23 @@ TEST_CASE(corrupt_numeric_fields_are_skipped)
     store->remove_download(2);
     store->remove_download(3);
     EXPECT_EQ(store->maximum_download_id(), 0);
+}
+
+TEST_CASE(invalid_persisted_same_site_context_is_skipped)
+{
+    auto database = create_database();
+    auto store = create_store(database);
+    store->save_download(example_download(1));
+
+    auto invalid_update = example_download(1);
+    invalid_update.same_site_context.status = static_cast<HTTP::Cookie::SameSiteStatus>(255);
+    store->save_download(invalid_update);
+    auto unchanged = store->resumable_downloads();
+    ASSERT(unchanged.size() == 1u);
+    EXPECT_EQ(unchanged.first().same_site_context.status, HTTP::Cookie::SameSiteStatus::CrossSite);
+
+    MUST(database->execute_raw("UPDATE Downloads SET safe_method = 2 WHERE id = 1;"sv));
+    EXPECT(store->resumable_downloads().is_empty());
 }
 
 TEST_CASE(saving_a_download_again_replaces_its_segments)
@@ -269,6 +290,85 @@ TEST_CASE(a_database_left_at_an_older_schema_is_brought_forward)
 
     store->save_download(example_download(6));
     EXPECT_EQ(store->resumable_downloads().size(), 2u);
+}
+
+TEST_CASE(version_four_download_schemas_reconcile_both_persisted_contexts)
+{
+    for (bool had_request_context : { false, true }) {
+        auto database = create_database();
+        auto context_columns = had_request_context
+            ? "request_context TEXT"sv
+            : "same_site INTEGER NOT NULL DEFAULT 1, top_level_navigation INTEGER NOT NULL DEFAULT 0, safe_method INTEGER NOT NULL DEFAULT 0"sv;
+
+        auto schema = MUST(String::formatted(R"(
+            CREATE TABLE Downloads (
+                id INTEGER PRIMARY KEY, url TEXT NOT NULL, display_url TEXT NOT NULL,
+                destination TEXT NOT NULL, temporary_destination TEXT NOT NULL,
+                total_size INTEGER NOT NULL, etag TEXT NOT NULL, last_modified TEXT NOT NULL,
+                segments TEXT NOT NULL, created_time INTEGER NOT NULL, updated_time INTEGER NOT NULL,
+                can_restart_from_zero INTEGER NOT NULL DEFAULT 0,
+                may_replace_destination INTEGER NOT NULL DEFAULT 0,
+                {}
+            );
+            CREATE TABLE SchemaVersions (store TEXT PRIMARY KEY, version INTEGER NOT NULL);
+            INSERT INTO SchemaVersions (store, version) VALUES ('Downloads', 4);
+            INSERT INTO Downloads (id, url, display_url, destination, temporary_destination, total_size, etag, last_modified, segments, created_time, updated_time, can_restart_from_zero, may_replace_destination)
+                VALUES (9, 'https://example.com/file', 'https://example.com/file', '/tmp/file', '/tmp/file.download', 12, '', '', '[{{"start":0,"end":11,"next":0}}]', 10, 10, 1, 1);
+        )",
+            context_columns));
+        MUST(database->execute_raw(move(schema)));
+
+        if (had_request_context) {
+            WebView::DownloadRequestContext legacy_context {
+                .headers = { { "User-Agent"sv, "Legacy v4"sv } },
+                .include_credentials = HTTP::Cookie::IncludeCredentials::No,
+            };
+            auto serialized_context = MUST(WebView::serialize_download_request_context(legacy_context));
+            auto update = MUST(database->prepare_statement("UPDATE Downloads SET request_context = ? WHERE id = 9;"sv));
+            MUST(database->try_execute_statement(update, {}, serialized_context));
+        } else {
+            MUST(database->execute_raw("UPDATE Downloads SET same_site = 0, top_level_navigation = 1, safe_method = 1 WHERE id = 9;"sv));
+        }
+
+        EXPECT_EQ(MUST(WebView::DownloadStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
+        auto store = MUST(WebView::DownloadStore::create(*database));
+        auto legacy_rows = store->resumable_downloads();
+        EXPECT_EQ(legacy_rows.size(), 1u);
+        EXPECT_EQ(legacy_rows.first().id, 9);
+        EXPECT(legacy_rows.first().can_restart_from_zero);
+        EXPECT(legacy_rows.first().may_replace_destination);
+        EXPECT_EQ(legacy_rows.first().same_site_context.status, had_request_context ? HTTP::Cookie::SameSiteStatus::SameSite : HTTP::Cookie::SameSiteStatus::CrossSite);
+        EXPECT_EQ(legacy_rows.first().same_site_context.is_top_level_navigation, !had_request_context);
+        EXPECT_EQ(legacy_rows.first().same_site_context.is_safe_method, !had_request_context);
+        EXPECT_EQ(legacy_rows.first().request_context.has_value(), had_request_context);
+        if (had_request_context) {
+            ASSERT(legacy_rows.first().request_context.has_value());
+            EXPECT_EQ(legacy_rows.first().request_context->include_credentials, HTTP::Cookie::IncludeCredentials::No);
+            EXPECT_EQ(legacy_rows.first().request_context->headers.first().value, "Legacy v4"sv);
+        }
+
+        auto updated = example_download(9);
+        updated.request_context = WebView::DownloadRequestContext {
+            .headers = { { "User-Agent"sv, "Gribble test"sv } },
+            .include_credentials = HTTP::Cookie::IncludeCredentials::No,
+        };
+        updated.same_site_context = {
+            .status = HTTP::Cookie::SameSiteStatus::CrossSite,
+            .is_top_level_navigation = true,
+            .is_safe_method = false,
+        };
+        store->save_download(updated);
+
+        auto round_tripped = store->resumable_downloads();
+        EXPECT_EQ(round_tripped.size(), 1u);
+        EXPECT(round_tripped.first().request_context.has_value());
+        EXPECT_EQ(round_tripped.first().request_context->include_credentials, HTTP::Cookie::IncludeCredentials::No);
+        EXPECT_EQ(round_tripped.first().request_context->headers.size(), 1u);
+        EXPECT_EQ(round_tripped.first().request_context->headers.first().value, "Gribble test"sv);
+        EXPECT_EQ(round_tripped.first().same_site_context.status, HTTP::Cookie::SameSiteStatus::CrossSite);
+        EXPECT(round_tripped.first().same_site_context.is_top_level_navigation);
+        EXPECT(!round_tripped.first().same_site_context.is_safe_method);
+    }
 }
 
 TEST_CASE(migrating_an_already_migrated_schema_is_a_no_op)

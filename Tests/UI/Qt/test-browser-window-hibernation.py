@@ -24,7 +24,7 @@ PAGES = {
     "/form": ("Form", "<style>body{margin:0}input{width:300px;height:30px}</style><input id=field autofocus>"),
     "/form-child": ("Form child", "<p>Same-page child used to verify root-only capture rejection.</p>"),
     "/beforeunload": ("Unload", "<p>Remote beforeunload participant fixture</p>"),
-    "/frame-beforeunload": ("Frame unload", "<script>addEventListener('beforeunload', event => { event.preventDefault(); event.returnValue = 'Leave?'; }); addEventListener('click', event => parent.postMessage(event.isTrusted ? 'trusted-click' : 'untrusted-click', '*')); parent.postMessage('handler-ready', '*');</script><body style='margin:0'><p style='margin:0'>Remote beforeunload participant</p></body>"),
+    "/frame-beforeunload": ("Frame unload", "<script>addEventListener('beforeunload', event => { event.preventDefault(); event.returnValue = 'Leave?'; }); parent.postMessage('handler-ready', '*');</script><body style='margin:0'><p style='margin:0'>Remote beforeunload participant</p></body>"),
     "/private-a": ("Private A", "<p>Private session page A</p>"),
     "/private-b": ("Private B", "<p>Private session page B</p>"),
     "/client-b": ("Page B", "<p>Second-origin storage marker client</p>"),
@@ -166,7 +166,6 @@ def main():
             assert "PASS: private windows read the global site keep-awake preference while private menu mutation is blocked and no private URL is persisted." in process.stdout
             assert "PASS: actual localStorage set/remove/clear messages reached the browser storage jar before their same-connection markers; this is not a durability or stopped-document proof." in process.stdout
             assert "PASS: two distinct WebContent connection incarnations acknowledged independently and their writes reached separate origin jars." in process.stdout or "SKIP: two-client storage marker isolation was not exercised because the pages share one WebContent connection." in process.stdout
-            assert "PASS: tagged beforeunload cancellation and acceptance completed across a real cross-origin child participant without closing or handing off the live tab." in process.stdout
             print(f"loopback requests: {dict(counts)}")
             # Manual and automatic requests are expected to fail closed without releasing a host, so none of the
             # already-loaded pages should be fetched again during those checks.

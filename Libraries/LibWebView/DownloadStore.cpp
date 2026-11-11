@@ -6,6 +6,7 @@
 
 #include <AK/Array.h>
 #include <AK/Base64.h>
+#include <AK/ByteString.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
@@ -18,7 +19,8 @@ namespace WebView {
 static constexpr u32 DOWNLOAD_SCHEMA_BASELINE_VERSION = 1u;
 static constexpr u32 DOWNLOAD_SCHEMA_RESTARTABILITY_VERSION = 2u;
 static constexpr u32 DOWNLOAD_SCHEMA_REPLACEMENT_VERSION = 3u;
-static constexpr u32 DOWNLOAD_SCHEMA_REQUEST_CONTEXT_VERSION = 4u;
+static constexpr u32 DOWNLOAD_SCHEMA_CONTEXTS_VERSION = 4u;
+static constexpr u32 DOWNLOAD_SCHEMA_CONTEXT_RECONCILIATION_VERSION = 5u;
 static constexpr size_t maximum_request_context_headers = 256;
 static constexpr size_t maximum_request_context_raw_bytes = 64 * 1024;
 static constexpr size_t maximum_request_context_json_bytes = 128 * 1024;
@@ -149,6 +151,23 @@ ErrorOr<DownloadRequestContext> parse_download_request_context(StringView serial
     return context;
 }
 
+static ErrorOr<bool> download_column_exists(Database::Database& database, StringView column_name)
+{
+    bool exists = false;
+    auto statement = TRY(database.prepare_statement("SELECT 1 FROM pragma_table_info('Downloads') WHERE name = ?;"sv));
+    TRY(database.try_execute_statement(statement, [&](auto) -> ErrorOr<void> {
+        exists = true;
+        return {}; }, TRY(String::from_utf8(column_name))));
+    return exists;
+}
+
+static ErrorOr<void> ensure_download_column(Database::Database& database, StringView column_name, StringView declaration)
+{
+    if (TRY(download_column_exists(database, column_name)))
+        return {};
+    return database.execute_raw(TRY(ByteString::formatted("ALTER TABLE Downloads ADD COLUMN {} {};", column_name, declaration)));
+}
+
 static String serialize_segments(Vector<DownloadSegmentRecord> const& segments)
 {
     JsonArray serialized;
@@ -236,10 +255,25 @@ ErrorOr<Database::MigrationOutcome> DownloadStore::migrate_schema(Database::Data
             )#"sv,
         },
         {
-            .version = DOWNLOAD_SCHEMA_REQUEST_CONTEXT_VERSION,
+            .version = DOWNLOAD_SCHEMA_CONTEXTS_VERSION,
             .sql = R"#(
                 ALTER TABLE Downloads ADD COLUMN request_context TEXT;
+                ALTER TABLE Downloads ADD COLUMN same_site INTEGER NOT NULL DEFAULT 1;
+                ALTER TABLE Downloads ADD COLUMN top_level_navigation INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE Downloads ADD COLUMN safe_method INTEGER NOT NULL DEFAULT 0;
             )#"sv,
+        },
+        {
+            // Version 4 was independently used for request_context and SameSiteContext.
+            // Reconcile either already-migrated schema without dropping persisted download state.
+            .version = DOWNLOAD_SCHEMA_CONTEXT_RECONCILIATION_VERSION,
+            .backfill = [](Database::Database& database) -> ErrorOr<void> {
+                TRY(ensure_download_column(database, "request_context"sv, "TEXT"sv));
+                TRY(ensure_download_column(database, "same_site"sv, "INTEGER NOT NULL DEFAULT 1"sv));
+                TRY(ensure_download_column(database, "top_level_navigation"sv, "INTEGER NOT NULL DEFAULT 0"sv));
+                TRY(ensure_download_column(database, "safe_method"sv, "INTEGER NOT NULL DEFAULT 0"sv));
+                return {};
+            },
         },
     });
 
@@ -264,10 +298,13 @@ ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& 
             can_restart_from_zero,
             may_replace_destination,
             request_context,
+            same_site,
+            top_level_navigation,
+            safe_method,
             created_time,
             updated_time
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             url = excluded.url,
             display_url = excluded.display_url,
@@ -280,6 +317,9 @@ ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& 
             can_restart_from_zero = excluded.can_restart_from_zero,
             may_replace_destination = excluded.may_replace_destination,
             request_context = excluded.request_context,
+            same_site = excluded.same_site,
+            top_level_navigation = excluded.top_level_navigation,
+            safe_method = excluded.safe_method,
             updated_time = excluded.updated_time;
     )#"sv));
 
@@ -292,7 +332,14 @@ ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& 
         SELECT id, url, display_url, destination, temporary_destination, total_size, etag, last_modified, segments, can_restart_from_zero, created_time, may_replace_destination,
             CASE WHEN request_context IS NULL THEN 0 ELSE 1 END AS has_request_context,
             CASE WHEN request_context IS NOT NULL AND typeof(request_context) = 'text' AND length(CAST(request_context AS BLOB)) <= 131072 THEN request_context ELSE NULL END AS bounded_request_context,
-            CASE WHEN request_context IS NULL OR (typeof(request_context) = 'text' AND length(CAST(request_context AS BLOB)) <= 131072) THEN 1 ELSE 0 END AS request_context_is_bounded_text
+            CASE WHEN request_context IS NULL OR (typeof(request_context) = 'text' AND length(CAST(request_context AS BLOB)) <= 131072) THEN 1 ELSE 0 END AS request_context_is_bounded_text,
+            same_site,
+            top_level_navigation,
+            safe_method,
+            CASE WHEN typeof(same_site) = 'integer' AND same_site IN (0, 1)
+                AND typeof(top_level_navigation) = 'integer' AND top_level_navigation IN (0, 1)
+                AND typeof(safe_method) = 'integer' AND safe_method IN (0, 1)
+                THEN 1 ELSE 0 END AS same_site_context_is_valid
         FROM Downloads
         ORDER BY id ASC;
     )#"sv));
@@ -324,6 +371,9 @@ void DownloadStore::save_download(DownloadRecord const& download, UnixDateTime u
         return;
     if (download.id < 0 || download.total_size < 0)
         return;
+    if (download.same_site_context.status != HTTP::Cookie::SameSiteStatus::SameSite
+        && download.same_site_context.status != HTTP::Cookie::SameSiteStatus::CrossSite)
+        return;
 
     Optional<String> request_context;
     if (download.request_context.has_value()) {
@@ -348,6 +398,9 @@ void DownloadStore::save_download(DownloadRecord const& download, UnixDateTime u
         download.can_restart_from_zero,
         download.may_replace_destination,
         request_context,
+        download.same_site_context.status == HTTP::Cookie::SameSiteStatus::SameSite,
+        download.same_site_context.is_top_level_navigation,
+        download.same_site_context.is_safe_method,
         download.created_time,
         updated_at);
 }
@@ -373,6 +426,8 @@ Vector<DownloadRecord> DownloadStore::resumable_downloads()
             auto id = m_database->result_i64_checked(statement_id, 0);
             auto total_size = m_database->result_i64_checked(statement_id, 5);
             if (id.is_error() || total_size.is_error() || id.value() < 0 || total_size.value() < 0)
+                return {};
+            if (!m_database->result_column<bool>(statement_id, 18))
                 return {};
 
             auto segments = deserialize_segments(m_database->result_column<String>(statement_id, 8));
@@ -407,6 +462,11 @@ Vector<DownloadRecord> DownloadStore::resumable_downloads()
                 .can_restart_from_zero = m_database->result_column<bool>(statement_id, 9),
                 .may_replace_destination = m_database->result_column<bool>(statement_id, 11),
                 .request_context = move(request_context),
+                .same_site_context = {
+                    .status = m_database->result_column<bool>(statement_id, 15) ? HTTP::Cookie::SameSiteStatus::SameSite : HTTP::Cookie::SameSiteStatus::CrossSite,
+                    .is_top_level_navigation = m_database->result_column<bool>(statement_id, 16),
+                    .is_safe_method = m_database->result_column<bool>(statement_id, 17),
+                },
             });
 
             return {};

@@ -6,18 +6,20 @@
 # data that the bindings of both languages can convert, so it gets a representation in each language that names it,
 # wherever its IDL defines it.
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Dict
-from typing import Iterable
 from typing import List
 from typing import Set
 
 from Generators.libweb_bindings.context import GenerationContext
 from Generators.libweb_bindings.rust_members import rust_members
 from Generators.libweb_bindings.rust_types import cpp_interface
+from Generators.libweb_bindings.rust_types import inheriting_interfaces
 from Generators.libweb_bindings.rust_types import is_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_named_union
 from Generators.libweb_bindings.rust_types import runtime_union_type
+from Generators.libweb_bindings.rust_types import rust_interface
 from Utils.webidl_parser import Dictionary
 from Utils.webidl_parser import IDLType
 from Utils.webidl_parser import IDLUnionType
@@ -93,6 +95,9 @@ class DefinitionUsage:
         self.cpp_dictionary_names: Set[str] = set()
         # The interfaces implemented in Rust that the C++ bindings convert objects of, and so need a C++ class for.
         self.rust_interfaces_named_by_cpp: Dict[str, Interface] = {}
+        # The interfaces implemented in Rust that others inherit from and that the interfaces implemented in Rust
+        # convert JS values to.
+        self.rust_any_interfaces: Dict[str, Interface] = {}
         self._collect_rust_dictionaries()
         self._collect_cpp_dictionaries()
         self._collect_rust_interfaces_named_by_cpp()
@@ -112,7 +117,14 @@ class DefinitionUsage:
             if interface is None or not is_implemented_in_rust(interface):
                 continue
             members = rust_members(interface)
+            parent = self.context.interfaces.get(interface.parent_name)
+            if parent is not None and not is_implemented_in_rust(parent):
+                # NB: The bindings of the interface name the interface implemented in C++ it inherits from, whose
+                #     interface prototype object and interface object are the prototypes of its own.
+                self.cpp_interfaces_named_by_rust[parent.name] = parent
             for attribute in members.attributes:
+                if attribute.event_type is not None:
+                    continue
                 has_setter = attribute.setter_method is not None
                 self._name_for_rust(attribute.attribute.type, from_js=has_setter, to_js=True)
             operations = [
@@ -122,6 +134,8 @@ class DefinitionUsage:
             ]
             if members.indexed_property_getter is not None:
                 operations.append(members.indexed_property_getter.operation.operation)
+            if members.indexed_property_setter is not None:
+                self._name_for_rust(members.indexed_property_setter.value_parameter.type, from_js=True, to_js=False)
             for operation in operations:
                 self._name_for_rust(operation.return_type, from_js=False, to_js=True)
                 for parameter in operation.parameters:
@@ -153,6 +167,11 @@ class DefinitionUsage:
         if named_cpp_interface is not None:
             self.cpp_interfaces_named_by_rust[named_cpp_interface.name] = named_cpp_interface
             return
+        named_rust_interface = rust_interface(idl_type, self.context)
+        if named_rust_interface is not None:
+            if from_js and inheriting_interfaces(named_rust_interface, self.context):
+                self.rust_any_interfaces[named_rust_interface.name] = named_rust_interface
+            return
         if idl_type.name in self.context.enumerations:
             directions = self.rust_enumerations.setdefault(idl_type.name, ConversionDirections())
             directions.from_js = directions.from_js or from_js
@@ -161,6 +180,8 @@ class DefinitionUsage:
         dictionary = self.context.dictionaries.get(idl_type.name)
         if dictionary is None:
             return
+        from_js = from_js or "GenerateFromJSON" in dictionary.extended_attributes
+        to_js = to_js or "GenerateToValue" in dictionary.extended_attributes
         directions = self.rust_dictionaries.setdefault(dictionary.name, ConversionDirections())
         if (directions.from_js or not from_js) and (directions.to_js or not to_js):
             return

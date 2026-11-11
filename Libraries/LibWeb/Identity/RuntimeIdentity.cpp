@@ -5,7 +5,6 @@
  */
 
 #include <AK/HashMap.h>
-#include <AK/NeverDestroyed.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOM/Document.h>
@@ -23,8 +22,12 @@ namespace Web::Identity {
 
 static IdentityResolver& identity_resolver()
 {
-    static NeverDestroyed<IdentityResolver> resolver;
-    return *resolver;
+#ifdef AK_COMPILER_CLANG
+    AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local IdentityResolver resolver)
+#else
+    static thread_local IdentityResolver resolver;
+#endif
+    return resolver;
 }
 
 void set_identity_resolver(IdentityResolver resolver)
@@ -43,8 +46,12 @@ RefPtr<SharedDocumentIdentity const> identity_for_top_level_url(Page& page, URL:
 
 static EnvironmentIdentityCache& environment_identities()
 {
-    static NeverDestroyed<EnvironmentIdentityCache> identities;
-    return *identities;
+#ifdef AK_COMPILER_CLANG
+    AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local EnvironmentIdentityCache identities)
+#else
+    static thread_local EnvironmentIdentityCache identities;
+#endif
+    return identities;
 }
 
 Optional<RefPtr<SharedDocumentIdentity const>> EnvironmentIdentityCache::get(StringView environment_id) const
@@ -112,13 +119,15 @@ RefPtr<SharedDocumentIdentity const> identity_for_request(JS::Realm& realm, Fetc
         return identity;
     }
 
-    if (!identity_resolver())
-        return nullptr;
-
     // Anything else, including a nested navigation, is made with the identity of the environment that makes it.
+    // A worker's browser-authorized snapshot is in this thread's environment cache; the page resolver need not exist
+    // on this agent thread.
     auto client = Fetch::Fetching::resolve_fetch_client(request);
     if (auto settings = HTML::settings_object_of_fetch_client(client))
         return identity_for_environment(*settings);
+
+    if (!identity_resolver())
+        return nullptr;
 
     // A client another process hosts is known by its snapshot.
     if (auto const& snapshot = request.client_snapshot()) {

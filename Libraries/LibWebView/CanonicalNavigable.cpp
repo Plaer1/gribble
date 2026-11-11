@@ -14,6 +14,7 @@
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
 #include <LibWebCommon/Page/ViewportIsFullscreen.h>
+#include <LibWebCommon/SecureContexts/AbstractOperations.h>
 #include <LibWebCommon/WebView/SiteIsolation.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
@@ -33,12 +34,6 @@ namespace WebView {
 CanonicalNavigable::CanonicalNavigable(Web::HTML::CrossProcessId id)
     : m_id(id)
 {
-}
-
-void CanonicalNavigable::note_handoff_mutation_if_attached()
-{
-    if (m_parent || is_top_level_traversable())
-        top_level_traversable().note_handoff_mutation();
 }
 
 RefPtr<WebContentPage> CanonicalNavigable::reporting_page() const
@@ -190,6 +185,16 @@ Web::HTML::PreparedNavigationDescriptor CanonicalNavigable::prepare_navigation(U
 
 // Continue the navigate algorithm at step 9 with the values prepared by steps 1-7.
 void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescriptor navigation, NativeURLNavigation native_url_navigation)
+{
+    begin_navigation(move(navigation), native_url_navigation, {});
+}
+
+void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescriptor navigation, RefPtr<WebContentPage> source_page)
+{
+    begin_navigation(move(navigation), NativeURLNavigation::No, move(source_page));
+}
+
+void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescriptor navigation, NativeURLNavigation native_url_navigation, RefPtr<WebContentPage> source_page)
 {
     auto& traversable = top_level_traversable();
     auto const& url = navigation.url;
@@ -345,6 +350,7 @@ void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescripto
         .state = CanonicalNavigation::CheckingIfUnloadingIsCanceled { move(start_request) },
         .page = worker,
         .is_native_url_navigation = native_url_navigation == NativeURLNavigation::Yes,
+        .source_page = move(source_page),
     });
     worker->async_set_ongoing_navigation(id(), navigation_id);
     worker->begin_navigation_unload_check(*this, navigation_id);
@@ -433,11 +439,15 @@ NonnullRefPtr<CanonicalDocument> CanonicalNavigable::create_and_initialize_a_doc
     }
     // 7. Otherwise:
     else {
-        // FIXME: 1. Let oacHeader be the result of getting a structured field value given `Origin-Agent-Cluster` and "item"
-        //           from navigationParams's response's header list.
-        // FIXME: 2. Let requestsOAC be true if oacHeader is not null and oacHeader[0] is the boolean true; otherwise false.
-        // FIXME: 3. If navigationParams's reserved environment is a non-secure context, then set requestsOAC to false.
-        auto requests_oac = false;
+        // NB: NavigationLoader parsed the response's Origin-Agent-Cluster field for steps 1 and 2.
+        auto requests_oac = navigation_params.requests_oac;
+
+        // 3. If navigationParams's reserved environment is a non-secure context, then set requestsOAC to false.
+        // NB: Derive this from canonical navigation state, since WebContent supplies the reserved environment.
+        auto reserved_top_level_creation_url = m_parent ? m_parent->active_document().relevant_global_object().relevant_settings_object().top_level_creation_url().value() : creation_url;
+        if (reserved_top_level_creation_url.scheme() == "data"sv
+            || Web::SecureContexts::is_url_potentially_trustworthy(reserved_top_level_creation_url) == Web::SecureContexts::Trustworthiness::NotTrustworthy)
+            requests_oac = false;
 
         // 4. Let agent be the result of obtaining a similar-origin window agent given navigationParams's origin,
         //    browsingContext's group, and requestsOAC.
@@ -485,7 +495,6 @@ NonnullRefPtr<CanonicalDocument> CanonicalNavigable::create_and_initialize_a_doc
     // NB: The process hosting window's agent creates the document, with its other fields, and runs the remaining steps.
     //     The UI process holds the embedder policy of the document's policy container.
     auto document = CanonicalDocument::create(navigation_params.document_id, move(creation_url), navigation_params.origin, browsing_context, window.release_nonnull(), navigation_params.final_sandboxing_flag_set, CanonicalDocument::IsInitialAboutBlank::No, navigation_params.document_identity);
-    document->set_canonical_navigable_owner(*this);
     document->set_opener_policy(navigation_params.opener_policy);
     document->set_embedder_policy(navigation_params.embedder_policy);
     document->set_permissions_policy(permissions_policy.release_value());
@@ -535,7 +544,6 @@ void CanonicalNavigable::set_container_document(Badge<CanonicalTraversable>, Can
 CanonicalNavigable& CanonicalNavigable::append_child(NonnullOwnPtr<CanonicalNavigable> child)
 {
     VERIFY(!child->m_parent);
-    note_handoff_mutation_if_attached();
     child->m_parent = this;
     m_children.append(move(child));
     return *m_children.last();
@@ -547,7 +555,6 @@ NonnullOwnPtr<CanonicalNavigable> CanonicalNavigable::remove_child(CanonicalNavi
         if (m_children[i].ptr() != &child)
             continue;
 
-        note_handoff_mutation_if_attached();
         auto removed_child = m_children.take(i);
         VERIFY(removed_child->m_parent == this);
         removed_child->m_parent = nullptr;
@@ -571,6 +578,50 @@ bool CanonicalNavigable::is_ancestor_of(CanonicalNavigable const& potential_desc
             return true;
     }
     return false;
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#fully-active-descendant-of-a-top-level-traversable-with-user-attention
+bool CanonicalNavigable::active_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention() const
+{
+    // A Document d is a fully active descendant of a top-level traversable with user attention when d is fully active
+    // and d's node navigable's top-level traversable has user attention.
+    // NB: The process hosting the active document reports whether it is fully active. A lost document has no host, and
+    //     is not fully active whatever its host last reported.
+    if (!active_document().host())
+        return false;
+    return m_hosted_state.has_value() && m_hosted_state->active_document_is_fully_active && top_level_traversable().has_user_attention();
+}
+
+// https://html.spec.whatwg.org/multipage/interaction.html#activation-notification
+void CanonicalNavigable::run_activation_notification_steps_for_active_document(HashTable<Web::HTML::CrossProcessId>& notified_document_ids) const
+{
+    auto const& document = active_document();
+
+    // 2. Let windows be « document's relevant global object ».
+    Vector<NonnullRefPtr<CanonicalDocument const>> windows { document };
+
+    // 3. Extend windows with the active window of each of document's ancestor navigables.
+    for (auto const* ancestor = parent(); ancestor; ancestor = ancestor->parent())
+        windows.append(ancestor->active_document());
+
+    // 4. Extend windows with the active window of each of document's descendant navigables, filtered to include only
+    //    those navigables whose active document's origin is same origin with document's origin.
+    for_each_in_subtree([&](CanonicalNavigable const& descendant) {
+        auto const& descendant_document = descendant.active_document();
+        if (descendant_document.origin().is_same_origin(document.origin()))
+            windows.append(descendant_document);
+        return IterationDecision::Continue;
+    });
+
+    // 5. For each window in windows:
+    // NB: The page hosting the window's document runs steps 5.1 and 5.2. Running them again for the same input changes
+    //     nothing, so a window already notified for it is skipped.
+    for (auto const& window : windows) {
+        if (notified_document_ids.set(window->id()) != HashSetResult::InsertedNewEntry)
+            continue;
+        if (auto const& host = window->host())
+            host->notify_about_user_activation(window->id());
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#familiar-with
@@ -606,6 +657,78 @@ bool CanonicalNavigable::is_familiar_with(CanonicalNavigable const& other) const
 
     // 5. Return false.
     return false;
+}
+
+// https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+CanonicalNavigable::ChosenTopLevelTraversable CanonicalNavigable::choose_a_new_top_level_traversable(WebContentPage& current_page, Utf16View name, bool no_opener, Optional<URL::URL> current_document_base_url, Web::HTML::CrossProcessId id, Web::HTML::CrossProcessId document_id)
+{
+    // NB: The branch in which the user agent creates a new top-level traversable. The renderer runs the rules up to it,
+    //     and runs the branch for its page of the traversable with the windowType returned here.
+    auto& current_navigable = *this;
+
+    // NB: sandboxingFlagSet is currentNavigable's active document's active sandboxing flag set.
+    auto sandboxing_flag_set = current_navigable.active_document().active_sandboxing_flag_set();
+
+    // 1. Consume user activation of currentNavigable's active window.
+    // NB: The UI process holds the activation of the input it delivered to the page hosting currentNavigable.
+    current_page.consume_transient_user_activation();
+
+    // 2. Set windowType to "new and unrestricted".
+    auto window_type = Web::HTML::WindowType::NewAndUnrestricted;
+
+    // 3. Let currentDocument be currentNavigable's active document.
+    auto& current_document = current_navigable.active_document();
+
+    // 4. If currentDocument's opener policy's value is "same-origin" or "same-origin-plus-COEP", and currentDocument's
+    //    origin is not same origin with currentDocument's relevant settings object's top-level origin, then:
+    // NB: A document whose top-level browsing context was discarded has no top-level origin to be same origin with.
+    auto top_level_origin = current_document.relevant_global_object().relevant_settings_object().top_level_origin();
+    if ((current_document.opener_policy().value == Web::HTML::OpenerPolicyValue::SameOrigin || current_document.opener_policy().value == Web::HTML::OpenerPolicyValue::SameOriginPlusCOEP)
+        && (!top_level_origin.has_value() || !current_document.origin().is_same_origin(*top_level_origin))) {
+        // 1. Set noopener to true.
+        no_opener = true;
+
+        // 2. Set name to "_blank".
+        name = u"_blank"sv;
+
+        // 3. Set windowType to "new with no opener".
+        window_type = Web::HTML::WindowType::NewWithNoOpener;
+    }
+    // NOTE: In the presence of an opener policy, nested documents that are cross-origin with their top-level browsing
+    //       context's active document always set noopener to true.
+
+    // 5. Let targetName be the empty string.
+    Utf16String target_name;
+
+    // 6. If name is not an ASCII case-insensitive match for "_blank", then set targetName to name.
+    if (!name.equals_ignoring_ascii_case(u"_blank"sv))
+        target_name = Utf16String::from_utf16(name);
+
+    // 7. If noopener is true, then set chosen to the result of creating a new top-level traversable given null and targetName.
+    // 8. Otherwise:
+    //    1. Set chosen to the result of creating a new top-level traversable given currentNavigable's active browsing
+    //       context, targetName, and currentNavigable.
+    // NB: The about:blank document created with an opener takes the opener's document base URL, which the renderer
+    //     sends, as the UI process does not hold it.
+    auto opener = no_opener ? Optional<CanonicalNavigable&> {} : current_navigable;
+    auto initial_history_entry = Web::HTML::create_initial_session_history_entry_descriptor(Application::the().allocate_ui_process_cross_process_id(), opener.has_value() ? move(current_document_base_url) : Optional<URL::URL> {}, move(target_name));
+    auto& chosen = CanonicalTraversable::create_a_new_top_level_traversable(id, opener, move(initial_history_entry), document_id);
+
+    //    2. If sandboxingFlagSet's sandboxed navigation browsing context flag is set, then set chosen's active browsing
+    //       context's one permitted sandboxed navigator to currentNavigable's active browsing context.
+    // AD-HOC: For a noopener popup too. See https://github.com/whatwg/html/issues/12297
+    if (has_flag(sandboxing_flag_set, Web::HTML::SandboxingFlagSet::SandboxedNavigation))
+        chosen.active_browsing_context().set_the_one_permitted_sandboxed_navigator(current_navigable.active_browsing_context());
+
+    // 9. If sandboxingFlagSet's sandbox propagates to auxiliary browsing contexts flag is set, then all the flags that are
+    //    set in sandboxingFlagSet must be set in chosen's active browsing context's popup sandboxing flag set.
+    if (has_flag(sandboxing_flag_set, Web::HTML::SandboxingFlagSet::SandboxPropagatesToAuxiliaryBrowsingContexts))
+        chosen.active_browsing_context().set_popup_sandboxing_flag_set(sandboxing_flag_set);
+
+    // 10. Set chosen's is created by web content to true.
+    chosen.set_is_created_by_web_content(true);
+
+    return { chosen, window_type };
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#allowed-to-navigate
@@ -645,7 +768,9 @@ bool CanonicalNavigable::allowed_by_sandboxing_to_navigate(CanonicalNavigable co
 
     // 4. If target is a top-level traversable:
     if (target.is_top_level_traversable()) {
-        // FIXME: 1. If source is the one permitted sandboxed navigator of target, then return true.
+        // 1. If source is the one permitted sandboxed navigator of target, then return true.
+        if (target.active_browsing_context().the_one_permitted_sandboxed_navigator() == &source.active_browsing_context())
+            return true;
 
         // 2. If sourceSnapshotParams's sandboxing flags's sandboxed navigation browsing context flag is set, then return false.
         if (has_flag(source_snapshot_params.sandboxing_flags, Web::HTML::SandboxingFlagSet::SandboxedNavigation))
@@ -746,6 +871,50 @@ void CanonicalNavigable::hand_pending_webdriver_commands_to(WebContentPage& new_
         view->move_pending_webdriver_commands_to_new_host({}, id(), *old_host, new_host);
 }
 
+static auto const serialized_file_origin = "file://"sv;
+
+// The serialized origin of a URL a document can be fetched from, or nothing for a URL that holds its own content.
+static Optional<String> serialized_origin_of_fetched_url(URL::URL const& url)
+{
+    if (url.scheme().is_one_of("http"sv, "https"sv))
+        return url.origin().serialize();
+    if (url.scheme() == "file"sv)
+        return String::from_utf8_without_validation(serialized_file_origin.bytes());
+    return {};
+}
+
+// The origin whose sandboxed documents a sandboxed document is hosted with: that of its URL when it was fetched, or
+// that of the nearest ancestor fetched so when it holds what its embedder gave it, as a srcdoc or data: URL iframe
+// does. Any other document stays with its initiator, as an about:blank document can, since nothing else can script it.
+static Optional<String> origin_of_sandboxed_document(CanonicalNavigable const& navigable, CanonicalDocument const& document)
+{
+    if (!document.origin().is_opaque() || !has_flag(document.active_sandboxing_flag_set(), Web::HTML::SandboxingFlagSet::SandboxedOrigin))
+        return {};
+
+    auto const& url = document.creation_url();
+    if (auto origin = serialized_origin_of_fetched_url(url); origin.has_value())
+        return origin;
+    if (!Web::HTML::url_matches_about_srcdoc(url) && url.scheme() != "data"sv)
+        return {};
+
+    for (auto const* ancestor = navigable.parent(); ancestor; ancestor = ancestor->parent()) {
+        if (auto origin = serialized_origin_of_fetched_url(ancestor->active_document().creation_url()); origin.has_value())
+            return origin;
+    }
+    return {};
+}
+
+static RefPtr<WebContentClient> lowest_process_hosting_only_tabs_like(CanonicalDocument const& document, BrowsingSession const& session)
+{
+    RefPtr<WebContentClient> process;
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (&client.session() == &session && client.is_open() && !client.has_requested_close() && client.has_hosted_only_tabs_like(document) && (!process || client.child_id() < process->child_id()))
+            process = client;
+        return IterationDecision::Continue;
+    });
+    return process;
+}
+
 RefPtr<WebContentClient> CanonicalNavigable::process_to_host_for_site_isolation(CanonicalDocument const& document, Optional<URL::Origin> const& initiator_origin) const
 {
     RefPtr<WebContentPage> page_holding_navigable = parent() ? reporting_page() : top_level_traversable().page_hosting(*this);
@@ -760,10 +929,34 @@ RefPtr<WebContentClient> CanonicalNavigable::process_to_host_for_site_isolation(
     if (mode == SiteIsolationMode::Disabled || (mode == SiteIsolationMode::TopLevel && parent()))
         return process_holding_navigable;
 
-    // An opaque origin keys an agent cluster of its own, which nothing but the documents it was created from can
+    // A sandboxed document stays out of its initiator's process, and the sandboxed documents of an origin share one
+    // process rather than having a process per agent cluster. A traversable's first document can still take the process
+    // its initial about:blank came with, below.
+    auto sandboxed_origin = origin_of_sandboxed_document(*this, document);
+    if (sandboxed_origin.has_value()) {
+        if (auto process = document.browsing_context().top_level_browsing_context().group()->process_hosting_sandboxed_documents_of_origin(*sandboxed_origin))
+            return process;
+        if (parent())
+            return nullptr;
+    }
+
+    // A tab goes to a process that has hosted only tabs of its origin that are origin-keyed just as it is, to share
+    // what the process holds. Nothing else can reach a browsing context group of one, whereas an opener could make a
+    // process it can connect to host the tab. A tab recovering from a crash gets a process of its own, so that it can't
+    // take the tabs it joins down with it again.
+    if (!parent() && process_holding_navigable && document.may_share_a_process_with_tabs_of_its_origin()
+        && !top_level_traversable().has_pending_browser_owned_wake_history_restore()
+        && document.browsing_context().top_level_browsing_context().group()->browsing_context_set().size() == 1
+        && !top_level_traversable().has_page_standing_in_for_lost_document()
+        && Application::the().same_origin_tabs_may_share_a_process()) {
+        if (auto process = lowest_process_hosting_only_tabs_like(document, process_holding_navigable->session()))
+            return process;
+    }
+
+    // Any other opaque origin keys an agent cluster of its own, which nothing but the documents it was created from can
     // address: it goes with the initiator's agent. A traversable's document of an opaque origin that no such agent
     // hosts, as a file's opened from the browser's UI is, keeps the process of a document of an opaque origin.
-    if (document.origin().is_opaque()) {
+    if (document.origin().is_opaque() && !sandboxed_origin.has_value()) {
         if (initiator_origin.has_value()) {
             if (auto initiator_agent = document.browsing_context().top_level_browsing_context().group()->similar_origin_window_agent_for(*initiator_origin)) {
                 if (auto process = initiator_agent->hosting_process())
@@ -776,9 +969,14 @@ RefPtr<WebContentClient> CanonicalNavigable::process_to_host_for_site_isolation(
 
     // A traversable's first document takes the process its initial about:blank came with, unless that document
     // inherited its creator's origin and shares the creator's process, or a browsing context group switch leaves the
-    // initial about:blank's group.
-    if (!parent() && active_document().is_initial_about_blank() && active_document().origin().is_opaque() && &document.browsing_context() == &active_browsing_context())
+    // initial about:blank's group. A noopener popup's initial about:blank came with the process of the document that
+    // opened it, which a document unlike the tabs of that process stays out of if the process hosts tabs of one
+    // origin.
+    if (!parent() && active_document().is_initial_about_blank() && active_document().origin().is_opaque() && !active_browsing_context().is_auxiliary() && &document.browsing_context() == &active_browsing_context()) {
+        if (process_holding_navigable && process_holding_navigable->has_hosted_only_tabs_unlike(document))
+            return nullptr;
         return process_holding_navigable;
+    }
 
     return nullptr;
 }
@@ -827,6 +1025,14 @@ RefPtr<WebContentClient> CanonicalNavigable::process_to_host(CanonicalDocument c
 ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host(CanonicalDocument const& document, Optional<URL::Origin> const& initiator_origin)
 {
     auto page = TRY(obtain_page_to_host_in(process_to_host(document, initiator_origin)));
+    if (site_isolation_mode() == SiteIsolationMode::IFrame) {
+        if (auto origin = origin_of_sandboxed_document(*this, document); origin.has_value()) {
+            document.browsing_context().top_level_browsing_context().group()->set_process_hosting_sandboxed_documents_of_origin(*origin, page->client());
+            // NB: A sandboxed srcdoc or data: URL iframe of local file content loads files as that content can.
+            if (*origin == serialized_file_origin)
+                page->client().set_has_hosted_local_file_content();
+        }
+    }
     if (document.is_local_file_content())
         page->client().set_has_hosted_local_file_content();
     if (auto const& web_ui_host = document.web_ui_host(); web_ui_host.has_value()) {
@@ -857,7 +1063,6 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host_i
         // The page holding the container populates the document in a provisional navigable while another page hosts
         // the displayed document.
         if (has_remote_host()) {
-            note_handoff_mutation_if_attached();
             host->async_begin_hosting_navigable(reporting_page()->id(), id(), current_entry_descriptor(), traversable.system_visibility_state());
         }
         return *reporting_page();
@@ -869,17 +1074,14 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host_i
     // in the view's page, another process in the page it has for the tab, or in a page created for it.
     Web::PageId page_id;
     if (host && host->page_id_for_traversable(traversable).has_value()) {
-        note_handoff_mutation_if_attached();
         page_id = *host->page_id_for_traversable(traversable);
         host->async_begin_hosting_navigable(page_id, id(), current_entry_descriptor(), traversable.system_visibility_state());
     } else if (host) {
-        note_handoff_mutation_if_attached();
         page_id = Application::the().allocate_page_id();
         host->async_create_embedded_page(page_id, traversable.remote_navigable_graph(), id(), current_entry_descriptor(), traversable.system_visibility_state());
         host->register_embedded_page(page_id, traversable);
         traversable.represent_group_in(*host);
     } else {
-        note_handoff_mutation_if_attached();
         auto process = TRY(Application::the().launch_child_frame_web_content_process(reporting_page()->client().session(), traversable.remote_navigable_graph(), id(), current_entry_descriptor(), traversable.system_visibility_state()));
         host = move(process.client);
         page_id = process.page_id;
@@ -941,8 +1143,6 @@ RefPtr<CanonicalDocument> CanonicalNavigable::document_with_id(Web::HTML::CrossP
 // A document state that is not a navigation's is a history job's, which the navigable holds while the job runs.
 void CanonicalNavigable::populate_document(NonnullRefPtr<CanonicalDocumentState> document_state, NonnullRefPtr<CanonicalDocument> document, Optional<URL::Origin> inline_content_origin)
 {
-    document->set_canonical_navigable_owner(*this);
-    note_handoff_mutation_if_attached();
     document->determine_whether_it_is_local_file_content(blob_url_store());
     if (document->is_local_file_content())
         document_state->held_local_file_content = true;
@@ -1019,8 +1219,6 @@ void CanonicalNavigable::abandon_populated_document(NonnullRefPtr<CanonicalDocum
 void CanonicalNavigable::abandon_populated_document(NonnullRefPtr<CanonicalDocumentState> document_state)
 {
     auto clears_history_job_state = m_document_state_populated_by_history_job == document_state;
-    if (clears_history_job_state || document_state->populated_document.has_value())
-        note_handoff_mutation_if_attached();
     if (clears_history_job_state)
         m_document_state_populated_by_history_job = nullptr;
     if (!document_state->populated_document.has_value())
@@ -1038,6 +1236,9 @@ void CanonicalNavigable::abandon_populated_document(NonnullRefPtr<CanonicalDocum
 void CanonicalNavigable::place_populated_document(CanonicalDocument& document, WebContentPage& page)
 {
     document.set_host(page);
+    // A provisional host snapshots its container before population. Refresh it before giving that host a viewport.
+    if (parent() && m_hosted_state.has_value())
+        page.async_update_local_root_container_state(id(), m_hosted_state->container);
     if (auto* bidi = WebDriverBiDi::the())
         bidi->push_session_state_for_client(page.client());
     send_viewport_to_host();
@@ -1065,7 +1266,7 @@ void CanonicalNavigable::discard_pending_host()
 
 void CanonicalNavigable::discard_pending_host(WebContentPage const& page)
 {
-    if (active_document().host() == &page)
+    if (page.hosts_active_document_of(*this))
         return;
     Vector<NonnullRefPtr<CanonicalDocumentState>> document_states;
     for_each_populated_document_state([&](CanonicalDocumentState& document_state) {
@@ -1134,7 +1335,6 @@ void CanonicalNavigable::send_viewport_to(WebContentPage& host) const
 
 void CanonicalNavigable::set_hosted_state(Web::HTML::HostedNavigableState state)
 {
-    note_handoff_mutation_if_attached();
     m_document_blob_url = BlobURLHandle::for_url(blob_url_store(), active_document_url());
     m_hosted_state = move(state);
 }
@@ -1159,8 +1359,14 @@ void CanonicalNavigable::update_container_state(Web::HTML::ReplicatedContainerSt
         state.document_permissions_policy = m_container_document->permissions_policy();
     }
     m_hosted_state->container = state;
-    if (has_remote_host())
-        remote_host().async_update_local_root_container_state(id(), move(state));
+    RefPtr<WebContentPage> active_host = has_remote_host() ? &remote_host() : nullptr;
+    if (active_host)
+        active_host->async_update_local_root_container_state(id(), state);
+    // Viewport updates also reach provisional hosts. Keep their container snapshot current before they activate.
+    for_each_pending_host([&](WebContentPage& host) {
+        if (&host != active_host.ptr())
+            host.async_update_local_root_container_state(id(), state);
+    });
     send_replicated_state();
 }
 
@@ -1193,6 +1399,13 @@ Optional<Web::HTML::ReplicatedNavigableState> CanonicalNavigable::replicated_sta
             opener_navigable_id = opener->id();
     }
 
+    // So is the one permitted sandboxed navigator.
+    Optional<Web::HTML::CrossProcessId> one_permitted_sandboxed_navigator_navigable_id;
+    if (auto const* navigator_browsing_context = browsing_context.the_one_permitted_sandboxed_navigator()) {
+        if (auto const* navigator = CanonicalTraversable::navigable_with_active_browsing_context(*navigator_browsing_context))
+            one_permitted_sandboxed_navigator_navigable_id = navigator->id();
+    }
+
     Optional<u64> browsing_context_group_id;
     if (auto group = traversable.active_browsing_context().group())
         browsing_context_group_id = group->id();
@@ -1201,6 +1414,7 @@ Optional<Web::HTML::ReplicatedNavigableState> CanonicalNavigable::replicated_sta
         .target_name = target_name(),
         .active_document_url = active_document_url(),
         .active_document_origin = active_document().origin(),
+        .active_document_sandboxing_flag_set = active_document().active_sandboxing_flag_set(),
         .active_document_is_fully_active = hosted_state.active_document_is_fully_active,
         .top_level_creation_url = active_document().relevant_global_object().relevant_settings_object().top_level_creation_url().value(),
         .top_level_origin = traversable.active_document().origin(),
@@ -1211,6 +1425,7 @@ Optional<Web::HTML::ReplicatedNavigableState> CanonicalNavigable::replicated_sta
         .opener_policy = active_document().opener_policy(),
         .active_browsing_context_is_auxiliary = browsing_context.is_auxiliary(),
         .opener_navigable_id = opener_navigable_id,
+        .one_permitted_sandboxed_navigator_navigable_id = one_permitted_sandboxed_navigator_navigable_id,
         .active_document_is_completely_loaded = active_document().is_completely_loaded(),
         .is_closing = hosted_state.is_closing,
         .container = hosted_state.container,
@@ -1237,8 +1452,14 @@ void CanonicalNavigable::did_set_opener_browsing_context(Optional<Web::HTML::Cro
     RefPtr<CanonicalBrowsingContext> opener_browsing_context;
     if (opener_navigable_id.has_value()) {
         if (auto* opener_traversable = CanonicalTraversable::traversable_containing(*opener_navigable_id)) {
-            if (auto opener = opener_traversable->find(*opener_navigable_id); opener.has_value())
+            if (auto opener = opener_traversable->find(*opener_navigable_id); opener.has_value()) {
+                // window.open() only finds navigables in the group of the source document's top-level browsing
+                // context, so the opener it sets is one of the group's.
+                auto group = top_level_traversable().active_browsing_context().group();
+                if (!group || opener_traversable->active_browsing_context().group() != group)
+                    return;
                 opener_browsing_context = opener->active_browsing_context();
+            }
         }
     }
     active_browsing_context().set_opener_browsing_context(opener_browsing_context);
@@ -1331,6 +1552,32 @@ bool CanonicalNavigable::active_document_is(CanonicalSessionHistoryEntry const& 
     return m_active_session_history_entry && entry.document_state->document == &active_document();
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
+// NB: The fields of entry that populating its document changed, as the UI process's population request has them. A new
+//     document state replaces entry's, which then holds the document populated for the one it replaces.
+void CanonicalNavigable::apply_populated_history_entry(CanonicalSessionHistoryEntry& entry, Web::HTML::PendingSessionHistoryEntryDescriptor const& populated_entry)
+{
+    entry.url = populated_entry.url;
+    entry.directive_state_value = populated_entry.directive_state_value;
+    entry.classic_history_api_state = populated_entry.classic_history_api_state;
+    if (populated_entry.document_state.id == entry.document_state->id) {
+        entry.document_state->resource = populated_entry.document_state.resource;
+        return;
+    }
+
+    // NB: Fetching replaces entry's document state with a new one, which has no nested histories.
+    auto document_state_descriptor = populated_entry.document_state;
+    document_state_descriptor.nested_histories.clear();
+    auto document_state = CanonicalDocumentState::create_from_descriptor(document_state_descriptor);
+    // NB: For a reload, entry is the active entry, so the new document state holds the active document until the one
+    //     populated for it is activated.
+    document_state->document = exchange(entry.document_state->document, nullptr);
+    document_state->populated_document = exchange(entry.document_state->populated_document, {});
+    if (m_document_state_populated_by_history_job == entry.document_state)
+        m_document_state_populated_by_history_job = document_state;
+    entry.document_state = move(document_state);
+}
+
 void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& entry, Web::HTML::HostedNavigableState hosted_state, u64 operation_sequence_number, Optional<Utf16String const&> navigation_id, RefPtr<WebContentPage> host)
 {
     // A navigation admitted after the operation, such as one admitted during a same-document traversal, is newer than it.
@@ -1344,8 +1591,6 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
     auto active_document_changed = !active_document_is(entry);
     auto changes_active_entry = m_active_session_history_entry != &entry;
     auto clears_history_job_state = m_document_state_populated_by_history_job == entry.document_state;
-    if (active_document_changed || changes_active_entry || clears_history_job_state || entry.document_state->populated_document.has_value())
-        note_handoff_mutation_if_attached();
     NonnullRefPtr previous_document = active_document();
 
     // The document populated for the entry becomes its document state's document below.
@@ -1480,8 +1725,6 @@ void CanonicalNavigable::set_the_ongoing_navigation(OngoingNavigation value)
     if (m_ongoing_navigation == value)
         return;
 
-    note_handoff_mutation_if_attached();
-
     // 2. Inform the navigation API about aborting navigation given navigable.
     // NB: The page holding navigable does this as it sets its own ongoing navigation.
 
@@ -1497,7 +1740,6 @@ void CanonicalNavigable::set_the_ongoing_navigation(OngoingNavigation value)
 
 void CanonicalNavigable::set_ongoing_navigation(CanonicalNavigation::Start navigation)
 {
-    note_handoff_mutation_if_attached();
     if (auto* log = Core::StatsLog::the(); log && is_top_level_traversable()) {
         JsonObject data;
         data.set("navigable_id"sv, MUST(String::formatted("{}", id())));
@@ -1543,7 +1785,6 @@ void CanonicalNavigable::set_ongoing_navigation_to_traversal(Web::HTML::CrossPro
 void CanonicalNavigable::clear_ongoing_navigation_traversal(Web::HTML::CrossProcessId operation_id)
 {
     if (auto const* traversal = m_ongoing_navigation.get_pointer<Traversal>(); traversal && traversal->operation_id == operation_id) {
-        note_handoff_mutation_if_attached();
         m_ongoing_navigation = Empty {};
         notify_view_of_ongoing_navigation();
     }
@@ -1565,7 +1806,6 @@ void CanonicalNavigable::clear_ongoing_navigation()
 void CanonicalNavigable::end_navigation(CanonicalNavigation& navigation)
 {
     if (auto navigation_id = ongoing_navigation_id(); navigation_id.has_value() && *navigation_id == navigation.navigation_id) {
-        note_handoff_mutation_if_attached();
         m_ongoing_navigation = Empty {};
         notify_view_of_ongoing_navigation();
     }

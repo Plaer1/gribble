@@ -130,6 +130,12 @@ bool AccumulatedVisualContextTree::has_active_visual_animation_at(i64 monotonic_
     return Compositing::RustFFI::visual_context_tree_has_active_visual_animation_at(m_rust_tree, monotonic_time_ns);
 }
 
+bool AccumulatedVisualContextTree::running_transform_animation_covers_point(i64 monotonic_time_ns, Gfx::FloatPoint screen_point, ScrollStateSnapshot const& scroll_state) const
+{
+    auto scroll_offsets = scroll_state.device_offsets();
+    return Compositing::RustFFI::visual_context_tree_running_transform_animation_covers_point(m_rust_tree, monotonic_time_ns, screen_point, scroll_offsets.data(), scroll_offsets.size());
+}
+
 VisualAnimationSummary AccumulatedVisualContextTree::visual_animation_summary() const
 {
     auto summary = Compositing::RustFFI::visual_context_tree_visual_animation_summary(m_rust_tree);
@@ -162,42 +168,29 @@ Optional<Gfx::Color> AccumulatedVisualContextTree::sampled_background_color(Effe
     return color;
 }
 
+bool AccumulatedVisualContextTree::translations_snap_to_device_pixels(SpatialNodeIndex spatial_node_index, ScrollStateSnapshot const& scroll_state) const
+{
+    return Compositing::RustFFI::world_transforms_translations_snap_to_device_pixels(scroll_state.world_transforms(*this), spatial_node_index);
+}
+
 Optional<Gfx::FloatPoint> AccumulatedVisualContextTree::transform_point_for_hit_test(ContextRef context, Gfx::FloatPoint screen_point, ScrollStateSnapshot const& scroll_state, ClipBehavior clip_behavior) const
 {
-    auto scroll_offsets = scroll_state.device_offsets();
     Gfx::FloatPoint local_point;
-    if (!Compositing::RustFFI::visual_context_tree_transform_point_for_hit_test(m_rust_tree, context, screen_point, scroll_offsets.data(), scroll_offsets.size(), clip_behavior == ClipBehavior::Respect, &local_point))
+    if (!Compositing::RustFFI::visual_context_tree_transform_point_for_hit_test(m_rust_tree, scroll_state.world_transforms(*this), context, screen_point, clip_behavior == ClipBehavior::Respect, &local_point))
         return {};
     return local_point;
 }
 
-Gfx::FloatPoint AccumulatedVisualContextTree::inverse_transform_point(SpatialNodeIndex index, Gfx::FloatPoint screen_point) const
-{
-    Gfx::FloatPoint point;
-    Compositing::RustFFI::visual_context_tree_inverse_transform_point(m_rust_tree, index, screen_point, &point);
-    return point;
-}
-
 Gfx::FloatRect AccumulatedVisualContextTree::transform_rect_to_viewport(SpatialNodeIndex index, Gfx::FloatRect const& source_rect, ScrollStateSnapshot const& scroll_state, IncludeVisualViewportTransform include_visual_viewport_transform) const
 {
-    auto scroll_offsets = scroll_state.device_offsets();
     Gfx::FloatRect rect;
-    Compositing::RustFFI::visual_context_tree_transform_rect_to_viewport(m_rust_tree, index, source_rect, scroll_offsets.data(), scroll_offsets.size(), include_visual_viewport_transform == IncludeVisualViewportTransform::Yes, &rect);
+    Compositing::RustFFI::world_transforms_transform_rect_to_viewport(scroll_state.world_transforms(*this), index, source_rect, include_visual_viewport_transform == IncludeVisualViewportTransform::Yes, &rect);
     return rect;
-}
-
-Gfx::FloatPoint AccumulatedVisualContextTree::cumulative_scroll_chain_offset(SpatialNodeIndex index, ScrollStateSnapshot const& scroll_state) const
-{
-    auto scroll_offsets = scroll_state.device_offsets();
-    Gfx::FloatPoint offset;
-    Compositing::RustFFI::visual_context_tree_cumulative_scroll_chain_offset(m_rust_tree, index, scroll_offsets.data(), scroll_offsets.size(), &offset);
-    return offset;
 }
 
 Gfx::FloatMatrix4x4 AccumulatedVisualContextTree::accumulated_matrix(SpatialNodeIndex index, ScrollStateSnapshot const& scroll_state, IncludeVisualViewportTransform include_visual_viewport_transform) const
 {
-    auto scroll_offsets = scroll_state.device_offsets();
-    return Compositing::RustFFI::visual_context_tree_accumulated_matrix(m_rust_tree, index, scroll_offsets.data(), scroll_offsets.size(), include_visual_viewport_transform == IncludeVisualViewportTransform::Yes);
+    return Compositing::RustFFI::world_transforms_accumulated_matrix(scroll_state.world_transforms(*this), index, include_visual_viewport_transform == IncludeVisualViewportTransform::Yes);
 }
 
 void AccumulatedVisualContextTree::for_each_effects_filter_image_frame_id(Function<void(u64)> const& visit) const

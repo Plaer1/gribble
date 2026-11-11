@@ -374,7 +374,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     gesture_configuration.bindings.append({ Web::Interaction::GestureTrigger::Stroke, "DU"_string, true, "COMMAND_NEW_BACKGROUND_TAB_LINK"_string });
     gesture_configuration.bindings.append({ Web::Interaction::GestureTrigger::Rocker, "RL"_string, false, "COMMAND_PAGE_BACK"_string });
     gesture_configuration.bindings.append({ Web::Interaction::GestureTrigger::Rocker, "LR"_string, false, "COMMAND_PAGE_FORWARD"_string });
-    TRY(WebView::Application::settings().set_gesture_settings(move(gesture_configuration)));
+    TRY(Ladybird::Application::settings().set_gesture_settings(move(gesture_configuration)));
 
     Ladybird::ChromeStyle::install_application_style();
     Ladybird::SystemAppearance::the().apply_interface_theme(Ladybird::Application::settings().appearance().interface_theme);
@@ -866,7 +866,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             if (window.tab_count() != 4 || current == original_tab || !current->is_loaded()
                 || Ladybird::tab_has_url(*current, foreground_link_url_text) || Ladybird::tab_has_url(*current, background_link_url_text))
                 return;
-            if (current->url() != WebView::Application::settings().new_tab_page_url()) {
+            if (current->url() != Ladybird::Application::settings().new_tab_page_url()) {
                 Ladybird::fail_fixture("non-link New Tab stroke did not open the configured New Tab URL"sv);
                 return;
             }

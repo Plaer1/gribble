@@ -83,9 +83,9 @@ impl LayoutTreeUpdateMarks {
         node.text_index().is_none() && self.get(node) & CHILD_NEEDS != 0
     }
 
-    /// Fold one mark into the node's, answering whether its own bit changed. That answer is what
-    /// tells the mark site it has a transition to widen from. Once a reason that forbids reuse
-    /// arrives, a later one cannot narrow it back.
+    /// Fold one mark into the node's, answering whether its own bit changed, or the box it marked for a narrower rebuild
+    /// no longer stays. That answer is what tells the mark site it has a transition to widen from. Once a reason that
+    /// forbids reuse arrives, a later one cannot narrow it back.
     pub(crate) fn merge(&mut self, node: StyleNodeID, value: bool, reuse_reason: u8) -> bool {
         let reuse_reason = reuse_reason & layout_tree_update_reuse_reason::ALL;
         let mut changed = false;
@@ -94,6 +94,7 @@ impl LayoutTreeUpdateMarks {
             let rest = marks & !(NEEDS | layout_tree_update_reuse_reason::ALL);
             if (marks & NEEDS != 0) == value {
                 let merged = if reuse_reason == 0 || reasons == 0 {
+                    changed = value && reasons != 0;
                     0
                 } else {
                     reasons | reuse_reason
@@ -295,6 +296,15 @@ impl FfiLayoutTreeUpdateMark {
         is_child_list_insertion: false,
         is_structural_boundary_self_rebuild: true,
     };
+
+    /// The mark a style change makes for the next layout tree build, which may reuse a box as `reuse_reason` says.
+    pub(crate) const fn style_change(reuse_reason: u8) -> Self {
+        Self {
+            reuse_reason,
+            is_child_list_insertion: false,
+            is_structural_boundary_self_rebuild: false,
+        }
+    }
 }
 
 impl LayoutNodeArena {
@@ -303,33 +313,31 @@ impl LayoutNodeArena {
     /// to it, and its box is invalidated as [`Self::apply_layout_tree_update_mark`] does. What only the DOM side knows
     /// of, the resources an SVG element lends its references and a display: contents element's parent, is not for a
     /// node with a box.
-    pub(crate) fn mark_layout_tree_update(&self, node: Option<StyleNodeID>, mark: FfiLayoutTreeUpdateMark) {
+    pub(crate) fn mark_layout_tree_update(&mut self, node: Option<StyleNodeID>, mark: FfiLayoutTreeUpdateMark) {
         let document = self.document_style_node();
         let Some(style_node) = node.or(document) else {
             return;
         };
-        if mark.is_child_list_insertion
-            && let Some(element) = node
+        if let Some(element) = node
             && let Some(owner) = self.first_letter_owner_covering(element)
             && owner != element
         {
             self.mark_layout_tree_update(Some(owner), mark);
         }
         if !self
-            .layout_tree_update_marks()
-            .borrow_mut()
+            .layout_tree_update_marks_mut()
             .merge(style_node, true, mark.reuse_reason)
         {
             return;
         }
 
         // The build reaches a top layer member from the document rather than through its ancestors.
-        let is_in_top_layer = |node: StyleNodeID| {
-            self.with_style_store(|engine| {
+        let is_in_top_layer = |arena: &Self, node: StyleNodeID| {
+            arena.with_style_store(|engine| {
                 engine.element_adjustment_facts(node) & element_adjustment_fact::RENDERED_IN_TOP_LAYER != 0
             })
         };
-        let mut is_inside_top_layer_member = node.is_some_and(&is_in_top_layer);
+        let mut is_inside_top_layer_member = node.is_some_and(|node| is_in_top_layer(self, node));
         let mut current = node;
         while let Some(child) = current {
             current = self.flat_tree_parent(child);
@@ -337,19 +345,13 @@ impl LayoutNodeArena {
             let Some(parent) = current.or(document) else {
                 break;
             };
-            is_inside_top_layer_member |= current.is_some_and(&is_in_top_layer);
-            if self
-                .layout_tree_update_marks()
-                .borrow_mut()
-                .set_child_needs(parent, true)
-            {
+            is_inside_top_layer_member |= current.is_some_and(|node| is_in_top_layer(self, node));
+            if self.layout_tree_update_marks_mut().set_child_needs(parent, true) {
                 break;
             }
         }
         if is_inside_top_layer_member && let Some(document) = document {
-            self.layout_tree_update_marks()
-                .borrow_mut()
-                .set_child_needs(document, true);
+            self.layout_tree_update_marks_mut().set_child_needs(document, true);
         }
 
         self.apply_layout_tree_update_mark(node, mark);
@@ -357,7 +359,7 @@ impl LayoutNodeArena {
 
     /// Invalidates the box of the node `node` names, or the document's for `None`, as a layout tree update mark on it
     /// asks, and marks the node a rebuild of it escalates to. A node without a box has nothing to invalidate.
-    pub(crate) fn apply_layout_tree_update_mark(&self, node: Option<StyleNodeID>, mark: FfiLayoutTreeUpdateMark) {
+    pub(crate) fn apply_layout_tree_update_mark(&mut self, node: Option<StyleNodeID>, mark: FfiLayoutTreeUpdateMark) {
         let row = match node {
             Some(node) => self.bound_row(node),
             None => self.bound_viewport_row(),
@@ -382,7 +384,7 @@ impl LayoutNodeArena {
     }
 
     /// The `::first-letter` owner on or above the element `element` whose first letter its box holds, or that has no
-    /// first-letter box, whose rebuild an insertion under `element` reaches. See
+    /// first-letter box, whose rebuild a rebuild of `element` reaches: it alone finds the letter again. See
     /// `DOM::Node::first_letter_owner_for_layout_subtree_from`.
     fn first_letter_owner_covering(&self, element: StyleNodeID) -> Option<StyleNodeID> {
         let layout_node = self.bound_row(element);
@@ -402,10 +404,7 @@ impl LayoutNodeArena {
                         return Some(current);
                     }
                 }
-                ancestor = engine
-                    .tree()
-                    .parent(current)
-                    .map(|parent| engine.tree().host_of(parent).unwrap_or(parent));
+                ancestor = engine.parent_element_or_host(current);
             }
             None
         })
@@ -431,9 +430,8 @@ pub extern "C" fn render_state_apply_layout_tree_update_mark(
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct FfiBoxMarks {
-    /// The box lays out again, and its ancestors with it where `layout_update_through_ancestors`.
+    /// The box lays out again, and its ancestors with it.
     pub layout_update: bool,
-    pub layout_update_through_ancestors: bool,
     /// The box paints again, and is hit-tested again where `repaint_hit_testing`. A text box repaints its containing
     /// block.
     pub repaint: bool,
@@ -499,7 +497,6 @@ impl FfiBoxMarks {
     /// later DOM paint facts replace the earlier ones.
     pub(crate) fn merge(&mut self, later: Self) {
         self.layout_update |= later.layout_update;
-        self.layout_update_through_ancestors |= later.layout_update_through_ancestors;
         self.repaint |= later.repaint;
         self.repaint_hit_testing |= later.repaint_hit_testing;
         self.repaint_subtree |= later.repaint_subtree;
@@ -531,7 +528,6 @@ impl FfiBoxMarks {
     pub(crate) fn is_empty(&self) -> bool {
         let Self {
             layout_update,
-            layout_update_through_ancestors: _,
             repaint,
             repaint_hit_testing,
             repaint_subtree,
@@ -575,8 +571,7 @@ impl FfiBoxMarks {
         }
         if self.image_data_changed {
             if kind == NodeKind::ImageBox && arena.node_style_if_live(row).is_some_and(size_is_independent_of_image) {
-                arena.bump_fragment_cache_epoch_of_self_and_ancestors(row);
-                arena.reset_cached_intrinsic_sizes_of_self_and_ancestors(row);
+                arena.invalidate_fragments_and_intrinsic_sizes_of_self_and_ancestors(row);
             } else {
                 arena.set_needs_layout_update(row, true);
             }
@@ -585,7 +580,7 @@ impl FfiBoxMarks {
             arena.set_needs_layout_update(row, true);
         }
         if self.has_editing_facts {
-            let stamp = |flag: NodeFlag, value: bool| {
+            let mut stamp = |flag: NodeFlag, value: bool| {
                 let flips = (arena.node_flags(row) & flag as u32 != 0) != value;
                 if flips {
                     arena.set_node_flag(row, flag, value);
@@ -604,7 +599,7 @@ impl FfiBoxMarks {
             }
         }
         if self.layout_update {
-            arena.set_needs_layout_update(row, self.layout_update_through_ancestors);
+            arena.set_needs_layout_update(row, true);
         }
         if self.has_dom_paint_facts {
             arena.set_node_dom_paint_facts(row, self.dom_paint_facts);
@@ -663,7 +658,7 @@ fn repaint_subtree(arena: &mut LayoutNodeArena, row: NodeSlotId) {
 }
 
 /// The row paints again, and the root's with it where the root paints the body's propagated background.
-fn repaint(arena: &mut LayoutNodeArena, row: NodeSlotId, includes_hit_testing: bool) {
+pub(crate) fn repaint(arena: &mut LayoutNodeArena, row: NodeSlotId, includes_hit_testing: bool) {
     if !arena.paintable_row_is_populated(row) {
         return;
     }
@@ -735,8 +730,10 @@ mod tests {
             marks.reuse_reasons(element),
             CHILD_LIST_INSERTION | PSEUDO_ELEMENT_CHANGE
         );
-        assert!(!marks.merge(element, true, 0));
+        // NB: The box the marks kept goes now, which what the mark site widens from has to hear of.
+        assert!(marks.merge(element, true, 0));
         assert_eq!(marks.reuse_reasons(element), 0);
+        assert!(!marks.merge(element, true, 0));
         assert!(!marks.merge(element, true, CHILD_LIST_INSERTION));
         assert_eq!(marks.reuse_reasons(element), 0);
         assert!(marks.needs(element));

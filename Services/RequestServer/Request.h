@@ -29,15 +29,12 @@
 #include <LibHTTP/Proxy.h>
 #include <LibIPC/File.h>
 #include <LibRequests/ExportedRequest.h>
-#include <LibRequests/CnameObservation.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibRequests/RequestTransferLease.h>
 #include <LibURL/URL.h>
 #include <RequestServer/AlternativeServices.h>
 #include <RequestServer/CacheLevel.h>
-#include <RequestServer/CnameChain.h>
-#include <RequestServer/CnameDecisionGate.h>
 #include <RequestServer/Forward.h>
 #include <RequestServer/RequestPipe.h>
 #include <RequestServer/RequestType.h>
@@ -65,11 +62,10 @@ public:
         NonnullRefPtr<HTTP::HeaderList> request_headers,
         ByteBuffer request_body,
         HTTP::Cookie::IncludeCredentials include_credentials,
+        HTTP::Cookie::SameSiteContext,
         Optional<Requests::RequestTransferLeaseKey>,
         Optional<u32> address_selection_hint,
-        bool notify_on_cache_miss,
-        bool inspect_cname_chain,
-        bool observe_cname_chain);
+        bool notify_on_cache_miss);
 
     static NonnullOwnPtr<Request> create_pending_browser_navigation_fetch(
         u64 request_id,
@@ -81,7 +77,8 @@ public:
         Resolver& resolver,
         URL::URL url,
         NonnullRefPtr<HTTP::HeaderList> request_headers,
-        HTTP::Cookie::IncludeCredentials include_credentials);
+        HTTP::Cookie::IncludeCredentials include_credentials,
+        HTTP::Cookie::SameSiteContext same_site_context);
 
     static NonnullOwnPtr<Request> connect(
         u64 request_id,
@@ -102,7 +99,8 @@ public:
         ByteString method,
         NonnullRefPtr<HTTP::HeaderList> request_headers,
         ByteBuffer request_body,
-        HTTP::Cookie::IncludeCredentials include_credentials);
+        HTTP::Cookie::IncludeCredentials include_credentials,
+        HTTP::Cookie::SameSiteContext);
 
     static NonnullOwnPtr<Request> import(
         u64 request_id,
@@ -131,6 +129,7 @@ public:
     bool has_transfer_lease() const { return m_transfer_lease.has_value(); }
     Optional<Requests::RequestTransferLeaseKey> const& transfer_lease() const { return m_transfer_lease; }
     URL::URL const& response_request_url() const { return m_url; }
+    HTTP::Cookie::SameSiteContext const& same_site_context() const { return m_same_site_context; }
     ByteString const& response_request_method() const { return m_method; }
     Optional<u32> const& response_status_code() const { return m_status_code; }
     Vector<HTTP::Header> const& response_headers() const { return m_response_headers->headers(); }
@@ -156,8 +155,7 @@ public:
     bool notify_retrieved_http_cookie(Badge<ControlConnectionFromClient>, u64 cookie_request_id, StringView cookie);
     bool notify_stored_response_cookies_and_hsts_policy(Badge<ControlConnectionFromClient>, u64 store_request_id);
     void notify_fetch_complete(Badge<ConnectionFromClient>, int result_code);
-    bool continue_after_cname_candidate(Badge<ConnectionFromClient>, u64 nonce);
-    void cancel_cname_observation(Badge<ConnectionFromClient>) { finish_cname_observation(Requests::CnameObservationOutcome::Canceled); }
+    void did_send_request_body_bytes(u64 bytes_sent);
     void retry_after_aia(Badge<ConnectionFromClient>);
     AIACollector* aia_collector() const { return m_aia_collector.ptr(); }
 
@@ -181,7 +179,6 @@ private:
         FailedCacheOnly,   // An only-if-cached request failed to find a cache entry.
         ServeSubstitution, // Serve content from a local file substitution.
         DNSLookup,         // Resolve the URL's host.
-        WaitForCnameDecision, // Wait briefly for an opted-in caller to inspect the existing DNS answer.
         RetrieveCookie,    // Retrieve cookies from the UI process.
         Connect,           // Issue a network request to connect to the URL.
         Fetch,             // Issue a network request to fetch the URL.
@@ -210,8 +207,6 @@ private:
             return "ServeSubstitution"sv;
         case State::DNSLookup:
             return "DNSLookup"sv;
-        case State::WaitForCnameDecision:
-            return "WaitForCnameDecision"sv;
         case State::RetrieveCookie:
             return "RetrieveCookie"sv;
         case State::Connect:
@@ -240,6 +235,7 @@ private:
         NonnullRefPtr<HTTP::HeaderList> request_headers,
         ByteBuffer request_body,
         HTTP::Cookie::IncludeCredentials include_credentials,
+        HTTP::Cookie::SameSiteContext,
         Optional<Requests::RequestTransferLeaseKey> = {});
 
     Request(
@@ -259,9 +255,6 @@ private:
     void handle_failed_cache_only_state();
     void handle_serve_substitution_state();
     void handle_dns_lookup_state();
-    void handle_cname_decision_timeout();
-    void offer_cname_candidate(CnameChain);
-    void finish_cname_observation(Requests::CnameObservationOutcome, Vector<ByteString> canonical_chain = {}, u32 minimum_record_ttl_seconds = 0);
     void continue_after_dns_lookup();
     StringView connect_host() const;
     void reset_for_retry();
@@ -283,8 +276,8 @@ private:
     static size_t on_header_received(void* buffer, size_t size, size_t nmemb, void* user_data);
     static size_t on_data_received(void* buffer, size_t size, size_t nmemb, void* user_data);
 
-    // A state change, response bytes from curl, or bytes written to the cache entry count as progress — and a
-    // request waiting on the cache entry this request holds open judges by it whether this request has stalled.
+    // A state change or response bytes from the network count as progress, and a request waiting on the cache entry
+    // this request holds open judges by it whether this request has stalled.
     void mark_activity() { m_last_activity_time = MonotonicTime::now(); }
 
     ErrorOr<void> detach_curl_handle_from_multi();
@@ -302,8 +295,15 @@ private:
     bool defer_until_response_cookies_and_hsts_policy_are_stored(Function<void()> continuation);
     void request_response_storage(ControlConnectionFromClient&);
     void handle_fetch_complete(int result_code);
-    void send_headers_to_client(Optional<IPC::File> javascript_bytecode = {}, u64 javascript_bytecode_size = 0, Optional<u64> javascript_bytecode_cache_vary_key = {});
+    void send_headers_to_client();
     ErrorOr<void> write_queued_bytes_without_blocking();
+    void write_to_disk_cache(ReadonlyBytes);
+
+    enum class DiskCacheEntryOutcome : u8 {
+        Complete,
+        Incomplete,
+    };
+    void close_disk_cache_entry(DiskCacheEntryOutcome);
 
     virtual bool is_revalidation_request() const override;
     ErrorOr<void> revalidation_failed();
@@ -363,13 +363,6 @@ private:
     RefPtr<AIACollector> m_aia_collector;
     size_t m_aia_fetch_count { 0 };
     bool m_notify_on_cache_miss { false };
-    bool m_inspect_cname_chain { false };
-    bool m_observe_cname_chain { false };
-    CnameDecisionGate m_cname_decision_gate;
-    Optional<u64> m_cname_decision_nonce;
-    RefPtr<Core::Timer> m_cname_decision_timer;
-    bool m_cname_observation_finished { false };
-    Optional<CnameChain> m_pending_cname_candidate;
     bool m_informed_client_requires_network { false };
     bool m_informed_client_request_started { false };
     bool m_cache_entry_was_revalidated { false };
@@ -387,8 +380,11 @@ private:
     MonotonicTime m_last_activity_time { MonotonicTime::now() };
     NonnullRefPtr<HTTP::HeaderList> m_request_headers;
     ByteBuffer m_request_body;
+    u64 m_reported_request_body_bytes { 0 };
+    Optional<MonotonicTime> m_last_request_body_report_time;
 
     HTTP::Cookie::IncludeCredentials m_include_credentials { HTTP::Cookie::IncludeCredentials::Yes };
+    HTTP::Cookie::SameSiteContext m_same_site_context;
 
     Optional<AlternativeService> m_alternative_service;
     bool m_alternative_services_disabled { false };

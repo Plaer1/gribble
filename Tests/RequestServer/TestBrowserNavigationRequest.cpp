@@ -33,6 +33,15 @@
 
 namespace {
 
+static HTTP::Cookie::SameSiteContext same_site_top_level_get()
+{
+    return {
+        .status = HTTP::Cookie::SameSiteStatus::SameSite,
+        .is_top_level_navigation = true,
+        .is_safe_method = true,
+    };
+}
+
 static ErrorOr<NonnullRefPtr<Requests::RequestClient>> connect_browser_client(Requests::RequestControlClient& client, RequestServer::IsPrivate is_private = RequestServer::IsPrivate::No)
 {
     auto response = client.connect_browser_client(is_private);
@@ -295,17 +304,17 @@ TEST_CASE(browser_navigation_uses_real_request_client_and_retains_body_until_ado
     auto url = http_server.url();
     auto key = top_level_key_for(url);
 
-    auto attacker_start = attacker_client->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
+    auto attacker_start = attacker_client->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer_client->request_server_client_id(), Core::System::getpid(), 1);
     EXPECT(attacker_start.is_error());
-    auto private_start = private_browser_client->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
+    auto private_start = private_browser_client->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer_client->request_server_client_id(), Core::System::getpid(), 1);
     EXPECT(private_start.is_error());
     EXPECT(browser_client->request_server_client_id() != other_browser_client->request_server_client_id());
     auto mismatched_key = top_level_key_for(URL::Parser::basic_parse("http://example.com/"sv).release_value());
-    auto mismatched_start = browser_client->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, move(mismatched_key), HTTP::Cookie::IncludeCredentials::No, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
+    auto mismatched_start = browser_client->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, move(mismatched_key), HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer_client->request_server_client_id(), Core::System::getpid(), 1);
     EXPECT(mismatched_start.is_error());
     auto retry_refused_id = browser_client->send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(
         0, url, Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, key,
-        HTTP::Cookie::IncludeCredentials::No, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
+        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer_client->request_server_client_id(), Core::System::getpid(), 1);
     VERIFY(retry_refused_id);
     EXPECT(!retry_refused_id->accepted());
     auto refused_id_metadata = browser_client->browser_navigation_metadata(0);
@@ -313,7 +322,7 @@ TEST_CASE(browser_navigation_uses_real_request_client_and_retains_body_until_ado
     EXPECT(!refused_id_metadata.value().has_value());
     EXPECT_EQ(http_server.request_count(), 0u);
 
-    auto started = browser_client->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
+    auto started = browser_client->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer_client->request_server_client_id(), Core::System::getpid(), 1);
     VERIFY(!started.is_error());
     auto browser_request = started.release_value();
     EXPECT(browser_request);
@@ -383,7 +392,7 @@ TEST_CASE(browser_navigation_uses_real_request_client_and_retains_body_until_ado
     // a second network request. This deliberately bypasses RequestClient's monotonic local ID allocator.
     auto replay = browser_client->send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(
         browser_request->id(), url, Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, key,
-        HTTP::Cookie::IncludeCredentials::No, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
+        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer_client->request_server_client_id(), Core::System::getpid(), 1);
     VERIFY(replay);
     EXPECT(!replay->accepted());
     EXPECT_EQ(http_server.request_count(), 1u);
@@ -435,7 +444,7 @@ TEST_CASE(browser_navigation_uses_real_request_client_and_retains_body_until_ado
     EXPECT(!retired.value().has_value());
 
     // Stop from the current owner retires a transferred broker object, even after its response completed.
-    auto stop_started = browser_client->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, consumer_client->request_server_client_id(), Core::System::getpid(), 2);
+    auto stop_started = browser_client->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer_client->request_server_client_id(), Core::System::getpid(), 2);
     VERIFY(!stop_started.is_error());
     auto stop_request = stop_started.release_value();
     EXPECT(spin_until(event_loop, [&] { return http_server.request_count() == 2; }, AK::Duration::from_seconds(5)));
@@ -464,7 +473,7 @@ TEST_CASE(browser_navigation_seals_one_final_consumer_and_releases_the_same_body
     auto key = top_level_key_for(url);
     key.is_cross_site_main_frame_navigation = false;
 
-    auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No,
+    auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(),
         population->request_server_client_id(), Core::System::getpid(), 11);
     VERIFY(!started.is_error());
     auto browser_request = started.release_value();
@@ -526,7 +535,7 @@ TEST_CASE(browser_navigation_seals_one_final_consumer_and_releases_the_same_body
     EXPECT_EQ(http_server.request_count(), 1u);
 
     // Download handoff retires only the broker record; the issuer still owns and can consume the same response body.
-    auto download_started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No,
+    auto download_started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(),
         population->request_server_client_id(), Core::System::getpid(), 12);
     VERIFY(!download_started.is_error());
     auto download_request = download_started.release_value();
@@ -561,7 +570,7 @@ TEST_CASE(browser_navigation_retains_bounded_redirect_metadata_after_permitted_c
     auto consumer = MUST(connect_ordinary_client(server.control()));
     auto url = http_server.url();
     auto key = top_level_key_for(url);
-    auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No,
+    auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(),
         consumer->request_server_client_id(), Core::System::getpid(), 21);
     VERIFY(!started.is_error());
     auto browser_request = started.release_value();
@@ -608,7 +617,7 @@ TEST_CASE(browser_navigation_cancels_when_permitted_consumer_disconnects_before_
     auto url = http_server.url();
     auto key = top_level_key_for(url);
 
-    auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, consumer->request_server_client_id(), Core::System::getpid(), 1);
+    auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer->request_server_client_id(), Core::System::getpid(), 1);
     VERIFY(!started.is_error());
     auto request = started.release_value();
     EXPECT(spin_until(event_loop, [&] { return http_server.request_count() == 1; }, AK::Duration::from_seconds(5)));
@@ -636,7 +645,7 @@ TEST_CASE(browser_navigation_cancels_when_current_owner_disconnects_after_adopti
     auto url = http_server.url();
     auto key = top_level_key_for(url);
 
-    auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, consumer->request_server_client_id(), Core::System::getpid(), 1);
+    auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer->request_server_client_id(), Core::System::getpid(), 1);
     VERIFY(!started.is_error());
     auto request = started.release_value();
     EXPECT(spin_until(event_loop, [&] { return http_server.request_count() == 1; }, AK::Duration::from_seconds(5)));
@@ -674,7 +683,7 @@ TEST_CASE(browser_navigation_issuer_disconnect_after_transfer_retires_current_ow
     auto url = http_server.url();
     auto key = top_level_key_for(url);
 
-    auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, consumer->request_server_client_id(), Core::System::getpid(), 1);
+    auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer->request_server_client_id(), Core::System::getpid(), 1);
     VERIFY(!started.is_error());
     auto request = started.release_value();
     EXPECT(spin_until(event_loop, [&] { return http_server.request_count() == 1; }, AK::Duration::from_seconds(5)));
@@ -709,7 +718,7 @@ TEST_CASE(browser_navigation_enforces_per_issuer_record_cap_and_reuses_retired_c
     auto oversized_headers = HTTP::HeaderList::create({ { "X-Test"sv, ByteString::repeated('x', 8 * KiB + 1) } });
     bool oversized_rejected_before_start = true;
     auto oversized_start = issuer->start_browser_navigation(url, *oversized_headers, HTTP::CacheMode::NoStore, key,
-        HTTP::Cookie::IncludeCredentials::No, consumer->request_server_client_id(), Core::System::getpid(), 0,
+        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer->request_server_client_id(), Core::System::getpid(), 0,
         &oversized_rejected_before_start);
     EXPECT(oversized_start.is_error());
     EXPECT(!oversized_rejected_before_start);
@@ -717,7 +726,7 @@ TEST_CASE(browser_navigation_enforces_per_issuer_record_cap_and_reuses_retired_c
 
     for (size_t index = 0; index < 64; ++index) {
         bool rejected_before_start = true;
-        auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No,
+        auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(),
             consumer->request_server_client_id(), Core::System::getpid(), index + 1,
             index == 0 ? &rejected_before_start : nullptr);
         VERIFY(!started.is_error());
@@ -739,7 +748,7 @@ TEST_CASE(browser_navigation_enforces_per_issuer_record_cap_and_reuses_retired_c
     }
 
     bool cap_rejected_before_start = false;
-    auto over_cap = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No,
+    auto over_cap = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(),
         consumer->request_server_client_id(), Core::System::getpid(), 65, &cap_rejected_before_start);
     EXPECT(over_cap.is_error());
     EXPECT(cap_rejected_before_start);
@@ -780,12 +789,12 @@ TEST_CASE(browser_navigation_enforces_per_issuer_record_cap_and_reuses_retired_c
 
     auto replay_rejected_cap_id = issuer->send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(
         64, url, Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, key,
-        HTTP::Cookie::IncludeCredentials::No, consumer->request_server_client_id(), Core::System::getpid(), 65);
+        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer->request_server_client_id(), Core::System::getpid(), 65);
     VERIFY(replay_rejected_cap_id);
     EXPECT(!replay_rejected_cap_id->accepted());
     EXPECT_EQ(http_server.request_count(), 64u);
 
-    auto reused = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No,
+    auto reused = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(),
         consumer->request_server_client_id(), Core::System::getpid(), 66);
     VERIFY(!reused.is_error());
     auto reused_request = reused.release_value();

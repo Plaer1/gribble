@@ -12,7 +12,7 @@
 #include <LibWebCommon/HTML/SessionHistoryEntryIdentity.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/Export.h>
-#include <LibWebView/SessionStore.h>
+#include <LibWebView/SessionIds.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 

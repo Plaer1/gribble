@@ -180,14 +180,26 @@
                 <table id="rules"></table>
                 <h3 id="rule-form-title">Add a site rule</h3>
                 <div class="row">
+                    <label for="rule-match-kind">Match type</label>
+                    <select id="rule-match-kind">
+                        <option value="hostPath">Host and path</option>
+                        <option value="exactUrl">Exact URL</option>
+                        <option value="regex">URL regular expression</option>
+                    </select>
+                </div>
+                <div id="rule-selector-row" class="row hidden">
+                    <label for="rule-selector">URL selector</label>
+                    <input id="rule-selector" type="text" placeholder="Canonical HTTP(S) URL or bounded regular expression" />
+                </div>
+                <div id="rule-host-row" class="row">
                     <label for="rule-host">Host</label>
                     <input id="rule-host" type="text" placeholder="example.com, *.example.com or *" />
                 </div>
-                <div class="row">
+                <div id="rule-path-row" class="row">
                     <label for="rule-path">Path</label>
                     <input id="rule-path" type="text" value="*" />
                 </div>
-                <div class="row">
+                <div id="rule-scheme-row" class="row">
                     <label for="rule-scheme">Scheme</label>
                     <select id="rule-scheme">
                         <option value="">Any</option>
@@ -195,6 +207,7 @@
                         <option value="http">http</option>
                     </select>
                 </div>
+                <p class="note">Imported source-order rules retain their match type and position when edited. They are evaluated after native host rules; imported rows are shown in source order.</p>
                 <div class="row">
                     <label for="rule-action">Identity</label>
                     <select id="rule-action"></select>
@@ -297,6 +310,15 @@
                     </div>
                     <div id="google-import-preview-result" aria-live="polite"></div>
                 </section>
+                <section aria-labelledby="google-selector-import-title">
+                    <h3 id="google-selector-import-title">Preview Google permanent selectors</h3>
+                    <p class="note">This separate review converts supported PermanentSpoofs host, exact URL, and regex selectors into native site rules and appends their eligible personas. New selector rules follow existing native-specificity rules, then preserve Google's first-match order across selector kinds. Hostnames match the apex and true subdomains; exact URLs ignore credentials and fragments but preserve path and query case; regexes use bounded ignore-case matching. Apply uses the current policy revision and preserves existing choices. Managed or unsupported fields remain unapplied and are listed.</p>
+                    <div class="row">
+                        <button id="google-selector-import-preview" type="button">Preview selectors and personas</button>
+                        <button id="google-selector-import-apply" type="button" disabled>Apply reviewed selectors</button>
+                    </div>
+                    <div id="google-selector-import-preview-result" aria-live="polite"></div>
+                </section>
                 <section aria-labelledby="ray-import-title">
                     <h3 id="ray-import-title">Append supported personas from a Ray backup</h3>
                     <p class="note">Preview converts bounded literal personas from a Ray preferences backup. Apply appends supported standalone User-Agent profiles and preserves this policy. Ray defaults, site scopes, random selection, remote and managed settings, templates, deletion semantics, and unsupported parser properties are not applied.</p>
@@ -307,10 +329,16 @@
                     <div id="ray-import-preview-result" aria-live="polite"></div>
                 </section>
                 <section aria-labelledby="google-export-title">
-                    <h3 id="google-export-title">Export compatible profiles for Google User-Agent Switcher</h3>
-                    <p class="note">Exports only literal replacement profiles. Append, empty/native, templated, and profiles with navigator or Client Hints overrides are skipped. Site rules, tab choices, and defaults are not exported.</p>
+                    <h3 id="google-export-title">Export supported configuration for Google User-Agent Switcher</h3>
+                    <p class="note">This export is generated from the current native policy. It includes eligible literal replacement profiles, imported PermanentSpoofs selectors in their preserved source order, and spoof_override. Native-specificity rules, defaults, context overrides, custom pools and other unsupported state are listed as omissions; no native rule precedence is silently represented as Google order.</p>
                     <div class="row">
-                        <button id="google-export" type="button">Export supported profiles as Google JSON</button>
+                        <button id="google-supported-export" type="button">Export supported policy as Google JSON</button>
+                    </div>
+                    <div id="google-supported-export-result" aria-live="polite"></div>
+                    <h4>Profiles-only export</h4>
+                    <p class="note">This separate compatibility action exports only literal replacement profiles and omits all selectors.</p>
+                    <div class="row">
+                        <button id="google-export" type="button">Export profiles only</button>
                     </div>
                     <div id="google-export-result" aria-live="polite"></div>
                 </section>

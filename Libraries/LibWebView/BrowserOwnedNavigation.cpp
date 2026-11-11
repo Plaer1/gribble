@@ -146,6 +146,7 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
             m_request_data.cache_mode,
             m_request_data.network_isolation_key,
             m_request_data.include_credentials,
+            m_request_data.same_site_context,
             permitted_consumer_client_id,
             native_process_id,
             native_page_id,
@@ -533,7 +534,7 @@ ErrorOr<u64> BrowserOwnedNavigation::adopt_as_download(LexicalPath destination, 
         .include_credentials = m_request_data.include_credentials,
     };
     auto download_id_or_error = Application::the().file_downloader().adopt_browser_owned_download(
-        *m_request_server, *m_original_request_id, move(destination), move(context), native_prefix(), move(on_finished));
+        *m_request_server, *m_original_request_id, move(destination), move(context), m_request_data.same_site_context, native_prefix(), move(on_finished));
     if (download_id_or_error.is_error()) {
         if (m_state == State::Downloading)
             m_state = State::Failed;

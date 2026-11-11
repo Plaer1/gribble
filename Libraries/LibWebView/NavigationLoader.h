@@ -35,8 +35,7 @@ class WEBVIEW_API NavigationLoader final
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    static NonnullRefPtr<NavigationLoader> create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request);
-    static NonnullRefPtr<NavigationLoader> create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation);
+    static NonnullRefPtr<NavigationLoader> create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation = {});
 
     ~NavigationLoader();
 
@@ -57,18 +56,12 @@ public:
         // The permissions policy created for navigationParams in the UI process, if it handled them.
         Optional<Web::PermissionsPolicy::PermissionsPolicy> permissions_policy {};
         Optional<String> document_identity {};
-    };
-    struct ServerResponseObservation {
-        // The URL on the RequestServer Request that produced this leased response head.
-        // This is lease metadata, not the Fetch response URL list or an authenticated navigation destination.
-        URL::URL server_request_url;
-        Optional<u32> status_code;
+        bool requests_oac { false };
     };
     Optional<ResponseDocument> response_document() const;
-    Optional<ServerResponseObservation> const& server_response_observation() const { return m_server_response_observation; }
     RefPtr<BrowserOwnedNavigation> browser_owned_navigation() const;
     bool response_is_browser_owned() const { return m_response_is_browser_owned; }
-    void set_document(CanonicalDocument&, CanonicalNavigable const&);
+    void set_document(CanonicalDocument const&, CanonicalNavigable const&);
 
     ErrorOr<void> did_finish_navigation_params_creation(Web::HTML::NavigationPopulationResult);
     void acquire_response_body(Function<void(bool)> completion_steps);
@@ -100,7 +93,6 @@ private:
     Optional<Web::HTML::NavigationPopulationResult> m_result;
     RefPtr<Requests::Request> m_response_body_request;
     RefPtr<HTTP::HeaderList> m_response_header_list;
-    Optional<ServerResponseObservation> m_server_response_observation;
     RefPtr<RequestServerInstance> m_response_body_request_server;
     Optional<int> m_response_body_request_server_client_id;
     Optional<u64> m_response_body_request_server_request_id;

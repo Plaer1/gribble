@@ -1,13 +1,18 @@
 name: Build Release
 
-run-name: Build Release ${{ inputs.version }}
+run-name: Build Release ${{ inputs.version }} from ${{ inputs.ref }}
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to build, such as 2026.11.1 or 2027.1.4.alpha'
+        description: 'Version to build, such as 2026.11.0'
         required: true
+        type: string
+      ref:
+        description: 'Branch, tag or full commit hash to build'
+        required: true
+        default: 'master'
         type: string
   workflow_call:
 
@@ -28,6 +33,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Package
         env:
@@ -66,12 +73,12 @@ jobs:
           - os_name: 'macOS'
             arch: 'arm64'
             runner_labels: '{"group": "Distribution build runners", "labels": ["self-hosted", "macos-27", "arm64"]}'
-            snapshot_runner_labels: '["blacksmith-6vcpu-macos-26"]'
+            snapshot_runner_labels: '["blacksmith-12vcpu-macos-26"]'
             container: 'null'
           - os_name: 'Linux'
             arch: 'x86_64'
             runner_labels: '["blacksmith-16vcpu-ubuntu-2404"]'
-            container: &ci_container '{"image":"ghcr.io/ladybirdbrowser/ladybird-ci:2026.10.16"}'
+            container: &ci_container '{"image":"ghcr.io/ladybirdbrowser/ladybird-ci:2026.10.29","options":"--ulimit core=1"}'
           - os_name: 'Linux'
             arch: 'arm64'
             runner_labels: '["blacksmith-16vcpu-ubuntu-2404-arm"]'
@@ -103,6 +110,7 @@ jobs:
           build_preset: 'Distribution'
           version: ${{ inputs.version }}
           vcpkg_cache_sas: ${{ secrets.VCPKG_CACHE_SAS }}
+          use_caches: ${{ inputs.version == '' }}
 
       - name: Start PulseAudio
         if: ${{ matrix.os_name == 'Linux' }}
@@ -114,7 +122,16 @@ jobs:
 
       - name: Test
         working-directory: ${{ github.workspace }}
-        run: ctest --output-on-failure --test-dir Build --timeout 1800
+        run: ctest --parallel --output-on-failure --test-dir Build --timeout 1800
+
+      - name: Upload LibWeb Test Artifacts
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: libweb-test-artifacts-${{ matrix.os_name }}-${{ matrix.arch }}-Distribution
+          path: Build/Tests/LibWeb/test-web/test-dumps/
+          retention-days: 0
+          if-no-files-found: ignore
 
       - name: Package
         working-directory: ${{ github.workspace }}/Build
@@ -270,7 +287,7 @@ jobs:
           build-debug-bundle: true
           manifest-path: Meta/CMake/flatpak/org.ladybird.Ladybird.json
           arch: ${{ matrix.arch }}
-          save-cache: false
+          cache: false
           upload-artifact: false
 
       - name: Attest

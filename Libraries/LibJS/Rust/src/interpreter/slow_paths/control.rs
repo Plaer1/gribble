@@ -8,8 +8,9 @@
 
 use ak::{Utf16FlyString, Utf16String};
 
+use crate::bytecode::codegen::DisposableResourceKind;
+use crate::bytecode::codegen::stream::Finally;
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
-use crate::bytecode::generator::{DisposableResourceKind, FinallyContext};
 use crate::bytecode::op;
 use crate::debugger::PauseReason;
 use crate::interpreter::runtime_functions::{SlowPathControl, asm_try, handle_asm_exception};
@@ -32,9 +33,9 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::generator_object::GeneratorObject;
 use crate::runtime::iterator::{
-    IteratorHint, IteratorRecord, IteratorRecordImpl, get_iterator_from_method_impl, get_iterator_impl_with_cache,
-    get_iterator_values, get_sync_iterator_method, iterator_close_with_cache, iterator_hint_from_bytecode,
-    iterator_next, iterator_step_value,
+    IterationResult, IteratorHint, IteratorRecord, IteratorRecordImpl, get_iterator_from_method_impl,
+    get_iterator_impl_with_cache, get_iterator_values, get_sync_iterator_method, iterator_close_with_cache,
+    iterator_hint_from_bytecode, iterator_next, iterator_step, iterator_step_value,
 };
 use crate::runtime::map::Map;
 use crate::runtime::map_iterator::map_iteration_is_unobservable;
@@ -126,9 +127,12 @@ pub fn debugger_check_breakpoint(vm: &Vm, pc: u32) {
     debugger.set_did_pause_before_current_instruction(did_pause);
 }
 
-pub fn fallback_handler(_pc: u32) -> SlowPathControl {
-    // NB: Every bytecode opcode has a DSL handler, so this should never run.
-    unreachable!("every bytecode opcode has a handler")
+/// Every dispatch table entry of an interrupted VM leads here, which stops the interpreter (see
+/// `Vm::request_interrupt()`).
+pub fn fallback_handler(vm: &Vm, pc: u32) -> SlowPathControl {
+    // NB: Every bytecode opcode has a DSL handler, so nothing else gets here.
+    assert!(vm.interrupt_requested(), "every bytecode opcode has a handler");
+    handle_asm_exception(vm, pc, vm.interrupt_exception())
 }
 
 /// The array of an array literal with `elements`, where the empty value is a hole.
@@ -383,8 +387,9 @@ pub fn new_type_error(
 
 // NB: In fast array mode, GetIterator makes no iterator for an array whose iteration nothing can observe. The
 //     iterator register holds the index of the next element as a number, and the next register holds the array.
-//     The done register tells when the iteration is done. IteratorNextUnpack, IteratorClose and IteratorToArray step
-//     it like an array iterator. Other iterator records always hold an object in the iterator register.
+//     The done register tells when the iteration is done. IteratorNextUnpack, IteratorStep, IteratorClose and
+//     IteratorToArray step it like an array iterator. Other iterator records always hold an object in the iterator
+//     register.
 
 /// The index of the next element in fast array mode, if the iterator register is in that mode.
 fn fast_array_mode_index(iterator_object: Value) -> Option<f64> {
@@ -417,6 +422,29 @@ fn fast_array_mode_step(vm: &Vm, array: &Object, index: f64) -> ThrowCompletionO
     }
     let element = iterated_array_like_element(vm, array, index)?;
     Ok(Some((element, Value::from_f64((index + 1) as f64))))
+}
+
+/// The next element of an iteration in fast array mode at `index`, which also moves the iterator and done registers on.
+fn fast_array_mode_next(
+    vm: &Vm,
+    index: f64,
+    iterator_object: &mut Value,
+    iterator_next: Value,
+    iterator_done: &mut Value,
+) -> ThrowCompletionOr<Option<Value>> {
+    if iterator_done.as_bool() {
+        return Ok(None);
+    }
+    match fast_array_mode_step(vm, &iterator_next.as_object(), index) {
+        Ok(Some((element, next_index))) => {
+            *iterator_object = next_index;
+            Ok(Some(element))
+        }
+        step => {
+            *iterator_done = Value::TRUE;
+            step.map(|_| None)
+        }
+    }
 }
 
 pub fn get_iterator(
@@ -514,22 +542,16 @@ pub fn iterator_next_slow_path(vm: &Vm, pc: u32, values: &mut op::IteratorNextVa
 
 pub fn iterator_next_unpack(vm: &Vm, pc: u32, values: &mut op::IteratorNextUnpackValues) -> SlowPathControl {
     if let Some(index) = fast_array_mode_index(values.iterator_object) {
-        let step = if values.iterator_done.as_bool() {
-            Ok(None)
-        } else {
-            fast_array_mode_step(vm, &values.iterator_next.as_object(), index)
-        };
-        if !matches!(step, Ok(Some(_))) {
-            values.iterator_done = Value::TRUE;
-        }
-        if let Some((element, next_index)) = asm_try!(vm, pc, step) {
-            values.dst_value = element;
-            values.dst_done = Value::FALSE;
-            values.iterator_object = next_index;
-        } else {
-            values.dst_value = Value::UNDEFINED;
-            values.dst_done = Value::TRUE;
-        }
+        let element = fast_array_mode_next(
+            vm,
+            index,
+            &mut values.iterator_object,
+            values.iterator_next,
+            &mut values.iterator_done,
+        );
+        let element = asm_try!(vm, pc, element);
+        values.dst_value = element.unwrap_or(Value::UNDEFINED);
+        values.dst_done = Value::from_bool(element.is_none());
         return SlowPathControl::continue_at(pc + op::IteratorNextUnpack::LENGTH);
     }
 
@@ -549,6 +571,29 @@ pub fn iterator_next_unpack(vm: &Vm, pc: u32, values: &mut op::IteratorNextUnpac
     }
 
     SlowPathControl::continue_at(pc + op::IteratorNextUnpack::LENGTH)
+}
+
+pub fn iterator_step_slow_path(vm: &Vm, pc: u32, values: &mut op::IteratorStepValues) -> SlowPathControl {
+    if let Some(index) = fast_array_mode_index(values.iterator_object) {
+        let element = fast_array_mode_next(
+            vm,
+            index,
+            &mut values.iterator_object,
+            values.iterator_next,
+            &mut values.iterator_done,
+        );
+        values.dst_done = Value::from_bool(asm_try!(vm, pc, element).is_none());
+        return SlowPathControl::continue_at(pc + op::IteratorStep::LENGTH);
+    }
+
+    let iterator_record =
+        iterator_record_from_registers(values.iterator_object, values.iterator_next, values.iterator_done);
+    let result = iterator_step(vm, &iterator_record);
+    if iterator_record.done() {
+        values.iterator_done = Value::TRUE;
+    }
+    values.dst_done = Value::from_bool(matches!(asm_try!(vm, pc, result), IterationResult::Done));
+    SlowPathControl::continue_at(pc + op::IteratorStep::LENGTH)
 }
 
 pub fn iterator_to_array(vm: &Vm, pc: u32, values: &mut op::IteratorToArrayValues) -> SlowPathControl {
@@ -664,7 +709,7 @@ pub fn add_disposable_resource(
 /// completion if its type is the throw type of a finally context, and a normal one otherwise. The resources are
 /// disposed of the same way for every other type.
 fn completion_of_scope(completion_type: Value, completion_value: Value) -> Completion {
-    if completion_type.is_int32() && completion_type.as_i32() == FinallyContext::THROW {
+    if completion_type.is_int32() && completion_type.as_i32() == Finally::THROW {
         Completion::new(CompletionType::Throw, completion_value)
     } else {
         Completion::normal(Value::UNDEFINED)

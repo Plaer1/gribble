@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include "HeadlessTest.h"
 #include <AK/LexicalPath.h>
 #include <AK/NumericLimits.h>
 #include <AK/Random.h>
@@ -11,7 +12,6 @@
 #include <LibCore/Directory.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
-#include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibCore/Timer.h>
 #include <LibFileSystem/FileSystem.h>
@@ -22,6 +22,7 @@
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/RequestControlClient.h>
 #include <LibURL/Parser.h>
+#include <LibTest/TestCase.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -38,12 +39,12 @@
 
 namespace {
 
-class TestApplication : public WebView::Application {
+class TestApplication : public Test::HeadlessApplication {
     WEB_VIEW_APPLICATION(TestApplication)
 
 public:
     explicit TestApplication(Optional<ByteString> ladybird_binary_path)
-        : WebView::Application(move(ladybird_binary_path))
+        : Test::HeadlessApplication(move(ladybird_binary_path))
     {
     }
 
@@ -53,8 +54,6 @@ public:
         browser_options.disable_sql_database = WebView::DisableSQLDatabase::Yes;
         browser_options.allow_popups = WebView::AllowPopups::Yes;
     }
-
-    virtual bool should_coordinate_browser_process() const override { return false; }
 };
 
 // Connects a new RequestServer client the way the UI process does for its helpers, and asks RequestServer which ID
@@ -117,20 +116,11 @@ static Web::HTML::NavigationParamsDescriptor navigation_params_with_response_han
 // uses the browsing session that it created the client for, so a client of a private session that has since been
 // restarted never gets the new session's cookies.
 
-ErrorOr<int> ladybird_main(Main::Arguments arguments)
+TEST_CASE(request_server_client_sessions)
 {
-    auto test_config_directory = ByteString::formatted("{}/Ladybird-TestRequestServerClientSessions-{}", Core::StandardPaths::tempfile_directory(), generate_random_uuid());
-    TRY(Core::Directory::create(test_config_directory, Core::Directory::CreateDirectories::Yes));
-    auto cleanup_test_config_directory = ScopeGuard([&] {
-        MUST(FileSystem::remove(test_config_directory, FileSystem::RecursionMode::Allowed));
-    });
-    MUST(Core::Environment::set("XDG_CONFIG_HOME"sv, test_config_directory, Core::Environment::Overwrite::Yes));
+    Test::HeadlessTestEnvironment environment { "TestRequestServerClientSessions"sv };
 
-#if defined(LADYBIRD_BINARY_PATH)
-    auto app = TRY(TestApplication::create(arguments, LADYBIRD_BINARY_PATH));
-#else
-    auto app = TRY(TestApplication::create(arguments, OptionalNone {}));
-#endif
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
     auto normal_client = connect_request_server_client(WebView::Application::default_session());
     VERIFY(app->session_for_request_server_client(normal_client).ptr() == &WebView::Application::default_session());
@@ -138,7 +128,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     // The views of the first private session keep it alive after the user restarts private browsing.
     auto first_private_session = WebView::Application::session_for_new_view(WebView::IsPrivate::Yes);
     auto first_private_client = connect_request_server_client(*first_private_session);
-    auto first_ui_private_client = client_id_of(*TRY(WebView::Application::request_server_client(WebView::IsPrivate::Yes)));
+    auto first_ui_private_client = client_id_of(*TRY_OR_FAIL(WebView::Application::request_server_client(WebView::IsPrivate::Yes)));
     VERIFY(app->session_for_request_server_client(first_ui_private_client) == first_private_session);
 
     app->reset_private_browsing_session();
@@ -146,7 +136,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto second_private_client = connect_request_server_client(*second_private_session);
 
     // The UI process's own private client is replaced along with the session, so its requests use the new cookies.
-    auto second_ui_private_client = client_id_of(*TRY(WebView::Application::request_server_client(WebView::IsPrivate::Yes)));
+    auto second_ui_private_client = client_id_of(*TRY_OR_FAIL(WebView::Application::request_server_client(WebView::IsPrivate::Yes)));
     VERIFY(app->session_for_request_server_client(second_ui_private_client) == second_private_session);
 
     VERIFY(first_private_session.ptr() != second_private_session.ptr());
@@ -161,7 +151,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         auto url = URL::Parser::basic_parse("https://ladybird.org/navigation-lease-test"sv).release_value();
         Web::HTML::NavigationPopulationRequest request {};
         request.history_entry.url = url;
-        auto loader = WebView::NavigationLoader::create(source_session, move(request));
+        auto loader = WebView::NavigationLoader::create(source_session, move(request), {});
         MUST(loader->did_finish_navigation_params_creation({
             .navigation_params = navigation_params_with_response_handle(url, foreign_client_id),
             .redirected_url = {},
@@ -215,7 +205,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto url_for_navigation = lease_url;
     Web::HTML::NavigationPopulationRequest foreign_request {};
     foreign_request.history_entry.url = url_for_navigation;
-    auto foreign_loader = WebView::NavigationLoader::create(*first_private_session, move(foreign_request));
+    auto foreign_loader = WebView::NavigationLoader::create(*first_private_session, move(foreign_request), {});
     MUST(foreign_loader->did_finish_navigation_params_creation({
         .navigation_params = navigation_params_with_response_handle(url_for_navigation, second_private_client, original_request->id()),
         .redirected_url = {},
@@ -251,11 +241,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     VERIFY(retained_lease_completed);
     VERIFY(retained_lease_succeeded);
 
-    // Observe only metadata associated with the RequestServer lease adopted by NavigationLoader.
-    // The server's request URL/status are intentionally kept separate from the renderer descriptor's
-    // response URL list; this test does not use the observation to authorize or rewrite the document.
-    auto observe_server_response = [&](ReportServerTest::ReportServer& response_server, URL::URL const& actual_request_url, URL::URL const& claimed_response_url, u32 expected_status) {
-        auto observed_request = lease_owner.start_request(
+    // Acquire a native Request body through NavigationLoader, while retaining the Fetch response URL supplied by the
+    // navigation descriptor.
+    auto acquire_navigation_response = [&](ReportServerTest::ReportServer& response_server, URL::URL const& actual_request_url, URL::URL const& claimed_response_url) {
+        auto request_with_lease = lease_owner.start_request(
             ByteString { "GET"sv },
             actual_request_url,
             {},
@@ -263,13 +252,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             HTTP::CacheMode::Default,
             HTTP::Cookie::IncludeCredentials::Yes,
             Requests::RequestClient::TransferLease::Yes);
-        VERIFY(observed_request);
+        VERIFY(request_with_lease);
 
         Web::HTML::NavigationPopulationRequest navigation_request {};
         navigation_request.history_entry.url = actual_request_url;
-        auto loader = WebView::NavigationLoader::create(*second_private_session, move(navigation_request));
+        auto loader = WebView::NavigationLoader::create(*second_private_session, move(navigation_request), {});
         MUST(loader->did_finish_navigation_params_creation({
-            .navigation_params = navigation_params_with_response_handle(claimed_response_url, second_private_client, observed_request->id()),
+            .navigation_params = navigation_params_with_response_handle(claimed_response_url, second_private_client, request_with_lease->id()),
             .redirected_url = {},
             .classic_history_api_state = {},
             .replacement_document_state = {},
@@ -287,15 +276,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             return;
         VERIFY(*acquisition_succeeded);
 
-        auto const& observation = loader->server_response_observation();
-        VERIFY(observation.has_value());
-        if (!observation.has_value())
-            return;
-        VERIFY(observation->server_request_url == actual_request_url);
-        VERIFY(observation->status_code.has_value());
-        if (observation->status_code.has_value())
-            VERIFY(*observation->status_code == expected_status);
-
         auto response_document = loader->response_document();
         VERIFY(response_document.has_value());
         if (response_document.has_value())
@@ -303,30 +283,28 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
         (void)loader->take_result();
         loader->reclaim_response_body_after_failed_handoff();
-        VERIFY(!loader->server_response_observation().has_value());
         VERIFY(response_server.requests.size() == 1u);
     };
 
-    ReportServerTest::ReportServer observation_server;
-    observation_server.respond_with({ 200, ByteString { "metadata-body"sv }, {} });
-    auto observation_url = URL::Parser::basic_parse(ByteString::formatted("{}/lease-metadata"sv, observation_server.endpoint())).release_value();
+    ReportServerTest::ReportServer response_server;
+    response_server.respond_with({ 200, ByteString { "metadata-body"sv }, {} });
+    auto response_url = URL::Parser::basic_parse(ByteString::formatted("{}/lease-metadata"sv, response_server.endpoint())).release_value();
     auto renderer_claimed_url = URL::Parser::basic_parse("https://claimed.example/renderer-response-url"sv).release_value();
-    observe_server_response(observation_server, observation_url, renderer_claimed_url, 200);
+    acquire_navigation_response(response_server, response_url, renderer_claimed_url);
 
-    // A redirect hop is observed as a separate RequestServer response; the final URL/fragment chain
-    // remains a Fetch concern and this observation does not synthesize it.
-    ReportServerTest::ReportServer redirect_observation_server;
-    redirect_observation_server.respond_with({ 302, {}, ByteString { "Location: /redirect-target\r\n"sv } });
-    auto redirect_request_url = URL::Parser::basic_parse(ByteString::formatted("{}/redirect-hop"sv, redirect_observation_server.endpoint())).release_value();
+    // Redirect response URL and fragment handling remains part of Fetch's response list.
+    ReportServerTest::ReportServer redirect_response_server;
+    redirect_response_server.respond_with({ 302, {}, ByteString { "Location: /redirect-target\r\n"sv } });
+    auto redirect_request_url = URL::Parser::basic_parse(ByteString::formatted("{}/redirect-hop"sv, redirect_response_server.endpoint())).release_value();
     auto redirect_claimed_url = URL::Parser::basic_parse("https://claimed.example/redirected#inherited"sv).release_value();
-    observe_server_response(redirect_observation_server, redirect_request_url, redirect_claimed_url, 302);
+    acquire_navigation_response(redirect_response_server, redirect_request_url, redirect_claimed_url);
 
     // A client ID that was never handed out belongs to no session.
     VERIFY(!app->session_for_request_server_client(-1));
 
     // When RequestServer restarts, every WebContent process gets a replacement client. The one for a view of the old
     // private session must keep using that session's cookies.
-    auto theme = TRY(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
     app->reset_private_browsing_session();
     auto old_private_view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
     auto& old_private_session = old_private_view->page().client().session();
@@ -571,5 +549,4 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     VERIFY(!recreated_identity_service.tab_override(transient_tab_id).has_value());
 
     outln("PASS: RequestServer clients use the cookies of the browsing session they were created for");
-    return 0;
 }

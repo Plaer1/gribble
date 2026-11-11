@@ -83,6 +83,7 @@ public:
     HTMLTokenizer& tokenizer() { return m_tokenizer; }
     bool streaming_body_is_exhausted() const { return m_streaming_body_is_exhausted; }
     void did_exhaust_streaming_body(Badge<IncrementalDocumentParser>) { m_streaming_body_is_exhausted = true; }
+    void set_encoding_confidence(Badge<IncrementalDocumentParser>, EncodingConfidence confidence) { m_encoding_confidence = confidence; }
 
     void set_allow_declarative_shadow_roots(AllowDeclarativeShadowRoots allow) { m_allow_declarative_shadow_roots = allow; }
 
@@ -92,7 +93,6 @@ public:
 
     void configure_element_created_by_rust_parser(DOM::Element&);
     GC::Ref<DOM::Element> create_element_for_rust_parser(Utf16FlyString const&, ReadonlySpan<RustFfiHtmlParserAttribute>, Optional<Utf16FlyString> const& namespace_, DOM::Node& intended_parent, bool had_duplicate_attribute, GC::Ptr<HTMLFormElement>, bool has_template_element_on_stack);
-    void prepare_svg_script_for_rust_parser(SVG::SVGScriptElement&, size_t source_line_number);
     void set_script_source_line_from_rust_parser(DOM::Element&, size_t source_line_number);
     void mark_script_already_started_from_rust_parser(HTMLScriptElement&);
     void process_meta_element_from_rust_parser(HTMLMetaElement&);
@@ -238,6 +238,8 @@ private:
 };
 
 RefPtr<CSS::StyleValue const> parse_dimension_value(Utf16View);
+// Also expose the numeric value before layout clamping when parsing succeeds.
+RefPtr<CSS::StyleValue const> parse_dimension_value(Utf16View, double& unclamped_value);
 RefPtr<CSS::StyleValue const> parse_nonzero_dimension_value(Utf16View);
 Optional<Color> parse_legacy_color_value(Utf16View);
 RefPtr<CSS::StyleValue const> parse_table_child_element_align_value(Utf16View);

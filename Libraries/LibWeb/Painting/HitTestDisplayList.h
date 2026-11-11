@@ -21,25 +21,6 @@
 
 namespace Web::Painting {
 
-enum class CaretPositionMode : u8 {
-    Normal,
-    // Starting or extending selection should feel more eager than the public caret-position API in inter-line gaps.
-    SelectionStart,
-    Selection,
-};
-
-enum class CaretLineEdge : u8 {
-    Start,
-    End,
-    Left,
-    Right,
-};
-
-enum class CaretLineDirection : u8 {
-    Previous,
-    Next,
-};
-
 class HitTestDisplayList;
 
 // A query of a document's hit test list, with what it reads besides the list: the visual context tree and the scroll
@@ -53,16 +34,19 @@ public:
     Compositing::ScrollStateSnapshot const& scroll_state() const { return m_scroll_state; }
     double device_pixels_per_css_pixel() const { return m_device_pixels_per_css_pixel; }
     ChromeMetrics const& chrome_metrics() const { return m_chrome_metrics; }
+    // The time the query reads the compositor's animations at, as a frame of the compositor's shows them, if any.
+    Optional<i64> visual_animation_sample_time_nanoseconds() const { return m_visual_animation_sample_time_nanoseconds; }
 
 private:
     friend class DOM::Document;
 
-    HitTestQuery(HitTestDisplayList const& list, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::ScrollStateSnapshot const& scroll_state, double device_pixels_per_css_pixel, ChromeMetrics chrome_metrics)
+    HitTestQuery(HitTestDisplayList const& list, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::ScrollStateSnapshot const& scroll_state, double device_pixels_per_css_pixel, ChromeMetrics chrome_metrics, Optional<i64> visual_animation_sample_time_nanoseconds)
         : m_list(list)
         , m_visual_context_tree(move(visual_context_tree))
         , m_scroll_state(scroll_state)
         , m_device_pixels_per_css_pixel(device_pixels_per_css_pixel)
         , m_chrome_metrics(chrome_metrics)
+        , m_visual_animation_sample_time_nanoseconds(visual_animation_sample_time_nanoseconds)
     {
     }
 
@@ -71,6 +55,7 @@ private:
     Compositing::ScrollStateSnapshot const& m_scroll_state;
     double m_device_pixels_per_css_pixel { 1 };
     ChromeMetrics m_chrome_metrics;
+    Optional<i64> m_visual_animation_sample_time_nanoseconds;
 };
 
 class WEB_API HitTestDisplayList : public RefCounted<HitTestDisplayList> {
@@ -80,16 +65,9 @@ public:
     u64 visual_context_tree_structural_epoch() const { return m_visual_context_tree_structural_epoch; }
     [[nodiscard]] bool is_current() const;
     [[nodiscard]] Optional<HitTestResult> hit_test(Layout::BegunRead const& read, CSSPixelPoint, HitTestQuery const&) const;
-    // When constraint_scope is given, the caret position is constrained to lines inside that node, and points
-    // outside it resolve to the closest position within it.
-    [[nodiscard]] Optional<CaretPosition> caret_position_from_point(Layout::BegunRead const& read, CSSPixelPoint, HitTestQuery const&, CaretPositionMode = CaretPositionMode::Normal, GC::Ptr<DOM::Node const> constraint_scope = nullptr) const;
-    // Resolve Home/End against the painted line containing the caret. A visual line can span several DOM nodes and
-    // atomic inline boxes, so a text-node or block-element boundary is not necessarily a rendered line boundary.
-    [[nodiscard]] Optional<CaretPosition> caret_position_at_line_edge(Layout::BegunRead const& read, DOM::Node const&, size_t offset, TextAffinity, CaretLineEdge) const;
-    // Find the visually adjacent caret line within scope, preserving the requested inline-axis coordinate. This is a
-    // rendered-content query: DOM adjacency alone cannot describe wrapping, writing modes, floats, or empty lines.
-    [[nodiscard]] Optional<CaretPosition> caret_position_on_adjacent_line(Layout::BegunRead const& read, DOM::Node const&, size_t offset, TextAffinity, CaretLineDirection, CSSPixels inline_coordinate, DOM::Node const& scope) const;
-    [[nodiscard]] Optional<CSSPixels> caret_line_block_coordinate(Layout::BegunRead const& read, DOM::Node const&, size_t offset, TextAffinity) const;
+    // The caret position the box hit at the point gives it, or when constraint_scope is given, the one that node's box
+    // gives it wherever the point is.
+    [[nodiscard]] Optional<CaretPosition> caret_position_from_point(Layout::BegunRead const& read, CSSPixelPoint, HitTestQuery const&, GC::Ptr<DOM::Node const> constraint_scope = nullptr) const;
     TraversalDecision hit_test_all(Layout::BegunRead const& read, CSSPixelPoint, HitTestQuery const&, Function<TraversalDecision(HitTestResult)> const&) const;
 
 private:
@@ -106,12 +84,6 @@ private:
         Compositing::ContextRef context() const { return facts.context; }
     };
 
-    enum class CaretPositionType : u8 {
-        Closest,
-        Before,
-        After,
-    };
-
     struct TopmostItem {
         size_t index { 0 };
         CSSPixelPoint local_point;
@@ -122,9 +94,8 @@ private:
     [[nodiscard]] Item item(Layout::BegunRead const& read, size_t index) const;
 
     [[nodiscard]] Optional<TopmostItem> find_topmost_item(Layout::BegunRead const& read, CSSPixelPoint, HitTestQuery const&) const;
-    [[nodiscard]] Vector<size_t> hit_item_indices_topmost_first(Layout::BegunRead const& read, CSSPixelPoint, HitTestQuery const&) const;
+    [[nodiscard]] Vector<TopmostItem> hit_items_topmost_first(Layout::BegunRead const& read, CSSPixelPoint, HitTestQuery const&) const;
 
-    [[nodiscard]] Optional<CSSPixelPoint> local_point_for_visual_context(Compositing::ContextRef, CSSPixelPoint, HitTestQuery const&) const;
     [[nodiscard]] Layout::Node const* layout_node_for_item(Layout::BegunRead const& read, Item) const;
     [[nodiscard]] RefPtr<ChromeWidget> chrome_widget_for_item(Item) const;
     [[nodiscard]] HitTestResult hit_test_result_for_item(Layout::BegunRead const& read, Item, CSSPixelPoint local_point) const;

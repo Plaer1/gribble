@@ -147,175 +147,6 @@ public:
 
     WebView::CanonicalTraversable& traversable(WebView::SessionTabId id) { return tab(id)->view().traversable(); }
 
-    void begin_handoff_beforeunload_check(WebView::SessionTabId id)
-    {
-        m_handoff_operation_id.clear();
-        m_handoff_done = false;
-        m_handoff_result.clear();
-        m_handoff_prompt_shown.clear();
-        m_handoff_completion_count = 0;
-        m_handoff_tab_id = id;
-        m_handoff_revision_before = model().revision();
-        m_handoff_lifecycle_before = model().lifecycle_counts();
-        m_handoff_host_count_before = registry().host_count();
-        auto operation_id = tab(id)->view().request_handoff_beforeunload_check([this](auto result, auto prompt_shown) {
-            ++m_handoff_completion_count;
-            m_handoff_result = result;
-            m_handoff_prompt_shown = prompt_shown;
-            m_handoff_done = true;
-        });
-        m_handoff_operation_id = operation_id;
-        QTimer::singleShot(3000, &m_window, [this] {
-            if (!handoff_beforeunload_prompt_is_open())
-                log_handoff_prompt_diagnostic();
-        });
-    }
-
-    bool handoff_operation_started() const { return m_handoff_operation_id.has_value(); }
-    Optional<Web::HTML::CrossProcessId> handoff_operation_id() const { return m_handoff_operation_id; }
-    Optional<Web::HTML::UnloadPromptShown> handoff_prompt_shown() const { return m_handoff_prompt_shown; }
-
-    bool handoff_beforeunload_prompt_is_open() const
-    {
-        if (!m_handoff_operation_id.has_value())
-            return false;
-        auto* live = m_window.tab_host_for_id(m_handoff_tab_id);
-        if (!live)
-            return false;
-        auto* widget = live->findChild<QWidget*>(QStringLiteral("LadybirdJavaScriptDialogOverlay"));
-        if (!widget)
-            return false;
-        auto* dialog = static_cast<JavaScriptDialog*>(widget);
-        return dialog->is_open() && dialog->handoff_before_unload_operation_id() == m_handoff_operation_id;
-    }
-
-    void log_handoff_prompt_diagnostic()
-    {
-        auto* live = m_window.tab_host_for_id(m_handoff_tab_id);
-        if (!live) {
-            warnln("[handoff diagnostic] operation started={}, done={}, callback_count={}, live host missing",
-                m_handoff_operation_id.has_value(), m_handoff_done, m_handoff_completion_count);
-            return;
-        }
-        auto* widget = live->findChild<QWidget*>("LadybirdJavaScriptDialogOverlay");
-        auto* dialog = widget ? static_cast<JavaScriptDialog*>(widget) : nullptr;
-        auto dialog_open = dialog && dialog->is_open();
-        auto dialog_operation_matches = dialog && dialog->handoff_before_unload_operation_id() == m_handoff_operation_id;
-        auto result = m_handoff_result.has_value() ? static_cast<int>(*m_handoff_result) : -1;
-        auto prompt_shown = m_handoff_prompt_shown.has_value() ? static_cast<int>(*m_handoff_prompt_shown) : -1;
-        auto lifecycle = model().lifecycle_counts();
-        auto revision_matches = model().revision() == m_handoff_revision_before;
-        auto hosts_match = registry().host_count() == m_handoff_host_count_before;
-        auto logical_tabs_match = lifecycle.logical_tab_count == m_handoff_lifecycle_before.logical_tab_count;
-        auto live_tabs_match = lifecycle.live_tab_count == m_handoff_lifecycle_before.live_tab_count;
-        auto dormant_tabs_match = lifecycle.dormant_tab_count == m_handoff_lifecycle_before.dormant_tab_count;
-        auto tab_is_live = model().tab(m_handoff_tab_id) && model().tab(m_handoff_tab_id)->lifecycle == WebView::TabLifecycle::Live;
-        warnln("[handoff diagnostic] operation started={} done={} callbacks={} result={} prompt_shown={} overlay_open={} overlay_operation_matches={} revision_matches={} hosts_match={} logical_tabs_match={} live_tabs_match={} dormant_tabs_match={} tab_is_live={}",
-            m_handoff_operation_id.has_value(), m_handoff_done, m_handoff_completion_count, result, prompt_shown, dialog_open, dialog_operation_matches, revision_matches, hosts_match, logical_tabs_match, live_tabs_match, dormant_tabs_match, tab_is_live);
-    }
-
-    void cancel_handoff_beforeunload_check()
-    {
-        VERIFY(m_handoff_operation_id.has_value());
-        traversable(m_handoff_tab_id).cancel_handoff_beforeunload_check(*m_handoff_operation_id);
-    }
-
-    void request_ordinary_close_preflight_on_remote_participant()
-    {
-        WebView::WebContentPage* remote_page = nullptr;
-        auto& owner = traversable(m_handoff_tab_id);
-        auto displayed_page = owner.display_page();
-        owner.for_each_hosting_page([&](WebView::WebContentPage& page) {
-            if (&page != displayed_page.ptr())
-                remote_page = &page;
-        });
-        VERIFY(remote_page);
-        remote_page->async_request_close_preflight(0x48414e444f464601ull);
-    }
-
-    bool take_handoff_owed_reply_for_test()
-    {
-        VERIFY(m_handoff_operation_id.has_value());
-        bool found_owed_reply = false;
-        traversable(m_handoff_tab_id).for_each_hosting_page([&](WebView::WebContentPage& page) {
-            found_owed_reply |= page.take_owed_reply({ WebView::OwedReply::Kind::BeforeunloadCheck, *m_handoff_operation_id, {} });
-        });
-        return found_owed_reply;
-    }
-
-    void deliver_late_handoff_reply_for_test()
-    {
-        VERIFY(m_handoff_operation_id.has_value());
-        auto* live = tab(m_handoff_tab_id);
-        VERIFY(live);
-        traversable(m_handoff_tab_id).did_receive_handoff_beforeunload_check_result(
-            live->view().page(), *m_handoff_operation_id,
-            Web::HTML::CheckIfUnloadingIsCanceledResult::Continue,
-            Web::HTML::UnloadPromptShown::Yes);
-    }
-
-    void deliver_wrong_page_handoff_reply_for_test()
-    {
-        VERIFY(m_handoff_operation_id.has_value());
-        auto* live = tab(m_handoff_tab_id);
-        VERIFY(live);
-        // The pending reply is expected from the remote child page. Deliberately
-        // submit an otherwise valid Continue from the displayed top-level page to
-        // exercise the coordinator's source-page binding and fail-closed path.
-        traversable(m_handoff_tab_id).did_receive_handoff_beforeunload_check_result(
-            live->view().page(), *m_handoff_operation_id,
-            Web::HTML::CheckIfUnloadingIsCanceledResult::Continue,
-            Web::HTML::UnloadPromptShown::Yes);
-    }
-
-    void change_active_history_during_handoff_prompt()
-    {
-        VERIFY(m_handoff_operation_id.has_value());
-        auto* live = tab(m_handoff_tab_id);
-        VERIFY(live);
-        live->view().run_javascript("history.pushState({}, '', '#handoff-mutated-while-prompt-open'); document.title = 'Handoff history mutated';"_string);
-    }
-
-    void refresh_handoff_state_baseline_after_expected_test_mutation()
-    {
-        m_handoff_revision_before = model().revision();
-        m_handoff_lifecycle_before = model().lifecycle_counts();
-        m_handoff_host_count_before = registry().host_count();
-    }
-
-    size_t handoff_completion_count() const { return m_handoff_completion_count; }
-
-    void accept_handoff_beforeunload_prompt()
-    {
-        VERIFY(handoff_beforeunload_prompt_is_open());
-        auto* live = m_window.tab_host_for_id(m_handoff_tab_id);
-        auto* widget = live->findChild<QWidget*>(QStringLiteral("LadybirdJavaScriptDialogOverlay"));
-        static_cast<JavaScriptDialog*>(widget)->accept();
-    }
-
-    bool handoff_result_is(Web::HTML::CheckIfUnloadingIsCanceledResult result) const
-    {
-        return m_handoff_done && m_handoff_result == result && m_handoff_prompt_shown == Web::HTML::UnloadPromptShown::Yes;
-    }
-
-    bool handoff_state_preserved()
-    {
-        auto lifecycle = model().lifecycle_counts();
-        return m_handoff_done
-            && !handoff_beforeunload_prompt_is_open()
-            && model().revision() == m_handoff_revision_before
-            && registry().host_count() == m_handoff_host_count_before
-            && lifecycle.logical_tab_count == m_handoff_lifecycle_before.logical_tab_count
-            && lifecycle.live_tab_count == m_handoff_lifecycle_before.live_tab_count
-            && lifecycle.dormant_tab_count == m_handoff_lifecycle_before.dormant_tab_count
-            && model().tab(m_handoff_tab_id) && model().tab(m_handoff_tab_id)->lifecycle == WebView::TabLifecycle::Live;
-    }
-
-    bool handoff_beforeunload_result_preserved_state()
-    {
-        return handoff_result_is(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload) && handoff_state_preserved();
-    }
-
     size_t navigable_count(WebView::SessionTabId id)
     {
         size_t count = 0;
@@ -348,57 +179,6 @@ public:
             return IterationDecision::Continue;
         });
         return found;
-    }
-
-    WebView::WebContentPage* isolated_remote_cross_origin_child_page(WebView::SessionTabId id)
-    {
-        auto& owner = traversable(id);
-        auto root_host = owner.display_page();
-        if (!root_host)
-            return nullptr;
-
-        WebView::WebContentPage* candidate = nullptr;
-        bool ambiguous = false;
-        owner.for_each_in_inclusive_subtree([&](auto const& navigable) {
-            if (!navigable.parent() || !navigable.has_remote_host())
-                return IterationDecision::Continue;
-            auto& host = navigable.remote_host();
-            if (&host == root_host.ptr() || &host.client() == &root_host->client()
-                || navigable.active_document().origin().is_same_origin(owner.active_document().origin()))
-                return IterationDecision::Continue;
-            if (candidate && candidate != &host) {
-                ambiguous = true;
-                return IterationDecision::Break;
-            }
-            candidate = &host;
-            return IterationDecision::Continue;
-        });
-
-        if (ambiguous || !candidate || !candidate->is_open())
-            return nullptr;
-
-        size_t client_page_count = 0;
-        Web::PageId only_page_id {};
-        candidate->client().for_each_page([&](WebView::WebContentPage& page) {
-            ++client_page_count;
-            only_page_id = page.id();
-            return IterationDecision::Continue;
-        });
-
-        // The crash command terminates the entire renderer process. Never issue it
-        // unless this disposable fixture process hosts exactly the expected child page.
-        if (client_page_count != 1 || only_page_id != candidate->id() || candidate->client().page(candidate->id()) != candidate)
-            return nullptr;
-        return candidate;
-    }
-
-    bool crash_isolated_remote_cross_origin_child(WebView::SessionTabId id)
-    {
-        auto* page = isolated_remote_cross_origin_child_page(id);
-        if (!page)
-            return false;
-        page->async_debug_request("crash-current-page"sv, ""sv);
-        return true;
     }
 
     Tab* tab(WebView::SessionTabId id) { return m_window.tab_host_for_id(id); }
@@ -1215,15 +995,6 @@ private:
     WebView::TabLifecycleCounts m_storage_drain_lifecycle_before {};
     Optional<MonotonicTime> m_secondary_origin_wait_started;
     bool m_secondary_origin_timed_out { false };
-    WebView::SessionTabId m_handoff_tab_id { 0 };
-    Optional<Web::HTML::CrossProcessId> m_handoff_operation_id;
-    Optional<Web::HTML::CheckIfUnloadingIsCanceledResult> m_handoff_result;
-    Optional<Web::HTML::UnloadPromptShown> m_handoff_prompt_shown;
-    bool m_handoff_done { false };
-    u64 m_handoff_revision_before { 0 };
-    size_t m_handoff_host_count_before { 0 };
-    size_t m_handoff_completion_count { 0 };
-    WebView::TabLifecycleCounts m_handoff_lifecycle_before {};
 };
 
 static ErrorOr<int> run_live_consumer_fixture(Application& application, String const& base, StringView mode)
@@ -1840,11 +1611,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     Optional<WebView::CanonicalTraversable::HandoffMutationObservation> navigation_observation;
     size_t observation_hosts_before = 0;
     size_t observation_live_tabs_before = 0;
-    bool handoff_disconnect_target_isolated = false;
 
     using Step = Ladybird::BrowserWindowTabTestHarness::Step;
     Vector<Step> steps;
-    Optional<Web::HTML::CrossProcessId> operation_canceled_by_close_preflight;
     steps.append({ "first page loaded", [&] {
                       auto* current = window.current_tab();
                       if (!current || current->logical_tab_id() != a)
@@ -1975,129 +1744,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     steps.append({ "background tab navigated to its second history entry", [&] { return harness.tab_shows(b, "/b2"sv, "Page B2"sv); },
         [&] {
             auto frame_url = Ladybird::fixture_url(secondary_base, "/frame-beforeunload"sv);
-            harness.tab(unload)->view().run_javascript(MUST(String::formatted("(() => {{ const frame = document.createElement('iframe'); frame.id = 'handoff-beforeunload-frame'; const origin = '{}'; window.addEventListener('message', event => {{ if (event.source !== frame.contentWindow || event.origin !== origin) return; if (event.data === 'handler-ready') document.title = 'Beforeunload handler ready'; if (event.data === 'trusted-click') document.title = 'Beforeunload child trusted click'; }}); frame.src = '{}'; frame.style.cssText = 'position:fixed;left:0;top:0;width:320px;height:240px;z-index:2147483647'; document.body.append(frame); }})()", frame_url.origin().serialize(), frame_url.serialize())));
+            harness.tab(unload)->view().run_javascript(MUST(String::formatted("(() => {{ const frame = document.createElement('iframe'); frame.id = 'beforeunload-protection-frame'; const origin = '{}'; window.addEventListener('message', event => {{ if (event.source === frame.contentWindow && event.origin === origin && event.data === 'handler-ready') document.title = 'Beforeunload handler ready'; }}); frame.src = '{}'; frame.style.cssText = 'position:fixed;left:0;top:0;width:320px;height:240px;z-index:2147483647'; document.body.append(frame); }})()", frame_url.origin().serialize(), frame_url.serialize())));
         } });
-    steps.append({ "beforeunload child handler is ready in a separate WebContent page", [&] { return harness.navigable_count(unload) == 2 && harness.has_remote_cross_origin_child(unload) && harness.hosting_page_count(unload) > 1 && harness.title_is(unload, "Beforeunload handler ready"sv); },
-        [&] {
-            window.activate_tab(harness.index_of(unload));
-            window.activateWindow();
-            auto& view = harness.tab(unload)->view();
-            QPointF position { 20, 20 };
-            QMouseEvent press(QEvent::MouseButtonPress, position, view.mapToGlobal(position), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-            QApplication::sendEvent(&view, &press);
-            QMouseEvent release(QEvent::MouseButtonRelease, position, view.mapToGlobal(position), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-            QApplication::sendEvent(&view, &release);
-        } });
-    steps.append({ "trusted click reached the cross-origin beforeunload child", [&] { return harness.title_is(unload, "Beforeunload child trusted click"sv); },
-        [&] {
-            auto initial_hosts = harness.registry().host_count();
-            harness.begin_handoff_beforeunload_check(unload);
-            harness.expect(harness.handoff_operation_started(), "the browser starts one identity-tagged check for the live source traversable"sv);
-            harness.expect(harness.registry().host_count() == initial_hosts, "starting a tagged check does not create or release hosts"sv);
-        } });
-    steps.append({ "tagged beforeunload prompt is visible", [&] { return harness.handoff_beforeunload_prompt_is_open(); }, [&] {
-                      harness.cancel_handoff_beforeunload_check();
-                  } });
-    steps.append({ "handoff cancellation is terminal and does not close the tab", [&] { return harness.handoff_beforeunload_result_preserved_state(); }, [&] {
-                      harness.expect(harness.handoff_prompt_shown() == Web::HTML::UnloadPromptShown::Yes, "the real renderer beforeunload event opened the tagged prompt"sv);
-                      harness.expect(!harness.take_handoff_owed_reply_for_test(), "terminal cancellation removed the exact owed-reply token"sv);
-                      harness.deliver_late_handoff_reply_for_test();
-                      harness.expect(harness.handoff_completion_count() == 1
-                              && harness.handoff_result_is(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload),
-                          "a simulated late Continue reply after cancellation cannot complete or revive the operation"sv);
-                      outln("PASS: a tagged handoff beforeunload prompt was canceled by its exact operation ID across a real cross-origin child page; the tab, host, lifecycle and model remain unchanged.");
-                      std::fflush(stdout);
-                  } });
-    steps.append({ "second tagged check displays a fresh prompt", nullptr, [&] {
-                      auto previous_operation = harness.handoff_operation_id();
-                      harness.begin_handoff_beforeunload_check(unload);
-                      harness.expect(harness.handoff_operation_started() && harness.handoff_operation_id() != previous_operation,
-                          "a repeated handoff check receives a distinct operation ID"sv);
-                  } });
-    steps.append({ "second tagged prompt is visible", [&] { return harness.handoff_beforeunload_prompt_is_open(); }, [&] {
-                      harness.accept_handoff_beforeunload_prompt();
-                  } });
-    steps.append({ "accepted tagged check completes after remote participant", [&] { return harness.handoff_result_is(Web::HTML::CheckIfUnloadingIsCanceledResult::Continue); }, [&] {
-                      harness.expect(harness.handoff_state_preserved(), "accepting the prompt approves only the check and preserves the live tab"sv);
-                      outln("PASS: tagged beforeunload cancellation and acceptance completed across a real cross-origin child participant without closing or handing off the live tab.");
-                      std::fflush(stdout);
-                  } });
-    steps.append({ "start a tagged check for ordinary-close overlap", nullptr, [&] {
-                      harness.begin_handoff_beforeunload_check(unload);
-                      harness.expect(harness.handoff_operation_started(), "a fresh tagged operation starts after the prior accepted check"sv);
-                  } });
-    steps.append({ "remote tagged prompt is open for ordinary-close overlap", [&] { return harness.handoff_beforeunload_prompt_is_open(); }, [&] {
-                      operation_canceled_by_close_preflight = harness.handoff_operation_id();
-                      harness.request_ordinary_close_preflight_on_remote_participant();
-                  } });
-    steps.append({ "remote ordinary-close preflight cancels prompt and releases check", [&] {
-                      return harness.handoff_result_is(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload); }, [&] {
-                      harness.expect(harness.handoff_state_preserved(), "remote participant close preflight dismisses the tagged overlay and preserves the live tab and model state"sv);
-                      harness.expect(harness.handoff_completion_count() == 1, "the canceled handoff callback completes exactly once after prompt unwind"sv);
-                      harness.begin_handoff_beforeunload_check(unload);
-                      harness.expect(harness.handoff_operation_started()
-                              && harness.handoff_operation_id() != operation_canceled_by_close_preflight,
-                          "the active-check slot is released immediately, allowing a distinct new operation before timeout"sv);
-                  } });
-    steps.append({ "fresh prompt follows ordinary-overlap cancellation", [&] { return harness.handoff_beforeunload_prompt_is_open(); }, [&] {
-                      harness.accept_handoff_beforeunload_prompt();
-                  } });
-    steps.append({ "fresh operation completes after overlap cancellation", [&] { return harness.handoff_result_is(Web::HTML::CheckIfUnloadingIsCanceledResult::Continue); }, [&] {
-                      harness.expect(harness.handoff_state_preserved(), "the fresh check completes without closing the tab or changing lifecycle"sv);
-                      outln("PASS: ordinary close overlap canceled the open tagged prompt, released its reservation immediately, and allowed a fresh check.");
-                      std::fflush(stdout);
-                  } });
-    steps.append({ "wrong-page reply check starts", nullptr, [&] {
-                      harness.begin_handoff_beforeunload_check(unload);
-                      harness.expect(harness.handoff_operation_started(), "the coordinator admits a check before testing wrong-page reply rejection"sv);
-                  } });
-    steps.append({ "wrong-page reply check prompt is visible", [&] { return harness.handoff_beforeunload_prompt_is_open(); }, [&] {
-                      harness.deliver_wrong_page_handoff_reply_for_test();
-                  } });
-    steps.append({ "wrong-page reply fails closed and late result is ignored", [&] {
-                      return harness.handoff_result_is(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload);
-                  }, [&] {
-                      harness.expect(harness.handoff_state_preserved(), "a Continue reply from the wrong page cancels the operation without closing or changing the live tab"sv);
-                      harness.expect(harness.handoff_completion_count() == 1, "the wrong-page response completes the callback exactly once"sv);
-                      harness.deliver_late_handoff_reply_for_test();
-                      harness.expect(harness.handoff_completion_count() == 1, "a later response after wrong-page rejection cannot complete the callback again"sv);
-                  } });
-
-    steps.append({ "history mutation check starts", nullptr, [&] {
-                      harness.begin_handoff_beforeunload_check(unload);
-                      harness.expect(harness.handoff_operation_started(), "the coordinator admits a check before testing inventory mutation"sv);
-                  } });
-    steps.append({ "history mutation check prompt is visible", [&] { return harness.handoff_beforeunload_prompt_is_open(); }, [&] {
-                      harness.change_active_history_during_handoff_prompt();
-                  } });
-    steps.append({ "history mutation is applied while prompt remains open", [&] { return harness.title_is(unload, "Handoff history mutated"sv); }, [&] {
-                      harness.expect(harness.handoff_beforeunload_prompt_is_open(), "the exact tagged prompt remains pending while the source observation changes"sv);
-                      harness.refresh_handoff_state_baseline_after_expected_test_mutation();
-                      harness.accept_handoff_beforeunload_prompt();
-                  } });
-    steps.append({ "stale inventory result fails closed", [&] {
-                      return harness.handoff_result_is(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload);
-                  }, [&] {
-                      harness.expect(harness.handoff_state_preserved(), "a prompt result after history mutation is rejected without changing tab lifecycle or host ownership"sv);
-                      harness.expect(harness.handoff_completion_count() == 1, "stale inventory cancellation completes exactly once"sv);
-                  } });
-
-    steps.append({ "deadline check starts", nullptr, [&] {
-                      harness.begin_handoff_beforeunload_check(unload);
-                      harness.expect(harness.handoff_operation_started(), "the coordinator admits a check for real deadline coverage"sv);
-                  } });
-    steps.append({ "deadline check prompt is visible", [&] { return harness.handoff_beforeunload_prompt_is_open(); }, {} });
-    steps.append({ "real browser deadline cancels unanswered prompt", [&] {
-                      return harness.handoff_result_is(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload)
-                          && !harness.handoff_beforeunload_prompt_is_open();
-                  }, [&] {
-                      harness.expect(harness.handoff_state_preserved(), "the real coordinator deadline dismisses the exact prompt without closing or changing the live tab"sv);
-                      harness.expect(harness.handoff_completion_count() == 1, "deadline cancellation completes the callback exactly once"sv);
-                      harness.expect(!harness.take_handoff_owed_reply_for_test(), "deadline cancellation removes the exact owed-reply token"sv);
-                      outln("PASS: the real browser deadline canceled an unanswered cross-origin beforeunload prompt and preserved the live tab.");
-                      std::fflush(stdout);
-                  } });
-    steps.append({ "continue hibernation fixture after tagged check", nullptr,
+    steps.append({ "beforeunload child handler is ready in a separate WebContent page", [&] { return harness.navigable_count(unload) == 2 && harness.has_remote_cross_origin_child(unload) && harness.hosting_page_count(unload) > 1 && harness.title_is(unload, "Beforeunload handler ready"sv); }, {} });
+    steps.append({ "continue hibernation fixture after beforeunload setup", nullptr,
         [&] {
             harness.begin_viewport_scroll_capture(b, 1);
             // Typing into the focused field needs the form page in front.
@@ -2274,60 +1924,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       settings.automatic_hibernation_enabled = false;
                       Ladybird::Application::settings().set_tab_settings(settings);
                       outln("PASS: automatic hibernation left every live host attached while renderer capture evidence is absent.");
-                      std::fflush(stdout);
-                  } });
-    steps.append({ "reset endpoint-loss activation marker", nullptr, [&] {
-                      window.activate_tab(harness.index_of(unload));
-                      window.activateWindow();
-                      harness.tab(unload)->view().run_javascript("document.title = 'Waiting for endpoint-loss trusted click';"_string);
-                  } });
-    steps.append({ "endpoint-loss activation marker reset", [&] {
-                      return harness.title_is(unload, "Waiting for endpoint-loss trusted click"sv);
-                  }, [&] {
-                      auto& view = harness.tab(unload)->view();
-                      QPointF position { 20, 20 };
-                      QMouseEvent press(QEvent::MouseButtonPress, position, view.mapToGlobal(position), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-                      QApplication::sendEvent(&view, &press);
-                      QMouseEvent release(QEvent::MouseButtonRelease, position, view.mapToGlobal(position), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-                      QApplication::sendEvent(&view, &release);
-                  } });
-    steps.append({ "trusted child activation re-established", [&] {
-                      return harness.title_is(unload, "Beforeunload child trusted click"sv);
-                  }, {} });
-    steps.append({ "endpoint-loss fixture verifies the remote renderer is isolated", nullptr, [&] {
-                      // The next action terminates a renderer process. Require that its
-                      // exact WebContentClient contains only this fixture's child page.
-                      handoff_disconnect_target_isolated = harness.isolated_remote_cross_origin_child_page(unload) != nullptr;
-                      harness.expect(handoff_disconnect_target_isolated,
-                          "the endpoint-loss fixture refuses to crash a client hosting any other page"sv);
-                      if (handoff_disconnect_target_isolated) {
-                          harness.begin_handoff_beforeunload_check(unload);
-                          harness.expect(harness.handoff_operation_started(), "the isolated endpoint-loss operation starts"sv);
-                      }
-                  } });
-    steps.append({ "isolated endpoint-loss prompt is visible", [&] {
-                      return !handoff_disconnect_target_isolated || harness.handoff_beforeunload_prompt_is_open();
-                  }, [&] {
-                      if (!handoff_disconnect_target_isolated)
-                          return;
-                      harness.expect(harness.crash_isolated_remote_cross_origin_child(unload),
-                          "the exact one-page remote child client receives the test-only crash request"sv);
-                  } });
-    steps.append({ "endpoint loss cancels only its tagged prompt and preserves the source tab", [&] {
-                      return !handoff_disconnect_target_isolated
-                          || (harness.handoff_result_is(Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByBeforeUnload)
-                              && !harness.handoff_beforeunload_prompt_is_open()
-                              && harness.hosting_page_count(unload) == 1);
-                  }, [&] {
-                      if (!handoff_disconnect_target_isolated)
-                          return;
-                      harness.expect(harness.handoff_completion_count() == 1,
-                          "endpoint loss completes the tagged operation exactly once"sv);
-                      harness.expect(harness.handoff_state_preserved(),
-                          "remote endpoint loss dismisses its overlay while retaining the live source host, model revision, and lifecycle"sv);
-                      harness.expect(!harness.take_handoff_owed_reply_for_test(),
-                          "endpoint loss removes the exact outstanding beforeunload reply token"sv);
-                      outln("PASS: an isolated remote WebContent process loss canceled the exact tagged prompt and retained the source tab and host.");
                       std::fflush(stdout);
                   } });
     steps.append({ "private window created", nullptr, [&] {

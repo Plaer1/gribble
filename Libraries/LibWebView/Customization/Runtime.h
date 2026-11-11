@@ -30,6 +30,7 @@
 #include <LibWebView/Customization/Store.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/SessionIds.h>
 
 namespace WebView::Customization {
 
@@ -196,6 +197,7 @@ public:
     void broadcast_user_styles_if_changed();
 
     IsPrivate is_private() const { return m_is_private; }
+    void forget_logical_tab_identity(LogicalTabIdentity const&);
 
 private:
     struct TokenRecord {
@@ -239,7 +241,20 @@ private:
         NonnullRefPtr<WebContentPage> opener_page;
     };
     struct TabStorageEntry {
-        u64 view_id { 0 };
+        struct Identity {
+            enum class Kind : u8 {
+                LogicalTab,
+                UntrackedView,
+            };
+
+            Kind kind { Kind::UntrackedView };
+            LogicalTabIdentity logical_tab;
+            u64 view_id { 0 };
+
+            bool operator==(Identity const&) const = default;
+        };
+
+        Identity identity;
         String installation_id;
         String serialized_tab;
     };
@@ -259,7 +274,9 @@ private:
     void download_finished(u64 download_id, bool succeeded, Optional<String> error);
     void opened_tab_closed(u64 view_id);
     void discard_open_tab_handles(StringView token_hex);
-    void clear_tab_storage_for_view(u64 view_id);
+    Optional<TabStorageEntry::Identity> tab_storage_identity(ViewImplementation const&) const;
+    Optional<i64> tab_storage_numeric_id(ViewImplementation const&) const;
+    void clear_tab_storage_for_untracked_view(u64 view_id);
     void clear_tab_storage_for_installation(StringView installation_id);
     void ensure_tab_storage_close_listener(WebContentPage&);
     void clear_execution_statuses_for_view(u64 view_id);

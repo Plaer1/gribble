@@ -13,9 +13,10 @@
 #include <AK/StringView.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
+#include <LibDatabase/Forward.h>
+#include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Cookie/IncludeCredentials.h>
 #include <LibHTTP/Header.h>
-#include <LibDatabase/Forward.h>
 #include <LibWebView/Export.h>
 
 namespace WebView {
@@ -49,6 +50,7 @@ struct WEBVIEW_API DownloadRecord {
     // Whether the user chose to replace a file at the destination.
     bool may_replace_destination { false };
     Optional<DownloadRequestContext> request_context {};
+    HTTP::Cookie::SameSiteContext same_site_context { HTTP::Cookie::SameSiteContext::same_site() };
 };
 
 WEBVIEW_API ErrorOr<String> serialize_download_request_context(DownloadRequestContext const&);

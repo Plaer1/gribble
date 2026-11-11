@@ -175,8 +175,12 @@ impl ComponentValue {
     }
 
     pub(crate) fn ident(&self) -> Option<&[u16]> {
+        self.ident_string().map(AsRef::as_ref)
+    }
+
+    pub(crate) fn ident_string(&self) -> Option<&ParserString> {
         match &self.kind {
-            ComponentKind::Token(ParserTokenKind::Ident(value)) => Some(value.as_ref()),
+            ComponentKind::Token(ParserTokenKind::Ident(value)) => Some(value),
             _ => None,
         }
     }
@@ -661,6 +665,19 @@ impl ComponentValueTokens for &[ParserToken] {
 
 pub(crate) fn consume_a_list_of_component_values(tokens: impl ComponentValueTokens) -> Result<Vec<ComponentValue>, ()> {
     consume_a_counted_list_of_component_values(tokens).map(ComponentValueList::into_vec)
+}
+
+/// Whether `values` nest deeper than a list of component values consumed from text may.
+pub(crate) fn exceeds_component_value_nesting_limit(values: &[ComponentValue]) -> bool {
+    fn exceeds(values: &[ComponentValue], depth: usize) -> bool {
+        values.iter().any(|value| match &value.kind {
+            ComponentKind::Token(_) => false,
+            ComponentKind::Function { values, .. } | ComponentKind::SimpleBlock { values, .. } => {
+                depth >= MAXIMUM_COMPONENT_VALUE_NESTING_DEPTH || exceeds(values, depth + 1)
+            }
+        })
+    }
+    exceeds(values, 0)
 }
 
 pub(crate) fn consume_a_counted_list_of_component_values(

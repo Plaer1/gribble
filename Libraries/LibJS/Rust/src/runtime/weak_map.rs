@@ -27,11 +27,12 @@ use crate::runtime::realm::Realm;
 #[derive(Default)]
 struct WeakMapValues(HashMap<Gc<CellHeader>, Value, foldhash::fast::RandomState>);
 
-// SAFETY: Visits every value. The keys are held weakly, and removed in remove_dead_cells() once they die.
+// SAFETY: Visits every value as reachable only while its key is. The keys are held weakly, and removed in
+//         remove_dead_cells() once they die, together with their values.
 unsafe impl Trace for WeakMapValues {
     fn trace(&self, visitor: &mut Visitor) {
-        for value in self.0.values() {
-            value.trace(visitor);
+        for (&key, value) in &self.0 {
+            visitor.visit_ephemeron(key, value);
         }
     }
 }
@@ -80,16 +81,22 @@ impl Finalize for WeakMap {
 }
 
 impl WeakMap {
-    pub fn new(_: &DeferGc<'_>, vm: &Vm, prototype: Gc<Object>) -> WeakMap {
+    pub fn new(_: &DeferGc<'_>, vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> WeakMap {
         WeakMap {
-            base: Object::new_with_prototype(vm, Self::CLASS, prototype, MayInterfereWithIndexedPropertyAccess::No),
+            base: Object::new_with_prototype(
+                vm,
+                Self::CLASS,
+                realm,
+                Some(prototype),
+                MayInterfereWithIndexedPropertyAccess::No,
+            ),
             values: GcRefCell::new(WeakMapValues::default()),
         }
     }
 
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<WeakMap> {
         realm.create_object(vm, |defer_gc| {
-            WeakMap::new(defer_gc, vm, realm.intrinsics().weak_map_prototype(vm))
+            WeakMap::new(defer_gc, vm, realm, realm.intrinsics().weak_map_prototype(vm))
         })
     }
 

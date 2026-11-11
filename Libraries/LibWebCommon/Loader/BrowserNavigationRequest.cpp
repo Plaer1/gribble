@@ -89,6 +89,16 @@ static bool valid_cache_mode(HTTP::CacheMode mode)
     return false;
 }
 
+static bool valid_same_site_status(HTTP::Cookie::SameSiteStatus status)
+{
+    switch (status) {
+    case HTTP::Cookie::SameSiteStatus::CrossSite:
+    case HTTP::Cookie::SameSiteStatus::SameSite:
+        return true;
+    }
+    return false;
+}
+
 static bool valid_credentials_mode(HTTP::Cookie::IncludeCredentials mode)
 {
     switch (mode) {
@@ -107,7 +117,7 @@ static ErrorOr<void> validate_request(BrowserNavigationRequest const& request)
         return Error::from_string_literal("Request fingerprint requires a credential-free HTTP(S) URL");
     if (url.serialize().bytes().size() > MAXIMUM_URL_BYTES)
         return Error::from_string_literal("Request fingerprint URL exceeds its size limit");
-    if (!valid_cache_mode(request.cache_mode) || !valid_credentials_mode(request.include_credentials))
+    if (!valid_cache_mode(request.cache_mode) || !valid_credentials_mode(request.include_credentials) || !valid_same_site_status(request.same_site_context.status))
         return Error::from_string_literal("Request fingerprint has an invalid enum value");
     if (request.headers.size() > MAXIMUM_HEADERS)
         return Error::from_string_literal("Request fingerprint has too many headers");
@@ -142,7 +152,7 @@ ErrorOr<String> browser_navigation_request_fingerprint(BrowserNavigationRequest 
 
     auto hash = Crypto::Hash::SHA256::create();
     // Versioned binary domain, fixed GET method and zero-length body.
-    static constexpr u8 prefix[] { 'L', 'B', 'N', 'R', 1, 0, 'G', 'E', 'T', 0 };
+    static constexpr u8 prefix[] { 'L', 'B', 'N', 'R', 2, 0, 'G', 'E', 'T', 0 };
     hash->update(prefix, sizeof(prefix));
     update_u64_le(*hash, 0);
 
@@ -168,6 +178,9 @@ ErrorOr<String> browser_navigation_request_fingerprint(BrowserNavigationRequest 
     }
     update_u8(*hash, static_cast<u8>(request.cache_mode));
     update_u8(*hash, static_cast<u8>(request.include_credentials));
+    update_u8(*hash, static_cast<u8>(request.same_site_context.status));
+    update_u8(*hash, request.same_site_context.is_top_level_navigation ? 1 : 0);
+    update_u8(*hash, request.same_site_context.is_safe_method ? 1 : 0);
     TRY(update_utf16_string(*hash, request.network_isolation_key.top_level_site));
     // URL-bound HTTP(S) requests require a non-opaque frame site; retain an explicit presence bit in the wire digest.
     update_u8(*hash, request.network_isolation_key.frame_site.has_value() ? 1 : 0);
@@ -186,7 +199,7 @@ ErrorOr<String> browser_navigation_request_fingerprint(BrowserNavigationRequest 
     return builder.to_string();
 }
 
-ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL const& url, LoaderConfig const& loader_config, Identity::SharedDocumentIdentity const* identity)
+ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL const& url, LoaderConfig const& loader_config, HTTP::Cookie::SameSiteContext same_site_context, Identity::SharedDocumentIdentity const* identity)
 {
     if (identity)
         TRY(Identity::DocumentIdentityCodec::validate(identity->identity));
@@ -211,6 +224,7 @@ ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL con
         .headers = {},
         .cache_mode = identity && identity->identity.mode == Identity::DocumentIdentityMode::Resolved ? HTTP::CacheMode::NoStore : HTTP::CacheMode::Default,
         .include_credentials = HTTP::Cookie::IncludeCredentials::Yes,
+        .same_site_context = same_site_context,
         .network_isolation_key = {},
     };
     size_t combined_header_bytes = 0;

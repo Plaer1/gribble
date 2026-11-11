@@ -182,14 +182,6 @@ function createFavorite(item) {
 
 function renderFavorites(container) {
     container.replaceChildren();
-    if (isPrivate) {
-        const empty = document.createElement("p");
-        empty.className = "empty-state";
-        empty.textContent = "Favorites from your regular profile are hidden in private browsing.";
-        container.append(empty);
-        return;
-    }
-
     const rendered = favorites.map(createFavorite).filter(Boolean);
     if (!rendered.length) {
         const empty = document.createElement("p");
@@ -222,16 +214,16 @@ function renderFolderPicker() {
         folderSelect.append(missing);
     }
     folderSelect.value = selectedID;
-    folderSelect.disabled = isPrivate;
-    folderSelect.closest(".folder-picker").hidden = isPrivate;
+    folderSelect.disabled = false;
+    folderSelect.closest(".folder-picker").hidden = false;
     updateFolderStackActions();
 }
 
 function updateFolderStackActions() {
     const selected = folderSelect.value;
     const available = typeof selected === "string" && selected.length > 0 && folders.some(folder => folder.id === selected);
-    document.querySelector("#favorite-folder-actions").hidden = isPrivate;
-    const disabled = !settings || isPrivate || settingsConflict || resetPending || !available || pendingBookmarkFolderRequestId !== null;
+    document.querySelector("#favorite-folder-actions").hidden = false;
+    const disabled = !settings || settingsConflict || resetPending || !available || pendingBookmarkFolderRequestId !== null;
     folderStackButton.disabled = disabled;
     folderBackgroundButton.disabled = disabled;
 }
@@ -747,12 +739,10 @@ function startTimers() {
 function renderFavoriteViews() {
     favoritesStrip.replaceChildren();
     renderFavorites(favoritesStrip);
-    const total = isPrivate ? 0 : favoriteCount;
-    document.querySelector("#favorites-summary").textContent = isPrivate
-        ? "Regular-profile favorites are omitted in private browsing."
-        : favoritesTruncated
-            ? `Showing ${favorites.length} of ${total} saved sites`
-            : `${total} saved sites`;
+    const total = favoriteCount;
+    document.querySelector("#favorites-summary").textContent = favoritesTruncated
+        ? `Showing ${favorites.length} of ${total} saved sites${isPrivate ? " · bookmark data is read-only" : ""}`
+        : `${total} saved sites${isPrivate ? " · bookmark data is read-only" : ""}`;
 }
 
 function render() {

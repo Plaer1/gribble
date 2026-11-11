@@ -5,6 +5,7 @@
  */
 
 #include <LibURL/Parser.h>
+#include <AK/ScopeGuard.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/HistoryStore.h>
 #include <UI/Qt/Application.h>
@@ -18,6 +19,7 @@
 #include <QAction>
 #include <QMenu>
 #include <QPointer>
+#include <QTimer>
 #include <QToolButton>
 #include <QWidget>
 
@@ -35,37 +37,38 @@ static BrowserWindow* browser_window_for_widget(QWidget* widget)
     return nullptr;
 }
 
-class ActionObserver final : public WebView::Action::Observer {
+class ActionObserver final : public Action::Observer {
 public:
-    static NonnullOwnPtr<ActionObserver> create(WebView::Action& action, QAction& qaction, IncludeActionIcon include_action_icon, Optional<WeakPtr<WebView::Menu>> source_menu = {})
+    static NonnullOwnPtr<ActionObserver> create(Action& action, QAction& qaction, IncludeActionIcon include_action_icon, Optional<WeakPtr<Menu>> source_menu = {})
     {
         return adopt_own(*new ActionObserver(action, qaction, include_action_icon, move(source_menu)));
     }
 
     virtual ~ActionObserver() override
     {
-        QObject::disconnect(m_action_destroyed_connection);
+        QObject::disconnect(m_triggered_connection);
+        QObject::disconnect(m_destroyed_connection);
     }
 
-    virtual void on_text_changed(WebView::Action& action) override
+    virtual void on_text_changed(Action& action) override
     {
         if (m_action)
             m_action->setText(qstring_from_ak_string(action.text()));
     }
 
-    virtual void on_tooltip_changed(WebView::Action& action) override
+    virtual void on_tooltip_changed(Action& action) override
     {
         if (m_action)
             m_action->setToolTip(qstring_from_ak_string(action.tooltip()));
     }
 
-    virtual void on_enabled_state_changed(WebView::Action& action) override
+    virtual void on_enabled_state_changed(Action& action) override
     {
         if (m_action)
             m_action->setEnabled(action.enabled());
     }
 
-    virtual void on_visible_state_changed(WebView::Action& action) override
+    virtual void on_visible_state_changed(Action& action) override
     {
         if (m_action) {
             m_action->setVisible(action.visible());
@@ -77,7 +80,7 @@ public:
         }
     }
 
-    virtual void on_engaged_state_changed(WebView::Action& action) override
+    virtual void on_engaged_state_changed(Action& action) override
     {
         if (m_include_action_icon == IncludeActionIcon::No)
             return;
@@ -86,16 +89,16 @@ public:
             return;
 
         switch (action.id()) {
-        case WebView::ActionID::ToggleVerticalTabsExpanded:
+        case ActionID::ToggleVerticalTabsExpanded:
             if (auto* parent = as_if<QWidget>(m_action->parent())) {
-                auto const& tab_settings = WebView::Application::settings().tab_settings();
+                auto const& tab_settings = Application::settings().tab_settings();
                 auto icon = tab_settings.vertical_tabs_position == WebView::VerticalTabsPosition::Right ? ChromeIcon::SidebarRight : ChromeIcon::Sidebar;
                 m_action->setIcon(create_chrome_icon(icon, parent->palette()));
             }
             break;
 
-        case WebView::ActionID::ToggleBookmark:
-        case WebView::ActionID::ToggleBookmarkViaToolbar:
+        case ActionID::ToggleBookmark:
+        case ActionID::ToggleBookmarkViaToolbar:
             // A bookmarked page's star is filled in.
             if (auto* parent = as_if<QWidget>(m_action->parent())) {
                 auto icon = action.engaged() ? ChromeIcon::StarFilled : ChromeIcon::Star;
@@ -103,95 +106,104 @@ public:
             }
             break;
 
+        case ActionID::TranslatePage:
+            if (auto* parent = as_if<QWidget>(m_action->parent()))
+                m_action->setIcon(create_translate_icon(parent->palette(), action.engaged()));
+            break;
+
         default:
             break;
         }
     }
 
-    virtual void on_checked_state_changed(WebView::Action& action) override
+    // QAction has no busy state, so it's a property, and the buttons that show it learn of a change as of any other.
+    virtual void on_busy_state_changed(Action& action) override
+    {
+        if (!m_action || m_action->property(BUSY_ACTION_PROPERTY).toBool() == action.busy())
+            return;
+        m_action->setProperty(BUSY_ACTION_PROPERTY, action.busy());
+        Q_EMIT m_action->changed();
+    }
+
+    virtual void on_checked_state_changed(Action& action) override
     {
         if (m_action)
             m_action->setChecked(action.checked());
     }
 
 private:
-    ActionObserver(WebView::Action& action, QAction& qaction, IncludeActionIcon include_action_icon, Optional<WeakPtr<WebView::Menu>> source_menu)
+    ActionObserver(Action& action, QAction& qaction, IncludeActionIcon include_action_icon, Optional<WeakPtr<Menu>> source_menu = {})
         : m_action(&qaction)
         , m_include_action_icon(include_action_icon)
     {
-        auto is_bookmark_folder_stack_action = action.id() == WebView::ActionID::OpenBookmarkFolderAsStackForeground
-            || action.id() == WebView::ActionID::OpenBookmarkFolderAsStackBackground;
-        if (is_bookmark_folder_stack_action) {
-            if (auto* parent_widget = qobject_cast<QWidget*>(qaction.parent()))
-                m_bookmark_folder_origin_widget = parent_widget;
+        auto is_stack_action = action.id() == ActionID::OpenBookmarkFolderAsStackForeground || action.id() == ActionID::OpenBookmarkFolderAsStackBackground;
+        QPointer<QWidget> action_origin_widget;
+        if (is_stack_action) {
+            if (auto* parent = qobject_cast<QWidget*>(qaction.parent()))
+                action_origin_widget = parent;
         }
 
-        QObject::connect(m_action, &QAction::triggered, [weak_action = action.make_weak_ptr(), qaction = QPointer { &qaction }, origin_widget = m_bookmark_folder_origin_widget, source_menu = move(source_menu), is_bookmark_folder_stack_action](bool checked) {
+        m_triggered_connection = QObject::connect(m_action, &QAction::triggered, [weak_action = action.make_weak_ptr(), qaction = QPointer { &qaction }, action_origin_widget, source_menu = move(source_menu), is_stack_action](bool checked) {
             if (source_menu.has_value() && !source_menu->strong_ref())
                 return;
-
-            auto* origin = browser_window_for_widget(origin_widget);
-            if (is_bookmark_folder_stack_action && (!qaction || !origin))
+            auto* origin_window = browser_window_for_widget(action_origin_widget);
+            if (is_stack_action && (!qaction || !origin_window))
                 return;
-
             if (auto action = weak_action.strong_ref()) {
                 if (action->is_checkable())
                     action->set_checked(checked);
 
                 auto scope_token = Application::BookmarkFolderActionScopeToken {};
-                if (is_bookmark_folder_stack_action)
-                    scope_token = Application::the().begin_bookmark_folder_action_scope(qaction, origin);
+                if (is_stack_action)
+                    scope_token = Application::the().begin_bookmark_folder_action_scope(qaction, origin_window);
+                ScopeGuard end_scope = [&] {
+                    if (scope_token)
+                        Application::the().end_bookmark_folder_action_scope(scope_token);
+                };
                 action->activate();
-                Application::the().end_bookmark_folder_action_scope(scope_token);
 
-                if (first_is_one_of(action->id(), WebView::ActionID::BookmarkItem, WebView::ActionID::Reload, WebView::ActionID::ReloadBypassingCache)) {
+                if (first_is_one_of(action->id(), ActionID::BookmarkItem, ActionID::Reload, ActionID::ReloadBypassingCache)) {
                     if (auto* active_tab = Application::the().active_tab())
                         active_tab->view().setFocus();
                 }
             }
         });
-        m_action_destroyed_connection = QObject::connect(&qaction, &QObject::destroyed, [this, weak_action = action.make_weak_ptr()]() {
+        m_destroyed_connection = QObject::connect(&qaction, &QObject::destroyed, [this, weak_action = action.make_weak_ptr()]() {
             if (auto action = weak_action.strong_ref())
                 action->remove_observer(*this);
         });
     }
 
     QPointer<QAction> m_action;
-    QPointer<QWidget> m_bookmark_folder_origin_widget;
     IncludeActionIcon m_include_action_icon { IncludeActionIcon::Yes };
-    QMetaObject::Connection m_action_destroyed_connection;
+    QMetaObject::Connection m_triggered_connection;
+    QMetaObject::Connection m_destroyed_connection;
 };
 
-class MenuObserver final : public WebView::Menu::Observer {
+class MenuObserver final : public Menu::Observer {
 public:
-    static NonnullOwnPtr<MenuObserver> create(WebView::Menu& source, QMenu& qmenu)
+    static NonnullOwnPtr<MenuObserver> create(Menu& menu, QMenu& qmenu)
     {
-        return adopt_own(*new MenuObserver(source, qmenu));
+        return adopt_own(*new MenuObserver(menu, qmenu));
     }
 
-    virtual ~MenuObserver() override
-    {
-        QObject::disconnect(m_menu_destroyed_connection);
-    }
-
-    virtual void on_visible_state_changed(WebView::Menu& menu) override
+    virtual void on_visible_state_changed(Menu& menu) override
     {
         if (m_menu && m_menu->menuAction())
             m_menu->menuAction()->setVisible(menu.visible());
     }
 
 private:
-    explicit MenuObserver(WebView::Menu& source, QMenu& qmenu)
+    MenuObserver(Menu& menu, QMenu& qmenu)
         : m_menu(&qmenu)
     {
-        m_menu_destroyed_connection = QObject::connect(&qmenu, &QObject::destroyed, [this, weak_source = source.make_weak_ptr()] {
-            if (auto source = weak_source.strong_ref())
-                source->remove_observer(*this);
+        QObject::connect(&qmenu, &QObject::destroyed, [this, weak_menu = menu.make_weak_ptr()]() {
+            if (auto menu = weak_menu.strong_ref())
+                menu->remove_observer(*this);
         });
     }
 
     QPointer<QMenu> m_menu;
-    QMetaObject::Connection m_menu_destroyed_connection;
 };
 
 template<typename T>
@@ -201,34 +213,34 @@ static void add_properties(QObject& object, T& menu_or_action)
         object.setProperty(key.to_byte_string().characters(), qstring_from_ak_string(value));
 }
 
-static void initialize_native_control(WebView::Action& action, QAction& qaction, QPalette const& palette, IncludeActionIcon include_action_icon, Optional<WeakPtr<WebView::Menu>> source_menu = {})
+static Action::Observer& initialize_native_control(Action& action, QAction& qaction, QPalette const& palette, IncludeActionIcon include_action_icon, Optional<WeakPtr<Menu>> source_menu = {})
 {
     static constexpr int const MENU_ICON_SIZE = 16;
 
     switch (action.id()) {
-    case WebView::ActionID::NavigateBack:
+    case ActionID::NavigateBack:
         if (include_action_icon == IncludeActionIcon::Yes)
             qaction.setIcon(create_chrome_icon(ChromeIcon::Back, palette));
         qaction.setShortcuts(QKeySequence::keyBindings(QKeySequence::StandardKey::Back));
         break;
-    case WebView::ActionID::NavigateForward:
+    case ActionID::NavigateForward:
         if (include_action_icon == IncludeActionIcon::Yes)
             qaction.setIcon(create_chrome_icon(ChromeIcon::Forward, palette));
         qaction.setShortcuts(QKeySequence::keyBindings(QKeySequence::StandardKey::Forward));
         break;
-    case WebView::ActionID::Reload:
+    case ActionID::Reload:
         if (include_action_icon == IncludeActionIcon::Yes)
             qaction.setIcon(create_chrome_icon(ChromeIcon::Reload, palette));
         qaction.setShortcuts({ QKeySequence(Qt::CTRL | Qt::Key_R), QKeySequence(Qt::Key_F5) });
         break;
-    case WebView::ActionID::ReloadBypassingCache:
+    case ActionID::ReloadBypassingCache:
 #if defined(AK_OS_MACOS)
         qaction.setShortcuts({ QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_R), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_R) });
 #else
         qaction.setShortcuts({ QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_R), QKeySequence(Qt::CTRL | Qt::Key_F5) });
 #endif
         break;
-    case WebView::ActionID::ViewDownloads:
+    case ActionID::ViewDownloads:
         if (include_action_icon == IncludeActionIcon::Yes)
             qaction.setIcon(create_chrome_icon(ChromeIcon::Download, palette));
 #if defined(AK_OS_MACOS)
@@ -238,93 +250,104 @@ static void initialize_native_control(WebView::Action& action, QAction& qaction,
 #endif
         break;
 
-    case WebView::ActionID::Undo:
+    case ActionID::Undo:
         qaction.setShortcut(QKeySequence::StandardKey::Undo);
         break;
-    case WebView::ActionID::Redo:
+    case ActionID::Redo:
         qaction.setShortcuts(QKeySequence::keyBindings(QKeySequence::StandardKey::Redo));
         break;
-    case WebView::ActionID::CopySelection:
+    case ActionID::CopySelection:
         qaction.setShortcut(QKeySequence::StandardKey::Copy);
         break;
-    case WebView::ActionID::CutSelection:
+    case ActionID::CutSelection:
         qaction.setShortcut(QKeySequence::StandardKey::Cut);
         break;
-    case WebView::ActionID::Paste:
+    case ActionID::Paste:
         qaction.setShortcut(QKeySequence::StandardKey::Paste);
         break;
-    case WebView::ActionID::SelectAll:
+    case ActionID::PasteAndMatchStyle:
+#if defined(AK_OS_MACOS)
+        qaction.setShortcuts({ QKeySequence(Qt::CTRL | Qt::ALT | Qt::SHIFT | Qt::Key_V), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_V) });
+#else
+        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_V));
+#endif
+        break;
+    case ActionID::SelectAll:
         qaction.setShortcut(QKeySequence::StandardKey::SelectAll);
         break;
 
-    case WebView::ActionID::ToggleBookmark:
+    case ActionID::ToggleBookmark:
         if (include_action_icon == IncludeActionIcon::Yes)
             qaction.setIcon(create_chrome_icon(action.engaged() ? ChromeIcon::StarFilled : ChromeIcon::Star, palette));
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_D));
         break;
-    case WebView::ActionID::ToggleBookmarkViaToolbar:
+    case ActionID::ToggleBookmarkViaToolbar:
         if (include_action_icon == IncludeActionIcon::Yes)
             qaction.setIcon(create_chrome_icon(action.engaged() ? ChromeIcon::StarFilled : ChromeIcon::Star, palette));
         break;
-    case WebView::ActionID::ToggleBookmarksBar:
+    case ActionID::ToggleBookmarksBar:
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_B));
         break;
-    case WebView::ActionID::ToggleVerticalTabsExpanded:
+    case ActionID::TranslatePage:
+        if (include_action_icon == IncludeActionIcon::Yes)
+            qaction.setIcon(create_translate_icon(palette, action.engaged()));
+        break;
+    case ActionID::ToggleVerticalTabsExpanded:
 #if defined(AK_OS_MACOS)
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_S));
 #else
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
 #endif
         break;
-    case WebView::ActionID::AddBookmarkAllTabs:
+    case ActionID::AddBookmarkAllTabs:
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_D));
         break;
-    case WebView::ActionID::BookmarkItem:
+    case ActionID::BookmarkItem:
         if (auto icon = action.png_icon(); icon.has_value())
             qaction.setIcon(favicon_with_rounded_corners(icon_from_png(icon->bytes(), MENU_ICON_SIZE), MENU_ICON_SIZE));
         else
             qaction.setIcon(create_chrome_icon(ChromeIcon::Globe, palette));
         break;
 
-    case WebView::ActionID::ViewHistory:
+    case ActionID::ViewHistory:
 #if defined(AK_OS_MACOS)
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Y));
 #else
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_H));
 #endif
         break;
-    case WebView::ActionID::ManageBookmarks:
+    case ActionID::ManageBookmarks:
 #if defined(AK_OS_MACOS)
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_B));
 #else
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O));
 #endif
         break;
-    case WebView::ActionID::ClearBrowsingData:
+    case ActionID::ClearBrowsingData:
 #if defined(AK_OS_MACOS)
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Backspace));
 #else
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Delete));
 #endif
         break;
-    case WebView::ActionID::OpenTaskManager:
+    case ActionID::OpenTaskManager:
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_M));
         break;
-    case WebView::ActionID::OpenSettingsPage:
+    case ActionID::OpenSettingsPage:
 #if defined(AK_OS_MACOS)
         qaction.setShortcut(QKeySequence::StandardKey::Preferences);
 #else
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Comma));
 #endif
         break;
-    case WebView::ActionID::ToggleDevTools:
+    case ActionID::ToggleDevTools:
         qaction.setShortcuts({
             QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_I),
             QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C),
             QKeySequence(Qt::Key_F12),
         });
         break;
-    case WebView::ActionID::ViewSource:
+    case ActionID::ViewSource:
 #if defined(AK_OS_MACOS)
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_U));
 #else
@@ -332,7 +355,7 @@ static void initialize_native_control(WebView::Action& action, QAction& qaction,
 #endif
         break;
 
-    case WebView::ActionID::ZoomIn: {
+    case ActionID::ZoomIn: {
         auto zoom_in_shortcuts = QKeySequence::keyBindings(QKeySequence::StandardKey::ZoomIn);
         auto secondary_zoom_in_shortcut = QKeySequence(Qt::CTRL | Qt::Key_Equal);
 
@@ -342,10 +365,10 @@ static void initialize_native_control(WebView::Action& action, QAction& qaction,
         qaction.setShortcuts(zoom_in_shortcuts);
         break;
     }
-    case WebView::ActionID::ZoomOut:
+    case ActionID::ZoomOut:
         qaction.setShortcut(QKeySequence::StandardKey::ZoomOut);
         break;
-    case WebView::ActionID::ResetZoom:
+    case ActionID::ResetZoom:
         qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
         break;
 
@@ -358,32 +381,30 @@ static void initialize_native_control(WebView::Action& action, QAction& qaction,
     if (action.is_checkable())
         qaction.setCheckable(true);
 
-    action.add_observer(ActionObserver::create(action, qaction, include_action_icon, move(source_menu)));
+    auto observer = ActionObserver::create(action, qaction, include_action_icon, move(source_menu));
+    auto& observer_reference = *observer;
+    action.add_observer(move(observer));
     add_properties(qaction, action);
+    return observer_reference;
 }
 
-static void add_items_to_menu(QMenu& qmenu, QWidget& parent, WebView::Menu& menu)
+static void add_items_to_menu(QMenu& qmenu, Menu& menu)
 {
-    menu.add_observer(MenuObserver::create(menu, qmenu));
-    add_properties(qmenu, menu);
-
     for (auto& menu_item : menu.items()) {
         menu_item.visit(
-            [&](NonnullRefPtr<WebView::Action>& action) {
-                auto* qaction = create_application_action(parent, action, IncludeActionIcon::No);
+            [&](NonnullRefPtr<Action>& action) {
+                auto* qaction = create_application_action(qmenu, action, IncludeActionIcon::No);
                 qmenu.addAction(qaction);
             },
-            [&](NonnullRefPtr<WebView::Menu> const& submenu) {
-                auto* qsubmenu = new QMenu(qstring_from_ak_string(submenu->title()), &qmenu);
-                add_items_to_menu(*qsubmenu, parent, submenu);
+            [&](NonnullRefPtr<Menu> const& submenu) {
+                auto* qsubmenu = create_application_menu(qmenu, submenu);
 
                 if (submenu->render_group_icon())
-                    qsubmenu->setIcon(create_chrome_icon(ChromeIcon::Folder, parent.palette()));
+                    qsubmenu->setIcon(create_chrome_icon(ChromeIcon::Folder, qmenu.palette()));
 
-                add_properties(*qsubmenu, *submenu);
                 qmenu.addMenu(qsubmenu);
             },
-            [&](WebView::Separator) {
+            [&](Separator) {
                 qmenu.addSeparator();
             });
     }
@@ -395,7 +416,7 @@ static void add_items_to_menu(QMenu& qmenu, QWidget& parent, WebView::Menu& menu
 
 static constexpr auto LAZY_BOOKMARK_MENU_POPULATED_PROPERTY = "LadybirdLazyBookmarkMenuPopulated";
 
-static QMenu* create_lazy_bookmark_menu_shell(QWidget& native_parent, QPointer<QWidget> action_parent, WebView::Menu& source_menu);
+static QMenu* create_lazy_bookmark_menu_shell(QWidget& native_parent, QPointer<QWidget> action_parent, Menu& source_menu);
 
 static void clear_lazy_bookmark_menu_contents(QMenu& menu)
 {
@@ -408,31 +429,24 @@ static void clear_lazy_bookmark_menu_contents(QMenu& menu)
     menu.clear();
 }
 
-static QAction* create_lazy_bookmark_action(QWidget& parent, WebView::Action& action, WebView::Menu& source_menu)
-{
-    auto* qaction = new QAction(&parent);
-    initialize_native_control(action, *qaction, parent.palette(), IncludeActionIcon::No, source_menu.make_weak_ptr());
-    return qaction;
-}
-
-static void populate_lazy_bookmark_menu(QMenu& qmenu, QWidget& action_parent, WebView::Menu& source_menu)
+static void populate_lazy_bookmark_menu(QMenu& qmenu, QWidget& action_parent, Menu& source_menu)
 {
     for (auto& item : source_menu.items()) {
         item.visit(
-            [&](NonnullRefPtr<WebView::Action>& action) {
-                // Initialize while parented to the originating bar so the observer captures the correct BrowserWindow.
-                // Then transfer ownership to the native menu, which owns its entire lazily-created subtree.
-                auto* native_action = create_lazy_bookmark_action(action_parent, action, source_menu);
+            [&](NonnullRefPtr<Action>& action) {
+                // Capture the actual originating widget before transferring QAction ownership to the submenu.
+                auto* native_action = new QAction(&action_parent);
+                initialize_native_control(*action, *native_action, action_parent.palette(), IncludeActionIcon::No, source_menu.make_weak_ptr());
                 native_action->setParent(&qmenu);
                 qmenu.addAction(native_action);
             },
-            [&](NonnullRefPtr<WebView::Menu> const& submenu) {
+            [&](NonnullRefPtr<Menu> const& submenu) {
                 auto* native_submenu = create_lazy_bookmark_menu_shell(qmenu, &action_parent, submenu);
                 if (submenu->render_group_icon())
                     native_submenu->setIcon(create_chrome_icon(ChromeIcon::Folder, action_parent.palette()));
                 qmenu.addMenu(native_submenu);
             },
-            [&](WebView::Separator) {
+            [&](Separator) {
                 qmenu.addSeparator();
             });
     }
@@ -442,7 +456,7 @@ static void populate_lazy_bookmark_menu(QMenu& qmenu, QWidget& action_parent, We
 #endif
 }
 
-static QMenu* create_lazy_bookmark_menu_shell(QWidget& native_parent, QPointer<QWidget> action_parent, WebView::Menu& source_menu)
+static QMenu* create_lazy_bookmark_menu_shell(QWidget& native_parent, QPointer<QWidget> action_parent, Menu& source_menu)
 {
     auto* qmenu = new QMenu(qstring_from_ak_string(source_menu.title()), &native_parent);
     auto weak_source_menu = source_menu.make_weak_ptr();
@@ -453,37 +467,32 @@ static QMenu* create_lazy_bookmark_menu_shell(QWidget& native_parent, QPointer<Q
     QObject::connect(qmenu, &QMenu::aboutToShow, qmenu, [menu_guard, action_parent, weak_source_menu] {
         if (!menu_guard)
             return;
-
         auto source_menu = weak_source_menu.strong_ref();
-        auto* origin = action_parent ? qobject_cast<BrowserWindow*>(action_parent->window()) : nullptr;
+        auto* origin = action_parent ? browser_window_for_widget(action_parent) : nullptr;
         if (!source_menu) {
             clear_lazy_bookmark_menu_contents(*menu_guard);
             menu_guard->setProperty(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY, true);
             return;
         }
-
         if (!action_parent || !origin) {
             clear_lazy_bookmark_menu_contents(*menu_guard);
             menu_guard->setProperty(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY, false);
             return;
         }
-
         if (menu_guard->property(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY).toBool())
             return;
-
         menu_guard->setProperty(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY, true);
         populate_lazy_bookmark_menu(*menu_guard, *action_parent, *source_menu);
     });
-
     return qmenu;
 }
 
-QMenu* create_lazy_bookmark_menu(QWidget& parent, WebView::Menu& menu)
+QMenu* create_lazy_bookmark_menu(QWidget& parent, Menu& menu)
 {
     return create_lazy_bookmark_menu_shell(parent, &parent, menu);
 }
 
-static QAction* create_session_history_traversal_menu_action(QMenu& menu, WebContentView& view, WebView::ViewImplementation::SessionHistoryTraversalMenuItem const& item)
+static QAction* create_session_history_traversal_menu_action(QMenu& menu, RemoteView::SessionHistoryTraversalMenuItem const& item)
 {
     static constexpr int const MENU_ICON_SIZE = 16;
 
@@ -493,9 +502,7 @@ static QAction* create_session_history_traversal_menu_action(QMenu& menu, WebCon
         action->setIcon(icon_from_png(item.favicon_png->bytes(), MENU_ICON_SIZE));
     else
         action->setIcon(create_chrome_icon(ChromeIcon::Globe, menu.palette()));
-    QObject::connect(action, &QAction::triggered, &view, [&view, step = item.step] {
-        view.traverse_the_history_to_step(step);
-    });
+    action->setData(item.step);
     return action;
 }
 
@@ -506,7 +513,7 @@ static bool append_session_history_traversal_menu_items(QMenu& menu, WebContentV
         return false;
 
     for (auto const& item : items)
-        menu.addAction(create_session_history_traversal_menu_action(menu, view, item));
+        menu.addAction(create_session_history_traversal_menu_action(menu, item));
 
 #if defined(AK_OS_MACOS)
     enable_menu_icons(menu);
@@ -521,17 +528,45 @@ void populate_session_history_traversal_menu(QMenu& menu, WebContentView& view, 
     append_session_history_traversal_menu_items(menu, view, direction);
 }
 
-QMenu* create_application_menu(QWidget& parent, WebView::Menu& menu)
+QMenu* create_application_menu(QWidget& parent, Menu& menu)
 {
     auto* application_menu = new QMenu(qstring_from_ak_string(menu.title()), &parent);
-    add_items_to_menu(*application_menu, parent, menu);
+    menu.add_observer(MenuObserver::create(menu, *application_menu));
+    add_properties(*application_menu, menu);
+    add_items_to_menu(*application_menu, menu);
     return application_menu;
 }
 
-void repopulate_application_menu(QMenu& menu, QWidget& parent, WebView::Menu& source)
+QMenu& replace_context_menu(QPointer<QMenu>& shown_menu, QWidget& parent, Menu& menu)
 {
+    // NB: A menu is kept until another is shown in its place, as Cocoa delivers a native menu's choice through queued
+    //     events after the menu closes.
+    if (shown_menu)
+        shown_menu->deleteLater();
+    shown_menu = create_application_menu(parent, menu);
+    return *shown_menu;
+}
+
+void execute_context_menu_later(QPointer<QMenu>& shown_menu, QWidget& parent, Menu& menu, QPoint const& global_position)
+{
+    auto& context_menu = replace_context_menu(shown_menu, parent, menu);
+
+    // NB: Showing a menu runs a nested event loop, which may destroy whatever asked for the menu. So it runs with
+    //     nothing of the caller's on the stack.
+    QTimer::singleShot(0, &context_menu, [&context_menu, global_position] {
+        execute_context_menu(context_menu, global_position);
+    });
+}
+
+void repopulate_application_menu(QMenu& menu, Menu& source)
+{
+    // NB: A submenu's action belongs to the submenu, so clearing the menu only removes it.
+    for (auto* action : menu.actions()) {
+        if (auto* submenu = action->menu())
+            submenu->deleteLater();
+    }
     menu.clear();
-    add_items_to_menu(menu, parent, source);
+    add_items_to_menu(menu, source);
 }
 
 static void insert_dynamic_history_action(QMenu& menu, QAction* before, QAction& action)
@@ -547,7 +582,7 @@ static QAction* create_dynamic_history_separator(QMenu& menu)
     return separator;
 }
 
-static QAction* create_history_navigation_action(QMenu& menu, WebContentView& view, WebView::Action& source_action, QKeySequence::StandardKey shortcut)
+static QAction* create_history_navigation_action(QMenu& menu, WebContentView& view, Action& source_action, QKeySequence::StandardKey shortcut)
 {
     auto* action = new QAction(qstring_from_ak_string(source_action.text()), &menu);
     action->setEnabled(source_action.enabled());
@@ -613,23 +648,29 @@ void update_history_menu(QMenu& menu, WebContentView* view)
 #endif
 }
 
-QMenu* create_context_menu(QWidget& parent, WebContentView& view, WebView::Menu& menu)
-{
-    auto* application_menu = create_application_menu(parent, menu);
-
-    menu.on_activation = [view = QPointer { &view }, application_menu = QPointer { application_menu }](Gfx::IntPoint position) {
-        if (view && application_menu)
-            execute_context_menu(*application_menu, view->map_point_to_global_position(position));
-    };
-
-    return application_menu;
-}
-
-QAction* create_application_action(QWidget& parent, WebView::Action& action, IncludeActionIcon include_action_icon)
+QAction* create_application_action(QWidget& parent, Action& action, IncludeActionIcon include_action_icon)
 {
     auto* qaction = new QAction(&parent);
     initialize_native_control(action, *qaction, parent.palette(), include_action_icon);
     return qaction;
+}
+
+ActionBinding::ActionBinding(QWidget& parent, IncludeActionIcon include_action_icon)
+    : m_action(new QAction(&parent))
+    , m_include_action_icon(include_action_icon)
+{
+}
+
+void ActionBinding::bind(Action& action)
+{
+    if (m_bound_action.ptr() == &action)
+        return;
+    if (auto bound_action = m_bound_action.strong_ref())
+        bound_action->remove_observer(*m_observer);
+
+    m_bound_action = action;
+    auto const& palette = static_cast<QWidget*>(m_action->parent())->palette();
+    m_observer = &initialize_native_control(action, *m_action, palette, m_include_action_icon);
 }
 
 #if !defined(AK_OS_MACOS)

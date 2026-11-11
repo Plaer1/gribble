@@ -101,8 +101,33 @@ pub(crate) enum TableWrapperInlineSizeMode {
     UseTableUsedInlineSizeIfNotAuto,
 }
 
-pub(crate) fn run_builds_fragments(input: &LayoutInput, parent_collects_fragments: bool) -> bool {
-    parent_collects_fragments || input.participation != ParticipationInParentFormattingContext::Root
+/// What a layout run lays out for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunMode {
+    /// For the fragments of what it lays out, into which it collects devtools data where `devtools` asks for that.
+    Commit { devtools: bool },
+    /// For its result alone, building no fragments.
+    Measure,
+}
+
+impl RunMode {
+    /// The mode of a run with `input` whose parent collects fragments where `parent_collects_fragments`. Only a root a
+    /// parent lays out apart from its own formatting context, for its result, is measured.
+    pub(crate) fn of(input: &LayoutInput, parent_collects_fragments: bool, devtools: bool) -> Self {
+        if parent_collects_fragments || input.participation != ParticipationInParentFormattingContext::Root {
+            Self::Commit { devtools }
+        } else {
+            Self::Measure
+        }
+    }
+
+    pub(crate) fn builds_fragments(self) -> bool {
+        matches!(self, Self::Commit { .. })
+    }
+
+    pub(crate) fn collects_devtools_layout_data(self) -> bool {
+        matches!(self, Self::Commit { devtools: true })
+    }
 }
 
 pub(crate) struct RootLaidOutWithoutParentFragments {
@@ -111,7 +136,7 @@ pub(crate) struct RootLaidOutWithoutParentFragments {
 }
 
 pub(crate) fn run_root_without_parent_fragments(
-    callbacks: LayoutPass<'_>,
+    pass: LayoutPass<'_>,
     node: Node,
     root_cells: used_values::RootInputCells,
     input: LayoutInput,
@@ -121,75 +146,77 @@ pub(crate) fn run_root_without_parent_fragments(
         ParticipationInParentFormattingContext::Item,
         "an item run leaves its root's input cells to its parent, so they would come back unchanged"
     );
-    let fc_type = independent_formatting_context_type(node, &callbacks);
-    let root_containing_block = callbacks.containing_block_for_child_run(node, &input.participation);
-    let ChildRunOutcome {
-        result,
-        laid_out_box,
-        fragment_arrival,
-        ..
-    } = run_formatting_context(
-        None,
-        root_cells,
+    let fc_type = independent_formatting_context_type(node, &pass);
+    let root_containing_block = pass.containing_block_for_child_run(node, &input.participation);
+    let request = RunRequest::new(
+        &pass,
         node,
-        root_containing_block,
-        None,
         fc_type,
-        false,
-        callbacks,
         input,
-        None,
+        root_cells,
+        root_containing_block,
+        RunCaller::Parent {
+            collects_fragments: false,
+        },
+        false,
     );
-    debug_assert!(
-        fragment_arrival.is_none(),
-        "a run without parent fragments hands its placement nothing"
-    );
+    let ChildLayout::Laid(layout) = run_formatting_context(pass, request, RunSideInputs::default()) else {
+        unreachable!("a run creates its root's result");
+    };
     RootLaidOutWithoutParentFragments {
-        result,
-        root_cells_left_by_run: laid_out_box.cells,
+        result: layout.outcome,
+        root_cells_left_by_run: layout.cells(),
     }
 }
 
 pub(crate) fn run_fragmentainer(
     outer: &FormattingContextRun,
+    outer_root_cells: used_values::RootInputCells,
     builds_fragments: bool,
     input: LayoutInput,
-    fragmentainer: std::rc::Rc<fragmentation::FragmentainerContext>,
-) -> RunOutputs {
+    fragmentainer: &fragmentation::FragmentainerSpace,
+) -> fragmentation::FragmentainerRunResult {
     debug_assert_eq!(input.participation, ParticipationInParentFormattingContext::Root);
     let box_ = outer.box_;
-    let root_containing_block = outer
-        .callbacks
-        .containing_block_for_child_run(box_, &input.participation);
-    execute_formatting_context_run(
-        builds_fragments,
-        used_values::RootInputCells::capture(outer.records.used_values(box_)),
-        box_,
+    let root_containing_block = outer.pass.containing_block_for_child_run(box_, &input.participation);
+    let request = RunRequest {
+        node: box_,
+        key: fc_run_cache::LayoutRequest::new(&outer.pass, FormattingContextType::Block, input, outer_root_cells),
         root_containing_block,
-        None,
-        FormattingContextType::Block,
-        outer.should_collect_devtools_layout_data,
-        outer.callbacks,
-        input,
-        None,
-        None,
-        Some(fragmentainer),
-    )
+        caller: RunCaller::Parent {
+            collects_fragments: outer.mode.builds_fragments(),
+        },
+        mode: if builds_fragments {
+            RunMode::Commit {
+                devtools: outer.mode.collects_devtools_layout_data(),
+            }
+        } else {
+            RunMode::Measure
+        },
+    };
+    let side = RunSideInputs {
+        fragmentainer: Some(fragmentainer),
+        ..RunSideInputs::default()
+    };
+    let (layout, parts) = execute_run(outer.pass, &request, side, None);
+    let FragmentainerRunParts {
+        outcome,
+        contents,
+        root_line_data,
+    } = parts.expect("the run of a fragmentainer leaves its parts for the run it belongs to");
+    fragmentation::FragmentainerRunResult {
+        layout,
+        outcome,
+        contents,
+        root_line_data,
+    }
 }
 
-pub(super) fn cache_key(
-    measured_at_inline_size: Option<CssPixels>,
-    measured_at_block_size: Option<CssPixels>,
-    constraints: ContainingBlockConstraints,
-) -> IntrinsicSizeCacheKey {
-    IntrinsicSizeCacheKey {
-        measured_at_inline_size,
-        measured_at_block_size,
-        percentage_basis_inline_size: constraints.percentage_basis_inline_size,
-        percentage_basis_block_size: constraints.percentage_basis_block_size,
-        quirks_mode_percentage_basis_block_size: constraints.quirks_mode_percentage_basis_block_size,
-        measured_in_transposed_frame: false,
-    }
+/// What the run of a fragmentainer leaves for the run of the box the fragmentainer belongs to besides its result.
+struct FragmentainerRunParts {
+    outcome: fragmentation::FragmentainerOutcome,
+    contents: Option<fragment_tree::RunContents>,
+    root_line_data: Option<std::sync::Arc<inline_content::InlineContent>>,
 }
 
 impl PixelFraction {
@@ -319,163 +346,214 @@ pub(crate) enum BaselineSet {
 }
 
 /// Lays out absolutely positioned boxes whose containing blocks are placed, each in the frame of its containing
-/// block's writing mode.
+/// block's writing mode, and returns where each was placed.
 pub(crate) fn lay_out_pending_abspos_children(
     run: &FormattingContextRun,
     batch: Vec<abspos_inputs::PendingAbsposChild>,
-) {
+) -> Vec<fragment_tree::PlacedAbsposBox> {
     let engine = abspos_engine::AbsposEngine::for_run(run);
+    let mut placed = Vec::with_capacity(batch.len());
     for entry in batch {
+        let child_box = entry.child_box;
         let containing_block = entry.containing_block();
-        if frame_established_by(&run.callbacks, containing_block) == run.callbacks.frame {
-            engine.layout_pending_child(run, entry);
-            continue;
-        }
-        in_frame_established_by(run, containing_block, |run| {
-            abspos_engine::AbsposEngine::for_run(run).layout_pending_child(run, entry);
+        let containing_block_frame = frame_established_by(&run.pass, containing_block);
+        let border_box_block_end = if containing_block_frame == run.pass.frame {
+            engine.layout_pending_child(run, entry)
+        } else {
+            let framed_run = run.in_frame_of(containing_block_frame);
+            abspos_engine::AbsposEngine::for_run(&framed_run).layout_pending_child(&framed_run, entry)
+        };
+        placed.push(fragment_tree::PlacedAbsposBox {
+            box_: child_box,
+            border_box_block_end,
         });
     }
+    placed
 }
 
-/// Runs `body` with a run in the frame `node` establishes, with the box metrics of `node` moved into that frame.
-pub(crate) fn in_frame_established_by<R>(
-    run: &FormattingContextRun,
-    node: Node,
-    body: impl FnOnce(&FormattingContextRun) -> R,
-) -> R {
-    let parent_frame = run.callbacks.frame;
-    let own_frame = frame_established_by(&run.callbacks, node);
-    if own_frame == parent_frame {
-        return body(run);
+/// What placing a child takes from its layout and from its parent: what the child's fragment shows of the box's own
+/// layout, in the frame of the run placing it, and what the parent decided about the child besides where it goes.
+#[derive(Clone)]
+pub(crate) struct PlacedChild {
+    pub(crate) geometry: fragment_tree::FragmentGeometry,
+    /// What the parent decided about the child before placing it, which placing it adds the placement to.
+    pub(crate) facts_decided_by_parent: run_state::FactsDecidedByParent,
+    /// The offset the relative positioning of the fragmented inline boxes a block-level child interrupts gives the
+    /// child's committed fragment.
+    pub(crate) offset_from_relatively_positioned_inline_ancestors: FfiCssPixelPoint,
+    /// For an absolutely positioned child, the inputs it was laid out with, which name the containing block it is
+    /// placed in.
+    pub(crate) abspos_layout_inputs: Option<std::sync::Arc<abspos_inputs::AbsposLayoutInputs>>,
+    /// How far the parent moves the laid out contents of the child, in the frame of the run placing it: the boxes
+    /// and lines the child's run laid out, and what that run hands past the child.
+    pub(crate) contents_shift: FfiCssPixelPoint,
+}
+
+impl PlacedChild {
+    /// A child whose fragment shows `geometry` before its parent decided anything about it.
+    pub(crate) fn new(geometry: fragment_tree::FragmentGeometry) -> Self {
+        Self {
+            geometry,
+            facts_decided_by_parent: run_state::FactsDecidedByParent::default(),
+            offset_from_relatively_positioned_inline_ancestors: FfiCssPixelPoint::default(),
+            abspos_layout_inputs: None,
+            contents_shift: FfiCssPixelPoint::default(),
+        }
     }
-    run.records.move_box_metrics_to_frame(node, parent_frame, own_frame);
-    let framed_run = run.in_frame_of(own_frame);
-    let result = body(&framed_run);
-    run.records.move_box_metrics_to_frame(node, own_frame, parent_frame);
-    result
+
+    /// A child laid out as `layout` shows it, with the lines its run laid out in it, before its parent decided anything
+    /// about it.
+    pub(crate) fn of_layout(layout: &ChildLayout) -> Self {
+        Self::new(fragment_tree::FragmentGeometry {
+            cells: layout.cells(),
+            line_data: match layout {
+                ChildLayout::SizedInParentRun { .. } => None,
+                ChildLayout::Laid(layout) => layout.line_data().cloned(),
+            },
+        })
+    }
+
+    /// A box that `run` lays out in `cells`, which hold it in the run's frame, with `lines`, before its parent decided
+    /// anything about it.
+    pub(crate) fn laid_out_here(
+        cells: used_values::RootInputCells,
+        lines: Option<used_values::LineData>,
+        run: &FormattingContextRun,
+    ) -> Self {
+        let pass = &run.pass;
+        Self::new(fragment_tree::FragmentGeometry {
+            cells,
+            // NB: Only a run that builds fragments shows the lines it laid out in the boxes it places.
+            line_data: run
+                .fragments
+                .is_some()
+                .then(|| {
+                    lines.map(|lines| {
+                        std::sync::Arc::new(inline_content::InlineContent::finish(
+                            lines,
+                            pass.arena(),
+                            cells.content_inline_size,
+                            pass.frame.writing_mode(),
+                        ))
+                    })
+                })
+                .flatten(),
+        })
+    }
+
+    /// The child with the insets its parent resolved for it as an in-flow box.
+    pub(crate) fn with_in_flow_box_insets(mut self, insets: abspos_engine::InFlowBoxInsets) -> Self {
+        if let Some(used_insets) = insets.used_insets {
+            self.facts_decided_by_parent.used_insets = used_insets;
+        }
+        if let Some(default_scroll_shift) = insets.default_scroll_shift {
+            self.facts_decided_by_parent.default_scroll_shift = Some(default_scroll_shift);
+        }
+        self
+    }
+
+    /// The child with what its parent decided its fragment shows of the parent's layout.
+    pub(crate) fn with_fragment_facts(mut self, fragment_facts: run_state::FragmentFactsDecidedByParent) -> Self {
+        self.facts_decided_by_parent.fragment_facts = fragment_facts;
+        self
+    }
+
+    /// The child, whose laid out contents its parent moves by `shift` in the frame of the run placing it.
+    pub(crate) fn with_contents_shift(mut self, shift: FfiCssPixelPoint) -> Self {
+        self.contents_shift = shift;
+        self
+    }
+
+    /// The child, a block-level box, with the offset the relative positioning of the inline boxes it interrupts gives
+    /// it.
+    pub(crate) fn with_offset_from_relatively_positioned_inline_ancestors(mut self, offset: FfiCssPixelPoint) -> Self {
+        self.offset_from_relatively_positioned_inline_ancestors = offset;
+        self
+    }
 }
 
+/// Places `node` at `offset` in its containing block, taking in what the layout of the box handed its placement. An
+/// absolutely positioned child is placed in the containing block its layout inputs name, and hands its link those
+/// inputs.
 pub(crate) fn place_child(
     run: &FormattingContextRun,
     node: Node,
+    placed_child: PlacedChild,
     offset: FfiCssPixelPoint,
     containing_line_box_fragment: Option<used_values::LineBoxFragmentCoordinate>,
+    fragment_arrival: Option<fragment_tree::RunRootFragment>,
 ) -> Option<fragment_tree::PlacedFragment> {
-    place_laid_out_child(run, node, offset, containing_line_box_fragment, None)
-}
-
-/// Places `node`, taking in what the layout of the box handed its placement.
-pub(crate) fn place_laid_out_child(
-    run: &FormattingContextRun,
-    node: Node,
-    offset: FfiCssPixelPoint,
-    containing_line_box_fragment: Option<used_values::LineBoxFragmentCoordinate>,
-    fragment_arrival: Option<fragment_tree::ChildFragmentArrival>,
-) -> Option<fragment_tree::PlacedFragment> {
-    let containing_block = run.callbacks.in_flow_containing_block(node);
-    place_child_in_containing_block(
-        run,
-        node,
-        containing_block,
-        offset,
-        containing_line_box_fragment,
-        None,
-        fragment_arrival,
-    )
-}
-
-/// Places `node` in `containing_block`. An absolutely positioned box hands its link the inputs it was laid out with.
-pub(crate) fn place_child_in_containing_block(
-    run: &FormattingContextRun,
-    node: Node,
-    containing_block: Node,
-    offset: FfiCssPixelPoint,
-    containing_line_box_fragment: Option<used_values::LineBoxFragmentCoordinate>,
-    abspos_layout_inputs: Option<abspos_inputs::AbsposLayoutInputs>,
-    fragment_arrival: Option<fragment_tree::ChildFragmentArrival>,
-) -> Option<fragment_tree::PlacedFragment> {
-    let records = run.records;
-    let callbacks = &run.callbacks;
-    let placement = run_records::BoxPlacement {
+    let abspos_layout_inputs = placed_child.abspos_layout_inputs;
+    let containing_block = abspos_layout_inputs.as_ref().map_or_else(
+        || run.pass.in_flow_containing_block(node),
+        |inputs| inputs.containing_block,
+    );
+    let pass = &run.pass;
+    let placement = run_state::BoxPlacement {
         content_offset_in_containing_block: offset,
         containing_block,
     };
-    records.place_box(node, placement);
-    let Some(fragments) = run.fragments.as_deref() else {
+    let Some(fragments) = run.fragments else {
         debug_assert!(
             fragment_arrival.is_none(),
             "a run that builds no fragments is handed none"
         );
         return None;
     };
-    let facts_decided_by_parent = records.facts_decided_by_parent_of(node);
+    fragments.note_placed_box(
+        &run.pass,
+        node,
+        placement,
+        cells_kept_for_contained_abspos(run, node, || placed_child.geometry.cells),
+    );
+    let PlacedChild {
+        mut geometry,
+        facts_decided_by_parent,
+        offset_from_relatively_positioned_inline_ancestors,
+        contents_shift,
+        ..
+    } = placed_child;
+    debug_assert!(
+        facts_decided_by_parent.placement.is_none(),
+        "a child is handed to placement before it is placed"
+    );
+    let facts_decided_by_parent = run_state::FactsDecidedByParent {
+        placement: Some(placement),
+        ..facts_decided_by_parent
+    };
     debug_assert!(
         fragment_arrival
             .as_ref()
-            .is_none_or(|arrival| arrival.node() == node && !fragments.left_child_unplaced(node)),
+            .is_none_or(|root| root.fragment.node == node && !fragments.left_child_unplaced(node)),
         "a box is placed with fragments handed to it for another box, or after it was left unplaced"
     );
-    let mut child_run_root = None;
-    let committed_fragment = match fragment_arrival {
-        Some(fragment_tree::ChildFragmentArrival::CommittedFragment {
-            fragment,
-            reuses_subtree,
-        }) => Some((
-            fragment_tree::committed_fragment_showing_box(
-                callbacks,
-                node,
-                || records.fragment_geometry_of(node, callbacks),
-                facts_decided_by_parent.fragment_facts,
-                fragment,
-            ),
-            reuses_subtree,
-        )),
-        Some(fragment_tree::ChildFragmentArrival::RunRoot {
-            root,
-            reuses_committed_subtree,
-        }) => {
-            child_run_root = Some((root, reuses_committed_subtree));
-            None
-        }
-        None => None,
+    let physical_contents_shift = pass.frame.offset_to_physical(contents_shift);
+    let fragment_arrival = if physical_contents_shift == FfiCssPixelPoint::default() {
+        fragment_arrival
+    } else {
+        // NB: The lines and what the run hands past the child are in the frame the child lays out its contents in.
+        let contents_shift_in_own_frame =
+            frame_established_by(pass, node).offset_from_physical(physical_contents_shift);
+        geometry.line_data = geometry
+            .line_data
+            .map(|lines| fragment_tree::lines_translated_by(pass, node, lines, contents_shift_in_own_frame));
+        fragment_arrival.map(|root| root.translated_by(contents_shift_in_own_frame))
     };
-    if let Some((fragment, reuses_subtree)) = committed_fragment {
-        fragments.attach_committed_fragment(
-            node,
-            fragment.clone(),
-            reuses_subtree,
-            (!containing_block.is_invalid()).then_some(containing_block),
-            facts_decided_by_parent,
-            abspos_layout_inputs,
-            containing_block_is_placed_or_outside_run(records, containing_block),
-            resolve_containing_line_box_index(records, callbacks, node, containing_block, containing_line_box_fragment),
-            point_add(
-                offset,
-                committed_offset_delta_at_placement(records, callbacks, node, containing_block),
-            ),
-            callbacks.frame,
-        );
-        return Some(fragment_tree::PlacedFragment {
-            fragment,
-            exports_payloads: false,
-        });
-    }
-    match child_run_root {
-        Some((root, reuses_committed_subtree)) => {
-            fragments.take_in_child_root_at_placement(node, root, reuses_committed_subtree, callbacks);
-        }
+    match fragment_arrival {
+        Some(root) => fragments.take_in_child_root_at_placement(node, root, pass),
         None => fragments.open_fragment_of_placed_box(node),
     }
+    let mut abspos_boxes_placed_with_it = Vec::new();
     loop {
-        let batch = fragments.take_drainable_abspos(node, records, callbacks);
+        let batch = fragments.take_drainable_abspos(node, pass);
         if batch.is_empty() {
             break;
         }
-        lay_out_pending_abspos_children(run, batch);
+        abspos_boxes_placed_with_it.extend(lay_out_pending_abspos_children(run, batch));
     }
-    let node_facts = NodeFacts::new(callbacks, node);
+    let node_facts = NodeFacts::new(pass, node);
     let own_anchor_candidate_border_box_rect = (node_facts.is_box() && node_facts.has_anchor_names()).then(|| {
-        let metrics = records.box_metrics_of(node);
+        let metrics = &geometry.cells;
         let collapsed = metrics.uses_collapsing_borders_model();
         CssPixelRect {
             x: offset.x - metrics.border_box_left(collapsed),
@@ -484,126 +562,85 @@ pub(crate) fn place_child_in_containing_block(
             height: metrics.border_box_block_size(collapsed),
         }
     });
-    Some(fragments.build_fragment_for_placed_box(
-        callbacks,
+    let placed = fragments.build_fragment_for_placed_box(
+        pass,
         node,
         (!containing_block.is_invalid()).then_some(containing_block),
-        records.fragment_geometry_of(node, callbacks),
-        records.facts_decided_by_parent_of(node),
+        geometry,
+        facts_decided_by_parent,
         abspos_layout_inputs,
-        containing_block_is_placed_or_outside_run(records, containing_block),
-        resolve_containing_line_box_index(records, callbacks, node, containing_block, containing_line_box_fragment),
+        resolve_containing_line_box_index(pass, node, containing_line_box_fragment),
         point_add(
             offset,
-            committed_offset_delta_at_placement(records, callbacks, node, containing_block),
+            committed_offset_delta_at_placement(
+                pass,
+                node,
+                facts_decided_by_parent.used_insets,
+                offset_from_relatively_positioned_inline_ancestors,
+            ),
         ),
         own_anchor_candidate_border_box_rect,
-    ))
+        physical_contents_shift,
+    );
+    Some(fragment_tree::PlacedFragment {
+        abspos_boxes_placed_with_it,
+        ..placed
+    })
 }
 
-/// Places an in-flow child whose committed subtree is reused as it is, with the committed fragment it was laid out
-/// to. The child's record must already hold what its layout left in it.
-pub(crate) fn place_reused_child(
+/// The sizes and box sides `cells_in_run_frame` of `node`, which `run` is placing, where the box may be the containing
+/// block of absolutely positioned boxes the run lays out at its placement or later.
+fn cells_kept_for_contained_abspos(
     run: &FormattingContextRun,
     node: Node,
-    offset: FfiCssPixelPoint,
-    fragment: std::sync::Arc<fragment_tree::Fragment>,
-) {
-    let records = run.records;
-    let callbacks = &run.callbacks;
-    let containing_block = callbacks.in_flow_containing_block(node);
-    let placement = run_records::BoxPlacement {
-        content_offset_in_containing_block: offset,
-        containing_block,
-    };
-    records.place_box(node, placement);
-    let fragments = run
-        .fragments
-        .as_deref()
-        .expect("a reused subtree is placed by a run that builds fragments");
-    fragments.attach_committed_fragment(
-        node,
-        fragment,
-        true,
-        (!containing_block.is_invalid()).then_some(containing_block),
-        records.facts_decided_by_parent_of(node),
-        None,
-        containing_block_is_placed_or_outside_run(records, containing_block),
-        None,
-        point_add(
-            offset,
-            committed_offset_delta_at_placement(records, callbacks, node, containing_block),
-        ),
-        callbacks.frame,
-    );
+    cells_in_run_frame: impl FnOnce() -> used_values::RootInputCells,
+) -> Option<fragment_tree::CellsInFrame> {
+    let data = run.pass.node_data(node);
+    let may_contain_abspos = node_facts::has_flag(data, NodeFlag::EstablishesAbsolutePositionContainingBlock)
+        || node_facts::has_flag(data, NodeFlag::EstablishesFixedPositionContainingBlock)
+        || data.parent.get().is_invalid();
+    may_contain_abspos.then(|| fragment_tree::CellsInFrame {
+        cells: cells_in_run_frame(),
+        frame: run.pass.frame,
+    })
 }
 
-fn containing_block_is_placed_or_outside_run(records: &RunRecords, containing_block: Node) -> bool {
-    !containing_block.is_invalid() && (!records.holds_box(containing_block) || records.is_placed(containing_block))
-}
-
-/// The line box index to record for atomic inlines whose containing line
-/// survived line post-processing.
+/// The index of the line box that `node` is placed on. Both callers that place a box on a line name one that exists:
+/// atomic inlines are placed while walking the laid-out lines, and an interrupting block gets its line before it is
+/// laid out.
 fn resolve_containing_line_box_index(
-    records: &RunRecords,
-    callbacks: &LayoutPass<'_>,
+    pass: &LayoutPass<'_>,
     node: Node,
-    containing_block: Node,
     coordinate: Option<used_values::LineBoxFragmentCoordinate>,
-) -> Option<usize> {
+) -> Option<u32> {
     let coordinate = coordinate?;
-    if !NodeFacts::new(callbacks, node).is_non_fragmented_box() {
-        return None;
-    }
-    assert!(!containing_block.is_invalid());
-    let containing_block_used = records.used_values(containing_block);
-    let data = containing_block_used.line_data_ref()?;
-    let line = data.building().line_boxes.get(coordinate.line_box_index)?;
-    // The placed offset is not the fragment's offset: atomic inlines are placed shifted by their inline ancestors'
-    // relative insets, which the line data only folds in after placement. An interrupting block is placed before
-    // its line gets its fragment.
-    debug_assert!(
-        line.fragments
-            .get(coordinate.fragment_index)
-            .is_none_or(|fragment| fragment.layout_node == node),
-        "a line box fragment coordinate must name the placed box's own fragment"
-    );
-    Some(coordinate.line_box_index)
+    NodeFacts::new(pass, node)
+        .is_non_fragmented_box()
+        .then(|| u32::try_from(coordinate.line_box_index).expect("a line box index fits in 32 bits"))
 }
 
 fn committed_offset_delta_at_placement(
-    records: &RunRecords,
-    callbacks: &LayoutPass<'_>,
+    pass: &LayoutPass<'_>,
     node: Node,
-    containing_block: Node,
+    used_insets: run_state::UsedInsets,
+    offset_from_relatively_positioned_inline_ancestors: FfiCssPixelPoint,
 ) -> FfiCssPixelPoint {
     let mut delta = FfiCssPixelPoint::default();
-    let facts = NodeFacts::new(callbacks, node);
+    let facts = NodeFacts::new(pass, node);
     if !facts.is_non_fragmented_box() {
         return delta;
     }
     if facts.is_relatively_positioned() {
-        let insets = records.used_insets_of(node);
-        delta.x += insets.left;
-        delta.y += insets.top;
+        delta.x += used_insets.left;
+        delta.y += used_insets.top;
     }
-    if facts.is_in_flow() && facts.display().is_block_outside() {
-        let chain = inline_formatting_context::accumulated_relative_insets_from_inline_ancestor_chain(
-            records,
-            callbacks,
-            callbacks.parent(node),
-            containing_block,
-        );
-        if chain.found_fragmented_inline_node {
-            delta.x += chain.offset_x;
-            delta.y += chain.offset_y;
-        }
-    }
+    delta.x += offset_from_relatively_positioned_inline_ancestors.x;
+    delta.y += offset_from_relatively_positioned_inline_ancestors.y;
     delta
 }
 
 pub(crate) fn register_contained_abspos_child(
-    callbacks: &LayoutPass<'_>,
+    pass: &LayoutPass<'_>,
     fragments: Option<&fragment_tree::RunFragmentBuilder>,
     coordinate_space_box: Node,
     child: Node,
@@ -620,53 +657,45 @@ pub(crate) fn register_contained_abspos_child(
         containing_block_info_override,
         containing_block_search: abspos_inputs::ContainingBlockSearch::starting_at(
             child,
-            NodeFacts::new(callbacks, child).is_fixed_position(),
+            NodeFacts::new(pass, child).is_fixed_position(),
         ),
     };
-    resolve_pending_abspos_containing_block(callbacks, &mut entry, fragments.root_node());
+    resolve_pending_abspos_containing_block(pass, &mut entry, fragments.root_node());
     fragments.register_pending_abspos(coordinate_space_box, entry);
 }
 
-pub(crate) fn placement_containing_block(records: &RunRecords, callbacks: &LayoutPass<'_>, node: Node) -> Node {
-    let placed_in = records
-        .placement_of(node)
-        .map_or(NodeSlotId::INVALID, |placement| placement.containing_block);
-    if !placed_in.is_invalid() {
-        return placed_in;
-    }
-    let facts = NodeFacts::new(callbacks, node);
+/// The containing block `node` is laid out in, within the run rooted at `run_root`.
+pub(crate) fn containing_block_laid_out_in(pass: &LayoutPass<'_>, node: Node, run_root: Node) -> Node {
+    let facts = NodeFacts::new(pass, node);
     if !facts.is_absolutely_positioned() {
-        return callbacks.in_flow_containing_block(node);
+        return pass.in_flow_containing_block(node);
     }
     let mut search = abspos_inputs::ContainingBlockSearch::starting_at(node, facts.is_fixed_position());
-    callbacks
-        .arena()
-        .continue_containing_block_search(&mut search, records.root());
+    pass.arena().continue_containing_block_search(&mut search, run_root);
     search.containing_block
 }
 
 pub(crate) fn resolve_pending_abspos_containing_block(
-    callbacks: &LayoutPass<'_>,
+    pass: &LayoutPass<'_>,
     entry: &mut abspos_inputs::PendingAbsposChild,
     limit: Node,
 ) {
     if !entry.containing_block().is_invalid() {
         return;
     }
-    callbacks
-        .arena()
+    pass.arena()
         .continue_containing_block_search(&mut entry.containing_block_search, limit);
 }
 
 pub(crate) fn box_baseline_with_content_baselines(
-    callbacks: &LayoutPass<'_>,
+    pass: &LayoutPass<'_>,
     box_: Node,
     metrics: &impl BoxMetricCells,
     baseline_set: BaselineSet,
     content_baselines: DerivedBaselines,
 ) -> CssPixels {
-    let facts = NodeFacts::new(callbacks, box_);
-    let style = StyleValues::for_node(callbacks, box_);
+    let facts = NodeFacts::new(pass, box_);
+    let style = StyleValues::for_node(pass, box_);
     let collapsed = metrics.uses_collapsing_borders_model();
 
     // https://drafts.csswg.org/css2/#propdef-vertical-align
@@ -678,9 +707,9 @@ pub(crate) fn box_baseline_with_content_baselines(
             }
             vertical_align::MIDDLE => {
                 // Middle: Align the vertical midpoint of the box with the baseline of the parent box plus half the x-height of the parent.
-                let containing_block = callbacks.in_flow_containing_block(box_);
+                let containing_block = pass.in_flow_containing_block(box_);
                 assert!(!containing_block.is_invalid());
-                let containing_style = StyleValues::for_node(callbacks, containing_block);
+                let containing_style = StyleValues::for_node(pass, containing_block);
                 return metrics.margin_box_block_size(collapsed) / 2
                     + CssPixels::nearest_value_for_f32(containing_style.font_x_height() / 2.0);
             }
@@ -698,9 +727,9 @@ pub(crate) fn box_baseline_with_content_baselines(
             }
             vertical_align::TEXT_BOTTOM => {
                 // TextBottom: Align the bottom of the box with the bottom of the parent's content area (see 10.6.1).
-                let containing_block = callbacks.in_flow_containing_block(box_);
+                let containing_block = pass.in_flow_containing_block(box_);
                 assert!(!containing_block.is_invalid());
-                let containing_style = StyleValues::for_node(callbacks, containing_block);
+                let containing_style = StyleValues::for_node(pass, containing_block);
                 return metrics.margin_box_block_size(collapsed)
                     - CssPixels::nearest_value_for_f32(containing_style.font_descent());
             }
@@ -727,8 +756,15 @@ pub(crate) fn box_baseline_with_content_baselines(
     // baseline sets always derive from content; so do flex and grid containers, which are not block containers.
     // FIXME: Per CSS Align, a scroll container's content-derived baseline position should be clamped to its border
     //        edge.
-    let derive_baseline_from_content =
-        baseline_set == BaselineSet::First || is_flex_or_grid_container || !facts.is_scroll_container();
+    // AD-HOC: A box with button layout derives its baselines from its content even when its overflow makes it a
+    //         scroll container, rather than taking its block-end margin edge, so that a button with overflow: hidden
+    //         sits on the line by the text it shows, as pages expect.
+    //         https://html.spec.whatwg.org/multipage/rendering.html#button-layout
+    let derive_baseline_from_content = baseline_set == BaselineSet::First
+        || style.baseline_source() != crate::css::css_enums::baseline_source::AUTO
+        || is_flex_or_grid_container
+        || facts.uses_button_layout()
+        || !facts.is_scroll_container();
 
     // AD-HOC: We also use the content-derived baseline for <input> elements with block children, even when their
     //         overflow makes them scroll containers. The internal shadow tree baseline should determine the control's
@@ -743,7 +779,17 @@ pub(crate) fn box_baseline_with_content_baselines(
     if let Some(content_baseline) = content_baseline
         && (derive_baseline_from_content || input_derives_from_children)
     {
-        return metrics.margin_box_top(collapsed) + content_baseline;
+        let baseline = metrics.margin_box_top(collapsed) + content_baseline;
+        // https://drafts.csswg.org/css-align-3/#baseline-export
+        // "if the position of a scroll container's first/last baseline is outside its border edge, that baseline's
+        // position is clamped to the border edge."
+        // NB: Only a button takes a scroll container's baseline from its content here.
+        if facts.uses_button_layout() && facts.is_scroll_container() {
+            let border_box_top = metrics.margin_top();
+            let border_box_bottom = border_box_top + metrics.border_box_block_size(collapsed);
+            return baseline.max(border_box_top).min(border_box_bottom);
+        }
+        return baseline;
     }
 
     // AD-HOC: Inline buttons without a content baseline synthesize one from their content-box bottom edge in
@@ -763,13 +809,13 @@ pub(crate) enum BaselinePurpose {
 }
 
 pub(crate) fn inline_box_baseline(
-    callbacks: &LayoutPass<'_>,
+    pass: &LayoutPass<'_>,
     box_: Node,
     metrics: &impl BoxMetricCells,
     content_baselines: DerivedBaselines,
 ) -> CssPixels {
     box_baseline_for_purpose(
-        callbacks,
+        pass,
         box_,
         metrics,
         BaselineSet::Last,
@@ -779,7 +825,7 @@ pub(crate) fn inline_box_baseline(
 }
 
 fn box_baseline_for_purpose(
-    callbacks: &LayoutPass<'_>,
+    pass: &LayoutPass<'_>,
     box_: Node,
     metrics: &impl BoxMetricCells,
     mut baseline_set: BaselineSet,
@@ -787,7 +833,7 @@ fn box_baseline_for_purpose(
     purpose: BaselinePurpose,
 ) -> CssPixels {
     if purpose == BaselinePurpose::InlineAlignment {
-        let facts = NodeFacts::new(callbacks, box_);
+        let facts = NodeFacts::new(pass, box_);
         let display = facts.display();
         // https://drafts.csswg.org/css-inline-3/#baseline-source
         // auto: Specifies last-baseline alignment for inline-block, first-baseline alignment for everything else.
@@ -798,20 +844,24 @@ fn box_baseline_for_purpose(
         // https://www.w3.org/TR/CSS22/tables.html#height-layout
         // The baseline of an 'inline-table' is the baseline of the first row of the table.
         let inline_table_baseline = display.is_inline_outside() && facts.is_table_wrapper();
-        if flex_or_grid_baseline || inline_table_baseline {
-            baseline_set = BaselineSet::First;
-        } else {
-            content_baselines.last = content_baselines.inline_alignment.or(content_baselines.last);
+        use crate::css::css_enums::baseline_source;
+        match StyleValues::for_node(pass, box_).baseline_source() {
+            // https://drafts.csswg.org/css-inline-3/#baseline-source
+            // Specifies first-baseline alignment.
+            baseline_source::FIRST => baseline_set = BaselineSet::First,
+            // Specifies last-baseline alignment.
+            baseline_source::LAST => baseline_set = BaselineSet::Last,
+            _ if flex_or_grid_baseline || inline_table_baseline => baseline_set = BaselineSet::First,
+            _ => content_baselines.last = content_baselines.inline_alignment.or(content_baselines.last),
         }
     }
-    box_baseline_with_content_baselines(callbacks, box_, metrics, baseline_set, content_baselines)
+    box_baseline_with_content_baselines(pass, box_, metrics, baseline_set, content_baselines)
 }
 
 /// First and last baseline sets derived for one box, relative to its content
 /// box. Laying out a box's contents returns them. A formatting context records
-/// its own root box's baselines on the instance, and the side that ran the
-/// context stores them into the root's used values; the layout of an interior
-/// box stores them into that box's used values.
+/// its own root box's baselines on the instance. The side that ran the context
+/// or laid the box out hands them back with the box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DerivedBaselines {
     pub(crate) first: Option<CssPixels>,
@@ -821,125 +871,102 @@ pub(crate) struct DerivedBaselines {
     pub(crate) inline_alignment: Option<CssPixels>,
 }
 
-// NOTE: A box can be baselined more than once (e.g. table cells are laid out
-//       twice), so both presence bits are re-assigned on every store. The
-//       payload cells are left untouched for an absent baseline so that
-//       resetting the presence bits does not perturb payloads observed by the
-//       existing derivation flow.
-pub(crate) fn store_derived_baselines(used: &UsedValues, baselines: DerivedBaselines) {
-    used.inline_alignment_baseline.set(baselines.inline_alignment);
-    used.has_first_baseline.set(baselines.first.is_some());
-    if let Some(value) = baselines.first {
-        used.first_baseline.set(value);
-    }
-    used.has_last_baseline.set(baselines.last.is_some());
-    if let Some(value) = baselines.last {
-        used.last_baseline.set(value);
+/// The first, last and inline-alignment baselines of a line, relative to the content box of its block container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LineBaselines {
+    pub(crate) first: CssPixels,
+    pub(crate) last: CssPixels,
+    pub(crate) inline_alignment: CssPixels,
+}
+
+/// The baselines a line gives its block container where it holds `box_`, a block-level box with `cells` and
+/// `content_baselines` whose content box sits `content_block_offset` into the container's content box.
+pub(crate) fn baselines_of_block_level_box_on_line(
+    pass: &LayoutPass<'_>,
+    box_: Node,
+    cells: &used_values::RootInputCells,
+    content_baselines: DerivedBaselines,
+    content_block_offset: CssPixels,
+) -> LineBaselines {
+    let offset_from_margin_edge = content_block_offset - cells.margin_box_top(cells.uses_collapsing_borders_model);
+    let baseline = |baseline_set, purpose| {
+        offset_from_margin_edge + box_baseline_for_purpose(pass, box_, cells, baseline_set, content_baselines, purpose)
+    };
+    LineBaselines {
+        first: baseline(BaselineSet::First, BaselinePurpose::Container),
+        last: baseline(BaselineSet::Last, BaselinePurpose::Container),
+        inline_alignment: baseline(BaselineSet::Last, BaselinePurpose::InlineAlignment),
     }
 }
 
-pub(crate) fn derive_baselines(records: &RunRecords, callbacks: &LayoutPass<'_>, box_: Node) -> DerivedBaselines {
-    let facts = NodeFacts::new(callbacks, box_);
-    let own_used = records.used_values(box_);
-    let own_line_data = own_used.line_data_ref();
-    let mut lines = own_line_data.iter().flat_map(|data| data.lines());
-    let first = lines
-        .find(|line| !line.is_empty)
-        .or_else(|| own_line_data.as_ref()?.lines().next());
+/// The baselines of `lines`, relative to the content box of the block container that holds them.
+pub(crate) fn derive_baselines_from_lines(lines: &[line_box::LineBoxData]) -> DerivedBaselines {
+    let mut remaining_lines = lines.iter();
+    let first = remaining_lines.find(|line| !line.is_empty()).or_else(|| lines.first());
     if let Some(first) = first {
-        let last = lines.rfind(|line| !line.is_empty).unwrap_or(first);
-        let baseline_for_line_box =
-            |line: inline_content::LineRecord, baseline_set: BaselineSet, purpose: BaselinePurpose| -> CssPixels {
-                if !line.has_block_level_box {
-                    return line.physical_vertical_end() - line.block_length + line.baseline;
-                }
-                assert_eq!(line.layout_fragment_count, 1);
-                let fragment_node = line
-                    .first_fragment_node
-                    .expect("block-level line must have one fragment");
-                let block_child = records.box_metrics_of(fragment_node);
-                let child_offset_from_margin_edge = records.content_offset_or_origin(fragment_node).y
-                    - block_child.margin_box_top(block_child.uses_collapsing_borders_model());
-                child_offset_from_margin_edge
-                    + box_baseline_for_purpose(
-                        callbacks,
-                        fragment_node,
-                        &block_child,
-                        baseline_set,
-                        block_child.content_baselines(),
-                        purpose,
-                    )
-            };
+        let last = remaining_lines.rfind(|line| !line.is_empty()).unwrap_or(first);
+        let baselines_of_line = |line: &line_box::LineBoxData| {
+            if !line.has_block_level_box {
+                let baseline = line.physical_vertical_end() - line.block_length + line.baseline;
+                return LineBaselines {
+                    first: baseline,
+                    last: baseline,
+                    inline_alignment: baseline,
+                };
+            }
+            assert_eq!(line.fragments.len(), 1);
+            line.block_level_box
+                .expect("a line interrupted for a block-level box keeps the box")
+                .baselines
+        };
         return DerivedBaselines {
-            first: Some(baseline_for_line_box(
-                first,
-                BaselineSet::First,
-                BaselinePurpose::Container,
-            )),
-            last: Some(baseline_for_line_box(
-                last,
-                BaselineSet::Last,
-                BaselinePurpose::Container,
-            )),
-            inline_alignment: Some(baseline_for_line_box(
-                last,
-                BaselineSet::Last,
-                BaselinePurpose::InlineAlignment,
-            )),
+            first: Some(baselines_of_line(first).first),
+            last: Some(baselines_of_line(last).last),
+            inline_alignment: Some(baselines_of_line(last).inline_alignment),
         };
     }
 
-    if callbacks.first_child(box_).is_invalid() || facts.children_are_inline() {
-        return DerivedBaselines::default();
-    }
+    DerivedBaselines::default()
+}
 
-    // Derive baselines from the first/last in-flow child that has a baseline set of its own.
+impl DerivedBaselines {
+    /// Folds in the baselines a child laid out after the children folded in so far gives its container. A block
+    /// container with block-level children takes its first baseline from the first in-flow child that has one, and its
+    /// last baselines from the last.
+    pub(crate) fn fold_in_later_child(&mut self, child: DerivedBaselines) {
+        self.first = self.first.or(child.first);
+        self.last = child.last.or(self.last);
+        self.inline_alignment = child.inline_alignment.or(self.inline_alignment);
+    }
+}
+
+/// Whether `container`, a block container with block-level children, derives its baselines from those of `child`.
+pub(crate) fn child_gives_container_baselines(pass: &LayoutPass<'_>, container: Node, child: Node) -> bool {
+    let facts = NodeFacts::new(pass, container);
+    let child_facts = NodeFacts::new(pass, child);
     // NB: Flex and grid containers derive their baselines from their items instead.
-    let container_display = facts.display();
-    let baseline_from_children = |baseline_set: BaselineSet, purpose: BaselinePurpose| -> Option<CssPixels> {
-        let mut next_child = match baseline_set {
-            BaselineSet::First => callbacks.first_child(box_),
-            BaselineSet::Last => callbacks.last_child(box_),
-        };
-        while !next_child.is_invalid() {
-            let child = next_child;
-            next_child = match baseline_set {
-                BaselineSet::First => callbacks.next_sibling(child),
-                BaselineSet::Last => callbacks.previous_sibling(child),
-            };
-            let child_facts = NodeFacts::new(callbacks, child);
-            if !child_facts.is_flow_layout_participant() || child_facts.is_floating() {
-                continue;
-            }
-            if facts.is_fieldset_box() && facts.rendered_legend() == child {
-                continue;
-            }
-            if !table_formatting_context::child_participates_in_table_run(container_display, &child_facts) {
-                continue;
-            }
-            // A table wrapper box has the baselines of its table box, not of a caption above it: "The baseline of an
-            // 'inline-table' is the baseline of the first row of the table."
-            // https://www.w3.org/TR/CSS22/tables.html#height-layout
-            if facts.is_table_wrapper() && !child_facts.display().is_table_inside() {
-                continue;
-            }
-            if let Some(baseline) = baseline_of_child_for_purpose(
-                records,
-                callbacks,
-                child,
-                baseline_set,
-                ChildBaselineSource::Own,
-                purpose,
-            ) {
-                return Some(baseline);
-            }
-        }
-        None
+    child_facts.is_flow_layout_participant()
+        && !child_facts.is_floating()
+        && !(facts.is_fieldset_box() && facts.rendered_legend() == child)
+        && table_formatting_context::child_participates_in_table_run(facts.display(), &child_facts)
+        // A table wrapper box has the baselines of its table box, not of a caption above it: "The baseline of an
+        // 'inline-table' is the baseline of the first row of the table."
+        // https://www.w3.org/TR/CSS22/tables.html#height-layout
+        && !(facts.is_table_wrapper() && !child_facts.display().is_table_inside())
+}
+
+/// The baselines `child` gives its container, relative to the container's content box.
+pub(crate) fn baselines_laid_out_child_gives_container(
+    pass: &LayoutPass<'_>,
+    child: LaidOutChild<'_, impl BoxMetricCells>,
+) -> DerivedBaselines {
+    let baseline = |baseline_set, purpose| {
+        baseline_of_laid_out_child_for_purpose(pass, child, baseline_set, ChildBaselineSource::Own, purpose)
     };
     DerivedBaselines {
-        first: baseline_from_children(BaselineSet::First, BaselinePurpose::Container),
-        last: baseline_from_children(BaselineSet::Last, BaselinePurpose::Container),
-        inline_alignment: baseline_from_children(BaselineSet::Last, BaselinePurpose::InlineAlignment),
+        first: baseline(BaselineSet::First, BaselinePurpose::Container),
+        last: baseline(BaselineSet::Last, BaselinePurpose::Container),
+        inline_alignment: baseline(BaselineSet::Last, BaselinePurpose::InlineAlignment),
     }
 }
 
@@ -950,35 +977,38 @@ pub(crate) enum ChildBaselineSource {
     Synthesized,
 }
 
-/// The baseline of a laid out child, relative to its container's margin edge. A synthesized baseline comes from the
-/// child's border box.
-pub(crate) fn baseline_of_child(
-    records: &RunRecords,
-    callbacks: &LayoutPass<'_>,
-    child: Node,
-    baseline_set: BaselineSet,
-    source: ChildBaselineSource,
-) -> Option<CssPixels> {
-    baseline_of_child_for_purpose(
-        records,
-        callbacks,
-        child,
-        baseline_set,
-        source,
-        BaselinePurpose::Container,
-    )
+/// A child its parent laid out: its sizes and box sides, the baselines of its contents, and the offset of its content
+/// box in its containing block, or the origin while it is not placed.
+pub(crate) struct LaidOutChild<'metrics, Metrics: BoxMetricCells> {
+    pub(crate) node: Node,
+    pub(crate) metrics: &'metrics Metrics,
+    pub(crate) content_baselines: DerivedBaselines,
+    pub(crate) content_offset: FfiCssPixelPoint,
 }
 
-pub(crate) fn baseline_of_child_for_purpose(
-    records: &RunRecords,
-    callbacks: &LayoutPass<'_>,
-    child: Node,
+impl<Metrics: BoxMetricCells> Clone for LaidOutChild<'_, Metrics> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Metrics: BoxMetricCells> Copy for LaidOutChild<'_, Metrics> {}
+
+/// The baseline of `child`, relative to its container's margin edge. A synthesized baseline comes from the child's
+/// border box.
+pub(crate) fn baseline_of_laid_out_child_for_purpose(
+    pass: &LayoutPass<'_>,
+    child: LaidOutChild<'_, impl BoxMetricCells>,
     baseline_set: BaselineSet,
     source: ChildBaselineSource,
     purpose: BaselinePurpose,
 ) -> Option<CssPixels> {
-    let child_metrics = records.box_metrics_of_if_owned(child)?;
-    let content_baselines = child_metrics.content_baselines();
+    let LaidOutChild {
+        node,
+        metrics: child_metrics,
+        content_baselines,
+        content_offset,
+    } = child;
     let has_baseline = match baseline_set {
         BaselineSet::First => content_baselines.first.is_some(),
         BaselineSet::Last => content_baselines.last.is_some(),
@@ -991,23 +1021,13 @@ pub(crate) fn baseline_of_child_for_purpose(
         // https://drafts.csswg.org/css-align-3/#synthesize-baseline
         // The alphabetic baseline is synthesized from the line-under edge of the border box.
         return Some(
-            records.content_offset_or_origin(child).y
-                + child_metrics.content_block_size()
-                + child_metrics.border_box_bottom(collapsed),
+            content_offset.y + child_metrics.content_block_size() + child_metrics.border_box_bottom(collapsed),
         );
     }
-    let child_offset_from_margin_edge =
-        records.content_offset_or_origin(child).y - child_metrics.margin_box_top(collapsed);
+    let child_offset_from_margin_edge = content_offset.y - child_metrics.margin_box_top(collapsed);
     Some(
         child_offset_from_margin_edge
-            + box_baseline_for_purpose(
-                callbacks,
-                child,
-                &child_metrics,
-                baseline_set,
-                content_baselines,
-                purpose,
-            ),
+            + box_baseline_for_purpose(pass, node, child_metrics, baseline_set, content_baselines, purpose),
     )
 }
 
@@ -1021,15 +1041,16 @@ pub enum FormattingContextType {
     Math,
     ReplacedWithChildren,
     InternalReplaced,
+    FrameSet,
 }
 
 impl FormattingContextType {
-    fn registers_abspos_children_against_its_final_block_size(self) -> bool {
+    pub(crate) fn registers_abspos_children_against_its_final_block_size(self) -> bool {
         matches!(self, Self::Flex | Self::Grid)
     }
 
     fn lays_out_inside_its_root_as_definite_in_both_axes(self) -> bool {
-        matches!(self, Self::Svg | Self::ReplacedWithChildren)
+        matches!(self, Self::Svg | Self::ReplacedWithChildren | Self::FrameSet)
     }
 }
 
@@ -1043,16 +1064,19 @@ pub struct BorderData {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChildLayoutResult {
     pub automatic_content_block_size: CssPixels,
-    pub automatic_line_clamp_max_lines: Option<usize>,
+    pub automatic_line_clamp_max_lines: Option<u32>,
     pub baselines: DerivedBaselines,
     /// For a table wrapper, the inline size its table box gives it.
     pub table_wrapper_content_inline_size: Option<CssPixels>,
     pub table_box_in_wrapper_border_box_block_size: Option<CssPixels>,
     /// For a box with a preferred aspect ratio, the block size of its laid out content.
     pub content_block_size_for_aspect_ratio_minimum: Option<CssPixels>,
+    /// For a flex or grid container with a preferred aspect ratio, the block size of the margin boxes of its in-flow
+    /// children once they are placed, unless one of them is not an item.
+    pub in_flow_children_margin_box_block_extent: Option<CssPixels>,
     pub depends_on_percentage_block_size: bool,
     /// For an absolutely positioned box, the used insets its run gave it.
-    pub out_of_flow_root_used_insets: Option<run_records::UsedInsets>,
+    pub out_of_flow_root_used_insets: Option<run_state::UsedInsets>,
     /// For a box that establishes an orthogonal flow, its baselines along the horizontal axis of its parent's frame,
     /// from the left edge of its content box.
     pub orthogonal_flow_baselines: Option<DerivedBaselines>,
@@ -1063,77 +1087,78 @@ pub(crate) enum OwnBlockSizeObservation {
     #[default]
     Observed,
     Unobserved,
+    /// The contents never observed the root's own block size, but the absolutely positioned boxes the root contains
+    /// were laid out against the content block size the run left the root with.
+    ObservedOnlyByAbsposContainedByRoot,
 }
 
-#[derive(Clone)]
-pub(crate) struct RunRootOutcome {
-    /// The input cells the run left its root, unless its parent owns them.
-    pub(super) input_cells_left_by_run: Option<used_values::RootInputCells>,
-    pub(super) line_data: Option<std::sync::Arc<inline_content::InlineContent>>,
-}
-
-impl RunRootOutcome {
-    pub(super) fn parent_owns_root_input_cells(&self) -> bool {
-        self.input_cells_left_by_run.is_none()
-    }
-
-    /// What the parent keeps of the root once its run returned `result`, given the input cells it handed the run.
-    fn laid_out_child_box(
-        &self,
-        root_cells: used_values::RootInputCells,
-        result: &ChildLayoutResult,
-        content_block_size_adopted_after_run: Option<CssPixels>,
-    ) -> run_records::LaidOutChildBox {
-        let mut cells = self.input_cells_left_by_run.unwrap_or(root_cells);
-        if let Some(block_size) = content_block_size_adopted_after_run {
-            cells.content_block_size = clamp_to_max_dimension_value(block_size.max(CssPixels::default()));
-        }
-        run_records::LaidOutChildBox {
-            cells,
-            baselines: result.baselines,
-            orthogonal_flow_baselines: result.orthogonal_flow_baselines,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct RunOutputs {
-    pub(crate) result: ChildLayoutResult,
-    pub(crate) root: Option<fragment_tree::UnplacedRootFragment>,
-    pub(crate) root_outcome: RunRootOutcome,
-    pub(crate) inputs_never_observed: fc_run_cache::RunInputsTheStoredRunNeverObserved,
+/// What a layout run hands back: what the root's parent takes in of the root, and which inputs the run observed.
+pub(crate) struct LayoutResult {
+    /// The root's cells as its parent keeps them once the run is done, in the parent's frame: where the parent owns
+    /// them, those it handed the run with the content block size the root adopted, and else those the run left.
+    pub(crate) cells: used_values::RootInputCells,
+    pub(crate) outcome: ChildLayoutResult,
+    /// The fragment of the root, which holds the lines the run laid out in it, where the run builds fragments and is
+    /// not a fragmentainer's.
+    pub(crate) fragment: Option<fragment_tree::RunRootFragment>,
     /// Boxed, as most runs find out nothing for the host.
-    pub(crate) host_findings: Option<Box<super::run_records::HostFindings>>,
+    pub(crate) residue: Option<Box<run_state::RunResidue>>,
+    /// Which of its inputs the run observed, which the run cache reuses its result by.
+    pub(crate) observed: fc_run_cache::RunObservations,
 }
 
-pub(crate) enum ChildLayoutOutcome {
-    Skipped { depends_on_percentage_block_size: bool },
-    Created(ChildLayoutResult),
-    ReenterCurrent,
+const _: () = {
+    const fn assert_send_and_sync<T: Send + Sync>() {}
+    assert_send_and_sync::<LayoutResult>();
+};
+
+impl LayoutResult {
+    /// The lines the run laid out in its root, which its fragment holds.
+    pub(crate) fn line_data(&self) -> Option<&std::sync::Arc<inline_content::InlineContent>> {
+        self.fragment.as_ref()?.fragment.line_data.as_ref()
+    }
 }
 
-impl ChildLayoutOutcome {
-    /// Whether the laid out child depends on the block size its percentages resolve against, which the box containing
-    /// it hears of.
-    pub(crate) fn child_depends_on_percentage_block_size(&self) -> bool {
+/// The result of a run its parent takes in: the run's own, which the run cache stored or not, or that of a stored run
+/// the probe took in place of running.
+pub(crate) enum LayoutResultHandle {
+    Owned(LayoutResult),
+    /// The run's own result, which the run cache stored.
+    Stored(std::sync::Arc<fc_run_cache::FcRunCacheEntry>),
+    /// The result of a stored run that the probe took in place of running, with the root's cells at the probe.
+    Reused {
+        entry: std::sync::Arc<fc_run_cache::FcRunCacheEntry>,
+        cells: used_values::RootInputCells,
+    },
+}
+
+impl LayoutResultHandle {
+    /// The root's cells as its parent keeps them.
+    pub(super) fn cells(&self) -> used_values::RootInputCells {
         match self {
-            Self::Skipped {
-                depends_on_percentage_block_size,
-            } => *depends_on_percentage_block_size,
-            Self::Created(result) => result.depends_on_percentage_block_size,
-            Self::ReenterCurrent => false,
+            Self::Owned(result) => result.cells,
+            Self::Stored(entry) => entry.result.cells,
+            Self::Reused { cells, .. } => *cells,
         }
     }
 
-    /// Notes for the box containing `child` whether `child`, laid out with this outcome, depends on the block size its
-    /// percentages resolve against.
-    pub(crate) fn report_percentage_block_size_dependency_of(&self, run: &FormattingContextRun, child: Node) {
-        propagate_percentage_block_size_dependency_to_containing_block(
-            run.records,
-            &run.callbacks,
-            child,
-            self.child_depends_on_percentage_block_size(),
-        );
+    /// What the run found out besides its result, which the run that takes in its result receives.
+    fn take_residue(&mut self) -> Option<Box<run_state::RunResidue>> {
+        match self {
+            Self::Owned(result) => result.residue.take(),
+            Self::Stored(entry) | Self::Reused { entry, .. } => entry.result.residue.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for LayoutResultHandle {
+    type Target = LayoutResult;
+
+    fn deref(&self) -> &LayoutResult {
+        match self {
+            Self::Owned(result) => result,
+            Self::Stored(entry) | Self::Reused { entry, .. } => &entry.result,
+        }
     }
 }
 
@@ -1141,6 +1166,15 @@ impl ChildLayoutOutcome {
 pub(crate) enum SizingAxis {
     Inline,
     Block,
+}
+
+impl SizingAxis {
+    pub(crate) fn select<T>(self, inline_value: T, block_value: T) -> T {
+        match self {
+            Self::Inline => inline_value,
+            Self::Block => block_value,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1151,7 +1185,6 @@ pub(crate) enum SizingProperty {
     MinHeight,
     MaxWidth,
     MaxHeight,
-    FlexBasis,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1207,7 +1240,7 @@ pub(crate) struct FlexLayoutData {
     pub(crate) lines: Vec<FlexLayoutLine>,
 }
 
-/// The document-side answers every layout pass needs, registered once per arena. Each callback
+/// The calls the layout stage makes into the document, registered once per arena. Each callback
 /// receives the registered `context`, the owning document, as its first argument. The fields are
 /// private: the callbacks are reached only through the methods below, which take the main thread
 /// token.
@@ -1222,8 +1255,6 @@ pub struct FfiLayoutHostCallbacks {
     /// them.
     deliver_commit_messages:
         extern "C" fn(*mut c_void, &crate::render_state::BegunRead, *const commit::FfiCommitMessage, usize),
-    /// What a container-relative length on the element with the given identity resolves against.
-    container_length_bases: extern "C" fn(*mut c_void, u32) -> svg_formatting_context::FfiContainerLengthBases,
     /// The scroll containers a finished layout tree build gave a style, each with whether it is a
     /// scroll snap container.
     take_built_scroll_containers:
@@ -1275,14 +1306,6 @@ impl FfiLayoutHostCallbacks {
         // The document registered the host with the arena and outlives this call.
         (self.take_built_scroll_containers)(self.context, read, built.as_ptr(), built.len());
     }
-
-    /// The one question a layout pass may ask the document while it runs.
-    pub(crate) fn container_length_bases_query(
-        &self,
-        _: &crate::stage::MainThread,
-    ) -> layout_pass::ContainerLengthBasesQuery {
-        layout_pass::ContainerLengthBasesQuery::new(self.context, self.container_length_bases)
-    }
 }
 
 /// # Safety
@@ -1299,79 +1322,95 @@ pub unsafe extern "C" fn document_host_set_layout_host_callbacks(
 
 #[derive(Clone)]
 pub(crate) struct FormattingContextRun<'pass> {
-    pub(crate) records: &'pass RunRecords<'pass>,
+    pub(crate) state: &'pass RunState,
     pub(crate) box_: Node,
-    pub(crate) callbacks: LayoutPass<'pass>,
-    pub(crate) should_collect_devtools_layout_data: bool,
+    pub(crate) pass: LayoutPass<'pass>,
+    pub(crate) mode: RunMode,
     pub(crate) treat_block_axis_percentage_insets_as_auto_beyond_root: bool,
-    pub(crate) fragments: Option<std::rc::Rc<fragment_tree::RunFragmentBuilder>>,
-    pub(crate) fragmentainer: Option<std::rc::Rc<fragmentation::FragmentainerContext>>,
+    /// The builder of the run's fragments, which `state` keeps exactly where `mode` builds them.
+    pub(crate) fragments: Option<&'pass fragment_tree::RunFragmentBuilder>,
+    pub(crate) fragmentainer: Option<fragmentation::Fragmentainer<'pass>>,
 }
 
 impl<'pass> FormattingContextRun<'pass> {
+    /// The run rooted at `box_` that `state` keeps, which lays out for `mode` with the pass view `pass`.
+    pub(crate) fn new(
+        state: &'pass RunState,
+        box_: Node,
+        pass: LayoutPass<'pass>,
+        mode: RunMode,
+        treat_block_axis_percentage_insets_as_auto_beyond_root: bool,
+        fragmentainer: Option<&'pass fragmentation::FragmentainerSpace>,
+    ) -> Self {
+        debug_assert_eq!(
+            mode.builds_fragments(),
+            state.fragments().is_some(),
+            "the run of {box_:?} builds fragments where its mode does not, or the other way around"
+        );
+        Self {
+            state,
+            box_,
+            pass,
+            mode,
+            treat_block_axis_percentage_insets_as_auto_beyond_root,
+            fragments: state.fragments(),
+            fragmentainer: fragmentainer
+                .map(|space| fragmentation::Fragmentainer::new(space, state.fragmentainer_outcome())),
+        }
+    }
+
+    pub(crate) fn collects_devtools_layout_data(&self) -> bool {
+        self.mode.collects_devtools_layout_data()
+    }
+
     /// This run, laying out in `frame`.
     pub(crate) fn in_frame_of(&self, frame: geometry::Frame) -> Self {
-        Self {
-            records: self.records,
+        self.with_pass(self.pass.in_frame_of(frame.writing_mode()))
+    }
+
+    /// This run, laying out with the pass view `pass`.
+    pub(crate) fn with_pass<'view>(&self, pass: LayoutPass<'view>) -> FormattingContextRun<'view>
+    where
+        'pass: 'view,
+    {
+        FormattingContextRun {
+            state: self.state,
             box_: self.box_,
-            callbacks: self.callbacks.in_frame_of(frame.writing_mode()),
-            should_collect_devtools_layout_data: self.should_collect_devtools_layout_data,
+            pass,
+            mode: self.mode,
             treat_block_axis_percentage_insets_as_auto_beyond_root: self
                 .treat_block_axis_percentage_insets_as_auto_beyond_root,
-            fragments: self.fragments.clone(),
-            fragmentainer: self.fragmentainer.clone(),
+            fragments: self.fragments,
+            fragmentainer: self.fragmentainer,
         }
     }
 
     #[inline]
     pub(crate) fn sizing(&self) -> sizing_context::SizingContext<'pass, 'static> {
-        sizing_context::SizingContext::new(self.records, self.callbacks)
+        sizing_context::SizingContext::new(self.state, self.pass)
     }
 
-    /// Hands what the layout of `node` produced besides its geometry to the box's fragment, where this run builds
-    /// fragments.
-    pub(crate) fn update_fragment_payloads_of(
+    /// Whether the block-axis percentage insets of the boxes whose containing block is the run's root, laid out in
+    /// `root`, resolve against a definite block size.
+    pub(crate) fn percentage_block_insets_of_root_children_have_definite_basis(
         &self,
-        node: Node,
-        update: impl FnOnce(&mut fragment_tree::FragmentPayloads),
-    ) {
-        if let Some(fragments) = self.fragments.as_deref() {
-            fragments.update_fragment_payloads_of(node, update);
+        root: &impl BoxMetricCells,
+    ) -> bool {
+        percentage_block_insets_have_definite_basis_in(
+            &self.pass,
+            self.box_,
+            || root.has_definite_block_size(),
+            !self.treat_block_axis_percentage_insets_as_auto_beyond_root,
+        )
+    }
+
+    /// Hands what the layout of `node`, a box inside the run's root, produced besides its geometry to the box's
+    /// fragment, where this run builds fragments.
+    pub(crate) fn update_svg_payload_of(&self, node: Node, update: impl FnOnce(&mut fragment_tree::SvgPayload)) {
+        if let Some(fragments) = self.fragments {
+            fragments.update_fragment_payload_of(node, |pending| update(pending.svg_mut()));
         }
     }
-
-    pub(crate) fn outputs(
-        &self,
-        result: ChildLayoutResult,
-        root: Option<fragment_tree::UnplacedRootFragment>,
-        inputs_never_observed: fc_run_cache::RunInputsTheStoredRunNeverObserved,
-        parent_owns_root_input_cells: bool,
-    ) -> RunOutputs {
-        let record = self.records.used_values(self.box_);
-        let root_outcome = RunRootOutcome {
-            input_cells_left_by_run: (!parent_owns_root_input_cells)
-                .then(|| used_values::RootInputCells::capture(record)),
-            line_data: record.finish_line_data(&self.callbacks),
-        };
-        RunOutputs {
-            result,
-            root,
-            root_outcome,
-            inputs_never_observed,
-            host_findings: self.records.take_host_findings(),
-        }
-    }
-}
-
-enum FormattingContextImplementation<'pass> {
-    Block(Box<block_formatting_context::BlockFormattingContext<'pass>>),
-    Flex(Box<flex_formatting_context::FlexFormattingContext<'pass>>),
-    Grid(Box<grid_formatting_context::GridFormattingContext<'pass>>),
-    Table(Box<table_formatting_context::TableFormattingContext<'pass>>),
-    Svg(Box<svg_formatting_context::SvgFormattingContext<'pass>>),
-    Math(Box<math_formatting_context::MathFormattingContext<'pass>>),
-    ReplacedWithChildren,
-    InternalReplaced,
 }
 
 pub(crate) fn formatting_context_type_created_by_node_data(
@@ -1382,6 +1421,9 @@ pub(crate) fn formatting_context_type_created_by_node_data(
 ) -> Option<FormattingContextType> {
     if data.kind.get() == crate::layout::node_data::NodeKind::SVGSVGBox {
         return Some(FormattingContextType::Svg);
+    }
+    if data.kind.get() == crate::layout::node_data::NodeKind::FrameSetBox {
+        return Some(FormattingContextType::FrameSet);
     }
     let is_replaced_box = node_facts::kind_is_replaced_box(data.kind.get());
     let can_have_children = node_facts::node_can_have_children(data);
@@ -1456,55 +1498,163 @@ pub(crate) fn formatting_context_type_created_by_box(facts: NodeFacts<'_>) -> Op
     fc_type
 }
 
-fn create_formatting_context_implementation<'pass>(
-    run: &FormattingContextRun<'pass>,
-    parent_grid: Option<&grid_formatting_context::GridFormattingContext<'pass>>,
-    fc_type: FormattingContextType,
-    previous_line_data: Option<std::sync::Arc<inline_content::InlineContent>>,
-) -> FormattingContextImplementation<'pass> {
-    match fc_type {
-        FormattingContextType::Block => FormattingContextImplementation::Block(Box::new(
-            block_formatting_context::BlockFormattingContext::new(run, previous_line_data),
-        )),
-        FormattingContextType::Flex => {
-            FormattingContextImplementation::Flex(Box::new(flex_formatting_context::FlexFormattingContext::new(run)))
+/// What a formatting context algorithm lays out the contents of its root from.
+pub(crate) struct AlgorithmInput<'input> {
+    /// The input of the root's contents, in the frame the root establishes.
+    pub(crate) body_input: LayoutInput,
+    /// The input of the run, in the frame of the root's parent.
+    pub(crate) root_input: &'input LayoutInput,
+    /// The root's cells as the run sized them before its contents, in the frame the root establishes.
+    pub(crate) root_cells: used_values::RootInputCells,
+    /// For a flex root that resolves its own automatic block size, the space it resolves it in.
+    pub(crate) flex_self_block_size_resolution_space: Option<AvailableSpace>,
+    /// For a table box, the inline layout the run of its wrapper found for it.
+    pub(crate) table_inline_layout: Option<table_formatting_context::TableInlineLayout>,
+}
+
+/// What a formatting context algorithm hands the run of its root once it laid out the root's contents.
+pub(crate) struct AlgorithmOutput {
+    pub(crate) result: ChildLayoutResult,
+    /// The root's cells as the algorithm left them, in the frame the root establishes.
+    pub(crate) root_cells: used_values::RootInputCells,
+    pub(crate) root_lines: used_values::LineDataState,
+    /// For a block container, the block size of the contents it laid out, which it aligns in its content box.
+    pub(crate) laid_out_content_block_size: Option<CssPixels>,
+    /// What the layout of the root hands the root's fragment besides its geometry, where the run builds fragments.
+    pub(crate) root_payload: fragment_tree::PendingPayload,
+}
+
+impl AlgorithmOutput {
+    /// What an algorithm that laid out no lines hands back of a root it left in `root_cells` with `result`.
+    pub(crate) fn of_root(result: ChildLayoutResult, root_cells: used_values::RootInputCells) -> Self {
+        Self {
+            result,
+            root_cells,
+            root_lines: used_values::LineDataState::Empty,
+            laid_out_content_block_size: None,
+            root_payload: fragment_tree::PendingPayload::default(),
         }
-        FormattingContextType::Grid => FormattingContextImplementation::Grid(Box::new(
-            grid_formatting_context::GridFormattingContext::new(run, parent_grid),
-        )),
-        FormattingContextType::Table => {
-            FormattingContextImplementation::Table(Box::new(table_formatting_context::TableFormattingContext::new(
-                run,
-                table_formatting_context::AutoTableInlineSize::FillsAvailableInlineSize,
-            )))
-        }
-        FormattingContextType::Svg => {
-            FormattingContextImplementation::Svg(Box::new(svg_formatting_context::SvgFormattingContext::new(run)))
-        }
-        FormattingContextType::Math => {
-            FormattingContextImplementation::Math(Box::new(math_formatting_context::MathFormattingContext::new(run)))
-        }
-        FormattingContextType::ReplacedWithChildren => FormattingContextImplementation::ReplacedWithChildren,
-        FormattingContextType::InternalReplaced => FormattingContextImplementation::InternalReplaced,
+    }
+
+    /// The output with `root_payload` handed to the root's fragment.
+    pub(crate) fn with_root_payload(self, root_payload: fragment_tree::PendingPayload) -> Self {
+        Self { root_payload, ..self }
     }
 }
 
-fn register_table_abspos_descendants(run: &FormattingContextRun, parent: Node) {
-    for child in run.callbacks.children(parent) {
-        let facts = NodeFacts::new(&run.callbacks, child);
+/// Whether the run of a root goes on to lay out the absolutely positioned boxes the root contains once the root is
+/// dimensioned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterDimensioning {
+    LaysOutAbsposContainedByRoot,
+    LaysOutNothingMore,
+}
+
+/// The layout a formatting context gives the contents of the root of its run.
+pub(crate) trait FormattingContextAlgorithm<'pass> {
+    /// Lays out the contents of the root of `run`, which lays them out in the frame the root establishes.
+    fn lay_out(&mut self, run: &FormattingContextRun<'pass>, input: AlgorithmInput<'_>) -> AlgorithmOutput;
+
+    /// Takes in the root's final cells `root_cells_in_own_frame`, once the run dimensioned the root.
+    fn after_root_is_dimensioned(
+        &self,
+        _run: &FormattingContextRun<'pass>,
+        _root_cells_in_own_frame: used_values::RootInputCells,
+    ) -> AfterDimensioning {
+        AfterDimensioning::LaysOutAbsposContainedByRoot
+    }
+}
+
+/// A replaced box's internal formatting context, which lays out nothing inside its root.
+#[derive(Default)]
+pub(crate) struct InternalReplacedFormattingContext;
+
+impl<'pass> FormattingContextAlgorithm<'pass> for InternalReplacedFormattingContext {
+    fn lay_out(&mut self, _run: &FormattingContextRun<'pass>, input: AlgorithmInput<'_>) -> AlgorithmOutput {
+        AlgorithmOutput::of_root(ChildLayoutResult::default(), input.root_cells)
+    }
+
+    fn after_root_is_dimensioned(
+        &self,
+        _run: &FormattingContextRun<'pass>,
+        _root_cells_in_own_frame: used_values::RootInputCells,
+    ) -> AfterDimensioning {
+        AfterDimensioning::LaysOutNothingMore
+    }
+}
+
+/// Where the run of a root keeps the formatting context it creates for the root, one of these.
+#[derive(Default)]
+struct FormattingContextAlgorithms<'pass> {
+    block: Option<block_formatting_context::BlockFormattingContext<'pass>>,
+    flex: Option<flex_formatting_context::FlexFormattingContext<'pass>>,
+    grid: Option<grid_formatting_context::GridFormattingContext<'pass>>,
+    table: Option<table_formatting_context::TableFormattingContext<'pass>>,
+    svg: Option<svg_formatting_context::SvgFormattingContext<'pass>>,
+    math: Option<math_formatting_context::MathFormattingContext<'pass>>,
+    replaced_with_children: replaced_with_children_formatting_context::ReplacedWithChildrenFormattingContext,
+    internal_replaced: InternalReplacedFormattingContext,
+    frameset: frameset_formatting_context::FrameSetFormattingContext,
+}
+
+impl<'pass> FormattingContextAlgorithms<'pass> {
+    fn create(
+        &mut self,
+        run: &FormattingContextRun<'pass>,
+        root_cells_in_own_frame: used_values::RootInputCells,
+        subgrid_parent: Option<&grid_formatting_context::SubgridParent<'pass>>,
+        fc_type: FormattingContextType,
+        previous_line_data: Option<std::sync::Arc<inline_content::InlineContent>>,
+        inline_layout_of_child_table_box: Option<std::sync::Arc<table_formatting_context::TableInlineLayout>>,
+    ) -> &mut dyn FormattingContextAlgorithm<'pass> {
+        match fc_type {
+            FormattingContextType::Block => self.block.insert(block_formatting_context::BlockFormattingContext::new(
+                run,
+                root_cells_in_own_frame,
+                previous_line_data,
+                inline_layout_of_child_table_box,
+            )),
+            FormattingContextType::Flex => self.flex.insert(flex_formatting_context::FlexFormattingContext::new(
+                run,
+                root_cells_in_own_frame,
+            )),
+            FormattingContextType::Grid => self.grid.insert(grid_formatting_context::GridFormattingContext::new(
+                run,
+                root_cells_in_own_frame,
+                subgrid_parent,
+            )),
+            FormattingContextType::Table => self.table.insert(table_formatting_context::TableFormattingContext::new(
+                run,
+                root_cells_in_own_frame,
+                table_formatting_context::AutoTableInlineSize::FillsAvailableInlineSize,
+            )),
+            FormattingContextType::Svg => self.svg.insert(svg_formatting_context::SvgFormattingContext::new(run)),
+            FormattingContextType::Math => self.math.insert(math_formatting_context::MathFormattingContext::new(
+                run,
+                root_cells_in_own_frame,
+            )),
+            FormattingContextType::ReplacedWithChildren => &mut self.replaced_with_children,
+            FormattingContextType::InternalReplaced => &mut self.internal_replaced,
+            FormattingContextType::FrameSet => &mut self.frameset,
+        }
+    }
+}
+
+pub(crate) fn register_table_abspos_descendants(run: &FormattingContextRun, parent: Node) {
+    for child in run.pass.children(parent) {
+        let facts = NodeFacts::new(&run.pass, child);
         if facts.is_box() {
             if facts.is_absolutely_positioned() {
                 register_contained_abspos_child(
-                    &run.callbacks,
-                    run.fragments.as_deref(),
+                    &run.pass,
+                    run.fragments,
                     run.box_,
                     child,
                     abspos_inputs::StaticPositionRect {
                         rect: Default::default(),
-                        inline_alignment: StaticPositionAlignment::Start,
-                        block_alignment: StaticPositionAlignment::Start,
+                        inline_alignment: AxisEdge::Start,
+                        block_alignment: AxisEdge::Start,
                         alignment_derives_from_own_computed_values: false,
-                        is_known: true,
                     },
                     None,
                 );
@@ -1520,20 +1670,21 @@ fn register_table_abspos_descendants(run: &FormattingContextRun, parent: Node) {
 
 pub(crate) fn independent_root_automatic_block_size(
     sizing: &sizing_context::SizingContext<'_, '_>,
-    node: Node,
+    sized: sizing_context::SizedBox<'_>,
     available_inner_space: AvailableSpace,
     constraints: ContainingBlockConstraints,
     automatic_content_block_size_of_completed_run: Option<CssPixels>,
 ) -> CssPixels {
+    let node = sized.node;
     if let Some(automatic_content_block_size_reported_by_completed_run) = automatic_content_block_size_of_completed_run
     {
         return automatic_content_block_size_reported_by_completed_run;
     }
-    let callbacks = sizing.callbacks();
-    if NodeFacts::new(callbacks, node).creates_block_formatting_context() {
+    let pass = sizing.pass();
+    if NodeFacts::new(pass, node).creates_block_formatting_context() {
         return CssPixels::default();
     }
-    let style = StyleValues::for_node(callbacks, node);
+    let style = StyleValues::for_node(pass, node);
     // https://w3c.github.io/mathml-core/#layout-algorithms
     // After calculating the line-ascent and line-descent of a math content box, its block size is set to their sum.
     if style.display().is_math_inside() {
@@ -1545,7 +1696,7 @@ pub(crate) fn independent_root_automatic_block_size(
         // https://drafts.csswg.org/css-flexbox-1/#algo-main-container
         // https://www.w3.org/TR/css-grid-2/#intrinsic-sizes
         return sizing.calculate_max_content_block_size(
-            node,
+            sized,
             available_inner_space.inline_size.to_px_or_zero(),
             constraints,
         );
@@ -1556,10 +1707,11 @@ pub(crate) fn independent_root_automatic_block_size(
 
 pub(crate) fn flex_self_block_size_resolution_space(
     sizing: &sizing_context::SizingContext,
-    node: Node,
+    sized: sizing_context::SizedBox<'_>,
     resolution_space: AvailableSpace,
     constraints: ContainingBlockConstraints,
 ) -> Option<AvailableSpace> {
+    let node = sized.node;
     let style = sizing.style(node);
     if !style.display().is_flex_inside() || !crate::layout::sizing_context::is_plain_auto(style.min_height()) {
         return None;
@@ -1567,8 +1719,8 @@ pub(crate) fn flex_self_block_size_resolution_space(
     if sizing.facts(node).document_in_quirks_mode() {
         return None;
     }
-    if !sizing.should_treat_block_size_as_auto(node, resolution_space, constraints)
-        || sizing.box_is_sized_as_replaced_element(node, resolution_space, constraints)
+    if !sizing.should_treat_block_size_as_auto(sized, resolution_space, constraints)
+        || sizing.box_is_sized_as_replaced_element(sized, resolution_space, constraints)
     {
         return None;
     }
@@ -1578,27 +1730,32 @@ pub(crate) fn flex_self_block_size_resolution_space(
 // Flex containers with an automatic block size are treated as max-content, so resolve it early.
 fn eagerly_resolve_atomic_flex_root_auto_block_size(
     run: &FormattingContextRun,
+    sized_root: sizing_context::SizedCells<'_>,
     input: &LayoutInput,
     inline_definite_space: AvailableSpace,
 ) {
     let node = run.box_;
     let sizing = run.sizing();
-    if !StyleValues::for_node(&run.callbacks, node).display().is_flex_inside()
-        || sizing.box_is_sized_as_replaced_element(node, input.available_space, input.containing_block_constraints)
+    if !StyleValues::for_node(&run.pass, node).display().is_flex_inside()
+        || sizing.box_is_sized_as_replaced_element(
+            sized_root.sized_box(),
+            input.available_space,
+            input.containing_block_constraints,
+        )
     {
         return;
     }
     sizing.resolve_used_block_size_if_treated_as_auto(
-        node,
+        sized_root,
         inline_definite_space,
         input.containing_block_constraints,
         None,
         || {
             independent_root_automatic_block_size(
                 &sizing,
-                node,
-                run.records
-                    .used_values(node)
+                sized_root.sized_box(),
+                sized_root
+                    .cells
                     .available_inner_space_or_constraints_from(inline_definite_space),
                 input.containing_block_constraints,
                 None,
@@ -1609,83 +1766,90 @@ fn eagerly_resolve_atomic_flex_root_auto_block_size(
 
 struct RootSizingOutcome {
     body_input: LayoutInput,
+    flex_self_block_size_resolution_space: Option<AvailableSpace>,
     atomic_root_sizing_repeats_for_available_inline_sizes_at_or_above: Option<CssPixels>,
 }
 
 fn apply_root_sizing_directives(
     run: &FormattingContextRun,
+    sized_root: sizing_context::SizedCells<'_>,
     input: &LayoutInput,
     fc_type: FormattingContextType,
+    root_used_insets: &Cell<run_state::UsedInsets>,
 ) -> RootSizingOutcome {
     let mut atomic_root_sizing_repeats_for_available_inline_sizes_at_or_above = None;
-    let body_input = match input.participation {
-        ParticipationInParentFormattingContext::BlockLevel => dimension_block_level_root(run, input, fc_type),
-        ParticipationInParentFormattingContext::Float { .. } => {
-            resolve_float_root_block_size_ahead_of_its_contents(run, input);
-            body_input_with_inner_available_space(run, input)
+    let mut flex_self_resolution_space = None;
+    let body_input = match &input.participation {
+        ParticipationInParentFormattingContext::BlockLevel => {
+            flex_self_resolution_space = size_block_level_root_ahead_of_its_contents(run, sized_root, input);
+            dimension_block_level_root(run, sized_root, input, fc_type)
+        }
+        ParticipationInParentFormattingContext::Float {
+            flex_container_resolves_its_own_automatic_block_size,
+        } => {
+            flex_self_resolution_space =
+                (*flex_container_resolves_its_own_automatic_block_size).then_some(input.available_space);
+            resolve_float_root_block_size_ahead_of_its_contents(run, sized_root, input);
+            body_input_with_inner_available_space(sized_root.cells, input)
         }
         ParticipationInParentFormattingContext::AtomicInline => {
             let run_cache_may_reuse_this_run_at_other_available_inline_sizes =
                 fc_type == FormattingContextType::Block && run.fragments.is_some();
             atomic_root_sizing_repeats_for_available_inline_sizes_at_or_above = run.sizing().dimension_atomic_root(
-                run.box_,
+                sized_root,
                 input.available_space,
                 input.containing_block_constraints,
                 run_cache_may_reuse_this_run_at_other_available_inline_sizes,
             );
-            let mut body_input = body_input_with_inner_available_space(run, input);
+            let body_input = body_input_with_inner_available_space(sized_root.cells, input);
             let inline_definite_space = AvailableSpace {
-                inline_size: AvailableSize::definite(run.records.used_values(run.box_).content_inline_size.get()),
+                inline_size: AvailableSize::definite(sized_root.cells.content_inline_size()),
                 block_size: AvailableSize::Indefinite,
             };
-            let flex_self_resolution_space = flex_self_block_size_resolution_space(
+            flex_self_resolution_space = flex_self_block_size_resolution_space(
                 &run.sizing(),
-                run.box_,
+                sized_root.sized_box(),
                 inline_definite_space,
                 input.containing_block_constraints,
             );
             if flex_self_resolution_space.is_none() {
-                eagerly_resolve_atomic_flex_root_auto_block_size(run, input, inline_definite_space);
+                eagerly_resolve_atomic_flex_root_auto_block_size(run, sized_root, input, inline_definite_space);
             }
-            body_input.sizing.flex_self_block_size_resolution_space = flex_self_resolution_space;
             body_input
         }
         ParticipationInParentFormattingContext::AbsolutelyPositioned(abspos_inputs) => {
-            abspos_engine::AbsposEngine::for_run(run).dimension_out_of_flow_root(run.box_, abspos_inputs);
-            body_input_with_inner_available_space(run, input)
+            flex_self_resolution_space = abspos_engine::AbsposEngine::for_run(run).dimension_out_of_flow_root(
+                abspos_engine::OutOfFlowBox::new(
+                    sized_root,
+                    root_used_insets,
+                    run.state.anchor_resolved_values_of(run.box_),
+                ),
+                abspos_inputs,
+                true,
+            );
+            body_input_with_inner_available_space(sized_root.cells, input)
         }
         ParticipationInParentFormattingContext::Item => {
             if cfg!(debug_assertions) && run.fragments.is_some() {
                 debug_assert!(
-                    run.records.used_values(run.box_).has_definite_inline_size.get(),
+                    sized_root.cells.has_definite_inline_size(),
                     "container-internal run root must arrive with a container-assigned inline size"
                 );
             }
-            *input
+            input.clone()
         }
-        ParticipationInParentFormattingContext::Root => {
-            let directives = input.sizing;
-            if directives.forced_content_inline_size.is_some() || directives.forced_content_block_size.is_some() {
-                let used = run.records.used_values(run.box_);
-                if let Some(inline_size) = directives.forced_content_inline_size {
-                    used.set_content_inline_size(inline_size);
-                }
-                if let Some(block_size) = directives.forced_content_block_size {
-                    used.set_content_block_size(block_size);
-                    used.has_definite_block_size.set(true);
-                }
-            }
-            *input
-        }
+        ParticipationInParentFormattingContext::Root => input.clone(),
     };
     RootSizingOutcome {
         body_input,
+        flex_self_block_size_resolution_space: flex_self_resolution_space,
         atomic_root_sizing_repeats_for_available_inline_sizes_at_or_above,
     }
 }
 
 fn dimension_block_level_root(
     run: &FormattingContextRun,
+    sized_root: sizing_context::SizedCells<'_>,
     input: &LayoutInput,
     fc_type: FormattingContextType,
 ) -> LayoutInput {
@@ -1693,65 +1857,69 @@ fn dimension_block_level_root(
     let available_space = input.available_space;
     let constraints = input.containing_block_constraints;
     let sizing = run.sizing();
-    let style = StyleValues::for_node(&run.callbacks, node);
-    let flex_self_resolution_space = size_block_level_root_ahead_of_its_contents(run, input);
-    let mut body_input = body_input_with_inner_available_space(run, input);
-    body_input.sizing.flex_self_block_size_resolution_space = flex_self_resolution_space;
-    if let Some(block_size) = input.sizing.forced_content_block_size {
-        let used = run.records.used_values(node);
+    let style = StyleValues::for_node(&run.pass, node);
+    let mut body_input = body_input_with_inner_available_space(sized_root.cells, input);
+    if let Some(block_size) = input.sizing.forced_content_block_size.get() {
+        let used = sized_root.cells;
         used.set_content_block_size(block_size);
-        used.has_definite_block_size.set(true);
+        used.update_cells(|cells| cells.has_definite_block_size = true);
         body_input.available_space.block_size = AvailableSize::definite(block_size);
         return body_input;
     }
     let mut measured_content_block_size = None;
-    if sizing.should_treat_block_size_as_auto(node, available_space, constraints)
+    if sizing.should_treat_block_size_as_auto(sized_root.sized_box(), available_space, constraints)
         && !crate::layout::sizing_context::is_plain_auto(style.min_height())
-        && lays_out_content_against_min_block_size(NodeFacts::new(&run.callbacks, node), fc_type)
+        && lays_out_content_against_min_block_size(NodeFacts::new(&run.pass, node), fc_type)
     {
-        let content_block_size =
-            sizing.measure_automatic_content_block_size(node, body_input.available_space, constraints);
+        let content_block_size = sizing.measure_automatic_content_block_size(
+            sized_root.sized_box(),
+            body_input.available_space,
+            constraints,
+        );
         measured_content_block_size = Some(content_block_size);
-        let min_block_size = sizing.calculate_inner_block_size(node, available_space, style.min_height(), constraints);
+        let min_block_size =
+            sizing.calculate_inner_block_size(sized_root.sized_box(), available_space, style.min_height(), constraints);
         if content_block_size < min_block_size {
             body_input.available_space.block_size = AvailableSize::definite(min_block_size);
         }
     }
-    sizing.make_form_control_content_box_definite(node, available_space, constraints, measured_content_block_size);
+    sizing.make_form_control_content_box_definite(
+        sized_root,
+        available_space,
+        constraints,
+        measured_content_block_size,
+    );
     body_input
 }
 
-/// Gives the root of a block-level run the inline size its block formatting context resolved for it, and resolves its
-/// block size where that follows without laying out its contents. Answers the space a flex root resolves its own
-/// automatic block size in, if it does.
+/// Resolves the block size of the root of a block-level run, which arrives with the inline size its block formatting
+/// context resolved for it, where that follows without laying out its contents. Answers the space a flex root resolves
+/// its own automatic block size in, if it does.
 fn size_block_level_root_ahead_of_its_contents(
     run: &FormattingContextRun,
+    sized_root: sizing_context::SizedCells<'_>,
     input: &LayoutInput,
 ) -> Option<AvailableSpace> {
     let node = run.box_;
-    let root = run.records.used_values(node);
+    let root = sized_root.cells;
     let constraints = input.containing_block_constraints;
     let sizing = run.sizing();
-    let facts = NodeFacts::new(&run.callbacks, node);
-    if let Some(content_inline_size) = input.sizing.block_parent_resolved_content_inline_size {
-        root.set_content_inline_size(content_inline_size);
-    }
+    let facts = NodeFacts::new(&run.pass, node);
     let flex_self_resolution_space =
-        flex_self_block_size_resolution_space(&sizing, node, input.available_space, constraints);
+        flex_self_block_size_resolution_space(&sizing, sized_root.sized_box(), input.available_space, constraints);
     let resolution_space = sizing.available_space_for_block_size_resolution(node, input.available_space, constraints);
-    sizing.resolve_used_block_size_if_not_treated_as_auto(node, resolution_space, constraints);
+    sizing.resolve_used_block_size_if_not_treated_as_auto(sized_root, resolution_space, constraints);
     let block_size_is_definite_from_aspect_ratio = root.has_definite_inline_size()
         && facts.has_preferred_aspect_ratio()
-        && sizing.box_is_sized_as_replaced_element(node, resolution_space, constraints);
+        && sizing.box_is_sized_as_replaced_element(sized_root.sized_box(), resolution_space, constraints);
     if facts.has_auto_content_box_size()
         || block_size_is_definite_from_aspect_ratio
-        || (StyleValues::for_node(&run.callbacks, node).display().is_flex_inside()
-            && flex_self_resolution_space.is_none())
+        || (StyleValues::for_node(&run.pass, node).display().is_flex_inside() && flex_self_resolution_space.is_none())
     {
-        sizing.resolve_used_block_size_if_treated_as_auto(node, resolution_space, constraints, None, || {
+        sizing.resolve_used_block_size_if_treated_as_auto(sized_root, resolution_space, constraints, None, || {
             block_formatting_context::automatic_block_size_of_independent_root_ahead_of_its_contents(
                 &sizing,
-                node,
+                sized_root.sized_box(),
                 root.available_inner_space_or_constraints_from(resolution_space),
                 constraints,
             )
@@ -1760,28 +1928,41 @@ fn size_block_level_root_ahead_of_its_contents(
     flex_self_resolution_space
 }
 
+fn float_flex_container_resolves_its_own_automatic_block_size(input: &LayoutInput) -> bool {
+    matches!(
+        input.participation,
+        ParticipationInParentFormattingContext::Float {
+            flex_container_resolves_its_own_automatic_block_size: true,
+        }
+    )
+}
+
 /// Resolves the block size of the root of a float's run where that follows without laying out its contents, in the
 /// inline size its block formatting context gave it.
-fn resolve_float_root_block_size_ahead_of_its_contents(run: &FormattingContextRun, input: &LayoutInput) {
+fn resolve_float_root_block_size_ahead_of_its_contents(
+    run: &FormattingContextRun,
+    sized_root: sizing_context::SizedCells<'_>,
+    input: &LayoutInput,
+) {
     let node = run.box_;
-    let root = run.records.used_values(node);
+    let root = sized_root.cells;
     let available_space = input.available_space;
     let constraints = input.containing_block_constraints;
     let sizing = run.sizing();
-    let facts = NodeFacts::new(&run.callbacks, node);
-    sizing.resolve_used_block_size_if_not_treated_as_auto(node, available_space, constraints);
+    let facts = NodeFacts::new(&run.pass, node);
+    sizing.resolve_used_block_size_if_not_treated_as_auto(sized_root, available_space, constraints);
     let block_size_is_definite_from_aspect_ratio = root.has_definite_inline_size()
         && facts.has_preferred_aspect_ratio()
-        && sizing.box_is_sized_as_replaced_element(node, available_space, constraints);
+        && sizing.box_is_sized_as_replaced_element(sized_root.sized_box(), available_space, constraints);
     if facts.has_auto_content_box_size()
         || block_size_is_definite_from_aspect_ratio
-        || (StyleValues::for_node(&run.callbacks, node).display().is_flex_inside()
-            && input.sizing.flex_self_block_size_resolution_space.is_none())
+        || (StyleValues::for_node(&run.pass, node).display().is_flex_inside()
+            && !float_flex_container_resolves_its_own_automatic_block_size(input))
     {
-        sizing.resolve_used_block_size_if_treated_as_auto(node, available_space, constraints, None, || {
+        sizing.resolve_used_block_size_if_treated_as_auto(sized_root, available_space, constraints, None, || {
             block_formatting_context::automatic_block_size_of_independent_root_ahead_of_its_contents(
                 &sizing,
-                node,
+                sized_root.sized_box(),
                 root.available_inner_space_or_constraints_from(available_space),
                 constraints,
             )
@@ -1802,12 +1983,12 @@ fn lays_out_content_against_min_block_size(facts: NodeFacts<'_>, fc_type: Format
 /// The content block size of a laid out box, for growing a block size transferred through its aspect ratio. Chrome
 /// derives it from the layout at the transferred size, so percentages inside resolve against that size.
 pub(crate) fn content_block_size_for_aspect_ratio_minimum(
-    records: &RunRecords<'_>,
-    callbacks: &LayoutPass<'_>,
+    pass: &LayoutPass<'_>,
     node: Node,
-    automatic_content_block_size: CssPixels,
+    result: &ChildLayoutResult,
 ) -> Option<CssPixels> {
-    let facts = NodeFacts::new(callbacks, node);
+    let automatic_content_block_size = result.automatic_content_block_size;
+    let facts = NodeFacts::new(pass, node);
     if facts.node_has_size_containment() {
         // NB: The automatic content block size of a size containment box already ignores its content.
         return Some(automatic_content_block_size);
@@ -1820,39 +2001,23 @@ pub(crate) fn content_block_size_for_aspect_ratio_minimum(
         Some(FormattingContextType::Block) => Some(automatic_content_block_size),
         // NB: These report their own block size, so take the extent of their laid out children instead.
         Some(FormattingContextType::Flex | FormattingContextType::Grid) => {
-            in_flow_children_margin_box_block_extent(records, callbacks, node)
+            result.in_flow_children_margin_box_block_extent
         }
         _ => None,
     }
 }
 
-fn in_flow_children_margin_box_block_extent(
-    records: &RunRecords<'_>,
-    callbacks: &LayoutPass<'_>,
-    node: Node,
-) -> Option<CssPixels> {
-    let mut block_start = CssPixels::default();
-    let mut block_end = CssPixels::default();
-    for child in callbacks.children(node) {
-        let facts = NodeFacts::new(callbacks, child);
-        if facts.is_box() && !facts.is_absolutely_positioned() {
-            let metrics = records.box_metrics_of_if_owned(child)?;
-            let content_block_offset = records.placement_of(child)?.content_offset_in_containing_block.y;
-            let collapsed = metrics.uses_collapsing_borders_model();
-            block_start = block_start.min(content_block_offset - metrics.margin_box_top(collapsed));
-            block_end = block_end
-                .max(content_block_offset + metrics.content_block_size() + metrics.margin_box_bottom(collapsed));
-        }
-    }
-    Some(block_end - block_start)
-}
-
-fn finalize_block_level_root(run: &FormattingContextRun, input: &LayoutInput, body_result: &ChildLayoutResult) {
+fn finalize_block_level_root(
+    run: &FormattingContextRun,
+    sized_root: sizing_context::SizedCells<'_>,
+    input: &LayoutInput,
+    body_result: &ChildLayoutResult,
+) {
     let node = run.box_;
     if let Some(inline_size) = body_result.table_wrapper_content_inline_size {
-        run.records.used_values(node).set_content_inline_size(inline_size);
+        sized_root.cells.set_content_inline_size(inline_size);
     }
-    let style = StyleValues::for_node(&run.callbacks, node);
+    let style = StyleValues::for_node(&run.pass, node);
     if !style.display().is_table_inside() && input.sizing.forced_content_block_size.is_none() {
         let sizing = run.sizing();
         let resolution_space = sizing.available_space_for_block_size_resolution(
@@ -1861,7 +2026,7 @@ fn finalize_block_level_root(run: &FormattingContextRun, input: &LayoutInput, bo
             input.containing_block_constraints,
         );
         sizing.resolve_used_block_size_if_treated_as_auto(
-            node,
+            sized_root,
             resolution_space,
             input.containing_block_constraints,
             Some(body_result.automatic_content_block_size),
@@ -1870,13 +2035,17 @@ fn finalize_block_level_root(run: &FormattingContextRun, input: &LayoutInput, bo
     }
 }
 
-fn finalize_float_root(run: &FormattingContextRun, input: &LayoutInput, body_result: &ChildLayoutResult) {
-    let node = run.box_;
+fn finalize_float_root(
+    run: &FormattingContextRun,
+    sized_root: sizing_context::SizedCells<'_>,
+    input: &LayoutInput,
+    body_result: &ChildLayoutResult,
+) {
     if let Some(inline_size) = body_result.table_wrapper_content_inline_size {
-        run.records.used_values(node).set_content_inline_size(inline_size);
+        sized_root.cells.set_content_inline_size(inline_size);
     }
     run.sizing().resolve_used_block_size_if_treated_as_auto(
-        node,
+        sized_root,
         input.available_space,
         input.containing_block_constraints,
         Some(body_result.automatic_content_block_size),
@@ -1884,306 +2053,271 @@ fn finalize_float_root(run: &FormattingContextRun, input: &LayoutInput, body_res
     );
 }
 
-/// Sizes a child with a formatting context of its own that has no run, which its block formatting context lays out
-/// itself. The run of such a child sizes it otherwise: see size_block_level_root_ahead_of_its_contents() and
-/// resolve_float_root_block_size_ahead_of_its_contents().
-fn size_skipped_root_in_parent_scope(
-    parent_block: Option<&block_formatting_context::BlockFormattingContext>,
-    child: Node,
-    input: &LayoutInput,
-) {
-    match input.participation {
-        ParticipationInParentFormattingContext::BlockLevel => {
-            let parent = parent_block.expect("a block-level box requires an enclosing block formatting context");
-            parent.commit_block_level_root_inline_size(child, input);
-            parent.resolve_block_level_root_block_size_before_body(child, input, false);
-        }
-        ParticipationInParentFormattingContext::Float { .. } => {
-            let parent = parent_block.expect("a float requires an enclosing block formatting context");
-            parent.resolve_float_root_block_size_in_parent(child, input);
-        }
-        _ => {}
-    }
-}
-
+/// Sizes `child` in `cells` without a run of its own. Returns the used insets of an absolutely positioned child.
 fn size_skipped_independent_root(
     run: &FormattingContextRun,
     parent_block: Option<&block_formatting_context::BlockFormattingContext>,
     child: Node,
+    cells: &Cell<used_values::RootInputCells>,
     input: &LayoutInput,
-) {
-    size_skipped_root_in_parent_scope(parent_block, child, input);
-    match input.participation {
+) -> Option<run_state::UsedInsets> {
+    match &input.participation {
         ParticipationInParentFormattingContext::Float { .. } => {
-            let parent = parent_block.expect("a floating run requires an enclosing block formatting context");
+            let parent = parent_block.expect("a float requires an enclosing block formatting context");
+            let sized_float = block_formatting_context::ChildSizedHere::laid_out_in(child, cells);
+            parent.resolve_float_root_block_size_in_parent(sized_float, input);
             parent.resolve_used_block_size_if_treated_as_auto(
-                child,
+                sized_float,
                 input.available_space,
                 input.containing_block_constraints,
                 None,
+                None,
             );
+            None
         }
         ParticipationInParentFormattingContext::AbsolutelyPositioned(abspos_inputs) => {
             let engine = abspos_engine::AbsposEngine::for_run(run);
-            engine.dimension_out_of_flow_root(child, abspos_inputs);
-            engine.finalize_out_of_flow_root_after_inside_layout(child, abspos_inputs, None);
+            let anchor_resolved_values = (!abspos_inputs.resolved_anchor_sizes.is_empty())
+                .then(|| style_values::AnchorResolvedValues::new(&abspos_inputs.resolved_anchor_sizes, run.pass.frame));
+            let used_insets = Cell::new(run_state::UsedInsets::default());
+            let sized_child = abspos_engine::OutOfFlowBox::new(
+                sizing_context::SizedCells::new(child, cells, run.pass.frame),
+                &used_insets,
+                anchor_resolved_values.as_ref(),
+            );
+            engine.dimension_out_of_flow_root(sized_child, abspos_inputs, false);
+            engine.finalize_out_of_flow_root_after_inside_layout(sized_child, abspos_inputs, None);
+            Some(used_insets.get())
         }
-        ParticipationInParentFormattingContext::BlockLevel
-        | ParticipationInParentFormattingContext::AtomicInline
+        ParticipationInParentFormattingContext::BlockLevel => {
+            unreachable!("a block formatting context lays out only boxes, and every block-level box can have children")
+        }
+        ParticipationInParentFormattingContext::AtomicInline
         | ParticipationInParentFormattingContext::Item
-        | ParticipationInParentFormattingContext::Root => {}
+        | ParticipationInParentFormattingContext::Root => None,
     }
 }
 
-fn body_input_with_inner_available_space(run: &FormattingContextRun, input: &LayoutInput) -> LayoutInput {
-    let inner_available_space = run
-        .records
-        .used_values(run.box_)
-        .available_inner_space_or_constraints_from(input.available_space);
-    let mut body_input = *input;
+fn body_input_with_inner_available_space(root: &impl BoxMetricCells, input: &LayoutInput) -> LayoutInput {
+    let inner_available_space = root.available_inner_space_or_constraints_from(input.available_space);
+    let mut body_input = input.clone();
     body_input.available_space = inner_available_space;
     body_input
 }
 
-/// What a child's run gives its parent: its result, the box as the parent keeps it, and the fragments its placement
-/// takes where the parent builds fragments.
-#[must_use]
-pub(crate) struct ChildRunOutcome {
-    pub(crate) result: ChildLayoutResult,
-    pub(crate) laid_out_box: run_records::LaidOutChildBox,
-    pub(crate) line_data: Option<std::sync::Arc<inline_content::InlineContent>>,
-    pub(crate) fragment_arrival: Option<fragment_tree::ChildFragmentArrival>,
+/// What a layout run is asked to lay out: its root, the key the run cache describes the run by, the root's containing
+/// block, which containing block searches from inside the run stop at, who takes in the run's outputs, and what the run
+/// lays out for.
+#[derive(Clone, Debug)]
+pub(crate) struct RunRequest {
+    pub(crate) node: Node,
+    pub(crate) key: fc_run_cache::LayoutRequest,
+    pub(crate) root_containing_block: Node,
+    pub(crate) caller: RunCaller,
+    pub(crate) mode: RunMode,
 }
 
-impl ChildRunOutcome {
-    /// Hands the laid out box to `run`, the run that holds `child`, and returns the rest of the outcome.
-    pub(crate) fn hand_box_back_to(
-        self,
+/// Who takes in the outputs of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunCaller {
+    /// The parent of the root, which places the root, and takes in its fragments where it collects fragments itself.
+    Parent { collects_fragments: bool },
+    /// A query for the run's result alone, which the run cache keeps for later queries, even of a root laid out as one.
+    ResultQuery,
+}
+
+impl RunCaller {
+    pub(crate) fn collects_fragments(self) -> bool {
+        matches!(
+            self,
+            Self::Parent {
+                collects_fragments: true
+            }
+        )
+    }
+}
+
+/// What a run is handed beside its request, which the run cache cannot describe.
+#[derive(Clone, Default)]
+pub(crate) struct RunSideInputs<'a> {
+    pub(crate) subgrid_parent: Option<&'a grid_formatting_context::SubgridParent<'a>>,
+    /// For a table wrapper or its table box, the inline layout of the table box its parent found while sizing it.
+    pub(crate) table_inline_layout: Option<std::sync::Arc<table_formatting_context::TableInlineLayout>>,
+    pub(crate) fragmentainer: Option<&'a fragmentation::FragmentainerSpace>,
+}
+
+impl RunRequest {
+    /// The request of a run of `node`, which `pass` lays out in the frame of the root's parent.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        pass: &LayoutPass<'_>,
+        node: Node,
+        fc_type: FormattingContextType,
+        input: LayoutInput,
+        root_cells: used_values::RootInputCells,
+        root_containing_block: Node,
+        caller: RunCaller,
+        devtools: bool,
+    ) -> Self {
+        Self {
+            node,
+            mode: RunMode::of(&input, caller.collects_fragments(), devtools),
+            key: fc_run_cache::LayoutRequest::new(pass, fc_type, input, root_cells),
+            root_containing_block,
+            caller,
+        }
+    }
+
+    /// The request of the run `run` hands `child` as `plan` lays it out, in the input cells `root_cells`.
+    pub(crate) fn of_child(
         run: &FormattingContextRun,
         child: Node,
-    ) -> (ChildLayoutResult, Option<fragment_tree::ChildFragmentArrival>) {
-        run.records.receive_laid_out_child_box(
+        plan: ChildRunPlan,
+        root_cells: used_values::RootInputCells,
+    ) -> Self {
+        Self::new(
+            &run.pass,
             child,
-            run_records::ChildLaidOutByItsOwnRun {
-                laid_out: self.laid_out_box,
-                line_data: self.line_data,
-                frame: run.callbacks.frame,
+            plan.fc_type,
+            plan.input,
+            root_cells,
+            plan.root_containing_block,
+            RunCaller::Parent {
+                collects_fragments: run.mode.builds_fragments(),
             },
-        );
-        (self.result, self.fragment_arrival)
+            run.collects_devtools_layout_data(),
+        )
+    }
+
+    /// The request of a query for the result of the run `shape` describes.
+    pub(crate) fn of_shape(shape: ChildRunShape) -> Self {
+        let ChildRunShape {
+            node,
+            key,
+            root_containing_block,
+        } = shape;
+        Self {
+            node,
+            mode: RunMode::of(&key.input, false, false),
+            key,
+            root_containing_block,
+            caller: RunCaller::ResultQuery,
+        }
+    }
+
+    /// The request with the root's input cells `root_cells` and the input `input` in place of its own.
+    fn at_root_inputs(&self, root_cells: used_values::RootInputCells, input: LayoutInput) -> Self {
+        Self {
+            key: fc_run_cache::LayoutRequest {
+                root_cells,
+                input,
+                ..self.key.clone()
+            },
+            ..self.clone()
+        }
+    }
+
+    fn probe(
+        &self,
+        pass: &LayoutPass<'_>,
+        side: &RunSideInputs<'_>,
+    ) -> Result<fc_run_cache::FcRunCacheAttempt, fc_run_cache::FcRunCacheHit> {
+        fc_run_cache::FcRunCacheAttempt::probe(
+            self.node,
+            side.subgrid_parent.is_some(),
+            self.mode,
+            self.caller == RunCaller::ResultQuery,
+            pass,
+            &self.key,
+        )
+    }
+
+    fn trace_action_of_reuse(&self, pass: &LayoutPass<'_>, entry: &fc_run_cache::FcRunCacheEntry) -> &'static str {
+        if self.caller == RunCaller::ResultQuery || !self.mode.builds_fragments() {
+            "READ RESULT"
+        } else if entry.holds_committed_fragments(pass.arena(), self.node) {
+            "REUSE SUBTREE"
+        } else {
+            "REPLAY FRAGMENTS"
+        }
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-/// Runs the formatting context of `box_` with the input cells `root_cells` its parent sized it in.
+/// Runs the formatting context of the root of `request` for the root's parent.
 pub(super) fn run_formatting_context(
-    parent_fragments: Option<&fragment_tree::RunFragmentBuilder>,
-    root_cells: used_values::RootInputCells,
-    box_: Node,
-    root_containing_block: Node,
-    parent_grid: Option<&grid_formatting_context::GridFormattingContext>,
-    fc_type: FormattingContextType,
-    should_collect_devtools_layout_data: bool,
-    callbacks: LayoutPass<'_>,
-    input: LayoutInput,
-    table_inline_layout: Option<table_formatting_context::TableInlineLayout>,
-) -> ChildRunOutcome {
-    let builds_fragments = run_builds_fragments(&input, parent_fragments.is_some());
-    assert!(
-        parent_fragments.is_none() || builds_fragments,
-        "the run of {box_:?} builds no fragments for its parent to commit"
+    pass: LayoutPass<'_>,
+    request: RunRequest,
+    side: RunSideInputs<'_>,
+) -> ChildLayout {
+    let outputs = layout(pass, &request, side);
+    child_layout_from_outputs(&pass, &request, outputs)
+}
+
+/// Lays out the run `request` asks for: hands out the stored outputs of a run the run cache finds for it, or else runs
+/// the formatting context of its root, verifies the run where a verification asks for that, and stores its outputs
+/// where the probe asked for that.
+pub(super) fn layout(pass: LayoutPass<'_>, request: &RunRequest, side: RunSideInputs<'_>) -> LayoutResultHandle {
+    let attempt = request.probe(&pass, &side);
+    layout_after_probe(pass, request, side, attempt)
+}
+
+fn layout_after_probe(
+    pass: LayoutPass<'_>,
+    request: &RunRequest,
+    side: RunSideInputs<'_>,
+    attempt: Result<fc_run_cache::FcRunCacheAttempt, fc_run_cache::FcRunCacheHit>,
+) -> LayoutResultHandle {
+    debug_assert!(
+        side.fragmentainer.is_none(),
+        "a fragmentainer's run is executed by the run it belongs to"
     );
-    if callbacks.scratch().reads_no_memoized_layout() {
-        let outputs = execute_formatting_context_run(
-            builds_fragments,
-            root_cells,
-            box_,
-            root_containing_block,
-            parent_grid,
-            fc_type,
-            should_collect_devtools_layout_data,
-            callbacks,
-            input,
-            None,
-            table_inline_layout,
-            None,
-        );
-        return child_run_outcome_from_outputs(&callbacks, parent_fragments, box_, &input, root_cells, outputs, false);
-    }
-    let cache_key = fc_run_cache::FcRunCacheKey::new(fc_type, input, root_cells);
-    let cache_attempt = match fc_run_cache::FcRunCacheAttempt::probe(
-        box_,
-        parent_grid.is_some(),
-        builds_fragments,
-        should_collect_devtools_layout_data,
-        false,
-        &callbacks,
-        &cache_key,
-    ) {
+    let box_ = request.node;
+    let key = &request.key;
+    let cache_attempt = match attempt {
         Ok(attempt) => attempt,
         Err(hit) => {
-            if let Some(outcome) = reuse_committed_subtree_as_it_is(
-                parent_fragments,
-                box_,
-                &input,
-                root_cells,
-                &callbacks,
-                &cache_key,
-                &hit,
-            ) {
-                return outcome;
-            }
-            let reuses_committed_subtree = hit.reuses_committed_subtree;
-            let action = if !builds_fragments {
-                "READ RESULT"
-            } else if reuses_committed_subtree {
-                "REUSE SUBTREE"
-            } else {
-                "REPLAY FRAGMENTS"
+            let _trace = pass
+                .layout_trace()
+                .run(box_, key.fc_type, || request.trace_action_of_reuse(&pass, &hit.entry));
+            return LayoutResultHandle::Reused {
+                cells: fc_run_cache::cells_at_probe(&hit.entry.result, key),
+                entry: hit.entry,
             };
-            let _trace = callbacks.arena().layout_trace.run(box_, fc_type, || action);
-            let outputs = if builds_fragments {
-                hit.entry.outputs_to_replay(reuses_committed_subtree)
-            } else {
-                hit.entry.outputs_without_fragments()
-            };
-            return child_run_outcome_from_outputs(
-                &callbacks,
-                parent_fragments,
-                box_,
-                &input,
-                root_cells,
-                outputs,
-                reuses_committed_subtree,
-            );
         }
     };
-    let _trace = callbacks
-        .arena()
-        .layout_trace
-        .run(box_, fc_type, || cache_attempt.trace_action());
+    let _trace = pass
+        .layout_trace()
+        .run(box_, key.fc_type, || cache_attempt.trace_action());
     let previous_line_data = cache_attempt.previous_line_data();
-    let discarded_outputs = run_repeatability::lay_out_discarded_run(&callbacks, || {
-        execute_formatting_context_run(
-            builds_fragments,
-            root_cells,
-            box_,
-            root_containing_block,
-            parent_grid,
-            fc_type,
-            should_collect_devtools_layout_data,
-            callbacks,
-            input,
-            None,
-            table_inline_layout.clone(),
-            None,
-        )
+    let subgrid_parent = side.subgrid_parent;
+    let discarded_outputs = run_repeatability::lay_out_discarded_run(&pass, |pass| {
+        execute_formatting_context_run(pass, request, side.clone(), None)
     });
-    let outputs = execute_formatting_context_run(
-        builds_fragments,
-        root_cells,
-        box_,
-        root_containing_block,
-        parent_grid,
-        fc_type,
-        should_collect_devtools_layout_data,
-        callbacks,
-        input,
-        previous_line_data,
-        table_inline_layout,
-        None,
-    );
+    let outputs = execute_formatting_context_run(pass, request, side, previous_line_data);
     if let Some(discarded_outputs) = &discarded_outputs {
-        run_repeatability::verify_repeated_run(&callbacks, box_, discarded_outputs, &outputs);
+        run_repeatability::verify_repeated_run(box_, discarded_outputs, &outputs);
     }
     if cache_attempt.stores_outputs() {
         run_repeatability::verify_run_ignores_its_unobserved_own_block_size_and_block_margins(
-            &callbacks,
+            &pass,
             box_,
-            root_cells,
-            input,
+            key.root_cells,
+            &key.input,
             &outputs,
-            |other_root_cells, other_input| {
+            |pass, other_root_cells, other_input| {
                 execute_formatting_context_run(
-                    builds_fragments,
-                    other_root_cells,
-                    box_,
-                    root_containing_block,
-                    parent_grid,
-                    fc_type,
-                    should_collect_devtools_layout_data,
-                    callbacks,
-                    other_input,
-                    None,
-                    None,
+                    pass,
+                    &request.at_root_inputs(other_root_cells, other_input),
+                    RunSideInputs {
+                        subgrid_parent,
+                        ..RunSideInputs::default()
+                    },
                     None,
                 )
             },
         );
     }
-    cache_attempt.conclude(&callbacks, box_, cache_key, &input, &outputs);
-    child_run_outcome_from_outputs(&callbacks, parent_fragments, box_, &input, root_cells, outputs, false)
-}
-
-/// Takes a committing run of `box_` from the cache hit `hit` with nothing replayed: the box gets what the stored run
-/// left, and the run's placement attaches the box's committed fragment as it is. That is exact where the committed
-/// subtree is the one the stored run produced, the box is plain, and nothing from the stored run reaches past its root.
-fn reuse_committed_subtree_as_it_is(
-    parent_fragments: Option<&fragment_tree::RunFragmentBuilder>,
-    box_: Node,
-    input: &LayoutInput,
-    root_cells: used_values::RootInputCells,
-    callbacks: &LayoutPass<'_>,
-    cache_key: &fc_run_cache::FcRunCacheKey,
-    hit: &fc_run_cache::FcRunCacheHit,
-) -> Option<ChildRunOutcome> {
-    parent_fragments?;
-    let entry = &*hit.entry;
-    if !hit.reuses_committed_subtree
-        || !cache_key.has_no_table_cell_intrinsic_block_padding()
-        || entry
-            .outputs
-            .root
-            .as_ref()
-            .is_some_and(|root| !root.propagates_nothing())
-        || NodeFacts::new(callbacks, box_).has_anchor_names()
-    {
-        return None;
-    }
-    let fragment = callbacks
-        .arena()
-        .with_current_committed_fragment(box_, |fragment| fragment.is_plain_box().then(|| fragment.clone()))
-        .flatten()?;
-    let content_block_size_adopted_after_run =
-        content_block_size_adopted_after_run(input, entry.outputs.result.automatic_content_block_size);
-    let laid_out_box = entry.outputs.root_outcome.laid_out_child_box(
-        root_cells,
-        &entry.outputs.result,
-        content_block_size_adopted_after_run,
-    );
-    let geometry = fragment_tree::FragmentGeometry {
-        cells: laid_out_box.cells,
-        line_data: entry.outputs.root_outcome.line_data.clone(),
-    };
-    if !geometry.shows_box_of_fragment(&fragment) {
-        return None;
-    }
-    let _trace = callbacks
-        .arena()
-        .layout_trace
-        .run(box_, cache_key.fc_type(), || "REUSE SUBTREE");
-    callbacks
-        .scratch()
-        .receive_host_findings(entry.outputs.host_findings.clone());
-    Some(ChildRunOutcome {
-        result: entry.outputs.result,
-        laid_out_box,
-        line_data: geometry.line_data,
-        fragment_arrival: Some(fragment_tree::ChildFragmentArrival::CommittedFragment {
-            fragment,
-            reuses_subtree: true,
-        }),
-    })
+    cache_attempt.conclude(&pass, box_, key, outputs)
 }
 
 pub(crate) fn explicit_intrinsic_inner_inline_size(facts: &NodeFacts<'_>) -> CssPixels {
@@ -2195,60 +2329,78 @@ pub(crate) fn explicit_intrinsic_inner_inline_size(facts: &NodeFacts<'_>) -> Css
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn execute_formatting_context_run(
-    builds_fragments: bool,
-    root_cells: used_values::RootInputCells,
-    box_: Node,
-    root_containing_block: Node,
-    parent_grid: Option<&grid_formatting_context::GridFormattingContext>,
-    fc_type: FormattingContextType,
-    should_collect_devtools_layout_data: bool,
-    callbacks: LayoutPass<'_>,
-    input: LayoutInput,
+    pass: LayoutPass<'_>,
+    request: &RunRequest,
+    side: RunSideInputs<'_>,
     previous_line_data: Option<std::sync::Arc<inline_content::InlineContent>>,
-    table_inline_layout: Option<table_formatting_context::TableInlineLayout>,
-    fragmentainer: Option<std::rc::Rc<fragmentation::FragmentainerContext>>,
-) -> RunOutputs {
+) -> LayoutResult {
+    let (result, fragmentainer_parts) = execute_run(pass, request, side, previous_line_data);
+    debug_assert!(fragmentainer_parts.is_none());
+    result
+}
+
+fn execute_run(
+    pass: LayoutPass<'_>,
+    request: &RunRequest,
+    side: RunSideInputs<'_>,
+    previous_line_data: Option<std::sync::Arc<inline_content::InlineContent>>,
+) -> (LayoutResult, Option<FragmentainerRunParts>) {
+    let box_ = request.node;
+    let root_containing_block = request.root_containing_block;
+    let fc_run_cache::LayoutRequest {
+        fc_type,
+        ref input,
+        root_cells,
+        ..
+    } = request.key;
     assert!(!box_.is_invalid());
-    let parent_owns_root_input_cells = parent_owns_root_input_cells(&callbacks, box_, &input);
+    let parent_owns_root_input_cells = parent_owns_root_input_cells(&pass, box_, input);
     let checks_root_input_cells_its_parent_owns =
         parent_owns_root_input_cells && (cfg!(debug_assertions) || run_repeatability::verification_is_enabled());
-    let (outputs, root_cells_left_by_run) = RunRecords::with_root(
-        callbacks,
+    // NB: The anchor-size() resolutions apply only in the parent's frame, where the root's own box is sized.
+    let root_anchor_resolved_values = match &input.participation {
+        ParticipationInParentFormattingContext::AbsolutelyPositioned(inputs)
+            if !inputs.resolved_anchor_sizes.is_empty() =>
+        {
+            Some(Box::new(style_values::AnchorResolvedValues::new(
+                &inputs.resolved_anchor_sizes,
+                pass.frame,
+            )))
+        }
+        _ => None,
+    };
+    let fragments = request.mode.builds_fragments().then(|| {
+        fragment_tree::RunFragmentBuilder::new(
+            &pass,
+            box_,
+            (!root_containing_block.is_invalid()).then_some(root_containing_block),
+        )
+    });
+    let (outputs, root_cells_left_by_run, fragmentainer_parts) = RunState::with_root_building_fragments(
+        pass,
         box_,
         root_containing_block,
-        root_cells,
-        |records, callbacks| {
-            let outputs = lay_out_run_root_and_contents(
-                records,
-                callbacks,
-                builds_fragments,
-                box_,
-                root_containing_block,
-                parent_grid,
-                fc_type,
-                should_collect_devtools_layout_data,
-                input,
+        root_anchor_resolved_values,
+        fragments,
+        |state, pass| {
+            lay_out_run_root_and_contents(
+                state,
+                pass,
+                request,
+                side,
                 previous_line_data,
-                table_inline_layout,
-                fragmentainer,
                 parent_owns_root_input_cells,
-            );
-            let root_cells_left_by_run = checks_root_input_cells_its_parent_owns
-                .then(|| used_values::RootInputCells::capture(records.used_values(box_)));
-            (outputs, root_cells_left_by_run)
+            )
         },
     );
-    if let Some(root_cells_left_by_run) = root_cells_left_by_run {
+    if checks_root_input_cells_its_parent_owns {
         let mut root_input_cells_the_run_must_leave = root_cells;
         if fc_type.lays_out_inside_its_root_as_definite_in_both_axes() {
             root_input_cells_the_run_must_leave.has_definite_inline_size = true;
             root_input_cells_the_run_must_leave.has_definite_block_size = true;
         }
-        if run_reads_content_block_size_adopted_after_it(fc_type, &input)
-            && content_block_size_adopted_after_run(&input, outputs.result.automatic_content_block_size).is_some()
-        {
+        if content_block_size_adopted_after_run(input, outputs.outcome.automatic_content_block_size).is_some() {
             root_input_cells_the_run_must_leave.content_block_size = root_cells_left_by_run.content_block_size;
         }
         assert_eq!(
@@ -2256,50 +2408,55 @@ fn execute_formatting_context_run(
             "the run of {box_:?} changed root cells its parent owns"
         );
     }
-    outputs
+    (outputs, fragmentainer_parts)
 }
 
-#[expect(clippy::too_many_arguments)]
-fn lay_out_run_root_and_contents<'pass>(
-    records: &'pass RunRecords<'pass>,
-    callbacks: LayoutPass<'pass>,
-    builds_fragments: bool,
-    box_: Node,
-    root_containing_block: Node,
-    parent_grid: Option<&grid_formatting_context::GridFormattingContext<'pass>>,
-    fc_type: FormattingContextType,
-    should_collect_devtools_layout_data: bool,
-    input: LayoutInput,
-    previous_line_data: Option<std::sync::Arc<inline_content::InlineContent>>,
-    table_inline_layout: Option<table_formatting_context::TableInlineLayout>,
-    fragmentainer: Option<std::rc::Rc<fragmentation::FragmentainerContext>>,
-    parent_owns_root_input_cells: bool,
-) -> RunOutputs {
-    let run_is_handed_table_inline_layout_outside_its_key = table_inline_layout.is_some();
-    if input.sizing.root_keeps_its_committed_geometry {
-        records.used_values(box_).seal_own_metrics();
+/// The sizes and box sides of `cells`, with every flag cleared.
+fn sizes_and_box_sides(cells: used_values::RootInputCells) -> used_values::RootInputCells {
+    used_values::RootInputCells {
+        has_definite_inline_size: false,
+        has_definite_block_size: false,
+        has_definite_block_size_only_for_button_content_alignment: false,
+        uses_collapsing_borders_model: false,
+        is_collapsed_borders_table_box: false,
+        ..cells
     }
-    let run = FormattingContextRun {
-        records,
-        box_,
-        callbacks,
-        should_collect_devtools_layout_data,
-        treat_block_axis_percentage_insets_as_auto_beyond_root: input
-            .sizing
-            .treat_block_axis_percentage_insets_as_auto_beyond_root,
-        fragments: builds_fragments.then(|| {
-            std::rc::Rc::new(fragment_tree::RunFragmentBuilder::new(
-                box_,
-                (!root_containing_block.is_invalid()).then_some(root_containing_block),
-            ))
-        }),
+}
+
+fn lay_out_run_root_and_contents<'pass>(
+    state: &'pass RunState,
+    pass: LayoutPass<'pass>,
+    request: &RunRequest,
+    side: RunSideInputs<'pass>,
+    previous_line_data: Option<std::sync::Arc<inline_content::InlineContent>>,
+    parent_owns_root_input_cells: bool,
+) -> (LayoutResult, used_values::RootInputCells, Option<FragmentainerRunParts>) {
+    let box_ = request.node;
+    let fc_run_cache::LayoutRequest {
+        fc_type,
+        ref input,
+        root_cells,
+        ..
+    } = request.key;
+    let RunSideInputs {
+        subgrid_parent,
+        table_inline_layout,
         fragmentainer,
-    };
+    } = side;
+    let run_is_handed_table_inline_layout_outside_its_key = table_inline_layout.is_some();
+    let run = FormattingContextRun::new(
+        state,
+        box_,
+        pass,
+        request.mode,
+        input.sizing.treat_block_axis_percentage_insets_as_auto_beyond_root,
+        fragmentainer,
+    );
     let run = &run;
     // NB: The root's own box is sized and placed in the frame of its parent's formatting context, while
     //     its contents are laid out in the frame of the writing mode the root establishes.
-    let parent_frame = callbacks.frame;
-    let own_frame = frame_established_by(&callbacks, box_);
+    let parent_frame = pass.frame;
+    let own_frame = frame_established_by(&pass, box_);
     let changes_frame = own_frame != parent_frame;
     let body_run_in_own_frame;
     let body_run = if changes_frame {
@@ -2308,113 +2465,79 @@ fn lay_out_run_root_and_contents<'pass>(
     } else {
         run
     };
-    let mut inline_layout_of_root_table_box = None;
-    if let Some(table_inline_layout) = table_inline_layout {
-        if table_inline_layout.table_box() == box_ {
-            inline_layout_of_root_table_box = Some(table_inline_layout);
-        } else {
-            run.records
-                .store_table_inline_layout(table_inline_layout.table_box(), table_inline_layout);
-        }
-    }
+    // NB: A table wrapper's run hands the inline layout of its table box to the run of that box.
+    let (inline_layout_of_root_table_box, inline_layout_of_child_table_box) = match table_inline_layout {
+        Some(table_inline_layout) if table_inline_layout.table_box() == box_ => (Some(table_inline_layout), None),
+        table_inline_layout => (None, table_inline_layout),
+    };
+    let root = Cell::new(root_cells);
+    let sized_root = sizing_context::SizedCells::new(box_, &root, parent_frame);
+    let root_used_insets = Cell::new(run_state::UsedInsets::default());
     let RootSizingOutcome {
         body_input,
+        mut flex_self_block_size_resolution_space,
         atomic_root_sizing_repeats_for_available_inline_sizes_at_or_above,
-    } = apply_root_sizing_directives(run, &input, fc_type);
+    } = apply_root_sizing_directives(run, sized_root, input, fc_type, &root_used_insets);
     debug_assert!(
         !body_input.available_space.inline_size.is_intrinsic_sizing_constraint(),
         "no run lays out its contents under an intrinsic inline size"
     );
 
+    let own_root = Cell::new(root.get().in_frame(parent_frame, own_frame));
     let body_input = if changes_frame {
-        enter_own_frame(run, body_run, &input, body_input, parent_frame, own_frame)
+        body_input_in_own_frame(
+            run,
+            body_run,
+            sizing_context::SizedCells::new(box_, &own_root, own_frame),
+            input,
+            body_input,
+            parent_frame,
+            own_frame,
+        )
     } else {
         body_input
     };
+    if parent_frame.is_orthogonal_to(own_frame) {
+        // NB: The space is one of the parent's frame, whose axes the root's contents do not share.
+        flex_self_block_size_resolution_space = None;
+    }
 
-    let mut implementation = None;
-    let mut result = if !changes_frame
-        && run.fragments.is_some()
-        && matches!(
-            input.participation,
-            ParticipationInParentFormattingContext::AtomicInline
-        )
-        && fc_type == FormattingContextType::Block
-        && callbacks.first_child(box_).is_invalid()
-    {
-        // An empty atomic block context has no body output. Root sizing and finalization still
+    let mut algorithms = FormattingContextAlgorithms::default();
+    let mut algorithm = None;
+    let AlgorithmOutput {
+        mut result,
+        root_cells: own_root_after_body,
+        mut root_lines,
+        laid_out_content_block_size,
+        root_payload,
+    } = if empty_root_needs_no_formatting_context_algorithm(&pass, box_, fc_type, input, request.mode) {
+        // An empty root context has no body output. Root sizing and finalization still
         // run through the shared paths around this branch.
-        ChildLayoutResult::default()
+        AlgorithmOutput::of_root(
+            result_of_empty_root(&pass, box_, fc_type, own_root.get()),
+            own_root.get(),
+        )
     } else {
-        let mut context_implementation =
-            create_formatting_context_implementation(body_run, parent_grid, fc_type, previous_line_data);
-        let result = match &mut context_implementation {
-            FormattingContextImplementation::Block(context) => {
-                context.run(body_run, body_input);
-                let mut result = ChildLayoutResult {
-                    automatic_content_block_size: context.automatic_content_block_size(),
-                    automatic_line_clamp_max_lines: context.automatic_line_clamp_max_lines(),
-                    baselines: context.derived_baselines_of_root_box(),
-                    table_wrapper_content_inline_size: context.table_wrapper_content_inline_size(),
-                    table_box_in_wrapper_border_box_block_size: context.table_box_in_wrapper_border_box_block_size(),
-                    ..ChildLayoutResult::default()
-                };
-                // https://w3c.github.io/mathml-core/#layout-of-operators
-                // NB: An operator lays out its text in a block formatting context, unless it is drawn with a
-                //     stretched or large glyph.
-                if NodeFacts::new(&body_run.callbacks, box_).display().is_math_inside() {
-                    math_formatting_context::layout_operator(body_run, &input, &mut result);
-                }
-                result
-            }
-            FormattingContextImplementation::Flex(context) => {
-                context.run(body_run, body_input);
-                let baselines = context.derived_baselines_of_root_box();
-                ChildLayoutResult {
-                    automatic_content_block_size: context.automatic_content_block_size(),
-                    baselines,
-                    ..ChildLayoutResult::default()
-                }
-            }
-            FormattingContextImplementation::Grid(context) => {
-                context.run(body_run, body_input);
-                let baselines = context.derived_baselines_of_root_box();
-                ChildLayoutResult {
-                    automatic_content_block_size: context.automatic_content_block_size(),
-                    baselines,
-                    ..ChildLayoutResult::default()
-                }
-            }
-            FormattingContextImplementation::Table(context) => {
-                context.run(body_run, body_input, inline_layout_of_root_table_box.take());
-                let baselines = context.derived_baselines_of_root_box();
-                ChildLayoutResult {
-                    automatic_content_block_size: context.automatic_content_block_size,
-                    baselines,
-                    ..ChildLayoutResult::default()
-                }
-            }
-            FormattingContextImplementation::Svg(context) => {
-                context.run(body_run, body_input);
-                ChildLayoutResult::default()
-            }
-            FormattingContextImplementation::Math(context) => {
-                context.run(body_run, body_input);
-                let baselines = context.derived_baselines_of_root_box();
-                ChildLayoutResult {
-                    automatic_content_block_size: context.automatic_content_block_size(),
-                    baselines,
-                    ..ChildLayoutResult::default()
-                }
-            }
-            FormattingContextImplementation::ReplacedWithChildren => {
-                replaced_with_children_formatting_context::layout_replaced_with_children(body_run, body_input)
-            }
-            FormattingContextImplementation::InternalReplaced => ChildLayoutResult::default(),
-        };
-        implementation = Some(context_implementation);
-        result
+        let algorithm = algorithm.insert(algorithms.create(
+            body_run,
+            own_root.get(),
+            subgrid_parent,
+            fc_type,
+            previous_line_data,
+            inline_layout_of_child_table_box,
+        ));
+        algorithm.lay_out(
+            body_run,
+            AlgorithmInput {
+                body_input,
+                root_input: input,
+                root_cells: own_root.get(),
+                flex_self_block_size_resolution_space,
+                table_inline_layout: inline_layout_of_root_table_box.map(std::sync::Arc::unwrap_or_clone),
+            },
+        )
     };
+    let baselines_in_own_frame = result.baselines;
     // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
     // If an element has an explicit intrinsic inner size in an axis, then after laying out the element as normal for
     // size containment, the size of the contents in that axis are instead treated as being the explicit intrinsic inner
@@ -2422,7 +2545,7 @@ fn lay_out_run_root_and_contents<'pass>(
     //
     // Every formatting context reports its content sizes through ChildLayoutResult, so overriding here covers them all
     // rather than one context's root-height path.
-    let containment_facts = NodeFacts::new(&body_run.callbacks, run.box_);
+    let containment_facts = NodeFacts::new(&body_run.pass, run.box_);
     let lays_out_own_content = run.fragmentainer.is_none();
     if lays_out_own_content && containment_facts.node_has_size_containment() {
         let style = containment_facts.style();
@@ -2441,42 +2564,50 @@ fn lay_out_run_root_and_contents<'pass>(
     // NB: Intrinsic size overrides use the box's own writing mode, before its sizes are projected into the
     //     parent's frame.
     if changes_frame {
-        result = leave_own_frame(run, body_run, result, parent_frame, own_frame);
+        // NB: The lines are finished at the inline size the contents were laid out at, before the root's own box is
+        //     sized in its parent's frame.
+        root_lines.finish(
+            pass.arena(),
+            own_root_after_body.content_inline_size,
+            own_frame.writing_mode(),
+        );
+        result = result_in_parent_frame(result, own_root_after_body, parent_frame, own_frame);
     }
+    root.set(own_root_after_body.in_frame(own_frame, parent_frame));
 
     if containment_facts.has_preferred_aspect_ratio() {
-        result.content_block_size_for_aspect_ratio_minimum = content_block_size_for_aspect_ratio_minimum(
-            run.records,
-            &run.callbacks,
-            run.box_,
-            result.automatic_content_block_size,
-        );
+        result.content_block_size_for_aspect_ratio_minimum =
+            content_block_size_for_aspect_ratio_minimum(&run.pass, run.box_, &result);
     }
 
-    match input.participation {
+    match &input.participation {
         ParticipationInParentFormattingContext::BlockLevel => {
-            finalize_block_level_root(run, &input, &result);
+            finalize_block_level_root(run, sized_root, input, &result);
         }
         ParticipationInParentFormattingContext::Float { .. } => {
-            finalize_float_root(run, &input, &result);
+            finalize_float_root(run, sized_root, input, &result);
         }
         ParticipationInParentFormattingContext::AtomicInline => {
-            finalize_atomic_root_block_size(run, &input, result.automatic_content_block_size);
+            finalize_atomic_root_block_size(run, sized_root, input, result.automatic_content_block_size);
         }
         ParticipationInParentFormattingContext::AbsolutelyPositioned(abspos_inputs) => {
             abspos_engine::AbsposEngine::for_run(run).finalize_out_of_flow_root_after_inside_layout(
-                run.box_,
+                abspos_engine::OutOfFlowBox::new(
+                    sized_root,
+                    &root_used_insets,
+                    run.state.anchor_resolved_values_of(run.box_),
+                ),
                 abspos_inputs,
-                Some(result.automatic_content_block_size),
+                Some(abspos_engine::InsideLayoutBlockSizes {
+                    automatic_content_block_size: result.automatic_content_block_size,
+                    content_block_size_for_aspect_ratio_minimum: result.content_block_size_for_aspect_ratio_minimum,
+                }),
             );
-            result.out_of_flow_root_used_insets = Some(run.records.used_insets_of(run.box_));
+            result.out_of_flow_root_used_insets = Some(root_used_insets.get());
         }
         ParticipationInParentFormattingContext::Item => {
-            if run_reads_content_block_size_adopted_after_it(fc_type, &input)
-                && let Some(block_size) =
-                    content_block_size_adopted_after_run(&input, result.automatic_content_block_size)
-            {
-                run.records.used_values(run.box_).set_content_block_size(block_size);
+            if let Some(block_size) = content_block_size_adopted_after_run(input, result.automatic_content_block_size) {
+                sized_root.cells.set_content_block_size(block_size);
             }
         }
         ParticipationInParentFormattingContext::Root => {}
@@ -2489,7 +2620,7 @@ fn lay_out_run_root_and_contents<'pass>(
     ) {
         let sizing = run.sizing();
         sizing.apply_automatic_minimum_block_size_from_aspect_ratio(
-            run.box_,
+            sized_root,
             sizing.available_space_for_block_size_resolution(
                 run.box_,
                 input.available_space,
@@ -2499,112 +2630,224 @@ fn lay_out_run_root_and_contents<'pass>(
             result.content_block_size_for_aspect_ratio_minimum,
         );
     }
-    result.depends_on_percentage_block_size = run.sizing().resolve_percentage_block_size_dependency(run.box_);
-    let item_run_observations_are_known = !run_is_handed_table_inline_layout_outside_its_key;
-    let inputs_never_observed = fc_run_cache::RunInputsTheStoredRunNeverObserved {
-        percentage_block_basis_and_block_size_definiteness: !result.depends_on_percentage_block_size,
-        definite_available_inline_sizes_at_or_above: atomic_root_sizing_repeats_for_available_inline_sizes_at_or_above,
-        percentage_inline_basis: atomic_root_sizing_repeats_for_available_inline_sizes_at_or_above.is_some()
-            || (item_run_observations_are_known
-                && item_run_never_observes_percentage_inline_basis(run, fc_type, &input)),
-        own_block_size: if item_run_observations_are_known {
-            own_block_size_observation_of_item_run(run, fc_type, &input, &result)
-        } else {
-            OwnBlockSizeObservation::Observed
+    let root_cells_left_by_run = root.get();
+    let root_in_own_frame_left_by_run = root_cells_left_by_run.in_frame(parent_frame, own_frame);
+    let table_cell_contents_offset = FfiCssPixelPoint {
+        x: CssPixels::default(),
+        y: input.sizing.table_cell_contents_block_offset,
+    };
+    let content_alignment_offset = point_add(
+        FfiCssPixelPoint {
+            x: CssPixels::default(),
+            y: match laid_out_content_block_size {
+                Some(content_block_size)
+                    if block_formatting_context::aligns_content_in_block_axis(&containment_facts) =>
+                {
+                    block_formatting_context::content_alignment_offset(
+                        *containment_facts.style(),
+                        root_in_own_frame_left_by_run.content_block_size - content_block_size,
+                    )
+                }
+                _ => CssPixels::default(),
+            },
         },
-    };
-
-    // NB: The root's descendants are laid out in the frame the root establishes.
-    let take_run_fragments = || {
-        run.fragments
-            .as_ref()
-            .map(|fragments| fragments.take_unplaced_root(run.records, &body_run.callbacks))
-    };
-
-    let registered_abspos_children_could_never_be_laid_out = run.fragments.is_none();
-    if registered_abspos_children_could_never_be_laid_out {
-        return run.outputs(
-            result,
-            take_run_fragments(),
-            inputs_never_observed,
-            parent_owns_root_input_cells,
-        );
-    }
-    if let Some(implementation) = implementation {
-        match &implementation {
-            FormattingContextImplementation::Block(_) => {}
-            FormattingContextImplementation::Table(_) => {
-                let box_ = run.box_;
-                in_own_frame(run, parent_frame, own_frame, || {
-                    register_table_abspos_descendants(body_run, box_);
-                });
-            }
-            FormattingContextImplementation::Flex(context) => {
-                in_own_frame(run, parent_frame, own_frame, || context.parent_did_dimension());
-            }
-            FormattingContextImplementation::Grid(context) => {
-                in_own_frame(run, parent_frame, own_frame, || context.parent_did_dimension());
-            }
-            FormattingContextImplementation::Math(context) => {
-                in_own_frame(run, parent_frame, own_frame, || context.parent_did_dimension());
-            }
-            FormattingContextImplementation::Svg(_) | FormattingContextImplementation::ReplacedWithChildren => {}
-            FormattingContextImplementation::InternalReplaced => {
-                return run.outputs(
-                    result,
-                    take_run_fragments(),
-                    inputs_never_observed,
-                    parent_owns_root_input_cells,
-                );
-            }
+        own_frame.offset_from_physical(parent_frame.offset_to_physical(table_cell_contents_offset)),
+    );
+    if content_alignment_offset != FfiCssPixelPoint::default() {
+        if let Some(fragments) = run.fragments {
+            fragments.translate_root_contents(&pass, content_alignment_offset);
+        }
+        let shift = |baseline: Option<CssPixels>| baseline.map(|baseline| baseline + content_alignment_offset.y);
+        let shifted_baselines = DerivedBaselines {
+            first: shift(baselines_in_own_frame.first),
+            last: shift(baselines_in_own_frame.last),
+            inline_alignment: shift(baselines_in_own_frame.inline_alignment),
+        };
+        if parent_frame.is_orthogonal_to(own_frame) {
+            result.orthogonal_flow_baselines = orthogonal_flow_baselines(
+                shifted_baselines,
+                root_in_own_frame_left_by_run.content_block_size,
+                parent_frame,
+                own_frame,
+            );
+        } else {
+            result.baselines = shifted_baselines;
         }
     }
-    run.records.used_values(run.box_).seal_own_metrics();
-    run.outputs(
-        result,
-        take_run_fragments(),
-        inputs_never_observed,
-        parent_owns_root_input_cells,
-    )
+    let root_line_data = root_lines
+        .finish(
+            pass.arena(),
+            root_in_own_frame_left_by_run.content_inline_size,
+            own_frame.writing_mode(),
+        )
+        .map(|content| {
+            if content_alignment_offset == FfiCssPixelPoint::default() {
+                content
+            } else {
+                inline_content::InlineContent::concatenate_translated(&[(content, content_alignment_offset)])
+            }
+        });
+    result.depends_on_percentage_block_size = run.sizing().resolve_percentage_block_size_dependency(run.box_);
+    // NB: A run that builds no fragments could never lay out the absolutely positioned boxes it registers. Those whose
+    //     containing block is the root are laid out against its final sizes and box sides, in the frame its contents
+    //     are laid out in, so that the root's fragment holds them. The columns of a fragmentainer run leave them to the
+    //     run of the box they belong to.
+    let lays_out_abspos_contained_by_root = run.fragments.is_some()
+        && algorithm.as_ref().is_none_or(|algorithm| {
+            algorithm.after_root_is_dimensioned(body_run, root_in_own_frame_left_by_run)
+                == AfterDimensioning::LaysOutAbsposContainedByRoot
+        });
+    let laid_out_abspos_contained_by_root = lays_out_abspos_contained_by_root
+        && run.fragmentainer.is_none()
+        && lay_out_abspos_contained_by_run_root(body_run, root_in_own_frame_left_by_run, own_frame);
+    // NB: The root's descendants are laid out in the frame the root establishes. A fragmentainer has no fragment of its
+    //     own, so the run hands what it laid out there to the run of the box the fragmentainer belongs to. Any other
+    //     run builds its root's fragment around what it laid out inside it.
+    let contents = run
+        .fragments
+        .map(|fragments| fragments.take_run_contents(&body_run.pass));
+    let (root, fragmentainer_parts) = if run.fragmentainer.is_some() {
+        let parts = FragmentainerRunParts {
+            outcome: state.fragmentainer_outcome().take(),
+            contents,
+            root_line_data,
+        };
+        (None, Some(parts))
+    } else {
+        let root = contents.map(|contents| {
+            contents.into_run_root_fragment(
+                &pass,
+                fragment_tree::FragmentGeometry {
+                    cells: root_cells_left_by_run,
+                    line_data: root_line_data,
+                },
+                root_payload,
+            )
+        });
+        (root, None)
+    };
+    let observed = fc_run_cache::observations_of(
+        run,
+        request,
+        &result,
+        fc_run_cache::RunObservationFacts {
+            definite_available_inline_sizes_at_or_above:
+                atomic_root_sizing_repeats_for_available_inline_sizes_at_or_above,
+            handed_table_inline_layout: run_is_handed_table_inline_layout_outside_its_key,
+            laid_out_abspos_contained_by_root,
+            parent_owns_root_input_cells,
+        },
+    );
+    let cells = if parent_owns_root_input_cells {
+        used_values::RootInputCells {
+            content_block_size: content_block_size_run_leaves_root_whose_cells_its_parent_owns(
+                input,
+                root_cells,
+                result.automatic_content_block_size,
+            ),
+            ..root_cells
+        }
+    } else {
+        root_cells_left_by_run
+    };
+    let outputs = LayoutResult {
+        cells,
+        outcome: result,
+        fragment: root,
+        residue: state.take_residue(),
+        observed,
+    };
+    (outputs, root_cells_left_by_run, fragmentainer_parts)
+}
+
+pub(super) fn empty_root_needs_no_formatting_context_algorithm(
+    pass: &LayoutPass<'_>,
+    box_: Node,
+    fc_type: FormattingContextType,
+    input: &LayoutInput,
+    mode: RunMode,
+) -> bool {
+    if input.participation == ParticipationInParentFormattingContext::Root
+        || mode.collects_devtools_layout_data()
+        || !pass.first_child(box_).is_invalid()
+        || frame_established_by(pass, box_) != pass.frame
+    {
+        return false;
+    }
+    match fc_type {
+        FormattingContextType::Block => !NodeFacts::new(pass, box_).display().is_math_inside(),
+        FormattingContextType::Flex => {
+            !float_flex_container_resolves_its_own_automatic_block_size(input)
+                && !input.sizing.root_is_measured_for_its_content_block_size
+        }
+        _ => false,
+    }
+}
+
+fn result_of_empty_root(
+    pass: &LayoutPass<'_>,
+    box_: Node,
+    fc_type: FormattingContextType,
+    root_cells: used_values::RootInputCells,
+) -> ChildLayoutResult {
+    match fc_type {
+        FormattingContextType::Flex => ChildLayoutResult {
+            automatic_content_block_size: root_cells.content_block_size,
+            in_flow_children_margin_box_block_extent: NodeFacts::new(pass, box_)
+                .has_preferred_aspect_ratio()
+                .then_some(CssPixels::default()),
+            ..ChildLayoutResult::default()
+        },
+        _ => ChildLayoutResult::default(),
+    }
+}
+
+/// Lays out the absolutely positioned boxes whose containing block is the root of `body_run`, against the root's
+/// final sizes and box sides `root_in_own_frame`. Returns whether there were any.
+fn lay_out_abspos_contained_by_run_root(
+    body_run: &FormattingContextRun,
+    root_in_own_frame: used_values::RootInputCells,
+    own_frame: geometry::Frame,
+) -> bool {
+    let Some(fragments) = body_run.fragments else {
+        return false;
+    };
+    let mut batch = fragments.take_abspos_contained_by_root(&body_run.pass);
+    if batch.is_empty() {
+        return false;
+    }
+    fragments.keep_root_cells_for_contained_abspos(fragment_tree::CellsInFrame {
+        cells: root_in_own_frame,
+        frame: own_frame,
+    });
+    // NB: Laying out an absolutely positioned box can hand the root more, such as a fixed-position descendant of one
+    //     whose containing block is the root.
+    while !batch.is_empty() {
+        lay_out_pending_abspos_children(body_run, batch);
+        batch = fragments.take_abspos_contained_by_root(&body_run.pass);
+    }
+    true
 }
 
 /// The frame in which `node` lays out its contents: that of its writing mode.
-pub(crate) fn frame_established_by(callbacks: &LayoutPass<'_>, node: Node) -> geometry::Frame {
-    callbacks
-        .computed_values_view_if_styled(node)
-        .map_or(callbacks.frame, |style| geometry::Frame::of(style.writing_mode()))
+pub(crate) fn frame_established_by(pass: &LayoutPass<'_>, node: Node) -> geometry::Frame {
+    pass.computed_values_view_if_styled(node)
+        .map_or(pass.frame, |style| geometry::Frame::of(style.writing_mode()))
 }
 
-/// Runs `body` with the run root's metrics read in the frame it lays out its contents in.
-fn in_own_frame<R>(
-    run: &FormattingContextRun,
-    parent_frame: geometry::Frame,
-    own_frame: geometry::Frame,
-    body: impl FnOnce() -> R,
-) -> R {
-    if parent_frame == own_frame {
-        return body();
-    }
-    let used = run.records.used_values(run.box_);
-    used.move_box_metrics_to_frame(parent_frame, own_frame);
-    let result = body();
-    used.move_box_metrics_to_frame(own_frame, parent_frame);
-    result
-}
-
-/// Moves the root of a run whose writing mode establishes a frame other than its parent's into its own frame, where
-/// its contents are laid out, and returns the input for laying them out there.
-fn enter_own_frame(
+/// The input for laying out the contents of a run root whose writing mode establishes a frame other than its parent's,
+/// in that frame.
+fn body_input_in_own_frame(
     run: &FormattingContextRun,
     body_run: &FormattingContextRun,
+    sized_root_in_own_frame: sizing_context::SizedCells<'_>,
     input: &LayoutInput,
     body_input: LayoutInput,
     parent_frame: geometry::Frame,
     own_frame: geometry::Frame,
 ) -> LayoutInput {
     let node = run.box_;
-    let used = run.records.used_values(node);
-    used.move_box_metrics_to_frame(parent_frame, own_frame);
+    let used = sized_root_in_own_frame.cells;
     if !parent_frame.is_orthogonal_to(own_frame) {
         // NB: Sizes keep their axes between frames that are not orthogonal, so the contents are laid out with the
         //     input the root's sizing gave them, apart from the parent's block formatting context they leave.
@@ -2612,13 +2855,10 @@ fn enter_own_frame(
     }
     let mut constraints = input.containing_block_constraints;
     let mut available_space = input.available_space;
-    let mut sizing = RootSizingDirectives {
+    let sizing = RootSizingDirectives {
         treat_block_axis_percentage_insets_as_auto_beyond_root: input
             .sizing
             .treat_block_axis_percentage_insets_as_auto_beyond_root,
-        forced_content_inline_size: body_input.sizing.forced_content_inline_size,
-        forced_content_block_size: body_input.sizing.forced_content_block_size,
-        root_keeps_its_committed_geometry: input.sizing.root_keeps_its_committed_geometry,
         ..RootSizingDirectives::default()
     };
     std::mem::swap(
@@ -2627,25 +2867,26 @@ fn enter_own_frame(
     );
     constraints.quirks_mode_percentage_basis_block_size = None;
     std::mem::swap(&mut available_space.inline_size, &mut available_space.block_size);
-    std::mem::swap(
-        &mut sizing.forced_content_inline_size,
-        &mut sizing.forced_content_block_size,
-    );
     // https://drafts.csswg.org/css-writing-modes-4/#orthogonal-flows
     // In the sizing phase [...] the dimensions of the box and the containing block are mapped to the inline
     // size and block size and calculations are performed accordingly using the writing mode of the box
     // establishing the orthogonal flow.
-    if !used.has_definite_inline_size.get() {
+    if !used.has_definite_inline_size() {
         // NB: A flex or grid container sizes its items in both axes before laying out their contents, even where it
         //     leaves a size indefinite for the percentages of their contents.
         let inline_size = if input.participation == ParticipationInParentFormattingContext::Item
-            && NodeFacts::new(&run.callbacks, node).parent_is_flex_or_grid_container()
+            && NodeFacts::new(&run.pass, node).parent_is_flex_or_grid_container()
         {
-            used.content_inline_size.get()
+            used.content_inline_size()
         } else {
-            body_run
-                .sizing()
-                .orthogonal_flow_inline_size(node, available_space, constraints)
+            // NB: The root's own inline size comes from its parent's block size here, which its run observes like a
+            //     percentage block size.
+            run.state.note_box_depends_on_percentage_block_size(node);
+            body_run.sizing().orthogonal_flow_inline_size(
+                sized_root_in_own_frame.sized_box(),
+                available_space,
+                constraints,
+            )
         };
         used.set_content_inline_size(inline_size);
     }
@@ -2658,48 +2899,28 @@ fn enter_own_frame(
     body_input
 }
 
-/// Moves the root of a run back into its parent's frame once its contents are laid out in its own frame, and maps
-/// what the layout found into the parent's frame.
-fn leave_own_frame(
-    run: &FormattingContextRun,
-    body_run: &FormattingContextRun,
+/// Maps what the layout of a run root's contents in its own frame found into its parent's frame.
+fn result_in_parent_frame(
     mut result: ChildLayoutResult,
+    root_in_own_frame: used_values::RootInputCells,
     parent_frame: geometry::Frame,
     own_frame: geometry::Frame,
 ) -> ChildLayoutResult {
-    let used = run.records.used_values(run.box_);
-    // NB: The root's lines are laid out along its own inline axis, so finish them while that is what the root
-    //     record holds.
-    used.finish_line_data(&body_run.callbacks);
     if parent_frame.is_orthogonal_to(own_frame) {
         // https://drafts.csswg.org/css-writing-modes-4/#orthogonal-shrink-to-fit
         // Note that this section requires that when a child box auto-sized in its block axis establishes an
         // orthogonal flow, the used block size of the child is calculated to fit its content; and this resulting
         // content-based size is used as input to the inline-axis min-content size and max-content size of the
         // parent.
-        let content_inline_size = used.content_inline_size.get();
-        // NB: The root's baselines lie across its own block axis, which is the horizontal axis of its parent's frame.
-        let block_start_is_left = matches!(
-            own_frame.side_in(geometry::Side::Top, parent_frame),
-            geometry::Side::Left
+        let content_inline_size = root_in_own_frame.content_inline_size;
+        result.orthogonal_flow_baselines = orthogonal_flow_baselines(
+            result.baselines,
+            root_in_own_frame.content_block_size,
+            parent_frame,
+            own_frame,
         );
-        let content_block_size = used.content_block_size.get();
-        let along_parent_horizontal_axis = |baseline: Option<CssPixels>| {
-            baseline.map(|baseline| {
-                if block_start_is_left {
-                    baseline
-                } else {
-                    content_block_size - baseline
-                }
-            })
-        };
-        let orthogonal_flow_baselines = DerivedBaselines {
-            inline_alignment: None,
-            first: along_parent_horizontal_axis(result.baselines.first),
-            last: along_parent_horizontal_axis(result.baselines.last),
-        };
-        result.orthogonal_flow_baselines =
-            (orthogonal_flow_baselines != DerivedBaselines::default()).then_some(orthogonal_flow_baselines);
+        // NB: The wrapper's content inline size in its own frame is the border box inline size of its table box.
+        let table_box_border_box_inline_size = result.table_wrapper_content_inline_size;
         // NB: The inline size of a table wrapper in its parent's frame is the block size of its content in its own
         //     frame.
         if result.table_wrapper_content_inline_size.is_some() {
@@ -2710,19 +2931,43 @@ fn leave_own_frame(
         result.content_block_size_for_aspect_ratio_minimum = None;
         // NB: The block size of a table box in its parent's frame is its inline size in the frame of its wrapper.
         if result.table_box_in_wrapper_border_box_block_size.is_some() {
-            let table_box = run
-                .records
-                .box_metrics_of(body_run.sizing().table_box_inside_wrapper(run.box_));
-            result.table_box_in_wrapper_border_box_block_size =
-                Some(table_box.border_box_inline_size(table_box.uses_collapsing_borders_model()));
+            result.table_box_in_wrapper_border_box_block_size = table_box_border_box_inline_size;
         }
     }
-    used.move_box_metrics_to_frame(own_frame, parent_frame);
     result
+}
+
+fn orthogonal_flow_baselines(
+    baselines: DerivedBaselines,
+    content_block_size: CssPixels,
+    parent_frame: geometry::Frame,
+    own_frame: geometry::Frame,
+) -> Option<DerivedBaselines> {
+    // NB: The root's baselines lie across its own block axis, which is the horizontal axis of its parent's frame.
+    let block_start_is_left = matches!(
+        own_frame.side_in(geometry::Side::Top, parent_frame),
+        geometry::Side::Left
+    );
+    let along_parent_horizontal_axis = |baseline: Option<CssPixels>| {
+        baseline.map(|baseline| {
+            if block_start_is_left {
+                baseline
+            } else {
+                content_block_size - baseline
+            }
+        })
+    };
+    let orthogonal_flow_baselines = DerivedBaselines {
+        inline_alignment: None,
+        first: along_parent_horizontal_axis(baselines.first),
+        last: along_parent_horizontal_axis(baselines.last),
+    };
+    (orthogonal_flow_baselines != DerivedBaselines::default()).then_some(orthogonal_flow_baselines)
 }
 
 fn finalize_atomic_root_block_size(
     run: &FormattingContextRun,
+    sized_root: sizing_context::SizedCells<'_>,
     input: &LayoutInput,
     automatic_content_block_size_of_completed_body_run: CssPixels,
 ) {
@@ -2730,274 +2975,455 @@ fn finalize_atomic_root_block_size(
     let available_space = input.available_space;
     let constraints = input.containing_block_constraints;
     let sizing = run.sizing();
-    if sizing.box_is_sized_as_replaced_element(node, available_space, constraints) {
+    if sizing.box_is_sized_as_replaced_element(sized_root.sized_box(), available_space, constraints) {
         return;
     }
-    if sizing.should_treat_block_size_as_auto(node, available_space, constraints) {
+    if sizing.should_treat_block_size_as_auto(sized_root.sized_box(), available_space, constraints) {
         let parent_lays_out_root_as_math_content =
-            formatting_context_type_created_by_box(NodeFacts::new(&run.callbacks, run.callbacks.parent(node)))
+            formatting_context_type_created_by_box(NodeFacts::new(&run.pass, run.pass.parent(node)))
                 == Some(FormattingContextType::Math);
         let automatic_block_size = if parent_lays_out_root_as_math_content {
             automatic_content_block_size_of_completed_body_run
         } else {
             block_formatting_context::floor_list_item_automatic_block_size_by_marker_line_height(
-                run.callbacks,
+                run.pass,
                 node,
                 automatic_content_block_size_of_completed_body_run,
             )
         };
         sizing.resolve_used_block_size_if_treated_as_auto(
-            node,
+            sized_root,
             available_space,
             constraints,
             Some(automatic_block_size),
             || unreachable!("a completed atomic run always supplies its automatic content block size"),
         );
     } else {
-        sizing.resolve_used_block_size_if_not_treated_as_auto(node, available_space, constraints);
+        sizing.resolve_used_block_size_if_not_treated_as_auto(sized_root, available_space, constraints);
     }
 }
 
 pub(crate) fn propagate_percentage_block_size_dependency_to_containing_block(
-    records: &RunRecords,
-    callbacks: &LayoutPass<'_>,
+    state: &RunState,
+    pass: &LayoutPass<'_>,
     child: Node,
     child_depends_on_percentage_block_size: bool,
 ) {
-    let run_root_reports_its_dependency_through_its_run_result = child == records.root();
+    let run_root_reports_its_dependency_through_its_run_result = child == state.root();
     if run_root_reports_its_dependency_through_its_run_result {
         return;
     }
-    let facts = NodeFacts::new(callbacks, child);
+    let facts = NodeFacts::new(pass, child);
     let resolves_against_containing_blocks_final_size = facts.is_absolutely_positioned();
     if resolves_against_containing_blocks_final_size {
         return;
     }
     let relative_block_insets_resolve_against_containing_block = facts.is_relatively_positioned() && {
-        let style = StyleValues::for_node(callbacks, child);
+        let style = StyleValues::for_node(pass, child);
         style.inset_top().contains_percentage() || style.inset_bottom().contains_percentage()
     };
     if !child_depends_on_percentage_block_size && !relative_block_insets_resolve_against_containing_block {
         return;
     }
-    let containing_block = callbacks.in_flow_containing_block(child);
-    let containing_block_or_run_root_that_forwarded_the_basis =
-        if !containing_block.is_invalid() && records.holds_box(containing_block) {
-            containing_block
-        } else {
-            records.root()
-        };
-    records.note_descendant_depends_on_percentage_block_size(containing_block_or_run_root_that_forwarded_the_basis);
+    // NB: The nearest box at or above the containing block whose dependency this run resolves hears of it, which is
+    //     the run root where the containing block lies above it.
+    let mut box_resolving_the_dependency = pass.in_flow_containing_block(child);
+    while !box_resolving_the_dependency.is_invalid()
+        && !state.resolves_percentage_block_size_dependency_of(box_resolving_the_dependency)
+    {
+        box_resolving_the_dependency = pass.parent(box_resolving_the_dependency);
+    }
+    if box_resolving_the_dependency.is_invalid() {
+        box_resolving_the_dependency = state.root();
+    }
+    state.note_descendant_depends_on_percentage_block_size(box_resolving_the_dependency);
 }
 
-/// The layout of a child: its outcome, and the fragments its placement takes.
-pub(crate) struct ChildLayout {
-    pub(crate) outcome: ChildLayoutOutcome,
-    pub(crate) fragment_arrival: Option<fragment_tree::ChildFragmentArrival>,
+/// What the run of a parent knows of a child it sized itself, besides the child's cells.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SkippedChild {
+    pub(crate) depends_on_percentage_block_size: bool,
+    /// For an absolutely positioned child, the used values of its inset properties.
+    pub(crate) out_of_flow_root_used_insets: Option<run_state::UsedInsets>,
+}
+
+/// The layout of a child its parent takes in: the cells the parent's own run sized it in, or the result of the child's
+/// own run, whose root fragment the child's placement takes.
+#[must_use]
+pub(crate) enum ChildLayout {
+    SizedInParentRun {
+        cells: used_values::RootInputCells,
+        skipped: SkippedChild,
+    },
+    Laid(LayoutResultHandle),
 }
 
 impl ChildLayout {
-    fn without_fragments(outcome: ChildLayoutOutcome) -> Self {
-        Self {
-            outcome,
-            fragment_arrival: None,
+    /// The result of the child's run, where a run of its own laid it out.
+    pub(crate) fn result(&self) -> Option<&ChildLayoutResult> {
+        match self {
+            Self::SizedInParentRun { .. } => None,
+            Self::Laid(layout) => Some(&layout.outcome),
         }
+    }
+
+    /// The child's cells as its parent keeps them, in the parent's frame.
+    pub(crate) fn cells(&self) -> used_values::RootInputCells {
+        match self {
+            Self::SizedInParentRun { cells, .. } => *cells,
+            Self::Laid(layout) => layout.cells(),
+        }
+    }
+
+    /// The baselines of the child's contents, which the parent's run lays out none of where it sizes the child itself.
+    pub(crate) fn baselines(&self) -> DerivedBaselines {
+        self.result()
+            .map_or_else(DerivedBaselines::default, |result| result.baselines)
+    }
+
+    /// For a child that establishes an orthogonal flow, its baselines along the horizontal axis of the parent's frame.
+    pub(crate) fn orthogonal_flow_baselines(&self) -> Option<DerivedBaselines> {
+        self.result()?.orthogonal_flow_baselines
+    }
+
+    /// For an absolutely positioned child, the used values of its inset properties.
+    pub(crate) fn out_of_flow_root_used_insets(&self) -> Option<run_state::UsedInsets> {
+        match self {
+            Self::SizedInParentRun { skipped, .. } => skipped.out_of_flow_root_used_insets,
+            Self::Laid(layout) => layout.outcome.out_of_flow_root_used_insets,
+        }
+    }
+
+    /// Whether the child depends on the block size its percentages resolve against, which the box containing it hears
+    /// of.
+    pub(crate) fn child_depends_on_percentage_block_size(&self) -> bool {
+        match self {
+            Self::SizedInParentRun { skipped, .. } => skipped.depends_on_percentage_block_size,
+            Self::Laid(layout) => layout.outcome.depends_on_percentage_block_size,
+        }
+    }
+
+    /// Notes for the box containing `child`, laid out as this, whether `child` depends on the block size its
+    /// percentages resolve against.
+    pub(crate) fn report_percentage_block_size_dependency_of(&self, run: &FormattingContextRun, child: Node) {
+        propagate_percentage_block_size_dependency_to_containing_block(
+            run.state,
+            &run.pass,
+            child,
+            self.child_depends_on_percentage_block_size(),
+        );
+    }
+
+    /// Whether the child's run laid out absolutely positioned boxes against the final sizes and box sides of the child.
+    pub(crate) fn laid_out_abspos_contained_by_root(&self) -> bool {
+        matches!(self, Self::Laid(layout) if layout.observed.laid_out_abspos_contained_by_root)
+    }
+
+    /// What placing the child takes of its layout.
+    pub(crate) fn placed_child(&self) -> PlacedChild {
+        PlacedChild::of_layout(self)
+    }
+
+    /// The root fragment of the child's run that the child's placement in `run` takes, where `run` builds fragments. A
+    /// stored run's fragment can show the box as it was committed since through another fragment, which it then is.
+    pub(crate) fn into_fragment_arrival(self, run: &FormattingContextRun) -> Option<fragment_tree::RunRootFragment> {
+        let takes_fragment = run.fragments.is_some();
+        let (root, reuses_stored_run) = match self {
+            Self::SizedInParentRun { .. } => return None,
+            Self::Laid(LayoutResultHandle::Owned(result)) => (result.fragment.filter(|_| takes_fragment), false),
+            Self::Laid(LayoutResultHandle::Stored(entry)) => (
+                entry.result.fragment.as_ref().filter(|_| takes_fragment).cloned(),
+                false,
+            ),
+            Self::Laid(LayoutResultHandle::Reused { entry, .. }) => {
+                (entry.result.fragment.as_ref().filter(|_| takes_fragment).cloned(), true)
+            }
+        };
+        root.map(|root| {
+            let fragment = reuses_stored_run
+                .then(|| fragment_tree::previously_committed_fragment_matching(&run.pass, &root.fragment))
+                .flatten()
+                .unwrap_or(root.fragment);
+            fragment_tree::RunRootFragment {
+                fragment,
+                payloads_past_run: root.payloads_past_run,
+            }
+        })
     }
 }
 
-pub(crate) fn layout_inside_child(
-    run: &FormattingContextRun,
-    parent_block: Option<&block_formatting_context::BlockFormattingContext>,
-    parent_grid: Option<&grid_formatting_context::GridFormattingContext>,
-    child: Node,
-    input: LayoutInput,
-    force_independent_context_run: bool,
-) -> ChildLayout {
-    let child_input_cells = run.records.box_metrics_of(child).input_cells();
-    layout_inside_child_with_input_cells(
-        run,
-        parent_block,
-        parent_grid,
-        child,
-        input,
-        child_input_cells,
-        force_independent_context_run,
-    )
-}
-
-/// Lays out `child` with the input cells its parent sized it to: hands them to the child's run, or gives them to the
-/// child's record where the parent lays the child out itself.
+/// Lays out `child` with the input cells its parent sized it to: hands them to the child's run, with the inline layout
+/// `table_inline_layout` the parent found for a table wrapper or table box, or sizes the child in them here where it
+/// needs no run of its own.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_inside_child_with_input_cells(
     run: &FormattingContextRun,
     parent_block: Option<&block_formatting_context::BlockFormattingContext>,
     parent_grid: Option<&grid_formatting_context::GridFormattingContext>,
     child: Node,
     input: LayoutInput,
-    mut child_input_cells: used_values::RootInputCells,
+    child_input_cells: used_values::RootInputCells,
+    table_inline_layout: Option<std::sync::Arc<table_formatting_context::TableInlineLayout>>,
     force_independent_context_run: bool,
+    percentage_block_insets_of_containing_block_have_definite_basis: bool,
 ) -> ChildLayout {
-    let facts = NodeFacts::new(&run.callbacks, child);
-    let child_run_builds_fragments = run_builds_fragments(&input, run.fragments.is_some());
-    if let Some((padding_top, padding_bottom)) = input.sizing.table_cell_intrinsic_block_padding {
-        debug_assert!(facts.is_table_cell());
-        debug_assert!(matches!(
-            input.participation,
-            ParticipationInParentFormattingContext::Item
-        ));
-        child_input_cells.padding_top += padding_top;
-        child_input_cells.padding_bottom += padding_bottom;
-    }
-    let record_kept_by_parent = (!run.records.keeps_child_without_record(child)).then(|| {
-        let used = run.records.used_values(child);
-        child_input_cells.apply_to_record(used);
-        used
-    });
-    // NB: A child kept without a record that this run lays out itself gets a record of the cells it was handed.
-    let record_for_this_run =
-        || record_kept_by_parent.unwrap_or_else(|| run.records.lay_out_child_in_this_run(child, child_input_cells));
-    let skipped = || ChildLayoutOutcome::Skipped {
-        depends_on_percentage_block_size: run.sizing().skipped_child_depends_on_percentage_block_size(child),
+    let facts = NodeFacts::new(&run.pass, child);
+    let created_fc_type = formatting_context_type_created_by_box(facts);
+    let child_run_builds_fragments = RunMode::of(&input, run.mode.builds_fragments(), false).builds_fragments();
+    let sized_in_parent_run = |cells, out_of_flow_root_used_insets| ChildLayout::SizedInParentRun {
+        cells,
+        skipped: SkippedChild {
+            depends_on_percentage_block_size: run.sizing().skipped_child_depends_on_percentage_block_size(child),
+            out_of_flow_root_used_insets,
+        },
     };
-    if !force_independent_context_run
+    if is_empty_atomic_block_sized_in_parent_run(
+        run,
+        child,
+        facts,
+        created_fc_type,
+        &input,
+        force_independent_context_run,
+    ) {
+        // OPTIMIZATION: An empty atomic block has no formatting-context body output. Size it in the
+        // parent run, which will also construct its fragment when placing the box.
+        let cells_of_this_layout = Cell::new(child_input_cells);
+        run.sizing().dimension_empty_atomic_root(
+            sizing_context::SizedCells::new(child, &cells_of_this_layout, run.pass.frame),
+            input.available_space,
+            input.containing_block_constraints,
+            child_run_builds_fragments,
+        );
+        return sized_in_parent_run(cells_of_this_layout.get(), None);
+    }
+    if is_childless_box_sized_in_parent_run(facts, created_fc_type) {
+        let cells_of_this_layout = Cell::new(child_input_cells);
+        let out_of_flow_root_used_insets =
+            size_skipped_independent_root(run, parent_block, child, &cells_of_this_layout, &input);
+        return sized_in_parent_run(cells_of_this_layout.get(), out_of_flow_root_used_insets);
+    }
+
+    let plan = child_run_plan(
+        run,
+        child,
+        created_fc_type,
+        input,
+        force_independent_context_run,
+        percentage_block_insets_of_containing_block_have_definite_basis,
+    );
+    let subgrid_parent = parent_grid
+        .filter(|_| plan.fc_type == FormattingContextType::Grid)
+        .and_then(|grid| grid.subgrid_parent_of(child));
+    let side = RunSideInputs {
+        subgrid_parent: subgrid_parent.as_ref(),
+        table_inline_layout,
+        fragmentainer: None,
+    };
+    run_formatting_context(
+        run.pass,
+        RunRequest::of_child(run, child, plan, child_input_cells),
+        side,
+    )
+}
+
+fn is_empty_atomic_block_sized_in_parent_run(
+    run: &FormattingContextRun,
+    child: Node,
+    facts: NodeFacts<'_>,
+    created_fc_type: Option<FormattingContextType>,
+    input: &LayoutInput,
+    force_independent_context_run: bool,
+) -> bool {
+    !force_independent_context_run
         && !facts.node_has_size_containment()
         && matches!(
             input.participation,
             ParticipationInParentFormattingContext::AtomicInline
         )
-        && formatting_context_type_created_by_box(facts) == Some(FormattingContextType::Block)
-        && run.callbacks.first_child(child).is_invalid()
-    {
-        // OPTIMIZATION: An empty atomic block has no formatting-context body output. Size it in the
-        // parent run, which will also construct its fragment when placing the box.
-        let used = record_for_this_run();
-        let committed_fragment = run.sizing().dimension_empty_atomic_root(
-            child,
-            input.available_space,
-            input.containing_block_constraints,
-            child_run_builds_fragments,
-        );
-        // OPTIMIZATION: A box that took its metrics from its committed fragment is placed with that fragment, where
-        // it shows the box as the record holds it.
-        let fragment_arrival = committed_fragment
-            .filter(|fragment| {
-                run.fragments.is_some()
-                    && fragment.is_plain_box()
-                    && used.shows_box_of_fragment(fragment)
-                    && !facts.has_anchor_names()
-            })
-            .map(|fragment| fragment_tree::ChildFragmentArrival::CommittedFragment {
-                fragment,
-                reuses_subtree: false,
-            });
-        store_derived_baselines(used, DerivedBaselines::default());
-        return ChildLayout {
-            outcome: skipped(),
-            fragment_arrival,
-        };
-    }
+        && created_fc_type == Some(FormattingContextType::Block)
+        && run.pass.first_child(child).is_invalid()
+}
+
+fn is_childless_box_sized_in_parent_run(facts: NodeFacts<'_>, created_fc_type: Option<FormattingContextType>) -> bool {
     let creates_replaced_context = matches!(
-        formatting_context_type_created_by_box(facts),
+        created_fc_type,
         Some(FormattingContextType::InternalReplaced | FormattingContextType::ReplacedWithChildren)
     );
-    if !facts.can_have_children() && !creates_replaced_context {
-        record_for_this_run();
-        size_skipped_independent_root(run, parent_block, child, &input);
-        return ChildLayout::without_fragments(skipped());
+    !facts.can_have_children() && !creates_replaced_context
+}
+
+pub(crate) struct ChildRunJob {
+    request: RunRequest,
+    attempt: Result<fc_run_cache::FcRunCacheAttempt, fc_run_cache::FcRunCacheHit>,
+}
+
+impl ChildRunJob {
+    pub(crate) fn child(&self) -> Node {
+        self.request.node
     }
 
-    let Some(ChildRunPlan {
-        fc_type,
-        root_containing_block,
-        input,
-    }) = child_run_plan(run, child, input, force_independent_context_run)
-    else {
-        record_for_this_run();
-        if force_independent_context_run {
-            return ChildLayout::without_fragments(skipped());
-        }
-        return ChildLayout::without_fragments(ChildLayoutOutcome::ReenterCurrent);
-    };
-    assert!(
-        record_kept_by_parent.is_none(),
-        "{child:?} is handed to a run of its own by a parent that lays it out itself"
-    );
-    let (result, fragment_arrival) = run_formatting_context(
-        run.fragments.as_deref(),
-        child_input_cells,
-        child,
-        root_containing_block,
-        parent_grid,
-        fc_type,
-        run.should_collect_devtools_layout_data,
-        run.callbacks,
-        input,
-        run.records.take_table_inline_layout(child),
-    )
-    .hand_box_back_to(run, child);
-    ChildLayout {
-        outcome: ChildLayoutOutcome::Created(result),
-        fragment_arrival,
+    pub(crate) fn reuses_stored_run(&self) -> bool {
+        self.attempt.is_err()
     }
+}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<ChildRunJob>();
+    assert_send::<ChildLayout>();
+    assert_send::<ChildRunShape>();
+    assert_send::<table_formatting_context::TableInlineLayout>();
+};
+
+pub(crate) enum PlannedChildRun {
+    Job(ChildRunJob),
+    Unplanned(used_values::RootInputCells, LayoutInput),
+}
+
+pub(crate) fn plan_child_run(
+    run: &FormattingContextRun,
+    child: Node,
+    input: LayoutInput,
+    child_input_cells: used_values::RootInputCells,
+    percentage_block_insets_of_containing_block_have_definite_basis: bool,
+) -> PlannedChildRun {
+    let facts = NodeFacts::new(&run.pass, child);
+    let created_fc_type = formatting_context_type_created_by_box(facts);
+    if is_empty_atomic_block_sized_in_parent_run(run, child, facts, created_fc_type, &input, false)
+        || is_childless_box_sized_in_parent_run(facts, created_fc_type)
+    {
+        return PlannedChildRun::Unplanned(child_input_cells, input);
+    }
+    let plan = child_run_plan(
+        run,
+        child,
+        created_fc_type,
+        input,
+        false,
+        percentage_block_insets_of_containing_block_have_definite_basis,
+    );
+    let request = RunRequest::of_child(run, child, plan, child_input_cells);
+    let attempt = request.probe(&run.pass, &RunSideInputs::default());
+    PlannedChildRun::Job(ChildRunJob { request, attempt })
+}
+
+fn lay_out_child_run_job_noting_its_host_findings(pass: LayoutPass<'_>, job: ChildRunJob) -> LaidOutChildRun {
+    let host_findings = run_state::HostFindingsSink::default();
+    let layout = lay_out_child_run_job(pass.noting_host_findings_in(&host_findings), job);
+    LaidOutChildRun {
+        layout,
+        host_findings: host_findings.take(),
+    }
+}
+
+pub(crate) struct LaidOutChildRun {
+    pub(crate) layout: ChildLayout,
+    pub(crate) host_findings: run_state::HostFindings,
+}
+
+#[derive(Default)]
+pub(crate) struct ChildRunsLaidOutAhead(Vec<Option<LaidOutChildRun>>);
+
+impl ChildRunsLaidOutAhead {
+    pub(crate) fn lay_out_from_first_miss(
+        run: &FormattingContextRun,
+        first_miss: (usize, ChildRunJob),
+        later: impl IntoIterator<Item = (usize, Node, used_values::RootInputCells, LayoutInput)>,
+        percentage_block_insets_have_definite_basis: bool,
+    ) -> Self {
+        let mut laid_out = Self(Vec::new());
+        let mut jobs = vec![first_miss];
+        for (index, child, cells, input) in later {
+            match plan_child_run(run, child, input, cells, percentage_block_insets_have_definite_basis) {
+                PlannedChildRun::Job(job) if job.reuses_stored_run() => {
+                    laid_out.keep(index, lay_out_child_run_job_noting_its_host_findings(run.pass, job));
+                }
+                PlannedChildRun::Job(job) => jobs.push((index, job)),
+                PlannedChildRun::Unplanned(..) => {}
+            }
+        }
+        match parallel_layout::lay_out_in_parallel(
+            &run.pass,
+            jobs,
+            |(_, job)| job.child(),
+            |pass, (index, job)| (index, lay_out_child_run_job(pass, job)),
+        ) {
+            Ok(tasks) => {
+                for parallel_layout::ForkedTask {
+                    result: (index, layout),
+                    host_findings,
+                } in tasks
+                {
+                    laid_out.keep(index, LaidOutChildRun { layout, host_findings });
+                }
+            }
+            Err(jobs) => {
+                for (index, job) in jobs {
+                    laid_out.keep(index, lay_out_child_run_job_noting_its_host_findings(run.pass, job));
+                }
+            }
+        }
+        laid_out
+    }
+
+    fn keep(&mut self, index: usize, laid_out: LaidOutChildRun) {
+        if self.0.len() <= index {
+            self.0.resize_with(index + 1, || None);
+        }
+        self.0[index] = Some(laid_out);
+    }
+
+    pub(crate) fn take(&mut self, run: &FormattingContextRun, index: usize) -> Option<ChildLayout> {
+        let LaidOutChildRun { layout, host_findings } = self.0.get_mut(index)?.take()?;
+        if !host_findings.is_empty() {
+            run.pass.note_host_findings(|into| into.receive(host_findings));
+        }
+        Some(layout)
+    }
+}
+
+pub(crate) fn lay_out_child_run_job(pass: LayoutPass<'_>, job: ChildRunJob) -> ChildLayout {
+    let ChildRunJob { request, attempt } = job;
+    let outputs = layout_after_probe(pass, &request, RunSideInputs::default(), attempt);
+    child_layout_from_outputs(&pass, &request, outputs)
+}
+
+pub(crate) fn shape_would_reuse_stored_run(pass: &LayoutPass<'_>, shape: &ChildRunShape) -> bool {
+    fc_run_cache::FcRunCacheAttempt::would_reuse_stored_run(
+        shape.node,
+        RunMode::of(&shape.key.input, false, false),
+        true,
+        pass,
+        &shape.key,
+    )
 }
 
 /// Hands what the layout of a child handed its placement to the run's fragment builder, where the child is laid out
 /// but not placed.
 pub(crate) fn leave_child_unplaced(
     run: &FormattingContextRun,
-    fragment_arrival: Option<fragment_tree::ChildFragmentArrival>,
+    unplaced_child: PlacedChild,
+    fragment_arrival: Option<fragment_tree::RunRootFragment>,
 ) {
     if let Some(arrival) = fragment_arrival {
         run.fragments
-            .as_deref()
             .expect("only a run that builds fragments is handed a child's fragments")
-            .leave_child_unplaced(arrival);
+            .leave_child_unplaced(arrival, unplaced_child);
     }
 }
 
-/// The run a table cell's committing run will be (see layout_inside_child), but for the intrinsic block padding that
-/// its table hands it once rows are sized. Laid out ahead of that padding, its outputs stay in the run cache, and the
-/// committing run replays them unless they show that the run observed the root's block padding (see
-/// fc_run_cache::run_observes_root_block_padding).
-pub(crate) fn table_cell_run_shape_ahead_of_its_intrinsic_block_padding(
-    run: &FormattingContextRun,
-    cell: Node,
-    cell_input_cells: used_values::RootInputCells,
-    mut input: LayoutInput,
-) -> Option<ChildRunShape> {
-    debug_assert!(matches!(
-        input.participation,
-        ParticipationInParentFormattingContext::Item
-    ));
-    input.sizing.table_cell_intrinsic_block_padding = Some((CssPixels::default(), CssPixels::default()));
-    let plan = child_run_plan(run, cell, input, false)?;
-    Some(ChildRunShape {
-        node: cell,
-        fc_type: plan.fc_type,
-        input: plan.input,
-        root_cells: cell_input_cells,
-        root_containing_block: plan.root_containing_block,
-    })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ChildRunShape {
     pub(crate) node: Node,
-    pub(crate) fc_type: FormattingContextType,
-    pub(crate) input: LayoutInput,
-    pub(crate) root_cells: used_values::RootInputCells,
+    pub(crate) key: fc_run_cache::LayoutRequest,
     pub(crate) root_containing_block: Node,
 }
 
 impl ChildRunShape {
     pub(crate) fn lays_out_at(&self, inline_size: CssPixels, constraints: ContainingBlockConstraints) -> bool {
-        self.root_cells.content_inline_size == inline_size && self.input.containing_block_constraints == constraints
+        self.key.root_cells.content_inline_size == inline_size
+            && self.key.input.containing_block_constraints == constraints
     }
-}
-
-/// A formatting context that sizes its children in cells of its own before laying them out by runs of their own.
-pub(crate) trait ChildrenSizedInParentCells {
-    /// The cells this context sizes `node` in, if it is one of those children.
-    fn child_input_cells(&self, node: Node) -> Option<used_values::RootInputCells>;
 }
 
 pub(crate) trait ChildRunShapes {
@@ -3027,7 +3453,7 @@ pub(crate) fn item_is_block_container_whose_committing_run_can_adopt_its_measure
 
 impl ChildRunShape {
     pub(crate) fn of_measurement_root(
-        callbacks: &LayoutPass<'_>,
+        pass: &LayoutPass<'_>,
         node: Node,
         root_cells: used_values::RootInputCells,
         input: LayoutInput,
@@ -3035,10 +3461,13 @@ impl ChildRunShape {
         debug_assert_eq!(input.participation, ParticipationInParentFormattingContext::Root);
         Self {
             node,
-            fc_type: independent_formatting_context_type(node, callbacks),
-            input,
-            root_cells,
-            root_containing_block: callbacks.containing_block_for_child_run(node, &input.participation),
+            root_containing_block: pass.containing_block_for_child_run(node, &input.participation),
+            key: fc_run_cache::LayoutRequest::new(
+                pass,
+                independent_formatting_context_type(node, pass),
+                input,
+                root_cells,
+            ),
         }
     }
 }
@@ -3049,196 +3478,64 @@ pub(crate) struct ChildRunPlan {
     pub(crate) input: LayoutInput,
 }
 
+/// How `child` is laid out by a run of its own, where the block-axis percentage insets of the boxes in the child's
+/// containing block resolve against a definite block size if
+/// `percentage_block_insets_of_containing_block_have_definite_basis`.
 pub(crate) fn child_run_plan(
     run: &FormattingContextRun,
     child: Node,
+    created_fc_type: Option<FormattingContextType>,
     mut input: LayoutInput,
     force_independent_context_run: bool,
-) -> Option<ChildRunPlan> {
-    let fc_type = formatting_context_type_created_by_box(NodeFacts::new(&run.callbacks, child)).or_else(|| {
-        force_independent_context_run.then(|| independent_formatting_context_type(child, &run.callbacks))
-    })?;
-    let root_containing_block = run
-        .callbacks
-        .containing_block_for_child_run(child, &input.participation);
-    // https://drafts.csswg.org/css-sizing-3/#definite
-    // "Additionally, the size of the containing block of an absolutely positioned element is always definite with
-    //  respect to that element."
-    // NB: That containing block may also have been laid out by a run other than this one, which holds no record of it.
-    input.sizing.treat_block_axis_percentage_insets_as_auto_beyond_root = match input.participation {
-        ParticipationInParentFormattingContext::AbsolutelyPositioned(_) => false,
-        _ => treat_block_axis_percentage_insets_as_auto_beyond_anonymous_child_root(
-            run.records,
-            &run.callbacks,
-            child,
-            root_containing_block,
-            run.box_,
-            run.treat_block_axis_percentage_insets_as_auto_beyond_root,
-        ),
-    };
-    Some(ChildRunPlan {
+    percentage_block_insets_of_containing_block_have_definite_basis: bool,
+) -> ChildRunPlan {
+    let child_facts = NodeFacts::new(&run.pass, child);
+    let fc_type = created_fc_type.unwrap_or_else(|| {
+        assert!(
+            force_independent_context_run,
+            "{child:?} is handed to a run of its own without a formatting context of its own"
+        );
+        assert!(
+            child_facts.is_block_container(),
+            "a box that creates no formatting context must be a block container to be laid out in one"
+        );
+        FormattingContextType::Block
+    });
+    let root_containing_block = run.pass.containing_block_for_child_run(child, &input.participation);
+    // NB: Percentages see through an anonymous root to the block size of its containing block.
+    input.sizing.treat_block_axis_percentage_insets_as_auto_beyond_root = child_facts.is_anonymous()
+        && !child_facts.is_table_cell()
+        && !percentage_block_insets_of_containing_block_have_definite_basis;
+    ChildRunPlan {
         fc_type,
         root_containing_block,
         input,
-    })
+    }
 }
 
 pub(crate) fn lay_out_measurement_root_for_its_result(
-    callbacks: LayoutPass<'_>,
+    pass: LayoutPass<'_>,
     node: Node,
     root_cells: used_values::RootInputCells,
     input: LayoutInput,
 ) -> ChildLayoutResult {
-    lay_out_shape_for_its_result(
-        callbacks,
-        ChildRunShape::of_measurement_root(&callbacks, node, root_cells, input),
-    )
+    lay_out_shape_for_its_result(pass, ChildRunShape::of_measurement_root(&pass, node, root_cells, input))
 }
 
-pub(crate) fn lay_out_shape_for_its_result(callbacks: LayoutPass<'_>, shape: ChildRunShape) -> ChildLayoutResult {
-    let ChildRunShape {
-        node,
-        fc_type,
-        input,
-        root_cells,
-        root_containing_block,
-    } = shape;
-    let builds_fragments = run_builds_fragments(&input, false);
-    let lay_out = |root_cells, input, previous_line_data| {
-        execute_formatting_context_run(
-            builds_fragments,
-            root_cells,
-            node,
-            root_containing_block,
-            None,
-            fc_type,
-            false,
-            callbacks,
-            input,
-            previous_line_data,
-            None,
-            None,
-        )
-    };
-    let result_with_host_findings = |outputs: &RunOutputs| {
-        callbacks.scratch().receive_host_findings(outputs.host_findings.clone());
-        outputs.result
-    };
-    if callbacks.scratch().reads_no_memoized_layout() {
-        return result_with_host_findings(&lay_out(root_cells, input, None));
-    }
-    let runs_ahead_of_intrinsic_block_padding =
-        builds_fragments && input.sizing.table_cell_intrinsic_block_padding.is_some();
-    let cache_key = fc_run_cache::FcRunCacheKey::new(fc_type, input, root_cells);
-    let cache_attempt = match fc_run_cache::FcRunCacheAttempt::probe(
-        node,
-        false,
-        builds_fragments,
-        false,
-        true,
-        &callbacks,
-        &cache_key,
-    ) {
-        Ok(attempt) => attempt,
-        Err(hit) => {
-            let action = if runs_ahead_of_intrinsic_block_padding {
-                "READ RESULT AHEAD OF INTRINSIC BLOCK PADDING"
-            } else {
-                "READ RESULT"
-            };
-            let _trace = callbacks.arena().layout_trace.run(node, fc_type, || action);
-            return result_with_host_findings(&hit.entry.outputs);
-        }
-    };
-    let action = if runs_ahead_of_intrinsic_block_padding {
-        "RUN AHEAD OF INTRINSIC BLOCK PADDING"
-    } else {
-        cache_attempt.trace_action()
-    };
-    let _trace = callbacks.arena().layout_trace.run(node, fc_type, || action);
-    let previous_line_data = cache_attempt.previous_line_data();
-    let discarded_outputs = run_repeatability::lay_out_discarded_run(&callbacks, || lay_out(root_cells, input, None));
-    let outputs = lay_out(root_cells, input, previous_line_data);
-    if let Some(discarded_outputs) = &discarded_outputs {
-        run_repeatability::verify_repeated_run(&callbacks, node, discarded_outputs, &outputs);
-    }
-    if cache_attempt.stores_outputs() {
-        run_repeatability::verify_run_ignores_its_unobserved_own_block_size_and_block_margins(
-            &callbacks,
-            node,
-            root_cells,
-            input,
-            &outputs,
-            |other_root_cells, other_input| lay_out(other_root_cells, other_input, None),
-        );
-    }
-    cache_attempt.conclude(&callbacks, node, cache_key, &input, &outputs);
-    result_with_host_findings(&outputs)
+pub(crate) fn lay_out_shape_for_its_result(pass: LayoutPass<'_>, shape: ChildRunShape) -> ChildLayoutResult {
+    let mut layout = layout(pass, &RunRequest::of_shape(shape), RunSideInputs::default());
+    pass.receive_residue(layout.take_residue());
+    layout.outcome
 }
 
 // NB: An item that establishes an orthogonal flow sizes itself along its container's block axis, so its run owns its
 //     root input cells.
-pub(super) fn parent_owns_root_input_cells(callbacks: &LayoutPass<'_>, box_: Node, input: &LayoutInput) -> bool {
+pub(super) fn parent_owns_root_input_cells(pass: &LayoutPass<'_>, box_: Node, input: &LayoutInput) -> bool {
     input.participation == ParticipationInParentFormattingContext::Item
-        && !frame_established_by(callbacks, box_).is_orthogonal_to(callbacks.frame)
+        && !frame_established_by(pass, box_).is_orthogonal_to(pass.frame)
 }
 
-fn own_block_size_observation_of_item_run(
-    run: &FormattingContextRun,
-    fc_type: FormattingContextType,
-    input: &LayoutInput,
-    result: &ChildLayoutResult,
-) -> OwnBlockSizeObservation {
-    let item_is_plain_block_container_laid_out_without_its_own_block_size = fc_type == FormattingContextType::Block
-        && !run.callbacks.frame.is_transposed()
-        && parent_owns_root_input_cells(&run.callbacks, run.box_, input)
-        && !result.depends_on_percentage_block_size
-        && !run
-            .records
-            .percentage_block_size_dependency_of(run.box_)
-            .has_descendant_that_depends_on_percentage_block_size
-        && !block_formatting_context::root_lays_out_content_against_its_own_block_size(&run.sizing(), run.box_)
-        && !root_content_includes_an_orthogonal_flow_sized_by_the_root_block_size(&run.callbacks, run.box_);
-    if item_is_plain_block_container_laid_out_without_its_own_block_size {
-        OwnBlockSizeObservation::Unobserved
-    } else {
-        OwnBlockSizeObservation::Observed
-    }
-}
-
-fn root_content_includes_an_orthogonal_flow_sized_by_the_root_block_size(
-    callbacks: &LayoutPass<'_>,
-    root: Node,
-) -> bool {
-    let mut boxes_whose_children_the_root_contains: smallvec::SmallVec<[Node; 8]> = smallvec::smallvec![root];
-    while let Some(container) = boxes_whose_children_the_root_contains.pop() {
-        for child in callbacks.children(container) {
-            let facts = NodeFacts::new(callbacks, child);
-            if facts.is_text_node() || facts.is_absolutely_positioned() {
-                continue;
-            }
-            if frame_established_by(callbacks, child).is_orthogonal_to(callbacks.frame) {
-                return true;
-            }
-            if facts.is_anonymous() || (facts.is_inline() && !facts.is_atomic_inline()) {
-                boxes_whose_children_the_root_contains.push(child);
-            }
-        }
-    }
-    false
-}
-
-/// Whether the run is of an item block container whose content resolves percentages against the container itself.
-fn item_run_never_observes_percentage_inline_basis(
-    run: &FormattingContextRun,
-    fc_type: FormattingContextType,
-    input: &LayoutInput,
-) -> bool {
-    fc_type == FormattingContextType::Block
-        && parent_owns_root_input_cells(&run.callbacks, run.box_, input)
-        && !run.sizing().measurement_root_observes_percentage_inline_basis(run.box_)
-}
-
+/// The content block size an item takes once its contents are laid out, which its run gives its root at its end.
 pub(super) fn content_block_size_adopted_after_run(
     input: &LayoutInput,
     automatic_content_block_size: CssPixels,
@@ -3246,58 +3543,45 @@ pub(super) fn content_block_size_adopted_after_run(
     if input.participation != ParticipationInParentFormattingContext::Item {
         return None;
     }
-    input.sizing.content_block_size_after_inside_layout.or(input
-        .sizing
-        .adopt_automatic_content_block_size
-        .then_some(automatic_content_block_size))
-}
-
-pub(super) fn run_reads_content_block_size_adopted_after_it(
-    fc_type: FormattingContextType,
-    input: &LayoutInput,
-) -> bool {
-    input.participation == ParticipationInParentFormattingContext::Item
-        && fc_type.registers_abspos_children_against_its_final_block_size()
-}
-
-fn child_run_outcome_from_outputs(
-    callbacks: &LayoutPass<'_>,
-    parent_fragments: Option<&fragment_tree::RunFragmentBuilder>,
-    child: Node,
-    input: &LayoutInput,
-    root_cells: used_values::RootInputCells,
-    outputs: RunOutputs,
-    reuses_committed_subtree: bool,
-) -> ChildRunOutcome {
-    let RunOutputs {
-        result,
-        root,
-        root_outcome,
-        inputs_never_observed: _,
-        host_findings,
-    } = outputs;
-    callbacks.scratch().receive_host_findings(host_findings);
-    let content_block_size_adopted_after_run =
-        content_block_size_adopted_after_run(input, result.automatic_content_block_size);
-    let laid_out_box = root_outcome.laid_out_child_box(root_cells, &result, content_block_size_adopted_after_run);
-    let line_data = root_outcome.line_data;
-    let fragment_arrival = parent_fragments.and(root).map(|root| {
-        debug_assert!(root.node == child, "a child run returned a root for a different box");
-        fragment_tree::ChildFragmentArrival::RunRoot {
-            root,
-            reuses_committed_subtree,
-        }
-    });
-    ChildRunOutcome {
-        result,
-        laid_out_box,
-        line_data,
-        fragment_arrival,
+    match input.sizing.content_block_size_after_run {
+        geometry::ContentBlockSizeAfterRun::HandedOver => None,
+        geometry::ContentBlockSizeAfterRun::Automatic => Some(automatic_content_block_size),
+        geometry::ContentBlockSizeAfterRun::Given(block_size) => Some(block_size),
     }
 }
 
-pub(super) fn independent_formatting_context_type(box_: Node, callbacks: &LayoutPass<'_>) -> FormattingContextType {
-    let facts = NodeFacts::new(callbacks, box_);
+/// The content block size a run with `input` leaves its root with, where the parent owns the root's input cells
+/// `root_cells` and the run's automatic content block size is `automatic_content_block_size`.
+pub(super) fn content_block_size_run_leaves_root_whose_cells_its_parent_owns(
+    input: &LayoutInput,
+    root_cells: used_values::RootInputCells,
+    automatic_content_block_size: CssPixels,
+) -> CssPixels {
+    content_block_size_adopted_after_run(input, automatic_content_block_size)
+        .map_or(root_cells.content_block_size, |block_size| {
+            clamp_to_max_dimension_value(block_size.max(CssPixels::default()))
+        })
+}
+
+/// The layout of the child of the run `request` asked for, whose parent hears at once of what the run found out.
+fn child_layout_from_outputs(
+    pass: &LayoutPass<'_>,
+    request: &RunRequest,
+    mut layout: LayoutResultHandle,
+) -> ChildLayout {
+    debug_assert!(
+        layout
+            .fragment
+            .as_ref()
+            .is_none_or(|root| root.fragment.node == request.node),
+        "a child run returned a root for a different box"
+    );
+    pass.receive_residue(layout.take_residue());
+    ChildLayout::Laid(layout)
+}
+
+pub(super) fn independent_formatting_context_type(box_: Node, pass: &LayoutPass<'_>) -> FormattingContextType {
+    let facts = NodeFacts::new(pass, box_);
     if let Some(fc_type) = formatting_context_type_created_by_box(facts) {
         return fc_type;
     }
@@ -3308,46 +3592,20 @@ pub(super) fn independent_formatting_context_type(box_: Node, callbacks: &Layout
     FormattingContextType::Block
 }
 
-pub(crate) fn resolve_block_axis_percentage_inset_basis_is_definite(
-    records: &RunRecords,
-    callbacks: &LayoutPass<'_>,
+/// Whether the block-axis percentage insets of the boxes whose containing block is `containing_block` resolve against a
+/// definite block size: whether the box has a definite block size, or, where it is an anonymous box percentages see
+/// through, whether `basis_beyond_it_is_definite`.
+pub(crate) fn percentage_block_insets_have_definite_basis_in(
+    pass: &LayoutPass<'_>,
     containing_block: Node,
-    formatting_context_root: Node,
-    treat_block_axis_percentage_insets_as_auto_beyond_root: bool,
+    containing_block_has_definite_block_size: impl FnOnce() -> bool,
+    basis_beyond_it_is_definite: bool,
 ) -> bool {
-    let mut candidate = containing_block;
-    while !candidate.is_invalid() {
-        let facts = NodeFacts::new(callbacks, candidate);
-        if !facts.is_anonymous() || facts.is_table_cell() {
-            return records.used_values(candidate).has_definite_block_size();
-        }
-        if candidate == formatting_context_root {
-            return !treat_block_axis_percentage_insets_as_auto_beyond_root;
-        }
-        candidate = callbacks.in_flow_containing_block(candidate);
+    let facts = NodeFacts::new(pass, containing_block);
+    if !facts.is_anonymous() || facts.is_table_cell() {
+        return containing_block_has_definite_block_size();
     }
-    true
-}
-
-pub(crate) fn treat_block_axis_percentage_insets_as_auto_beyond_anonymous_child_root(
-    records: &RunRecords,
-    callbacks: &LayoutPass<'_>,
-    child_root: Node,
-    child_root_containing_block: Node,
-    formatting_context_root: Node,
-    treat_block_axis_percentage_insets_as_auto_beyond_root: bool,
-) -> bool {
-    let child_root_facts = NodeFacts::new(callbacks, child_root);
-    if !child_root_facts.is_anonymous() || child_root_facts.is_table_cell() {
-        return false;
-    }
-    !resolve_block_axis_percentage_inset_basis_is_definite(
-        records,
-        callbacks,
-        child_root_containing_block,
-        formatting_context_root,
-        treat_block_axis_percentage_insets_as_auto_beyond_root,
-    )
+    basis_beyond_it_is_definite
 }
 
 /// Lays the document out from its viewport over the arena and layout scratch of `state`:
@@ -3364,12 +3622,12 @@ pub(crate) fn lay_out_root(
     assert!(!root.is_invalid());
     // The style rewrites enroll the affected boxes' text children for content sync, so the sync
     // follows them, and both precede the pass, which caches decoded style.
-    let arena = state.arena();
+    let facts = viewport_propagation::viewport_propagation_facts(state.arena());
     viewport_propagation::propagate_root_styles_to_viewport(
         super::tree_mutation::HostCalls(work),
-        arena,
+        state.arena_mut(),
         root,
-        &viewport_propagation::viewport_propagation_facts(arena),
+        &facts,
     );
     super::layout_node_arena::sync_enrolled_content_for_layout(state.arena_mut());
     LayoutStageJob {
@@ -3401,11 +3659,10 @@ pub(crate) fn lay_out_boundary(
     .run(state)
 }
 
-/// What every layout stage of a round reads besides the arena: the one question a pass may ask
-/// the document, and the document's viewport and quirks mode as the round began.
+/// What every layout stage of a round reads besides the arena: the document's viewport and quirks
+/// mode as the round began.
 #[derive(Clone, Copy)]
 pub(crate) struct LayoutStageFacts {
-    pub(crate) container_length_bases: layout_pass::ContainerLengthBasesQuery,
     pub(crate) viewport_inline_size: CssPixels,
     pub(crate) viewport_block_size: CssPixels,
     pub(crate) document_in_quirks_mode: bool,
@@ -3416,7 +3673,7 @@ pub(crate) struct LayoutStageFacts {
 /// reach the rest of the host.
 struct LayoutStageInput<'a> {
     arena: &'a LayoutNodeArena,
-    scratch: &'a super::run_records::LayoutScratch,
+    scratch: &'a super::run_state::LayoutScratch,
     root: NodeSlotId,
     stage: LayoutStageFacts,
 }
@@ -3424,7 +3681,7 @@ struct LayoutStageInput<'a> {
 /// The fragments a layout stage computed, which its commit consumes, and what the stage found out for the host.
 struct LayoutStageOutput {
     fragments: fragment_tree::CompletedPassFragments,
-    host_findings: super::run_records::HostFindings,
+    host_findings: super::run_state::HostFindings,
 }
 
 /// One layout stage: computes the fragments of the whole document from its viewport, or of one
@@ -3448,6 +3705,7 @@ impl LayoutStageJob {
     /// committing them owes the host.
     fn run(self, state: &mut super::ArenaHandle) -> commit::CommitNotifications {
         let Self { kind, root, stage } = self;
+        prepare_layout_stage(state, kind);
         let input = LayoutStageInput {
             arena: state.arena(),
             scratch: state.layout_scratch(),
@@ -3461,33 +3719,35 @@ impl LayoutStageJob {
             LayoutStageKind::Boundary { containing_block } => compute_subtree_layout_fragments(input, containing_block),
         };
         let mut notifications = commit::commit_replacing(root, state.arena_mut(), &output.fragments);
-        let super::run_records::HostFindings {
-            nodes_with_unresolved_container_lengths,
+        let super::run_state::HostFindings {
             messages,
             document_svg_root_natural_size,
+            container_length_reads,
         } = output.host_findings;
         if let Some((root_box, natural_size)) = document_svg_root_natural_size {
             state
                 .arena_mut()
                 .note_document_svg_root_natural_size(root_box, natural_size);
         }
+        state
+            .arena_mut()
+            .note_container_bases_read_by_committed_layout(container_length_reads);
         notifications.prepend_layout_messages(messages);
-        let arena = state.arena();
-        for node in nodes_with_unresolved_container_lengths {
-            arena.note_unresolved_container_lengths(node);
-        }
-        arena.end_layout_pass();
-        state.layout_scratch().end_layout_pass();
+        let (arena, scratch) = state.arena_mut_and_layout_scratch();
+        scratch.layout_trace.hand_back_to(&mut arena.layout_trace);
+        scratch.end_layout_pass(arena);
         arena.reset_layout_update_flags_in_subtree(root);
         arena.leave_active_layout_pass();
+        arena.mark_container_length_readers_whose_bases_moved_for_layout();
         match kind {
-            LayoutStageKind::Root { .. } => arena.did_commit_full_layout(root),
+            // NB: The full pass covered every subtree the last build rebuilt.
+            LayoutStageKind::Root { .. } => arena.clear_pending_rebuilt_subtree_roots(),
             LayoutStageKind::Boundary { .. } => {
-                // Commit reset the subtree's rows, and its new size may affect ancestor scrollable
-                // overflow. Partial relayout roots are SVG viewports or abspos boxes, never SVG
-                // content boxes that would require a new layout instead of an overflow update.
+                // The root's new size may affect the scrollable overflow of the boxes it is placed in. Partial relayout
+                // roots are SVG viewports or abspos boxes, never SVG content boxes that would require a new layout
+                // instead of an overflow update.
                 debug_assert!(!node_facts::kind_is_svg_box(arena.data(root).kind.get()));
-                arena.schedule_scrollable_overflow_recalculation(root);
+                arena.request_fragment_overflow_recalculation_of_containing_block(root);
             }
         }
         notifications
@@ -3503,20 +3763,11 @@ fn compute_root_layout(input: LayoutStageInput<'_>, should_collect_devtools_layo
         root,
         stage,
     } = input;
-    arena.begin_active_layout_pass();
-    // NB: The tree builder derives the facts of rebuilt subtrees. Unclassified invalidations
-    // require deriving them for the entire tree instead.
-    if arena.pending_updates_escape_partial_relayout.get() {
-        arena.derive_facts_in_subtree(root);
-        arena.clear_partial_relayout_escape();
-        arena.pending_attached_subtree_roots.borrow_mut().clear();
-    } else {
-        // NB: Top-layer updates can attach boxes without running the tree builder.
-        arena.derive_facts_after_tree_update(&[]);
+    let host_findings_outside_runs = super::run_state::HostFindingsSink::default();
+    let mut pass = LayoutPass::new(arena, scratch, &host_findings_outside_runs, stage);
+    if !should_collect_devtools_layout_data {
+        pass = pass.forking_runs();
     }
-    arena.mark_flex_and_grid_items_of_nodes_marked_for_layout();
-    drop_intrinsic_size_cache_entries_of_released_slots(arena, scratch);
-    let callbacks = LayoutPass::new(arena, scratch, stage);
     let viewport_inline_size = stage.viewport_inline_size;
     let viewport_block_size = stage.viewport_block_size;
 
@@ -3525,100 +3776,132 @@ fn compute_root_layout(input: LayoutStageInput<'_>, should_collect_devtools_layo
         percentage_basis_block_size: Some(viewport_block_size),
         ..ContainingBlockConstraints::default()
     };
-    RunRecords::with_unrooted(callbacks, root, NodeSlotId::INVALID, |entry_records, callbacks| {
-        let _trace = arena.layout_trace.pass(None);
-        let entry_fragments = std::rc::Rc::new(fragment_tree::RunFragmentBuilder::new_entry_accumulator(root));
-        let entry_run = FormattingContextRun {
-            records: entry_records,
-            box_: root,
-            callbacks,
-            should_collect_devtools_layout_data,
-            treat_block_axis_percentage_insets_as_auto_beyond_root: false,
-            fragments: Some(entry_fragments.clone()),
-            fragmentainer: None,
-        };
+    RunState::with_root_building_fragments(
+        pass,
+        root,
+        Node::INVALID,
+        None,
+        Some(fragment_tree::RunFragmentBuilder::new_entry_accumulator(&pass, root)),
+        |entry_run_state, pass| {
+            let _trace = scratch.layout_trace.pass(None);
+            let entry_fragments = entry_run_state
+                .fragments()
+                .expect("an entry pass accumulates fragments");
+            let entry_run = FormattingContextRun::new(
+                entry_run_state,
+                root,
+                pass,
+                RunMode::Commit {
+                    devtools: should_collect_devtools_layout_data,
+                },
+                false,
+                None,
+            );
 
-        let first_child = callbacks.first_child(root);
-        let root_for_layout = if !first_child.is_invalid() && NodeFacts::new(&callbacks, first_child).is_svg_svg_box() {
-            let viewport_used = entry_records.create_used_values(&callbacks, root, root_constraints);
-            viewport_used.set_content_inline_size(viewport_inline_size);
-            viewport_used.set_content_block_size(viewport_block_size);
-            place_child(&entry_run, root, FfiCssPixelPoint::default(), None);
-            first_child
-        } else {
-            root
-        };
-        let root_cells = entry_records.keep_child_for_its_run(&callbacks, root_for_layout, root_constraints);
-        let input = LayoutInput::new(
-            AvailableSpace {
-                inline_size: AvailableSize::definite(viewport_inline_size),
-                block_size: AvailableSize::definite(viewport_block_size),
-            },
-            ContainingBlockConstraints::default(),
-            ParticipationInParentFormattingContext::Root,
-        )
-        .with_forced_sizes(viewport_inline_size, viewport_block_size);
-        let fc_type = independent_formatting_context_type(root_for_layout, &callbacks);
-        let (_, fragment_arrival) = run_formatting_context(
-            Some(&entry_fragments),
-            root_cells,
-            root_for_layout,
-            callbacks.in_flow_containing_block(root_for_layout),
-            None,
-            fc_type,
-            should_collect_devtools_layout_data,
-            callbacks,
-            input,
-            None,
-        )
-        .hand_box_back_to(&entry_run, root_for_layout);
-        place_laid_out_child(
-            &entry_run,
-            root_for_layout,
-            FfiCssPixelPoint::default(),
-            None,
-            fragment_arrival,
-        );
-        finish_entry_pass(
-            entry_records,
-            &entry_fragments,
-            &callbacks,
-            should_collect_devtools_layout_data,
-        )
-    })
+            let first_child = pass.first_child(root);
+            let root_for_layout = if !first_child.is_invalid() && NodeFacts::new(&pass, first_child).is_svg_svg_box() {
+                let mut viewport_cells = used_values::cells_before_sizing(&pass, root, root_constraints);
+                viewport_cells.set_content_inline_size(viewport_inline_size);
+                viewport_cells.set_content_block_size(viewport_block_size);
+                place_child(
+                    &entry_run,
+                    root,
+                    PlacedChild::new(fragment_tree::FragmentGeometry {
+                        cells: viewport_cells,
+                        line_data: None,
+                    }),
+                    FfiCssPixelPoint::default(),
+                    None,
+                    None,
+                );
+                first_child
+            } else {
+                root
+            };
+            let mut root_cells = used_values::cells_before_sizing(&pass, root_for_layout, root_constraints);
+            root_cells.set_content_inline_size(viewport_inline_size);
+            root_cells.set_content_block_size(viewport_block_size);
+            root_cells.has_definite_block_size = true;
+            if root_for_layout != root {
+                svg_formatting_context::size_document_element_svg_from_its_width_and_height(
+                    &pass,
+                    root_for_layout,
+                    &mut root_cells,
+                );
+            }
+            let input = LayoutInput::new(
+                AvailableSpace {
+                    inline_size: AvailableSize::definite(viewport_inline_size),
+                    block_size: AvailableSize::definite(viewport_block_size),
+                },
+                ContainingBlockConstraints::default(),
+                ParticipationInParentFormattingContext::Root,
+            );
+            let request = RunRequest::new(
+                &pass,
+                root_for_layout,
+                independent_formatting_context_type(root_for_layout, &pass),
+                input,
+                root_cells,
+                pass.in_flow_containing_block(root_for_layout),
+                RunCaller::Parent {
+                    collects_fragments: true,
+                },
+                should_collect_devtools_layout_data,
+            );
+            let root_layout = run_formatting_context(pass, request, RunSideInputs::default());
+            place_child(
+                &entry_run,
+                root_for_layout,
+                root_layout.placed_child(),
+                FfiCssPixelPoint::default(),
+                None,
+                root_layout.into_fragment_arrival(&entry_run),
+            );
+            finish_entry_pass(
+                entry_run_state,
+                entry_fragments,
+                &pass,
+                &host_findings_outside_runs,
+                should_collect_devtools_layout_data,
+            )
+        },
+    )
 }
 
-/// Drops the intrinsic size cache entries of the slots the arena let go of, or whose cache epoch wrapped, since the
-/// last stage, before any run of this one reads a cache.
-fn drop_intrinsic_size_cache_entries_of_released_slots(
-    arena: &LayoutNodeArena,
-    scratch: &super::run_records::LayoutScratch,
-) {
-    let drops = arena.take_intrinsic_size_cache_drops();
-    if !drops.is_empty() {
-        scratch.intrinsic_size_caches.drop_slots(drops);
+/// Brings the arena up to date for a stage before the stage borrows it: a root stage covers whatever kept pending
+/// updates from a partial relayout, and the stage's memos take the arena's memo invalidations.
+fn prepare_layout_stage(state: &mut super::ArenaHandle, kind: LayoutStageKind) {
+    let (arena, scratch) = state.arena_mut_and_layout_scratch();
+    if matches!(kind, LayoutStageKind::Root { .. }) {
+        arena.clear_partial_relayout_escape();
     }
+    arena.mark_container_length_readers_whose_bases_moved_for_layout();
+    scratch.apply_memo_invalidations(arena);
+    scratch.layout_trace.take_over_from(&mut arena.layout_trace);
+    arena.begin_active_layout_pass();
 }
 
 fn finish_entry_pass(
-    entry_records: &RunRecords<'_>,
-    entry_fragments: &std::rc::Rc<fragment_tree::RunFragmentBuilder>,
-    callbacks: &LayoutPass<'_>,
+    entry_run_state: &RunState,
+    entry_fragments: &fragment_tree::RunFragmentBuilder,
+    pass: &LayoutPass<'_>,
+    host_findings_outside_runs: &super::run_state::HostFindingsSink,
     should_collect_devtools_layout_data: bool,
 ) -> LayoutStageOutput {
     abspos_engine::drain_abspos_with_placed_containing_blocks(
-        entry_records,
-        *callbacks,
+        entry_run_state,
+        *pass,
         should_collect_devtools_layout_data,
         entry_fragments,
     );
-    let pass_fragments = entry_fragments.take_completed_pass(entry_records, callbacks);
+    let pass_fragments = entry_fragments.take_completed_pass(pass);
     debug_assert!(
         !pass_fragments.roots.is_empty(),
         "an entry pass always produces the entry root's fragment"
     );
-    let mut host_findings = callbacks.scratch().take_host_findings_outside_runs();
-    if let Some(found_by_entry_run) = entry_records.take_host_findings() {
+    let mut host_findings = host_findings_outside_runs.take();
+    if let Some(found_by_entry_run) = entry_run_state.take_host_findings() {
         host_findings.receive(*found_by_entry_run);
     }
     LayoutStageOutput {
@@ -3636,68 +3919,70 @@ fn compute_subtree_layout_fragments(input: LayoutStageInput<'_>, containing_bloc
         root,
         stage,
     } = input;
-    arena.begin_active_layout_pass();
-    let callbacks = LayoutPass::new(arena, scratch, stage);
-    // The boundary can be wider than the rebuilt roots that led to it, and laying it out may
-    // re-enter intrinsic sizing for descendants outside those roots, including anonymous boxes
-    // the incremental tree build created; derive the facts of the whole subtree.
-    arena.derive_facts_in_subtree(root);
-    drop_intrinsic_size_cache_entries_of_released_slots(arena, scratch);
+    let host_findings_outside_runs = super::run_state::HostFindingsSink::default();
+    let pass = LayoutPass::new(arena, scratch, &host_findings_outside_runs, stage).forking_runs();
 
     // NB: Either way, the boundary root's own geometry lies in the frame of its containing block.
-    let callbacks = if containing_block.is_invalid() {
-        callbacks
+    let pass = if containing_block.is_invalid() {
+        pass
     } else {
-        callbacks.in_frame_of(frame_established_by(&callbacks, containing_block).writing_mode())
+        pass.in_frame_of(frame_established_by(&pass, containing_block).writing_mode())
     };
 
     // Abspos boundaries recompute their size and position in their containing block's space.
     // In-flow SVG boundaries keep their committed geometry and lay out only their contents.
-    let root_is_absolutely_positioned = NodeFacts::new(&callbacks, root).is_absolutely_positioned();
+    let root_is_absolutely_positioned = NodeFacts::new(&pass, root).is_absolutely_positioned();
     let (entry_root, entry_root_containing_block) = if root_is_absolutely_positioned {
         (containing_block, NodeSlotId::INVALID)
     } else {
         (root, containing_block)
     };
-    RunRecords::with_unrooted(
-        callbacks,
+    RunState::with_root_building_fragments(
+        pass,
         entry_root,
         entry_root_containing_block,
-        |entry_records, callbacks| {
-            let _trace = arena.layout_trace.pass(Some(root));
-            let entry_fragments =
-                std::rc::Rc::new(fragment_tree::RunFragmentBuilder::new_entry_accumulator(entry_root));
-            let entry_run = FormattingContextRun {
-                records: entry_records,
-                box_: entry_root,
-                callbacks,
-                should_collect_devtools_layout_data: false,
-                treat_block_axis_percentage_insets_as_auto_beyond_root: false,
-                fragments: Some(entry_fragments.clone()),
-                fragmentainer: None,
-            };
+        None,
+        Some(fragment_tree::RunFragmentBuilder::new_entry_accumulator(
+            &pass, entry_root,
+        )),
+        |entry_run_state, pass| {
+            let _trace = scratch.layout_trace.pass(Some(root));
+            let entry_fragments = entry_run_state
+                .fragments()
+                .expect("an entry pass accumulates fragments");
+            let entry_run = FormattingContextRun::new(
+                entry_run_state,
+                entry_root,
+                pass,
+                RunMode::Commit { devtools: false },
+                false,
+                None,
+            );
             if root_is_absolutely_positioned {
                 abspos_engine::AbsposEngine::for_run(&entry_run).replay(&entry_run, root);
             } else {
                 layout_subtree_with_frozen_root_geometry(&entry_run);
             }
-            finish_entry_pass(entry_records, &entry_fragments, &callbacks, false)
+            finish_entry_pass(
+                entry_run_state,
+                entry_fragments,
+                &pass,
+                &host_findings_outside_runs,
+                false,
+            )
         },
     )
 }
 
 fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
     let root = run.box_;
-    let callbacks = &run.callbacks;
-    let committed_root = used_values::committed_box_from_fragment_link(callbacks, root)
+    let pass = &run.pass;
+    let committed_root_link = pass
+        .committed_fragment_link(root)
         .expect("partial relayout root must have committed geometry");
-    let root_cells = used_values::RootInputCells::capture(&committed_root.record);
-    run.records.keep_child_for_its_run_with_cells(root, root_cells);
-    // Adopting the committed geometry is the root's placement, final from the moment it is adopted.
-    run.records
-        .adopt_committed_facts_decided_by_parent(root, committed_root.facts_decided_by_parent);
-    let fragments = run.fragments.as_deref().expect("partial relayout must build fragments");
-    let mut input = LayoutInput::new(
+    let root_cells = used_values::RootInputCells::of_committed_fragment_link(&committed_root_link, pass.frame);
+    let fragments = run.fragments.expect("partial relayout must build fragments");
+    let input = LayoutInput::new(
         AvailableSpace {
             inline_size: AvailableSize::definite(root_cells.content_inline_size),
             block_size: AvailableSize::definite(root_cells.content_block_size),
@@ -3707,70 +3992,74 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         ContainingBlockConstraints::default(),
         ParticipationInParentFormattingContext::Root,
     );
-    input.sizing.root_keeps_its_committed_geometry = true;
 
-    let facts = NodeFacts::new(callbacks, root);
+    let facts = NodeFacts::new(pass, root);
     debug_assert!(facts.is_svg_svg_box());
     let fc_type = formatting_context_type_created_by_box(facts)
         .expect("partial relayout root must establish an independent formatting context");
-    let (_, fragment_arrival) = run_formatting_context(
-        Some(fragments),
-        root_cells,
+    let request = RunRequest::new(
+        pass,
         root,
-        callbacks.in_flow_containing_block(root),
-        None,
         fc_type,
-        run.should_collect_devtools_layout_data,
-        *callbacks,
         input,
-        None,
-    )
-    .hand_box_back_to(run, root);
-    // The retained offset already includes relative positioning. Publish it directly instead
-    // of applying placement adjustments a second time.
-    let Some(fragment_tree::ChildFragmentArrival::RunRoot {
-        root: unplaced_root,
-        reuses_committed_subtree,
-    }) = fragment_arrival
-    else {
-        panic!("the root of a partial relayout is laid out by a run of its own");
-    };
-    fragments.take_in_child_root_at_placement(root, unplaced_root, reuses_committed_subtree, callbacks);
-    let facts_decided_by_parent = run.records.facts_decided_by_parent_of(root);
+        root_cells,
+        pass.in_flow_containing_block(root),
+        RunCaller::Parent {
+            collects_fragments: true,
+        },
+        run.collects_devtools_layout_data(),
+    );
+    let root_layout = run_formatting_context(*pass, request, RunSideInputs::default());
+    assert_eq!(
+        sizes_and_box_sides(root_layout.cells()),
+        sizes_and_box_sides(root_cells),
+        "the run of {root:?} changed the committed geometry of its root"
+    );
+    let root_geometry = root_layout.placed_child().geometry;
+    let fragment_arrival = root_layout.into_fragment_arrival(run);
+    let facts_decided_by_parent = run_state::FactsDecidedByParent::of_committed_link(
+        &committed_root_link,
+        pass.frame,
+        fragment_tree::committed_content_size_of(pass, committed_root_link.placement.containing_block),
+    );
     let placement = facts_decided_by_parent
         .placement
         .expect("the root of a partial relayout keeps the placement it committed");
+    fragments.note_placed_box(
+        &run.pass,
+        root,
+        placement,
+        cells_kept_for_contained_abspos(run, root, || root_geometry.cells),
+    );
+    // The retained offset already includes relative positioning. Publish it directly instead
+    // of applying placement adjustments a second time.
+    let Some(run_root_fragment) = fragment_arrival else {
+        panic!("the root of a partial relayout is laid out by a run of its own");
+    };
+    fragments.take_in_child_root_at_placement(root, run_root_fragment, pass);
     fragments.build_fragment_for_placed_box(
-        callbacks,
+        pass,
         root,
         None,
-        run.records.fragment_geometry_of(root, callbacks),
+        root_geometry,
         facts_decided_by_parent,
         None,
-        false,
         None,
         placement.content_offset_in_containing_block,
         None,
+        FfiCssPixelPoint::default(),
     );
 }
 
 #[cfg(test)]
 mod baseline_tests {
     use super::*;
-    use crate::css::computed_values::{BoxValues, GroupPayloadRef, clone_group_payload, release_group_payload};
     use crate::css::css_enums::keyword;
     use crate::css::display::FfiDisplay;
-    use crate::css::table_group_builder::group_index;
+    use crate::css::style::layout_style::LayoutScratchStyle;
     use crate::layout::layout_node_arena::LayoutNodeArena;
-    use crate::layout::node_data::{NodeConstructionFacts, NodeKind, StylePayloadsRef};
-    use crate::layout::run_records::LayoutScratch;
-
-    unsafe extern "C" fn unused_container_bases(
-        _: *mut c_void,
-        _: u32,
-    ) -> svg_formatting_context::FfiContainerLengthBases {
-        unreachable!("baseline derivation does not resolve container lengths")
-    }
+    use crate::layout::node_data::{NodeConstructionFacts, NodeKind};
+    use crate::layout::run_state::LayoutScratch;
 
     #[test]
     fn block_derivation_preserves_flex_last_baseline() {
@@ -3785,20 +4074,10 @@ mod baseline_tests {
     fn check_block_derivation(display: u16) {
         let mut arena = LayoutNodeArena::new();
         let scratch = LayoutScratch::default();
-        let mut child_style = FfiStylePayloads {
-            groups: std::array::from_fn(|index| GroupPayloadRef::default_payload(index).as_ptr()),
-        };
-        let mut parent_style = child_style;
-        // SAFETY: The source is the immortal default box payload. The clone is private until installed below.
-        let parent_box = unsafe { clone_group_payload(group_index::BOX, parent_style.groups[group_index::BOX]) };
-        // SAFETY: The clone has the BoxValues layout and no readers yet.
-        unsafe { (*parent_box.cast::<BoxValues>()).display = FfiDisplay::block() };
-        parent_style.groups[group_index::BOX] = parent_box;
-        // SAFETY: The source is the immortal default box payload. The clone is private until installed below.
-        let child_box = unsafe { clone_group_payload(group_index::BOX, child_style.groups[group_index::BOX]) };
-        // SAFETY: The clone has the BoxValues layout and no readers yet.
-        unsafe { (*child_box.cast::<BoxValues>()).display = FfiDisplay::from_single_keyword(display).unwrap() };
-        child_style.groups[group_index::BOX] = child_box;
+        let parent_style = LayoutScratchStyle::over_defaults(|style| style.box_mut().display = FfiDisplay::block());
+        let child_style = LayoutScratchStyle::over_defaults(|style| {
+            style.box_mut().display = FfiDisplay::from_single_keyword(display).unwrap();
+        });
         let facts = NodeConstructionFacts {
             kind: NodeKind::BlockContainer,
             is_anonymous: false,
@@ -3814,35 +4093,37 @@ mod baseline_tests {
         };
         let parent = arena.allocate(facts);
         let child = arena.allocate(facts);
-        arena.set_node_style(parent, 0, StylePayloadsRef::new(&parent_style));
-        arena.set_node_style(child, 0, StylePayloadsRef::new(&child_style));
+        arena.set_node_style(parent, 0, Some(parent_style.style()));
+        arena.set_node_style(child, 0, Some(child_style.style()));
         arena.insert_child(parent, child, Node::INVALID);
-        let callbacks = LayoutPass::new(
+        let host_findings_outside_runs = super::run_state::HostFindingsSink::default();
+        let pass = LayoutPass::new(
             &arena,
             &scratch,
+            &host_findings_outside_runs,
             LayoutStageFacts {
-                container_length_bases: layout_pass::ContainerLengthBasesQuery::new(
-                    std::ptr::null_mut(),
-                    unused_container_bases,
-                )
-                .sealed(),
                 viewport_inline_size: CssPixels::from_integer(800),
                 viewport_block_size: CssPixels::from_integer(600),
                 document_in_quirks_mode: false,
             },
         );
-        let parent_cells = used_values::RootInputCells::capture(&UsedValues::default());
-        RunRecords::with_root(callbacks, parent, Node::INVALID, parent_cells, |records, callbacks| {
-            let child_used = records.register(child, UsedValues::default());
-            store_derived_baselines(
-                child_used,
-                DerivedBaselines {
-                    first: Some(CssPixels::from_integer(10)),
-                    last: Some(CssPixels::from_integer(30)),
-                    inline_alignment: None,
+        RunState::with_root(pass, parent, Node::INVALID, None, |_, pass| {
+            let child_cells = used_values::RootInputCells::default();
+            assert!(child_gives_container_baselines(&pass, parent, child));
+            let mut baselines = DerivedBaselines::default();
+            baselines.fold_in_later_child(baselines_laid_out_child_gives_container(
+                &pass,
+                LaidOutChild {
+                    node: child,
+                    metrics: &child_cells,
+                    content_baselines: DerivedBaselines {
+                        first: Some(CssPixels::from_integer(10)),
+                        last: Some(CssPixels::from_integer(30)),
+                        inline_alignment: None,
+                    },
+                    content_offset: FfiCssPixelPoint::default(),
                 },
-            );
-            let baselines = derive_baselines(records, &callbacks, parent);
+            ));
             assert_eq!(baselines.first, Some(CssPixels::from_integer(10)));
             assert_eq!(baselines.last, Some(CssPixels::from_integer(30)));
             assert_eq!(baselines.inline_alignment, Some(CssPixels::from_integer(10)));
@@ -3850,7 +4131,5 @@ mod baseline_tests {
         arena
             .free_subtree(parent)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
-        release_group_payload(group_index::BOX, child_box);
-        release_group_payload(group_index::BOX, parent_box);
     }
 }

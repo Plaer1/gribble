@@ -9,6 +9,7 @@
 
 use core::cmp::Ordering;
 
+use ak::math;
 use num_bigint::{BigInt, BigUint};
 use num_traits::Zero;
 
@@ -33,8 +34,6 @@ pub enum NumericOperationError {
     BigIntSizeExceeded,
     /// A RangeError with ErrorType::NegativeExponent.
     NegativeExponent,
-    /// The InternalError that TRY_OR_THROW_OOM throws when an operation reports ENOMEM.
-    OutOfMemory,
 }
 
 impl NumericOperationError {
@@ -45,7 +44,6 @@ impl NumericOperationError {
             Self::BigIntFromNonIntegral => (ErrorKind::RangeError, ErrorType::BigIntFromNonIntegral),
             Self::BigIntSizeExceeded => (ErrorKind::RangeError, ErrorType::BigIntSizeExceeded),
             Self::NegativeExponent => (ErrorKind::RangeError, ErrorType::NegativeExponent),
-            Self::OutOfMemory => (ErrorKind::InternalError, ErrorType::OutOfMemory),
         }
     }
 
@@ -590,5 +588,5 @@ pub fn exp_double(base: f64, exponent: f64) -> f64 {
     }
 
     // 13. Return an implementation-approximated Number value representing the result of raising ℝ(base) to the ℝ(exponent) power.
-    base.powf(exponent)
+    math::pow(base, exponent)
 }

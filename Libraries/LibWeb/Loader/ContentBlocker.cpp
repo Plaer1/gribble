@@ -26,32 +26,18 @@ ContentBlocker& ContentBlocker::the()
 
 bool ContentBlocker::procedural_cosmetic_snapshot_incomplete() const
 {
-    if (!m_engine)
+    MutexLocker locker(m_mutex);
+    auto* engine = m_engine.load();
+    if (!engine)
         return false;
-    return ContentBlocking::FFI::rust_content_blocker_procedural_snapshot_incomplete(m_engine);
+    return ContentBlocking::FFI::rust_content_blocker_procedural_snapshot_incomplete(engine);
 }
 
 ContentBlocker::ContentBlocker() = default;
 
 ContentBlocker::~ContentBlocker()
 {
-    ContentBlocking::FFI::rust_content_blocker_free(m_engine);
-}
-
-ContentBlocker::BoundNetworkDecision::BoundNetworkDecision(NetworkDecision decision, URL::URL request_url, URL::URL source_url, URL::URL requesting_document_url, bool requesting_document_url_is_authoritative, u64 document_token, u64 document_epoch, ResourceType resource_type, String method, u64 generation, DecisionPurpose purpose, String alias_candidate_host)
-    : m_decision(move(decision))
-    , m_request_url(move(request_url))
-    , m_source_url(move(source_url))
-    , m_requesting_document_url(move(requesting_document_url))
-    , m_requesting_document_url_is_authoritative(requesting_document_url_is_authoritative)
-    , m_document_token(document_token)
-    , m_document_epoch(document_epoch)
-    , m_resource_type(resource_type)
-    , m_method(move(method))
-    , m_generation(generation)
-    , m_purpose(purpose)
-    , m_alias_candidate_host(move(alias_candidate_host))
-{
+    ContentBlocking::FFI::rust_content_blocker_free(m_engine.load());
 }
 
 ContentBlocker::StagedPolicy::StagedPolicy(StagedPolicy&& other)
@@ -253,11 +239,17 @@ ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
     //               rules to put in it, and every caller already treats a missing engine as "nothing is blocked".
     //               Drop the engine instead of rebuilding an empty one.
     if (rules_bytes.is_empty()) {
-        if (!m_engine && m_dynamic_rules.rule_count() == 0 && !m_debug_attribution_enabled)
+        MutexLocker locker(m_mutex);
+        if (!m_engine.load() && m_dynamic_rules.rule_count() == 0 && !m_debug_attribution_enabled.load())
             return {};
     }
 
-    auto pack_bytes = m_resource_pack.is_empty() ? empty_resource_pack_json.bytes() : m_resource_pack.bytes();
+    ByteBuffer resource_pack;
+    {
+        MutexLocker locker(m_mutex);
+        resource_pack = TRY(ByteBuffer::copy(m_resource_pack.bytes()));
+    }
+    auto pack_bytes = resource_pack.is_empty() ? empty_resource_pack_json.bytes() : resource_pack.bytes();
     return set_policy_from_bytes(rules_bytes, pack_bytes, {}, false);
 }
 
@@ -266,11 +258,13 @@ ErrorOr<void> ContentBlocker::set_resource_pack_from_bytes(ReadonlyBytes resourc
     if (resource_pack.size() > maximum_content_blocker_resource_pack_size)
         return Error::from_string_literal("Content blocker resource pack exceeds 16 MiB");
     auto staged_resource_pack = TRY(ByteBuffer::copy(resource_pack));
+    MutexLocker locker(m_mutex);
     if (!m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack)
         return {};
 
-    if (m_engine) {
-        if (!ContentBlocking::FFI::rust_content_blocker_replace_resource_pack(m_engine, resource_pack))
+    auto* engine = m_engine.load();
+    if (engine) {
+        if (!ContentBlocking::FFI::rust_content_blocker_replace_resource_pack(engine, resource_pack))
             return Error::from_string_literal("Failed to validate content blocker resource pack");
     } else {
         auto* validation_engine = ContentBlocking::FFI::rust_content_blocker_create_with_resource_pack({}, resource_pack);
@@ -359,15 +353,16 @@ ErrorOr<void> ContentBlocker::validate_policy_source_bundle(ReadonlyBytes source
 ErrorOr<void> ContentBlocker::set_policy_from_bytes(ReadonlyBytes rules_bytes, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask)
 {
     auto staged_policy = TRY(stage_policy_from_bytes(rules_bytes, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask, false));
-    if (rules_bytes.is_empty() && !m_engine && m_dynamic_rules.rule_count() == 0 && staged_policy.dynamic_rules.rule_count() == 0 && !m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack && m_debug_attribution_enabled == debug_attribution && m_active_social_embed_tag_mask == active_tag_mask)
+    MutexLocker locker(m_mutex);
+    if (rules_bytes.is_empty() && !m_engine.load() && m_dynamic_rules.rule_count() == 0 && staged_policy.dynamic_rules.rule_count() == 0 && !m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack && m_debug_attribution_enabled.load() == debug_attribution && m_active_social_embed_tag_mask.load() == active_tag_mask)
         return {};
 
-    ContentBlocking::FFI::rust_content_blocker_free(m_engine);
-    m_engine = staged_policy.take_engine();
+    ContentBlocking::FFI::rust_content_blocker_free(m_engine.exchange(staged_policy.take_engine()));
     m_has_cosmetic_rules = staged_policy.has_cosmetic_rules;
     m_debug_attribution_enabled = staged_policy.debug_attribution;
     m_active_social_embed_tag_mask = staged_policy.active_tag_mask;
     m_resource_pack = move(staged_policy.resource_pack);
+    m_has_dynamic_rules = staged_policy.dynamic_rules.rule_count() > 0;
     m_dynamic_rules = move(staged_policy.dynamic_rules);
     ++m_generation;
     return {};
@@ -376,15 +371,16 @@ ErrorOr<void> ContentBlocker::set_policy_from_bytes(ReadonlyBytes rules_bytes, R
 ErrorOr<void> ContentBlocker::set_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask)
 {
     auto staged_policy = TRY(stage_policy_from_bytes(source_bundle, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask, true));
-    if (source_bundle.is_empty() && !m_engine && m_dynamic_rules.rule_count() == 0 && staged_policy.dynamic_rules.rule_count() == 0 && !m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack && m_debug_attribution_enabled == debug_attribution && m_active_social_embed_tag_mask == active_tag_mask)
+    MutexLocker locker(m_mutex);
+    if (source_bundle.is_empty() && !m_engine.load() && m_dynamic_rules.rule_count() == 0 && staged_policy.dynamic_rules.rule_count() == 0 && !m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack && m_debug_attribution_enabled.load() == debug_attribution && m_active_social_embed_tag_mask.load() == active_tag_mask)
         return {};
 
-    ContentBlocking::FFI::rust_content_blocker_free(m_engine);
-    m_engine = staged_policy.take_engine();
+    ContentBlocking::FFI::rust_content_blocker_free(m_engine.exchange(staged_policy.take_engine()));
     m_has_cosmetic_rules = staged_policy.has_cosmetic_rules;
     m_debug_attribution_enabled = staged_policy.debug_attribution;
     m_active_social_embed_tag_mask = staged_policy.active_tag_mask;
     m_resource_pack = move(staged_policy.resource_pack);
+    m_has_dynamic_rules = staged_policy.dynamic_rules.rule_count() > 0;
     m_dynamic_rules = move(staged_policy.dynamic_rules);
     ++m_generation;
     return {};
@@ -402,8 +398,9 @@ bool ContentBlocker::is_filtered(URL::URL const& url, URL::URL const& source_url
 
 ContentBlocker::NetworkDecision ContentBlocker::query(URL::URL const& url, URL::URL const& source_url, ResourceType resource_type, StringView method) const
 {
+    MutexLocker locker(m_mutex);
     NetworkDecision network_decision;
-    network_decision.generation = m_generation;
+    network_decision.generation = m_generation.load();
 
     auto normalized_source_url = source_url_for_matching(source_url);
     auto destination_string = serialized_url_for_matching(url);
@@ -423,9 +420,10 @@ ContentBlocker::NetworkDecision ContentBlocker::query(URL::URL const& url, URL::
     }
 
     if (url.scheme() == "data"sv)
-        return { .valid = true, .dynamic_action = dynamic_decision.action, .matched_dynamic_rule = dynamic_decision.matched_rule, .generation = m_generation };
+        return { .valid = true, .dynamic_action = dynamic_decision.action, .matched_dynamic_rule = dynamic_decision.matched_rule, .generation = m_generation.load() };
 
-    if (!m_engine) {
+    auto* engine = m_engine.load();
+    if (!engine) {
         network_decision.valid = dynamic_decision.matched_rule.has_value();
         return network_decision;
     }
@@ -434,7 +432,7 @@ ContentBlocker::NetworkDecision ContentBlocker::query(URL::URL const& url, URL::
     auto source_url_string = serialized_url_for_matching(normalized_source_url);
     auto request_type = resource_type_to_adblock_request_type(resource_type);
     auto rust_decision = ContentBlocking::FFI::rust_content_blocker_check(
-        m_engine,
+        engine,
         url_string.bytes(),
         source_url_string.bytes(),
         request_type.bytes(),
@@ -466,7 +464,8 @@ ContentBlocker::NetworkDecision ContentBlocker::query(URL::URL const& url, URL::
 
 bool ContentBlocker::matches_static_filter(URL::URL const& url, URL::URL const& source_url, ResourceType resource_type, StringView method) const
 {
-    if (!m_engine)
+    MutexLocker locker(m_mutex);
+    if (!has_rules())
         return false;
 
     auto normalized_source_url = source_url_for_matching(source_url);
@@ -474,268 +473,11 @@ bool ContentBlocker::matches_static_filter(URL::URL const& url, URL::URL const& 
     auto source_string = serialized_url_for_matching(normalized_source_url);
     auto request_type = resource_type_to_adblock_request_type(resource_type);
     return ContentBlocking::FFI::rust_content_blocker_matches_with_method(
-        m_engine,
+        m_engine.load(),
         destination_string.bytes(),
         source_string.bytes(),
         request_type.bytes(),
         method.bytes());
-}
-
-bool ContentBlocker::is_eligible_for_cname_alias_check(NetworkDecision const& decision)
-{
-    return decision.valid
-        && !decision.should_block
-        && !decision.important
-        && !decision.static_filter_matched
-        && !decision.static_exception_matched
-        && !decision.has_redirect_action
-        && !decision.has_rewrite_action
-        && decision.dynamic_action == DynamicBlockingAction::Noop;
-}
-
-static bool is_http_network_url(URL::URL const&);
-static bool is_host_only_url_change(URL::URL const&, URL::URL const&);
-
-ContentBlocker::BoundNetworkDecision ContentBlocker::query_bound(URL::URL const& request_url, URL::URL const& source_url, URL::URL const& requesting_document_url, bool requesting_document_url_is_authoritative, u64 document_token, u64 document_epoch, ResourceType resource_type, StringView method) const
-{
-    auto decision = query(request_url, source_url, resource_type, method);
-    auto generation = decision.generation;
-    return BoundNetworkDecision(move(decision), request_url, source_url, requesting_document_url, requesting_document_url_is_authoritative, document_token, document_epoch, resource_type, String::from_utf8_without_validation(method.bytes()), generation, DecisionPurpose::Original, {});
-}
-
-ContentBlocker::CnameAliasQueryResult ContentBlocker::query_cname_alias(BoundNetworkDecision const& original, URL::Host const& candidate_host, size_t chain_member_count, bool chain_is_complete, u64 current_document_token, u64 current_document_epoch) const
-{
-    CnameAliasQueryResult result;
-    if (original.purpose() != DecisionPurpose::Original || !is_eligible_for_cname_alias_check(original.decision())) {
-        result.outcome = CnameAliasOutcome::NotEligible;
-        return result;
-    }
-    if (original.generation() != m_generation) {
-        result.outcome = CnameAliasOutcome::StaleGeneration;
-        return result;
-    }
-    if (original.document_token() != current_document_token || original.document_epoch() != current_document_epoch) {
-        result.outcome = CnameAliasOutcome::StaleGeneration;
-        return result;
-    }
-    if (chain_member_count != 1 || !chain_is_complete
-        || original.document_token() == 0 || original.document_epoch() == 0
-        || !original.requesting_document_url_is_authoritative()
-        || !is_http_network_url(original.request_url())
-        || !is_http_network_url(original.requesting_document_url())
-        || original.request_url().includes_credentials()
-        || original.requesting_document_url().includes_credentials()
-        || candidate_host.is_empty_host()) {
-        result.outcome = CnameAliasOutcome::Unsupported;
-        return result;
-    }
-
-    auto alias_url = original.request_url();
-    alias_url.set_host(candidate_host);
-    if (!is_host_only_url_change(original.request_url(), alias_url)) {
-        result.outcome = CnameAliasOutcome::Unsupported;
-        return result;
-    }
-
-    auto candidate_host_string = candidate_host.serialize();
-    auto alias_decision = query(alias_url, original.source_url(), original.resource_type(), original.method());
-    if (!alias_decision.valid || alias_decision.generation != original.generation()) {
-        result.outcome = CnameAliasOutcome::StaleGeneration;
-        return result;
-    }
-    auto bound_alias = BoundNetworkDecision(move(alias_decision), move(alias_url), original.source_url(), original.requesting_document_url(), original.requesting_document_url_is_authoritative(), original.document_token(), original.document_epoch(), original.resource_type(), String::from_utf8_without_validation(original.method().bytes()), original.generation(), DecisionPurpose::CnameAlias, move(candidate_host_string));
-    result.outcome = CnameAliasOutcome::CandidateReady;
-    result.bound_decision = move(bound_alias);
-    return result;
-}
-
-ContentBlocker::CnameAliasDecision ContentBlocker::decide_cname_alias(BoundNetworkDecision const& original, BoundNetworkDecision const& alias) const
-{
-    CnameAliasDecision result;
-    result.generation = original.generation();
-    if (original.purpose() != DecisionPurpose::Original || alias.purpose() != DecisionPurpose::CnameAlias) {
-        result.outcome = CnameAliasOutcome::Unsupported;
-        return result;
-    }
-    if (m_generation != original.generation() || original.generation() != alias.generation()) {
-        result.outcome = CnameAliasOutcome::StaleGeneration;
-        return result;
-    }
-    if (!is_eligible_for_cname_alias_check(original.decision())) {
-        result.outcome = CnameAliasOutcome::NotEligible;
-        return result;
-    }
-    if (original.request_url() != alias.request_url() && !is_host_only_url_change(original.request_url(), alias.request_url())) {
-        result.outcome = CnameAliasOutcome::Unsupported;
-        return result;
-    }
-    if (original.source_url() != alias.source_url()
-        || original.requesting_document_url() != alias.requesting_document_url()
-        || original.requesting_document_url_is_authoritative() != alias.requesting_document_url_is_authoritative()
-        || original.document_token() != alias.document_token()
-        || original.document_epoch() != alias.document_epoch()
-        || original.resource_type() != alias.resource_type()
-        || original.method() != alias.method()
-        || alias.alias_candidate_host() != alias.request_url().host().value().serialize()) {
-        result.outcome = CnameAliasOutcome::Unsupported;
-        return result;
-    }
-
-    CnameAliasContext context {
-        .original_request_url = original.request_url(),
-        .alias_request_url = alias.request_url(),
-        .requesting_document_url = original.requesting_document_url(),
-        .alias_chain_member_count = 1,
-        .alias_chain_is_complete = true,
-        .requesting_document_url_is_authoritative = original.requesting_document_url_is_authoritative(),
-    };
-    return decide_cname_alias(original.decision(), alias.decision(), context);
-}
-
-static bool is_http_network_url(URL::URL const& url)
-{
-    return (url.scheme() == "http"sv || url.scheme() == "https"sv)
-        && url.host().has_value()
-        && !url.host()->is_empty_host();
-}
-
-static bool is_host_only_url_change(URL::URL const& original_url, URL::URL const& alias_url)
-{
-    if (!is_http_network_url(original_url) || !is_http_network_url(alias_url))
-        return false;
-    if (original_url.includes_credentials() || alias_url.includes_credentials())
-        return false;
-    if (original_url.scheme() != alias_url.scheme())
-        return false;
-    // Preserve whether the port was explicit as well as its value. Host-only
-    // aliasing must not silently normalize or change request authority.
-    if (original_url.port() != alias_url.port())
-        return false;
-    if (original_url.serialize_path() != alias_url.serialize_path())
-        return false;
-    if (original_url.query() != alias_url.query())
-        return false;
-    if (original_url.fragment() != alias_url.fragment())
-        return false;
-    auto original_host = original_url.host().value();
-    auto alias_host = alias_url.host().value();
-    return original_host != alias_host;
-}
-
-ContentBlocker::CnameAliasDecision ContentBlocker::decide_cname_alias(NetworkDecision const& original, NetworkDecision const& alias, CnameAliasContext const& context) const
-{
-    CnameAliasDecision result;
-
-    if (!is_eligible_for_cname_alias_check(original)) {
-        result.outcome = CnameAliasOutcome::NotEligible;
-        result.generation = original.generation;
-        return result;
-    }
-
-    result.generation = original.generation;
-    if (original.generation != m_generation || alias.generation != original.generation) {
-        result.outcome = CnameAliasOutcome::StaleGeneration;
-        return result;
-    }
-
-    if (!context.requesting_document_url_is_authoritative
-        || !context.alias_chain_is_complete
-        || context.alias_chain_member_count != 1
-        || !is_http_network_url(context.original_request_url)
-        || !is_http_network_url(context.alias_request_url)
-        || !is_http_network_url(context.requesting_document_url)
-        || context.requesting_document_url.includes_credentials()
-        || !is_host_only_url_change(context.original_request_url, context.alias_request_url)) {
-        result.outcome = CnameAliasOutcome::Unsupported;
-        return result;
-    }
-
-    auto original_host = context.original_request_url.host().value();
-    auto alias_host = context.alias_request_url.host().value();
-    auto document_host = context.requesting_document_url.host().value();
-
-    // uBO's default root-document exclusion compares the original request host
-    // with the requesting document host; ports and paths do not participate.
-    if (original_host == document_host) {
-        result.outcome = CnameAliasOutcome::NotEligible;
-        return result;
-    }
-
-    // Apply the default first-party exclusion only when both hosts have a known
-    // registrable domain. For IPs/local/unknown suffixes, equality is decidable;
-    // otherwise the relationship is unknown and this helper refuses the case.
-    auto original_domain = original_host.registrable_domain();
-    auto alias_domain = alias_host.registrable_domain();
-    if (!original_domain.has_value() || !alias_domain.has_value()) {
-        if (original_host == alias_host) {
-            result.outcome = CnameAliasOutcome::NotEligible;
-            return result;
-        }
-        result.outcome = CnameAliasOutcome::Unsupported;
-        return result;
-    }
-    if (original_domain == alias_domain) {
-        result.outcome = CnameAliasOutcome::NotEligible;
-        return result;
-    }
-
-    if (!alias.valid) {
-        result.outcome = CnameAliasOutcome::Unsupported;
-        return result;
-    }
-    if (alias.generation != m_generation) {
-        result.outcome = CnameAliasOutcome::StaleGeneration;
-        return result;
-    }
-    if (alias.dynamic_action != DynamicBlockingAction::Noop
-        || alias.has_redirect_action
-        || alias.has_rewrite_action) {
-        result.outcome = CnameAliasOutcome::Unsupported;
-        return result;
-    }
-
-    result.important = alias.important;
-    result.static_filter_matched = alias.static_filter_matched;
-    result.static_exception_matched = alias.static_exception_matched;
-    result.matched_filter = alias.matched_filter;
-
-    if (alias.important) {
-        result.outcome = alias.should_block && alias.static_filter_matched
-            ? CnameAliasOutcome::Block
-            : CnameAliasOutcome::Unsupported;
-        return result;
-    }
-
-    if (alias.static_exception_matched) {
-        result.outcome = alias.should_block ? CnameAliasOutcome::Unsupported : CnameAliasOutcome::ContinueOriginal;
-        return result;
-    }
-
-    if (alias.should_block) {
-        if (!alias.static_filter_matched) {
-            result.outcome = CnameAliasOutcome::Unsupported;
-            return result;
-        }
-        result.outcome = matches_cname_exception(context.requesting_document_url)
-            ? CnameAliasOutcome::ContinueOriginal
-            : CnameAliasOutcome::Block;
-        return result;
-    }
-
-    if (alias.static_filter_matched) {
-        result.outcome = CnameAliasOutcome::Unsupported;
-        return result;
-    }
-    result.outcome = CnameAliasOutcome::ContinueOriginal;
-    return result;
-}
-
-bool ContentBlocker::matches_cname_exception(URL::URL const& original_document_url) const
-{
-    if (!m_engine)
-        return false;
-    auto original_document_url_string = serialized_url_for_matching(original_document_url);
-    return ContentBlocking::FFI::rust_content_blocker_check_cname_exception(m_engine, original_document_url_string.bytes());
 }
 
 static Vector<String> take_rust_csp_policies(ContentBlocking::FFI::ContentBlockerString rust_policies)
@@ -751,6 +493,7 @@ static Vector<String> take_rust_csp_policies(ContentBlocking::FFI::ContentBlocke
 
 Vector<String> ContentBlocker::query_document_csp(URL::URL const& url, URL::URL const& source_url, StringView method, ResourceType resource_type) const
 {
+    MutexLocker locker(m_mutex);
     if (resource_type != ResourceType::Document && resource_type != ResourceType::Subdocument)
         return {};
 
@@ -759,14 +502,15 @@ Vector<String> ContentBlocker::query_document_csp(URL::URL const& url, URL::URL 
         serialized_url_for_matching(normalized_source_url),
         serialized_url_for_matching(url),
         dynamic_request_type(resource_type));
-    if (dynamic_decision.action != DynamicBlockingAction::Noop || !m_engine)
+    auto* engine = m_engine.load();
+    if (dynamic_decision.action != DynamicBlockingAction::Noop || !engine)
         return {};
 
     auto url_string = serialized_url_for_matching(url);
     auto source_url_string = serialized_url_for_matching(normalized_source_url);
     auto request_type = resource_type_to_adblock_request_type(resource_type);
     auto rust_policies = ContentBlocking::FFI::rust_content_blocker_get_csp_policies(
-        m_engine,
+        engine,
         url_string.bytes(),
         source_url_string.bytes(),
         request_type.bytes(),
@@ -792,13 +536,15 @@ static String take_rust_string(ContentBlocking::FFI::ContentBlockerString rust_s
 
 ContentBlocker::PageResources ContentBlocker::page_resources_for_url(URL::URL const& url) const
 {
-    if (!m_engine || !m_has_cosmetic_rules)
+    MutexLocker locker(m_mutex);
+    auto* engine = m_engine.load();
+    if (!engine || !m_has_cosmetic_rules.load())
         return {};
     if (url.scheme() != "http"sv && url.scheme() != "https"sv)
         return {};
 
     auto url_string = serialized_url(url);
-    auto resources = ContentBlocking::FFI::rust_content_blocker_page_resources(m_engine, url_string.bytes());
+    auto resources = ContentBlocking::FFI::rust_content_blocker_page_resources(engine, url_string.bytes());
     ScopeGuard free_resources = [&] {
         ContentBlocking::FFI::rust_content_blocker_free_page_resources(resources);
     };
@@ -824,7 +570,7 @@ Utf16String ContentBlocker::cosmetic_style_sheet_for_url(URL::URL const& url) co
 
 Utf16String ContentBlocker::cosmetic_style_sheet_for_url(URL::URL const& url, ReadonlySpan<Utf16FlyString> classes, ReadonlySpan<Utf16FlyString> ids) const
 {
-    if (!m_engine || !m_has_cosmetic_rules)
+    if (!has_cosmetic_rules())
         return {};
 
     auto url_string = serialized_url(url);
@@ -839,8 +585,12 @@ Utf16String ContentBlocker::cosmetic_style_sheet_for_url(URL::URL const& url, Re
     auto classes_bytes = classes_string.value().bytes_as_string_view();
     auto ids_bytes = ids_string.value().bytes_as_string_view();
 
+    MutexLocker locker(m_mutex);
+    auto* engine = m_engine.load();
+    if (!engine)
+        return {};
     return take_rust_utf16_string(ContentBlocking::FFI::rust_content_blocker_cosmetic_css(
-        m_engine,
+        engine,
         url_string.bytes(),
         classes_bytes.bytes(),
         ids_bytes.bytes()));
@@ -848,7 +598,7 @@ Utf16String ContentBlocker::cosmetic_style_sheet_for_url(URL::URL const& url, Re
 
 bool ContentBlocker::has_generic_cosmetic_selectors_for_url(URL::URL const& url, ReadonlySpan<Utf16FlyString> classes, ReadonlySpan<Utf16FlyString> ids) const
 {
-    if (!m_engine || !m_has_cosmetic_rules)
+    if (!has_cosmetic_rules())
         return false;
 
     auto url_string = serialized_url(url);
@@ -863,8 +613,12 @@ bool ContentBlocker::has_generic_cosmetic_selectors_for_url(URL::URL const& url,
     auto classes_bytes = classes_string.value().bytes_as_string_view();
     auto ids_bytes = ids_string.value().bytes_as_string_view();
 
+    MutexLocker locker(m_mutex);
+    auto* engine = m_engine.load();
+    if (!engine)
+        return false;
     return ContentBlocking::FFI::rust_content_blocker_has_generic_cosmetic_selectors(
-        m_engine,
+        engine,
         url_string.bytes(),
         classes_bytes.bytes(),
         ids_bytes.bytes());

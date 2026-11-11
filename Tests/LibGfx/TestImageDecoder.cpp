@@ -5,10 +5,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/ByteString.h>
 #include <LibCore/MappedFile.h>
 #include <LibGfx/ImageFormats/AVIFLoader.h>
 #include <LibGfx/ImageFormats/BMPLoader.h>
+#include <LibGfx/ImageFormats/ExifReader.h>
 #include <LibGfx/ImageFormats/GIFLoader.h>
 #include <LibGfx/ImageFormats/ICOLoader.h>
 #include <LibGfx/ImageFormats/ImageDecoder.h>
@@ -82,6 +84,38 @@ static ErrorOr<ByteBuffer> make_webp_with_declared_but_missing_iccp_chunk(Readon
 
     TRY(extended_webp.try_append(vp8_chunk));
     return extended_webp;
+}
+
+TEST_CASE(test_frames_are_decoded_into_shareable_bitmaps)
+{
+    Array paths {
+        TEST_INPUT("avif/simple-lossy.avif"sv),
+        TEST_INPUT("bmp/bitmap.bmp"sv),
+        TEST_INPUT("gif/download-animation.gif"sv),
+        TEST_INPUT("ico/serenity.ico"sv),
+        TEST_INPUT("jpg/rgb24.jpg"sv),
+        TEST_INPUT("jpg/cmyk-no-adobe-marker.jpg"sv),
+        TEST_INPUT("jpg/ycck-1111.jpg"sv),
+        TEST_INPUT("jxl/modular_simple_tree_upsample2_10bits_rct.jxl"sv),
+        TEST_INPUT("png/buggie.png"sv),
+        TEST_INPUT("png/apng-blend.png"sv),
+        TEST_INPUT("png/corrupt-idat.png"sv),
+        TEST_INPUT("png/exif-orientation-5.png"sv),
+        TEST_INPUT("webp/simple-vp8.webp"sv),
+        TEST_INPUT("webp/extended-lossless-animated.webp"sv),
+    };
+    for (auto path : paths) {
+        auto file = TRY_OR_FAIL(Core::MappedFile::map(path));
+        auto decoder = TRY_OR_FAIL(Gfx::ImageDecoder::try_create_for_raw_bytes(file->bytes()));
+        EXPECT(decoder);
+        if (!decoder)
+            continue;
+        for (size_t index = 0; index < decoder->frame_count(); ++index) {
+            auto frame = TRY_OR_FAIL(decoder->frame(index));
+            if (!frame.image->anonymous_buffer().is_valid())
+                FAIL(ByteString::formatted("Frame {} of {} is not shareable", index, path));
+        }
+    }
 }
 
 TEST_CASE(test_bmp)
@@ -202,8 +236,7 @@ TEST_CASE(test_bmp_v4)
 TEST_CASE(test_bmp_negative_int_min_height)
 {
     auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("bmp/negative-height-int-min.bmp"sv)));
-    auto plugin_decoder = TRY_OR_FAIL(Gfx::BMPImageDecoderPlugin::create(file->bytes()));
-    EXPECT(plugin_decoder->frame(0).is_error());
+    EXPECT(Gfx::BMPImageDecoderPlugin::create(file->bytes()).is_error());
 }
 
 TEST_CASE(test_bmp_v5_icc_profile_out_of_bounds)
@@ -505,6 +538,21 @@ TEST_CASE(test_jpeg_cmyk_no_adobe_marker)
     EXPECT_EQ(plugin_decoder->frame(0).value().image->get_pixel(9, 9), Gfx::Color(24, 24, 194));
 }
 
+TEST_CASE(test_jpeg_cmyk_truncated)
+{
+    auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("jpg/cmyk-no-adobe-marker.jpg"sv)));
+    auto truncated_file = file->bytes().slice(0, 450);
+    auto plugin_decoder = TRY_OR_FAIL(Gfx::JPEGImageDecoderPlugin::create(truncated_file));
+    TRY_OR_FAIL(expect_single_frame_of_size(*plugin_decoder, { 10, 10 }));
+
+    auto image = plugin_decoder->frame(0).value().image;
+    EXPECT_EQ(image->get_pixel(8, 1), Gfx::Color(44, 184, 97));
+    for (int y = 8; y < 10; ++y) {
+        for (int x = 0; x < 10; ++x)
+            EXPECT_EQ(image->get_pixel(x, y), Gfx::Color(0, 0, 0));
+    }
+}
+
 TEST_CASE(test_jpeg_cmyk_adobe_transform_0)
 {
     auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("jpg/cmyk-adobe-transform-0.jpg"sv)));
@@ -682,6 +730,82 @@ TEST_CASE(test_exif_orientation_transpose_non_square)
     EXPECT_EQ(frame.image->get_pixel(0, 0), Gfx::Color(255, 0, 0));
     EXPECT_EQ(frame.image->get_pixel(0, 1), Gfx::Color(0, 255, 0));
     EXPECT_EQ(frame.image->get_pixel(0, 2), Gfx::Color(0, 0, 255));
+}
+
+TEST_CASE(test_exif_sub_ifd_chain)
+{
+    // Every IFD sets an orientation and points to the next one with an ExifIFD tag. Only the main IFD and the first
+    // sub-IFD are read, and the chain must not exhaust the stack.
+    static constexpr u32 ifd_count = 100'000;
+    static constexpr u32 ifd_size = 2 + 2 * 12 + 4;
+
+    ByteBuffer exif;
+    auto append_u16 = [&](u16 value) { exif.append(&value, sizeof(value)); };
+    auto append_u32 = [&](u32 value) { exif.append(&value, sizeof(value)); };
+
+    append_u16(0x4949);
+    append_u16(42);
+    append_u32(8);
+    for (u32 i = 0; i < ifd_count; ++i) {
+        append_u16(2);
+
+        // Orientation, Short, count 1.
+        append_u16(274);
+        append_u16(3);
+        append_u32(1);
+        append_u16(i == 0 ? 1 : (i == 1 ? 6 : 3));
+        append_u16(0);
+
+        // ExifIFD, UnsignedLong, count 1.
+        append_u16(34665);
+        append_u16(4);
+        append_u32(1);
+        append_u32(i + 1 < ifd_count ? 8 + (i + 1) * ifd_size : 0);
+
+        append_u32(0);
+    }
+
+    auto metadata = TRY_OR_FAIL(Gfx::TIFF::read_exif_metadata(exif));
+    EXPECT_EQ(*metadata->orientation(), Gfx::TIFF::Orientation::Rotate90Clockwise);
+}
+
+TEST_CASE(test_exif_repeated_sub_ifd_tag)
+{
+    // The main IFD points to two sub-IFDs that set different orientations. Only the first one is read.
+    ByteBuffer exif;
+    auto append_u16 = [&](u16 value) { exif.append(&value, sizeof(value)); };
+    auto append_u32 = [&](u32 value) { exif.append(&value, sizeof(value)); };
+    auto append_orientation_ifd = [&](u16 orientation) {
+        append_u16(1);
+        append_u16(274);
+        append_u16(3);
+        append_u32(1);
+        append_u16(orientation);
+        append_u16(0);
+        append_u32(0);
+    };
+
+    static constexpr u32 main_ifd_size = 2 + 2 * 12 + 4;
+    static constexpr u32 orientation_ifd_size = 2 + 12 + 4;
+
+    append_u16(0x4949);
+    append_u16(42);
+    append_u32(8);
+
+    append_u16(2);
+    for (u32 i = 0; i < 2; ++i) {
+        append_u16(34665);
+        append_u16(4);
+        append_u32(1);
+        append_u32(8 + main_ifd_size + i * orientation_ifd_size);
+    }
+    append_u32(0);
+
+    append_orientation_ifd(6);
+    append_orientation_ifd(3);
+
+    auto metadata = TRY_OR_FAIL(Gfx::TIFF::read_exif_metadata(exif));
+    EXPECT_EQ(*metadata->orientation(), Gfx::TIFF::Orientation::Rotate90Clockwise);
 }
 
 TEST_CASE(test_png_malformed_frame)

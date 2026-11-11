@@ -37,34 +37,26 @@ pub(super) fn verification_is_enabled() -> bool {
 /// Lays out a run whose result is discarded through `run`, where the verification is on and no such run is in
 /// progress around it already. Nothing it does is traced.
 pub(super) fn lay_out_discarded_run(
-    callbacks: &LayoutPass<'_>,
-    run: impl FnOnce() -> formatting_context::RunOutputs,
-) -> Option<formatting_context::RunOutputs> {
-    if run_repeatability_verification() == RunRepeatabilityVerification::Off
-        || callbacks.scratch().reads_no_memoized_layout()
-    {
+    pass: &LayoutPass<'_>,
+    run: impl for<'discarded> FnOnce(LayoutPass<'discarded>) -> formatting_context::LayoutResult,
+) -> Option<formatting_context::LayoutResult> {
+    if run_repeatability_verification() == RunRepeatabilityVerification::Off || pass.is_discarded_run() {
         return None;
     }
-    Some(
-        callbacks
-            .arena()
-            .layout_trace
-            .without_events(|| callbacks.scratch().lay_out_discarded_run(run)),
-    )
+    Some(pass.lay_out_discarded_run(run))
 }
 
 /// Checks that the run of `box_` that produced `used` repeated what the discarded run that produced `discarded` did.
 pub(super) fn verify_repeated_run(
-    callbacks: &LayoutPass<'_>,
     box_: Node,
-    discarded: &formatting_context::RunOutputs,
-    used: &formatting_context::RunOutputs,
+    discarded: &formatting_context::LayoutResult,
+    used: &formatting_context::LayoutResult,
 ) {
     ComparedLayouts {
         checked: &format!("the run of {box_:?}"),
         reference: "its discarded repetition",
     }
-    .verify(callbacks, box_, used, discarded);
+    .verify(box_, used, discarded);
 }
 
 fn unobserved_own_block_size_verification_is_enabled() -> bool {
@@ -72,10 +64,12 @@ fn unobserved_own_block_size_verification_is_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("LIBWEB_VERIFY_UNOBSERVED_BLOCK_SIZE").is_some())
 }
 
-fn run_is_verified_at_other_unobserved_root_inputs(
-    own_block_size: formatting_context::OwnBlockSizeObservation,
-) -> bool {
-    own_block_size == formatting_context::OwnBlockSizeObservation::Unobserved
+fn run_is_verified_at_other_block_margins(own_block_size: formatting_context::OwnBlockSizeObservation) -> bool {
+    matches!(
+        own_block_size,
+        formatting_context::OwnBlockSizeObservation::Unobserved
+            | formatting_context::OwnBlockSizeObservation::ObservedOnlyByAbsposContainedByRoot
+    )
 }
 
 fn root_inputs_at_other_own_block_sizes(
@@ -84,9 +78,28 @@ fn root_inputs_at_other_own_block_sizes(
     own_block_size: formatting_context::OwnBlockSizeObservation,
     automatic_content_block_size: CssPixels,
 ) -> Vec<(used_values::RootInputCells, LayoutInput)> {
-    if !run_is_verified_at_other_unobserved_root_inputs(own_block_size) {
-        return Vec::new();
+    match own_block_size {
+        formatting_context::OwnBlockSizeObservation::Observed => Vec::new(),
+        formatting_context::OwnBlockSizeObservation::Unobserved => {
+            root_inputs_at_other_unobserved_own_block_sizes(root_cells, input, automatic_content_block_size)
+        }
+        formatting_context::OwnBlockSizeObservation::ObservedOnlyByAbsposContainedByRoot => {
+            root_inputs_at_other_definiteness_leaving_root_with_same_block_size(
+                root_cells,
+                input,
+                automatic_content_block_size,
+            )
+            .into_iter()
+            .collect()
+        }
     }
+}
+
+fn root_inputs_at_other_unobserved_own_block_sizes(
+    root_cells: used_values::RootInputCells,
+    input: LayoutInput,
+    automatic_content_block_size: CssPixels,
+) -> Vec<(used_values::RootInputCells, LayoutInput)> {
     let mut other_definite_own_block_sizes = Vec::new();
     if root_cells.has_definite_block_size {
         other_definite_own_block_sizes.push(None);
@@ -106,7 +119,7 @@ fn root_inputs_at_other_own_block_sizes(
                 has_definite_block_size: definite_own_block_size.is_some(),
                 ..root_cells
             };
-            let mut input = input;
+            let mut input = input.clone();
             input.available_space.block_size =
                 definite_own_block_size.map_or(AvailableSize::Indefinite, AvailableSize::definite);
             (cells, input)
@@ -114,11 +127,47 @@ fn root_inputs_at_other_own_block_sizes(
         .collect()
 }
 
+// NB: The absolutely positioned boxes the root contains read the block size the run leaves the root with, so the run is
+//     verified only where it leaves the root with the same one: definite where the root adopted its automatic block
+//     size, and adopting it where the root was handed that size.
+fn root_inputs_at_other_definiteness_leaving_root_with_same_block_size(
+    root_cells: used_values::RootInputCells,
+    mut input: LayoutInput,
+    automatic_content_block_size: CssPixels,
+) -> Option<(used_values::RootInputCells, LayoutInput)> {
+    let block_size_left = formatting_context::content_block_size_run_leaves_root_whose_cells_its_parent_owns(
+        &input,
+        root_cells,
+        automatic_content_block_size,
+    );
+    if root_cells.has_definite_block_size {
+        if clamp_to_max_dimension_value(automatic_content_block_size.max(CssPixels::default())) != block_size_left {
+            return None;
+        }
+        input.available_space.block_size = AvailableSize::Indefinite;
+        input.sizing.content_block_size_after_run = geometry::ContentBlockSizeAfterRun::Automatic;
+        let cells = used_values::RootInputCells {
+            content_block_size: CssPixels::default(),
+            has_definite_block_size: false,
+            ..root_cells
+        };
+        return Some((cells, input));
+    }
+    input.available_space.block_size = AvailableSize::definite(block_size_left);
+    input.sizing.content_block_size_after_run = geometry::ContentBlockSizeAfterRun::HandedOver;
+    let cells = used_values::RootInputCells {
+        content_block_size: block_size_left,
+        has_definite_block_size: true,
+        ..root_cells
+    };
+    Some((cells, input))
+}
+
 fn root_cells_at_other_block_margins(
     root_cells: used_values::RootInputCells,
     own_block_size: formatting_context::OwnBlockSizeObservation,
 ) -> Option<used_values::RootInputCells> {
-    run_is_verified_at_other_unobserved_root_inputs(own_block_size).then(|| used_values::RootInputCells {
+    run_is_verified_at_other_block_margins(own_block_size).then(|| used_values::RootInputCells {
         margin_top: root_cells.margin_top + CssPixels::from_integer(30),
         margin_bottom: root_cells.margin_bottom - CssPixels::from_integer(20),
         ..root_cells
@@ -126,23 +175,27 @@ fn root_cells_at_other_block_margins(
 }
 
 pub(super) fn verify_run_ignores_its_unobserved_own_block_size_and_block_margins(
-    callbacks: &LayoutPass<'_>,
+    pass: &LayoutPass<'_>,
     box_: Node,
     root_cells: used_values::RootInputCells,
-    input: LayoutInput,
-    outputs: &formatting_context::RunOutputs,
-    lay_out: impl Fn(used_values::RootInputCells, LayoutInput) -> formatting_context::RunOutputs,
+    input: &LayoutInput,
+    outputs: &formatting_context::LayoutResult,
+    lay_out: impl for<'discarded> Fn(
+        LayoutPass<'discarded>,
+        used_values::RootInputCells,
+        LayoutInput,
+    ) -> formatting_context::LayoutResult,
 ) {
-    if !unobserved_own_block_size_verification_is_enabled() || callbacks.scratch().reads_no_memoized_layout() {
+    if !unobserved_own_block_size_verification_is_enabled() || pass.is_discarded_run() {
         return;
     }
     let checked = format!("the run of {box_:?}, which never observed its own block size or block margins,");
-    let own_block_size = outputs.inputs_never_observed.own_block_size;
+    let own_block_size = outputs.observed.never_observed.own_block_size;
     let mut reference_inputs = root_inputs_at_other_own_block_sizes(
         root_cells,
-        input,
+        input.clone(),
         own_block_size,
-        outputs.result.automatic_content_block_size,
+        outputs.outcome.automatic_content_block_size,
     )
     .into_iter()
     .map(|(cells, input)| {
@@ -159,19 +212,15 @@ pub(super) fn verify_run_ignores_its_unobserved_own_block_size_and_block_margins
             "its layout at the block margins {:?} and {:?}",
             cells.margin_top, cells.margin_bottom
         );
-        reference_inputs.push((cells, input, reference));
+        reference_inputs.push((cells, input.clone(), reference));
     }
     for (reference_cells, reference_input, reference) in reference_inputs {
-        let reference_outputs = callbacks.arena().layout_trace.without_events(|| {
-            callbacks
-                .scratch()
-                .lay_out_discarded_run(|| lay_out(reference_cells, reference_input))
-        });
+        let reference_outputs = pass.lay_out_discarded_run(|pass| lay_out(pass, reference_cells, reference_input));
         ComparedLayouts {
             checked: &checked,
             reference: &reference,
         }
-        .verify(callbacks, box_, outputs, &reference_outputs);
+        .verify(box_, outputs, &reference_outputs);
     }
 }
 
@@ -183,78 +232,73 @@ struct ComparedLayouts<'a> {
 impl ComparedLayouts<'_> {
     fn verify(
         &self,
-        callbacks: &LayoutPass<'_>,
         box_: Node,
-        checked_outputs: &formatting_context::RunOutputs,
-        reference_outputs: &formatting_context::RunOutputs,
+        checked_outputs: &formatting_context::LayoutResult,
+        reference_outputs: &formatting_context::LayoutResult,
     ) {
         let Self { checked, reference } = self;
         assert_eq!(
-            checked_outputs.result, reference_outputs.result,
+            checked_outputs.outcome, reference_outputs.outcome,
             "{checked} returned a result {reference} does not"
         );
+        // NB: Where the parent owns the root's cells, they are those of the layout's own input.
+        let cells_left_by_run = |outputs: &formatting_context::LayoutResult| {
+            (!outputs.observed.parent_owns_root_cells).then_some(outputs.cells)
+        };
         assert_eq!(
-            checked_outputs.root_outcome.input_cells_left_by_run,
-            reference_outputs.root_outcome.input_cells_left_by_run,
-            "{checked} left a root record {reference} does not"
+            cells_left_by_run(checked_outputs),
+            cells_left_by_run(reference_outputs),
+            "{checked} left root cells {reference} does not"
         );
         assert!(
-            checked_outputs.root_outcome.line_data.as_deref() == reference_outputs.root_outcome.line_data.as_deref(),
+            checked_outputs.line_data().map(|line_data| &**line_data)
+                == reference_outputs.line_data().map(|line_data| &**line_data),
             "{checked} left line data {reference} does not"
         );
         assert_eq!(
-            checked_outputs.inputs_never_observed, reference_outputs.inputs_never_observed,
+            checked_outputs.observed, reference_outputs.observed,
             "{checked} claims to have never observed inputs {reference} does not"
         );
         assert!(
             host_findings_match(
-                checked_outputs.host_findings.as_deref(),
-                reference_outputs.host_findings.as_deref()
+                checked_outputs.residue.as_deref().map(|residue| &residue.host_findings),
+                reference_outputs
+                    .residue
+                    .as_deref()
+                    .map(|residue| &residue.host_findings)
             ),
             "{checked} found out for the host what {reference} does not"
         );
-        let (checked_root, reference_root) = match (&checked_outputs.root, &reference_outputs.root) {
+        let (checked_root, reference_root) = match (&checked_outputs.fragment, &reference_outputs.fragment) {
             (None, None) => return,
             (Some(checked_root), Some(reference_root)) => (checked_root, reference_root),
             _ => panic!("{checked} and {reference} do not both build fragments"),
         };
         assert!(
-            reference_root.reused_subtree_roots.is_empty(),
-            "{checked}: {reference} reused a subtree"
-        );
-        assert!(
-            checked_root.root_payloads == reference_root.root_payloads,
+            checked_root
+                .fragment
+                .has_payloads_of_same_value_as(&reference_root.fragment),
             "{checked} hands its root's fragment payloads {reference} does not"
         );
         assert!(
             same_elements_in_any_order(
-                &checked_root.propagated_pending_abspos,
-                &reference_root.propagated_pending_abspos
+                &checked_root.payloads_past_run().pending_abspos,
+                &reference_root.payloads_past_run().pending_abspos
             ) && same_elements_in_any_order(
-                &checked_root.propagated_anchor_candidates,
-                &reference_root.propagated_anchor_candidates
+                &checked_root.payloads_past_run().anchor_candidates,
+                &reference_root.payloads_past_run().anchor_candidates
             ) && same_elements_in_any_order(
-                &checked_root.propagated_inline_containing_block_rects,
-                &reference_root.propagated_inline_containing_block_rects
+                &checked_root.payloads_past_run().inline_containing_block_rects,
+                &reference_root.payloads_past_run().inline_containing_block_rects
             ) && same_elements_in_any_order(
-                &checked_root.propagated_abspos_containing_block_info,
-                &reference_root.propagated_abspos_containing_block_info
+                &checked_root.payloads_past_run().abspos_containing_block_info,
+                &reference_root.payloads_past_run().abspos_containing_block_info
             ),
             "{checked} propagates payloads {reference} does not"
         );
-        let mut nodes_laid_out_afresh = HashSet::default();
-        collect_nodes_of_fragment_subtrees(&reference_root.scoped_descendants, &mut nodes_laid_out_afresh);
-        let comparison = FreshDescendantComparison {
-            callbacks,
-            reused_subtree_roots: &checked_root.reused_subtree_roots,
-            nodes_laid_out_afresh,
-        };
-        if let Err(difference) = comparison.compare_children(
-            box_,
-            &checked_root.scoped_descendants,
-            &reference_root.scoped_descendants,
-            false,
-        ) {
+        if let Err(difference) =
+            compare_children(box_, &checked_root.fragment.children, &reference_root.fragment.children)
+        {
             panic!("{checked} lays out descendants unlike {reference}: {difference}");
         }
     }
@@ -274,181 +318,74 @@ fn same_elements_in_any_order<T: PartialEq>(left: &[T], right: &[T]) -> bool {
     })
 }
 
-fn host_findings_match(left: Option<&run_records::HostFindings>, right: Option<&run_records::HostFindings>) -> bool {
-    let none = run_records::HostFindings::default();
+fn host_findings_match(left: Option<&run_state::HostFindings>, right: Option<&run_state::HostFindings>) -> bool {
+    let none = run_state::HostFindings::default();
     let left = left.unwrap_or(&none);
     let right = right.unwrap_or(&none);
-    same_elements_in_any_order(
-        &left.nodes_with_unresolved_container_lengths,
-        &right.nodes_with_unresolved_container_lengths,
-    ) && same_elements_in_any_order(&left.messages, &right.messages)
+    same_elements_in_any_order(&left.messages, &right.messages)
+        && same_elements_in_any_order(&left.container_length_reads, &right.container_length_reads)
         && left.document_svg_root_natural_size == right.document_svg_root_natural_size
 }
 
-fn collect_nodes_of_fragment_subtrees(links: &[fragment_tree::FragmentLink], nodes: &mut HashSet<u32>) {
-    for link in links {
-        nodes.insert(link.fragment.node.slot_index());
-        collect_nodes_of_fragment_subtrees(&link.fragment.children, nodes);
+/// Compares the descendant fragments a run produced with those a fresh layout of its root produced.
+fn compare_children(
+    parent: Node,
+    expected: &[fragment_tree::FragmentLink],
+    fresh: &[fragment_tree::FragmentLink],
+) -> Result<(), String> {
+    if expected.len() != fresh.len() {
+        return Err(format!(
+            "{parent:?} has children {:?} where the fresh layout has {:?}",
+            nodes_of(expected),
+            nodes_of(fresh)
+        ));
     }
+    for (index, fresh_link) in fresh.iter().enumerate() {
+        let node = fresh_link.fragment.node;
+        let expected_link = if expected[index].fragment.node == node {
+            &expected[index]
+        } else {
+            let occurrence = fresh[..index].iter().filter(|link| link.fragment.node == node).count();
+            expected
+                .iter()
+                .filter(|link| link.fragment.node == node)
+                .nth(occurrence)
+                .ok_or_else(|| {
+                    format!(
+                        "{parent:?} has children {:?} where the fresh layout has {:?}",
+                        nodes_of(expected),
+                        nodes_of(fresh)
+                    )
+                })?
+        };
+        compare_links(expected_link, fresh_link)?;
+    }
+    Ok(())
 }
 
-/// Compares the descendant fragments a run produced with those a fresh layout of its root produced. Where the run
-/// reused a committed subtree, the committed fragments stand for the ones it did not lay out again.
-struct FreshDescendantComparison<'comparison, 'pass> {
-    callbacks: &'comparison LayoutPass<'pass>,
-    reused_subtree_roots: &'comparison HashSet<u32>,
-    nodes_laid_out_afresh: HashSet<u32>,
-}
-
-impl FreshDescendantComparison<'_, '_> {
-    fn compare_children(
-        &self,
-        parent: Node,
-        expected: &[fragment_tree::FragmentLink],
-        fresh: &[fragment_tree::FragmentLink],
-        expected_is_committed: bool,
-    ) -> Result<(), String> {
-        if expected.is_empty() && expected_is_committed {
-            return self.compare_with_committed_fragments_of_descendants(parent, fresh);
-        }
-        // NB: Below a subtree the run reused, the run holds the committed fragments, whose children a commit that
-        //     reused them left out.
-        if !expected_is_committed && self.reused_subtree_roots.contains(&parent.slot_index()) {
-            return self.compare_with_committed_descendants(parent, fresh);
-        }
-        if expected.len() != fresh.len() {
-            return Err(format!(
-                "{parent:?} has children {:?} where the fresh layout has {:?}",
-                nodes_of(expected),
-                nodes_of(fresh)
-            ));
-        }
-        for (index, fresh_link) in fresh.iter().enumerate() {
-            let node = fresh_link.fragment.node;
-            let expected_link = if expected[index].fragment.node == node {
-                &expected[index]
-            } else {
-                let occurrence = fresh[..index].iter().filter(|link| link.fragment.node == node).count();
-                expected
-                    .iter()
-                    .filter(|link| link.fragment.node == node)
-                    .nth(occurrence)
-                    .ok_or_else(|| {
-                        format!(
-                            "{parent:?} has children {:?} where the fresh layout has {:?}",
-                            nodes_of(expected),
-                            nodes_of(fresh)
-                        )
-                    })?
-            };
-            self.compare_links(expected_link, fresh_link, expected_is_committed)?;
-        }
-        Ok(())
+fn compare_links(expected: &fragment_tree::FragmentLink, fresh: &fragment_tree::FragmentLink) -> Result<(), String> {
+    let node = fresh.fragment.node;
+    if !expected.has_same_placement(fresh) {
+        return Err(format!(
+            "{node:?} is placed at {} where the fresh layout places it at {}",
+            describe_placement(expected),
+            describe_placement(fresh)
+        ));
     }
-
-    fn compare_with_committed_descendants(
-        &self,
-        parent: Node,
-        fresh: &[fragment_tree::FragmentLink],
-    ) -> Result<(), String> {
-        let committed_children = self
-            .callbacks
-            .arena()
-            .with_current_committed_fragment(parent, |fragment| fragment.children.clone())
-            .unwrap_or_default();
-        if !committed_children.is_empty() {
-            return self.compare_children(parent, &committed_children, fresh, true);
-        }
-        self.compare_with_committed_fragments_of_descendants(parent, fresh)
+    let (expected, fresh) = (&expected.fragment, &fresh.fragment);
+    if !expected.has_same_box_properties_comparing_payloads_by_value(fresh) {
+        return Err(format!("{node:?} has box properties unlike the fresh layout"));
     }
-
-    fn compare_with_committed_fragments_of_descendants(
-        &self,
-        parent: Node,
-        fresh: &[fragment_tree::FragmentLink],
-    ) -> Result<(), String> {
-        self.ensure_every_committed_descendant_is_laid_out_afresh(parent)?;
-        for (index, fresh_link) in fresh.iter().enumerate() {
-            let node = fresh_link.fragment.node;
-            let fragment_index = fresh[..index].iter().filter(|link| link.fragment.node == node).count();
-            let Some(committed_link) = self.committed_fragment_link(node, fragment_index) else {
-                return Err(format!(
-                    "{node:?}, a child of the reused subtree of {parent:?}, has no committed fragment {fragment_index}"
-                ));
-            };
-            self.compare_links(&committed_link, fresh_link, true)?;
-            let is_last_fresh_fragment = !fresh[index + 1..].iter().any(|link| link.fragment.node == node);
-            if is_last_fresh_fragment && self.committed_fragment_link(node, fragment_index + 1).is_some() {
-                return Err(format!(
-                    "{node:?}, a child of the reused subtree of {parent:?}, has more committed fragments than the {} of \
-                     the fresh layout",
-                    fragment_index + 1
-                ));
-            }
-        }
-        Ok(())
+    if expected.line_data.as_deref() != fresh.line_data.as_deref() {
+        return Err(format!("{node:?} has line data unlike the fresh layout"));
     }
-
-    fn ensure_every_committed_descendant_is_laid_out_afresh(&self, subtree_root: Node) -> Result<(), String> {
-        let mut committed_descendant_missing_from_fresh_layout = None;
-        self.callbacks
-            .arena()
-            .for_each_node_in_layout_subtree_in_pre_order(subtree_root, |node| {
-                if node != subtree_root
-                    && committed_descendant_missing_from_fresh_layout.is_none()
-                    && self.callbacks.has_committed_fragment_link(node)
-                    && !self.nodes_laid_out_afresh.contains(&node.slot_index())
-                {
-                    committed_descendant_missing_from_fresh_layout = Some(node);
-                }
-            });
-        match committed_descendant_missing_from_fresh_layout {
-            None => Ok(()),
-            Some(node) => Err(format!(
-                "{node:?}, a descendant of the reused subtree of {subtree_root:?}, has a committed fragment where the \
-                 fresh layout has none"
-            )),
-        }
+    if expected.scrollable_overflow != fresh.scrollable_overflow {
+        return Err(format!(
+            "{node:?} has scrollable overflow {:?} where the fresh layout has {:?}",
+            expected.scrollable_overflow, fresh.scrollable_overflow
+        ));
     }
-
-    fn committed_fragment_link(&self, node: Node, fragment_index: usize) -> Option<fragment_tree::FragmentLink> {
-        if fragment_index == 0 {
-            return self.callbacks.committed_fragment_link(node);
-        }
-        let arena = self.callbacks.arena();
-        if !arena.paintable_row_is_populated(node) {
-            return None;
-        }
-        arena
-            .committed_side_data(node)
-            .box_fragments()
-            .get(fragment_index - 1)
-            .map(|later_fragment| later_fragment.link.clone())
-    }
-
-    fn compare_links(
-        &self,
-        expected: &fragment_tree::FragmentLink,
-        fresh: &fragment_tree::FragmentLink,
-        expected_is_committed: bool,
-    ) -> Result<(), String> {
-        let node = fresh.fragment.node;
-        if !expected.has_same_placement(fresh) {
-            return Err(format!(
-                "{node:?} is placed at {} where the fresh layout places it at {}",
-                describe_placement(expected),
-                describe_placement(fresh)
-            ));
-        }
-        let (expected, fresh) = (&expected.fragment, &fresh.fragment);
-        if !expected.has_same_box_properties_comparing_payloads_by_value(fresh) {
-            return Err(format!("{node:?} has box properties unlike the fresh layout"));
-        }
-        if expected.line_data.as_deref() != fresh.line_data.as_deref() {
-            return Err(format!("{node:?} has line data unlike the fresh layout"));
-        }
-        self.compare_children(node, &expected.children, &fresh.children, expected_is_committed)
-    }
+    compare_children(node, &expected.children, &fresh.children)
 }
 
 fn nodes_of(links: &[fragment_tree::FragmentLink]) -> Vec<Node> {
@@ -458,15 +395,15 @@ fn nodes_of(links: &[fragment_tree::FragmentLink]) -> Vec<Node> {
 fn describe_placement(link: &fragment_tree::FragmentLink) -> String {
     format!(
         "offset ({:?}, {:?}) insets ({:?} {:?} {:?} {:?}) line box {:?} in {:?}, abspos inputs {}",
-        link.committed_offset.x,
-        link.committed_offset.y,
-        link.inset_top,
-        link.inset_right,
-        link.inset_bottom,
-        link.inset_left,
-        link.containing_line_box_index,
-        link.containing_block,
-        if link.abspos_layout_inputs.is_some() {
+        link.offset.x,
+        link.offset.y,
+        link.placement.insets.top,
+        link.placement.insets.right,
+        link.placement.insets.bottom,
+        link.placement.insets.left,
+        link.placement.containing_line_box_index,
+        link.placement.containing_block,
+        if link.placement.abspos_layout_inputs.is_some() {
             "present"
         } else {
             "absent"
@@ -486,9 +423,11 @@ mod tests {
         content_block_size: i64,
         has_definite_block_size: bool,
     ) -> (used_values::RootInputCells, LayoutInput) {
-        let record = UsedValues::default();
-        record.content_block_size.set(px(content_block_size));
-        record.has_definite_block_size.set(has_definite_block_size);
+        let root_cells = used_values::RootInputCells {
+            content_block_size: px(content_block_size),
+            has_definite_block_size,
+            ..used_values::RootInputCells::default()
+        };
         let input = LayoutInput::new(
             AvailableSpace {
                 inline_size: AvailableSize::definite(px(300)),
@@ -501,7 +440,7 @@ mod tests {
             ContainingBlockConstraints::default(),
             ParticipationInParentFormattingContext::Item,
         );
-        (used_values::RootInputCells::capture(&record), input)
+        (root_cells, input)
     }
 
     fn own_block_sizes_verified_from(
@@ -556,6 +495,48 @@ mod tests {
             own_block_sizes_verified_from((saturated_cells, saturated_input), 40),
             [None]
         );
+    }
+
+    #[test]
+    fn an_own_block_size_observed_only_by_abspos_is_verified_where_the_root_is_left_with_the_same_block_size() {
+        let observed_only_by_abspos = formatting_context::OwnBlockSizeObservation::ObservedOnlyByAbsposContainedByRoot;
+        let (measured_cells, mut measured_input) = item_root_inputs(0, false);
+        measured_input.sizing.content_block_size_after_run = geometry::ContentBlockSizeAfterRun::Automatic;
+        let references =
+            root_inputs_at_other_own_block_sizes(measured_cells, measured_input, observed_only_by_abspos, px(40));
+        let [(cells, input)] = references.as_slice() else {
+            panic!("a measured run is verified once, at the block size it adopted");
+        };
+        assert!(cells.has_definite_block_size);
+        assert_eq!(cells.content_block_size, px(40));
+        assert_eq!(input.available_space.block_size, AvailableSize::definite(px(40)));
+        assert_eq!(
+            input.sizing.content_block_size_after_run,
+            geometry::ContentBlockSizeAfterRun::HandedOver
+        );
+
+        let (stretched_cells, stretched_input) = item_root_inputs(40, true);
+        let references = root_inputs_at_other_own_block_sizes(
+            stretched_cells,
+            stretched_input.clone(),
+            observed_only_by_abspos,
+            px(40),
+        );
+        let [(cells, input)] = references.as_slice() else {
+            panic!("a run stretched to its automatic block size is verified once, adopting it");
+        };
+        assert!(!cells.has_definite_block_size);
+        assert_eq!(input.available_space.block_size, AvailableSize::Indefinite);
+        assert_eq!(
+            input.sizing.content_block_size_after_run,
+            geometry::ContentBlockSizeAfterRun::Automatic
+        );
+        assert!(
+            root_inputs_at_other_own_block_sizes(stretched_cells, stretched_input, observed_only_by_abspos, px(30))
+                .is_empty(),
+            "a run stretched past its automatic block size leaves the root with no other block size"
+        );
+        assert!(root_cells_at_other_block_margins(stretched_cells, observed_only_by_abspos).is_some());
     }
 
     #[test]

@@ -26,6 +26,10 @@
 #include <QStyleOption>
 #include <QWidget>
 
+#if defined(AK_OS_LINUX)
+#    include <UI/Qt/X11Window.h>
+#endif
+
 namespace Ladybird::ChromeStyle {
 
 bool is_dark(QPalette const& palette)
@@ -52,6 +56,22 @@ static QColor over(QColor const& color, QColor const& background)
     return mix(background, color, static_cast<double>(color.alphaF()));
 }
 
+QColor opaque_panel_edge()
+{
+    auto const& panel = Theme::panel();
+    return over(panel.edge, panel.surface);
+}
+
+bool shows_opaque_pixels_only(QWidget const& widget)
+{
+#if defined(AK_OS_LINUX)
+    return is_clipped_to_its_opaque_pixels(*widget.window());
+#else
+    (void)widget;
+    return false;
+#endif
+}
+
 WindowActivity window_activity(QWidget const& widget)
 {
     return widget.isActiveWindow() ? WindowActivity::Active : WindowActivity::Inactive;
@@ -67,6 +87,11 @@ QColor chrome_tab_strip_background(QPalette const& palette)
 QColor chrome_sidebar_background(QPalette const& palette)
 {
     return Theme::chrome(palette).sidebar;
+}
+
+QColor crash_reports_dot_color(QPalette const& palette)
+{
+    return is_dark(palette) ? QColor(0xF2, 0xA3, 0x3A) : QColor(0xD9, 0x80, 0x0F);
 }
 
 QColor chrome_background(QPalette const& palette)
@@ -196,7 +221,7 @@ QString style_sheet_color(QColor const& color)
     return qformatted("rgb({}, {}, {})", color.red(), color.green(), color.blue());
 }
 
-QString application_style_sheet(QPalette const&)
+QString menu_zoom_row_style_sheet()
 {
     auto const& panel = Theme::panel();
     auto button_background = over(panel.control, panel.surface);
@@ -265,7 +290,14 @@ QWidget#LadybirdToolbarContainer[verticalTabs="true"] {{
     border-bottom-color: transparent;
 }}
 
-QWidget#LadybirdNavigationToolbar QToolButton {{
+QWidget#LadybirdToolbarContainer[inSidebar="true"] {{
+    background: transparent;
+    border-bottom: 0;
+}}
+
+QWidget#LadybirdNavigationToolbar QToolButton,
+QWidget#LadybirdNavigationButtons QToolButton,
+QWidget#LadybirdSidebarFooter QToolButton {{
     color: {4};
     background: transparent;
     border: 0;
@@ -275,24 +307,43 @@ QWidget#LadybirdNavigationToolbar QToolButton {{
     padding: 0;
 }}
 
-QWidget#LadybirdNavigationToolbar QToolButton:hover {{
+/* NB: The all-tabs button keeps its own size in the toolbar and the sidebar's footer, and the navigation buttons theirs,
+       which is smaller in the sidebar. */
+QWidget#LadybirdNavigationToolbar QToolButton#LadybirdAllTabsButton,
+QWidget#LadybirdSidebarFooter QToolButton#LadybirdAllTabsButton,
+QWidget#LadybirdNavigationButtons QToolButton {{
+    min-width: 0;
+    min-height: 0;
+}}
+
+QWidget#LadybirdNavigationToolbar QToolButton:hover,
+QWidget#LadybirdNavigationButtons QToolButton:hover,
+QWidget#LadybirdSidebarFooter QToolButton:hover {{
     background: transparent;
     border-color: transparent;
 }}
 
 QWidget#LadybirdNavigationToolbar QToolButton:pressed,
-QWidget#LadybirdNavigationToolbar QToolButton:checked {{
+QWidget#LadybirdNavigationButtons QToolButton:pressed,
+QWidget#LadybirdNavigationToolbar QToolButton:checked,
+QWidget#LadybirdNavigationButtons QToolButton:checked,
+QWidget#LadybirdSidebarFooter QToolButton:pressed,
+QWidget#LadybirdSidebarFooter QToolButton:checked {{
     background: transparent;
     border-color: transparent;
 }}
 
-QWidget#LadybirdNavigationToolbar QToolButton:disabled {{
+QWidget#LadybirdNavigationToolbar QToolButton:disabled,
+QWidget#LadybirdNavigationButtons QToolButton:disabled,
+QWidget#LadybirdSidebarFooter QToolButton:disabled {{
     color: {5};
     background: transparent;
     border-color: transparent;
 }}
 
-QWidget#LadybirdNavigationToolbar QToolButton::menu-indicator {{
+QWidget#LadybirdNavigationToolbar QToolButton::menu-indicator,
+QWidget#LadybirdNavigationButtons QToolButton::menu-indicator,
+QWidget#LadybirdSidebarFooter QToolButton::menu-indicator {{
     image: none;
 }}
 
@@ -355,7 +406,7 @@ QMenuBar#LadybirdMenuBar {{
     color: {5};
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {0}, stop:1 {1});
     border: 0;
-    padding: 0 4px 0 8px;
+    padding: 0 4px 0 0;
     spacing: 2px;
 }}
 
@@ -489,6 +540,10 @@ QLineEdit#LadybirdLocationEdit:focus {{
     border-color: {3};
 }}
 
+QLineEdit#LadybirdLocationEdit[autocompleteOpen="true"] {{
+    border-color: {17};
+}}
+
 QLineEdit#LadybirdLocationEdit:disabled {{
     color: {5};
     border-color: {2};
@@ -541,6 +596,23 @@ QToolButton#LadybirdLocationZoomIndicator:hover {{
 }}
 
 QToolButton#LadybirdLocationZoomIndicator:pressed {{
+    background: {16};
+}}
+
+QToolButton#LadybirdInUseChip {{
+    color: {13};
+    background: {14};
+    border: 0;
+    border-radius: 5px;
+    padding: 0 8px;
+    font-size: 12px;
+}}
+
+QToolButton#LadybirdInUseChip:hover {{
+    background: {15};
+}}
+
+QToolButton#LadybirdInUseChip:pressed {{
     background: {16};
 }}
 
@@ -1034,6 +1106,7 @@ QWidget#LadybirdVerticalTabBar[verticalTabsPosition="right"][active="true"] {{
     border-left: 1px solid {8};
 }}
 
+QToolButton#LadybirdAllTabsButton,
 QToolButton#LadybirdVerticalTabsToggleButton {{
     background: transparent;
     border: 0;
@@ -1187,7 +1260,7 @@ QLabel#LadybirdDownloadsEmpty {{
 }}
 
 QLabel#LadybirdDownloadStatus[failed="true"] {{
-    color: {6};
+    color: {5};
 }}
 
 QFrame#LadybirdDownloadRow {{
@@ -1197,7 +1270,7 @@ QFrame#LadybirdDownloadRow {{
 }}
 
 QFrame#LadybirdDownloadRow:hover {{
-    background: {7};
+    background: {6};
 }}
 
 QProgressBar#LadybirdDownloadProgress {{
@@ -1209,7 +1282,7 @@ QProgressBar#LadybirdDownloadProgress {{
 }}
 
 QProgressBar#LadybirdDownloadProgress::chunk {{
-    background: {8};
+    background: {7};
     border-radius: 2px;
 }}
 
@@ -1219,17 +1292,21 @@ QFrame#LadybirdPopoverSeparator {{
 }}
 
 QPushButton#LadybirdPopoverLink {{
-    color: {5};
+    color: {0};
     background: transparent;
     border: 0;
     border-radius: 5px;
     padding: 4px 6px;
     font-size: 12px;
+    font-weight: 500;
 }}
 
-QPushButton#LadybirdPopoverLink:hover,
+QPushButton#LadybirdPopoverLink:hover {{
+    text-decoration: underline;
+}}
+
 QPushButton#LadybirdPopoverRow:hover {{
-    background: {7};
+    background: {6};
 }}
 
 QPushButton#LadybirdPopoverRow {{
@@ -1249,15 +1326,15 @@ QToolButton#LadybirdDownloadAction {{
 }}
 
 QToolButton#LadybirdDownloadAction:hover {{
-    background: {7};
+    background: {6};
 }}
 
 QToolButton#LadybirdDownloadAction:pressed {{
-    background: {9};
+    background: {8};
 }}
 )",
         style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
-        style_sheet_color(panel.separator), style_sheet_color(panel.link), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(Theme::accent()),
+        style_sheet_color(panel.separator), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(Theme::accent()),
         style_sheet_color(panel.pressed));
 }
 
@@ -1422,6 +1499,66 @@ QPushButton#LadybirdBookmarkPopoverDone:pressed {{
         style_sheet_color(Theme::selection()), style_sheet_color(Theme::focus_edge()), style_sheet_color(panel.pressed));
 }
 
+// A permission prompt looks like a message popover, its three answers stacked as equal secondary buttons, since the
+// browser recommends none of them.
+QString permission_prompt_style_sheet(QPalette const&)
+{
+    auto const& panel = Theme::panel();
+    return qformatted(R"(
+QFrame#LadybirdPermissionPrompt {{
+    color: {0};
+    background: {1};
+    border: 1px solid {2};
+    border-radius: 12px;
+}}
+
+QLabel#LadybirdPermissionPromptTitle {{
+    color: {0};
+    font-weight: 600;
+}}
+
+QLabel#LadybirdPermissionPromptIcon {{
+    background: {3};
+    border-radius: 8px;
+}}
+
+QLabel#LadybirdPermissionPromptHint {{
+    color: {4};
+    font-size: 12px;
+}}
+
+QPushButton#LadybirdPermissionPromptAllowAlways,
+QPushButton#LadybirdPermissionPromptAllowOnce,
+QPushButton#LadybirdPermissionPromptBlock {{
+    color: {0};
+    background: {5};
+    border: 0;
+    border-radius: 7px;
+    min-height: 28px;
+    padding: 0 14px;
+    font-size: 13px;
+}}
+
+QPushButton#LadybirdPermissionPromptAllowAlways:hover,
+QPushButton#LadybirdPermissionPromptAllowOnce:hover,
+QPushButton#LadybirdPermissionPromptBlock:hover,
+QPushButton#LadybirdPermissionPromptAllowAlways:pressed,
+QPushButton#LadybirdPermissionPromptAllowOnce:pressed,
+QPushButton#LadybirdPermissionPromptBlock:pressed {{
+    background: {6};
+}}
+
+QPushButton#LadybirdPermissionPromptAllowAlways:focus,
+QPushButton#LadybirdPermissionPromptAllowOnce:focus,
+QPushButton#LadybirdPermissionPromptBlock:focus {{
+    border: 2px solid {7};
+    padding: 0 12px;
+}}
+)",
+        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.information),
+        style_sheet_color(panel.muted), style_sheet_color(panel.control), style_sheet_color(panel.pressed), style_sheet_color(Theme::focus_ring()));
+}
+
 // The instructions over a screenshot selection look like a message popover, with every action a secondary one.
 QString screenshot_selection_style_sheet(QPalette const&)
 {
@@ -1541,7 +1678,7 @@ QFrame#LadybirdSiteSettingsPopover QLabel#LadybirdSiteSettingsDetail {{
 }}
 
 QFrame#LadybirdSiteSettingsPopover QLabel#LadybirdSiteSettingsSecurity {{
-    color: {6};
+    color: {5};
     font-size: 12px;
 }}
 
@@ -1552,7 +1689,7 @@ QFrame#LadybirdPopoverSeparator {{
 
 QPushButton#LadybirdPopoverValueButton {{
     color: {0};
-    background: {7};
+    background: {6};
     border: 0;
     border-radius: 6px;
     min-height: 24px;
@@ -1563,20 +1700,21 @@ QPushButton#LadybirdPopoverValueButton {{
 
 QPushButton#LadybirdPopoverValueButton:hover,
 QPushButton#LadybirdPopoverValueButton:pressed {{
-    background: {8};
+    background: {7};
 }}
 
 QPushButton#LadybirdPopoverLink {{
-    color: {5};
+    color: {0};
     background: transparent;
     border: 0;
     border-radius: 5px;
     padding: 6px;
     font-size: 12px;
+    font-weight: 500;
 }}
 
 QPushButton#LadybirdPopoverLink:hover {{
-    background: {7};
+    text-decoration: underline;
 }}
 
 QPushButton#LadybirdPopoverLink:disabled {{
@@ -1591,12 +1729,12 @@ QPushButton#LadybirdPopoverRow {{
 
 QPushButton#LadybirdPopoverRow:hover,
 QToolButton#LadybirdPopoverIconButton:hover {{
-    background: {7};
+    background: {6};
 }}
 
 QPushButton#LadybirdPopoverRow:pressed,
 QToolButton#LadybirdPopoverIconButton:pressed {{
-    background: {8};
+    background: {7};
 }}
 
 QToolButton#LadybirdPopoverIconButton {{
@@ -1606,7 +1744,51 @@ QToolButton#LadybirdPopoverIconButton {{
 }}
 )",
         style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
-        style_sheet_color(panel.separator), style_sheet_color(panel.link), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(panel.pressed));
+        style_sheet_color(panel.separator), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(panel.pressed));
+}
+
+QString feedback_popover_style_sheet(QPalette const&)
+{
+    auto const& panel = Theme::panel();
+    return qformatted(R"(
+QFrame#LadybirdFeedbackPopover {{
+    color: {0};
+    background: {1};
+    border: 1px solid {2};
+    border-radius: 12px;
+}}
+
+QFrame#LadybirdFeedbackPopover QLabel {{
+    color: {0};
+    background: transparent;
+}}
+
+QFrame#LadybirdFeedbackPopover QLabel#LadybirdFeedbackDetail {{
+    color: {3};
+    font-size: 12px;
+}}
+
+QFrame#LadybirdPopoverSeparator {{
+    background: {4};
+    border: 0;
+}}
+
+QPushButton#LadybirdPopoverRow {{
+    background: transparent;
+    border: 0;
+    border-radius: 6px;
+}}
+
+QPushButton#LadybirdPopoverRow:hover {{
+    background: {5};
+}}
+
+QPushButton#LadybirdPopoverRow:pressed {{
+    background: {6};
+}}
+)",
+        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
+        style_sheet_color(panel.separator), style_sheet_color(panel.control), style_sheet_color(panel.pressed));
 }
 
 QString all_tabs_popover_style_sheet(QPalette const&)
@@ -1679,20 +1861,21 @@ QPushButton#LadybirdZoomButton:pressed {{
 }}
 
 QPushButton#LadybirdPopoverLink {{
-    color: {5};
+    color: {0};
     background: transparent;
     border: 0;
     border-radius: 5px;
     padding: 4px 6px;
     font-size: 12px;
+    font-weight: 500;
 }}
 
 QPushButton#LadybirdPopoverLink:hover {{
-    background: {3};
+    text-decoration: underline;
 }}
 )",
         style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)),
-        style_sheet_color(panel.control), style_sheet_color(panel.pressed), style_sheet_color(panel.link));
+        style_sheet_color(panel.control), style_sheet_color(panel.pressed));
 }
 
 // Tooltips appear after half a second of hover. Once one has shown, the ones next to it appear at once for 1.5 s.
@@ -1707,6 +1890,7 @@ static constexpr int SUBMENU_DELAY_MS = 150;
 static constexpr int MENU_PADDING = 6;
 static constexpr int MENU_RADIUS = 10;
 static constexpr int MENU_ROW_HEIGHT = 26;
+static constexpr int SELECT_DROPDOWN_ROW_HEIGHT = 22;
 static constexpr int MENU_ROW_INSET = 10;
 static constexpr int MENU_ROW_RADIUS = 6;
 static constexpr int MENU_SEPARATOR_HEIGHT = 11;
@@ -1815,7 +1999,7 @@ public:
         if (element == PE_PanelMenu) {
             auto const& panel = Theme::panel();
             painter->save();
-            painter->setRenderHint(QPainter::Antialiasing, true);
+            painter->setRenderHint(QPainter::Antialiasing, !widget || !shows_opaque_pixels_only(*widget));
             painter->setPen(QPen(over(panel.edge, panel.surface), 1));
             painter->setBrush(panel.surface);
             painter->drawRoundedRect(QRectF(option->rect).adjusted(0.5, 0.5, -0.5, -0.5), MENU_RADIUS - 0.5, MENU_RADIUS - 0.5);
@@ -1855,13 +2039,15 @@ public:
             if (auto const* item = qstyleoption_cast<QStyleOptionMenuItem const*>(option)) {
                 if (item->menuItemType == QStyleOptionMenuItem::Separator)
                     return { contents_size.width(), MENU_SEPARATOR_HEIGHT };
+                // A select's options have no shortcuts, and sit in compact rows like the options of a list box.
+                bool const is_select_dropdown = widget && widget->objectName() == QLatin1StringView("LadybirdSelectDropdown");
                 // NB: Qt measures the label and the shortcut column into the contents' width.
-                auto width = contents_size.width() + (2 * MENU_ROW_INSET) + MENU_SHORTCUT_GAP;
+                auto width = contents_size.width() + (2 * MENU_ROW_INSET) + (is_select_dropdown ? 0 : MENU_SHORTCUT_GAP);
                 if (menu_item_has_leading_column(*item))
                     width += MENU_ICON_SIZE + MENU_ICON_GAP;
                 if (item->menuItemType == QStyleOptionMenuItem::SubMenu)
                     width += MENU_CHEVRON_SIZE + MENU_SHORTCUT_GAP;
-                return { width, MENU_ROW_HEIGHT };
+                return { width, is_select_dropdown ? SELECT_DROPDOWN_ROW_HEIGHT : MENU_ROW_HEIGHT };
             }
         }
         return QProxyStyle::sizeFromContents(type, option, contents_size, widget);
@@ -1879,6 +2065,10 @@ public:
             return true;
         if (hint == SH_Menu_SubMenuUniDirectionFailCount)
             return 1;
+        // NB: Qt flashes a chosen menu item by running a nested event loop, in which the tab that owns the menu can be
+        //     closed and destroy the menu while Qt is still using it.
+        if (hint == SH_Menu_FlashTriggeredItem)
+            return false;
         return QProxyStyle::styleHint(hint, option, widget, return_data);
     }
 };
@@ -2005,6 +2195,13 @@ static void paint_circular_control_frame(QPainter& painter, QRect const& rect, q
     }
 }
 
+bool is_in_tab_strip_button_group(QWidget const& button)
+{
+    auto const* group = button.parentWidget();
+    auto const* row = group ? group->parentWidget() : nullptr;
+    return row && row->objectName() == QLatin1StringView("LadybirdTabStrip");
+}
+
 Optional<ControlFrameColors> control_frame_colors(QAbstractButton const& button, ControlFrameStyle frame_style)
 {
     if (!button.isEnabled())
@@ -2022,7 +2219,7 @@ Optional<ControlFrameColors> control_frame_colors(QAbstractButton const& button,
         if (pressed)
             return ControlFrameColors { Theme::panel().pressed, Qt::transparent };
         if (hovered)
-            return ControlFrameColors { Theme::chrome(button.palette()).hover, Qt::transparent };
+            return ControlFrameColors { is_in_tab_strip_button_group(button) ? Theme::chrome(button.palette()).strip_hover : Theme::chrome(button.palette()).hover, Qt::transparent };
         return {};
     }
 
@@ -2077,26 +2274,41 @@ void paint_control_frame(QPainter& painter, QAbstractButton const& button, Contr
     painter.restore();
 }
 
+void paint_tab_badge_frame(QPainter& painter, QWidget const& badge)
+{
+    auto const& palette = badge.window()->palette();
+    paint_circular_control_frame(painter, badge.rect(), badge.devicePixelRatioF(), chrome_active_tab_surface(palette), Theme::chrome(palette).separator);
+}
+
 // A ring around a favicon, with an arc in the accent color going around it, to show that the page is loading. Every
 // ring follows the same clock, so the rings on screen turn in step.
-static constexpr qreal LOADING_RING_RADIUS = 10.75;
+// NB: The radii are to the middle of the 1.5 px line, so the ring's outer edge is 0.75 px further out.
+static constexpr qreal LOADING_RING_LINE_WIDTH = 1.5;
+static constexpr qreal FAVICON_LOADING_RING_RADIUS = 9.25;
+static constexpr qreal TOOLBAR_BUTTON_LOADING_RING_RADIUS = 10.75;
+
+static QRectF loading_ring_rect(QPointF center, LoadingRingSize size)
+{
+    auto radius = size == LoadingRingSize::Favicon ? FAVICON_LOADING_RING_RADIUS : TOOLBAR_BUTTON_LOADING_RING_RADIUS;
+    return { center.x() - radius, center.y() - radius, 2 * radius, 2 * radius };
+}
 
 void paint_progress_ring(QPainter& painter, QPalette const& palette, QPointF center, double progress)
 {
-    QRectF ring_rect { center.x() - LOADING_RING_RADIUS, center.y() - LOADING_RING_RADIUS, 2 * LOADING_RING_RADIUS, 2 * LOADING_RING_RADIUS };
+    auto ring_rect = loading_ring_rect(center, LoadingRingSize::ToolbarButton);
 
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(Theme::chrome(palette).separator, 1.5));
+    painter.setPen(QPen(Theme::chrome(palette).separator, LOADING_RING_LINE_WIDTH));
     painter.drawEllipse(ring_rect);
     // NB: Qt's angles are in sixteenths of a degree, counterclockwise from three o'clock.
-    painter.setPen(QPen(Theme::accent(), 1.5, Qt::SolidLine, Qt::RoundCap));
+    painter.setPen(QPen(Theme::accent(), LOADING_RING_LINE_WIDTH, Qt::SolidLine, Qt::RoundCap));
     painter.drawArc(ring_rect, 90 * 16, -qRound(clamp(progress, 0.0, 1.0) * 360 * 16));
     painter.restore();
 }
 
-void paint_loading_ring(QPainter& painter, QPalette const& palette, QPointF center, LoadingPhase loading_phase)
+void paint_loading_ring(QPainter& painter, QPalette const& palette, QPointF center, LoadingRingSize size, LoadingPhase loading_phase)
 {
     static QElapsedTimer clock;
     if (!clock.isValid())
@@ -2104,7 +2316,7 @@ void paint_loading_ring(QPainter& painter, QPalette const& palette, QPointF cent
     auto period = loading_phase == LoadingPhase::WaitingForResponse ? LOADING_RING_WAITING_PERIOD_MS : LOADING_RING_PERIOD_MS;
     auto phase = static_cast<qreal>(clock.elapsed() % period) / period;
 
-    QRectF ring_rect { center.x() - LOADING_RING_RADIUS, center.y() - LOADING_RING_RADIUS, 2 * LOADING_RING_RADIUS, 2 * LOADING_RING_RADIUS };
+    auto ring_rect = loading_ring_rect(center, size);
 
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
@@ -2112,7 +2324,7 @@ void paint_loading_ring(QPainter& painter, QPalette const& palette, QPointF cent
     if (loading_phase == LoadingPhase::WaitingForResponse && !SystemAppearance::prefers_reduced_motion())
         painter.setOpacity(painter.opacity() * 0.5);
     painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(Theme::chrome(palette).separator, 1.5));
+    painter.setPen(QPen(Theme::chrome(palette).separator, LOADING_RING_LINE_WIDTH));
     painter.drawEllipse(ring_rect);
 
     // NB: Qt's angles are in sixteenths of a degree, counterclockwise from three o'clock. The arc is a quarter of the ring
@@ -2121,7 +2333,7 @@ void paint_loading_ring(QPainter& painter, QPalette const& palette, QPointF cent
     auto start_angle = reduce_motion ? 90 * 16 : qRound((90.0 - (phase * 360.0)) * 16);
     if (reduce_motion)
         painter.setOpacity(painter.opacity() * (0.35 + (0.65 * (0.5 + (0.5 * qCos(phase * 2 * M_PI))))));
-    painter.setPen(QPen(Theme::accent(), 1.5, Qt::SolidLine, Qt::RoundCap));
+    painter.setPen(QPen(Theme::accent(), LOADING_RING_LINE_WIDTH, Qt::SolidLine, Qt::RoundCap));
     painter.drawArc(ring_rect, start_angle, -90 * 16);
     painter.restore();
 }

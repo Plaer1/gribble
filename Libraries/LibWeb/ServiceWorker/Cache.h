@@ -8,6 +8,7 @@
 
 #include <AK/Optional.h>
 #include <AK/String.h>
+#include <LibGC/Function.h>
 #include <LibWeb/Bindings/CacheStorage.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Fetch/Request.h>
@@ -29,7 +30,7 @@ struct CacheBatchOperation : public GC::Cell {
         Put,
     };
 
-    CacheBatchOperation(Type type, NonnullRefPtr<Fetch::Infrastructure::Request> request, GC::Ptr<Fetch::Infrastructure::Response> response = {}, CacheQueryOptions options = {})
+    CacheBatchOperation(Type type, NonnullRefPtr<Fetch::Infrastructure::Request> request, GC::Ptr<Fetch::Infrastructure::ResponseView> response = {}, CacheQueryOptions options = {})
         : type(type)
         , request(request)
         , response(response)
@@ -41,7 +42,7 @@ struct CacheBatchOperation : public GC::Cell {
 
     Type type;
     NonnullRefPtr<Fetch::Infrastructure::Request> request;
-    GC::Ptr<Fetch::Infrastructure::Response> response;
+    GC::Ptr<Fetch::Infrastructure::ResponseView> response;
     CacheQueryOptions options;
 };
 

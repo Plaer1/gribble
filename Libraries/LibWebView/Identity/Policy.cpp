@@ -58,52 +58,109 @@ static bool has_forbidden_host_delimiters(StringView value)
     return false;
 }
 
+static Optional<String> canonical_http_url_without_credentials_or_fragment(StringView input)
+{
+    auto parsed = URL::Parser::basic_parse(input);
+    if (!parsed.has_value() || (parsed->scheme() != "http"sv && parsed->scheme() != "https"sv)
+        || !parsed->host().has_value() || parsed->host()->is_empty_host())
+        return {};
+
+    // Exact selectors intentionally ignore userinfo and fragments. URL parsing supplies the canonical
+    // scheme/host/default-port/path/query spelling; path and query case remain significant.
+    parsed->set_username(""sv);
+    parsed->set_password(""sv);
+    parsed->set_fragment({});
+    return parsed->serialize(URL::ExcludeFragment::Yes);
+}
+
 static ErrorOr<IdentityPolicy::CompiledSiteRule> compile_site_rule(IdentitySiteRule rule)
 {
     if (!valid_identifier(rule.id, IdentityPolicy::maximum_rule_id_bytes)
-        || rule.host_pattern.is_empty() || rule.host_pattern.bytes().size() > IdentityPolicy::maximum_host_pattern_bytes
-        || has_controls(rule.host_pattern) || rule.path_glob.is_empty() || rule.path_glob.bytes().size() > IdentityPolicy::maximum_path_glob_bytes
+        || rule.path_glob.is_empty() || rule.path_glob.bytes().size() > IdentityPolicy::maximum_path_glob_bytes
         || has_controls(rule.path_glob))
         return invalid_identity_policy();
 
-    IdentityPolicy::CompiledSiteRule compiled;
-    compiled.rule = move(rule);
-    auto pattern = compiled.rule.host_pattern.bytes_as_string_view();
-    if (pattern == "*"sv) {
-        compiled.host_kind = 0;
-        compiled.canonical_host = "*"_string;
-    } else if (pattern.starts_with("*."sv)) {
-        auto suffix = pattern.substring_view(2);
-        if (suffix.is_empty() || suffix.contains('*') || suffix.contains('%') || suffix.length() > 253)
-            return invalid_identity_policy();
-        auto host = URL::Parser::parse_host(suffix);
-        if (!host.has_value() || !host->is_domain() || has_forbidden_host_delimiters(host->serialize()))
-            return invalid_identity_policy();
-        compiled.host_kind = 2;
-        compiled.canonical_host = host->serialize();
-        compiled.host_specificity = compiled.canonical_host.bytes().size();
-    } else {
-        if (pattern.contains('*') || pattern.contains('%'))
-            return invalid_identity_policy();
-        auto host = URL::Parser::parse_host(pattern);
-        if (!host.has_value() || host->is_empty_host() || (!host->is_domain() && !host->has<IPv4Address>() && !host->has<IPv6Address>())
-            || has_forbidden_host_delimiters(host->serialize()))
-            return invalid_identity_policy();
-        compiled.host_kind = 3;
-        compiled.canonical_host = host->serialize();
-        compiled.host_specificity = compiled.canonical_host.bytes().size();
+    switch (rule.ordering) {
+    case IdentitySiteRuleOrdering::NativeSpecificity:
+    case IdentitySiteRuleOrdering::ImportedSourceOrder:
+        break;
+    default:
+        return invalid_identity_policy();
     }
 
-    if (compiled.rule.scheme.has_value() && compiled.rule.scheme.value() != "http"sv && compiled.rule.scheme.value() != "https"sv)
-        return invalid_identity_policy();
-    if (compiled.rule.path_glob != "*"sv) {
-        auto path = compiled.rule.path_glob.bytes_as_string_view();
-        if (!path.starts_with('/') || path.contains('?') || path.contains('#'))
+    IdentityPolicy::CompiledSiteRule compiled;
+    compiled.rule = move(rule);
+    if (compiled.rule.match_kind == IdentitySiteRuleMatchKind::HostAndPath) {
+        if (compiled.rule.selector.has_value())
             return invalid_identity_policy();
-        for (auto byte : path.bytes()) {
-            if (byte == '*')
-                continue;
-            ++compiled.path_specificity;
+        auto pattern = compiled.rule.host_pattern.bytes_as_string_view();
+        if (pattern.is_empty() || pattern.length() > IdentityPolicy::maximum_host_pattern_bytes || has_controls(pattern))
+            return invalid_identity_policy();
+        if (pattern == "*"sv) {
+            compiled.host_kind = 0;
+            compiled.canonical_host = "*"_string;
+        } else if (pattern.starts_with("*."sv)) {
+            auto suffix = pattern.substring_view(2);
+            if (suffix.is_empty() || suffix.contains('*') || suffix.contains('%') || suffix.length() > 253)
+                return invalid_identity_policy();
+            auto host = URL::Parser::parse_host(suffix);
+            if (!host.has_value() || !host->is_domain() || has_forbidden_host_delimiters(host->serialize()))
+                return invalid_identity_policy();
+            compiled.host_kind = 2;
+            compiled.canonical_host = host->serialize();
+            compiled.host_specificity = compiled.canonical_host.bytes().size();
+        } else {
+            if (pattern.contains('*') || pattern.contains('%'))
+                return invalid_identity_policy();
+            auto host = URL::Parser::parse_host(pattern);
+            if (!host.has_value() || host->is_empty_host() || (!host->is_domain() && !host->has<IPv4Address>() && !host->has<IPv6Address>())
+                || has_forbidden_host_delimiters(host->serialize()))
+                return invalid_identity_policy();
+            compiled.host_kind = 3;
+            compiled.canonical_host = host->serialize();
+            compiled.host_specificity = compiled.canonical_host.bytes().size();
+        }
+
+        if (compiled.rule.scheme.has_value() && compiled.rule.scheme.value() != "http"sv && compiled.rule.scheme.value() != "https"sv)
+            return invalid_identity_policy();
+        if (compiled.rule.path_glob != "*"sv) {
+            auto path = compiled.rule.path_glob.bytes_as_string_view();
+            if (!path.starts_with('/') || path.contains('?') || path.contains('#'))
+                return invalid_identity_policy();
+            for (auto byte : path.bytes()) {
+                if (byte == '*')
+                    continue;
+                ++compiled.path_specificity;
+            }
+        }
+
+        // Store canonical host spelling for deterministic inspection and matching.
+        if (compiled.host_kind == 2)
+            compiled.rule.host_pattern = MUST(String::formatted("*.{}", compiled.canonical_host));
+        else
+            compiled.rule.host_pattern = compiled.canonical_host;
+    } else {
+        if (compiled.rule.host_pattern != "*"sv || compiled.rule.path_glob != "*"sv
+            || compiled.rule.scheme.has_value() || compiled.rule.port.has_value() || !compiled.rule.selector.has_value())
+            return invalid_identity_policy();
+
+        if (compiled.rule.match_kind == IdentitySiteRuleMatchKind::ExactURL) {
+            if (compiled.rule.selector->bytes().size() > IdentityPolicy::maximum_exact_url_selector_bytes || has_controls(*compiled.rule.selector))
+                return invalid_identity_policy();
+            auto canonical = canonical_http_url_without_credentials_or_fragment(compiled.rule.selector->bytes_as_string_view());
+            if (!canonical.has_value())
+                return invalid_identity_policy();
+            compiled.rule.selector = canonical.release_value();
+        } else if (compiled.rule.match_kind == IdentitySiteRuleMatchKind::RegularExpression) {
+            if (compiled.rule.selector->is_empty() || compiled.rule.selector->bytes().size() > IdentityPolicy::maximum_regex_selector_bytes || has_controls(*compiled.rule.selector))
+                return invalid_identity_policy();
+            auto pattern = Utf16String::from_utf8(compiled.rule.selector->bytes_as_string_view());
+            auto regex = regex::ECMAScriptRegex::compile(pattern, { .ignore_case = true });
+            if (regex.is_error())
+                return invalid_identity_policy();
+            compiled.regex = adopt_own(*new regex::ECMAScriptRegex(regex.release_value()));
+        } else {
+            return invalid_identity_policy();
         }
     }
 
@@ -121,11 +178,13 @@ static ErrorOr<IdentityPolicy::CompiledSiteRule> compile_site_rule(IdentitySiteR
         return invalid_identity_policy();
     }
 
-    // Store canonical host spelling for deterministic export-like inspection and matching.
-    if (compiled.host_kind == 2)
-        compiled.rule.host_pattern = MUST(String::formatted("*.{}", compiled.canonical_host));
-    else
-        compiled.rule.host_pattern = compiled.canonical_host;
+    if (compiled.rule.match_kind == IdentitySiteRuleMatchKind::HostAndPath) {
+        // Store canonical host spelling for deterministic export-like inspection and matching.
+        if (compiled.host_kind == 2)
+            compiled.rule.host_pattern = MUST(String::formatted("*.{}", compiled.canonical_host));
+        else
+            compiled.rule.host_pattern = compiled.canonical_host;
+    }
     return compiled;
 }
 
@@ -210,6 +269,27 @@ static bool host_matches(IdentityPolicy::CompiledSiteRule const& rule, StringVie
 
 static bool rule_is_more_specific(IdentityPolicy::CompiledSiteRule const& left, IdentityPolicy::CompiledSiteRule const& right)
 {
+    if (left.rule.ordering != right.rule.ordering)
+        return left.rule.ordering == IdentitySiteRuleOrdering::NativeSpecificity;
+
+    if (left.rule.ordering == IdentitySiteRuleOrdering::ImportedSourceOrder) {
+        if (left.rule.order != right.rule.order)
+            return left.rule.order < right.rule.order;
+        return left.rule.id < right.rule.id;
+    }
+
+    auto match_priority = [](IdentitySiteRuleMatchKind kind) {
+        switch (kind) {
+        case IdentitySiteRuleMatchKind::ExactURL: return 3;
+        case IdentitySiteRuleMatchKind::HostAndPath: return 2;
+        case IdentitySiteRuleMatchKind::RegularExpression: return 1;
+        }
+        VERIFY_NOT_REACHED();
+    };
+    auto left_priority = match_priority(left.rule.match_kind);
+    auto right_priority = match_priority(right.rule.match_kind);
+    if (left_priority != right_priority)
+        return left_priority > right_priority;
     if (left.host_kind != right.host_kind)
         return left.host_kind > right.host_kind;
     if (left.host_specificity != right.host_specificity)
@@ -220,7 +300,9 @@ static bool rule_is_more_specific(IdentityPolicy::CompiledSiteRule const& left, 
         return left.rule.port.has_value();
     if (left.path_specificity != right.path_specificity)
         return left.path_specificity > right.path_specificity;
-    return left.rule.order < right.rule.order;
+    if (left.rule.order != right.rule.order)
+        return left.rule.order < right.rule.order;
+    return left.rule.id < right.rule.id;
 }
 
 ErrorOr<IdentityPolicy> IdentityPolicy::create(IdentityPolicyConfiguration configuration, Vector<IdentityPoolChoice> pool_choices)
@@ -364,6 +446,7 @@ ErrorOr<IdentityPolicy> IdentityPolicy::create(IdentityPolicyConfiguration confi
 
     HashTable<String> rule_ids;
     HashTable<u32> rule_orders;
+    size_t regex_rule_count = 0;
     TRY(rule_ids.try_ensure_capacity(configuration.site_rules.size()));
     TRY(rule_orders.try_ensure_capacity(configuration.site_rules.size()));
     TRY(policy.m_site_rules.try_ensure_capacity(configuration.site_rules.size()));
@@ -372,7 +455,13 @@ ErrorOr<IdentityPolicy> IdentityPolicy::create(IdentityPolicyConfiguration confi
             return invalid_identity_policy();
         TRY(rule_ids.try_set(rule.id));
         TRY(rule_orders.try_set(rule.order));
+        if (rule.match_kind == IdentitySiteRuleMatchKind::RegularExpression && ++regex_rule_count > maximum_regex_site_rules)
+            return invalid_identity_policy();
         auto compiled = TRY(compile_site_rule(move(rule)));
+        if (compiled.rule.match_kind == IdentitySiteRuleMatchKind::ExactURL)
+            policy.m_has_exact_url_rules = true;
+        else if (compiled.rule.match_kind == IdentitySiteRuleMatchKind::RegularExpression)
+            policy.m_has_regex_rules = true;
         if (compiled.rule.action == IdentityPolicyAction::Profile && !policy.m_profile_indexes.contains(*compiled.rule.profile_id))
             return invalid_identity_policy();
         policy.m_site_rules.append(move(compiled));
@@ -424,24 +513,51 @@ IdentityResolution IdentityPolicy::resolve(StringView serialized_url, Optional<i
 
     auto host = url->host()->serialize();
     auto path = url->serialize_path();
+    Optional<String> normalized_url;
+    Optional<Utf16String> utf16_url;
+    if (m_has_exact_url_rules || m_has_regex_rules) {
+        auto matching_url = url.value();
+        matching_url.set_username(""sv);
+        matching_url.set_password(""sv);
+        matching_url.set_fragment({});
+        normalized_url = matching_url.serialize(URL::ExcludeFragment::Yes);
+        if (m_has_regex_rules)
+            utf16_url = Utf16String::from_utf8(normalized_url->bytes_as_string_view());
+    }
     CompiledSiteRule const* matched_site_rule = nullptr;
     CompiledSiteRule const* matched_exclusion = nullptr;
     size_t remaining_glob_comparisons = maximum_glob_comparisons_per_resolution;
     for (auto const& compiled : m_site_rules) {
         auto const& rule = compiled.rule;
-        if (!rule.enabled || !host_matches(compiled, host))
+        if (!rule.enabled)
             continue;
-        if (rule.scheme.has_value() && *rule.scheme != url->scheme())
-            continue;
-        if (rule.port.has_value() && *rule.port != url->port_or_default())
-            continue;
-        auto glob_result = glob_matches(rule.path_glob, path, remaining_glob_comparisons);
-        if (glob_result == GlobMatchResult::BudgetExceeded) {
-            auto result = resolve_action(IdentityPolicyAction::Native, {}, IdentityProvenance::EvaluationLimit);
-            result.diagnostic = "Identity site-rule matching comparison budget exceeded"_string;
-            return result;
+        bool matches = false;
+        if (rule.match_kind == IdentitySiteRuleMatchKind::HostAndPath) {
+            if (!host_matches(compiled, host))
+                continue;
+            if (rule.scheme.has_value() && *rule.scheme != url->scheme())
+                continue;
+            if (rule.port.has_value() && *rule.port != url->port_or_default())
+                continue;
+            auto glob_result = glob_matches(rule.path_glob, path, remaining_glob_comparisons);
+            if (glob_result == GlobMatchResult::BudgetExceeded) {
+                auto result = resolve_action(IdentityPolicyAction::Native, {}, IdentityProvenance::EvaluationLimit);
+                result.diagnostic = "Identity site-rule matching comparison budget exceeded"_string;
+                return result;
+            }
+            matches = glob_result == GlobMatchResult::Match;
+        } else if (rule.match_kind == IdentitySiteRuleMatchKind::ExactURL) {
+            matches = normalized_url.has_value() && *normalized_url == *rule.selector;
+        } else {
+            auto match_result = compiled.regex->test(*utf16_url, 0);
+            if (match_result == regex::MatchResult::LimitExceeded) {
+                auto result = resolve_action(IdentityPolicyAction::Native, {}, IdentityProvenance::EvaluationLimit);
+                result.diagnostic = "Identity site-rule regular expression exceeded its execution limit"_string;
+                return result;
+            }
+            matches = match_result == regex::MatchResult::Match;
         }
-        if (glob_result == GlobMatchResult::NoMatch)
+        if (!matches)
             continue;
         if (rule.action == IdentityPolicyAction::Exclude) {
             if (!matched_exclusion)

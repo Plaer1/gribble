@@ -13,8 +13,7 @@ use super::node_data::{
 };
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_string::CssString;
-use crate::css::style::StyleEngine;
-use crate::css::style::fast_hash::FastMap as HashMap;
+use crate::css::style::RetainedState;
 use crate::css::style::tree::StyleNodeID;
 use crate::painting::paint_read::PaintRead;
 use std::sync::Arc;
@@ -111,7 +110,7 @@ type CountersSet = Arc<Vec<Counter>>;
 /// Every non-empty counters set, keyed by its owner. An empty set is simply absent.
 #[derive(Clone, Default)]
 pub(crate) struct CountersSets {
-    sets: HashMap<CounterOwner, CountersSet>,
+    sets: crate::cow_map::CowMap<CounterOwner, CountersSet>,
     list_item_counter_name: Option<CssString>,
 }
 
@@ -190,7 +189,7 @@ pub(crate) fn style_resets_forward_list_item_counter(style: ComputedValuesView<'
 /// `::backdrop`, so that one is read from the box it was built with.
 pub(crate) fn style_of<'a>(
     arena: &'a LayoutNodeArena,
-    engine: &'a StyleEngine,
+    engine: &'a RetainedState,
     owner: CounterOwner,
 ) -> Option<ComputedValuesView<'a>> {
     match owner.generated_for {
@@ -200,23 +199,20 @@ pub(crate) fn style_of<'a>(
             if row.is_invalid() {
                 return None;
             }
-            arena
-                .style_payloads(row)
-                .map(|payloads| ComputedValuesView::new(&payloads.groups))
+            arena.style_view(row)
         }
         generated_for => engine.published_style_view(owner.element, Some(pseudo_kind_of(generated_for))),
     }
 }
 
 /// The element's parent element, or the originating element of a pseudo-element.
-fn parent_element(engine: &StyleEngine, owner: CounterOwner) -> Option<StyleNodeID> {
+fn parent_element(engine: &RetainedState, owner: CounterOwner) -> Option<StyleNodeID> {
     if owner.generated_for != 0 {
         return Some(owner.element);
     }
-    let tree = engine.tree();
-    let parent = tree.parent(owner.element)?;
+    let parent = engine.dom_parent(owner.element)?;
     // A shadow root and the document stand in the style tree, but neither is an element.
-    if tree.host_of(parent).is_some() || tree.is_relation_only(parent) {
+    if engine.host_of(parent).is_some() || engine.is_relation_only(parent) {
         return None;
     }
     Some(parent)
@@ -308,7 +304,7 @@ fn last_counter_with_name<'a>(counters: &'a mut [Counter], name: &CssString) -> 
 // https://drafts.csswg.org/css-lists-3/#instantiate-counter
 fn instantiate_a_counter<'a>(
     arena: &LayoutNodeArena,
-    engine: &StyleEngine,
+    engine: &RetainedState,
     counters: &'a mut Vec<Counter>,
     name: CssString,
     element: CounterOwner,
@@ -350,7 +346,7 @@ fn instantiate_a_counter<'a>(
 // https://drafts.csswg.org/css-lists-3/#propdef-counter-set
 fn set_a_counter(
     arena: &LayoutNodeArena,
-    engine: &StyleEngine,
+    engine: &RetainedState,
     counters: &mut Vec<Counter>,
     name: &CssString,
     element: CounterOwner,
@@ -371,7 +367,7 @@ fn set_a_counter(
 // https://drafts.csswg.org/css-lists-3/#propdef-counter-increment
 fn increment_a_counter(
     arena: &LayoutNodeArena,
-    engine: &StyleEngine,
+    engine: &RetainedState,
     counters: &mut Vec<Counter>,
     name: &CssString,
     element: CounterOwner,
@@ -450,14 +446,13 @@ fn apply_reversed_counter_contribution(
 }
 
 fn walk_reversed_counter_sibling_run(
-    engine: &StyleEngine,
+    engine: &RetainedState,
     state: &mut ReversedScopeWalkState<'_>,
     first: Option<StyleNodeID>,
 ) -> ReversedScopeWalkDecision {
-    let tree = engine.tree();
     let mut element = first;
     while let Some(current) = element {
-        element = tree.next_element_sibling(current);
+        element = engine.next_element_sibling(current);
         let Some(style) = engine.published_style_view(current, None) else {
             continue;
         };
@@ -470,7 +465,7 @@ fn walk_reversed_counter_sibling_run(
         if apply_reversed_counter_contribution(state, style) == ReversedScopeWalkDecision::Stop {
             return ReversedScopeWalkDecision::Stop;
         }
-        if walk_reversed_counter_sibling_run(engine, state, tree.first_element_child(current))
+        if walk_reversed_counter_sibling_run(engine, state, engine.first_element_child(current))
             == ReversedScopeWalkDecision::Stop
         {
             return ReversedScopeWalkDecision::Stop;
@@ -492,7 +487,7 @@ fn walk_reversed_counter_sibling_run(
 // 4. Add lastNonZeroIncrementNegated to num.
 // 5. Return num."
 fn reversed_counter_start_value(
-    engine: &StyleEngine,
+    engine: &RetainedState,
     name: &CssString,
     originating_element: CounterOwner,
     style: ComputedValuesView<'_>,
@@ -507,11 +502,10 @@ fn reversed_counter_start_value(
     // FIXME: Counters reset on pseudo-elements don't walk a scope yet; only the pseudo-element's own
     //        contribution is taken into account.
     if decision == ReversedScopeWalkDecision::Continue && originating_element.generated_for == 0 {
-        let tree = engine.tree();
         let element = originating_element.element;
-        decision = walk_reversed_counter_sibling_run(engine, &mut state, tree.first_element_child(element));
+        decision = walk_reversed_counter_sibling_run(engine, &mut state, engine.first_element_child(element));
         if decision == ReversedScopeWalkDecision::Continue {
-            walk_reversed_counter_sibling_run(engine, &mut state, tree.next_element_sibling(element));
+            walk_reversed_counter_sibling_run(engine, &mut state, engine.next_element_sibling(element));
         }
     }
     (state.num + state.last_nonzero_increment_negated).clamp(i64::from(CounterValue::MIN), i64::from(CounterValue::MAX))
@@ -521,7 +515,7 @@ fn reversed_counter_start_value(
 // https://drafts.csswg.org/css-lists-3/#inherit-counters
 fn inherit_counters(
     arena: &LayoutNodeArena,
-    engine: &StyleEngine,
+    engine: &RetainedState,
     sets: &CountersSets,
     element: CounterOwner,
 ) -> Option<CountersSet> {
@@ -572,14 +566,17 @@ fn inherit_counters(
 }
 
 // https://drafts.csswg.org/css-lists-3/#auto-numbering
-pub(crate) fn resolve_counters(arena: &LayoutNodeArena, element: CounterOwner) {
+pub(crate) fn resolve_counters(arena: &mut LayoutNodeArena, element: CounterOwner) {
+    arena.with_counter_tables_lent(|arena, tables| resolve_counters_into(arena, &mut tables.counters_sets, element));
+}
+
+fn resolve_counters_into(arena: &LayoutNodeArena, sets: &mut CountersSets, element: CounterOwner) {
     arena.with_style_store(|engine| {
         // Resolving counter values on a given element is a multi-step process:
         let style = style_of(arena, engine, element).expect("an element that resolves counters has a style");
 
         // 1. Existing counters are inherited from previous elements.
-        let mut sets = arena.counters_sets().borrow_mut();
-        let mut counters = inherit_counters(arena, engine, &sets, element);
+        let mut counters = inherit_counters(arena, engine, sets, element);
 
         // https://drafts.csswg.org/css-lists-3/#counters-without-boxes
         // An element that does not generate a box (for example, an element with display set to none,

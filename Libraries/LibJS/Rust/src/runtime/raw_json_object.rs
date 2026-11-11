@@ -21,6 +21,8 @@ pub struct RawJSONObject {
 }
 
 define_object_class!(RawJSONObject, extends: [Object], methods: {
+    // NB: The [[IsRawJSON]] internal slot holds nothing, so the object has no field for it.
+    has_internal_slots: Some(true),
     ..ORDINARY_OBJECT_METHODS
 });
 
@@ -37,7 +39,13 @@ impl RawJSONObject {
         };
 
         realm.create_object(vm, |_| RawJSONObject {
-            base: Object::new_with_prototype(vm, Self::CLASS, prototype, MayInterfereWithIndexedPropertyAccess::No),
+            base: Object::new_with_prototype(
+                vm,
+                Self::CLASS,
+                realm,
+                Some(prototype),
+                MayInterfereWithIndexedPropertyAccess::No,
+            ),
         })
     }
 }

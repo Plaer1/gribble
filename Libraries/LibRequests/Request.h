@@ -18,7 +18,6 @@
 #include <LibCore/Notifier.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibRequests/CacheState.h>
-#include <LibRequests/CnameObservation.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibRequests/RequestTransferLease.h>
@@ -30,7 +29,7 @@ class RequestClient;
 
 class ResponseData {
 public:
-    // A slice of a whole mapped body.
+    // A slice of a whole body, delivered with that whole body.
     struct FileBackedSlice {
         Core::ImmutableBytes slice;
         Core::ImmutableBytes payload;
@@ -104,27 +103,25 @@ public:
     void resume_body_delivery_up_to(size_t);
     void release_transfer_lease();
     [[nodiscard]] bool has_transfer_lease() const { return m_transfer_lease.has_value(); }
+    [[nodiscard]] Optional<RequestTransferLeaseKey> const& transfer_lease() const { return m_transfer_lease; }
     [[nodiscard]] bool has_file_backed_response_body() const;
 
     // Whether RequestServer has reported the request finished. Its response body may still be undelivered; e.g. while
     // body delivery is paused.
     [[nodiscard]] bool is_finished() const { return m_finished; }
 
-    using BufferedRequestFinished = Function<void(u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> const& network_error, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> reason_phrase, Optional<Core::ImmutableBytes> javascript_bytecode, Optional<u64> javascript_bytecode_cache_vary_key, CacheState cache_state, Core::ImmutableBytes payload)>;
+    using BufferedRequestFinished = Function<void(u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> const& network_error, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> reason_phrase, CacheState cache_state, Core::ImmutableBytes payload)>;
 
     // Configure the request such that the entirety of the response data is buffered. The callback receives that data and
     // the response headers all at once. Using this method is mutually exclusive with `set_unbuffered_data_received_callback`.
     void set_buffered_request_finished_callback(BufferedRequestFinished);
 
-    using HeadersReceived = Function<void(NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes> javascript_bytecode, Optional<u64> javascript_bytecode_cache_vary_key, CacheState cache_state)>;
+    using HeadersReceived = Function<void(NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state)>;
     using DataReceived = Function<void(ResponseData data)>;
     using CachedBodyAvailable = Function<void(Core::ImmutableBytes data)>;
     using RequestFinished = Function<void(u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> network_error)>;
     using RequestStopped = Function<void()>;
-    // Optional observation hook. Acknowledging a candidate always resumes the
-    // original request; it does not change the destination or block decision.
-    using CnameCandidate = Function<void(u64 nonce, Vector<ByteString> canonical_chain, u32 minimum_record_ttl_seconds)>;
-    using CnameObservation = Function<void(CnameObservationOutcome, Vector<ByteString> canonical_chain, u32 minimum_record_ttl_seconds)>;
+    enum class TeardownReason : u8 { Stopped, Transferred };
 
     // Configure the request such that the response data is provided unbuffered as it is received. Using this method is
     // mutually exclusive with `set_buffered_request_finished_callback`.
@@ -132,16 +129,13 @@ public:
     void set_stop_callback(RequestStopped);
 
     Function<void()> on_requires_network;
-    CnameCandidate on_cname_candidate;
-    CnameObservation on_cname_observation;
-    void acknowledge_cname_candidate(u64 nonce);
-    void did_observe_cname(Badge<RequestClient>, CnameObservationOutcome, Vector<ByteString> canonical_chain = {}, u32 minimum_record_ttl_seconds = 0);
+    Function<void(u64 bytes_sent)> on_upload_progress;
 
     // Invoked at most once, when the request drops its delivery callbacks without a finish: a stop() or a transfer.
-    Function<void()> on_teardown;
+    Function<void(TeardownReason)> on_teardown;
 
     void did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> const& network_error);
-    void did_receive_headers(Badge<RequestClient>, URL::URL server_request_url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes> javascript_bytecode, Optional<u64> javascript_bytecode_cache_vary_key, CacheState cache_state, ByteString http_version);
+    void did_receive_headers(Badge<RequestClient>, URL::URL server_request_url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version);
     void did_transfer(Badge<RequestClient>);
 
     RefPtr<Core::Notifier>& write_notifier(Badge<RequestClient>) { return m_write_notifier; }
@@ -153,7 +147,6 @@ private:
     Request(RequestClient&, u64 request_id, Optional<RequestTransferLeaseKey>);
 
     void attach_read_stream();
-    void notify_cname_observation(CnameObservationOutcome, Vector<ByteString> canonical_chain = {}, u32 minimum_record_ttl_seconds = 0);
     void set_up_internal_stream_data(DataReceived on_data_available);
     void defer_teardown();
     void account_body_delivery(size_t byte_count);
@@ -181,7 +174,6 @@ private:
     HeadersReceived on_headers_received;
     RequestFinished on_finish;
     RequestStopped m_on_stop;
-    bool m_cname_observation_completed { false };
 
     struct InternalBufferedData {
         AK_ALLOC_WITH_KMALLOC;
@@ -192,8 +184,6 @@ private:
         NonnullRefPtr<HTTP::HeaderList> response_headers;
         Optional<u32> response_code;
         Optional<String> reason_phrase;
-        Optional<Core::ImmutableBytes> javascript_bytecode;
-        Optional<u64> javascript_bytecode_cache_vary_key;
         CacheState cache_state { CacheState::NotCached };
         Optional<Core::ImmutableBytes> payload;
     };

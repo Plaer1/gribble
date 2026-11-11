@@ -6,7 +6,7 @@
  */
 
 #include <AK/Utf16StringBuilder.h>
-#include <LibGC/ConservativeVector.h>
+#include <LibGC/RootVector.h>
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/CSS/ComputedValues.h>
@@ -32,6 +32,7 @@
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/ElementInternals.h>
 #include <LibWeb/HTML/EventHandler.h>
+#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLBaseElement.h>
@@ -89,6 +90,9 @@ struct HTMLElement::RareData final
     // https://html.spec.whatwg.org/multipage/popover.html#popover-close-watcher
     GC::Ptr<CloseWatcher> popover_close_watcher;
 
+    // https://html.spec.whatwg.org/multipage/interactive-elements.html#previously-focused-element
+    GC::Ptr<DOM::Node> previously_focused_element;
+
     Optional<Utf16FlyString> opened_in_popover_mode;
 };
 
@@ -100,6 +104,7 @@ void HTMLElement::RareData::visit_edges(Cell::Visitor& visitor)
     visitor.visit(attached_internals);
     visitor.visit(popover_trigger);
     visitor.visit(popover_close_watcher);
+    visitor.visit(previously_focused_element);
 }
 
 OwnPtr<DOM::Node::RareData> HTMLElement::create_rare_data() const
@@ -634,7 +639,7 @@ static Vector<RenderedTextItem> rendered_text_collection_steps(Layout::BegunRead
     if (auto const* layout_text_node = as_if<Layout::TextNode>(layout_node)) {
         items.append(UnprocessedText {
             layout_text_node->rendered_text_for_dom(),
-            style_node.style_group<CSS::ComputedValues::InheritedTextValues>().white_space_collapse_value(),
+            CSS::white_space_collapse_from_inherited_bits(style_node.inherited_set_values().bits),
         });
         return items;
     }
@@ -855,9 +860,9 @@ GC::Ptr<DOM::Element> HTMLElement::offset_parent() const
         //    fixed, and no ancestor establishes a fixed position containing block, terminate this algorithm and return
         //    null.
         bool ancestor_is_closed_shadow_hidden = ancestor->is_closed_shadow_hidden_from(*this);
-        auto const* ancestor_box_values = ancestor->style_group<CSS::ComputedValues::BoxValues>();
-        VERIFY(ancestor_box_values);
-        bool ancestor_is_fixed_position = static_cast<CSS::Positioning>(ancestor_box_values->position) == CSS::Positioning::Fixed;
+        auto ancestor_reset_bits = ancestor->style_reset_bits();
+        VERIFY(ancestor_reset_bits.has_value());
+        bool ancestor_is_fixed_position = CSS::position_from_reset_bits(*ancestor_reset_bits) == CSS::Positioning::Fixed;
         auto const* ancestor_layout_node = ancestor->layout_node(read);
         if (ancestor_is_closed_shadow_hidden
             && ancestor_is_fixed_position
@@ -916,10 +921,7 @@ static CSSPixelPoint sticky_offset_of(Layout::Node const& layout_node)
 {
     if (!Painting::has_sticky_positioned_inclusive_ancestor(layout_node))
         return {};
-    auto& document = const_cast<DOM::Document&>(layout_node.document());
-    document.update_paint_and_hit_testing_properties_if_needed();
-    auto visual_context_tree = document.visual_context_tree();
-    return Painting::accumulated_sticky_offset(layout_node, Painting::rect_to_viewport_transform(document, visual_context_tree));
+    return Painting::accumulated_sticky_offset(layout_node);
 }
 
 // https://www.w3.org/TR/cssom-view-1/#dom-htmlelement-offsettop
@@ -1060,8 +1062,10 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
     struct PreviousReadWriteState {
         GC::Ptr<DOM::Element> element;
         bool value;
+
+        void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(element); }
     };
-    GC::ConservativeVector<PreviousReadWriteState> previous_read_write_states;
+    GC::RootVector<PreviousReadWriteState> previous_read_write_states;
     if (name == HTML::AttributeNames::contenteditable && old_value != value) {
         for_each_in_inclusive_subtree_of_type<DOM::Element>([&](DOM::Element& element) {
             previous_read_write_states.append({ element, SelectorMatching::element_matches_state(element, CSS::PseudoClass::ReadWrite) });
@@ -1132,7 +1136,7 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
             MUST(hide_popover(FocusPreviousElement::Yes, FireEvents::Yes, ThrowExceptions::No, IgnoreDomState::Yes, nullptr));
     }();
 
-    if (is_form_associated_element()) {
+    if (!namespace_.has_value() && is_form_associated_element()) {
         form_node_attribute_changed(name, value);
         form_associated_element_attribute_changed(name, old_value, value, namespace_);
         if (name == HTML::AttributeNames::disabled) {
@@ -1143,8 +1147,33 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
     }
 }
 
+// https://html.spec.whatwg.org/multipage/interaction.html#inert-subtrees
+// NB: Inertness reaches into shadow trees, so this looks past a shadow root to its host.
+static bool nearest_html_element_is_inert(DOM::Node const* node)
+{
+    for (; node; node = node->parent_or_shadow_host_node()) {
+        if (auto const* html_element = as_if<HTMLElement>(*node))
+            return html_element->is_inert();
+    }
+    return false;
+}
+
 void HTMLElement::set_subtree_inertness(bool is_inert)
 {
+    // NB: An inert element behaves as if it were not editable, which :read-write and :read-only tell.
+    struct PreviousReadWriteState {
+        GC::Ptr<DOM::Element> element;
+        bool value;
+
+        void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(element); }
+    };
+    GC::RootVector<PreviousReadWriteState> previous_read_write_states;
+    for_each_shadow_including_inclusive_descendant([&](DOM::Node& node) {
+        if (auto* element = as_if<DOM::Element>(node))
+            previous_read_write_states.append({ *element, SelectorMatching::element_matches_state(*element, CSS::PseudoClass::ReadWrite) });
+        return TraversalDecision::Continue;
+    });
+
     auto repaint_if_inertness_reaches_painted_output = [](DOM::Node& node) {
         node.publish_dom_paint_facts();
     };
@@ -1156,7 +1185,7 @@ void HTMLElement::set_subtree_inertness(bool is_inert)
     };
 
     update_inertness(*this);
-    for_each_in_subtree([&](DOM::Node& node) {
+    for_each_shadow_including_descendant([&](DOM::Node& node) {
         auto* html_element = as_if<HTMLElement>(node);
         if (!html_element) {
             repaint_if_inertness_reaches_painted_output(node);
@@ -1168,6 +1197,8 @@ void HTMLElement::set_subtree_inertness(bool is_inert)
         update_inertness(*html_element);
         return TraversalDecision::Continue;
     });
+    for (auto const& state : previous_read_write_states)
+        CSS::Invalidation::invalidate_style_after_read_write_state_change(*state.element, state.value);
     document().page().keyboard_scroll_editability_changed(document());
 }
 
@@ -1183,7 +1214,7 @@ void HTMLElement::inserted()
     Base::inserted();
     HTMLOrSVGOrMathMLElement::inserted();
 
-    if (auto* parent_html_element = first_ancestor_of_type<HTMLElement>(); parent_html_element && parent_html_element->is_inert() && !has_attribute(HTML::AttributeNames::inert))
+    if (nearest_html_element_is_inert(parent_or_shadow_host_node()) && !has_attribute(HTML::AttributeNames::inert))
         set_subtree_inertness(true);
 
     if (is_form_associated_element()) {
@@ -1204,7 +1235,7 @@ void HTMLElement::inserted()
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
-bool HTMLElement::fire_a_synthetic_pointer_event(Utf16FlyString const& type, DOM::Element& target, bool not_trusted)
+bool HTMLElement::fire_a_synthetic_pointer_event(Utf16FlyString const& type, DOM::Element& target, NotTrusted not_trusted, u32 modifiers)
 {
     // 1. Let event be the result of creating an event using PointerEvent.
     // 2. Initialize event's type attribute to e.
@@ -1214,7 +1245,14 @@ bool HTMLElement::fire_a_synthetic_pointer_event(Utf16FlyString const& type, DOM
     //     https://w3c.github.io/pointerevents/#click-auxclick-and-contextmenu
     UIEvents::PointerEventOptions options;
     options.pointer_id = -1;
-    auto event = UIEvents::PointerEvent::create(event_name, move(options), 0, 0, 0, 0, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*this)));
+    options.ctrl_key = modifiers & UIEvents::Mod_Ctrl;
+    options.shift_key = modifiers & UIEvents::Mod_Shift;
+    options.alt_key = modifiers & UIEvents::Mod_Alt;
+    options.meta_key = modifiers & UIEvents::Mod_Super;
+    if (auto browsing_context = target.document().browsing_context())
+        options.view = browsing_context->window_proxy();
+    auto event = UIEvents::PointerEvent::create(event_name, move(options), 0, 0, 0, 0, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(target)));
+    event->set_is_trusted(true);
 
     // 3. Initialize event's bubbles and cancelable attributes to true.
     event->set_bubbles(true);
@@ -1224,14 +1262,15 @@ bool HTMLElement::fire_a_synthetic_pointer_event(Utf16FlyString const& type, DOM
     event->set_composed(true);
 
     // 5. If the not trusted flag is set, initialize event's isTrusted attribute to false.
-    if (not_trusted) {
+    if (not_trusted == NotTrusted::Yes) {
         event->set_is_trusted(false);
     }
 
-    // FIXME: 6. Initialize event's ctrlKey, shiftKey, altKey, and metaKey attributes according to the current state
-    //           of the key input device, if any (false for any keys that are not available).
+    // 6. Initialize event's ctrlKey, shiftKey, altKey, and metaKey attributes according to the current state
+    //    of the key input device, if any (false for any keys that are not available).
 
-    // FIXME: 7. Initialize event's view attribute to target's node document's Window object, if any, and null otherwise.
+    // 7. Initialize event's view attribute to target's node document's Window object, if any, and null otherwise.
+    // NB: These attributes are initialized through options when creating the event above.
 
     // FIXME: 8. event's getModifierState() method is to return values appropriately describing the current state of the key input device.
 
@@ -1251,11 +1290,11 @@ GC::Ptr<DOM::NodeList> HTMLElement::labels()
 
     auto& labels = ensure_html_element_rare_data().labels;
     if (!labels) {
-        auto filter = [&](DOM::Node const& node) {
+        auto filter = GC::create_function(heap(), GC::captures(*this), [](HTMLElement const& element, DOM::Node const& node) {
             auto const* label_element = as_if<HTMLLabelElement>(node);
-            return label_element && label_element->control().ptr() == this;
-        };
-        labels = DOM::LiveNodeList::create(root(), DOM::LiveNodeList::Scope::Descendants, move(filter), DOM::LiveNodeList::Kind::Labels);
+            return label_element && label_element->control().ptr() == &element;
+        });
+        labels = DOM::LiveNodeList::create(root(), DOM::LiveNodeList::Scope::Descendants, filter, DOM::LiveNodeList::Kind::Labels);
     }
 
     return labels;
@@ -1332,7 +1371,7 @@ void HTMLElement::click()
     m_click_in_progress = true;
 
     // 4. Fire a synthetic pointer event named click at this element, with the not trusted flag set.
-    fire_a_synthetic_pointer_event(HTML::EventNames::click, *this, true);
+    fire_a_synthetic_pointer_event(HTML::EventNames::click, *this, NotTrusted::Yes);
 
     // 5. Unset this element's click in progress flag.
     m_click_in_progress = false;
@@ -1840,7 +1879,9 @@ WebIDL::ExceptionOr<void> HTMLElement::show_popover(ThrowExceptions throw_except
             return {};
         }
 
-        // FIXME: 4. If the result of running topmost auto or hint popover on document is null, then set shouldRestoreFocus to true.
+        // 4. If the result of running topmost auto or hint popover on document is null, then set shouldRestoreFocus to true.
+        if (!document.topmost_auto_or_hint_popover())
+            should_restore_focus = FocusPreviousElement::Yes;
 
         // 5. If stackToAppendTo is "auto":
         if (stack_to_append_to == StackToAppendTo::Auto) {
@@ -1875,11 +1916,11 @@ WebIDL::ExceptionOr<void> HTMLElement::show_popover(ThrowExceptions throw_except
         // NB: We simply don't add an event listener for the cancel action.
         // - closeAction being to hide a popover given element, true, true, false, and null.
         auto close_callback_function = JS::NativeFunction::create(
-            HTML::relevant_realm(*this), [this](JS::VM&) {
-                MUST(hide_popover(FocusPreviousElement::Yes, FireEvents::Yes, ThrowExceptions::No, IgnoreDomState::No, nullptr));
+            HTML::relevant_realm(*this), GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
+                MUST(self.hide_popover(FocusPreviousElement::Yes, FireEvents::Yes, ThrowExceptions::No, IgnoreDomState::No, nullptr));
 
                 return JS::js_undefined();
-            },
+            }),
             0, Utf16FlyString {}, &HTML::relevant_realm(*this));
         auto close_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*close_callback_function, HTML::relevant_realm(*this));
         // - getEnabledState being to return true.
@@ -1888,8 +1929,13 @@ WebIDL::ExceptionOr<void> HTMLElement::show_popover(ThrowExceptions throw_except
         rare_data.popover_close_watcher = CloseWatcher::establish(*document.window(), move(get_enabled_state));
         rare_data.popover_close_watcher->add_event_listener_without_options(HTML::EventNames::close, DOM::IDLEventListener::create(close_callback));
     }
-    // FIXME: 19. Set element's previously focused element to null.
-    // FIXME: 20. Let originallyFocusedElement be document's focused area of the document's DOM anchor.
+    // 19. Set element's previously focused element to null.
+    rare_data.previously_focused_element = nullptr;
+    // 20. Let originallyFocusedElement be document's focused area of the document's DOM anchor.
+    auto originally_focused_element = document.focused_area();
+    // NB: A null focused area represents viewport focus.
+    if (!originally_focused_element)
+        originally_focused_element = &document;
     // 21. Add an element to the top layer given element.
     document.add_an_element_to_the_top_layer(*this);
     // 22. Set element's popover visibility state to showing.
@@ -1897,8 +1943,11 @@ WebIDL::ExceptionOr<void> HTMLElement::show_popover(ThrowExceptions throw_except
     // 23. Set element's popover trigger to source.
     rare_data.popover_trigger = source;
     // FIXME: 24. Set element's implicit anchor element to source.
-    // FIXME: 25. Run the popover focusing steps given element.
-    // FIXME: 26. If shouldRestoreFocus is true and element's popover attribute is not in the No Popover state, then set element's previously focused element to originallyFocusedElement.
+    // 25. Run the popover focusing steps given element.
+    run_popover_focusing_steps(*this);
+    // 26. If shouldRestoreFocus is true and element's popover attribute is not in the No Popover state, then set element's previously focused element to originallyFocusedElement.
+    if (should_restore_focus == FocusPreviousElement::Yes && popover().has_value())
+        rare_data.previously_focused_element = originally_focused_element;
     // 27. Queue a popover toggle event task given element, "closed", "open", and source.
     queue_a_popover_toggle_event_task("closed"_utf16_fly_string, "open"_utf16_fly_string, source);
     // 28. Run cleanupShowingFlag.
@@ -2034,11 +2083,21 @@ WebIDL::ExceptionOr<void> HTMLElement::hide_popover(FocusPreviousElement focus_p
     if (fire_events == FireEvents::Yes)
         queue_a_popover_toggle_event_task("open"_utf16_fly_string, "closed"_utf16_fly_string, source);
 
-    // FIXME: 15. Let previouslyFocusedElement be element's previously focused element.
+    // 15. Let previouslyFocusedElement be element's previously focused element.
+    auto previously_focused_element = rare_data.previously_focused_element;
 
-    // FIXME: 16. If previouslyFocusedElement is not null, then:
-    // FIXME: 16.1. Set element's previously focused element to null.
-    // FIXME: 16.2. If focusPreviousElement is true and document's focused area of the document's DOM anchor is a shadow-including inclusive descendant of element, then run the focusing steps for previouslyFocusedElement; the viewport should not be scrolled by doing this step.
+    // 16. If previouslyFocusedElement is not null, then:
+    if (previously_focused_element) {
+        // 1. Set element's previously focused element to null.
+        rare_data.previously_focused_element = nullptr;
+
+        // 2. If focusPreviousElement is true and document's focused area of the document's DOM anchor is a
+        //    shadow-including inclusive descendant of element, then run the focusing steps for
+        //    previouslyFocusedElement; the viewport should not be scrolled by doing this step.
+        auto focused_element = document.focused_area();
+        if (focus_previous_element == FocusPreviousElement::Yes && focused_element && focused_element->is_shadow_including_inclusive_descendant_of(*this))
+            run_focusing_steps(previously_focused_element, nullptr, FocusTrigger::Other, ScrollIntoView::No);
+    }
 
     // 17. Run cleanupSteps.
     cleanup_steps();
@@ -2371,7 +2430,7 @@ void HTMLElement::queue_a_popover_toggle_event_task(Utf16FlyString old_state, Ut
     }
 
     // 2. Queue an element task given the DOM manipulation task source and element to run the following steps:
-    auto task_id = queue_an_element_task(HTML::Task::Source::DOMManipulation, [this, old_state, new_state = move(new_state), source]() mutable {
+    auto task_id = queue_an_element_task(HTML::Task::Source::DOMManipulation, GC::create_function(GC::Heap::the(), GC::captures(*this, old_state, move(new_state), source), [](auto& self, auto& old_state, auto& new_state, auto& source) {
         // 1. Fire an event named toggle at element, using ToggleEvent, with the oldState attribute initialized to
         //    oldState, the newState attribute initialized to newState, and the source attribute initialized to source.
         ToggleEventInit event_init {};
@@ -2379,11 +2438,11 @@ void HTMLElement::queue_a_popover_toggle_event_task(Utf16FlyString old_state, Ut
         event_init.new_state = move(new_state);
         event_init.source = GC::make_root<DOM::Element>(source.ptr());
 
-        dispatch_event(ToggleEvent::create(HTML::EventNames::toggle, move(event_init), HighResolutionTime::current_high_resolution_time(relevant_global_object(*this))));
+        self.dispatch_event(ToggleEvent::create(HTML::EventNames::toggle, move(event_init), HighResolutionTime::current_high_resolution_time(relevant_global_object(self))));
 
         // 2. Set element's popover toggle task tracker to null.
-        ensure_html_element_rare_data().popover_toggle_task_tracker = {};
-    });
+        self.ensure_html_element_rare_data().popover_toggle_task_tracker = {};
+    }));
 
     // 3. Set element's popover toggle task tracker to a struct with task set to the just-queued task and old state set to oldState.
     popover_toggle_task_tracker = ToggleTaskTracker {
@@ -2551,9 +2610,7 @@ void HTMLElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor
 {
     Element::removed_from(is_subtree_root, old_ancestor, old_root);
 
-    // FIXME: 1. Let document be removedNode's node document.
-    // FIXME: 2. If document's focused area is removedNode, then set document's focused area to document's viewport,
-    //   and set document's relevant global object's navigation API's focus changed during ongoing navigation to false.
+    // NB: Node::removed_from() performs steps 1 and 2, which fix up focus for all namespaces.
 
     // 3. If removedNode is an element whose namespace is the HTML namespace, and this standard defines HTML element
     //    removing steps for removedNode's local name, then run the corresponding HTML element removing steps given
@@ -2581,13 +2638,8 @@ void HTMLElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor
         MUST(hide_popover(FocusPreviousElement::No, FireEvents::No, ThrowExceptions::No, IgnoreDomState::Yes, nullptr));
 
     // AD-HOC: Update inertness
-    if (old_ancestor) {
-        auto* parent_html_element = as_if<HTMLElement>(old_ancestor);
-        if (!parent_html_element)
-            parent_html_element = old_ancestor->first_ancestor_of_type<HTMLElement>();
-        if (parent_html_element && parent_html_element->is_inert() && !has_attribute(HTML::AttributeNames::inert))
-            set_subtree_inertness(false);
-    }
+    if (nearest_html_element_is_inert(old_ancestor) && !has_attribute(HTML::AttributeNames::inert))
+        set_subtree_inertness(false);
 }
 
 // https://html.spec.whatwg.org/multipage/infrastructure.html#dom-trees:concept-node-move-ext
@@ -2606,6 +2658,13 @@ void HTMLElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<DOM::Node> o
     if (is_form_associated_element()) {
         form_node_was_moved();
         form_associated_element_was_moved(old_ancestor);
+    }
+
+    // AD-HOC: Update inertness
+    if (!has_attribute(HTML::AttributeNames::inert)) {
+        bool parent_is_inert = nearest_html_element_is_inert(parent_or_shadow_host_node());
+        if (is_inert() != parent_is_inert)
+            set_subtree_inertness(parent_is_inert);
     }
 }
 

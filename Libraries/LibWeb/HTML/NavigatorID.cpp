@@ -12,7 +12,6 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/Loader/LoaderConfig.h>
-#include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 
 namespace Web::HTML {
@@ -58,6 +57,7 @@ Utf16String NavigatorIDMixin::app_version() const
 
     // 4. -> If the navigator compatibility mode is Chrome or WebKit
     auto navigator_compatibility_mode = Identity::navigator_compatibility_mode(identity.ptr());
+
     if (navigator_compatibility_mode == NavigatorCompatibilityMode::Chrome || navigator_compatibility_mode == NavigatorCompatibilityMode::WebKit) {
         // Return trail.
         return Utf16String::from_ascii_without_validation(trail.bytes());
@@ -92,7 +92,8 @@ Utf16String NavigatorIDMixin::platform() const
     // NB: A spoofed identity carries the platform its User-Agent string names.
     if (auto value = identity_override(navigator_identity(*this).ptr(), NavigatorScalarProperty::Platform); value.has_value())
         return value.release_value();
-    return Utf16String::from_ascii_without_validation(ResourceLoader::the().platform().bytes());
+    return Utf16String::from_ascii_without_validation(default_platform.bytes());
+
 }
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-oscpu
@@ -132,6 +133,7 @@ Utf16FlyString NavigatorIDMixin::product_sub() const
         return Utf16FlyString::from_utf16(value->utf16_view());
     auto navigator_compatibility_mode = Identity::navigator_compatibility_mode(identity.ptr());
 
+
     // Must return the appropriate string from the following list:
 
     // If the navigator compatibility mode is Chrome or WebKit
@@ -167,6 +169,7 @@ Utf16FlyString NavigatorIDMixin::vendor() const
     if (auto value = identity_override(identity.ptr(), NavigatorScalarProperty::Vendor); value.has_value())
         return Utf16FlyString::from_utf16(value->utf16_view());
     auto navigator_compatibility_mode = Identity::navigator_compatibility_mode(identity.ptr());
+
 
     // Must return the appropriate string from the following list:
 

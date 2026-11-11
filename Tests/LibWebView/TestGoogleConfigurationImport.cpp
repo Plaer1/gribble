@@ -69,6 +69,188 @@ TEST_CASE(google_import_preview_converts_safe_replace_rows_and_reports_omissions
     EXPECT(source.permanent_spoofs()->at(0).domain_pattern.value() == "example.test"_string);
 }
 
+TEST_CASE(google_selector_preview_converts_host_exact_and_regex_without_prefix_host_matching)
+{
+    auto source = MUST(GoogleIdentityConfiguration::parse(R"json({
+        "PermanentSpoofs": [
+            {"domain":"Host.Example.Test","user_agent":{"title":"Host persona","ua_string":"Host/1"}},
+            {"domain":"https://user:secret@Example.Test/Path?Query=Yes#section","user_agent":{"title":"Exact persona","ua_string":"Exact/1"}},
+            {"domain":"^https://regex\\.example\\.test/private(?:/|$)","user_agent":{"title":"Regex persona","ua_string":"Regex/1"}},
+            {"domain":"[","user_agent":{"title":"Invalid selector persona","ua_string":"Invalid/1"}},
+            {"domain":"managed.example","is_managed":true,"user_agent":{"title":"Managed persona","ua_string":"Managed/1"}}
+        ],
+        "OtherSettings":{"spoof_override":true,"hotlist_enabled":true,"spoof_per_tab":true},
+        "EditRights":{"permanent_spoofs":true}
+    })json"sv));
+
+    auto current = IdentityPolicyConfiguration {};
+    current.profiles = seed_identity_profiles();
+    auto preview = MUST(GoogleConfigurationImport::preview_with_selectors(source, current));
+    EXPECT_EQ(preview.profiles.size(), 4u);
+    EXPECT_EQ(preview.site_rules.size(), 3u);
+    EXPECT(all_of(preview.site_rules, [](auto const& rule) { return rule.ordering == IdentitySiteRuleOrdering::ImportedSourceOrder; }));
+    EXPECT(preview.google_site_rules_override_context.has_value());
+    EXPECT(preview.google_site_rules_override_context.value());
+    EXPECT(any_of(preview.diagnostics, [](auto const& diagnostic) {
+        return diagnostic.path == "PermanentSpoofs[1].domain"_string
+            && diagnostic.message.contains("credentials and fragment are ignored"sv)
+            && diagnostic.message.contains("Path?Query=Yes"sv);
+    }));
+    EXPECT(any_of(preview.diagnostics, [](auto const& diagnostic) {
+        return diagnostic.path == "OtherSettings"_string && diagnostic.message.contains("hotlist"sv);
+    }));
+    EXPECT(any_of(preview.diagnostics, [](auto const& diagnostic) {
+        return diagnostic.path == "EditRights"_string && diagnostic.message.contains("never grant"sv);
+    }));
+
+    IdentityPolicyConfiguration candidate = current;
+    for (auto const& profile : preview.profiles)
+        candidate.profiles.append(profile);
+    for (auto const& rule : preview.site_rules)
+        candidate.site_rules.append(rule);
+    candidate.google_site_rules_override_context = *preview.google_site_rules_override_context;
+    auto policy = MUST(IdentityPolicy::create(move(candidate)));
+    EXPECT_EQ(policy.resolve("https://host.example.test/"sv).profile.id, "google-permanent-spoof-0"_string);
+    EXPECT_EQ(policy.resolve("https://shop.host.example.test/"sv).profile.id, "google-permanent-spoof-0"_string);
+    EXPECT_EQ(policy.resolve("https://badexample.test/"sv).profile.mode, IdentityProfileMode::Native);
+    EXPECT_EQ(policy.resolve("https://user:secret@example.test/Path?Query=Yes#other"sv).profile.id, "google-permanent-spoof-1"_string);
+    EXPECT_EQ(policy.resolve("https://example.test/path?Query=Yes"sv).profile.mode, IdentityProfileMode::Native);
+    EXPECT_EQ(policy.resolve("https://regex.example.test/PRIVATE/page"sv).profile.id, "google-permanent-spoof-2"_string);
+    EXPECT_EQ(policy.resolve("https://regex.example.test/private.evil"sv).profile.mode, IdentityProfileMode::Native);
+}
+
+TEST_CASE(google_selector_import_preserves_first_match_order_across_selector_kinds)
+{
+    auto source = MUST(GoogleIdentityConfiguration::parse(R"json({"PermanentSpoofs":[
+        {"domain":"example.test","user_agent":{"title":"Earlier host","ua_string":"Host/1"}},
+        {"domain":"https://example.test/specific","user_agent":{"title":"Later exact","ua_string":"Exact/1"}}
+    ]})json"sv));
+    auto current = IdentityPolicyConfiguration {};
+    current.profiles = seed_identity_profiles();
+    auto preview = MUST(GoogleConfigurationImport::preview_with_selectors(source, current));
+    EXPECT_EQ(preview.site_rules.size(), 2u);
+    if (preview.site_rules.size() == 2) {
+        EXPECT_EQ(preview.site_rules[0].order, 0u);
+        EXPECT_EQ(preview.site_rules[1].order, 1u);
+        EXPECT_EQ(preview.site_rules[0].ordering, IdentitySiteRuleOrdering::ImportedSourceOrder);
+        EXPECT_EQ(preview.site_rules[1].ordering, IdentitySiteRuleOrdering::ImportedSourceOrder);
+    }
+    for (auto const& profile : preview.profiles)
+        current.profiles.append(profile);
+    for (auto const& rule : preview.site_rules)
+        current.site_rules.append(rule);
+
+    auto policy = MUST(IdentityPolicy::create(move(current)));
+    EXPECT_EQ(policy.resolve("https://example.test/specific"sv).profile.id, "google-permanent-spoof-0"_string);
+
+    IdentityPolicyConfiguration with_native_rule;
+    with_native_rule.profiles = seed_identity_profiles();
+    for (auto const& profile : preview.profiles)
+        with_native_rule.profiles.append(profile);
+    for (auto const& rule : preview.site_rules)
+        with_native_rule.site_rules.append(rule);
+    IdentitySiteRule native_exact;
+    native_exact.id = "native-exact"_string;
+    native_exact.order = 100;
+    native_exact.host_pattern = "*"_string;
+    native_exact.path_glob = "*"_string;
+    native_exact.match_kind = IdentitySiteRuleMatchKind::ExactURL;
+    native_exact.selector = "https://example.test/specific"_string;
+    native_exact.action = IdentityPolicyAction::Profile;
+    native_exact.profile_id = with_native_rule.profiles[0].id;
+    with_native_rule.site_rules.append(move(native_exact));
+    auto native_first = MUST(IdentityPolicy::create(move(with_native_rule)));
+    EXPECT_EQ(native_first.resolve("https://example.test/specific"sv).profile.id, seed_identity_profiles()[0].id);
+}
+
+TEST_CASE(google_supported_configuration_export_import_round_trip_preserves_overlap_order)
+{
+    auto source = MUST(GoogleIdentityConfiguration::parse(R"json({"PermanentSpoofs":[
+        {"domain":"example.test","user_agent":{"title":"Earlier host","ua_string":"PortableHost/1"}},
+        {"domain":"https://example.test/specific","user_agent":{"title":"Later exact","ua_string":"PortableExact/1"}}
+    ]})json"sv));
+    IdentityPolicyConfiguration native;
+    native.profiles = seed_identity_profiles();
+    auto first_import = MUST(GoogleConfigurationImport::preview_with_selectors(source, native));
+    for (auto const& profile : first_import.profiles)
+        native.profiles.append(profile);
+    for (auto const& rule : first_import.site_rules)
+        native.site_rules.append(rule);
+    native.google_site_rules_override_context = true;
+    native.default_profile_id = native.profiles[0].id;
+    native.window_overrides.append({ .context_id = 123, .action = IdentityPolicyAction::Profile, .profile_id = native.profiles[0].id });
+
+    IdentitySiteRule native_only_rule;
+    native_only_rule.id = "native-specificity-only"_string;
+    native_only_rule.order = 100;
+    native_only_rule.host_pattern = "*"_string;
+    native_only_rule.path_glob = "*"_string;
+    native_only_rule.match_kind = IdentitySiteRuleMatchKind::ExactURL;
+    native_only_rule.selector = "https://unrelated.test/"_string;
+    native_only_rule.action = IdentityPolicyAction::Profile;
+    native_only_rule.profile_id = native.profiles[0].id;
+    native.site_rules.append(move(native_only_rule));
+
+    auto exported = MUST(GoogleConfigurationImport::export_supported_configuration(native));
+    EXPECT_EQ(exported.selector_count, 2u);
+    EXPECT(any_of(exported.diagnostics, [](auto const& diagnostic) {
+        return diagnostic.path == "siteRules.native-specificity-only"_string
+            && diagnostic.message.contains("specificity precedence"sv);
+    }));
+    EXPECT(any_of(exported.diagnostics, [](auto const& diagnostic) {
+        return diagnostic.path == "defaultProfileId"_string;
+    }));
+    EXPECT(any_of(exported.diagnostics, [](auto const& diagnostic) {
+        return diagnostic.path == "contextOverrides"_string;
+    }));
+
+    auto exported_google = MUST(GoogleIdentityConfiguration::parse(exported.json.bytes_as_string_view()));
+    EXPECT(exported_google.other_settings().has_value());
+    if (exported_google.other_settings().has_value())
+        EXPECT(exported_google.other_settings()->spoof_override.value_or(false));
+    EXPECT(exported_google.permanent_spoofs().has_value());
+    if (exported_google.permanent_spoofs().has_value() && exported_google.permanent_spoofs()->size() == 2) {
+        EXPECT_EQ(exported_google.permanent_spoofs()->at(0).domain_pattern.value(), "example.test"_string);
+        EXPECT_EQ(exported_google.permanent_spoofs()->at(1).domain_pattern.value(), "https://example.test/specific"_string);
+    } else {
+        EXPECT(false);
+    }
+
+    IdentityPolicyConfiguration reimported;
+    reimported.profiles = seed_identity_profiles();
+    auto second_import = MUST(GoogleConfigurationImport::preview_with_selectors(exported_google, reimported));
+    for (auto const& profile : second_import.profiles)
+        reimported.profiles.append(profile);
+    for (auto const& rule : second_import.site_rules)
+        reimported.site_rules.append(rule);
+    reimported.google_site_rules_override_context = second_import.google_site_rules_override_context.value_or(false);
+    auto round_tripped_policy = MUST(IdentityPolicy::create(move(reimported)));
+    auto overlap = round_tripped_policy.resolve("https://example.test/specific"sv);
+    EXPECT_EQ(overlap.profile.user_agent.value(), "PortableHost/1"_string);
+}
+
+TEST_CASE(google_selector_preview_limits_regexes_and_skips_managed_or_invalid_selectors)
+{
+    StringBuilder source_text;
+    source_text.append(R"({"PermanentSpoofs":[)"sv);
+    for (size_t index = 0; index < IdentityPolicy::maximum_regex_site_rules + 1; ++index) {
+        if (index)
+            source_text.append(',');
+        auto row = MUST(String::formatted(R"json({{"domain":"^https://host{}.test/.*$","user_agent":{{"title":"Persona {}","ua_string":"Agent/{}"}}}})json", index, index, index));
+        source_text.append(row);
+    }
+    source_text.append(R"(]})"sv);
+    auto source = MUST(GoogleIdentityConfiguration::parse(source_text.string_view()));
+    IdentityPolicyConfiguration current;
+    current.profiles = seed_identity_profiles();
+    auto preview = MUST(GoogleConfigurationImport::preview_with_selectors(source, current));
+    EXPECT_EQ(preview.site_rules.size(), IdentityPolicy::maximum_regex_site_rules);
+    EXPECT(any_of(preview.diagnostics, [](auto const& diagnostic) {
+        return diagnostic.kind == GoogleIdentityImportDiagnosticKind::UnsupportedSection
+            && diagnostic.message.contains("maximum of 16"sv);
+    }));
+}
+
 TEST_CASE(google_import_deduplicates_only_matching_mode_and_separator_semantics)
 {
     auto source = MUST(GoogleIdentityConfiguration::parse(R"({"UserAgents":[

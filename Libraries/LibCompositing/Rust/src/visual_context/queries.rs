@@ -4,17 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::world_transforms::MINIMUM_PROJECTION_W;
 use super::{
     ClipData, ClipMode, ClipNode, ClipNodeData, ClipNodeIndex, ContextRef, EffectNodeData, EffectNodeIndex,
     IncludeVisualViewportTransform, SpatialData, SpatialNodeIndex, TransformDataRole, VISUAL_VIEWPORT_NODE_INDEX,
-    VisualContextTree, device_offset_for_index,
+    VisualContextTree, WorldTransforms, device_offset_for_index,
 };
-use libgfx_rust::{
-    CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatRect, IntPoint, IntRect, map_rect_through_matrix,
-};
-
-// Homogeneous coordinates this close to the eye plane have no meaningful projection.
-const MINIMUM_PROJECTION_W: f32 = 0.0001;
+use ak::math;
+use libgfx_rust::{CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatRect, IntPoint, IntRect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipBehavior {
@@ -60,15 +57,13 @@ impl ClipData {
     }
 }
 
-// One root path of spatial nodes with the screen point mapped down it one inverse step at a time. Clips attach
-// to a path in non-decreasing depth order, so the steps still to apply before a clip always start where the
-// previous clip left off.
+// One root path of spatial nodes with the screen point mapped down it one step at a time. Clips attach to a path in
+// non-decreasing depth order, so the steps still to apply before a clip always start where the previous clip left off.
 struct SpatialChainWalk {
     chain: Vec<SpatialNodeIndex>,
-    needs_accumulated_matrices: bool,
-    has_3d_transform: bool,
-    culled: bool,
-    accumulated_matrices: Vec<FloatMatrix4x4>,
+    // A path through a 3D transform maps the screen point onto each node's plane through the node's flattened matrix,
+    // where per-node 2D inverses would lose the depth.
+    projective: bool,
     point: FloatPoint,
     applied_steps: usize,
 }
@@ -132,179 +127,70 @@ impl VisualContextTree {
         });
     }
 
-    fn chain_contains_3d_transform(&self, index: SpatialNodeIndex) -> bool {
-        let mut current = index;
-        loop {
-            let node = &self.spatial_nodes[current.0 as usize];
-            match &node.data {
-                SpatialData::Transform(transform) => {
-                    if !transform.matrix.is_2d_affine() {
-                        return true;
-                    }
-                }
-                SpatialData::Perspective(_) => return true,
-                _ => {}
-            }
-            if current == VISUAL_VIEWPORT_NODE_INDEX {
-                break;
-            }
-            current = node.parent;
-        }
-        false
-    }
-
-    fn begin_hit_test_walk(&self, leaf: SpatialNodeIndex, screen_point: FloatPoint) -> SpatialChainWalk {
+    fn begin_hit_test_walk(
+        &self,
+        world: &WorldTransforms,
+        leaf: SpatialNodeIndex,
+        screen_point: FloatPoint,
+    ) -> SpatialChainWalk {
         let mut chain = self.ancestor_chain(leaf);
         chain.reverse();
-        let chain_has_backface_marker = chain.iter().any(|index| {
-            matches!(
-                self.spatial_nodes[index.0 as usize].data,
-                SpatialData::BackfaceVisibility(_)
-            )
-        });
-        let has_3d_transform = self.chain_contains_3d_transform(leaf);
-        let needs_accumulated_matrices = chain_has_backface_marker || has_3d_transform;
-        let accumulated_matrices = if needs_accumulated_matrices {
-            Vec::with_capacity(chain.len())
-        } else {
-            Vec::new()
-        };
         SpatialChainWalk {
             chain,
-            needs_accumulated_matrices,
-            has_3d_transform,
-            culled: false,
-            accumulated_matrices,
+            projective: !world.to_root[leaf.0 as usize].is_2d_affine(),
             point: screen_point,
             applied_steps: 0,
         }
     }
 
     fn apply_hit_test_spatial_step(
-        &self,
+        world: &WorldTransforms,
         walk: &mut SpatialChainWalk,
         position: usize,
         screen_point: FloatPoint,
-        scroll_offsets: &[FloatPoint],
     ) -> bool {
-        let node_index = walk.chain[position];
-        let node = &self.spatial_nodes[node_index.0 as usize];
-
-        if walk.needs_accumulated_matrices {
-            let local = self.local_spatial_matrix(node_index, scroll_offsets);
-            if position == 0 {
-                walk.accumulated_matrices.push(local.matrix);
-            } else {
-                let parent_matrix = *walk.accumulated_matrices.last().expect("walk has a parent matrix");
-                let inherited = if local.flattens_inherited_transform {
-                    parent_matrix.flattened()
-                } else {
-                    parent_matrix
-                };
-                walk.accumulated_matrices.push(inherited.multiplied(local.matrix));
-            }
-        }
-
-        if let SpatialData::Transform(transform) = &node.data
-            && (transform.sorting_context_root_index.is_some() || transform.establishes_sorting_context)
-        {
-            walk.culled = false;
-        }
-
-        if walk.has_3d_transform && !matches!(node.data, SpatialData::BackfaceVisibility(_)) {
-            let Some(inverse) = walk
-                .accumulated_matrices
-                .last()
-                .expect("3D walk accumulates matrices")
-                .flattened()
-                .inverse()
-            else {
+        let node = walk.chain[position];
+        if !walk.projective {
+            let Some(inverse) = world.local[node.0 as usize].extract_2d_affine().inverse() else {
                 return false;
             };
-            let mapped = inverse.map_vector4([screen_point.x, screen_point.y, 0.0, 1.0]);
-            if mapped[3] < MINIMUM_PROJECTION_W {
-                return false;
-            }
-            walk.point = FloatPoint {
-                x: mapped[0] / mapped[3],
-                y: mapped[1] / mapped[3],
-            };
+            walk.point = inverse.map_point(walk.point);
             return true;
         }
-
-        match &node.data {
-            SpatialData::Perspective(perspective) => {
-                let Some(inverse) = perspective.matrix.extract_2d_affine().inverse() else {
-                    return false;
-                };
-                walk.point = inverse.map_point(walk.point);
-                true
-            }
-            SpatialData::BackfaceVisibility(backface) => {
-                if !walk.culled {
-                    let plane_root_position = walk
-                        .chain
-                        .iter()
-                        .position(|index| *index == backface.plane_root_index)
-                        .expect("the plane root precedes the backface marker on its root path");
-                    walk.culled = should_cull_back_face(
-                        *walk
-                            .accumulated_matrices
-                            .last()
-                            .expect("backface walk accumulates matrices"),
-                        walk.accumulated_matrices[plane_root_position],
-                    );
-                }
-                true
-            }
-            SpatialData::Scroll(_) | SpatialData::Sticky(_) => {
-                let offset = device_offset_for_index(scroll_offsets, node_index);
-                walk.point = FloatPoint {
-                    x: walk.point.x - offset.x,
-                    y: walk.point.y - offset.y,
-                };
-                true
-            }
-            SpatialData::Transform(transform) => {
-                let Some(inverse) = transform.matrix.extract_2d_affine().inverse() else {
-                    return false;
-                };
-                let offset_point = FloatPoint {
-                    x: walk.point.x - transform.origin.x,
-                    y: walk.point.y - transform.origin.y,
-                };
-                let transformed = inverse.map_point(offset_point);
-                walk.point = FloatPoint {
-                    x: transformed.x + transform.origin.x,
-                    y: transformed.y + transform.origin.y,
-                };
-                true
-            }
-            SpatialData::AnchorScrollShift(shift) => {
-                let offset = shift.masked_offset(scroll_offsets);
-                walk.point = FloatPoint {
-                    x: walk.point.x - offset.x,
-                    y: walk.point.y - offset.y,
-                };
-                true
-            }
-            SpatialData::Dead => true,
+        // Content directly under a backface marker lies in the plane of the marker's parent.
+        if world.draw_space[node.0 as usize] != node {
+            return true;
         }
+        let Some(inverse) = world
+            .to_viewport_matrix(node, IncludeVisualViewportTransform::Yes)
+            .flattened()
+            .inverse()
+        else {
+            return false;
+        };
+        let mapped = inverse.map_vector4([screen_point.x, screen_point.y, 0.0, 1.0]);
+        if mapped[3] < MINIMUM_PROJECTION_W {
+            return false;
+        }
+        walk.point = FloatPoint {
+            x: mapped[0] / mapped[3],
+            y: mapped[1] / mapped[3],
+        };
+        true
     }
 
     fn apply_hit_test_spatial_steps_through_node(
-        &self,
+        world: &WorldTransforms,
         walk: &mut SpatialChainWalk,
         node_index: SpatialNodeIndex,
         screen_point: FloatPoint,
-        scroll_offsets: &[FloatPoint],
     ) -> bool {
         if walk.applied_steps > 0 && walk.chain[walk.applied_steps - 1] == node_index {
             return true;
         }
         loop {
             assert!(walk.applied_steps < walk.chain.len());
-            if !self.apply_hit_test_spatial_step(walk, walk.applied_steps, screen_point, scroll_offsets) {
+            if !Self::apply_hit_test_spatial_step(world, walk, walk.applied_steps, screen_point) {
                 return false;
             }
             if walk.chain[walk.applied_steps] == node_index {
@@ -347,9 +233,9 @@ impl VisualContextTree {
 
     pub fn transform_point_for_hit_test(
         &self,
+        world: &WorldTransforms,
         context: ContextRef,
         screen_point: FloatPoint,
-        scroll_offsets: &[FloatPoint],
         clip_behavior: ClipBehavior,
     ) -> Option<FloatPoint> {
         // Effects never clip a point, so only the clip chain takes part.
@@ -361,10 +247,7 @@ impl VisualContextTree {
         }
         clip_chain.reverse();
 
-        // The backface test needs forward matrices, but this walk only applies inverses. When the chain contains
-        // backface markers, we accumulate the forward matrices as we walk, from the root down, so a marker can look up
-        // the matrix at its plane root by chain position.
-        let mut context_walk = self.begin_hit_test_walk(context.spatial, screen_point);
+        let mut context_walk = self.begin_hit_test_walk(world, context.spatial, screen_point);
         for clip_index in clip_chain {
             let clip = &self.clip_nodes[clip_index.0 as usize];
             let mut clip_walk;
@@ -373,183 +256,22 @@ impl VisualContextTree {
             } else {
                 // A fixed-background context is rooted above the scroll nodes its clips record in, so such a clip
                 // hangs below the context's node and takes its own walk from the root.
-                clip_walk = self.begin_hit_test_walk(clip.spatial, screen_point);
+                clip_walk = self.begin_hit_test_walk(world, clip.spatial, screen_point);
                 &mut clip_walk
             };
-            if !self.apply_hit_test_spatial_steps_through_node(walk, clip.spatial, screen_point, scroll_offsets)
+            if !Self::apply_hit_test_spatial_steps_through_node(world, walk, clip.spatial, screen_point)
                 || !Self::point_passes_clip(clip, walk.point, clip_behavior)
             {
                 return None;
             }
         }
-        if !self.apply_hit_test_spatial_steps_through_node(
-            &mut context_walk,
-            context.spatial,
-            screen_point,
-            scroll_offsets,
-        ) || context_walk.culled
+        if !Self::apply_hit_test_spatial_steps_through_node(world, &mut context_walk, context.spatial, screen_point)
+            || world.backface_culled[context.spatial.0 as usize]
         {
             return None;
         }
 
         Some(context_walk.point)
-    }
-
-    pub fn inverse_transform_point(&self, index: SpatialNodeIndex, screen_point: FloatPoint) -> FloatPoint {
-        let chain = self.ancestor_chain(index);
-
-        // This walk deliberately skips translation-only nodes. Callers resolve offsets and scroll positions
-        // themselves. The per-node inverses below are only exact for chains of 2D transforms, so a chain containing a
-        // 3D transform inverts the flattened accumulated matrix, mapping the screen point onto the plane the content
-        // was rendered into.
-        if self.chain_contains_3d_transform(index) {
-            let mut matrix = FloatMatrix4x4::identity();
-            for node_index in chain.iter().rev() {
-                match &self.spatial_nodes[node_index.0 as usize].data {
-                    SpatialData::Transform(transform) => {
-                        let inherited = if transform.flattens_inherited_transform {
-                            matrix.flattened()
-                        } else {
-                            matrix
-                        };
-                        matrix = inherited.multiplied(transform.matrix_including_origin());
-                    }
-                    SpatialData::Perspective(perspective) => {
-                        let inherited = if perspective.flattens_inherited_transform {
-                            matrix.flattened()
-                        } else {
-                            matrix
-                        };
-                        matrix = inherited.multiplied(perspective.matrix);
-                    }
-                    _ => {}
-                }
-            }
-            let Some(inverse) = matrix.flattened().inverse() else {
-                return screen_point;
-            };
-            let mapped = inverse.map_vector4([screen_point.x, screen_point.y, 0.0, 1.0]);
-            if mapped[3] < MINIMUM_PROJECTION_W {
-                return screen_point;
-            }
-            return FloatPoint {
-                x: mapped[0] / mapped[3],
-                y: mapped[1] / mapped[3],
-            };
-        }
-
-        let mut point = screen_point;
-        for node_index in chain.iter().rev() {
-            match &self.spatial_nodes[node_index.0 as usize].data {
-                SpatialData::Perspective(perspective) => {
-                    if let Some(inverse) = perspective.matrix.extract_2d_affine().inverse() {
-                        point = inverse.map_point(point);
-                    }
-                }
-                SpatialData::Transform(transform) => {
-                    if let Some(inverse) = transform.matrix.extract_2d_affine().inverse() {
-                        let offset_point = FloatPoint {
-                            x: point.x - transform.origin.x,
-                            y: point.y - transform.origin.y,
-                        };
-                        let transformed = inverse.map_point(offset_point);
-                        point = FloatPoint {
-                            x: transformed.x + transform.origin.x,
-                            y: transformed.y + transform.origin.y,
-                        };
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        point
-    }
-
-    pub fn transform_rect_to_viewport(
-        &self,
-        index: SpatialNodeIndex,
-        source_rect: FloatRect,
-        scroll_offsets: &[FloatPoint],
-        include_visual_viewport_transform: IncludeVisualViewportTransform,
-    ) -> FloatRect {
-        // A chain with three-dimensional transforms cannot be applied one two-dimensional projection at a time.
-        if self.chain_contains_3d_transform(index) {
-            return map_rect_through_matrix(
-                self.accumulated_matrix(index, scroll_offsets, include_visual_viewport_transform),
-                source_rect,
-                MINIMUM_PROJECTION_W,
-            );
-        }
-
-        let mut rect = source_rect;
-        let mut current = index;
-        loop {
-            let node = &self.spatial_nodes[current.0 as usize];
-            if current != VISUAL_VIEWPORT_NODE_INDEX
-                || include_visual_viewport_transform == IncludeVisualViewportTransform::Yes
-            {
-                match &node.data {
-                    SpatialData::Transform(transform) => {
-                        let affine = transform.matrix.extract_2d_affine();
-                        rect = rect.translated(-transform.origin.x, -transform.origin.y);
-                        rect = affine.map_rect(rect);
-                        rect = rect.translated(transform.origin.x, transform.origin.y);
-                    }
-                    SpatialData::Perspective(perspective) => {
-                        rect = perspective.matrix.extract_2d_affine().map_rect(rect);
-                    }
-                    SpatialData::Scroll(_) | SpatialData::Sticky(_) => {
-                        let offset = device_offset_for_index(scroll_offsets, current);
-                        rect = rect.translated(offset.x, offset.y);
-                    }
-                    SpatialData::AnchorScrollShift(shift) => {
-                        let offset = shift.masked_offset(scroll_offsets);
-                        rect = rect.translated(offset.x, offset.y);
-                    }
-                    SpatialData::BackfaceVisibility(_) | SpatialData::Dead => {}
-                }
-            }
-            if current == VISUAL_VIEWPORT_NODE_INDEX {
-                break;
-            }
-            current = node.parent;
-        }
-
-        rect
-    }
-
-    pub fn cumulative_scroll_chain_offset(&self, index: SpatialNodeIndex, scroll_offsets: &[FloatPoint]) -> FloatPoint {
-        let nearest_scroll_like_ancestor = |from: SpatialNodeIndex| -> Option<SpatialNodeIndex> {
-            let mut current = from;
-            while current != VISUAL_VIEWPORT_NODE_INDEX {
-                current = self.spatial_nodes[current.0 as usize].parent;
-                if current == VISUAL_VIEWPORT_NODE_INDEX {
-                    return None;
-                }
-                if self.spatial_nodes[current.0 as usize].data.is_scroll_like() {
-                    return Some(current);
-                }
-            }
-            None
-        };
-
-        let mut offset = FloatPoint::default();
-        let mut current = Some(index);
-        while let Some(node_index) = current
-            && node_index != VISUAL_VIEWPORT_NODE_INDEX
-        {
-            let entry = device_offset_for_index(scroll_offsets, node_index);
-            offset = FloatPoint {
-                x: offset.x + entry.x,
-                y: offset.y + entry.y,
-            };
-            current = match &self.spatial_nodes[node_index.0 as usize].data {
-                SpatialData::Sticky(sticky) => Some(sticky.parent_sticky.unwrap_or(sticky.scroller)),
-                _ => nearest_scroll_like_ancestor(node_index),
-            };
-        }
-        offset
     }
 
     /// The sum of the resolved offsets of the sticky nodes on the spatial chain from `index` up to the viewport, in
@@ -817,10 +539,10 @@ impl VisualContextTree {
                 let origin = transform.origin;
                 let dx = (rect.x - origin.x).abs().max((rect.right() - origin.x).abs());
                 let dy = (rect.y - origin.y).abs().max((rect.bottom() - origin.y).abs());
-                let radius = dx.hypot(dy);
+                let radius = math::hypot(dx, dy);
                 rect = FloatRect::new(origin.x - radius, origin.y - radius, 2.0 * radius, 2.0 * radius);
             } else {
-                let matrix = self.local_spatial_matrix(index, scroll_offsets).matrix;
+                let matrix = self.local_transform(index, scroll_offsets).matrix;
                 // Projecting a rectangle at each ancestor would discard depth needed by later 3D transforms.
                 if !matrix.is_2d_affine() {
                     return None;
@@ -875,6 +597,7 @@ mod tests {
             role: TransformDataRole::CssTransform,
             synthetic_plane: false,
             establishes_sorting_context: false,
+            bounds: FloatRect::default(),
         }
     }
 
@@ -886,7 +609,6 @@ mod tests {
         SpatialData::Scroll(ScrollData {
             state_slot: NO_SCROLL_STATE_SLOT,
             owner_paintable: NodeSlotId::INVALID,
-            registry_parent_node: VISUAL_VIEWPORT_NODE_INDEX,
         })
     }
 
@@ -912,6 +634,31 @@ mod tests {
             effect: EffectNodeIndex::NONE,
             ..ContextRef::default()
         }
+    }
+
+    fn hit_test_point(
+        tree: &VisualContextTree,
+        context: ContextRef,
+        screen_point: FloatPoint,
+        scroll_offsets: &[FloatPoint],
+        clip_behavior: ClipBehavior,
+    ) -> Option<FloatPoint> {
+        let world = WorldTransforms::new(tree, scroll_offsets, None);
+        tree.transform_point_for_hit_test(&world, context, screen_point, clip_behavior)
+    }
+
+    fn rect_to_viewport(
+        tree: &VisualContextTree,
+        node: SpatialNodeIndex,
+        rect: FloatRect,
+        scroll_offsets: &[FloatPoint],
+        include_visual_viewport_transform: IncludeVisualViewportTransform,
+    ) -> FloatRect {
+        WorldTransforms::new(tree, scroll_offsets, None).transform_rect_to_viewport(
+            node,
+            rect,
+            include_visual_viewport_transform,
+        )
     }
 
     fn point(x: f32, y: f32) -> FloatPoint {
@@ -1106,14 +853,8 @@ mod tests {
             VISUAL_VIEWPORT_NODE_INDEX,
         );
         let context = context_of(VISUAL_VIEWPORT_NODE_INDEX, context);
-        assert!(
-            tree.transform_point_for_hit_test(context, point(15.0, 15.0), &[], ClipBehavior::Respect)
-                .is_none()
-        );
-        assert!(
-            tree.transform_point_for_hit_test(context, point(5.0, 5.0), &[], ClipBehavior::Respect)
-                .is_some()
-        );
+        assert!(hit_test_point(&tree, context, point(15.0, 15.0), &[], ClipBehavior::Respect).is_none());
+        assert!(hit_test_point(&tree, context, point(5.0, 5.0), &[], ClipBehavior::Respect).is_some());
     }
 
     #[test]
@@ -1125,14 +866,8 @@ mod tests {
             VISUAL_VIEWPORT_NODE_INDEX,
         );
         let context = context_of(VISUAL_VIEWPORT_NODE_INDEX, context);
-        assert!(
-            tree.transform_point_for_hit_test(context, point(10.25, 15.0), &[], ClipBehavior::Respect)
-                .is_none()
-        );
-        assert!(
-            tree.transform_point_for_hit_test(context, point(10.75, 15.0), &[], ClipBehavior::Respect)
-                .is_some()
-        );
+        assert!(hit_test_point(&tree, context, point(10.25, 15.0), &[], ClipBehavior::Respect).is_none());
+        assert!(hit_test_point(&tree, context, point(10.75, 15.0), &[], ClipBehavior::Respect).is_some());
     }
 
     #[test]
@@ -1144,18 +879,9 @@ mod tests {
             VISUAL_VIEWPORT_NODE_INDEX,
         );
         let context = context_of(VISUAL_VIEWPORT_NODE_INDEX, context);
-        assert!(
-            tree.transform_point_for_hit_test(context, point(9.5, 15.0), &[], ClipBehavior::Respect)
-                .is_none()
-        );
-        assert!(
-            tree.transform_point_for_hit_test(context, point(29.5, 15.0), &[], ClipBehavior::Respect)
-                .is_some()
-        );
-        assert!(
-            tree.transform_point_for_hit_test(context, point(9.5, 15.0), &[], ClipBehavior::Ignore)
-                .is_some()
-        );
+        assert!(hit_test_point(&tree, context, point(9.5, 15.0), &[], ClipBehavior::Respect).is_none());
+        assert!(hit_test_point(&tree, context, point(29.5, 15.0), &[], ClipBehavior::Respect).is_some());
+        assert!(hit_test_point(&tree, context, point(9.5, 15.0), &[], ClipBehavior::Ignore).is_some());
     }
 
     #[test]
@@ -1171,18 +897,9 @@ mod tests {
             VISUAL_VIEWPORT_NODE_INDEX,
         );
         let context = context_of(VISUAL_VIEWPORT_NODE_INDEX, context);
-        assert!(
-            tree.transform_point_for_hit_test(context, point(1.0, 1.0), &[], ClipBehavior::Respect)
-                .is_none()
-        );
-        assert!(
-            tree.transform_point_for_hit_test(context, point(50.0, 1.0), &[], ClipBehavior::Respect)
-                .is_some()
-        );
-        assert!(
-            tree.transform_point_for_hit_test(context, point(98.0, 98.0), &[], ClipBehavior::Respect)
-                .is_none()
-        );
+        assert!(hit_test_point(&tree, context, point(1.0, 1.0), &[], ClipBehavior::Respect).is_none());
+        assert!(hit_test_point(&tree, context, point(50.0, 1.0), &[], ClipBehavior::Respect).is_some());
+        assert!(hit_test_point(&tree, context, point(98.0, 98.0), &[], ClipBehavior::Respect).is_none());
     }
 
     #[test]
@@ -1203,19 +920,15 @@ mod tests {
         let mut scroll_offsets = vec![FloatPoint::default(); 4];
         scroll_offsets[scroll_node.0 as usize] = point(0.0, -100.0);
 
-        let local = tree
-            .transform_point_for_hit_test(
-                context_of(scroll_node, ContextRef::default()),
-                point(40.0, 60.0),
-                &scroll_offsets,
-                ClipBehavior::Respect,
-            )
-            .expect("the point maps");
+        let local = hit_test_point(
+            &tree,
+            context_of(scroll_node, ContextRef::default()),
+            point(40.0, 60.0),
+            &scroll_offsets,
+            ClipBehavior::Respect,
+        )
+        .expect("the point maps");
         assert_eq!(local, point(20.0, 125.0));
-        assert_eq!(
-            tree.inverse_transform_point(scroll_node, point(40.0, 60.0)),
-            point(20.0, 25.0)
-        );
     }
 
     #[test]
@@ -1235,21 +948,18 @@ mod tests {
             )),
             perspective,
         );
-        let local = tree
-            .transform_point_for_hit_test(
-                context_of(lifted, ContextRef::default()),
-                point(100.0, 100.0),
-                &[],
-                ClipBehavior::Respect,
-            )
-            .expect("the point maps");
+        let local = hit_test_point(
+            &tree,
+            context_of(lifted, ContextRef::default()),
+            point(100.0, 100.0),
+            &[],
+            ClipBehavior::Respect,
+        )
+        .expect("the point maps");
         assert_eq!(local, point(50.0, 50.0));
         assert_eq!(
-            tree.inverse_transform_point(lifted, point(100.0, 100.0)),
-            point(50.0, 50.0)
-        );
-        assert_eq!(
-            tree.transform_rect_to_viewport(
+            rect_to_viewport(
+                &tree,
                 lifted,
                 FloatRect::new(0.0, 0.0, 10.0, 10.0),
                 &[],
@@ -1276,7 +986,8 @@ mod tests {
             )),
             perspective,
         );
-        let rect = tree.transform_rect_to_viewport(
+        let rect = rect_to_viewport(
+            &tree,
             on_the_eye_plane,
             FloatRect::new(0.0, 0.0, 10.0, 10.0),
             &[],
@@ -1285,7 +996,8 @@ mod tests {
         assert!(rect.width.is_finite() && rect.height.is_finite());
         assert_eq!(rect.width, 100000.0);
         assert!(
-            tree.transform_point_for_hit_test(
+            hit_test_point(
+                &tree,
                 context_of(on_the_eye_plane, ContextRef::default()),
                 point(100.0, 100.0),
                 &[],
@@ -1310,7 +1022,8 @@ mod tests {
             flipped,
         );
         assert!(
-            tree.transform_point_for_hit_test(
+            hit_test_point(
+                &tree,
                 context_of(marker, ContextRef::default()),
                 point(0.0, 0.0),
                 &[],
@@ -1328,7 +1041,8 @@ mod tests {
             VISUAL_VIEWPORT_NODE_INDEX,
         );
         assert_eq!(
-            front_facing_tree.transform_point_for_hit_test(
+            hit_test_point(
+                &front_facing_tree,
                 context_of(front_marker, ContextRef::default()),
                 point(3.0, 4.0),
                 &[],
@@ -1352,7 +1066,8 @@ mod tests {
         let fixed_background_context = context_of(VISUAL_VIEWPORT_NODE_INDEX, context);
 
         assert!(
-            tree.transform_point_for_hit_test(
+            hit_test_point(
+                &tree,
                 fixed_background_context,
                 point(10.0, 120.0),
                 &scroll_offsets,
@@ -1361,7 +1076,8 @@ mod tests {
             .is_none()
         );
         assert_eq!(
-            tree.transform_point_for_hit_test(
+            hit_test_point(
+                &tree,
                 fixed_background_context,
                 point(10.0, -60.0),
                 &scroll_offsets,
@@ -1369,6 +1085,31 @@ mod tests {
             ),
             Some(point(10.0, -60.0))
         );
+    }
+
+    #[test]
+    fn scroll_translations_round_to_device_pixels_unless_a_transform_is_above_them() {
+        // The visual viewport's own transform does not keep translations below it from snapping.
+        let mut tree = VisualContextTree::create(transform_data(scale_matrix(2.0, 2.0, 1.0), FloatPoint::default()));
+        let outer = tree.append_spatial(scroll(), VISUAL_VIEWPORT_NODE_INDEX);
+        let identity = tree.append_spatial(
+            SpatialData::Transform(transform_data(FloatMatrix4x4::identity(), point(5.0, 5.0))),
+            outer,
+        );
+        let inner = tree.append_spatial(scroll(), identity);
+        let scaled = tree.append_spatial(
+            SpatialData::Transform(transform_data(scale_matrix(2.0, 2.0, 1.0), FloatPoint::default())),
+            VISUAL_VIEWPORT_NODE_INDEX,
+        );
+        let under_scale = tree.append_spatial(scroll(), scaled);
+        let mut offsets = vec![FloatPoint::default(); tree.spatial_nodes.len()];
+        offsets[outer.0 as usize] = point(0.0, -10.5);
+        offsets[inner.0 as usize] = point(-0.25, -0.75);
+        offsets[under_scale.0 as usize] = point(0.0, -10.5);
+        let rect = FloatRect::new(0.0, 0.0, 10.0, 10.0);
+        let mapped = |node| rect_to_viewport(&tree, node, rect, &offsets, IncludeVisualViewportTransform::No);
+        assert_eq!(mapped(inner), FloatRect::new(0.0, -12.0, 10.0, 10.0));
+        assert_eq!(mapped(under_scale), FloatRect::new(0.0, -21.0, 20.0, 20.0));
     }
 
     #[test]
@@ -1384,50 +1125,24 @@ mod tests {
         let rect = FloatRect::new(0.0, 0.0, 10.0, 10.0);
 
         assert_eq!(
-            tree.transform_rect_to_viewport(scroll_node, rect, &scroll_offsets, IncludeVisualViewportTransform::No),
+            rect_to_viewport(
+                &tree,
+                scroll_node,
+                rect,
+                &scroll_offsets,
+                IncludeVisualViewportTransform::No
+            ),
             FloatRect::new(9.0, 18.0, 10.0, 10.0)
         );
         assert_eq!(
-            tree.transform_rect_to_viewport(scroll_node, rect, &scroll_offsets, IncludeVisualViewportTransform::Yes),
+            rect_to_viewport(
+                &tree,
+                scroll_node,
+                rect,
+                &scroll_offsets,
+                IncludeVisualViewportTransform::Yes
+            ),
             FloatRect::new(18.0, 36.0, 20.0, 20.0)
-        );
-    }
-
-    #[test]
-    fn the_cumulative_scroll_chain_offset_sums_entries_up_the_scroll_parent_chain() {
-        let mut tree = identity_tree();
-        let outer_scroll = tree.append_spatial(scroll(), VISUAL_VIEWPORT_NODE_INDEX);
-        let transformed = tree.append_spatial(
-            SpatialData::Transform(transform_data(FloatMatrix4x4::identity(), FloatPoint::default())),
-            outer_scroll,
-        );
-        let inner_scroll = tree.append_spatial(scroll(), transformed);
-        let sticky = tree.append_spatial(
-            SpatialData::Sticky(StickyData::unconstrained(
-                inner_scroll,
-                None,
-                NO_SCROLL_STATE_SLOT,
-                NodeSlotId::INVALID,
-                inner_scroll,
-            )),
-            inner_scroll,
-        );
-        let mut scroll_offsets = vec![FloatPoint::default(); 5];
-        scroll_offsets[outer_scroll.0 as usize] = point(0.0, -100.0);
-        scroll_offsets[inner_scroll.0 as usize] = point(0.0, -30.0);
-        scroll_offsets[sticky.0 as usize] = point(0.0, 5.0);
-
-        assert_eq!(
-            tree.cumulative_scroll_chain_offset(sticky, &scroll_offsets),
-            point(0.0, -125.0)
-        );
-        assert_eq!(
-            tree.cumulative_scroll_chain_offset(inner_scroll, &scroll_offsets),
-            point(0.0, -130.0)
-        );
-        assert_eq!(
-            tree.cumulative_scroll_chain_offset(VISUAL_VIEWPORT_NODE_INDEX, &scroll_offsets),
-            FloatPoint::default()
         );
     }
 
@@ -1458,7 +1173,6 @@ mod tests {
                 inset_left: None,
                 state_slot: NO_SCROLL_STATE_SLOT,
                 owner_paintable: NodeSlotId::INVALID,
-                registry_parent_node: viewport_scroll_node,
             }),
             viewport_scroll_node,
         );
@@ -1485,7 +1199,6 @@ mod tests {
                 inset_left: None,
                 state_slot: NO_SCROLL_STATE_SLOT,
                 owner_paintable: NodeSlotId::INVALID,
-                registry_parent_node: viewport_scroll_node,
             }),
             header_node,
         );
@@ -1535,7 +1248,6 @@ mod tests {
             inset_left: None,
             state_slot: NO_SCROLL_STATE_SLOT,
             owner_paintable: NodeSlotId::INVALID,
-            registry_parent_node: parent_sticky.unwrap_or(scroller),
         })
     }
 
@@ -1638,12 +1350,7 @@ mod tests {
             SpatialData::Sticky(sticky) => SpatialData::Sticky(StickyData {
                 scroller: map(sticky.scroller),
                 parent_sticky: sticky.parent_sticky.map(map),
-                registry_parent_node: map(sticky.registry_parent_node),
                 ..*sticky
-            }),
-            SpatialData::Scroll(scroll) => SpatialData::Scroll(ScrollData {
-                registry_parent_node: map(scroll.registry_parent_node),
-                ..*scroll
             }),
             other => other.clone(),
         }
@@ -1745,13 +1452,20 @@ mod tests {
         let rect = FloatRect::new(0.0, 0.0, 10.0, 10.0);
         for node in [backface, inner_sticky, sorted_transform] {
             assert_eq!(
-                permuted.transform_rect_to_viewport(
+                rect_to_viewport(
+                    &permuted,
                     mapped(node),
                     rect,
                     &permuted_offsets,
                     IncludeVisualViewportTransform::Yes
                 ),
-                in_order.transform_rect_to_viewport(node, rect, &in_order_offsets, IncludeVisualViewportTransform::Yes)
+                rect_to_viewport(
+                    &in_order,
+                    node,
+                    rect,
+                    &in_order_offsets,
+                    IncludeVisualViewportTransform::Yes
+                )
             );
         }
 
@@ -1866,7 +1580,6 @@ mod tests {
                 None,
                 NO_SCROLL_STATE_SLOT,
                 NodeSlotId::INVALID,
-                VISUAL_VIEWPORT_NODE_INDEX,
             )),
             VISUAL_VIEWPORT_NODE_INDEX,
         );

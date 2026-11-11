@@ -25,7 +25,8 @@ GC_DEFINE_ALLOCATOR(RemoteNavigable);
 
 HashTable<GC::RawRef<RemoteNavigable>>& all_remote_navigables()
 {
-    static NeverDestroyed<HashTable<GC::RawRef<RemoteNavigable>>> set;
+    // NB: Worker agents have no navigables, and these are cells of the window agent's heap.
+    static thread_local NeverDestroyed<HashTable<GC::RawRef<RemoteNavigable>>> set;
     return *set;
 }
 
@@ -124,6 +125,13 @@ GC::Ptr<Navigable> RemoteNavigable::active_browsing_context_opener_navigable() c
     if (!m_replicated_state.opener_navigable_id.has_value())
         return nullptr;
     return navigable_with_id_in_any_page(page(), *m_replicated_state.opener_navigable_id);
+}
+
+GC::Ptr<Navigable> RemoteNavigable::active_browsing_context_one_permitted_sandboxed_navigator() const
+{
+    if (!m_replicated_state.one_permitted_sandboxed_navigator_navigable_id.has_value())
+        return nullptr;
+    return navigable_with_id_in_any_page(page(), *m_replicated_state.one_permitted_sandboxed_navigator_navigable_id);
 }
 
 GC::Ref<RemoteWindow> RemoteNavigable::active_window()

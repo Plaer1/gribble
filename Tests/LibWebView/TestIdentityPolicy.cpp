@@ -140,6 +140,79 @@ TEST_CASE(identity_policy_host_case_boundary_scheme_ports_and_path_glob)
     EXPECT_EQ(policy.resolve("https://port.test/admin/users"sv).profile.id, "default"_string);
 }
 
+TEST_CASE(identity_policy_exact_url_and_regex_selectors_are_typed_and_bounded)
+{
+    auto configuration = base_configuration();
+    configuration.profiles.append(make_profile("exact-url"sv));
+    configuration.profiles.append(make_profile("regex-url"sv));
+
+    auto exact = profile_rule("exact-url-rule"sv, 10, "*"sv, "exact-url"sv);
+    exact.match_kind = IdentitySiteRuleMatchKind::ExactURL;
+    exact.selector = "https://example.test/Case?Q=One"_string;
+    configuration.site_rules.append(move(exact));
+
+    auto regex = profile_rule("regex-url-rule"sv, 11, "*"sv, "regex-url"sv);
+    regex.match_kind = IdentitySiteRuleMatchKind::RegularExpression;
+    regex.selector = R"(^https://regex\.example\.test/Private(?:/|$))"_string;
+    configuration.site_rules.append(move(regex));
+
+    auto policy = make_policy(move(configuration));
+    auto exact_match = policy.resolve("https://user:secret@example.test/Case?Q=One#section"sv);
+    EXPECT_EQ(exact_match.profile.id, "exact-url"_string);
+    EXPECT_EQ(policy.resolve("https://example.test/case?Q=One"sv).profile.id, "default"_string);
+    EXPECT_EQ(policy.resolve("https://example.test/Case?Q=one"sv).profile.id, "default"_string);
+    EXPECT_EQ(policy.resolve("https://regex.example.test/PRIVATE/page"sv).profile.id, "regex-url"_string);
+    EXPECT_EQ(policy.resolve("https://regex.example.test/private.evil"sv).profile.id, "default"_string);
+
+    auto invalid_exact = base_configuration();
+    auto missing_selector = profile_rule("missing-selector"sv, 1, "*"sv, "site"sv);
+    missing_selector.match_kind = IdentitySiteRuleMatchKind::ExactURL;
+    invalid_exact.site_rules.append(move(missing_selector));
+    EXPECT(IdentityPolicy::create(move(invalid_exact)).is_error());
+
+    auto incompatible_host_selector = base_configuration();
+    auto host_with_selector = profile_rule("host-with-selector"sv, 1, "example.test"sv, "site"sv);
+    host_with_selector.selector = "https://example.test/"_string;
+    incompatible_host_selector.site_rules.append(move(host_with_selector));
+    EXPECT(IdentityPolicy::create(move(incompatible_host_selector)).is_error());
+
+    auto invalid_regex = base_configuration();
+    auto malformed = profile_rule("malformed-regex"sv, 1, "*"sv, "site"sv);
+    malformed.match_kind = IdentitySiteRuleMatchKind::RegularExpression;
+    malformed.selector = "["_string;
+    invalid_regex.site_rules.append(move(malformed));
+    EXPECT(IdentityPolicy::create(move(invalid_regex)).is_error());
+
+    auto too_many_regexes = base_configuration();
+    for (u32 index = 0; index <= IdentityPolicy::maximum_regex_site_rules; ++index) {
+        auto rule_id = MUST(String::formatted("regex-{}", index));
+        auto rule = profile_rule(rule_id.bytes_as_string_view(), index, "*"sv, "site"sv);
+        rule.match_kind = IdentitySiteRuleMatchKind::RegularExpression;
+        rule.selector = "example"_string;
+        too_many_regexes.site_rules.append(move(rule));
+    }
+    EXPECT(IdentityPolicy::create(move(too_many_regexes)).is_error());
+}
+
+TEST_CASE(identity_policy_regex_limit_fails_closed_with_terminal_diagnostic)
+{
+    auto configuration = base_configuration();
+    auto regex = profile_rule("bounded-regex"sv, 1, "*"sv, "site"sv);
+    regex.match_kind = IdentitySiteRuleMatchKind::RegularExpression;
+    regex.selector = R"(^https://limit\.example\.test/(a+)+$)"_string;
+    configuration.site_rules.append(move(regex));
+    auto policy = make_policy(move(configuration));
+
+    StringBuilder url;
+    url.append("https://limit.example.test/"sv);
+    url.append_repeated('a', 64);
+    url.append('!');
+    auto result = policy.resolve(url.string_view());
+    EXPECT_EQ(result.provenance, IdentityProvenance::EvaluationLimit);
+    EXPECT(result.profile.mode == IdentityProfileMode::Native);
+    EXPECT(result.diagnostic.has_value() && result.diagnostic->contains("regular expression"sv));
+}
+
 TEST_CASE(identity_policy_specificity_ties_and_non_web_urls)
 {
     auto configuration = base_configuration();

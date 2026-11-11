@@ -8,18 +8,18 @@
 //! counters sets and the quote depth, or the marker string of a list marker whose `content` is
 //! `normal`.
 
-use super::counters::{CounterName, CounterOwner, LIST_ITEM_COUNTER_NAME, style_of};
-use super::layout_node_arena::LayoutNodeArena;
-use super::node_data::{GENERATED_FOR_MARKER, NodeSlotId};
+use super::counters::{CounterName, CounterOwner, CountersSets, LIST_ITEM_COUNTER_NAME, style_of};
+use super::layout_node_arena::{CounterTables, LayoutNodeArena};
+use super::node_data::NodeSlotId;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::counter_representation::{
     CounterStyle, decimal, generate_a_counter_representation, resolve_counter_style_value,
 };
 use crate::css::css_enums::keyword;
 use crate::css::css_string::CssString;
-use crate::css::style::fast_hash::FastMap as HashMap;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_value::{COUNTER_FUNCTION_COUNTER, StyleValueData};
+use crate::css::style_value::{ContentPayload, CounterPayload};
 use std::sync::Arc;
 
 /// What a list marker whose `content` is `normal` shows, resolved from the published records of the
@@ -35,12 +35,12 @@ enum MarkerContent<'a> {
 #[derive(Clone, Default)]
 pub(crate) struct GeneratedContent {
     /// The text each pseudo-element's content resolved to, the way accessibility reads it.
-    accessible_texts: HashMap<CounterOwner, Vec<u16>>,
+    accessible_texts: crate::cow_map::CowMap<CounterOwner, Vec<u16>>,
     /// The counter styles the box built for a pseudo-element was rendered from, one per
     /// `counter()` or `counters()` the content names and one for the counter style a normal
     /// marker shows. A later style change compares what the pseudo-element's record names now
     /// against this to decide whether the box has to be rebuilt.
-    content_counter_styles_in_use: HashMap<CounterOwner, Vec<Option<Arc<CounterStyle>>>>,
+    content_counter_styles_in_use: crate::cow_map::CowMap<CounterOwner, Vec<Option<Arc<CounterStyle>>>>,
 }
 
 impl GeneratedContent {
@@ -124,8 +124,7 @@ fn resolve_marker_content(
 ) -> MarkerContent<'_> {
     let style_of_row = |row: NodeSlotId| {
         arena
-            .style_payloads(row)
-            .map(|payloads| ComputedValuesView::new(&payloads.groups))
+            .style_view(row)
             .expect("a list marker and its list item box both carry a style")
     };
     let list_item_style = style_of_row(list_box);
@@ -155,16 +154,13 @@ pub(crate) struct MarkerItem {
 // <string>: The element's marker string is the specified <string>."
 fn resolve_normal_marker_content(
     arena: &LayoutNodeArena,
+    counters_sets: &mut CountersSets,
     element: CounterOwner,
     tree_scope: u32,
     content: MarkerContent<'_>,
 ) -> MarkerItem {
-    let list_item_counter_value = || {
-        arena
-            .counters_sets()
-            .borrow_mut()
-            .counter_value_for_use(element, &CounterName::Units(&LIST_ITEM_COUNTER_NAME))
-    };
+    let mut list_item_counter_value =
+        || counters_sets.counter_value_for_use(element, &CounterName::Units(&LIST_ITEM_COUNTER_NAME));
     let (item, renders_list_item_counter_value) = match content {
         MarkerContent::Image => (ContentItem::ListStyleImage, false),
         MarkerContent::String(string) => {
@@ -199,18 +195,21 @@ fn marker_counter_styles_in_use(content: &MarkerContent<'_>) -> Vec<Option<Arc<C
 
 /// The marker string of the list marker a list-item pseudo-element `element` nests.
 pub(crate) fn resolve_nested_marker_content(
-    arena: &LayoutNodeArena,
+    arena: &mut LayoutNodeArena,
     element: CounterOwner,
     marker: NodeSlotId,
     list_box: NodeSlotId,
 ) -> MarkerItem {
     let tree_scope = arena.with_style_store(|engine| engine.counter_style_tree_scope(element.element));
-    resolve_normal_marker_content(
-        arena,
-        element,
-        tree_scope,
-        resolve_marker_content(arena, marker, list_box, tree_scope),
-    )
+    arena.with_counter_tables_lent(|arena, tables| {
+        resolve_normal_marker_content(
+            arena,
+            &mut tables.counters_sets,
+            element,
+            tree_scope,
+            resolve_marker_content(arena, marker, list_box, tree_scope),
+        )
+    })
 }
 
 enum QuotesData<'a> {
@@ -256,6 +255,7 @@ fn quote_string<'a>(quotes: &QuotesData<'a>, open: bool, depth: u32) -> &'a [u16
 
 struct CounterItemResolver<'a> {
     arena: &'a LayoutNodeArena,
+    counters_sets: &'a mut CountersSets,
     element: CounterOwner,
     tree_scope: u32,
     styles: &'a [Option<Arc<CounterStyle>>],
@@ -280,22 +280,14 @@ impl CounterItemResolver<'_> {
         // "Represents the value of the innermost counter in the element’s CSS counters set named <counter-name>
         // using the counter style named <counter-style>."
         if function == COUNTER_FUNCTION_COUNTER {
-            let value = self
-                .arena
-                .counters_sets()
-                .borrow_mut()
-                .counter_value_for_use(self.element, &name);
+            let value = self.counters_sets.counter_value_for_use(self.element, &name);
             return representation(self.arena, self.tree_scope, counter_style, value);
         }
 
         // "Represents the values of all the counters in the element’s CSS counters set named <counter-name>
         // using the counter style named <counter-style>, sorted in outermost-first to innermost-last order
         // and joined by the specified <string>."
-        let values = self
-            .arena
-            .counters_sets()
-            .borrow_mut()
-            .counter_values_for_use(self.element, &name);
+        let values = self.counters_sets.counter_values_for_use(self.element, &name);
         let mut result = Vec::new();
         for value in values {
             let counter_string = representation(self.arena, self.tree_scope, counter_style, value);
@@ -316,18 +308,19 @@ fn content_counter_styles(
     content: Option<&StyleValueData>,
     tree_scope: u32,
 ) -> Vec<Option<Arc<CounterStyle>>> {
-    let Some(StyleValueData::Content {
-        content: content_list,
-        alt_text,
-    }) = content
-    else {
+    let Some(StyleValueData::Content(content_payload)) = content else {
         return Vec::new();
     };
+    let ContentPayload {
+        content: content_list,
+        alt_text,
+    } = &**content_payload;
     let mut styles = Vec::new();
     arena.with_counter_style_registry(|registry| {
         for list in [content_list.optional_data(), alt_text.optional_data()] {
             for item in value_list(list) {
-                if let Some(StyleValueData::Counter { counter_style, .. }) = item.optional_data() {
+                if let Some(StyleValueData::Counter(counter_payload)) = item.optional_data() {
+                    let CounterPayload { counter_style, .. } = &**counter_payload;
                     styles.push(resolve_counter_style_value(
                         registry,
                         tree_scope,
@@ -353,51 +346,29 @@ fn content_is_normal(content: Option<&StyleValueData>) -> bool {
 
 /// Records the counter styles the box just built for `owner` renders from.
 fn note_content_counter_styles_in_use(
-    arena: &LayoutNodeArena,
+    generated_content: &mut GeneratedContent,
     owner: CounterOwner,
     styles: Vec<Option<Arc<CounterStyle>>>,
 ) {
-    arena
-        .generated_content()
-        .borrow_mut()
-        .content_counter_styles_in_use
-        .insert(owner, styles);
-}
-
-/// Whether the counter styles the pseudo-element's record names now differ from the ones its box
-/// was built with. False while no box of the pseudo-element has recorded any.
-pub(crate) fn content_counter_styles_changed(arena: &LayoutNodeArena, owner: CounterOwner) -> bool {
-    let generated_content = arena.generated_content().borrow();
-    let Some(in_use) = generated_content.content_counter_styles_in_use.get(&owner) else {
-        return false;
-    };
-    let styles = arena.with_style_store(|engine| {
-        let tree_scope = engine.counter_style_tree_scope(owner.element);
-        let style = style_of(arena, engine, owner)?;
-        let content = style.content_value();
-        // A list marker whose `content` is `normal` shows its marker string, and the marker
-        // string is what the build recorded for it. Re-deriving from `content` would answer
-        // about a value that names no counter at all, so the two sets could never agree and
-        // every recomputation of the marker's style would read as a counter-style change.
-        // Answer the same question the build did instead.
-        if owner.generated_for == GENERATED_FOR_MARKER && content_is_normal(content) {
-            let list_item_style = style_of(arena, engine, CounterOwner::element(owner.element))?;
-            return Some(marker_counter_styles_in_use(&marker_content(
-                arena,
-                tree_scope,
-                style,
-                list_item_style,
-            )));
-        }
-        Some(content_counter_styles(arena, content, tree_scope))
-    });
-    styles.is_some_and(|styles| *in_use != styles)
+    generated_content.content_counter_styles_in_use.insert(owner, styles);
 }
 
 /// Resolves the content of the pseudo-element `element` names, whose box the host has just built. A
 /// list marker box whose `content` is `normal` shows its marker string instead.
 pub(crate) fn resolve_content(
+    arena: &mut LayoutNodeArena,
+    element: CounterOwner,
+    marker_and_list_box: Option<(NodeSlotId, NodeSlotId)>,
+    initial_quote_nesting_level: u32,
+) -> ResolvedContent {
+    arena.with_counter_tables_lent(|arena, tables| {
+        resolve_content_with(arena, tables, element, marker_and_list_box, initial_quote_nesting_level)
+    })
+}
+
+fn resolve_content_with(
     arena: &LayoutNodeArena,
+    tables: &mut CounterTables,
     element: CounterOwner,
     marker_and_list_box: Option<(NodeSlotId, NodeSlotId)>,
     initial_quote_nesting_level: u32,
@@ -411,8 +382,12 @@ pub(crate) fn resolve_content(
             && content_is_normal(content)
         {
             let content = resolve_marker_content(arena, marker, list_box, tree_scope);
-            note_content_counter_styles_in_use(arena, element, marker_counter_styles_in_use(&content));
-            let marker = resolve_normal_marker_content(arena, element, tree_scope, content);
+            note_content_counter_styles_in_use(
+                &mut tables.generated_content,
+                element,
+                marker_counter_styles_in_use(&content),
+            );
+            let marker = resolve_normal_marker_content(arena, &mut tables.counters_sets, element, tree_scope, content);
             return ResolvedContent {
                 items: vec![marker.item],
                 is_list: true,
@@ -422,13 +397,9 @@ pub(crate) fn resolve_content(
         }
 
         let styles = content_counter_styles(arena, content, tree_scope);
-        let Some(StyleValueData::Content {
-            content: content_list,
-            alt_text,
-        }) = content
-        else {
-            note_content_counter_styles_in_use(arena, element, styles);
-            arena.generated_content().borrow_mut().accessible_texts.remove(&element);
+        let Some(StyleValueData::Content(content_payload)) = content else {
+            note_content_counter_styles_in_use(&mut tables.generated_content, element, styles);
+            tables.generated_content.accessible_texts.remove(&element);
             return ResolvedContent {
                 items: Vec::new(),
                 is_list: false,
@@ -436,9 +407,14 @@ pub(crate) fn resolve_content(
                 renders_list_item_counter_value: false,
             };
         };
+        let ContentPayload {
+            content: content_list,
+            alt_text,
+        } = &**content_payload;
 
         let mut counters = CounterItemResolver {
             arena,
+            counters_sets: &mut tables.counters_sets,
             element,
             tree_scope,
             styles: &styles,
@@ -486,12 +462,13 @@ pub(crate) fn resolve_content(
                     }
                     _ => {}
                 },
-                Some(StyleValueData::Counter {
-                    function,
-                    counter_name,
-                    join_string,
-                    ..
-                }) => {
+                Some(StyleValueData::Counter(counter_payload)) => {
+                    let CounterPayload {
+                        function,
+                        counter_name,
+                        join_string,
+                        ..
+                    } = &**counter_payload;
                     flush_pending_text(&mut items, &mut pending_text);
                     items.push(ContentItem::Text(counters.resolve(
                         *function,
@@ -517,12 +494,15 @@ pub(crate) fn resolve_content(
             for item in value_list(Some(alt_text)) {
                 match item.optional_data() {
                     Some(StyleValueData::String { string, .. }) => accessible_text.extend_from_slice(string.units()),
-                    Some(StyleValueData::Counter {
-                        function,
-                        counter_name,
-                        join_string,
-                        ..
-                    }) => accessible_text.extend(counters.resolve(*function, counter_name, join_string)),
+                    Some(StyleValueData::Counter(counter_payload)) => {
+                        let CounterPayload {
+                            function,
+                            counter_name,
+                            join_string,
+                            ..
+                        } = &**counter_payload;
+                        accessible_text.extend(counters.resolve(*function, counter_name, join_string));
+                    }
                     _ => {}
                 }
             }
@@ -533,13 +513,12 @@ pub(crate) fn resolve_content(
                 }
             }
         }
-        arena
-            .generated_content()
-            .borrow_mut()
+        let renders_list_item_counter_value = counters.renders_list_item_counter_value;
+        tables
+            .generated_content
             .accessible_texts
             .insert(element, accessible_text);
-        let renders_list_item_counter_value = counters.renders_list_item_counter_value;
-        note_content_counter_styles_in_use(arena, element, styles);
+        note_content_counter_styles_in_use(&mut tables.generated_content, element, styles);
 
         ResolvedContent {
             items,

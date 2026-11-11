@@ -7,7 +7,9 @@
 use super::*;
 use crate::css::parser::value_parser::{ParseContext, ParseOutcome, parse_css_value};
 use crate::css::property_metadata::{longhands_for_shorthand, property_id};
+use crate::css::style_value::{GridTemplateAreaPayload, GridTrackSizeListPayload, ShorthandPayload, StyleValueBox};
 use crate::css::style_value::{RetainedPropertyIdList, RetainedStyleValueData, RetainedStyleValueDataList};
+use crate::css::style_value_arc::StyleValueArc;
 use std::borrow::Cow;
 
 #[cfg(test)]
@@ -84,22 +86,128 @@ mod tests {
         .join()
         .unwrap();
     }
+    #[test]
+    fn font_synthesis_four_keyword_initial_round_trip() {
+        let value = initial(property_id::FONT_SYNTHESIS);
+        assert_eq!(
+            text(value.as_ref(), SerializationMode::Normal).into_utf16(),
+            "weight style small-caps position".encode_utf16().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn font_synthesis_four_keyword_combinations() {
+        let components = [
+            (property_id::FONT_SYNTHESIS_WEIGHT, "weight"),
+            (property_id::FONT_SYNTHESIS_STYLE, "style"),
+            (property_id::FONT_SYNTHESIS_SMALL_CAPS, "small-caps"),
+            (property_id::FONT_SYNTHESIS_POSITION, "position"),
+        ];
+        let mut missing = Vec::new();
+        for mask in 0..16 {
+            let names = components
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, (_, name))| *name)
+                .collect::<Vec<_>>();
+            let expected = if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names.join(" ")
+            };
+            let source = if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names.iter().rev().copied().collect::<Vec<_>>().join(" ")
+            };
+            let units: Vec<_> = source.encode_utf16().collect();
+            let Some(value) = parse(property_id::FONT_SYNTHESIS, TokenizerInput::Utf16(&units)) else {
+                missing.push(source);
+                continue;
+            };
+            assert_eq!(
+                text(&value, SerializationMode::Normal).into_utf16(),
+                expected.encode_utf16().collect::<Vec<_>>(),
+                "{source}"
+            );
+            for (index, (property, _)) in components.iter().enumerate() {
+                let expected = if mask & (1 << index) != 0 {
+                    keyword::AUTO
+                } else {
+                    keyword::NONE
+                };
+                assert!(
+                    matches!(longhand(&value, *property), Some(StyleValueData::Keyword { keyword }) if *keyword == expected),
+                    "{source}"
+                );
+            }
+        }
+        assert!(missing.is_empty(), "rejected valid combinations: {missing:?}");
+    }
+
+    #[test]
+    fn font_synthesis_four_keyword_invalid_values() {
+        for source in [
+            "position position",
+            "position none",
+            "none position",
+            "none none",
+            "weight style small-caps position weight",
+            "position unsupported",
+            "oblique-only",
+        ] {
+            let units: Vec<_> = source.encode_utf16().collect();
+            assert!(
+                parse(property_id::FONT_SYNTHESIS, TokenizerInput::Utf16(&units)).is_none(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn font_synthesis_ordinary_and_css_wide_serialization_controls() {
+        for (source, expected) in [
+            ("none", "none"),
+            ("style weight", "weight style"),
+            ("small-caps weight style", "weight style small-caps"),
+            ("initial", "initial"),
+            ("inherit", "inherit"),
+            ("unset", "unset"),
+            ("revert", "revert"),
+            ("revert-layer", "revert-layer"),
+        ] {
+            let units: Vec<_> = source.encode_utf16().collect();
+            let value = parse(property_id::FONT_SYNTHESIS, TokenizerInput::Utf16(&units)).unwrap();
+            assert_eq!(
+                text(&value, SerializationMode::Normal).into_utf16(),
+                expected.encode_utf16().collect::<Vec<_>>()
+            );
+        }
+        for source in ["oblique-only", "weight weight", "none weight"] {
+            let units: Vec<_> = source.encode_utf16().collect();
+            assert!(
+                parse(property_id::FONT_SYNTHESIS, TokenizerInput::Utf16(&units)).is_none(),
+                "{source}"
+            );
+        }
+    }
 }
 
 fn longhand(value: &StyleValueData, property: u16) -> Option<&StyleValueData> {
-    let StyleValueData::Shorthand {
-        sub_properties, values, ..
-    } = value
-    else {
+    let StyleValueData::Shorthand(shorthand_payload) = value else {
         return None;
     };
+    let ShorthandPayload {
+        sub_properties, values, ..
+    } = &**shorthand_payload;
     values
         .as_slice()
         .get(sub_properties.as_slice().iter().position(|id| *id == property)?)
         .map(|value| value.data())
 }
 
-fn parse(property: u16, source: TokenizerInput<'_>) -> Option<std::sync::Arc<StyleValueData>> {
+fn parse(property: u16, source: TokenizerInput<'_>) -> Option<StyleValueArc> {
     use crate::css::css_tokenizer::tokenize_for_parser;
     use crate::css::parser::component_value::consume_a_list_of_component_values;
     let values = consume_a_list_of_component_values(tokenize_for_parser(source)).ok()?;
@@ -114,16 +222,16 @@ fn parse(property: u16, source: TokenizerInput<'_>) -> Option<std::sync::Arc<Sty
 pub(super) fn initial(property: u16) -> Cow<'static, StyleValueData> {
     let longhands = longhands_for_shorthand(property);
     if !longhands.is_empty() {
-        return Cow::Owned(StyleValueData::Shorthand {
+        return Cow::Owned(StyleValueData::Shorthand(StyleValueBox::new(ShorthandPayload {
             shorthand_property: property,
-            sub_properties: RetainedPropertyIdList::from_property_ids(longhands.to_vec()),
+            sub_properties: RetainedPropertyIdList::from_vec(longhands.to_vec()),
             values: RetainedStyleValueDataList::from_retained_values(
                 longhands
                     .iter()
                     .map(|id| RetainedStyleValueData::from_owned(initial(*id).into_owned()))
                     .collect(),
             ),
-        });
+        })));
     }
     // Every longhand's initial value parses, which value_parser's tests check.
     crate::css::style_compute::initial_value(property).map_or(
@@ -176,9 +284,10 @@ pub(super) fn serialize(
         | property_id::TRANSITION
         | property_id::SCROLL_TIMELINE
         | property_id::VIEW_TIMELINE => {
-            let StyleValueData::Shorthand { sub_properties, .. } = whole else {
+            let StyleValueData::Shorthand(shorthand_payload) = whole else {
                 unreachable!("Shorthand style values retain values of the expected type");
             };
+            let ShorthandPayload { sub_properties, .. } = &**shorthand_payload;
             let reset_only = |id| {
                 property == property_id::ANIMATION
                     && matches!(
@@ -235,7 +344,7 @@ pub(super) fn serialize(
                             }
                             let source = text(other, mode);
                             let input = if source.is_ascii {
-                                TokenizerInput::Ascii(&source.ascii)
+                                TokenizerInput::Latin1(&source.ascii)
                             } else {
                                 TokenizerInput::Utf16(&source.utf16)
                             };
@@ -361,6 +470,22 @@ pub(super) fn serialize(
                     .iter()
                     .map(|value| text(if count == 1 { value } else { layer(value, entry) }, mode))
                     .collect::<Vec<_>>();
+                if background && mode.is_resolved() {
+                    // NB: Computed backgrounds include every component, with the color on the last layer, in the
+                    //     order: color image repeat attachment position-x position-y / size origin clip.
+                    let mut first = true;
+                    for index in [0, 1, 5, 6, 2, 3, 4, 7, 8] {
+                        if index == 0 && entry + 1 != count {
+                            continue;
+                        }
+                        if !first {
+                            sink.push_ascii(if index == 4 { " / " } else { " " });
+                        }
+                        sink.push_sink(&texts[index]);
+                        first = false;
+                    }
+                    continue;
+                }
                 let initial_at = |index: usize| texts[index].content_equals(&initials[index]);
                 let mut first = true;
                 for index in 0..ids.len() {
@@ -408,9 +533,10 @@ pub(super) fn serialize(
                 property_id::BORDER_STYLE,
                 property_id::BORDER_COLOR,
             ] {
-                let StyleValueData::Shorthand { values, .. } = get(id) else {
+                let StyleValueData::Shorthand(shorthand_payload) = get(id) else {
                     unreachable!("Shorthand style values retain values of the expected type");
                 };
+                let ShorthandPayload { values, .. } = &**shorthand_payload;
                 if !values
                     .as_slice()
                     .iter()
@@ -436,6 +562,34 @@ pub(super) fn serialize(
             }
             if first {
                 write(sink, get(property_id::BORDER_WIDTH), mode);
+            }
+        }
+        property_id::FONT_SYNTHESIS => {
+            let components = [
+                (property_id::FONT_SYNTHESIS_WEIGHT, "weight"),
+                (property_id::FONT_SYNTHESIS_STYLE, "style"),
+                (property_id::FONT_SYNTHESIS_SMALL_CAPS, "small-caps"),
+                (property_id::FONT_SYNTHESIS_POSITION, "position"),
+            ];
+            if components.iter().any(|(property, _)| {
+                !keyword_is(get(*property), keyword::NONE) && !keyword_is(get(*property), keyword::AUTO)
+            }) {
+                return;
+            }
+            let mut first = true;
+            for (property, name) in components {
+                let value = get(property);
+                if keyword_is(value, keyword::NONE) {
+                    continue;
+                }
+                if !first {
+                    sink.push_ascii(" ");
+                }
+                sink.push_ascii(name);
+                first = false;
+            }
+            if first {
+                sink.push_ascii("none");
             }
         }
         property_id::FONT_VARIANT => {
@@ -587,7 +741,7 @@ pub(super) fn serialize(
                 get(property_id::GRID_ROW_END),
                 get(property_id::GRID_COLUMN_END),
             ];
-            let auto = |value: &StyleValueData| matches!(value, StyleValueData::GridTrackPlacement { kind: 0, .. });
+            let auto = |value: &StyleValueData| matches!(value, StyleValueData::GridTrackPlacement(placement) if placement.kind == 0);
             let ident = |value: &StyleValueData| matches!(value, StyleValueData::CustomIdent { .. });
             if auto(values[3]) && ident(values[1]) {
                 values[3] = values[1];
@@ -669,21 +823,9 @@ pub(super) fn serialize(
                 }
             }
             let (
-                StyleValueData::GridTemplateArea {
-                    grid_areas,
-                    row_count,
-                    column_count,
-                },
-                StyleValueData::GridTrackSizeList {
-                    is_subgrid: rows_subgrid,
-                    entries: rows,
-                    ..
-                },
-                StyleValueData::GridTrackSizeList {
-                    is_subgrid: columns_subgrid,
-                    entries: columns,
-                    ..
-                },
+                StyleValueData::GridTemplateArea(grid_template_area_payload_1),
+                StyleValueData::GridTrackSizeList(grid_track_size_list_payload_1),
+                StyleValueData::GridTrackSizeList(grid_track_size_list_payload_2),
             ) = (
                 get(property_id::GRID_TEMPLATE_AREAS),
                 get(property_id::GRID_TEMPLATE_ROWS),
@@ -693,6 +835,22 @@ pub(super) fn serialize(
                 default(sink);
                 return;
             };
+            let GridTemplateAreaPayload {
+                grid_areas,
+                row_count,
+                column_count,
+            } = &**grid_template_area_payload_1;
+            let GridTrackSizeListPayload {
+                is_subgrid: rows_subgrid,
+                entries: rows,
+                ..
+            } = &**grid_track_size_list_payload_1;
+            let GridTrackSizeListPayload {
+                is_subgrid: columns_subgrid,
+                entries: columns,
+                ..
+            } = &**grid_track_size_list_payload_2;
+
             let rows = rows.as_slice();
             let columns = columns.as_slice();
             if *row_count == 0 {

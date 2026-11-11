@@ -77,13 +77,18 @@ impl DisposableResourceStack {
     /// The stack a register holds, which must be one.
     pub fn from_value(value: Value) -> Gc<DisposableResourceStack> {
         assert!(value.is_cell());
-        // SAFETY: The value holds a cell, and every cell starts with its class, which is checked below.
+        // SAFETY: The value holds a cell, whose block holds its class, which is checked below.
         let stack = unsafe { value.cell::<DisposableResourceStack>() };
         assert!(
             class_of(stack).is_subclass_of(Self::CLASS),
             "the cell is not a disposable resource stack"
         );
         stack
+    }
+
+    /// Takes the resources of the given dispose capability, which is left with an empty stack.
+    pub fn take_dispose_capability(&self, dispose_capability: &GcRefCell<DisposeCapability>) {
+        self.dispose_capability.swap(dispose_capability);
     }
 
     pub fn add_disposable_resource(&self, vm: &Vm, value: Value, hint: InitializeBindingHint) -> ThrowCompletionOr<()> {

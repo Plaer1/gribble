@@ -83,7 +83,7 @@ void MediaSource::queue_a_media_source_task(GC::Ref<GC::Function<void()>> task)
     if (media_element_assigned_to() != nullptr)
         document = media_element_assigned_to()->document();
 
-    HTML::queue_a_task(HTML::Task::Source::Unspecified, HTML::main_thread_event_loop(), document, task);
+    HTML::queue_a_task(HTML::Task::Source::Unspecified, HTML::current_event_loop(), document, task);
 }
 
 bool MediaSource::ready_state_is_closed() const
@@ -107,9 +107,9 @@ void MediaSource::set_ready_state_to_open_and_fire_sourceopen_event()
         source_buffer.clear_reached_end_of_stream({});
     }
 
-    queue_a_media_source_task(GC::create_function(GC::Heap::the(), [this] {
-        auto event = create_associated_event(EventNames::sourceopen);
-        dispatch_event(event);
+    queue_a_media_source_task(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+        auto event = self.create_associated_event(EventNames::sourceopen);
+        self.dispatch_event(event);
     }));
 }
 
@@ -152,7 +152,7 @@ void MediaSource::detach_from_media_element(Badge<HTML::HTMLMediaElement>)
     m_active_source_buffers->remove_all_buffers({});
 
     // 7. Queue a task to fire an event named removesourcebuffer at activeSourceBuffers.
-    queue_a_media_source_task(GC::create_function(GC::Heap::the(), [media_source = GC::Ref(*this), source_buffers = m_active_source_buffers] {
+    queue_a_media_source_task(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), m_active_source_buffers), [](auto& media_source, auto& source_buffers) {
         source_buffers->dispatch_event(media_source->create_associated_event(EventNames::removesourcebuffer));
     }));
 
@@ -160,13 +160,13 @@ void MediaSource::detach_from_media_element(Badge<HTML::HTMLMediaElement>)
     m_source_buffers->remove_all_buffers({});
 
     // 9. Queue a task to fire an event named removesourcebuffer at sourceBuffers.
-    queue_a_media_source_task(GC::create_function(GC::Heap::the(), [media_source = GC::Ref(*this), source_buffers = m_source_buffers] {
+    queue_a_media_source_task(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), m_source_buffers), [](auto& media_source, auto& source_buffers) {
         source_buffers->dispatch_event(media_source->create_associated_event(EventNames::removesourcebuffer));
     }));
 
     // 10. Queue a task to fire an event named sourceclose at the MediaSource.
-    queue_a_media_source_task(GC::create_function(GC::Heap::the(), [this] {
-        dispatch_event(create_associated_event(EventNames::sourceclose));
+    queue_a_media_source_task(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+        self.dispatch_event(self.create_associated_event(EventNames::sourceclose));
     }));
 
     // AD-HOC: Sever the media element assignment that was established when this MediaSource was attached.
@@ -186,6 +186,68 @@ GC::Ref<SourceBufferList> MediaSource::active_source_buffers()
 Utf16String MediaSource::next_track_id()
 {
     return Utf16String::number(m_next_track_id++);
+}
+
+// https://w3c.github.io/media-source/#active-source-buffer-changes
+void MediaSource::selected_video_track_changed(Badge<HTML::VideoTrack>, GC::Ptr<SourceBuffer> previously_selected_track_source_buffer, GC::Ptr<SourceBuffer> newly_selected_track_source_buffer)
+{
+    // If the selected video track changes, then run the following steps:
+    // 1. If the SourceBuffer associated with the previously selected video track is not associated with any other
+    //    enabled tracks, run the following steps:
+    auto previously_selected_track_source_buffer_became_inactive = [&] {
+        if (!previously_selected_track_source_buffer || !m_active_source_buffers->contains(*previously_selected_track_source_buffer))
+            return false;
+        return !previously_selected_track_source_buffer->is_associated_with_an_enabled_or_selected_track();
+    }();
+    if (previously_selected_track_source_buffer_became_inactive) {
+        // 1. Remove the SourceBuffer from activeSourceBuffers.
+        m_active_source_buffers->remove(*previously_selected_track_source_buffer);
+
+        // 2. Queue a task to fire an event named removesourcebuffer at activeSourceBuffers
+        queue_a_media_source_task(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), m_active_source_buffers), [](auto& media_source, auto& source_buffers) {
+            source_buffers->dispatch_event(media_source->create_associated_event(EventNames::removesourcebuffer));
+        }));
+    }
+
+    // 2. If the SourceBuffer associated with the newly selected video track is not already in activeSourceBuffers,
+    //    run the following steps:
+    if (newly_selected_track_source_buffer && !m_active_source_buffers->contains(*newly_selected_track_source_buffer)) {
+        // 1. Add the SourceBuffer to activeSourceBuffers.
+        m_active_source_buffers->insert_in_order_of(*newly_selected_track_source_buffer, m_source_buffers);
+
+        // 2. Queue a task to fire an event named addsourcebuffer at activeSourceBuffers
+        queue_a_media_source_task(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), m_active_source_buffers), [](auto& media_source, auto& source_buffers) {
+            source_buffers->dispatch_event(media_source->create_associated_event(EventNames::addsourcebuffer));
+        }));
+    }
+}
+
+// https://w3c.github.io/media-source/#active-source-buffer-changes
+void MediaSource::audio_track_enabled_changed(Badge<HTML::AudioTrack>, SourceBuffer& source_buffer, bool enabled)
+{
+    // If an audio track becomes disabled and the SourceBuffer associated with this track is not associated with any
+    // other enabled or selected track, then run the following steps:
+    if (!enabled && m_active_source_buffers->contains(source_buffer) && !source_buffer.is_associated_with_an_enabled_or_selected_track()) {
+        // 1. Remove the SourceBuffer associated with the audio track from activeSourceBuffers
+        m_active_source_buffers->remove(source_buffer);
+
+        // 2. Queue a task to fire an event named removesourcebuffer at activeSourceBuffers
+        queue_a_media_source_task(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), m_active_source_buffers), [](auto& media_source, auto& source_buffers) {
+            source_buffers->dispatch_event(media_source->create_associated_event(EventNames::removesourcebuffer));
+        }));
+    }
+
+    // If an audio track becomes enabled and the SourceBuffer associated with this track is not already in
+    // activeSourceBuffers, then run the following steps:
+    if (enabled && !m_active_source_buffers->contains(source_buffer)) {
+        // 1. Add the SourceBuffer associated with the audio track to activeSourceBuffers
+        m_active_source_buffers->insert_in_order_of(source_buffer, m_source_buffers);
+
+        // 2. Queue a task to fire an event named addsourcebuffer at activeSourceBuffers
+        queue_a_media_source_task(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), m_active_source_buffers), [](auto& media_source, auto& source_buffers) {
+            source_buffers->dispatch_event(media_source->create_associated_event(EventNames::addsourcebuffer));
+        }));
+    }
 }
 
 // https://w3c.github.io/media-source/#dom-mediasource-onsourceopen
@@ -265,8 +327,12 @@ WebIDL::ExceptionOr<GC::Ref<SourceBuffer>> MediaSource::add_source_buffer(Utf16S
     // FIXME: 7. If buffer's [[generate timestamps flag]] is true, set buffer's mode to "sequence".
     //           Otherwise, set buffer's mode to "segments".
     // 8. Append buffer to this's sourceBuffers.
-    // 9. Queue a task to fire an event named addsourcebuffer at this's sourceBuffers.
     m_source_buffers->append(buffer);
+
+    // 9. Queue a task to fire an event named addsourcebuffer at this's sourceBuffers.
+    queue_a_media_source_task(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), m_source_buffers), [](auto& media_source, auto& source_buffers) {
+        source_buffers->dispatch_event(media_source->create_associated_event(EventNames::addsourcebuffer));
+    }));
 
     // 10. Return buffer.
     return buffer;
@@ -300,8 +366,8 @@ void MediaSource::run_end_of_stream_algorithm(Optional<EndOfStreamError> const& 
     m_ready_state = ReadyState::Ended;
 
     // 2. Queue a task to fire an event named sourceended at the MediaSource.
-    queue_a_media_source_task(GC::create_function(GC::Heap::the(), [this] {
-        dispatch_event(create_associated_event(EventNames::sourceended));
+    queue_a_media_source_task(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+        self.dispatch_event(self.create_associated_event(EventNames::sourceended));
     }));
 
     // AD-HOC: Notify all demuxers that end of stream was reached, so that they can return the requisite error and

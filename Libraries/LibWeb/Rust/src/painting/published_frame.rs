@@ -22,18 +22,18 @@ use crate::layout::fragment_tree::FragmentLink;
 use crate::layout::node_data::{NodeSlotId, PaintNode};
 use crate::layout::tree_shape::PUBLISHED_ROWS_PER_CHUNK;
 use crate::painting::layer_image_paint_facts::LayerImagePaintFactsTable;
-use crate::painting::paint_state::{PaintState, SelectionPseudoStyles};
+use crate::painting::paint_state::{CustomHighlightPseudoStyles, PaintState, SelectionPseudoStyles};
 use crate::painting::paintable_data::{CommittedSideData, PaintableData};
 use crate::painting::paintable_rows::{CommittedFragmentLinkSlot, PAINTABLE_SLOTS_PER_CHUNK};
 use crate::painting::record::damage::FrameDamage;
 use crate::painting::replaced_paint_facts::ReplacedPaintFactsTable;
 use crate::painting::selection::{
-    HighlightPseudoElement, SearchTextHighlights, SelectionRange, SpellingErrorHighlights,
+    CustomHighlights, HighlightPseudoElement, SearchTextHighlights, SelectionRange, SpellingErrorHighlights,
 };
 use crate::painting::stacking_context::entries::StackingContextEntries;
 use crate::painting::svg_paint_resources::SvgPaintResourceRows;
-use crate::painting::visual_context::VisualContextTree;
 use crate::painting::visual_context::{BoxVisualContextNodeHandles, EMPTY_BOX_VISUAL_CONTEXT_NODE_HANDLES};
+use crate::painting::visual_context::{VisualContextTree, WorldTransforms};
 use std::sync::Arc;
 
 /// The document's text rows and its replaced, layer image and SVG paint resource tables, as they
@@ -63,6 +63,11 @@ pub(crate) struct PublishedRows {
 }
 
 impl PublishedRows {
+    /// The column of the nodes, as published.
+    pub(crate) fn paint_nodes(&self) -> &ColumnSnapshot<PaintNode, PUBLISHED_ROWS_PER_CHUNK> {
+        &self.nodes
+    }
+
     /// What a live text row published.
     pub(crate) fn text(&self, id: NodeSlotId) -> Option<&PublishedTextSlot> {
         self.node(id)?;
@@ -80,6 +85,14 @@ impl PublishedRows {
         self.nodes
             .get(id.slot_index() as usize)
             .filter(|node| node.generation != 0 && node.generation == id.generation())
+    }
+
+    /// The nodes the slots hold, with the slot of each.
+    pub(crate) fn live_nodes(&self) -> impl Iterator<Item = (NodeSlotId, &PaintNode)> {
+        (0..self.nodes.slot_capacity()).filter_map(|index| {
+            let node = self.nodes.get(index).filter(|node| node.generation != 0)?;
+            Some((NodeSlotId::new(index as u32, node.generation), node))
+        })
     }
 
     pub(crate) fn paintable_data(&self, id: NodeSlotId) -> &PaintableData {
@@ -145,6 +158,7 @@ impl PublishedRows {
 /// What a recording reads of the document's paint state, as it was when the frame was published.
 pub(crate) struct PublishedPaintState {
     pub(crate) visual_context_tree: Option<Arc<VisualContextTree>>,
+    unscrolled_world_transforms: std::sync::OnceLock<WorldTransforms>,
     /// Each scroll state slot's own scroll offset, shared with the document's scroll state.
     scroll_own_offsets: Arc<Vec<CssPixelPoint>>,
     pub(crate) has_non_viewport_wheel_scroll_target_candidate: bool,
@@ -155,12 +169,25 @@ pub(crate) struct PublishedPaintState {
     pub(crate) search_text_current_pseudo_styles: Arc<SelectionPseudoStyles>,
     pub(crate) spelling_errors: Arc<SpellingErrorHighlights>,
     pub(crate) spelling_error_pseudo_styles: Arc<SelectionPseudoStyles>,
+    pub(crate) custom_highlights: Arc<CustomHighlights>,
+    pub(crate) custom_highlight_pseudo_styles: Arc<CustomHighlightPseudoStyles>,
     pub(crate) hit_test_list_generation: u64,
     /// How many items the document's hit-test list held, which the recording's list reserves.
     pub(crate) hit_test_item_capacity_hint: usize,
 }
 
 impl PublishedPaintState {
+    /// The tree's world transforms without scroll offsets, which is all that the scale of a space depends on.
+    pub(crate) fn unscrolled_world_transforms(&self) -> &WorldTransforms {
+        self.unscrolled_world_transforms.get_or_init(|| {
+            let tree = self
+                .visual_context_tree
+                .as_deref()
+                .expect("recording runs against a visual context tree");
+            WorldTransforms::new(tree, &[], None)
+        })
+    }
+
     pub(crate) fn highlight_pseudo_styles(&self, highlight: HighlightPseudoElement) -> &SelectionPseudoStyles {
         match highlight {
             HighlightPseudoElement::Selection => &self.selection_pseudo_styles,
@@ -174,6 +201,7 @@ impl PublishedPaintState {
         let visual_context = &paint_state.visual_context;
         Self {
             visual_context_tree: visual_context.tree.clone(),
+            unscrolled_world_transforms: std::sync::OnceLock::new(),
             scroll_own_offsets: visual_context.scroll_state.own_offsets().clone(),
             has_non_viewport_wheel_scroll_target_candidate: visual_context
                 .scroll_state
@@ -185,6 +213,8 @@ impl PublishedPaintState {
             search_text_current_pseudo_styles: paint_state.search_text_current_pseudo_styles.clone(),
             spelling_errors: paint_state.spelling_errors.clone(),
             spelling_error_pseudo_styles: paint_state.spelling_error_pseudo_styles.clone(),
+            custom_highlights: paint_state.custom_highlights.clone(),
+            custom_highlight_pseudo_styles: paint_state.custom_highlight_pseudo_styles.clone(),
             hit_test_list_generation: paint_state.hit_test_list_generation,
             hit_test_item_capacity_hint,
         }
@@ -231,8 +261,8 @@ impl LayoutNodeArena {
         PublishedFrame {
             rows,
             damage: self.paint_damage_for_frame(),
-            paint_state: PublishedPaintState::new(&self.paint_state().borrow(), hit_test_item_capacity_hint),
-            _style_records: self.with_style_engine(|engine| engine.lease_style_records()),
+            paint_state: PublishedPaintState::new(self.paint_state(), hit_test_item_capacity_hint),
+            _style_records: self.with_style_store(|engine| engine.lease_style_records()),
         }
     }
 }
@@ -276,35 +306,29 @@ mod tests {
         let node = arena.allocate_for_test().slot;
         arena.populate_paintable_row(node);
         let mut link = fragment_tree::FragmentLink::for_test(node);
-        link.inset_left = CssPixels::from_integer(10);
+        link.placement.insets.left = CssPixels::from_integer(10);
         arena.set_committed_fragment_link(node, link.clone(), None);
-        arena.paintable_rows_mut().paintable_data_mut(node).offset.x = CssPixels::from_integer(10).into();
-        arena.committed_side_data_mut(node).piece_indices = Some([0].into());
+        arena.paintable_rows_mut().paintable_data_mut(node).node_identity = 10;
+        arena.committed_side_data_mut(node).inline_content = Some(Default::default());
 
         let published = arena.publish_rows();
-        link.inset_left = CssPixels::from_integer(20);
+        link.placement.insets.left = CssPixels::from_integer(20);
         arena.set_committed_fragment_link(node, link, None);
-        arena.paintable_rows_mut().paintable_data_mut(node).offset.x = CssPixels::from_integer(20).into();
-        arena.committed_side_data_mut(node).piece_indices = None;
+        arena.paintable_rows_mut().paintable_data_mut(node).node_identity = 20;
+        arena.committed_side_data_mut(node).inline_content = None;
 
+        assert_eq!(published.paintable_data(node).node_identity, 10);
         assert_eq!(
-            published.paintable_data(node).offset.x,
-            CssPixels::from_integer(10).into()
-        );
-        assert_eq!(
-            published.with_committed_fragment_link(node, |link| link.map(|link| link.inset_left)),
+            published.with_committed_fragment_link(node, |link| link.map(|link| link.placement.insets.left)),
             Some(CssPixels::from_integer(10))
         );
-        assert_eq!(published.committed_side_data(node).piece_indices(), [0]);
+        assert!(published.committed_side_data(node).inline_content.is_some());
+        assert_eq!(arena.live_paintable_data(node).node_identity, 20);
         assert_eq!(
-            arena.live_paintable_data(node).offset.x,
-            CssPixels::from_integer(20).into()
-        );
-        assert_eq!(
-            arena.with_committed_fragment_link(node, |link| link.map(|link| link.inset_left)),
+            arena.with_committed_fragment_link(node, |link| link.map(|link| link.placement.insets.left)),
             Some(CssPixels::from_integer(20))
         );
-        assert!(arena.committed_side_data(node).piece_indices().is_empty());
+        assert!(arena.committed_side_data(node).inline_content.is_none());
     }
 
     fn derived_facts<'a>(row: Option<impl PaintRow<'a>>) -> Option<[bool; 5]> {
@@ -332,12 +356,11 @@ mod tests {
                 continue;
             }
             arena.populate_paintable_row(node);
-            arena.paintable_rows_mut().paintable_data_mut(node).offset.x = CssPixels::from_integer(index as i64).into();
+            arena.paintable_rows_mut().paintable_data_mut(node).node_identity = index as i64;
             if index % 2 == 0 {
                 let mut link = fragment_tree::FragmentLink::for_test(node);
-                link.inset_top = CssPixels::from_integer(index as i64);
+                link.placement.insets.top = CssPixels::from_integer(index as i64);
                 arena.set_committed_fragment_link(node, link, None);
-                arena.committed_side_data_mut(node).overflow_valid_across_recommits = true;
             }
         }
 
@@ -390,8 +413,8 @@ mod tests {
             }
             assert_eq!(source.paintable_data(node), arena.live_paintable_data(node));
             assert_eq!(
-                source.with_committed_fragment_link(node, |link| link.map(|link| link.inset_top)),
-                arena.with_committed_fragment_link(node, |link| link.map(|link| link.inset_top))
+                source.with_committed_fragment_link(node, |link| link.map(|link| link.placement.insets.top)),
+                arena.with_committed_fragment_link(node, |link| link.map(|link| link.placement.insets.top))
             );
             assert!(*source.committed_side_data(node) == *arena.committed_side_data(node));
             assert_eq!(source.paint_damage_of_row(node), arena.paint_damage_of_row(node));

@@ -44,24 +44,24 @@ class NetworkContinuation final : public JS::Cell {
     GC_DECLARE_ALLOCATOR(NetworkContinuation);
 
 public:
-    using Callback = Function<void(NetworkContinuationAction, GC::Ptr<Fetch::Infrastructure::Response>)>;
+    using Callback = GC::Ref<GC::Function<void(NetworkContinuationAction, RefPtr<Fetch::Infrastructure::Response>)>>;
     static GC::Ref<NetworkContinuation> create(GC::Heap&, Callback);
-    void invoke(NetworkContinuationAction, GC::Ptr<Fetch::Infrastructure::Response>);
+    void invoke(NetworkContinuationAction, RefPtr<Fetch::Infrastructure::Response>);
     void clear_blocked_state();
 
     String request_id;
     String phase;
     JsonArray intercepts;
-    GC::Ptr<Fetch::Infrastructure::FetchParams const> fetch_params;
+    RefPtr<Fetch::Infrastructure::FetchParams const> fetch_params;
+    GC::Ptr<Fetch::Infrastructure::FetchController> controller;
     RefPtr<Fetch::Infrastructure::Request> original_request;
-    GC::Ptr<Fetch::Infrastructure::Response> response;
-    GC::Ptr<JS::Object> global_object;
+    RefPtr<Fetch::Infrastructure::Response> response;
 
 private:
     explicit NetworkContinuation(Callback);
     virtual void finalize() override;
     virtual void visit_edges(JS::Cell::Visitor&) override;
-    Callback m_callback;
+    GC::Ptr<GC::Function<void(NetworkContinuationAction, RefPtr<Fetch::Infrastructure::Response>)>> m_callback;
 };
 
 // https://w3c.github.io/webdriver-bidi/#request-id
@@ -89,8 +89,9 @@ private:
 };
 
 // NB: Fetch checks this cached flag before doing any network instrumentation.
-WEB_API extern bool g_network_events_enabled;
-WEB_API extern bool g_network_configuration_enabled;
+// NB: A session reaches only the window agent, so these are false on the thread of a worker.
+WEB_API bool network_events_enabled();
+WEB_API bool network_configuration_enabled();
 
 void network_session_state_changed();
 void cancel_network_interception(Fetch::Infrastructure::FetchParams const&);
@@ -98,7 +99,7 @@ void apply_network_cache_behavior(Fetch::Infrastructure::Request&);
 void apply_network_extra_headers(Fetch::Infrastructure::Request&);
 void apply_network_request_header_overrides(Fetch::Infrastructure::Request&);
 JsonArray get_network_intercepts(Fetch::Infrastructure::FetchParams const&, StringView phase);
-void block_network_request(JS::Object&, Fetch::Infrastructure::FetchParams const&, GC::Ptr<Fetch::Infrastructure::Response>, String phase, JsonArray intercepts, GC::Ref<NetworkContinuation>, RefPtr<Fetch::Infrastructure::Request> original_request = nullptr);
+void block_network_request(Fetch::Infrastructure::FetchParams const&, RefPtr<Fetch::Infrastructure::Response>, String phase, JsonArray intercepts, GC::Ref<NetworkContinuation>, RefPtr<Fetch::Infrastructure::Request> original_request = nullptr);
 WEB_API Response continue_network_request(StringView method, JsonObject const&);
 
 void initialize_network_request(Fetch::Infrastructure::Request&, GC::Ptr<HTML::Navigable> = nullptr, Optional<Utf16String> const& navigation = {});

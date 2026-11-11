@@ -13,18 +13,17 @@
 #include <AK/String.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
-#include <LibAudio/Audibility.h>
 #include <LibWakeLock/DisplaySleepInhibitor.h>
 #include <LibWebCommon/Page/PageId.h>
-#include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
 #include <LibWebView/FileDownloader.h>
-#include <LibWebView/SessionStore.h>
 #include <LibWebView/Settings.h>
-#include <UI/Qt/BookmarksBar.h>
+#include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/GestureInputFilter.h>
 #include <UI/Qt/LocationEdit.h>
+#include <UI/Qt/PermissionPromptPopover.h>
+#include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
 
 #include <QBoxLayout>
@@ -37,6 +36,7 @@
 #include <QWidget>
 
 class QColorDialog;
+class QDialog;
 class QFileDialog;
 class QMessageBox;
 class QTimer;
@@ -47,39 +47,24 @@ namespace Ladybird {
 class BookmarkPopover;
 class BrowserWindow;
 enum class ChromeIcon;
-class DownloadsButton;
-class DownloadsPopover;
-class ReloadButton;
 class RestoreSessionCard;
 class JavaScriptDialog;
 class MessagePopover;
-class WindowControlButton;
 
 class HyperlinkLabel final : public QLabel {
-    Q_OBJECT
-
 public:
     AK_ALLOC_WITH_KMALLOC;
 
     explicit HyperlinkLabel(QWidget* parent = nullptr)
-        : QLabel(parent, Qt::ToolTip | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint)
+        : QLabel(parent, Qt::ToolTip | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint | Qt::WindowTransparentForInput)
     {
         setAttribute(Qt::WA_ShowWithoutActivating);
-        setMouseTracking(true);
     }
-
-    virtual void enterEvent(QEnterEvent* event) override
-    {
-        emit mouse_entered(event);
-    }
-
-signals:
-    void mouse_entered(QEnterEvent*);
 };
 
 // What a restored tab shows until it's selected: It has no view, and so no WebContent process, until then.
 struct DeferredTab {
-    WebView::SessionTabId session_tab_id { 0 };
+    SessionTabId session_tab_id { 0 };
     URL::URL url;
     QString title;
     QIcon favicon;
@@ -89,14 +74,13 @@ class Popover;
 class SiteSettingsPopover;
 class Tab final
     : public QWidget
-    , public WebView::FileDownloaderObserver
     , public WebView::SettingsObserver {
     Q_OBJECT
 
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    Tab(BrowserWindow* window, Optional<WebView::CanonicalTraversable&> traversable = {});
+    Tab(BrowserWindow* window, Optional<u64> hub_view_id = {}, Optional<SessionTabId> session_tab_id = {});
     Tab(BrowserWindow* window, DeferredTab);
     virtual ~Tab() override;
 
@@ -105,7 +89,6 @@ public:
         VERIFY(m_view);
         return *m_view;
     }
-    WebView::ViewImplementation* open_url_in_new_tab_for_view(URL::URL const&, Web::HTML::ActivateTab);
     WebContentView const& view() const
     {
         VERIFY(m_view);
@@ -115,14 +98,15 @@ public:
     bool is_loaded() const { return m_view != nullptr; }
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
     void ensure_loaded();
+    void restore_native_session_history(Optional<WebView::SessionHistorySnapshot>, URL::URL const& fallback_url);
 
     URL::URL url() const;
 
-    Optional<WebView::SessionTabId> session_tab_id() const;
-    void set_session_tab_id(WebView::SessionTabId);
+    Optional<SessionTabId> session_tab_id() const;
+    void set_session_tab_id(SessionTabId);
     void clear_session_tab_id();
-    WebView::SessionTabId logical_tab_id() const { return m_logical_tab_id; }
-    void set_logical_tab_id(WebView::SessionTabId id) { m_logical_tab_id = id; }
+    WebView::SessionTabId logical_tab_id() const { return m_session_tab_id.value_or(0); }
+    void set_logical_tab_id(WebView::SessionTabId id) { m_session_tab_id = id; }
 
     // A page that has never had a real size must be sized while hidden, so that it doesn't load into Qt's placeholder
     // geometry. Once it has had one, it keeps its size while hidden and takes the window's when it is shown again.
@@ -138,10 +122,6 @@ public:
     void show_restore_session_card(size_t tab_count, Function<void()> on_restore);
     void find_previous();
     void find_next();
-
-    BookmarksBar& bookmarks_bar() { return *m_bookmarks_bar; }
-    bool has_bookmarks_bar_in_page() const;
-    void update_bookmarks_bar_visibility();
 
     void request_close();
     void request_window_close_preflight(Function<void(bool)> on_complete);
@@ -165,19 +145,10 @@ public:
 
     QMenu* context_menu() const { return m_context_menu; }
 
-    QWidget* toolbar_container() const { return m_toolbar_container; }
+    LocationEdit& location_edit() { return *m_location_edit; }
+    WebView::TabPerformanceStats const& performance_stats() const { return m_performance_stats; }
 
-    void set_vertical_tabs_enabled(bool);
     void set_window(BrowserWindow&);
-    void set_toolbar_container_in_tab_layout(bool);
-    void set_toolbar_window_controls_visible(bool);
-    // While the sidebar is collapsed, the toolbar holds the Ladybird button and the sidebar's toggle, after the window
-    // controls, here.
-    QWidget& toolbar_sidebar_slot() { return *m_toolbar_sidebar_slot; }
-    int toolbar_lead_beside_collapsed_sidebar(QWidget const& ladybird_button, QSize sidebar_toggle_size) const;
-    void set_toolbar_leading_room(int);
-    static int toolbar_height(bool window_controls_visible);
-    void update_window_control_icons();
     void update_hover_label();
 
     void enter_report_review(Tab* tab_to_activate_on_close, Optional<QString> title = {});
@@ -189,8 +160,9 @@ public:
     // Activity facts that protect a background page from hibernation. They are conservative: input typed into an
     // editable field or a granted/pending permission holds until the next top-level navigation.
     bool has_unsaved_user_input() const { return m_has_unsaved_user_input; }
-    bool has_capture_permission_activity() const { return m_permission_granted_for_document || !m_pending_permission_requests.is_empty(); }
+    bool has_capture_permission_activity() const { return m_permission_granted_for_document || m_permission_prompts.has_pending(); }
     bool has_open_dialog() const;
+    void set_hibernation_fenced(bool);
 
     void rewind_to_first_page_of_site();
     void fast_forward_to_next_page();
@@ -203,11 +175,11 @@ public:
         FadeIn,
         Immediate,
     };
-    void show_downloads_popover();
-    void update_downloads_button();
     void show_private_session_popover();
     void show_site_settings_popover();
+    void refresh_site_settings_popover();
     void show_zoom_popover();
+    void show_translation_menu();
     void show_bookmark_popover();
     void close_popovers();
 
@@ -219,18 +191,21 @@ public slots:
 signals:
     void title_changed(int id, QString const&);
     void favicon_changed(int id, QIcon const&);
-    void audibility_changed(int id, Audio::Audibility);
+    void audio_state_changed(int id);
+    void microphone_in_use_changed();
     void loading_changed();
+    void performance_stats_changed();
     void loaded();
 
 private:
     void create_tab_shell();
     void create_tab_context_menu();
-    void initialize(Optional<WebView::CanonicalTraversable&>);
+    void initialize(Optional<u64> hub_view_id);
 
     void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind);
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void hideEvent(QHideEvent*) override;
+    virtual void showEvent(QShowEvent*) override;
     virtual bool event(QEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;
 
@@ -238,57 +213,33 @@ private:
     virtual void gesture_settings_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
-    void recreate_toolbar_icons();
+    void recreate_location_edit_icons();
     void update_gesture_input_filter();
-    QToolButton* create_navigation_history_toolbar_button(QWidget& parent, QAction&, int direction);
     void update_chrome_style();
     void update_tab_title();
     void leave_report_review();
-    void update_downloads_popover();
-    void position_downloads_popover();
     void position_private_session_popover();
+    QWidget& site_settings_anchor() const;
+    void update_permission_prompts();
     void hide_hover_label();
+    bool hover_text_belongs_on_right(QPoint pointer) const;
+    QImage render_hover_text(QString const&) const;
     void set_loading(bool);
     void update_tab_icon();
     int tab_index();
     void set_screen_wake_lock_state(Web::ScreenWakeLockState);
 
-    bool can_expand_bookmarks_bar_on_hover() const;
-    bool cursor_is_over_bookmarks_bar_hover_region() const;
-    void update_bookmarks_bar_hover();
-    void set_bookmarks_bar_hover_expanded(bool);
-    void update_bookmarks_bar_geometry();
-
-    virtual void download_added(WebView::FileDownloader::Download const&) override;
-    virtual void download_updated(WebView::FileDownloader::Download const&) override;
-    virtual void download_removed(u64, WebView::IsPrivate) override;
-
-    QWidget* m_toolbar_container { nullptr };
-    QWidget* m_toolbar { nullptr };
-    QWidget* m_performance_monitor { nullptr };
-    QWidget* m_toolbar_window_controls_separator { nullptr };
-    QWidget* m_toolbar_sidebar_slot { nullptr };
-    QWidget* m_toolbar_window_controls { nullptr };
-    WindowControlButton* m_minimize_window_button { nullptr };
-    WindowControlButton* m_maximize_window_button { nullptr };
-    WindowControlButton* m_close_window_button { nullptr };
-
-    BookmarksBar* m_bookmarks_bar { nullptr };
-    QWidget* m_bookmarks_bar_container { nullptr };
-    QTimer* m_bookmarks_bar_hover_expand_timer { nullptr };
-    QTimer* m_bookmarks_bar_hover_collapse_timer { nullptr };
-    QVariantAnimation* m_bookmarks_bar_hover_expand_animation { nullptr };
-    bool m_bookmarks_bar_hover_expanded { false };
-    qreal m_bookmarks_bar_hover_expand_progress { 0.0 };
-
-    QPointer<DownloadsPopover> m_downloads_popover;
     QPointer<MessagePopover> m_private_session_popover;
     QPointer<SiteSettingsPopover> m_site_settings_popover;
+    // The site the open popover shows, which its changes apply to whatever the tab shows by then.
+    Optional<URL::Origin> m_site_settings_popover_origin;
     QTimer* m_content_blocking_update_timer { nullptr };
     QPointer<Popover> m_zoom_popover;
+    QPointer<QAction> m_translate_action;
+    QPointer<QMenu> m_translation_menu;
     QPointer<BookmarkPopover> m_bookmark_popover;
     QPointer<Tab> m_tab_to_activate_on_close;
-    LocationEdit* m_location_edit { nullptr };
+    QPointer<LocationEdit> m_location_edit;
     WebContentView* m_view { nullptr };
     FindInPageWidget* m_find_in_page { nullptr };
     QPointer<RestoreSessionCard> m_restore_session_card;
@@ -299,6 +250,11 @@ private:
     Optional<u64> m_report_review_navigation_listener;
     bool m_has_loaded_report_review_page { false };
     HyperlinkLabel* m_hover_label { nullptr };
+    // The address of the hovered link, which shows over the bottom corner of the page that the pointer is not over.
+    QString m_hover_text;
+    bool m_hover_text_is_on_right { false };
+    // Whether the view stacks the hover text above the page itself, in place of the hover label.
+    bool m_hover_text_is_over_page { false };
     QIcon m_favicon;
     bool m_is_loading { false };
     bool m_needs_attention { false };
@@ -307,14 +263,8 @@ private:
     QElapsedTimer m_load_finished_clock;
     bool m_has_had_real_size { false };
     bool m_is_updating_chrome_style { false };
-    bool m_vertical_tabs_enabled { false };
 
     QMenu* m_context_menu { nullptr };
-    QMenu* m_page_context_menu { nullptr };
-    QMenu* m_link_context_menu { nullptr };
-    QMenu* m_selected_text_link_context_menu { nullptr };
-    QMenu* m_image_context_menu { nullptr };
-    QMenu* m_media_context_menu { nullptr };
     QMenu* m_select_dropdown { nullptr };
 
     QAction* m_navigate_back_action { nullptr };
@@ -324,27 +274,18 @@ private:
     QAction* m_stop_action { nullptr };
     GestureInputFilter* m_gesture_input_filter { nullptr };
     Optional<URL::URL> m_gesture_hovered_link;
-    ReloadButton* m_reload_button { nullptr };
-    QAction* m_open_downloads_page_action { nullptr };
     QAction* m_pin_tab_action { nullptr };
-    DownloadsButton* m_downloads_button { nullptr };
-    size_t m_completed_download_count { 0 };
+    WebView::TabPerformanceStats m_performance_stats;
 
     JavaScriptDialog* m_javascript_dialog { nullptr };
     Function<void(bool)> m_before_unload_completion;
-    Optional<Web::HTML::CrossProcessId> m_handoff_before_unload_operation_id;
-    Function<void(bool)> m_handoff_before_unload_completion;
     QPointer<QColorDialog> m_color_picker_dialog;
+    QPointer<QDialog> m_date_picker_dialog;
     QPointer<QFileDialog> m_file_picker_dialog;
     QPointer<QMessageBox> m_external_url_confirmation_dialog;
-    // Requests the same dialog would answer wait on the one open, so a page cannot stack dialogs by asking again.
-    struct PendingPermissionRequests {
-        QPointer<MessagePopover> popover;
-        Vector<Function<void(bool granted)>> on_decided;
-    };
-    HashMap<String, PendingPermissionRequests> m_pending_permission_requests;
     bool m_has_unsaved_user_input { false };
     bool m_permission_granted_for_document { false };
+    PermissionPromptQueue m_permission_prompts;
 
     bool m_suppress_javascript_dialogs_until_navigation { false };
     // The dialogs the current document has shown, and whether the user stopped it from showing more.
@@ -354,10 +295,9 @@ private:
     bool m_preserve_close_retry_state_on_dialog_dismissal { false };
     bool m_window_is_closing { false };
     bool m_is_pinned { false };
+    bool m_hibernation_fenced { false };
 
-    bool m_toolbar_window_controls_visible { false };
-    WebView::SessionTabId m_logical_tab_id { 0 };
-    Optional<WebView::SessionTabId> m_session_tab_id;
+    Optional<SessionTabId> m_session_tab_id;
     Optional<DeferredTab> m_deferred_tab;
 };
 

@@ -15,6 +15,15 @@
 
 using namespace Web::Loader;
 
+static HTTP::Cookie::SameSiteContext same_site_top_level_get()
+{
+    return {
+        .status = HTTP::Cookie::SameSiteStatus::SameSite,
+        .is_top_level_navigation = true,
+        .is_safe_method = true,
+    };
+}
+
 static BrowserNavigationRequest make_request(StringView input = "https://example.com/path?q=1#frag"sv)
 {
     auto url = URL::Parser::basic_parse(input);
@@ -26,6 +35,7 @@ static BrowserNavigationRequest make_request(StringView input = "https://example
         .headers = {},
         .cache_mode = HTTP::CacheMode::Default,
         .include_credentials = HTTP::Cookie::IncludeCredentials::Yes,
+        .same_site_context = same_site_top_level_get(),
         .network_isolation_key = {
             .top_level_site = *site,
             .frame_site = *site,
@@ -70,7 +80,7 @@ static void expect_header(BrowserNavigationRequest const& request, size_t index,
 TEST_CASE(browser_navigation_request_builder_constructs_trustworthy_native_tuple)
 {
     auto loader = make_loader_config(true, { "en-US"_string, "fr"_string });
-    auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/path"sv), loader));
+    auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/path"sv), loader, same_site_top_level_get()));
     EXPECT_EQ(request.cache_mode, HTTP::CacheMode::Default);
     EXPECT_EQ(request.include_credentials, HTTP::Cookie::IncludeCredentials::Yes);
     EXPECT_EQ(request.headers.size(), 9uz);
@@ -108,7 +118,7 @@ TEST_CASE(browser_navigation_request_builder_uses_resolved_wire_identity_and_cac
     identity.client_hints.platform = "TestOS"_string;
     auto shared_identity = adopt_ref(*new Web::Identity::SharedDocumentIdentity(move(identity)));
 
-    auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/path"sv), make_loader_config(), shared_identity.ptr()));
+    auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/path"sv), make_loader_config(), same_site_top_level_get(), shared_identity.ptr()));
     EXPECT_EQ(request.cache_mode, HTTP::CacheMode::NoStore);
     EXPECT_EQ(request.headers.size(), 13uz);
     expect_header(request, 2, "Upgrade-Insecure-Requests"sv, "1"sv);
@@ -129,7 +139,7 @@ TEST_CASE(browser_navigation_request_builder_honors_hint_omission_and_untrusted_
     identity.client_hints.mode = Web::Identity::ClientHintsMode::Omit;
     auto shared_identity = adopt_ref(*new Web::Identity::SharedDocumentIdentity(move(identity)));
 
-    auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/path"sv), make_loader_config(), shared_identity.ptr()));
+    auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/path"sv), make_loader_config(), same_site_top_level_get(), shared_identity.ptr()));
     EXPECT_EQ(request.headers.size(), 10uz);
     EXPECT_EQ(request.headers[2].name.view(), "Upgrade-Insecure-Requests"sv);
     EXPECT_EQ(request.headers[3].name.view(), "Sec-Fetch-Dest"sv);
@@ -137,7 +147,7 @@ TEST_CASE(browser_navigation_request_builder_honors_hint_omission_and_untrusted_
     EXPECT_EQ(request.headers[8].name.view(), "Pragma"sv);
     EXPECT_EQ(request.headers[9].name.view(), "Cache-Control"sv);
 
-    request = MUST(create_browser_navigation_request(parse_url("http://example.com/path"sv), make_loader_config(), shared_identity.ptr()));
+    request = MUST(create_browser_navigation_request(parse_url("http://example.com/path"sv), make_loader_config(), same_site_top_level_get(), shared_identity.ptr()));
     EXPECT_EQ(request.headers.size(), 6uz);
     expect_header(request, 0, "Accept"sv, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"sv);
     expect_header(request, 1, "Accept-Language"sv, "en-US,fr"sv);
@@ -152,7 +162,7 @@ TEST_CASE(browser_navigation_request_builder_derives_hints_from_final_wire_user_
 {
     auto loader = make_loader_config();
     loader.user_agent = "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0 Safari/537.36 Ladybird/120.3.0"_string;
-    auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/"sv), loader));
+    auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/"sv), loader, same_site_top_level_get()));
     EXPECT_EQ(request.headers.size(), 11uz);
     expect_header(request, 2, "Upgrade-Insecure-Requests"sv, "1"sv);
     expect_header(request, 7, "User-Agent"sv, "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0 Safari/537.36 Ladybird/120.3.0"sv);
@@ -165,7 +175,7 @@ TEST_CASE(browser_navigation_request_builder_keeps_raw_wire_bytes_distinct_from_
 {
     auto loader = make_loader_config(false, { "é"_string });
     loader.user_agent = "Brøwser/1"_string;
-    auto request = MUST(create_browser_navigation_request(parse_url("http://example.com/"sv), loader));
+    auto request = MUST(create_browser_navigation_request(parse_url("http://example.com/"sv), loader, same_site_top_level_get()));
 
     auto const& accept_language = request.headers[1].value;
     EXPECT_EQ(accept_language.bytes().size(), 1uz);
@@ -189,7 +199,7 @@ TEST_CASE(browser_navigation_request_builder_uses_site_compatibility_for_native_
         .preferred_languages = { "en-US"_string },
     };
 
-    auto native_request = MUST(create_browser_navigation_request(parse_url("https://example.com/"sv), loader));
+    auto native_request = MUST(create_browser_navigation_request(parse_url("https://example.com/"sv), loader, same_site_top_level_get()));
     EXPECT_EQ(native_request.cache_mode, HTTP::CacheMode::Default);
     EXPECT_EQ(native_request.headers[2].name.view(), "Upgrade-Insecure-Requests"sv);
     EXPECT_EQ(native_request.headers[3].name.view(), "Sec-Fetch-Dest"sv);
@@ -199,7 +209,7 @@ TEST_CASE(browser_navigation_request_builder_uses_site_compatibility_for_native_
     fallback.policy_revision = 1;
     fallback.mode = Web::Identity::DocumentIdentityMode::Fallback;
     auto shared_fallback = adopt_ref(*new Web::Identity::SharedDocumentIdentity(move(fallback)));
-    auto fallback_request = MUST(create_browser_navigation_request(parse_url("https://example.com/"sv), loader, shared_fallback.ptr()));
+    auto fallback_request = MUST(create_browser_navigation_request(parse_url("https://example.com/"sv), loader, same_site_top_level_get(), shared_fallback.ptr()));
     EXPECT_EQ(fallback_request.cache_mode, HTTP::CacheMode::Default);
     EXPECT_EQ(fallback_request.headers[7].value.view(), "Chrome/120.0.0.0"sv);
 }
@@ -207,18 +217,18 @@ TEST_CASE(browser_navigation_request_builder_uses_site_compatibility_for_native_
 TEST_CASE(browser_navigation_request_builder_rejects_missing_language_and_invalid_urls)
 {
     auto loader = make_loader_config(false, {});
-    EXPECT(create_browser_navigation_request(parse_url("https://example.com/"sv), loader).is_error());
+    EXPECT(create_browser_navigation_request(parse_url("https://example.com/"sv), loader, same_site_top_level_get()).is_error());
     loader = make_loader_config();
-    EXPECT(create_browser_navigation_request(parse_url("ftp://example.com/"sv), loader).is_error());
-    EXPECT(create_browser_navigation_request(parse_url("https://user:secret@example.com/"sv), loader).is_error());
-    EXPECT(create_browser_navigation_request(parse_url("https://example.com:22/"sv), loader).is_error());
+    EXPECT(create_browser_navigation_request(parse_url("ftp://example.com/"sv), loader, same_site_top_level_get()).is_error());
+    EXPECT(create_browser_navigation_request(parse_url("https://user:secret@example.com/"sv), loader, same_site_top_level_get()).is_error());
+    EXPECT(create_browser_navigation_request(parse_url("https://example.com:22/"sv), loader, same_site_top_level_get()).is_error());
     loader.user_agent = "bad\r\nheader"_string;
-    EXPECT(create_browser_navigation_request(parse_url("https://example.com/"sv), loader).is_error());
+    EXPECT(create_browser_navigation_request(parse_url("https://example.com/"sv), loader, same_site_top_level_get()).is_error());
 
     Web::Identity::DocumentIdentity invalid_identity;
     invalid_identity.mode = Web::Identity::DocumentIdentityMode::Resolved;
     auto shared_invalid = adopt_ref(*new Web::Identity::SharedDocumentIdentity(move(invalid_identity)));
-    EXPECT(create_browser_navigation_request(parse_url("https://example.com/"sv), make_loader_config(), shared_invalid.ptr()).is_error());
+    EXPECT(create_browser_navigation_request(parse_url("https://example.com/"sv), make_loader_config(), same_site_top_level_get(), shared_invalid.ptr()).is_error());
 }
 
 TEST_CASE(browser_navigation_request_fingerprint_has_stable_versioned_vector)
@@ -227,7 +237,7 @@ TEST_CASE(browser_navigation_request_fingerprint_has_stable_versioned_vector)
     request.headers.append(HTTP::Header::isomorphic_encode("X-Test"sv, "a,b:c"sv));
     auto actual = fingerprint(request);
     EXPECT_EQ(actual.bytes().size(), 64uz);
-    EXPECT_EQ(actual, "ab956d144f3c9df7cce757c4ee72df385722d45a2750349626dd8015e01b0dce"sv);
+    EXPECT_EQ(actual, "8667fcc779734ef114e1060a323eaf57297c97deb63330d2712e73e59a95ca8d"sv);
 }
 
 TEST_CASE(browser_navigation_request_fingerprint_is_canonical_and_ordered)
@@ -273,6 +283,18 @@ TEST_CASE(browser_navigation_request_fingerprint_is_canonical_and_ordered)
     auto different_navigation_flag = base;
     different_navigation_flag.network_isolation_key.is_cross_site_main_frame_navigation = true;
     EXPECT(fingerprint(different_navigation_flag) != expected);
+
+    auto different_same_site_status = base;
+    different_same_site_status.same_site_context.status = HTTP::Cookie::SameSiteStatus::CrossSite;
+    EXPECT(fingerprint(different_same_site_status) != expected);
+
+    auto different_top_level_context = base;
+    different_top_level_context.same_site_context.is_top_level_navigation = false;
+    EXPECT(fingerprint(different_top_level_context) != expected);
+
+    auto different_safe_method_context = base;
+    different_safe_method_context.same_site_context.is_safe_method = false;
+    EXPECT(fingerprint(different_safe_method_context) != expected);
 }
 
 TEST_CASE(browser_navigation_request_fingerprint_rejects_invalid_request_shapes)
@@ -291,6 +313,9 @@ TEST_CASE(browser_navigation_request_fingerprint_rejects_invalid_request_shapes)
     EXPECT(browser_navigation_request_fingerprint(request).is_error());
     request = make_request();
     request.include_credentials = static_cast<HTTP::Cookie::IncludeCredentials>(255);
+    EXPECT(browser_navigation_request_fingerprint(request).is_error());
+    request = make_request();
+    request.same_site_context.status = static_cast<HTTP::Cookie::SameSiteStatus>(255);
     EXPECT(browser_navigation_request_fingerprint(request).is_error());
 
     request = make_request();

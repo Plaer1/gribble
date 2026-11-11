@@ -751,21 +751,14 @@ fn trivial_frame_operations_are_native() {
     let program = assemble(|_| {
         vec![
             Instruction::GetLexicalEnvironment { dst: r(5) },
-            Instruction::MovUndefined2 {
-                c0_dst: r(6),
-                c1_dst: r(3),
-            },
+            Instruction::MovSrcUndefined { dst: r(6) },
+            Instruction::MovSrcUndefined { dst: r(3) },
             Instruction::IsCallable { dst: r(7), value: r(5) },
             Instruction::SetLexicalEnvironment { environment: r(5) },
             Instruction::LeavePrivateEnvironment,
-            Instruction::Mov3 {
-                c0_dst: l(0),
-                c0_src: r(7),
-                c1_dst: r(7),
-                c1_src: r(6),
-                c2_dst: l(1),
-                c2_src: r(2),
-            },
+            Instruction::Mov { dst: l(0), src: r(7) },
+            Instruction::Mov { dst: r(7), src: r(6) },
+            Instruction::Mov { dst: l(1), src: r(2) },
             Instruction::Throw { src: l(0) },
         ]
     });
@@ -781,10 +774,10 @@ fn trivial_frame_operations_are_native() {
           [[V5]] = IsCallable ([[V2]])
           [[V6]]:pointer = SetLexicalEnvironment ([[V2]])
           LeavePrivateEnvironment
-          CallSlowPath Throw @88 ([[V5]]) [[[FS0]]]
+          CallSlowPath Throw @104 ([[V5]]) [[[FS0]]]
           Unreachable
         frame states:
-          [[FS0]]: pc 88 after {}
+          [[FS0]]: pc 104 after {}
         ",
     );
 }
@@ -1061,10 +1054,11 @@ pub(crate) mod property_access {
             let target = NativeCallTarget {
                 function: CellId(0x9000),
                 realm: CellId(0xa000),
-                entry: 0xb000,
+                entry: core::num::NonZeroU64::new(0xb000),
                 direct_getter: validated.then_some(DirectGetterFields {
                     wrapper_implementation: 8,
                     implementation_value: 16,
+                    implementation_value_is_compressed: false,
                     main_world_wrapper: 24,
                     weak_impl_value: 32,
                 }),
@@ -2154,6 +2148,33 @@ pub(crate) mod inlining {
     }
 
     #[test]
+    fn distinct_closures_share_the_executable_recursion_limit() {
+        let mut snapshot = snapshot_with_callee(&caller(), &caller(), function(true, false));
+        snapshot.options.inlining.max_depth = 10;
+        snapshot.executables[1].cell = snapshot.executables[0].cell;
+        for index in 1..=3 {
+            if index > 1 {
+                snapshot.executables.push(snapshot.executables[1].clone());
+            }
+            let executable = &mut snapshot.executables[index];
+            let function = executable.function.as_mut().unwrap();
+            function.function = CellId(CALLEE_FUNCTION + (index as u64 - 1) * 0x100);
+            executable.environment = Some(CellId(ENVIRONMENT + (index as u64 - 1) * 0x100));
+            executable.feedback.call = vec![CallFeedbackSnapshot {
+                target: Some(CellId(CALLEE_FUNCTION + (index as u64 % 3) * 0x100)),
+                inline_executable: Some((index % 3 + 1) as u32),
+                ..CallFeedbackSnapshot::default()
+            }];
+        }
+        let text = dump(&optimized_graph(&snapshot), &test_layout());
+        assert_eq!(text.matches("CallSlowPath Call").count(), 1, "{text}");
+        assert!(text.contains("CallSlowPath Call @e2:"), "{text}");
+        assert!(text.contains("CheckValue 0xfff9000000005000"), "{text}");
+        assert!(text.contains("CheckValue 0xfff9000000005100"), "{text}");
+        assert!(!text.contains("CheckValue 0xfff9000000005200"), "{text}");
+    }
+
+    #[test]
     fn calls_that_cannot_be_inlined_stay_generic() {
         let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
         let is_inlined = |snapshot: &Snapshot| {
@@ -2171,10 +2192,35 @@ pub(crate) mod inlining {
         snapshot.executables[0].exit_sites = vec![(caller().offsets[1], ExitKind::BadCallTarget)];
         assert!(!is_inlined(&snapshot));
 
-        // Recursion.
+        // Recursion, which inlines two levels deep.
         let mut snapshot = snapshot_with_callee(&caller(), &identity, function(true, false));
         snapshot.executables[1].cell = snapshot.executables[0].cell;
-        assert!(!is_inlined(&snapshot));
+        assert!(is_inlined(&snapshot));
+        let mut snapshot = snapshot_with_callee(&caller(), &caller(), function(true, false));
+        snapshot.executables[1].cell = snapshot.executables[0].cell;
+        snapshot.executables[1].feedback.call = snapshot.executables[0].feedback.call.clone();
+        let recursive = dump(&optimized_graph(&snapshot), &test_layout());
+        assert_eq!(recursive.matches("CallSlowPath Call").count(), 1, "{recursive}");
+        // One check of the call target for each inlined level.
+        assert_eq!(
+            recursive.matches("CheckValue 0xfff9000000005000").count(),
+            2,
+            "{recursive}"
+        );
+
+        // Mutual recursion of f and g, which inline each other until each runs in three frames.
+        let mut snapshot = snapshot_with_callee(&caller(), &caller(), function(true, false));
+        snapshot.options.inlining.max_depth = 10;
+        snapshot.executables[1].feedback.call = snapshot.executables[0].feedback.call.clone();
+        let mut g = snapshot.executables[1].clone();
+        g.cell = CellId(0x300);
+        snapshot.executables[1].feedback.call[0].inline_executable = Some(2);
+        snapshot.executables.push(g);
+        let mutual = dump(&optimized_graph(&snapshot), &test_layout());
+        assert_eq!(mutual.matches("CallSlowPath Call").count(), 1, "{mutual}");
+        assert!(mutual.contains("CallSlowPath Call @e2:"), "{mutual}");
+        assert_eq!(mutual.matches("e1 pc 8 after").count(), 3, "{mutual}");
+        assert_eq!(mutual.matches("e2 pc 8 after").count(), 3, "{mutual}");
 
         // A callee too big to inline.
         let big = assemble(|_| {
@@ -2805,5 +2851,73 @@ fn array_length_specialization_requires_monomorphic_receivers_and_exit_gates() {
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(!text.contains("CheckArray"), "{text}");
         assert!(text.contains("CallSlowPath"), "{text}");
+    }
+}
+
+mod globals {
+    use super::*;
+    use crate::snapshot::CellId;
+    use crate::snapshot::GlobalCacheSnapshot;
+    use crate::snapshot::GlobalValueSnapshot;
+    use crate::snapshot::GlobalsSnapshot;
+
+    #[test]
+    fn global_variables_the_cache_found_resolve_without_the_interpreter() {
+        let program = assemble(|_| {
+            vec![
+                Instruction::Enter,
+                Instruction::ResolveGlobalBinding {
+                    dst: r(5),
+                    identifier: crate::bytecode::IdentifierTableIndex(0),
+                    cache: 0,
+                },
+                Instruction::Return { value: r(5) },
+            ]
+        });
+        let build = |cache: Option<GlobalCacheSnapshot>| {
+            let mut snapshot = snapshot_for(&program, test_layout());
+            snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
+            snapshot.executables[0].globals = Some(GlobalsSnapshot {
+                object: CellId(0x1000),
+                declarative_environment: CellId(0x2000),
+                environment_serial: 1,
+                caches: vec![cache],
+            });
+            dump(&optimized_graph(&snapshot), &test_layout())
+        };
+
+        // A binding of the global declarative environment stays.
+        let binding = GlobalCacheSnapshot::Binding {
+            index: 0,
+            mutable: true,
+            assigned: true,
+            value: None,
+        };
+        let text = build(Some(binding));
+        assert!(!text.contains("ResolveGlobalBinding"), "{text}");
+        assert!(!text.contains("CheckShape"), "{text}");
+
+        // A property of the global object stays while the object keeps its shape.
+        let property = GlobalCacheSnapshot::Property {
+            shape: CellId(0x3000),
+            dictionary_generation: None,
+            offset: 0,
+            writes_data_property: true,
+            assigned: true,
+            value: GlobalValueSnapshot {
+                bits: crate::ir::value::UNDEFINED,
+                cell: None,
+                intrinsic: None,
+                has_instance: None,
+                typed_array: None,
+            },
+        };
+        let text = build(Some(property));
+        assert!(text.contains("CheckShape"), "{text}");
+        assert!(!text.contains("ResolveGlobalBinding"), "{text}");
+
+        // A variable the cache did not find is the interpreter's to resolve.
+        let text = build(None);
+        assert!(text.contains("CallSlowPath ResolveGlobalBinding"), "{text}");
     }
 }

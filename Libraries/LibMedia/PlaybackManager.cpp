@@ -606,7 +606,7 @@ void PlaybackManager::enable_an_audio_track(Track const& track, ResumeEndedPlayb
 {
     auto& track_data = get_audio_data_for_track(track);
     VERIFY(!track_data.enabled);
-    m_audio_sink_status = PipelineStatus::HaveData;
+    m_audio_sink_status = m_audio_sink != nullptr ? PipelineStatus::Pending : PipelineStatus::HaveData;
     if (m_audio_mixer) {
         MUST(m_audio_mixer->connect_input(track_data.producer));
         m_audio_sink->reseek_input_keeping_clock();
@@ -621,7 +621,7 @@ void PlaybackManager::disable_an_audio_track(Track const& track)
 {
     auto& track_data = get_audio_data_for_track(track);
     VERIFY(track_data.enabled);
-    m_audio_sink_status = PipelineStatus::HaveData;
+    m_audio_sink_status = m_audio_sink != nullptr ? PipelineStatus::Pending : PipelineStatus::HaveData;
     if (m_audio_mixer) {
         m_audio_mixer->disconnect_input(track_data.producer);
         m_audio_sink->reseek_input_keeping_clock();
@@ -676,7 +676,11 @@ void PlaybackManager::seek_clock_and_video_sinks(AK::Duration timestamp)
 void PlaybackManager::resume_clock_and_notify_video_sinks()
 {
     m_clock->resume();
+    notify_video_sinks_of_clock_resumption();
+}
 
+void PlaybackManager::notify_video_sinks_of_clock_resumption()
+{
     for (auto& track_data : m_video_track_datas) {
         if (track_data.video_sink == nullptr)
             continue;
@@ -789,8 +793,11 @@ void PlaybackManager::set_volume(double volume)
 
 void PlaybackManager::set_playback_rate(float rate)
 {
+    auto clock_was_stopped_by_the_rate = m_playback_rate == 0.0f;
     m_playback_rate = rate;
     m_clock->set_playback_rate(rate);
+    if (clock_was_stopped_by_the_rate && rate != 0.0f && m_handler->is_playing())
+        notify_video_sinks_of_clock_resumption();
     update_pipeline_state();
 }
 

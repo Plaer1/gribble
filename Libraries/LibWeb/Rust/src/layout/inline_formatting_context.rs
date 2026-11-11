@@ -23,44 +23,43 @@ fn truncate_line_at_glyph_boundary(
         if index == 0 {
             return Some((index, fragment.inline_offset));
         }
-        fragment.glyphs.as_mut().unwrap().glyphs.to_mut().pop();
+        fragment.glyphs.as_mut().unwrap().glyphs.pop();
         fragment.has_text_overflow_ellipsis = false;
     }
     let available = available_inline_size - fragment.inline_offset;
     let Some(glyphs) = fragment.glyphs.as_mut().filter(|_| available > CssPixels::default()) else {
         return (index > 0).then_some((index, fragment.inline_offset));
     };
-    let glyph_end =
-        |glyph: &libgfx_rust::text_layout::DrawGlyph| CssPixels::nearest_value_for_f32(glyph.x + glyph.glyph_width);
+    let placed: Vec<_> = glyphs.glyphs.placed().collect();
+    let glyph_end = |placed: &libgfx_rust::text_layout::PlacedGlyph| {
+        CssPixels::nearest_value_for_f32(placed.x + placed.glyph.advance)
+    };
     let keep_from_end = fragment.current_insert_direction == direction::RTL && line_direction == direction::RTL;
     let (mut start, mut end) = if keep_from_end {
         (
-            glyphs.glyphs.partition_point(|glyph| {
-                fragment.record.inline_length - CssPixels::nearest_value_for_f32(glyph.x) > available
+            placed.partition_point(|placed| {
+                fragment.record.inline_length - CssPixels::nearest_value_for_f32(placed.x) > available
             }),
-            glyphs.glyphs.len(),
+            placed.len(),
         )
     } else {
-        (0, glyphs.glyphs.partition_point(|glyph| glyph_end(glyph) <= available))
+        (0, placed.partition_point(|placed| glyph_end(placed) <= available))
     };
-    while end > start && end < glyphs.glyphs.len() && glyphs.glyphs[end].length_in_code_units == 0 {
+    while end > start && end < placed.len() && placed[end].glyph.length_in_code_units() == 0 {
         end -= 1;
     }
-    while start < end && glyphs.glyphs[start].length_in_code_units == 0 {
+    while start < end && placed[start].glyph.length_in_code_units() == 0 {
         start += 1;
     }
     if start == end {
         return (index > 0).then_some((index, fragment.inline_offset));
     }
-    let origin = CssPixels::nearest_value_for_f32(glyphs.glyphs[start].x);
-    let inline_size = glyph_end(&glyphs.glyphs[end - 1]) - origin;
-    let kept_glyphs = glyphs.glyphs.to_mut();
-    kept_glyphs.drain(end..);
-    kept_glyphs.drain(..start);
-    for glyph in kept_glyphs.iter_mut() {
-        glyph.x -= origin.to_double() as f32;
-    }
-    let length = glyphs.glyphs.iter().map(|glyph| glyph.length_in_code_units).sum();
+    let origin = CssPixels::nearest_value_for_f32(placed[start].x);
+    let inline_size = glyph_end(&placed[end - 1]) - origin;
+    glyphs.glyphs.keep_range(start..end);
+    let origin_x = origin.to_double() as f32;
+    glyphs.glyphs.update_positions(|_, x, _| *x -= origin_x);
+    let length = glyphs.glyphs.iter().map(|glyph| glyph.length_in_code_units()).sum();
     glyphs.width = inline_size.to_double() as f32;
     if fragment.current_insert_direction == direction::RTL && !keep_from_end {
         fragment.start += fragment.length_in_code_units - length;
@@ -99,27 +98,28 @@ fn apply_text_overflow_to_line(line: &mut line_box::LineBoxData) {
         let mut keep_count = 0usize;
         let mut last_kept_end = 0.0f32;
         let mut glyph_block_offset = 0.0f32;
-        for glyph in glyphs.iter() {
-            let glyph_end = glyph.x + glyph.glyph_width;
+        for placed in glyphs.placed() {
+            let glyph_end = placed.x + placed.glyph.advance;
             if glyph_end > max_text_inline_size && (keep_count > 0 || line_has_visible_content) {
                 break;
             }
             keep_count += 1;
             last_kept_end = glyph_end;
-            glyph_block_offset = glyph.y;
+            glyph_block_offset = placed.y;
         }
 
         let glyph_data = line.fragments[index].glyphs.as_mut().unwrap();
-        let kept_glyphs = glyph_data.glyphs.to_mut();
-        kept_glyphs.truncate(keep_count);
-        kept_glyphs.push(libgfx_rust::text_layout::DrawGlyph {
+        glyph_data.glyphs.truncate(keep_count);
+        glyph_data.glyphs.push_placed(libgfx_rust::text_layout::PlacedGlyph {
+            glyph: libgfx_rust::text_layout::DrawGlyph::new(
+                ellipsis_inline_size,
+                font.glyph_id_for_code_point(ELLIPSIS_CODE_POINT),
+                1,
+                true,
+            ),
             x: last_kept_end,
             y: glyph_block_offset,
-            length_in_code_units: 1,
-            glyph_width: ellipsis_inline_size,
-            glyph_id: font.glyph_id_for_code_point(ELLIPSIS_CODE_POINT),
             cluster_start: 0,
-            should_paint: true,
             is_rtl: false,
         });
         let ellipsis_fragment_inline_length = line.fragments[index].inline_length;
@@ -198,10 +198,15 @@ fn apply_block_ellipsis(
         if last_retained_fragment.length_in_code_units > length || last_retained_fragment.has_text_overflow_ellipsis {
             let mut retained_code_units = 0usize;
             if let Some(glyphs) = &mut last_retained_fragment.glyphs {
-                glyphs.glyphs.to_mut().retain(|glyph| {
-                    retained_code_units += glyph.length_in_code_units;
-                    retained_code_units <= length
-                });
+                let retained_glyph_count = glyphs
+                    .glyphs
+                    .iter()
+                    .take_while(|glyph| {
+                        retained_code_units += glyph.length_in_code_units();
+                        retained_code_units <= length
+                    })
+                    .count();
+                glyphs.glyphs.truncate(retained_glyph_count);
                 glyphs.width = inline_size.to_double() as f32;
             }
             last_retained_fragment.length_in_code_units = length;
@@ -303,6 +308,7 @@ fn apply_block_ellipsis(
             text_type: line_box_fragment::GLYPH_TEXT_TYPE_COMMON,
             width: ellipsis_width,
             is_upright: false,
+            derived_placements_end: None,
         }),
         line_box_fragment::FragmentBuildFacts {
             style_source,
@@ -492,7 +498,6 @@ pub(crate) fn compute(
     let collect_inline_containing_block_rects = context
         .run
         .fragments
-        .as_deref()
         .is_some_and(fragment_tree::RunFragmentBuilder::any_pending_abspos_has_inline_containing_block);
     let container_inline_axis_is_reverse =
         collect_inline_containing_block_rects && context.facts(context.containing_block).inline_axis_is_reverse();
@@ -523,14 +528,17 @@ pub(crate) fn compute(
             let block_length = size.1;
 
             if !interrupting && fragment.is_atomic_inline {
-                let atomic_inline = context.box_metrics(fragment.layout_node);
-                inline_start -= atomic_inline.margin_left() + atomic_inline.border_box_left(false);
-                inline_end += atomic_inline.margin_right() + atomic_inline.border_box_right(false);
+                let atomic_inline = fragment.box_cells();
+                inline_start -= atomic_inline.margin_left + atomic_inline.border_box_left(false);
+                inline_end += atomic_inline.margin_right + atomic_inline.border_box_right(false);
             }
 
             let interrupting_block = if interrupting {
-                let block = context.box_metrics(fragment.layout_node);
-                let collapsed = block.uses_collapsing_borders_model();
+                let block = line
+                    .block_level_box
+                    .expect("a line interrupted for a block-level box keeps the box")
+                    .cells;
+                let collapsed = block.uses_collapsing_borders_model;
                 let (border_box_inline_low, border_box_block_low, border_box_inline_size, border_box_block_size) = (
                     block.border_box_left(collapsed),
                     block.border_box_top(collapsed),
@@ -554,7 +562,7 @@ pub(crate) fn compute(
 
             let mut direct = true;
             let mut previous: Option<usize> = None;
-            let mut ancestor = context.nearest_fragmented_inline_ancestor(fragment.layout_node);
+            let mut ancestor = context.inline_box_for_fragment(fragment.layout_node);
             while !ancestor.is_invalid() {
                 let node_index = if let Some(index) = node_to_index.get(&ancestor) {
                     *index
@@ -627,7 +635,7 @@ pub(crate) fn compute(
                 std::mem::take(&mut per_node.lines),
             )
         };
-        let used = context.used(node);
+        let sides = context.sides_of_entered_inline_box(node);
         let reversed = context.facts(node).inline_axis_is_reverse();
         let (
             border_padding_low,
@@ -637,19 +645,18 @@ pub(crate) fn compute(
             margin_low,
             margin_high,
         ) = (
-            used.border_box_left(false),
-            used.border_box_right(false),
-            used.border_box_top(false),
-            used.border_box_bottom(false),
-            used.margin_left.get(),
-            used.margin_right.get(),
+            sides.border_box_left(false),
+            sides.border_box_right(false),
+            sides.border_box_top(false),
+            sides.border_box_bottom(false),
+            sides.margin_left,
+            sides.margin_right,
         );
 
         let node_is_inline_containing_block = collect_inline_containing_block_rects
             && context
                 .run
                 .fragments
-                .as_deref()
                 .is_some_and(|fragments| fragments.any_pending_abspos_names_inline_containing_block(node));
         let mut corners = FirstAndLastContentLineCorners::default();
 
@@ -785,7 +792,7 @@ pub(crate) fn compute(
         if node_is_inline_containing_block
             && let Some(rect) = padding_box_rect_spanning_first_and_last_content_lines(
                 &corners,
-                used,
+                &sides,
                 reversed,
                 container_inline_axis_is_reverse,
             )
@@ -798,7 +805,10 @@ pub(crate) fn compute(
     }
 
     for (index, node) in without_fragments.into_iter().enumerate() {
-        context.used(node);
+        assert!(
+            context.entered_inline_box(node).is_some(),
+            "a fragmented inline without fragments is an inline box the context entered"
+        );
         let line_height = context.style(node).line_height();
         let placeholder_rect = FfiCssPixelRect {
             height: line_height,
@@ -808,7 +818,6 @@ pub(crate) fn compute(
             && context
                 .run
                 .fragments
-                .as_deref()
                 .is_some_and(|fragments| fragments.any_pending_abspos_names_inline_containing_block(node))
         {
             inline_containing_block_rect_candidates.push(InlineContainingBlockRectCandidate {
@@ -845,7 +854,7 @@ pub(crate) fn compute(
 
 fn padding_box_rect_spanning_first_and_last_content_lines(
     corners: &FirstAndLastContentLineCorners,
-    used: &UsedValues,
+    sides: &used_values::RootInputCells,
     inline_axis_is_reverse: bool,
     container_inline_axis_is_reverse: bool,
 ) -> Option<CssPixelRect> {
@@ -853,10 +862,10 @@ fn padding_box_rect_spanning_first_and_last_content_lines(
     let last = corners.last?;
 
     let (border_inline_low, border_inline_high, border_block_low, border_block_high) = (
-        used.border_left.get(),
-        used.border_right.get(),
-        used.border_top.get(),
-        used.border_bottom.get(),
+        sides.border_left,
+        sides.border_right,
+        sides.border_top,
+        sides.border_bottom,
     );
     let direction_matches = inline_axis_is_reverse == container_inline_axis_is_reverse;
     let (contracted_inline_low, contracted_inline_high) = if direction_matches {
@@ -893,17 +902,18 @@ pub(crate) struct InlineAncestorChainRelativeOffset {
 
 /// Accumulates relative-position insets from a chain of inline-flow
 /// ancestors, starting at first_ancestor and walking up until stop_at or
-/// the first ancestor that is not inline-flow.
+/// the first ancestor that is not inline-flow. `used_insets_of` gives the
+/// used insets of a relatively positioned ancestor in the chain.
 pub(crate) fn accumulated_relative_insets_from_inline_ancestor_chain(
-    records: &RunRecords,
-    callbacks: &LayoutPass<'_>,
+    pass: &LayoutPass<'_>,
     first_ancestor: Node,
     stop_at: Node,
+    used_insets_of: impl Fn(Node) -> run_state::UsedInsets,
 ) -> InlineAncestorChainRelativeOffset {
     let mut result = InlineAncestorChainRelativeOffset::default();
     let mut ancestor = first_ancestor;
     while !ancestor.is_invalid() && ancestor != stop_at {
-        let facts = NodeFacts::new(callbacks, ancestor);
+        let facts = NodeFacts::new(pass, ancestor);
         if !facts.has_box_model_metrics() {
             break;
         }
@@ -915,13 +925,12 @@ pub(crate) fn accumulated_relative_insets_from_inline_ancestor_chain(
         if facts.is_relatively_positioned() {
             // A relatively positioned inline-flow ancestor reachable from a
             // committed fragment or piece was entered by its inline
-            // formatting context this pass, which created its used values
-            // and resolved its insets.
-            let insets = records.used_insets_of(ancestor);
+            // formatting context this pass, which resolved its insets.
+            let insets = used_insets_of(ancestor);
             result.offset_x += insets.left;
             result.offset_y += insets.top;
         }
-        ancestor = callbacks.parent(ancestor);
+        ancestor = pass.parent(ancestor);
     }
     result
 }
@@ -969,52 +978,84 @@ impl FragmentainerLineLimit {
 pub(crate) struct InlineFormattingContext<'context> {
     pub(crate) run: &'context FormattingContextRun<'context>,
     pub(crate) containing_block: Node,
+    /// The containing block, with the cells its lines are laid out against.
+    block_container: block_formatting_context::BlockContainer,
     pub(crate) input: LayoutInput,
     containing_block_position_in_bfc_root: FfiCssPixelPoint,
-    pub(crate) callbacks: LayoutPass<'context>,
+    pub(crate) pass: LayoutPass<'context>,
     pub(crate) parent: &'context block_formatting_context::BlockFormattingContext<'context>,
-    pub(crate) containing_used_values: &'context UsedValues,
+    /// The lines this context lays out, which it hands back once they are laid out.
+    line_data: RefCell<used_values::LineData>,
     pub(crate) fragmented_inlines_in_pre_order: Vec<Node>,
     pub(crate) current_line_start: Cell<fragmentation::LinePosition>,
     inline_boxes_continued_from_previous_fragment: Vec<Node>,
     inline_boxes_continued_in_next_fragment: RefCell<Vec<Node>>,
     block_axis_float_clearance: Cell<CssPixels>,
     /// What the layout of each atomic inline hands its placement, which places it once its line is final.
-    atomic_inline_fragment_arrivals: RefCell<HashMap<Node, fragment_tree::ChildFragmentArrival>>,
+    atomic_inline_fragment_arrivals: RefCell<HashMap<Node, fragment_tree::RunRootFragment>>,
+    /// What placing each atomic inline this context laid out takes.
+    placed_atomic_inlines: RefCell<HashMap<Node, formatting_context::PlacedChild>>,
+    /// The break token of the containing block, once the fragmentainer stops before one of its lines.
+    fragmentainer_stop_token: RefCell<Option<std::rc::Rc<fragmentation::BlockBreakToken>>>,
+    lines_are_unbreakable: Cell<bool>,
+    /// Whether margins collapse through each block-level box this context interrupted its lines for, as the layout of
+    /// the box found.
+    margins_collapse_through_interrupting_blocks: RefCell<HashMap<Node, bool>>,
+    /// Each inline box this context entered, as it resolved the box on entering it.
+    entered_inline_boxes: RefCell<HashMap<Node, EnteredInlineBox>>,
+    /// The used insets of each float this context laid out among its lines, as the float's layout resolved them.
+    used_insets_of_floats: RefCell<HashMap<Node, run_state::UsedInsets>>,
+    /// The floats among the lines laid out ahead of them, to balance the lines.
+    floats_laid_out_ahead_of_lines: RefCell<HashMap<Node, block_formatting_context::FloatLaidOutAheadOfItsPosition>>,
+}
+
+/// What an inline formatting context resolved of an inline box on entering it.
+#[derive(Clone, Copy)]
+struct EnteredInlineBox {
+    /// The sizes and box sides of the box.
+    sides: used_values::RootInputCells,
+    /// What the insets of the box resolved to.
+    insets: abspos_engine::InFlowBoxInsets,
 }
 
 impl<'context> InlineFormattingContext<'context> {
     pub(crate) fn new_with_rust_parent(
         run: &'context FormattingContextRun<'context>,
-        containing_block: Node,
+        block_container: block_formatting_context::BlockContainer,
         input: LayoutInput,
         containing_block_position_in_bfc_root: FfiCssPixelPoint,
-        callbacks: LayoutPass<'context>,
+        pass: LayoutPass<'context>,
         parent: &'context block_formatting_context::BlockFormattingContext<'context>,
     ) -> Self {
-        let containing_used_values = run.records.used_values(containing_block);
-        containing_used_values.ensure_line_data();
         Self {
             run,
-            containing_block,
+            containing_block: block_container.node,
+            block_container,
             input,
             containing_block_position_in_bfc_root,
-            callbacks,
+            pass,
             parent,
-            containing_used_values,
+            line_data: RefCell::new(used_values::LineData::default()),
             fragmented_inlines_in_pre_order: Vec::new(),
             current_line_start: Cell::new(fragmentation::LinePosition::default()),
             inline_boxes_continued_from_previous_fragment: Vec::new(),
             inline_boxes_continued_in_next_fragment: RefCell::new(Vec::new()),
             block_axis_float_clearance: Cell::new(CssPixels::default()),
             atomic_inline_fragment_arrivals: RefCell::new(HashMap::default()),
+            placed_atomic_inlines: RefCell::new(HashMap::default()),
+            fragmentainer_stop_token: RefCell::new(None),
+            lines_are_unbreakable: Cell::new(false),
+            margins_collapse_through_interrupting_blocks: RefCell::new(HashMap::default()),
+            entered_inline_boxes: RefCell::new(HashMap::default()),
+            used_insets_of_floats: RefCell::new(HashMap::default()),
+            floats_laid_out_ahead_of_lines: RefCell::new(HashMap::default()),
         }
     }
 
     fn keep_atomic_inline_fragment_arrival(
         &self,
         node: Node,
-        fragment_arrival: Option<fragment_tree::ChildFragmentArrival>,
+        fragment_arrival: Option<fragment_tree::RunRootFragment>,
     ) {
         let mut arrivals = self.atomic_inline_fragment_arrivals.borrow_mut();
         let previous = match fragment_arrival {
@@ -1022,18 +1063,64 @@ impl<'context> InlineFormattingContext<'context> {
             None => arrivals.remove(&node),
         };
         debug_assert!(
-            !matches!(previous, Some(fragment_tree::ChildFragmentArrival::RunRoot { .. })),
+            previous.is_none(),
             "an atomic inline is laid out once by a run before its placement"
         );
     }
 
-    fn take_atomic_inline_fragment_arrival(&self, node: Node) -> Option<fragment_tree::ChildFragmentArrival> {
+    fn take_atomic_inline_fragment_arrival(&self, node: Node) -> Option<fragment_tree::RunRootFragment> {
         self.atomic_inline_fragment_arrivals.borrow_mut().remove(&node)
+    }
+
+    /// Keeps what placing `node`, an atomic inline this context laid out, takes. A box laid out again keeps what the
+    /// context decided about it before.
+    fn keep_placed_atomic_inline(&self, node: Node, mut placed_child: formatting_context::PlacedChild) {
+        let mut placed_atomic_inlines = self.placed_atomic_inlines.borrow_mut();
+        if let Some(previous) = placed_atomic_inlines.get(&node) {
+            placed_child.facts_decided_by_parent = previous.facts_decided_by_parent;
+        }
+        placed_atomic_inlines.insert(node, placed_child);
+    }
+
+    fn update_placed_atomic_inline(
+        &self,
+        node: Node,
+        update: impl FnOnce(formatting_context::PlacedChild) -> formatting_context::PlacedChild,
+    ) {
+        let mut placed_atomic_inlines = self.placed_atomic_inlines.borrow_mut();
+        if let Some(placed_child) = placed_atomic_inlines.remove(&node) {
+            placed_atomic_inlines.insert(node, update(placed_child));
+        }
+    }
+
+    /// Whether this context laid out `node` as an atomic inline-level box.
+    fn laid_out_atomic_inline(&self, node: Node) -> bool {
+        self.placed_atomic_inlines.borrow().contains_key(&node)
+    }
+
+    #[track_caller]
+    fn placed_atomic_inline(&self, node: Node) -> formatting_context::PlacedChild {
+        self.placed_atomic_inlines
+            .borrow()
+            .get(&node)
+            .cloned()
+            .expect("an atomic inline is laid out before it is placed")
+    }
+
+    fn hide_placed_atomic_inline_for_line_clamp(&self, node: Node) {
+        self.update_placed_atomic_inline(node, |mut placed_child| {
+            placed_child
+                .facts_decided_by_parent
+                .fragment_facts
+                .show
+                .hide_after_clamp_point();
+            placed_child
+        });
     }
 
     fn discard_unplaced_atomic_inline(&self, node: Node) {
         let fragment_arrival = self.take_atomic_inline_fragment_arrival(node);
-        if let Some(fragments) = self.run.fragments.as_deref() {
+        if let Some(fragments) = self.run.fragments {
             fragments.discard_unplaced_subtree(node, fragment_arrival);
         }
     }
@@ -1048,7 +1135,7 @@ impl<'context> InlineFormattingContext<'context> {
 
     fn hide_atomic_inline_for_line_clamp(&self, node: Node) {
         self.discard_unplaced_atomic_inline(node);
-        self.run.records.hide_for_line_clamp(node);
+        self.hide_placed_atomic_inline_for_line_clamp(node);
     }
 
     fn stops_at_line_clamp_point<'builder>(
@@ -1121,12 +1208,12 @@ impl<'context> InlineFormattingContext<'context> {
 
     #[inline]
     pub(crate) fn style(&self, node: Node) -> StyleValues<'context> {
-        StyleValues::for_node(&self.callbacks, node)
+        StyleValues::for_node(&self.pass, node)
     }
 
     #[inline]
     pub(crate) fn facts(&self, node: Node) -> NodeFacts<'_> {
-        NodeFacts::new(&self.callbacks, node)
+        NodeFacts::new(&self.pass, node)
     }
 
     pub(crate) fn style_source(&self, node: Node) -> Node {
@@ -1138,15 +1225,11 @@ impl<'context> InlineFormattingContext<'context> {
     }
 
     pub(crate) fn line_data(&self) -> Ref<'_, used_values::LineData> {
-        self.containing_used_values.building_line_data()
+        self.line_data.borrow()
     }
 
     pub(crate) fn line_data_mut(&self) -> RefMut<'_, used_values::LineData> {
-        self.containing_used_values.building_line_data_mut()
-    }
-
-    pub(crate) fn containing_used(&self) -> &'context UsedValues {
-        self.containing_used_values
+        self.line_data.borrow_mut()
     }
 
     fn inline_size_of_block_container_holding_lines(&self) -> CssPixels {
@@ -1156,53 +1239,91 @@ impl<'context> InlineFormattingContext<'context> {
             .expect("lines are laid out in a block container of definite inline size")
     }
 
+    /// The sizes, box sides and baselines of `node`, a box this context lays out or one it keeps for a run of its own
+    /// that has not laid it out yet.
     #[track_caller]
-    pub(crate) fn used(&self, node: Node) -> &'context UsedValues {
-        self.run.records.used_values(node)
-    }
-
-    /// The sizes, box sides and baselines of `node`, a box this context lays out or one laid out by a run of its own.
-    #[track_caller]
-    pub(crate) fn box_metrics(&self, node: Node) -> run_records::BoxMetrics<'context> {
-        self.run.records.box_metrics_of(node)
-    }
-
-    pub(crate) fn create_used_values(
+    /// Keeps the sizes and box sides `sides` and the used insets `insets` this context resolved for `node`, an inline
+    /// box it entered.
+    pub(crate) fn keep_entered_inline_box(
         &self,
         node: Node,
-        constraints: ContainingBlockConstraints,
-    ) -> &'context UsedValues {
-        self.run.records.create_used_values(&self.callbacks, node, constraints)
+        sides: used_values::RootInputCells,
+        insets: abspos_engine::InFlowBoxInsets,
+    ) {
+        self.entered_inline_boxes
+            .borrow_mut()
+            .insert(node, EnteredInlineBox { sides, insets });
     }
 
-    /// Starts holding `node`, an atomic inline-level box: kept for its run where it has a formatting context of its
-    /// own, or with a record where this context lays it out itself.
-    pub(crate) fn hold_atomic_inline(&self, node: Node) {
-        let constraints = self.input.containing_block_constraints;
-        if formatting_context::formatting_context_type_created_by_box(self.facts(node)).is_some() {
-            self.run
-                .records
-                .keep_child_for_its_run(&self.callbacks, node, constraints);
-        } else {
-            self.create_used_values(node, constraints);
-        }
+    fn entered_inline_box(&self, node: Node) -> Option<used_values::RootInputCells> {
+        self.entered_inline_boxes
+            .borrow()
+            .get(&node)
+            .map(|entered| entered.sides)
+    }
+
+    /// The sizes and box sides of `node`, an inline box this context entered.
+    #[track_caller]
+    pub(crate) fn sides_of_entered_inline_box(&self, node: Node) -> used_values::RootInputCells {
+        self.entered_inline_box(node)
+            .expect("the inline formatting context entered the inline box")
+    }
+
+    /// What placing `node`, an inline box this context entered, takes.
+    #[track_caller]
+    fn placed_entered_inline_box(&self, node: Node) -> formatting_context::PlacedChild {
+        let entered = *self
+            .entered_inline_boxes
+            .borrow()
+            .get(&node)
+            .expect("the inline formatting context entered the inline box");
+        formatting_context::PlacedChild::new(fragment_tree::FragmentGeometry {
+            cells: entered.sides,
+            line_data: None,
+        })
+        .with_in_flow_box_insets(entered.insets)
+    }
+
+    /// The relative-position insets of the inline boxes this context entered from `first_ancestor` up to its
+    /// containing block, summed.
+    fn relative_insets_of_inline_ancestors(&self, first_ancestor: Node) -> InlineAncestorChainRelativeOffset {
+        let used_insets_of_entered_inline_box = |ancestor| {
+            if let Some(entered) = self.entered_inline_boxes.borrow().get(&ancestor) {
+                return entered.insets.used_insets.unwrap_or_default();
+            }
+            // NB: A floated inline node can hold inline content this context lays out among its lines, while its
+            //     float's own layout resolves its insets.
+            *self
+                .used_insets_of_floats
+                .borrow()
+                .get(&ancestor)
+                .expect("a relatively positioned inline ancestor in the chain is a box the context laid out")
+        };
+        accumulated_relative_insets_from_inline_ancestor_chain(
+            &self.pass,
+            first_ancestor,
+            self.containing_block,
+            used_insets_of_entered_inline_box,
+        )
+    }
+
+    /// Starts holding `node`, an atomic inline-level box, which a run of its own lays out in the formatting context it
+    /// establishes. Returns the cells the box starts out with.
+    pub(crate) fn hold_atomic_inline(&self, node: Node) -> used_values::RootInputCells {
+        used_values::cells_before_sizing(&self.pass, node, self.input.containing_block_constraints)
     }
 
     pub(crate) fn parent_node(&self, node: Node) -> Node {
-        self.callbacks.parent(node)
+        self.pass.parent(node)
     }
 
     pub(crate) fn first_child(&self, node: Node) -> Node {
-        self.callbacks.first_child(node)
-    }
-
-    pub(crate) fn next_sibling(&self, node: Node) -> Node {
-        self.callbacks.next_sibling(node)
+        self.pass.first_child(node)
     }
 
     fn fragmented_inline_ancestors(&self, node: Node) -> Vec<Node> {
         let mut ancestors = Vec::new();
-        let mut ancestor = self.nearest_fragmented_inline_ancestor(node);
+        let mut ancestor = self.inline_box_for_fragment(node);
         while !ancestor.is_invalid() {
             ancestors.push(ancestor);
             ancestor = self.nearest_fragmented_inline_ancestor(ancestor);
@@ -1215,6 +1336,14 @@ impl<'context> InlineFormattingContext<'context> {
         let mut ancestors = self.fragmented_inline_ancestors(before);
         ancestors.retain(|ancestor| after_ancestors.contains(ancestor));
         ancestors
+    }
+
+    fn inline_box_for_fragment(&self, node: Node) -> Node {
+        if !node.is_invalid() && self.facts(node).is_fragmented_inline() {
+            node
+        } else {
+            self.nearest_fragmented_inline_ancestor(node)
+        }
     }
 
     pub(crate) fn nearest_fragmented_inline_ancestor(&self, node: Node) -> Node {
@@ -1239,18 +1368,19 @@ impl<'context> InlineFormattingContext<'context> {
         NodeSlotId::INVALID
     }
 
-    pub(crate) fn text_may_require_bidi_processing(&self, node: Node) -> bool {
-        self.callbacks.text_content(node).may_require_bidi_processing
-    }
-
-    pub(crate) fn compute_inset(&self, node: Node) {
-        let used = self.containing_used();
+    /// Resolves the insets of `node`, an in-flow box in this context's lines, and keeps them for the box.
+    pub(crate) fn compute_inset(&self, node: Node) -> abspos_engine::InFlowBoxInsets {
+        let block_container_cells = self.block_container.cells;
         abspos_engine::compute_inset_native(
             self.run,
             node,
-            used.content_inline_size.get(),
-            used.content_block_size.get(),
-        );
+            &block_container_cells,
+            geometry::LogicalSize {
+                inline_size: block_container_cells.content_inline_size,
+                block_size: block_container_cells.content_block_size,
+            },
+            self.block_container.percentage_block_insets_have_definite_basis,
+        )
     }
 
     pub(crate) fn parent_commit_pending_margin_before_inline_content(&self) -> CssPixels {
@@ -1278,7 +1408,7 @@ impl<'context> InlineFormattingContext<'context> {
             x: content_box_position_in_bfc_root.x,
             y: content_box_position_in_bfc_root.y,
             width: self.inline_size_of_block_container_holding_lines(),
-            height: self.containing_used().content_block_size.get(),
+            height: self.block_container.cells.content_block_size,
         };
         self.parent.intrusion_by_floats_into_rect(rect, block_start, block_end)
     }
@@ -1324,42 +1454,58 @@ impl<'context> InlineFormattingContext<'context> {
         next.map(|next| next - containing_block_offset_in_root)
     }
 
-    fn layout_inside(&self, node: Node, available_space: AvailableSpace) -> DerivedBaselines {
+    /// Lays out the contents of `node`, which starts out with the cells `cells`, and returns the baselines of its
+    /// contents and the cells its layout left it with.
+    fn layout_inside(
+        &self,
+        node: Node,
+        available_space: AvailableSpace,
+        cells: used_values::RootInputCells,
+    ) -> (DerivedBaselines, used_values::RootInputCells) {
         let input = LayoutInput::new(
             available_space,
             self.input.containing_block_constraints,
             ParticipationInParentFormattingContext::AtomicInline,
         );
-        let formatting_context::ChildLayout {
-            outcome,
-            fragment_arrival,
-        } = formatting_context::layout_inside_child(self.run, Some(self.parent), None, node, input, false);
-        self.keep_atomic_inline_fragment_arrival(node, fragment_arrival);
-        outcome.report_percentage_block_size_dependency_of(self.run, node);
-        match outcome {
-            ChildLayoutOutcome::Created(result) => result.baselines,
-            ChildLayoutOutcome::ReenterCurrent => {
-                self.parent.run(self.run, input);
-                self.box_metrics(node).content_baselines()
-            }
-            ChildLayoutOutcome::Skipped { .. } => self.box_metrics(node).content_baselines(),
-        }
+        let laid_out = formatting_context::layout_inside_child_with_input_cells(
+            self.run,
+            Some(self.parent),
+            None,
+            node,
+            input,
+            cells,
+            self.parent.take_table_inline_layout_of(node),
+            false,
+            self.block_container.percentage_block_insets_have_definite_basis,
+        );
+        laid_out.report_percentage_block_size_dependency_of(self.run, node);
+        let baselines = laid_out.baselines();
+        let cells = laid_out.cells();
+        self.keep_placed_atomic_inline(node, laid_out.placed_child());
+        self.keep_atomic_inline_fragment_arrival(node, laid_out.into_fragment_arrival(self.run));
+        (baselines, cells)
     }
 
-    pub(crate) fn dimension_box_on_line(&self, node: Node) -> DerivedBaselines {
+    /// Lays out `node`, an atomic inline-level box on a line that starts out with the cells `cells`, and returns the
+    /// baselines of its contents and the cells its layout left it with.
+    pub(crate) fn dimension_box_on_line(
+        &self,
+        node: Node,
+        cells: used_values::RootInputCells,
+    ) -> (DerivedBaselines, used_values::RootInputCells) {
         let available_space = self.input.available_space;
         let facts = self.facts(node);
         // Any fragmented inline box should have generated line box fragments already.
         if facts.is_fragmented_inline() {
-            return DerivedBaselines::default();
+            return (DerivedBaselines::default(), cells);
         }
 
-        let content_baselines = self.layout_inside(node, available_space);
+        let (content_baselines, laid_out_cells) = self.layout_inside(node, available_space, cells);
         debug_assert!(
-            self.box_metrics(node).has_definite_inline_size(),
+            laid_out_cells.has_definite_inline_size(),
             "atomic inline-level run left its root's inline size unresolved"
         );
-        content_baselines
+        (content_baselines, laid_out_cells)
     }
 
     #[inline]
@@ -1408,7 +1554,7 @@ impl<'context> InlineFormattingContext<'context> {
                 break;
             }
             let fragment_end = fragment_start + retained_line.fragment_count as usize;
-            let line = line_box::LineBoxData {
+            let mut line = line_box::LineBoxData {
                 start: fragmentation::LinePosition::default(),
                 record: *retained_line,
                 fragments: previous.fragments[fragment_start..fragment_end]
@@ -1418,30 +1564,32 @@ impl<'context> InlineFormattingContext<'context> {
                 static_position_markers: Vec::new(),
                 inline_box_baselines: Vec::new(),
                 text_overflow_elision: None,
+                block_level_box: None,
             };
             fragment_start = fragment_end;
             let line_item_start = item_index;
             let mut running_inline_length = CssPixels::default();
             let mut matched = true;
-            for fragment in &line.fragments {
+            for fragment in &mut line.fragments {
                 let Some(item) = iterator.items().get(item_index) else {
                     matched = false;
                     break;
                 };
-                let atomic_inline = self.box_metrics(item.node);
+                let atomic_inline = item.box_cells();
                 let expected_inline_offset =
                     running_inline_length + item.margin_start + item.border_start + item.padding_start;
                 if !fragment.is_atomic_inline
                     || fragment.layout_node != item.node
                     || fragment.inline_offset != expected_inline_offset
                     || fragment.inline_length != item.inline_size
-                    || fragment.block_length != atomic_inline.content_block_size()
-                    || fragment.content_baselines != Some(item.content_baselines)
+                    || fragment.block_length != atomic_inline.content_block_size
+                    || fragment.content_baselines != Some(item.content_baselines())
                     || fragment.border_box_block_start != atomic_inline.border_box_top(false)
                 {
                     matched = false;
                     break;
                 }
+                fragment.box_cells = Some(atomic_inline);
                 running_inline_length += item.margin_start
                     + item.border_start
                     + item.padding_start
@@ -1474,7 +1622,7 @@ impl<'context> InlineFormattingContext<'context> {
     pub(crate) fn content_sizes_from_items(
         &self,
         items: &[inline_level_iterator::Item],
-        depends_on_block_size: bool,
+        prepared: &prepared_inline_content::PreparedInlineContent,
     ) -> sizing_context::ContentInlineSizes {
         let containing_style = self.style(self.containing_block);
         let container_wraps = containing_style.text_wrap_mode() == text_wrap_mode::WRAP;
@@ -1489,9 +1637,11 @@ impl<'context> InlineFormattingContext<'context> {
             container_wraps,
         );
         for index in 0..items.len() {
-            max_content_lines.append(self, items, index);
-            min_content_lines.append(self, items, index);
+            max_content_lines.append(self, items, prepared, index);
+            min_content_lines.append(self, items, prepared, index);
         }
+        max_content_lines.append_pending_start_edges();
+        min_content_lines.append_pending_start_edges();
         let (max_content_inline_size, first_line_max_content) =
             max_content_lines.lines.finish_measurement_and_first_line();
         let min_content_inline_size = min_content_lines.lines.finish_measurement();
@@ -1506,7 +1656,7 @@ impl<'context> InlineFormattingContext<'context> {
                 percentage_block_size: sizing.resolve_percentage_block_size_dependency(self.containing_block),
                 percentage_inline_basis: sizing
                     .measurement_root_observes_percentage_inline_basis(self.containing_block),
-                block_size: depends_on_block_size,
+                block_size: false,
             },
         }
     }
@@ -1524,22 +1674,34 @@ impl<'context> InlineFormattingContext<'context> {
             return TextItemWrapOpportunity::None;
         }
         if is_whitespace {
-            let next_inline_size =
-                inline_level_iterator::sequence_inline_size(self, remaining_items, false).unwrap_or_default();
-            return if next_inline_size > CssPixels::default() {
-                TextItemWrapOpportunity::BeforeWhitespaceSequence(item.border_box_inline_size() + next_inline_size)
-            } else {
-                TextItemWrapOpportunity::None
-            };
+            if style.white_space_collapse() == white_space_collapse::BREAK_SPACES {
+                // https://drafts.csswg.org/css-text-4/#valdef-white-space-collapse-break-spaces
+                // A soft wrap opportunity exists after every preserved white space character and after every other
+                // space separator (including between adjacent spaces).
+                return if line_ends_in_whitespace {
+                    TextItemWrapOpportunity::BeforeText
+                } else {
+                    TextItemWrapOpportunity::None
+                };
+            }
+            return inline_level_iterator::whitespace_and_sequence_inline_size(self, item, remaining_items).map_or(
+                TextItemWrapOpportunity::None,
+                TextItemWrapOpportunity::BeforeWhitespaceSequence,
+            );
         }
-        if item.can_break_before
-            || (can_break_after_previous_overflow_item && !self.overflow_break_applies_to_style(style))
-            || line_ends_in_whitespace
-        {
+        if item.can_break_before || line_ends_in_whitespace {
             TextItemWrapOpportunity::BeforeText
+        } else if can_break_after_previous_overflow_item && !self.overflow_break_applies_to_style(style) {
+            TextItemWrapOpportunity::AfterOverflowBreakableText
         } else {
             TextItemWrapOpportunity::None
         }
+    }
+
+    fn line_is_empty_or_ends_in_whitespace_that_wraps(&self, line: &line_box::LineBoxData) -> bool {
+        line.fragments.last().is_none_or(|fragment| {
+            fragment.ends_in_whitespace() && self.style(fragment.style_source).text_wrap_mode() == text_wrap_mode::WRAP
+        })
     }
 
     pub(crate) fn overflow_break_applies(&self, text_node: Node) -> bool {
@@ -1563,6 +1725,7 @@ impl<'context> InlineFormattingContext<'context> {
     fn break_overflowing_text_item<'builder>(
         &'builder self,
         line_builder: &mut line_builder::LineBuilder<'builder, 'context>,
+        prepared: &prepared_inline_content::PreparedInlineContent,
         item: &mut inline_level_iterator::Item,
         item_index: usize,
         mut line_limit: Option<&mut FragmentainerLineLimit>,
@@ -1575,7 +1738,7 @@ impl<'context> InlineFormattingContext<'context> {
             return false;
         }
         let style = self.style(self.parent_node(item.node));
-        let text_content = self.callbacks.text_content(item.node);
+        let text_content = self.pass.text_content(item.node);
         let letter_spacing = style.letter_spacing().to_double() as f32;
         let word_spacing = style.word_spacing().to_double() as f32;
         loop {
@@ -1596,31 +1759,630 @@ impl<'context> InlineFormattingContext<'context> {
             let line_is_empty = self.line_data().line_boxes.last().is_some_and(|line| line.is_empty());
             self.set_current_line_start_offset(item_index, item.offset_in_node);
             if line_is_empty && line_builder.current_line_has_no_space_left_by_floats() {
-                line_builder.break_line(line_builder::ForcedBreak::No, NodeSlotId::INVALID, None);
+                line_builder.break_line(line_builder::ForcedBreak::No, None, None);
                 continue;
             }
-            let split_item = item.split_for_overflow_break(
-                &text_content.text,
-                text_content.grapheme_segmenter(),
-                letter_spacing,
-                word_spacing,
-                remaining_inline_size,
-                line_is_empty,
-            );
+            let split_item = self.pass.with_grapheme_segmenter(item.node, |grapheme_segmenter| {
+                item.split_for_overflow_break(
+                    prepared,
+                    &text_content.text,
+                    grapheme_segmenter,
+                    letter_spacing,
+                    word_spacing,
+                    remaining_inline_size,
+                    line_is_empty,
+                )
+            });
             let Some(mut prefix) = split_item else {
                 if line_is_empty {
                     return false;
                 }
-                line_builder.break_line(
-                    line_builder::ForcedBreak::No,
-                    NodeSlotId::INVALID,
-                    Some(item.border_box_inline_size()),
-                );
+                line_builder.break_line(line_builder::ForcedBreak::No, None, Some(item.border_box_inline_size()));
                 continue;
             };
-            line_builder.append_text_item(&mut prefix, style.line_height());
+            line_builder.append_text_item(&mut prefix, prepared, style);
             self.set_current_line_start_offset(item_index, item.offset_in_node);
-            line_builder.break_line(line_builder::ForcedBreak::No, NodeSlotId::INVALID, None);
+            line_builder.break_line(line_builder::ForcedBreak::No, None, None);
+        }
+    }
+
+    /// Whether text-wrap-style: balance balances the lines of this context. Lines are only balanced while finding where
+    /// they break leaves the rest of the layout alone, so not with block-level boxes among them, and not when they are
+    /// clamped or fragmented.
+    fn balances_lines(
+        &self,
+        iterator: &inline_level_iterator::InlineLevelIterator,
+        fragmentation: Option<fragmentation::LineRootFragmentation>,
+    ) -> bool {
+        let style = self.style(self.containing_block);
+        if style.text_wrap_style() != text_wrap_style::BALANCE || style.text_wrap_mode() != text_wrap_mode::WRAP {
+            return false;
+        }
+        if self.parent.has_line_clamp()
+            || self.run.fragmentainer.is_some()
+            || iterator.shares_items()
+            || fragmentation.is_some()
+        {
+            return false;
+        }
+        if !matches!(self.input.available_space.inline_size, AvailableSize::Definite(available) if available > CssPixels::default())
+        {
+            return false;
+        }
+        // NB: Floats are laid out ahead of the lines, before the floats ahead of them are placed, so not the ones whose
+        //     stretch inline size avoids those floats.
+        iterator.items().iter().all(|item| {
+            item.type_.stays_on_lines()
+                || (item.type_ == inline_level_iterator::ItemType::FloatingElement
+                    && !self.style(item.node).width().is_stretch())
+        })
+    }
+
+    /// Lays out the floats among the items of `iterator` ahead of the lines, so that finding where the lines break
+    /// can float them beside the lines without laying them out again.
+    fn lay_out_floats_ahead_of_lines(&self, iterator: &inline_level_iterator::InlineLevelIterator) {
+        for item in iterator.items() {
+            if item.type_ == inline_level_iterator::ItemType::FloatingElement {
+                let laid_out_float = self.lay_out_float_ahead_of_its_position(item.node);
+                self.floats_laid_out_ahead_of_lines
+                    .borrow_mut()
+                    .insert(item.node, laid_out_float);
+            }
+        }
+    }
+
+    fn lay_out_float_ahead_of_its_position(
+        &self,
+        node: Node,
+    ) -> block_formatting_context::FloatLaidOutAheadOfItsPosition {
+        // NB: Every float is sized in cells ahead of its layout, which takes them.
+        let cells_of_float_ahead_of_its_layout = Cell::new(used_values::cells_before_sizing(
+            &self.pass,
+            node,
+            self.input.containing_block_constraints,
+        ));
+        self.parent.lay_out_float_ahead_of_its_position(
+            self.run,
+            block_formatting_context::ChildSizedHere::ahead_of_its_run(node, &cells_of_float_ahead_of_its_layout),
+            self.block_container,
+            self.input.clone(),
+            self.containing_block_position_in_bfc_root,
+        )
+    }
+
+    // https://drafts.csswg.org/css-text-4/#valdef-text-wrap-style-balance
+    // Line breaks are chosen to balance the remaining (empty) space in each line box, if better balance than auto is
+    // possible. This should avoid changing-- and in the case of 5 or fewer lines must not change-- the number of line
+    // boxes the block would contain if text-wrap were set to auto.
+    // ...
+    // The remaining space to consider is that which remains after placing floats and inline content, but before any
+    // adjustments due to text justification. Line boxes are balanced when the standard deviation from the average
+    // inline-size of the remaining space in each line box is reduced over the block (including lines that end in a
+    // forced line break).
+    // ...
+    // Groups of lines separated by a forced line break are processed separately.
+    /// The inline size taken off the available inline size of each line of each group to balance them, if they are
+    /// balanced. Leaving each line of a group the same space unused balances the space that remains on them.
+    fn balancing_reductions(&self, iterator: &inline_level_iterator::InlineLevelIterator) -> Vec<Option<CssPixels>> {
+        let items = iterator.items();
+        let group_ends: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.type_ == inline_level_iterator::ItemType::ForcedBreak)
+            .map(|(index, _)| index)
+            .chain(std::iter::once(items.len()))
+            .collect();
+        let state = self.state_before_finding_line_breaks();
+        let mut line_builder = line_builder::LineBuilder::new_for_finding_balanced_line_breaks(self);
+        let mut reductions = Vec::new();
+        let mut group_start = 0;
+        for (group_index, &group_end) in group_ends.iter().enumerate() {
+            // NB: Breaking the items looks ahead past the forced break after them, as far as the next group reaches.
+            let look_ahead_end = group_ends
+                .get(group_index + 1)
+                .map_or(items.len(), |&next_group_end| (next_group_end + 1).min(items.len()));
+            let reduction = self.balancing_reduction_of_group(
+                iterator,
+                group_start..group_end,
+                look_ahead_end,
+                &line_builder,
+                &reductions,
+            );
+            reductions.push(reduction);
+            if group_end == items.len() {
+                break;
+            }
+            // NB: Break the group and the forced break after it into lines as balanced, so that the lines of the next
+            //     group are tried from where they start.
+            line_builder.set_balancing_reductions(reductions.clone());
+            let mut group_items = iterator.duplicate(group_start..group_end + 1, look_ahead_end);
+            let item_count = group_items.items().len();
+            self.break_items_into_lines(&mut group_items, &mut line_builder, item_count, None, None, None);
+            group_start = group_end + 1;
+        }
+        self.line_data_mut().line_boxes.clear();
+        self.restore_state_after_finding_line_breaks(state);
+        reductions
+    }
+
+    /// The inline size taken off the available inline size of each line of the items in `group` to balance them:
+    /// found by bisecting down to a pixel, it breaks the items into as many lines as the available inline size does.
+    fn balancing_reduction_of_group<'builder>(
+        &'builder self,
+        iterator: &inline_level_iterator::InlineLevelIterator,
+        group: std::ops::Range<usize>,
+        look_ahead_end: usize,
+        line_builder_at_group_start: &line_builder::LineBuilder<'builder, 'context>,
+        reductions_of_previous_groups: &[Option<CssPixels>],
+    ) -> Option<CssPixels> {
+        // INTEROP: Only balance up to 6 lines, since each try breaks all of the lines again.
+        const MAXIMUM_LINE_COUNT: usize = 6;
+        let available_inline_size = self.input.available_space.inline_size.to_px_or_zero();
+        // NB: Skip measuring lines for content far too long to balance.
+        let content_inline_size = iterator.items()[group.clone()]
+            .iter()
+            .fold(CssPixels::default(), |sum, item| sum + item.border_box_inline_size());
+        if content_inline_size > available_inline_size * (MAXIMUM_LINE_COUNT * 2) {
+            return None;
+        }
+        let find_line_breaks = |reduction| {
+            self.find_line_breaks_of_group(
+                iterator,
+                group.clone(),
+                look_ahead_end,
+                line_builder_at_group_start,
+                reductions_of_previous_groups,
+                reduction,
+            )
+        };
+        let (line_count, inline_size_of_lines) = find_line_breaks(CssPixels::default());
+        if line_count <= 1 || line_count > MAXIMUM_LINE_COUNT {
+            return None;
+        }
+        // NB: Bisect between no reduction and one that leaves less than the average line, which is too much unless
+        //     lines overflow.
+        let mut too_much = available_inline_size - (inline_size_of_lines / line_count).scaled(0.8);
+        let mut reduction = CssPixels::default();
+        while too_much - reduction > CssPixels::from_integer(1) {
+            let candidate = reduction + (too_much - reduction) / 2;
+            if find_line_breaks(candidate).0 <= line_count {
+                reduction = candidate;
+            } else {
+                too_much = candidate;
+            }
+        }
+        (reduction > CssPixels::default()).then_some(reduction)
+    }
+
+    /// The number of lines of the items in `group`, and the sum of their inline sizes, when `line_builder_at_group_start`
+    /// breaks them into lines reduced by `reduction`. The lines and floats of the context are left as they were.
+    fn find_line_breaks_of_group<'builder>(
+        &'builder self,
+        iterator: &inline_level_iterator::InlineLevelIterator,
+        group: std::ops::Range<usize>,
+        look_ahead_end: usize,
+        line_builder_at_group_start: &line_builder::LineBuilder<'builder, 'context>,
+        reductions_of_previous_groups: &[Option<CssPixels>],
+        reduction: CssPixels,
+    ) -> (usize, CssPixels) {
+        let state = self.state_before_finding_line_breaks();
+        // NB: The lines of the group start with the current line, and breaking it can change the line before it.
+        let first_line_index = self.line_data().line_boxes.len() - 1;
+        let first_changed_line_index = first_line_index.saturating_sub(1);
+        let lines_before_breaking = self.line_data().line_boxes[first_changed_line_index..].to_vec();
+        let mut line_builder = line_builder_at_group_start.clone();
+        let mut reductions = reductions_of_previous_groups.to_vec();
+        reductions.push(Some(reduction));
+        line_builder.set_balancing_reductions(reductions);
+        let mut group_items = iterator.duplicate(group, look_ahead_end);
+        let item_count = group_items.items().len();
+        self.break_items_into_lines(&mut group_items, &mut line_builder, item_count, None, None, None);
+        let mut data = self.line_data_mut();
+        let lines = &mut data.line_boxes;
+        let mut end = lines.len();
+        while end > first_line_index && lines[end - 1].is_empty() {
+            end -= 1;
+        }
+        let inline_size_of_lines = lines[first_line_index..end]
+            .iter_mut()
+            .fold(CssPixels::default(), |sum, line| {
+                line.trim_trailing_whitespace();
+                sum + line.inline_length
+            });
+        lines.truncate(first_changed_line_index);
+        lines.extend(lines_before_breaking);
+        drop(data);
+        self.restore_state_after_finding_line_breaks(state);
+        (end - first_line_index, inline_size_of_lines)
+    }
+
+    /// The state of this context and its parent that breaking items into lines changes beyond the lines.
+    fn state_before_finding_line_breaks(&self) -> StateBeforeFindingLineBreaks {
+        StateBeforeFindingLineBreaks {
+            parent: self.parent.state_before_finding_line_breaks(),
+            block_axis_float_clearance: self.block_axis_float_clearance.get(),
+        }
+    }
+
+    /// Restores the state that breaking items into lines changed beyond the lines, only to find where they break.
+    fn restore_state_after_finding_line_breaks(&self, state: StateBeforeFindingLineBreaks) {
+        self.parent.restore_state_after_finding_line_breaks(state.parent);
+        self.block_axis_float_clearance.set(state.block_axis_float_clearance);
+    }
+
+    /// Breaks the items left in `iterator` into lines with `line_builder`. `item_count` is the number of items the
+    /// iterator started with.
+    fn break_items_into_lines<'builder>(
+        &'builder self,
+        iterator: &mut inline_level_iterator::InlineLevelIterator,
+        line_builder: &mut line_builder::LineBuilder<'builder, 'context>,
+        item_count: usize,
+        mut pending_resume_offset: Option<usize>,
+        mut line_limit: Option<FragmentainerLineLimit>,
+        mut consumed_item_nodes: Option<Vec<(usize, Node)>>,
+    ) -> BrokenLines<'builder, 'context> {
+        let shares_items = iterator.shares_items();
+        let mut leading_margin = CssPixels::default();
+        let mut leading_border = CssPixels::default();
+        let mut leading_padding = CssPixels::default();
+        let mut leading_right_to_left_end_margin = CssPixels::default();
+        let mut collapsed_whitespace_node = NodeSlotId::INVALID;
+        let mut absolute_boxes = Vec::new();
+        let mut previous_text_item_allows_overflow_break_after = false;
+        let mut whitespace_measured_next_run = false;
+        let mut state_at_clamp_point = None;
+        let mut items_after_clamp_point = Vec::new();
+        let mut stopped_at_line_limit = false;
+        loop {
+            if self.stops_at_line_clamp_point(line_builder, &mut state_at_clamp_point) {
+                break;
+            }
+            if line_limit.as_mut().is_some_and(|limit| limit.is_reached(self)) {
+                stopped_at_line_limit = true;
+                break;
+            }
+            let Some(mut item) = iterator.next() else {
+                break;
+            };
+            let item_index = item_count - iterator.items().len() - 1;
+            if let Some(consumed_item_nodes) = consumed_item_nodes.as_mut() {
+                consumed_item_nodes.push((item_index, item.node));
+            }
+            if let Some(offset_in_node) = pending_resume_offset.take()
+                && item.type_ == inline_level_iterator::ItemType::Text
+                && offset_in_node > item.offset_in_node
+            {
+                let style = self.style(self.parent_node(item.node));
+                let text_content = self.pass.text_content(item.node);
+                item.drop_prefix_before(
+                    iterator.prepared_content(),
+                    offset_in_node,
+                    &text_content.text,
+                    style.letter_spacing().to_double() as f32,
+                    style.word_spacing().to_double() as f32,
+                );
+            }
+            let has_leading_edges = leading_margin != CssPixels::default()
+                || leading_border != CssPixels::default()
+                || leading_padding != CssPixels::default();
+            if !has_leading_edges {
+                self.current_line_start.set(fragmentation::LinePosition {
+                    item_index,
+                    offset_in_node: item.offset_in_node,
+                });
+            }
+            let can_break_after_previous_overflow_item =
+                std::mem::take(&mut previous_text_item_allows_overflow_break_after);
+            let run_fits_after_previous_whitespace = std::mem::take(&mut whitespace_measured_next_run);
+            let line_starts_with_whitespace = self
+                .line_data()
+                .line_boxes
+                .last()
+                .is_none_or(|line| line.is_empty_or_ends_in_whitespace() || line.has_block_level_box);
+            if item.is_collapsible_whitespace && line_starts_with_whitespace {
+                // NB: The whitespace disappears, but the inline boxes that end with it still end on this line.
+                collapsed_whitespace_node = item.node;
+                leading_margin += item.margin_start;
+                leading_border += item.border_start;
+                leading_padding += item.padding_start;
+                leading_right_to_left_end_margin += item.entered_right_to_left_end_margin;
+                let zero = CssPixels::default();
+                if item.margin_end != zero || item.border_end != zero || item.padding_end != zero {
+                    // NB: A box that ends here started on this line, so its start edges come before its end edges.
+                    line_builder.append_start_edges_of_collapsed_whitespace(
+                        item.node,
+                        std::mem::take(&mut leading_margin),
+                        std::mem::take(&mut leading_border),
+                        std::mem::take(&mut leading_padding),
+                    );
+                    line_builder.append_end_edges_of_collapsed_whitespace(
+                        item.node,
+                        item.margin_end,
+                        item.border_end,
+                        item.padding_end,
+                    );
+                }
+                if self.style(self.style_source(item.node)).text_wrap_mode() == text_wrap_mode::WRAP {
+                    let next_inline_size = iterator.next_inline_run_size(self).unwrap_or_default();
+                    if next_inline_size > CssPixels::default() {
+                        line_builder.prepare_to_append_inline_content();
+                        line_builder.break_if_needed(next_inline_size);
+                    }
+                }
+                continue;
+            }
+
+            // NB: A float is not on the line, so the leading edges wait for the next item that is.
+            if item.type_ != inline_level_iterator::ItemType::FloatingElement {
+                item.margin_start += leading_margin;
+                item.border_start += leading_border;
+                item.padding_start += leading_padding;
+                item.entered_right_to_left_end_margin += leading_right_to_left_end_margin;
+                leading_margin = CssPixels::default();
+                leading_border = CssPixels::default();
+                leading_padding = CssPixels::default();
+                leading_right_to_left_end_margin = CssPixels::default();
+            }
+
+            match item.type_ {
+                inline_level_iterator::ItemType::InlineEdge => {
+                    if self.stops_at_line_clamp_point(line_builder, &mut state_at_clamp_point) {
+                        break;
+                    }
+                    line_builder.append_inline_edge(&item);
+                }
+                inline_level_iterator::ItemType::ForcedBreak => {
+                    line_builder.append_start_edges_of_collapsed_whitespace(
+                        collapsed_whitespace_node,
+                        item.margin_start,
+                        item.border_start,
+                        item.padding_start,
+                    );
+                    self.current_line_start.set(fragmentation::LinePosition {
+                        item_index: item_index + 1,
+                        offset_in_node: 0,
+                    });
+                    let continuation = iterator.next_unbreakable_run_inline_size(self);
+                    let position = iterator.forced_break_position(&item);
+                    line_builder.break_line(line_builder::ForcedBreak::Yes, Some(position), continuation);
+                    if !item.node.is_invalid() && self.clear_floating_boxes(item.node) {
+                        line_builder.did_introduce_clearance(self.block_axis_float_clearance.get());
+                        self.reset_parent_margin_state();
+                    }
+                }
+                inline_level_iterator::ItemType::Element => {
+                    line_builder.prepare_to_append_inline_content();
+                    if shares_items && !self.laid_out_atomic_inline(item.node) {
+                        // NB: The box is laid out again in this run, and keeps the content baselines it had.
+                        let cells = self.hold_atomic_inline(item.node);
+                        let (_, laid_out_cells) = self.dimension_box_on_line(item.node, cells);
+                        item.set_box_cells(laid_out_cells);
+                    }
+                    if !line_builder.only_finds_line_breaks() {
+                        let insets = self.compute_inset(item.node);
+                        self.update_placed_atomic_inline(item.node, |placed_child| {
+                            placed_child.with_in_flow_box_insets(insets)
+                        });
+                    }
+                    if self.style(self.containing_block).text_wrap_mode() == text_wrap_mode::WRAP {
+                        let mut minimum = item.border_box_inline_size();
+                        if item.margin_start < CssPixels::default() {
+                            minimum += item.margin_start;
+                        }
+                        if item.margin_end < CssPixels::default() {
+                            minimum += item.margin_end;
+                        }
+                        line_builder.break_if_needed(minimum);
+                        line_builder.note_soft_wrap_opportunity();
+                    }
+                    if self.stops_at_line_clamp_point(line_builder, &mut state_at_clamp_point) {
+                        break;
+                    }
+                    line_builder.append_box(&item);
+                }
+                inline_level_iterator::ItemType::BlockLevelBox => {
+                    leading_margin += item.margin_start;
+                    leading_border += item.border_start;
+                    leading_padding += item.padding_start;
+                    leading_right_to_left_end_margin += item.entered_right_to_left_end_margin;
+                    line_builder.finish_current_line_before_block_level_box();
+                    if self.stops_at_line_clamp_point(line_builder, &mut state_at_clamp_point) {
+                        break;
+                    }
+                    let relative_insets = self.relative_insets_of_inline_ancestors(self.pass.parent(item.node));
+                    let collapses_through = self.parent.layout_interrupting_block_inside_inline_context(
+                        self.run,
+                        item.node,
+                        self.block_container,
+                        self.input.clone(),
+                        self.containing_block_position_in_bfc_root,
+                        line_builder,
+                        state_at_clamp_point.is_some(),
+                        if relative_insets.found_fragmented_inline_node {
+                            FfiCssPixelPoint {
+                                x: relative_insets.offset_x,
+                                y: relative_insets.offset_y,
+                            }
+                        } else {
+                            FfiCssPixelPoint::default()
+                        },
+                    );
+                    self.margins_collapse_through_interrupting_blocks
+                        .borrow_mut()
+                        .insert(item.node, collapses_through);
+                }
+                inline_level_iterator::ItemType::AbsolutelyPositionedElement => {
+                    if !self.facts(item.node).is_box() {
+                        continue;
+                    }
+                    if state_at_clamp_point.is_some() {
+                        items_after_clamp_point.push((item.type_, item.node));
+                        continue;
+                    }
+                    let preceded = item.preceded_by_unattached_inline_start_edges
+                        || item.margin_start != CssPixels::default()
+                        || item.border_start != CssPixels::default()
+                        || item.padding_start != CssPixels::default();
+                    line_builder.append_start_edges_of_collapsed_whitespace(
+                        collapsed_whitespace_node,
+                        item.margin_start,
+                        item.border_start,
+                        item.padding_start,
+                    );
+                    line_builder.append_static_position_marker(item.node, preceded);
+                    absolute_boxes.push(item.node);
+                }
+                inline_level_iterator::ItemType::FloatingElement => {
+                    line_builder.commit_pending_margin_before_float();
+                    self.clear_floating_boxes(item.node);
+                    line_builder.set_unbreakable_run_inline_size_interrupted_by_float(
+                        iterator.next_unbreakable_run_inline_size(self).unwrap_or_default(),
+                    );
+                    if line_builder.only_finds_line_breaks() {
+                        let cells = self
+                            .floats_laid_out_ahead_of_lines
+                            .borrow()
+                            .get(&item.node)
+                            .expect("floats among balanced lines are laid out ahead of them")
+                            .cells;
+                        self.parent.add_float_for_finding_line_breaks(
+                            item.node,
+                            &cells,
+                            self.block_container,
+                            self.input.clone(),
+                            self.containing_block_position_in_bfc_root,
+                            line_builder,
+                        );
+                        continue;
+                    }
+                    let mut fragment_facts = run_state::FragmentFactsDecidedByParent::default();
+                    if state_at_clamp_point.is_some() {
+                        fragment_facts.show.hide_after_clamp_point();
+                    }
+                    let laid_out_ahead = self.floats_laid_out_ahead_of_lines.borrow_mut().remove(&item.node);
+                    let laid_out_float =
+                        laid_out_ahead.unwrap_or_else(|| self.lay_out_float_ahead_of_its_position(item.node));
+                    let (insets, _, _) = self.parent.position_laid_out_float(
+                        self.run,
+                        laid_out_float,
+                        self.block_container,
+                        self.input.clone(),
+                        self.containing_block_position_in_bfc_root,
+                        CssPixels::default(),
+                        Some(&mut *line_builder),
+                        fragment_facts,
+                    );
+                    self.used_insets_of_floats
+                        .borrow_mut()
+                        .insert(item.node, insets.used_insets.unwrap_or_default());
+                }
+                inline_level_iterator::ItemType::Text => {
+                    line_builder.prepare_to_append_inline_content();
+                    let style = self.style(self.parent_node(item.node));
+                    if style.text_wrap_mode() == text_wrap_mode::WRAP {
+                        let is_whitespace = item.is_collapsible_whitespace || item.is_ascii_whitespace(self);
+                        let line_ends_in_whitespace = self
+                            .line_data()
+                            .line_boxes
+                            .last()
+                            .is_some_and(|line| self.line_is_empty_or_ends_in_whitespace_that_wraps(line));
+                        let opportunity = self.text_item_wrap_opportunity(
+                            &item,
+                            style,
+                            is_whitespace,
+                            iterator.items(),
+                            line_ends_in_whitespace,
+                            can_break_after_previous_overflow_item,
+                        );
+                        let overflow_break_allowed = !is_whitespace && self.overflow_break_applies_to_style(style);
+                        match opportunity {
+                            TextItemWrapOpportunity::BeforeWhitespaceSequence(sequence_inline_size) => {
+                                let broke_line = if iterator.next_non_whitespace_text_allows_overflow_break(self) {
+                                    line_builder.break_if_needed_before_overflow_breakable_item(sequence_inline_size)
+                                } else {
+                                    line_builder.break_if_needed(sequence_inline_size)
+                                };
+                                if broke_line {
+                                    line_builder.set_trailing_whitespace_on_previous_line(&item);
+                                    let next_line_start = fragmentation::LinePosition {
+                                        item_index: item_index + 1,
+                                        offset_in_node: 0,
+                                    };
+                                    self.current_line_start.set(next_line_start);
+                                    if let Some(line) = self.line_data_mut().line_boxes.last_mut() {
+                                        line.start = next_line_start;
+                                    }
+                                    continue;
+                                }
+                                whitespace_measured_next_run = true;
+                            }
+                            TextItemWrapOpportunity::BeforeText
+                            | TextItemWrapOpportunity::AfterOverflowBreakableText => {
+                                let measure_rest_of_run = !is_whitespace
+                                    && !run_fits_after_previous_whitespace
+                                    && line_builder.can_break_before_next_item();
+                                let unbreakable_run_inline_size = if measure_rest_of_run {
+                                    let stop_at_overflow_breakable_text = opportunity
+                                        == TextItemWrapOpportunity::AfterOverflowBreakableText
+                                        || line_builder.current_line_is_empty();
+                                    iterator.unbreakable_run_inline_size(self, &item, stop_at_overflow_breakable_text)
+                                } else {
+                                    inline_level_iterator::inline_extent([&item])
+                                };
+                                if overflow_break_allowed {
+                                    line_builder
+                                        .break_if_needed_before_overflow_breakable_item(unbreakable_run_inline_size);
+                                } else {
+                                    line_builder.break_if_needed(unbreakable_run_inline_size);
+                                }
+                                line_builder.note_soft_wrap_opportunity();
+                            }
+                            TextItemWrapOpportunity::None => {}
+                        }
+                        if overflow_break_allowed {
+                            if self.break_overflowing_text_item(
+                                line_builder,
+                                iterator.prepared_content(),
+                                &mut item,
+                                item_index,
+                                line_limit.as_mut(),
+                                &mut state_at_clamp_point,
+                            ) {
+                                stopped_at_line_limit = true;
+                                break;
+                            }
+                            previous_text_item_allows_overflow_break_after = true;
+                        }
+                    } else if item.can_break_before || can_break_after_previous_overflow_item {
+                        line_builder.break_if_needed(iterator.unbreakable_run_inline_size(
+                            self,
+                            &item,
+                            !item.can_break_before,
+                        ));
+                        line_builder.note_soft_wrap_opportunity();
+                    }
+                    if self.stops_at_line_clamp_point(line_builder, &mut state_at_clamp_point) {
+                        break;
+                    }
+                    line_builder.append_text_item(&mut item, iterator.prepared_content(), style);
+                }
+            }
+        }
+        if iterator.items().is_empty() {
+            line_builder.append_start_edges_of_collapsed_whitespace(
+                collapsed_whitespace_node,
+                leading_margin,
+                leading_border,
+                leading_padding,
+            );
+            line_builder.keep_line_of_collapsed_whitespace_edges();
+        }
+        BrokenLines {
+            absolute_boxes,
+            state_at_clamp_point,
+            items_after_clamp_point,
+            stopped_at_line_limit,
+            consumed_item_nodes,
         }
     }
 
@@ -1628,7 +2390,14 @@ impl<'context> InlineFormattingContext<'context> {
         self.fragmented_inlines_in_pre_order = iterator.fragmented_inlines_in_pre_order(self);
         let fragmentation = self.parent.line_root_fragmentation(self.containing_block);
         let resume = fragmentation.and_then(|fragmentation| fragmentation.resume);
-        let (reused_lines, reused_item_count) = if self.parent.has_line_clamp() || resume.is_some() {
+        let balances_lines = self.balances_lines(&iterator, fragmentation);
+        // NB: A reused first line box keeps the outside marker it was laid out with.
+        let (reused_lines, reused_item_count) = if self.parent.has_line_clamp()
+            || resume.is_some()
+            || balances_lines
+            || self.parent.pending_outside_marker_line().is_some()
+            || self.facts(self.containing_block).is_list_item_box()
+        {
             Default::default()
         } else {
             self.parent
@@ -1655,7 +2424,7 @@ impl<'context> InlineFormattingContext<'context> {
         } else {
             Vec::new()
         };
-        let mut pending_resume_offset = resume.map(|resume| resume.offset_in_node);
+        let pending_resume_offset = resume.map(|resume| resume.offset_in_node);
         self.inline_boxes_continued_from_previous_fragment = {
             let (before, after) = iterator.items().split_at(start_item_index.min(item_count));
             let has_node = |item: &&inline_level_iterator::Item| !item.node.is_invalid();
@@ -1680,6 +2449,13 @@ impl<'context> InlineFormattingContext<'context> {
             && start_item_index > 0
             && iterator.items()[start_item_index - 1].type_ == inline_level_iterator::ItemType::ForcedBreak;
         iterator.skip_items(start_item_index);
+        // NB: Trials to balance the lines move the start of the current line, so balance before the lines start.
+        let balancing_reductions = if balances_lines {
+            self.lay_out_floats_ahead_of_lines(&iterator);
+            self.balancing_reductions(&iterator)
+        } else {
+            Vec::new()
+        };
         self.current_line_start.set(fragmentation::LinePosition {
             item_index: start_item_index,
             offset_in_node: pending_resume_offset.unwrap_or_default(),
@@ -1692,32 +2468,14 @@ impl<'context> InlineFormattingContext<'context> {
         } else {
             line_builder::LineBuilder::new_after_reused_lines(self)
         };
+        line_builder.set_balancing_reductions(balancing_reductions);
 
-        let mut leading_margin = CssPixels::default();
-        let mut leading_border = CssPixels::default();
-        let mut leading_padding = CssPixels::default();
-        let mut absolute_boxes = Vec::new();
-
-        let mut previous_text_item_allows_overflow_break_after = false;
-        let mut state_at_clamp_point = None;
-        let mut items_after_clamp_point = Vec::new();
         let mut floating_boxes_after_clamp_point = Vec::new();
         let floating_box_count_before_lines = self.parent.floating_box_count();
-        let mut line_limit = fragmentation
+        let line_limit = fragmentation
             .filter(|_| !self.parent.has_line_clamp())
             .and_then(|fragmentation| fragmentation.block_size)
-            .filter(|_| {
-                shares_items
-                    || iterator.items().iter().all(|item| {
-                        matches!(
-                            item.type_,
-                            inline_level_iterator::ItemType::Text
-                                | inline_level_iterator::ItemType::Element
-                                | inline_level_iterator::ItemType::ForcedBreak
-                                | inline_level_iterator::ItemType::AbsolutelyPositionedElement
-                        )
-                    })
-            })
+            .filter(|_| shares_items || iterator.items().iter().all(|item| item.type_.stays_on_lines()))
             .map(|block_size| FragmentainerLineLimit {
                 block_size,
                 widows: self.style(self.containing_block).widows().max(1) as usize,
@@ -1725,254 +2483,24 @@ impl<'context> InlineFormattingContext<'context> {
                 lines_past_end: 0,
                 minimum_line_block_size: None,
             });
-        let mut stopped_at_line_limit = false;
-        let mut consumed_item_nodes = (self.run.fragmentainer.is_some()
+        let consumed_item_nodes = (self.run.fragmentainer.is_some()
             && self.run.fragments.is_some()
             && !iterator.entered_inline_boxes().is_empty())
         .then(Vec::new);
-        loop {
-            if self.stops_at_line_clamp_point(&line_builder, &mut state_at_clamp_point) {
-                break;
-            }
-            if line_limit.as_mut().is_some_and(|limit| limit.is_reached(self)) {
-                stopped_at_line_limit = true;
-                break;
-            }
-            let Some(mut item) = iterator.next() else {
-                break;
-            };
-            let item_index = item_count - iterator.items().len() - 1;
-            if let Some(consumed_item_nodes) = consumed_item_nodes.as_mut() {
-                consumed_item_nodes.push((item_index, item.node));
-            }
-            if let Some(offset_in_node) = pending_resume_offset.take()
-                && item.type_ == inline_level_iterator::ItemType::Text
-                && offset_in_node > item.offset_in_node
-            {
-                let style = self.style(self.parent_node(item.node));
-                let text_content = self.callbacks.text_content(item.node);
-                item.drop_prefix_before(
-                    offset_in_node,
-                    &text_content.text,
-                    style.letter_spacing().to_double() as f32,
-                    style.word_spacing().to_double() as f32,
-                );
-            }
-            let has_leading_edges = leading_margin != CssPixels::default()
-                || leading_border != CssPixels::default()
-                || leading_padding != CssPixels::default();
-            if !has_leading_edges {
-                self.current_line_start.set(fragmentation::LinePosition {
-                    item_index,
-                    offset_in_node: item.offset_in_node,
-                });
-            }
-            let can_break_after_previous_overflow_item =
-                std::mem::take(&mut previous_text_item_allows_overflow_break_after);
-            let line_starts_with_whitespace = self
-                .line_data()
-                .line_boxes
-                .last()
-                .is_none_or(|line| line.is_empty_or_ends_in_whitespace() || line.has_block_level_box);
-            if item.is_collapsible_whitespace && line_starts_with_whitespace {
-                if self.style(self.style_source(item.node)).text_wrap_mode() == text_wrap_mode::WRAP {
-                    let next_inline_size = iterator.next_inline_run_size(self).unwrap_or_default();
-                    if next_inline_size > CssPixels::default() {
-                        line_builder.prepare_to_append_inline_content();
-                        line_builder.break_if_needed(next_inline_size);
-                    }
-                }
-                leading_margin += item.margin_start;
-                leading_border += item.border_start;
-                leading_padding += item.padding_start;
-                continue;
-            }
-
-            item.margin_start += leading_margin;
-            item.border_start += leading_border;
-            item.padding_start += leading_padding;
-            leading_margin = CssPixels::default();
-            leading_border = CssPixels::default();
-            leading_padding = CssPixels::default();
-
-            match item.type_ {
-                inline_level_iterator::ItemType::ForcedBreak => {
-                    self.current_line_start.set(fragmentation::LinePosition {
-                        item_index: item_index + 1,
-                        offset_in_node: 0,
-                    });
-                    let continuation = iterator.next_inline_run_size(self);
-                    line_builder.break_line(line_builder::ForcedBreak::Yes, item.node, continuation);
-                    if !item.node.is_invalid() && self.clear_floating_boxes(item.node) {
-                        line_builder.did_introduce_clearance(self.block_axis_float_clearance.get());
-                        self.reset_parent_margin_state();
-                    }
-                }
-                inline_level_iterator::ItemType::Element => {
-                    line_builder.prepare_to_append_inline_content();
-                    if shares_items && !self.run.records.holds_box(item.node) {
-                        self.hold_atomic_inline(item.node);
-                        self.dimension_box_on_line(item.node);
-                    }
-                    self.compute_inset(item.node);
-                    if self.style(self.containing_block).text_wrap_mode() == text_wrap_mode::WRAP {
-                        let mut minimum = item.border_box_inline_size();
-                        if item.margin_start < CssPixels::default() {
-                            minimum += item.margin_start;
-                        }
-                        if item.margin_end < CssPixels::default() {
-                            minimum += item.margin_end;
-                        }
-                        line_builder.break_if_needed(minimum);
-                        line_builder.note_soft_wrap_opportunity();
-                    }
-                    if self.stops_at_line_clamp_point(&line_builder, &mut state_at_clamp_point) {
-                        break;
-                    }
-                    line_builder.append_box(
-                        item.node,
-                        item.border_start + item.padding_start,
-                        item.padding_end + item.border_end,
-                        item.margin_start,
-                        item.margin_end,
-                        item.content_baselines,
-                    );
-                }
-                inline_level_iterator::ItemType::BlockLevelBox => {
-                    leading_margin += item.margin_start;
-                    leading_border += item.border_start;
-                    leading_padding += item.padding_start;
-                    line_builder.finish_current_line_before_block_level_box();
-                    if self.stops_at_line_clamp_point(&line_builder, &mut state_at_clamp_point) {
-                        break;
-                    }
-                    self.parent.layout_interrupting_block_inside_inline_context(
-                        self.run,
-                        item.node,
-                        self.containing_block,
-                        self.input,
-                        self.containing_block_position_in_bfc_root,
-                        &mut line_builder,
-                        state_at_clamp_point.is_some(),
-                    );
-                }
-                inline_level_iterator::ItemType::AbsolutelyPositionedElement => {
-                    if !self.facts(item.node).is_box() {
-                        continue;
-                    }
-                    if state_at_clamp_point.is_some() {
-                        items_after_clamp_point.push((item.type_, item.node));
-                        continue;
-                    }
-                    let preceded = item.preceded_by_unattached_inline_start_edges
-                        || item.margin_start != CssPixels::default()
-                        || item.border_start != CssPixels::default()
-                        || item.padding_start != CssPixels::default();
-                    line_builder.append_static_position_marker(item.node, preceded);
-                    absolute_boxes.push(item.node);
-                }
-                inline_level_iterator::ItemType::FloatingElement => {
-                    line_builder.commit_pending_margin_before_float();
-                    if formatting_context::formatting_context_type_created_by_box(NodeFacts::new(
-                        &self.run.callbacks,
-                        item.node,
-                    ))
-                    .is_some()
-                    {
-                        self.parent.keep_child_for_its_run_and_size_it_ahead(
-                            item.node,
-                            self.input.containing_block_constraints,
-                        );
-                    } else {
-                        self.create_used_values(item.node, self.input.containing_block_constraints);
-                    }
-                    if state_at_clamp_point.is_some() {
-                        self.run.records.hide_for_line_clamp(item.node);
-                    }
-                    self.clear_floating_boxes(item.node);
-                    line_builder.set_unbreakable_run_inline_size_interrupted_by_float(
-                        iterator.next_unbreakable_run_inline_size(self),
-                    );
-                    self.parent.layout_floating_box(
-                        self.run,
-                        item.node,
-                        self.input,
-                        self.containing_block_position_in_bfc_root,
-                        CssPixels::default(),
-                        Some(&mut line_builder),
-                    );
-                }
-                inline_level_iterator::ItemType::Text => {
-                    line_builder.prepare_to_append_inline_content();
-                    let style = self.style(self.parent_node(item.node));
-                    if style.text_wrap_mode() == text_wrap_mode::WRAP {
-                        let is_whitespace = item.is_collapsible_whitespace || item.is_ascii_whitespace(self);
-                        let item_inline_size = item.border_box_inline_size();
-                        let line_ends_in_whitespace = self
-                            .line_data()
-                            .line_boxes
-                            .last()
-                            .is_some_and(line_box::LineBoxData::is_empty_or_ends_in_whitespace);
-                        let opportunity = self.text_item_wrap_opportunity(
-                            &item,
-                            style,
-                            is_whitespace,
-                            iterator.items(),
-                            line_ends_in_whitespace,
-                            can_break_after_previous_overflow_item,
-                        );
-                        let overflow_break_allowed = !is_whitespace && self.overflow_break_applies_to_style(style);
-                        match opportunity {
-                            TextItemWrapOpportunity::BeforeWhitespaceSequence(sequence_inline_size) => {
-                                let broke_line = if iterator.next_non_whitespace_text_allows_overflow_break(self) {
-                                    line_builder.break_if_needed_before_overflow_breakable_item(sequence_inline_size)
-                                } else {
-                                    line_builder.break_if_needed(sequence_inline_size)
-                                };
-                                if broke_line {
-                                    line_builder.set_trailing_whitespace_on_previous_line();
-                                    let next_line_start = fragmentation::LinePosition {
-                                        item_index: item_index + 1,
-                                        offset_in_node: 0,
-                                    };
-                                    self.current_line_start.set(next_line_start);
-                                    if let Some(line) = self.line_data_mut().line_boxes.last_mut() {
-                                        line.start = next_line_start;
-                                    }
-                                    continue;
-                                }
-                            }
-                            TextItemWrapOpportunity::BeforeText => {
-                                if overflow_break_allowed {
-                                    line_builder.break_if_needed_before_overflow_breakable_item(item_inline_size);
-                                } else {
-                                    line_builder.break_if_needed(item_inline_size);
-                                }
-                                line_builder.note_soft_wrap_opportunity();
-                            }
-                            TextItemWrapOpportunity::None => {}
-                        }
-                        if overflow_break_allowed {
-                            if self.break_overflowing_text_item(
-                                &mut line_builder,
-                                &mut item,
-                                item_index,
-                                line_limit.as_mut(),
-                                &mut state_at_clamp_point,
-                            ) {
-                                stopped_at_line_limit = true;
-                                break;
-                            }
-                            previous_text_item_allows_overflow_break_after = true;
-                        }
-                    }
-                    if self.stops_at_line_clamp_point(&line_builder, &mut state_at_clamp_point) {
-                        break;
-                    }
-                    line_builder.append_text_item(&mut item, style.line_height());
-                }
-            }
-        }
+        let BrokenLines {
+            mut absolute_boxes,
+            state_at_clamp_point,
+            items_after_clamp_point,
+            stopped_at_line_limit,
+            consumed_item_nodes,
+        } = self.break_items_into_lines(
+            &mut iterator,
+            &mut line_builder,
+            item_count,
+            pending_resume_offset,
+            line_limit,
+            consumed_item_nodes,
+        );
 
         if let Some(state_at_clamp_point) = state_at_clamp_point {
             line_builder.update_last_line(false);
@@ -1989,17 +2517,15 @@ impl<'context> InlineFormattingContext<'context> {
                 lines_after_clamp_point_rect.unite(line_rect(line, content_inline_size).into());
                 for fragment in line.visible_fragments() {
                     let (x, y) = fragment.offset();
-                    let relative_insets = accumulated_relative_insets_from_inline_ancestor_chain(
-                        self.run.records,
-                        &self.callbacks,
-                        self.callbacks.parent(fragment.layout_node),
-                        self.containing_block,
-                    );
+                    let relative_insets =
+                        self.relative_insets_of_inline_ancestors(self.pass.parent(fragment.layout_node));
                     let position = FfiCssPixelPoint {
                         x: x + relative_insets.offset_x,
                         y: y + relative_insets.offset_y,
                     };
-                    if fragment.is_atomic_inline {
+                    // A replaced element counts as atomic even when it's block-level, but a block-level box on a line
+                    // interrupted for it was laid out and placed as a block, not as an atomic inline.
+                    if fragment.is_atomic_inline && !line.has_block_level_box {
                         atomic_inlines_after_clamp_point.push((fragment.layout_node, position));
                     } else {
                         let (width, height) = fragment.size();
@@ -2019,9 +2545,16 @@ impl<'context> InlineFormattingContext<'context> {
                 .parent
                 .take_floating_boxes_from(state_at_clamp_point.floating_box_count);
             for (node, position) in atomic_inlines_after_clamp_point {
-                self.run.records.hide_for_line_clamp(node);
+                self.hide_placed_atomic_inline_for_line_clamp(node);
                 let fragment_arrival = self.take_atomic_inline_fragment_arrival(node);
-                formatting_context::place_laid_out_child(self.run, node, position, None, fragment_arrival);
+                formatting_context::place_child(
+                    self.run,
+                    node,
+                    self.placed_atomic_inline(node),
+                    position,
+                    None,
+                    fragment_arrival,
+                );
             }
         }
         if self.parent.line_clamp_reached() {
@@ -2033,11 +2566,8 @@ impl<'context> InlineFormattingContext<'context> {
                     && self.facts(node).is_box()
                     && self.line_data().line_boxes.iter().any(|line| {
                         line.visible_fragments().any(|fragment| {
-                            self.callbacks.is_ancestor(
-                                self.callbacks.parent(node),
-                                fragment.layout_node,
-                                self.containing_block,
-                            )
+                            self.pass
+                                .is_ancestor(self.pass.parent(node), fragment.layout_node, self.containing_block)
                         })
                     })
                 {
@@ -2087,6 +2617,12 @@ impl<'context> InlineFormattingContext<'context> {
             line_builder.update_last_line(false);
         }
 
+        if self.parent.keeps_column_box_layouts()
+            && let Some(last_line) = self.line_data().line_boxes.iter().rfind(|line| !line.is_empty())
+        {
+            self.parent
+                .note_column_content_block_end(self.content_box_position_in_bfc_root().y + last_line.block_end);
+        }
         let mut lines_are_fragmented = false;
         let mut kept_lines_end = None;
         if let Some(fragmentation) = fragmentation {
@@ -2109,6 +2645,7 @@ impl<'context> InlineFormattingContext<'context> {
                         .map_or(CssPixels::default(), |line| line.block_end);
                 self.parent
                     .note_unbreakable_line_root(self.containing_block, lines_block_end_in_root);
+                self.lines_are_unbreakable.set(true);
                 Vec::new()
             };
             let unconsumed_atomic_inlines: Vec<Node> = if stopped_at_line_limit && !shares_items {
@@ -2144,7 +2681,14 @@ impl<'context> InlineFormattingContext<'context> {
                     .as_ref()
                     .is_none_or(|present| present.contains(&node))
                 {
-                    formatting_context::place_child(self.run, node, FfiCssPixelPoint::default(), None);
+                    formatting_context::place_child(
+                        self.run,
+                        node,
+                        self.placed_entered_inline_box(node),
+                        FfiCssPixelPoint::default(),
+                        None,
+                        None,
+                    );
                 }
             }
         }
@@ -2162,23 +2706,18 @@ impl<'context> InlineFormattingContext<'context> {
                 let (x, y) = fragment.offset();
                 // Atomic boxes are painted independently of their line fragments. Apply the inline ancestors'
                 // relative insets to their placement as well as to the line data folded below.
-                let relative_insets = accumulated_relative_insets_from_inline_ancestor_chain(
-                    self.run.records,
-                    &self.callbacks,
-                    self.callbacks.parent(fragment.layout_node),
-                    self.containing_block,
-                );
+                let relative_insets = self.relative_insets_of_inline_ancestors(self.pass.parent(fragment.layout_node));
                 let fragment_arrival = self.take_atomic_inline_fragment_arrival(fragment.layout_node);
-                formatting_context::place_laid_out_child(
+                formatting_context::place_child(
                     self.run,
                     fragment.layout_node,
+                    self.placed_atomic_inline(fragment.layout_node),
                     FfiCssPixelPoint {
                         x: x + relative_insets.offset_x,
                         y: y + relative_insets.offset_y,
                     },
                     Some(used_values::LineBoxFragmentCoordinate {
                         line_box_index: line_index,
-                        fragment_index,
                     }),
                     fragment_arrival,
                 );
@@ -2197,10 +2736,9 @@ impl<'context> InlineFormattingContext<'context> {
             }
             let mut static_position = abspos_inputs::StaticPositionRect {
                 rect: Default::default(),
-                inline_alignment: StaticPositionAlignment::Start,
-                block_alignment: StaticPositionAlignment::Start,
+                inline_alignment: AxisEdge::Start,
+                block_alignment: AxisEdge::Start,
                 alignment_derives_from_own_computed_values: false,
-                is_known: true,
             };
             'lines: for line in &self.line_data().line_boxes {
                 for marker in &line.static_position_markers {
@@ -2226,14 +2764,14 @@ impl<'context> InlineFormattingContext<'context> {
                         static_position.rect.offset.block_offset = y;
                     }
                     if containing_style.direction() == direction::RTL {
-                        static_position.inline_alignment = StaticPositionAlignment::End;
+                        static_position.inline_alignment = AxisEdge::End;
                     }
                     break 'lines;
                 }
             }
             formatting_context::register_contained_abspos_child(
-                &self.callbacks,
-                self.run.fragments.as_deref(),
+                &self.pass,
+                self.run.fragments,
                 self.containing_block,
                 box_,
                 static_position,
@@ -2244,10 +2782,10 @@ impl<'context> InlineFormattingContext<'context> {
         self.parent.append_floating_boxes(floating_boxes_after_clamp_point);
     }
 
-    pub(crate) fn run(&mut self) -> DerivedBaselines {
+    pub(crate) fn run(&mut self) -> block_formatting_context::ChildrenSummary {
         assert!(self.facts(self.containing_block).children_are_inline());
         let run = self.run;
-        let iterator = match run.fragmentainer.as_deref() {
+        let iterator = match run.fragmentainer.as_ref() {
             Some(fragmentainer) => {
                 inline_level_iterator::InlineLevelIterator::new_sharing_items(self, &fragmentainer.inline_items)
             }
@@ -2257,22 +2795,71 @@ impl<'context> InlineFormattingContext<'context> {
         if self.run.fragments.is_some() {
             self.compute_inline_box_pieces();
             self.fold_inline_ancestor_relative_insets_into_line_data();
+            self.register_inline_anchor_candidates();
         }
         self.leave_atomic_inlines_without_a_line_unplaced();
-        formatting_context::derive_baselines(self.run.records, &self.callbacks, self.containing_block)
+        let last_line = self
+            .line_data
+            .get_mut()
+            .line_boxes
+            .last()
+            .map(line_box::LineBoxData::retained_metrics);
+        let baselines = formatting_context::derive_baselines_from_lines(&self.line_data.get_mut().line_boxes);
+        block_formatting_context::ChildrenSummary {
+            baselines,
+            lines: Some(std::mem::take(self.line_data.get_mut())),
+            fragmentainer_stop_token: self.fragmentainer_stop_token.take(),
+            lines_are_unbreakable: self.lines_are_unbreakable.get(),
+            last_line,
+            has_child_whose_margins_do_not_collapse_through: !self
+                .children_let_margins_collapse_through(self.containing_block),
+            ..Default::default()
+        }
+    }
+
+    /// Whether margins collapse through the children of `node`, the containing block or an inline box in it: through
+    /// each inline-level box this context holds, and through each block-level box it interrupted its lines for.
+    fn children_let_margins_collapse_through(&self, node: Node) -> bool {
+        self.pass.children(node).all(|child| {
+            let facts = self.facts(child);
+            if !facts.is_box() || facts.is_absolutely_positioned() || facts.is_floating() {
+                return true;
+            }
+            let interrupting_block_collapses_through = self
+                .margins_collapse_through_interrupting_blocks
+                .borrow()
+                .get(&child)
+                .copied();
+            if let Some(collapses_through) = interrupting_block_collapses_through {
+                return collapses_through;
+            }
+            let entered_inline_box = self.entered_inline_box(child);
+            if entered_inline_box.is_none() && !self.laid_out_atomic_inline(child) {
+                return true;
+            }
+            // NB: clear applies only to block-level boxes, so no inline-level box introduces clearance.
+            block_formatting_context::margins_can_collapse_through_box_itself(facts, false, || match entered_inline_box
+            {
+                Some(sides) => sides.border_box_block_size(false),
+                None => {
+                    let atomic_inline = self.placed_atomic_inline(child).geometry.cells;
+                    atomic_inline.border_box_block_size(false)
+                }
+            }) && self.children_let_margins_collapse_through(child)
+        })
     }
 
     fn leave_atomic_inlines_without_a_line_unplaced(&self) {
         let mut unplaced: Vec<_> = self.atomic_inline_fragment_arrivals.take().into_iter().collect();
         unplaced.sort_by(|(left, _), (right, _)| {
-            if self.callbacks.is_before(*left, *right) {
+            if self.pass.is_before(*left, *right) {
                 std::cmp::Ordering::Less
             } else {
                 std::cmp::Ordering::Greater
             }
         });
-        for (_, fragment_arrival) in unplaced {
-            formatting_context::leave_child_unplaced(self.run, Some(fragment_arrival));
+        for (node, fragment_arrival) in unplaced {
+            formatting_context::leave_child_unplaced(self.run, self.placed_atomic_inline(node), Some(fragment_arrival));
         }
     }
 
@@ -2280,22 +2867,42 @@ impl<'context> InlineFormattingContext<'context> {
         let (pieces, inline_containing_block_rect_candidates) = compute(self);
         self.line_data_mut().inline_box_pieces = pieces;
         for candidate in inline_containing_block_rect_candidates {
-            let relative_inset_chain = accumulated_relative_insets_from_inline_ancestor_chain(
-                self.run.records,
-                &self.callbacks,
-                candidate.inline_containing_block,
-                self.containing_block,
-            );
+            let relative_inset_chain = self.relative_insets_of_inline_ancestors(candidate.inline_containing_block);
             let mut rect = candidate.rect;
             rect.x += relative_inset_chain.offset_x;
             rect.y += relative_inset_chain.offset_y;
-            if let Some(fragments) = self.run.fragments.as_deref() {
+            if let Some(fragments) = self.run.fragments {
                 fragments.register_inline_containing_block_rect(
                     candidate.inline_containing_block,
                     rect,
                     self.containing_block,
                 );
             }
+        }
+    }
+
+    fn register_inline_anchor_candidates(&self) {
+        let Some(fragments) = self.run.fragments else {
+            return;
+        };
+        // An inline anchor's border box is the union of its line fragments, including relative positioning.
+        // Keep discovery order so that repeated layout runs produce the same propagated candidates.
+        let mut candidates = Vec::<(Node, CssPixelRect)>::new();
+        let mut indices = HashMap::<Node, usize>::default();
+        for piece in &self.line_data().inline_box_pieces {
+            if !self.facts(piece.node).has_anchor_names() {
+                continue;
+            }
+            let rect = CssPixelRect::from(piece.border_box_rect).translated_by(piece.relpos_delta.into());
+            if let Some(&index) = indices.get(&piece.node) {
+                candidates[index].1.unite(rect);
+            } else {
+                indices.insert(piece.node, candidates.len());
+                candidates.push((piece.node, rect));
+            }
+        }
+        for (node, rect) in candidates {
+            fragments.register_inline_anchor_candidate(node, rect, self.containing_block);
         }
     }
 
@@ -2396,8 +3003,10 @@ impl<'context> InlineFormattingContext<'context> {
         data.line_boxes.truncate(stop);
         drop(data);
         if let Some(next_line_start) = next_line_start {
-            self.parent
+            let stop_token = self
+                .parent
                 .break_line_root_before_line(self.containing_block, next_line_start);
+            self.fragmentainer_stop_token.replace(stop_token);
         }
         (dropped_atomic_inlines, next_line_start)
     }
@@ -2433,7 +3042,7 @@ impl<'context> InlineFormattingContext<'context> {
         let childless_inline_boxes = entered_inline_boxes
             .iter()
             .copied()
-            .filter(|node| is_first_fragment && self.callbacks.first_child(*node).is_invalid());
+            .filter(|node| is_first_fragment && self.pass.first_child(*node).is_invalid());
         present.extend(childless_inline_boxes.clone());
         let mut walked = HashSet::<Node>::default();
         for node in kept_item_nodes
@@ -2441,10 +3050,14 @@ impl<'context> InlineFormattingContext<'context> {
             .chain(childless_inline_boxes)
             .filter(|node| !node.is_invalid())
         {
-            let mut ancestor = self.callbacks.parent(node);
+            let mut ancestor = if self.facts(node).is_fragmented_inline() {
+                node
+            } else {
+                self.pass.parent(node)
+            };
             while !ancestor.is_invalid() && ancestor != self.containing_block && walked.insert(ancestor) {
                 present.insert(ancestor);
-                ancestor = self.callbacks.parent(ancestor);
+                ancestor = self.pass.parent(ancestor);
             }
         }
         present
@@ -2464,12 +3077,7 @@ impl<'context> InlineFormattingContext<'context> {
             *accumulated_relative_offset_by_chain_start
                 .entry(first_ancestor)
                 .or_insert_with(|| {
-                    let chain = accumulated_relative_insets_from_inline_ancestor_chain(
-                        self.run.records,
-                        &self.callbacks,
-                        first_ancestor,
-                        self.containing_block,
-                    );
+                    let chain = self.relative_insets_of_inline_ancestors(first_ancestor);
                     FfiCssPixelPoint {
                         x: chain.offset_x,
                         y: chain.offset_y,
@@ -2480,13 +3088,33 @@ impl<'context> InlineFormattingContext<'context> {
             // NB: Fragments that text-overflow elided keep their shift too, since the elided content still extends
             //     the scrollable overflow.
             for fragment in &mut line.fragments {
-                fragment.relpos_delta = accumulated_relative_offset_from(self.callbacks.parent(fragment.layout_node));
+                let first_ancestor = if self.facts(fragment.layout_node).is_fragmented_inline() {
+                    fragment.layout_node
+                } else {
+                    self.pass.parent(fragment.layout_node)
+                };
+                fragment.relpos_delta = accumulated_relative_offset_from(first_ancestor);
             }
         }
         for piece in &mut data.inline_box_pieces {
             piece.relpos_delta = accumulated_relative_offset_from(piece.node);
         }
     }
+}
+
+/// The state of an inline formatting context and its parent that breaking items into lines changes beyond the lines.
+struct StateBeforeFindingLineBreaks {
+    parent: block_formatting_context::StateBeforeFindingLineBreaks,
+    block_axis_float_clearance: CssPixels,
+}
+
+/// What breaking the items into lines left to finish once the lines are built.
+struct BrokenLines<'builder, 'context> {
+    absolute_boxes: Vec<Node>,
+    state_at_clamp_point: Option<LineBuildingState<'builder, 'context>>,
+    items_after_clamp_point: Vec<(inline_level_iterator::ItemType, Node)>,
+    stopped_at_line_limit: bool,
+    consumed_item_nodes: Option<Vec<(usize, Node)>>,
 }
 
 struct LineBuildingState<'builder, 'context> {
@@ -2591,7 +3219,9 @@ pub(super) struct LinesWithoutLineBoxes {
     first_line: Option<FirstLineMaxContent>,
     inline_size: CssPixels,
     has_fragments: bool,
+    has_edges_of_collapsed_whitespace: bool,
     ends_in_whitespace: bool,
+    trailing_whitespace_wraps: bool,
     trailing_whitespace_inline_size: CssPixels,
     follows_forced_break: bool,
     floats_beside_line: FloatsBesideLine,
@@ -2627,6 +3257,14 @@ impl LinesWithoutLineBoxes {
         !self.has_fragments || self.ends_in_whitespace
     }
 
+    fn is_empty_or_ends_in_whitespace_that_wraps(&self) -> bool {
+        !self.has_fragments || (self.ends_in_whitespace && self.trailing_whitespace_wraps)
+    }
+
+    fn prevent_wrap_after_trailing_whitespace(&mut self) {
+        self.trailing_whitespace_wraps = false;
+    }
+
     fn breaks_before_next_fragment(&self) -> bool {
         self.breaks_at_every_opportunity && self.has_fragments
     }
@@ -2649,7 +3287,20 @@ impl LinesWithoutLineBoxes {
         self.inline_size += border_box_inline_size;
         self.has_fragments = true;
         self.ends_in_whitespace = ends_in_whitespace;
-        self.trailing_whitespace_inline_size = trailing_whitespace_inline_size;
+        self.trailing_whitespace_wraps = true;
+        // NB: Adjacent all-space chunks form one trailing sequence, including across inline boundaries.
+        if ends_in_whitespace && border_box_inline_size == trailing_whitespace_inline_size {
+            self.trailing_whitespace_inline_size += trailing_whitespace_inline_size;
+        } else {
+            self.trailing_whitespace_inline_size = trailing_whitespace_inline_size;
+        }
+    }
+
+    fn append_edges_of_collapsed_whitespace(&mut self, margin: CssPixels, border: CssPixels, padding: CssPixels) {
+        self.inline_size += margin + border + padding;
+        self.has_edges_of_collapsed_whitespace |= [margin, border, padding]
+            .iter()
+            .any(|edge| *edge != CssPixels::default());
     }
 
     fn note_line(&mut self, inline_size: CssPixels) {
@@ -2661,12 +3312,16 @@ impl LinesWithoutLineBoxes {
             .get_or_insert(floats_beside_line.beside_first_line(inline_size.max(CssPixels::default())));
         self.inline_size = CssPixels::default();
         self.has_fragments = false;
+        self.has_edges_of_collapsed_whitespace = false;
         self.ends_in_whitespace = false;
         self.trailing_whitespace_inline_size = CssPixels::default();
     }
 
     fn finish(&mut self) {
-        if self.has_fragments || !self.floats_beside_line.is_empty() {
+        if self.has_edges_of_collapsed_whitespace {
+            self.start_line_if_empty();
+        }
+        if self.has_fragments || self.has_edges_of_collapsed_whitespace || !self.floats_beside_line.is_empty() {
             self.note_line(self.inline_size - self.trailing_whitespace_inline_size);
             self.follows_forced_break = false;
         }
@@ -2720,7 +3375,13 @@ impl ContentSizingLines {
         self.lines.breaks_at_every_opportunity
     }
 
-    fn append(&mut self, context: &InlineFormattingContext<'_>, items: &[inline_level_iterator::Item], index: usize) {
+    fn append(
+        &mut self,
+        context: &InlineFormattingContext<'_>,
+        items: &[inline_level_iterator::Item],
+        prepared: &prepared_inline_content::PreparedInlineContent,
+        index: usize,
+    ) {
         let item = &items[index];
         if item.type_ == inline_level_iterator::ItemType::FloatingElement {
             self.append_float(context, item);
@@ -2731,6 +3392,8 @@ impl ContentSizingLines {
             std::mem::take(&mut self.previous_text_item_breaks_between_graphemes);
         let line_is_empty_or_ends_in_whitespace = self.lines.is_empty_or_ends_in_whitespace();
         if item.is_collapsible_whitespace && line_is_empty_or_ends_in_whitespace {
+            self.lines
+                .append_edges_of_collapsed_whitespace(item.margin_end, item.border_end, item.padding_end);
             if self.lines.breaks_before_next_fragment()
                 && matches!(
                     context.text_item_wrap_opportunity(
@@ -2752,7 +3415,7 @@ impl ContentSizingLines {
             return;
         }
         let content_inline_size = if self.measures_min_content() {
-            item.min_content_inline_size.unwrap_or(item.inline_size)
+            item.min_content_inline_size().unwrap_or(item.inline_size)
         } else {
             item.inline_size
         };
@@ -2777,13 +3440,23 @@ impl ContentSizingLines {
             item.margin_end,
         );
         match item.type_ {
-            inline_level_iterator::ItemType::ForcedBreak => self.lines.force_break(),
+            inline_level_iterator::ItemType::ForcedBreak => {
+                self.lines
+                    .append_edges_of_collapsed_whitespace(margin_start, border_start, padding_start);
+                self.lines.force_break();
+            }
+            inline_level_iterator::ItemType::InlineEdge => {
+                self.lines.append(border_box_inline_size, false, CssPixels::default());
+            }
             inline_level_iterator::ItemType::Element => {
                 self.lines
                     .append_atomic_inline(border_box_inline_size, self.container_wraps);
             }
-            // An absolutely positioned box only takes a static position, which the pending inline edges attach to.
-            inline_level_iterator::ItemType::AbsolutelyPositionedElement => {}
+            // An absolutely positioned box only takes a static position, which comes after the pending inline edges.
+            inline_level_iterator::ItemType::AbsolutelyPositionedElement => {
+                self.lines
+                    .append_edges_of_collapsed_whitespace(margin_start, border_start, padding_start);
+            }
             inline_level_iterator::ItemType::BlockLevelBox | inline_level_iterator::ItemType::FloatingElement => {
                 unreachable!(
                     "content sizing places floats beside lines and sizes block-level boxes as lines of their own"
@@ -2791,10 +3464,17 @@ impl ContentSizingLines {
             }
             inline_level_iterator::ItemType::Text => {
                 let style = context.style(context.parent_node(item.node));
+                // https://drafts.csswg.org/css-text-3/#hanging
+                // Glyphs that conditionally hang are not taken into account when computing min-content sizes
+                // and any sizes derived thereof, but they are taken into account for max-content sizes and any sizes
+                // derived thereof.
                 let trailing_whitespace_inline_size = if matches!(
                     style.white_space_collapse(),
                     white_space_collapse::COLLAPSE | white_space_collapse::PRESERVE_BREAKS
-                ) {
+                ) || (self.measures_min_content()
+                    && style.white_space_collapse() == white_space_collapse::PRESERVE
+                    && style.text_wrap_mode() == text_wrap_mode::WRAP)
+                {
                     item.trailing_whitespace.inline_size
                 } else {
                     CssPixels::default()
@@ -2810,7 +3490,8 @@ impl ContentSizingLines {
                             style,
                             is_whitespace,
                             remaining_items,
-                            line_is_empty_or_ends_in_whitespace || can_break_after_previous_grapheme_broken_item,
+                            self.lines.is_empty_or_ends_in_whitespace_that_wraps()
+                                || can_break_after_previous_grapheme_broken_item,
                             false,
                         )
                     } else {
@@ -2821,6 +3502,9 @@ impl ContentSizingLines {
                             self.lines.finish();
                             return;
                         }
+                        if opportunity == TextItemWrapOpportunity::BeforeText {
+                            self.lines.finish();
+                        }
                         self.lines
                             .append(border_box_inline_size, true, trailing_whitespace_inline_size);
                         return;
@@ -2830,6 +3514,7 @@ impl ContentSizingLines {
                         self.append_text_broken_between_graphemes(
                             context,
                             item,
+                            prepared,
                             style,
                             margin_start,
                             border_start + padding_start,
@@ -2840,14 +3525,29 @@ impl ContentSizingLines {
                     if opportunity == TextItemWrapOpportunity::BeforeText {
                         self.lines.finish();
                     }
+                } else if self.lines.breaks_before_next_fragment()
+                    && (item.can_break_before || previous_text_item_breaks_between_graphemes)
+                {
+                    self.lines.finish();
                 }
                 self.lines.append(
                     border_box_inline_size,
                     item.ends_in_ascii_space(context),
                     trailing_whitespace_inline_size,
                 );
+                if style.text_wrap_mode() != text_wrap_mode::WRAP {
+                    self.lines.prevent_wrap_after_trailing_whitespace();
+                }
             }
         }
+    }
+
+    fn append_pending_start_edges(&mut self) {
+        self.lines.append_edges_of_collapsed_whitespace(
+            std::mem::take(&mut self.pending_start_margin),
+            std::mem::take(&mut self.pending_start_border),
+            std::mem::take(&mut self.pending_start_padding),
+        );
     }
 
     fn append_float(&mut self, context: &InlineFormattingContext<'_>, item: &inline_level_iterator::Item) {
@@ -2862,7 +3562,7 @@ impl ContentSizingLines {
         };
         if self.measures_min_content() {
             self.lines.note_float_on_line_of_its_own(margin_box_inline_size(
-                item.min_content_inline_size.unwrap_or(item.inline_size),
+                item.min_content_inline_size().unwrap_or(item.inline_size),
             ));
             return;
         }
@@ -2874,22 +3574,27 @@ impl ContentSizingLines {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append_text_broken_between_graphemes(
         &mut self,
         context: &InlineFormattingContext<'_>,
         item: &inline_level_iterator::Item,
+        prepared: &prepared_inline_content::PreparedInlineContent,
         style: StyleValues<'_>,
         margin_start: CssPixels,
         border_and_padding_start: CssPixels,
         trailing_whitespace_inline_size: CssPixels,
     ) {
-        let text_content = context.callbacks.text_content(item.node);
-        let cluster_inline_sizes = item.grapheme_cluster_inline_sizes(
-            &text_content.text,
-            text_content.grapheme_segmenter(),
-            style.letter_spacing().to_double() as f32,
-            style.word_spacing().to_double() as f32,
-        );
+        let text_content = context.pass.text_content(item.node);
+        let cluster_inline_sizes = context.pass.with_grapheme_segmenter(item.node, |grapheme_segmenter| {
+            item.grapheme_cluster_inline_sizes(
+                prepared,
+                &text_content.text,
+                grapheme_segmenter,
+                style.letter_spacing().to_double() as f32,
+                style.word_spacing().to_double() as f32,
+            )
+        });
         let border_and_padding_end = item.padding_end + item.border_end;
         if border_and_padding_start + item.inline_size + border_and_padding_end > CssPixels::default() {
             self.lines.finish();
@@ -2921,6 +3626,7 @@ enum TextItemWrapOpportunity {
     None,
     BeforeWhitespaceSequence(CssPixels),
     BeforeText,
+    AfterOverflowBreakableText,
 }
 
 pub(crate) fn line_physical_horizontal_extent(line: &line_box::LineBoxData) -> CssPixels {

@@ -14,6 +14,7 @@
 #include <LibUnicode/CharacterTypes.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/Display.h>
+#include <LibWeb/CSS/InstalledStyle.h>
 #include <LibWeb/CSS/LengthBox.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleComputer.h>
@@ -55,7 +56,6 @@
 #include <LibWeb/SVG/SVGPolylineElement.h>
 #include <LibWeb/SVG/SVGRectElement.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
-#include <LibWeb/SVG/SVGSymbolElement.h>
 #include <LibWeb/SVG/SVGTextElement.h>
 #include <LibWeb/SVG/SVGTextPathElement.h>
 #include <LibWeb/SVG/SVGTextPositioningElement.h>
@@ -63,13 +63,11 @@
 
 namespace Web::Layout {
 
-static_assert(to_underlying(CSS::StyleGroupIndex::Count) == RustFFI::STYLE_GROUP_COUNT);
 static_assert(to_underlying(CSS::StyleGroupIndex::GridValues) == RustFFI::STYLE_GROUP_INDEX_GRID);
 static_assert(to_underlying(CSS::StyleGroupIndex::ContentValues) == RustFFI::STYLE_GROUP_INDEX_CONTENT);
 static_assert(to_underlying(CSS::StyleGroupIndex::AnchorValues) == RustFFI::STYLE_GROUP_INDEX_ANCHOR);
-static_assert(to_underlying(CSS::StyleGroupIndex::InheritedTableValues) == RustFFI::STYLE_GROUP_INDEX_INHERITED_TABLE);
+static_assert(to_underlying(CSS::StyleGroupIndex::InheritedListTableValues) == RustFFI::STYLE_GROUP_INDEX_INHERITED_LIST_TABLE);
 static_assert(to_underlying(CSS::StyleGroupIndex::InheritedTextValues) == RustFFI::STYLE_GROUP_INDEX_INHERITED_TEXT);
-static_assert(to_underlying(CSS::StyleGroupIndex::InheritedBoxValues) == RustFFI::STYLE_GROUP_INDEX_INHERITED_BOX);
 static_assert(to_underlying(CSS::StyleGroupIndex::FontValues) == RustFFI::STYLE_GROUP_INDEX_FONT);
 static_assert(to_underlying(CSS::StyleGroupIndex::SVGResetValues) == RustFFI::STYLE_GROUP_INDEX_SVG_RESET);
 static_assert(to_underlying(CSS::StyleGroupIndex::BorderValues) == RustFFI::STYLE_GROUP_INDEX_BORDER);
@@ -143,23 +141,51 @@ static CSS::StyleAtomID svg_style_reference_fragment_atom(DOM::Element& element,
 // The four resources `mask`, `clip-path`, `fill` and `stroke` name. Read from the record's group payloads rather than
 // through a materialized view: this runs for every SVG graphics element whose style record is replaced, and pinning a
 // record to look at four properties is most of the cost of looking at them.
+static Array<Optional<CSS::URL>, 4> svg_style_reference_urls(void const* record_groups)
+{
+    if (!record_groups)
+        return {};
+    auto const& mask = CSS::style_record_group<CSS::ComputedValues::MaskValues>(record_groups);
+    auto const& svg = CSS::style_record_group<CSS::ComputedValues::InheritedSVGValues>(record_groups);
+    return {
+        mask.mask_url_value(),
+        mask.clip_path_value(),
+        svg.fill_url_value(),
+        svg.stroke_url_value(),
+    };
+}
+
 static Array<CSS::StyleAtomID, 4> svg_style_reference_atoms(DOM::Element& element)
 {
     if (!is<SVG::SVGGraphicsElement>(element))
         return {};
-    auto const* payloads = static_cast<void const* const*>(element.style_record_payloads());
-    if (!payloads)
-        return {};
-    auto const* mask_payload = static_cast<CSS::ComputedValues::MaskValues const*>(payloads[CSS::ComputedValues::MaskValues::style_group_index]);
-    auto const* svg_payload = static_cast<CSS::ComputedValues::InheritedSVGValues const*>(payloads[CSS::ComputedValues::InheritedSVGValues::style_group_index]);
-    if (!mask_payload || !svg_payload)
-        return {};
+    auto urls = svg_style_reference_urls(element.style_record_groups());
     return {
-        svg_style_reference_fragment_atom(element, mask_payload->mask_url_value()),
-        svg_style_reference_fragment_atom(element, mask_payload->clip_path_value()),
-        svg_style_reference_fragment_atom(element, svg_payload->fill_url_value()),
-        svg_style_reference_fragment_atom(element, svg_payload->stroke_url_value()),
+        svg_style_reference_fragment_atom(element, urls[0]),
+        svg_style_reference_fragment_atom(element, urls[1]),
+        svg_style_reference_fragment_atom(element, urls[2]),
+        svg_style_reference_fragment_atom(element, urls[3]),
     };
+}
+
+bool svg_style_references_differ(CSS::InstalledStyle const& old_style, CSS::InstalledStyle const& new_style)
+{
+    auto const* old_groups = old_style.groups();
+    auto const* new_groups = new_style.groups();
+    if (old_groups && new_groups
+        && CSS::style_record_group_payload<CSS::ComputedValues::MaskValues::style_group_index>(old_groups) == CSS::style_record_group_payload<CSS::ComputedValues::MaskValues::style_group_index>(new_groups)
+        && CSS::style_record_group_payload<CSS::ComputedValues::InheritedSVGValues::style_group_index>(old_groups) == CSS::style_record_group_payload<CSS::ComputedValues::InheritedSVGValues::style_group_index>(new_groups))
+        return false;
+
+    auto old_urls = svg_style_reference_urls(old_groups);
+    auto new_urls = svg_style_reference_urls(new_groups);
+    for (size_t i = 0; i < old_urls.size(); ++i) {
+        if (old_urls[i].has_value() != new_urls[i].has_value())
+            return true;
+        if (old_urls[i].has_value() && old_urls[i]->url() != new_urls[i]->url())
+            return true;
+    }
+    return false;
 }
 
 RustFFI::FfiSvgAttributeFacts svg_geometry_facts(DOM::Element const& element)
@@ -183,6 +209,12 @@ RustFFI::FfiSvgAttributeFacts svg_geometry_facts(DOM::Element const& element)
         facts.line_y1 = to_ffi_number_percentage(line_element->y1_value());
         facts.line_x2 = to_ffi_number_percentage(line_element->x2_value());
         facts.line_y2 = to_ffi_number_percentage(line_element->y2_value());
+    }
+    if (auto const* geometry_element = as_if<SVG::SVGGeometryElement>(element)) {
+        if (auto path_length = geometry_element->author_path_length(); path_length.has_value()) {
+            facts.has_path_length = true;
+            facts.path_length = *path_length;
+        }
     }
     return facts;
 }
@@ -284,8 +316,6 @@ static RustFFI::FfiSvgAttributeFacts build_svg_attribute_facts(DOM::Element& dom
     return {
         .is_graphics_element = is<SVG::SVGGraphicsElement>(dom_node),
         .is_use_element = is<SVG::SVGUseElement>(dom_node),
-        .is_svg_svg_element = is<SVG::SVGSVGElement>(dom_node),
-        .is_symbol_element = is<SVG::SVGSymbolElement>(dom_node),
         .is_text_element = is<SVG::SVGTextElement>(dom_node),
         .is_fit_to_view_box = fit_to_view_box != nullptr,
         .has_active_view_box = active_view_box.has_value(),
@@ -306,6 +336,8 @@ static RustFFI::FfiSvgAttributeFacts build_svg_attribute_facts(DOM::Element& dom
         .line_y1 = geometry.line_y1,
         .line_x2 = geometry.line_x2,
         .line_y2 = geometry.line_y2,
+        .has_path_length = geometry.has_path_length,
+        .path_length = geometry.path_length,
         .text_x = to_ffi_svg_length_value(text_positioning.x),
         .text_y = to_ffi_svg_length_value(text_positioning.y),
         .text_dx = to_ffi_svg_length_value(text_positioning.dx),
@@ -537,28 +569,6 @@ void register_layout_host(NodeArena& arena, DOM::Document& document)
                 commit_messages.append(*read, messages[index]);
             // The pass that produced them reads back what they change before it ends.
             commit_messages.apply(*read); },
-        .container_length_bases = [](void* document_pointer, u32 style_node) -> RustFFI::FfiContainerLengthBases {
-            auto& document = *static_cast<DOM::Document*>(document_pointer);
-            auto element = document.style_computer().element_for_style_node(style_node);
-            VERIFY(element);
-            auto context = CSS::Length::ResolutionContext::for_element(DOM::AbstractElement { *element });
-            // Layout writes nothing on the DOM side: the marks these lengths make reach the document as commit
-            // messages, once the layout that resolved them is committed.
-            CSS::Length::DeferredContainerQueryMarks marks;
-            context.defer_container_query_marks(marks);
-            auto width = CSS::Length(100, CSS::LengthUnit::Cqw).to_px_without_rounding(context);
-            auto height = CSS::Length(100, CSS::LengthUnit::Cqh).to_px_without_rounding(context);
-            auto style_node_of = [](GC::Ptr<DOM::Element const> container) -> u32 {
-                return container ? container->style_node_id().value() : 0;
-            };
-            return {
-                .width = width,
-                .height = height,
-                .width_query_container = style_node_of(marks.width_query_container),
-                .height_query_container = style_node_of(marks.height_query_container),
-                .width_query_container_awaits_layout = marks.width_query_container_awaits_layout,
-                .height_query_container_awaits_layout = marks.height_query_container_awaits_layout,
-            }; },
         .take_built_scroll_containers = [](void* context, BegunRead const* read, RustFFI::FfiBuiltScrollContainer const* built, size_t count) {
             auto& document = *static_cast<DOM::Document*>(context);
             for (auto const& scroll_container : ReadonlySpan<RustFFI::FfiBuiltScrollContainer> { built, count })
