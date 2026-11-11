@@ -5672,6 +5672,8 @@ bool BrowserWindow::begin_hibernation_operation(WebView::SessionTabId id, Hibern
             || (window->m_hibernation_operation_nonce.has_value() && window->m_hibernation_operation_nonce != nonce))
             return;
 
+        if (outcome != Hub::HibernationOutcome::Hibernated)
+            dbgln("HIBERNATION_COMPLETION_FAILURE outcome={} message={}", static_cast<unsigned>(outcome), message);
         window->finish_hibernation_ui_state(id, operation_epoch, outcome, message);
         auto const hibernated = outcome == Hub::HibernationOutcome::Hibernated;
         if (on_complete)

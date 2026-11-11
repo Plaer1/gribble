@@ -416,6 +416,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         NativeWaitBackHover,
         NativeWaitBack,
         NativeWaitCtrlWheelZoom,
+        NativeWaitCtrlWheelReset,
         NativeWaitCancelledRelease,
         ForwardRocker,
         HoverBackgroundLink,
@@ -458,6 +459,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             return "NativeWaitBack";
         case Phase::NativeWaitCtrlWheelZoom:
             return "NativeWaitCtrlWheelZoom";
+        case Phase::NativeWaitCtrlWheelReset:
+            return "NativeWaitCtrlWheelReset";
         case Phase::NativeWaitCancelledRelease:
             return "NativeWaitCancelledRelease";
         case Phase::ForwardRocker:
@@ -811,8 +814,20 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 return;
             }
             foreground_link_tab->view().reset_zoom();
-            if (foreground_link_tab->view().zoom_level() != 1.0) {
-                Ladybird::fail_fixture("restoring the native Ctrl+wheel zoom baseline failed"sv);
+            set_phase(Phase::NativeWaitCtrlWheelReset);
+            return;
+
+        case Phase::NativeWaitCtrlWheelReset:
+            if (!foreground_link_tab || window.current_tab() != foreground_link_tab || foreground_link_tab == original_tab
+                || !Ladybird::tab_has_url(*foreground_link_tab, foreground_link_url_text) || !has_expected_live_hosts(3)) {
+                Ladybird::fail_fixture("native Ctrl+wheel reset changed the foreground tab, URL, or live host count"sv);
+                return;
+            }
+            if (foreground_link_tab->view().zoom_level() == 1.1)
+                return;
+            if (foreground_link_tab->view().zoom_level() != 1.0 || Ladybird::page_context_menu()) {
+                Ladybird::dump_native_input_state("ctrl-wheel-reset-mismatch"sv, foreground_link_tab->view());
+                Ladybird::fail_fixture("native Ctrl+wheel zoom reset did not restore the 1.0 baseline"sv);
                 return;
             }
             native_pointer_event_recorder.clear();

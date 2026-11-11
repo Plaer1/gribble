@@ -144,7 +144,12 @@ def main():
                 else:
                     assert bulk == ["/bulk/0"], f"foreground bulk import should load only its selected first leaf: {requests}"
                 assert set(requests) <= {"/start", "/ordinary-background", "/bulk/0"}, f"unexpected request: {requests}"
-                assert f"PASS: {'foreground' if mode == 'bulk-foreground' else 'background'} 3,000-row import" in stdout
+                expected_pass_marker = (
+                    "PASS: foreground 3,000-row import"
+                    if mode == "bulk-foreground"
+                    else "PASS: ordinary background navigation loaded once; 3,000-row background stack stayed dormant"
+                )
+                assert expected_pass_marker in stdout, f"missing native {mode} success marker: {stdout}"
                 print(f"PASS: {mode} used a fresh profile; ordinary background GETs={counts['/ordinary-background']}, bulk GETs={bulk}.")
 
             with tempfile.TemporaryDirectory(prefix="ladybird-native-tab-consumer-nested-") as directory:
