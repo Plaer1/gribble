@@ -11,7 +11,6 @@ set(SOURCES
     BlobURLStore.cpp
     BrowsingSession.cpp
     BrowserOwnedNavigation.cpp
-    BookmarkStackPlan.cpp
     CanonicalBrowsingContext.cpp
     CanonicalBrowsingContextGroup.cpp
     CanonicalDocument.cpp

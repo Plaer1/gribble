@@ -11,12 +11,11 @@
 #include <AK/String.h>
 #include <AK/Vector.h>
 #include <LibURL/URL.h>
-#include <LibWebView/BookmarkStore.h>
-#include <LibWebView/Export.h>
+#include <UI/Qt/BookmarkStore.h>
 
-namespace WebView {
+namespace Ladybird {
 
-class WEBVIEW_API BookmarkStackPlan {
+class BookmarkStackPlan {
 public:
     enum class OpenMode : u8 {
         Foreground,

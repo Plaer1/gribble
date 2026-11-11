@@ -2985,7 +2985,7 @@ Optional<Process&> Application::find_process(pid_t pid)
     return m_process_manager->find_process(pid);
 }
 
-void Application::process_did_exit(Process&& process, Optional<int> exit_status)
+void Application::process_did_exit(Process&& process, Optional<int>)
 {
 #if defined(AK_OS_MACOS)
     // A helper that exits before it fetches its transport leaves its ports registered. Holding them would keep the

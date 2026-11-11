@@ -9,9 +9,9 @@
 #include <AK/Function.h>
 #include <AK/Optional.h>
 #include <AK/Vector.h>
-#include <LibWebView/BookmarkStackPlan.h>
-#include <LibWebView/BookmarkStore.h>
+#include <UI/Qt/BookmarkStackPlan.h>
 #include <LibWebView/TabModel.h>
+#include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/SessionStore.h>
 
 namespace Ladybird {
@@ -28,7 +28,7 @@ public:
 
     // Commits all native session rows and stack metadata before publishing one model delta. It
     // does not materialize hosts or activate the returned foreground candidate.
-    static ErrorOr<Result> import_folder(WebView::TabModel&, SessionStore&, WebView::SessionWindowId, WebView::BookmarkItem::Folder const&, WebView::BookmarkStackPlan::OpenMode, Function<bool()> should_cancel = {});
+    static ErrorOr<Result> import_folder(WebView::TabModel&, SessionStore&, WebView::SessionWindowId, BookmarkItem::Folder const&, BookmarkStackPlan::OpenMode, Function<bool()> should_cancel = {});
 };
 
 }

@@ -1373,8 +1373,8 @@ ErrorOr<void> BrowserWindow::import_bookmark_folder_as_stack(String const& folde
     if (profile_import)
         phase_started_at = MonotonicTime::now();
     auto import_mode = mode == WebView::BookmarkFolderStackOpenMode::Foreground
-        ? WebView::BookmarkStackPlan::OpenMode::Foreground
-        : WebView::BookmarkStackPlan::OpenMode::Background;
+        ? BookmarkStackPlan::OpenMode::Foreground
+        : BookmarkStackPlan::OpenMode::Background;
     auto result = TRY(BookmarkStackImport::import_folder(session().tab_model(), session(), m_logical_window_id, folder->folder(), import_mode));
     auto importer_us = profile_import ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
     // The native TabWidget owns every tab page, including background imports. The model/store commit above is
@@ -2117,7 +2117,7 @@ ErrorOr<WebView::SessionTabId> BrowserWindow::create_tab_in_stack(WebView::Stack
     return id.value();
 }
 
-ErrorOr<Vector<WebView::BookmarkItem::Bookmark>> BrowserWindow::bookmark_data_for_stack(WebView::StackId stack_id) const
+ErrorOr<Vector<BookmarkItem::Bookmark>> BrowserWindow::bookmark_data_for_stack(WebView::StackId stack_id) const
 {
     constexpr size_t max_bookmarks = 100'000;
     constexpr size_t page_size = 64;
@@ -2147,7 +2147,7 @@ ErrorOr<Vector<WebView::BookmarkItem::Bookmark>> BrowserWindow::bookmark_data_fo
     Vector<TraversalFrame> traversal;
     traversal.append({ .parent_stack = stack_id, .next_offset = 0, .page = {}, .page_index = 0 });
 
-    Vector<WebView::BookmarkItem::Bookmark> bookmarks;
+    Vector<BookmarkItem::Bookmark> bookmarks;
     bookmarks.ensure_capacity(root->descendant_count);
     Checked<size_t> estimated_serialized_bytes { 0 };
     auto account_string = [&](StringView string) {

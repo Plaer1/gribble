@@ -15,13 +15,13 @@
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/BrowsingSession.h>
-#include <LibWebView/BookmarkStore.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/TabHibernationPolicy.h>
 #include <UI/Qt/FullscreenDebounce.h>
 #include <UI/Qt/MacWindow.h>
 #include <UI/Qt/SessionStore.h>
+#include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WindowCloseCoordinator.h>
 #include <UI/Qt/WindowScreenObserver.h>
@@ -351,7 +351,7 @@ private:
     ErrorOr<WebView::StackId> create_stack_from_tabs(Vector<WebView::SessionTabId>, String name);
     ErrorOr<WebView::StackId> create_nested_stack(WebView::StackId parent, String name);
     ErrorOr<WebView::SessionTabId> create_tab_in_stack(WebView::StackId, bool activate);
-    ErrorOr<Vector<WebView::BookmarkItem::Bookmark>> bookmark_data_for_stack(WebView::StackId) const;
+    ErrorOr<Vector<BookmarkItem::Bookmark>> bookmark_data_for_stack(WebView::StackId) const;
     ErrorOr<String> stack_urls_for_copy(WebView::StackId) const;
     void bookmark_stack_as_folder(WebView::StackId);
     ErrorOr<void> import_bookmark_folder_as_stack(String const& folder_id, WebView::BookmarkFolderStackOpenMode);

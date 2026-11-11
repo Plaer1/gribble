@@ -72,7 +72,6 @@ set(TEST_SOURCES
     TestCanonicalBrowsingContextGroup.cpp
     TestCookieJar.cpp
     TestContentBlockingCatalog.cpp
-    TestBookmarkStackPlan.cpp
     TestContentBlockingSettings.cpp
     TestContentBlockingLog.cpp
     TestContentBlockerPicker.cpp

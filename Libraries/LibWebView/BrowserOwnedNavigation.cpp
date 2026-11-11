@@ -370,7 +370,7 @@ void BrowserOwnedNavigation::set_capture_callbacks(Requests::Request& request)
     auto weak_request = request.make_weak_ptr();
     auto generation = m_completion_generation;
     request.set_unbuffered_request_callbacks(
-        [weak_owner, weak_request, generation](NonnullRefPtr<HTTP::HeaderList> headers, Optional<u32> status, Optional<String> const& reason, Optional<Core::ImmutableBytes>, Optional<u64>, Requests::CacheState cache_state) {
+        [weak_owner, weak_request, generation](NonnullRefPtr<HTTP::HeaderList> headers, Optional<u32> status, Optional<String> const& reason, Requests::CacheState cache_state) {
             auto owner_ref = weak_owner.strong_ref();
             auto* owner = owner_ref.ptr();
             auto* request = weak_request.ptr();

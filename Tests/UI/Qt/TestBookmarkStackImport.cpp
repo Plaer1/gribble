@@ -17,6 +17,7 @@
 #include <UI/Qt/SessionStore.h>
 
 using namespace WebView;
+using Ladybird::BookmarkItem;
 using Ladybird::BookmarkStackImport;
 using Ladybird::SessionStore;
 

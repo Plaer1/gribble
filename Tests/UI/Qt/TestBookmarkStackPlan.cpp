@@ -7,9 +7,9 @@
 #include <AK/Random.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
-#include <LibWebView/BookmarkStackPlan.h>
+#include <UI/Qt/BookmarkStackPlan.h>
 
-using namespace WebView;
+using namespace Ladybird;
 
 static URL::URL planner_url(StringView input)
 {

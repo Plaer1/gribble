@@ -5,9 +5,9 @@
  */
 
 #include <LibURL/Parser.h>
-#include <LibWebView/BookmarkStackPlan.h>
+#include <UI/Qt/BookmarkStackPlan.h>
 
-namespace WebView {
+namespace Ladybird {
 
 static constexpr size_t maximum_source_nodes = 100'000;
 static constexpr size_t maximum_depth = 64;
