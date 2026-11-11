@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonObject.h>
 #include <AK/LexicalPath.h>
 #include <AK/StdLibExtras.h>
 #include <LibCore/File.h>
