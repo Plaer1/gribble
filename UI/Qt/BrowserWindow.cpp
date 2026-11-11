@@ -1391,7 +1391,7 @@ ErrorOr<void> BrowserWindow::import_bookmark_folder_as_stack(String const& folde
                 (void)materialize_tab(tab_id);
             ++completed_deferred_widgets;
             if (profile_import && (completed_deferred_widgets == 1 || completed_deferred_widgets % 100 == 0 || completed_deferred_widgets == result.created_tab_ids.size()))
-                outln(stderr, "[bookmark-tab-materialize-progress] completed={} total={} last_tab_id={}", completed_deferred_widgets, result.created_tab_ids.size(), tab_id.value);
+                outln(stderr, "[bookmark-tab-materialize-progress] completed={} total={} last_tab_id={}", completed_deferred_widgets, result.created_tab_ids.size(), tab_id);
         }
         sync_session_tab_order();
     }
@@ -3153,7 +3153,7 @@ Tab& BrowserWindow::materialize_tab(WebView::SessionTabId id)
     auto materialization_started_at = profile_materialization ? MonotonicTime::now() : MonotonicTime {};
     auto log_materialization_stage = [&](StringView stage) {
         if (profile_materialization)
-            outln(stderr, "[bookmark-tab-materialize] tab_id={} stage={} elapsed_us={}", id.value, stage, (MonotonicTime::now() - materialization_started_at).to_microseconds());
+            outln(stderr, "[bookmark-tab-materialize] tab_id={} stage={} elapsed_us={}", id, stage, (MonotonicTime::now() - materialization_started_at).to_microseconds());
     };
     log_materialization_stage("begin"sv);
     if (auto* existing = tab_host_for_id(id)) {

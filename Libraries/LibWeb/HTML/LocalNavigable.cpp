@@ -3114,7 +3114,7 @@ void LocalNavigable::queue_navigation_and_traversal_task_for_session_history_ent
                     auto current_ongoing_navigation = nav_params->navigable->ongoing_navigation();
                     auto is_browser_owned_history_traversal = allow_browser_owned_history_traversal
                         && navigation_timing_type == Bindings::NavigationTimingType::BackForward
-                        && current_ongoing_navigation.has<Traversal>();
+                        && current_ongoing_navigation.template has<Traversal>();
                     auto is_superseded = navigation_id.has_value() && current_ongoing_navigation != navigation_id && !is_reload_traversal && !is_browser_owned_history_traversal;
                     if (!is_superseded && nav_params->navigable->active_browsing_context() && sniff_bytes.outcome == Fetch::Infrastructure::Body::SniffOutcome::Complete) {
                         load_document_or_handle_download(nav_params, sniff_bytes.bytes, url, source_allows_downloading, source_interface_origin, *output);
