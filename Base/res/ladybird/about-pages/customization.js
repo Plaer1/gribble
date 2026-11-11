@@ -506,13 +506,14 @@ async function loadItem(item) {
     document.querySelector("#match-preview").hidden = true;
     document.querySelector("#match-preview-result").textContent = "";
     try {
+        // Clear previously revealed data synchronously on selection change, before awaiting review
+        // cleanup or starting the asynchronous item read. A different selection must never leave
+        // the prior item's value visible while any of those operations are pending.
+        document.querySelector("#stored-values-panel").hidden = true;
+        resetStoredValues();
         await discardCurrentReview();
         if (intent !== stageRequestGeneration || generation !== selectionGeneration)
             return;
-        // Clear any previously revealed value before starting the asynchronous item read. If the
-        // response fails or arrives late, data from the previous selection must not remain visible.
-        document.querySelector("#stored-values-panel").hidden = true;
-        resetStoredValues();
         const result = await sendRequest("getCustomization", { id: item.id }, "customizationLoaded");
         if (intent !== stageRequestGeneration || generation !== selectionGeneration)
             return;
