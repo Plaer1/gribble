@@ -1912,6 +1912,94 @@ impl AbsposEngine<'_> {
         !equation.has_both_insets() || self.own_self_alignment_keyword(sized, inline_axis).is_some()
     }
 
+    // https://drafts.csswg.org/css-position-3/#abspos-auto-size
+    // Resizable form controls use non-replaced sizing here, so their intrinsic dimensions don't prevent stretching.
+    fn form_control_stretches(&self, sized: OutOfFlowBox<'_>, equation: AxisEquation, axis: SizingAxis) -> bool {
+        let style = self.style_of(sized);
+        self.facts(sized.node).is_native_form_control_box()
+            && axis.select(style.width(), style.height()).is_auto()
+            && !self.sizes_to_fit_content(sized, equation, matches!(axis, SizingAxis::Inline))
+    }
+
+    fn shrink_to_fit_available_size(
+        inputs: &abspos_inputs::AbsposLayoutInputs,
+        axis: SizingAxis,
+        mut equation: AxisEquation,
+    ) -> CssPixels {
+        let (anchor_aligns_inline, anchor_aligns_block) = inputs.containing_block_info.anchor_aligned_axes();
+        if equation.start.is_none() && equation.end.is_none() && !axis.select(anchor_aligns_inline, anchor_aligns_block)
+        {
+            let static_position = static_position_rect_for_sizing(inputs);
+            let rect = static_position.rect;
+            let offset = axis.select(rect.offset.inline_offset, rect.offset.block_offset);
+            // https://drafts.csswg.org/css-position-3/#resolving-inset-auto
+            // Resolve the static-position inset before measuring the available space, without depending on the size
+            // of the box being sized. The opposite inset and any auto margins contribute zero.
+            match axis.select(static_position.inline_alignment, static_position.block_alignment) {
+                AxisEdge::Start => equation.start = Some(offset),
+                AxisEdge::End => {
+                    equation.end = Some(
+                        equation.containing_block_size
+                            - offset
+                            - axis.select(rect.size.inline_size, rect.size.block_size),
+                    );
+                }
+                // FIXME: Implement the center alignment case.
+                AxisEdge::Center => {}
+            }
+        }
+        equation.stretch_fit_size()
+    }
+
+    fn stretch_block_size_for_intrinsic_inline_sizing(
+        &self,
+        sized: OutOfFlowBox<'_>,
+        inputs: &abspos_inputs::AbsposLayoutInputs,
+        available_space: AvailableSpace,
+        constraints: ContainingBlockConstraints,
+    ) -> Option<CssPixels> {
+        let style = self.style_of(sized);
+        if !style.height().is_auto() || self.sizing().establishes_orthogonal_flow(sized.node) {
+            return None;
+        }
+        let equation = self.axis_equation(
+            sized,
+            inputs,
+            SizingAxis::Block,
+            available_space.block_size.to_px_or_zero(),
+            available_space.inline_size.to_px_or_zero(),
+            self.auto_margin_overflow(inputs.containing_block, SizingAxis::Block),
+        );
+        if self.sizes_to_fit_content(sized, equation, false) {
+            return None;
+        }
+        // https://drafts.csswg.org/css-sizing-3/#definite
+        // The stretch-fit block size is definite without laying out the contents. Descendant percentages resolve
+        // against it during intrinsic inline sizing, with only definite minimum and maximum sizes applied.
+        let mut block_size = equation.stretch_fit_size();
+        if style.height().calc_size().is_some() {
+            block_size = self.sizing().resolve_calc_size(
+                sized.sized_box(),
+                SizingAxis::Block,
+                style.height(),
+                block_size,
+                constraints.percentage_basis_block_size,
+            );
+        }
+        let inner_size = |size: &ComputedSize| {
+            self.calculate_inner_size(sized, SizingAxis::Block, size, available_space, constraints, inputs)
+        };
+        if !style.max_height().is_none() && !style.max_height().is_intrinsic_sizing_constraint() {
+            block_size = block_size.min(inner_size(style.max_height()));
+        }
+        if !crate::layout::sizing_context::is_plain_auto(style.min_height())
+            && !style.min_height().is_intrinsic_sizing_constraint()
+        {
+            block_size = block_size.max(inner_size(style.min_height()));
+        }
+        Some(block_size)
+    }
+
     /// The content inline size of a non-replaced box: its specified size, or the size that auto gives it in the space
     /// between its insets and margins, adjusted by calc-size() and its limits.
     fn non_replaced_inline_size(
@@ -1942,15 +2030,41 @@ impl AbsposEngine<'_> {
             inner_size(style.width())
         } else if !self.sizes_to_fit_content(sized, equation, true) {
             equation.stretch_fit_size()
+        } else if sizing.establishes_orthogonal_flow(node) && sized.cells.has_definite_block_size() {
+            sizing.calculate_max_content_inline_size_at_definite_block_size(
+                sized.sized_box(),
+                constraints,
+                sized.cells.content_block_size(),
+            )
         } else {
             // https://drafts.csswg.org/css-position-3/#abspos-auto-size
             // For the purpose of computing these sizes, any auto margins are treated as zero.
-            let available = equation.stretch_fit_size();
-            let preferred = sizing.calculate_max_content_inline_size(sized.sized_box(), constraints);
+            let available = Self::shrink_to_fit_available_size(inputs, SizingAxis::Inline, equation);
+            let block_size =
+                self.stretch_block_size_for_intrinsic_inline_sizing(sized, inputs, available_space, constraints);
+            let preferred = block_size.map_or_else(
+                || sizing.calculate_max_content_inline_size(sized.sized_box(), constraints),
+                |block_size| {
+                    sizing.calculate_max_content_inline_size_at_definite_block_size(
+                        sized.sized_box(),
+                        constraints,
+                        block_size,
+                    )
+                },
+            );
             if preferred <= available {
                 preferred
             } else {
-                let preferred_minimum = sizing.calculate_min_content_inline_size(sized.sized_box(), constraints);
+                let preferred_minimum = block_size.map_or_else(
+                    || sizing.calculate_min_content_inline_size(sized.sized_box(), constraints),
+                    |block_size| {
+                        sizing.calculate_min_content_inline_size_at_definite_block_size(
+                            sized.sized_box(),
+                            constraints,
+                            block_size,
+                        )
+                    },
+                );
                 preferred_minimum.max(available).min(preferred)
             }
         };
@@ -2013,7 +2127,10 @@ impl AbsposEngine<'_> {
             auto_margin_overflow,
         );
         let sizing = self.sizing();
-        let inline_size = if sizing.box_is_sized_as_replaced_element(sized.sized_box(), available_space, constraints) {
+        let uses_replaced_size =
+            sizing.box_is_sized_as_replaced_element(sized.sized_box(), available_space, constraints)
+                && !self.form_control_stretches(sized, equation, SizingAxis::Inline);
+        let inline_size = if uses_replaced_size {
             // NB: A stretch inline size fills the inset-modified containing block, which replaced element sizing does
             //     not know about.
             let width = self.style_of(sized).width();
@@ -2145,7 +2262,13 @@ impl AbsposEngine<'_> {
         } else if !self.sizes_to_fit_content(sized, equation, false) {
             Some(equation.stretch_fit_size())
         } else {
-            self.automatic_block_size(sized, available_space, constraints, pass, equation.stretch_fit_size())
+            self.automatic_block_size(
+                sized,
+                available_space,
+                constraints,
+                pass,
+                Self::shrink_to_fit_available_size(inputs, SizingAxis::Block, equation),
+            )
         };
         let minimum =
             (!crate::layout::sizing_context::is_plain_auto(style.min_height())).then(|| inner_size(style.min_height()));
@@ -2224,7 +2347,7 @@ impl AbsposEngine<'_> {
         let containing_block_block_size = available_space.block_size.to_px_or_zero();
         // NB: The margins of a non-replaced box resolve against the inline size of its containing block, and those of a
         //     replaced box against its block size.
-        let margin_basis = if is_replaced {
+        let margin_basis = if is_replaced && !self.facts(sized.node).is_native_form_control_box() {
             containing_block_block_size
         } else {
             available_space.inline_size.to_px_or_zero()
@@ -2237,6 +2360,7 @@ impl AbsposEngine<'_> {
             margin_basis,
             auto_margin_overflow,
         );
+        let is_replaced = is_replaced && !self.form_control_stretches(sized, equation, SizingAxis::Block);
         let resolved_block_size = if is_replaced {
             Ok(self.replaced_block_size(sized, inputs, available_space, constraints, pass))
         } else {
@@ -2347,6 +2471,23 @@ impl<'pass> AbsposEngine<'pass> {
             },
             self.auto_margin_overflow(inputs.containing_block, SizingAxis::Block),
         );
+
+        if self.sizing().establishes_orthogonal_flow(node)
+            && style.width().is_auto()
+            && !self
+                .sizing()
+                .box_is_sized_as_replaced_element(sized.sized_box(), available_space, constraints)
+        {
+            // The frame's block size is the orthogonal box's inline size. Its content-based block size depends on
+            // wrapping at that resolved size.
+            self.compute_inline_size(
+                sized,
+                available_space,
+                constraints,
+                inputs,
+                self.auto_margin_overflow(inputs.containing_block, SizingAxis::Inline),
+            );
+        }
 
         {
             let used = sized.cells;
