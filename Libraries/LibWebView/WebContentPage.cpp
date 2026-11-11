@@ -2937,8 +2937,10 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
         is_wake_history_owner = !!owner;
     }
     if (!owner) {
-        if (navigable->is_top_level_traversable()
-            && traversable().has_pending_browser_owned_history_navigation())
+        bool pending_history_owner = navigable->is_top_level_traversable() && traversable().has_pending_browser_owned_history_navigation();
+        if (pending_history_owner)
+            dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: exact history owner lookup failed (navigation_id_present={}, fingerprint_empty={})", !navigation_id.is_empty(), fingerprint.is_empty());
+        if (pending_history_owner)
             return failure();
         return { declined, -1, 0 };
     }
@@ -2947,6 +2949,7 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     auto permitted_client_id = client().request_server_site_bindings().client_id_for(target_site);
     if (!permitted_client_id.has_value()) {
         if (is_wake_history_owner) {
+            dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: exact target-site RequestServer binding absent");
             owner->cancel();
             return failure();
         }
@@ -2958,6 +2961,7 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     auto request_server = RequestServerManager::the().instance_for_client(*permitted_client_id);
     if (!request_server) {
         if (is_wake_history_owner) {
+            dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: bound RequestServer instance unavailable");
             owner->cancel();
             return failure();
         }
@@ -2968,6 +2972,8 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     }
 
     auto result = owner->request_network(*request_server, *permitted_client_id, client().pid(), id().value(), fingerprint);
+    if (is_wake_history_owner)
+        dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: native owner network disposition={} fingerprint_empty={}", to_underlying(result.disposition), fingerprint.is_empty());
 
     // RequestServer sync replies may pump UI/renderer events. Revalidate the exact ongoing transaction before the
     // disposition is returned to its caller; a completed or replaced navigation cannot keep an issued lease.
@@ -2979,6 +2985,8 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
         : current_creating && current_navigation->worker() == this && current_creating->loader.ptr() == loader.ptr()
             && current_creating->loader->browser_owned_navigation().ptr() == owner.ptr();
     if (!is_open() || !still_owned) {
+        if (is_wake_history_owner)
+            dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: exact owner changed during synchronous admission (page_open={}, still_owned={})", is_open(), still_owned);
         owner->cancel();
         return failure();
     }
