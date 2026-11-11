@@ -310,7 +310,7 @@ TEST_CASE(
         return item.path == "preferences"_string;
     }));
     EXPECT(any_of(preview.diagnostics, [](auto const& item) {
-        return item.message.contains("stable per session"sv);
+        return item.message.contains("keeps the selected member until policy changes or explicit rotation"sv);
     }));
     auto encoded = MUST(IdentityPolicyConfigurationCodec::encode(candidate));
     auto decoded = MUST(IdentityPolicyConfigurationCodec::decode(encoded));
@@ -320,7 +320,7 @@ TEST_CASE(
     EXPECT_EQ(decoded.site_rules[0].id, "existing-native"_string);
 }
 
-TEST_CASE(ray_backup_supported_export_reports_stable_pool_semantic_difference)
+TEST_CASE(ray_backup_supported_export_preserves_multi_candidate_pools_and_fallback)
 {
     IdentityPolicyConfiguration policy;
     IdentityProfile first { .id = "first"_string,
@@ -349,17 +349,100 @@ TEST_CASE(ray_backup_supported_export_reports_stable_pool_semantic_difference)
     policy.custom_pools.append({ "news"_string,
         { "news.example"_string },
         { "first"_string, "second"_string } });
+
     auto exported = MUST(RayConfigurationImport::export_supported_backup(policy));
     EXPECT_EQ(exported.profile_count, 2u);
-    EXPECT(any_of(exported.diagnostics, [](auto const& item) {
-        return item.message.contains(
-            "omitted because native chooses one stable session profile"sv);
-    }));
     auto json = MUST(JsonValue::from_string(exported.json));
-    EXPECT_EQ(json.as_object().get_string("mode"sv).value(), "custom"_string);
     auto custom = json.as_object().get_object("custom"sv);
-    ASSERT(custom.has_value());
-    EXPECT(custom->is_empty());
+    EXPECT(custom.has_value());
+    if (!custom.has_value())
+        return;
+    auto fallback = custom->get_array("*"sv);
+    EXPECT(fallback.has_value());
+    if (!fallback.has_value())
+        return;
+    EXPECT_EQ(fallback->size(), 2u);
+    if (fallback->size() != 2)
+        return;
+    EXPECT_EQ(fallback->at(0).as_string(), "First/1"_string);
+    EXPECT_EQ(fallback->at(1).as_string(), "Second/1"_string);
+    auto news = custom->get_array("news.example"sv);
+    EXPECT(news.has_value());
+    if (!news.has_value())
+        return;
+    EXPECT_EQ(news->size(), 2u);
+    if (news->size() != 2)
+        return;
+    EXPECT_EQ(news->at(0).as_string(), "First/1"_string);
+    EXPECT_EQ(news->at(1).as_string(), "Second/1"_string);
+
+    auto round_trip = MUST(RayConfigurationImport::preview_backup(exported.json, {}));
+    EXPECT_EQ(round_trip.proposed_configuration.custom_fallback_profile_ids.size(), 2u);
+    EXPECT_EQ(round_trip.proposed_configuration.custom_pools.size(), 1u);
+    if (round_trip.proposed_configuration.custom_fallback_profile_ids.size() != 2
+        || round_trip.proposed_configuration.custom_pools.size() != 1)
+        return;
+    EXPECT_EQ(round_trip.proposed_configuration.custom_pools[0].profile_ids.size(), 2u);
+    if (round_trip.proposed_configuration.custom_pools[0].profile_ids.size() != 2)
+        return;
+    EXPECT_EQ(round_trip.proposed_configuration.custom_fallback_profile_ids[0], round_trip.proposed_configuration.custom_pools[0].profile_ids[0]);
+    EXPECT_EQ(round_trip.proposed_configuration.custom_fallback_profile_ids[1], round_trip.proposed_configuration.custom_pools[0].profile_ids[1]);
+    auto profile_for_id = [&](String const& id) -> Optional<String> {
+        auto profile = round_trip.proposed_configuration.profiles.first_matching([&](auto const& item) { return item.id == id; });
+        if (!profile.has_value())
+            return {};
+        return profile->user_agent;
+    };
+    auto first_round_trip_ua = profile_for_id(round_trip.proposed_configuration.custom_fallback_profile_ids[0]);
+    auto second_round_trip_ua = profile_for_id(round_trip.proposed_configuration.custom_fallback_profile_ids[1]);
+    EXPECT(first_round_trip_ua.has_value());
+    EXPECT(second_round_trip_ua.has_value());
+    if (!first_round_trip_ua.has_value() || !second_round_trip_ua.has_value())
+        return;
+    EXPECT_EQ(*first_round_trip_ua, "First/1"_string);
+    EXPECT_EQ(*second_round_trip_ua, "Second/1"_string);
+}
+
+TEST_CASE(ray_backup_unsupported_multi_candidate_group_does_not_leak_persona_metadata)
+{
+    IdentityProfile supported { .id = "supported"_string,
+        .label = "Supported"_string,
+        .group = "Test"_string,
+        .badge = {},
+        .mode = IdentityProfileMode::Replace,
+        .user_agent = "Supported/1"_string,
+        .navigator = {},
+        .client_hints = {},
+        .compatibility_mode = {} };
+    IdentityProfile unsupported { .id = "unsupported"_string,
+        .label = "Unsupported"_string,
+        .group = "Test"_string,
+        .badge = {},
+        .mode = IdentityProfileMode::Replace,
+        .user_agent = "Unsupported/1"_string,
+        .navigator = {},
+        .client_hints = IdentityClientHints {},
+        .compatibility_mode = {} };
+    auto policy = policy_with({ &supported, 1 });
+    policy.profiles.append(move(unsupported));
+    policy.selector_mode = IdentitySelectorMode::Custom;
+    policy.custom_pools.append({ "mixed"_string,
+        { "mixed.example"_string },
+        { "supported"_string, "unsupported"_string } });
+
+    auto exported = MUST(RayConfigurationImport::export_supported_backup(policy));
+    EXPECT_EQ(exported.profile_count, 0u);
+    auto json = MUST(JsonValue::from_string(exported.json));
+    auto custom = json.as_object().get_object("custom"sv);
+    EXPECT(custom.has_value());
+    if (!custom.has_value())
+        return;
+    EXPECT(!custom->has("mixed.example"sv));
+    auto parser = json.as_object().get_object("parser"sv);
+    EXPECT(!parser.has_value() || !parser->has("Supported/1"sv));
+    EXPECT(any_of(exported.diagnostics, [](auto const& item) {
+        return item.path == "mixed"_string && item.message.contains("not an exact Ray literal replacement"sv);
+    }));
 }
 
 TEST_CASE(ray_import_existing_persona_mapping_survives_full_profile_capacity)

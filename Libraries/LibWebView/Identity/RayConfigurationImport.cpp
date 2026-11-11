@@ -734,7 +734,7 @@ ErrorOr<RayIdentityBackupPreview> RayConfigurationImport::preview_backup(
                 if (profile_ids.contains_slow(profile_id.value())) {
                     TRY(add_backup_diagnostic(
                         result, diagnostic_path,
-                        "Duplicate candidates are deduplicated; native pool selection is stable per session rather than Ray-random per request"sv));
+                        "Duplicate candidates are deduplicated; native keeps its choice until policy changes or explicit rotation"sv));
                     continue;
                 }
                 TRY(profile_ids.try_append(profile_id.release_value()));
@@ -752,7 +752,7 @@ ErrorOr<RayIdentityBackupPreview> RayConfigurationImport::preview_backup(
             if (profile_ids.size() > 1)
                 TRY(add_backup_diagnostic(
                     result, diagnostic_path,
-                    "Candidate order is retained, but native selects one stable session choice while Ray selects randomly per request"sv));
+                    "Candidate order is retained; native keeps the selected member until policy changes or explicit rotation, while Ray selects again when it rebuilds its rules"sv));
             if (wildcard) {
                 fallback_profile_ids = move(profile_ids);
                 return {};
@@ -882,7 +882,10 @@ RayConfigurationImport::export_supported_backup(
     HashTable<String> exported_user_agents;
     HashMap<String, IdentityProfile> exported_personas;
     auto user_agent_for = [&](StringView profile_id,
-                              StringView path) -> ErrorOr<Optional<String>> {
+                              StringView path,
+                              JsonObject& parser_output,
+                              HashTable<String>& output_user_agents,
+                              HashMap<String, IdentityProfile>& output_personas) -> ErrorOr<Optional<String>> {
         auto profile = configuration.profiles.first_matching(
             [&](auto const& value) { return value.id == profile_id; });
         if (!profile.has_value())
@@ -901,7 +904,7 @@ RayConfigurationImport::export_supported_backup(
             return Optional<String> {};
         }
         auto ua = *profile->user_agent;
-        if (auto prior = exported_personas.get(ua); prior.has_value()) {
+        if (auto prior = output_personas.get(ua); prior.has_value()) {
             if (!same_persona(prior.value(), profile.value())) {
                 TRY(diagnostic(
                     path,
@@ -910,8 +913,8 @@ RayConfigurationImport::export_supported_backup(
             }
             return ua;
         }
-        TRY(exported_user_agents.try_set(ua));
-        TRY(exported_personas.try_set(ua, profile.value()));
+        TRY(output_user_agents.try_set(ua));
+        TRY(output_personas.try_set(ua, profile.value()));
         {
             if (profile->navigator.has_value()) {
                 JsonObject properties;
@@ -970,38 +973,64 @@ RayConfigurationImport::export_supported_backup(
                     }
                 }
                 if (!properties.is_empty())
-                    parser.set(ua, move(properties));
+                    parser_output.set(ua, move(properties));
             }
         }
         return ua;
     };
 
+    auto clone_exported_user_agents = [&]() -> ErrorOr<HashTable<String>> {
+        HashTable<String> result;
+        TRY(result.try_ensure_capacity(exported_user_agents.size()));
+        for (auto const& user_agent : exported_user_agents)
+            TRY(result.try_set(user_agent));
+        return result;
+    };
+    auto commit_export_metadata = [&](JsonObject& parser_additions,
+                                      HashTable<String>&& user_agents,
+                                      HashMap<String, IdentityProfile>&& personas) {
+        parser_additions.for_each_member([&](String const& user_agent, JsonValue const& properties) {
+            parser.set(user_agent, properties);
+        });
+        exported_user_agents = move(user_agents);
+        exported_personas = move(personas);
+    };
+
     if (configuration.default_profile_id.has_value()) {
         auto ua = TRY(user_agent_for(*configuration.default_profile_id,
-            "defaultProfileId"sv));
+            "defaultProfileId"sv, parser, exported_user_agents, exported_personas));
         if (ua.has_value())
             root.set("ua"sv, ua.release_value());
     }
     JsonObject custom;
     if (configuration.selector_mode == IdentitySelectorMode::Custom) {
-        if (configuration.custom_fallback_profile_ids.size() > 1) {
-            TRY(diagnostic(
-                "customFallbackProfileIds"sv,
-                "This multi-candidate native fallback was omitted because native chooses one stable session profile while Ray chooses randomly per request"sv));
-        } else if (configuration.custom_fallback_profile_ids.size() == 1) {
+        if (configuration.custom_fallback_profile_ids.size() == 1) {
             auto ua = TRY(user_agent_for(configuration.custom_fallback_profile_ids[0],
-                "customFallbackProfileIds"sv));
+                "customFallbackProfileIds"sv, parser, exported_user_agents, exported_personas));
             if (ua.has_value())
                 custom.set("*"sv, ua.release_value());
+        } else if (configuration.custom_fallback_profile_ids.size() > 1) {
+            JsonObject staged_parser;
+            auto staged_user_agents = TRY(clone_exported_user_agents());
+            auto staged_personas = TRY(exported_personas.clone());
+            JsonArray choices;
+            bool valid = true;
+            for (auto const& profile_id : configuration.custom_fallback_profile_ids) {
+                auto ua = TRY(user_agent_for(profile_id, "customFallbackProfileIds"sv,
+                    staged_parser, staged_user_agents, staged_personas));
+                if (!ua.has_value()) {
+                    valid = false;
+                    break;
+                }
+                choices.must_append(ua.release_value());
+            }
+            if (valid) {
+                commit_export_metadata(staged_parser, move(staged_user_agents), move(staged_personas));
+                custom.set("*"sv, move(choices));
+            }
         }
         HashTable<String> custom_keys;
         for (auto const& pool : configuration.custom_pools) {
-            if (pool.profile_ids.size() > 1) {
-                TRY(diagnostic(
-                    pool.id,
-                    "This multi-candidate native pool was omitted because native chooses one stable session profile while Ray chooses randomly per request"sv));
-                continue;
-            }
             StringBuilder key_builder;
             bool valid = true;
             for (size_t index = 0; index < pool.host_patterns.size(); ++index) {
@@ -1028,10 +1057,16 @@ RayConfigurationImport::export_supported_backup(
                     "Overlapping native groups collapse to the same Ray key and this pool was omitted"sv));
                 continue;
             }
-            TRY(custom_keys.try_set(key));
+
+            // Stage persona metadata so an unsupported member cannot leave a parser entry or profile count behind
+            // when the complete selector must be omitted.
+            JsonObject staged_parser;
+            auto staged_user_agents = TRY(clone_exported_user_agents());
+            auto staged_personas = TRY(exported_personas.clone());
             JsonArray choices;
             for (auto const& id : pool.profile_ids) {
-                auto ua = TRY(user_agent_for(id, pool.id));
+                auto ua = TRY(user_agent_for(id, pool.id,
+                    staged_parser, staged_user_agents, staged_personas));
                 if (!ua.has_value()) {
                     valid = false;
                     break;
@@ -1040,13 +1075,14 @@ RayConfigurationImport::export_supported_backup(
             }
             if (!valid)
                 continue;
-            if (choices.size() == 1) {
+
+            commit_export_metadata(staged_parser, move(staged_user_agents), move(staged_personas));
+            TRY(custom_keys.try_set(key));
+            if (choices.size() == 1)
                 custom.set(key, choices.values()[0]);
-                ++result.selector_count;
-            } else {
+            else
                 custom.set(key, move(choices));
-                ++result.selector_count;
-            }
+            ++result.selector_count;
         }
         root.set("custom"sv, move(custom));
     }
