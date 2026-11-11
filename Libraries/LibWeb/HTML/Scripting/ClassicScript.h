@@ -47,7 +47,7 @@ public:
     MutedErrors muted_errors() const { return m_muted_errors; }
 
 private:
-    static GC::Ref<ClassicScript> create_with_realm(ByteString filename, Utf16View source, EnvironmentSettingsObject&, JS::Realm&, URL::URL base_url, size_t source_line_number, MutedErrors, ScriptRegistry::IsInlineSource);
+    static GC::Ref<ClassicScript> create_with_realm(ByteString filename, Utf16String source, EnvironmentSettingsObject&, JS::Realm&, URL::URL base_url, size_t source_line_number, MutedErrors, ScriptRegistry::IsInlineSource);
     ClassicScript(URL::URL base_url, ByteString filename, EnvironmentSettingsObject&);
     ClassicScript(URL::URL base_url, ByteString filename, Utf16String display_filename, EnvironmentSettingsObject&);
 

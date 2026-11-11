@@ -568,7 +568,7 @@ void PageClient::set_customization_user_styles(String const& encoded_styles)
         return;
     m_customization_user_styles_update_pending = true;
     Web::HTML::queue_a_task(Web::HTML::Task::Source::DOMManipulation, &Web::HTML::main_thread_event_loop(), {},
-        GC::create_function(GC::Heap::the(), [page_client = GC::Ref { *this }] {
+        GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& page_client) {
             page_client->m_customization_user_styles_update_pending = false;
             if (page_client->m_is_closed)
                 return;
@@ -2901,12 +2901,13 @@ ErrorOr<void> PageClient::start_content_blocker_element_picker(bool zapper)
     if (!document)
         return Error::from_string_literal("No document to pick elements from");
     auto mode = zapper ? Web::ContentBlocking::DocumentCosmeticRuntime::PickerMode::Zap : Web::ContentBlocking::DocumentCosmeticRuntime::PickerMode::Pick;
-    return Web::ContentBlocking::DocumentCosmeticRuntime::start_element_picker(*document, mode, [page_client = GC::Weak<PageClient> { *this }](String const& filter) {
+    auto on_filter_created = GC::create_function<bool(String const&)>(GC::Heap::the(), GC::captures(GC::Weak<PageClient> { *this }), [](GC::Weak<PageClient>& page_client, String const& filter) {
         if (!page_client || !page_client->is_connection_open())
             return false;
         page_client->client().async_did_create_content_blocker_filter(page_client->id(), filter);
         return true;
     });
+    return Web::ContentBlocking::DocumentCosmeticRuntime::start_element_picker(*document, mode, move(on_filter_created));
 }
 
 void PageClient::acknowledge_content_blocking_log_batch(u64 epoch, u64 batch_id)

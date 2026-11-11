@@ -37,7 +37,7 @@ static void register_source(ClassicScript& script, ScriptRegistry::IsInlineSourc
 // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
 GC::Ref<ClassicScript> ClassicScript::create(ByteString filename, Utf16String source, EnvironmentSettingsObject& settings, URL::URL base_url, size_t source_line_number, MutedErrors muted_errors, ScriptRegistry::IsInlineSource is_inline_source)
 {
-    return create_with_realm(move(filename), source, settings, settings.realm(), move(base_url), source_line_number, muted_errors, is_inline_source);
+    return create_with_realm(move(filename), move(source), settings, settings.realm(), move(base_url), source_line_number, muted_errors, is_inline_source);
 }
 
 ErrorOr<GC::Ref<ClassicScript>, String> ClassicScript::create_in_isolated_world(ByteString filename, Utf16View source, EnvironmentSettingsObject& settings, JS::Realm& isolated_realm, URL::URL base_url, size_t source_line_number, MutedErrors muted_errors, ScriptRegistry::IsInlineSource is_inline_source)
@@ -52,10 +52,10 @@ ErrorOr<GC::Ref<ClassicScript>, String> ClassicScript::create_in_isolated_world(
         || host_defined.wrapper_world->is_detached())
         return "Isolated script realm does not belong to the supplied principal settings"_string;
 
-    return create_with_realm(move(filename), source, settings, isolated_realm, move(base_url), source_line_number, muted_errors, is_inline_source);
+    return create_with_realm(move(filename), Utf16String::from_utf16(source), settings, isolated_realm, move(base_url), source_line_number, muted_errors, is_inline_source);
 }
 
-GC::Ref<ClassicScript> ClassicScript::create_with_realm(ByteString filename, Utf16View source, EnvironmentSettingsObject& settings, JS::Realm& realm, URL::URL base_url, size_t source_line_number, MutedErrors muted_errors, ScriptRegistry::IsInlineSource is_inline_source)
+GC::Ref<ClassicScript> ClassicScript::create_with_realm(ByteString filename, Utf16String source, EnvironmentSettingsObject& settings, JS::Realm& realm, URL::URL base_url, size_t source_line_number, MutedErrors muted_errors, ScriptRegistry::IsInlineSource is_inline_source)
 {
     // 1. If muted errors is true, then set baseURL to about:blank.
 

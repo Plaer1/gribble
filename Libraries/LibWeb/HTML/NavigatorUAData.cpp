@@ -126,7 +126,7 @@ GC::Ref<WebIDL::Promise> NavigatorUAData::get_high_entropy_values(JS::Realm& rea
 
     // 8. Queue a task on the permission task source to resolve p with uaData. Even when policy
     //    denies high-entropy values, the low-entropy-only result follows the same asynchronous path.
-    HTML::queue_global_task(HTML::Task::Source::Permissions, realm.global_object(), GC::create_function(realm.heap(), [&realm, promise, ua_data = move(ua_data)]() mutable {
+    HTML::queue_global_task(HTML::Task::Source::Permissions, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(realm, promise, move(ua_data)), [](auto& realm, auto& promise, auto& ua_data) {
         HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
         WebIDL::resolve_promise(promise, Bindings::ua_data_values_to_value(realm, ua_data));
     }));

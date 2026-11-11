@@ -259,7 +259,7 @@ void HTMLOrSVGScriptElement::prepare_script()
         return;
 
     if (auto* html_script = as_if<HTMLScriptElement>(element))
-        ContentBlocking::DocumentCosmeticRuntime::filter_inline_script_before_execution(*html_script);
+        ContentBlocking::DocumentCosmeticRuntime::filter_inline_script_before_execution(*html_script, m_script_text.utf16_view());
 
     // 5. Let source text be el's child text content.
     // NB: The Trusted Types integration supplies this through the cached script text value.

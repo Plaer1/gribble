@@ -215,7 +215,7 @@ void DocumentCosmeticRuntime::start_for_document(DOM::Document& document)
     }
 }
 
-void DocumentCosmeticRuntime::filter_inline_script_before_execution(HTML::HTMLScriptElement& script)
+void DocumentCosmeticRuntime::filter_inline_script_before_execution(HTML::HTMLScriptElement& script, Utf16View source)
 {
     auto& document = script.document();
     auto runtime = document.content_blocker_runtime();
@@ -237,7 +237,6 @@ void DocumentCosmeticRuntime::filter_inline_script_before_execution(HTML::HTMLSc
     }
     ++runtime->m_pre_execution_script_count_checked;
 
-    auto source = script.script_text_for_content_blocking();
     if (source.length_in_code_units() > maximum_pre_execution_script_text_source_code_units) {
         runtime->m_pre_execution_script_text_incomplete = true;
         dbgln("Content blocker skipped an oversized inline script for bounded text matching");
@@ -295,7 +294,7 @@ ErrorOr<String> DocumentCosmeticRuntime::filter_for_picked_selector(DOM::Documen
     return filter;
 }
 
-ErrorOr<void> DocumentCosmeticRuntime::start_element_picker(DOM::Document& document, PickerMode mode, Function<bool(String const&)> on_filter_created)
+ErrorOr<void> DocumentCosmeticRuntime::start_element_picker(DOM::Document& document, PickerMode mode, GC::Ref<GC::Function<bool(String const&)>> on_filter_created)
 {
     if (document.has_been_destroyed() || !document.is_fully_active() || !document.document_element())
         return Error::from_string_literal("The document cannot host the element picker");
@@ -316,17 +315,19 @@ ErrorOr<void> DocumentCosmeticRuntime::start_element_picker(DOM::Document& docum
 
     // The commit primitive works once and only while this picker's document is still the one it was started on.
     auto make_commit = [&](JS::Realm& realm) {
-        return JS::NativeFunction::create(realm, [document = GC::Weak<DOM::Document> { document }, on_filter_created = move(on_filter_created), used = false](JS::VM& vm) mutable -> JS::ThrowCompletionOr<JS::Value> {
-        if (used || !document || document->has_been_destroyed() || !document->is_fully_active())
-            return JS::Value(false);
-        auto selector = TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
-        auto filter = filter_for_picked_selector(*document, selector);
-        if (filter.is_error()) {
-            dbgln("Element picker rejected a selector: {}", filter.error());
-            return JS::Value(false);
-        }
-        used = true;
-        return JS::Value(on_filter_created(filter.value())); }, 1, "commit"_utf16_fly_string);
+        auto behavior = GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(realm.heap(), GC::captures(GC::Weak<DOM::Document> { document }, on_filter_created, false), [](GC::Weak<DOM::Document>& document, GC::Ref<GC::Function<bool(String const&)>>& on_filter_created, bool& used, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
+            if (used || !document || document->has_been_destroyed() || !document->is_fully_active())
+                return JS::Value(false);
+            auto selector = TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
+            auto filter = filter_for_picked_selector(*document, selector);
+            if (filter.is_error()) {
+                dbgln("Element picker rejected a selector: {}", filter.error());
+                return JS::Value(false);
+            }
+            used = true;
+            return JS::Value(on_filter_created->function()(filter.value()));
+        });
+        return JS::NativeFunction::create(realm, behavior, 1, "commit"_utf16_fly_string);
     };
 
     return call_in_world(*runtime.m_picker_world, element_picker_source, [&](JS::Realm& realm) {

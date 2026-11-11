@@ -27,6 +27,7 @@
 #include <LibWeb/Customization/ScriptWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoading.h>
+#include <LibWeb/XML/XMLDocumentBuilder.h>
 #include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/HTML/HTMLDocument.h>
@@ -1510,9 +1511,9 @@ ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, 
     auto& vm = m_realm->vm();
     // NB: Allocating functions and defining properties needs this world's realm to be current.
     vm.push_execution_context(*m_execution_context);
-    auto native = JS::NativeFunction::create(*m_realm, [world = GC::Weak<ScriptWorld> { *this }](JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
+    auto native_behavior = GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(m_realm->heap(), GC::captures(GC::Weak<ScriptWorld> { *this }), [](GC::Weak<ScriptWorld>& world, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
         if (!world || world->is_detached())
-            return vm.throw_completion<JS::TypeError>("Userscript world is no longer active"sv);
+            return vm.throw_completion<JS::TypeError>("Userscript world is no longer active"_utf16);
         auto operation = TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
         if (operation == "parseXhrDocument"sv) {
             if (world->m_gm_api_revoked || world->m_gm_token.is_empty() || !vm.argument(2).is_object())
@@ -1570,7 +1571,7 @@ ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, 
             } else {
                 // The XML byte parser honors the HTTP charset, BOM and XML declaration, and
                 // reports malformed/unsupported encodings instead of returning parsererror DOMs.
-                if (!build_xml_document(*document, response_bytes.value(), final_encoding))
+                if (!build_xml_document(*document, response_bytes.value(), final_encoding, XMLScriptingSupport::Disabled))
                     return JS::js_null();
                 if (!document_encoding.has_value()) {
                     if (auto xml_encoding = HTML::get_an_xml_encoding(response_bytes.value()); xml_encoding.has_value()) {
@@ -1595,17 +1596,17 @@ ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, 
             if (operation == "trackOwnedNode"sv) {
                 auto* node = as_if<DOM::Node>(wrappable);
                 if (!node || node->owner_document().ptr() != world->m_document.ptr() || !world->m_document->is_fully_active())
-                    return vm.throw_completion<JS::TypeError>("Cannot track a node outside the active userscript document"sv);
+                    return vm.throw_completion<JS::TypeError>("Cannot track a node outside the active userscript document"_utf16);
                 if (world->m_gm_api_revoked)
-                    return vm.throw_completion<JS::TypeError>("Userscript capabilities were revoked"sv);
+                    return vm.throw_completion<JS::TypeError>("Userscript capabilities were revoked"_utf16);
                 if (world->m_gm_owned_nodes.size() >= 1024)
-                    return vm.throw_completion<JS::RangeError>("This userscript exceeded its owned DOM node limit"sv);
+                    return vm.throw_completion<JS::RangeError>("This userscript exceeded its owned DOM node limit"_utf16);
                 world->m_gm_owned_nodes.append(*node);
                 return JS::js_undefined();
             }
             auto* observer = as_if<DOM::MutationObserver>(wrappable);
             if (!observer)
-                return vm.throw_completion<JS::TypeError>("Cannot track an invalid mutation observer"sv);
+                return vm.throw_completion<JS::TypeError>("Cannot track an invalid mutation observer"_utf16);
             if (world->m_gm_api_revoked && operation != "untrackOwnedObserver"sv)
                 return JS::js_undefined();
             if (operation == "untrackOwnedObserver"sv) {
@@ -1613,19 +1614,19 @@ ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, 
                 return JS::js_undefined();
             }
             if (world->m_gm_owned_observers.size() >= 1024)
-                return vm.throw_completion<JS::RangeError>("This userscript exceeded its pending observer limit"sv);
+                return vm.throw_completion<JS::RangeError>("This userscript exceeded its pending observer limit"_utf16);
             world->m_gm_owned_observers.append(*observer);
             return JS::js_undefined();
         }
         if (operation == "dispatcher"sv) {
             auto callback = vm.argument(2);
             if (!callback.is_function())
-                return vm.throw_completion<JS::TypeError>("GM dispatcher must be a function"sv);
+                return vm.throw_completion<JS::TypeError>("GM dispatcher must be a function"_utf16);
             world->m_gm_dispatcher = vm.heap().allocate<WebIDL::CallbackType>(callback.as_function(), *world->m_realm);
             return JS::js_undefined();
         }
         if (world->m_gm_api_revoked)
-            return vm.throw_completion<JS::TypeError>("Userscript capabilities were revoked"sv);
+            return vm.throw_completion<JS::TypeError>("Userscript capabilities were revoked"_utf16);
         if (operation == "unsafeWindow"sv) {
             auto browsing_context = world->m_document->browsing_context();
             if (!browsing_context || !browsing_context->window_proxy())
@@ -1634,16 +1635,16 @@ ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, 
         }
         auto payload = TRY(vm.argument(1).to_utf16_string(vm)).to_utf8();
         if (operation.bytes().size() > maximum_gm_operation_bytes)
-            return vm.throw_completion<JS::TypeError>("GM operation name is too long"sv);
+            return vm.throw_completion<JS::TypeError>("GM operation name is too long"_utf16);
         if (payload.bytes().size() > maximum_gm_request_payload_bytes)
-            return vm.throw_completion<JS::RangeError>("GM request payload exceeds 16 MiB"sv);
+            return vm.throw_completion<JS::RangeError>("GM request payload exceeds 16 MiB"_utf16);
         if (world->m_gm_token.is_empty())
-            return vm.throw_completion<JS::TypeError>("This userscript has no granted browser capabilities"sv);
+            return vm.throw_completion<JS::TypeError>("This userscript has no granted browser capabilities"_utf16);
         auto request_id = next_gm_request_id();
         world->m_document->page().client().customization_send_gm_request(world->m_gm_token, request_id, operation, payload);
         return JS::Value(static_cast<double>(request_id));
-    },
-        3, "__ladybirdGMNative"_utf16_fly_string);
+    });
+    auto native = JS::NativeFunction::create(*m_realm, native_behavior, 3, "__ladybirdGMNative"_utf16_fly_string);
 
     auto& global = m_realm->global_object();
     (void)global.create_data_property_or_throw(JS::PropertyKey { "__ladybirdGMNative"_utf16_fly_string }, native);

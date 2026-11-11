@@ -6,11 +6,12 @@
 
 #pragma once
 
-#include <AK/Function.h>
+#include <AK/Utf16View.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
 #include <LibGC/Cell.h>
 #include <LibGC/CellAllocator.h>
+#include <LibGC/Function.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
@@ -42,7 +43,7 @@ public:
     // Called once per document by the HTML parser before it tokenizes, so scriptlets precede author scripts.
     static void start_for_document(DOM::Document&);
     // Applies the admitted literal remove-node-text subset before an inline script's source is captured.
-    static void filter_inline_script_before_execution(HTML::HTMLScriptElement&);
+    static void filter_inline_script_before_execution(HTML::HTMLScriptElement&, Utf16View prepared_source);
 
     enum class PickerMode : u8 {
         // Saves a site-scoped cosmetic rule for a chosen element through the callback.
@@ -51,7 +52,7 @@ public:
         Zap,
     };
     // `on_filter_created` receives a validated `host##selector` line; it returns whether the browser stored it.
-    static ErrorOr<void> start_element_picker(DOM::Document&, PickerMode, Function<bool(String const&)> on_filter_created);
+    static ErrorOr<void> start_element_picker(DOM::Document&, PickerMode, GC::Ref<GC::Function<bool(String const&)>> on_filter_created);
 
     // Builds the site-scoped filter for a selector picked on the document, or an error if it is unsafe or invalid.
     static ErrorOr<String> filter_for_picked_selector(DOM::Document&, StringView selector);
