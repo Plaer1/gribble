@@ -125,40 +125,84 @@ HibernationCoordinator::~HibernationCoordinator()
 bool HibernationCoordinator::source_is_supported_for_hibernation(View const& view) const
 {
     if (m_is_shutting_down || view.is_private() == WebView::IsPrivate::Yes || !view.logical_tab_identity().has_value()
-        || !view.logical_window_id().has_value() || !view.has_traversable())
+        || !view.logical_window_id().has_value() || !view.has_traversable()) {
+        dbgln("HIBERNATION_SOURCE_REFUSAL group=view shutdown={} private={} identity_present={} window_present={} traversable_present={}",
+            m_is_shutting_down, view.is_private() == WebView::IsPrivate::Yes, view.logical_tab_identity().has_value(), view.logical_window_id().has_value(), view.has_traversable());
         return false;
+    }
     auto& traversable = view.traversable();
-    if (traversable.has_hibernation_unsafe_activity())
+    if (traversable.has_hibernation_unsafe_activity()) {
+        dbgln("HIBERNATION_SOURCE_REFUSAL group=unsafe_activity present=true");
         return false;
+    }
     auto root = traversable.find(traversable.id());
+    auto root_present = root.has_value();
+    auto root_is_top_level = root_present && root->is_top_level_traversable();
+    auto root_has_no_children = root_present && root->children().is_empty();
+    auto root_navigation_idle = root_present && root->ongoing_navigation().has<Empty>();
+    auto root_has_no_active_load = root_present && !root->active_document_load().navigation_id.has_value();
+    auto root_document_complete = root_present && root->active_document().is_completely_loaded();
+    auto root_has_history_entry = root_present && !!root->active_session_history_entry();
     if (!root.has_value() || !root->is_top_level_traversable() || !root->children().is_empty()
         || !root->ongoing_navigation().has<Empty>() || root->active_document_load().navigation_id.has_value()
-        || !root->active_document().is_completely_loaded() || !root->active_session_history_entry())
+        || !root->active_document().is_completely_loaded() || !root->active_session_history_entry()) {
+        dbgln("HIBERNATION_SOURCE_REFUSAL group=root_document present={} top_level={} no_children={} navigation_idle={} no_active_load={} document_complete={} has_history_entry={}",
+            root_present, root_is_top_level, root_has_no_children, root_navigation_idle, root_has_no_active_load, root_document_complete, root_has_history_entry);
         return false;
+    }
     auto& context = traversable.active_browsing_context();
-    if (context.is_auxiliary() || context.opener_browsing_context())
+    auto has_opener = !!context.opener_browsing_context();
+    if (context.is_auxiliary() || context.opener_browsing_context()) {
+        dbgln("HIBERNATION_SOURCE_REFUSAL group=browsing_context auxiliary={} has_opener={}", context.is_auxiliary(), has_opener);
         return false;
+    }
     auto group = context.group();
-    if (!group || group->browsing_context_set().size() != 1 || !group->browsing_context_set().contains(&context))
+    auto group_present = !!group;
+    auto group_singleton = group_present && group->browsing_context_set().size() == 1;
+    auto group_contains_context = group_present && group->browsing_context_set().contains(&context);
+    if (!group || group->browsing_context_set().size() != 1 || !group->browsing_context_set().contains(&context)) {
+        dbgln("HIBERNATION_SOURCE_REFUSAL group=browsing_context_group present={} singleton={} contains_context={}", group_present, group_singleton, group_contains_context);
         return false;
+    }
     auto const& url = root->active_document_url();
     auto owner = root->active_document().browser_owned_navigation();
+    auto owner_present = !!owner;
+    auto owner_has_response = owner_present && owner->has_owned_response();
+    auto owner_has_server = owner_present && !!owner->request_server();
+    auto owner_has_request_id = owner_present && owner->original_request_id().has_value();
+    auto owner_url_matches = owner_present && owner->request_data().url == url;
+    auto url_is_http = url.scheme().is_one_of("http"sv, "https"sv);
     if (!owner || !owner->has_owned_response() || !owner->request_server() || !owner->original_request_id().has_value()
-        || owner->request_data().url != url || !url.scheme().is_one_of("http"sv, "https"sv))
+        || owner->request_data().url != url || !url.scheme().is_one_of("http"sv, "https"sv)) {
+        dbgln("HIBERNATION_SOURCE_REFUSAL group=browser_owned_response owner_present={} owned_response={} server_present={} request_id_present={} url_matches={} http_scheme={}",
+            owner_present, owner_has_response, owner_has_server, owner_has_request_id, owner_url_matches, url_is_http);
         return false;
+    }
     auto const& page = view.page();
+    auto page_is_open = page.is_open();
+    auto page_displays_tab = page.displays_tab();
+    auto has_devtools_client = view.has_devtools_client();
+    auto page_traversable_matches = page_is_open && page.traversable().id() == traversable.id();
+    auto client_is_private = page_is_open && page.client().is_private() == WebView::IsPrivate::Yes;
+    auto client_is_open = page_is_open && page.client().is_open();
+    auto client_hosts_worker = page_is_open && WebView::WorkerAgentManager::the().hosts_worker_for_hibernation(page.client());
     if (!page.is_open() || !page.displays_tab() || view.has_devtools_client() || page.traversable().id() != traversable.id()
         || page.client().is_private() == WebView::IsPrivate::Yes || !page.client().is_open()
-        || WebView::WorkerAgentManager::the().hosts_worker_for_hibernation(page.client()))
+        || WebView::WorkerAgentManager::the().hosts_worker_for_hibernation(page.client())) {
+        dbgln("HIBERNATION_SOURCE_REFUSAL group=page_and_client page_open={} displays_tab={} has_devtools={} traversable_matches={} client_private={} client_open={} client_hosts_worker={}",
+            page_is_open, page_displays_tab, has_devtools_client, page_traversable_matches, client_is_private, client_is_open, client_hosts_worker);
         return false;
+    }
     size_t traversable_pages = 0;
     bool exact_traversable_page = false;
     traversable.for_each_hosting_page([&](WebView::WebContentPage& candidate) {
         ++traversable_pages;
         exact_traversable_page |= &candidate == &page;
     });
-    if (traversable_pages != 1 || !exact_traversable_page)
+    if (traversable_pages != 1 || !exact_traversable_page) {
+        dbgln("HIBERNATION_SOURCE_REFUSAL group=traversable_host_roster page_count={} exact_page={}", traversable_pages, exact_traversable_page);
         return false;
+    }
     size_t client_pages = 0;
     bool exact_client_page = false;
     page.client().for_each_page([&](WebView::WebContentPage& candidate) {
@@ -166,7 +210,11 @@ bool HibernationCoordinator::source_is_supported_for_hibernation(View const& vie
         exact_client_page |= &candidate == &page;
         return IterationDecision::Continue;
     });
-    return client_pages == 1 && exact_client_page;
+    if (client_pages != 1 || !exact_client_page) {
+        dbgln("HIBERNATION_SOURCE_REFUSAL group=client_host_roster page_count={} exact_page={}", client_pages, exact_client_page);
+        return false;
+    }
+    return true;
 }
 
 bool HibernationCoordinator::has_active_operation_for_view(u64 view_id) const

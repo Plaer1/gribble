@@ -16,6 +16,8 @@
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebView/Utilities.h>
 
+#include <stdlib.h>
+
 #if defined(AK_OS_WINDOWS)
 #    include <AK/Windows.h>
 #endif
@@ -81,11 +83,29 @@ ErrorOr<JsonObject> read_json_file(ByteString const& path)
 
 ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value)
 {
-    auto directory = LexicalPath { path }.parent();
-    TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
+    auto* trace = ::getenv("LADYBIRD_GESTURE_SETTINGS_TRACE");
+    bool trace_settings_write = trace && trace[0] == '1' && trace[1] == '\0' && LexicalPath::basename(path) == "Settings.json"sv;
+    auto log_stage = [trace_settings_write](StringView stage) {
+        if (trace_settings_write)
+            dbgln("SETTINGS_JSON_WRITE_STAGE: {}", stage);
+    };
 
+    auto directory = LexicalPath { path }.parent();
+    if (trace_settings_write)
+        dbgln("SETTINGS_JSON_WRITE_STAGE: directory-create-before path={}", path);
+    TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
+    log_stage("directory-create-after"sv);
+
+    log_stage("file-open-before"sv);
     auto file = TRY(Core::File::open(path, Core::File::OpenMode::Write));
-    TRY(file->write_until_depleted(value.serialized()));
+    log_stage("file-open-after"sv);
+
+    log_stage("serialize-before"sv);
+    auto serialized = value.serialized();
+    log_stage("serialize-after"sv);
+    log_stage("write-before"sv);
+    TRY(file->write_until_depleted(serialized));
+    log_stage("write-after"sv);
 
     return {};
 }
