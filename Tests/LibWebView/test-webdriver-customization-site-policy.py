@@ -82,10 +82,18 @@ class SitePolicyHandler(http.server.BaseHTTPRequestHandler):
 
 
 def start(webdriver_binary, profile):
-    port = helpers["unused_port"]()
-    process = subprocess.Popen([webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", str(profile)])
-    helpers["wait_for_port"](port)
-    return process, port, helpers["create_session"](port)
+    process, port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", str(profile))
+    try:
+        session = helpers["create_session"](port)
+    except BaseException:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        raise
+    return process, port, session
 
 
 def script_source(name, namespace, port, global_name):

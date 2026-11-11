@@ -328,7 +328,7 @@ TEST_CASE(identity_managed_site_policy_precedes_user_rules_and_survives_private_
         .id = "managed-bounded-regex"_string,
         .order = 1,
         .enabled = true,
-        .host_pattern = {},
+        .host_pattern = "*"_string,
         .scheme = {},
         .port = {},
         .path_glob = "*"_string,

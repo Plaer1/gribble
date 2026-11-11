@@ -235,6 +235,7 @@ def run_test(webdriver_binary):
                 "enabled": True,
                 "hostPattern": "preserved.example",
                 "pathGlob": "*",
+                "matchKind": "hostPath",
                 "action": "profile",
                 "profileId": target_profile["id"],
             }

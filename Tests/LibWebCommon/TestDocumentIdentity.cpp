@@ -114,7 +114,7 @@ TEST_CASE(document_identity_codec_round_trips_fallback_and_scalar_snapshot)
 TEST_CASE(document_identity_codec_rejects_unknown_fields_types_duplicates_and_bad_versions)
 {
     EXPECT(DocumentIdentityCodec::decode(R"json({"version":1,"policyRevision":1,"mode":"native","navigator":[],"future":true})json"sv).is_error());
-    EXPECT(DocumentIdentityCodec::decode(R"json({"version":2,"policyRevision":1,"mode":"native","navigator":[]})json"sv).is_error());
+    EXPECT(DocumentIdentityCodec::decode(R"json({"version":3,"policyRevision":1,"mode":"native","navigator":[]})json"sv).is_error());
     EXPECT(DocumentIdentityCodec::decode(R"json({"version":1,"version":1,"policyRevision":1,"mode":"native","navigator":[]})json"sv).is_error());
     EXPECT(DocumentIdentityCodec::decode(R"json({"version":1,"policyRevision":1,"mode":"resolved","userAgent":"x","navigator":[{"property":"platform","property":"vendor","action":"set","value":"x"}]})json"sv).is_error());
     EXPECT(DocumentIdentityCodec::decode(R"json({"version":1,"policyRevision":1,"mode":"native","navigator":[{"property":"toString","action":"set","value":"x"}]})json"sv).is_error());

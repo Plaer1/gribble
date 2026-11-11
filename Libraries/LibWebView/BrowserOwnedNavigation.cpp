@@ -559,6 +559,11 @@ bool BrowserOwnedNavigation::has_owned_response() const
     return m_state == State::Normalized || m_state == State::Capturing || m_state == State::Ready || m_state == State::Sealed || m_state == State::Downloaded;
 }
 
+bool BrowserOwnedNavigation::has_successful_http_response() const
+{
+    return has_owned_response() && m_response_status_code.has_value() && *m_response_status_code >= 200 && *m_response_status_code < 300;
+}
+
 void BrowserOwnedNavigation::cancel_original_request()
 {
     if (!m_request_server || !m_original_request_id.has_value())

@@ -163,11 +163,9 @@ def run_test(webdriver_binary):
 
     with tempfile.TemporaryDirectory(prefix="ladybird-identity-actions-") as directory:
         (Path(directory) / "config").mkdir()
-        webdriver_port = helpers["unused_port"]()
-        process = subprocess.Popen([webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(webdriver_port), "--profile-path", directory])
+        process, webdriver_port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", directory)
         session = None
         try:
-            helpers["wait_for_port"](webdriver_port)
             session = helpers["create_session"](webdriver_port)
 
             def command(path, body=None, method="POST"):

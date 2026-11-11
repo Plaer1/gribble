@@ -68,12 +68,13 @@ def run_test(webdriver_binary):
     invalid_source = stylus_source(version="1.2").replace("#stylus-probe\n    color: tone", "@require 'file:///etc/passwd'\n#stylus-probe\n    color: tone", 1)
 
     def start_webdriver(profile):
-        port = helpers["unused_port"]()
-        process = subprocess.Popen([
-            webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", str(profile),
-        ])
-        helpers["wait_for_port"](port)
-        return process, port, helpers["create_session"](port)
+        process, port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", str(profile))
+        try:
+            session = helpers["create_session"](port)
+        except BaseException:
+            close_webdriver(process, port, None)
+            raise
+        return process, port, session
 
     def close_webdriver(process, port, session):
         if session is not None:

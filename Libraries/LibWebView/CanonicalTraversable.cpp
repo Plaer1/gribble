@@ -1752,7 +1752,7 @@ void CanonicalTraversable::continue_history_navigation_population(HistoryOperati
             if (!browser_traversal || browser_traversal->target_step != changing_navigable->target_entry->step
                 || !operation->browser_owned_history_entry_identity.has_value()
                 || *operation->browser_owned_history_entry_identity != changing_navigable->target_entry->identity()
-                || !operation->browser_owned_history_owner->has_owned_response()
+                || !operation->browser_owned_history_owner->has_successful_http_response()
                 || operation->browser_owned_history_owner->request_data().url != changing_navigable->target_entry->url) {
                 operation->browser_owned_history_owner->cancel();
                 did_fail_history_navigation_population(*operation, *changing_navigable);

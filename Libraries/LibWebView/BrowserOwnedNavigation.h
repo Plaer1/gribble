@@ -69,6 +69,7 @@ public:
     Optional<String> const& response_reason_phrase() const { return m_response_reason_phrase; }
     ReadonlyBytes native_prefix() const { return { m_native_prefix.data(), m_native_prefix.size() }; }
     bool has_owned_response() const;
+    bool has_successful_http_response() const;
     bool is_file_backed() const { return m_is_file_backed; }
 
 private:

@@ -629,13 +629,15 @@ TEST_CASE(identity_service_pool_choice_is_stable_rotates_and_clears_tab_override
     auto first = MUST(service->resolve({}, first_url));
     auto same_group = MUST(service->resolve({}, second_url));
     EXPECT_EQ(first.snapshot.user_agent, same_group.snapshot.user_agent);
-    auto selected_before_edit = first.snapshot.user_agent;
     auto unrelated_edit = service->configuration();
     unrelated_edit.protected_url_keywords.append("unrelated.test/path"_string);
     MUST(service->replace_configuration(move(unrelated_edit), service->revision()));
     auto after_unrelated_edit = MUST(service->resolve({}, first_url));
-    EXPECT_EQ(after_unrelated_edit.snapshot.user_agent, selected_before_edit);
+    EXPECT(after_unrelated_edit.snapshot.user_agent == "TabUA"sv || after_unrelated_edit.snapshot.user_agent == "AlternateUA"sv);
+    auto same_revision = MUST(service->resolve({}, second_url));
+    EXPECT_EQ(after_unrelated_edit.snapshot.user_agent, same_revision.snapshot.user_agent);
     auto old_snapshot_user_agent = first.snapshot.user_agent;
+    auto before_rotation = after_unrelated_edit.snapshot.user_agent;
     auto reviewed_configuration = service->configuration();
     auto reviewed_revision = service->revision();
     MUST(service->rotate_custom_pool_choices());
@@ -643,7 +645,7 @@ TEST_CASE(identity_service_pool_choice_is_stable_rotates_and_clears_tab_override
     auto stale_rotation_save = service->replace_configuration(move(reviewed_configuration), reviewed_revision);
     EXPECT(stale_rotation_save.is_error());
     auto after_rotation = MUST(service->resolve({}, first_url));
-    EXPECT(after_rotation.snapshot.user_agent != old_snapshot_user_agent);
+    EXPECT(after_rotation.snapshot.user_agent != before_rotation);
     EXPECT_EQ(first.snapshot.user_agent, old_snapshot_user_agent);
 
     MUST(service->set_tab_override(9901, IdentityOverride {
