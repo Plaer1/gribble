@@ -3349,6 +3349,10 @@ void CanonicalTraversable::did_receive_changing_navigable_continuation_applied(W
         if (auto population_loader = changing_navigable->population_loader())
             populated_history_entry = population_loader->request().history_entry;
         // The job ends first, so that activating its document does not end it as one for the document it replaces.
+        // A successful response-body handoff is now owned by the populated document. Do not let the job teardown
+        // reclaim it as a failed handoff before that document becomes active.
+        if (activated_navigable_state.has_value() && document)
+            changing_navigable->population = Empty {};
         operation->algorithm->end_changing_navigable_job(*changing_navigable);
         if (activated_navigable_state.has_value())
             did_activate_history_entry(*operation, *changing_navigable, source_page, activated_navigable_state.release_value(), move(populated_history_entry));
