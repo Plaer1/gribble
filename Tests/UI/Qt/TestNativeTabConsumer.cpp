@@ -578,7 +578,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             }
 
             poll_timer->stop();
-            QTimer::singleShot(200, &window, [&] {
+            QTimer::singleShot(200, &window, [&, nested_seed, bulk_foreground, expected_rows, expected_stacks, expected_structural_deltas, expected_inserted, expected_active] {
                 size_t settled_loaded_tab_hosts = 0;
                 for (int index = 0; index < window.tab_count(); ++index) {
                     auto* tab = window.tab_at(index);

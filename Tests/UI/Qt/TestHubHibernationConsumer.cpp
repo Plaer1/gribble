@@ -117,6 +117,22 @@ public:
         QObject::connect(timeout, &QTimer::timeout, &m_window, [this] {
             auto name = m_step_index < m_steps.size() ? m_steps[m_step_index].name : "done";
             warnln("Hub hibernation consumer fixture timed out at '{}'", name);
+            for (int index = 0; index < m_window.tab_count(); ++index) {
+                auto* tab = m_window.tab_at(index);
+                if (!tab)
+                    continue;
+                auto logical_id = tab->logical_tab_id();
+                auto const* record = logical_id.has_value() ? m_window.session().tab_model().tab(*logical_id) : nullptr;
+                auto const lifecycle = record ? record->lifecycle : WebView::TabLifecycle::Failed;
+                auto const generation = record ? record->generation : 0;
+                auto const loaded = tab->is_loaded();
+                auto const hub_status = loaded ? tab->view().hibernation_status() : Hub::HibernationStatus::Idle;
+                auto const hub_message = loaded ? tab->view().hibernation_status_message() : String {};
+                outln("HIBERNATION_FIXTURE_TIMEOUT_TAB index={} logical_id={} lifecycle={} generation={} loaded={} hub_status={} hub_message={}",
+                    index, logical_id.value_or(0), static_cast<unsigned>(lifecycle), generation, loaded, static_cast<unsigned>(hub_status), hub_message);
+            }
+            outln("HIBERNATION_FIXTURE_TIMEOUT_WINDOW message={}", ak_string_from_qstring(m_window.statusBar()->currentMessage()));
+            std::fflush(stdout);
             QCoreApplication::exit(1);
         });
         timeout->start(120'000);
@@ -251,6 +267,19 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     steps.append({ "cycle two is durably Hibernated and source host is gone", [&] {
                       auto const* record = window.session().tab_model().tab(id);
                       auto* candidate = harness->tab(id);
+                      auto const lifecycle = record ? record->lifecycle : WebView::TabLifecycle::Failed;
+                      auto const hub_status = candidate && candidate->is_loaded() ? candidate->view().hibernation_status() : Hub::HibernationStatus::Idle;
+                      auto const terminal_hub_status = hub_status == Hub::HibernationStatus::CommittedPendingRecovery || hub_status == Hub::HibernationStatus::RecoveryRequired;
+                      auto const hub_message = candidate && candidate->is_loaded() ? candidate->view().hibernation_status_message() : String {};
+                      auto const settled_without_hibernating = lifecycle == WebView::TabLifecycle::Live && hub_status == Hub::HibernationStatus::Idle;
+                      auto const failed_lifecycle = lifecycle == WebView::TabLifecycle::Failed;
+                      if (terminal_hub_status || settled_without_hibernating || failed_lifecycle) {
+                          outln("HIBERNATION_FIXTURE_CYCLE_2_FAILED hub_status={} lifecycle={} hub_message={} window_message={}",
+                              static_cast<unsigned>(hub_status), static_cast<unsigned>(lifecycle), hub_message, ak_string_from_qstring(window.statusBar()->currentMessage()));
+                          std::fflush(stdout);
+                          harness->expect(false, "cycle two hibernation ended without durable release"sv);
+                          return false;
+                      }
                       return record && record->lifecycle == WebView::TabLifecycle::Hibernated && candidate && !candidate->is_loaded();
                   }, [&] {
                       auto const* record = window.session().tab_model().tab(id);
