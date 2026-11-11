@@ -55,7 +55,6 @@
 #include <LibWebView/ContentBlockingListDiagnostics.h>
 #include <LibWebView/ContentBlocking/ResourcePack.h>
 #include <LibWebView/Customization/UserCSSCompilerDispatcher.h>
-#include <LibWebView/AutocompleteService.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CompositorClient.h>
 #include <LibWebView/CompositorPresentationClient.h>
@@ -3014,6 +3013,9 @@ void Application::process_did_exit(Process&& process, Optional<int> exit_status)
     case ProcessType::ImageDecoder:
         // The processes it served ask for a new one when they next have an image to decode.
         break;
+    case ProcessType::UserCSSCompiler:
+        Customization::UserCSSCompilerDispatcher::the().process_did_exit(process.child_id());
+        break;
     case ProcessType::MediaServer:
         // The connection's holder launches a new MediaServer when it next connects a client.
         break;
@@ -3039,6 +3041,7 @@ void Application::process_did_exit(Process&& process, Optional<int> exit_status)
             client->did_lose_process(expected_hibernation_death);
             if (!report_name.is_empty() && !expected_hibernation_death) {
                 client->did_save_crash_report(report_name);
+            }
             m_web_content_clients.remove(client.release_nonnull());
         }
         break;
