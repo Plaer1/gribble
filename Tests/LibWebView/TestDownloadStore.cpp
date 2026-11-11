@@ -315,7 +315,7 @@ TEST_CASE(version_four_download_schemas_reconcile_both_persisted_contexts)
             INSERT INTO Downloads (id, url, display_url, destination, temporary_destination, total_size, etag, last_modified, segments, created_time, updated_time, can_restart_from_zero, may_replace_destination)
                 VALUES (9, 'https://example.com/file', 'https://example.com/file', '/tmp/file', '/tmp/file.download', 12, '', '', '[{{"start":0,"end":11,"next":0}}]', 10, 10, 1, 1);
         )",
-            context_columns));
+            context_columns)).to_byte_string();
         MUST(database->execute_raw(move(schema)));
 
         if (had_request_context) {

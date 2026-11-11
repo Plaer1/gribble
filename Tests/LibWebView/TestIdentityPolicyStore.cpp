@@ -99,6 +99,7 @@ TEST_CASE(identity_policy_service_private_copy_does_not_write_normal_profile)
             .path_glob = "*"_string,
             .action = IdentityPolicyAction::Profile,
             .profile_id = second_profile_id,
+            .selector = {},
         },
     };
     auto normal_store = MUST(IdentityPolicyStore::create_profile_file(path, initial_configuration()));

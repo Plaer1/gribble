@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/StringBuilder.h>
 #include <LibTest/TestCase.h>
@@ -274,7 +275,9 @@ TEST_CASE(
         .port = {},
         .path_glob = "*"_string,
         .action = IdentityPolicyAction::Native,
-        .profile_id = {} });
+        .profile_id = {},
+        .selector = {},
+    });
 
     auto preview = MUST(RayConfigurationImport::preview_backup(source, current));
     auto const& candidate = preview.proposed_configuration;
@@ -285,7 +288,7 @@ TEST_CASE(
     EXPECT_EQ(candidate.protected_url_keywords.size(), 1u);
     EXPECT_EQ(candidate.custom_pools.size(), 1u);
     EXPECT_EQ(candidate.default_profile_id.value(), "ray-import-0"_string);
-    ASSERT_EQ(candidate.site_rules.size(), 1u);
+    ASSERT(candidate.site_rules.size() == 1u);
     EXPECT_EQ(candidate.site_rules[0].id, "existing-native"_string);
     EXPECT(any_of(preview.diagnostics, [](auto const& item) {
         return item.path == "remote-address"_string;
@@ -300,7 +303,7 @@ TEST_CASE(
     auto decoded = MUST(IdentityPolicyConfigurationCodec::decode(encoded));
     EXPECT_EQ(decoded.selector_mode, candidate.selector_mode);
     EXPECT_EQ(decoded.custom_pools.size(), candidate.custom_pools.size());
-    ASSERT_EQ(decoded.site_rules.size(), 1u);
+    ASSERT(decoded.site_rules.size() == 1u);
     EXPECT_EQ(decoded.site_rules[0].id, "existing-native"_string);
 }
 
@@ -379,7 +382,7 @@ TEST_CASE(ray_import_existing_persona_mapping_survives_full_profile_capacity)
         R"({"ua":"Ray/Existing"})"sv,
         policy_with({ profiles.data(), profiles.size() })));
     EXPECT(preview.profiles.is_empty());
-    ASSERT_EQ(preview.profile_mappings.size(), 1u);
+    ASSERT(preview.profile_mappings.size() == 1u);
     EXPECT_EQ(preview.profile_mappings[0].profile_id, "ray-existing"_string);
 }
 

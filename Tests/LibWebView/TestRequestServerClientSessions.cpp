@@ -24,6 +24,7 @@
 #include <LibTest/TestCase.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/Identity/PolicyConfigurationCodec.h>
@@ -81,7 +82,7 @@ Requests::RequestClient& request_client_for_id(int client_id)
     VERIFY_NOT_REACHED();
 }
 
-static Web::HTML::NavigationParamsDescriptor navigation_params_with_response_handle(URL::URL const& url, int client_id, u64 request_id = 0xdeadbeef)
+static Web::HTML::NavigationParamsVariantDescriptor navigation_params_with_response_handle(URL::URL const& url, int client_id, u64 request_id = 0xdeadbeef)
 {
     Web::HTML::NavigationParamsDescriptor params {
         .id = {},
@@ -105,7 +106,7 @@ static Web::HTML::NavigationParamsDescriptor navigation_params_with_response_han
         .request_server_request_id = request_id,
         .request_server_top_level_site = {},
     };
-    return params;
+    return Web::HTML::NavigationParamsVariantDescriptor { move(params) };
 }
 
 }
@@ -184,6 +185,7 @@ TEST_CASE(request_server_client_sessions)
         lease_url,
         {},
         {},
+        {},
         HTTP::CacheMode::Default,
         HTTP::Cookie::IncludeCredentials::Yes,
         Requests::RequestClient::TransferLease::Yes);
@@ -245,6 +247,7 @@ TEST_CASE(request_server_client_sessions)
         auto request_with_lease = lease_owner.start_request(
             ByteString { "GET"sv },
             actual_request_url,
+            {},
             {},
             {},
             HTTP::CacheMode::Default,

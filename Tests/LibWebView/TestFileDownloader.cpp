@@ -17,6 +17,7 @@
 #include <LibCore/File.h>
 #include <LibCore/System.h>
 #include <LibCore/Timer.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibHTTP/HeaderList.h>
@@ -242,107 +243,108 @@ private:
             redirect.append("\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"sv);
             (void)write_all(client, redirect.string_view().bytes());
             return true;
+        }
 
-            if (range_header.has_value() && m_range_request_behavior != RangeRequestBehavior::Serve) {
-                {
-                    MutexLocker locker { m_mutex };
-                    ++m_refused_count;
-                }
-
-                StringBuilder rejection;
-                if (m_range_request_behavior == RangeRequestBehavior::Reject429) {
-                    rejection.append("HTTP/1.1 429 Too Many Requests\r\n"sv);
-                    rejection.append("Retry-After: 1\r\n"sv);
-                } else {
-                    rejection.append("HTTP/1.1 403 Forbidden\r\n"sv);
-                }
-                rejection.append("Content-Length: 0\r\n"sv);
-                rejection.append("Connection: close\r\n\r\n"sv);
-
-                (void)write_all(client, rejection.string_view().bytes());
-                return true;
+        if (range_header.has_value() && m_range_request_behavior != RangeRequestBehavior::Serve) {
+            {
+                MutexLocker locker { m_mutex };
+                ++m_refused_count;
             }
 
-            size_t start = 0;
-            size_t end = response_body.size() - 1;
-            auto is_partial = false;
-
-            if (range_header.has_value() && m_range_support == RangeSupport::Yes) {
-                auto value = range_header->view();
-                if (value.starts_with("bytes="sv)) {
-                    auto parts = value.substring_view(6).split_view('-', SplitBehavior::KeepEmpty);
-                    if (parts.size() >= 1) {
-                        if (auto parsed = parts[0].to_number<size_t>(); parsed.has_value())
-                            start = *parsed;
-                        if (parts.size() >= 2 && !parts[1].is_empty()) {
-                            if (auto parsed = parts[1].to_number<size_t>(); parsed.has_value())
-                                end = min(*parsed, response_body.size() - 1);
-                        }
-                        is_partial = start <= end;
-                    }
-                }
+            StringBuilder rejection;
+            if (m_range_request_behavior == RangeRequestBehavior::Reject429) {
+                rejection.append("HTTP/1.1 429 Too Many Requests\r\n"sv);
+                rejection.append("Retry-After: 1\r\n"sv);
+            } else {
+                rejection.append("HTTP/1.1 403 Forbidden\r\n"sv);
             }
+            rejection.append("Content-Length: 0\r\n"sv);
+            rejection.append("Connection: close\r\n\r\n"sv);
 
-            if (!is_partial) {
-                start = 0;
-                end = response_body.size() - 1;
-            }
-
-            auto length = end - start + 1;
-
-            StringBuilder response;
-            auto status_code = is_partial ? 206 : m_response_status.value_or(200);
-            auto reason_phrase = status_code == 421 ? "Misdirected Request"sv : (status_code == 206 ? "Partial Content"sv : "OK"sv);
-            response.appendff("HTTP/1.1 {} {}\r\n", status_code, reason_phrase);
-            response.append("Content-Type: application/octet-stream\r\n"sv);
-            response.append("Cache-Control: public, max-age=3600\r\n"sv);
-            if (m_content_encoding.has_value())
-                response.appendff("Content-Encoding: {}\r\n", *m_content_encoding);
-            response.appendff("Content-Length: {}\r\n", length);
-            response.appendff("Accept-Ranges: {}\r\n", m_range_support == RangeSupport::Yes ? "bytes"sv : "none"sv);
-            if (m_validator == Validator::Yes)
-                response.append("ETag: \"test-etag\"\r\n"sv);
-            else if (m_validator == Validator::ChangesBetweenResponses)
-                response.appendff("ETag: \"{}\"\r\n", is_partial ? "changed-etag"sv : "test-etag"sv);
-            if (is_partial)
-                response.appendff("Content-Range: bytes {}-{}/{}\r\n", start, end, response_body.size());
-            response.append("Connection: close\r\n\r\n"sv);
-
-            // Keep this socket on another thread so the accept loop can serve replacement requests.
-            if (is_partial && m_stall_pending.exchange(false)) {
-                auto thread = Threading::Thread::construct("StalledConnection"sv, [this, client, response = response.to_byte_string(), start, length, response_body = &response_body] -> intptr_t {
-                    (void)write_all(client, response.bytes());
-
-                    if (m_stall_behavior == StallBehavior::StallFirstRangeRequest) {
-                        (void)write_all(client, response_body->bytes().slice(start, length / 2));
-
-                        while (!m_shutting_down.load())
-                            (void)Core::System::sleep_ms(50);
-                    } else {
-                        static constexpr size_t trickle_chunk_size = 256 * KiB;
-
-                        for (size_t offset = 0; offset < length && !m_shutting_down.load(); offset += trickle_chunk_size) {
-                            if (!write_all(client, response_body->bytes().slice(start + offset, min(trickle_chunk_size, length - offset))))
-                                break;
-                            (void)Core::System::sleep_ms(50);
-                        }
-                    }
-
-                    (void)Core::System::close(client);
-                    return 0;
-                });
-                thread->start();
-                m_stalled_connection_threads.append(move(thread));
-                return false;
-            }
-
-            if (!write_all(client, response.string_view().bytes()))
-                return true;
-            (void)write_all(client, response_body.bytes().slice(start, length));
+            (void)write_all(client, rejection.string_view().bytes());
             return true;
         }
 
-        static bool write_all(int fd, ReadonlyBytes bytes)
+        size_t start = 0;
+        size_t end = response_body.size() - 1;
+        auto is_partial = false;
+
+        if (range_header.has_value() && m_range_support == RangeSupport::Yes) {
+            auto value = range_header->view();
+            if (value.starts_with("bytes="sv)) {
+                auto parts = value.substring_view(6).split_view('-', SplitBehavior::KeepEmpty);
+                if (parts.size() >= 1) {
+                    if (auto parsed = parts[0].to_number<size_t>(); parsed.has_value())
+                        start = *parsed;
+                    if (parts.size() >= 2 && !parts[1].is_empty()) {
+                        if (auto parsed = parts[1].to_number<size_t>(); parsed.has_value())
+                            end = min(*parsed, response_body.size() - 1);
+                    }
+                    is_partial = start <= end;
+                }
+            }
+        }
+
+        if (!is_partial) {
+            start = 0;
+            end = response_body.size() - 1;
+        }
+
+        auto length = end - start + 1;
+
+        StringBuilder response;
+        auto status_code = is_partial ? 206 : m_response_status.value_or(200);
+        auto reason_phrase = status_code == 421 ? "Misdirected Request"sv : (status_code == 206 ? "Partial Content"sv : "OK"sv);
+        response.appendff("HTTP/1.1 {} {}\r\n", status_code, reason_phrase);
+        response.append("Content-Type: application/octet-stream\r\n"sv);
+        response.append("Cache-Control: public, max-age=3600\r\n"sv);
+        if (m_content_encoding.has_value())
+            response.appendff("Content-Encoding: {}\r\n", *m_content_encoding);
+        response.appendff("Content-Length: {}\r\n", length);
+        response.appendff("Accept-Ranges: {}\r\n", m_range_support == RangeSupport::Yes ? "bytes"sv : "none"sv);
+        if (m_validator == Validator::Yes)
+            response.append("ETag: \"test-etag\"\r\n"sv);
+        else if (m_validator == Validator::ChangesBetweenResponses)
+            response.appendff("ETag: \"{}\"\r\n", is_partial ? "changed-etag"sv : "test-etag"sv);
+        if (is_partial)
+            response.appendff("Content-Range: bytes {}-{}/{}\r\n", start, end, response_body.size());
+        response.append("Connection: close\r\n\r\n"sv);
+
+        // Keep this socket on another thread so the accept loop can serve replacement requests.
+        if (is_partial && m_stall_pending.exchange(false)) {
+            auto thread = Threading::Thread::construct("StalledConnection"sv, [this, client, response = response.to_byte_string(), start, length, response_body = &response_body] -> intptr_t {
+                (void)write_all(client, response.bytes());
+
+                if (m_stall_behavior == StallBehavior::StallFirstRangeRequest) {
+                    (void)write_all(client, response_body->bytes().slice(start, length / 2));
+
+                    while (!m_shutting_down.load())
+                        (void)Core::System::sleep_ms(50);
+                } else {
+                    static constexpr size_t trickle_chunk_size = 256 * KiB;
+
+                    for (size_t offset = 0; offset < length && !m_shutting_down.load(); offset += trickle_chunk_size) {
+                        if (!write_all(client, response_body->bytes().slice(start + offset, min(trickle_chunk_size, length - offset))))
+                            break;
+                        (void)Core::System::sleep_ms(50);
+                    }
+                }
+
+                (void)Core::System::close(client);
+                return 0;
+            });
+            thread->start();
+            m_stalled_connection_threads.append(move(thread));
+            return false;
+        }
+
+        if (!write_all(client, response.string_view().bytes()))
+            return true;
+        (void)write_all(client, response_body.bytes().slice(start, length));
+        return true;
+    }
+
+    static bool write_all(int fd, ReadonlyBytes bytes)
         {
             while (!bytes.is_empty()) {
                 auto written = Core::System::write(fd, bytes);
@@ -375,7 +377,7 @@ private:
         Vector<ByteString> m_request_cookies;
         size_t m_request_count { 0 };
         size_t m_refused_count { 0 };
-    }
+    };
 
     class DownloadWatcher final : public WebView::FileDownloaderObserver {
     public:

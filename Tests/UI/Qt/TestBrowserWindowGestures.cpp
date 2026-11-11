@@ -769,7 +769,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 native_pointer_event_recorder.set_target(&current->view());
                 native_pointer_event_recorder.clear();
                 native_new_tab_hover_requested = false;
-                current->view().set_zoom(1.0);
+                current->view().reset_zoom();
                 Ladybird::request_native_pointer_action("ctrl-wheel-up"sv, current->view(), { 400, 400 });
                 set_phase(Phase::NativeWaitCtrlWheelZoom);
                 return;
@@ -800,7 +800,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 Ladybird::fail_fixture("native Ctrl+wheel did not apply exactly one zoom step without changing tab state"sv);
                 return;
             }
-            foreground_link_tab->view().set_zoom(1.0);
+            foreground_link_tab->view().reset_zoom();
             if (foreground_link_tab->view().zoom_level() != 1.0) {
                 Ladybird::fail_fixture("restoring the native Ctrl+wheel zoom baseline failed"sv);
                 return;

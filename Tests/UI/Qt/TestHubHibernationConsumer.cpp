@@ -64,6 +64,18 @@ public:
             && ak_string_from_qstring(candidate->title()) == expected;
     }
 
+    bool fail_if_wake_failed_closed(WebView::SessionTabId id)
+    {
+        auto* candidate = tab(id);
+        if (!candidate || !candidate->is_loaded())
+            return false;
+        auto const& view = candidate->view();
+        if (view.tab_restore_disposition() != WebView::TabRestoreDisposition::FailedClosed)
+            return false;
+        expect(false, view.restore_failure_message());
+        return true;
+    }
+
     void expect(bool condition, StringView message)
     {
         if (condition)
@@ -198,6 +210,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       });
                   } });
     steps.append({ "wake one first script sees v1 and stores v2", [&] {
+                      if (harness->fail_if_wake_failed_closed(id))
+                          return false;
                       return harness->title_is(id, "hibernation-seen:v1"sv);
                   }, [&] {
                       auto const* record = window.session().tab_model().tab(id);
@@ -239,6 +253,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       });
                   } });
     steps.append({ "wake two first script sees v2 and stores v3", [&] {
+                      if (harness->fail_if_wake_failed_closed(id))
+                          return false;
                       return harness->title_is(id, "hibernation-seen:v2"sv);
                   }, [&] {
                       auto const* record = window.session().tab_model().tab(id);

@@ -30,14 +30,31 @@ def run_test(webdriver_binary, screenshot_path=None):
                             for index in range(1, 6)
                         ],
                         {"id": "fixture-unsafe", "type": "bookmark", "title": "Unsafe fixture site", "url": "javascript:alert(1)"},
+                        {
+                            "id": "fixture-stack-folder",
+                            "type": "folder",
+                            "title": "Dashboard fixture stack",
+                            "children": [
+                                {"id": "fixture-stack-child-1", "type": "bookmark", "title": "Stack child one", "url": "file:///tmp/ladybird-dashboard-stack-child-1.html"},
+                                {"id": "fixture-stack-child-2", "type": "bookmark", "title": "Stack child two", "url": "file:///tmp/ladybird-dashboard-stack-child-2.html"},
+                            ],
+                        },
                     ],
                 }
             )
         )
-        process, port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", directory)
+        process, port = helpers["launch_webdriver"](webdriver_binary, "--profile-path", directory)
         session = None
         try:
-            session = helpers["create_session"](port)
+            status, payload, raw = helpers["request"](
+                port,
+                "POST",
+                "/session",
+                {"capabilities": {"alwaysMatch": {"ladybird:headless": False}}},
+            )
+            session_value = payload.get("value")
+            session = session_value.get("sessionId") if isinstance(session_value, dict) else None
+            assert status == 200 and session, f"Native-window WebDriver session failed with HTTP {status}: {raw}"
 
             def command(path, body):
                 status, payload, raw = helpers["request"](port, "POST", f"/session/{session}/{path}", body)
@@ -46,6 +63,24 @@ def run_test(webdriver_binary, screenshot_path=None):
 
             def script(source, *args):
                 return command("execute/sync", {"script": source, "args": list(args)})
+
+            def click_selector(selector):
+                status, payload, raw = helpers["request"](
+                    port,
+                    "POST",
+                    f"/session/{session}/element",
+                    {"using": "css selector", "value": selector},
+                )
+                assert status == 200, f"Could not find native dashboard control {selector}: {raw}"
+                element_id = payload["value"]["element-6066-11e4-a52e-4f735466cecf"]
+                status, payload, raw = helpers["request"](
+                    port,
+                    "POST",
+                    f"/session/{session}/element/{element_id}/click",
+                    {},
+                )
+                assert status == 200, f"Could not click native dashboard control {selector}: {raw}"
+                return payload["value"]
 
             def wait_for(source, *args):
                 return command(
@@ -73,10 +108,16 @@ def run_test(webdriver_binary, screenshot_path=None):
             command("url", {"url": "about:newtab"})
             ready = wait_for("document.querySelector('#favorites-strip') && document.querySelector('#widget-grid textarea[aria-label=\"Dashboard notes\"]')")
             assert ready.get("result"), f"New Tab dashboard did not become ready: {ready}"
-            stack_scope = wait_for("document.querySelector('[data-widget=\"stacks\"] .widget-content')?.textContent.includes('Stack summaries are unavailable for this tab.')")
-            # The standalone WebDriver view has no BrowserWindow logical-tab binding;
-            # stack data must remain unavailable rather than inventing an empty window.
-            assert stack_scope.get("result"), f"Open stacks did not report the unbound WebDriver view: {stack_scope}"
+            stack_scope = wait_for("""
+                const stacks = document.querySelector('[data-widget="stacks"] .widget-content')?.textContent || '';
+                const resources = document.querySelector('[data-widget="resources"] .widget-content')?.textContent || '';
+                const blocking = document.querySelector('[data-widget="blocking"] .widget-content')?.textContent || '';
+                return stacks.includes('No stacks in this window.')
+                    && resources.includes('Whole-browser process usage')
+                    && resources.includes('Logical tabs')
+                    && blocking.includes('Enabled subscriptions');
+            """)
+            assert stack_scope.get("result"), f"Native window-backed dashboard statistics did not arrive: {stack_scope}"
 
             initial = script("""
                 return {
@@ -98,6 +139,50 @@ def run_test(webdriver_binary, screenshot_path=None):
             ], initial
             assert {"resources", "clock", "notes", "blocking", "stacks"}.issubset(initial["visibleWidgets"]), initial
             assert initial["notes"] == "", initial
+
+            # Select a real bookmark folder and open it through the native dashboard action.
+            # This proves the WebUI page has the exact BrowserWindow owner required for stack
+            # summaries; the imported file URLs remain dormant and never issue network requests.
+            folder_selection = script("""
+                const folder = document.querySelector('#favorites-folder');
+                folder.value = 'fixture-stack-folder';
+                folder.dispatchEvent(new Event('change', {bubbles: true}));
+                return {
+                    selected: folder.value,
+                    stackEnabled: !document.querySelector('#open-favorites-folder-background').disabled,
+                };
+            """)
+            assert folder_selection["selected"] == "fixture-stack-folder", folder_selection
+            assert folder_selection["stackEnabled"], folder_selection
+            folder_favorites = wait_for("""
+                const links = [...document.querySelectorAll('#favorites-strip a')];
+                return links.length === 2 && links.map(link => link.title).join('|') === 'Stack child one|Stack child two';
+            """)
+            assert folder_favorites.get("result"), f"Folder selection did not update native bookmark favorites: {folder_favorites}"
+            click_selector("#open-favorites-folder-background")
+            folder_opened = wait_for("document.querySelector('#favorite-folder-action-status')?.textContent === 'Bookmark folder opened as a stack.'")
+            assert folder_opened.get("result"), f"Native dashboard did not create a background folder stack: {folder_opened}"
+            stack_summary = wait_for("""
+                const item = [...document.querySelectorAll('[data-widget="stacks"] .stack-summary-list li')]
+                    .find(row => row.querySelector('strong')?.textContent === 'Dashboard fixture stack');
+                return item && item.textContent.includes('2 direct items') && item.textContent.includes('2 descendants');
+            """)
+            assert stack_summary.get("result"), f"NewTabPage did not report the native bookmark stack and children: {stack_summary}"
+            folder_stats = script("""
+                const entries = [...document.querySelectorAll('[data-widget="resources"] .stat-list dt')];
+                const value = label => entries.find(entry => entry.textContent === label)?.nextElementSibling.textContent;
+                const stackContent = document.querySelector('[data-widget="stacks"] .widget-content')?.textContent || '';
+                return {stackCount: value('Stacks'), logicalTabs: value('Logical tabs'), stackContent};
+            """)
+            assert folder_stats["stackCount"] == "1" and int(folder_stats["logicalTabs"]) >= 3, folder_stats
+            assert "Dashboard fixture stack" in folder_stats["stackContent"], folder_stats
+            script("""
+                const folder = document.querySelector('#favorites-folder');
+                folder.value = '';
+                folder.dispatchEvent(new Event('change', {bubbles: true}));
+            """)
+            root_favorites = wait_for("document.querySelector('#favorites-summary')?.textContent === '5 saved sites'")
+            assert root_favorites.get("result"), f"Root favorites did not return after the native stack action: {root_favorites}"
 
             centered = script("""
                 const strip = document.querySelector('#favorites-strip');
@@ -445,7 +530,7 @@ def run_test(webdriver_binary, screenshot_path=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Exercise New Tab dashboard persistence in a fresh headless Ladybird profile")
+    parser = argparse.ArgumentParser(description="Exercise New Tab dashboard persistence in a fresh native-window Ladybird profile")
     parser.add_argument("webdriver_binary")
     parser.add_argument("--screenshot", type=Path, help="Optional PNG output path for the populated resources trend")
     args = parser.parse_args()

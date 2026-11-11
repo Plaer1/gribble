@@ -322,7 +322,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                         || loaded_hosts > 2
                         || !nested_tree_matches(model, window.session_window_id().value(), base_url.bytes_as_string_view())) {
                         timeout_timer->stop();
-                        fail_fixture("nested restore changed the exact tree or loaded a dormant row after a bounded event-loop settle");
+                        fail_fixture("nested restore changed the exact tree or loaded a dormant row after a bounded event-loop settle"sv);
                         return;
                     }
                     timeout_timer->stop();
@@ -454,7 +454,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 auto snapshot = canonical_stack_snapshot(window);
                 auto receipt_path = ak_string_from_qstring(qEnvironmentVariable("NATIVE_TAB_FIXTURE_TREE_RECEIPT"));
                 if (snapshot.is_error() || receipt_path.is_empty() || save_tree_receipt(receipt_path.bytes_as_string_view(), snapshot.value().bytes_as_string_view()).is_error()) {
-                    fail_fixture("unable to persist exact nested tree receipt");
+                    fail_fixture("unable to persist exact nested tree receipt"sv);
                     return;
                 }
             }

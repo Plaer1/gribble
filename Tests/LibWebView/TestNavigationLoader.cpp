@@ -6,6 +6,7 @@
 
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/NavigationLoader.h>
 
 static Web::HTML::NavigationParamsDescriptor navigation_params_for(URL::URL const& url)

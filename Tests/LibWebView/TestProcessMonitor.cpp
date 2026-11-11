@@ -308,15 +308,15 @@ TEST_CASE(process_manager_pins_exact_webcontent_identity_before_callback_and_ret
     EXPECT_EQ(manager.pinned_identity_for_child(child_identity).refusal, WebView::ProcessManager::PinnedIdentityStatus::Unregistered);
 }
 
-TEST_CASE(process_manager_pinned_identity_rejects_wrong_process_type_and_lost_wait_ownership)
+TEST_CASE(process_manager_pinned_identity_rejects_non_webcontent_type_and_lost_wait_ownership)
 {
     Core::EventLoop event_loop;
     WebView::ProcessManager manager;
-    auto worker_child = MUST(spawn_shell("exec sleep 30"sv));
-    auto worker_pid = worker_child.pid();
-    auto worker_identity = manager.add_process(WebView::Process(WebView::ProcessType::WebWorker, nullptr, move(worker_child)));
-    EXPECT_EQ(manager.pinned_identity_for_child(worker_identity).refusal, WebView::ProcessManager::PinnedIdentityStatus::WrongProcessType);
-    EXPECT(manager.reserve_hibernation_operation(worker_identity, 17).is_error());
+    auto non_webcontent_child = MUST(spawn_shell("exec sleep 30"sv));
+    auto non_webcontent_pid = non_webcontent_child.pid();
+    auto non_webcontent_identity = manager.add_process(WebView::Process(WebView::ProcessType::ImageDecoder, nullptr, move(non_webcontent_child)));
+    EXPECT_EQ(manager.pinned_identity_for_child(non_webcontent_identity).refusal, WebView::ProcessManager::PinnedIdentityStatus::WrongProcessType);
+    EXPECT(manager.reserve_hibernation_operation(non_webcontent_identity, 17).is_error());
 
     auto lost_child = MUST(spawn_shell("exit 29"sv));
     auto lost_pid = lost_child.pid();
@@ -335,15 +335,15 @@ TEST_CASE(process_manager_pinned_identity_rejects_wrong_process_type_and_lost_wa
     EXPECT_EQ(manager.pinned_identity_for_child(lost_identity).refusal, WebView::ProcessManager::PinnedIdentityStatus::WaitOwnershipLost);
     EXPECT(manager.reserve_hibernation_operation(lost_identity, 19).is_error());
 
-    bool worker_exited = false;
+    bool non_webcontent_exited = false;
     manager.on_process_exited = [&](WebView::Process&& process, Optional<int>) {
-        if (process.pid() == worker_pid)
-            worker_exited = true;
+        if (process.pid() == non_webcontent_pid)
+            non_webcontent_exited = true;
     };
     ScopeGuard cleanup = [&] {
-        if (!worker_exited) {
-            (void)Core::System::kill(worker_pid, SIGKILL);
-            (void)pump_until(event_loop, [&] { return worker_exited; });
+        if (!non_webcontent_exited) {
+            (void)Core::System::kill(non_webcontent_pid, SIGKILL);
+            (void)pump_until(event_loop, [&] { return non_webcontent_exited; });
         }
     };
     EXPECT(manager.remove_process(lost_identity.child_id).has_value());
