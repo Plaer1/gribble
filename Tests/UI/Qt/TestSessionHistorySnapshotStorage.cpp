@@ -306,11 +306,11 @@ static void insert_tab_row(Database::Database& database, i64 tab_id)
 
 static void rewind_hibernation_candidate_schema(Database::Database& database)
 {
-    for (auto trigger : { "GuardHibernationCandidateTabDelete"sv, "GuardHibernationCandidateTabUpdate"sv, "GuardHibernationCandidateWindowTabDelete"sv, "GuardHibernationCandidateWindowTabUpdate"sv, "GuardHibernationCandidateWindowInsert"sv, "GuardHibernationCandidateWindowDelete"sv, "GuardHibernationCandidateWindowKind"sv, "GuardHibernationCandidateWindowMetadata"sv, "GuardHibernationCandidateSnapshot"sv })
+    for (auto trigger : { "CreateSessionTabIdentity"sv, "GuardHibernationCandidateTabDelete"sv, "GuardHibernationCandidateTabUpdate"sv, "GuardHibernationCandidateWindowTabDelete"sv, "GuardHibernationCandidateWindowTabUpdate"sv, "GuardHibernationCandidateWindowInsert"sv, "GuardHibernationCandidateWindowDelete"sv, "GuardHibernationCandidateWindowKind"sv, "GuardHibernationCandidateWindowMetadata"sv, "GuardHibernationCandidateSnapshot"sv })
         MUST(database.execute_raw(ByteString::formatted("DROP TRIGGER IF EXISTS {};", trigger)));
 
     MUST(database.execute_raw("PRAGMA foreign_keys = OFF;"sv));
-    for (auto table : { "HibernationCandidateCspDirectiveValues"sv, "HibernationCandidateCspDirectives"sv, "HibernationCandidateCspPolicies"sv, "HibernationCandidateUpgradeInsecureNavigations"sv, "HibernationCandidatePolicyContainers"sv, "HibernationCandidateNestedHistories"sv, "HibernationCandidateEntries"sv, "HibernationCandidateHistories"sv, "HibernationCandidateUsedSteps"sv, "TabHibernationCandidates"sv })
+    for (auto table : { "SessionTabIdentities"sv, "HibernationCandidateCspDirectiveValues"sv, "HibernationCandidateCspDirectives"sv, "HibernationCandidateCspPolicies"sv, "HibernationCandidateUpgradeInsecureNavigations"sv, "HibernationCandidatePolicyContainers"sv, "HibernationCandidateNestedHistories"sv, "HibernationCandidateEntries"sv, "HibernationCandidateHistories"sv, "HibernationCandidateUsedSteps"sv, "TabHibernationCandidates"sv })
         MUST(database.execute_raw(ByteString::formatted("DROP TABLE IF EXISTS {};", table)));
     MUST(database.execute_raw("PRAGMA foreign_keys = ON;"sv));
     MUST(database.execute_raw("ALTER TABLE Sessions DROP COLUMN tab_model_snapshot;"sv));
