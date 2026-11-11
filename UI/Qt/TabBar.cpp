@@ -5162,11 +5162,12 @@ void TabWidget::rebuild_layout_for_vertical_tabs()
     }
 
     if (m_tab_stack_strip)
-        m_vertical_tab_bar_column_layout->addWidget(m_tab_stack_strip);
-    else
+        m_vertical_tab_bar_column_layout->addWidget(m_tab_stack_strip, 1);
+    else {
         m_vertical_tab_bar_column_layout->addWidget(m_tab_bar);
+        m_vertical_tab_bar_column_layout->addStretch(1);
+    }
     m_vertical_tab_bar_column_layout->addWidget(m_new_tab_button, 0, vertical_tabs_are_on_right() ? Qt::AlignRight : Qt::AlignLeft);
-    m_vertical_tab_bar_column_layout->addStretch(1);
     // The toolbar's other buttons sit at the bottom of the sidebar that holds it.
     if (m_vertical_tabs_expanded && toolbar_is_in_sidebar() && !toggle_moves_toolbar())
         m_vertical_tab_bar_column_layout->addWidget(&m_toolbar->sidebar_footer());
@@ -5457,7 +5458,7 @@ void TabWidget::update_tab_layout()
         if (m_tab_stack_strip) {
             m_tab_stack_strip->setMinimumWidth(0);
             m_tab_stack_strip->setMaximumWidth(QWIDGETSIZE_MAX);
-            m_tab_stack_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+            m_tab_stack_strip->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
             m_tab_stack_strip->set_primary_width({});
         }
         auto reserved_width = vertical_tabs_layout_width();
@@ -5478,6 +5479,8 @@ void TabWidget::update_tab_layout()
     update_vertical_tabs_content_separator();
 
     // Everything on the strip but the tab view: its margins, the window controls, and the new tab button with its gap.
+    if (m_tab_stack_strip)
+        m_tab_stack_strip->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     auto margins = m_tab_bar_row_layout->contentsMargins();
     auto new_tab_button_room = HORIZONTAL_NEW_TAB_BUTTON_GAP - HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_SIZE + horizontal_tab_strip_drag_space();
     auto controls_width = margins.left() + margins.right() + (m_tab_stack_strip ? 0 : new_tab_button_room);
