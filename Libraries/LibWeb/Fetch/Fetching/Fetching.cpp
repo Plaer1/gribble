@@ -2836,13 +2836,16 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, I
     // Only the bytes the navigation sniffs are delivered until it decides what the response becomes.
     auto network_body = create_network_body(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held, nullptr);
     network_body.body_pump->set_response(response);
-    if (!network_body.body_pump->handle_preloaded_prefix(preloaded_prefix)) {
-        request->stop();
-        return {};
-    }
 
     auto channel = network_body.channel;
     auto delivery_gate = network_body.delivery_gate;
+    if (!preloaded_prefix.is_empty()) {
+        // These bytes have already been consumed by the browser-owned capture. Charge exactly their size against the
+        // navigation hold and pass them through the native response pump before attaching the remaining transport.
+        delivery_gate->release_hold_up_to(preloaded_prefix.size());
+        network_body.body_pump->handle_network_data(Requests::ResponseData::from_bytes(preloaded_prefix));
+    }
+
     auto network_transport = Engine::NetworkTransportHandle::create(*request);
     delivery_gate->attach_transport(network_transport);
     // The observer hears the body's end at most once.
