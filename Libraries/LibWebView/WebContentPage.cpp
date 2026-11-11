@@ -2888,7 +2888,7 @@ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProces
                 .is_top_level_navigation = true,
                 .is_safe_method = true,
             };
-            auto request_data = Web::Loader::create_browser_navigation_request(population_request.history_entry.url, loader_config, same_site_context, identity.ptr());
+            auto request_data = Web::Loader::create_browser_navigation_request(population_request.history_entry.url, loader_config, same_site_context, source_snapshot.has_transient_activation, identity.ptr());
             if (!request_data.is_error()) {
                 auto owner = BrowserOwnedNavigation::create(client().session(), request_data.release_value());
                 if (!owner.is_error()) {

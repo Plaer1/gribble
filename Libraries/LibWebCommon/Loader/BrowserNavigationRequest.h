@@ -37,6 +37,6 @@ WEBCOMMON_API ErrorOr<String> browser_navigation_request_fingerprint(BrowserNavi
 
 // Build the captured header/cache/partition/SameSite tuple for a source-less top-level GET. The caller supplies native
 // navigation context explicitly. This constructs data only and does not issue a request or grant navigation authority.
-WEBCOMMON_API ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL const&, LoaderConfig const&, HTTP::Cookie::SameSiteContext same_site_context, Identity::SharedDocumentIdentity const* = nullptr);
+WEBCOMMON_API ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL const&, LoaderConfig const&, HTTP::Cookie::SameSiteContext same_site_context, bool has_user_activation, Identity::SharedDocumentIdentity const* = nullptr);
 
 }

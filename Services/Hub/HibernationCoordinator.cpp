@@ -456,7 +456,7 @@ ErrorOr<void> HibernationCoordinator::finish_wake_bootstrap(u64 view_id, u64 non
         .is_top_level_navigation = true,
         .is_safe_method = true,
     };
-    auto request = TRY(Web::Loader::create_browser_navigation_request(target_entry->url, loader_config, same_site_context, identity.ptr()));
+    auto request = TRY(Web::Loader::create_browser_navigation_request(target_entry->url, loader_config, same_site_context, false, identity.ptr()));
     auto owner = TRY(WebView::BrowserOwnedNavigation::create(view->session(), move(request)));
     auto navigation_id = Utf16String::from_utf8(AK::generate_random_uuid());
     Web::HTML::BrowserOwnedHistoryNavigationContext history_context {

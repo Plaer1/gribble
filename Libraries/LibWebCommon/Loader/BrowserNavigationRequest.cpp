@@ -199,7 +199,7 @@ ErrorOr<String> browser_navigation_request_fingerprint(BrowserNavigationRequest 
     return builder.to_string();
 }
 
-ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL const& url, LoaderConfig const& loader_config, HTTP::Cookie::SameSiteContext same_site_context, Identity::SharedDocumentIdentity const* identity)
+ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL const& url, LoaderConfig const& loader_config, HTTP::Cookie::SameSiteContext same_site_context, bool has_user_activation, Identity::SharedDocumentIdentity const* identity)
 {
     if (identity)
         TRY(Identity::DocumentIdentityCodec::validate(identity->identity));
@@ -273,7 +273,8 @@ ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL con
         TRY(append_raw_header("Sec-Fetch-Dest"sv, "document"sv));
         TRY(append_raw_header("Sec-Fetch-Mode"sv, "navigate"sv));
         TRY(append_raw_header("Sec-Fetch-Site"sv, "none"sv));
-        TRY(append_raw_header("Sec-Fetch-User"sv, "?1"sv));
+        if (has_user_activation)
+            TRY(append_raw_header("Sec-Fetch-User"sv, "?1"sv));
     }
 
     auto wire_user_agent = identity && identity->identity.user_agent.has_value()

@@ -2401,7 +2401,14 @@ static void create_navigation_params_by_fetching(
     //    traversable for user prompts: navigable's top-level traversable
     auto request = Fetch::Infrastructure::Request::create();
     request->set_url(entry.url);
+    // The browser-owned history seam is armed only for an exact native wake operation. Its persisted entry carries the
+    // original request's SameSite status; reuse it for this source-less BackForward fetch without changing the native
+    // reload flag or navigation timing type.
+    bool is_browser_owned_history_wake = browser_navigation_correlation.has_value()
+        && navigation_timing_type == Bindings::NavigationTimingType::BackForward;
     request->set_browser_navigation_correlation(move(browser_navigation_correlation));
+    if (is_browser_owned_history_wake)
+        request->set_reloaded_document_same_site_status(document_state.navigation_same_site_status);
     if (document_identity.has_value()) {
         auto decoded_identity = Web::Identity::DocumentIdentityCodec::decode(*document_identity);
         if (decoded_identity.is_error()) {
