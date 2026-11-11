@@ -155,8 +155,9 @@ public:
     void set_active_window(BrowserWindow& window) { m_active_window = &window; }
     BrowserWindow* active_window_if_any() const { return m_active_window; }
     using BookmarkFolderActionScopeToken = u64;
-    BookmarkFolderActionScopeToken begin_bookmark_folder_action_scope(QObject* menu_scope, BrowserWindow* origin, Optional<BookmarkID> context_item = {});
+    BookmarkFolderActionScopeToken begin_bookmark_folder_action_scope(QObject* menu_scope, BrowserWindow* origin, Optional<String> context_item = {});
     void end_bookmark_folder_action_scope(BookmarkFolderActionScopeToken);
+    void open_bookmark_folder_as_stack(String const&, BookmarkStackPlan::OpenMode) const;
     BrowserWindow* non_private_window_if_any() const;
 
     Tab* active_tab() const { return m_active_window ? m_active_window->current_tab() : nullptr; }
@@ -365,7 +366,7 @@ private:
         BookmarkFolderActionScopeToken token { 0 };
         QPointer<QObject> menu;
         QPointer<BrowserWindow> origin;
-        Optional<BookmarkID> context_item;
+        Optional<String> context_item;
     };
     Vector<BookmarkFolderActionScope> m_bookmark_folder_action_scopes;
     BookmarkFolderActionScopeToken m_next_bookmark_folder_action_scope_token { 1 };

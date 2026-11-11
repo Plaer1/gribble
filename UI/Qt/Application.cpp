@@ -20,6 +20,7 @@
 #include <LibIPC/Transport.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/URL.h>
+#include <LibURL/Parser.h>
 #include <Hub/IdentityMenu.h>
 #include <LibWebView/BrowsingSession.h>
 #include <UI/Qt/SessionStore.h>
@@ -56,7 +57,6 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BookmarkDialog.h>
 #include <UI/Qt/Bookmarks.h>
-#include <UI/Qt/BookmarksPage.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/DownloadsPage.h>
 #include <UI/Qt/EventLoopImplementationQt.h>
@@ -1143,9 +1143,6 @@ void Application::create_platform_actions()
     m_web_ui_pages->register_page("history"_string, "History"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
         return make<HistoryPage>(web_ui_id, is_private);
     });
-    m_web_ui_pages->register_page("bookmarks"_string, "Bookmarks"_string, [](u64 web_ui_id, WebView::IsPrivate, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
-        return make<BookmarksPage>(web_ui_id);
-    });
     m_web_ui_pages->register_page("downloads"_string, "Downloads"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
         return make<DownloadsPage>(web_ui_id, is_private);
     });
@@ -1787,7 +1784,7 @@ void Application::retain_private_session_store_until_windows_destroyed(Vector<QP
     }
 
     auto* retired_store = m_private_session_store.ptr();
-    m_retired_private_session_stores.append({ .store = move(m_private_session_store), .windows_remaining });
+    m_retired_private_session_stores.append({ .store = move(m_private_session_store), .windows_remaining = windows_remaining });
     for (auto const& window : windows) {
         if (!window)
             continue;
@@ -1802,7 +1799,7 @@ void Application::retain_private_session_store_until_windows_destroyed(Vector<QP
                 QTimer::singleShot(0, m_application.ptr(), [this, retired_store] {
                     auto retired = m_retired_private_session_stores.find_if([&](auto const& candidate) { return candidate.store.ptr() == retired_store; });
                     if (retired != m_retired_private_session_stores.end() && retired->windows_remaining == 0)
-                        m_retired_private_session_stores.remove(retired);
+                        m_retired_private_session_stores.remove(retired.index());
                 });
             }
         });
@@ -1835,10 +1832,10 @@ void Application::focus_location_editor()
 
 void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> unit_id, ReopenClosedWindow reopen_closed_window)
 {
-    // The unit is removed from the closed list below. Leave it there while a handoff
-    // fences the requested destination, so this action can be retried after release.
-    if (target_window && target_window->hibernation_mutation_is_blocked()) {
-        target_window->statusBar()->showMessage("Recently closed tabs are paused while a page is being safely released", 5000);
+    // Preserve a unit in the close stack if restoring it would activate a tab
+    // that is already in a per-tab handoff.
+    if (target_window && target_window->current_tab() && target_window->hibernation_tab_is_blocked(target_window->current_tab()->logical_tab_id())) {
+        target_window->statusBar()->showMessage("Recently closed tabs are paused while this tab is being safely released", 5000);
         return;
     }
 
@@ -1866,10 +1863,9 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
             break;
         }
     }
-    // A source window can become fenced independently of the menu's target. Preserve
-    // the closed unit by restoring it into a fresh window instead of mutating that
-    // window's frozen topology.
-    if (window && window->hibernation_mutation_is_blocked()) {
+    // A source window can independently acquire a per-tab handoff while the
+    // closed unit is being resolved. Avoid activating into that tab.
+    if (window && window->current_tab() && window->hibernation_tab_is_blocked(window->current_tab()->logical_tab_id())) {
         window->statusBar()->showMessage("Recently closed tabs are being restored in a new window", 5000);
         window = nullptr;
         restoring_to_source_window = false;
@@ -2430,7 +2426,7 @@ void Application::display_download_confirmation_dialog(StringView download_name,
 void Application::display_error_dialog(StringView error_message) const
 {
     if (browser_options().headless_mode.has_value()) {
-        WebView::Application::display_error_dialog(error_message);
+        warnln("{}", error_message);
         return;
     }
     create_message_box(QMessageBox::Warning, error_message, active_window_if_any())->open();
@@ -2568,7 +2564,7 @@ void Application::rebuild_bookmarks_menu() const
     }
 }
 
-void Application::open_bookmark_folder_as_stack(String const& folder_id, WebView::BookmarkFolderStackOpenMode mode) const
+void Application::open_bookmark_folder_as_stack(String const& folder_id, BookmarkStackPlan::OpenMode mode) const
 {
     auto* origin = m_bookmark_folder_action_origin.data();
     if (!origin)
@@ -2585,7 +2581,7 @@ void Application::open_bookmark_folder_as_stack(String const& folder_id, WebView
     origin->open_bookmark_folder_as_stack(folder_id, mode);
 }
 
-Application::BookmarkFolderActionScopeToken Application::begin_bookmark_folder_action_scope(QObject* menu_scope, BrowserWindow* origin, Optional<BookmarkID> context_item)
+Application::BookmarkFolderActionScopeToken Application::begin_bookmark_folder_action_scope(QObject* menu_scope, BrowserWindow* origin, Optional<String> context_item)
 {
     if (!menu_scope)
         return 0;
@@ -2868,7 +2864,7 @@ static Optional<WebContentView*> capture_identity_menu_target(IdentityMenuContex
 static Hub::IdentityMenuState fetch_identity_menu_state(u64 view_id)
 {
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    return HubConnection::the().view_identity_menu_state(view_id).state;
+    return HubConnection::the().view_identity_menu_state(view_id);
 #else
     return Hub::Application::the().identity_menu_state(view_id);
 #endif
@@ -2878,7 +2874,7 @@ static Hub::IdentityMenuApplyResult apply_identity_menu_choice(u64 view_id, u64 
 {
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     auto response = HubConnection::the().view_apply_tab_identity(view_id, revision, follow_settings, move(profile_id));
-    return { .applied = response.applied, .error_message = move(response.error_message) };
+    return { .applied = response.applied(), .error_message = response.error_message() };
 #else
     return Hub::Application::the().apply_tab_identity(view_id, revision, follow_settings, move(profile_id));
 #endif

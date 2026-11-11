@@ -180,3 +180,15 @@ private:
 };
 
 }
+
+namespace AK {
+
+template<>
+struct Traits<WebView::StackId> : public DefaultTraits<WebView::StackId> {
+    static unsigned hash(WebView::StackId const& id)
+    {
+        return Traits<i64>::hash(id.value);
+    }
+};
+
+}

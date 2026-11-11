@@ -22,7 +22,9 @@
 #include <UI/Qt/MacWindow.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/BookmarkStore.h>
+#include <UI/Qt/BookmarkStackPlan.h>
 #include <UI/Qt/Tab.h>
+#include <UI/Qt/TabBar.h>
 #include <UI/Qt/WindowCloseCoordinator.h>
 #include <UI/Qt/WindowScreenObserver.h>
 
@@ -36,12 +38,6 @@ class QTimer;
 class QToolButton;
 class QWidget;
 class QWindow;
-
-namespace WebView {
-
-enum class BookmarkFolderStackOpenMode : u8;
-
-}
 
 namespace Ladybird {
 
@@ -176,7 +172,7 @@ public:
 
     int tab_count() const { return static_cast<int>(m_tabs_container->count()); }
     int tab_index(Tab*);
-    Tab* tab_at(int index) const { return m_tabs_container->tab(index); }
+    Tab* tab_at(int index) const;
     URL::URL logical_tab_url_at(int index) const;
     String logical_tab_title_at(int index) const;
     bool logical_tab_is_pinned_at(int index) const;
@@ -196,7 +192,7 @@ public:
 
     Tab& create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation);
     void duplicate_tab_at(int index);
-    void open_bookmark_folder_as_stack(String const& folder_id, WebView::BookmarkFolderStackOpenMode);
+    void open_bookmark_folder_as_stack(String const& folder_id, BookmarkStackPlan::OpenMode);
     ErrorOr<void> open_bookmark_folder_as_stack_from_dashboard(WebView::LogicalTabIdentity const& expected_owner, String const& folder_id, bool foreground);
     void duplicate_tab(Tab&, Web::HTML::ActivateTab = Web::HTML::ActivateTab::Yes, Optional<i32> history_step = {});
     void open_history_entry_in_new_tab(Tab&, int delta, Web::HTML::ActivateTab);
@@ -303,6 +299,7 @@ public slots:
 private:
     friend class Application;
     friend class Tab;
+    friend class TabBar;
     friend class BrowserWindowTabTestHarness;
 
     bool close_tab(int index, SessionStore::KeepForReopening);
@@ -328,6 +325,7 @@ private:
     int current_tab_index() const;
     void persist_tab_model_snapshot();
     void flush_tab_model_snapshot();
+    ErrorOr<void> flush_live_tab_model_snapshot();
     WebView::TabHibernationPolicy::Reason evaluate_hibernation(WebView::SessionTabId, HibernationRequest, Optional<WebView::SessionHistorySnapshot>* snapshot) const;
     bool begin_hibernation_operation(WebView::SessionTabId, HibernationRequest, Function<void(bool hibernated)> on_complete = {});
     bool hibernation_tab_is_blocked(WebView::SessionTabId) const;
@@ -354,7 +352,7 @@ private:
     ErrorOr<Vector<BookmarkItem::Bookmark>> bookmark_data_for_stack(WebView::StackId) const;
     ErrorOr<String> stack_urls_for_copy(WebView::StackId) const;
     void bookmark_stack_as_folder(WebView::StackId);
-    ErrorOr<void> import_bookmark_folder_as_stack(String const& folder_id, WebView::BookmarkFolderStackOpenMode);
+    ErrorOr<void> import_bookmark_folder_as_stack(String const& folder_id, BookmarkStackPlan::OpenMode);
     Optional<WebView::StackId> unused_stack_id() const;
     void persist_stack_mutation();
     Tab& create_restored_tab(RestoredSessionTab const&, int index, bool defer);
@@ -406,9 +404,12 @@ private:
     WindowScreenObserver* m_screen_observer { nullptr };
 
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
+    // This opaque session scope is process-local only; drag tickets never serialize it.
+    u64 tab_drag_session_id() const { return static_cast<u64>(reinterpret_cast<FlatPtr>(m_session)); }
 
     SessionStore* m_session { nullptr };
     TabWidget* m_tabs_container { nullptr };
+    HashMap<Tab*, WebView::SessionTabId> m_logical_id_by_tab;
     QPushButton* m_new_tab_button { nullptr };
     LadybirdButton* m_ladybird_button { nullptr };
     Tab* m_current_tab { nullptr };
