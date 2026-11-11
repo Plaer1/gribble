@@ -51,6 +51,15 @@ install(TARGETS ${ladybird_helper_processes}
     DESTINATION ${ladybird_helper_install_dir}
 )
 
+# Explicit opt-in Linux developer controller. It uses the installed WebDriver and never starts unless invoked.
+if (LINUX)
+  install(PROGRAMS "${LADYBIRD_SOURCE_DIR}/Meta/gribble-dev.py"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/gribble"
+    RENAME gribble-dev.py
+    COMPONENT ladybird_Runtime
+  )
+endif()
+
 include("${LADYBIRD_SOURCE_DIR}/Meta/CMake/get_linked_lagom_libraries.cmake")
 foreach (application IN LISTS ladybird_applications)
   get_linked_lagom_libraries("${application}" "${application}_lagom_libraries")
