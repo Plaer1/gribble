@@ -493,7 +493,7 @@ ErrorOr<RayIdentityBackupPreview> RayConfigurationImport::preview_backup(
             TRY(add_backup_diagnostic(
                 result, path,
                 "This persona could not be represented by the native profile model; the related selector remains unchanged"sv));
-            return {};
+            return Optional<String> {};
         }
         auto profile_id = mapping->profile_id;
         if (!included_profile_ids.contains(profile_id)) {
@@ -856,7 +856,7 @@ RayConfigurationImport::export_supported_backup(
             TRY(diagnostic(
                 path,
                 "This native profile is not an exact Ray literal replacement; the row or containing selector was omitted"sv));
-            return {};
+            return Optional<String> {};
         }
         auto ua = *profile->user_agent;
         if (auto prior = exported_personas.get(ua); prior.has_value()) {
@@ -864,7 +864,7 @@ RayConfigurationImport::export_supported_backup(
                 TRY(diagnostic(
                     path,
                     "Two native profiles use the same HTTP User-Agent with different navigator semantics; the later reference was omitted"sv));
-                return {};
+                return Optional<String> {};
             }
             return ua;
         }
@@ -957,7 +957,7 @@ RayConfigurationImport::export_supported_backup(
                     break;
                 }
                 if (index)
-                    TRY(key_builder.try_append(", "));
+                    TRY(key_builder.try_append(", "sv));
                 TRY(key_builder.try_append(host->bytes_as_string_view()));
             }
             if (!valid) {
@@ -1027,7 +1027,7 @@ RayConfigurationImport::export_supported_backup(
         "Ray's global Client Hints generation has no equivalent for native per-profile settings; export disables generated hints and does not claim request-header parity"sv));
 
     result.profile_count = exported_user_agents.size();
-    result.json = TRY(root.serialized());
+    result.json = root.serialized();
     if (result.json.bytes().size() > maximum_document_bytes)
         return Error::from_string_literal("Ray export exceeds its 8 MiB limit");
     return result;
