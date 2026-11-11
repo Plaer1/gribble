@@ -343,7 +343,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
         if (!event.browser_data)
             return;
         auto input_id = ConnectionFromUI::input_id_of(*event.browser_data);
-        if (!input_id)
+        if (!input_id.has_value())
             return;
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
@@ -355,7 +355,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
         if (!event.browser_data)
             return;
         auto input_id = ConnectionFromUI::input_id_of(*event.browser_data);
-        if (!input_id)
+        if (!input_id.has_value())
             return;
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
@@ -368,7 +368,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
         if (!event.browser_data)
             return;
         auto input_id = ConnectionFromUI::input_id_of(*event.browser_data);
-        if (!input_id)
+        if (!input_id.has_value())
             return;
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
