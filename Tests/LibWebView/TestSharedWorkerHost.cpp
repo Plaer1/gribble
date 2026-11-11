@@ -225,10 +225,12 @@ static void two_tabs_share_one_worker_that_outlives_the_tab_hosting_it(Browser& 
     auto other_tab = browser.open(url);
     auto host_pid = host_tab->web_content_pid();
     auto other_pid = other_tab->web_content_pid();
+    auto weak_host_client = host_tab->page().client().make_weak_ptr<WebView::WebContentClient>();
 
     EXPECT_NE(host_pid, other_pid);
     EXPECT_EQ(worker_count(), 1u);
     EXPECT(hosts_shared_worker(*host_tab));
+    EXPECT(WebView::WorkerAgentManager::the().hosts_worker_for_hibernation(host_tab->page().client()));
     EXPECT(!hosts_shared_worker(*other_tab));
     EXPECT_EQ(browser.worker_status_of(*host_tab).id, browser.worker_status_of(*other_tab).id);
     EXPECT_EQ(browser.worker_status_of(*other_tab).owners, 2u);
@@ -237,12 +239,19 @@ static void two_tabs_share_one_worker_that_outlives_the_tab_hosting_it(Browser& 
     browser.expect_worker_answers(*other_tab);
     EXPECT(!browser.has_exited(host_pid));
     EXPECT_EQ(worker_count(), 1u);
+    auto* surviving_host_client = weak_host_client.ptr();
+    EXPECT(surviving_host_client);
+    if (surviving_host_client)
+        EXPECT(WebView::WorkerAgentManager::the().hosts_worker_for_hibernation(*surviving_host_client));
 
     // That took the last owner, and with it the only thing the host still had to do.
     browser.close(move(other_tab));
     browser.expect_clean_exit(host_pid);
     browser.expect_clean_exit(other_pid);
+    browser.wait_for_no_workers();
     EXPECT_EQ(worker_count(), 0u);
+    if (auto* host_client_after_worker_exit = weak_host_client.ptr())
+        EXPECT(!WebView::WorkerAgentManager::the().hosts_worker_for_hibernation(*host_client_after_worker_exit));
 }
 
 enum class AskToClose {
