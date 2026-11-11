@@ -1377,15 +1377,24 @@ ErrorOr<void> BrowserWindow::import_bookmark_folder_as_stack(String const& folde
     auto result = TRY(BookmarkStackImport::import_folder(session().tab_model(), session(), m_logical_window_id, folder->folder(), import_mode));
     auto importer_us = profile_import ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
     // The native TabWidget owns every tab page, including background imports. The model/store commit above is
-    // authoritative; add lightweight deferred widgets only after that transaction succeeds.
-    for (auto tab_id : result.created_tab_ids) {
-        if (tab_host_for_id(tab_id))
-            continue;
-        (void)materialize_tab(tab_id);
-    }
-    sync_session_tab_order();
+    // authoritative; add lightweight deferred widgets only after that transaction succeeds. Batch only the per-widget
+    // chrome work; every native tab widget still exists before the import returns.
     if (profile_import)
-        dbgln("[bookmark-import-ui-profile] preflush_us={} importer_us={}", preflush_us, importer_us);
+        phase_started_at = MonotonicTime::now();
+    if (result.created_tab_ids.is_empty()) {
+        sync_session_tab_order();
+    } else {
+        auto insertion_batch = m_tabs_container->defer_expensive_tab_insert_updates();
+        for (auto tab_id : result.created_tab_ids) {
+            if (tab_host_for_id(tab_id))
+                continue;
+            (void)materialize_tab(tab_id);
+        }
+        sync_session_tab_order();
+    }
+    auto deferred_widgets_us = profile_import ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
+    if (profile_import)
+        dbgln("[bookmark-import-ui-profile] preflush_us={} importer_us={} deferred_widgets_us={}", preflush_us, importer_us, deferred_widgets_us);
     if (result.skipped_invalid_urls > 0)
         statusBar()->showMessage(qformatted("Created bookmark stack; skipped {} unsupported or invalid URLs", result.skipped_invalid_urls), 8000);
     else if (result.created_tab_ids.is_empty())

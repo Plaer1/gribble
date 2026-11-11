@@ -3613,9 +3613,121 @@ static void size_page_like(Tab& page, Tab const& current)
     }
 }
 
+TabWidget::ScopedDeferredTabInsertBatch TabWidget::defer_expensive_tab_insert_updates()
+{
+    return ScopedDeferredTabInsertBatch(*this);
+}
+
+TabWidget::ScopedDeferredTabInsertBatch::ScopedDeferredTabInsertBatch(TabWidget& owner)
+    : m_owner(&owner)
+    , m_current_widget(owner.m_stacked_widget->currentWidget())
+    , m_focused_widget(QApplication::focusWidget())
+    , m_current_index(owner.m_tab_bar->currentIndex())
+    , m_tab_bar_was_hidden(owner.m_tab_bar->isHidden())
+    , m_tab_widget_updates_were_enabled(owner.updatesEnabled())
+    , m_tab_bar_updates_were_enabled(owner.m_tab_bar->updatesEnabled())
+    , m_stacked_widget_updates_were_enabled(owner.m_stacked_widget->updatesEnabled())
+    , m_tab_bar_row_layout_was_enabled(owner.m_tab_bar_row_layout->isEnabled())
+    , m_page_column_layout_was_enabled(owner.m_page_column_layout->isEnabled())
+    , m_stacked_layout_was_enabled(owner.m_stacked_widget->layout()->isEnabled())
+{
+    VERIFY(!owner.m_deferred_tab_insert_batch_is_active);
+    owner.m_deferred_tab_insert_batch_is_active = true;
+    owner.m_deferred_tab_insert_batch_needs_chrome_update = false;
+
+    owner.m_tab_bar_row_layout->setEnabled(false);
+    owner.m_page_column_layout->setEnabled(false);
+    owner.m_stacked_widget->layout()->setEnabled(false);
+    if (m_tab_widget_updates_were_enabled)
+        owner.setUpdatesEnabled(false);
+    if (m_tab_bar_updates_were_enabled)
+        owner.m_tab_bar->setUpdatesEnabled(false);
+    if (m_stacked_widget_updates_were_enabled)
+        owner.m_stacked_widget->setUpdatesEnabled(false);
+    owner.m_tab_bar->hide();
+}
+
+TabWidget::ScopedDeferredTabInsertBatch::ScopedDeferredTabInsertBatch(ScopedDeferredTabInsertBatch&& other)
+    : m_owner(other.m_owner)
+    , m_current_widget(other.m_current_widget)
+    , m_focused_widget(other.m_focused_widget)
+    , m_current_index(other.m_current_index)
+    , m_tab_bar_was_hidden(other.m_tab_bar_was_hidden)
+    , m_tab_widget_updates_were_enabled(other.m_tab_widget_updates_were_enabled)
+    , m_tab_bar_updates_were_enabled(other.m_tab_bar_updates_were_enabled)
+    , m_stacked_widget_updates_were_enabled(other.m_stacked_widget_updates_were_enabled)
+    , m_tab_bar_row_layout_was_enabled(other.m_tab_bar_row_layout_was_enabled)
+    , m_page_column_layout_was_enabled(other.m_page_column_layout_was_enabled)
+    , m_stacked_layout_was_enabled(other.m_stacked_layout_was_enabled)
+{
+    other.m_owner.clear();
+}
+
+TabWidget::ScopedDeferredTabInsertBatch::~ScopedDeferredTabInsertBatch()
+{
+    finish();
+}
+
+void TabWidget::ScopedDeferredTabInsertBatch::finish()
+{
+    auto* owner = qobject_cast<TabWidget*>(m_owner.data());
+    if (!owner)
+        return;
+    m_owner.clear();
+
+    auto needs_update = owner->m_deferred_tab_insert_batch_needs_chrome_update;
+    owner->m_deferred_tab_insert_batch_is_active = false;
+    owner->m_deferred_tab_insert_batch_needs_chrome_update = false;
+
+    owner->m_tab_bar_row_layout->setEnabled(m_tab_bar_row_layout_was_enabled);
+    owner->m_page_column_layout->setEnabled(m_page_column_layout_was_enabled);
+    owner->m_stacked_widget->layout()->setEnabled(m_stacked_layout_was_enabled);
+    if (m_tab_widget_updates_were_enabled)
+        owner->setUpdatesEnabled(true);
+    if (m_tab_bar_updates_were_enabled)
+        owner->m_tab_bar->setUpdatesEnabled(true);
+    if (m_stacked_widget_updates_were_enabled)
+        owner->m_stacked_widget->setUpdatesEnabled(true);
+    if (m_tab_bar_was_hidden)
+        owner->m_tab_bar->hide();
+    else
+        owner->m_tab_bar->show();
+
+    if (m_tab_bar_row_layout_was_enabled)
+        owner->m_tab_bar_row_layout->activate();
+    if (m_page_column_layout_was_enabled)
+        owner->m_page_column_layout->activate();
+    if (m_stacked_layout_was_enabled)
+        owner->m_stacked_widget->layout()->activate();
+
+    auto* current_widget = m_current_widget.data();
+    if (current_widget && owner->m_stacked_widget->indexOf(current_widget) >= 0) {
+        auto current_index = owner->m_stacked_widget->indexOf(current_widget);
+        owner->m_tab_bar->setCurrentIndex(current_index);
+        owner->m_stacked_widget->setCurrentWidget(current_widget);
+    } else if (m_current_index >= 0 && m_current_index < owner->m_tab_bar->count()) {
+        owner->m_tab_bar->setCurrentIndex(m_current_index);
+    }
+
+    if (needs_update) {
+        owner->place_toolbar_over_page_column();
+        owner->update_tab_layout();
+        owner->update_tab_button_visibility();
+        owner->m_tab_bar->update_loading_ring_animation();
+        owner->update_all_tabs_entries_soon();
+    }
+
+    if (m_focused_widget && !m_focused_widget->isHidden() && QApplication::focusWidget() != m_focused_widget)
+        m_focused_widget->setFocus(Qt::OtherFocusReason);
+}
+
 void TabWidget::insert_tab(int index, Tab* widget, QString const& label)
 {
-    update_all_tabs_entries_soon();
+    auto defer_chrome_update = m_deferred_tab_insert_batch_is_active;
+    if (defer_chrome_update)
+        m_deferred_tab_insert_batch_needs_chrome_update = true;
+    else
+        update_all_tabs_entries_soon();
 
     if (widget->is_loaded()) {
         // A page inserted behind the current one stays at Qt's default geometry until it's selected, and a load can
@@ -3634,13 +3746,15 @@ void TabWidget::insert_tab(int index, Tab* widget, QString const& label)
 
     m_stacked_widget->insertWidget(index, widget);
     m_tab_bar->insertTab(index, label);
-    place_toolbar_over_page_column();
 
-    update_tab_layout();
-    update_tab_button_visibility();
+    if (!defer_chrome_update) {
+        place_toolbar_over_page_column();
+        update_tab_layout();
+        update_tab_button_visibility();
 
-    // A tab moved here from another window can already be loading.
-    m_tab_bar->update_loading_ring_animation();
+        // A tab moved here from another window can already be loading.
+        m_tab_bar->update_loading_ring_animation();
+    }
 }
 
 void TabWidget::remove_tab(int index)
@@ -3737,7 +3851,10 @@ ErrorOr<void> TabWidget::sync_tab_order(ReadonlySpan<WebView::SessionTabId> orde
         m_tab_bar->setCurrentIndex(m_stacked_widget->indexOf(current_tab));
         m_stacked_widget->setCurrentWidget(current_tab);
     }
-    update_tab_layout();
+    if (m_deferred_tab_insert_batch_is_active)
+        m_deferred_tab_insert_batch_needs_chrome_update = true;
+    else
+        update_tab_layout();
     return {};
 }
 

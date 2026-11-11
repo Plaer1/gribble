@@ -303,9 +303,37 @@ class TabWidget final : public QWidget {
     Q_OBJECT
 
 public:
+    class ScopedDeferredTabInsertBatch final {
+    public:
+        ScopedDeferredTabInsertBatch(ScopedDeferredTabInsertBatch&&);
+        ~ScopedDeferredTabInsertBatch();
+
+        ScopedDeferredTabInsertBatch(ScopedDeferredTabInsertBatch const&) = delete;
+        ScopedDeferredTabInsertBatch& operator=(ScopedDeferredTabInsertBatch const&) = delete;
+        ScopedDeferredTabInsertBatch& operator=(ScopedDeferredTabInsertBatch&&) = delete;
+
+    private:
+        friend class TabWidget;
+        explicit ScopedDeferredTabInsertBatch(TabWidget&);
+        void finish();
+
+        QPointer<QWidget> m_owner;
+        QPointer<QWidget> m_current_widget;
+        QPointer<QWidget> m_focused_widget;
+        int m_current_index { -1 };
+        bool m_tab_bar_was_hidden { false };
+        bool m_tab_widget_updates_were_enabled { true };
+        bool m_tab_bar_updates_were_enabled { true };
+        bool m_stacked_widget_updates_were_enabled { true };
+        bool m_tab_bar_row_layout_was_enabled { true };
+        bool m_page_column_layout_was_enabled { true };
+        bool m_stacked_layout_was_enabled { true };
+    };
+
     AK_ALLOC_WITH_KMALLOC;
 
     TabWidget(WebView::IsPrivate, QWidget* parent);
+    ScopedDeferredTabInsertBatch defer_expensive_tab_insert_updates();
     virtual ~TabWidget() override;
 
     LadybirdButton& ladybird_button() const { return *m_ladybird_button; }
@@ -461,6 +489,8 @@ private:
     QToolButton* m_all_tabs_button { nullptr };
     AllTabsPopover* m_all_tabs_popover { nullptr };
     bool m_all_tabs_entries_update_is_pending { false };
+    bool m_deferred_tab_insert_batch_is_active { false };
+    bool m_deferred_tab_insert_batch_needs_chrome_update { false };
     Vector<SessionWindowId> m_recently_closed_unit_ids;
     LadybirdButton* m_ladybird_button { nullptr };
     // The Ladybird button and the all-tabs button after it, which move together.
