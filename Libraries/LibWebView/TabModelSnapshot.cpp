@@ -7,7 +7,6 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
-#include <AK/Atomic.h>
 #include <AK/Checked.h>
 #include <AK/Format.h>
 #include <AK/StringBuilder.h>
@@ -15,30 +14,8 @@
 #include <LibURL/Parser.h>
 #include <LibWebView/TabModelSnapshot.h>
 
-#include <stdlib.h>
 
 namespace WebView {
-
-static bool snapshot_phase_profile_enabled()
-{
-    auto* environment = getenv("LADYBIRD_BOOKMARK_SCALE_PROFILE");
-    return environment && environment[0] == '1' && environment[1] == '\0';
-}
-
-static i64 elapsed_microseconds(MonotonicTime start, bool enabled)
-{
-    return enabled ? (MonotonicTime::now() - start).to_microseconds() : 0;
-}
-
-static bool should_emit_snapshot_phase_profile(size_t record_count)
-{
-    constexpr size_t minimum_record_count = 256;
-    constexpr u32 maximum_profile_lines = 16;
-    static Atomic<u32> emitted_lines { 0 };
-    if (record_count < minimum_record_count)
-        return false;
-    return emitted_lines.fetch_add(1) < maximum_profile_lines;
-}
 
 static Error invalid_snapshot()
 {
@@ -1047,16 +1024,10 @@ ErrorOr<TabModelSnapshot> TabModelSnapshot::capture_for_import(TabModel const& m
 
 ErrorOr<String> TabModelSnapshot::encode() const
 {
-    auto profile_phases = snapshot_phase_profile_enabled();
-    auto validation_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     TRY(validate_snapshot(*this));
-    auto validation_us = elapsed_microseconds(validation_started_at, profile_phases);
     // Count the exact serialized form before allocating the output string. The same schema order
     // and Json serializer escaping are used below, without building an intermediate Json tree.
-    auto size_count_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     auto expected_size = TRY(encoded_json_size(*this));
-    auto size_count_us = elapsed_microseconds(size_count_started_at, profile_phases);
-    auto emission_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     StringBuilder builder(expected_size);
     TRY(builder.try_append('{'));
     bool first_root_field = true;
@@ -1121,24 +1092,15 @@ ErrorOr<String> TabModelSnapshot::encode() const
     }
     TRY(builder.try_append("]}"sv));
     auto serialized = TRY(builder.to_string());
-    auto emission_us = elapsed_microseconds(emission_started_at, profile_phases);
-    auto final_check_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     if (serialized.byte_count() != expected_size || serialized.byte_count() > maximum_serialized_bytes)
         return invalid_snapshot();
-    auto final_check_us = elapsed_microseconds(final_check_started_at, profile_phases);
-    if (profile_phases && should_emit_snapshot_phase_profile(tabs.size() + stacks.size())) {
-        outln(stderr, "tab snapshot encode (microseconds): validate={} size_count={} emission={} final_check={} tabs={} stacks={} root_items={} output_bytes={}",
-            validation_us, size_count_us, emission_us, final_check_us, tabs.size(), stacks.size(), root_children.size(), serialized.byte_count());
-    }
     return serialized;
 }
 
 ErrorOr<TabModelSnapshot> TabModelSnapshot::decode(StringView serialized)
 {
-    auto profile_phases = snapshot_phase_profile_enabled();
     if (serialized.is_empty() || serialized.length() > maximum_serialized_bytes)
         return invalid_snapshot();
-    auto depth_scan_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     size_t nesting_depth = 0;
     bool in_string = false;
     bool escaped = false;
@@ -1161,11 +1123,7 @@ ErrorOr<TabModelSnapshot> TabModelSnapshot::decode(StringView serialized)
             --nesting_depth;
         }
     }
-    auto depth_scan_us = elapsed_microseconds(depth_scan_started_at, profile_phases);
-    auto json_parse_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     auto json = TRY(JsonValue::from_string(serialized));
-    auto json_parse_us = elapsed_microseconds(json_parse_started_at, profile_phases);
-    auto typed_reconstruction_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     if (!json.is_object())
         return invalid_snapshot();
     auto const& root = json.as_object();
@@ -1245,14 +1203,7 @@ ErrorOr<TabModelSnapshot> TabModelSnapshot::decode(StringView serialized)
             stack.last_active_tab = last_active_tab.value();
         snapshot.stacks.append({ move(stack), children.release_value() });
     }
-    auto typed_reconstruction_us = elapsed_microseconds(typed_reconstruction_started_at, profile_phases);
-    auto final_validation_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     TRY(validate_snapshot(snapshot));
-    auto final_validation_us = elapsed_microseconds(final_validation_started_at, profile_phases);
-    if (profile_phases && should_emit_snapshot_phase_profile(snapshot.tabs.size() + snapshot.stacks.size())) {
-        outln(stderr, "tab snapshot decode (microseconds): depth_scan={} json_parse={} typed_reconstruction={} final_validation={} tabs={} stacks={} root_items={} input_bytes={}",
-            depth_scan_us, json_parse_us, typed_reconstruction_us, final_validation_us, snapshot.tabs.size(), snapshot.stacks.size(), snapshot.root_children.size(), serialized.length());
-    }
     return snapshot;
 }
 

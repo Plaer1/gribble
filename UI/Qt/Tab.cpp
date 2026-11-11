@@ -336,15 +336,8 @@ Tab::Tab(BrowserWindow* window, Optional<u64> hub_view_id, Optional<SessionTabId
     , m_window(window)
     , m_session_tab_id(session_tab_id)
 {
-    auto profile_phases = qEnvironmentVariable("LADYBIRD_BOOKMARK_SCALE_PROFILE") == QStringLiteral("1");
-    auto phase_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     create_tab_shell();
-    auto shell_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
-    if (profile_phases)
-        phase_started_at = MonotonicTime::now();
     initialize(hub_view_id);
-    if (profile_phases)
-        dbgln("[bookmark-tab-constructor-profile] shell_us={} initialize_us={}", shell_us, (MonotonicTime::now() - phase_started_at).to_microseconds());
 }
 
 Tab::Tab(BrowserWindow* window, DeferredTab deferred_tab)
@@ -370,8 +363,6 @@ void Tab::create_tab_shell()
 
 void Tab::initialize(Optional<u64> hub_view_id)
 {
-    auto profile_phases = qEnvironmentVariable("LADYBIRD_BOOKMARK_SCALE_PROFILE") == QStringLiteral("1");
-    auto phase_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     auto& application = ApplicationActions::the();
     auto* tab_layout = static_cast<QBoxLayout*>(layout());
 
@@ -417,9 +408,6 @@ void Tab::initialize(Optional<u64> hub_view_id)
     if (m_view->tab_restore_disposition() == WebView::TabRestoreDisposition::FailedClosed
         && !m_view->restore_failure_message().is_empty())
         m_window->statusBar()->showMessage(qstring_from_ak_string(m_view->restore_failure_message()), 10000);
-    auto web_content_view_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
-    if (profile_phases)
-        phase_started_at = MonotonicTime::now();
     // The window reports its geometry to its tabs as it is moved and resized, so a tab opened later has to be told
     // where the window stands now.
     m_view->set_window_position({ m_window->x(), m_window->y() });
@@ -429,9 +417,6 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_find_in_page = new FindInPageWidget(this, m_view);
     m_view->add_floating_surface(*m_find_in_page);
     m_find_in_page->setVisible(false);
-    auto view_surfaces_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
-    if (profile_phases)
-        phase_started_at = MonotonicTime::now();
 
     // The window's toolbar holds the address field while it shows this tab.
     m_location_edit = new LocationEdit(this, m_window->is_private());
@@ -446,9 +431,6 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_hover_label->setAutoFillBackground(true);
 
     tab_layout->addWidget(m_view);
-    auto toolbar_bookmark_setup_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
-    if (profile_phases)
-        phase_started_at = MonotonicTime::now();
 
     m_navigate_back_action = create_application_action(*this, view().navigate_back_action());
     m_navigate_forward_action = create_application_action(*this, view().navigate_forward_action());
@@ -580,9 +562,6 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_location_edit->on_zoom_requested = [this] {
         show_zoom_popover();
     };
-    auto toolbar_actions_setup_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
-    if (profile_phases)
-        phase_started_at = MonotonicTime::now();
     m_location_edit->on_translate_requested = [this] {
         show_translation_menu();
     };
@@ -1214,13 +1193,6 @@ void Tab::initialize(Optional<u64> hub_view_id)
         set_screen_wake_lock_state(wake_lock_state);
     };
 
-    if (profile_phases)
-        dbgln("[bookmark-tab-initialize-profile] web_content_view_us={} view_surfaces_us={} toolbar_bookmark_setup_us={} toolbar_actions_setup_us={} callbacks_setup_us={}",
-            web_content_view_us,
-            view_surfaces_us,
-            toolbar_bookmark_setup_us,
-            toolbar_actions_setup_us,
-            (MonotonicTime::now() - phase_started_at).to_microseconds());
 }
 
 void Tab::create_tab_context_menu()

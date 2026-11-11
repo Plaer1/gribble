@@ -1359,8 +1359,6 @@ ErrorOr<void> BrowserWindow::open_bookmark_folder_as_stack_from_dashboard(WebVie
 
 ErrorOr<void> BrowserWindow::import_bookmark_folder_as_stack(String const& folder_id, BookmarkStackPlan::OpenMode mode)
 {
-    auto profile_import = qEnvironmentVariable("LADYBIRD_BOOKMARK_SCALE_PROFILE") == QStringLiteral("1");
-    auto phase_started_at = MonotonicTime {};
     auto folder = Application::bookmark_store().find_item_by_id(folder_id);
     if (!folder.has_value() || !folder->is_folder())
         return Error::from_string_literal("This bookmark folder is no longer available");
@@ -1368,47 +1366,30 @@ ErrorOr<void> BrowserWindow::import_bookmark_folder_as_stack(String const& folde
         return Error::from_string_literal("This window cannot import bookmark folders into its session");
 
     // The importer validates the saved topology against the live model, so publish any coalesced write first.
-    if (profile_import)
-        phase_started_at = MonotonicTime::now();
     flush_tab_model_snapshot();
-    auto preflush_us = profile_import ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
-    if (profile_import)
-        phase_started_at = MonotonicTime::now();
     auto import_mode = mode == BookmarkStackPlan::OpenMode::Foreground
         ? BookmarkStackPlan::OpenMode::Foreground
         : BookmarkStackPlan::OpenMode::Background;
     auto result = TRY(BookmarkStackImport::import_folder(session().tab_model(), session(), m_logical_window_id, folder->folder(), import_mode));
-    auto importer_us = profile_import ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
     // The native TabWidget owns every tab page, including background imports. The model/store commit above is
     // authoritative; add lightweight deferred widgets only after that transaction succeeds. Batch only the per-widget
     // chrome work; every native tab widget still exists before the import returns.
-    if (profile_import)
-        phase_started_at = MonotonicTime::now();
     if (result.created_tab_ids.is_empty()) {
         sync_session_tab_order();
     } else {
         auto insertion_batch = m_tabs_container->defer_expensive_tab_insert_updates();
-        size_t completed_deferred_widgets = 0;
         for (auto tab_id : result.created_tab_ids) {
             if (!tab_host_for_id(tab_id))
                 (void)materialize_tab(tab_id);
-            ++completed_deferred_widgets;
-            if (profile_import && (completed_deferred_widgets == 1 || completed_deferred_widgets % 100 == 0 || completed_deferred_widgets == result.created_tab_ids.size()))
-                outln(stderr, "[bookmark-tab-materialize-progress] completed={} total={} last_tab_id={}", completed_deferred_widgets, result.created_tab_ids.size(), tab_id);
         }
         sync_session_tab_order();
     }
-    auto deferred_widgets_us = profile_import ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
-    if (profile_import)
-        dbgln("[bookmark-import-ui-profile] preflush_us={} importer_us={} deferred_widgets_us={}", preflush_us, importer_us, deferred_widgets_us);
     if (result.skipped_invalid_urls > 0)
         statusBar()->showMessage(qformatted("Created bookmark stack; skipped {} unsupported or invalid URLs", result.skipped_invalid_urls), 8000);
     else if (result.created_tab_ids.is_empty())
         statusBar()->showMessage("Created an empty bookmark stack", 5000);
 
     if (mode != BookmarkStackPlan::OpenMode::Foreground || !result.activation_candidate.has_value()) {
-        if (profile_import)
-            dbgln("[bookmark-import-ui-profile] materialize_us=0 set_current_us=0");
         return {};
     }
 
@@ -1423,19 +1404,12 @@ ErrorOr<void> BrowserWindow::import_bookmark_folder_as_stack(String const& folde
         statusBar()->showMessage("The bookmark stack was created, but its foreground page is not in this window", 10000);
         return {};
     }
-    if (profile_import)
-        phase_started_at = MonotonicTime::now();
     auto* tab = try_materialize_tab(candidate);
     if (!tab) {
         statusBar()->showMessage("The bookmark stack was created, but its foreground tab could not be opened safely", 8000);
         return {};
     }
-    auto materialize_us = profile_import ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
-    if (profile_import)
-        phase_started_at = MonotonicTime::now();
     set_current_tab(tab);
-    if (profile_import)
-        dbgln("[bookmark-import-ui-profile] materialize_us={} set_current_us={}", materialize_us, (MonotonicTime::now() - phase_started_at).to_microseconds());
     return {};
 }
 
@@ -3152,15 +3126,7 @@ bool BrowserWindow::logical_tab_is_pinned_at(int index) const
 
 Tab& BrowserWindow::materialize_tab(WebView::SessionTabId id)
 {
-    auto profile_materialization = qEnvironmentVariable("LADYBIRD_BOOKMARK_SCALE_PROFILE") == QStringLiteral("1");
-    auto materialization_started_at = profile_materialization ? MonotonicTime::now() : MonotonicTime {};
-    auto log_materialization_stage = [&](StringView stage) {
-        if (profile_materialization)
-            outln(stderr, "[bookmark-tab-materialize] tab_id={} stage={} elapsed_us={}", id, stage, (MonotonicTime::now() - materialization_started_at).to_microseconds());
-    };
-    log_materialization_stage("begin"sv);
     if (auto* existing = tab_host_for_id(id)) {
-        log_materialization_stage("already-hosted"sv);
         return *existing;
     }
     auto const* record = m_session->tab_model().tab(id);
@@ -3175,7 +3141,6 @@ Tab& BrowserWindow::materialize_tab(WebView::SessionTabId id)
         if (history_entry->favicon_png.has_value())
             favicon = icon_from_png(history_entry->favicon_png->bytes(), TAB_ICON_SIZE);
     }
-    log_materialization_stage("after-history-lookup"sv);
     if (title.isEmpty())
         title = qstring_from_ak_string(url.serialize());
     DeferredTab deferred_tab {
@@ -3185,19 +3150,14 @@ Tab& BrowserWindow::materialize_tab(WebView::SessionTabId id)
         .favicon = favicon,
     };
     auto* tab = new Tab(this, AK::move(deferred_tab));
-    log_materialization_stage("after-tab-construction"sv);
     tab->set_logical_tab_id(id);
     tab->set_session_tab_id(id);
     tab->set_pinned(record->pinned);
     initialize_tab(tab);
-    log_materialization_stage("after-initialize"sv);
     auto index = tab_count();
     m_tabs_container->insert_tab(index, tab, title);
-    log_materialization_stage("after-insert-tab"sv);
     tab_title_changed(index, title);
-    log_materialization_stage("after-title-metadata"sv);
     persist_tab_model_snapshot();
-    log_materialization_stage("after-persist"sv);
     return *tab;
 }
 

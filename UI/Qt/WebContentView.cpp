@@ -145,8 +145,6 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
                                   .initial_session_storage = {},
                               })
 {
-    auto profile_phases = qEnvironmentVariable("LADYBIRD_BOOKMARK_SCALE_PROFILE") == QStringLiteral("1");
-    auto phase_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
 #ifdef LADYBIRD_QT_USE_RHI_WIDGET
     // Keep the QRhiWidget out of the top-level QWidget backing store. If it is
     // parented before becoming native, Qt propagates its RHI config to the whole
@@ -184,9 +182,6 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
 #    endif
         create_vulkan_window();
 #endif
-    auto presentation_setup_us = profile_phases ? (MonotonicTime::now() - phase_started_at).to_microseconds() : 0;
-    if (profile_phases)
-        phase_started_at = MonotonicTime::now();
 
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     on_page_background_color_change = [this](Gfx::Color) {
@@ -392,10 +387,6 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         m_select_dropdown->open(map_point_to_global_position(content_position), minimum_width, items);
     };
 
-    if (profile_phases)
-        dbgln("[bookmark-web-content-view-constructor-profile] presentation_setup_us={} post_presentation_setup_us={}",
-            presentation_setup_us,
-            (MonotonicTime::now() - phase_started_at).to_microseconds());
 }
 
 WebContentView::~WebContentView()

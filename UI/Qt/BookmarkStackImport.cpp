@@ -5,12 +5,9 @@
  */
 
 #include <AK/HashMap.h>
-#include <AK/Format.h>
-#include <AK/Time.h>
 #include <UI/Qt/BookmarkStackImport.h>
 #include <LibWebView/TabModelSnapshot.h>
 
-#include <stdlib.h>
 
 namespace Ladybird {
 
@@ -212,9 +209,6 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
 {
     if (window_id <= 0)
         return invalid_import();
-    auto* profile_environment = getenv("LADYBIRD_BOOKMARK_SCALE_PROFILE");
-    auto profile_phases = profile_environment && profile_environment[0] == '1' && profile_environment[1] == '\0';
-    auto plan_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     auto initial_revision = model.revision();
     bool cancellation_requested = false;
     bool cancellation_callback_changed_model = false;
@@ -243,12 +237,10 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
     if (plan_result.is_error())
         return plan_result.release_error();
     auto plan = plan_result.release_value();
-    auto plan_build_us = profile_phases ? (MonotonicTime::now() - plan_started_at).to_microseconds() : 0;
     TRY(check_cancel_and_revision());
     if (plan.nodes.is_empty() || plan.nodes[0].kind != BookmarkStackPlan::Node::Kind::Folder)
         return invalid_import();
 
-    auto preparation_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     // Defer whole-snapshot validation until SessionStore calls encode() on the proposed
     // snapshot inside its transaction, before it writes rows or publishes the snapshot.
     auto initial_snapshot = TRY(TabModelSnapshot::capture_for_import(model, window_id));
@@ -264,13 +256,7 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
         ++activation_leaf_ordinal;
         urls.append(plan.nodes[i].url);
     }
-    auto snapshot_and_ids_urls_us = profile_phases ? (MonotonicTime::now() - preparation_started_at).to_microseconds() : 0;
-
-    auto typed_append_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
-    i64 typed_callback_us = 0;
-    i64 callback_tree_snapshot_us = 0;
     auto ids = TRY(store.append_tabs_with_typed_stack_snapshot(window_id, move(urls), [&](ReadonlySpan<SessionTabId> new_tab_ids, ReadonlySpan<LogicalTabIdentity> new_tab_identities, ReadonlySpan<SessionTabId> existing_tab_ids, ReadonlySpan<LogicalTabIdentity> existing_tab_identities, Optional<StringView> previous_snapshot) -> ErrorOr<String> {
-        auto callback_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
         TRY(check_cancel_and_revision());
         if (existing_tab_ids.size() != existing_tab_identities.size() || new_tab_ids.size() != new_tab_identities.size())
             return invalid_import();
@@ -302,11 +288,8 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
                 return allocated_id_collision();
         }
 
-        auto callback_assembly_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
         auto candidate_tree = TRY(make_import_tree(plan, window_id, stack_ids, new_tab_ids));
         auto proposed_snapshot = TRY(append_typed_tree_to_snapshot(initial_snapshot, move(candidate_tree)));
-        if (profile_phases)
-            callback_tree_snapshot_us = (MonotonicTime::now() - callback_assembly_started_at).to_microseconds();
         TRY(check_cancel_and_revision());
         for (auto tab_id : new_tab_ids) {
             if (model.tab(tab_id))
@@ -316,20 +299,14 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
             if (stack_id.value > 0 && model.stack(stack_id))
                 return allocated_id_collision();
         }
-        if (profile_phases)
-            typed_callback_us = (MonotonicTime::now() - callback_started_at).to_microseconds();
         auto proposed_topology = TRY(TabModelStackSnapshot::from_snapshot(proposed_snapshot, all_identities));
         return proposed_topology.encode();
     }));
-    auto typed_append_us = profile_phases ? (MonotonicTime::now() - typed_append_started_at).to_microseconds() : 0;
-
     // The callback's reentrancy guard only protects SessionStore. Cancellation callbacks are checked for model
     // mutations before the database commit; no event loop is yielded between commit and publication.
     VERIFY(model.revision() == initial_revision);
-    auto publication_started_at = profile_phases ? MonotonicTime::now() : MonotonicTime {};
     auto published_tree = MUST(make_import_tree(plan, window_id, stack_ids, ids));
     MUST(model.insert_tree(move(published_tree)));
-    auto publication_us = profile_phases ? (MonotonicTime::now() - publication_started_at).to_microseconds() : 0;
 
     Result result {
         .root_stack_id = stack_ids[0],
@@ -339,10 +316,6 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
     };
     if (requested_activation_leaf_ordinal.has_value())
         result.activation_candidate = result.created_tab_ids[*requested_activation_leaf_ordinal];
-    if (profile_phases) {
-        outln(stderr, "bookmark import phases (microseconds): plan={} snapshot+ids+urls={} typed_append={} typed_callback={} callback_tree+snapshot={} postcommit_publication={}",
-            plan_build_us, snapshot_and_ids_urls_us, typed_append_us, typed_callback_us, callback_tree_snapshot_us, publication_us);
-    }
     return result;
 }
 

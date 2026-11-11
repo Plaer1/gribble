@@ -50,7 +50,6 @@
 #include <QDragLeaveEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
-#include <QElapsedTimer>
 #include <QEasingCurve>
 #include <QEvent>
 #include <QFontMetrics>
@@ -3763,18 +3762,6 @@ void TabWidget::ScopedDeferredTabInsertBatch::finish()
 
 void TabWidget::insert_tab(int index, Tab* widget, QString const& label)
 {
-    auto profile_insert = qEnvironmentVariable("LADYBIRD_BOOKMARK_SCALE_PROFILE") == QStringLiteral("1");
-    auto profile_this_insert = profile_insert && (index == 0 || index % 100 == 0);
-    QElapsedTimer insert_profile_clock;
-    if (profile_this_insert) {
-        insert_profile_clock.start();
-        outln(stderr, "[tab-insert-phase] tab_id={} stage=begin elapsed_us=0", widget->logical_tab_id());
-    }
-    auto report_insert_phase = [&](char const* stage) {
-        if (profile_this_insert)
-            outln(stderr, "[tab-insert-phase] tab_id={} stage={} elapsed_us={}", widget->logical_tab_id(), stage, insert_profile_clock.nsecsElapsed() / 1000);
-    };
-
     auto defer_chrome_update = m_deferred_tab_insert_batch_is_active;
     if (defer_chrome_update)
         m_deferred_tab_insert_batch_needs_chrome_update = true;
@@ -3797,9 +3784,7 @@ void TabWidget::insert_tab(int index, Tab* widget, QString const& label)
     }
 
     m_stacked_widget->insertWidget(index, widget);
-    report_insert_phase("afterStack");
     m_tab_bar->insertTab(index, label);
-    report_insert_phase("afterBar");
 
     if (!defer_chrome_update) {
         place_toolbar_over_page_column();
@@ -3809,7 +3794,6 @@ void TabWidget::insert_tab(int index, Tab* widget, QString const& label)
         // A tab moved here from another window can already be loading.
         m_tab_bar->update_loading_ring_animation();
     }
-    report_insert_phase("afterChrome");
 }
 
 void TabWidget::remove_tab(int index)
