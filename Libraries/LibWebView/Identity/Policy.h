@@ -45,6 +45,7 @@ enum class IdentityProvenance : u8 {
     EvaluationLimit,
     ProtectedUrl,
     SelectorMode,
+    ManagedPolicy,
 };
 
 enum class IdentitySelectorMode : u8 {

@@ -79,6 +79,7 @@ static ErrorOr<void> reject_duplicate_profile_json_keys(StringView input)
 {
     Vector<HashTable<String>> object_keys;
     size_t cursor = 0;
+    size_t nesting_depth = 0;
     while (cursor < input.bytes().size()) {
         if (input[cursor] == '"') {
             auto start = cursor++;
@@ -113,12 +114,16 @@ static ErrorOr<void> reject_duplicate_profile_json_keys(StringView input)
             cursor = after;
             continue;
         }
-        if (input[cursor] == '{') {
-            if (object_keys.size() >= 8)
+        if (input[cursor] == '{' || input[cursor] == '[') {
+            if (++nesting_depth > Web::Identity::DocumentIdentityCodec::maximum_custom_navigator_json_depth + 6)
                 return invalid_profile_document();
-            object_keys.append({});
-        } else if (input[cursor] == '}' && !object_keys.is_empty()) {
-            object_keys.take_last();
+            if (input[cursor] == '{')
+                object_keys.append({});
+        } else if (input[cursor] == '}' || input[cursor] == ']') {
+            if (nesting_depth > 0)
+                --nesting_depth;
+            if (input[cursor] == '}' && !object_keys.is_empty())
+                object_keys.take_last();
         }
         ++cursor;
     }
@@ -304,7 +309,7 @@ static bool has_navigator_overrides(IdentityNavigatorProperties const& navigator
 {
     return navigator.app_version.has_value() || navigator.platform.has_value() || navigator.vendor.has_value()
         || navigator.product.has_value() || navigator.oscpu.has_value() || navigator.product_sub.has_value()
-        || navigator.build_id.has_value() || navigator.user_agent.has_value() || !navigator.deleted_properties.is_empty();
+        || navigator.build_id.has_value() || navigator.user_agent.has_value() || !navigator.deleted_properties.is_empty() || !navigator.custom_properties.is_empty();
 }
 
 static void set_optional_bool(JsonObject& object, StringView key, Optional<bool> value)
@@ -340,6 +345,26 @@ static JsonObject serialize_profile(IdentityProfile const& profile)
             auto key = navigator_property_name(property);
             VERIFY(key.has_value());
             navigator.set(*key, JsonValue {});
+        }
+        if (!profile.navigator->custom_properties.is_empty()) {
+            JsonObject custom_properties;
+            for (auto const& property : profile.navigator->custom_properties) {
+                JsonObject encoded;
+                switch (property.action) {
+                case Web::Identity::NavigatorCustomPropertyAction::Set:
+                    encoded.set("action"sv, "set"sv);
+                    encoded.set("value"sv, property.value);
+                    break;
+                case Web::Identity::NavigatorCustomPropertyAction::Empty:
+                    encoded.set("action"sv, "empty"sv);
+                    break;
+                case Web::Identity::NavigatorCustomPropertyAction::Delete:
+                    encoded.set("action"sv, "delete"sv);
+                    break;
+                }
+                custom_properties.set(property.property, JsonValue(move(encoded)));
+            }
+            navigator.set("customProperties"sv, JsonValue(move(custom_properties)));
         }
         object.set("navigator"sv, JsonValue(move(navigator)));
     }
@@ -398,7 +423,7 @@ static ErrorOr<IdentityProfile> parse_profile(JsonValue const& value)
         auto navigator_object = object.get_object("navigator"sv);
         if (!navigator_object.has_value())
             return invalid_profile_document();
-        static constexpr StringView navigator_allowed[] = { "appVersion"sv, "platform"sv, "vendor"sv, "product"sv, "oscpu"sv, "productSub"sv, "buildID"sv, "userAgent"sv };
+        static constexpr StringView navigator_allowed[] = { "appVersion"sv, "platform"sv, "vendor"sv, "product"sv, "oscpu"sv, "productSub"sv, "buildID"sv, "userAgent"sv, "customProperties"sv };
         TRY(reject_unknown_fields(*navigator_object, navigator_allowed));
         IdentityNavigatorProperties properties;
         TRY(parse_navigator_property(*navigator_object, "appVersion"sv, IdentityNavigatorProperty::AppVersion, MAX_PROPERTY_BYTES, properties.app_version, properties.deleted_properties));
@@ -409,6 +434,41 @@ static ErrorOr<IdentityProfile> parse_profile(JsonValue const& value)
         TRY(parse_navigator_property(*navigator_object, "productSub"sv, IdentityNavigatorProperty::ProductSub, MAX_PROPERTY_BYTES, properties.product_sub, properties.deleted_properties));
         TRY(parse_navigator_property(*navigator_object, "buildID"sv, IdentityNavigatorProperty::BuildID, MAX_PROPERTY_BYTES, properties.build_id, properties.deleted_properties));
         TRY(parse_navigator_property(*navigator_object, "userAgent"sv, IdentityNavigatorProperty::UserAgent, MAX_USER_AGENT_BYTES, properties.user_agent, properties.deleted_properties));
+        if (auto custom_properties_value = navigator_object->get_object("customProperties"sv); custom_properties_value.has_value()) {
+            if (custom_properties_value->size() > Web::Identity::DocumentIdentityCodec::maximum_custom_navigator_properties)
+                return invalid_profile_document();
+            custom_properties_value->for_each_member([&](String const& name, JsonValue const& encoded_value) {
+                if (!encoded_value.is_object())
+                    return;
+                auto const& encoded = encoded_value.as_object();
+                bool unknown_custom_field = false;
+                encoded.for_each_member([&](String const& key, JsonValue const&) {
+                    if (!key.is_one_of("action"sv, "value"sv))
+                        unknown_custom_field = true;
+                });
+                if (unknown_custom_field)
+                    return;
+                auto action_text = encoded.get_string("action"sv);
+                if (!action_text.has_value())
+                    return;
+                auto action_name = action_text->bytes_as_string_view();
+                if (action_name == "set"sv) {
+                    auto value = encoded.get("value"sv);
+                    if (!value.has_value())
+                        return;
+                    properties.custom_properties.append({ name, Web::Identity::NavigatorCustomPropertyAction::Set, *value });
+                } else if (action_name == "empty"sv && !encoded.has("value"sv)) {
+                    properties.custom_properties.append({ name, Web::Identity::NavigatorCustomPropertyAction::Empty, JsonValue {} });
+                } else if (action_name == "delete"sv && !encoded.has("value"sv)) {
+                    properties.custom_properties.append({ name, Web::Identity::NavigatorCustomPropertyAction::Delete, JsonValue {} });
+                }
+            });
+            if (properties.custom_properties.size() != custom_properties_value->size())
+                return invalid_profile_document();
+            TRY(Web::Identity::DocumentIdentityCodec::validate_custom_navigator_properties(properties.custom_properties));
+        } else if (navigator_object->has("customProperties"sv)) {
+            return invalid_profile_document();
+        }
         profile.navigator = move(properties);
     }
 
@@ -488,6 +548,7 @@ static ErrorOr<void> validate_profile(IdentityProfile const& profile)
             || !validate_set(IdentityNavigatorProperty::BuildID, navigator.build_id)
             || !validate_set(IdentityNavigatorProperty::UserAgent, navigator.user_agent))
             return invalid_profile_document();
+        TRY(Web::Identity::DocumentIdentityCodec::validate_custom_navigator_properties(navigator.custom_properties));
         for (auto property : navigator.deleted_properties) {
             if (!navigator_property_name(property).has_value() || seen_properties.contains(static_cast<u8>(property)))
                 return invalid_profile_document();

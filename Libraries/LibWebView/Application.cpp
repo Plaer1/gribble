@@ -319,6 +319,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     StringView stats_log_directory;
     Optional<StringView> profile_name;
     Optional<StringView> profile_path;
+    Optional<StringView> managed_identity_policy_path;
     bool temporary_profile = false;
     bool allow_popups = false;
     bool disable_scripting = false;
@@ -414,6 +415,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     args_parser.add_option(profile_path, "Use a self-contained profile at an absolute path", "profile-path", 0, "path");
     args_parser.add_option(temporary_profile, "Use a temporary profile that is removed on clean shutdown", "temporary-profile");
 #endif
+    args_parser.add_option(managed_identity_policy_path, "Read a bounded, read-only managed identity policy at startup", "managed-identity-policy", 0, "path");
     args_parser.add_option(allow_popups, "Disable popup blocking by default", "allow-popups");
     args_parser.add_option(disable_scripting, "Disable scripting by default", "disable-scripting");
     args_parser.add_option(disable_sql_database, "Disable SQL database", "disable-sql-database");
@@ -515,6 +517,8 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
 
     create_platform_arguments(args_parser);
     args_parser.parse(m_arguments);
+    if (managed_identity_policy_path.has_value())
+        m_managed_identity_policy_path = TRY(String::from_utf8(*managed_identity_policy_path));
 
     m_stats_log = TRY(Core::StatsLog::create(stats_log_directory, "Ladybird"sv));
 
@@ -2448,7 +2452,10 @@ static void notify_devtools_of_storage_change(StorageJar& jar, StorageChange con
 ErrorOr<void> Application::launch_services()
 {
     m_default_session = BrowsingSession::create(IsPrivate::No);
-    m_default_session->set_identity_service(TRY(Identity::IdentityService::create_profile_backed()));
+    Optional<StringView> managed_policy_path;
+    if (m_managed_identity_policy_path.has_value())
+        managed_policy_path = m_managed_identity_policy_path->bytes_as_string_view();
+    m_default_session->set_identity_service(TRY(Identity::IdentityService::create_profile_backed(managed_policy_path)));
     StorageAreaRegistry::the().on_change_for_devtools = [this](StorageJar& jar, WebView::StorageChange const& change) {
         // Only an attached DevTools has anyone to tell, and the lookup below isn't free on a page's write path.
         if (m_devtools)

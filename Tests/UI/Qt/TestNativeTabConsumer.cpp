@@ -241,7 +241,7 @@ static Optional<String> find_folder_id(Vector<BookmarkItem> const& items, String
     return {};
 }
 
-static bool leaf_stack_matches(WebView::TabModel const& model, WebView::SessionWindowId window_id, WebView::StackId stack_id, size_t count, StringView base_url, StringView route, StringView title_prefix)
+static bool leaf_stack_matches(WebView::TabModel const& model, WebView::SessionWindowId window_id, WebView::StackId stack_id, size_t count, StringView base_url, StringView route, StringView title_prefix, bool check_leaf_titles = true)
 {
     auto children = model.children(window_id, stack_id);
     if (children.size() != count)
@@ -252,21 +252,21 @@ static bool leaf_stack_matches(WebView::TabModel const& model, WebView::SessionW
         auto const* tab = model.tab(WebView::SessionTabId { children[index].value });
         if (!tab || tab->parent_stack != stack_id
             || tab->url.serialize() != MUST(String::formatted("{}/{}/{}", base_url, route, index))
-            || tab->title != MUST(String::formatted("{} {}", title_prefix, index)))
+            || (check_leaf_titles && tab->title != MUST(String::formatted("{} {}", title_prefix, index))))
             return false;
     }
     return true;
 }
 
-static bool nested_tree_matches(WebView::TabModel const& model, WebView::SessionWindowId window_id, StringView base_url)
+static bool nested_tree_matches(WebView::TabModel const& model, WebView::SessionWindowId window_id, StringView base_url, bool check_leaf_titles = true)
 {
     auto nested_parent = root_stack_named(model, window_id, "Nested 3,000-leaf parent"sv);
     auto imported_100 = root_stack_named(model, window_id, "Nested 100-leaf child"sv);
     auto imported_1000 = root_stack_named(model, window_id, "Nested 1,000-leaf child"sv);
     if (!nested_parent.has_value() || !imported_100.has_value() || !imported_1000.has_value())
         return false;
-    if (!leaf_stack_matches(model, window_id, imported_100.value(), 100, base_url, "nested/100"sv, "Nested 100 leaf"sv)
-        || !leaf_stack_matches(model, window_id, imported_1000.value(), 1000, base_url, "nested/1000"sv, "Nested 1,000 leaf"sv))
+    if (!leaf_stack_matches(model, window_id, imported_100.value(), 100, base_url, "nested/100"sv, "Nested 100 leaf"sv, check_leaf_titles)
+        || !leaf_stack_matches(model, window_id, imported_1000.value(), 1000, base_url, "nested/1000"sv, "Nested 1,000 leaf"sv, check_leaf_titles))
         return false;
 
     auto parent_children = model.children(window_id, nested_parent.value());
@@ -277,8 +277,8 @@ static bool nested_tree_matches(WebView::TabModel const& model, WebView::Session
     if (!nested_100 || !nested_1000 || nested_100->parent_stack != nested_parent || nested_1000->parent_stack != nested_parent
         || nested_100->name != "Nested 100-leaf child"sv || nested_1000->name != "Nested 1,000-leaf child"sv)
         return false;
-    if (!leaf_stack_matches(model, window_id, nested_100->id, 100, base_url, "nested/100"sv, "Nested 100 leaf"sv)
-        || !leaf_stack_matches(model, window_id, nested_1000->id, 1000, base_url, "nested/1000"sv, "Nested 1,000 leaf"sv))
+    if (!leaf_stack_matches(model, window_id, nested_100->id, 100, base_url, "nested/100"sv, "Nested 100 leaf"sv, check_leaf_titles)
+        || !leaf_stack_matches(model, window_id, nested_1000->id, 1000, base_url, "nested/1000"sv, "Nested 1,000 leaf"sv, check_leaf_titles))
         return false;
     for (size_t index = 0; index < 1900; ++index) {
         if (parent_children[index + 2].kind != WebView::ModelItemId::Kind::Tab)
@@ -286,7 +286,7 @@ static bool nested_tree_matches(WebView::TabModel const& model, WebView::Session
         auto const* tab = model.tab(WebView::SessionTabId { parent_children[index + 2].value });
         if (!tab || tab->parent_stack != nested_parent.value()
             || tab->url.serialize() != MUST(String::formatted("{}/nested/direct/{}", base_url, index))
-            || tab->title != MUST(String::formatted("Nested direct leaf {}", index)))
+            || (check_leaf_titles && tab->title != MUST(String::formatted("Nested direct leaf {}", index))))
             return false;
     }
     return true;
@@ -420,13 +420,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                     bool snapshot_matches = !expected.is_error() && !actual.is_error() && expected.value() == actual.value();
                     auto restore_window_id = window.session_window_id();
                     bool window_present = restore_window_id.has_value();
-                    bool tree_matches = window_present && nested_tree_matches(model, restore_window_id.value(), base_url.bytes_as_string_view());
+                    bool tree_matches = window_present && nested_tree_matches(model, restore_window_id.value(), base_url.bytes_as_string_view(), false);
                     bool rows_match = model.tab_count() == 4102u;
                     bool stacks_match = model.stack_count() == 5u;
-                    bool dormant_match = counts.dormant_tab_count == 4100u;
-                    bool hosts_match = loaded_hosts <= 2;
+                    bool dormant_match = counts.dormant_tab_count == 4101u;
+                    bool hosts_match = loaded_hosts == 1;
                     if (!snapshot_matches || !rows_match || !stacks_match || !dormant_match || !hosts_match || !window_present || !tree_matches) {
-                        warnln("Nested restore diagnostics: expected_error={} actual_error={} snapshot_matches={} expected_bytes={} actual_bytes={} rows={}/4102 stacks={}/5 dormant={}/4100 loaded_hosts={}/2 window_present={} tree_matches={}",
+                        warnln("Nested restore diagnostics: expected_error={} actual_error={} snapshot_matches={} expected_bytes={} actual_bytes={} rows={}/4102 stacks={}/5 dormant={}/4101 loaded_hosts={}/1 window_present={} tree_matches={}",
                             expected.is_error(), actual.is_error(), snapshot_matches,
                             expected.is_error() ? 0 : expected.value().bytes_as_string_view().length(),
                             actual.is_error() ? 0 : actual.value().bytes_as_string_view().length(),

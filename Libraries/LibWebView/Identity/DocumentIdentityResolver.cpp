@@ -143,6 +143,7 @@ static ErrorOr<void> append_overrides(Web::Identity::DocumentIdentity& snapshot,
     };
     for (auto property : navigator.deleted_properties)
         snapshot.navigator_overrides.append({ common_property(property), Web::Identity::NavigatorScalarAction::Delete, {} });
+    snapshot.navigator_custom_properties = navigator.custom_properties;
     return {};
 }
 
@@ -150,7 +151,7 @@ static bool has_navigator_overrides(IdentityNavigatorProperties const& navigator
 {
     return navigator.app_version.has_value() || navigator.platform.has_value() || navigator.vendor.has_value()
         || navigator.product.has_value() || navigator.oscpu.has_value() || navigator.product_sub.has_value()
-        || navigator.build_id.has_value() || navigator.user_agent.has_value() || !navigator.deleted_properties.is_empty();
+        || navigator.build_id.has_value() || navigator.user_agent.has_value() || !navigator.deleted_properties.is_empty() || !navigator.custom_properties.is_empty();
 }
 
 static void set_empty_navigator(Web::Identity::DocumentIdentity& snapshot)

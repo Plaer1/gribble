@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/AtomicRefCounted.h>
+#include <AK/JsonValue.h>
 #include <AK/Error.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
@@ -37,6 +38,19 @@ enum class NavigatorScalarProperty : u8 {
 enum class NavigatorScalarAction : u8 {
     Set,
     Delete,
+};
+
+enum class NavigatorCustomPropertyAction : u8 {
+    Set,
+    Empty,
+    Delete,
+};
+
+struct WEBCOMMON_API NavigatorCustomPropertyOverride {
+    String property;
+    NavigatorCustomPropertyAction action;
+    // Used only for Set; JSON null remains a valid explicit value.
+    JsonValue value;
 };
 
 struct WEBCOMMON_API NavigatorScalarOverride {
@@ -90,6 +104,7 @@ struct WEBCOMMON_API DocumentIdentity {
     // Absent means native fallback; present empty means an explicitly empty UA.
     Optional<String> user_agent;
     Vector<NavigatorScalarOverride> navigator_overrides;
+    Vector<NavigatorCustomPropertyOverride> navigator_custom_properties {};
     // Resolved only. The navigator flavour (vendor, productSub, oscpu, ...) the identity claims; absent keeps the
     // process default.
     Optional<NavigatorCompatibilityMode> compatibility_mode {};
@@ -112,7 +127,11 @@ struct WEBCOMMON_API SharedDocumentIdentity final : public AtomicRefCounted<Shar
 
 class WEBCOMMON_API DocumentIdentityCodec {
 public:
-    static constexpr size_t maximum_document_bytes = 16 * 1024;
+    static constexpr size_t maximum_document_bytes = 64 * 1024;
+    static constexpr size_t maximum_custom_navigator_properties = 32;
+    static constexpr size_t maximum_custom_navigator_property_name_bytes = 128;
+    static constexpr size_t maximum_custom_navigator_properties_bytes = 32 * 1024;
+    static constexpr size_t maximum_custom_navigator_json_depth = 8;
     static constexpr size_t maximum_user_agent_bytes = 4096;
     static constexpr size_t maximum_property_value_bytes = 1024;
     static constexpr size_t maximum_navigator_overrides = 8;
@@ -120,6 +139,7 @@ public:
     static constexpr size_t maximum_client_hint_value_bytes = 256;
     static constexpr size_t maximum_form_factors = 16;
 
+    static ErrorOr<void> validate_custom_navigator_properties(ReadonlySpan<NavigatorCustomPropertyOverride>);
     static ErrorOr<void> validate(DocumentIdentity const&);
     static ErrorOr<String> encode(DocumentIdentity const&);
     static ErrorOr<DocumentIdentity> decode(StringView);

@@ -5,10 +5,12 @@
  */
 
 #include <AK/LexicalPath.h>
+#include <AK/StringBuilder.h>
 #include <LibCore/Directory.h>
 #include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
+#include <LibURL/Parser.h>
 #include <LibWebView/Identity/PolicyStore.h>
 #include <LibWebView/Identity/Service.h>
 
@@ -192,4 +194,132 @@ TEST_CASE(identity_policy_store_write_failure_keeps_last_good_memory_and_file)
     EXPECT_EQ(restarted.configuration().revision, last_good_revision);
     EXPECT_EQ(restarted.configuration().google_site_rules_override_context, last_good_google_setting);
     (void)FileSystem::remove(test_directory(), FileSystem::RecursionMode::Allowed);
+}
+
+
+TEST_CASE(identity_managed_site_policy_precedes_user_rules_and_survives_private_copy)
+{
+    auto user_configuration = initial_configuration();
+    auto user_profile_id = user_configuration.profiles[0].id;
+    auto user_default_user_agent = user_configuration.profiles[0].user_agent;
+    user_configuration.site_rules = {
+        {
+            .id = "user-conflicting-rule"_string,
+            .order = 0,
+            .enabled = true,
+            .host_pattern = "managed.example.test"_string,
+            .scheme = {},
+            .port = {},
+            .path_glob = "*"_string,
+            .action = IdentityPolicyAction::Profile,
+            .profile_id = user_profile_id,
+            .selector = {},
+        },
+    };
+
+    auto managed_configuration = initial_configuration();
+    managed_configuration.protected_url_keywords.append("managed-locked"_string);
+    auto managed_profile = managed_configuration.profiles[1];
+    managed_profile.id = "managed-profile"_string;
+    managed_profile.label = "Managed profile"_string;
+    managed_profile.user_agent = "Managed-UA/1.0"_string;
+    managed_configuration.profiles.append(move(managed_profile));
+    managed_configuration.site_rules = {
+        {
+            .id = "locked-managed-rule"_string,
+            .order = 0,
+            .enabled = true,
+            .host_pattern = "managed.example.test"_string,
+            .scheme = {},
+            .port = {},
+            .path_glob = "*"_string,
+            .action = IdentityPolicyAction::Profile,
+            .profile_id = "managed-profile"_string,
+            .selector = {},
+        },
+    };
+
+    auto user_store = MUST(IdentityPolicyStore::create_private_memory(move(user_configuration)));
+    auto service = MUST(IdentityService::create_with_store(move(user_store), Optional<IdentityPolicyConfiguration> { managed_configuration }, false, "admin-policy.json"_string));
+    auto managed_url = URL::Parser::basic_parse("https://managed.example.test/path"sv).value();
+    auto user_url = URL::Parser::basic_parse("https://user.example.test/path"sv).value();
+
+    auto managed = MUST(service->resolve({}, managed_url));
+    EXPECT_EQ(managed.provenance, IdentityProvenance::ManagedPolicy);
+    EXPECT_EQ(managed.snapshot.user_agent, Optional<String> { "Managed-UA/1.0"_string });
+
+    auto managed_protected_url = URL::Parser::basic_parse("https://managed.example.test/managed-locked/path"sv).value();
+    auto managed_protected = MUST(service->resolve({}, managed_protected_url));
+    EXPECT_EQ(managed_protected.provenance, IdentityProvenance::ProtectedUrl);
+    EXPECT_EQ(managed_protected.snapshot.mode, Web::Identity::DocumentIdentityMode::Native);
+    EXPECT(!managed_protected.snapshot.user_agent.has_value());
+
+    auto user = MUST(service->resolve({}, user_url));
+    EXPECT_EQ(user.provenance, IdentityProvenance::ProfileDefault);
+    EXPECT_EQ(user.snapshot.user_agent, user_default_user_agent);
+
+    // A user policy replacement cannot change the separate immutable overlay.
+    auto attempted_override = service->configuration();
+    attempted_override.site_rules[0].action = IdentityPolicyAction::Exclude;
+    attempted_override.site_rules[0].profile_id = {};
+    MUST(service->replace_configuration(move(attempted_override), service->revision()));
+    auto still_managed = MUST(service->resolve({}, managed_url));
+    EXPECT_EQ(still_managed.provenance, IdentityProvenance::ManagedPolicy);
+    EXPECT_EQ(still_managed.snapshot.user_agent, Optional<String> { "Managed-UA/1.0"_string });
+
+    auto private_service = MUST(IdentityService::create_private_copy(*service));
+    auto private_managed = MUST(private_service->resolve({}, managed_url));
+    EXPECT_EQ(private_managed.provenance, IdentityProvenance::ManagedPolicy);
+    EXPECT_EQ(private_managed.snapshot.user_agent, Optional<String> { "Managed-UA/1.0"_string });
+    EXPECT_EQ(private_service->managed_policy_source(), "admin-policy.json"sv);
+
+    // If a managed regex exceeds its execution budget, the user rule must not take over the uncertain URL.
+    auto bounded_managed_configuration = managed_configuration;
+    IdentitySiteRule bounded_regex {
+        .id = "managed-bounded-regex"_string,
+        .order = 1,
+        .enabled = true,
+        .host_pattern = {},
+        .scheme = {},
+        .port = {},
+        .path_glob = "*"_string,
+        .action = IdentityPolicyAction::Profile,
+        .profile_id = "managed-profile"_string,
+        .match_kind = IdentitySiteRuleMatchKind::RegularExpression,
+        .selector = R"(^https://managed\.example\.test/(a+)+$)"_string,
+        .ordering = IdentitySiteRuleOrdering::NativeSpecificity,
+    };
+    bounded_managed_configuration.site_rules.append(move(bounded_regex));
+    auto bounded_store = MUST(IdentityPolicyStore::create_private_memory(initial_configuration()));
+    auto bounded_service = MUST(IdentityService::create_with_store(move(bounded_store), Optional<IdentityPolicyConfiguration> { move(bounded_managed_configuration) }, false, "admin-policy.json"_string));
+    StringBuilder bounded_url;
+    bounded_url.append("https://managed.example.test/"sv);
+    bounded_url.append_repeated('a', 64);
+    bounded_url.append('!');
+    auto limited = MUST(bounded_service->resolve({}, URL::Parser::basic_parse(bounded_url.string_view()).value()));
+    EXPECT_EQ(limited.provenance, IdentityProvenance::EvaluationLimit);
+    EXPECT_EQ(limited.snapshot.mode, Web::Identity::DocumentIdentityMode::Fallback);
+    EXPECT(limited.diagnostic.has_value());
+
+    // An explicitly enforced managed default governs otherwise-unmatched URLs before user defaults.
+    auto enforced_managed_configuration = managed_configuration;
+    enforced_managed_configuration.default_profile_id = "managed-profile"_string;
+    auto default_store = MUST(IdentityPolicyStore::create_private_memory(initial_configuration()));
+    auto default_service = MUST(IdentityService::create_with_store(move(default_store), Optional<IdentityPolicyConfiguration> { move(enforced_managed_configuration) }, true, "admin-policy.json"_string));
+    auto enforced_default = MUST(default_service->resolve({}, user_url));
+    EXPECT_EQ(enforced_default.provenance, IdentityProvenance::ManagedPolicy);
+    EXPECT_EQ(enforced_default.snapshot.user_agent, Optional<String> { "Managed-UA/1.0"_string });
+
+    auto missing_default_configuration = managed_configuration;
+    missing_default_configuration.default_profile_id = {};
+    auto missing_default_store = MUST(IdentityPolicyStore::create_private_memory(initial_configuration()));
+    EXPECT(IdentityService::create_with_store(move(missing_default_store), Optional<IdentityPolicyConfiguration> { move(missing_default_configuration) }, true, "admin-policy.json"_string).is_error());
+}
+
+TEST_CASE(identity_managed_policy_rejects_non_structured_selector_mode)
+{
+    auto configuration = initial_configuration();
+    configuration.selector_mode = IdentitySelectorMode::Blacklist;
+    auto store = MUST(IdentityPolicyStore::create_private_memory(initial_configuration()));
+    EXPECT(IdentityService::create_with_store(move(store), Optional<IdentityPolicyConfiguration> { move(configuration) }, false, "managed.json"_string).is_error());
 }

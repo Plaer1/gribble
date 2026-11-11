@@ -131,6 +131,29 @@ TEST_CASE(identity_profile_modes_and_presence_round_trip)
     EXPECT(!literal_append_json.contains("appendWithSpace"sv));
 }
 
+TEST_CASE(identity_profile_roundtrips_bounded_custom_navigator_values)
+{
+    auto source = R"json({"version":1,"profiles":[{"id":"custom","label":"Custom","group":"Test","mode":"replace","userAgent":"Custom/1","navigator":{"customProperties":{"deviceMemory":{"action":"set","value":8},"__proto__":{"action":"set","value":{"safe":[null,true,2]}},"emptyValue":{"action":"empty"},"removed":{"action":"delete"}}}}]})json"sv;
+    auto profiles = MUST(WebView::parse_identity_profiles(source));
+    ASSERT(profiles[0].navigator.has_value());
+    auto const& properties = profiles[0].navigator->custom_properties;
+    ASSERT_EQ(properties.size(), 4u);
+    EXPECT_EQ(properties[0].property, "deviceMemory"sv);
+    EXPECT_EQ(properties[0].action, Web::Identity::NavigatorCustomPropertyAction::Set);
+    EXPECT_EQ(properties[0].value.get_integer<i32>().value(), 8);
+    EXPECT_EQ(properties[1].property, "__proto__"sv);
+    EXPECT(properties[1].value.is_object());
+    EXPECT_EQ(properties[2].action, Web::Identity::NavigatorCustomPropertyAction::Empty);
+    EXPECT_EQ(properties[3].action, Web::Identity::NavigatorCustomPropertyAction::Delete);
+
+    auto round_trip = MUST(WebView::parse_identity_profiles(MUST(WebView::serialize_identity_profiles(profiles.span()))));
+    ASSERT_EQ(round_trip[0].navigator->custom_properties.size(), 4u);
+    EXPECT_EQ(round_trip[0].navigator->custom_properties[1].property, "__proto__"sv);
+    EXPECT_EQ(round_trip[0].navigator->custom_properties[2].action, Web::Identity::NavigatorCustomPropertyAction::Empty);
+
+    EXPECT(WebView::parse_identity_profiles(R"json({"version":1,"profiles":[{"id":"bad","label":"Bad","group":"Test","mode":"replace","userAgent":"UA","navigator":{"customProperties":{"platform":{"action":"set","value":1}}}}]})json"sv).is_error());
+    EXPECT(WebView::parse_identity_profiles(R"json({"version":1,"profiles":[{"id":"bad","label":"Bad","group":"Test","mode":"replace","userAgent":"UA","navigator":{"customProperties":{"x":{"action":"set","value":1,"extra":2}}}}]})json"sv).is_error());
+}
 TEST_CASE(identity_profile_documents_reject_unknown_or_invalid_data)
 {
     EXPECT(WebView::parse_identity_profiles(R"({"version":2,"profiles":[]})"sv).is_error());

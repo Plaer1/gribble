@@ -603,6 +603,7 @@ private:
     RefPtr<Core::Timer> m_permission_expiry_timer;
 
     Main::Arguments m_arguments;
+    Optional<String> m_managed_identity_policy_path;
     OwnPtr<Core::StatsLog> m_stats_log;
     BrowserOptions m_browser_options;
     Optional<Core::Process> m_cpu_profiler_process;

@@ -216,6 +216,7 @@ function renderDiagnostics(table, diagnostics) {
     const sources = {
         tabOverride: "This tab's own choice",
         siteRule: "Site rule",
+        managedPolicy: "Read-only managed policy",
         siteExclusion: "Site exception",
         profileDefault: "Default identity",
         native: "No profile applies",
@@ -252,10 +253,43 @@ function selectedProfileValue(override, profileId) {
     return "default";
 }
 
+
+function renderManagedPolicy(managedPolicy) {
+    const panel = $("managed-policy-panel");
+    const entries = $("managed-policy-entries");
+    entries.replaceChildren();
+    panel.hidden = !managedPolicy;
+    if (!managedPolicy) {
+        $("managed-policy-summary").textContent = "";
+        return;
+    }
+
+    const policy = managedPolicy.configuration;
+    $("managed-policy-summary").textContent = `Read-only startup policy: ${managedPolicy.source}. ${managedPolicy.enforceDefault ? "Its default is enforced for otherwise-unmatched web URLs." : "Only listed URL rules are governed."} Managed matches take precedence over user tab, window, site, and default choices. This file is not changed by imports or policy saves.`;
+    const profiles = new Map((policy.profiles || []).map(profile => [profile.id, profile.label || profile.id]));
+    for (const rule of policy.siteRules || []) {
+        const row = document.createElement("li");
+        const selector = rule.matchKind === "exactUrl" || rule.matchKind === "regex"
+            ? rule.selector
+            : `${rule.scheme ? `${rule.scheme}://` : ""}${rule.hostPattern}${rule.port ? `:${rule.port}` : ""}${rule.pathGlob === "*" ? "" : rule.pathGlob}`;
+        const action = rule.action === "profile" ? (profiles.get(rule.profileId) || rule.profileId)
+            : rule.action === "exclude" ? "native identity (managed exception)" : "native identity";
+        row.textContent = `${selector}: ${action}`;
+        entries.append(row);
+    }
+    if (managedPolicy.enforceDefault) {
+        const row = document.createElement("li");
+        const profile = profiles.get(policy.defaultProfileId) || policy.defaultProfileId;
+        row.textContent = `All otherwise-unmatched web URLs: ${profile}`;
+        entries.append(row);
+    }
+}
+
 function render(state) {
     configuration = state.configuration;
     policyRevision = Math.max(policyRevision ?? 0, state.revision ?? 0);
     tabs = state.tabs;
+    renderManagedPolicy(state.managedPolicy ?? null);
 
     const tabSelect = $("tab-select");
     tabSelect.replaceChildren();

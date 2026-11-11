@@ -14,6 +14,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
+#include <AK/StringView.h>
 #include <AK/Vector.h>
 #include <LibURL/URL.h>
 #include <LibWebView/Export.h>
@@ -43,11 +44,14 @@ class WEBVIEW_API IdentityService {
     AK_ALLOC_WITH_KMALLOC;
 
 public:
-    static ErrorOr<NonnullOwnPtr<IdentityService>> create_profile_backed();
+    static ErrorOr<NonnullOwnPtr<IdentityService>> create_profile_backed(Optional<StringView> managed_policy_path = {});
     static ErrorOr<NonnullOwnPtr<IdentityService>> create_private_copy(IdentityService const& normal_service);
-    static ErrorOr<NonnullOwnPtr<IdentityService>> create_with_store(IdentityPolicyStore);
+    static ErrorOr<NonnullOwnPtr<IdentityService>> create_with_store(IdentityPolicyStore, Optional<IdentityPolicyConfiguration> managed_configuration = {}, bool enforce_managed_default = false, String managed_policy_source = {});
 
     IdentityPolicyConfiguration const& configuration() const { return m_store.configuration(); }
+    Optional<IdentityPolicyConfiguration> const& managed_configuration() const { return m_managed_configuration; }
+    bool managed_default_is_enforced() const { return m_enforce_managed_default; }
+    String const& managed_policy_source() const { return m_managed_policy_source; }
 
     // Replaces the persistent policy with the candidate, which must validate; the revision is advanced here.
     ErrorOr<void> replace_configuration(IdentityPolicyConfiguration, u64 expected_revision);
@@ -111,6 +115,11 @@ private:
     DocumentIdentityResolverInput resolver_input(Optional<u64> view_id, StringView url) const;
 
     IdentityPolicyStore m_store;
+    // An explicit startup policy is immutable and separate from the writable user policy.
+    Optional<IdentityPolicyConfiguration> m_managed_configuration;
+    Optional<IdentityPolicy> m_managed_policy;
+    String m_managed_policy_source;
+    bool m_enforce_managed_default { false };
     // A view can be replaced while its logical tab remains alive. Keep logical
     // `{tab_id, incarnation}` and untracked view identities in distinct namespaces;
     // resolver context IDs are service-local and never raw IDs from either space.

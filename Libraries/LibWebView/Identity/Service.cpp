@@ -5,14 +5,19 @@
  */
 
 #include <AK/AnyOf.h>
+#include <AK/ByteBuffer.h>
 #include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/NumericLimits.h>
 #include <AK/Random.h>
+#include <LibCore/File.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/Identity/Service.h>
+#include <LibWebView/Identity/PolicyConfigurationCodec.h>
 #include <LibWebView/Profile.h>
 #include <LibWebView/ViewImplementation.h>
 
@@ -88,6 +93,8 @@ StringView identity_provenance_name(IdentityProvenance provenance)
         return "windowOverride"sv;
     case IdentityProvenance::SiteRule:
         return "siteRule"sv;
+    case IdentityProvenance::ManagedPolicy:
+        return "managedPolicy"sv;
     case IdentityProvenance::ProfileDefault:
         return "profileDefault"sv;
     case IdentityProvenance::NativeFallback:
@@ -102,16 +109,109 @@ StringView identity_provenance_name(IdentityProvenance provenance)
     VERIFY_NOT_REACHED();
 }
 
-ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_profile_backed()
+struct ManagedIdentityPolicyDocument {
+    IdentityPolicyConfiguration configuration;
+    bool enforce_default { false };
+    String source;
+};
+
+static constexpr size_t maximum_managed_identity_policy_bytes = IdentityPolicyConfigurationCodec::maximum_document_bytes + 64 * 1024;
+
+static ErrorOr<void> validate_managed_identity_configuration(IdentityPolicyConfiguration& configuration, bool enforce_default)
 {
+    if (configuration.selector_mode != IdentitySelectorMode::Structured
+        || !configuration.window_overrides.is_empty()
+        || !configuration.tab_overrides.is_empty()
+        || !configuration.blacklist_hosts.is_empty()
+        || !configuration.whitelist_hosts.is_empty()
+        || !configuration.custom_pools.is_empty()
+        || !configuration.custom_fallback_profile_ids.is_empty()
+        || configuration.google_site_rules_override_context)
+        return Error::from_string_literal("Managed identity policy supports only structured URL rules and an optional enforced default");
+    if (enforce_default && !configuration.default_profile_id.has_value())
+        return Error::from_string_literal("An enforced managed default requires a default profile");
+
+    // The managed layer cannot disable the browser's existing protected URL literals.
+    for (auto const& keyword : default_protected_url_keywords()) {
+        if (!configuration.protected_url_keywords.contains_slow(keyword))
+            TRY(configuration.protected_url_keywords.try_append(keyword));
+    }
+    (void)TRY(IdentityPolicy::create(configuration));
+    return {};
+}
+
+static ErrorOr<ManagedIdentityPolicyDocument> load_managed_identity_policy(StringView path)
+{
+    if (path.is_empty() || path.bytes().size() > 4096)
+        return Error::from_string_literal("Managed identity policy path is empty or exceeds 4096 bytes");
+    auto file_result = Core::File::open(path, Core::File::OpenMode::Read | Core::File::OpenMode::Nonblocking);
+    if (file_result.is_error()) {
+        warnln("Managed identity policy file '{}' could not be opened: {}", path, file_result.error());
+        return file_result.release_error();
+    }
+    auto file = file_result.release_value();
+    auto stat = TRY(file->stat());
+    if (!S_ISREG(stat.st_mode))
+        return Error::from_string_literal("Managed identity policy must be a regular file");
+    if (stat.st_size < 0 || static_cast<u64>(stat.st_size) > maximum_managed_identity_policy_bytes)
+        return Error::from_string_literal("Managed identity policy exceeds its bounded file size");
+
+    auto buffer = TRY(ByteBuffer::create_uninitialized(maximum_managed_identity_policy_bytes + 1));
+    size_t offset = 0;
+    while (offset < buffer.size()) {
+        auto chunk = TRY(file->read_some(buffer.bytes().slice(offset)));
+        if (chunk.is_empty())
+            break;
+        offset += chunk.size();
+    }
+    if (offset > maximum_managed_identity_policy_bytes)
+        return Error::from_string_literal("Managed identity policy exceeds its bounded file size");
+
+    auto parsed_result = JsonValue::from_string(StringView { ReadonlyBytes { buffer.data(), offset } });
+    if (parsed_result.is_error())
+        return Error::from_string_literal("Managed identity policy is not valid JSON");
+    auto parsed = parsed_result.release_value();
+    if (!parsed.is_object())
+        return Error::from_string_literal("Managed identity policy envelope must be an object");
+    auto const& envelope = parsed.as_object();
+    auto version = envelope.get_integer<u32>("version"sv);
+    auto enforce_default = envelope.get_bool("enforceDefault"sv);
+    auto configuration_value = envelope.get("configuration"sv);
+    if (version != 1 || !enforce_default.has_value() || !configuration_value.has_value() || !configuration_value->is_object())
+        return Error::from_string_literal("Managed identity policy envelope has invalid version or fields");
+    bool has_unknown_field = false;
+    envelope.for_each_member([&](String const& key, JsonValue const&) {
+        if (key != "version"sv && key != "enforceDefault"sv && key != "configuration"sv)
+            has_unknown_field = true;
+    });
+    if (has_unknown_field)
+        return Error::from_string_literal("Managed identity policy envelope contains an unknown field");
+
+    auto configuration_json = configuration_value->serialized();
+    auto configuration = TRY(IdentityPolicyConfigurationCodec::decode(configuration_json.bytes_as_string_view()));
+    TRY(validate_managed_identity_configuration(configuration, *enforce_default));
+    return ManagedIdentityPolicyDocument { move(configuration), *enforce_default, TRY(String::from_utf8(path)) };
+}
+
+ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_profile_backed(Optional<StringView> managed_policy_path)
+{
+    Optional<ManagedIdentityPolicyDocument> managed_policy;
+    if (managed_policy_path.has_value())
+        managed_policy = TRY(load_managed_identity_policy(*managed_policy_path));
+
     auto path = LexicalPath::join(Application::profile().paths().config, "Identity.json"sv).string();
     auto store = IdentityPolicyStore::create_profile_file(path, initial_identity_policy_configuration());
     if (store.is_error()) {
-        // A damaged policy file is kept for the user to inspect; the normal session runs with the built-in policy.
+        // Keep the historical user-policy fallback only when no administrator policy was explicitly requested.
+        if (managed_policy.has_value())
+            return store.release_error();
         warnln("Unable to load the identity policy at {}: {}; using the built-in policy for this session", path, store.error());
         return create_with_store(TRY(IdentityPolicyStore::create_private_memory(initial_identity_policy_configuration())));
     }
-    return create_with_store(store.release_value());
+
+    if (!managed_policy.has_value())
+        return create_with_store(store.release_value());
+    return create_with_store(store.release_value(), Optional<IdentityPolicyConfiguration> { move(managed_policy->configuration) }, managed_policy->enforce_default, move(managed_policy->source));
 }
 
 ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_private_copy(IdentityService const& normal_service)
@@ -120,12 +220,22 @@ ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_private_copy(Ide
     configuration.window_overrides.clear();
     configuration.tab_overrides.clear();
     auto store = TRY(IdentityPolicyStore::create_private_memory(move(configuration)));
-    return create_with_store(move(store));
+    return create_with_store(move(store), normal_service.m_managed_configuration, normal_service.m_enforce_managed_default, normal_service.m_managed_policy_source);
 }
 
-ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_with_store(IdentityPolicyStore store)
+ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_with_store(IdentityPolicyStore store, Optional<IdentityPolicyConfiguration> managed_configuration, bool enforce_managed_default, String managed_policy_source)
 {
+    if (managed_configuration.has_value())
+        TRY(validate_managed_identity_configuration(*managed_configuration, enforce_managed_default));
+    else if (enforce_managed_default || !managed_policy_source.is_empty())
+        return Error::from_string_literal("Managed identity metadata was supplied without a managed configuration");
+
     auto service = adopt_own(*new IdentityService(move(store)));
+    service->m_managed_configuration = move(managed_configuration);
+    service->m_enforce_managed_default = enforce_managed_default;
+    service->m_managed_policy_source = move(managed_policy_source);
+    if (service->m_managed_configuration.has_value())
+        service->m_managed_policy = TRY(IdentityPolicy::create(*service->m_managed_configuration));
     TRY(service->rebuild_policy());
     return service;
 }
@@ -508,7 +618,26 @@ ErrorOr<ResolvedDocumentIdentity> IdentityService::resolve(Optional<u64> view_id
     auto serialized_url = url.serialize();
     if (serialized_url.bytes().size() > IdentityPolicy::maximum_resolution_url_bytes)
         return Error::from_string_literal("URL is too long to resolve an identity for");
-    return DocumentIdentityResolver::resolve(*m_policy, resolver_input(view_id, serialized_url));
+    auto input = resolver_input(view_id, serialized_url);
+    if (m_managed_policy.has_value()) {
+        // Managed rules/defaults are evaluated without user tab/window overrides and win only for their governed URLs.
+        auto managed_input = input;
+        managed_input.window_id = {};
+        managed_input.tab_id = {};
+        auto managed = TRY(DocumentIdentityResolver::resolve(*m_managed_policy, managed_input));
+        // Preserve protected-URL and evaluation-limit results from the managed evaluator. Falling through could let a
+        // user tab/window rule govern a URL that the managed policy deliberately protected or could not safely match.
+        if (managed.provenance == IdentityProvenance::ProtectedUrl || managed.provenance == IdentityProvenance::EvaluationLimit)
+            return managed;
+        bool matched_managed_rule = managed.matched_rule_id.has_value()
+            && (managed.provenance == IdentityProvenance::SiteRule || managed.provenance == IdentityProvenance::SiteExclusion);
+        bool matched_managed_default = m_enforce_managed_default && managed.provenance == IdentityProvenance::ProfileDefault;
+        if (matched_managed_rule || matched_managed_default) {
+            managed.provenance = IdentityProvenance::ManagedPolicy;
+            return managed;
+        }
+    }
+    return DocumentIdentityResolver::resolve(*m_policy, input);
 }
 
 String IdentityService::encoded_identity_for_view(Optional<u64> view_id, URL::URL const& url) const
@@ -593,8 +722,12 @@ JsonObject IdentityService::diagnostics(Optional<u64> view_id, URL::URL const& u
 
     auto const& value = resolved.value();
     auto input = resolver_input(view_id, url.serialize());
-    auto resolution = m_policy->resolve(input.url, {}, input.tab_id);
+    auto resolution = value.provenance == IdentityProvenance::ManagedPolicy && m_managed_policy.has_value()
+        ? m_managed_policy->resolve(input.url)
+        : m_policy->resolve(input.url, {}, input.tab_id);
     result.set("provenance"sv, identity_provenance_name(value.provenance));
+    if (value.provenance == IdentityProvenance::ManagedPolicy)
+        result.set("managedPolicySource"sv, m_managed_policy_source);
     if (value.matched_rule_id.has_value())
         result.set("matchedRuleId"sv, *value.matched_rule_id);
     if (value.diagnostic.has_value())

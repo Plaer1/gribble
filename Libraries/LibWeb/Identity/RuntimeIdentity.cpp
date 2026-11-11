@@ -5,12 +5,18 @@
  */
 
 #include <AK/HashMap.h>
+#include <AK/Utf16FlyString.h>
+#include <AK/Utf16String.h>
+#include <AK/Utf16View.h>
+#include <LibJS/Runtime/JSONObject.h>
+#include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/FetchClient.h>
 #include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/Loader/LoaderConfig.h>
@@ -183,6 +189,36 @@ bool exposes_navigator_scalar_for_realm(JS::Realm& realm, NavigatorScalarPropert
     auto& settings = const_cast<HTML::EnvironmentSettingsObject&>(Bindings::principal_host_defined_environment_settings_object(const_cast<JS::Realm const&>(realm)));
     auto identity = identity_for_environment(settings);
     return !identity || !identity->identity.deletes_navigator_property(property);
+}
+
+void apply_custom_navigator_properties_to_realm_prototype(JS::Realm& realm, JS::Object& prototype)
+{
+    if (!realm.host_defined())
+        return;
+    auto& settings = const_cast<HTML::EnvironmentSettingsObject&>(Bindings::principal_host_defined_environment_settings_object(realm));
+    auto identity = identity_for_environment(settings);
+    if (!identity)
+        return;
+
+    for (auto const& property : identity->identity.navigator_custom_properties) {
+        auto key = Utf16FlyString::from_utf8(property.property);
+        if (property.action == NavigatorCustomPropertyAction::Delete) {
+            (void)MUST(prototype.internal_delete(JS::PropertyKey { key }));
+            continue;
+        }
+        JS::Value value;
+        if (property.action == NavigatorCustomPropertyAction::Empty) {
+            value = JS::PrimitiveString::create(realm.vm(), Utf16String {});
+        } else {
+            // Parsing the bounded serialized JSON uses the target realm's native JSON parser. With no reviver,
+            // `__proto__` remains an own data property and no page-provided code can run.
+            auto serialized = Utf16String::from_utf8(property.value.serialized());
+            HTML::TemporaryExecutionContext execution_context(realm);
+            value = MUST(JS::JSONObject::parse_json(realm.vm(), Utf16View::of_string(&serialized), nullptr));
+        }
+        // This is an own data property on this realm's Navigator prototype, not assignment through __proto__ or a page script.
+        prototype.define_direct_property(key, value, JS::Attribute::Enumerable | JS::Attribute::Configurable);
+    }
 }
 
 bool has_explicit_navigator_scalar_for_realm(JS::Realm& realm, NavigatorScalarProperty property)

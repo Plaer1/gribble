@@ -300,6 +300,33 @@ TEST_CASE(identity_service_encodes_about_blank_as_native_with_current_revision)
     EXPECT(!decoded.user_agent.has_value());
 }
 
+TEST_CASE(document_identity_custom_property_payload_enforces_name_depth_count_and_size_limits)
+{
+    Vector<Web::Identity::NavigatorCustomPropertyOverride> properties;
+    properties.append({ "platform"_string, Web::Identity::NavigatorCustomPropertyAction::Empty, {} });
+    EXPECT(Web::Identity::DocumentIdentityCodec::validate_custom_navigator_properties(properties.span()).is_error());
+
+    properties.clear();
+    for (size_t index = 0; index <= Web::Identity::DocumentIdentityCodec::maximum_custom_navigator_properties; ++index)
+        properties.append({ MUST(String::formatted("property-{}", index)), Web::Identity::NavigatorCustomPropertyAction::Empty, {} });
+    EXPECT(Web::Identity::DocumentIdentityCodec::validate_custom_navigator_properties(properties.span()).is_error());
+
+    properties.clear();
+    StringBuilder deep_json;
+    deep_json.append_repeated('[', Web::Identity::DocumentIdentityCodec::maximum_custom_navigator_json_depth + 1);
+    deep_json.append('0');
+    deep_json.append_repeated(']', Web::Identity::DocumentIdentityCodec::maximum_custom_navigator_json_depth + 1);
+    properties.append({ "deep"_string, Web::Identity::NavigatorCustomPropertyAction::Set, MUST(JsonValue::from_string(deep_json.string_view())) });
+    EXPECT(Web::Identity::DocumentIdentityCodec::validate_custom_navigator_properties(properties.span()).is_error());
+
+    StringBuilder oversized_json;
+    oversized_json.append('"');
+    oversized_json.append_repeated('x', Web::Identity::DocumentIdentityCodec::maximum_custom_navigator_properties_bytes);
+    oversized_json.append('"');
+    properties[0].property = "oversized"_string;
+    properties[0].value = MUST(JsonValue::from_string(oversized_json.string_view()));
+    EXPECT(Web::Identity::DocumentIdentityCodec::validate_custom_navigator_properties(properties.span()).is_error());
+}
 TEST_CASE(document_identity_resolver_handles_replace_append_and_empty_modes)
 {
     auto configuration = base_configuration();
@@ -344,6 +371,37 @@ TEST_CASE(document_identity_resolver_handles_replace_append_and_empty_modes)
     }
 }
 
+TEST_CASE(document_identity_resolver_carries_custom_properties_through_identity_codec)
+{
+    auto configuration = base_configuration();
+    configuration.profiles[0].navigator = IdentityNavigatorProperties {
+        .app_version = {},
+        .platform = {},
+        .vendor = {},
+        .product = {},
+        .oscpu = {},
+        .product_sub = {},
+        .build_id = {},
+        .user_agent = {},
+        .deleted_properties = {},
+        .custom_properties = {
+            { "deviceMemory"_string, Web::Identity::NavigatorCustomPropertyAction::Set, JsonValue::from_string("8"sv).release_value() },
+            { "emptyValue"_string, Web::Identity::NavigatorCustomPropertyAction::Empty, {} },
+            { "removed"_string, Web::Identity::NavigatorCustomPropertyAction::Delete, {} },
+        },
+    };
+    auto policy = create_policy(move(configuration));
+    auto result = MUST(DocumentIdentityResolver::resolve(policy, input()));
+    ASSERT_EQ(result.snapshot.navigator_custom_properties.size(), 3u);
+    EXPECT_EQ(result.snapshot.navigator_custom_properties[0].property, "deviceMemory"sv);
+    EXPECT_EQ(result.snapshot.navigator_custom_properties[1].action, Web::Identity::NavigatorCustomPropertyAction::Empty);
+    EXPECT_EQ(result.snapshot.navigator_custom_properties[2].action, Web::Identity::NavigatorCustomPropertyAction::Delete);
+    auto encoded = MUST(Web::Identity::DocumentIdentityCodec::encode(result.snapshot));
+    auto decoded = MUST(Web::Identity::DocumentIdentityCodec::decode(encoded));
+    ASSERT_EQ(decoded.navigator_custom_properties.size(), 3u);
+    EXPECT_EQ(decoded.navigator_custom_properties[0].value.get_integer<i32>().value(), 8);
+    EXPECT_EQ(decoded.navigator_custom_properties[1].action, Web::Identity::NavigatorCustomPropertyAction::Empty);
+}
 TEST_CASE(document_identity_resolver_rejects_unrepresentable_or_oversized_profile_data)
 {
     auto bad_template = base_configuration();

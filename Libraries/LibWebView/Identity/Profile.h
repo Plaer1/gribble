@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/JsonValue.h>
+#include <LibWebCommon/Loader/DocumentIdentity.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
@@ -62,6 +63,7 @@ struct WEBVIEW_API IdentityNavigatorProperties {
     Optional<String> build_id;
     Optional<String> user_agent;
     Vector<IdentityNavigatorProperty> deleted_properties;
+    Vector<Web::Identity::NavigatorCustomPropertyOverride> custom_properties {};
 };
 
 struct WEBVIEW_API IdentityProfile {

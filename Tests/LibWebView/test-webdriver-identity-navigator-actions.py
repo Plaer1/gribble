@@ -21,16 +21,19 @@ helpers = runpy.run_path(str(Path(__file__).with_name("test-webdriver-delete-ses
 
 PAGE = """<!doctype html><meta charset=utf-8><title>Navigator action fixture</title><body><script>
 window.probeNavigator = n => {
-    const names = ['appVersion', 'platform', 'vendor', 'product', 'oscpu', 'productSub', 'buildID', 'userAgent'];
+    const names = ['appVersion', 'platform', 'vendor', 'product', 'oscpu', 'productSub', 'buildID', 'userAgent', 'u04CustomNumber', 'u04CustomObject', 'u04Empty', 'onLine', 'constructor'];
     const result = {};
     for (const name of names) {
         let owner = n;
         let descriptor = null;
+        let descriptorOwner = null;
         while (owner && !descriptor) {
             descriptor = Object.getOwnPropertyDescriptor(owner, name) || null;
+            if (descriptor) descriptorOwner = owner;
             owner = Object.getPrototypeOf(owner);
         }
-        result[name] = { present: name in n, descriptor: !!descriptor, value: n[name] };
+        const directPrototypeDescriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(n), name);
+        result[name] = { present: name in n, descriptor: !!descriptor, prototypeOwner: !!descriptor && descriptorOwner === Object.getPrototypeOf(n), directPrototypeDescriptor: !!directPrototypeDescriptor, value: name === 'constructor' && !directPrototypeDescriptor ? null : n[name] };
     }
     return result;
 };
@@ -45,6 +48,14 @@ addEventListener('message', event => {
     frameReplies.delete(kind);
     pending(event.data.snapshot);
 });
+window.customNavigatorSetIsRejected = () => {
+    try {
+        (function() { 'use strict'; navigator.u04CustomNumber = 99; })();
+        return false;
+    } catch (error) {
+        return error instanceof TypeError;
+    }
+};
 window.collectNavigatorActions = async () => {
     const run = new URL(location.href).searchParams.get('run');
     const framePromises = ['same', 'cross'].map(kind => new Promise(resolve => {
@@ -70,36 +81,43 @@ window.collectNavigatorActions = async () => {
         cross,
         worker: dedicated,
         jsNavigatorUserAgent: navigator.userAgent,
+        strictCustomAssignmentRejected: customNavigatorSetIsRejected(),
     };
 };
 </script></body>"""
 
 FRAME = """<!doctype html><meta charset=utf-8><title>Frame</title>
 <script>
-const names = ['appVersion', 'platform', 'vendor', 'product', 'oscpu', 'productSub', 'buildID', 'userAgent'];
+const names = ['appVersion', 'platform', 'vendor', 'product', 'oscpu', 'productSub', 'buildID', 'userAgent', 'u04CustomNumber', 'u04CustomObject', 'u04Empty', 'onLine', 'constructor'];
 const result = {};
 for (const name of names) {
     let owner = navigator;
     let descriptor = null;
+    let descriptorOwner = null;
     while (owner && !descriptor) {
         descriptor = Object.getOwnPropertyDescriptor(owner, name) || null;
+        if (descriptor) descriptorOwner = owner;
         owner = Object.getPrototypeOf(owner);
     }
-    result[name] = {present: name in navigator, descriptor: !!descriptor, value: navigator[name]};
+    const directPrototypeDescriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator), name);
+    result[name] = {present: name in navigator, descriptor: !!descriptor, prototypeOwner: !!descriptor && descriptorOwner === Object.getPrototypeOf(navigator), directPrototypeDescriptor: !!directPrototypeDescriptor, value: name === 'constructor' && !directPrototypeDescriptor ? null : navigator[name]};
 }
 parent.postMessage({kind: new URL(location.href).searchParams.get('kind'), snapshot: result}, 'http://127.0.0.1:PORT');
 </script>"""
 
-WORKER = """const names = ['appVersion', 'platform', 'product', 'userAgent'];
+WORKER = """const names = ['appVersion', 'platform', 'product', 'userAgent', 'constructor'];
 const initial = {};
 for (const name of names) {
     let owner = navigator;
     let descriptor = null;
+    let descriptorOwner = null;
     while (owner && !descriptor) {
         descriptor = Object.getOwnPropertyDescriptor(owner, name) || null;
+        if (descriptor) descriptorOwner = owner;
         owner = Object.getPrototypeOf(owner);
     }
-    initial[name] = {present: name in navigator, descriptor: !!descriptor, value: navigator[name]};
+    const directPrototypeDescriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator), name);
+    initial[name] = {present: name in navigator, descriptor: !!descriptor, prototypeOwner: !!descriptor && descriptorOwner === Object.getPrototypeOf(navigator), directPrototypeDescriptor: !!directPrototypeDescriptor, value: name === 'constructor' && !directPrototypeDescriptor ? null : navigator[name]};
 }
 onmessage = () => postMessage(initial);"""
 
@@ -226,10 +244,18 @@ def run_test(webdriver_binary):
             set_profile["navigator"] = {
                 "appVersion": "", "platform": "Set platform", "vendor": "Set vendor", "product": "Set product",
                 "productSub": "Set productSub", "oscpu": "Set oscpu", "buildID": "Set buildID", "userAgent": "JS-only-UA-Set",
+                "customProperties": {
+                    "u04CustomNumber": {"action": "set", "value": 7},
+                    "u04CustomObject": {"action": "set", "value": {"nested": [True, 2], "__proto__": {"safe": True}}},
+                    "u04Empty": {"action": "empty"},
+                    "constructor": {"action": "set", "value": "U04 custom Navigator constructor"},
+                    "onLine": {"action": "delete"},
+                },
             }
             delete_profile = json.loads(json.dumps(base))
             delete_profile.update(id="u04-actions-delete", label="U04 actions delete", mode="replace", userAgent="Wire-UA-Delete", compatibilityMode="gecko")
             delete_profile["navigator"] = {key: None for key in ("appVersion", "platform", "vendor", "product", "productSub", "buildID", "oscpu", "userAgent")}
+            delete_profile["navigator"]["customProperties"] = {"constructor": {"action": "delete"}}
             profiles.extend([set_profile, delete_profile])
             config["siteRules"] = [
                 {"id": "u04-actions-set", "order": 0, "enabled": True, "hostPattern": "127.0.0.1", "pathGlob": "/set*", "action": "profile", "profileId": set_profile["id"]},
@@ -267,6 +293,18 @@ def run_test(webdriver_binary):
                 for key, value in expected_set.items():
                     assert_property(set_result[context], key, True, value)
             assert set_result["page"] == set_result["currentPage"], "root navigator changed before the first collection"
+            assert set_result["strictCustomAssignmentRejected"], set_result
+            assert_property(set_result["page"], "u04CustomNumber", True, 7)
+            for context in ("page", "same", "cross", "worker"):
+                nav = set_result[context]
+                assert_property(nav, "u04CustomNumber", True, 7)
+                assert_property(nav, "u04CustomObject", True, {"nested": [True, 2], "__proto__": {"safe": True}})
+                assert_property(nav, "u04Empty", True, "")
+                assert_property(nav, "constructor", True, "U04 custom Navigator constructor")
+                assert nav["constructor"]["directPrototypeDescriptor"] and nav["constructor"]["prototypeOwner"], (context, nav["constructor"])
+                assert_property(nav, "onLine", False)
+                for name in ("u04CustomNumber", "u04CustomObject", "u04Empty"):
+                    assert nav[name]["prototypeOwner"], (context, name, nav[name])
             for key, value in {"appVersion": "", "platform": "Set platform", "product": "Set product", "userAgent": "JS-only-UA-Set"}.items():
                 assert_property(set_result["worker"], key, True, value)
             assert set_result["jsNavigatorUserAgent"] == "JS-only-UA-Set", set_result["jsNavigatorUserAgent"]
@@ -282,6 +320,9 @@ def run_test(webdriver_binary):
             assert delete_result["page"] == delete_result["currentPage"], "deleted root properties changed before collection"
             for key in ("appVersion", "platform", "product", "userAgent"):
                 assert_property(delete_result["worker"], key, False)
+            for context in ("page", "same", "cross", "worker"):
+                constructor = delete_result[context]["constructor"]
+                assert not constructor["directPrototypeDescriptor"] and not constructor["prototypeOwner"], (context, constructor)
             assert delete_result["page"]["userAgent"]["present"] is False, delete_result["page"]
             delete_requests = [r for r in delete_result["requests"] if urlsplit(r["path"]).path.startswith(("/delete", "/frame", "/worker.js"))]
             assert delete_requests and all(r["ua"] == "Wire-UA-Delete" for r in delete_requests), delete_requests

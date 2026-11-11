@@ -57,11 +57,20 @@ static bool same_navigator(IdentityNavigatorProperties const& left, IdentityNavi
     if (left.app_version != right.app_version || left.platform != right.platform || left.vendor != right.vendor
         || left.product != right.product || left.oscpu != right.oscpu || left.product_sub != right.product_sub
         || left.build_id != right.build_id || left.user_agent != right.user_agent
-        || left.deleted_properties.size() != right.deleted_properties.size())
+        || left.deleted_properties.size() != right.deleted_properties.size() || left.custom_properties.size() != right.custom_properties.size())
         return false;
-    return all_of(left.deleted_properties, [&](auto property) {
-        return any_of(right.deleted_properties, [&](auto other) { return other == property; });
-    });
+    if (!all_of(left.deleted_properties, [&](auto property) {
+            return any_of(right.deleted_properties, [&](auto other) { return other == property; });
+        }))
+        return false;
+    for (size_t i = 0; i < left.custom_properties.size(); ++i) {
+        auto const& left_property = left.custom_properties[i];
+        auto const& right_property = right.custom_properties[i];
+        if (left_property.property != right_property.property || left_property.action != right_property.action
+            || left_property.value.serialized() != right_property.value.serialized())
+            return false;
+    }
+    return true;
 }
 
 static bool same_brands(Optional<Vector<IdentityProfileBrand>> const& left, Optional<Vector<IdentityProfileBrand>> const& right)
@@ -297,20 +306,45 @@ ErrorOr<RayIdentityImportPreview> RayConfigurationImport::preview(StringView inp
                 return {};
             };
             properties.for_each_member([&](String const& key, JsonValue const& value) {
-                if (!ReadonlySpan<StringView> { supported }.contains_slow(key)) {
-                    unsupported = true;
+                if (key == "type"sv)
                     return;
-                }
-                if (!value.is_string()) {
+                if (key.is_one_of("protected"sv, "userAgentDataBuilder"sv)) {
                     unsupported = true;
                     return;
                 }
                 if (key == "userAgentData"sv) {
+                    if (!value.is_string()) {
+                        unsupported = true;
+                        return;
+                    }
                     if (value.as_string() != "[delete]"sv) {
                         unsupported = true;
                         return;
                     }
                     omit_user_agent_data = true;
+                    return;
+                }
+                if (!ReadonlySpan<StringView> { supported }.contains_slow(key)) {
+                    auto name = key.bytes_as_string_view();
+                    if (name.is_empty() || name.bytes().size() > Web::Identity::DocumentIdentityCodec::maximum_custom_navigator_property_name_bytes
+                        || contains_controls(name)) {
+                        unsupported = true;
+                        return;
+                    }
+                    auto action = Web::Identity::NavigatorCustomPropertyAction::Set;
+                    JsonValue custom_value = value;
+                    if (value.is_string() && value.as_string() == "[delete]"sv) {
+                        action = Web::Identity::NavigatorCustomPropertyAction::Delete;
+                        custom_value = JsonValue {};
+                    } else if (value.is_string() && value.as_string() == "empty"sv) {
+                        action = Web::Identity::NavigatorCustomPropertyAction::Empty;
+                        custom_value = JsonValue {};
+                    }
+                    navigator.custom_properties.append({ key, action, move(custom_value) });
+                    return;
+                }
+                if (!value.is_string()) {
+                    unsupported = true;
                     return;
                 }
                 if (value.as_string().bytes().size() > (key == "userAgent"sv ? maximum_user_agent_bytes : maximum_property_bytes)
@@ -332,8 +366,10 @@ ErrorOr<RayIdentityImportPreview> RayConfigurationImport::preview(StringView inp
                 else if (key == "buildID"sv) navigator.build_id = native_value;
                 else if (key == "userAgent"sv) navigator.user_agent = native_value;
             });
+            if (!unsupported && Web::Identity::DocumentIdentityCodec::validate_custom_navigator_properties(navigator.custom_properties).is_error())
+                unsupported = true;
             if (unsupported) {
-                TRY(skip("Parser row contains an unsupported property/value; only userAgentData [delete] is supported for Client Hints"sv));
+                TRY(skip("Parser row contains an unsupported property/value or exceeds the bounded declarative navigator schema; executable userAgentDataBuilder is not evaluated"sv));
                 continue;
             }
         }
@@ -852,10 +888,16 @@ RayConfigurationImport::export_supported_backup(
         if (!profile.has_value())
             return Error::from_string_literal(
                 "Ray export references a missing native profile");
-        if (profile->mode != IdentityProfileMode::Replace || !profile->user_agent.has_value() || profile->user_agent->is_empty() || profile->user_agent->bytes().size() > maximum_user_agent_bytes || profile->user_agent->contains("${"sv) || contains_controls(profile->user_agent->bytes_as_string_view()) || profile->compatibility_mode.has_value() || profile->client_hints.has_value()) {
+        bool has_unrepresentable_custom_value = profile->navigator.has_value() && any_of(profile->navigator->custom_properties, [](auto const& property) {
+            return property.action == Web::Identity::NavigatorCustomPropertyAction::Set && property.value.is_string()
+                && property.value.as_string().is_one_of("empty"sv, "[delete]"sv);
+        });
+        if (profile->mode != IdentityProfileMode::Replace || !profile->user_agent.has_value() || profile->user_agent->is_empty() || profile->user_agent->bytes().size() > maximum_user_agent_bytes || profile->user_agent->contains("${"sv) || contains_controls(profile->user_agent->bytes_as_string_view()) || profile->compatibility_mode.has_value() || profile->client_hints.has_value() || has_unrepresentable_custom_value) {
             TRY(diagnostic(
                 path,
-                "This native profile is not an exact Ray literal replacement; the row or containing selector was omitted"sv));
+                has_unrepresentable_custom_value
+                    ? "A custom navigator value collides with a Ray parser sentinel and cannot be exported without changing meaning; the row or containing selector was omitted"sv
+                    : "This native profile is not an exact Ray literal replacement; the row or containing selector was omitted"sv));
             return Optional<String> {};
         }
         auto ua = *profile->user_agent;
@@ -911,6 +953,19 @@ RayConfigurationImport::export_supported_backup(
                         break;
                     case IdentityNavigatorProperty::UserAgent:
                         properties.set("userAgent"sv, "[delete]"sv);
+                        break;
+                    }
+                }
+                for (auto const& custom : nav.custom_properties) {
+                    switch (custom.action) {
+                    case Web::Identity::NavigatorCustomPropertyAction::Set:
+                        properties.set(custom.property, custom.value);
+                        break;
+                    case Web::Identity::NavigatorCustomPropertyAction::Empty:
+                        properties.set(custom.property, "empty"sv);
+                        break;
+                    case Web::Identity::NavigatorCustomPropertyAction::Delete:
+                        properties.set(custom.property, "[delete]"sv);
                         break;
                     }
                 }

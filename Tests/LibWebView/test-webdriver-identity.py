@@ -1486,7 +1486,11 @@ def run_test(webdriver_binary, form_factors_only=False):
             assert status == 200, f"Delete Session before restart failed: {raw}"
             session = None
             process.terminate()
-            process.wait(timeout=10)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
             process, port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", directory)
             session = helpers["create_session"](port)
 
@@ -1718,12 +1722,241 @@ def run_test(webdriver_binary, form_factors_only=False):
             server.server_close()
 
 
+def run_managed_identity_smoke(webdriver_binary):
+    """Exercise the explicit managed startup file through WebDriver and a real loopback navigation."""
+    requests = []
+    request_lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            with request_lock:
+                requests.append({"path": self.path, "user_agent": self.headers.get("User-Agent")})
+            body = b"<!doctype html><title>Managed identity</title><script>window.__firstManagedUserAgent = navigator.userAgent;</script>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    port = server.server_port
+
+    def stop_process(process):
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="ladybird-managed-identity-") as directory:
+            root = Path(directory)
+            profile = root / "profile"
+            profile.mkdir()
+            (profile / "config").mkdir()
+
+            # Obtain a real native configuration object from the current UI/schema instead of hand-writing its fields.
+            bootstrap, bootstrap_port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", str(profile))
+            bootstrap_session = None
+            try:
+                bootstrap_session = helpers["create_session"](bootstrap_port)
+
+                def bootstrap_command(path, body=None, method="POST"):
+                    status, payload, raw = helpers["request"](bootstrap_port, method, f"/session/{bootstrap_session}/{path}", body)
+                    assert status == 200, f"Managed-policy schema bootstrap {path} failed with HTTP {status}: {raw}"
+                    return payload["value"]
+
+                bootstrap_command("url", {"url": "about:identity"})
+                native_state = bootstrap_command("execute/async", {
+                    "script": """
+                    const done = arguments[0];
+                    const receive = event => {
+                        if (event.detail.name !== 'identityState') return;
+                        document.removeEventListener('WebUIMessage', receive);
+                        done(event.detail.data);
+                    };
+                    document.addEventListener('WebUIMessage', receive);
+                    const send = () => window.ladybird.sendMessage('loadIdentity', {});
+                    if (window.ladybird) send(); else document.addEventListener('WebUILoaded', send, { once: true });
+                    """,
+                    "args": [],
+                })
+                assert native_state.get("configuration", {}).get("profiles"), native_state
+                configuration = json.loads(json.dumps(native_state["configuration"]))
+            finally:
+                try:
+                    if bootstrap_session is not None:
+                        helpers["request"](bootstrap_port, "DELETE", f"/session/{bootstrap_session}")
+                except OSError:
+                    pass
+                finally:
+                    stop_process(bootstrap)
+
+            profile_definition = json.loads(json.dumps(configuration["profiles"][0]))
+            profile_definition.update(id="managed-smoke-profile", label="Managed smoke profile", group="Managed", mode="replace", userAgent="Managed-HTTP-UA/1.0", compatibilityMode="chrome")
+            profile_definition["navigator"] = {"userAgent": "Managed-JS-UA/1.0"}
+            profile_definition.pop("clientHints", None)
+            profile_definition.pop("appendWithSpace", None)
+            configuration["profiles"] = [profile_definition]
+            configuration["defaultProfileId"] = profile_definition["id"]
+            configuration["windowOverrides"] = []
+            configuration["tabOverrides"] = []
+            configuration["siteRules"] = [{
+                "id": "managed-smoke-rule",
+                "order": 0,
+                "enabled": True,
+                "hostPattern": "127.0.0.1",
+                "pathGlob": "/managed-policy*",
+                "action": "profile",
+                "profileId": profile_definition["id"],
+            }]
+            configuration["selectorMode"] = "structured"
+            configuration["blacklistHosts"] = []
+            configuration["whitelistHosts"] = []
+            configuration["customPools"] = []
+            configuration["customFallbackProfileIds"] = []
+            configuration["googleSiteRulesOverrideContext"] = False
+            configuration["revision"] = 1
+            policy_path = root / "managed-identity-policy.json"
+            policy_bytes = json.dumps({"version": 1, "enforceDefault": False, "configuration": configuration}).encode("utf-8")
+            policy_path.write_bytes(policy_bytes)
+            original_policy_bytes = policy_path.read_bytes()
+
+            process, webdriver_port = helpers["launch_webdriver"](
+                webdriver_binary,
+                "--headless",
+                "--profile-path",
+                str(profile),
+                "--managed-identity-policy",
+                str(policy_path),
+            )
+            session = None
+            try:
+                session = helpers["create_session"](webdriver_port)
+
+                def command(path, body=None, method="POST"):
+                    status, payload, raw = helpers["request"](webdriver_port, method, f"/session/{session}/{path}", body)
+                    assert status == 200, f"Managed-policy WebDriver {path} failed with HTTP {status}: {raw}"
+                    return payload["value"]
+
+                command("timeouts", {"script": 20000})
+                page_tab = command("window", method="GET")
+                first_run = uuid.uuid4().hex[:12]
+                command("url", {"url": f"http://127.0.0.1:{port}/managed-policy?run={first_run}"})
+                first_script_ua = command("execute/sync", {"script": "return window.__firstManagedUserAgent", "args": []})
+                assert first_script_ua == "Managed-JS-UA/1.0", first_script_ua
+                with request_lock:
+                    first_requests = [request for request in requests if request["path"] == f"/managed-policy?run={first_run}"]
+                assert len(first_requests) == 1 and first_requests[0]["user_agent"] == "Managed-HTTP-UA/1.0", first_requests
+
+                control_tab = command("window/new", {"type": "tab"})["handle"]
+                def identity_message(name, data, accept="true"):
+                    command("window", {"handle": control_tab})
+                    command("url", {"url": "about:identity"})
+                    return command("execute/async", {
+                        "script": """
+                        const [sendName, sendData, accept, done] = arguments;
+                        const accepts = new Function('data', `return (${accept});`);
+                        const receive = event => {
+                            const { name, data } = event.detail;
+                            if (name === 'identityError') {
+                                document.removeEventListener('WebUIMessage', receive);
+                                done({ error: data });
+                                return;
+                            }
+                            if (name !== 'identityState' || !accepts(data)) return;
+                            document.removeEventListener('WebUIMessage', receive);
+                            done(data);
+                        };
+                        document.addEventListener('WebUIMessage', receive);
+                        const send = () => window.ladybird.sendMessage(sendName, sendData);
+                        if (window.ladybird) send(); else document.addEventListener('WebUILoaded', send, { once: true });
+                        """,
+                        "args": [name, data, accept],
+                    })
+
+                state = identity_message("loadIdentity", {}, "!!data.managedPolicy && data.managedPolicy.source.endsWith('managed-identity-policy.json')")
+                assert "error" not in state, state
+                assert state["managedPolicy"]["enforceDefault"] is False, state["managedPolicy"]
+                visible_policy = command("execute/sync", {"script": "return {hidden: document.getElementById('managed-policy-panel').hidden, summary: document.getElementById('managed-policy-summary').textContent, entries: [...document.querySelectorAll('#managed-policy-entries li')].map(item => item.textContent)}", "args": []})
+                assert visible_policy["hidden"] is False, visible_policy
+                assert "Managed smoke profile" in visible_policy["entries"][0] and "127.0.0.1/managed-policy*" in visible_policy["entries"][0], visible_policy
+
+                page = next((tab for tab in state["tabs"] if f"127.0.0.1:{port}/managed-policy?run={first_run}" in tab["url"]), None)
+                assert page is not None, state["tabs"]
+                user_profile_id = next(profile["id"] for profile in state["configuration"]["profiles"] if profile["id"] != "managed-smoke-profile")
+                override = identity_message("setTabIdentity", {"tabId": page["tabId"], "action": "profile", "profileId": user_profile_id, "reload": False}, f"data.tabs.some(tab => tab.tabId === {page['tabId']} && tab.override === 'profile')")
+                assert "error" not in override, override
+                command("window", {"handle": page_tab})
+                second_run = uuid.uuid4().hex[:12]
+                command("url", {"url": f"http://127.0.0.1:{port}/managed-policy?run={second_run}"})
+                second_script_ua = command("execute/sync", {"script": "return window.__firstManagedUserAgent", "args": []})
+                assert second_script_ua == "Managed-JS-UA/1.0", second_script_ua
+                with request_lock:
+                    second_requests = [request for request in requests if request["path"] == f"/managed-policy?run={second_run}"]
+                assert len(second_requests) == 1 and second_requests[0]["user_agent"] == "Managed-HTTP-UA/1.0", second_requests
+
+                status, payload, raw = helpers["request"](webdriver_port, "DELETE", f"/session/{session}")
+                assert status == 200, f"Delete managed-policy session failed: {raw}"
+                session = None
+            finally:
+                try:
+                    if session is not None:
+                        helpers["request"](webdriver_port, "DELETE", f"/session/{session}")
+                except OSError:
+                    pass
+                finally:
+                    stop_process(process)
+
+            assert policy_path.read_bytes() == original_policy_bytes, "managed identity policy file was modified by the browser"
+
+            browser_binary = Path(webdriver_binary).resolve().with_name("Ladybird")
+            if not browser_binary.exists():
+                browser_binary = browser_binary.with_suffix(".exe")
+            assert browser_binary.is_file(), f"Could not locate native browser beside WebDriver: {browser_binary}"
+            for invalid_kind in ("missing", "invalid"):
+                invalid_policy_path = root / f"{invalid_kind}-managed-policy.json"
+                if invalid_kind == "invalid":
+                    invalid_policy_path.write_text("{ not valid JSON", encoding="utf-8")
+                invalid_profile = root / f"{invalid_kind}-profile"
+                invalid_profile.mkdir()
+                (invalid_profile / "config").mkdir()
+                result = subprocess.run([
+                    str(browser_binary),
+                    "--headless",
+                    "--profile-path",
+                    str(invalid_profile),
+                    "--managed-identity-policy",
+                    str(invalid_policy_path),
+                    "about:blank",
+                ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, check=False)
+                output = result.stdout.decode("utf-8", errors="replace")
+                assert result.returncode != 0 and "Managed identity policy" in output, f"Opted-in {invalid_kind} policy did not fail clearly: {result.returncode}: {output[-2000:]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check identity switching across HTTP, client hints, frames and workers")
     parser.add_argument("webdriver", type=Path, help="Path to the Ladybird WebDriver executable")
     parser.add_argument("--form-factors-only", action="store_true", help="Run only the explicit/empty formFactors identity matrix before unrelated import UI checks")
     args = parser.parse_args()
     run_test(str(args.webdriver), form_factors_only=args.form_factors_only)
+    if not args.form_factors_only:
+        run_managed_identity_smoke(str(args.webdriver))
 
 
 if __name__ == "__main__":

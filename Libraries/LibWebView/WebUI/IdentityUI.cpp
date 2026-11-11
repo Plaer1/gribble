@@ -295,6 +295,18 @@ void IdentityUI::send_state(Optional<u64> tab_id, Optional<u64> request_id)
     }
     state.set("configuration"sv, MUST(JsonValue::from_string(encoded.value())));
     state.set("revision"sv, service.revision());
+    if (service.managed_configuration().has_value()) {
+        auto managed_encoded = IdentityPolicyConfigurationCodec::encode(*service.managed_configuration());
+        if (managed_encoded.is_error()) {
+            send_error("load"sv, "The managed identity policy could not be encoded"sv, request_id);
+            return;
+        }
+        JsonObject managed;
+        managed.set("source"sv, service.managed_policy_source());
+        managed.set("enforceDefault"sv, service.managed_default_is_enforced());
+        managed.set("configuration"sv, MUST(JsonValue::from_string(managed_encoded.value())));
+        state.set("managedPolicy"sv, move(managed));
+    }
     JsonArray pool_choices;
     for (auto const& choice : service.custom_pool_choices()) {
         JsonObject item;

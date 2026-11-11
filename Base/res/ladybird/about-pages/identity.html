@@ -94,6 +94,14 @@
         <p id="status" class="status" role="status" aria-live="polite"></p>
         <button id="reload-policy" type="button">Reload policy and discard local edits</button>
 
+        <section id="managed-policy-panel" class="card hidden" aria-labelledby="managed-policy-title">
+            <div class="card-title" id="managed-policy-title">Managed identity policy</div>
+            <div class="card-body">
+                <p id="managed-policy-summary" class="note"></p>
+                <ul id="managed-policy-entries"></ul>
+            </div>
+        </section>
+
         <fieldset id="identity-controls" disabled>
         <div class="card-title">Tabs</div>
         <div class="card">

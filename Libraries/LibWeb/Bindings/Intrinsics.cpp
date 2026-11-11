@@ -14,6 +14,7 @@
 #include <LibWeb/Bindings/InterfaceObject.h>
 #include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 
 namespace Web::Bindings {
 
@@ -54,9 +55,13 @@ void Intrinsics::create_web_prototype_and_constructor(JS::Realm& realm, Interfac
 {
     auto prototype = JS::HostObject::create(realm, metadata.prototype_host_class, nullptr);
     metadata.initialize_prototype(realm, prototype);
+    // Cache before constructor creation so reentrant interface initialization sees this realm's prototype.
     m_prototypes.set(Utf16FlyString::from_utf16(metadata.utf16_namespaced_name), prototype);
-
     create_web_constructor(realm, metadata, prototype);
+
+    // Apply after the native `constructor` property is installed so an explicit custom set/delete remains authoritative.
+    if (metadata.namespaced_name == "Navigator"sv || metadata.namespaced_name == "WorkerNavigator"sv)
+        Identity::apply_custom_navigator_properties_to_realm_prototype(realm, prototype);
 }
 
 void Intrinsics::create_web_constructor(JS::Realm& realm, InterfaceObjectMetadata const& metadata, JS::Object& prototype)

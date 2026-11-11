@@ -65,6 +65,7 @@ WEB_API NavigatorCompatibilityMode navigator_compatibility_mode_for_realm(JS::Re
 
 WEB_API bool exposes_user_agent_data_for_realm(JS::Realm&);
 WEB_API bool exposes_navigator_scalar_for_realm(JS::Realm&, NavigatorScalarProperty);
+WEB_API void apply_custom_navigator_properties_to_realm_prototype(JS::Realm&, JS::Object&);
 WEB_API bool has_explicit_navigator_scalar_for_realm(JS::Realm&, NavigatorScalarProperty);
 
 }
