@@ -22,6 +22,25 @@ struct WEBVIEW_API RayIdentityImportDiagnostic {
 struct WEBVIEW_API RayIdentityImportPreview {
     Vector<IdentityProfile> profiles;
     Vector<RayIdentityImportDiagnostic> diagnostics;
+    struct ProfileMapping {
+        String user_agent;
+        String profile_id;
+    };
+    Vector<ProfileMapping> profile_mappings;
+};
+
+struct WEBVIEW_API RayIdentityBackupPreview {
+    IdentityPolicyConfiguration proposed_configuration;
+    Vector<RayIdentityImportDiagnostic> diagnostics;
+    size_t appended_profile_count { 0 };
+    bool has_changes { false };
+};
+
+struct WEBVIEW_API RayIdentityBackupExport {
+    String json;
+    Vector<RayIdentityImportDiagnostic> diagnostics;
+    size_t profile_count { 0 };
+    size_t selector_count { 0 };
 };
 
 class WEBVIEW_API RayConfigurationImport {
@@ -32,6 +51,8 @@ public:
     static constexpr size_t maximum_user_agent_bytes = 4096;
 
     static ErrorOr<RayIdentityImportPreview> preview(StringView, IdentityPolicyConfiguration const& current);
+    static ErrorOr<RayIdentityBackupPreview> preview_backup(StringView, IdentityPolicyConfiguration const& current);
+    static ErrorOr<RayIdentityBackupExport> export_supported_backup(IdentityPolicyConfiguration const&);
 };
 
 }

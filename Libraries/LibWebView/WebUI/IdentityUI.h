@@ -45,6 +45,9 @@ private:
     void export_google_supported_configuration(JsonValue const&);
     void preview_ray_import(JsonValue const&);
     void apply_ray_import(JsonValue const&);
+    void preview_ray_backup_settings(JsonValue const&);
+    void apply_ray_backup_settings(JsonValue const&);
+    void export_ray_supported_backup(JsonValue const&);
     void export_configuration(JsonValue const&);
     void fetch_remote_configuration(JsonValue const&);
     void apply_remote_configuration(JsonValue const&);

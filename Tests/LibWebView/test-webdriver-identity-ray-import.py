@@ -241,6 +241,29 @@ def run_test(webdriver_binary):
             with lock:
                 assert not [record for record in requests if record["path"] == "/must-not-fetch"], requests
 
+            # Full Ray backup settings are a distinct reviewed action from persona-only append.
+            backup_source = {"ua": "Backup-UA/4", "mode": "custom", "blacklist": ["ads.example"], "whitelist": [], "protected": ["/locked/"], "custom": {"shop.example": ["Shop-UA/2"]}, "remote-address": "https://remote.invalid/config", "managed": {"mode": "blacklist"}}
+            command("execute/sync", {"script": f"document.getElementById('transfer').value={json.dumps(json.dumps(backup_source))}; document.getElementById('transfer').dispatchEvent(new Event('input',{{bubbles:true}})); document.getElementById('ray-settings-preview').click();", "args": []})
+            preview_ready = wait_js("document.getElementById('ray-settings-preview-result').textContent.includes('custom selection')", "Ray settings preview")
+            assert "error" not in preview_ready, preview_ready
+            preview_text = command("execute/sync", {"script": "return document.getElementById('ray-settings-preview-result').textContent;", "args": []})
+            assert "remote-address" in preview_text and "preferences" in preview_text and "stable per session" in preview_text, preview_text
+            assert "ads.example" in preview_text and "shop.example" in preview_text and "Backup-UA/4" in preview_text and "Shop-UA/2" in preview_text, preview_text
+            assert command("execute/sync", {"script": "return document.getElementById('ray-settings-apply').disabled;", "args": []}) is False
+            command("execute/sync", {"script": "document.getElementById('ray-settings-apply').click();", "args": []})
+            backup_applied = wait_js("document.getElementById('status').textContent.includes('Applied the reviewed supported Ray settings')", "apply Ray settings")
+            assert "error" not in backup_applied, backup_applied
+            backup_state = identity_state()
+            assert backup_state["configuration"]["selectorMode"] == "custom", backup_state
+            assert backup_state["configuration"]["blacklistHosts"] == ["ads.example"], backup_state
+            assert backup_state["configuration"]["protectedUrlKeywords"] == ["/locked/"], backup_state
+            assert backup_state["configuration"].get("siteRules") == unchanged["configuration"].get("siteRules"), backup_state
+            command("execute/sync", {"script": "document.getElementById('ray-supported-export').click();", "args": []})
+            exported = wait_js("document.getElementById('ray-supported-export-result').textContent.includes('Exported')", "Ray supported export")
+            assert "error" not in exported, exported
+            ray_export = command("execute/sync", {"script": "return JSON.parse(document.getElementById('transfer').value);", "args": []})
+            assert ray_export["mode"] == "custom" and ray_export["blacklist"] == ["ads.example"] and "custom" in ray_export, ray_export
+
             helpers["request"](port, "DELETE", f"/session/{session}")
             session = None
             process.terminate()
@@ -252,7 +275,7 @@ def run_test(webdriver_binary):
             assert "error" not in persisted, persisted
             state = identity_state()
             assert any(p.get("userAgent") == "Ray-Browser/9.1" and p.get("navigator", {}).get("platform") == "RayOS" for p in state["configuration"]["profiles"]), state
-            print("PASS: Ray literal preview, explicit append, navigator mapping, unapplied metadata, edit invalidation and restart retention")
+            print("PASS: Ray persona append, settings preview/CAS apply, supported export, unapplied metadata, and restart retention")
         finally:
             if session is not None:
                 try:

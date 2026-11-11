@@ -237,6 +237,9 @@ void IdentityUI::register_interfaces()
     register_interface("applyRayIdentityImport"sv, [this](auto const& data) {
         apply_ray_import(data);
     });
+    register_interface("previewRayBackupSettings"sv, [this](auto const& data) { preview_ray_backup_settings(data); });
+    register_interface("applyRayBackupSettings"sv, [this](auto const& data) { apply_ray_backup_settings(data); });
+    register_interface("exportRaySupportedBackup"sv, [this](auto const& data) { export_ray_supported_backup(data); });
     register_interface("exportIdentityConfiguration"sv, [this](auto const& data) {
         export_configuration(data);
     });
@@ -803,6 +806,164 @@ void IdentityUI::apply_ray_import(JsonValue const& data)
         return;
     }
     send_state(tab_id_from(data), request_id);
+}
+
+static StringView ray_selector_mode_name(IdentitySelectorMode mode)
+{
+    switch (mode) {
+    case IdentitySelectorMode::Structured:
+        return "structured"sv;
+    case IdentitySelectorMode::Blacklist:
+        return "blacklist"sv;
+    case IdentitySelectorMode::Whitelist:
+        return "whitelist"sv;
+    case IdentitySelectorMode::Custom:
+        return "custom"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static ErrorOr<JsonObject> ray_backup_preview_to_json(RayIdentityBackupPreview const& preview)
+{
+    auto encoded = TRY(IdentityPolicyConfigurationCodec::encode(preview.proposed_configuration));
+    auto configuration = TRY(JsonValue::from_string(encoded));
+
+    JsonArray diagnostics;
+    for (auto const& diagnostic : preview.diagnostics) {
+        JsonObject item;
+        item.set("path"sv, diagnostic.path);
+        item.set("message"sv, diagnostic.message);
+        diagnostics.must_append(move(item));
+    }
+
+    JsonObject result;
+    result.set("selectorMode"sv, ray_selector_mode_name(preview.proposed_configuration.selector_mode));
+    result.set("proposedConfiguration"sv, move(configuration));
+    result.set("appendedProfileCount"sv, preview.appended_profile_count);
+    result.set("hasChanges"sv, preview.has_changes);
+    result.set("diagnostics"sv, move(diagnostics));
+    return result;
+}
+
+void IdentityUI::preview_ray_backup_settings(JsonValue const& data)
+{
+    auto request_id = request_id_from(data);
+    auto* session = browsing_session();
+    if (!session) {
+        send_error("Ray settings preview"sv,
+            "The browsing session is no longer available"sv, request_id);
+        return;
+    }
+    if (!data.is_object() || !data.as_object().get_string("json"sv).has_value()) {
+        send_error("Ray settings preview"sv, "No Ray backup JSON was given"sv,
+            request_id);
+        return;
+    }
+    auto& service = session->identity_service();
+    auto preview = RayConfigurationImport::preview_backup(
+        *data.as_object().get_string("json"sv), service.configuration());
+    if (preview.is_error()) {
+        send_error("Ray settings preview"sv, preview.error().string_literal(),
+            request_id);
+        return;
+    }
+    auto result = ray_backup_preview_to_json(preview.value());
+    if (result.is_error()) {
+        send_error("Ray settings preview"sv, "The complete proposed identity policy could not be encoded"sv, request_id);
+        return;
+    }
+    auto preview_result = result.release_value();
+    preview_result.set("revision"sv, service.revision());
+    if (request_id.has_value())
+        preview_result.set("requestId"sv, *request_id);
+    async_send_message("identityRayBackupSettingsPreview"sv, preview_result);
+}
+
+void IdentityUI::apply_ray_backup_settings(JsonValue const& data)
+{
+    auto request_id = request_id_from(data);
+    auto* session = browsing_session();
+    if (!session) {
+        send_error("Ray settings apply"sv,
+            "The browsing session is no longer available"sv, request_id);
+        return;
+    }
+    if (!data.is_object() || !data.as_object().get_string("json"sv).has_value()) {
+        send_error("Ray settings apply"sv, "No Ray backup JSON was given"sv,
+            request_id);
+        return;
+    }
+    auto expected_revision = data.as_object().get_integer<u64>("expectedRevision"sv);
+    if (!expected_revision.has_value()) {
+        send_error(
+            "Ray settings apply"sv,
+            "The identity policy revision is missing; preview again before applying"sv,
+            request_id);
+        return;
+    }
+    auto& service = session->identity_service();
+    if (*expected_revision != service.revision()) {
+        send_error(
+            "Ray settings apply"sv,
+            "The identity policy changed after preview; preview the Ray backup again"sv,
+            request_id, service.revision());
+        return;
+    }
+    auto preview = RayConfigurationImport::preview_backup(
+        *data.as_object().get_string("json"sv), service.configuration());
+    if (preview.is_error()) {
+        send_error("Ray settings apply"sv, preview.error().string_literal(),
+            request_id);
+        return;
+    }
+    auto converted = preview.release_value();
+    if (!converted.has_changes) {
+        send_error("Ray settings apply"sv, "The reviewed Ray backup makes no supported native policy changes"sv, request_id);
+        return;
+    }
+    auto candidate = move(converted.proposed_configuration);
+    if (auto applied = service.replace_configuration(move(candidate), *expected_revision);
+        applied.is_error()) {
+        auto stale = *expected_revision != service.revision();
+        send_error("Ray settings apply"sv, applied.error().string_literal(),
+            request_id,
+            stale ? Optional<u64> { service.revision() } : Optional<u64> {});
+        return;
+    }
+    send_state(tab_id_from(data), request_id);
+}
+
+void IdentityUI::export_ray_supported_backup(JsonValue const& data)
+{
+    auto request_id = request_id_from(data);
+    auto* session = browsing_session();
+    if (!session) {
+        send_error("Ray export"sv, "The browsing session is no longer available"sv,
+            request_id);
+        return;
+    }
+    auto exported = RayConfigurationImport::export_supported_backup(
+        session->identity_service().configuration());
+    if (exported.is_error()) {
+        send_error("Ray export"sv, exported.error().string_literal(), request_id);
+        return;
+    }
+    auto const& value = exported.value();
+    JsonObject result;
+    result.set("json"sv, value.json);
+    result.set("profileCount"sv, value.profile_count);
+    result.set("selectorCount"sv, value.selector_count);
+    JsonArray diagnostics;
+    for (auto const& diagnostic : value.diagnostics) {
+        JsonObject item;
+        item.set("path"sv, diagnostic.path);
+        item.set("message"sv, diagnostic.message);
+        diagnostics.must_append(move(item));
+    }
+    result.set("diagnostics"sv, move(diagnostics));
+    if (request_id.has_value())
+        result.set("requestId"sv, *request_id);
+    async_send_message("identityRaySupportedExport"sv, result);
 }
 
 void IdentityUI::export_configuration(JsonValue const& data)

@@ -328,6 +328,17 @@
                     </div>
                     <div id="ray-import-preview-result" aria-live="polite"></div>
                 </section>
+                <section aria-labelledby="ray-settings-title">
+                    <h3 id="ray-settings-title">Review a Ray settings backup</h3>
+                    <p class="note">This is separate from appending personas. Preview proposes only native-representable Ray mode, host lists, custom groups, default, protected keywords, and literal referenced personas, while preserving unrelated native site rules and context choices. Unsupported parser properties, templates, remote and managed settings remain unapplied and are listed. Native pool choices are stable per session; Ray chooses randomly per request, so grouped choices are diagnosed as a semantic difference. No endpoint is fetched.</p>
+                    <div class="row">
+                        <button id="ray-settings-preview" type="button">Preview Ray settings</button>
+                        <button id="ray-settings-apply" type="button" disabled>Apply reviewed settings</button>
+                        <button id="ray-supported-export" type="button">Export supported settings as Ray JSON</button>
+                    </div>
+                    <div id="ray-settings-preview-result" aria-live="polite"></div>
+                    <div id="ray-supported-export-result" aria-live="polite"></div>
+                </section>
                 <section aria-labelledby="google-export-title">
                     <h3 id="google-export-title">Export supported configuration for Google User-Agent Switcher</h3>
                     <p class="note">This export is generated from the current native policy. It includes eligible literal replacement profiles, imported PermanentSpoofs selectors in their preserved source order, and spoof_override. Native-specificity rules, defaults, context overrides, custom pools and other unsupported state are listed as omissions; no native rule precedence is silently represented as Google order.</p>

@@ -17,6 +17,7 @@ let editingProfileHintsMode = null;
 let googleImportPreview = null;
 let googleSelectorImportPreview = null;
 let rayImportPreview = null;
+let rayBackupSettingsPreview = null;
 let remotePolicyPreview = null;
 let remotePolicyRequest = null;
 
@@ -382,7 +383,7 @@ function cancelRemotePolicyFetch() {
 }
 
 window.addEventListener("pagehide", () => clearRemotePolicyReview());
-window.addEventListener("pagehide", clearRayImportPreview);
+window.addEventListener("pagehide", () => { clearRayImportPreview(); clearRayBackupSettingsPreview(); });
 
 function renderProfiles() {
     const table = $("profiles");
@@ -745,6 +746,41 @@ function clearRayImportPreview() {
     $("ray-import-preview-result").replaceChildren();
 }
 
+function clearRayBackupSettingsPreview() {
+    rayBackupSettingsPreview = null;
+    $("ray-settings-apply").disabled = true;
+    $("ray-settings-preview-result").replaceChildren();
+}
+
+function renderRayBackupSettingsPreview(data, source, draftGeneration) {
+    const container = $("ray-settings-preview-result");
+    container.replaceChildren();
+    const proposedConfiguration = data.proposedConfiguration ?? {};
+    const summary = document.createElement("p");
+    summary.textContent = `Proposed ${data.selectorMode ?? "unchanged"} selection; ${data.appendedProfileCount} literal persona(s) would be added. Existing unrelated native rules and context overrides are preserved.`;
+    container.append(summary);
+    const exact = document.createElement("details");
+    const exactSummary = document.createElement("summary");
+    exactSummary.textContent = "Review the complete proposed native identity policy";
+    const exactValues = document.createElement("pre");
+    exactValues.textContent = JSON.stringify(proposedConfiguration, null, 2);
+    exact.append(exactSummary, exactValues);
+    container.append(exact);
+    if (data.diagnostics?.length) {
+        const heading = document.createElement("p");
+        heading.textContent = "Unapplied or semantically different rows:";
+        const list = document.createElement("ul");
+        for (const diagnostic of data.diagnostics) {
+            const row = document.createElement("li");
+            row.textContent = `${diagnostic.path ? `${diagnostic.path}: ` : ""}${diagnostic.message}`;
+            list.append(row);
+        }
+        container.append(heading, list);
+    }
+    rayBackupSettingsPreview = { source, revision: data.revision, draftGeneration, hasChanges: data.hasChanges === true };
+    $("ray-settings-apply").disabled = data.revision !== policyRevision || data.hasChanges !== true;
+}
+
 function renderRayImportPreview(data, source, draftGeneration) {
     const container = $("ray-import-preview-result");
     container.replaceChildren();
@@ -1099,6 +1135,7 @@ document.addEventListener("WebUILoaded", () => {
     $("transfer").addEventListener("input", clearGoogleImportPreview);
     $("transfer").addEventListener("input", clearGoogleSelectorImportPreview);
     $("transfer").addEventListener("input", clearRayImportPreview);
+    $("transfer").addEventListener("input", clearRayBackupSettingsPreview);
     $("google-import-preview").addEventListener("click", () => {
         const source = $("transfer").value;
         clearGoogleImportPreview();
@@ -1145,6 +1182,24 @@ document.addEventListener("WebUILoaded", () => {
         const requestId = sendRequest("previewRayIdentityImport", { json: source, tabId: selectedTabId ?? 0 });
         if (requestId !== null) pendingRequest.source = source;
     });
+    $("ray-settings-preview").addEventListener("click", () => {
+        const source = $("transfer").value;
+        clearRayBackupSettingsPreview();
+        const requestId = sendRequest("previewRayBackupSettings", { json: source, tabId: selectedTabId ?? 0 });
+        if (requestId !== null) pendingRequest.source = source;
+    });
+    $("ray-settings-apply").addEventListener("click", () => {
+        const preview = rayBackupSettingsPreview;
+        if (!preview || preview.source !== $("transfer").value || preview.draftGeneration !== localDraftGeneration || preview.revision !== policyRevision || !preview.hasChanges) {
+            clearRayBackupSettingsPreview();
+            setStatus("Preview this exact Ray settings backup again before applying it.", true);
+            return;
+        }
+        pendingStatus = "Applied the reviewed supported Ray settings while preserving unrelated native policy";
+        sendRequest("applyRayBackupSettings", { json: preview.source, expectedRevision: preview.revision, tabId: selectedTabId ?? 0 }, { changesDraft: true });
+        clearRayBackupSettingsPreview();
+    });
+    $("ray-supported-export").addEventListener("click", () => sendRequest("exportRaySupportedBackup"));
     $("ray-import-apply").addEventListener("click", () => {
         const preview = rayImportPreview;
         if (!preview || preview.source !== $("transfer").value || preview.draftGeneration !== localDraftGeneration || preview.revision !== policyRevision || preview.count === 0) {
@@ -1239,6 +1294,8 @@ document.addEventListener("WebUIMessage", event => {
             clearGoogleSelectorImportPreview();
         if (rayImportPreview && rayImportPreview.revision !== policyRevision)
             clearRayImportPreview();
+        if (rayBackupSettingsPreview && rayBackupSettingsPreview.revision !== policyRevision)
+            clearRayBackupSettingsPreview();
         if (request.draftGeneration !== localDraftGeneration) {
             if (pendingStatus) setStatus(`${pendingStatus}; newer local edits are still unsaved.`);
             pendingStatus = null;
@@ -1293,6 +1350,31 @@ document.addEventListener("WebUIMessage", event => {
         renderGoogleSelectorImportPreview(data, request.source, request.draftGeneration);
         const count = (data.profiles?.length ?? 0) + (data.siteRules?.length ?? 0) + (typeof data.googleSiteRulesOverrideContext === "boolean" ? 1 : 0);
         setStatus(count ? "Google permanent-selector preview is ready; no policy changes have been made." : "Preview found no supported personas or selectors; no policy changes have been made.", !count);
+    } else if (name === "identityRayBackupSettingsPreview") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
+        const request = pendingRequest;
+        pendingRequest = null;
+        if (request.draftGeneration !== localDraftGeneration || request.source !== $("transfer").value) return;
+        if (Number.isSafeInteger(data.revision)) policyRevision = Math.max(policyRevision ?? 0, data.revision);
+        renderRayBackupSettingsPreview(data, request.source, request.draftGeneration);
+        setStatus("Ray settings preview is ready; no policy changes have been made.");
+    } else if (name === "identityRaySupportedExport") {
+        if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
+        pendingRequest = null;
+        let parsed;
+        try { parsed = JSON.parse(data.json); } catch (error) { setStatus(`The native Ray export was not valid JSON: ${String(error)}`, true); return; }
+        $("transfer").value = JSON.stringify(parsed, null, 2);
+        clearGoogleImportPreview(); clearGoogleSelectorImportPreview(); clearRayImportPreview(); clearRayBackupSettingsPreview();
+        const result = $("ray-supported-export-result"); result.replaceChildren();
+        const summary = document.createElement("p");
+        summary.textContent = `Exported ${data.profileCount} profile(s) and ${data.selectorCount} selector(s); ${data.diagnostics.length} limitation(s) are listed.`;
+        result.append(summary);
+        if (data.diagnostics.length) {
+            const list = document.createElement("ul");
+            for (const diagnostic of data.diagnostics.slice(0, 128)) { const item = document.createElement("li"); item.textContent = `${diagnostic.path ? `${diagnostic.path}: ` : ""}${diagnostic.message}`; list.append(item); }
+            result.append(list);
+        }
+        setStatus("Exported the supported Ray backup fields below.");
     } else if (name === "identityRayImportPreview") {
         if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
         const request = pendingRequest;

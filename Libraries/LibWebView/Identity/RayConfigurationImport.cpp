@@ -5,6 +5,7 @@
  */
 
 #include <AK/CharacterTypes.h>
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
@@ -240,6 +241,13 @@ ErrorOr<RayIdentityImportPreview> RayConfigurationImport::preview(StringView inp
         return parser_value->as_object().get(ua);
     };
 
+    auto add_profile_mapping = [&](String const& user_agent, String const& profile_id) -> ErrorOr<void> {
+        if (any_of(result.profile_mappings, [&](auto const& mapping) { return mapping.user_agent == user_agent; }))
+            return {};
+        TRY(result.profile_mappings.try_append({ user_agent, profile_id }));
+        return {};
+    };
+
     size_t remaining = maximum_profiles - existing_profiles.size();
     result.profiles.ensure_capacity(min(candidates.size(), remaining));
     for (auto const& candidate : candidates) {
@@ -347,9 +355,11 @@ ErrorOr<RayIdentityImportPreview> RayConfigurationImport::preview(StringView inp
             .client_hints = move(client_hints),
             .compatibility_mode = {},
         };
-        bool duplicate = any_of(existing_profiles, [&](auto const& existing) { return same_persona(existing, profile); })
-            || any_of(result.profiles, [&](auto const& existing) { return same_persona(existing, profile); });
-        if (duplicate) {
+        auto existing_equivalent = existing_profiles.first_matching([&](auto const& existing) { return same_persona(existing, profile); });
+        auto imported_equivalent = result.profiles.first_matching([&](auto const& existing) { return same_persona(existing, profile); });
+        if (existing_equivalent.has_value() || imported_equivalent.has_value()) {
+            auto const& equivalent = existing_equivalent.has_value() ? existing_equivalent.value() : imported_equivalent.value();
+            TRY(add_profile_mapping(candidate.value, equivalent.id));
             TRY(skip("Equivalent literal User-Agent and navigator persona is already present"sv));
             continue;
         }
@@ -361,7 +371,9 @@ ErrorOr<RayIdentityImportPreview> RayConfigurationImport::preview(StringView inp
         profile.id = TRY(unique_profile_id(base_id, used_ids));
         if (profile.label.bytes().size() > maximum_label_bytes)
             return Error::from_string_literal("Generated Ray profile label exceeds its limit");
+        auto profile_id = profile.id;
         result.profiles.append(move(profile));
+        TRY(add_profile_mapping(candidate.value, profile_id));
     }
 
     // The backup commonly contains preferences that are meaningful only to Ray's runtime. Report them as
@@ -400,6 +412,624 @@ ErrorOr<RayIdentityImportPreview> RayConfigurationImport::preview(StringView inp
     auto encoded_configuration = TRY(IdentityPolicyConfigurationCodec::encode(candidate));
     if (encoded_configuration.bytes().size() > IdentityPolicyConfigurationCodec::maximum_document_bytes)
         return Error::from_string_literal("Combined native identity policy exceeds its size limit");
+    return result;
+}
+
+static ErrorOr<void> add_backup_diagnostic(RayIdentityBackupPreview& result,
+    StringView path,
+    StringView message)
+{
+    if (result.diagnostics.size() < RayConfigurationImport::maximum_diagnostics)
+        TRY(result.diagnostics.try_append(
+            { TRY(String::from_utf8(path)), TRY(String::from_utf8(message)) }));
+    return {};
+}
+
+static Optional<String> ray_native_host_pattern(StringView input)
+{
+    auto host = input.trim_whitespace();
+    if (host.is_empty() || host.contains('/') || host.contains(':') || host.contains('@'))
+        return {};
+    auto normalized = host.to_ascii_lowercase_string();
+    auto bytes = normalized.bytes_as_string_view();
+    bool wildcard = bytes.starts_with("*."sv);
+    if (bytes.contains('*') && !wildcard)
+        return {};
+    auto dns_name = wildcard ? bytes.substring_view(2) : bytes;
+    if (dns_name.is_empty() || dns_name.starts_with('.') || dns_name.ends_with('.') || dns_name.length() > 253)
+        return {};
+    bool previous_was_dot = true;
+    bool label_start = true;
+    for (auto byte : dns_name.bytes()) {
+        if (byte == '.') {
+            if (previous_was_dot || label_start)
+                return {};
+            previous_was_dot = true;
+            label_start = true;
+            continue;
+        }
+        if (!is_ascii_alphanumeric(byte) && byte != '-')
+            return {};
+        if (label_start && byte == '-')
+            return {};
+        previous_was_dot = false;
+        label_start = false;
+    }
+    if (previous_was_dot || dns_name.ends_with('-'))
+        return {};
+    IdentityPolicyConfiguration probe;
+    probe.blacklist_hosts.append(normalized);
+    if (IdentityPolicy::create(move(probe)).is_error())
+        return {};
+    return normalized;
+}
+
+ErrorOr<RayIdentityBackupPreview> RayConfigurationImport::preview_backup(
+    StringView input, IdentityPolicyConfiguration const& current)
+{
+    auto personas = TRY(preview(input, current));
+    auto parsed = TRY(JsonValue::from_string(input));
+    auto const& root = parsed.as_object();
+
+    RayIdentityBackupPreview result;
+    result.proposed_configuration = current;
+    for (auto const& diagnostic : personas.diagnostics) {
+        auto path = diagnostic.path.bytes_as_string_view();
+        // These rows are translated below; preserve diagnostics for
+        // unsupported/runtime-only data.
+        if (path == "mode"sv || path == "blacklist"sv || path == "whitelist"sv || path == "protected"sv || path == "custom"sv)
+            continue;
+        TRY(result.diagnostics.try_append(diagnostic));
+    }
+
+    HashTable<String> included_profile_ids;
+    for (auto const& profile : current.profiles)
+        TRY(included_profile_ids.try_set(profile.id));
+    auto profile_for = [&](StringView user_agent,
+                           StringView path) -> ErrorOr<Optional<String>> {
+        auto mapping = personas.profile_mappings.first_matching(
+            [&](auto const& item) { return item.user_agent == user_agent; });
+        if (!mapping.has_value()) {
+            TRY(add_backup_diagnostic(
+                result, path,
+                "This persona could not be represented by the native profile model; the related selector remains unchanged"sv));
+            return {};
+        }
+        auto profile_id = mapping->profile_id;
+        if (!included_profile_ids.contains(profile_id)) {
+            auto profile = personas.profiles.first_matching(
+                [&](auto const& item) { return item.id == profile_id; });
+            if (!profile.has_value())
+                return Error::from_string_literal(
+                    "Ray profile mapping is inconsistent");
+            TRY(result.proposed_configuration.profiles.try_append(profile.value()));
+            TRY(included_profile_ids.try_set(profile_id));
+            ++result.appended_profile_count;
+        }
+        return profile_id;
+    };
+
+    auto ua = root.get_string("ua"sv);
+    if (root.has("ua"sv)) {
+        if (!ua.has_value()) {
+            TRY(add_backup_diagnostic(
+                result, "ua"sv,
+                "Ray ua must be a string; the native default was preserved"sv));
+        } else if (ua->is_empty()) {
+            result.proposed_configuration.default_profile_id = {};
+        } else if (ua->contains("${"sv) || *ua == "empty"sv || *ua == "[delete]"sv) {
+            TRY(add_backup_diagnostic(
+                result, "ua"sv,
+                "Ray ua uses a template or special sentinel and the existing native default was preserved"sv));
+        } else {
+            auto mapped = TRY(profile_for(*ua, "ua"sv));
+            if (mapped.has_value())
+                result.proposed_configuration.default_profile_id = mapped.release_value();
+        }
+    }
+
+    if (root.has("mode"sv)) {
+        auto mode = root.get_string("mode"sv);
+        if (!mode.has_value()) {
+            TRY(add_backup_diagnostic(
+                result, "mode"sv,
+                "Ray mode must be blacklist, whitelist, or custom; the current native mode was preserved"sv));
+        } else if (*mode == "blacklist"sv) {
+            result.proposed_configuration.selector_mode = IdentitySelectorMode::Blacklist;
+        } else if (*mode == "whitelist"sv) {
+            result.proposed_configuration.selector_mode = IdentitySelectorMode::Whitelist;
+        } else if (*mode == "custom"sv) {
+            result.proposed_configuration.selector_mode = IdentitySelectorMode::Custom;
+        } else {
+            TRY(add_backup_diagnostic(
+                result, "mode"sv,
+                "Unsupported Ray mode was preserved as source; the current native mode was retained"sv));
+        }
+    }
+
+    auto parse_host_list = [&](StringView field,
+                               Vector<String>& destination) -> ErrorOr<void> {
+        auto raw = root.get_array(field);
+        if (!raw.has_value()) {
+            TRY(add_backup_diagnostic(
+                result, field,
+                "Expected a bounded array of hostnames; existing native hosts were preserved"sv));
+            return {};
+        }
+        if (raw->size() > IdentityPolicy::maximum_selector_hosts)
+            return Error::from_string_literal(
+                "Ray host list exceeds the native selector limit");
+        Vector<String> converted;
+        bool valid = true;
+        for (auto const& entry : raw->values()) {
+            if (!entry.is_string()) {
+                valid = false;
+                break;
+            }
+            auto host = ray_native_host_pattern(entry.as_string().bytes_as_string_view());
+            if (!host.has_value()) {
+                valid = false;
+                break;
+            }
+            if (!converted.contains_slow(host.value()))
+                TRY(converted.try_append(host.release_value()));
+        }
+        if (!valid) {
+            TRY(add_backup_diagnostic(
+                result, field,
+                "A host spelling cannot be represented without Ray's URL/path/port clipping; the existing native list was preserved"sv));
+            return {};
+        }
+        destination = move(converted);
+        return {};
+    };
+    if (root.has("blacklist"sv))
+        TRY(parse_host_list("blacklist"sv,
+            result.proposed_configuration.blacklist_hosts));
+    if (root.has("whitelist"sv))
+        TRY(parse_host_list("whitelist"sv,
+            result.proposed_configuration.whitelist_hosts));
+
+    if (root.has("protected"sv)) {
+        auto raw = root.get_array("protected"sv);
+        if (!raw.has_value() || raw->size() > IdentityPolicy::maximum_protected_keywords) {
+            TRY(add_backup_diagnostic(
+                result, "protected"sv,
+                "Expected a bounded string array; existing native protected keywords were preserved"sv));
+        } else {
+            Vector<String> keywords;
+            bool valid = true;
+            for (auto const& value : raw->values()) {
+                if (!value.is_string() || value.as_string().is_empty() || value.as_string().bytes().size() > IdentityPolicy::maximum_host_pattern_bytes || contains_controls(value.as_string().bytes_as_string_view())) {
+                    valid = false;
+                    break;
+                }
+                if (!keywords.contains_slow(value.as_string()))
+                    TRY(keywords.try_append(value.as_string()));
+            }
+            if (valid)
+                result.proposed_configuration.protected_url_keywords = move(keywords);
+            else
+                TRY(add_backup_diagnostic(
+                    result, "protected"sv,
+                    "Protected keyword rows must be nonempty bounded strings; existing native keywords were preserved"sv));
+        }
+    }
+
+    if (root.has("custom"sv)) {
+        auto custom = root.get_object("custom"sv);
+        if (!custom.has_value() || custom->size() > IdentityPolicy::maximum_custom_pools + 1)
+            return Error::from_string_literal(
+                "Ray custom object exceeds the native pool limit");
+        Vector<IdentityCustomPool> pools;
+        Vector<String> fallback_profile_ids;
+        HashTable<String> used_pool_ids;
+        bool custom_family_is_representable = true;
+        size_t appended_profiles_before_custom = result.proposed_configuration.profiles.size();
+        size_t appended_count_before_custom = result.appended_profile_count;
+        size_t pool_index = 0;
+        size_t total_hosts = result.proposed_configuration.blacklist_hosts.size() + result.proposed_configuration.whitelist_hosts.size();
+        auto custom_result = custom->try_for_each_member([&](String const& raw_hosts,
+                                                             JsonValue const& value)
+                                                             -> ErrorOr<void> {
+            auto diagnostic_path = TRY(String::formatted("custom row[{}]", pool_index++));
+            if (raw_hosts == "_"sv) {
+                TRY(add_backup_diagnostic(
+                    result, diagnostic_path,
+                    "Ray ignores the reserved underscore group; it was not applied"sv));
+                return {};
+            }
+            bool wildcard = raw_hosts == "*"sv;
+            Vector<String> hosts;
+            bool host_valid = true;
+            if (!wildcard) {
+                auto split_result = raw_hosts.bytes_as_string_view().for_each_split_view(
+                    ',', SplitBehavior::Nothing,
+                    [&](StringView part) -> ErrorOr<void> {
+                        auto host = ray_native_host_pattern(part);
+                        if (!host.has_value()) {
+                            host_valid = false;
+                            return {};
+                        }
+                        if (!hosts.contains_slow(host.value()))
+                            TRY(hosts.try_append(host.release_value()));
+                        return {};
+                    });
+                if (split_result.is_error())
+                    return split_result.release_error();
+                if (hosts.is_empty())
+                    host_valid = false;
+            }
+            if (!host_valid) {
+                custom_family_is_representable = false;
+                TRY(add_backup_diagnostic(
+                    result, diagnostic_path,
+                    "This host group cannot be represented by the native hostname matcher; the complete custom family is preserved unchanged"sv));
+                return {};
+            }
+            Vector<String> values;
+            if (value.is_string()) {
+                TRY(values.try_append(value.as_string()));
+            } else if (value.is_array() && value.as_array().size() <= IdentityPolicy::maximum_pool_profiles) {
+                for (auto const& candidate : value.as_array().values()) {
+                    if (!candidate.is_string()) {
+                        custom_family_is_representable = false;
+                        TRY(add_backup_diagnostic(
+                            result, diagnostic_path,
+                            "Custom values must be strings or bounded string arrays; the complete custom family is preserved unchanged"sv));
+                        return {};
+                    }
+                    TRY(values.try_append(candidate.as_string()));
+                }
+            } else {
+                custom_family_is_representable = false;
+                TRY(add_backup_diagnostic(
+                    result, diagnostic_path,
+                    "Custom values must be strings or bounded string arrays; the complete custom family is preserved unchanged"sv));
+                return {};
+            }
+            Vector<String> profile_ids;
+            for (auto const& candidate : values) {
+                auto profile_id = TRY(profile_for(candidate, diagnostic_path));
+                if (!profile_id.has_value()) {
+                    custom_family_is_representable = false;
+                    return {};
+                }
+                if (profile_ids.contains_slow(profile_id.value())) {
+                    TRY(add_backup_diagnostic(
+                        result, diagnostic_path,
+                        "Duplicate candidates are deduplicated; native pool selection is stable per session rather than Ray-random per request"sv));
+                    continue;
+                }
+                TRY(profile_ids.try_append(profile_id.release_value()));
+            }
+            if (profile_ids.is_empty()) {
+                custom_family_is_representable = false;
+                TRY(add_backup_diagnostic(
+                    result, diagnostic_path,
+                    "This group has no supported personas; the complete custom family is preserved unchanged"sv));
+                return {};
+            }
+            if (profile_ids.size() > IdentityPolicy::maximum_pool_profiles)
+                return Error::from_string_literal(
+                    "Ray custom pool exceeds the native profile-choice limit");
+            if (profile_ids.size() > 1)
+                TRY(add_backup_diagnostic(
+                    result, diagnostic_path,
+                    "Candidate order is retained, but native selects one stable session choice while Ray selects randomly per request"sv));
+            if (wildcard) {
+                fallback_profile_ids = move(profile_ids);
+                return {};
+            }
+            if (pools.size() >= IdentityPolicy::maximum_custom_pools || hosts.size() > IdentityPolicy::maximum_selector_hosts - min(total_hosts, IdentityPolicy::maximum_selector_hosts))
+                return Error::from_string_literal(
+                    "Ray custom groups exceed native selector capacity");
+            total_hosts += hosts.size();
+            auto id = TRY(String::formatted("ray-pool-{}", pool_index));
+            auto unique_id = TRY(unique_profile_id(id, used_pool_ids));
+            TRY(pools.try_append({ unique_id, move(hosts), move(profile_ids) }));
+            return {};
+        });
+        if (custom_result.is_error())
+            return custom_result.release_error();
+        if (custom_family_is_representable) {
+            result.proposed_configuration.custom_pools = move(pools);
+            result.proposed_configuration.custom_fallback_profile_ids = move(fallback_profile_ids);
+        } else {
+            if (auto requested_mode = root.get_string("mode"sv); requested_mode.has_value() && *requested_mode == "custom"sv)
+                result.proposed_configuration.selector_mode = current.selector_mode;
+            while (result.proposed_configuration.profiles.size() > appended_profiles_before_custom)
+                result.proposed_configuration.profiles.take_last();
+            result.appended_profile_count = appended_count_before_custom;
+            TRY(add_backup_diagnostic(
+                result, "custom"sv,
+                "At least one custom row was not representable, so no custom pools/fallback or custom-only personas from this family were applied"sv));
+        }
+    }
+
+    if (auto parser = root.get_object("parser"sv); parser.has_value()) {
+        for (auto const& mapping : personas.profile_mappings) {
+            if (!root.get_string("ua"sv).has_value() || *root.get_string("ua"sv) != mapping.user_agent) {
+                bool referenced = false;
+                if (auto custom = root.get_object("custom"sv); custom.has_value()) {
+                    custom->for_each_member([&](String const&, JsonValue const& value) {
+                        if (value.is_string() && value.as_string() == mapping.user_agent)
+                            referenced = true;
+                        else if (value.is_array() && any_of(value.as_array().values(), [&](auto const& item) {
+                                     return item.is_string() && item.as_string() == mapping.user_agent;
+                                 }))
+                            referenced = true;
+                    });
+                }
+                if (!referenced)
+                    TRY(add_backup_diagnostic(
+                        result, "parser"sv,
+                        "Parser-only candidate rows remain in the backup source and are not appended by settings transfer; use the separate persona import"sv));
+            }
+        }
+    }
+
+    auto validated = IdentityPolicy::create(result.proposed_configuration);
+    if (validated.is_error())
+        return Error::from_string_literal(
+            "Ray settings proposal exceeds native policy validation; no settings "
+            "were applied");
+    auto encoded = IdentityPolicyConfigurationCodec::encode(result.proposed_configuration);
+    if (encoded.is_error())
+        return encoded.release_error();
+    auto current_encoded = IdentityPolicyConfigurationCodec::encode(current);
+    if (current_encoded.is_error())
+        return current_encoded.release_error();
+    result.has_changes = encoded.value() != current_encoded.value();
+    return result;
+}
+
+static Optional<StringView> ray_mode_name(IdentitySelectorMode mode)
+{
+    switch (mode) {
+    case IdentitySelectorMode::Structured:
+    case IdentitySelectorMode::Blacklist:
+        return "blacklist"sv;
+    case IdentitySelectorMode::Whitelist:
+        return "whitelist"sv;
+    case IdentitySelectorMode::Custom:
+        return "custom"sv;
+    }
+    return {};
+}
+
+ErrorOr<RayIdentityBackupExport>
+RayConfigurationImport::export_supported_backup(
+    IdentityPolicyConfiguration const& configuration)
+{
+    auto validated = TRY(IdentityPolicy::create(configuration));
+    (void)validated;
+    RayIdentityBackupExport result;
+    JsonObject root;
+    auto mode = ray_mode_name(configuration.selector_mode);
+    VERIFY(mode.has_value());
+    root.set("mode"sv, *mode);
+    root.set("ua"sv, ""sv);
+    root.set("userAgentData"sv, false);
+
+    auto diagnostic = [&](StringView path, StringView message) -> ErrorOr<void> {
+        if (result.diagnostics.size() < maximum_diagnostics)
+            TRY(result.diagnostics.try_append(
+                { TRY(String::from_utf8(path)), TRY(String::from_utf8(message)) }));
+        return {};
+    };
+    auto append_hosts = [&](StringView key,
+                            Vector<String> const& hosts) -> ErrorOr<void> {
+        JsonArray array;
+        for (auto const& host : hosts) {
+            auto exported = ray_native_host_pattern(host.bytes_as_string_view());
+            if (!exported.has_value()) {
+                TRY(diagnostic(
+                    key,
+                    "A native host spelling is outside Ray's portable ASCII host subset and was omitted"sv));
+                continue;
+            }
+            array.must_append(exported.release_value());
+        }
+        result.selector_count += array.size();
+        root.set(key, move(array));
+        return {};
+    };
+    TRY(append_hosts("blacklist"sv, configuration.blacklist_hosts));
+    TRY(append_hosts("whitelist"sv, configuration.whitelist_hosts));
+    JsonArray protected_keywords;
+    for (auto const& keyword : configuration.protected_url_keywords)
+        protected_keywords.must_append(keyword);
+    root.set("protected"sv, move(protected_keywords));
+
+    JsonObject parser;
+    HashTable<String> exported_user_agents;
+    HashMap<String, IdentityProfile> exported_personas;
+    auto user_agent_for = [&](StringView profile_id,
+                              StringView path) -> ErrorOr<Optional<String>> {
+        auto profile = configuration.profiles.first_matching(
+            [&](auto const& value) { return value.id == profile_id; });
+        if (!profile.has_value())
+            return Error::from_string_literal(
+                "Ray export references a missing native profile");
+        if (profile->mode != IdentityProfileMode::Replace || !profile->user_agent.has_value() || profile->user_agent->is_empty() || profile->user_agent->bytes().size() > maximum_user_agent_bytes || profile->user_agent->contains("${"sv) || contains_controls(profile->user_agent->bytes_as_string_view()) || profile->compatibility_mode.has_value() || profile->client_hints.has_value()) {
+            TRY(diagnostic(
+                path,
+                "This native profile is not an exact Ray literal replacement; the row or containing selector was omitted"sv));
+            return {};
+        }
+        auto ua = *profile->user_agent;
+        if (auto prior = exported_personas.get(ua); prior.has_value()) {
+            if (!same_persona(prior.value(), profile.value())) {
+                TRY(diagnostic(
+                    path,
+                    "Two native profiles use the same HTTP User-Agent with different navigator semantics; the later reference was omitted"sv));
+                return {};
+            }
+            return ua;
+        }
+        TRY(exported_user_agents.try_set(ua));
+        TRY(exported_personas.try_set(ua, profile.value()));
+        {
+            if (profile->navigator.has_value()) {
+                JsonObject properties;
+                auto set_optional = [&](StringView key, Optional<String> const& value) {
+                    if (value.has_value())
+                        properties.set(key, *value);
+                };
+                auto const& nav = *profile->navigator;
+                set_optional("appVersion"sv, nav.app_version);
+                set_optional("platform"sv, nav.platform);
+                set_optional("vendor"sv, nav.vendor);
+                set_optional("product"sv, nav.product);
+                set_optional("oscpu"sv, nav.oscpu);
+                set_optional("productSub"sv, nav.product_sub);
+                set_optional("buildID"sv, nav.build_id);
+                set_optional("userAgent"sv, nav.user_agent);
+                for (auto deleted : nav.deleted_properties) {
+                    switch (deleted) {
+                    case IdentityNavigatorProperty::AppVersion:
+                        properties.set("appVersion"sv, "[delete]"sv);
+                        break;
+                    case IdentityNavigatorProperty::Platform:
+                        properties.set("platform"sv, "[delete]"sv);
+                        break;
+                    case IdentityNavigatorProperty::Vendor:
+                        properties.set("vendor"sv, "[delete]"sv);
+                        break;
+                    case IdentityNavigatorProperty::Product:
+                        properties.set("product"sv, "[delete]"sv);
+                        break;
+                    case IdentityNavigatorProperty::Oscpu:
+                        properties.set("oscpu"sv, "[delete]"sv);
+                        break;
+                    case IdentityNavigatorProperty::ProductSub:
+                        properties.set("productSub"sv, "[delete]"sv);
+                        break;
+                    case IdentityNavigatorProperty::BuildID:
+                        properties.set("buildID"sv, "[delete]"sv);
+                        break;
+                    case IdentityNavigatorProperty::UserAgent:
+                        properties.set("userAgent"sv, "[delete]"sv);
+                        break;
+                    }
+                }
+                if (!properties.is_empty())
+                    parser.set(ua, move(properties));
+            }
+        }
+        return ua;
+    };
+
+    if (configuration.default_profile_id.has_value()) {
+        auto ua = TRY(user_agent_for(*configuration.default_profile_id,
+            "defaultProfileId"sv));
+        if (ua.has_value())
+            root.set("ua"sv, ua.release_value());
+    }
+    JsonObject custom;
+    if (configuration.selector_mode == IdentitySelectorMode::Custom) {
+        if (configuration.custom_fallback_profile_ids.size() > 1) {
+            TRY(diagnostic(
+                "customFallbackProfileIds"sv,
+                "This multi-candidate native fallback was omitted because native chooses one stable session profile while Ray chooses randomly per request"sv));
+        } else if (configuration.custom_fallback_profile_ids.size() == 1) {
+            auto ua = TRY(user_agent_for(configuration.custom_fallback_profile_ids[0],
+                "customFallbackProfileIds"sv));
+            if (ua.has_value())
+                custom.set("*"sv, ua.release_value());
+        }
+        HashTable<String> custom_keys;
+        for (auto const& pool : configuration.custom_pools) {
+            if (pool.profile_ids.size() > 1) {
+                TRY(diagnostic(
+                    pool.id,
+                    "This multi-candidate native pool was omitted because native chooses one stable session profile while Ray chooses randomly per request"sv));
+                continue;
+            }
+            StringBuilder key_builder;
+            bool valid = true;
+            for (size_t index = 0; index < pool.host_patterns.size(); ++index) {
+                auto host = ray_native_host_pattern(
+                    pool.host_patterns[index].bytes_as_string_view());
+                if (!host.has_value()) {
+                    valid = false;
+                    break;
+                }
+                if (index)
+                    TRY(key_builder.try_append(", "));
+                TRY(key_builder.try_append(host->bytes_as_string_view()));
+            }
+            if (!valid) {
+                TRY(diagnostic(
+                    pool.id,
+                    "This native pool host group cannot be represented by Ray's portable hostname form"sv));
+                continue;
+            }
+            auto key = TRY(key_builder.to_string());
+            if (custom_keys.contains(key)) {
+                TRY(diagnostic(
+                    pool.id,
+                    "Overlapping native groups collapse to the same Ray key and this pool was omitted"sv));
+                continue;
+            }
+            TRY(custom_keys.try_set(key));
+            JsonArray choices;
+            for (auto const& id : pool.profile_ids) {
+                auto ua = TRY(user_agent_for(id, pool.id));
+                if (!ua.has_value()) {
+                    valid = false;
+                    break;
+                }
+                choices.must_append(ua.release_value());
+            }
+            if (!valid)
+                continue;
+            if (choices.size() == 1) {
+                custom.set(key, choices.values()[0]);
+                ++result.selector_count;
+            } else {
+                custom.set(key, move(choices));
+                ++result.selector_count;
+            }
+        }
+        root.set("custom"sv, move(custom));
+    }
+    if (!parser.is_empty())
+        root.set("parser"sv, move(parser));
+
+    if (configuration.selector_mode == IdentitySelectorMode::Structured)
+        TRY(diagnostic(
+            "selectorMode"sv,
+            "Structured native policy is exported as an empty Ray blacklist with its default profile; native site rules are listed separately as omitted"sv));
+    if (configuration.selector_mode != IdentitySelectorMode::Custom && (!configuration.custom_pools.is_empty() || !configuration.custom_fallback_profile_ids.is_empty()))
+        TRY(diagnostic(
+            "custom"sv,
+            "Native custom pools are inactive in the selected mode and were omitted from the Ray backup"sv));
+    if (configuration.profiles.size() > exported_user_agents.size())
+        TRY(diagnostic(
+            "profiles"sv,
+            "Unreferenced, unsupported, or conflicting native profiles were omitted from this selector-focused Ray backup"sv));
+    if (!configuration.site_rules.is_empty())
+        TRY(diagnostic(
+            "siteRules"sv,
+            "Native typed site rules have no equivalent Ray backup field and were omitted"sv));
+    if (!configuration.window_overrides.is_empty() || !configuration.tab_overrides.is_empty())
+        TRY(diagnostic(
+            "contextOverrides"sv,
+            "Native window/tab overrides are session context and are not included in a Ray backup"sv));
+    if (configuration.google_site_rules_override_context)
+        TRY(diagnostic(
+            "googleSiteRulesOverrideContext"sv,
+            "Native context precedence is not represented in a Ray backup"sv));
+    TRY(diagnostic(
+        "userAgentData"sv,
+        "Ray's global Client Hints generation has no equivalent for native per-profile settings; export disables generated hints and does not claim request-header parity"sv));
+
+    result.profile_count = exported_user_agents.size();
+    result.json = TRY(root.serialized());
+    if (result.json.bytes().size() > maximum_document_bytes)
+        return Error::from_string_literal("Ray export exceeds its 8 MiB limit");
     return result;
 }
 

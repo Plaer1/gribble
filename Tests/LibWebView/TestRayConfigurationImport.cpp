@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonValue.h>
 #include <AK/StringBuilder.h>
 #include <LibTest/TestCase.h>
+#include <LibWebView/Identity/Policy.h>
 #include <LibWebView/Identity/PolicyConfigurationCodec.h>
 #include <LibWebView/Identity/RayConfigurationImport.h>
 
@@ -255,4 +257,181 @@ TEST_CASE(ray_import_validates_appended_profiles_with_full_current_policy)
     current.default_profile_id = "missing-profile"_string;
     auto result = RayConfigurationImport::preview(R"({"ua":"New/1"})"sv, current);
     EXPECT(result.is_error());
+}
+
+TEST_CASE(
+    ray_backup_preview_applies_representable_selectors_and_preserves_native_context)
+{
+    auto source = R"json({"ua":"Ray/1","mode":"custom","blacklist":["ads.example"],"whitelist":["shop.example"],"protected":["/protected/"],"custom":{"news.example":["News/1","News/2"]},"parser":{"Ray/1":{"platform":"RayOS"}},"remote-address":"https://remote.invalid/prefs","managed":{"mode":"whitelist"}})json"sv;
+    auto current = IdentityPolicyConfiguration {};
+    current.selector_mode = IdentitySelectorMode::Whitelist;
+    current.whitelist_hosts.append("existing.example"_string);
+    current.site_rules.append({ .id = "existing-native"_string,
+        .order = 0,
+        .enabled = true,
+        .host_pattern = "keep.example"_string,
+        .scheme = {},
+        .port = {},
+        .path_glob = "*"_string,
+        .action = IdentityPolicyAction::Native,
+        .profile_id = {} });
+
+    auto preview = MUST(RayConfigurationImport::preview_backup(source, current));
+    auto const& candidate = preview.proposed_configuration;
+    EXPECT_EQ(candidate.selector_mode, IdentitySelectorMode::Custom);
+    EXPECT_EQ(candidate.blacklist_hosts.size(), 1u);
+    EXPECT_EQ(candidate.whitelist_hosts.size(), 1u);
+    EXPECT_EQ(candidate.whitelist_hosts[0], "shop.example"_string);
+    EXPECT_EQ(candidate.protected_url_keywords.size(), 1u);
+    EXPECT_EQ(candidate.custom_pools.size(), 1u);
+    EXPECT_EQ(candidate.default_profile_id.value(), "ray-import-0"_string);
+    ASSERT_EQ(candidate.site_rules.size(), 1u);
+    EXPECT_EQ(candidate.site_rules[0].id, "existing-native"_string);
+    EXPECT(any_of(preview.diagnostics, [](auto const& item) {
+        return item.path == "remote-address"_string;
+    }));
+    EXPECT(any_of(preview.diagnostics, [](auto const& item) {
+        return item.path == "preferences"_string;
+    }));
+    EXPECT(any_of(preview.diagnostics, [](auto const& item) {
+        return item.message.contains("stable per session"sv);
+    }));
+    auto encoded = MUST(IdentityPolicyConfigurationCodec::encode(candidate));
+    auto decoded = MUST(IdentityPolicyConfigurationCodec::decode(encoded));
+    EXPECT_EQ(decoded.selector_mode, candidate.selector_mode);
+    EXPECT_EQ(decoded.custom_pools.size(), candidate.custom_pools.size());
+    ASSERT_EQ(decoded.site_rules.size(), 1u);
+    EXPECT_EQ(decoded.site_rules[0].id, "existing-native"_string);
+}
+
+TEST_CASE(ray_backup_supported_export_reports_stable_pool_semantic_difference)
+{
+    IdentityPolicyConfiguration policy;
+    IdentityProfile first { .id = "first"_string,
+        .label = "First"_string,
+        .group = "Test"_string,
+        .badge = {},
+        .mode = IdentityProfileMode::Replace,
+        .user_agent = "First/1"_string,
+        .navigator = {},
+        .client_hints = {},
+        .compatibility_mode = {} };
+    IdentityProfile second { .id = "second"_string,
+        .label = "Second"_string,
+        .group = "Test"_string,
+        .badge = {},
+        .mode = IdentityProfileMode::Replace,
+        .user_agent = "Second/1"_string,
+        .navigator = {},
+        .client_hints = {},
+        .compatibility_mode = {} };
+    policy.profiles.append(move(first));
+    policy.profiles.append(move(second));
+    policy.selector_mode = IdentitySelectorMode::Custom;
+    policy.custom_fallback_profile_ids.append("first"_string);
+    policy.custom_fallback_profile_ids.append("second"_string);
+    policy.custom_pools.append({ "news"_string,
+        { "news.example"_string },
+        { "first"_string, "second"_string } });
+    auto exported = MUST(RayConfigurationImport::export_supported_backup(policy));
+    EXPECT_EQ(exported.profile_count, 2u);
+    EXPECT(any_of(exported.diagnostics, [](auto const& item) {
+        return item.message.contains(
+            "omitted because native chooses one stable session profile"sv);
+    }));
+    auto json = MUST(JsonValue::from_string(exported.json));
+    EXPECT_EQ(json.as_object().get_string("mode"sv).value(), "custom"_string);
+    auto custom = json.as_object().get_object("custom"sv);
+    ASSERT(custom.has_value());
+    EXPECT(custom->is_empty());
+}
+
+TEST_CASE(ray_import_existing_persona_mapping_survives_full_profile_capacity)
+{
+    Vector<IdentityProfile> profiles;
+    profiles.ensure_capacity(IdentityPolicy::maximum_profiles);
+    IdentityProfile existing {
+        .id = "ray-existing"_string,
+        .label = "Ray existing"_string,
+        .group = "Existing"_string,
+        .badge = {},
+        .mode = IdentityProfileMode::Replace,
+        .user_agent = "Ray/Existing"_string,
+        .navigator = {},
+        .client_hints = {},
+        .compatibility_mode = {},
+    };
+    profiles.append(existing);
+    for (size_t index = 1; index < IdentityPolicy::maximum_profiles; ++index) {
+        profiles.append({
+            .id = MUST(String::formatted("full-{}", index)),
+            .label = "Full"_string,
+            .group = "Existing"_string,
+            .badge = {},
+            .mode = IdentityProfileMode::Replace,
+            .user_agent = MUST(String::formatted("Existing/{}", index)),
+            .navigator = {},
+            .client_hints = {},
+            .compatibility_mode = {},
+        });
+    }
+    auto preview = MUST(RayConfigurationImport::preview(
+        R"({"ua":"Ray/Existing"})"sv,
+        policy_with({ profiles.data(), profiles.size() })));
+    EXPECT(preview.profiles.is_empty());
+    ASSERT_EQ(preview.profile_mappings.size(), 1u);
+    EXPECT_EQ(preview.profile_mappings[0].profile_id, "ray-existing"_string);
+}
+
+TEST_CASE(
+    ray_backup_unrepresentable_custom_row_preserves_existing_custom_family)
+{
+    IdentityProfile existing {
+        .id = "kept-profile"_string,
+        .label = "Kept"_string,
+        .group = "Existing"_string,
+        .badge = {},
+        .mode = IdentityProfileMode::Replace,
+        .user_agent = "Kept/1"_string,
+        .navigator = {},
+        .client_hints = {},
+        .compatibility_mode = {},
+    };
+    auto current = policy_with({ &existing, 1 });
+    current.selector_mode = IdentitySelectorMode::Blacklist;
+    current.blacklist_hosts.append("existing-block.example"_string);
+    current.custom_pools.append(
+        { "kept-pool"_string, { "kept.example"_string }, { "kept-profile"_string } });
+    auto preview = MUST(RayConfigurationImport::preview_backup(
+        R"({"mode":"custom","custom":{"new.example":"New/1","bad/path":"Skipped/1"}})"sv,
+        current));
+    EXPECT_EQ(preview.proposed_configuration.custom_pools.size(), 1u);
+    EXPECT_EQ(preview.proposed_configuration.custom_pools[0].id,
+        "kept-pool"_string);
+    EXPECT_EQ(preview.proposed_configuration.selector_mode,
+        IdentitySelectorMode::Blacklist);
+    EXPECT_EQ(preview.proposed_configuration.blacklist_hosts[0],
+        "existing-block.example"_string);
+    EXPECT_EQ(preview.proposed_configuration.profiles.size(), 1u);
+    EXPECT_EQ(preview.appended_profile_count, 0u);
+    EXPECT(!preview.has_changes);
+    EXPECT(any_of(preview.diagnostics, [](auto const& item) {
+        return item.message.contains(
+            "complete custom family is preserved unchanged"sv);
+    }));
+}
+
+TEST_CASE(ray_backup_single_candidate_custom_rules_round_trip_through_supported_export)
+{
+    auto imported = MUST(RayConfigurationImport::preview_backup(
+        R"({"ua":"Default/1","mode":"custom","custom":{"shop.example":"Shop/2"}})"sv,
+        IdentityPolicyConfiguration {}));
+    auto exported = MUST(RayConfigurationImport::export_supported_backup(imported.proposed_configuration));
+    auto round_trip = MUST(RayConfigurationImport::preview_backup(exported.json, IdentityPolicyConfiguration {}));
+    auto before = MUST(IdentityPolicy::create(imported.proposed_configuration));
+    auto after = MUST(IdentityPolicy::create(round_trip.proposed_configuration));
+    EXPECT_EQ(before.resolve("https://shop.example/item"sv).profile.user_agent.value(), "Shop/2"_string);
+    EXPECT_EQ(after.resolve("https://shop.example/item"sv).profile.user_agent.value(), "Shop/2"_string);
+    EXPECT_EQ(before.resolve("https://other.example/item"sv).profile.user_agent.value(), "Default/1"_string);
+    EXPECT_EQ(after.resolve("https://other.example/item"sv).profile.user_agent.value(), "Default/1"_string);
 }
