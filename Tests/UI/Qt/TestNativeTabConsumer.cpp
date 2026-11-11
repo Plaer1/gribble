@@ -590,18 +590,29 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 auto settled_window_id = window.session_window_id();
                 auto settled_active_tab = settled_window_id.has_value() ? observed_model->active_tab(settled_window_id.value()) : Optional<WebView::SessionTabId> {};
                 auto settled_selected_tab = settled_window_id.has_value() ? observed_model->selected_tab(settled_window_id.value()) : Optional<WebView::SessionTabId> {};
+                auto ordinary_background_loaded = ordinary_background_tab && ordinary_background_tab->is_loaded();
+                auto ordinary_background_not_loading = ordinary_background_loaded && !ordinary_background_tab->view().is_loading();
+                auto ordinary_background_title_matches = ordinary_background_loaded && ordinary_background_tab->view().title().to_utf8() == "Ordinary background tab"sv;
+                auto ordinary_background_id = ordinary_background_tab ? ordinary_background_tab->logical_tab_id() : 0;
+                auto settled_current_id = window.current_tab() ? window.current_tab()->logical_tab_id() : 0;
+                auto settled_active_id = settled_active_tab.value_or(0);
+                auto settled_selected_id = settled_selected_tab.value_or(0);
+                auto expected_id = expected_active;
+                bool settled_current_matches = window.current_tab()
+                    && window.current_tab()->logical_tab_id() == (bulk_foreground ? expected_active : original_tab->logical_tab_id());
+                bool settled_active_matches = settled_active_tab.has_value() && settled_active_tab.value() == expected_active;
+                bool settled_selection_matches = settled_selected_tab.has_value() && settled_selected_tab.value() == expected_active;
                 bool settled_valid = static_cast<size_t>(window.tab_count()) == expected_rows
                     && observed_model->tab_count() == expected_rows
                     && observed_model->stack_count() == expected_stacks
                     && settled_counts.dormant_tab_count == (nested_seed ? 4100u : (bulk_foreground ? 2999u : 3000u))
                     && settled_loaded_tab_hosts >= 2u && settled_loaded_tab_hosts <= (bulk_foreground ? 3u : 2u)
-                    && ordinary_background_tab && ordinary_background_tab->is_loaded()
-                    && !ordinary_background_tab->view().is_loading()
-                    && ordinary_background_tab->view().title().to_utf8() == "Ordinary background tab"sv
-                    && window.current_tab()
-                    && window.current_tab()->logical_tab_id() == (bulk_foreground ? expected_active : original_tab->logical_tab_id())
-                    && settled_active_tab.has_value() && settled_active_tab.value() == expected_active
-                    && settled_selected_tab.has_value() && settled_selected_tab.value() == expected_active
+                    && ordinary_background_loaded
+                    && ordinary_background_not_loading
+                    && ordinary_background_title_matches
+                    && settled_current_matches
+                    && settled_active_matches
+                    && settled_selection_matches
                     && structural_delta_count == expected_structural_deltas
                     && inserted_item_count == expected_inserted
                     && removed_item_count == 0
@@ -613,6 +624,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 }
                 timeout_timer->stop();
                 if (!settled_valid) {
+                    warnln("settled identity detail: ordinary_loaded={} ordinary_not_loading={} ordinary_title_matches={} ordinary_tab_id={} current_tab_id={} current_matches={} expected_active_id={} active_tab_id={} active_matches={} selected_tab_id={} selection_matches={}",
+                        ordinary_background_loaded, ordinary_background_not_loading, ordinary_background_title_matches,
+                        ordinary_background_id, settled_current_id, settled_current_matches, expected_id,
+                        settled_active_id, settled_active_matches, settled_selected_id, settled_selection_matches);
                     warnln("settled native-scale state: widgets={} rows={} stacks={} dormant={} loaded_hosts={} structural_deltas={} inserted={} removed={} moved={}",
                         window.tab_count(), observed_model->tab_count(), observed_model->stack_count(), settled_counts.dormant_tab_count,
                         settled_loaded_tab_hosts, structural_delta_count, inserted_item_count, removed_item_count, moved_item_count);

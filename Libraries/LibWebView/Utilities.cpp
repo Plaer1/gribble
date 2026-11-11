@@ -84,7 +84,10 @@ ErrorOr<JsonObject> read_json_file(ByteString const& path)
 ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value)
 {
     auto* trace = ::getenv("LADYBIRD_GESTURE_SETTINGS_TRACE");
-    bool trace_settings_write = trace && trace[0] == '1' && trace[1] == '\0' && LexicalPath::basename(path) == "Settings.json"sv;
+    bool trace_requested = trace && trace[0] == '1' && trace[1] == '\0';
+    if (trace_requested)
+        dbgln("SETTINGS_JSON_WRITE_STAGE: entry path={}", path);
+    bool trace_settings_write = trace_requested && LexicalPath::basename(path) == "Settings.json"sv;
     auto log_stage = [trace_settings_write](StringView stage) {
         if (trace_settings_write)
             dbgln("SETTINGS_JSON_WRITE_STAGE: {}", stage);

@@ -1594,6 +1594,8 @@ ErrorOr<void> Settings::set_gesture_settings(Web::Interaction::GestureConfigurat
     log_stage("serialize-settings-after"sv);
     settings_json.as_object().set(GESTURE_SETTINGS_KEY, move(gesture_settings_json));
     log_stage("write-before"sv);
+    if (trace_stages)
+        dbgln("GESTURE_SETTINGS_STAGE: write-call path={}", m_settings_path);
     TRY(write_json_file(m_settings_path, settings_json));
     log_stage("write-after"sv);
 
