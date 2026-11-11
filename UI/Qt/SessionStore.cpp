@@ -18,6 +18,7 @@
 #include <LibURL/Parser.h>
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
 #include <LibWebView/HistoryDebug.h>
+#include <LibWebView/TabModelSnapshot.h>
 #include <UI/Qt/SessionStore.h>
 
 namespace Ladybird {
@@ -837,7 +838,7 @@ ErrorOr<Optional<String>> SessionStore::PersistedStorage::tab_incarnation(Sessio
         [&](Database::ResultRow& row) -> ErrorOr<void> {
             if (incarnation.has_value())
                 return Error::from_string_literal("Duplicate logical tab incarnation rows");
-            auto value = TRY(String::from_byte_string(TRY(row.read_text("incarnation"sv, 32))));
+            auto value = TRY(row.read_text("incarnation"sv, 32));
             if (!WebView::LogicalTabIdentity { tab_id, value }.is_valid())
                 return Error::from_string_literal("Invalid logical tab incarnation");
             incarnation = move(value);
@@ -2000,14 +2001,14 @@ ErrorOr<Optional<WebView::LogicalTabIdentity>> SessionStore::logical_tab_identit
         incarnation = TRY(m_persisted_storage->tab_incarnation(tab_id));
     } else {
         if (!m_transient_storage.find_tab(tab_id))
-            return {};
+            return Optional<WebView::LogicalTabIdentity> {};
         auto it = m_transient_tab_incarnations.find(tab_id);
         if (it == m_transient_tab_incarnations.end())
-            return {};
+            return Optional<WebView::LogicalTabIdentity> {};
         incarnation = it->value;
     }
     if (!incarnation.has_value())
-        return {};
+        return Optional<WebView::LogicalTabIdentity> {};
     WebView::LogicalTabIdentity identity { tab_id, incarnation.release_value() };
     if (!identity.is_valid())
         return Error::from_string_literal("Stored logical tab identity is invalid");
@@ -2274,7 +2275,9 @@ ErrorOr<void> SessionStore::transfer_tabs_with_stack_snapshots(StackTransfer tra
             .activation_sequence = window->activation_sequence,
             .geometry = window->geometry,
         };
-        write.tabs_in_order.extend(tab_ids);
+        write.tabs_in_order.ensure_capacity(tab_ids.size());
+        for (auto tab_id : tab_ids)
+            write.tabs_in_order.append(tab_id);
         for (auto tab_id : tab_ids) {
             auto const* tab = m_transient_storage.find_tab(tab_id);
             if (!tab || (tab->window_id != transfer.source_window_id && tab->window_id != transfer.target_window_id))
@@ -2351,7 +2354,7 @@ ErrorOr<Vector<SessionTabId>> SessionStore::append_tabs_with_typed_stack_snapsho
     new_incarnations.ensure_capacity(urls.size());
     for (size_t index = 0; index < urls.size(); ++index) {
         auto tab_id = TRY(m_tab_id_allocator.allocate());
-        auto incarnation = TRY(create_logical_tab_incarnation());
+        auto incarnation = create_logical_tab_incarnation();
         WebView::LogicalTabIdentity identity { tab_id, incarnation };
         if (!identity.is_valid())
             return Error::from_string_literal("Unable to create a valid logical tab identity");

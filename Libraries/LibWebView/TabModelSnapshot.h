@@ -14,9 +14,11 @@
 #include <AK/Vector.h>
 #include <LibWebView/TabModel.h>
 
-namespace WebView {
-
+namespace Ladybird {
 class BookmarkStackImport;
+}
+
+namespace WebView {
 
 struct WEBVIEW_API TabModelSnapshotTab {
     TabModelRecord record {};
@@ -47,7 +49,7 @@ struct WEBVIEW_API TabModelSnapshot {
     ErrorOr<TabModel> restore() const;
 
 private:
-    friend class BookmarkStackImport;
+    friend class Ladybird::BookmarkStackImport;
     static ErrorOr<TabModelSnapshot> capture_for_import(TabModel const&, SessionWindowId);
 };
 
