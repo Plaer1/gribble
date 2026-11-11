@@ -675,7 +675,7 @@ def run_test(webdriver_binary):
                                 poll();
                             });
                             const send = (name, payload, responseName) => new Promise((resolve, reject) => {
-                                const requestId = `mutation-race-${Date.now()}-${Math.random()}`;
+                                const requestId = `mutation-race-${Date.now()}-${Math.floor(Math.random() * Number.MAX_SAFE_INTEGER).toString(36)}`;
                                 const timeout = setTimeout(() => reject(new Error(`Timed out waiting for ${name}`)), 15000);
                                 const listener = event => {
                                     if (event.detail?.name !== responseName || event.detail.data?.requestId !== requestId) return;

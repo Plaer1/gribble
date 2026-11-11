@@ -109,6 +109,7 @@ def run_test(webdriver_binary, screenshot_path=None):
             ready = wait_for("document.querySelector('#favorites-strip') && document.querySelector('#widget-grid textarea[aria-label=\"Dashboard notes\"]')")
             assert ready.get("result"), f"New Tab dashboard did not become ready: {ready}"
             stack_scope = wait_for("""
+                (() => {
                 const stacks = document.querySelector('[data-widget="stacks"] .widget-content')?.textContent || '';
                 const resources = document.querySelector('[data-widget="resources"] .widget-content')?.textContent || '';
                 const blocking = document.querySelector('[data-widget="blocking"] .widget-content')?.textContent || '';
@@ -116,6 +117,7 @@ def run_test(webdriver_binary, screenshot_path=None):
                     && resources.includes('Whole-browser process usage')
                     && resources.includes('Logical tabs')
                     && blocking.includes('Enabled subscriptions');
+                })()
             """)
             assert stack_scope.get("result"), f"Native window-backed dashboard statistics did not arrive: {stack_scope}"
 
@@ -155,17 +157,21 @@ def run_test(webdriver_binary, screenshot_path=None):
             assert folder_selection["selected"] == "fixture-stack-folder", folder_selection
             assert folder_selection["stackEnabled"], folder_selection
             folder_favorites = wait_for("""
+                (() => {
                 const links = [...document.querySelectorAll('#favorites-strip a')];
                 return links.length === 2 && links.map(link => link.title).join('|') === 'Stack child one|Stack child two';
+                })()
             """)
             assert folder_favorites.get("result"), f"Folder selection did not update native bookmark favorites: {folder_favorites}"
             click_selector("#open-favorites-folder-background")
             folder_opened = wait_for("document.querySelector('#favorite-folder-action-status')?.textContent === 'Bookmark folder opened as a stack.'")
             assert folder_opened.get("result"), f"Native dashboard did not create a background folder stack: {folder_opened}"
             stack_summary = wait_for("""
+                (() => {
                 const item = [...document.querySelectorAll('[data-widget="stacks"] .stack-summary-list li')]
                     .find(row => row.querySelector('strong')?.textContent === 'Dashboard fixture stack');
                 return item && item.textContent.includes('2 direct items') && item.textContent.includes('2 descendants');
+                })()
             """)
             assert stack_summary.get("result"), f"NewTabPage did not report the native bookmark stack and children: {stack_summary}"
             folder_stats = script("""

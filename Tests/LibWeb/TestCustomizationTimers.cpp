@@ -263,7 +263,7 @@ TEST_CASE(isolated_timer_strings_functions_and_detachment)
             VERIFY(vm.pop_execution_context() == &document_settings.realm_execution_context());
         });
         Web::HTML::TimerHandler timer_handler { Utf16String {} };
-        timer_handler.set<GC::Ref<Web::WebIDL::CallbackType>>(callback_context);
+        timer_handler.set<GC::Ref<Web::WebIDL::CallbackType>>(move(callback_context));
         auto cross_world_interval = document->window()->set_interval(move(timer_handler), 50, {});
         VERIFY(!cross_world_interval.is_exception());
     }
