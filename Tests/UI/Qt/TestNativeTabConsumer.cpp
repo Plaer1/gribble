@@ -417,10 +417,32 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                         if (tab && tab->is_loaded())
                             ++loaded_hosts;
                     }
-                    if (expected.is_error() || actual.is_error() || expected.value() != actual.value()
-                        || model.tab_count() != 4102u || model.stack_count() != 5u || counts.dormant_tab_count != 4100u
-                        || loaded_hosts > 2
-                        || !nested_tree_matches(model, window.session_window_id().value(), base_url.bytes_as_string_view())) {
+                    bool snapshot_matches = !expected.is_error() && !actual.is_error() && expected.value() == actual.value();
+                    auto restore_window_id = window.session_window_id();
+                    bool window_present = restore_window_id.has_value();
+                    bool tree_matches = window_present && nested_tree_matches(model, restore_window_id.value(), base_url.bytes_as_string_view());
+                    bool rows_match = model.tab_count() == 4102u;
+                    bool stacks_match = model.stack_count() == 5u;
+                    bool dormant_match = counts.dormant_tab_count == 4100u;
+                    bool hosts_match = loaded_hosts <= 2;
+                    if (!snapshot_matches || !rows_match || !stacks_match || !dormant_match || !hosts_match || !window_present || !tree_matches) {
+                        warnln("Nested restore diagnostics: expected_error={} actual_error={} snapshot_matches={} expected_bytes={} actual_bytes={} rows={}/4102 stacks={}/5 dormant={}/4100 loaded_hosts={}/2 window_present={} tree_matches={}",
+                            expected.is_error(), actual.is_error(), snapshot_matches,
+                            expected.is_error() ? 0 : expected.value().bytes_as_string_view().length(),
+                            actual.is_error() ? 0 : actual.value().bytes_as_string_view().length(),
+                            model.tab_count(), model.stack_count(), counts.dormant_tab_count, loaded_hosts, window_present, tree_matches);
+                        if (!expected.is_error() && !actual.is_error() && !snapshot_matches) {
+                            auto expected_bytes = expected.value().bytes_as_string_view();
+                            auto actual_bytes = actual.value().bytes_as_string_view();
+                            size_t first_difference = 0;
+                            auto common_length = min(expected_bytes.length(), actual_bytes.length());
+                            while (first_difference < common_length && expected_bytes[first_difference] == actual_bytes[first_difference])
+                                ++first_difference;
+                            auto context_start = first_difference > 40 ? first_difference - 40 : 0;
+                            auto expected_context = expected_bytes.substring_view(context_start, min(static_cast<size_t>(80), expected_bytes.length() - context_start));
+                            auto actual_context = actual_bytes.substring_view(context_start, min(static_cast<size_t>(80), actual_bytes.length() - context_start));
+                            warnln("Nested restore snapshot first difference byte={} expected_context=[{}] actual_context=[{}]", first_difference, expected_context, actual_context);
+                        }
                         timeout_timer->stop();
                         fail_fixture("nested restore changed the exact tree or loaded a dormant row after a bounded event-loop settle"sv);
                         return;

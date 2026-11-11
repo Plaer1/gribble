@@ -889,10 +889,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             if (window.tab_count() != 4 || current == original_tab || !current->is_loaded()
                 || Ladybird::tab_has_url(*current, foreground_link_url_text) || Ladybird::tab_has_url(*current, background_link_url_text))
                 return;
-            if (current->url() != Ladybird::Application::settings().new_tab_page_url()) {
-                Ladybird::fail_fixture("non-link New Tab stroke did not open the configured New Tab URL"sv);
+            // The new tab is created synchronously, but its URL is published through the Hub's asynchronous view-state
+            // update. Keep polling the same tab until that authoritative snapshot reports the requested destination.
+            if (current->url() != Ladybird::Application::settings().new_tab_page_url())
                 return;
-            }
             {
                 size_t loaded_hosts = 0;
                 for (int index = 0; index < window.tab_count(); ++index) {
