@@ -813,6 +813,7 @@ void LocalNavigable::continue_navigation_at_population(NavigationPopulationReque
         move(navigation_params),
         request.csp_navigation_type,
         Bindings::NavigationTimingType::Navigate,
+        false,
         output,
         GC::create_function(navigable->heap(), GC::captures(navigable, history_entry, request.history_handling, request.navigation_id, request.user_involvement), [](auto& navigable, auto& history_entry, auto& history_handling, auto& navigation_id, auto& user_involvement, GC::Ptr<PopulateSessionHistoryEntryDocumentOutput> output) {
             // AD-HOC: This check is not in the spec but we should not continue navigation if ongoing navigation id has changed.
@@ -2977,6 +2978,7 @@ void LocalNavigable::queue_navigation_and_traversal_task_for_session_history_ent
     NavigationParamsVariant navigation_params,
     ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type,
     Bindings::NavigationTimingType navigation_timing_type,
+    bool allow_browser_owned_history_traversal,
     GC::Ref<PopulateSessionHistoryEntryDocumentOutput> output,
     GC::Ptr<GC::Function<void(GC::Ptr<PopulateSessionHistoryEntryDocumentOutput>)>> completion_steps)
 {
@@ -2988,11 +2990,15 @@ void LocalNavigable::queue_navigation_and_traversal_task_for_session_history_ent
         (*params)->document_id = output->document_id;
 
     // 5. Queue a global task on the navigation and traversal task source, given navigable's active window, to run these steps:
-    queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window()), GC::create_function<void()>(heap(), GC::captures(*this, url, source_allows_downloading, source_interface_origin, user_involvement, navigation_id, navigation_params, csp_navigation_type, navigation_timing_type, output, completion_steps), [](LocalNavigable& self, auto& url, auto& source_allows_downloading, auto& source_interface_origin, auto& user_involvement, auto& navigation_id, NavigationParamsVariant& navigation_params, auto& csp_navigation_type, auto& navigation_timing_type, auto& output, auto& completion_steps) {
+    queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window()), GC::create_function<void()>(heap(), GC::captures(*this, url, source_allows_downloading, source_interface_origin, user_involvement, navigation_id, navigation_params, csp_navigation_type, navigation_timing_type, allow_browser_owned_history_traversal, output, completion_steps), [](LocalNavigable& self, auto& url, auto& source_allows_downloading, auto& source_interface_origin, auto& user_involvement, auto& navigation_id, NavigationParamsVariant& navigation_params, auto& csp_navigation_type, auto& navigation_timing_type, auto& allow_browser_owned_history_traversal, auto& output, auto& completion_steps) {
         // 1. If navigable's ongoing navigation no longer equals navigationId, then run completionSteps and abort these steps.
         // NB: A reload history job keeps the traversal marker while its document is populated.
-        auto is_reload_traversal = navigation_timing_type == Bindings::NavigationTimingType::Reload && self.ongoing_navigation().has<Traversal>();
-        if (navigation_id.has_value() && self.ongoing_navigation() != navigation_id && !is_reload_traversal) {
+        auto ongoing_navigation = self.ongoing_navigation();
+        auto is_reload_traversal = navigation_timing_type == Bindings::NavigationTimingType::Reload && ongoing_navigation.has<Traversal>();
+        auto is_browser_owned_history_traversal = allow_browser_owned_history_traversal
+            && navigation_timing_type == Bindings::NavigationTimingType::BackForward
+            && ongoing_navigation.has<Traversal>();
+        if (navigation_id.has_value() && ongoing_navigation != navigation_id && !is_reload_traversal && !is_browser_owned_history_traversal) {
             stop_response_body_delivery(navigation_params);
             if (completion_steps)
                 completion_steps->function()(nullptr);
@@ -3097,7 +3103,7 @@ void LocalNavigable::queue_navigation_and_traversal_task_for_session_history_ent
             if (!sniff_bytes.has_value()) {
                 // Async path: bytes not yet available, wait for them
                 nav_params->response->resume_body_delivery_up_to(Fetch::Infrastructure::MAX_SNIFF_BYTES);
-                body->wait_for_sniff_bytes(GC::create_function(self.heap(), GC::captures(output, nav_params, navigation_params, completion_steps, source_allows_downloading, source_interface_origin, url, navigation_id, is_reload_traversal), [](auto& output, auto& nav_params, auto& navigation_params, auto& completion_steps, auto& source_allows_downloading, auto& source_interface_origin, auto& url, auto& navigation_id, auto& is_reload_traversal, Fetch::Infrastructure::Body::SniffBytes sniff_bytes) {
+                body->wait_for_sniff_bytes(GC::create_function(self.heap(), GC::captures(output, nav_params, navigation_params, completion_steps, source_allows_downloading, source_interface_origin, url, navigation_id, is_reload_traversal, navigation_timing_type, allow_browser_owned_history_traversal), [](auto& output, auto& nav_params, auto& navigation_params, auto& completion_steps, auto& source_allows_downloading, auto& source_interface_origin, auto& url, auto& navigation_id, auto& is_reload_traversal, auto& navigation_timing_type, auto& allow_browser_owned_history_traversal, Fetch::Infrastructure::Body::SniffBytes sniff_bytes) {
                     // AD-HOC: The document may have been destroyed between when the fetch started and when the
                     //         bytes arrived. A response that failed mid-sniff must not be loaded as a document
                     //         off its partial bytes either.
@@ -3105,7 +3111,11 @@ void LocalNavigable::queue_navigation_and_traversal_task_for_session_history_ent
                     //         the document would take over the Window of an initial about:blank, whose tasks then
                     //         wait for a document that never becomes active, among them those of the newer
                     //         navigation.
-                    auto is_superseded = navigation_id.has_value() && nav_params->navigable->ongoing_navigation() != navigation_id && !is_reload_traversal;
+                    auto current_ongoing_navigation = nav_params->navigable->ongoing_navigation();
+                    auto is_browser_owned_history_traversal = allow_browser_owned_history_traversal
+                        && navigation_timing_type == Bindings::NavigationTimingType::BackForward
+                        && current_ongoing_navigation.has<Traversal>();
+                    auto is_superseded = navigation_id.has_value() && current_ongoing_navigation != navigation_id && !is_reload_traversal && !is_browser_owned_history_traversal;
                     if (!is_superseded && nav_params->navigable->active_browsing_context() && sniff_bytes.outcome == Fetch::Infrastructure::Body::SniffOutcome::Complete) {
                         load_document_or_handle_download(nav_params, sniff_bytes.bytes, url, source_allows_downloading, source_interface_origin, *output);
                     } else {

@@ -216,6 +216,7 @@ public:
         NavigationParamsVariant navigation_params,
         ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type,
         Bindings::NavigationTimingType navigation_timing_type,
+        bool allow_browser_owned_history_traversal,
         GC::Ref<PopulateSessionHistoryEntryDocumentOutput> output,
         GC::Ptr<GC::Function<void(GC::Ptr<PopulateSessionHistoryEntryDocumentOutput>)>> completion_steps);
 
