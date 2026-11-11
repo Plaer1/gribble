@@ -1385,10 +1385,13 @@ ErrorOr<void> BrowserWindow::import_bookmark_folder_as_stack(String const& folde
         sync_session_tab_order();
     } else {
         auto insertion_batch = m_tabs_container->defer_expensive_tab_insert_updates();
+        size_t completed_deferred_widgets = 0;
         for (auto tab_id : result.created_tab_ids) {
-            if (tab_host_for_id(tab_id))
-                continue;
-            (void)materialize_tab(tab_id);
+            if (!tab_host_for_id(tab_id))
+                (void)materialize_tab(tab_id);
+            ++completed_deferred_widgets;
+            if (profile_import && (completed_deferred_widgets == 1 || completed_deferred_widgets % 100 == 0 || completed_deferred_widgets == result.created_tab_ids.size()))
+                outln(stderr, "[bookmark-tab-materialize-progress] completed={} total={} last_tab_id={}", completed_deferred_widgets, result.created_tab_ids.size(), tab_id.value);
         }
         sync_session_tab_order();
     }
@@ -3146,19 +3149,30 @@ bool BrowserWindow::logical_tab_is_pinned_at(int index) const
 
 Tab& BrowserWindow::materialize_tab(WebView::SessionTabId id)
 {
-    if (auto* existing = tab_host_for_id(id))
+    auto profile_materialization = qEnvironmentVariable("LADYBIRD_BOOKMARK_SCALE_PROFILE") == QStringLiteral("1");
+    auto materialization_started_at = profile_materialization ? MonotonicTime::now() : MonotonicTime {};
+    auto log_materialization_stage = [&](StringView stage) {
+        if (profile_materialization)
+            outln(stderr, "[bookmark-tab-materialize] tab_id={} stage={} elapsed_us={}", id.value, stage, (MonotonicTime::now() - materialization_started_at).to_microseconds());
+    };
+    log_materialization_stage("begin"sv);
+    if (auto* existing = tab_host_for_id(id)) {
+        log_materialization_stage("already-hosted"sv);
         return *existing;
+    }
     auto const* record = m_session->tab_model().tab(id);
     VERIFY(record && record->window_id == m_logical_window_id);
     auto url = record->url;
     auto title = qstring_from_ak_string(record->title);
     QIcon favicon;
-    if (auto history_entry = history_entry_for_url(url); history_entry.has_value()) {
+    auto history_entry = history_entry_for_url(url);
+    if (history_entry.has_value()) {
         if (history_entry->title.has_value())
             title = qstring_from_ak_string(*history_entry->title);
         if (history_entry->favicon_png.has_value())
             favicon = icon_from_png(history_entry->favicon_png->bytes(), TAB_ICON_SIZE);
     }
+    log_materialization_stage("after-history-lookup"sv);
     if (title.isEmpty())
         title = qstring_from_ak_string(url.serialize());
     DeferredTab deferred_tab {
@@ -3168,14 +3182,19 @@ Tab& BrowserWindow::materialize_tab(WebView::SessionTabId id)
         .favicon = favicon,
     };
     auto* tab = new Tab(this, AK::move(deferred_tab));
+    log_materialization_stage("after-tab-construction"sv);
     tab->set_logical_tab_id(id);
     tab->set_session_tab_id(id);
     tab->set_pinned(record->pinned);
     initialize_tab(tab);
+    log_materialization_stage("after-initialize"sv);
     auto index = tab_count();
     m_tabs_container->insert_tab(index, tab, title);
+    log_materialization_stage("after-insert-tab"sv);
     tab_title_changed(index, title);
+    log_materialization_stage("after-title-metadata"sv);
     persist_tab_model_snapshot();
+    log_materialization_stage("after-persist"sv);
     return *tab;
 }
 
