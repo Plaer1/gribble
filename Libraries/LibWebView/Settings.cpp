@@ -33,6 +33,8 @@
 #include <LibWebView/Settings.h>
 #include <LibWebView/Utilities.h>
 
+#include <stdlib.h>
+
 namespace WebView {
 
 static constexpr auto FIRST_RUN_COMPLETE_KEY = "firstRunComplete"sv;
@@ -1571,17 +1573,42 @@ ErrorOr<void> Settings::set_hibernation_site_excluded_impl(URL::URL const& url, 
 
 ErrorOr<void> Settings::set_gesture_settings(Web::Interaction::GestureConfiguration gesture_settings)
 {
+    auto* trace = ::getenv("LADYBIRD_GESTURE_SETTINGS_TRACE");
+    bool trace_stages = trace && trace[0] == '1' && trace[1] == '\0';
+    auto log_stage = [trace_stages](StringView stage) {
+        if (trace_stages)
+            dbgln("GESTURE_SETTINGS_STAGE: {}", stage);
+    };
+    log_stage("validate-before"sv);
     TRY(Web::Interaction::validate_gesture_configuration(gesture_settings));
+    log_stage("validate-after"sv);
+    log_stage("encode-before"sv);
     auto serialized_gesture_settings = TRY(Web::Interaction::encode_gesture_configuration(gesture_settings));
+    log_stage("encode-after"sv);
+    log_stage("gesture-json-parse-before"sv);
     auto gesture_settings_json = TRY(JsonValue::from_string(serialized_gesture_settings));
+    log_stage("gesture-json-parse-after"sv);
 
+    log_stage("serialize-settings-before"sv);
     auto settings_json = serialize_json();
+    log_stage("serialize-settings-after"sv);
     settings_json.as_object().set(GESTURE_SETTINGS_KEY, move(gesture_settings_json));
+    log_stage("write-before"sv);
     TRY(write_json_file(m_settings_path, settings_json));
+    log_stage("write-after"sv);
 
     m_gesture_settings = move(gesture_settings);
-    for (auto& observer : m_observers)
+    log_stage("notify-before"sv);
+    size_t observer_index = 0;
+    for (auto& observer : m_observers) {
+        if (trace_stages)
+            dbgln("GESTURE_SETTINGS_STAGE: notify-observer-before index={}", observer_index);
         observer.gesture_settings_changed();
+        if (trace_stages)
+            dbgln("GESTURE_SETTINGS_STAGE: notify-observer-after index={}", observer_index);
+        ++observer_index;
+    }
+    log_stage("notify-after"sv);
     return {};
 }
 

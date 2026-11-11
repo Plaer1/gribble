@@ -19,6 +19,7 @@
 #include <UI/Qt/Tab.h>
 
 #include <QCoreApplication>
+#include <QStatusBar>
 #include <QTimer>
 
 #include <cstdio>
@@ -242,7 +243,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       harness->expect(cycle_two_pid > 0, "cycle two has a published source renderer PID"sv);
                       auto reason = window.hibernate_tab(id, BrowserWindow::HibernationRequest::Manual);
                       if (reason != WebView::TabHibernationPolicy::Reason::TransitionPending) {
-                          outln("HIBERNATION_FIXTURE_ADMISSION cycle=2 reason={}", WebView::TabHibernationPolicy::reason_description(reason));
+                          outln("HIBERNATION_FIXTURE_ADMISSION cycle=2 reason={} status_message={}", WebView::TabHibernationPolicy::reason_description(reason), ak_string_from_qstring(window.statusBar()->currentMessage()));
                           std::fflush(stdout);
                       }
                       harness->expect(reason == WebView::TabHibernationPolicy::Reason::TransitionPending, "native manual hibernation was admitted for cycle two"sv);

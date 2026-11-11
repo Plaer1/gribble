@@ -5561,23 +5561,11 @@ WebView::TabHibernationPolicy::Reason BrowserWindow::evaluate_hibernation(WebVie
     auto* tab = tab_host_for_id(id);
     if (!tab || !tab->is_loaded())
         return Reason::TransitionPending;
-    auto session_is_persistent = m_session->is_persistent();
-    auto tab_id_is_untracked = m_untracked_tab_ids.contains(id);
-    auto has_session_tab_id = tab->session_tab_id().has_value();
-    if (!session_is_persistent || tab_id_is_untracked || !has_session_tab_id) {
-        if (qEnvironmentVariable("GRIBBLE_TRACE_HIBERNATION_ADMISSION") == QStringLiteral("1"))
-            dbgln("HIBERNATION_ADMISSION_UNRECOVERABLE tab_id={} persistent={} untracked={} session_id_present={}", id, session_is_persistent, tab_id_is_untracked, has_session_tab_id);
+    if (!m_session->is_persistent() || m_untracked_tab_ids.contains(id) || !tab->session_tab_id().has_value())
         return Reason::Unrecoverable;
-    }
     auto identity = m_session->logical_tab_identity(id);
-    auto identity_lookup_failed = identity.is_error();
-    auto saved_identity_present = !identity_lookup_failed && identity.value().has_value();
-    auto view_identity_matches = saved_identity_present && tab->view().logical_tab_identity() == identity.value();
-    if (identity_lookup_failed || !saved_identity_present || !view_identity_matches) {
-        if (qEnvironmentVariable("GRIBBLE_TRACE_HIBERNATION_ADMISSION") == QStringLiteral("1"))
-            dbgln("HIBERNATION_ADMISSION_UNRECOVERABLE tab_id={} identity_lookup_error={} saved_identity_present={} exact_view_identity_match={}", id, identity_lookup_failed, saved_identity_present, view_identity_matches);
+    if (identity.is_error() || !identity.value().has_value() || tab->view().logical_tab_identity() != identity.value())
         return Reason::Unrecoverable;
-    }
 
     bool ancestor_keep_awake = false;
     for (auto parent = record->parent_stack; parent.has_value();) {
