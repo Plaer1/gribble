@@ -3274,6 +3274,41 @@ void CanonicalTraversable::did_receive_beforeunload_check_result(WebContentPage&
     dispatch_next_beforeunload_group(check_id);
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
+// 12.8. In both cases, let afterDocumentPopulated be the following steps:
+// NB: The process running the job reports whether changingNavigableContinuation is update-only: Step 4 of the job made
+//     it so, or populating targetEntry's document created none.
+void CanonicalTraversable::run_after_document_populated(ChangingNavigable& changing_navigable, bool update_only)
+{
+    // 1. If targetEntry's document is null, then set changingNavigableContinuation's update-only to true.
+    changing_navigable.update_only = update_only;
+    if (update_only || !changing_navigable.populated_document)
+        return;
+
+    auto const& target_document = *changing_navigable.populated_document;
+    auto const& old_origin = changing_navigable.target_entry->document_state->origin;
+
+    // 2. If targetEntry's document's origin is not same origin with oldOrigin, then set targetEntry's classic history
+    //    API state to StructuredSerializeForStorage(null).
+    if (target_document.origin() != old_origin)
+        changing_navigable.clears_classic_history_api_state = true;
+
+    // 3. If all of the following are true:
+    //     - navigable's parent is null;
+    //     - targetEntry's document's browsing context is not an auxiliary browsing context whose opener browsing
+    //       context is non-null; and
+    //     - targetEntry's document's origin is not same origin with oldOrigin,
+    //    then set targetEntry's document state's navigable target name to the empty string.
+    if (!changing_navigable.navigable().parent()
+        && !(target_document.browsing_context().is_auxiliary() && target_document.browsing_context().opener_browsing_context())
+        && target_document.origin() != old_origin) {
+        changing_navigable.clears_navigable_target_name = true;
+    }
+
+    // 4. Enqueue changingNavigableContinuation on changingNavigableContinuations.
+    // NB: The caller enqueues it.
+}
+
 void CanonicalTraversable::did_receive_changing_navigable_history_job_ready(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only)
 {
     if (!source_page.take_owed_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id }))

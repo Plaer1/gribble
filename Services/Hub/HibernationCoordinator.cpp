@@ -237,7 +237,13 @@ ErrorOr<u64> HibernationCoordinator::begin(u64 view_id, Function<void(Result)> o
         .entry_identity = move(entry_identity),
         .active_url = move(active_url),
         .active_origin = move(active_origin),
+        .timer = {},
         .on_complete = move(on_complete),
+        .abort_message = {},
+        .prepare_reply = {},
+        .storage_snapshot = {},
+        .history_snapshot = {},
+        .committed_ticket = {},
     };
     view->set_hibernation_status(nonce, HibernationStatus::Preparing, {});
     clear_admitting.disarm();
@@ -354,6 +360,9 @@ ErrorOr<Optional<HibernationCoordinator::WakePreparation>> HibernationCoordinato
         .journal = move(journal),
         .storage_snapshot = candidate->session_storage,
         .history = candidate->history,
+        .process_handle = {},
+        .child = {},
+        .page_id = {},
     });
     clear_admitting.disarm();
     m_is_admitting = false;

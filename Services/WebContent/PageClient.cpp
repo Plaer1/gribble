@@ -3055,6 +3055,143 @@ void PageClient::page_did_receive_network_response_body(u64 request_id, Readonly
     client().async_did_receive_network_response_body(m_id, request_id, data);
 }
 
+PageClient::HibernationCapture PageClient::capture_hibernation_state(i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+    Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity const& entry_identity)
+{
+    using Wire = Web::HTML::FormStructureObservation;
+    using Observer = Web::HTML::FormStateObservation;
+    Observer::Limits observer_limits;
+
+    HibernationCapture result;
+    if (session_window_id <= 0 || session_tab_id <= 0 || host_generation == 0 || operation_nonce == 0
+        || traversable_id.namespace_id == 0 || traversable_id.local_id == 0 || document_id.namespace_id == 0 || document_id.local_id == 0)
+        return result;
+
+    // This initial capture format supports only one root page with no child navigables. Refuse without exposing any control values.
+    auto local_navigables = page().hosted_navigables();
+    if (local_navigables.size() != 1 || local_navigables[0]->id() != traversable_id)
+        return result;
+    auto* local_navigable = local_navigables[0].ptr();
+    auto document = local_navigable->active_document();
+    auto entry = local_navigable->active_session_history_entry();
+    if (!document || !entry || document->id() != document_id || Web::HTML::session_history_entry_identity(*entry) != entry_identity)
+        return result;
+
+    auto& environment = document->relevant_settings_object();
+    using SensitiveActivity = Web::HTML::WindowEnvironmentSettingsObject::SensitiveActivity;
+    for (auto activity : { SensitiveActivity::WebSocket, SensitiveActivity::AudioContext, SensitiveActivity::WebLock,
+             SensitiveActivity::MediaCapture, SensitiveActivity::IndexedDB, SensitiveActivity::UnsafeRequest }) {
+        if (Web::HTML::WindowEnvironmentSettingsObject::has_sensitive_activity(environment, activity))
+            return result;
+    }
+    auto sensitive_activity_mask = static_cast<u8>(SensitiveActivity::WebSocket)
+        | static_cast<u8>(SensitiveActivity::AudioContext)
+        | static_cast<u8>(SensitiveActivity::WebLock)
+        | static_cast<u8>(SensitiveActivity::MediaCapture)
+        | static_cast<u8>(SensitiveActivity::IndexedDB)
+        | static_cast<u8>(SensitiveActivity::UnsafeRequest);
+    if ((page().hibernation_sensitive_activity_flags() & sensitive_activity_mask) != 0)
+        return result;
+
+    // The exact document's fetch group must be quiescent. This is observation only; it does not cancel requests.
+    size_t fetch_records_seen = 0;
+    for (auto& fetch_record : environment.fetch_group()) {
+        if (++fetch_records_seen > observer_limits.max_visited_nodes_per_frame || !fetch_record.request().done())
+            return result;
+    }
+
+    // Local roots do not include remote child navigables, so inspect the shadow-including document tree too.
+    size_t visited_nodes = 0;
+    bool has_child_navigable_or_exceeded_limit = false;
+    document->for_each_shadow_including_descendant([&](Web::DOM::Node& node) {
+        if (++visited_nodes > observer_limits.max_visited_nodes_per_frame) {
+            has_child_navigable_or_exceeded_limit = true;
+            return Web::TraversalDecision::Break;
+        }
+        if (is<Web::HTML::HTMLMediaElement>(node) || is<Web::HTML::HTMLCanvasElement>(node)) {
+            has_child_navigable_or_exceeded_limit = true;
+            return Web::TraversalDecision::Break;
+        }
+        if (auto* container = as_if<Web::HTML::NavigableContainer>(node); container && container->content_navigable()) {
+            has_child_navigable_or_exceeded_limit = true;
+            return Web::TraversalDecision::Break;
+        }
+        return Web::TraversalDecision::Continue;
+    });
+    if (has_child_navigable_or_exceeded_limit)
+        return result;
+
+    auto document_url = local_navigable->active_document_url();
+    if (!document_url.has_value())
+        return result;
+
+    auto identity = Wire::FrameIdentity {
+        .page_id = m_id,
+        .navigable_id = traversable_id,
+        .document_id = document_id,
+        .history_entry_identity = entry_identity,
+        .document_url = document_url.release_value(),
+        .document_origin = document->origin(),
+        .traversal_ordinal = 0,
+    };
+
+    // Adopt compositor scroll state before observing it, then persist the identity-bound viewport snapshot.
+    local_navigable->adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness::Pushed);
+    auto viewport_state = Web::HTML::create_session_history_entry_persisted_state(*entry);
+    if (!viewport_state.has_value() || viewport_state->entry_identity != entry_identity)
+        return result;
+    viewport_state->scroll_position_data.viewport_scroll_position = local_navigable->viewport_scroll_offset();
+
+    result.activity = {
+        .session_window_id = session_window_id,
+        .session_scope_id = operation_nonce,
+        .session_tab_id = session_tab_id,
+        .host_generation = host_generation,
+        .operation_nonce = operation_nonce,
+        .source_page_id = m_id,
+        .frames = {},
+    };
+    auto activity = Observer::observe_activity(*document, document_id, observer_limits);
+    result.activity.frames.append({
+        .identity = identity,
+        .status = static_cast<Wire::Status>(to_underlying(activity.status)),
+        .unsupported_reason = static_cast<Wire::UnsupportedReason>(to_underlying(activity.unsupported_reason)),
+        .has_dirty_fields = activity.status == Observer::Status::Complete && activity.has_dirty_fields,
+    });
+    if (Wire::validate_activity_page_reply(result.activity, {}).is_error()
+        || activity.status != Observer::Status::Complete || activity.has_dirty_fields)
+        return result;
+
+    auto captured_form_state = Observer::capture_state(*document, { .id = document_id, .url = identity.document_url, .origin = identity.document_origin }, observer_limits);
+    if (captured_form_state.status != Observer::Status::Complete || captured_form_state.document_url != identity.document_url
+        || !captured_form_state.document_origin.has_value() || *captured_form_state.document_origin != identity.document_origin
+        || !Wire::all_controls_are_default_state(captured_form_state.controls))
+        return result;
+
+    result.form_state = {
+        .session_window_id = session_window_id,
+        .session_scope_id = operation_nonce,
+        .session_tab_id = session_tab_id,
+        .host_generation = host_generation,
+        .operation_nonce = operation_nonce,
+        .source_page_id = m_id,
+        .frames = {},
+    };
+    result.form_state.frames.append({
+        .identity = identity,
+        .status = static_cast<Wire::Status>(to_underlying(captured_form_state.status)),
+        .unsupported_reason = static_cast<Wire::UnsupportedReason>(to_underlying(captured_form_state.unsupported_reason)),
+        .visited_node_count = captured_form_state.visited_node_count,
+        .controls = move(captured_form_state.controls),
+    });
+    if (Wire::validate_form_state_page_reply(result.form_state, {}).is_error())
+        return result;
+
+    result.viewport_state = viewport_state.release_value();
+    result.captured = true;
+    return result;
+}
+
 void PageClient::set_has_devtools_client(bool has_devtools_client)
 {
     if (m_has_devtools_client == has_devtools_client)
