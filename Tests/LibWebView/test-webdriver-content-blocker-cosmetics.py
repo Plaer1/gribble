@@ -10,7 +10,6 @@ import http.server
 import json
 import runpy
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
@@ -406,13 +405,9 @@ def main():
                 }
             )
         )
-        port = helpers["unused_port"]()
-        process = subprocess.Popen(
-            [sys.argv[1], "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", directory]
-        )
+        process, port = helpers["launch_webdriver"](sys.argv[1], "--headless", "--profile-path", directory)
         session = None
         try:
-            helpers["wait_for_port"](port)
             status, payload, raw = request(
                 port,
                 "POST",

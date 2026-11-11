@@ -1,0 +1,251 @@
+/*
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Native UI consumer proposal. Registered separately by the tabs CMake owner.
+ */
+
+#include <AK/Format.h>
+#include <AK/Function.h>
+#include <AK/Vector.h>
+#include <LibMain/Main.h>
+#include <LibURL/Parser.h>
+#include <LibWebCommon/HTML/ActivateTab.h>
+#include <UI/Qt/Application.h>
+#include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/SessionStore.h>
+#include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SystemAppearance.h>
+#include <UI/Qt/Tab.h>
+
+#include <QCoreApplication>
+#include <QTimer>
+
+#include <cstdio>
+
+using namespace Ladybird;
+
+namespace Ladybird {
+
+static URL::URL parse_url(StringView text)
+{
+    auto parsed = URL::Parser::basic_parse(text);
+    VERIFY(parsed.has_value());
+    return parsed.release_value();
+}
+
+class BrowserWindowTabTestHarness {
+public:
+    struct Step {
+        char const* name;
+        Function<bool()> ready;
+        Function<void()> act;
+    };
+
+    explicit BrowserWindowTabTestHarness(BrowserWindow& window)
+        : m_window(window)
+    {
+    }
+
+    Tab* tab(WebView::SessionTabId id) const
+    {
+        for (int index = 0; index < m_window.tab_count(); ++index) {
+            auto* candidate = m_window.tab_at(index);
+            if (candidate && candidate->logical_tab_id() == id)
+                return candidate;
+        }
+        return nullptr;
+    }
+
+    bool title_is(WebView::SessionTabId id, StringView expected) const
+    {
+        auto* candidate = tab(id);
+        return candidate && candidate->is_loaded() && ak_string_from_qstring(candidate->title()) == expected;
+    }
+
+    void expect(bool condition, StringView message)
+    {
+        if (condition)
+            return;
+        warnln("Hub hibernation consumer fixture failed: {}", message);
+        m_failed = true;
+        QCoreApplication::exit(1);
+    }
+
+    void run(Vector<Step> steps)
+    {
+        m_steps = move(steps);
+        auto* timer = new QTimer(&m_window);
+        timer->setInterval(20);
+        QObject::connect(timer, &QTimer::timeout, &m_window, [this, timer] {
+            if (m_failed) {
+                timer->stop();
+                return;
+            }
+            if (m_step_index == m_steps.size()) {
+                timer->stop();
+                outln("PASS: two native Hub hibernation and activation wake cycles restored sessionStorage before the first script.");
+                std::fflush(stdout);
+                QCoreApplication::exit(0);
+                return;
+            }
+            auto& step = m_steps[m_step_index];
+            if (step.ready && !step.ready())
+                return;
+            outln("HIBERNATION_FIXTURE_STEP: {}", step.name);
+            std::fflush(stdout);
+            if (step.act)
+                step.act();
+            ++m_step_index;
+        });
+        auto* timeout = new QTimer(&m_window);
+        timeout->setSingleShot(true);
+        QObject::connect(timeout, &QTimer::timeout, &m_window, [this] {
+            auto name = m_step_index < m_steps.size() ? m_steps[m_step_index].name : "done";
+            warnln("Hub hibernation consumer fixture timed out at '{}'", name);
+            QCoreApplication::exit(1);
+        });
+        timeout->start(120'000);
+        timer->start();
+    }
+
+private:
+    BrowserWindow& m_window;
+    Vector<Step> m_steps;
+    size_t m_step_index { 0 };
+    bool m_failed { false };
+};
+
+}
+
+ErrorOr<int> ladybird_main(Main::Arguments arguments)
+{
+    QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
+    auto application = TRY(Application::create(arguments));
+
+    auto base = ak_string_from_qstring(qEnvironmentVariable("HUB_HIBERNATION_CONSUMER_BASE"));
+    if (base.is_empty())
+        return Error::from_string_literal("HUB_HIBERNATION_CONSUMER_BASE is required");
+
+    ChromeStyle::install_application_style();
+    SystemAppearance::the().apply_interface_theme(Application::settings().appearance().interface_theme);
+
+    Vector<URL::URL> initial_urls;
+    initial_urls.append(parse_url(MUST(String::formatted("{}/a", base))));
+    auto& window = application->new_window(initial_urls, {}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, ShowWindow::Yes);
+    auto* background = window.try_new_tab_from_url(parse_url(MUST(String::formatted("{}/hibernation-live", base))),
+        Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+    if (!background)
+        return Error::from_string_literal("Unable to create the background hibernation fixture tab");
+    auto id = background->logical_tab_id();
+    if (!id)
+        return Error::from_string_literal("The background fixture tab has no logical identity");
+    auto identity = TRY(window.session().logical_tab_identity(id));
+    if (!identity.has_value())
+        return Error::from_string_literal("The background fixture tab has no persisted incarnation");
+
+    auto* harness = new BrowserWindowTabTestHarness(window);
+    Vector<BrowserWindowTabTestHarness::Step> steps;
+    pid_t cycle_one_pid { 0 };
+    pid_t cycle_two_pid { 0 };
+
+    steps.append({ "initial source script observes empty sessionStorage", [&] {
+                      auto* active = window.tab_at(0);
+                      return active && active->is_loaded() && active->view().web_content_pid() > 0
+                          && harness->title_is(id, "hibernation-seen:MISSING"sv);
+                  }, [&] {
+                      auto* active = window.tab_at(0);
+                      auto* candidate = harness->tab(id);
+                      VERIFY(active && candidate);
+                      auto active_pid = active->view().web_content_pid();
+                      auto candidate_pid = candidate->view().web_content_pid();
+                      harness->expect(active_pid > 0 && candidate_pid > 0 && active_pid != candidate_pid,
+                          "same-origin tab sharing is disabled and the active/candidate pages use distinct renderer processes"sv);
+                      harness->expect(window.current_tab() == active, "the ordinary tab remains selected while the candidate is backgrounded"sv);
+                      outln("HIBERNATION_PROCESS_ISOLATION active_pid={} candidate_pid={}", active_pid, candidate_pid);
+                      std::fflush(stdout);
+                      candidate->view().run_javascript("sessionStorage.setItem('hibernation-live-state', 'v1'); document.title = 'hibernation-seeded:v1';"_string);
+                  } });
+    steps.append({ "seed v1 and request hibernation through BrowserWindow", [&] {
+                      return harness->title_is(id, "hibernation-seeded:v1"sv);
+                  }, [&] {
+                      auto* candidate = harness->tab(id);
+                      VERIFY(candidate && candidate->is_loaded());
+                      cycle_one_pid = candidate->view().web_content_pid();
+                      harness->expect(cycle_one_pid > 0, "source renderer PID is available before cycle one"sv);
+                      auto reason = window.hibernate_tab(id, BrowserWindow::HibernationRequest::Manual);
+                      harness->expect(reason == WebView::TabHibernationPolicy::Reason::TransitionPending, "native manual hibernation was admitted for cycle one"sv);
+                  } });
+    steps.append({ "cycle one is durably Hibernated and source host is gone", [&] {
+                      auto const* record = window.session().tab_model().tab(id);
+                      auto* candidate = harness->tab(id);
+                      return record && record->lifecycle == WebView::TabLifecycle::Hibernated && candidate && !candidate->is_loaded();
+                  }, [&] {
+                      auto const* record = window.session().tab_model().tab(id);
+                      harness->expect(record && record->generation == 1, "cycle one publishes the exact target generation"sv);
+                      outln("HIBERNATION_CYCLE_1_DURABLE tab={} incarnation={} source_pid={} source_generation=0", id, identity->incarnation, cycle_one_pid);
+                      std::fflush(stdout);
+                      QTimer::singleShot(1000, &window, [harness, &window, id] {
+                          auto* candidate = harness->tab(id);
+                          VERIFY(candidate);
+                          window.activate_tab(window.tab_index(candidate));
+                      });
+                  } });
+    steps.append({ "wake one first script sees v1", [&] {
+                      return harness->title_is(id, "hibernation-seen:v1"sv);
+                  }, [&] {
+                      auto const* record = window.session().tab_model().tab(id);
+                      auto* candidate = harness->tab(id);
+                      harness->expect(record && record->lifecycle == WebView::TabLifecycle::Live && record->generation == 2,
+                          "cycle one wake publishes exactly one live generation after the candidate"sv);
+                      harness->expect(candidate && candidate->view().web_content_pid() > 0,
+                          "cycle one wake has a published renderer PID"sv);
+                      outln("HIBERNATION_WAKE_1_LIVE pid={}", candidate->view().web_content_pid());
+                      std::fflush(stdout);
+                      auto* active = window.tab_at(0);
+                      VERIFY(active);
+                      window.activate_tab(window.tab_index(active));
+                      candidate = harness->tab(id);
+                      VERIFY(candidate);
+                      candidate->view().run_javascript("sessionStorage.setItem('hibernation-live-state', 'v2'); document.title = 'hibernation-seeded:v2';"_string);
+                  } });
+    steps.append({ "seed v2 and request hibernation through BrowserWindow", [&] {
+                      return harness->title_is(id, "hibernation-seeded:v2"sv);
+                  }, [&] {
+                      auto* candidate = harness->tab(id);
+                      VERIFY(candidate && candidate->is_loaded());
+                      cycle_two_pid = candidate->view().web_content_pid();
+                      harness->expect(cycle_two_pid > 0, "cycle two has a published source renderer PID"sv);
+                      auto reason = window.hibernate_tab(id, BrowserWindow::HibernationRequest::Manual);
+                      harness->expect(reason == WebView::TabHibernationPolicy::Reason::TransitionPending, "native manual hibernation was admitted for cycle two"sv);
+                  } });
+    steps.append({ "cycle two is durably Hibernated and source host is gone", [&] {
+                      auto const* record = window.session().tab_model().tab(id);
+                      auto* candidate = harness->tab(id);
+                      return record && record->lifecycle == WebView::TabLifecycle::Hibernated && candidate && !candidate->is_loaded();
+                  }, [&] {
+                      auto const* record = window.session().tab_model().tab(id);
+                      harness->expect(record && record->generation == 3, "cycle two publishes the exact target generation"sv);
+                      outln("HIBERNATION_CYCLE_2_DURABLE tab={} incarnation={} source_pid={} source_generation=2", id, identity->incarnation, cycle_two_pid);
+                      std::fflush(stdout);
+                      QTimer::singleShot(1000, &window, [harness, &window, id] {
+                          auto* candidate = harness->tab(id);
+                          VERIFY(candidate);
+                          window.activate_tab(window.tab_index(candidate));
+                      });
+                  } });
+    steps.append({ "wake two first script sees v2", [&] {
+                      return harness->title_is(id, "hibernation-seen:v2"sv);
+                  }, [&] {
+                      auto const* record = window.session().tab_model().tab(id);
+                      auto* candidate = harness->tab(id);
+                      harness->expect(record && record->lifecycle == WebView::TabLifecycle::Live && record->generation == 4,
+                          "cycle two wake publishes exactly one live generation after the candidate"sv);
+                      harness->expect(candidate && candidate->view().web_content_pid() > 0,
+                          "cycle two wake has a published renderer PID"sv);
+                      outln("HIBERNATION_WAKE_2_LIVE pid={}", candidate->view().web_content_pid());
+                      std::fflush(stdout);
+                  } });
+    harness->run(move(steps));
+    return application->execute();
+}

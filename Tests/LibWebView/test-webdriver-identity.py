@@ -344,11 +344,9 @@ def run_test(webdriver_binary, form_factors_only=False):
 
     with tempfile.TemporaryDirectory(prefix="ladybird-identity-") as directory:
         (Path(directory) / "config").mkdir()
-        port = helpers["unused_port"]()
-        process = subprocess.Popen([webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", directory])
+        process, port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", directory)
         session = None
         try:
-            helpers["wait_for_port"](port)
             session = helpers["create_session"](port)
 
             def command(path, body=None, method="POST"):
@@ -1489,8 +1487,7 @@ def run_test(webdriver_binary, form_factors_only=False):
             session = None
             process.terminate()
             process.wait(timeout=10)
-            process = subprocess.Popen([webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", directory])
-            helpers["wait_for_port"](port)
+            process, port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", directory)
             session = helpers["create_session"](port)
 
             def command(path, body=None, method="POST"):

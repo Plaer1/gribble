@@ -97,11 +97,7 @@ def run_test(webdriver_binary):
     blocker_rule = "##.live-blocker-sentinel"
 
     def start_webdriver(profile):
-        port = helpers["unused_port"]()
-        process = subprocess.Popen([
-            webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", str(profile),
-        ])
-        helpers["wait_for_port"](port)
+        process, port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", str(profile))
         return process, port, helpers["create_session"](port)
 
     def close_webdriver(process, port, session):

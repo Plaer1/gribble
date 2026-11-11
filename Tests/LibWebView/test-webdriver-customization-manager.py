@@ -119,9 +119,7 @@ window.__authorSawCustomizationOrder = [...document.childNodes]
 
 
 def start(webdriver_binary, profile):
-    port = helpers["unused_port"]()
-    process = subprocess.Popen([webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", str(profile)])
-    helpers["wait_for_port"](port)
+    process, port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", str(profile))
     session = helpers["create_session"](port)
     return process, port, session
 

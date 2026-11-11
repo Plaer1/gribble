@@ -140,6 +140,11 @@ if (TARGET TestNativeTabConsumer)
     target_include_directories(TestNativeTabConsumer PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
 endif()
 
+if (TARGET TestHubHibernationConsumer)
+    target_link_libraries(TestHubHibernationConsumer PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
+    target_include_directories(TestHubHibernationConsumer PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
+endif()
+
 
 if(WIN32)
     target_link_libraries(${LADYBIRD_TARGET} LibDevTools)

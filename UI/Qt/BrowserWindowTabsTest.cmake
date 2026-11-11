@@ -67,3 +67,21 @@ endforeach()
 qt_import_plugins(TestNativeTabConsumer INCLUDE Qt6::QOffscreenIntegrationPlugin)
 add_dependencies(TestNativeTabConsumer ladybird)
 # Explicitly run Tests/UI/Qt/test-native-tab-consumer.py with this binary.
+
+# Actual Hub-backed hibernation consumer check with exact journal/process-birth receipts.
+# It remains manually invoked because it owns a temporary profile and loopback server.
+qt_add_executable(TestHubHibernationConsumer
+    "${LADYBIRD_SOURCE_DIR}/Tests/UI/Qt/TestHubHibernationConsumer.cpp"
+    ${browser_window_test_absolute_sources}
+)
+set_target_properties(TestHubHibernationConsumer PROPERTIES AUTOMOC ON AUTORCC ON AUTOUIC ON)
+target_link_libraries(TestHubHibernationConsumer PRIVATE ladybird_impl)
+foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS)
+    get_target_property(value ladybird ${property})
+    if (value)
+        set_property(TARGET TestHubHibernationConsumer PROPERTY ${property} "${value}")
+    endif()
+endforeach()
+qt_import_plugins(TestHubHibernationConsumer INCLUDE Qt6::QOffscreenIntegrationPlugin)
+add_dependencies(TestHubHibernationConsumer ladybird)
+# Explicitly run Tests/UI/Qt/test-hub-hibernation-consumer.py with this binary.
