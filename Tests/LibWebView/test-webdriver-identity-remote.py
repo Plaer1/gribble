@@ -461,7 +461,7 @@ def run_test(webdriver_binary):
             assert ray_state["configuration"]["blacklistHosts"] == ["remote.example"], ray_state
             assert ray_state["configuration"]["siteRules"] == [preserved_rule], ray_state
             assert ray_state.get("managedPolicy") == applied_state.get("managedPolicy"), ray_state
-            assert "/concurrent-local-edit/" in ray_state["configuration"]["protectedUrlKeywords"], ray_state
+            assert ray_state["configuration"]["protectedUrlKeywords"] == ["/ray-protected/"], ray_state
             ray_profile = next(profile for profile in ray_state["configuration"]["profiles"] if profile["userAgent"] == "Remote-Ray-Policy/2")
             new_default = f"profile:{ray_profile['id']}"
             applied_revision = ray_state["revision"]
@@ -546,6 +546,7 @@ def run_test(webdriver_binary):
             assert ray_auto_state["endpoint"] == base_url + "/auto-ray", ray_auto_state
             after_auto_ray = identity_state()
             assert next(item for item in after_auto_ray["configuration"]["profiles"] if item.get("userAgent") == "Remote-Auto-Ray/4"), after_auto_ray
+            assert after_auto_ray["configuration"]["protectedUrlKeywords"] == ["/ray-protected/"], after_auto_ray
             with records_lock:
                 auto_ray_requests = [record for record in records if record["path"] == "/auto-ray"]
             assert len(auto_ray_requests) == 1 and auto_ray_requests[0]["cookie"] is None and auto_ray_requests[0]["authorization"] is None and auto_ray_requests[0]["proxyAuthorization"] is None, auto_ray_requests

@@ -105,7 +105,7 @@ for (const name of names) {
 parent.postMessage({kind: new URL(location.href).searchParams.get('kind'), snapshot: result}, 'http://127.0.0.1:PORT');
 </script>"""
 
-WORKER = """const names = ['appVersion', 'platform', 'product', 'userAgent', 'constructor'];
+WORKER = """const names = ['appVersion', 'platform', 'product', 'userAgent', 'u04CustomNumber', 'u04CustomObject', 'u04Empty', 'onLine', 'constructor'];
 const initial = {};
 for (const name of names) {
     let owner = navigator;

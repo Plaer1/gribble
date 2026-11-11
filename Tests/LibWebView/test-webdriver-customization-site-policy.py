@@ -362,7 +362,7 @@ def run_test(webdriver_binary):
                 assert script_policy_status == {
                     "restricted": "Omitted from all new documents: site restrictions cannot be matched until navigation destinations are browser-authenticated",
                     "sibling": "Runs on matching pages",
-                }, f"script execution status does not reflect fail-closed policy: {script_policy_status!r}"
+                }, f"script status does not reflect browser-owned navigation restrictions: {script_policy_status!r}"
                 style_policy_status = command("execute/async", {"script": """
                     const [installationId, done] = arguments;
                     document.querySelector("#tab-style").click();
