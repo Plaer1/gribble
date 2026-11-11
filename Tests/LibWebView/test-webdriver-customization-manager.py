@@ -400,6 +400,14 @@ def run_test(webdriver_binary):
                                         && matchResult.textContent.includes("up to 8192 bytes"), "oversized URL rejection");
                                     matchURL.value = fixture.pageUrl;
                                     let heldMatchReply = null;
+                                    let expectedMatchRequestId = null;
+                                    const bridge = window.ladybird;
+                                    const originalSendMessage = bridge.sendMessage;
+                                    bridge.sendMessage = function(name, data) {
+                                        if (name === "previewCustomizationMatch" && data?.id === mainScript.dataset.installationId)
+                                            expectedMatchRequestId = data.requestId;
+                                        return originalSendMessage.call(bridge, name, data);
+                                    };
                                     const holdMatchReply = event => {
                                         if (event.detail?.name !== "customizationMatchPreview") return;
                                         heldMatchReply = event.detail;
@@ -408,14 +416,28 @@ def run_test(webdriver_binary):
                                     };
                                     document.addEventListener("WebUIMessage", holdMatchReply, true);
                                     matchButton.click();
-                                    await waitFor(() => heldMatchReply !== null, "captured match preview response");
-                                    rowNamed("Ordering companion").querySelector(".item-select").click();
+                                    try {
+                                        await waitFor(() => heldMatchReply !== null, "captured match preview response");
+                                    } finally {
+                                        document.removeEventListener("WebUIMessage", holdMatchReply, true);
+                                        bridge.sendMessage = originalSendMessage;
+                                    }
+                                    const newerSelectionRow = rowNamed("Ordering companion");
+                                    newerSelectionRow.querySelector(".item-select").click();
                                     await waitFor(() => document.querySelector("#editor-context").textContent.includes("Editing Ordering companion"), "selection change before late preview response");
+                                    const heldPreview = heldMatchReply.data;
+                                    const currentSelectionId = newerSelectionRow.dataset.installationId;
+                                    if (heldPreview?.id !== mainScript.dataset.installationId || heldPreview.id === currentSelectionId
+                                        || typeof expectedMatchRequestId !== "string" || heldPreview.requestId !== expectedMatchRequestId)
+                                        throw new Error(`race did not capture the old selection response: responseId=${heldPreview?.id}; oldId=${mainScript.dataset.installationId}; currentId=${currentSelectionId}; responseRequestId=${heldPreview?.requestId}; sentRequestId=${expectedMatchRequestId}`);
                                     document.dispatchEvent(new CustomEvent("WebUIMessage", {detail: heldMatchReply}));
                                     await new Promise(resolve => setTimeout(resolve, 100));
-                                    if (!document.querySelector("#match-preview").hidden
-                                        || matchResult.textContent.includes("metadata matches this URL"))
-                                        throw new Error("late match response overwrote the newer item selection");
+                                    const currentEditorContext = document.querySelector("#editor-context").textContent;
+                                    if (!currentEditorContext.includes("Editing Ordering companion")
+                                        || editor.value !== fixture.orderingSource
+                                        || document.querySelector("#match-preview").hidden
+                                        || matchResult.textContent !== "")
+                                        throw new Error(`late match response changed the newer selection: context=${currentEditorContext}; panelHidden=${document.querySelector("#match-preview").hidden}; result=${matchResult.textContent}; editorMatchesNewSource=${editor.value === fixture.orderingSource}; heldResponseId=${heldPreview.id}; currentId=${currentSelectionId}`);
                                     for (const name of ["<img src=x onerror=globalThis.injected=true>", "Ordering companion"]) {
                                         if (!rowNamed(name).querySelector(".list-enabled input")?.checked)
                                             throw new Error(`${name} was not enabled after save`);
