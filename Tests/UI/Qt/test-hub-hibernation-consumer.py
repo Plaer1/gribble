@@ -26,6 +26,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = """<link rel="icon" href="data:,"><script>
                 const value = sessionStorage.getItem('hibernation-live-state');
                 document.title = 'hibernation-seen:' + (value ?? 'MISSING');
+                const nextValue = value === null ? 'v1' : value === 'v1' ? 'v2' : value === 'v2' ? 'v3' : 'unexpected';
+                sessionStorage.setItem('hibernation-live-state', nextValue);
             </script><p>Root-only safe loopback GET.</p>"""
         else:
             self.send_response(404)
@@ -54,32 +56,47 @@ def process_start_ticks(pid):
     return int(fields[19])
 
 
-def verify_durable_terminal(profile, marker):
+def verify_durable_terminal(profile, marker, expected_url):
     match = re.search(
-        r"HIBERNATION_CYCLE_(\d)_DURABLE tab=(\d+) incarnation=(\S+) source_pid=(\d+) source_generation=(\d+)",
+        r"HIBERNATION_CYCLE_(\d)_DURABLE tab=(\d+) incarnation=(\S+) source_pid=(\d+) ui_epoch=(\d+)",
         marker,
     )
     assert match, f"malformed Hub hibernation marker: {marker!r}"
-    cycle, tab_id, incarnation, reported_pid, source_generation = match.groups()
+    cycle, tab_id, incarnation, reported_pid, ui_epoch = match.groups()
+    assert int(ui_epoch) > 0, f"cycle {cycle} lacks its captured local UI epoch"
+    assert re.fullmatch(r"[0-9a-f]{32}", incarnation), "candidate incarnation is not the full persisted identity"
     database = profile / "data" / "HibernationJournal.db"
     assert database.is_file(), f"Hub journal was not created: {database}"
     connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5)
     try:
         rows = connection.execute(
-            "SELECT source_pid, source_start_time_ticks, source_child_id, source_pidfs_inode, phase, source_generation, target_generation "
+            "SELECT source_boot_id, source_pid, source_start_time_ticks, source_child_id, source_pidfs_inode, source_page_id, phase, source_generation, target_generation, operation_nonce, history_current_used_step_index "
             "FROM HibernationCandidates WHERE tab_id=? AND incarnation=?",
             (int(tab_id), incarnation),
+        ).fetchall()
+        entries = connection.execute(
+            "SELECT e.entry_ordinal, e.step, e.url, e.document_state_namespace_id, e.document_state_local_id, e.navigation_api_id "
+            "FROM SessionHistories AS h "
+            "JOIN SessionEntries AS e ON e.history_id=h.id WHERE h.tab_id=? ORDER BY h.id, e.entry_ordinal",
+            (int(tab_id),),
         ).fetchall()
     finally:
         connection.close()
     assert len(rows) == 1, f"expected the exact candidate row after cycle {cycle}, got {rows!r}"
-    pid, start_ticks, child_id, pidfs_inode, phase, stored_source_generation, target_generation = rows[0]
+    boot_id, pid, start_ticks, child_id, pidfs_inode, source_page_id, phase, stored_source_generation, target_generation, operation_nonce, current_used_step_index = rows[0]
     assert pid == int(reported_pid), f"UI and Hub disagree on cycle {cycle} source PID: {reported_pid} vs {pid}"
     assert phase == 1, f"cycle {cycle} row is not durably Hibernated (phase={phase})"
-    assert stored_source_generation == int(source_generation) and target_generation == stored_source_generation + 1
-    assert child_id > 0 and pidfs_inode and start_ticks > 0, "journal lacks exact source-process birth identity"
+    assert stored_source_generation > 0 and target_generation == stored_source_generation + 1
+    assert operation_nonce > 0, "journal lacks the exact Hub operation nonce"
+    assert child_id > 0 and pidfs_inode and boot_id and start_ticks > 0, "journal lacks exact source-process birth identity"
+    assert source_page_id > 0, "journal lacks the exact source page identity"
+    assert current_used_step_index == 0 and len(entries) == 1
+    entry_ordinal, entry_step, entry_url, document_namespace_id, document_local_id, navigation_api_id = entries[0]
+    assert entry_ordinal == 0 and entry_step == 0 and entry_url == expected_url, "saved history entry does not match the exact source document"
+    assert document_namespace_id > 0 and document_local_id > 0 and navigation_api_id, "saved history entry lacks its exact identity"
     assert process_start_ticks(pid) != start_ticks, f"exact renderer birth is still running after cycle {cycle}"
-    return (int(tab_id), incarnation, pid, start_ticks, child_id, stored_source_generation)
+    entry_identity = (document_namespace_id, document_local_id, navigation_api_id)
+    return (int(tab_id), incarnation, pid, start_ticks, child_id, stored_source_generation, target_generation, operation_nonce, source_page_id, boot_id, pidfs_inode, ui_epoch, entry_identity)
 
 
 def terminate_owned_process_group(process):
@@ -156,11 +173,16 @@ def main():
                     print(line, end="", flush=True)
                     output.append(line)
                     if "HIBERNATION_CYCLE_1_DURABLE" in line or "HIBERNATION_CYCLE_2_DURABLE" in line:
-                        source = verify_durable_terminal(profile, line)
+                        expected_url = f"http://127.0.0.1:{server.server_port}/hibernation-live"
+                        source = verify_durable_terminal(profile, line, expected_url)
                         durable_sources.append(source)
                         if len(durable_sources) == 2:
                             assert source[:2] == durable_sources[0][:2], "second cycle changed the exact logical tab identity"
                             assert source[2:4] == live_wakes[0], "cycle two source is not the exact renderer birth accepted by wake one"
+                            assert source[4] != durable_sources[0][4], "the two release operations reused a child identity"
+                            assert source[7] != durable_sources[0][7], "the two Hub operations reused an operation nonce"
+                            assert source[8] != durable_sources[0][8], "the two releases reused a source page identity"
+                            assert source[12] == durable_sources[0][12], "the restored candidate changed its exact history-entry identity"
                     elif "HIBERNATION_WAKE_1_LIVE" in line or "HIBERNATION_WAKE_2_LIVE" in line:
                         match = re.search(r"HIBERNATION_WAKE_(\d)_LIVE pid=(\d+)", line)
                         assert match, f"malformed wake marker: {line!r}"
@@ -182,7 +204,6 @@ def main():
             isolation = re.search(r"HIBERNATION_PROCESS_ISOLATION active_pid=(\d+) candidate_pid=(\d+)", text)
             assert isolation and isolation.group(1) != isolation.group(2), "positive fixture did not isolate its same-origin pages"
             assert len(durable_sources) == 2 and len(live_wakes) == 2, (durable_sources, live_wakes)
-            assert durable_sources[0][4] != durable_sources[1][4], "the two successful release operations reused a child identity"
             assert "hibernation-seen:v1" in text and "hibernation-seen:v2" in text
             with server.request_lock:
                 requests = Counter(server.requests)
