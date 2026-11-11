@@ -542,6 +542,8 @@ GC::Ptr<DOM::Document> load_document(HTML::NavigationParams const& navigation_pa
             .sniffing_context = MimeSniff::SniffingContext::Browsing,
             .supplied_type = move(supplied_type) });
 
+    dbgln("Navigation body trace document: status={} response_url={} response_body={}",
+        navigation_params.response->status(), navigation_params.response->url().value_or(URL::about_blank()), !!navigation_params.response->body());
     VERIFY(navigation_params.response->body());
 
     // 2. If the user agent has been configured to process resources of the given type using some mechanism other than
