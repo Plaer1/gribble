@@ -265,6 +265,9 @@ def run_test(webdriver_binary):
             saved = identity_message("saveIdentityConfiguration", {"configuration": config, "expectedRevision": rev}, "identityState", "data.configuration.siteRules.some(rule => rule.id === 'u04-actions-delete')")
             assert "error" not in saved, saved
             expected_custom_properties = set_profile["navigator"]["customProperties"]
+            # The native save response is observed by this external WebDriver script, not by identity.js's pendingRequest.
+            # Reload so the page-owned bootstrap loadIdentity request renders the committed configuration.
+            command("refresh", {})
             editor = command("execute/async", {
                 "script": """
                     const done = arguments[0];
