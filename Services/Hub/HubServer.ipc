@@ -128,7 +128,12 @@ struct Hub::NewViewRequest {
 }
 
 [ExistingCpp]
-struct Hub::MenuCommandRow
+struct Hub::MenuCommandRow {
+    String token;
+    String command_id;
+    String script_name;
+    String name;
+}
 
 // What the UI asks of the Hub.
 endpoint HubServer

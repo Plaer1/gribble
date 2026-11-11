@@ -35,7 +35,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/ViewImplementation.h>
 
-enum class HibernationOutcome : u8 {
+enum Hub::HibernationOutcome : u8 {
     Refused,
     Aborted,
     Hibernated,
@@ -43,7 +43,7 @@ enum class HibernationOutcome : u8 {
     RecoveryRequired,
 }
 
-enum class HibernationStatus : u8 {
+enum Hub::HibernationStatus : u8 {
     Idle,
     Preparing,
     Aborting,
