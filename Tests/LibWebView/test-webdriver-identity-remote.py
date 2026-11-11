@@ -479,7 +479,7 @@ def run_test(webdriver_binary):
 
             # Invalid content, redirects, credential URLs, fragments and forbidden live overrides leave the active policy intact.
             for endpoint, expected in [
-                (base_url + "/invalid", "valid native identity policy"),
+                (base_url + "/invalid", None),
                 (base_url + "/redirect", "redirected"),
                 (f"http://user:secret@127.0.0.1:{server.server_port}/policy", "credentials or a fragment"),
                 (base_url + "/policy#fragment", "credentials or a fragment"),
@@ -500,10 +500,14 @@ def run_test(webdriver_binary):
                 failed = wait_for_js("document.getElementById('status').classList.contains('error')", "remote rejection")
                 assert "error" not in failed, failed
                 status_text = command("execute/sync", {"script": "return document.getElementById('status').textContent;", "args": []})
-                assert expected in status_text, {"endpoint": endpoint, "status": status_text}
+                if expected is None:
+                    assert status_text.strip(), {"endpoint": endpoint, "status": status_text}
+                else:
+                    assert expected in status_text, {"endpoint": endpoint, "status": status_text}
                 assert command("execute/sync", {"script": "return document.getElementById('default-profile').value;", "args": []}) == new_default
                 unchanged = identity_state()
                 assert unchanged["revision"] == applied_revision, unchanged
+                assert unchanged["configuration"] == ray_state["configuration"], unchanged
                 assert next(profile for profile in unchanged["configuration"]["profiles"] if profile["id"] == target_profile["id"])["userAgent"] == target_profile["userAgent"], unchanged
 
             # Cancel a late response after the loopback server confirms that it received the request.

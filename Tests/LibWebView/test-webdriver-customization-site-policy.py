@@ -360,7 +360,7 @@ def run_test(webdriver_binary):
                     poll();
                   """, "args": [denied_script_id, sibling_script_id]})
                 assert script_policy_status == {
-                    "restricted": "Omitted from all new documents: site restrictions cannot be matched until navigation destinations are browser-authenticated",
+                    "restricted": "Runs on matching browser-owned one-hop navigations except disabled hosts; other navigations are conservatively omitted",
                     "sibling": "Runs on matching pages",
                 }, f"script status does not reflect browser-owned navigation restrictions: {script_policy_status!r}"
                 style_policy_status = command("execute/async", {"script": """
@@ -375,7 +375,7 @@ def run_test(webdriver_binary):
                     };
                     poll();
                   """, "args": [style_id]})
-                assert style_policy_status == "Omitted from all new documents: site restrictions cannot be matched until navigation destinations are browser-authenticated", f"style status does not explain the all-destinations fail-closed policy: {style_policy_status!r}"
+                assert style_policy_status == "Applied on matching web documents except disabled hosts", f"style status does not reflect per-document host filtering: {style_policy_status!r}"
                 script_status = command("execute/async", {"script": """
                     const [installationId, done] = arguments;
                     const deadline = Date.now() + 15000;

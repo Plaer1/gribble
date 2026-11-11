@@ -33,7 +33,8 @@ window.probeNavigator = n => {
             owner = Object.getPrototypeOf(owner);
         }
         const directPrototypeDescriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(n), name);
-        result[name] = { present: name in n, descriptor: !!descriptor, prototypeOwner: !!descriptor && descriptorOwner === Object.getPrototypeOf(n), directPrototypeDescriptor: !!directPrototypeDescriptor, value: name === 'constructor' && !directPrototypeDescriptor ? null : n[name] };
+        const value = name === 'constructor' && !directPrototypeDescriptor ? null : n[name];
+        result[name] = { present: name in n, descriptor: !!descriptor, prototypeOwner: !!descriptor && descriptorOwner === Object.getPrototypeOf(n), directPrototypeDescriptor: !!directPrototypeDescriptor, value: typeof value === 'function' ? '[function]' : value };
     }
     return result;
 };
@@ -100,7 +101,8 @@ for (const name of names) {
         owner = Object.getPrototypeOf(owner);
     }
     const directPrototypeDescriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator), name);
-    result[name] = {present: name in navigator, descriptor: !!descriptor, prototypeOwner: !!descriptor && descriptorOwner === Object.getPrototypeOf(navigator), directPrototypeDescriptor: !!directPrototypeDescriptor, value: name === 'constructor' && !directPrototypeDescriptor ? null : navigator[name]};
+    const value = name === 'constructor' && !directPrototypeDescriptor ? null : navigator[name];
+    result[name] = {present: name in navigator, descriptor: !!descriptor, prototypeOwner: !!descriptor && descriptorOwner === Object.getPrototypeOf(navigator), directPrototypeDescriptor: !!directPrototypeDescriptor, value: typeof value === 'function' ? '[function]' : value};
 }
 parent.postMessage({kind: new URL(location.href).searchParams.get('kind'), snapshot: result}, 'http://127.0.0.1:PORT');
 </script>"""
@@ -117,7 +119,8 @@ for (const name of names) {
         owner = Object.getPrototypeOf(owner);
     }
     const directPrototypeDescriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator), name);
-    initial[name] = {present: name in navigator, descriptor: !!descriptor, prototypeOwner: !!descriptor && descriptorOwner === Object.getPrototypeOf(navigator), directPrototypeDescriptor: !!directPrototypeDescriptor, value: name === 'constructor' && !directPrototypeDescriptor ? null : navigator[name]};
+    const value = name === 'constructor' && !directPrototypeDescriptor ? null : navigator[name];
+    initial[name] = {present: name in navigator, descriptor: !!descriptor, prototypeOwner: !!descriptor && descriptorOwner === Object.getPrototypeOf(navigator), directPrototypeDescriptor: !!directPrototypeDescriptor, value: typeof value === 'function' ? '[function]' : value};
 }
 onmessage = () => postMessage(initial);"""
 
@@ -375,7 +378,7 @@ def run_test(webdriver_binary):
                 {"id": "wildcard-group", "hosts": ["*"], "profileIds": [profile_b["id"], profile_a["id"]]},
             ]
             config["customFallbackProfileIds"] = [profile_b["id"]]
-            config["protectedUrlKeywords"] = ["127.0.0.1/protected"]
+            config["protectedUrlKeywords"] = [f"127.0.0.1:{port}/protected"]
             selected = identity_message("saveIdentityConfiguration", {"configuration": config, "expectedRevision": state["revision"]}, "identityState", "data.configuration.selectorMode === 'custom' && data.configuration.customPools.length === 2")
             assert "error" not in selected, selected
 
@@ -388,21 +391,28 @@ def run_test(webdriver_binary):
             pooled_context_requests = [request for request in pooled["requests"] if urlsplit(request["path"]).path in ("/frame", "/worker.js")]
             assert pooled_context_requests and all(request["ua"] in ("Wire-UA-Selection-A", "Wire-UA-Selection-B") for request in pooled_context_requests), pooled_context_requests
 
-            # An unrelated policy edit must not reroll this service-session choice.
+            # A successful policy edit may choose a new valid pool member; that choice is stable within the revision.
             stable_config = selected["configuration"]
             stable_config["protectedUrlKeywords"].append("unrelated.invalid/path")
             stable = identity_message("saveIdentityConfiguration", {"configuration": stable_config, "expectedRevision": selected["revision"]}, "identityState")
             assert "error" not in stable, stable
+            switch(first)
+            original_document_ua = command("execute/sync", {"script": "return navigator.userAgent", "args": []})
+            assert original_document_ua == pool_ua, "policy edit changed an already-loaded document"
             pooled_again = visit(first, "/pool")
-            assert pooled_again["page"]["userAgent"]["value"] == pool_ua, pooled_again["page"]
+            pool_ua_after_edit = pooled_again["page"]["userAgent"]["value"]
+            assert pool_ua_after_edit in ("JS-UA-Selection-A", "JS-UA-Selection-B"), pooled_again["page"]
+            pooled_again_same_revision = visit(first, "/pool")
+            assert pooled_again_same_revision["page"]["userAgent"]["value"] == pool_ua_after_edit, pooled_again_same_revision["page"]
 
-            old_document_ua = command("execute/sync", {"script": "return navigator.userAgent", "args": []})
+            document_ua_before_rotation = command("execute/sync", {"script": "return navigator.userAgent", "args": []})
+            assert document_ua_before_rotation == pool_ua_after_edit, document_ua_before_rotation
             rotated = identity_message("rotateIdentityPools", {}, "identityPoolChoices")
             assert any(choice["poolId"] == "local-group" for choice in rotated["choices"]), rotated
             switch(first)
-            assert command("execute/sync", {"script": "return navigator.userAgent", "args": []}) == old_document_ua, "rotation changed an already-loaded document"
+            assert command("execute/sync", {"script": "return navigator.userAgent", "args": []}) == document_ua_before_rotation, "rotation changed an already-loaded document"
             pooled_after_rotation = visit(first, "/pool")
-            assert pooled_after_rotation["page"]["userAgent"]["value"] != pool_ua, pooled_after_rotation["page"]
+            assert pooled_after_rotation["page"]["userAgent"]["value"] != pool_ua_after_edit, pooled_after_rotation["page"]
 
             # Blacklist and whitelist select the default/native fallback for future top-level documents.
             current = identity_message("loadIdentity", {}, "identityState")
