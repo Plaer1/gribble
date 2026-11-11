@@ -11,6 +11,7 @@
 #include <LibWebView/URL.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
+#include <UI/Qt/BookmarkStackPlan.h>
 #include <UI/Qt/BookmarksPage.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Tab.h>
@@ -199,6 +200,24 @@ void Bookmarks::create_context_menus()
     m_bookmark_folder_context_menu->add_action(Action::create("Open All in Tabs"sv, ActionID::OpenAllBookmarksInTabs, [this] {
         if (m_context_menu_item.has_value())
             open_folder_in_new_tabs(m_context_menu_item->id);
+    }));
+    m_bookmark_folder_context_menu->add_separator();
+
+    auto open_folder_as_stack = [this](BookmarkStackPlan::OpenMode mode) {
+        if (!m_context_menu_item.has_value())
+            return;
+
+        auto item = m_store.find_item_by_id(m_context_menu_item->id);
+        if (!item.has_value() || !item->is_folder())
+            return;
+
+        Application::the().open_bookmark_folder_as_stack(item->id, mode);
+    };
+    m_bookmark_folder_context_menu->add_action(Action::create("Open Folder as Tab Stack"sv, ActionID::OpenBookmarkFolderAsStackForeground, [open_folder_as_stack] {
+        open_folder_as_stack(BookmarkStackPlan::OpenMode::Foreground);
+    }));
+    m_bookmark_folder_context_menu->add_action(Action::create("Open Folder as Background Tab Stack"sv, ActionID::OpenBookmarkFolderAsStackBackground, [open_folder_as_stack] {
+        open_folder_as_stack(BookmarkStackPlan::OpenMode::Background);
     }));
     m_bookmark_folder_context_menu->add_separator();
     m_bookmark_folder_context_menu->add_action(Action::create("Edit Folder…"sv, ActionID::EditBookmarkFolder, [this] {

@@ -12,7 +12,10 @@
 #include <LibMain/Main.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/TabModelSnapshot.h>
+#include <UI/Qt/Actions.h>
 #include <UI/Qt/Application.h>
+#include <UI/Qt/Bookmarks.h>
+#include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeStyle.h>
@@ -21,7 +24,11 @@
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Tab.h>
 
+#include <QAction>
+#include <QApplication>
 #include <QCoreApplication>
+#include <QEventLoop>
+#include <QMenu>
 #include <QTimer>
 
 #include <fstream>
@@ -29,6 +36,79 @@
 #include <string>
 
 using namespace Ladybird;
+
+static bool source_menu_has_stack_action(Menu const& menu, ActionID id, StringView label)
+{
+    for (auto const& item : menu.items()) {
+        bool matches = false;
+        item.visit(
+            [&](NonnullRefPtr<Action> const& action) {
+                matches = action->id() == id && action->text() == label;
+            },
+            [](NonnullRefPtr<Menu> const&) { },
+            [](Separator) { });
+        if (matches)
+            return true;
+    }
+    return false;
+}
+
+static bool invoke_bookmark_folder_stack_context_action(BrowserWindow& window, BookmarkItem const& folder, ActionID id, QString const& label)
+{
+    auto& source_menu = Application::bookmarks().bookmark_folder_context_menu();
+    auto foreground_label = "Open Folder as Tab Stack"sv;
+    auto background_label = "Open Folder as Background Tab Stack"sv;
+    if (!source_menu_has_stack_action(source_menu, ActionID::OpenBookmarkFolderAsStackForeground, foreground_label)
+        || !source_menu_has_stack_action(source_menu, ActionID::OpenBookmarkFolderAsStackBackground, background_label))
+        return false;
+
+    QEventLoop action_loop;
+    bool triggered = false;
+    Optional<BookmarkItem const&> selected_folder { folder };
+    Optional<String const&> target_folder_id { folder.id };
+    window.bookmarks_bar().show_context_menu(window.mapToGlobal(QPoint { 16, 16 }), selected_folder, target_folder_id, {});
+    QTimer::singleShot(0, &action_loop, [&] {
+        auto* native_menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        if (!native_menu) {
+            action_loop.exit(1);
+            return;
+        }
+        auto const& selected_target = window.bookmarks_bar().selected_bookmark_menu_target_folder_id();
+        if (window.bookmarks_bar().selected_bookmark_menu_item_id() != folder.id
+            || !selected_target.has_value() || selected_target.value() != folder.id) {
+            native_menu->close();
+            action_loop.exit(1);
+            return;
+        }
+
+        QAction* foreground_action = nullptr;
+        QAction* background_action = nullptr;
+        for (auto* action : native_menu->actions()) {
+            if (action->text() == QStringLiteral("Open Folder as Tab Stack"))
+                foreground_action = action;
+            else if (action->text() == QStringLiteral("Open Folder as Background Tab Stack"))
+                background_action = action;
+        }
+        if (!foreground_action || !background_action) {
+            native_menu->close();
+            action_loop.exit(1);
+            return;
+        }
+
+        auto* selected_action = id == ActionID::OpenBookmarkFolderAsStackForeground ? foreground_action : background_action;
+        if (selected_action->text() != label) {
+            native_menu->close();
+            action_loop.exit(1);
+            return;
+        }
+        selected_action->trigger();
+        native_menu->close();
+        triggered = true;
+        action_loop.quit();
+    });
+    action_loop.exec();
+    return triggered;
+}
 
 static URL::URL parse_url(StringView text)
 {
@@ -382,10 +462,20 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                     if (import_result.is_error())
                         break;
                 }
+            } else if (bulk_foreground) {
+                import_result = window.open_bookmark_folder_as_stack_from_dashboard(identity, folder_id.value(), true);
             } else {
-                import_result = window.open_bookmark_folder_as_stack_from_dashboard(identity, folder_id.value(), bulk_foreground);
+                auto folder = Application::bookmark_store().find_item_by_id(folder_id.value());
+                bool dispatched = folder.has_value() && folder->is_folder()
+                    && invoke_bookmark_folder_stack_context_action(window, *folder, ActionID::OpenBookmarkFolderAsStackBackground, QStringLiteral("Open Folder as Background Tab Stack"));
+                if (!dispatched) {
+                    model.remove_change_observer(observer_id.value());
+                    observer_id.clear();
+                    fail_fixture("the actual bookmark-folder context menu did not dispatch its background stack action"sv);
+                    return;
+                }
             }
-            if (import_result.is_error()) {
+            if ((nested_seed || bulk_foreground) && import_result.is_error()) {
                 model.remove_change_observer(observer_id.value());
                 observer_id.clear();
                 fail_fixture("the native bookmark-folder stack import failed"sv);

@@ -160,6 +160,9 @@ def run_test(webdriver_binary):
                                 diagnostics = execute("""
                                     return {
                                         phase: window.__customizationFixturePhase || 'phase not set',
+                                        secondAsyncEntry: window.__customizationFixtureSecondAsyncEntry || null,
+                                        href: location.href,
+                                        readyState: document.readyState,
                                         winnerCleanup: window.__winnerCleanup || null,
                                     };
                                 """)
@@ -317,6 +320,11 @@ def run_test(webdriver_binary):
                         assert intent_result.get("intentRace") is True, intent_result
                     result = execute_async(
                         """
+                        window.__customizationFixtureSecondAsyncEntry = {
+                            href: location.href,
+                            readyState: document.readyState,
+                            at: performance.now(),
+                        };
                         const fixture = arguments[0];
                         const done = arguments[arguments.length - 1];
                         const waitFor = (predicate, label) => new Promise((resolve, reject) => {

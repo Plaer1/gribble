@@ -166,7 +166,7 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
             return { NetworkDisposition::Failed };
         }
         if (request.is_error() || !request.value()) {
-            dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: RequestServer start rejected_or_failed (explicit_rejection={}, error={}, request_present={})", rejected_before_start, request.is_error(), !request.is_error() && request.value().has_value());
+            dbgln("HIBERNATION_WAKE_HANDOFF_DIAG: RequestServer start rejected_or_failed (explicit_rejection={}, error={}, request_present={})", rejected_before_start, request.is_error(), !request.is_error() && static_cast<bool>(request.value()));
             m_state = rejected_before_start ? State::Declined : State::Failed;
             return { rejected_before_start ? NetworkDisposition::Declined : NetworkDisposition::Failed };
         }
