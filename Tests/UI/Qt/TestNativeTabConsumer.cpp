@@ -8,6 +8,7 @@
 #include <AK/Format.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
+#include <AK/QuickSort.h>
 #include <AK/Vector.h>
 #include <LibMain/Main.h>
 #include <LibURL/Parser.h>
@@ -23,6 +24,8 @@
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Tab.h>
+#include <UI/Qt/TabBar.h>
+#include <UI/Qt/TabStripView.h>
 
 #include <QAction>
 #include <QApplication>
@@ -31,7 +34,9 @@
 #include <QEventLoop>
 #include <QMenu>
 #include <QTimer>
+#include <QWheelEvent>
 
+#include <chrono>
 #include <cstdio>
 
 #include <fstream>
@@ -292,6 +297,99 @@ static bool nested_tree_matches(WebView::TabModel const& model, WebView::Session
     return true;
 }
 
+static u64 wall_clock_timestamp_ns()
+{
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+static void log_import_memory_marker(StringView marker)
+{
+    std::printf("NATIVE_TAB_IMPORT_MEMORY %.*s timestamp_ns=%llu\n",
+        static_cast<int>(marker.length()), marker.characters(), static_cast<unsigned long long>(wall_clock_timestamp_ns()));
+    std::fflush(stdout);
+}
+
+static bool measure_visible_native_stack_interactions(BrowserWindow& window, WebView::TabModel& model, WebView::SessionWindowId window_id)
+{
+    auto stack_id = root_stack_named(model, window_id, "Native stack scale fixture"sv);
+    if (!stack_id.has_value())
+        return false;
+
+    auto& stack_strip = window.tab_widget().tab_strip();
+    stack_strip.show_compact_stack_popup(stack_id.value());
+    auto* view = stack_strip.compact_stack_popup_strip();
+    if (!view || !view->isVisible())
+        return false;
+
+    // The actual native compact-stack popup virtualizes the 3,000 rows. Use its real horizontal wheel handler while
+    // leaving the selected page, model topology, and every dormant tab untouched.
+    view->set_projection(TabStripView::Axis::Horizontal, stack_id.value(), true);
+    view->ensurePolished();
+    QApplication::processEvents();
+    auto* scroll_bar = view->horizontalScrollBar();
+    if (view->projection_count() != 3000 || scroll_bar->maximum() < 40)
+        return false;
+    scroll_bar->setValue(scroll_bar->maximum() / 2);
+    QApplication::processEvents();
+
+    auto original_revision = model.revision();
+    auto original_active = model.active_tab(window_id);
+    auto original_selected = model.selected_tab(window_id);
+    auto* original_current_tab = window.current_tab();
+    if (!original_current_tab || !original_active.has_value() || !original_selected.has_value())
+        return false;
+
+    constexpr size_t interaction_count = 30;
+    Vector<u64> durations_ns;
+    durations_ns.ensure_capacity(interaction_count);
+    std::printf("NATIVE_TAB_INTERACTION_MEMORY baseline timestamp_ns=%llu\n", static_cast<unsigned long long>(wall_clock_timestamp_ns()));
+    std::fflush(stdout);
+
+    for (size_t index = 0; index < interaction_count; ++index) {
+        auto delta_pixels = (index % 2 == 0) ? 20 : -20;
+        auto before = scroll_bar->value();
+        auto expected = clamp(before - delta_pixels, 0, scroll_bar->maximum());
+        auto local_position = QPointF(view->viewport()->rect().center());
+        auto global_position = QPointF(view->viewport()->mapToGlobal(local_position.toPoint()));
+        QWheelEvent event(local_position, global_position, QPoint { delta_pixels, 0 }, QPoint {}, Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QElapsedTimer timer;
+        timer.start();
+        QApplication::sendEvent(view->viewport(), &event);
+        QApplication::processEvents();
+        auto elapsed_ns = static_cast<u64>(timer.nsecsElapsed());
+        auto actual = scroll_bar->value();
+        auto visible_range = view->visible_range();
+        auto painted_rows = view->last_painted_count();
+        durations_ns.append(elapsed_ns);
+        outln("[native-tab-ui-interaction] index={} kind=visible-stack-horizontal-wheel elapsed_ns={} before={} delta_px={} expected={} actual={} projected_rows={} painted_rows={}",
+            index, elapsed_ns, before, delta_pixels, expected, actual, view->projection_count(), painted_rows);
+        if (!event.isAccepted() || actual != expected || view->projection_count() != 3000
+            || painted_rows == 0 || painted_rows > visible_range.end - visible_range.first + 2
+            || model.revision() != original_revision)
+            return false;
+    }
+
+    auto current_active = model.active_tab(window_id);
+    auto current_selected = model.selected_tab(window_id);
+    auto const& counts = model.lifecycle_counts();
+    bool selection_unchanged = window.current_tab() == original_current_tab
+        && current_active.has_value() && current_active == original_active
+        && current_selected.has_value() && current_selected == original_selected;
+    if (!selection_unchanged || model.revision() != original_revision || counts.dormant_tab_count != 3000)
+        return false;
+
+    quick_sort(durations_ns);
+    auto median_ns = (durations_ns[14] + durations_ns[15]) / 2;
+    auto p95_ns = durations_ns[28];
+    auto maximum_ns = durations_ns.last();
+    std::printf("NATIVE_TAB_INTERACTION_MEMORY end timestamp_ns=%llu\n", static_cast<unsigned long long>(wall_clock_timestamp_ns()));
+    std::fflush(stdout);
+    outln("PASS: 30 visible native stack-list wheel interactions preserved exact scroll results, selection, model revision, and 3,000 dormant rows; latency_ns median={} p95={} max={}", median_ns, p95_ns, maximum_ns);
+    stack_strip.close_compact_stack_popup();
+    QApplication::processEvents();
+    return true;
+}
+
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
@@ -496,6 +594,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             }
             observer_id = observer_result.release_value();
 
+            if (qEnvironmentVariable("NATIVE_TAB_FIXTURE_MEASURE_UI") == QStringLiteral("1"))
+                log_import_memory_marker("pre-import"sv);
             bulk_import_started = true;
             ErrorOr<void> import_result;
             if (nested_seed) {
@@ -601,6 +701,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
             poll_timer->stop();
             QTimer::singleShot(200, &window, [&, nested_seed, bulk_foreground, expected_rows, expected_stacks, expected_structural_deltas, expected_inserted, expected_active] {
+                if (qEnvironmentVariable("NATIVE_TAB_FIXTURE_MEASURE_UI") == QStringLiteral("1"))
+                    log_import_memory_marker("settled"sv);
                 size_t settled_loaded_tab_hosts = 0;
                 for (int index = 0; index < window.tab_count(); ++index) {
                     auto* tab = window.tab_at(index);
@@ -655,6 +757,14 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                         settled_loaded_tab_hosts, structural_delta_count, inserted_item_count, removed_item_count, moved_item_count);
                     fail_fixture("a queued UI turn changed the ordinary hosts, selection, or dormant stack state"sv);
                     return;
+                }
+
+                if (qEnvironmentVariable("NATIVE_TAB_FIXTURE_MEASURE_UI") == QStringLiteral("1")) {
+                    auto window_id = window.session_window_id();
+                    if (!window_id.has_value() || !measure_visible_native_stack_interactions(window, *observed_model, window_id.value())) {
+                        fail_fixture("visible native stack interaction did not produce its exact scroll and no-mutation results"sv);
+                        return;
+                    }
                 }
 
                 if (nested_seed) {

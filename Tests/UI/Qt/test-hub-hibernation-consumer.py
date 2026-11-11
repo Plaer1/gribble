@@ -20,22 +20,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         with self.server.request_lock:
             self.server.requests.append(self.path)
+            fail_hibernation_request = self.path == "/hibernation-live" and self.server.fail_next_hibernation
+            if fail_hibernation_request:
+                self.server.fail_next_hibernation = False
+                self.server.error_body_responses += 1
+        if fail_hibernation_request and not self.server.failure_response_release.wait(timeout=10):
+            with self.server.request_lock:
+                self.server.failure_response_timed_out = True
+        status = 200
         if self.path == "/a":
             title, body = "Active hibernation fixture tab", '<link rel="icon" href="data:,"><p>Keep this tab current while the candidate sleeps.</p>'
         elif self.path == "/hibernation-live":
-            title = "Hibernation storage consumer"
-            body = """<link rel="icon" href="data:,"><script>
-                const value = sessionStorage.getItem('hibernation-live-state');
-                document.title = 'hibernation-seen:' + (value ?? 'MISSING');
-                const nextValue = value === null ? 'v1' : value === 'v1' ? 'v2' : value === 'v2' ? 'v3' : 'unexpected';
-                sessionStorage.setItem('hibernation-live-state', nextValue);
-            </script><p>Root-only safe loopback GET.</p>"""
+            if fail_hibernation_request:
+                status = 500
+                title = "Controlled wake error"
+                body = "<script>document.title='hibernation-error-body-executed'</script>"
+            else:
+                title = "Hibernation storage consumer"
+                body = """<link rel="icon" href="data:,"><script>
+                    const value = sessionStorage.getItem('hibernation-live-state');
+                    document.title = 'hibernation-seen:' + (value ?? 'MISSING');
+                    const nextValue = value === null ? 'v1' : value === 'v1' ? 'v2' : value === 'v2' ? 'v3' : 'unexpected';
+                    sessionStorage.setItem('hibernation-live-state', nextValue);
+                </script><p>Root-only safe loopback GET.</p>"""
         else:
             self.send_response(404)
             self.end_headers()
             return
+        with self.server.request_lock:
+            self.server.responses.append((self.path, status))
         payload = f"<!doctype html><meta charset=utf-8><title>{title}</title>{body}".encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
@@ -55,6 +70,213 @@ def process_start_ticks(pid):
     # index 19 after the closing parenthesis (field 3 onward).
     fields = stat[stat.rfind(")") + 2 :].split()
     return int(fields[19])
+
+
+def candidate_snapshot(profile, tab_id, incarnation):
+    database = profile / "data" / "HibernationJournal.db"
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5)
+    try:
+        candidate = connection.execute(
+            "SELECT * FROM HibernationCandidates WHERE tab_id=? AND incarnation=?",
+            (tab_id, incarnation),
+        ).fetchall()
+        history = connection.execute(
+            "SELECT e.entry_ordinal, e.step, e.url, e.document_state_namespace_id, e.document_state_local_id, e.navigation_api_id "
+            "FROM SessionHistories AS h JOIN SessionEntries AS e ON e.history_id=h.id "
+            "WHERE h.tab_id=? ORDER BY h.id, e.entry_ordinal",
+            (tab_id,),
+        ).fetchall()
+    finally:
+        connection.close()
+    assert len(candidate) == 1, f"expected one retained exact candidate for tab {tab_id}, got {candidate!r}"
+    return candidate[0], history
+
+
+def candidate_is_absent(profile, tab_id, incarnation):
+    database = profile / "data" / "HibernationJournal.db"
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5)
+    try:
+        return connection.execute(
+            "SELECT 1 FROM HibernationCandidates WHERE tab_id=? AND incarnation=?",
+            (tab_id, incarnation),
+        ).fetchone() is None
+    finally:
+        connection.close()
+
+
+def launch_fixture(executable, profile, config, server_port, mode, extra_environment=None):
+    environment = os.environ.copy()
+    environment["XDG_CONFIG_HOME"] = str(config)
+    environment["QT_QPA_PLATFORM"] = environment.get("HUB_HIBERNATION_QPA_PLATFORM", "offscreen")
+    environment["HUB_HIBERNATION_CONSUMER_BASE"] = f"http://127.0.0.1:{server_port}"
+    environment["HUB_HIBERNATION_MODE"] = mode
+    if extra_environment:
+        environment.update(extra_environment)
+    return subprocess.Popen(
+        [executable, "--disable-same-origin-tab-sharing", f"--profile-path={profile}"],
+        env=environment,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        start_new_session=True,
+    )
+
+
+def consume_fixture(process, on_line):
+    output = []
+    timer = threading.Timer(150, lambda: terminate_owned_process_group(process))
+    timer.start()
+    try:
+        assert process.stdout
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            output.append(line)
+            on_line(line, process)
+        return_code = process.wait(timeout=5)
+    finally:
+        timer.cancel()
+        cleanup = terminate_owned_process_group(process)
+    return return_code, "".join(output), cleanup
+
+
+def request_snapshot(server):
+    with server.request_lock:
+        return list(server.responses), list(server.requests), server.error_body_responses, server.failure_response_timed_out
+
+
+def run_restart_mode(executable, profile, config, server):
+    source_markers = []
+    source_candidate = []
+    source_output = []
+    source = launch_fixture(executable, profile, config, server.server_port, "restart-source")
+
+    def on_source_line(line, process):
+        source_output.append(line)
+        if "HIBERNATION_CYCLE_1_DURABLE" in line:
+            expected_url = f"http://127.0.0.1:{server.server_port}/hibernation-live"
+            source_markers.append(verify_durable_terminal(profile, line, expected_url))
+            source_candidate.append(candidate_snapshot(profile, source_markers[0][0], source_markers[0][1]))
+
+    source_exit, source_text, source_cleanup = consume_fixture(source, on_source_line)
+    assert source_exit == 0, f"restart-source browser exited {source_exit}"
+    assert "HIBERNATION_RESTART_SOURCE_READY" in source_text
+    assert len(source_markers) == len(source_candidate) == 1
+    tab_id, incarnation = source_markers[0][:2]
+    candidate_before = source_candidate[0]
+    rows, requests, errors, failure_wait_timed_out = request_snapshot(server)
+    assert not failure_wait_timed_out
+    assert Counter(requests)["/hibernation-live"] == 1, f"unexpected candidate navigation before restart wake: {requests}"
+    assert candidate_before[0][11] == 1, "restart source did not leave a durably Hibernated candidate"
+
+    dormant = []
+    wake_pids = []
+    wake = launch_fixture(executable, profile, config, server.server_port, "restart-wake", {
+        "HUB_HIBERNATION_EXPECTED_TAB": str(tab_id),
+        "HUB_HIBERNATION_EXPECTED_INCARNATION": incarnation,
+    })
+
+    def on_wake_line(line, process):
+        if "HIBERNATION_RESTART_DORMANT" in line:
+            match = re.search(r"HIBERNATION_RESTART_DORMANT tab=(\d+) incarnation=(\S+)", line)
+            assert match and int(match.group(1)) == tab_id and match.group(2) == incarnation, line
+            assert candidate_snapshot(profile, tab_id, incarnation) == candidate_before, "restart changed the exact dormant candidate payload/history"
+            _, current_requests, _, _ = request_snapshot(server)
+            assert Counter(current_requests)["/hibernation-live"] == 1, "candidate URL was fetched before explicit selection after restart"
+            assert process.stdin
+            process.stdin.write("A\n")
+            process.stdin.flush()
+            dormant.append(True)
+        if "HIBERNATION_RESTART_WAKE_LIVE" in line:
+            match = re.search(r"HIBERNATION_RESTART_WAKE_LIVE pid=(\d+)", line)
+            assert match, line
+            pid = int(match.group(1))
+            ticks = process_start_ticks(pid)
+            assert ticks is not None
+            wake_pids.append((pid, ticks))
+
+    wake_exit, wake_text, wake_cleanup = consume_fixture(wake, on_wake_line)
+    assert wake_exit == 0, f"restart-wake browser exited {wake_exit}"
+    assert dormant and wake_pids and "HIBERNATION_RESTART_TITLE hibernation-seen:v1" in wake_text
+    assert candidate_is_absent(profile, tab_id, incarnation), "successful restart wake did not consume the candidate"
+    rows, requests, errors, failure_wait_timed_out = request_snapshot(server)
+    assert not failure_wait_timed_out
+    assert Counter(requests)["/hibernation-live"] == 2, f"restart fetched candidate URL other than once on selection: {requests}"
+    assert set(requests) == {"/a", "/hibernation-live"} and errors == 0
+    assert not source_cleanup["process_group_alive"] and not wake_cleanup["process_group_alive"]
+    print(json.dumps({"mode": "restart", "source_exit": source_exit, "wake_exit": wake_exit, "requests": requests, "durable_candidate": True, "cleanup": [source_cleanup, wake_cleanup]}, sort_keys=True), flush=True)
+    print("PASS: exact dormant candidate survived a clean process restart and restored storage before its first script.")
+
+
+def run_http_failure_mode(executable, profile, config, server):
+    source_markers = []
+    candidate_before = []
+    failed_birth = []
+    retry_live = []
+    process = launch_fixture(executable, profile, config, server.server_port, "http-failure")
+
+    def on_line(line, child):
+        if "HIBERNATION_CYCLE_1_DURABLE" in line:
+            expected_url = f"http://127.0.0.1:{server.server_port}/hibernation-live"
+            source_markers.append(verify_durable_terminal(profile, line, expected_url))
+            candidate_before.append(candidate_snapshot(profile, source_markers[0][0], source_markers[0][1]))
+        elif "HIBERNATION_HTTP_FAILURE_ARM_WAIT" in line:
+            with server.request_lock:
+                server.fail_next_hibernation = True
+                server.failure_response_timed_out = False
+                server.failure_response_release.clear()
+            assert child.stdin
+            child.stdin.write("F\n")
+            child.stdin.flush()
+        elif "HIBERNATION_FAILURE_WAKE_CHILD" in line:
+            match = re.search(r"HIBERNATION_FAILURE_WAKE_CHILD pid=(\d+)", line)
+            assert match, line
+            pid = int(match.group(1))
+            ticks = process_start_ticks(pid)
+            assert ticks is not None, f"failed wake process {pid} was not live when selected"
+            failed_birth.append((pid, ticks))
+            server.failure_response_release.set()
+        elif "HIBERNATION_RETRY_READY" in line:
+            assert source_markers and candidate_before and failed_birth
+            match = re.search(r"HIBERNATION_RETRY_READY tab=(\d+) incarnation=(\S+) failed_pid=(\d+)", line)
+            assert match and int(match.group(1)) == source_markers[0][0] and match.group(2) == source_markers[0][1]
+            assert int(match.group(3)) == failed_birth[0][0], "retry proof refers to a different provisional child"
+            assert candidate_snapshot(profile, source_markers[0][0], source_markers[0][1]) == candidate_before[0], "failed wake changed the retained candidate payload/history"
+            current_ticks = process_start_ticks(failed_birth[0][0])
+            assert current_ticks != failed_birth[0][1], "failed provisional renderer birth is not terminal before Retry Restore"
+            _, _, error_bodies, failure_wait_timed_out = request_snapshot(server)
+            assert error_bodies == 1, "the controlled HTTP 500 response was not consumed exactly once"
+            assert not failure_wait_timed_out, "the HTTP 500 response hold expired before the renderer birth was captured"
+            assert child.stdin
+            child.stdin.write("R\n")
+            child.stdin.flush()
+        elif "HIBERNATION_FAILURE_RETRY_LIVE" in line:
+            match = re.search(r"HIBERNATION_FAILURE_RETRY_LIVE pid=(\d+)", line)
+            assert match, line
+            pid = int(match.group(1))
+            ticks = process_start_ticks(pid)
+            assert ticks is not None and (pid, ticks) != failed_birth[0]
+            retry_live.append((pid, ticks))
+
+    try:
+        exit_code, text, cleanup = consume_fixture(process, on_line)
+    finally:
+        server.failure_response_release.set()
+    assert exit_code == 0, f"HTTP-failure/retry browser exited {exit_code}"
+    assert source_markers and candidate_before and failed_birth and retry_live
+    assert "HIBERNATION_FAILURE_RETRY_TITLE hibernation-seen:v1" in text
+    assert "hibernation-error-body-executed" not in text
+    assert candidate_is_absent(profile, source_markers[0][0], source_markers[0][1]), "successful explicit retry did not consume the retained candidate"
+    responses, requests, error_bodies, failure_wait_timed_out = request_snapshot(server)
+    assert not failure_wait_timed_out, "the controlled HTTP 500 response hold expired before renderer birth capture"
+    live_statuses = [status for path, status in responses if path == "/hibernation-live"]
+    assert live_statuses == [200, 500, 200], f"expected initial success, one controlled 500, and successful retry: {live_statuses}"
+    assert Counter(requests)["/hibernation-live"] == 3 and Counter(requests)["/a"] == 1
+    assert set(requests) == {"/a", "/hibernation-live"}
+    assert error_bodies == 1 and not cleanup["process_group_alive"]
+    print(json.dumps({"mode": "http-failure", "exit": exit_code, "responses": responses, "requests": requests, "failed_birth": failed_birth, "retry_live": retry_live, "cleanup": cleanup}, sort_keys=True), flush=True)
+    print("PASS: HTTP 500 body did not run, exact candidate survived until explicit Retry Restore, and original storage was restored.")
 
 
 def verify_durable_terminal(profile, marker, expected_url):
@@ -137,8 +359,11 @@ def terminate_owned_process_group(process):
 
 
 def main():
-    if len(sys.argv) != 2:
-        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestHubHibernationConsumer")
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestHubHibernationConsumer [restart|http-failure]")
+    mode = sys.argv[2] if len(sys.argv) == 3 else "cycles"
+    if mode not in ("cycles", "restart", "http-failure"):
+        raise SystemExit(f"Unknown hibernation fixture mode: {mode}")
     if not Path("/proc/self/stat").is_file():
         raise SystemExit("The exact Linux process-birth proof requires /proc")
 
@@ -146,6 +371,12 @@ def main():
     server.daemon_threads = True
     server.request_lock = threading.Lock()
     server.requests = []
+    server.responses = []
+    server.fail_next_hibernation = False
+    server.error_body_responses = 0
+    server.failure_response_release = threading.Event()
+    server.failure_response_release.set()
+    server.failure_response_timed_out = False
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
 
@@ -160,6 +391,12 @@ def main():
             environment["XDG_CONFIG_HOME"] = str(config)
             environment["QT_QPA_PLATFORM"] = environment.get("HUB_HIBERNATION_QPA_PLATFORM", "offscreen")
             environment["HUB_HIBERNATION_CONSUMER_BASE"] = f"http://127.0.0.1:{server.server_port}"
+            if mode == "restart":
+                run_restart_mode(sys.argv[1], profile, config, server)
+                return
+            if mode == "http-failure":
+                run_http_failure_mode(sys.argv[1], profile, config, server)
+                return
             process = subprocess.Popen(
                 [sys.argv[1], "--disable-same-origin-tab-sharing", f"--profile-path={profile}"],
                 env=environment,

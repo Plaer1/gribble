@@ -35,6 +35,14 @@ static URL::URL parse_url(StringView text)
     return parsed.release_value();
 }
 
+static bool await_fixture_ack(char expected)
+{
+    char line[8] {};
+    if (!std::fgets(line, sizeof(line), stdin))
+        return false;
+    return line[0] == expected && (line[1] == '\n' || line[1] == '\0');
+}
+
 class BrowserWindowTabTestHarness {
 public:
     struct Step {
@@ -46,6 +54,11 @@ public:
     explicit BrowserWindowTabTestHarness(BrowserWindow& window)
         : m_window(window)
     {
+    }
+
+    bool retry_candidate_wake(WebView::SessionTabId id)
+    {
+        return m_window.retry_candidate_wake(id);
     }
 
     Tab* tab(WebView::SessionTabId id) const
@@ -86,9 +99,10 @@ public:
         QCoreApplication::exit(1);
     }
 
-    void run(Vector<Step> steps)
+    void run(Vector<Step> steps, StringView completion_message = "PASS: two native Hub hibernation and activation wake cycles restored sessionStorage before the first script."sv)
     {
         m_steps = move(steps);
+        m_completion_message = completion_message;
         auto* timer = new QTimer(&m_window);
         timer->setInterval(20);
         QObject::connect(timer, &QTimer::timeout, &m_window, [this, timer] {
@@ -98,7 +112,7 @@ public:
             }
             if (m_step_index == m_steps.size()) {
                 timer->stop();
-                outln("PASS: two native Hub hibernation and activation wake cycles restored sessionStorage before the first script.");
+                outln("{}", m_completion_message);
                 std::fflush(stdout);
                 QCoreApplication::exit(0);
                 return;
@@ -144,6 +158,7 @@ private:
     Vector<Step> m_steps;
     size_t m_step_index { 0 };
     bool m_failed { false };
+    StringView m_completion_message;
 };
 
 }
@@ -156,9 +171,60 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto base = ak_string_from_qstring(qEnvironmentVariable("HUB_HIBERNATION_CONSUMER_BASE"));
     if (base.is_empty())
         return Error::from_string_literal("HUB_HIBERNATION_CONSUMER_BASE is required");
+    auto fixture_mode = ak_string_from_qstring(qEnvironmentVariable("HUB_HIBERNATION_MODE"));
 
     ChromeStyle::install_application_style();
     SystemAppearance::the().apply_interface_theme(Application::settings().appearance().interface_theme);
+
+    if (fixture_mode == "restart-wake"sv) {
+        bool tab_id_is_valid = false;
+        auto expected_tab_id = qEnvironmentVariable("HUB_HIBERNATION_EXPECTED_TAB").toLongLong(&tab_id_is_valid);
+        auto expected_incarnation = ak_string_from_qstring(qEnvironmentVariable("HUB_HIBERNATION_EXPECTED_INCARNATION"));
+        if (!tab_id_is_valid || expected_tab_id <= 0 || expected_incarnation.is_empty())
+            return Error::from_string_literal("The restart-wake fixture requires the exact persisted tab identity");
+
+        auto* window = application->restore_previous_session({});
+        if (!window)
+            return Error::from_string_literal("The native session store did not restore the prior window");
+        auto id = static_cast<WebView::SessionTabId>(expected_tab_id);
+        auto identity = TRY(window->session().logical_tab_identity(id));
+        auto const* record = window->session().tab_model().tab(id);
+        BrowserWindowTabTestHarness harness(*window);
+        auto* candidate = harness.tab(id);
+        auto expected_url = parse_url(MUST(String::formatted("{}/hibernation-live", base)));
+        if (!identity.has_value() || identity->incarnation != expected_incarnation || !record || !candidate
+            || record->url != expected_url || record->pinned || record->lifecycle != WebView::TabLifecycle::Dormant
+            || candidate->is_loaded() || candidate == window->current_tab())
+            return Error::from_string_literal("The exact prior candidate was not restored as an unselected deferred tab");
+
+        outln("HIBERNATION_RESTART_DORMANT tab={} incarnation={}", id, identity->incarnation);
+        std::fflush(stdout);
+        if (!await_fixture_ack('A'))
+            return Error::from_string_literal("The restart fixture did not receive its no-request-before-activation acknowledgement");
+        Vector<BrowserWindowTabTestHarness::Step> restart_steps;
+        restart_steps.append({ "explicitly activate the restored deferred candidate", [] { return true; }, [&] {
+                                  auto* restored = harness.tab(id);
+                                  VERIFY(restored);
+                                  window->activate_tab(window->tab_index(restored));
+                              } });
+        restart_steps.append({ "restart wake first script sees v1", [&] {
+                                  if (harness.fail_if_wake_failed_closed(id))
+                                      return false;
+                                  return harness.title_is(id, "hibernation-seen:v1"sv);
+                              }, [&] {
+                                  auto* restored = harness.tab(id);
+                                  harness.expect(restored && restored->view().web_content_pid() > 0,
+                                      "the restarted candidate completed its Hub-owned wake");
+                                  outln("HIBERNATION_RESTART_TITLE hibernation-seen:v1");
+                                  outln("HIBERNATION_RESTART_WAKE_LIVE pid={}", restored ? restored->view().web_content_pid() : 0);
+                                  std::fflush(stdout);
+                              } });
+        harness.run(move(restart_steps), "PASS: clean restart kept the exact candidate dormant until activation and restored sessionStorage before its first script."sv);
+        return application->execute();
+    }
+
+    if (fixture_mode == "restart-source"sv)
+        Application::settings().set_restore_previous_session(true);
 
     Vector<URL::URL> initial_urls;
     initial_urls.append(parse_url(MUST(String::formatted("{}/a", base))));
@@ -224,13 +290,77 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       harness->expect(record && record->generation == cycle_one_source_ui_epoch + 1, "cycle one advances the local UI epoch for the hibernation transition"sv);
                       outln("HIBERNATION_CYCLE_1_DURABLE tab={} incarnation={} source_pid={} ui_epoch={}", id, identity->incarnation, cycle_one_pid, cycle_one_source_ui_epoch);
                       std::fflush(stdout);
+                      if (fixture_mode == "restart-source"sv)
+                          return;
+                      if (fixture_mode == "http-failure"sv) {
+                          outln("HIBERNATION_HTTP_FAILURE_ARM_WAIT");
+                          std::fflush(stdout);
+                          if (!await_fixture_ack('F')) {
+                              harness->expect(false, "Python armed the one-shot HTTP 500 before candidate activation"sv);
+                              return;
+                          }
+                      }
                       QTimer::singleShot(1000, &window, [harness, &window, id] {
                           auto* candidate = harness->tab(id);
                           VERIFY(candidate);
                           window.activate_tab(window.tab_index(candidate));
                       });
                   } });
-    steps.append({ "wake one first script sees v1 and stores v2", [&] {
+    if (fixture_mode == "http-failure"sv) {
+        pid_t failed_wake_pid { 0 };
+        steps.append({ "failed wake child is selected", [&] {
+                          auto* candidate = harness->tab(id);
+                          return candidate && candidate->is_loaded() && candidate->view().web_content_pid() > 0
+                              && candidate->view().web_content_pid() != cycle_one_pid;
+                      }, [&] {
+                          auto* candidate = harness->tab(id);
+                          VERIFY(candidate);
+                          failed_wake_pid = candidate->view().web_content_pid();
+                          outln("HIBERNATION_FAILURE_WAKE_CHILD pid={}", failed_wake_pid);
+                          std::fflush(stdout);
+                      } });
+        steps.append({ "HTTP 500 fails closed with its candidate retained", [&] {
+                          auto* candidate = harness->tab(id);
+                          if (!candidate || !candidate->is_loaded())
+                              return false;
+                          if (harness->title_is(id, "hibernation-error-body-executed"sv)) {
+                              harness->expect(false, "the controlled HTTP 500 body must not execute author script");
+                              return false;
+                          }
+                          auto const& view = candidate->view();
+                          return view.tab_restore_disposition() == WebView::TabRestoreDisposition::FailedClosed
+                              && view.candidate_wake_retry_ready();
+                      }, [&] {
+                          auto* candidate = harness->tab(id);
+                          auto const* record = window.session().tab_model().tab(id);
+                          VERIFY(candidate);
+                          harness->expect(record && record->lifecycle == WebView::TabLifecycle::Failed,
+                              "the failed wake remains visibly failed until explicit retry"sv);
+                          outln("HIBERNATION_RETRY_READY tab={} incarnation={} failed_pid={}", id, identity->incarnation, failed_wake_pid);
+                          std::fflush(stdout);
+                          if (!await_fixture_ack('R')) {
+                              harness->expect(false, "Python verified the retained candidate payload before explicit retry"sv);
+                              return;
+                          }
+                          if (!harness->retry_candidate_wake(id))
+                              harness->expect(false, "Retry Restore rejected the exact retry-ready candidate"sv);
+                      } });
+        steps.append({ "explicit retry first script sees original v1", [&] {
+                          if (harness->fail_if_wake_failed_closed(id))
+                              return false;
+                          return harness->title_is(id, "hibernation-seen:v1"sv);
+                      }, [&] {
+                          auto* candidate = harness->tab(id);
+                          VERIFY(candidate);
+                          outln("HIBERNATION_FAILURE_RETRY_TITLE hibernation-seen:v1");
+                          outln("HIBERNATION_FAILURE_RETRY_LIVE pid={}", candidate->view().web_content_pid());
+                          std::fflush(stdout);
+                      } });
+        harness->run(move(steps), "PASS: a failed native wake preserved its candidate and explicit Retry Restore restored sessionStorage before the first script."sv);
+        return application->execute();
+    }
+    if (fixture_mode != "restart-source"sv)
+        steps.append({ "wake one first script sees v1 and stores v2", [&] {
                       if (harness->fail_if_wake_failed_closed(id))
                           return false;
                       auto* candidate = harness->tab(id);
@@ -266,6 +396,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       }
                       harness->expect(reason == WebView::TabHibernationPolicy::Reason::TransitionPending, "native manual hibernation was admitted for cycle two"sv);
                   } });
+    if (fixture_mode != "restart-source"sv) {
     steps.append({ "cycle two is durably Hibernated and source host is gone", [&] {
                       auto const* record = window.session().tab_model().tab(id);
                       auto* candidate = harness->tab(id);
@@ -310,6 +441,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       outln("HIBERNATION_WAKE_2_LIVE pid={}", candidate->view().web_content_pid());
                       std::fflush(stdout);
                   } });
-    harness->run(move(steps));
+    }
+    if (fixture_mode == "restart-source"sv)
+        harness->run(move(steps), "HIBERNATION_RESTART_SOURCE_READY"sv);
+    else
+        harness->run(move(steps));
     return application->execute();
 }

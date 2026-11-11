@@ -178,7 +178,7 @@ static ErrorOr<ManagedIdentityPolicyDocument> load_managed_identity_policy(Strin
     auto version = envelope.get_integer<u32>("version"sv);
     auto enforce_default = envelope.get_bool("enforceDefault"sv);
     auto configuration_value = envelope.get("configuration"sv);
-    if (version != 1 || !enforce_default.has_value() || !configuration_value.has_value() || !configuration_value->is_object())
+    if (version != 1u || !enforce_default.has_value() || !configuration_value.has_value() || !configuration_value->is_object())
         return Error::from_string_literal("Managed identity policy envelope has invalid version or fields");
     bool has_unknown_field = false;
     envelope.for_each_member([&](String const& key, JsonValue const&) {
@@ -225,7 +225,7 @@ ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_profile_backed(O
             return store.release_error();
         warnln("Unable to load the identity policy at {}: {}; using the built-in policy for this session", path, store.error());
         auto service = TRY(create_with_store(TRY(IdentityPolicyStore::create_private_memory(initial_identity_policy_configuration()))));
-        service->m_remote_source_path = TRY(String::from_utf8(source_path));
+        service->m_remote_source_path = TRY(String::from_byte_string(source_path));
         if (remote_source.is_error())
             service->m_remote_source_load_error = "Remote source settings could not be loaded; automatic refresh is disabled"_string;
         else {
@@ -241,7 +241,7 @@ ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_profile_backed(O
     auto service = !managed_policy.has_value()
         ? TRY(create_with_store(store.release_value()))
         : TRY(create_with_store(store.release_value(), Optional<IdentityPolicyConfiguration> { move(managed_policy->configuration) }, managed_policy->enforce_default, move(managed_policy->source)));
-    service->m_remote_source_path = TRY(String::from_utf8(source_path));
+    service->m_remote_source_path = TRY(String::from_byte_string(source_path));
     if (remote_source.is_error())
         service->m_remote_source_load_error = "Remote source settings could not be loaded; automatic refresh is disabled"_string;
     else {

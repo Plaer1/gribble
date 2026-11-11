@@ -92,7 +92,7 @@ ErrorOr<IdentityRemoteSourceSettings> read_identity_remote_source_settings(Strin
     auto format = object.get_string("format"sv);
     auto automatic = object.get_bool("automaticRefresh"sv);
     auto generation = object.get_integer<u64>("generation"sv);
-    if (version != 1 || !endpoint.has_value() || !format.has_value() || !automatic.has_value() || !generation.has_value() || *generation == 0 || *generation > IdentityRemoteSourceSettings::maximum_generation || endpoint->bytes().size() > 4096 || (*automatic && endpoint->is_empty()))
+    if (version != 1u || !endpoint.has_value() || !format.has_value() || !automatic.has_value() || !generation.has_value() || *generation == 0 || *generation > IdentityRemoteSourceSettings::maximum_generation || endpoint->bytes().size() > 4096 || (*automatic && endpoint->is_empty()))
         return Error::from_string_literal("Identity remote source settings have invalid fields");
     if (*format == "native-policy"sv)
         defaults.format = IdentityRemotePolicyFormat::NativePolicy;

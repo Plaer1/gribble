@@ -44,6 +44,123 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+
+def read_process_rss_kib(pid):
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError):
+        return None
+    return None
+
+
+def read_process_comm(pid):
+    try:
+        return Path(f"/proc/{pid}/comm").read_text(encoding="ascii").strip()
+    except OSError:
+        return "unknown"
+
+
+def process_tree_sample(root_pid):
+    pending = [root_pid]
+    seen = set()
+    processes = []
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        rss_kib = read_process_rss_kib(pid)
+        if rss_kib is not None:
+            processes.append({"pid": pid, "comm": read_process_comm(pid), "rss_kib": rss_kib})
+        try:
+            task_dirs = list(Path(f"/proc/{pid}/task").iterdir())
+        except OSError:
+            continue
+        for task_dir in task_dirs:
+            try:
+                child_ids = (task_dir / "children").read_text(encoding="ascii").split()
+            except OSError:
+                continue
+            pending.extend(int(child) for child in child_ids)
+    processes.sort(key=lambda item: item["pid"])
+    ui = next((item for item in processes if item["pid"] == root_pid), None)
+    children = [item for item in processes if item["pid"] != root_pid]
+    return {
+        "timestamp_ns": time.time_ns(),
+        "ui_rss_kib": None if ui is None else ui["rss_kib"],
+        "children_rss_kib": sum(item["rss_kib"] for item in children),
+        "processes": processes,
+    }
+
+
+def marker_timestamp_ns(stdout, marker):
+    prefix = marker + " timestamp_ns="
+    for line in stdout.splitlines():
+        if line.startswith(prefix):
+            try:
+                return int(line[len(prefix):])
+            except ValueError:
+                return None
+    return None
+
+
+def summarize_memory(stdout, samples):
+    pre_import_ns = marker_timestamp_ns(stdout, "NATIVE_TAB_IMPORT_MEMORY pre-import")
+    settled_ns = marker_timestamp_ns(stdout, "NATIVE_TAB_IMPORT_MEMORY settled")
+    interaction_start_ns = marker_timestamp_ns(stdout, "NATIVE_TAB_INTERACTION_MEMORY baseline")
+    interaction_end_ns = marker_timestamp_ns(stdout, "NATIVE_TAB_INTERACTION_MEMORY end")
+    import_samples = []
+    if pre_import_ns is not None and settled_ns is not None:
+        import_samples = [sample for sample in samples if pre_import_ns <= sample["timestamp_ns"] <= settled_ns]
+    before_import = [sample for sample in samples if pre_import_ns is not None and sample["timestamp_ns"] <= pre_import_ns]
+    interaction_samples = [sample for sample in samples if interaction_start_ns is not None and interaction_end_ns is not None and interaction_start_ns <= sample["timestamp_ns"] <= interaction_end_ns]
+
+    result = {
+        "available": False,
+        "sample_count": len(samples),
+        "pre_import_marker_ns": pre_import_ns,
+        "settled_marker_ns": settled_ns,
+        "import_interval_sample_count": len(import_samples),
+        "interaction_interval_sample_count": len(interaction_samples),
+        "interaction_memory_available": bool(interaction_samples),
+        "active_http_load_during_interactions": False,
+        "http_load_note": "The fixture completes its loopback page loads before the interaction interval.",
+    }
+    if pre_import_ns is None or settled_ns is None or settled_ns < pre_import_ns:
+        result["unavailable_reason"] = "Missing or invalid pre-import/settled markers."
+        return result
+    if not before_import or not import_samples:
+        result["unavailable_reason"] = "Sampler did not bracket and sample the import interval."
+        return result
+
+    baseline = max(before_import, key=lambda sample: sample["timestamp_ns"])
+    # Use the final sample no later than the settled marker. The native fixture
+    # can exit immediately after that marker, so requiring a later poll would
+    # turn a valid measured run into a sampler scheduling race.
+    post_import = max(import_samples, key=lambda sample: sample["timestamp_ns"])
+    peak_ui = max(import_samples, key=lambda sample: sample["ui_rss_kib"] or 0)
+    peak_children = max(import_samples, key=lambda sample: sample["children_rss_kib"])
+    peak_total = max(import_samples, key=lambda sample: (sample["ui_rss_kib"] or 0) + sample["children_rss_kib"])
+    result.update({
+        "available": baseline["ui_rss_kib"] is not None and post_import["ui_rss_kib"] is not None,
+        "baseline": baseline,
+        "post_import_settled": post_import,
+        "baseline_sample_age_ns_at_import_start": pre_import_ns - baseline["timestamp_ns"],
+        "post_import_sample_age_ns_at_settle": settled_ns - post_import["timestamp_ns"],
+        "peak_ui_during_import": peak_ui,
+        "peak_recursive_children_during_import": peak_children,
+        "peak_combined_during_import": peak_total,
+        "baseline_to_peak_ui_delta_kib": None if baseline["ui_rss_kib"] is None else peak_ui["ui_rss_kib"] - baseline["ui_rss_kib"],
+        "baseline_to_peak_children_delta_kib": peak_children["children_rss_kib"] - baseline["children_rss_kib"],
+        "baseline_to_peak_combined_delta_kib": None if baseline["ui_rss_kib"] is None else (peak_total["ui_rss_kib"] + peak_total["children_rss_kib"]) - (baseline["ui_rss_kib"] + baseline["children_rss_kib"]),
+    })
+    if not result["available"]:
+        result["unavailable_reason"] = "UI RSS was missing from the baseline or settled sample."
+    return result
+
 def main():
     if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("baseline", "phases")):
         raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestNativeTabConsumer [baseline|phases]")
@@ -66,8 +183,12 @@ def main():
             environment["QT_QPA_PLATFORM"] = environment.get("NATIVE_TAB_FIXTURE_QPA_PLATFORM", "offscreen")
             environment["NATIVE_TAB_FIXTURE_BASE"] = f"http://127.0.0.1:{server.server_port}"
             environment["NATIVE_TAB_FIXTURE_MODE"] = mode
-            if mode in ("baseline", "bulk-background"):
-                environment["LADYBIRD_BOOKMARK_SCALE_PROFILE"] = "1"
+            measure_ui = selected_mode == "phases" and mode == "bulk-background" and os.environ.get("NATIVE_TAB_FIXTURE_MEASURE_UI") == "1"
+            environment.pop("NATIVE_TAB_FIXTURE_MEASURE_UI", None)
+            if measure_ui:
+                if environment.get("QT_QPA_PLATFORM") != "xcb":
+                    raise AssertionError("30-interaction measurement requires the caller's owned X11 display with NATIVE_TAB_FIXTURE_QPA_PLATFORM=xcb")
+                environment["NATIVE_TAB_FIXTURE_MEASURE_UI"] = "1"
             environment.pop("NATIVE_TAB_FIXTURE_TREE_RECEIPT", None)
             if tree_receipt is not None:
                 environment["NATIVE_TAB_FIXTURE_TREE_RECEIPT"] = str(tree_receipt)
@@ -84,6 +205,16 @@ def main():
             )
             group_terminated = False
             timed_out = False
+            rss_samples = []
+            sampler_stop = threading.Event()
+            sampler_thread = None
+            if measure_ui:
+                def sample_owned_tree():
+                    while not sampler_stop.is_set():
+                        rss_samples.append(process_tree_sample(process.pid))
+                        sampler_stop.wait(0.01)
+                sampler_thread = threading.Thread(target=sample_owned_tree, daemon=True)
+                sampler_thread.start()
             try:
                 stdout, stderr = process.communicate(timeout=100)
             except subprocess.TimeoutExpired:
@@ -94,15 +225,21 @@ def main():
             finally:
                 if not group_terminated:
                     terminate_owned_process_group(process)
+                sampler_stop.set()
+                if sampler_thread is not None:
+                    sampler_thread.join(timeout=2)
 
             with server.request_lock:
                 requests = list(server.requests[request_start:])
-            print(json.dumps({
+            receipt = {
                 "mode": mode,
                 "pid": process.pid,
                 "exit": process.returncode,
                 "requests": requests,
-            }, sort_keys=True), flush=True)
+            }
+            if measure_ui:
+                receipt["memory"] = summarize_memory(stdout, rss_samples)
+            print(json.dumps(receipt, sort_keys=True), flush=True)
             if stdout:
                 print(stdout, end="")
             if stderr:
@@ -110,6 +247,15 @@ def main():
             if timed_out:
                 raise AssertionError(f"native tab fixture mode {mode} exceeded 100 seconds; owned process group was terminated")
             assert process.returncode == 0, f"native tab fixture mode {mode} exited {process.returncode}"
+            if measure_ui:
+                interaction_lines = [line for line in stdout.splitlines() if line.startswith("[native-tab-ui-interaction]")]
+                assert len(interaction_lines) == 30, f"expected 30 measured native stack interactions, got {len(interaction_lines)}"
+                assert "PASS: 30 visible native stack-list wheel interactions" in stdout, "native interaction checks did not report PASS"
+                memory = receipt["memory"]
+                if memory["available"]:
+                    assert "children_rss_kib" in memory["baseline"] and "children_rss_kib" in memory["peak_recursive_children_during_import"]
+                else:
+                    print(f"RSS measurement unavailable (fixture assertions still passed): {memory}", flush=True)
             return stdout, requests
 
         def fresh_profile_case(mode):
