@@ -205,13 +205,13 @@ static void append_summary(JsonArray& summaries, Customization::Summary const& s
     summaries.must_append(move(object));
 }
 
-OwnPtr<IPC::Message> CustomizationUI::try_parse_message(ReadonlyBytes bytes, Queue<IPC::Attachment>& attachments)
+OwnPtr<IPC::Message> CustomizationUI::try_parse_message(IPC::ReceivedMessageBytes const& received_bytes, Queue<IPC::Attachment>& attachments)
 {
-    if (bytes.size() > MAX_MANAGER_FRAME_BYTES || !attachments.is_empty()) {
+    if (received_bytes.bytes().size() > MAX_MANAGER_FRAME_BYTES || !attachments.is_empty()) {
         warnln("Rejected oversized or attachment-bearing customization WebUI message");
         return nullptr;
     }
-    return WebUI::try_parse_message(bytes, attachments);
+    return WebUI::try_parse_message(received_bytes, attachments);
 }
 
 ErrorOr<Customization::Manager*> CustomizationUI::manager()

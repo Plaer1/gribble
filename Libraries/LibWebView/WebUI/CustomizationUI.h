@@ -16,7 +16,7 @@ class WEBVIEW_API CustomizationUI final : public WebUI {
     WEB_UI(CustomizationUI);
 
 protected:
-    virtual OwnPtr<IPC::Message> try_parse_message(ReadonlyBytes, Queue<IPC::Attachment>&) override;
+    virtual OwnPtr<IPC::Message> try_parse_message(IPC::ReceivedMessageBytes const&, Queue<IPC::Attachment>&) override;
 
 private:
     virtual void register_interfaces() override;

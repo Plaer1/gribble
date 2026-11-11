@@ -686,13 +686,14 @@ void IdentityUI::export_google_supported_configuration(JsonValue const& data)
         send_error("Google export"sv, exported.error().string_literal(), request_id);
         return;
     }
+    auto const& export_data = exported.value();
 
     auto result = JsonObject {};
-    result.set("json"sv, exported->json);
-    result.set("profileCount"sv, exported->profile_count);
-    result.set("selectorCount"sv, exported->selector_count);
+    result.set("json"sv, export_data.json);
+    result.set("profileCount"sv, export_data.profile_count);
+    result.set("selectorCount"sv, export_data.selector_count);
     JsonArray diagnostics;
-    for (auto const& diagnostic : exported->diagnostics) {
+    for (auto const& diagnostic : export_data.diagnostics) {
         JsonObject item;
         item.set("kind"sv, import_diagnostic_kind_name(diagnostic.kind));
         item.set("path"sv, diagnostic.path);
