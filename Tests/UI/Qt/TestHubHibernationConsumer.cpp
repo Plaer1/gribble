@@ -192,6 +192,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       cycle_one_pid = candidate->view().web_content_pid();
                       harness->expect(cycle_one_pid > 0, "source renderer PID is available before cycle one"sv);
                       auto reason = window.hibernate_tab(id, BrowserWindow::HibernationRequest::Manual);
+                      if (reason != WebView::TabHibernationPolicy::Reason::TransitionPending) {
+                          outln("HIBERNATION_FIXTURE_ADMISSION cycle=1 reason={}", WebView::TabHibernationPolicy::reason_description(reason));
+                          std::fflush(stdout);
+                      }
                       harness->expect(reason == WebView::TabHibernationPolicy::Reason::TransitionPending, "native manual hibernation was admitted for cycle one"sv);
                   } });
     steps.append({ "cycle one is durably Hibernated and source host is gone", [&] {
@@ -212,7 +216,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     steps.append({ "wake one first script sees v1 and stores v2", [&] {
                       if (harness->fail_if_wake_failed_closed(id))
                           return false;
-                      return harness->title_is(id, "hibernation-seen:v1"sv);
+                      auto* candidate = harness->tab(id);
+                      return candidate && candidate->is_loaded() && !candidate->is_loading()
+                          && harness->title_is(id, "hibernation-seen:v1"sv);
                   }, [&] {
                       auto const* record = window.session().tab_model().tab(id);
                       auto* candidate = harness->tab(id);
@@ -235,6 +241,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       cycle_two_pid = candidate->view().web_content_pid();
                       harness->expect(cycle_two_pid > 0, "cycle two has a published source renderer PID"sv);
                       auto reason = window.hibernate_tab(id, BrowserWindow::HibernationRequest::Manual);
+                      if (reason != WebView::TabHibernationPolicy::Reason::TransitionPending) {
+                          outln("HIBERNATION_FIXTURE_ADMISSION cycle=2 reason={}", WebView::TabHibernationPolicy::reason_description(reason));
+                          std::fflush(stdout);
+                      }
                       harness->expect(reason == WebView::TabHibernationPolicy::Reason::TransitionPending, "native manual hibernation was admitted for cycle two"sv);
                   } });
     steps.append({ "cycle two is durably Hibernated and source host is gone", [&] {
