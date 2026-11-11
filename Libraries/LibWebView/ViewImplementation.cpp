@@ -6,7 +6,6 @@
 
 #include <AK/AllOf.h>
 #include <AK/AnyOf.h>
-#include <AK/Atomic.h>
 #include <AK/Debug.h>
 #include <AK/Error.h>
 #include <AK/NeverDestroyed.h>
@@ -70,18 +69,6 @@ static void fail_webdriver_content_commands_after_window_close(auto const& comma
 }
 
 static u64 s_view_count = 1; // This has to start at 1 for Firefox DevTools.
-static Atomic<u64> s_next_form_capture_ticket_token { 1 };
-
-static ErrorOr<u64> allocate_form_capture_ticket_token()
-{
-    auto token = s_next_form_capture_ticket_token.load(AK::MemoryOrder::memory_order_relaxed);
-    while (token != 0) {
-        auto next = token == NumericLimits<u64>::max() ? 0 : token + 1;
-        if (s_next_form_capture_ticket_token.compare_exchange_strong(token, next, AK::MemoryOrder::memory_order_relaxed))
-            return token;
-    }
-    return Error::from_string_literal("Form capture ticket token space is exhausted");
-}
 
 void ViewImplementation::for_each_view(Function<IterationDecision(ViewImplementation&)> callback)
 {

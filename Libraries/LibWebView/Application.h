@@ -396,6 +396,9 @@ public:
     // CPU-shared backing stores.
     void notify_compositor_gpu_presentation_unavailable();
 
+    // Non-consuming query used when IPC disconnect is observed before the exact child terminal event.
+    virtual bool is_expected_hibernation_process_release(ChildIdentity) const { return false; }
+
     // Runs the callback with the GPU that hardware decoders must output to for the Compositor to display their frames,
     // if there is one, as soon as the Compositor has reported it.
     using CompositorGpuDeviceIdentityCallback = Function<void(Optional<Gfx::GpuDeviceIdentity> const&)>;

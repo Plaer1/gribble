@@ -94,6 +94,7 @@ private:
     friend class HibernationCoordinator;
 
     virtual void process_did_exit(WebView::Process&&, Optional<int> exit_status) override;
+    virtual bool is_expected_hibernation_process_release(WebView::ChildIdentity) const override;
     virtual bool is_expected_hibernation_process_exit(WebView::ChildIdentity) override;
     virtual ErrorOr<void> clear_hibernated_session_storage_accessed_since(WebView::BrowsingSession&, UnixDateTime) override;
     virtual ErrorOr<void> ensure_devtools_session_storage_mutation_allowed(WebView::ViewImplementation const&) const override;

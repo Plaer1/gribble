@@ -3068,7 +3068,7 @@ void WebContentPage::did_finish_navigation_params_creation(Web::HTML::CrossProce
 
 void WebContentPage::did_finish_history_navigation_params_creation(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::NavigationPopulationResult result)
 {
-    if (contains_browser_owned_response_body(population.result)) {
+    if (contains_browser_owned_response_body(result)) {
         client().did_misbehave("did_finish_history_navigation_params_creation"sv, "renderer returned a browser-owned response body"sv);
         return;
     }
@@ -3905,6 +3905,11 @@ void WebContentPage::register_dedicated_worker(Web::HTML::WorkerAgentStartReques
 {
     auto outside_settings = hosted_environment(request.outside_settings.id);
     WorkerAgentManager::the().register_dedicated_worker(client(), m_id, outside_settings, move(request), move(worker_transport));
+}
+
+void WebContentPage::close_worker_agent(Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token)
+{
+    client().close_worker_agent(m_id, agent_id, owner_token);
 }
 
 Messages::WebContentClient::DidRequestStorageUsageResponse WebContentPage::did_request_storage_usage(Web::HTML::EnvironmentId environment_id)

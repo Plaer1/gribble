@@ -72,10 +72,15 @@ void Application::process_did_exit(WebView::Process&& process, Optional<int> exi
     WebView::Application::process_did_exit(move(process), exit_status);
 }
 
-bool Application::is_expected_hibernation_process_exit(WebView::ChildIdentity child)
+bool Application::is_expected_hibernation_process_release(WebView::ChildIdentity child) const
 {
     auto expected = m_expected_hibernation_source_exits.get(child.child_id);
-    if (!expected.has_value() || expected->birth.child_id != child.child_id || expected->birth.pid != child.pid)
+    return expected.has_value() && expected->birth.child_id == child.child_id && expected->birth.pid == child.pid;
+}
+
+bool Application::is_expected_hibernation_process_exit(WebView::ChildIdentity child)
+{
+    if (!is_expected_hibernation_process_release(child))
         return false;
     m_expected_hibernation_source_exits.remove(child.child_id);
     return true;

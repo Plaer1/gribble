@@ -398,7 +398,7 @@ void WebContentClient::die()
 {
     // RequestServer/IPC closure can be observed before ProcessMonitor reports terminal state. Preserve the exact
     // expected-release marker on this early cleanup path too; the coordinator still waits for ProcessMonitor proof.
-    did_lose_process(Application::the().is_expected_hibernation_source_death(*this));
+    did_lose_process(Application::the().is_expected_hibernation_process_release({ child_id(), pid() }));
 }
 
 void WebContentClient::did_misbehave(StringView message_name, StringView reason)
