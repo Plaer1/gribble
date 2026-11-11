@@ -59,6 +59,7 @@ class AllTabsPopover;
 class LadybirdButton;
 class SandboxOffBar;
 
+class TabBarButton;
 class TabMicrophoneIndicator;
 class TabPreviewPopup;
 class TabWidget;
@@ -227,6 +228,9 @@ private:
     qreal loading_ring_opacity(int index) const;
     void ensure_tab_visible(int index);
     void update_tab_button_geometry();
+    TabBarButton* ensure_close_button_for_tab(Tab&);
+    TabBarButton* close_button_for_tab(int index) const;
+    void release_close_buttons_not_in(HashTable<Tab const*> const&);
     void update_after_tab_layout_change();
     void finish_deferred_tab_insert_batch();
     TabMicrophoneIndicator* microphone_indicator(int index) const;
@@ -280,6 +284,13 @@ private:
     // NB: QTabBar has room for only two widgets on each tab, the speaker and the close button, so the tab bar keeps the
     //     microphone indicators itself.
     HashMap<Tab const*, TabMicrophoneIndicator*> m_microphone_indicators;
+    // QTabBar's built-in close widgets force native layout for every inserted tab. Keep close controls only for
+    // currently visible rows, recycling the small overlay pool as tabs scroll in and out of view.
+    HashMap<Tab const*, TabBarButton*> m_close_buttons_by_tab;
+    HashMap<TabBarButton*, QPointer<Tab>> m_close_button_targets;
+    // A press must finish on the tab it began on, even if layout recycles the overlay meanwhile.
+    HashMap<TabBarButton*, QPointer<Tab>> m_close_button_press_targets;
+    Vector<TabBarButton*> m_close_button_pool;
     QIcon m_fallback_tab_icon;
     QHash<QString, QStaticText> m_tab_title_texts;
     // The tabs whose titles were too long to show in full when last painted.

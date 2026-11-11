@@ -1100,6 +1100,11 @@ int TabBar::pinned_tab_count() const
 void TabBar::recreate_icons()
 {
     m_fallback_tab_icon = create_chrome_icon(ChromeIcon::Globe, Theme::chrome_palette(*this));
+    auto close_icon = create_chrome_icon(ChromeIcon::TabClose, Theme::chrome_palette(*this));
+    for (auto const& [_, button] : m_close_buttons_by_tab)
+        button->setIcon(close_icon);
+    for (auto* button : m_close_button_pool)
+        button->setIcon(close_icon);
     update();
 }
 
@@ -1500,7 +1505,7 @@ void TabBar::paintEvent(QPaintEvent*)
         }
         // NB: A horizontal tab keeps its close button's slot whether the button shows or not, so that the title ends at
         //     the same place either way.
-        if (auto* right_button = tabButton(index, QTabBar::RightSide)) {
+        if (auto* right_button = close_button_for_tab(index)) {
             auto keeps_slot = !is_vertical && horizontal_tab_has_room_for_favicon_before(right_button->x(), contents_rect.left());
             if (right_button->isVisible() || keeps_slot)
                 contents_rect.setRight(min(contents_rect.right(), right_button->geometry().left() - 6));
@@ -1511,7 +1516,7 @@ void TabBar::paintEvent(QPaintEvent*)
             //     drawing the favicon over it.
             if (contents_rect.width() < TAB_ICON_SIZE)
                 continue;
-            if (auto* close_button = tabButton(index, QTabBar::RightSide); close_button && close_button->isVisible()
+            if (auto* close_button = close_button_for_tab(index); close_button && close_button->isVisible()
                 && horizontal_tab_close_button_replaces_favicon(horizontal_tab_contents_rect(index, layout_rect), *close_button, is_selected, tabButton(index, QTabBar::LeftSide) || microphone_indicator(index))) {
                 continue;
             }
@@ -1707,8 +1712,16 @@ bool TabBar::eventFilter(QObject* watched, QEvent* event)
     // NB: Qt drops the pointer's moves over the microphone indicator rather than passing them on to the tab bar, so the
     //     indicator keeps its tab hovered like the buttons do.
     auto hovered_tab_for_button = [this](QObject* button) {
+        if (auto* close_button = qobject_cast<TabBarButton*>(button)) {
+            auto target = m_close_button_targets.get(close_button);
+            if (target.has_value() && target->data() && m_tab_widget) {
+                auto index = m_tab_widget->index_of(target->data());
+                if (index >= 0)
+                    return index;
+            }
+        }
         for (int index = 0; index < count(); ++index) {
-            if (tabButton(index, QTabBar::LeftSide) == button || tabButton(index, QTabBar::RightSide) == button || microphone_indicator(index) == button)
+            if (tabButton(index, QTabBar::LeftSide) == button || microphone_indicator(index) == button)
                 return index;
         }
         return -1;
@@ -3028,6 +3041,79 @@ void TabBar::set_hovered_tab_index(int index)
     update();
 }
 
+TabBarButton* TabBar::close_button_for_tab(int index) const
+{
+    auto* tab = m_tab_widget ? m_tab_widget->tab(index) : nullptr;
+    if (!tab)
+        return nullptr;
+    return m_close_buttons_by_tab.get(tab).value_or(nullptr);
+}
+
+TabBarButton* TabBar::ensure_close_button_for_tab(Tab& tab)
+{
+    if (auto existing = m_close_buttons_by_tab.get(&tab); existing.has_value()) {
+        m_close_button_targets.set(existing.value(), QPointer<Tab>(&tab));
+        return existing.value();
+    }
+
+    auto button_is_new = m_close_button_pool.is_empty();
+    auto* button = button_is_new
+        ? new TabBarButton(create_chrome_icon(ChromeIcon::TabClose, Theme::chrome_palette(*this)), TabBarButton::Role::Close, this)
+        : m_close_button_pool.take_last();
+    button->setIcon(create_chrome_icon(ChromeIcon::TabClose, Theme::chrome_palette(*this)));
+    button->setToolTip("Close Tab");
+    button->setAccessibleName("Close tab");
+    m_close_buttons_by_tab.set(&tab, button);
+    m_close_button_targets.set(button, QPointer<Tab>(&tab));
+
+    if (button_is_new) {
+        connect(button, &QPushButton::pressed, this, [this, button = QPointer<TabBarButton>(button)] {
+            if (!button)
+                return;
+            if (auto target = m_close_button_targets.get(button.data()); target.has_value())
+                m_close_button_press_targets.set(button.data(), target.value());
+        });
+        connect(button, &QPushButton::clicked, this, [this, button = QPointer<TabBarButton>(button)] {
+            if (!button || !m_tab_widget)
+                return;
+            auto pressed_target = m_close_button_press_targets.get(button.data());
+            m_close_button_press_targets.remove(button.data());
+            auto current_target = m_close_button_targets.get(button.data());
+            if (!pressed_target.has_value() || !pressed_target->data() || !current_target.has_value()
+                || current_target->data() != pressed_target->data())
+                return;
+            auto index = m_tab_widget->index_of(pressed_target->data());
+            if (index >= 0)
+                emit tabCloseRequested(index);
+        });
+    }
+    return button;
+}
+
+void TabBar::release_close_buttons_not_in(HashTable<Tab const*> const& desired_tabs)
+{
+    Vector<Tab const*> tabs_to_release;
+    for (auto const& [tab, _] : m_close_buttons_by_tab) {
+        if (!desired_tabs.contains(tab))
+            tabs_to_release.append(tab);
+    }
+    for (auto const* tab : tabs_to_release) {
+        auto button = m_close_buttons_by_tab.get(tab);
+        if (!button.has_value())
+            continue;
+        auto* recycled = button.value();
+        // Invalidate a press before this widget can be rebound to a different row. If its release still
+        // produces clicked(), the missing press target makes that click a no-op.
+        m_close_button_press_targets.remove(recycled);
+        recycled->setDown(false);
+        recycled->set_revealed(false);
+        recycled->hide();
+        m_close_button_targets.remove(recycled);
+        m_close_buttons_by_tab.remove(tab);
+        m_close_button_pool.append(recycled);
+    }
+}
+
 void TabBar::update_tab_button_geometry()
 {
     auto prepare_button = [&](QWidget* button, TabBarButton::Placement placement) {
@@ -3063,6 +3149,7 @@ void TabBar::update_tab_button_geometry()
     };
 
     auto dragged_index = dragged_tab_index();
+    HashTable<Tab const*> desired_close_buttons;
 
     if (tab_layout() == TabLayout::Horizontal) {
         auto pinned_count = pinned_tab_count();
@@ -3077,6 +3164,11 @@ void TabBar::update_tab_button_geometry()
             auto is_dragged = index == dragged_index;
             auto tab_rect = shifted_tab_rect(index);
             auto shape_rect = horizontal_tab_card_shape_rect(QRectF(tab_rect), horizontal_tab_end_room(index));
+            auto* row_tab = m_tab_widget ? m_tab_widget->tab(index) : nullptr;
+            auto row_intersects_view = row_tab && tab_rect.intersects(rect());
+            auto* close_button = row_intersects_view ? ensure_close_button_for_tab(*row_tab) : nullptr;
+            if (close_button)
+                desired_close_buttons.set(row_tab);
             auto* left_button = tabButton(index, QTabBar::LeftSide);
             prepare_button(left_button, TabBarButton::Placement::Tab);
             auto* microphone = microphone_indicator(index);
@@ -3084,6 +3176,13 @@ void TabBar::update_tab_button_geometry()
 
             if (index < pinned_count) {
                 center_indicators_in(microphone, left_button, shape_rect);
+                if (close_button) {
+                    prepare_button(close_button, TabBarButton::Placement::Tab);
+                    QPoint close_position { qRound(shape_rect.right() + 1) - close_button->width(), button_y_in(close_button, shape_rect) };
+                    close_button->move(close_position);
+                    close_button->set_revealed(!is_dragged && is_in_view(close_button));
+                    close_button->raise();
+                }
                 for (auto* indicator : { static_cast<QWidget*>(microphone), left_button }) {
                     if (!indicator)
                         continue;
@@ -3100,7 +3199,6 @@ void TabBar::update_tab_button_geometry()
 
             // The close button ends the tab's content, and shows on every tab, so nothing on a tab changes as it is
             // hovered.
-            auto* close_button = tabButton(index, QTabBar::RightSide);
             prepare_button(close_button, TabBarButton::Placement::Tab);
             auto trailing_edge = qRound(content_rect.right());
             if (close_button) {
@@ -3149,6 +3247,7 @@ void TabBar::update_tab_button_geometry()
                     microphone->setVisible(visible);
             }
         }
+        release_close_buttons_not_in(desired_close_buttons);
         return;
     }
 
@@ -3172,7 +3271,7 @@ void TabBar::update_tab_button_geometry()
         // before the close button while it shows, and in its place otherwise. The microphone sits before the speaker
         // while it shows, and in the speaker's place otherwise.
         // NB: A QRect's right() is its last column, one short of its right edge.
-        auto* close_button = tabButton(index, QTabBar::RightSide);
+        auto* close_button = close_button_for_tab(index);
         auto* speaker = tabButton(index, QTabBar::LeftSide);
         auto end_radius = shape_rect.height() / 2;
         auto x = shape_rect.right() + 1 - end_radius - (button_size.width() / 2);
@@ -3223,7 +3322,7 @@ void TabBar::update_tab_button_geometry()
         // microphone on its bottom left corner.
         auto icon_center = QRectF(shape_rect).center();
         QPoint icon_top_left { qRound(icon_center.x()) - (TAB_ICON_SIZE / 2), qRound(icon_center.y()) - (TAB_ICON_SIZE / 2) };
-        auto is_close_button = button == tabButton(index, QTabBar::RightSide);
+        auto is_close_button = button == close_button_for_tab(index);
         auto badge_center = icon_top_left + QPoint(TAB_ICON_SIZE, TAB_ICON_SIZE) + RAIL_BADGE_CORNER_OUTSET;
         if (is_close_button)
             badge_center = icon_top_left - RAIL_BADGE_CORNER_OUTSET;
@@ -3256,13 +3355,17 @@ void TabBar::update_tab_button_geometry()
         if (!tab_rect.isValid())
             continue;
 
-        auto* close_button = tabButton(index, QTabBar::RightSide);
+        auto is_covered_by_pinned_region = region.count > 0 && !region.scrolls && index >= region.count && tab_rect.top() < region.height;
+        auto* row_tab = m_tab_widget ? m_tab_widget->tab(index) : nullptr;
+        auto* close_button = row_tab && !is_covered_by_pinned_region && tab_rect.intersects(rect()) ? ensure_close_button_for_tab(*row_tab) : nullptr;
+        if (close_button)
+            desired_close_buttons.set(row_tab);
         auto* speaker = tabButton(index, QTabBar::LeftSide);
         auto* microphone = microphone_indicator(index);
 
         // An unpinned tab scrolled under the pinned tabs keeps its buttons out of sight.
-        if (region.count > 0 && !region.scrolls && index >= region.count && tab_rect.top() < region.height) {
-            for (auto* button : { close_button, speaker, static_cast<QWidget*>(microphone) }) {
+        if (is_covered_by_pinned_region) {
+            for (auto* button : { static_cast<QWidget*>(close_button), speaker, static_cast<QWidget*>(microphone) }) {
                 if (button && button->isVisible())
                     button->setVisible(false);
             }
@@ -3275,6 +3378,7 @@ void TabBar::update_tab_button_geometry()
             place_collapsed_button(index, close_button, shape_rect);
             place_collapsed_button(index, microphone, shape_rect);
         } else if (index < region.count && pinned_tabs_are_tiles()) {
+            place_expanded_button(index, close_button, tab_card_shape_rect(tab_rect));
             prepare_button(speaker, TabBarButton::Placement::Tab);
             prepare_button(microphone, TabBarButton::Placement::Tab);
             center_indicators_in(microphone, speaker, tab_rect);
@@ -3289,6 +3393,7 @@ void TabBar::update_tab_button_geometry()
             place_expanded_button(index, microphone, shape_rect);
         }
     }
+    release_close_buttons_not_in(desired_close_buttons);
 }
 
 void TabBar::toggle_window_maximized()
@@ -3329,7 +3434,6 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     m_tab_bar->setDocumentMode(true);
     m_tab_bar->setElideMode(Qt::TextElideMode::ElideRight);
     m_tab_bar->setMovable(false);
-    m_tab_bar->setTabsClosable(true);
     m_tab_bar->setExpanding(false);
     m_tab_bar->setUsesScrollButtons(false);
     m_tab_bar->setDrawBase(false);
@@ -5477,23 +5581,12 @@ void TabWidget::update_tab_layout()
 
 void TabWidget::update_tab_button_visibility()
 {
-    if (m_tab_bar->tab_layout() == TabLayout::VerticalCollapsed) {
+    if (m_tab_bar->tab_layout() != TabLayout::VerticalCollapsed) {
         for (int index = 0; index < m_tab_bar->count(); ++index) {
-            if (auto* button = m_tab_bar->tabButton(index, QTabBar::RightSide))
-                button->hide();
+            if (auto* button = m_tab_bar->tabButton(index, QTabBar::LeftSide))
+                button->setVisible(true);
         }
-
-        m_tab_bar->refresh_tab_layout();
-        return;
     }
-
-    for (int index = 0; index < m_tab_bar->count(); ++index) {
-        if (auto* button = m_tab_bar->tabButton(index, QTabBar::LeftSide))
-            button->setVisible(true);
-        if (auto* button = m_tab_bar->tabButton(index, QTabBar::RightSide))
-            button->setVisible(true);
-    }
-
     m_tab_bar->refresh_tab_layout();
 }
 

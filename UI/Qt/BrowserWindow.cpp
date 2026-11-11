@@ -1317,11 +1317,14 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
     }
 
     create_restored_tab(tabs[active_index], 0, false);
-    for (size_t i = 0; i < tabs.size(); ++i) {
-        if (i != active_index)
-            create_restored_tab(tabs[i], static_cast<int>(i), !tabs[i].pinned);
+    {
+        auto insertion_batch = m_tabs_container->defer_expensive_tab_insert_updates();
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            if (i != active_index)
+                create_restored_tab(tabs[i], static_cast<int>(i), !tabs[i].pinned);
+        }
+        sync_session_tab_order();
     }
-    sync_session_tab_order();
 }
 
 void BrowserWindow::open_bookmark_folder_as_stack(String const& folder_id, BookmarkStackPlan::OpenMode mode)
