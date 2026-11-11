@@ -1168,6 +1168,8 @@ void TabBar::resizeEvent(QResizeEvent* event)
 void TabBar::tabInserted(int index)
 {
     QTabBar::tabInserted(index);
+    if ((m_tab_widget && m_tab_widget->m_deferred_tab_insert_batch_is_active) || m_is_finishing_deferred_tab_insert_batch)
+        return;
     update_microphone_indicators();
 }
 
@@ -1180,6 +1182,13 @@ void TabBar::tabRemoved(int index)
 void TabBar::tabLayoutChange()
 {
     QTabBar::tabLayoutChange();
+    if ((m_tab_widget && m_tab_widget->m_deferred_tab_insert_batch_is_active) || m_is_finishing_deferred_tab_insert_batch)
+        return;
+    update_after_tab_layout_change();
+}
+
+void TabBar::update_after_tab_layout_change()
+{
     update_layout_animation();
     set_scroll_offset(m_scroll_offset);
     update_tab_button_geometry();
@@ -1207,7 +1216,7 @@ bool TabBar::event(QEvent* event)
         update();
 
     // The ring stops turning while the tab bar is hidden, so it has to start again for tabs still loading when it is shown.
-    if (event->type() == QEvent::Show)
+    if (event->type() == QEvent::Show && !(m_tab_widget && m_tab_widget->m_deferred_tab_insert_batch_is_active))
         update_loading_ring_animation();
 
     return QTabBar::event(event);
@@ -3613,6 +3622,30 @@ static void size_page_like(Tab& page, Tab const& current)
     }
 }
 
+void TabBar::finish_deferred_tab_insert_batch()
+{
+    VERIFY(!m_is_finishing_deferred_tab_insert_batch);
+    m_is_finishing_deferred_tab_insert_batch = true;
+    ScopeGuard reset_finishing { [&] { m_is_finishing_deferred_tab_insert_batch = false; } };
+
+    m_layout_animation->stop();
+    m_layout_animation_progress = 1.0;
+    m_layout_animation_start_rects.clear();
+    m_layout_animation_start_end_rooms.clear();
+    m_closing_tab.clear();
+    m_settled_tab_count = count();
+
+    update_microphone_indicators();
+    update_after_tab_layout_change();
+    update_loading_ring_animation();
+}
+
+void TabWidget::finish_deferred_tab_insert_batch()
+{
+    if (m_tab_bar)
+        m_tab_bar->finish_deferred_tab_insert_batch();
+}
+
 TabWidget::ScopedDeferredTabInsertBatch TabWidget::defer_expensive_tab_insert_updates()
 {
     return ScopedDeferredTabInsertBatch(*this);
@@ -3676,7 +3709,6 @@ void TabWidget::ScopedDeferredTabInsertBatch::finish()
     m_owner.clear();
 
     auto needs_update = owner->m_deferred_tab_insert_batch_needs_chrome_update;
-    owner->m_deferred_tab_insert_batch_is_active = false;
     owner->m_deferred_tab_insert_batch_needs_chrome_update = false;
 
     owner->m_tab_bar_row_layout->setEnabled(m_tab_bar_row_layout_was_enabled);
@@ -3713,9 +3745,11 @@ void TabWidget::ScopedDeferredTabInsertBatch::finish()
         owner->place_toolbar_over_page_column();
         owner->update_tab_layout();
         owner->update_tab_button_visibility();
-        owner->m_tab_bar->update_loading_ring_animation();
         owner->update_all_tabs_entries_soon();
+        owner->finish_deferred_tab_insert_batch();
     }
+
+    owner->m_deferred_tab_insert_batch_is_active = false;
 
     if (m_focused_widget && !m_focused_widget->isHidden() && QApplication::focusWidget() != m_focused_widget)
         m_focused_widget->setFocus(Qt::OtherFocusReason);

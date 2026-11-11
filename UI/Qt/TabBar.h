@@ -227,8 +227,12 @@ private:
     qreal loading_ring_opacity(int index) const;
     void ensure_tab_visible(int index);
     void update_tab_button_geometry();
+    void update_after_tab_layout_change();
+    void finish_deferred_tab_insert_batch();
     TabMicrophoneIndicator* microphone_indicator(int index) const;
 
+    friend class TabWidget;
+    bool m_is_finishing_deferred_tab_insert_batch { false };
     QPointer<TabWidget> m_tab_widget;
 
     TabLayout m_tab_layout { TabLayout::Horizontal };
@@ -415,6 +419,7 @@ protected:
     virtual void resizeEvent(QResizeEvent*) override;
 
 private:
+    friend class TabBar;
     TabLayout current_tab_layout() const;
     QWidget* tab_drag_area_widget() const;
     bool vertical_tabs_effectively_expanded() const;
@@ -427,6 +432,7 @@ private:
     int vertical_tabs_header_spacing() const;
     int minimum_vertical_tabs_expanded_width() const;
 
+    void finish_deferred_tab_insert_batch();
     void rebuild_layout();
     void rebuild_layout_for_horizontal_tabs();
     bool sidebar_toggle_stays_in_corner() const;
