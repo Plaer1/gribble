@@ -40,8 +40,6 @@ if (BUILD_TESTING AND NOT WIN32)
         ARGS $<TARGET_FILE:WebDriver>
         ENVIRONMENT "XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/session-history-data"
     )
-    set_tests_properties(TestWebDriverContentBlockers PROPERTIES TIMEOUT 180)
-
     if (APPLE OR LINUX)
         add_test(
             NAME TestWebDriverContentBlockerValidatorLoss
@@ -309,10 +307,6 @@ foreach(source IN LISTS TEST_SOURCES)
 endforeach()
 
 target_compile_definitions(TestContentBlockingSettings PRIVATE TEST_RESOURCE_ROOT="${LADYBIRD_SOURCE_DIR}/Base/res")
-
-# Used by the full Qt browser restore fixture; it is not installed with Ladybird.
-add_executable(SeedQtTabSession SeedQtTabSession.cpp)
-target_link_libraries(SeedQtTabSession PRIVATE AK LibCore LibDatabase LibMain LibURL LibWebView)
 
 if (TARGET TestProcessReaper)
     add_dependencies(TestProcessReaper ProcessReaper)

@@ -61,14 +61,14 @@ target_sources(TestGestureInputFilter PRIVATE
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureRecognizer.cpp"
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureInputFilter.cpp"
 )
-deploy_qt_offscreen_platform_plugin(TestGestureInputFilter)
+ladybird_import_qt_plugin(TestGestureInputFilter QOffscreenIntegrationPlugin)
 
 ladybird_test("TestTabStripView.cpp" UI/Qt
     CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
     LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets
 )
 target_sources(TestTabStripView PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStripView.cpp")
-deploy_qt_offscreen_platform_plugin(TestTabStripView)
+ladybird_import_qt_plugin(TestTabStripView QOffscreenIntegrationPlugin)
 
 ladybird_test("TestTabStackStrip.cpp" UI/Qt
     CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
@@ -80,7 +80,7 @@ target_sources(TestTabStackStrip PRIVATE
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackStrip.cpp"
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabWindowDragRegistry.cpp"
 )
-deploy_qt_offscreen_platform_plugin(TestTabStackStrip)
+ladybird_import_qt_plugin(TestTabStackStrip QOffscreenIntegrationPlugin)
 
 ladybird_test("TestTabStackDragIntent.cpp" UI/Qt LIBS LibWebView)
 target_sources(TestTabStackDragIntent PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackDragIntent.cpp")
