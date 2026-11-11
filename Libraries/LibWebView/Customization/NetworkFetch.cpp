@@ -94,7 +94,7 @@ ErrorOr<NonnullRefPtr<NetworkFetch>> NetworkFetch::start(Request request, Progre
 
     auto weak = fetch->make_weak_ptr();
     started->set_unbuffered_request_callbacks(
-        [weak](NonnullRefPtr<HTTP::HeaderList> headers, Optional<u32> status, Optional<String> const& reason, auto, auto, auto) {
+        [weak](NonnullRefPtr<HTTP::HeaderList> headers, Optional<u32> status, Optional<String> const& reason, Requests::CacheState) {
             // The consumer may synchronously cancel this fetch from the headers callback.
             // Keep the fetch (and the callback Function stored on it) alive until dispatch
             // returns; cancellation can otherwise drop the final owner from inside this call.

@@ -248,7 +248,7 @@ private:
             };
 
             Kind kind { Kind::UntrackedView };
-            LogicalTabIdentity logical_tab;
+            LogicalTabIdentity logical_tab {};
             u64 view_id { 0 };
 
             bool operator==(Identity const&) const = default;
