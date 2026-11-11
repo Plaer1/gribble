@@ -165,7 +165,7 @@ static ErrorOr<void> ensure_download_column(Database::Database& database, String
 {
     if (TRY(download_column_exists(database, column_name)))
         return {};
-    return database.execute_raw(TRY(ByteString::formatted("ALTER TABLE Downloads ADD COLUMN {} {};", column_name, declaration)));
+    return database.execute_raw(ByteString::formatted("ALTER TABLE Downloads ADD COLUMN {} {};", column_name, declaration));
 }
 
 static String serialize_segments(Vector<DownloadSegmentRecord> const& segments)
