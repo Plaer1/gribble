@@ -265,7 +265,35 @@ def run_test(webdriver_binary):
             saved = identity_message("saveIdentityConfiguration", {"configuration": config, "expectedRevision": rev}, "identityState", "data.configuration.siteRules.some(rule => rule.id === 'u04-actions-delete')")
             assert "error" not in saved, saved
             expected_custom_properties = set_profile["navigator"]["customProperties"]
-            editor = command("execute/sync", {"script": "const row=[...document.querySelectorAll('#profiles tr')].find(row=>row.cells[1]?.textContent==='U04 actions set');if(!row)return {error:'profile row not rendered'};row.querySelector('button')?.click();return JSON.parse(document.getElementById('profile-custom-properties').value)", "args": []})
+            editor = command("execute/async", {
+                "script": """
+                    const done = arguments[0];
+                    const findRow = () => [...document.querySelectorAll('#profiles tr')]
+                        .find(row => row.cells[1]?.textContent === 'U04 actions set');
+                    let timeout;
+                    const observer = new MutationObserver(() => {
+                        const row = findRow();
+                        if (!row) return;
+                        observer.disconnect();
+                        clearTimeout(timeout);
+                        row.querySelector('button')?.click();
+                        done(JSON.parse(document.getElementById('profile-custom-properties').value));
+                    });
+                    timeout = setTimeout(() => {
+                        observer.disconnect();
+                        done({error: 'profile row not rendered'});
+                    }, 5000);
+                    observer.observe(document.getElementById('profiles'), {childList: true, subtree: true});
+                    const row = findRow();
+                    if (row) {
+                        observer.disconnect();
+                        clearTimeout(timeout);
+                        row.querySelector('button')?.click();
+                        done(JSON.parse(document.getElementById('profile-custom-properties').value));
+                    }
+                """,
+                "args": [],
+            })
             assert editor == expected_custom_properties, editor
             command("execute/sync", {"script": "document.getElementById('profile-label').value='U04 actions set edited';return true", "args": []})
             edited = click_identity_button("profile-save", "identityState", "data.configuration.profiles.some(profile => profile.id === 'u04-actions-set' && profile.label === 'U04 actions set edited')")
