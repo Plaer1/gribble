@@ -72,6 +72,7 @@ public:
     Vector<WebView::SessionTabId> selected_tab_ids() const;
     void clear_multi_selection();
     void refresh(WebView::TabModelDelta const&);
+    void set_primary_width(Optional<int>);
 
     TabStripView& primary_strip() { return *m_primary_strip; }
     TabStripView& secondary_strip() { return *m_secondary_strip; }

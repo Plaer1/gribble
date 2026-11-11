@@ -52,7 +52,6 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
     m_up_button->setToolButtonStyle(Qt::ToolButtonTextOnly);
     m_breadcrumb_layout->addWidget(m_up_button);
     m_layout->addWidget(m_primary_strip);
-    m_layout->setAlignment(m_primary_strip, Qt::AlignLeft);
     m_layout->addLayout(m_breadcrumb_layout);
     m_layout->addWidget(m_secondary_strip);
 
@@ -447,6 +446,24 @@ void TabStackStrip::cancel_drag()
         m_primary_strip->set_drag_feedback({}, {});
     if (m_secondary_strip)
         m_secondary_strip->set_drag_feedback({}, {});
+}
+
+void TabStackStrip::set_primary_width(Optional<int> width)
+{
+    if (width.has_value()) {
+        m_primary_strip->setFixedWidth(width.value());
+        m_layout->setAlignment(m_primary_strip, Qt::AlignLeft);
+        m_primary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        return;
+    }
+
+    m_primary_strip->setMinimumWidth(0);
+    m_primary_strip->setMaximumWidth(QWIDGETSIZE_MAX);
+    m_layout->setAlignment(m_primary_strip, Qt::Alignment {});
+    if (m_mode == Mode::Horizontal)
+        m_primary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    else
+        m_primary_strip->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
 }
 
 void TabStackStrip::set_mode(Mode mode)

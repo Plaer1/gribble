@@ -5451,10 +5451,7 @@ void TabWidget::update_tab_layout()
             m_tab_stack_strip->setMinimumWidth(0);
             m_tab_stack_strip->setMaximumWidth(QWIDGETSIZE_MAX);
             m_tab_stack_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-            auto& primary_strip = m_tab_stack_strip->primary_strip();
-            primary_strip.setMinimumWidth(0);
-            primary_strip.setMaximumWidth(QWIDGETSIZE_MAX);
-            primary_strip.setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+            m_tab_stack_strip->set_primary_width({});
         }
         auto reserved_width = vertical_tabs_layout_width();
         auto side_bar_width = current_vertical_tabs_width();
@@ -5498,7 +5495,7 @@ void TabWidget::update_tab_layout()
     auto tab_bar_width = min(max(0, available_for_tabs - (m_tab_stack_strip ? new_tab_button_room : 0)), tabs_width + max(0, m_tab_stack_strip ? 0 : m_tab_bar->horizontal_tabs_end_offset()));
     if (m_tab_stack_strip) {
         m_tab_stack_strip->setFixedWidth(max(0, available_for_tabs));
-        m_tab_stack_strip->primary_strip().setFixedWidth(max(0, tab_bar_width));
+        m_tab_stack_strip->set_primary_width(max(0, tab_bar_width));
     } else {
         m_tab_bar->setFixedWidth(max(0, tab_bar_width));
     }

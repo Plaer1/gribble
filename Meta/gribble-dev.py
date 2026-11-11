@@ -357,9 +357,16 @@ def run_command(args: argparse.Namespace) -> Any:
         value_or_error(*webdriver_request(record, "POST", session_route(record, "window"), {"handle": args.handle}))
         return {"active": args.handle}
     if args.command == "close":
-        if args.handle is not None:
-            value_or_error(*webdriver_request(record, "POST", session_route(record, "window"), {"handle": args.handle}))
-        return value_or_error(*webdriver_request(record, "DELETE", session_route(record, "window")))
+        active_before = value_or_error(*webdriver_request(record, "GET", session_route(record, "window")))
+        closing = args.handle if args.handle is not None else active_before
+        if closing != active_before:
+            value_or_error(*webdriver_request(record, "POST", session_route(record, "window"), {"handle": closing}))
+        remaining = value_or_error(*webdriver_request(record, "DELETE", session_route(record, "window")))
+        if not isinstance(remaining, list) or not remaining:
+            return {"closed": closing, "remaining": [], "session_closed": True, "next": "stop"}
+        active_after = active_before if active_before in remaining else remaining[0]
+        value_or_error(*webdriver_request(record, "POST", session_route(record, "window"), {"handle": active_after}))
+        return {"closed": closing, "active": active_after, "remaining": remaining, "session_closed": False}
     if args.command == "navigate":
         value_or_error(*webdriver_request(record, "POST", session_route(record, "url"), {"url": args.url}))
         return {"url": value_or_error(*webdriver_request(record, "GET", session_route(record, "url")))}
