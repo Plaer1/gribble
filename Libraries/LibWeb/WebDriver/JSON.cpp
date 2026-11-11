@@ -213,7 +213,7 @@ static ErrorOr<ResultType, WebDriver::Error> clone_an_object(HTML::BrowsingConte
                 else if (result.is_object())
                     result.as_object().set(name.to_utf16_string().to_utf8(), cloned_property_result.value());
             } else {
-                (void)result->set(name, cloned_property_result.value(), JS::Object::ShouldThrowExceptions::No);
+                result->define_direct_property(name, cloned_property_result.value(), JS::default_attributes);
             }
         }
         // 5. Otherwise, return cloned property result.

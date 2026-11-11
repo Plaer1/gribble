@@ -342,7 +342,7 @@ def run_test(webdriver_binary):
             assert ray_preview["format"] == "ray-preferences" and ray_preview["selectorMode"] == "blacklist", ray_preview
             assert ray_preview["proposedConfiguration"]["blacklistHosts"] == ["remote.example"], ray_preview
             assert any(item["path"] == "remote-address" for item in ray_preview["diagnostics"]), ray_preview
-            assert any(item["path"] == "managed" for item in ray_preview["diagnostics"]), ray_preview
+            assert any(item["path"] == "preferences" and "Unknown Ray preference fields" in item["message"] for item in ray_preview["diagnostics"]), ray_preview
             with records_lock:
                 ray_requests = [record for record in records if record["path"] == "/ray"]
                 assert len(ray_requests) == 1 and ray_requests[0]["cookie"] is None and ray_requests[0]["authorization"] is None and ray_requests[0]["proxyAuthorization"] is None, records
@@ -351,6 +351,7 @@ def run_test(webdriver_binary):
             assert baseline_before_ray["revision"] == applied_revision, baseline_before_ray
             assert baseline_before_ray["configuration"] == applied_state["configuration"], baseline_before_ray
             assert baseline_before_ray["configuration"]["siteRules"] == [preserved_rule], baseline_before_ray
+            assert baseline_before_ray.get("managedPolicy") == applied_state.get("managedPolicy"), baseline_before_ray
 
             wrong_format = command("execute/async", {
                 "script": f"""
@@ -436,9 +437,9 @@ def run_test(webdriver_binary):
             assert no_op_preview["format"] == "ray-preferences" and no_op_preview["hasChanges"] is False, no_op_preview
             assert "token" not in no_op_preview, no_op_preview
             assert any(item["path"] == "remote-address" for item in no_op_preview["diagnostics"]), no_op_preview
-            assert any(item["path"] == "managed" for item in no_op_preview["diagnostics"]), no_op_preview
+            assert any(item["path"] == "preferences" and "Unknown Ray preference fields" in item["message"] for item in no_op_preview["diagnostics"]), no_op_preview
             no_op_text = command("execute/sync", {"script": "return document.getElementById('remote-policy-preview').textContent;", "args": []})
-            assert "No supported Ray settings changed" in no_op_text and "remote-address" in no_op_text and "managed" in no_op_text, no_op_text
+            assert "No supported Ray settings changed" in no_op_text and "remote-address" in no_op_text and "preferences" in no_op_text, no_op_text
             assert command("execute/sync", {"script": "return document.getElementById('remote-policy-apply').disabled;", "args": []}) is True
             unchanged_after_noop = identity_state()
             assert unchanged_after_noop["revision"] == reloaded_state["revision"] and unchanged_after_noop["configuration"] == reloaded_state["configuration"], unchanged_after_noop
@@ -451,7 +452,7 @@ def run_test(webdriver_binary):
             assert ray_preview["format"] == "ray-preferences", ray_preview
             preview_text = command("execute/sync", {"script": "return document.getElementById('remote-policy-preview').textContent;", "args": []})
             assert "Ray preferences merge" in preview_text and "remote.example" in preview_text and "Remote-Ray-Policy/2" in preview_text, preview_text
-            assert "remote-address" in preview_text and "managed" in preview_text, preview_text
+            assert "remote-address" in preview_text and "preferences" in preview_text, preview_text
             command("execute/sync", {"script": "document.getElementById('remote-policy-apply').click();", "args": []})
             ray_applied = wait_for_js("document.getElementById('status').textContent.includes('Applied the reviewed remote Ray preferences')", "apply remote Ray preferences")
             assert "error" not in ray_applied, ray_applied
@@ -459,6 +460,7 @@ def run_test(webdriver_binary):
             assert ray_state["configuration"]["selectorMode"] == "blacklist", ray_state
             assert ray_state["configuration"]["blacklistHosts"] == ["remote.example"], ray_state
             assert ray_state["configuration"]["siteRules"] == [preserved_rule], ray_state
+            assert ray_state.get("managedPolicy") == applied_state.get("managedPolicy"), ray_state
             assert "/concurrent-local-edit/" in ray_state["configuration"]["protectedUrlKeywords"], ray_state
             ray_profile = next(profile for profile in ray_state["configuration"]["profiles"] if profile["userAgent"] == "Remote-Ray-Policy/2")
             new_default = f"profile:{ray_profile['id']}"

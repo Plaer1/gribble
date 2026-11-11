@@ -590,6 +590,9 @@ ErrorOr<void> HibernationCoordinator::abort_wake_bootstrap(u64 view_id, u64 nonc
         return terminal.release_error();
     if (!terminal.value()) {
         TRY(handle.request_forceful_termination());
+        // This exact provisional wake renderer is being retired intentionally. Mark its verified
+        // birth before yielding so early IPC death cleanup does not classify it as a user crash.
+        m_application.m_expected_hibernation_source_exits.set(operation.child->child_id, handle.identity());
         operation.abort_requested = true;
         if (auto* view = m_application.find_view(view_id))
             view->set_hibernation_status(nonce, HibernationStatus::RecoveryRequired,

@@ -4,14 +4,15 @@
 #
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Verify site-restricted customizations fail closed while final URLs are unverified.
+"""Verify script admission and per-document host filtering across a redirect.
 
 The test installs two userscripts and two styles through the trusted manager UI,
-then seeds one exact-host deny row in the isolated profile's Customization DB.
-Navigation starts at 127.0.0.1 and redirects to localhost. Because the browser
-does not yet authenticate the final redirect URL, any installation with a site
-override is omitted on both hosts; unrestricted siblings still run and style.
-This deliberately avoids a site-setting UI/API that is not yet exposed to users.
+then seeds exact-host deny rows in the isolated profile's Customization DB.
+Navigation starts at 127.0.0.1 and redirects to localhost. Restricted scripts
+are omitted when the final destination lacks native request proof. Styles use
+the native current document host: the denied style is absent on localhost and
+remains active in the 127.0.0.1 frame. This deliberately avoids a site-setting
+UI/API that is not yet exposed to users.
 """
 
 import argparse
@@ -339,7 +340,8 @@ def run_test(webdriver_binary):
                     };
                     poll();
                   """, "args": []})
-                assert frame_state == {"denied": False, "allowed": True, "host": "127.0.0.1", "outline": "none", "color": "rgb(12, 34, 56)"}, f"restricted customization fail-closed frame mismatch: {frame_state!r}"
+                # Scripts require native destination proof; CSS preferences are filtered by this frame's actual host.
+                assert frame_state == {"denied": False, "allowed": True, "host": "127.0.0.1", "outline": "solid", "color": "rgb(12, 34, 56)"}, f"site-specific customization frame mismatch: {frame_state!r}"
 
                 # The manager was already open before this navigation; manual refresh must
                 # retrieve diagnostics reported later by the other tab.
@@ -429,7 +431,8 @@ def run_test(webdriver_binary):
                     ladybird.sendMessage("getCustomizationStyleVariables", {requestId, id: installationId});
                     setTimeout(() => { document.removeEventListener("WebUIMessage", onMessage); done({error: "style issue timeout"}); }, 15000);
                   """, "args": [style_id]})
-                assert isinstance(style_status, list) and any("Site denied style" in issue and "destination-unverified" in issue for issue in style_status), f"site-restricted style issue not visible: {style_status!r}"
+                # The style set is valid; host exclusions are applied per document, not reported as parser issues.
+                assert style_status == [], f"valid site-filtered style reported a style-set issue: {style_status!r}"
                 command("window", {"handle": status_handle})
                 request("DELETE", "window")
                 command("window", {"handle": source_handle})
