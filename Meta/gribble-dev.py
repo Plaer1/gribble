@@ -131,7 +131,7 @@ def webdriver_request(record: dict[str, Any], method: str, route: str, body: Any
 
 def value_or_error(status: int, payload: dict[str, Any]) -> Any:
     value = payload.get("value")
-    if status >= 400 or (isinstance(value, dict) and value.get("error")):
+    if status >= 400:
         raise RuntimeError(f"WebDriver returned HTTP {status}: {json.dumps(value, ensure_ascii=False)}")
     return value
 
