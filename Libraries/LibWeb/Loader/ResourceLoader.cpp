@@ -818,8 +818,8 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(LoadRequest cons
     if (correlation.has_value()) {
         String fingerprint;
         if (native_candidate
-            && !WebDriver::BiDi::g_network_events_enabled
-            && !WebDriver::BiDi::g_network_configuration_enabled) {
+            && !WebDriver::BiDi::network_events_enabled()
+            && !WebDriver::BiDi::network_configuration_enabled()) {
             auto const& network_isolation_key = *request.network_isolation_key();
             auto const& initial_top_level_site = correlation->initial_top_level_site;
             if (initial_top_level_site.has_value()) {
