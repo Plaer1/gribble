@@ -21,6 +21,7 @@
 #include <LibWebView/Identity/DocumentIdentityResolver.h>
 #include <LibWebView/Identity/Policy.h>
 #include <LibWebView/Identity/PolicyStore.h>
+#include <LibWebView/Identity/RayConfigurationImport.h>
 #include <LibWebView/SessionIds.h>
 
 namespace WebView {
@@ -37,6 +38,13 @@ WEBVIEW_API IdentityPolicyConfiguration initial_identity_policy_configuration();
 
 WEBVIEW_API StringView identity_provenance_name(IdentityProvenance);
 
+struct IdentityRemotePolicyPreview {
+    IdentityPolicyConfiguration proposed_configuration;
+    Vector<RayIdentityImportDiagnostic> diagnostics;
+    size_t appended_profile_count { 0 };
+    bool has_changes { false };
+};
+
 // A browsing session's identity service owns its policy store and temporary per-tab overrides. The normal session
 // uses the profile-backed store; a private session uses an in-memory copy of the normal policy captured when that
 // private session is created.
@@ -47,11 +55,20 @@ public:
     static ErrorOr<NonnullOwnPtr<IdentityService>> create_profile_backed(Optional<StringView> managed_policy_path = {});
     static ErrorOr<NonnullOwnPtr<IdentityService>> create_private_copy(IdentityService const& normal_service);
     static ErrorOr<NonnullOwnPtr<IdentityService>> create_with_store(IdentityPolicyStore, Optional<IdentityPolicyConfiguration> managed_configuration = {}, bool enforce_managed_default = false, String managed_policy_source = {});
+    static ErrorOr<IdentityRemotePolicyPreview> preview_remote_policy(IdentityRemotePolicyFormat, StringView body, IdentityPolicyConfiguration const& current);
 
     IdentityPolicyConfiguration const& configuration() const { return m_store.configuration(); }
     Optional<IdentityPolicyConfiguration> const& managed_configuration() const { return m_managed_configuration; }
     bool managed_default_is_enforced() const { return m_enforce_managed_default; }
     String const& managed_policy_source() const { return m_managed_policy_source; }
+    IdentityRemoteSourceSettings const& remote_source_settings() const { return m_remote_source_settings; }
+    bool has_persistent_policy_store() const { return m_store.mode() == IdentityPolicyStoreMode::ProfileFile; }
+    Optional<String> const& remote_source_load_error() const { return m_remote_source_load_error; }
+    ErrorOr<void> replace_remote_source_settings(IdentityRemoteSourceSettings, u64 expected_generation);
+    Optional<String> const& automatic_remote_status() const { return m_automatic_remote_status; }
+    void set_automatic_remote_status(Optional<String> status) { m_automatic_remote_status = move(status); }
+    Vector<RayIdentityImportDiagnostic> const& automatic_remote_diagnostics() const { return m_automatic_remote_diagnostics; }
+    void set_automatic_remote_diagnostics(Vector<RayIdentityImportDiagnostic> diagnostics) { m_automatic_remote_diagnostics = move(diagnostics); }
 
     // Replaces the persistent policy with the candidate, which must validate; the revision is advanced here.
     ErrorOr<void> replace_configuration(IdentityPolicyConfiguration, u64 expected_revision);
@@ -115,6 +132,11 @@ private:
     DocumentIdentityResolverInput resolver_input(Optional<u64> view_id, StringView url) const;
 
     IdentityPolicyStore m_store;
+    IdentityRemoteSourceSettings m_remote_source_settings;
+    Optional<String> m_remote_source_path;
+    Optional<String> m_remote_source_load_error;
+    Optional<String> m_automatic_remote_status;
+    Vector<RayIdentityImportDiagnostic> m_automatic_remote_diagnostics;
     // An explicit startup policy is immutable and separate from the writable user policy.
     Optional<IdentityPolicyConfiguration> m_managed_configuration;
     Optional<IdentityPolicy> m_managed_policy;

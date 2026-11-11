@@ -258,6 +258,8 @@
                 <div class="row"><label for="profile-productsub-state">navigator.productSub</label><select id="profile-productsub-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-productsub" type="text" /></div>
                 <div class="row"><label for="profile-buildid-state">navigator.buildID</label><select id="profile-buildid-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-buildid" type="text" /></div>
                 <div class="row"><label for="profile-jsua-state">navigator.userAgent (JavaScript only)</label><select id="profile-jsua-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-jsua" type="text" /></div>
+                <div class="row"><label for="profile-custom-properties">Additional Navigator properties (JSON)</label><textarea id="profile-custom-properties" rows="8" spellcheck="false">{}</textarea></div>
+                <p class="note">Use a JSON object keyed by property name. Each value is {"action":"set","value":...}, {"action":"empty"}, or {"action":"delete"}. Data is bounded and never evaluated as code. The native policy validator checks property names, reserved names, values, size, and profile-mode compatibility.</p>
                 <div class="row">
                     <label for="profile-compat">Navigator flavour</label>
                     <select id="profile-compat">
@@ -361,6 +363,25 @@
                     </div>
                     <div id="google-export-result" aria-live="polite"></div>
                 </section>
+            </div>
+        </div>
+
+        <div class="card-title">Persistent remote identity source</div>
+        <div class="card">
+            <div class="card-body">
+                <p class="note">Optional, normal-profile only. When enabled, Gribble fetches this endpoint once after startup and again after you explicitly save a changed endpoint, format, or opt-in. Requests send no credentials, do not follow redirects, and are bounded to 8 MiB and 30 seconds. A valid changed policy is saved as the last good policy; failures leave the current policy active. Downloaded content cannot change this endpoint or enable refresh. Private sessions never perform automatic requests. Existing tabs are not reloaded.</p>
+                <div class="row">
+                    <label for="remote-source-format">Format</label>
+                    <select id="remote-source-format">
+                        <option value="native-policy">Native identity policy</option>
+                        <option value="ray-preferences">Ray preferences</option>
+                    </select>
+                    <label for="remote-source-endpoint">HTTP(S) endpoint</label>
+                    <input id="remote-source-endpoint" type="url" autocomplete="off" spellcheck="false" />
+                    <label><input id="remote-source-automatic" type="checkbox" /> Refresh once at startup and after source changes</label>
+                    <button id="remote-source-save" type="button">Save remote source</button>
+                </div>
+                <div id="remote-source-status" aria-live="polite"></div>
             </div>
         </div>
 

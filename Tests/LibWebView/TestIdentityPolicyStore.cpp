@@ -65,6 +65,54 @@ TEST_CASE(identity_policy_store_persists_replacement_and_reloads_valid_snapshot)
     cleanup();
 }
 
+TEST_CASE(identity_remote_source_sidecar_is_separate_bounded_and_roundtrips)
+{
+    reset_test_directory();
+    auto path = LexicalPath::join(test_directory(), "IdentityRemoteSource.json"sv).string();
+    auto policy_path = test_policy_path();
+    auto defaults = MUST(read_identity_remote_source_settings(path));
+    EXPECT(defaults.endpoint.is_empty());
+    EXPECT(!defaults.automatic_refresh);
+    EXPECT_EQ(defaults.generation, 1u);
+
+    auto settings = defaults;
+    settings.endpoint = "https://identity.example.test/policy.json"_string;
+    settings.format = IdentityRemotePolicyFormat::RayPreferences;
+    settings.automatic_refresh = true;
+    settings.generation = 7;
+    MUST(write_identity_remote_source_settings(path, settings));
+    auto restored = MUST(read_identity_remote_source_settings(path));
+    EXPECT_EQ(restored.endpoint, settings.endpoint);
+    EXPECT_EQ(restored.format, IdentityRemotePolicyFormat::RayPreferences);
+    EXPECT(restored.automatic_refresh);
+    EXPECT_EQ(restored.generation, 7u);
+
+    auto policy = MUST(IdentityPolicyStore::create_profile_file(policy_path, initial_configuration()));
+    MUST(policy.replace(next_configuration(policy.configuration())));
+    auto restored_again = MUST(read_identity_remote_source_settings(path));
+    EXPECT_EQ(restored_again.endpoint, settings.endpoint);
+    EXPECT_EQ(restored_again.generation, 7u);
+    (void)FileSystem::remove(test_directory(), FileSystem::RecursionMode::Allowed);
+}
+
+TEST_CASE(identity_private_service_copy_has_no_persistent_remote_source)
+{
+    auto normal_store = MUST(IdentityPolicyStore::create_private_memory(initial_configuration()));
+    auto normal = MUST(IdentityService::create_with_store(move(normal_store)));
+    IdentityRemoteSourceSettings settings;
+    settings.endpoint = "file:///etc/passwd"_string;
+    settings.automatic_refresh = true;
+    EXPECT(normal->replace_remote_source_settings(settings, 1).is_error());
+    EXPECT_EQ(normal->remote_source_settings().generation, 1u);
+    settings.endpoint = "https://identity.example.test/policy.json"_string;
+    MUST(normal->replace_remote_source_settings(settings, 1));
+    EXPECT(normal->replace_remote_source_settings(settings, 1).is_error());
+    auto private_copy = MUST(IdentityService::create_private_copy(*normal));
+    EXPECT(!private_copy->has_persistent_policy_store());
+    EXPECT(private_copy->remote_source_settings().endpoint.is_empty());
+    EXPECT(!private_copy->remote_source_settings().automatic_refresh);
+}
+
 TEST_CASE(identity_policy_store_private_mode_keeps_updates_in_memory_only)
 {
     reset_test_directory();

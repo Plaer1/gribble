@@ -55,6 +55,7 @@
 #include <LibWebView/ContentBlockingListDiagnostics.h>
 #include <LibWebView/ContentBlocking/ResourcePack.h>
 #include <LibWebView/Customization/UserCSSCompilerDispatcher.h>
+#include <LibWebView/Customization/NetworkFetch.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CompositorClient.h>
 #include <LibWebView/CompositorPresentationClient.h>
@@ -206,6 +207,7 @@ Application::Application(Optional<ByteString> ladybird_binary_path)
 
 Application::~Application()
 {
+    cancel_automatic_identity_remote_refresh();
     // Compiler jobs can hold callbacks into session-owned Managers. Stop the one-shot dispatcher while its process
     // manager and event loop are still live, before teardown destroys process clients or sessions.
     Customization::UserCSSCompilerDispatcher::the().shutdown();
@@ -755,6 +757,9 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     if (m_stats_log)
         m_stats_log->start_sampling();
     TRY(launch_services());
+    // RequestServer and the normal session are ready now. Defer the opt-in one-shot refresh until
+    // the event loop can service the browser-owned request.
+    Core::deferred_invoke([this] { start_automatic_identity_remote_refresh(); });
 
     if (m_browser_options.enable_content_blocker == EnableContentBlocker::Yes) {
         m_content_blocker_list_update_timer = Core::Timer::create_repeating(AK::Duration::from_seconds(24 * 60 * 60), [this] {
@@ -2447,6 +2452,150 @@ static void notify_devtools_of_storage_change(StorageJar& jar, StorageChange con
         }
         return IterationDecision::Continue;
     });
+}
+
+void Application::cancel_automatic_identity_remote_refresh()
+{
+    if (m_automatic_identity_remote_serial != NumericLimits<u64>::max())
+        ++m_automatic_identity_remote_serial;
+    if (m_automatic_identity_remote_timeout) {
+        m_automatic_identity_remote_timeout->stop();
+        m_automatic_identity_remote_timeout.clear();
+    }
+    if (m_automatic_identity_remote_fetch) {
+        m_automatic_identity_remote_fetch->cancel();
+        m_automatic_identity_remote_fetch.clear();
+    }
+}
+
+ErrorOr<void> Application::save_identity_remote_source_settings(BrowsingSession& session, IdentityRemoteSourceSettings settings, u64 expected_generation)
+{
+    if (!m_default_session || &session != m_default_session.ptr() || session.is_private() != IsPrivate::No)
+        return Error::from_string_literal("Automatic identity refresh is available only for the normal profile");
+    auto& service = session.identity_service();
+    bool changed = service.remote_source_load_error().has_value()
+        || settings.endpoint != service.remote_source_settings().endpoint
+        || settings.format != service.remote_source_settings().format
+        || settings.automatic_refresh != service.remote_source_settings().automatic_refresh;
+    TRY(service.replace_remote_source_settings(move(settings), expected_generation));
+    if (changed)
+        start_automatic_identity_remote_refresh();
+    return {};
+}
+
+void Application::start_automatic_identity_remote_refresh()
+{
+    cancel_automatic_identity_remote_refresh();
+    if (!m_default_session)
+        return;
+    auto& service = m_default_session->identity_service();
+    if (service.remote_source_load_error().has_value()) {
+        service.set_automatic_remote_status("Saved remote source settings could not be loaded; automatic refresh is disabled"_string);
+        return;
+    }
+    auto const settings = service.remote_source_settings();
+    if (settings.automatic_refresh && !service.has_persistent_policy_store()) {
+        service.set_automatic_remote_status("Automatic refresh is disabled because the identity policy is not persisted"_string);
+        return;
+    }
+    if (!settings.automatic_refresh || settings.endpoint.is_empty()) {
+        service.set_automatic_remote_status("Automatic remote refresh is off"_string);
+        return;
+    }
+    if (m_automatic_identity_remote_serial == NumericLimits<u64>::max()) {
+        service.set_automatic_remote_status("Automatic refresh could not start because its request generation is exhausted"_string);
+        return;
+    }
+    auto serial = m_automatic_identity_remote_serial;
+    auto expected_source_generation = settings.generation;
+    auto expected_policy_revision = service.revision();
+    auto parsed = URL::Parser::basic_parse(settings.endpoint.bytes_as_string_view());
+    if (!parsed.has_value()) {
+        service.set_automatic_remote_status("Saved remote source URL is invalid; the last good identity policy remains active"_string);
+        return;
+    }
+    service.set_automatic_remote_status("Fetching the saved remote identity source without credentials"_string);
+    service.set_automatic_remote_diagnostics({});
+
+    Customization::NetworkFetch::Request request;
+    request.is_private = IsPrivate::No;
+    request.url = parsed.release_value();
+    request.body_limit = IdentityPolicyConfigurationCodec::maximum_document_bytes;
+    request.include_credentials = false;
+    auto fetch = Customization::NetworkFetch::start(move(request), {}, [this, serial, expected_source_generation, expected_policy_revision, format = settings.format](auto result) mutable {
+        if (serial != m_automatic_identity_remote_serial || !m_default_session)
+            return;
+        if (m_automatic_identity_remote_timeout) {
+            m_automatic_identity_remote_timeout->stop();
+            m_automatic_identity_remote_timeout.clear();
+        }
+        m_automatic_identity_remote_fetch.clear();
+        auto& service = m_default_session->identity_service();
+        auto const& current_source = service.remote_source_settings();
+        auto finish = [&](StringView message) {
+            service.set_automatic_remote_status(MUST(String::from_utf8(message)));
+        };
+        if (!current_source.automatic_refresh || current_source.generation != expected_source_generation || service.revision() != expected_policy_revision) {
+            finish("Automatic response was stale; the last good identity policy remains active"sv);
+            return;
+        }
+        if (result.error.has_value()) {
+            finish(*result.error);
+            return;
+        }
+        if (result.is_redirect()) {
+            finish("Automatic remote source redirected; redirects are not followed and the last good policy remains active"sv);
+            return;
+        }
+        if (result.body_limit_exceeded || !result.status.has_value() || *result.status < 200 || *result.status >= 300) {
+            finish(result.body_limit_exceeded ? "Automatic remote source exceeded the 8 MiB limit; the last good policy remains active"sv : "Automatic remote source did not return a successful HTTP response; the last good policy remains active"sv);
+            return;
+        }
+        auto body = String::from_utf8(StringView { result.body.bytes() });
+        if (body.is_error()) {
+            finish("Automatic remote source is not valid UTF-8; the last good policy remains active"sv);
+            return;
+        }
+        auto preview = Identity::IdentityService::preview_remote_policy(format, body.value(), service.configuration());
+        if (preview.is_error()) {
+            finish(preview.error().string_literal());
+            return;
+        }
+        auto candidate = preview.release_value();
+        bool has_diagnostics = !candidate.diagnostics.is_empty();
+        service.set_automatic_remote_diagnostics(move(candidate.diagnostics));
+        if (!candidate.has_changes) {
+            finish("Automatic remote source contained no supported changes; the last good policy remains active"sv);
+            return;
+        }
+        if (auto replace = service.replace_configuration(move(candidate.proposed_configuration), expected_policy_revision); replace.is_error()) {
+            auto message = MUST(String::formatted("Automatic identity policy could not be saved; the last good policy remains active: {}", replace.error()));
+            finish(message.bytes_as_string_view());
+            return;
+        }
+        finish(!has_diagnostics
+                ? "Automatic remote identity policy updated; existing tabs were not reloaded"sv
+                : "Automatic remote identity policy updated; unsupported fields are listed below and existing tabs were not reloaded"sv);
+    });
+    if (fetch.is_error()) {
+        service.set_automatic_remote_status(MUST(String::formatted("Automatic identity fetch could not start: {}", fetch.error())));
+        return;
+    }
+    m_automatic_identity_remote_fetch = fetch.release_value();
+    m_automatic_identity_remote_timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [this, serial, expected_source_generation] {
+        if (serial != m_automatic_identity_remote_serial || !m_default_session)
+            return;
+        auto& service = m_default_session->identity_service();
+        if (service.remote_source_settings().generation != expected_source_generation)
+            return;
+        if (m_automatic_identity_remote_fetch) {
+            m_automatic_identity_remote_fetch->cancel();
+            m_automatic_identity_remote_fetch.clear();
+        }
+        m_automatic_identity_remote_timeout.clear();
+        service.set_automatic_remote_status("Automatic remote identity fetch timed out; the last good policy remains active"_string);
+    });
+    m_automatic_identity_remote_timeout->start();
 }
 
 ErrorOr<void> Application::launch_services()

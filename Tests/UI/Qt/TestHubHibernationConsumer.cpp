@@ -237,6 +237,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       return candidate && candidate->is_loaded() && !candidate->is_loading()
                           && harness->title_is(id, "hibernation-seen:v1"sv);
                   }, [&] {
+                      // This success callback runs only after the predicate observed the exact title.
+                      outln("HIBERNATION_WAKE_1_TITLE hibernation-seen:v1");
                       auto const* record = window.session().tab_model().tab(id);
                       auto* candidate = harness->tab(id);
                       harness->expect(record && record->lifecycle == WebView::TabLifecycle::Live && record->generation == cycle_one_source_ui_epoch + 2,
@@ -297,6 +299,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                           return false;
                       return harness->title_is(id, "hibernation-seen:v2"sv);
                   }, [&] {
+                      // This success callback runs only after the predicate observed the exact title.
+                      outln("HIBERNATION_WAKE_2_TITLE hibernation-seen:v2");
                       auto const* record = window.session().tab_model().tab(id);
                       auto* candidate = harness->tab(id);
                       harness->expect(record && record->lifecycle == WebView::TabLifecycle::Live && record->generation == cycle_two_source_ui_epoch + 2,

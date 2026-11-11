@@ -52,6 +52,7 @@ private:
     void fetch_remote_configuration(JsonValue const&);
     void apply_remote_configuration(JsonValue const&);
     void cancel_remote_configuration(JsonValue const&);
+    void save_remote_source_settings(JsonValue const&);
 
     void send_state(Optional<u64> tab_id, Optional<u64> request_id = {});
     void send_error(StringView operation, StringView message, Optional<u64> request_id = {}, Optional<u64> current_revision = {});

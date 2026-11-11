@@ -263,6 +263,15 @@ def run_test(webdriver_binary):
             ]
             saved = identity_message("saveIdentityConfiguration", {"configuration": config, "expectedRevision": rev}, "identityState", "data.configuration.siteRules.some(rule => rule.id === 'u04-actions-delete')")
             assert "error" not in saved, saved
+            expected_custom_properties = set_profile["navigator"]["customProperties"]
+            editor = command("execute/sync", {"script": "const row=[...document.querySelectorAll('#profiles tr')].find(row=>row.cells[1]?.textContent==='U04 actions set');if(!row)return {error:'profile row not rendered'};row.querySelector('button')?.click();return JSON.parse(document.getElementById('profile-custom-properties').value)", "args": []})
+            assert editor == expected_custom_properties, editor
+            command("execute/sync", {"script": "document.getElementById('profile-label').value='U04 actions set edited';return true", "args": []})
+            edited = click_identity_button("profile-save", "identityState", "data.configuration.profiles.some(profile => profile.id === 'u04-actions-set' && profile.label === 'U04 actions set edited')")
+            assert "error" not in edited, edited
+            edited_profile = next(profile for profile in edited["configuration"]["profiles"] if profile["id"] == "u04-actions-set")
+            assert edited_profile["navigator"]["customProperties"] == expected_custom_properties, edited_profile
+            saved = edited
             first = command("window/new", {"type": "tab"})["handle"]
 
             def visit(handle, path):

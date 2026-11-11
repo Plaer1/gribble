@@ -14,6 +14,7 @@
 #include <AK/NumericLimits.h>
 #include <AK/Random.h>
 #include <LibCore/File.h>
+#include <LibURL/Parser.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/Identity/Service.h>
@@ -193,6 +194,21 @@ static ErrorOr<ManagedIdentityPolicyDocument> load_managed_identity_policy(Strin
     return ManagedIdentityPolicyDocument { move(configuration), *enforce_default, TRY(String::from_utf8(path)) };
 }
 
+static ErrorOr<void> validate_identity_remote_source_settings(IdentityRemoteSourceSettings const& settings)
+{
+    if (settings.endpoint.bytes().size() > 4096 || (settings.automatic_refresh && settings.endpoint.is_empty()))
+        return Error::from_string_literal("Automatic refresh requires an endpoint no longer than 4096 bytes");
+    if (settings.endpoint.is_empty())
+        return {};
+    auto parsed = URL::Parser::basic_parse(settings.endpoint.bytes_as_string_view());
+    if (!parsed.has_value())
+        return Error::from_string_literal("Remote source URL is invalid");
+    auto const& url = *parsed;
+    if ((url.scheme() != "http"sv && url.scheme() != "https"sv) || !url.username().is_empty() || !url.password().is_empty() || url.fragment().has_value())
+        return Error::from_string_literal("Use an HTTP(S) source without credentials or a fragment");
+    return {};
+}
+
 ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_profile_backed(Optional<StringView> managed_policy_path)
 {
     Optional<ManagedIdentityPolicyDocument> managed_policy;
@@ -200,18 +216,42 @@ ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_profile_backed(O
         managed_policy = TRY(load_managed_identity_policy(*managed_policy_path));
 
     auto path = LexicalPath::join(Application::profile().paths().config, "Identity.json"sv).string();
+    auto source_path = LexicalPath::join(Application::profile().paths().config, "IdentityRemoteSource.json"sv).string();
+    auto remote_source = read_identity_remote_source_settings(source_path);
     auto store = IdentityPolicyStore::create_profile_file(path, initial_identity_policy_configuration());
     if (store.is_error()) {
         // Keep the historical user-policy fallback only when no administrator policy was explicitly requested.
         if (managed_policy.has_value())
             return store.release_error();
         warnln("Unable to load the identity policy at {}: {}; using the built-in policy for this session", path, store.error());
-        return create_with_store(TRY(IdentityPolicyStore::create_private_memory(initial_identity_policy_configuration())));
+        auto service = TRY(create_with_store(TRY(IdentityPolicyStore::create_private_memory(initial_identity_policy_configuration()))));
+        service->m_remote_source_path = TRY(String::from_utf8(source_path));
+        if (remote_source.is_error())
+            service->m_remote_source_load_error = "Remote source settings could not be loaded; automatic refresh is disabled"_string;
+        else {
+            auto source_settings = remote_source.release_value();
+            if (validate_identity_remote_source_settings(source_settings).is_error())
+                service->m_remote_source_load_error = "Saved remote source settings are invalid; automatic refresh is disabled"_string;
+            else
+                service->m_remote_source_settings = move(source_settings);
+        }
+        return service;
     }
 
-    if (!managed_policy.has_value())
-        return create_with_store(store.release_value());
-    return create_with_store(store.release_value(), Optional<IdentityPolicyConfiguration> { move(managed_policy->configuration) }, managed_policy->enforce_default, move(managed_policy->source));
+    auto service = !managed_policy.has_value()
+        ? TRY(create_with_store(store.release_value()))
+        : TRY(create_with_store(store.release_value(), Optional<IdentityPolicyConfiguration> { move(managed_policy->configuration) }, managed_policy->enforce_default, move(managed_policy->source)));
+    service->m_remote_source_path = TRY(String::from_utf8(source_path));
+    if (remote_source.is_error())
+        service->m_remote_source_load_error = "Remote source settings could not be loaded; automatic refresh is disabled"_string;
+    else {
+        auto source_settings = remote_source.release_value();
+        if (validate_identity_remote_source_settings(source_settings).is_error())
+            service->m_remote_source_load_error = "Saved remote source settings are invalid; automatic refresh is disabled"_string;
+        else
+            service->m_remote_source_settings = move(source_settings);
+    }
+    return service;
 }
 
 ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_private_copy(IdentityService const& normal_service)
@@ -238,6 +278,51 @@ ErrorOr<NonnullOwnPtr<IdentityService>> IdentityService::create_with_store(Ident
         service->m_managed_policy = TRY(IdentityPolicy::create(*service->m_managed_configuration));
     TRY(service->rebuild_policy());
     return service;
+}
+
+ErrorOr<IdentityRemotePolicyPreview> IdentityService::preview_remote_policy(IdentityRemotePolicyFormat format, StringView body, IdentityPolicyConfiguration const& current)
+{
+    IdentityRemotePolicyPreview preview;
+    if (body.bytes().size() > IdentityPolicyConfigurationCodec::maximum_document_bytes)
+        return Error::from_string_literal("Remote identity policy exceeds its 8 MiB limit");
+    if (format == IdentityRemotePolicyFormat::RayPreferences) {
+        auto ray = TRY(RayConfigurationImport::preview_backup(body, current));
+        preview.proposed_configuration = move(ray.proposed_configuration);
+        preview.diagnostics = move(ray.diagnostics);
+        preview.appended_profile_count = ray.appended_profile_count;
+        preview.has_changes = ray.has_changes;
+        return preview;
+    }
+    preview.proposed_configuration = TRY(IdentityPolicyConfigurationCodec::decode(body));
+    if (!preview.proposed_configuration.window_overrides.is_empty() || !preview.proposed_configuration.tab_overrides.is_empty())
+        return Error::from_string_literal("Remote policies cannot set live window or tab overrides");
+    preview.proposed_configuration.revision = current.revision;
+    auto current_json = TRY(IdentityPolicyConfigurationCodec::encode(current));
+    auto proposed_json = TRY(IdentityPolicyConfigurationCodec::encode(preview.proposed_configuration));
+    preview.has_changes = current_json != proposed_json;
+    return preview;
+}
+
+ErrorOr<void> IdentityService::replace_remote_source_settings(IdentityRemoteSourceSettings settings, u64 expected_generation)
+{
+    if (expected_generation != m_remote_source_settings.generation)
+        return Error::from_string_literal("Remote source settings changed; reload before saving");
+    if (expected_generation >= IdentityRemoteSourceSettings::maximum_generation)
+        return Error::from_string_literal("Remote source settings generation is exhausted");
+    TRY(validate_identity_remote_source_settings(settings));
+    if (!m_remote_source_load_error.has_value()
+        && settings.endpoint == m_remote_source_settings.endpoint
+        && settings.format == m_remote_source_settings.format
+        && settings.automatic_refresh == m_remote_source_settings.automatic_refresh)
+        return {};
+    settings.generation = expected_generation + 1;
+    if (m_remote_source_path.has_value())
+        TRY(write_identity_remote_source_settings(m_remote_source_path->bytes_as_string_view(), settings));
+    m_remote_source_settings = move(settings);
+    m_remote_source_load_error.clear();
+    m_automatic_remote_status.clear();
+    m_automatic_remote_diagnostics.clear();
+    return {};
 }
 
 IdentityService::IdentityService(IdentityPolicyStore store)
@@ -390,6 +475,7 @@ ErrorOr<void> IdentityService::replace_configuration(IdentityPolicyConfiguration
     TRY(IdentityPolicy::create(candidate));
     TRY(m_store.replace(move(candidate)));
     m_policy_revision = m_store.configuration().revision;
+    m_pool_choices.clear();
     return rebuild_policy();
 }
 

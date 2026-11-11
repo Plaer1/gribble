@@ -285,6 +285,34 @@ function renderManagedPolicy(managedPolicy) {
     }
 }
 
+let remoteSourceGeneration = null;
+let remoteSourcePrivate = false;
+
+function renderRemoteSource(source) {
+    if (!source) return;
+    remoteSourceGeneration = Number.isSafeInteger(source.generation) ? source.generation : null;
+    $("remote-source-endpoint").value = source.endpoint ?? "";
+    $("remote-source-format").value = source.format === "ray-preferences" ? "ray-preferences" : "native-policy";
+    $("remote-source-automatic").checked = source.automaticRefresh === true;
+    const unavailable = source.privateSession === true;
+    remoteSourcePrivate = unavailable;
+    for (const id of ["remote-source-endpoint", "remote-source-format", "remote-source-automatic", "remote-source-save"])
+        $(id).disabled = unavailable || remoteSourceGeneration === null;
+    const status = source.loadError ?? source.status ?? (unavailable ? "Automatic source settings are unavailable in private sessions." : "Automatic refresh is off.");
+    $("remote-source-status").textContent = status;
+    if (source.diagnostics?.length) {
+        const list = document.createElement("ul");
+        for (const diagnostic of source.diagnostics) {
+            const item = document.createElement("li");
+            item.textContent = `${diagnostic.path ? `${diagnostic.path}: ` : ""}${diagnostic.message}`;
+            list.append(item);
+        }
+        $("remote-source-status").replaceChildren(document.createTextNode(status), list);
+    } else {
+        $("remote-source-status").textContent = status;
+    }
+}
+
 function render(state) {
     configuration = state.configuration;
     policyRevision = Math.max(policyRevision ?? 0, state.revision ?? 0);
@@ -500,6 +528,53 @@ function clearNavigatorScalarEditors() {
     }
 }
 
+function readCustomNavigatorProperties() {
+    const text = $("profile-custom-properties").value;
+    if (new TextEncoder().encode(text).byteLength > 32 * 1024) {
+        setStatus("Custom Navigator properties exceed the 32 KiB limit.", true);
+        return null;
+    }
+    let properties;
+    try {
+        properties = JSON.parse(text);
+    } catch (error) {
+        setStatus(`Custom Navigator properties are not valid JSON: ${String(error)}`, true);
+        return null;
+    }
+    if (!properties || typeof properties !== "object" || Array.isArray(properties)) {
+        setStatus("Custom Navigator properties must be a JSON object.", true);
+        return null;
+    }
+    const entries = Object.entries(properties);
+    if (entries.length > 32) {
+        setStatus("Custom Navigator properties may contain at most 32 entries.", true);
+        return null;
+    }
+    const actionKeys = {
+        set: ["action", "value"],
+        empty: ["action"],
+        delete: ["action"],
+    };
+    for (const [name, action] of entries) {
+        const nameBytes = new TextEncoder().encode(name).byteLength;
+        if (!nameBytes || nameBytes > 128 || /[\u0000-\u001f\u007f]/.test(name)) {
+            setStatus("Custom Navigator property names must be 1–128 UTF-8 bytes and contain no control characters.", true);
+            return null;
+        }
+        if (!action || typeof action !== "object" || Array.isArray(action) || !Object.hasOwn(actionKeys, action.action)) {
+            setStatus(`Custom Navigator property ${name} must use a set, empty, or delete action.`, true);
+            return null;
+        }
+        const expectedKeys = actionKeys[action.action];
+        const actualKeys = Object.keys(action).sort();
+        if (actualKeys.length !== expectedKeys.length || actualKeys.some((key, index) => key !== [...expectedKeys].sort()[index])) {
+            setStatus(`Custom Navigator property ${name} has unexpected action fields.`, true);
+            return null;
+        }
+    }
+    return properties;
+}
+
 function updateProfileModeVisibility() {
     const mode = $("profile-mode").value;
     const wireEmpty = mode === "replace" && $("profile-ua").value === "empty";
@@ -542,6 +617,7 @@ function editProfile(profile) {
     $("profile-ua").value = profile.userAgent ?? "";
     $("profile-append-space").checked = profile.appendWithSpace === true;
     const navigatorFields = profile.navigator ?? {};
+    $("profile-custom-properties").value = JSON.stringify(navigatorFields.customProperties ?? {}, null, 2);
     for (const [field, inputId] of navigatorScalarEditors)
         setNavigatorScalarEditor(field, inputId, navigatorFields);
     $("profile-compat").value = profile.compatibilityMode ?? "";
@@ -564,6 +640,7 @@ function clearProfileForm() {
     $("profile-form-title").textContent = "Add a custom profile";
     for (const id of ["profile-id", "profile-label", "profile-ua", "profile-platform", "profile-vendor", "profile-appversion", "profile-oscpu", "profile-product", "profile-productsub", "profile-buildid", "profile-jsua", "hints-brands", "hints-full", "hints-platform", "hints-platform-version", "hints-model"])
         $(id).value = "";
+    $("profile-custom-properties").value = "{}";
     $("profile-append-space").checked = false;
     for (const [, inputId] of navigatorScalarEditors)
         $(`${inputId}-state`).value = "default";
@@ -616,6 +693,13 @@ function saveProfileFromForm() {
     }
 
     const navigatorFields = { ...(profile.navigator ?? {}) };
+    const customProperties = readCustomNavigatorProperties();
+    if (customProperties === null)
+        return;
+    if (Object.keys(customProperties).length)
+        navigatorFields.customProperties = customProperties;
+    else
+        delete navigatorFields.customProperties;
     for (const [field, inputId] of navigatorScalarEditors) {
         const state = $(`${inputId}-state`).value;
         if (state === "default") delete navigatorFields[field];
@@ -623,11 +707,11 @@ function saveProfileFromForm() {
         else navigatorFields[field] = $(inputId).value;
     }
     if ((mode === "native" || mode === "empty") && Object.keys(navigatorFields).length) {
-        setStatus("Native and empty-string profiles cannot carry scalar navigator overrides. The draft was not saved.", true);
+        setStatus("Native and empty-string profiles cannot carry Navigator overrides. The draft was not saved.", true);
         return;
     }
     if (mode === "replace" && profile.userAgent === "empty" && Object.keys(navigatorFields).length) {
-        setStatus("The literal HTTP User-Agent value ‘empty’ cannot be combined with navigator overrides. The draft was not saved.", true);
+        setStatus("The literal HTTP User-Agent value ‘empty’ cannot be combined with Navigator overrides. The draft was not saved.", true);
         return;
     }
     if (Object.keys(navigatorFields).length) profile.navigator = navigatorFields;
@@ -663,7 +747,7 @@ function saveProfileFromForm() {
     if (index >= 0) configuration.profiles[index] = profile;
     else configuration.profiles.push(profile);
     const status = (mode === "native" || mode === "empty") && editingProfileMode !== mode
-        ? `Saved ${label}; scalar navigator overrides were cleared from this profile.`
+        ? `Saved ${label}; Navigator overrides were cleared from this profile.`
         : `Saved ${label}`;
     save(status);
     clearProfileForm();
@@ -1251,6 +1335,26 @@ document.addEventListener("WebUILoaded", () => {
     });
     $("google-export").addEventListener("click", exportGoogleCompatibleProfiles);
     $("google-supported-export").addEventListener("click", exportGoogleSupportedConfiguration);
+    $("remote-source-save").addEventListener("click", () => {
+        if (!Number.isSafeInteger(remoteSourceGeneration)) {
+            setStatus("Reload the identity page before saving remote source settings.", true);
+            return;
+        }
+        const endpoint = $("remote-source-endpoint").value.trim();
+        const automaticRefresh = $("remote-source-automatic").checked;
+        if (automaticRefresh && !endpoint) {
+            $("remote-source-status").textContent = "Enter an endpoint before enabling automatic refresh.";
+            return;
+        }
+        $("remote-source-save").disabled = true;
+        sendRequest("saveIdentityRemoteSourceSettings", {
+            endpoint,
+            format: $("remote-source-format").value,
+            automaticRefresh,
+            generation: remoteSourceGeneration,
+            tabId: selectedTabId ?? 0,
+        });
+    });
     $("remote-policy-fetch").addEventListener("click", beginRemotePolicyFetch);
     $("remote-policy-cancel").addEventListener("click", cancelRemotePolicyFetch);
     $("remote-policy-apply").addEventListener("click", applyRemotePolicyReview);
@@ -1274,7 +1378,9 @@ document.addEventListener("WebUIMessage", event => {
         if (data.hasChanges === false) {
             remotePolicyPreview = null;
             const summary = document.createElement("p");
-            summary.textContent = "No supported Ray settings changed the current policy. Nothing was applied.";
+            summary.textContent = data.format === "ray-preferences"
+                ? "No supported Ray settings changed the current policy. Nothing was applied."
+                : "This native policy matches the current policy. Nothing was applied.";
             const exact = document.createElement("details");
             const exactSummary = document.createElement("summary");
             exactSummary.textContent = "Review the unchanged proposed native policy";
@@ -1393,6 +1499,7 @@ document.addEventListener("WebUIMessage", event => {
             return;
         }
         render(data);
+        renderRemoteSource(data.remoteSource);
         $("identity-controls").disabled = false;
         const appliedRemotePolicy = remotePolicyPreview?.applyRequestId === request.requestId;
         if (appliedRemotePolicy) {
@@ -1409,6 +1516,8 @@ document.addEventListener("WebUIMessage", event => {
         const request = pendingRequest;
         pendingRequest = null;
         pendingStatus = null;
+        if (request.name === "saveIdentityRemoteSourceSettings")
+            $("remote-source-save").disabled = remoteSourcePrivate;
         if (Number.isSafeInteger(data.currentRevision)) policyRevision = Math.max(policyRevision ?? 0, data.currentRevision);
         if (remotePolicyPreview?.applyRequestId === request.requestId) {
             clearRemotePolicyReview({ cancel: false });

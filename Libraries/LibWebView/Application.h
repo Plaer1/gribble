@@ -77,6 +77,13 @@ struct PinchEvent;
 
 namespace WebView {
 
+struct IdentityRemoteSourceSettings;
+namespace Customization {
+
+class NetworkFetch;
+
+}
+
 enum class ContentBlockerSnapshotAcknowledgement;
 enum class ContentBlockerSnapshotSyncState;
 enum class ContentBlockerProceduralCosmeticStatus;
@@ -217,6 +224,7 @@ public:
     void content_blocker_validator_did_lose(WebContentClient const&);
 
     static BrowsingSession& default_session() { return *the().m_default_session; }
+    ErrorOr<void> save_identity_remote_source_settings(BrowsingSession&, IdentityRemoteSourceSettings, u64 expected_generation);
     static NonnullRefPtr<BrowsingSession> session_for_new_view(IsPrivate);
 
     static RefPtr<BrowsingSession> existing_session(IsPrivate);
@@ -455,6 +463,8 @@ private:
     ErrorOr<NonnullRefPtr<WebContentClient>> create_web_content_client(NonnullRefPtr<BrowsingSession>, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt = {}, Optional<Web::HTML::CrossProcessId> initial_document_state_id = {}, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables = {}, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry = {}, Web::HTML::VisibilityState system_visibility_state = Web::HTML::VisibilityState::Hidden);
 
     ErrorOr<void> launch_services();
+    void start_automatic_identity_remote_refresh();
+    void cancel_automatic_identity_remote_refresh();
     void launch_spare_web_content_process();
     ErrorOr<void> launch_compositor_process();
     void compositor_reported_gpu_device_identity(Optional<Gfx::GpuDeviceIdentity>);
@@ -709,6 +719,9 @@ private:
 
     OwnPtr<DownloadStore> m_download_store;
     RefPtr<BrowsingSession> m_default_session;
+    RefPtr<Customization::NetworkFetch> m_automatic_identity_remote_fetch;
+    RefPtr<Core::Timer> m_automatic_identity_remote_timeout;
+    u64 m_automatic_identity_remote_serial { 0 };
     WeakPtr<BrowsingSession> m_private_session;
     HashMap<int, WeakPtr<BrowsingSession>> m_request_server_client_sessions;
 

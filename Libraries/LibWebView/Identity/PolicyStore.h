@@ -8,6 +8,7 @@
 
 #include <AK/ByteString.h>
 #include <AK/Error.h>
+#include <AK/String.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Identity/PolicyConfigurationCodec.h>
 
@@ -17,6 +18,23 @@ enum class IdentityPolicyStoreMode : u8 {
     ProfileFile,
     PrivateMemory,
 };
+
+enum class IdentityRemotePolicyFormat : u8 {
+    NativePolicy,
+    RayPreferences,
+};
+
+struct IdentityRemoteSourceSettings {
+    static constexpr u64 maximum_generation = 9007199254740991ULL;
+
+    String endpoint;
+    IdentityRemotePolicyFormat format { IdentityRemotePolicyFormat::NativePolicy };
+    bool automatic_refresh { false };
+    u64 generation { 1 };
+};
+
+WEBVIEW_API ErrorOr<IdentityRemoteSourceSettings> read_identity_remote_source_settings(StringView path);
+WEBVIEW_API ErrorOr<void> write_identity_remote_source_settings(StringView path, IdentityRemoteSourceSettings const&);
 
 class WEBVIEW_API IdentityPolicyStore {
 public:

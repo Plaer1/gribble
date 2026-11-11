@@ -10,6 +10,7 @@
 #include <LibCore/Timer.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/Customization/NetworkFetch.h>
 #include <LibWebView/Identity/GoogleConfiguration.h>
 #include <LibWebView/Identity/GoogleConfigurationImport.h>
@@ -255,6 +256,9 @@ void IdentityUI::register_interfaces()
     register_interface("cancelRemoteIdentityConfiguration"sv, [this](auto const& data) {
         cancel_remote_configuration(data);
     });
+    register_interface("saveIdentityRemoteSourceSettings"sv, [this](auto const& data) {
+        save_remote_source_settings(data);
+    });
 }
 
 void IdentityUI::send_error(StringView operation, StringView message, Optional<u64> request_id, Optional<u64> current_revision)
@@ -295,6 +299,25 @@ void IdentityUI::send_state(Optional<u64> tab_id, Optional<u64> request_id)
     }
     state.set("configuration"sv, MUST(JsonValue::from_string(encoded.value())));
     state.set("revision"sv, service.revision());
+    JsonObject remote_source;
+    remote_source.set("endpoint"sv, service.remote_source_settings().endpoint);
+    remote_source.set("format"sv, service.remote_source_settings().format == IdentityRemotePolicyFormat::RayPreferences ? "ray-preferences"sv : "native-policy"sv);
+    remote_source.set("automaticRefresh"sv, service.remote_source_settings().automatic_refresh);
+    remote_source.set("generation"sv, service.remote_source_settings().generation);
+    remote_source.set("privateSession"sv, session->is_private() == IsPrivate::Yes);
+    if (service.remote_source_load_error().has_value())
+        remote_source.set("loadError"sv, *service.remote_source_load_error());
+    if (service.automatic_remote_status().has_value())
+        remote_source.set("status"sv, *service.automatic_remote_status());
+    JsonArray automatic_diagnostics;
+    for (auto const& diagnostic : service.automatic_remote_diagnostics()) {
+        JsonObject item;
+        item.set("path"sv, diagnostic.path);
+        item.set("message"sv, diagnostic.message);
+        automatic_diagnostics.must_append(move(item));
+    }
+    remote_source.set("diagnostics"sv, move(automatic_diagnostics));
+    state.set("remoteSource"sv, move(remote_source));
     if (service.managed_configuration().has_value()) {
         auto managed_encoded = IdentityPolicyConfigurationCodec::encode(*service.managed_configuration());
         if (managed_encoded.is_error()) {
@@ -1140,38 +1163,20 @@ void IdentityUI::fetch_remote_configuration(JsonValue const& data)
             ui.send_error("remote policy preview"sv, "The endpoint response is not valid UTF-8"sv, request_id);
             return;
         }
-        IdentityPolicyConfiguration accepted;
-        bool has_changes = true;
-        if (state.format == "ray-preferences"sv) {
-            auto ray_preview = RayConfigurationImport::preview_backup(body.value(), service.configuration());
-            if (ray_preview.is_error()) {
-                auto request_id = state.request_id;
-                ui.cancel_remote_configuration({});
-                ui.send_error("remote Ray preferences preview"sv, ray_preview.error().string_literal(), request_id);
-                return;
-            }
-            auto converted = ray_preview.release_value();
-            accepted = move(converted.proposed_configuration);
-            state.diagnostics = move(converted.diagnostics);
-            state.appended_profile_count = converted.appended_profile_count;
-            has_changes = converted.has_changes;
-        } else {
-            auto candidate = IdentityPolicyConfigurationCodec::decode(body.value());
-            if (candidate.is_error()) {
-                auto request_id = state.request_id;
-                ui.cancel_remote_configuration({});
-                ui.send_error("remote policy preview"sv, "The endpoint did not return a valid native identity policy"sv, request_id);
-                return;
-            }
-            accepted = candidate.release_value();
-            if (!accepted.window_overrides.is_empty() || !accepted.tab_overrides.is_empty()) {
-                auto request_id = state.request_id;
-                ui.cancel_remote_configuration({});
-                ui.send_error("remote policy preview"sv, "Remote policies cannot set live window or tab overrides"sv, request_id);
-                return;
-            }
+        auto remote_format = state.format == "ray-preferences"sv ? IdentityRemotePolicyFormat::RayPreferences : IdentityRemotePolicyFormat::NativePolicy;
+        auto converted = Identity::IdentityService::preview_remote_policy(remote_format, body.value(), service.configuration());
+        if (converted.is_error()) {
+            auto request_id = state.request_id;
+            auto message = converted.error().string_literal();
+            ui.cancel_remote_configuration({});
+            ui.send_error("remote policy preview"sv, message, request_id);
+            return;
         }
-
+        auto remote_preview = converted.release_value();
+        auto accepted = move(remote_preview.proposed_configuration);
+        state.diagnostics = move(remote_preview.diagnostics);
+        state.appended_profile_count = remote_preview.appended_profile_count;
+        auto has_changes = remote_preview.has_changes;
         auto encoded_candidate = IdentityPolicyConfigurationCodec::encode(accepted);
         if (encoded_candidate.is_error()) {
             auto request_id = state.request_id;
@@ -1259,6 +1264,42 @@ void IdentityUI::fetch_remote_configuration(JsonValue const& data)
         ui.send_error("remote policy preview"sv, "The endpoint request timed out"sv, request_id);
     });
     state.timeout->start();
+}
+
+void IdentityUI::save_remote_source_settings(JsonValue const& data)
+{
+    auto request_id = request_id_from(data);
+    auto* session = browsing_session();
+    if (!session || !data.is_object()) {
+        send_error("save remote source"sv, "The remote source settings request is invalid"sv, request_id);
+        return;
+    }
+    auto const& object = data.as_object();
+    auto endpoint = object.get_string("endpoint"sv);
+    auto format = object.get_string("format"sv);
+    auto automatic = object.get_bool("automaticRefresh"sv);
+    auto generation = object.get_integer<u64>("generation"sv);
+    if (!request_id.has_value() || !endpoint.has_value() || !format.has_value() || !automatic.has_value() || !generation.has_value()) {
+        send_error("save remote source"sv, "The remote source settings are incomplete"sv, request_id);
+        return;
+    }
+    IdentityRemoteSourceSettings settings;
+    settings.endpoint = endpoint.release_value();
+    if (*format == "native-policy"sv)
+        settings.format = IdentityRemotePolicyFormat::NativePolicy;
+    else if (*format == "ray-preferences"sv)
+        settings.format = IdentityRemotePolicyFormat::RayPreferences;
+    else {
+        send_error("save remote source"sv, "Choose a supported remote source format"sv, request_id);
+        return;
+    }
+    settings.automatic_refresh = *automatic;
+    if (auto result = Application::the().save_identity_remote_source_settings(*session, move(settings), *generation); result.is_error()) {
+        auto message = MUST(String::formatted("Unable to save remote source settings: {}", result.error()));
+        send_error("save remote source"sv, message, request_id);
+        return;
+    }
+    send_state(tab_id_from(data), request_id);
 }
 
 void IdentityUI::apply_remote_configuration(JsonValue const& data)

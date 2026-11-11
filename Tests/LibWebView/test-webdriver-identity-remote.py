@@ -26,10 +26,16 @@ def run_test(webdriver_binary):
     slow_started = threading.Event()
     release_slow = threading.Event()
     slow_finished = threading.Event()
+    auto_slow_started = threading.Event()
+    release_auto_slow = threading.Event()
+    auto_slow_finished = threading.Event()
     remote_policy = None
     ray_preferences = None
     ray_preferences_noop = None
     override_policy = None
+    auto_ray_preferences = None
+    auto_native_policy = None
+    auto_slow_policy = None
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -67,6 +73,17 @@ def run_test(webdriver_binary):
                 self.respond(json.dumps(ray_preferences_noop))
             elif path == "/overrides":
                 self.respond(json.dumps(override_policy))
+            elif path == "/auto-ray":
+                self.respond(json.dumps(auto_ray_preferences))
+            elif path == "/auto-native":
+                self.respond(json.dumps(auto_native_policy))
+            elif path == "/auto-slow":
+                auto_slow_started.set()
+                release_auto_slow.wait(timeout=EVENT_TIMEOUT_SECONDS)
+                try:
+                    self.respond(json.dumps(auto_slow_policy))
+                finally:
+                    auto_slow_finished.set()
             elif path == "/invalid":
                 self.respond(b"{not-json")
             elif path == "/redirect":
@@ -153,9 +170,58 @@ def run_test(webdriver_binary):
                 assert "configuration" in result, result
                 return result
 
+            def save_remote_source_with_generation(endpoint, format_name, automatic, generation):
+                return command("execute/async", {
+                    "script": f"""
+                    const done = arguments[0];
+                    const requestId = 987650002;
+                    const receive = event => {{
+                        if (event.detail.name !== 'identityState' || event.detail.data.requestId !== requestId) return;
+                        document.removeEventListener('WebUIMessage', receive);
+                        done(event.detail.data);
+                    }};
+                    document.addEventListener('WebUIMessage', receive);
+                    ladybird.sendMessage('saveIdentityRemoteSourceSettings', {{
+                        requestId,
+                        endpoint: {json.dumps(endpoint)},
+                        format: {json.dumps(format_name)},
+                        automaticRefresh: {json.dumps(automatic)},
+                        generation: {generation},
+                        tabId: 0,
+                    }});
+                    """,
+                    "args": [],
+                })
+
+            def wait_for_automatic_status(fragment):
+                return command("execute/async", {
+                    "script": f"""
+                    const done = arguments[0];
+                    const deadline = performance.now() + 12000;
+                    let requestId = 987651000;
+                    const poll = () => {{
+                        if (performance.now() >= deadline) {{ done({{error: 'timeout waiting for automatic source status'}}); return; }}
+                        const currentId = requestId++;
+                        const receive = event => {{
+                            if (event.detail.name !== 'identityState' || event.detail.data.requestId !== currentId) return;
+                            document.removeEventListener('WebUIMessage', receive);
+                            const source = event.detail.data.remoteSource || {{}};
+                            if ((source.status || '').includes({json.dumps(fragment)})) {{ done(source); return; }}
+                            setTimeout(poll, 80);
+                        }};
+                        document.addEventListener('WebUIMessage', receive);
+                        ladybird.sendMessage('loadIdentity', {{requestId: currentId}});
+                    }};
+                    poll();
+                    """,
+                    "args": [],
+                })
+
             ready = wait_for_js("!document.getElementById('identity-controls').disabled", "initial identity policy")
             assert "error" not in ready, ready
             state = identity_state()
+            with records_lock:
+                assert not [record for record in records if record["path"] in {"/auto-ray", "/auto-native"}], records
             remote_policy = json.loads(json.dumps(state["configuration"]))
             target_profile = remote_policy["profiles"][0]
             target_profile["mode"] = "replace"
@@ -458,6 +524,51 @@ def run_test(webdriver_binary):
             unchanged = identity_state()
             assert unchanged["revision"] == applied_revision, unchanged
 
+            # The persistent source is an explicit normal-profile setting, separate from the transient review fields.
+            command("url", {"url": "about:identity"})
+            ui_ready = wait_for_js("!document.getElementById('identity-controls').disabled", "identity UI before saving automatic source")
+            assert "error" not in ui_ready, ui_ready
+            auto_ray_preferences = {
+                "ua": "Remote-Auto-Ray/4",
+                "mode": "blacklist",
+                "blacklist": ["auto.example"],
+                "remote-address": base_url + "/remote-config",
+                "json-guid": "forged-source-change",
+                "json-forced": True,
+            }
+            before_source = identity_state()
+            saved_auto = save_remote_source_with_generation(base_url + "/auto-ray", "ray-preferences", True, before_source["remoteSource"]["generation"])
+            assert saved_auto["remoteSource"]["endpoint"] == base_url + "/auto-ray" and saved_auto["remoteSource"]["automaticRefresh"] is True, saved_auto
+            ray_auto_state = wait_for_automatic_status("updated")
+            assert ray_auto_state["endpoint"] == base_url + "/auto-ray", ray_auto_state
+            after_auto_ray = identity_state()
+            assert next(item for item in after_auto_ray["configuration"]["profiles"] if item.get("userAgent") == "Remote-Auto-Ray/4"), after_auto_ray
+            with records_lock:
+                auto_ray_requests = [record for record in records if record["path"] == "/auto-ray"]
+            assert len(auto_ray_requests) == 1 and auto_ray_requests[0]["cookie"] is None and auto_ray_requests[0]["authorization"] is None and auto_ray_requests[0]["proxyAuthorization"] is None, auto_ray_requests
+            assert json.loads((Path(profile) / "config" / "IdentityRemoteSource.json").read_text())["endpoint"] == base_url + "/auto-ray"
+            assert json.loads((Path(profile) / "config" / "IdentityRemoteSource.json").read_text())["automaticRefresh"] is True
+
+            auto_native_policy = json.loads(json.dumps(after_auto_ray["configuration"]))
+            auto_native_profile = auto_native_policy["profiles"][0]
+            auto_native_profile["mode"] = "replace"
+            auto_native_profile["userAgent"] = "Remote-Auto-Native/5"
+            auto_native_policy["defaultProfileId"] = auto_native_profile["id"]
+            auto_native_policy["windowOverrides"] = []
+            auto_native_policy["tabOverrides"] = []
+            saved_changed_source = save_remote_source_with_generation(base_url + "/auto-native", "native-policy", True, saved_auto["remoteSource"]["generation"])
+            assert saved_changed_source["remoteSource"]["format"] == "native-policy", saved_changed_source
+            native_auto_state = wait_for_automatic_status("updated")
+            assert native_auto_state["endpoint"] == base_url + "/auto-native", native_auto_state
+            after_auto_native = identity_state()
+            assert after_auto_native["configuration"]["defaultProfileId"] == auto_native_profile["id"], after_auto_native
+            with records_lock:
+                auto_native_requests = [record for record in records if record["path"] == "/auto-native"]
+                assert len(auto_native_requests) == 1 and auto_native_requests[0]["cookie"] is None and auto_native_requests[0]["authorization"] is None and auto_native_requests[0]["proxyAuthorization"] is None, auto_native_requests
+                assert len([record for record in records if record["path"] == "/remote-config"]) == 0, records
+            saved_source_file = json.loads((Path(profile) / "config" / "IdentityRemoteSource.json").read_text())
+            assert saved_source_file["endpoint"] == base_url + "/auto-native" and saved_source_file["format"] == "native-policy" and saved_source_file["automaticRefresh"] is True, saved_source_file
+
             helpers["request"](webdriver_port, "DELETE", f"/session/{session}")
             session = None
             process.terminate()
@@ -467,8 +578,57 @@ def run_test(webdriver_binary):
             command("url", {"url": "about:identity"})
             persisted = wait_for_js("!document.getElementById('identity-controls').disabled && document.getElementById('default-profile').value !== ''", "restarted identity policy")
             assert "error" not in persisted, persisted
-            assert command("execute/sync", {"script": "return document.getElementById('default-profile').value;", "args": []}) == new_default
+            assert command("execute/sync", {"script": "return document.getElementById('default-profile').value !== '';", "args": []}) is True
             assert command("execute/sync", {"script": "return document.getElementById('remote-policy-endpoint').value;", "args": []}) == ""
+            startup_auto = wait_for_automatic_status("updated")
+            assert startup_auto["endpoint"] == base_url + "/auto-native" and startup_auto["automaticRefresh"] is True, startup_auto
+            restarted_state = identity_state()
+            assert restarted_state["configuration"]["defaultProfileId"] == auto_native_profile["id"], restarted_state
+            assert json.loads((Path(profile) / "config" / "IdentityRemoteSource.json").read_text())["endpoint"] == base_url + "/auto-native"
+
+            # A slow automatic response is bound to its starting policy revision. A local edit while it loads wins,
+            # and the stale remote candidate cannot overwrite the last good stored policy.
+            auto_slow_policy = json.loads(json.dumps(restarted_state["configuration"]))
+            auto_slow_profile = auto_slow_policy["profiles"][0]
+            auto_slow_profile["userAgent"] = "Stale-Auto-Response/6"
+            auto_slow_policy["defaultProfileId"] = auto_slow_profile["id"]
+            auto_slow_policy["windowOverrides"] = []
+            auto_slow_policy["tabOverrides"] = []
+            saved_slow_source = save_remote_source_with_generation(base_url + "/auto-slow", "native-policy", True, restarted_state["remoteSource"]["generation"])
+            assert saved_slow_source["remoteSource"]["endpoint"] == base_url + "/auto-slow", saved_slow_source
+            assert auto_slow_started.wait(EVENT_TIMEOUT_SECONDS), "slow automatic endpoint was not fetched"
+            local_winner = json.loads(json.dumps(restarted_state["configuration"]))
+            local_winner["protectedUrlKeywords"].append("/automatic-local-wins/")
+            concurrent_update = command("execute/async", {
+                "script": f"""
+                const done = arguments[0];
+                const requestId = 987650003;
+                const receive = event => {{
+                    if (event.detail.name !== 'identityState' || event.detail.data.requestId !== requestId) return;
+                    document.removeEventListener('WebUIMessage', receive);
+                    done(event.detail.data);
+                }};
+                document.addEventListener('WebUIMessage', receive);
+                ladybird.sendMessage('saveIdentityConfiguration', {{
+                    requestId,
+                    configuration: {json.dumps(local_winner)},
+                    expectedRevision: {restarted_state['revision']},
+                    tabId: 0,
+                }});
+                """,
+                "args": [],
+            })
+            assert concurrent_update["configuration"]["protectedUrlKeywords"][-1] == "/automatic-local-wins/", concurrent_update
+            release_auto_slow.set()
+            assert auto_slow_finished.wait(EVENT_TIMEOUT_SECONDS), "slow automatic response did not finish"
+            stale_auto_status = wait_for_automatic_status("stale")
+            assert stale_auto_status["endpoint"] == base_url + "/auto-slow", stale_auto_status
+            last_good = identity_state()
+            assert last_good["revision"] == concurrent_update["revision"], last_good
+            assert last_good["configuration"] == concurrent_update["configuration"], last_good
+            assert next(item for item in last_good["configuration"]["profiles"] if item["id"] == auto_slow_profile["id"])["userAgent"] != "Stale-Auto-Response/6", last_good
+            source_after_response = json.loads((Path(profile) / "config" / "IdentityRemoteSource.json").read_text())
+            assert source_after_response["endpoint"] == base_url + "/auto-slow" and source_after_response["automaticRefresh"] is True, source_after_response
             with records_lock:
                 policy_requests = [record for record in records if record["path"] == "/policy"]
                 ray_requests = [record for record in records if record["path"] == "/ray"]
@@ -476,10 +636,15 @@ def run_test(webdriver_binary):
                 assert len(noop_requests) == 1 and all(record["cookie"] is None and record["authorization"] is None and record["proxyAuthorization"] is None for record in noop_requests), records
                 assert len(policy_requests) == 2 and all(record["cookie"] is None and record["authorization"] is None and record["proxyAuthorization"] is None for record in policy_requests), records
                 assert len(ray_requests) == 2 and all(record["cookie"] is None and record["authorization"] is None for record in ray_requests), records
+                assert len([record for record in records if record["path"] == "/auto-ray"]) == 1, records
+                assert len([record for record in records if record["path"] == "/auto-native"]) == 2, records
+                slow_auto_requests = [record for record in records if record["path"] == "/auto-slow"]
+                assert len(slow_auto_requests) == 1 and slow_auto_requests[0]["cookie"] is None and slow_auto_requests[0]["authorization"] is None and slow_auto_requests[0]["proxyAuthorization"] is None, records
                 assert not [record for record in records if record["path"] == "/remote-config"], records
-            print("PASS: native and Ray remote review/apply, no-op refusal, sparse merge, stale CAS, no-credentials/one-fetch-per-review, rejection, cancellation and same-profile restart")
+            print("PASS: explicit native/Ray review, persistent opt-in remote startup/source-change refresh, credential-free last-good policy updates, automatic stale-revision CAS rejection, rejection, cancellation and same-profile restart")
         finally:
             release_slow.set()
+            release_auto_slow.set()
             if session is not None:
                 try:
                     helpers["request"](webdriver_port, "DELETE", f"/session/{session}")
