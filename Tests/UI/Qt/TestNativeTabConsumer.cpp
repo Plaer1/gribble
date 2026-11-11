@@ -35,6 +35,7 @@
 #include <QMenu>
 #include <QTimer>
 #include <QWheelEvent>
+#include <QScrollBar>
 
 #include <chrono>
 #include <cstdio>
@@ -305,7 +306,7 @@ static u64 wall_clock_timestamp_ns()
 static void log_import_memory_marker(StringView marker)
 {
     std::printf("NATIVE_TAB_IMPORT_MEMORY %.*s timestamp_ns=%llu\n",
-        static_cast<int>(marker.length()), marker.characters(), static_cast<unsigned long long>(wall_clock_timestamp_ns()));
+        static_cast<int>(marker.length()), marker.characters_without_null_termination(), static_cast<unsigned long long>(wall_clock_timestamp_ns()));
     std::fflush(stdout);
 }
 

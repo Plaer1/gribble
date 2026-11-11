@@ -43,9 +43,13 @@ TEST_CASE(ray_import_converts_literal_ua_custom_and_exact_parser_metadata)
         EXPECT_EQ(preview.profiles[2].user_agent.value(), "ParserOnly/1"_string);
         EXPECT_EQ(preview.profiles[2].navigator->app_version.value(), "App/1"_string);
         EXPECT_EQ(preview.profiles[0].group, "Ray import"_string);
-        ASSERT(preview.profiles[0].navigator.has_value());
+        EXPECT(preview.profiles[0].navigator.has_value());
+        if (!preview.profiles[0].navigator.has_value())
+            return;
         auto const& custom = preview.profiles[0].navigator->custom_properties;
-        ASSERT_EQ(custom.size(), 4u);
+        EXPECT_EQ(custom.size(), 4u);
+        if (custom.size() != 4)
+            return;
         EXPECT_EQ(custom[0].property, "deviceMemory"sv);
         EXPECT_EQ(custom[0].value.get_integer<i32>().value(), 8);
         EXPECT_EQ(custom[1].property, "__proto__"sv);

@@ -15,6 +15,7 @@
 #include <LibWebView/Identity/Service.h>
 
 using namespace WebView;
+using Identity::IdentityService;
 
 static ByteString test_directory()
 {

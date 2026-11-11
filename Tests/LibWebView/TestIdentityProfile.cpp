@@ -135,9 +135,13 @@ TEST_CASE(identity_profile_roundtrips_bounded_custom_navigator_values)
 {
     auto source = R"json({"version":1,"profiles":[{"id":"custom","label":"Custom","group":"Test","mode":"replace","userAgent":"Custom/1","navigator":{"customProperties":{"deviceMemory":{"action":"set","value":8},"__proto__":{"action":"set","value":{"safe":[null,true,2]}},"emptyValue":{"action":"empty"},"removed":{"action":"delete"}}}}]})json"sv;
     auto profiles = MUST(WebView::parse_identity_profiles(source));
-    ASSERT(profiles[0].navigator.has_value());
+    EXPECT(profiles[0].navigator.has_value());
+    if (!profiles[0].navigator.has_value())
+        return;
     auto const& properties = profiles[0].navigator->custom_properties;
-    ASSERT_EQ(properties.size(), 4u);
+    EXPECT_EQ(properties.size(), 4u);
+    if (properties.size() != 4)
+        return;
     EXPECT_EQ(properties[0].property, "deviceMemory"sv);
     EXPECT_EQ(properties[0].action, Web::Identity::NavigatorCustomPropertyAction::Set);
     EXPECT_EQ(properties[0].value.get_integer<i32>().value(), 8);
@@ -147,7 +151,15 @@ TEST_CASE(identity_profile_roundtrips_bounded_custom_navigator_values)
     EXPECT_EQ(properties[3].action, Web::Identity::NavigatorCustomPropertyAction::Delete);
 
     auto round_trip = MUST(WebView::parse_identity_profiles(MUST(WebView::serialize_identity_profiles(profiles.span()))));
-    ASSERT_EQ(round_trip[0].navigator->custom_properties.size(), 4u);
+    EXPECT(!round_trip.is_empty());
+    if (round_trip.is_empty())
+        return;
+    EXPECT(round_trip[0].navigator.has_value());
+    if (!round_trip[0].navigator.has_value())
+        return;
+    EXPECT_EQ(round_trip[0].navigator->custom_properties.size(), 4u);
+    if (round_trip[0].navigator->custom_properties.size() != 4)
+        return;
     EXPECT_EQ(round_trip[0].navigator->custom_properties[1].property, "__proto__"sv);
     EXPECT_EQ(round_trip[0].navigator->custom_properties[2].action, Web::Identity::NavigatorCustomPropertyAction::Empty);
 

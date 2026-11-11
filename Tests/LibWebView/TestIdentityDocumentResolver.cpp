@@ -392,13 +392,17 @@ TEST_CASE(document_identity_resolver_carries_custom_properties_through_identity_
     };
     auto policy = create_policy(move(configuration));
     auto result = MUST(DocumentIdentityResolver::resolve(policy, input()));
-    ASSERT_EQ(result.snapshot.navigator_custom_properties.size(), 3u);
+    EXPECT_EQ(result.snapshot.navigator_custom_properties.size(), 3u);
+    if (result.snapshot.navigator_custom_properties.size() != 3)
+        return;
     EXPECT_EQ(result.snapshot.navigator_custom_properties[0].property, "deviceMemory"sv);
     EXPECT_EQ(result.snapshot.navigator_custom_properties[1].action, Web::Identity::NavigatorCustomPropertyAction::Empty);
     EXPECT_EQ(result.snapshot.navigator_custom_properties[2].action, Web::Identity::NavigatorCustomPropertyAction::Delete);
     auto encoded = MUST(Web::Identity::DocumentIdentityCodec::encode(result.snapshot));
     auto decoded = MUST(Web::Identity::DocumentIdentityCodec::decode(encoded));
-    ASSERT_EQ(decoded.navigator_custom_properties.size(), 3u);
+    EXPECT_EQ(decoded.navigator_custom_properties.size(), 3u);
+    if (decoded.navigator_custom_properties.size() != 3)
+        return;
     EXPECT_EQ(decoded.navigator_custom_properties[0].value.get_integer<i32>().value(), 8);
     EXPECT_EQ(decoded.navigator_custom_properties[1].action, Web::Identity::NavigatorCustomPropertyAction::Empty);
 }

@@ -214,7 +214,7 @@ void apply_custom_navigator_properties_to_realm_prototype(JS::Realm& realm, JS::
             // `__proto__` remains an own data property and no page-provided code can run.
             auto serialized = Utf16String::from_utf8(property.value.serialized());
             HTML::TemporaryExecutionContext execution_context(realm);
-            value = MUST(JS::JSONObject::parse_json(realm.vm(), Utf16View::of_string(&serialized), nullptr));
+            value = MUST(JS::JSONObject::parse_json(realm.vm(), serialized.utf16_view(), nullptr));
         }
         // This is an own data property on this realm's Navigator prototype, not assignment through __proto__ or a page script.
         prototype.define_direct_property(key, value, JS::Attribute::Enumerable | JS::Attribute::Configurable);

@@ -214,7 +214,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                               }, [&] {
                                   auto* restored = harness.tab(id);
                                   harness.expect(restored && restored->view().web_content_pid() > 0,
-                                      "the restarted candidate completed its Hub-owned wake");
+                                      "the restarted candidate completed its Hub-owned wake"sv);
                                   outln("HIBERNATION_RESTART_TITLE hibernation-seen:v1");
                                   outln("HIBERNATION_RESTART_WAKE_LIVE pid={}", restored ? restored->view().web_content_pid() : 0);
                                   std::fflush(stdout);
@@ -324,7 +324,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                           if (!candidate || !candidate->is_loaded())
                               return false;
                           if (harness->title_is(id, "hibernation-error-body-executed"sv)) {
-                              harness->expect(false, "the controlled HTTP 500 body must not execute author script");
+                              harness->expect(false, "the controlled HTTP 500 body must not execute author script"sv);
                               return false;
                           }
                           auto const& view = candidate->view();
