@@ -93,6 +93,7 @@ public:
     void ensure_visible(WebView::ModelItemId);
 
     size_t projection_count() const { return m_projection.size(); }
+    size_t projection_content_extent() const;
     bool projects(WebView::ModelItemId item) const { return index_of(item).has_value(); }
     size_t last_painted_count() const { return m_last_painted_count; }
     size_t projection_rebuild_count() const { return m_projection_rebuild_count; }

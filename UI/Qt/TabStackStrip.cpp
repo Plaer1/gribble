@@ -52,6 +52,7 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
     m_up_button->setToolButtonStyle(Qt::ToolButtonTextOnly);
     m_breadcrumb_layout->addWidget(m_up_button);
     m_layout->addWidget(m_primary_strip);
+    m_layout->setAlignment(m_primary_strip, Qt::AlignLeft);
     m_layout->addLayout(m_breadcrumb_layout);
     m_layout->addWidget(m_secondary_strip);
 
@@ -77,6 +78,20 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
 }
 
 TabStackStrip::~TabStackStrip() = default;
+
+void TabStackStrip::apply_chrome_palette(QPalette const& palette)
+{
+    setPalette(palette);
+    setAutoFillBackground(true);
+    for (auto* strip : { m_primary_strip, m_secondary_strip }) {
+        strip->setPalette(palette);
+        strip->viewport()->setPalette(palette);
+    }
+    if (auto* popup_strip = compact_stack_popup_strip()) {
+        popup_strip->setPalette(palette);
+        popup_strip->viewport()->setPalette(palette);
+    }
+}
 
 void TabStackStrip::forward_requested_actions()
 {
@@ -593,6 +608,9 @@ void TabStackStrip::show_compact_stack_popup(WebView::StackId stack_id)
     close_compact_stack_popup();
 
     auto* popup = new QFrame(this, Qt::Popup);
+    auto popup_palette = palette();
+    popup->setPalette(popup_palette);
+    popup->setAutoFillBackground(true);
     popup->setObjectName("CompactStackPopup");
     popup->setAttribute(Qt::WA_DeleteOnClose);
     popup->setFrameShape(QFrame::StyledPanel);
@@ -600,6 +618,8 @@ void TabStackStrip::show_compact_stack_popup(WebView::StackId stack_id)
     layout->setContentsMargins(2, 2, 2, 2);
     // One virtualized view lists the whole stack, so a stack of thousands of tabs costs one widget.
     auto* list = new TabStripView(m_model, m_window_id, popup);
+    list->setPalette(popup_palette);
+    list->viewport()->setPalette(popup_palette);
     list->set_drag_autoscroll_enabled(false);
     list->set_projection(TabStripView::Axis::Vertical, stack_id, true);
     if (m_current_tab.has_value())

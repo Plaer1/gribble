@@ -88,6 +88,20 @@ namespace Ladybird {
 
 static constexpr auto LADYBIRD_TAB_MIME_TYPE = "application/x-ladybird-tab";
 static constexpr int HORIZONTAL_TAB_STRIP_HEIGHT = 35;
+static QPalette tab_stack_strip_palette(QPalette palette)
+{
+    auto strip = ChromeStyle::chrome_tab_strip_background(palette);
+    auto text = ChromeStyle::chrome_button_text(palette);
+    palette.setColor(QPalette::Window, strip);
+    palette.setColor(QPalette::Base, strip);
+    palette.setColor(QPalette::AlternateBase, ChromeStyle::chrome_surface_hover(palette));
+    palette.setColor(QPalette::Highlight, ChromeStyle::chrome_active_tab_surface(palette));
+    palette.setColor(QPalette::WindowText, text);
+    palette.setColor(QPalette::Text, text);
+    palette.setColor(QPalette::ButtonText, text);
+    palette.setColor(QPalette::HighlightedText, text);
+    return palette;
+}
 // Horizontal tabs reach the bottom of the strip, where the selected tab joins the toolbar below it. What belongs to the
 // tabs, such as their contents and the new tab button, is centered on the middle of the selected tab, 20 px down the
 // strip. What belongs to the window, such as the window controls and the Ladybird button, is centered on the traffic
@@ -3570,8 +3584,12 @@ ErrorOr<void> TabWidget::bind_stack_model(WebView::TabModel& model, WebView::Ses
     if (m_stack_model == &model && m_stack_window_id == window_id && m_tab_stack_strip)
         return {};
     auto observer_id = TRY(model.add_change_observer([this](WebView::TabModelDelta const& delta) {
-        if (m_tab_stack_strip)
-            m_tab_stack_strip->refresh(delta);
+        if (!m_tab_stack_strip)
+            return;
+        auto previous_primary_count = m_tab_stack_strip->primary_strip().projection_count();
+        m_tab_stack_strip->refresh(delta);
+        if (m_main_layout && previous_primary_count != m_tab_stack_strip->primary_strip().projection_count())
+            update_tab_layout();
     }));
 
     if (m_stack_model && m_stack_model_observer_id.has_value())
@@ -3583,6 +3601,7 @@ ErrorOr<void> TabWidget::bind_stack_model(WebView::TabModel& model, WebView::Ses
     m_stack_model_observer_id = observer_id;
     m_stack_window_id = window_id;
     m_tab_stack_strip = new TabStackStrip(model, window_id, this);
+    m_tab_stack_strip->apply_chrome_palette(tab_stack_strip_palette(Theme::chrome_palette(*this)));
 
     // This model-backed window displays TabStackStrip instead of QTabBar. Keep native close controls on the
     // no-model fallback, but avoid constructing hidden per-tab close widgets for every row here.
@@ -4763,8 +4782,6 @@ void TabWidget::rebuild_layout()
         rebuild_page_column();
 
         m_main_layout->addWidget(m_tab_bar_row);
-        if (m_tab_stack_strip)
-            m_main_layout->addWidget(m_tab_stack_strip);
         m_main_layout->addWidget(m_page_column, 1);
         m_page_column->show();
         m_vertical_tabs_content->hide();
@@ -4799,6 +4816,10 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
     m_new_tab_button->setParent(m_tab_bar_row);
     m_new_tab_button->show();
     auto new_tab_button_room = HORIZONTAL_NEW_TAB_BUTTON_GAP - HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_SIZE + horizontal_tab_strip_drag_space();
+    auto* horizontal_tabs_widget = m_tab_stack_strip ? static_cast<QWidget*>(m_tab_stack_strip) : static_cast<QWidget*>(m_tab_bar);
+    auto tab_contents_alignment = m_tab_stack_strip ? Qt::AlignTop : Qt::AlignBottom;
+    auto window_controls_alignment = m_tab_stack_strip ? Qt::AlignTop : Qt::AlignVCenter;
+    auto ladybird_buttons_alignment = m_tab_stack_strip ? Qt::AlignTop : Qt::AlignBottom;
     // The Ladybird button comes first after the traffic lights, and first on the strip where the window controls are
     // on the other side. The all-tabs button follows it.
     // NB: The first tab's room for its foot takes part of the gap after the all-tabs button.
@@ -4807,19 +4828,21 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
     m_ladybird_button->set_tile_vertical_offset(HORIZONTAL_WINDOW_ITEM_CENTER - (HORIZONTAL_TAB_STRIP_HEIGHT - HORIZONTAL_TAB_HEIGHT) - (m_ladybird_button->sizeHint().height() / 2));
     m_ladybird_buttons->show();
     auto add_ladybird_buttons = [&] {
-        m_tab_bar_row_layout->addWidget(m_ladybird_buttons, 0, Qt::AlignBottom);
+        m_tab_bar_row_layout->addWidget(m_ladybird_buttons, 0, ladybird_buttons_alignment);
         m_tab_bar_row_layout->addSpacing(LADYBIRD_BUTTONS_TRAILING_GAP - HORIZONTAL_TAB_END_ROOM);
     };
     if constexpr (use_native_macos_window_controls()) {
-        m_tab_bar_row_layout->addWidget(m_window_controls, 0, Qt::AlignVCenter);
+        m_tab_bar_row_layout->addWidget(m_window_controls, 0, window_controls_alignment);
         add_ladybird_buttons();
-        m_tab_bar_row_layout->addWidget(m_tab_bar, 0, Qt::AlignBottom);
-        m_tab_bar_row_layout->addSpacing(new_tab_button_room);
+        m_tab_bar_row_layout->addWidget(horizontal_tabs_widget, 0, tab_contents_alignment);
+        if (!m_tab_stack_strip)
+            m_tab_bar_row_layout->addSpacing(new_tab_button_room);
         m_tab_bar_row_layout->addStretch(1);
     } else {
         add_ladybird_buttons();
-        m_tab_bar_row_layout->addWidget(m_tab_bar, 0, Qt::AlignBottom);
-        m_tab_bar_row_layout->addSpacing(new_tab_button_room);
+        m_tab_bar_row_layout->addWidget(horizontal_tabs_widget, 0, tab_contents_alignment);
+        if (!m_tab_stack_strip)
+            m_tab_bar_row_layout->addSpacing(new_tab_button_room);
         m_tab_bar_row_layout->addStretch(1);
         m_tab_bar_row_layout->addWidget(m_window_controls, 0, Qt::AlignTop);
     }
@@ -4832,10 +4855,12 @@ void TabWidget::place_horizontal_new_tab_button()
         return;
 
     // The button is centered on the middle of the tabs, like everything else on the strip.
-    auto tab_bar_geometry = m_tab_bar->geometry();
+    auto* horizontal_tabs_widget = m_tab_stack_strip ? static_cast<QWidget*>(&m_tab_stack_strip->primary_strip()) : static_cast<QWidget*>(m_tab_bar);
+    auto tab_bar_geometry = QRect(horizontal_tabs_widget->mapTo(m_tab_bar_row, QPoint {}), horizontal_tabs_widget->size());
     // NB: While tabs open and close, the button follows the end of the tabs, rather than the end of the tab bar. The bar
     //     already grows to hold tabs that end beyond where they settle (see update_tab_layout()).
-    auto x = tab_bar_geometry.right() + 1 - HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_GAP + min(0, m_tab_bar->horizontal_tabs_end_offset());
+    auto horizontal_end_offset = m_tab_stack_strip ? 0 : m_tab_bar->horizontal_tabs_end_offset();
+    auto x = tab_bar_geometry.right() + 1 - HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_GAP + min(0, horizontal_end_offset);
     // NB: The buttons are centered on the tabs' cards, which the strip's line runs through.
     auto card_height = HORIZONTAL_TAB_HEIGHT - HORIZONTAL_TAB_CARD_SHAPE_TOP_INSET - HORIZONTAL_TAB_CARD_SHAPE_BOTTOM_INSET;
     auto y = tab_bar_geometry.top() + HORIZONTAL_TAB_CARD_SHAPE_TOP_INSET + ((card_height - m_new_tab_button->height()) / 2);
@@ -5422,6 +5447,15 @@ void TabWidget::update_vertical_tabs_button_layout()
 void TabWidget::update_tab_layout()
 {
     if (m_tab_bar->tab_layout() != TabLayout::Horizontal) {
+        if (m_tab_stack_strip) {
+            m_tab_stack_strip->setMinimumWidth(0);
+            m_tab_stack_strip->setMaximumWidth(QWIDGETSIZE_MAX);
+            m_tab_stack_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+            auto& primary_strip = m_tab_stack_strip->primary_strip();
+            primary_strip.setMinimumWidth(0);
+            primary_strip.setMaximumWidth(QWIDGETSIZE_MAX);
+            primary_strip.setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+        }
         auto reserved_width = vertical_tabs_layout_width();
         auto side_bar_width = current_vertical_tabs_width();
         m_vertical_tabs_reserved_space->setFixedWidth(reserved_width);
@@ -5439,9 +5473,10 @@ void TabWidget::update_tab_layout()
     update_vertical_tabs_resize_handle();
     update_vertical_tabs_content_separator();
 
-    // Everything on the strip but the tab bar: its margins, the window controls, and the new tab button with its gap.
+    // Everything on the strip but the tab view: its margins, the window controls, and the new tab button with its gap.
     auto margins = m_tab_bar_row_layout->contentsMargins();
-    auto controls_width = margins.left() + margins.right() + HORIZONTAL_NEW_TAB_BUTTON_GAP - HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_SIZE + horizontal_tab_strip_drag_space();
+    auto new_tab_button_room = HORIZONTAL_NEW_TAB_BUTTON_GAP - HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_SIZE + horizontal_tab_strip_drag_space();
+    auto controls_width = margins.left() + margins.right() + (m_tab_stack_strip ? 0 : new_tab_button_room);
     controls_width += m_ladybird_buttons->sizeHint().width() + LADYBIRD_BUTTONS_TRAILING_GAP - HORIZONTAL_TAB_END_ROOM;
     // NB: This is the room the window controls need, and not their width, which shrinks along with a strip that is too
     //     narrow for them. The minimum width below would then follow it down.
@@ -5453,13 +5488,20 @@ void TabWidget::update_tab_layout()
 
     // NB: The tab strip has no minimum width from its contents (see the constructor), so it keeps the window wide enough
     //     for its controls and one narrow tab with a minimum of its own.
-    m_tab_bar_row->setMinimumWidth(controls_width + HORIZONTAL_TAB_MIN_WIDTH + (2 * HORIZONTAL_TAB_END_ROOM));
+    m_tab_bar_row->setMinimumWidth(controls_width + (m_tab_stack_strip ? new_tab_button_room : 0) + HORIZONTAL_TAB_MIN_WIDTH + (2 * HORIZONTAL_TAB_END_ROOM));
 
     m_tab_bar->set_available_width(available_for_tabs);
 
-    auto tabs_width = (pinned_count * HORIZONTAL_PINNED_TAB_WIDTH) + ((m_tab_bar->count() - pinned_count) * HORIZONTAL_TAB_MAX_WIDTH) + (2 * HORIZONTAL_TAB_END_ROOM);
-    auto tab_bar_width = min(available_for_tabs, tabs_width + max(0, m_tab_bar->horizontal_tabs_end_offset()));
-    m_tab_bar->setFixedWidth(max(0, tab_bar_width));
+    auto tabs_width = m_tab_stack_strip
+        ? static_cast<int>(m_tab_stack_strip->primary_strip().projection_content_extent()) + (2 * HORIZONTAL_TAB_END_ROOM)
+        : (pinned_count * HORIZONTAL_PINNED_TAB_WIDTH) + ((m_tab_bar->count() - pinned_count) * HORIZONTAL_TAB_MAX_WIDTH) + (2 * HORIZONTAL_TAB_END_ROOM);
+    auto tab_bar_width = min(max(0, available_for_tabs - (m_tab_stack_strip ? new_tab_button_room : 0)), tabs_width + max(0, m_tab_stack_strip ? 0 : m_tab_bar->horizontal_tabs_end_offset()));
+    if (m_tab_stack_strip) {
+        m_tab_stack_strip->setFixedWidth(max(0, available_for_tabs));
+        m_tab_stack_strip->primary_strip().setFixedWidth(max(0, tab_bar_width));
+    } else {
+        m_tab_bar->setFixedWidth(max(0, tab_bar_width));
+    }
     place_horizontal_new_tab_button();
 }
 
@@ -5537,6 +5579,8 @@ void TabWidget::update_chrome_style()
     m_is_updating_chrome_style = true;
     auto style_sheet = ChromeStyle::tab_widget_style_sheet(Theme::chrome_palette(*this));
     m_tab_bar_row->setStyleSheet(style_sheet);
+    if (m_tab_stack_strip)
+        m_tab_stack_strip->apply_chrome_palette(tab_stack_strip_palette(Theme::chrome_palette(*this)));
     m_vertical_tab_bar_column->setStyleSheet(style_sheet);
     m_vertical_tabs_content_separator->setStyleSheet(style_sheet);
     m_vertical_tabs_resize_handle->setStyleSheet(style_sheet);

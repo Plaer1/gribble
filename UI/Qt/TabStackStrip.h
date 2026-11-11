@@ -21,6 +21,7 @@
 #include <QWidget>
 
 class QHBoxLayout;
+class QPalette;
 class QTimer;
 class QToolButton;
 class QVBoxLayout;
@@ -57,6 +58,7 @@ public:
 
     void set_mode(Mode);
     Mode mode() const { return m_mode; }
+    void apply_chrome_palette(QPalette const&);
     void set_stack_presentation(StackPresentation);
     StackPresentation stack_presentation() const { return m_stack_presentation; }
     // The compact popup is one virtualized list rooted at a stack; it exists only while shown.

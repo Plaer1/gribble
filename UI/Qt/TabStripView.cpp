@@ -911,6 +911,11 @@ size_t TabStripView::viewport_extent() const
     return static_cast<size_t>(max(0, m_axis == Axis::Horizontal ? viewport()->width() : viewport()->height()));
 }
 
+size_t TabStripView::projection_content_extent() const
+{
+    return m_projection.size() * item_extent();
+}
+
 void TabStripView::paintEvent(QPaintEvent* event)
 {
     QPainter painter(viewport());
