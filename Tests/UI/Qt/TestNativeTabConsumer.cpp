@@ -6,9 +6,12 @@
  */
 
 #include <AK/Format.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
 #include <AK/Vector.h>
 #include <LibMain/Main.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/TabModelSnapshot.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/BrowserWindow.h>
@@ -20,6 +23,10 @@
 
 #include <QCoreApplication>
 #include <QTimer>
+
+#include <fstream>
+#include <iterator>
+#include <string>
 
 using namespace Ladybird;
 
@@ -36,6 +43,157 @@ static void fail_fixture(StringView message)
     QCoreApplication::exit(1);
 }
 
+static ErrorOr<String> canonical_stack_snapshot(BrowserWindow& window)
+{
+    auto window_id = window.session_window_id();
+    if (!window_id.has_value())
+        return Error::from_string_literal("Browser window has no persisted identity");
+
+    auto snapshot = TRY(WebView::TabModelSnapshot::capture(window.session().tab_model(), window_id.value()));
+    Vector<WebView::LogicalTabIdentity> identities;
+    identities.ensure_capacity(snapshot.tabs.size());
+    for (auto const& tab : snapshot.tabs) {
+        auto identity = TRY(window.session().logical_tab_identity(tab.record.id));
+        if (!identity.has_value())
+            return Error::from_string_literal("A restored tab has no persisted incarnation");
+        identities.append(*identity);
+    }
+    auto stack_snapshot = TRY(WebView::TabModelStackSnapshot::from_snapshot(snapshot, identities));
+    return stack_snapshot.encode();
+}
+
+static ErrorOr<void> save_tree_receipt(StringView path, StringView contents)
+{
+    std::ofstream output(std::string(path.characters_without_null_termination(), path.length()), std::ios::binary | std::ios::trunc);
+    if (!output)
+        return Error::from_string_literal("Unable to create nested-tree receipt");
+    output.write(contents.characters_without_null_termination(), static_cast<std::streamsize>(contents.length()));
+    if (!output)
+        return Error::from_string_literal("Unable to write nested-tree receipt");
+    return {};
+}
+
+static ErrorOr<String> load_tree_receipt(StringView path)
+{
+    std::ifstream input(std::string(path.characters_without_null_termination(), path.length()), std::ios::binary);
+    if (!input)
+        return Error::from_string_literal("Unable to open nested-tree receipt");
+    std::string contents((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    return String::from_utf8(StringView { contents.data(), contents.size() });
+}
+
+static ErrorOr<Vector<BookmarkItem::Bookmark>> make_bookmarks(StringView base_url, StringView route, size_t count, StringView title_prefix)
+{
+    Vector<BookmarkItem::Bookmark> bookmarks;
+    bookmarks.ensure_capacity(count);
+    for (size_t index = 0; index < count; ++index) {
+        auto url = parse_url(MUST(String::formatted("{}/{}/{}", base_url, route, index)));
+        bookmarks.append({
+            .url = move(url),
+            .title = MUST(String::formatted("{} {}", title_prefix, index)),
+            .favicon_hash = {},
+        });
+    }
+    return bookmarks;
+}
+
+static Optional<WebView::StackId> root_stack_named(WebView::TabModel const& model, WebView::SessionWindowId window_id, StringView name)
+{
+    for (auto item : model.children(window_id)) {
+        if (item.kind != WebView::ModelItemId::Kind::Stack)
+            continue;
+        auto id = WebView::StackId { item.value };
+        auto const* stack = model.stack(id);
+        if (stack && stack->name == name)
+            return id;
+    }
+    return {};
+}
+
+static JsonObject bookmark_leaf_json(String id, String url, String title)
+{
+    JsonObject object;
+    object.set("id"sv, move(id));
+    object.set("type"sv, "bookmark"sv);
+    object.set("url"sv, move(url));
+    object.set("title"sv, move(title));
+    return object;
+}
+
+static JsonObject bookmark_folder_json(String id, String title, JsonArray children)
+{
+    JsonObject object;
+    object.set("id"sv, move(id));
+    object.set("type"sv, "folder"sv);
+    object.set("title"sv, move(title));
+    object.set("children"sv, move(children));
+    return object;
+}
+
+static Optional<String> find_folder_id(Vector<BookmarkItem> const& items, StringView title)
+{
+    for (auto const& item : items) {
+        if (!item.is_folder())
+            continue;
+        if (item.folder().title.has_value() && item.folder().title.value() == title)
+            return item.id;
+        if (auto found = find_folder_id(item.folder().children, title); found.has_value())
+            return found;
+    }
+    return {};
+}
+
+static bool leaf_stack_matches(WebView::TabModel const& model, WebView::SessionWindowId window_id, WebView::StackId stack_id, size_t count, StringView base_url, StringView route, StringView title_prefix)
+{
+    auto children = model.children(window_id, stack_id);
+    if (children.size() != count)
+        return false;
+    for (size_t index = 0; index < count; ++index) {
+        if (children[index].kind != WebView::ModelItemId::Kind::Tab)
+            return false;
+        auto const* tab = model.tab(WebView::SessionTabId { children[index].value });
+        if (!tab || tab->parent_stack != stack_id
+            || tab->url.serialize() != MUST(String::formatted("{}/{}/{}", base_url, route, index))
+            || tab->title != MUST(String::formatted("{} {}", title_prefix, index)))
+            return false;
+    }
+    return true;
+}
+
+static bool nested_tree_matches(WebView::TabModel const& model, WebView::SessionWindowId window_id, StringView base_url)
+{
+    auto nested_parent = root_stack_named(model, window_id, "Nested 3,000-leaf parent"sv);
+    auto imported_100 = root_stack_named(model, window_id, "Nested 100-leaf child"sv);
+    auto imported_1000 = root_stack_named(model, window_id, "Nested 1,000-leaf child"sv);
+    if (!nested_parent.has_value() || !imported_100.has_value() || !imported_1000.has_value())
+        return false;
+    if (!leaf_stack_matches(model, window_id, imported_100.value(), 100, base_url, "nested/100"sv, "Nested 100 leaf"sv)
+        || !leaf_stack_matches(model, window_id, imported_1000.value(), 1000, base_url, "nested/1000"sv, "Nested 1,000 leaf"sv))
+        return false;
+
+    auto parent_children = model.children(window_id, nested_parent.value());
+    if (parent_children.size() != 1902 || parent_children[0].kind != WebView::ModelItemId::Kind::Stack || parent_children[1].kind != WebView::ModelItemId::Kind::Stack)
+        return false;
+    auto* nested_100 = model.stack(WebView::StackId { parent_children[0].value });
+    auto* nested_1000 = model.stack(WebView::StackId { parent_children[1].value });
+    if (!nested_100 || !nested_1000 || nested_100->parent_stack != nested_parent || nested_1000->parent_stack != nested_parent
+        || nested_100->name != "Nested 100-leaf child"sv || nested_1000->name != "Nested 1,000-leaf child"sv)
+        return false;
+    if (!leaf_stack_matches(model, window_id, nested_100->id, 100, base_url, "nested/100"sv, "Nested 100 leaf"sv)
+        || !leaf_stack_matches(model, window_id, nested_1000->id, 1000, base_url, "nested/1000"sv, "Nested 1,000 leaf"sv))
+        return false;
+    for (size_t index = 0; index < 1900; ++index) {
+        if (parent_children[index + 2].kind != WebView::ModelItemId::Kind::Tab)
+            return false;
+        auto const* tab = model.tab(WebView::SessionTabId { parent_children[index + 2].value });
+        if (!tab || tab->parent_stack != nested_parent.value()
+            || tab->url.serialize() != MUST(String::formatted("{}/nested/direct/{}", base_url, index))
+            || tab->title != MUST(String::formatted("Nested direct leaf {}", index)))
+            return false;
+    }
+    return true;
+}
+
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
@@ -44,28 +202,77 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     if (base_url.is_empty())
         return Error::from_string_literal("NATIVE_TAB_FIXTURE_BASE is required");
 
+    auto fixture_mode = qEnvironmentVariable("NATIVE_TAB_FIXTURE_MODE", "baseline");
+    bool nested_seed = fixture_mode == QStringLiteral("nested-seed");
+    bool nested_restore = fixture_mode == QStringLiteral("nested-restore");
+    bool nested_mode = nested_seed || nested_restore;
+    bool bulk_foreground = fixture_mode == QStringLiteral("bulk-foreground");
+    bool bulk_mode = bulk_foreground || fixture_mode == QStringLiteral("bulk-background");
+    if (fixture_mode != QStringLiteral("baseline") && !nested_mode && !bulk_mode)
+        return Error::from_string_literal("Unknown native tab fixture mode");
+
     auto start_url = parse_url(MUST(String::formatted("{}/start", base_url)));
     auto ordinary_background_url = parse_url(MUST(String::formatted("{}/ordinary-background", base_url)));
 
-    Vector<BookmarkItem::Bookmark> bookmarks;
-    bookmarks.ensure_capacity(3000);
-    for (size_t index = 0; index < 3000; ++index) {
-        auto url = parse_url(MUST(String::formatted("{}/bulk/{}", base_url, index)));
-        bookmarks.append({
-            .url = move(url),
-            .title = MUST(String::formatted("Bulk leaf {}", index)),
-            .favicon_hash = {},
-        });
+    Optional<String> folder_id;
+    Optional<String> nested_parent_id;
+    Optional<String> nested_100_id;
+    Optional<String> nested_1000_id;
+    if (nested_seed) {
+        auto& store = Application::bookmark_store();
+        JsonArray parent_children;
+        JsonArray nested_100_children;
+        for (size_t index = 0; index < 100; ++index) {
+            nested_100_children.must_append(bookmark_leaf_json(
+                MUST(String::formatted("phase-nested-100-{}", index)),
+                MUST(String::formatted("{}/nested/100/{}", base_url, index)),
+                MUST(String::formatted("Nested 100 leaf {}", index))));
+        }
+        JsonArray nested_1000_children;
+        for (size_t index = 0; index < 1000; ++index) {
+            nested_1000_children.must_append(bookmark_leaf_json(
+                MUST(String::formatted("phase-nested-1000-{}", index)),
+                MUST(String::formatted("{}/nested/1000/{}", base_url, index)),
+                MUST(String::formatted("Nested 1,000 leaf {}", index))));
+        }
+        parent_children.must_append(bookmark_folder_json("phase-nested-100-folder"_string, "Nested 100-leaf child"_string, move(nested_100_children)));
+        parent_children.must_append(bookmark_folder_json("phase-nested-1000-folder"_string, "Nested 1,000-leaf child"_string, move(nested_1000_children)));
+        for (size_t index = 0; index < 1900; ++index) {
+            parent_children.must_append(bookmark_leaf_json(
+                MUST(String::formatted("phase-nested-direct-{}", index)),
+                MUST(String::formatted("{}/nested/direct/{}", base_url, index)),
+                MUST(String::formatted("Nested direct leaf {}", index))));
+        }
+        JsonArray imported_items;
+        imported_items.must_append(bookmark_folder_json("phase-nested-parent"_string, "Nested 3,000-leaf parent"_string, move(parent_children)));
+        store.import_items(imported_items);
+        nested_parent_id = find_folder_id(store.root_items(), "Nested 3,000-leaf parent"sv);
+        nested_100_id = find_folder_id(store.root_items(), "Nested 100-leaf child"sv);
+        nested_1000_id = find_folder_id(store.root_items(), "Nested 1,000-leaf child"sv);
+        if (!nested_parent_id.has_value() || !nested_100_id.has_value() || !nested_1000_id.has_value())
+            return Error::from_string_literal("Unable to seed nested bookmark fixture");
+        Application::settings().set_restore_previous_session(true);
+    } else if (!nested_restore) {
+        folder_id = TRY(Application::bookmark_store().add_folder_with_bookmarks(
+            "Native stack scale fixture"_string,
+            TRY(make_bookmarks(base_url, "bulk"sv, 3000, "Bulk leaf"sv))));
     }
-
-    auto folder_id = TRY(Application::bookmark_store().add_folder_with_bookmarks("Native stack scale fixture"_string, move(bookmarks)));
 
     ChromeStyle::install_application_style();
     SystemAppearance::the().apply_interface_theme(Application::settings().appearance().interface_theme);
 
-    Vector<URL::URL> initial_urls;
-    initial_urls.append(start_url);
-    auto& window = application->new_window(initial_urls, {}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, ShowWindow::Yes);
+    BrowserWindow* window_ptr = nullptr;
+    if (nested_restore) {
+        Application::settings().set_restore_previous_session(true);
+        window_ptr = application->restore_previous_session(application->configuration_for_new_window());
+        if (!window_ptr)
+            return Error::from_string_literal("Native session restore returned no window");
+    } else {
+        Vector<URL::URL> initial_urls;
+        initial_urls.append(start_url);
+        window_ptr = &application->new_window(initial_urls, {}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, ShowWindow::Yes);
+    }
+    auto& window = *window_ptr;
 
     auto* timeout_timer = new QTimer(&window);
     timeout_timer->setSingleShot(true);
@@ -95,6 +302,35 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 return;
             if (original_tab->url() != start_url)
                 return;
+
+            if (nested_restore) {
+                poll_timer->stop();
+                QTimer::singleShot(200, &window, [&] {
+                    auto expected_path = ak_string_from_qstring(qEnvironmentVariable("NATIVE_TAB_FIXTURE_TREE_RECEIPT"));
+                    auto expected = load_tree_receipt(expected_path.bytes_as_string_view());
+                    auto actual = canonical_stack_snapshot(window);
+                    auto const& model = window.session().tab_model();
+                    auto counts = model.lifecycle_counts();
+                    size_t loaded_hosts = 0;
+                    for (int index = 0; index < window.tab_count(); ++index) {
+                        auto* tab = window.tab_at(index);
+                        if (tab && tab->is_loaded())
+                            ++loaded_hosts;
+                    }
+                    if (expected.is_error() || actual.is_error() || expected.value() != actual.value()
+                        || model.tab_count() != 4102u || model.stack_count() != 5u || counts.dormant_tab_count != 4100u
+                        || loaded_hosts > 2
+                        || !nested_tree_matches(model, window.session_window_id().value(), base_url.bytes_as_string_view())) {
+                        timeout_timer->stop();
+                        fail_fixture("nested restore changed the exact tree or loaded a dormant row after a bounded event-loop settle");
+                        return;
+                    }
+                    timeout_timer->stop();
+                    outln("PASS: nested bookmark stack IDs, incarnations, order, and hierarchy restored exactly; dormant leaves stayed unloaded through a bounded settle.");
+                    QCoreApplication::exit(0);
+                });
+                return;
+            }
 
             ordinary_background_tab = window.try_new_tab_from_url(ordinary_background_url, Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
             if (!ordinary_background_tab) {
@@ -139,7 +375,16 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             observer_id = observer_result.release_value();
 
             bulk_import_started = true;
-            auto import_result = window.open_bookmark_folder_as_stack_from_dashboard(identity, folder_id, false);
+            ErrorOr<void> import_result;
+            if (nested_seed) {
+                for (auto nested_folder : { nested_100_id.value(), nested_1000_id.value(), nested_parent_id.value() }) {
+                    import_result = window.open_bookmark_folder_as_stack_from_dashboard(identity, nested_folder, false);
+                    if (import_result.is_error())
+                        break;
+                }
+            } else {
+                import_result = window.open_bookmark_folder_as_stack_from_dashboard(identity, folder_id.value(), bulk_foreground);
+            }
             if (import_result.is_error()) {
                 model.remove_change_observer(observer_id.value());
                 observer_id.clear();
@@ -163,16 +408,37 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             auto active_tab = model.active_tab(window_id.value());
             auto selected_tab = model.selected_tab(window_id.value());
 
-            bool valid = window.tab_count() == 3002
-                && model.tab_count() == 3002
-                && model.stack_count() == 1
-                && counts.dormant_tab_count == 3000
-                && loaded_tab_hosts == 2
-                && window.current_tab() == original_tab
-                && active_tab.has_value() && active_tab.value() == original_tab->logical_tab_id()
-                && selected_tab.has_value() && selected_tab.value() == original_tab->logical_tab_id()
-                && structural_delta_count == 1
-                && inserted_item_count == 3001
+            size_t expected_rows = nested_seed ? 4102u : 3002u;
+            size_t expected_stacks = nested_seed ? 5u : 1u;
+            size_t expected_structural_deltas = nested_seed ? 3u : 1u;
+            size_t expected_inserted = nested_seed ? 4105u : 3001u;
+            auto expected_active = original_tab->logical_tab_id();
+            if (bulk_foreground) {
+                auto stack = model.children(window.session_window_id().value()).last();
+                VERIFY(stack.kind == WebView::ModelItemId::Kind::Stack);
+                auto first_child = model.children(window.session_window_id().value(), WebView::StackId { stack.value }).first();
+                VERIFY(first_child.kind == WebView::ModelItemId::Kind::Tab);
+                expected_active = WebView::SessionTabId { first_child.value };
+            }
+            bool expected_current_window_tab = window.current_tab()
+                && window.current_tab()->logical_tab_id() == (bulk_foreground ? expected_active : original_tab->logical_tab_id());
+            bool tree_valid = false;
+            if (nested_seed) {
+                tree_valid = nested_tree_matches(model, window.session_window_id().value(), base_url.bytes_as_string_view());
+            } else if (auto imported_stack = root_stack_named(model, window.session_window_id().value(), "Native stack scale fixture"sv); imported_stack.has_value()) {
+                tree_valid = leaf_stack_matches(model, window.session_window_id().value(), imported_stack.value(), 3000, base_url.bytes_as_string_view(), "bulk"sv, "Bulk leaf"sv);
+            }
+            bool valid = static_cast<size_t>(window.tab_count()) == expected_rows
+                && model.tab_count() == expected_rows
+                && model.stack_count() == expected_stacks
+                && counts.dormant_tab_count == (nested_seed ? 4100u : (bulk_foreground ? 2999u : 3000u))
+                && loaded_tab_hosts >= 2u && loaded_tab_hosts <= (bulk_foreground ? 3u : 2u)
+                && expected_current_window_tab
+                && active_tab.has_value() && active_tab.value() == expected_active
+                && selected_tab.has_value() && selected_tab.value() == expected_active
+                && tree_valid
+                && structural_delta_count == expected_structural_deltas
+                && inserted_item_count == expected_inserted
                 && removed_item_count == 0
                 && moved_item_count == 0;
 
@@ -180,8 +446,18 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 warnln("native-scale state: widgets={} rows={} stacks={} dormant={} loaded_hosts={} structural_deltas={} inserted={} removed={} moved={}",
                     window.tab_count(), model.tab_count(), model.stack_count(), counts.dormant_tab_count,
                     loaded_tab_hosts, structural_delta_count, inserted_item_count, removed_item_count, moved_item_count);
-                fail_fixture("ordinary background behavior or the 3000-row dormant stack invariants did not hold"sv);
+                fail_fixture("ordinary background behavior or selected native scale invariants did not hold"sv);
                 return;
+            }
+
+            if (nested_seed) {
+                window.flush_tab_model_snapshot();
+                auto snapshot = canonical_stack_snapshot(window);
+                auto receipt_path = ak_string_from_qstring(qEnvironmentVariable("NATIVE_TAB_FIXTURE_TREE_RECEIPT"));
+                if (snapshot.is_error() || receipt_path.is_empty() || save_tree_receipt(receipt_path.bytes_as_string_view(), snapshot.value().bytes_as_string_view()).is_error()) {
+                    fail_fixture("unable to persist exact nested tree receipt");
+                    return;
+                }
             }
 
             poll_timer->stop();
@@ -197,19 +473,20 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 auto settled_window_id = window.session_window_id();
                 auto settled_active_tab = settled_window_id.has_value() ? observed_model->active_tab(settled_window_id.value()) : Optional<WebView::SessionTabId> {};
                 auto settled_selected_tab = settled_window_id.has_value() ? observed_model->selected_tab(settled_window_id.value()) : Optional<WebView::SessionTabId> {};
-                bool settled_valid = window.tab_count() == 3002
-                    && observed_model->tab_count() == 3002
-                    && observed_model->stack_count() == 1
-                    && settled_counts.dormant_tab_count == 3000
-                    && settled_loaded_tab_hosts == 2
+                bool settled_valid = static_cast<size_t>(window.tab_count()) == expected_rows
+                    && observed_model->tab_count() == expected_rows
+                    && observed_model->stack_count() == expected_stacks
+                    && settled_counts.dormant_tab_count == (nested_seed ? 4100u : (bulk_foreground ? 2999u : 3000u))
+                    && settled_loaded_tab_hosts >= 2u && settled_loaded_tab_hosts <= (bulk_foreground ? 3u : 2u)
                     && ordinary_background_tab && ordinary_background_tab->is_loaded()
                     && !ordinary_background_tab->view().is_loading()
                     && ordinary_background_tab->view().title().to_utf8() == "Ordinary background tab"sv
-                    && window.current_tab() == original_tab
-                    && settled_active_tab.has_value() && settled_active_tab.value() == original_tab->logical_tab_id()
-                    && settled_selected_tab.has_value() && settled_selected_tab.value() == original_tab->logical_tab_id()
-                    && structural_delta_count == 1
-                    && inserted_item_count == 3001
+                    && window.current_tab()
+                    && window.current_tab()->logical_tab_id() == (bulk_foreground ? expected_active : original_tab->logical_tab_id())
+                    && settled_active_tab.has_value() && settled_active_tab.value() == expected_active
+                    && settled_selected_tab.has_value() && settled_selected_tab.value() == expected_active
+                    && structural_delta_count == expected_structural_deltas
+                    && inserted_item_count == expected_inserted
                     && removed_item_count == 0
                     && moved_item_count == 0;
 
@@ -226,7 +503,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                     return;
                 }
 
-                outln("PASS: ordinary background navigation loaded once; 3000-row stack stayed dormant through a bounded event-loop settle with two hosts and unchanged selection.");
+                if (nested_seed) {
+                    outln("PASS: actual child and parent bookmark actions preserved nested 100/1,000/3,000 hierarchy with bounded native host materialization.");
+                } else if (bulk_foreground) {
+                    outln("PASS: foreground 3,000-row import added at most one live host; ordinary background navigation remained loaded.");
+                } else {
+                    outln("PASS: ordinary background navigation loaded once; 3,000-row background stack stayed dormant through bounded settle.");
+                }
                 QCoreApplication::exit(0);
             });
         }

@@ -23,7 +23,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             title = "Native owner tab"
         elif self.path == "/ordinary-background":
             title = "Ordinary background tab"
-        elif self.path.startswith("/bulk/"):
+        elif self.path == "/bulk/0":
+            title = "Bulk leaf 0"
+        elif self.path.startswith("/bulk/") or self.path.startswith("/nested/"):
             title = "Unexpected dormant request"
         else:
             self.send_error(404)
@@ -42,8 +44,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def main():
-    if len(sys.argv) != 2:
-        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestNativeTabConsumer")
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("baseline", "phases")):
+        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestNativeTabConsumer [baseline|phases]")
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
@@ -53,18 +55,22 @@ def main():
     thread.start()
 
     try:
-        with tempfile.TemporaryDirectory(prefix="ladybird-native-tab-consumer-") as directory:
-            profile = Path(directory) / "profile"
-            profile.mkdir()
-            config = Path(directory) / "config"
-            config.mkdir()
+        selected_mode = sys.argv[2] if len(sys.argv) == 3 else "baseline"
+
+        def run_process(profile, config, mode, tree_receipt=None):
             environment = os.environ.copy()
             # Keep platform_init from discovering user-installed ~/.lagom
             # resources; preserve HOME and isolate only XDG config lookup.
             environment["XDG_CONFIG_HOME"] = str(config)
             environment["QT_QPA_PLATFORM"] = environment.get("NATIVE_TAB_FIXTURE_QPA_PLATFORM", "offscreen")
             environment["NATIVE_TAB_FIXTURE_BASE"] = f"http://127.0.0.1:{server.server_port}"
+            environment["NATIVE_TAB_FIXTURE_MODE"] = mode
+            environment.pop("NATIVE_TAB_FIXTURE_TREE_RECEIPT", None)
+            if tree_receipt is not None:
+                environment["NATIVE_TAB_FIXTURE_TREE_RECEIPT"] = str(tree_receipt)
 
+            with server.request_lock:
+                request_start = len(server.requests)
             process = subprocess.Popen(
                 [sys.argv[1], f"--profile-path={profile}"],
                 env=environment,
@@ -84,9 +90,8 @@ def main():
                     print(stdout, end="")
                 if stderr:
                     print(stderr, file=sys.stderr, end="")
-                raise AssertionError("native tab fixture exceeded 100 seconds; owned process group was terminated")
+                raise AssertionError(f"native tab fixture mode {mode} exceeded 100 seconds; owned process group was terminated")
             finally:
-                # A successful UI exit must not leave Hub/helpers holding the temporary profile either.
                 if not group_terminated:
                     terminate_owned_process_group(process)
 
@@ -94,17 +99,67 @@ def main():
                 print(stdout, end="")
             if stderr:
                 print(stderr, file=sys.stderr, end="")
-            assert process.returncode == 0, f"native tab fixture exited {process.returncode}"
-            assert "PASS: ordinary background navigation loaded once" in stdout
-
+            assert process.returncode == 0, f"native tab fixture mode {mode} exited {process.returncode}"
             with server.request_lock:
-                requests = list(server.requests)
+                requests = list(server.requests[request_start:])
+            return stdout, requests
+
+        def fresh_profile_case(mode):
+            with tempfile.TemporaryDirectory(prefix=f"ladybird-native-tab-consumer-{mode}-") as directory:
+                profile = Path(directory) / "profile"
+                profile.mkdir()
+                config = Path(directory) / "config"
+                config.mkdir()
+                return run_process(profile, config, mode)
+
+        def assert_common(requests, expect_ordinary_background):
             counts = collections.Counter(requests)
             assert counts["/start"] == 1, f"start document request mismatch: {requests}"
-            assert counts["/ordinary-background"] == 1, f"ordinary background request mismatch: {requests}"
+            assert counts["/ordinary-background"] == int(expect_ordinary_background), f"ordinary background GET mismatch: {requests}"
+            assert not any(path.startswith("/nested/") for path in requests), f"a dormant nested leaf unexpectedly loaded: {requests}"
+            return counts
+
+        if selected_mode == "baseline":
+            stdout, requests = fresh_profile_case("baseline")
+            assert "PASS: ordinary background navigation loaded once" in stdout
+            counts = assert_common(requests, True)
             assert set(requests) <= {"/start", "/ordinary-background"}, f"unexpected request: {requests}"
             assert not any(path.startswith("/bulk/") for path in requests), f"a dormant bookmark leaf unexpectedly loaded: {requests}"
-            print("PASS: one temporary profile, one normal background GET, and zero requests for 3000 dormant leaves.")
+            print("PASS: unchanged baseline mode, one normal background GET, and zero requests for 3000 dormant leaves.")
+        else:
+            for mode in ("bulk-background", "bulk-foreground"):
+                stdout, requests = fresh_profile_case(mode)
+                counts = assert_common(requests, True)
+                bulk = [path for path in requests if path.startswith("/bulk/")]
+                if mode == "bulk-background":
+                    assert not bulk, f"background bulk import loaded a leaf: {requests}"
+                else:
+                    assert bulk == ["/bulk/0"], f"foreground bulk import should load only its selected first leaf: {requests}"
+                assert set(requests) <= {"/start", "/ordinary-background", "/bulk/0"}, f"unexpected request: {requests}"
+                assert f"PASS: {'foreground' if mode == 'bulk-foreground' else 'background'} 3,000-row import" in stdout
+                print(f"PASS: {mode} used a fresh profile; ordinary background GETs={counts['/ordinary-background']}, bulk GETs={bulk}.")
+
+            with tempfile.TemporaryDirectory(prefix="ladybird-native-tab-consumer-nested-") as directory:
+                profile = Path(directory) / "profile"
+                profile.mkdir()
+                config = Path(directory) / "config"
+                config.mkdir()
+                receipt = Path(directory) / "expected-stack-tree.json"
+                seed_output, seed_requests = run_process(profile, config, "nested-seed", receipt)
+                assert "PASS: actual child and parent bookmark actions" in seed_output
+                seed_counts = assert_common(seed_requests, True)
+                assert set(seed_requests) <= {"/start", "/ordinary-background"}, f"unexpected nested seed request: {seed_requests}"
+                assert not any(path.startswith("/bulk/") for path in seed_requests)
+                assert seed_counts["/ordinary-background"] == 1
+
+                restore_output, restore_requests = run_process(profile, config, "nested-restore", receipt)
+                assert "PASS: nested bookmark stack IDs, incarnations, order, and hierarchy restored exactly" in restore_output
+                restore_counts = collections.Counter(restore_requests)
+                assert restore_counts["/start"] == 1, f"selected ordinary tab restore mismatch: {restore_requests}"
+                assert restore_counts["/ordinary-background"] <= 1, f"ordinary background restore was not accounted separately: {restore_requests}"
+                assert not any(path.startswith("/bulk/") or path.startswith("/nested/") for path in restore_requests), f"a dormant leaf loaded on restart: {restore_requests}"
+                assert set(restore_requests) <= {"/start", "/ordinary-background"}, f"unexpected restart request: {restore_requests}"
+                print(f"PASS: nested tree survived clean restart; ordinary restored GETs: start={restore_counts['/start']} background={restore_counts['/ordinary-background']}; bulk leaf GETs=0.")
     finally:
         server.shutdown()
         server.server_close()
