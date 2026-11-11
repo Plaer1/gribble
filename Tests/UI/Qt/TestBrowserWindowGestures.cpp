@@ -350,6 +350,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
     auto application = TRY(Ladybird::Application::create(arguments));
+    std::fprintf(stderr, "gesture-fixture stage application-ready\n");
+    std::fflush(stderr);
 
     auto first_url_text = ak_string_from_qstring(qEnvironmentVariable("LADYBIRD_GESTURE_FIRST_URL"));
     auto second_url_text = ak_string_from_qstring(qEnvironmentVariable("LADYBIRD_GESTURE_SECOND_URL"));
@@ -372,14 +374,22 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     gesture_configuration.bindings.append({ Web::Interaction::GestureTrigger::Stroke, "DU"_string, true, "COMMAND_NEW_BACKGROUND_TAB_LINK"_string });
     gesture_configuration.bindings.append({ Web::Interaction::GestureTrigger::Rocker, "RL"_string, false, "COMMAND_PAGE_BACK"_string });
     gesture_configuration.bindings.append({ Web::Interaction::GestureTrigger::Rocker, "LR"_string, false, "COMMAND_PAGE_FORWARD"_string });
+    std::fprintf(stderr, "gesture-fixture stage settings-write-before\n");
+    std::fflush(stderr);
     TRY(Ladybird::Application::settings().set_gesture_settings(move(gesture_configuration)));
+    std::fprintf(stderr, "gesture-fixture stage settings-write-after\n");
+    std::fflush(stderr);
 
     Ladybird::ChromeStyle::install_application_style();
     Ladybird::SystemAppearance::the().apply_interface_theme(Ladybird::Application::settings().appearance().interface_theme);
 
     Vector<URL::URL> initial_urls;
     initial_urls.append(first_url.release_value());
+    std::fprintf(stderr, "gesture-fixture stage new-window-before\n");
+    std::fflush(stderr);
     auto& window = application->new_window(initial_urls, {}, Ladybird::BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, Ladybird::ShowWindow::Yes);
+    std::fprintf(stderr, "gesture-fixture stage new-window-after\n");
+    std::fflush(stderr);
     bool const use_native_pointer = qEnvironmentVariable("LADYBIRD_GESTURE_NATIVE_POINTER") == QStringLiteral("1");
     if (use_native_pointer) {
         window.resize(1100, 760);

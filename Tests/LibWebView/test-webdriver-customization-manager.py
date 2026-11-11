@@ -1045,7 +1045,7 @@ def run_test(webdriver_binary):
                         assert "required preprocessor output is compiled before that commit" in confirmations[0], import_notice
                         assert "futureBackupField" in confirmations[0] and "futureRecordField" in confirmations[0], import_notice
                         assert "Promotions happen one at a time" in confirmations[0], import_notice
-                        assert "replace every current stored value" in confirmations[1], import_notice
+                        assert "atomically replaces every current stored value for this script" in confirmations[1], import_notice
                         assert "Stored values were restored for 0 scripts" in import_notice.get("status", ""), import_notice
                         assert "Style variable overrides were saved with the source for 1 style" in import_notice.get("status", ""), import_notice
                         post_import_keys = execute_async(

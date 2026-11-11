@@ -67,8 +67,12 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="ladybird-window-gestures-") as temporary_directory:
             profile = Path(temporary_directory) / "profile"
+            config = Path(temporary_directory) / "config"
             profile.mkdir()
+            config.mkdir()
             environment = os.environ.copy()
+            # Keep the fixture's persisted gesture/settings writes out of the user's XDG config.
+            environment["XDG_CONFIG_HOME"] = str(config)
             environment["QT_QPA_PLATFORM"] = os.environ.get("LADYBIRD_GESTURE_QPA_PLATFORM", "offscreen")
             environment["LADYBIRD_GESTURE_FIRST_URL"] = f"{base}/first"
             environment["LADYBIRD_GESTURE_SECOND_URL"] = f"{base}/second"
