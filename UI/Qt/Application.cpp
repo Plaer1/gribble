@@ -3073,8 +3073,8 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
         }
         view_menu->addSeparator();
     }
-    view_menu->addMenu(create_application_menu(*view_menu, application.color_scheme_menu()));
     view_menu->addAction(create_application_action(*view_menu, application.force_dark_action(), IncludeActionIcon::No));
+    view_menu->addMenu(create_application_menu(*view_menu, application.color_scheme_menu()));
     view_menu->addMenu(create_application_menu(*view_menu, application.contrast_menu()));
     view_menu->addMenu(create_application_menu(*view_menu, application.motion_menu()));
     view_menu->addSeparator();
@@ -3084,10 +3084,8 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
         refresh_identity_menu(*identity_menu, identity_menu_context);
     });
 
-    if constexpr (show_menu_bar_option_available()) {
-        view_menu->addSeparator();
+    if constexpr (show_menu_bar_option_available())
         view_menu->addAction(create_application_action(*view_menu, application.toggle_menu_bar_action(), IncludeActionIcon::No));
-    }
 
     menu_bar->addMenu(bookmarks_menu());
     menu_bar->addMenu(history_menu());

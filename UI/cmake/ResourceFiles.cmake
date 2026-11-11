@@ -83,17 +83,13 @@ set(ABOUT_SETTINGS_RESOURCES
     content.js
     dialog-deep-link.js
     feedback.js
-    geolocation.js
     gestures.js
     languages.js
     network.js
-    microphone.js
-    notifications.js
     permissions.js
     privacy.js
     search.js
     services.js
-    site-permissions.js
     startup.js
     tabs.js
 )

@@ -7,6 +7,7 @@
 use std::env;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 // AK::Optional is not trivial for calls under every C++ ABI: Apple clang returns it through memory, where Rust
 // returns the matching #[repr(C)] struct in registers. Keep it out of extern "C" signatures; pass a plain
@@ -102,7 +103,6 @@ fn expose_shared_abi_types_as_cpp_types(config: &mut cbindgen::Config) {
             "ReplayClip",
             "ReplayLayer",
             "ReplayMask",
-            "FfiVisualViewportTransform",
             "CanvasId",
             "VideoSinkResourceId",
             "Canvas2DPaintKind",
@@ -153,7 +153,6 @@ fn expose_shared_abi_types_as_cpp_types(config: &mut cbindgen::Config) {
         ("ReplayClip", "Compositing::ReplayClip"),
         ("ReplayLayer", "Compositing::ReplayLayer"),
         ("ReplayMask", "Compositing::ReplayMask"),
-        ("FfiVisualViewportTransform", "Compositing::TransformWithOrigin"),
         ("CanvasId", "Compositing::CanvasId"),
         ("VideoSinkResourceId", "Compositing::VideoSinkResourceId"),
         ("Canvas2DPaintKind", "Compositing::Canvas2DPaintKind"),
@@ -259,9 +258,87 @@ fn display_list_payload_alignment(path: &Path) -> Result<String, Box<dyn Error>>
     Ok(value.to_string())
 }
 
+fn generate_ipc_definitions(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let source_dir = manifest_dir.join("../../..");
+    let generator = source_dir.join("Meta/Generators/generate_ipc_definitions.py");
+    println!("cargo:rerun-if-changed={}", generator.display());
+    for module in ["lexer.py", "utils.py"] {
+        println!(
+            "cargo:rerun-if-changed={}",
+            source_dir.join("Meta/Utils").join(module).display()
+        );
+    }
+
+    println!("cargo:rerun-if-env-changed=PYTHON");
+    let python = env::var_os("PYTHON").unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    for (definition, generated_file) in [
+        (
+            "Libraries/LibCompositing/DisplayList/DisplayListProperties.ipc",
+            "DisplayListProperties.rs",
+        ),
+        ("Libraries/LibCompositing/Types.ipc", "Types.rs"),
+        ("Libraries/LibWebCommon/UIEvents/KeyCode.ipc", "KeyCode.rs"),
+        ("Libraries/LibWebCommon/UIEvents/MouseButton.ipc", "MouseButton.rs"),
+        (
+            "Libraries/LibWebCommon/Page/AsyncScrollNodeStableID.ipc",
+            "AsyncScrollNodeStableID.rs",
+        ),
+        ("Libraries/LibWebCommon/Page/InputEvent.ipc", "InputEvent.rs"),
+        (
+            "Libraries/LibWebCommon/Page/InputRoutingDecision.ipc",
+            "InputRoutingDecision.rs",
+        ),
+        ("Libraries/LibWebCommon/Page/InputTrace.ipc", "InputTrace.rs"),
+        (
+            "Libraries/LibWebCommon/Page/TextEditingCommand.ipc",
+            "TextEditingCommand.rs",
+        ),
+        (
+            "Services/Compositor/CompositorWebContentClient.ipc",
+            "CompositorWebContentClientEndpoint.rs",
+        ),
+        (
+            "Services/Compositor/CompositorWebContentServer.ipc",
+            "CompositorWebContentServerEndpoint.rs",
+        ),
+        (
+            "Services/Compositor/CompositorPresentationClient.ipc",
+            "CompositorPresentationClientEndpoint.rs",
+        ),
+        (
+            "Services/Compositor/CompositorPresentationServer.ipc",
+            "CompositorPresentationServerEndpoint.rs",
+        ),
+        (
+            "Services/Compositor/RenderClockClient.ipc",
+            "RenderClockClientEndpoint.rs",
+        ),
+        (
+            "Services/Compositor/RenderClockServer.ipc",
+            "RenderClockServerEndpoint.rs",
+        ),
+    ] {
+        let definition = source_dir.join(definition);
+        println!("cargo:rerun-if-changed={}", definition.display());
+        let status = Command::new(&python)
+            .arg(&generator)
+            .arg("--input")
+            .arg(&definition)
+            .arg("--rust-output")
+            .arg(out_dir.join(generated_file))
+            .status()?;
+        if !status.success() {
+            return Err(format!("IPC compiler failed for {}", definition.display()).into());
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+
+    generate_ipc_definitions(&manifest_dir, &out_dir)?;
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
@@ -274,13 +351,39 @@ fn main() -> Result<(), Box<dyn Error>> {
     ffi_config.namespaces = Some(vec!["Compositing".to_string(), "RustFFI".to_string()]);
     expose_css_pixel_types_as_web_types(&mut ffi_config);
     expose_shared_abi_types_as_cpp_types(&mut ffi_config);
+    ffi_config.export.exclude.extend([
+        "MOMENTUM_DISTANCE_SHARE_PER_FRAME".to_string(),
+        "MOMENTUM_FRAME_DURATION_IN_SECONDS".to_string(),
+        "MAXIMUM_MOMENTUM_DURATION_IN_SECONDS".to_string(),
+    ]);
     // An ak::Span is laid out as an AK ReadonlySpan, which C++ passes it as.
     ffi_config
         .export
         .rename
         .insert("Span".to_string(), "AK::ReadonlySpan".to_string());
+    ffi_config
+        .export
+        .rename
+        .insert("EncodedValue".to_string(), "AK::ReadonlyBytes".to_string());
+    // The IPC compiler checks that these enums have the numbers in C++ that they have in Rust.
+    for (rust_name, cpp_name) in [
+        ("ScrollAnimationKind", "Compositing::ScrollAnimationKind"),
+        ("InputRoutingDecision", "Web::InputRoutingDecision"),
+        ("AsyncScrollNodeKind", "Web::AsyncScrollNodeKind"),
+    ] {
+        ffi_config
+            .export
+            .rename
+            .insert(rust_name.to_string(), cpp_name.to_string());
+    }
+    ffi_config.after_includes = Some(
+        "\nnamespace Compositing { enum class ScrollAnimationKind : uint8_t; }\nnamespace Web { enum class \
+         InputRoutingDecision : uint8_t; enum class AsyncScrollNodeKind : uint8_t; }"
+            .to_string(),
+    );
     ffi_config.includes.push("AK/Span.h".to_string());
-    // The values WebContent's own entry points take and return, which its headers refer to here.
+    // The values the entry points of WebContent and of the compositor's scroll logic take and return, which their
+    // headers refer to here.
     ffi_config.export.include = [
         "NodeSlotId",
         "FfiFilterFunction",
@@ -292,12 +395,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         "FfiVisualAnimationTransformOperationKind",
         "FfiCompositorAnimationPublishOutcome",
         "FfiVisualAnimationSummary",
-        "FfiAnimatedContentViewportEffect",
-        "FfiTestStickyConstraints",
         "FfiDisplayListReplayCallbacks",
+        "FfiDisplayList",
         "FfiEasingDescriptor",
         "FfiEasingKind",
         "FfiLinearEasingPoint",
+        "SnapSelectionStrategyType",
     ]
     .map(String::from)
     .to_vec();
@@ -321,6 +424,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/display_list/storage.rs"),
             manifest_dir.join("src/display_list/canvas_2d.rs"),
             manifest_dir.join("src/display_list/canvas_2d_recorder.rs"),
+            manifest_dir.join("src/scrolling/smooth_scroll_animation.rs"),
+            manifest_dir.join("src/scrolling/scroll_snap_selection.rs"),
             manifest_dir.join("src/ffi.rs"),
         ],
         &out_dir,
