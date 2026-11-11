@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Debug.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Engine/NetworkTransportHandle.h>
@@ -222,16 +221,6 @@ void create_navigation_params_descriptor(JS::Realm& realm, NavigationParamsVaria
 
     auto descriptor = create_navigation_params_descriptor(navigation_params);
     auto body = navigation_params->response->body();
-    if (navigation_params->request) {
-        dbgln("Navigation body trace send: method={} request_url={} status={} response_body={} transport={} descriptor_handle={} descriptor_bytes={}",
-            navigation_params->request->method(), navigation_params->request->current_url(), navigation_params->response->status(),
-            !!body, navigation_params->response->network_transport().has_value(),
-            descriptor.response.body.has<NavigationResponseBodyHandle>(), descriptor.response.body.has<ByteBuffer>());
-    } else {
-        dbgln("Navigation body trace send: no request status={} response_body={} transport={} descriptor_handle={} descriptor_bytes={}",
-            navigation_params->response->status(), !!body, navigation_params->response->network_transport().has_value(),
-            descriptor.response.body.has<NavigationResponseBodyHandle>(), descriptor.response.body.has<ByteBuffer>());
-    }
     if (!body || !descriptor.response.body.has<Empty>()) {
         completion_steps->function()(move(descriptor));
         return;
@@ -297,19 +286,29 @@ static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_r
     response->set_navigation_timing_allow_values_list(move(descriptor.navigation_timing_allow_values_list));
     response->set_redirect_taint(descriptor.redirect_taint);
 
-    dbgln("Navigation body trace receive: status={} response_url={} body_handle={} body_bytes={} body_empty={}",
-        response->status(), response->url().value_or(URL::about_blank()), descriptor.body.has<NavigationResponseBodyHandle>(),
-        descriptor.body.has<ByteBuffer>(), descriptor.body.has<Empty>());
+    Optional<NavigationResponseBodyHandle> body_handle;
+    ByteBuffer initial_prefix;
+    if (auto* handle = descriptor.body.get_pointer<NavigationResponseBodyHandle>()) {
+        body_handle = move(*handle);
+    } else if (auto* browser_owned_handle = descriptor.body.get_pointer<BrowserOwnedNavigationResponseBodyHandle>()) {
+        body_handle = move(browser_owned_handle->handle);
+        initial_prefix = move(browser_owned_handle->prefix);
+    }
 
-    if (descriptor.body.has<NavigationResponseBodyHandle>()) {
-        auto const& handle = descriptor.body.get<NavigationResponseBodyHandle>();
+    if (body_handle.has_value()) {
+        auto handle = body_handle.release_value();
+        constexpr size_t max_top_level_site_code_units = 16 * 1024;
+        if (handle.request_server_client_id < 0
+            || initial_prefix.size() > Fetch::Infrastructure::MAX_SNIFF_BYTES
+            || (handle.request_server_top_level_site.has_value()
+                && handle.request_server_top_level_site->length_in_code_units() > max_top_level_site_code_units))
+            return Error::from_string_literal("Invalid transferred navigation response body handle");
         Requests::RequestTransferLeaseKey transfer_lease { handle.request_server_client_id, handle.request_server_request_id };
         auto network_response = descriptor.webdriver_bidi_network_response.is_object() ? Optional<JsonObject>(descriptor.webdriver_bidi_network_response.as_object()) : Optional<JsonObject> {};
         auto on_network_settled = network_navigation_response_observer(navigable, response, timing_info, move(network_response), move(network_response_state));
-        auto body_view = Fetch::Fetching::adopt_navigation_response_body(realm, response, handle.request_server_top_level_site, transfer_lease, timing_info, on_network_settled);
+        auto body_view = Fetch::Fetching::adopt_navigation_response_body(realm, response, handle.request_server_top_level_site, transfer_lease, timing_info, on_network_settled, initial_prefix.bytes());
         if (!body_view)
             return Error::from_string_literal("Unable to adopt transferred navigation response body");
-        dbgln("Navigation body trace adopted: status={} response_body={} body_view={}", response->status(), response->body().has_value(), !!body_view);
         return Fetch::Infrastructure::ResponseView::create(response, body_view);
     }
 

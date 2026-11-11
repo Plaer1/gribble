@@ -33,6 +33,7 @@ public:
     void set_response(NonnullRefPtr<Fetch::Infrastructure::Response>);
 
     void handle_network_data(Requests::ResponseData);
+    [[nodiscard]] bool handle_preloaded_prefix(ReadonlyBytes);
     void handle_network_complete(Optional<u64> encoded_body_size = {});
     void handle_network_error(StringView error_message);
     void set_cached_response_body(Core::ImmutableBytes);

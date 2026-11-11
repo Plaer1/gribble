@@ -2810,7 +2810,7 @@ NonnullRefPtr<Engine::WholeBodyTransport> create_whole_body_transport(Engine::Fe
     return transport;
 }
 
-GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, Infrastructure::Response& response, Optional<Utf16String> const& request_server_top_level_site, Requests::RequestTransferLeaseKey transfer_lease, RefPtr<Infrastructure::FetchTimingInfo> timing_info, GC::Ref<GC::Function<void(Optional<StringView> error)>> on_network_settled)
+GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, Infrastructure::Response& response, Optional<Utf16String> const& request_server_top_level_site, Requests::RequestTransferLeaseKey transfer_lease, RefPtr<Infrastructure::FetchTimingInfo> timing_info, GC::Ref<GC::Function<void(Optional<StringView> error)>> on_network_settled, ReadonlyBytes preloaded_prefix)
 {
     if (!ResourceLoader::is_initialized())
         return {};
@@ -2820,15 +2820,26 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, I
     if (!request_client)
         return {};
 
+    if (transfer_lease.source_client_id < 0 || preloaded_prefix.size() > Infrastructure::MAX_SNIFF_BYTES)
+        return {};
+
     auto request = request_client->adopt_request(transfer_lease.source_client_id, transfer_lease.source_request_id, Requests::RequestClient::TransferLease::Yes);
     if (!request)
         return {};
+    if (request->has_file_backed_response_body() && !preloaded_prefix.is_empty()) {
+        request->stop();
+        return {};
+    }
 
     HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
     // Only the bytes the navigation sniffs are delivered until it decides what the response becomes.
     auto network_body = create_network_body(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held, nullptr);
     network_body.body_pump->set_response(response);
+    if (!network_body.body_pump->handle_preloaded_prefix(preloaded_prefix)) {
+        request->stop();
+        return {};
+    }
 
     auto channel = network_body.channel;
     auto delivery_gate = network_body.delivery_gate;

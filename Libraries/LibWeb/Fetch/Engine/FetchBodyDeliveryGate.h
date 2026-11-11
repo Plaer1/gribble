@@ -52,6 +52,8 @@ public:
 
     // Delivery consumes both allowances; a delivery past them is reported to the transport and rejected.
     [[nodiscard]] DeliveryResult did_deliver(u64 byte_count);
+    // Records bytes captured by a prior owner: they consume channel credit but not the current navigation hold.
+    [[nodiscard]] DeliveryResult did_deliver_preloaded_prefix(u64 byte_count);
 
     // Permits this many further bytes from the current delivery point.
     void release_hold_up_to(u64 byte_count);

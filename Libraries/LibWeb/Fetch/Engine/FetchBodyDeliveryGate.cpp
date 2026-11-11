@@ -89,6 +89,14 @@ FetchBodyDeliveryGate::DeliveryResult FetchBodyDeliveryGate::did_deliver(u64 byt
     return DeliveryResult::Accepted;
 }
 
+FetchBodyDeliveryGate::DeliveryResult FetchBodyDeliveryGate::did_deliver_preloaded_prefix(u64 byte_count)
+{
+    if (byte_count > m_channel_allowance - min(m_channel_allowance, m_delivered_byte_count))
+        return DeliveryResult::Rejected;
+    m_delivered_byte_count += byte_count;
+    return DeliveryResult::Accepted;
+}
+
 void FetchBodyDeliveryGate::release_hold_up_to(u64 byte_count)
 {
     if (m_hold_allowance == unbounded)

@@ -53,6 +53,20 @@ void NetworkBodyPump::visit_edges(Visitor& visitor)
 
 // This implements the transmission steps of HTTP-network fetch.
 // https://fetch.spec.whatwg.org/#concept-http-network-fetch
+bool NetworkBodyPump::handle_preloaded_prefix(ReadonlyBytes bytes)
+{
+    VERIFY(!m_fetch_params);
+    VERIFY(!m_http_cache);
+    if (bytes.is_empty())
+        return true;
+    if (m_delivery_gate->did_deliver_preloaded_prefix(bytes.size()) == Engine::FetchBodyDeliveryGate::DeliveryResult::Rejected)
+        return false;
+    if (m_channel->write_copy(bytes) == Engine::FetchByteChannel::WriteResult::Rejected)
+        return false;
+    m_decoded_body_size += bytes.size();
+    return true;
+}
+
 void NetworkBodyPump::handle_network_data(Requests::ResponseData data)
 {
     // 1. Run these steps, but abort when fetchParams is canceled:
