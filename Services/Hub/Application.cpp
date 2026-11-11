@@ -408,20 +408,39 @@ View& Application::create_view(View::InitialState initial_state, Optional<WebVie
     m_views.set(view->view_id(), move(view));
 
     Optional<u64> wake_nonce;
+    bool candidate_wake_failed_before_operation = false;
+    auto candidate_wake_identity = candidate_wake ? view_reference.logical_tab_identity() : Optional<WebView::LogicalTabIdentity> {};
+    auto candidate_wake_window_id = candidate_wake ? view_reference.logical_window_id() : Optional<WebView::SessionWindowId> {};
     if (candidate_wake && wake_session.has_value()) {
-        auto prepared = hibernation_coordinator().prepare_wake(*wake_session, *view_reference.logical_tab_identity(), *view_reference.logical_window_id(), view_reference.view_id());
-        if (prepared.is_error() || !prepared.value().has_value()) {
+        if (!candidate_wake_identity.has_value() || !candidate_wake_identity->is_valid() || !candidate_wake_window_id.has_value()) {
             view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::FailedClosed,
-                "This tab's saved recovery state could not be restored safely; it was not loaded as an ordinary tab."_string);
+                "This tab could not be attached to its native session identity."_string);
         } else {
-            auto wake = prepared.release_value().release_value();
-            wake_nonce = wake.operation_nonce;
-            view_reference.set_initial_session_storage(move(wake.session_storage));
-            view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::HubCandidateWake, {});
-            view_reference.set_hibernation_status(wake_nonce, HibernationStatus::Waking, {});
+            auto prepared = hibernation_coordinator().prepare_wake(*wake_session, *candidate_wake_identity, *candidate_wake_window_id, view_reference.view_id());
+            if (prepared.is_error() || !prepared.value().has_value()) {
+                view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::FailedClosed,
+                    "This tab's saved recovery state could not be restored safely; it was not loaded as an ordinary tab."_string);
+                candidate_wake_failed_before_operation = true;
+            } else {
+                auto wake = prepared.release_value().release_value();
+                wake_nonce = wake.operation_nonce;
+                view_reference.set_initial_session_storage(move(wake.session_storage));
+                view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::HubCandidateWake, {});
+                view_reference.set_hibernation_status(wake_nonce, HibernationStatus::Waking, {});
+            }
         }
     }
     view_reference.initialize(traversable);
+    if (candidate_wake_failed_before_operation
+        && view_reference.logical_tab_identity() == candidate_wake_identity
+        && view_reference.logical_window_id() == candidate_wake_window_id) {
+        auto const state = view_reference.current_state();
+        if (state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed
+            && state.hibernation_status == HibernationStatus::Idle
+            && !state.hibernation_operation_nonce.has_value()
+            && !hibernation_coordinator().has_active_operation_for_view(view_reference.view_id()))
+            view_reference.set_candidate_wake_retry_ready(true);
+    }
     if (wake_nonce.has_value()) {
         if (auto result = hibernation_coordinator().finish_wake_bootstrap(view_reference.view_id(), *wake_nonce); result.is_error()) {
             auto cleanup = hibernation_coordinator().abort_wake_bootstrap(view_reference.view_id(), *wake_nonce);
