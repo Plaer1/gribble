@@ -2892,8 +2892,13 @@ static void report_identity_menu_error(QWidget* parent, StringView error)
 
 static void refresh_identity_menu(QMenu& menu, QSharedPointer<IdentityMenuContext> const& context)
 {
+    QPointer<QMenu> menu_guard(&menu);
     menu.clear();
     auto target = capture_identity_menu_target(*context, menu);
+    // Capturing a target can show a modal warning, which may dispatch close
+    // events and destroy the menu before this refresh continues.
+    if (!menu_guard)
+        return;
     if (!target.has_value()) {
         auto* unavailable = menu.addAction("Select a loaded tab to change its identity");
         unavailable->setEnabled(false);
@@ -2902,7 +2907,14 @@ static void refresh_identity_menu(QMenu& menu, QSharedPointer<IdentityMenuContex
     }
 
     auto view_id = context->view_id.value();
+    QPointer<WebContentView> captured_target = context->target;
     auto state = fetch_identity_menu_state(view_id);
+    // The synchronous Hub request may dispatch queued close/rebind events.
+    // Do not touch the menu or publish state for a stale target after it returns.
+    if (!menu_guard || !captured_target || context->target != captured_target
+        || !context->view_id.has_value() || context->view_id.value() != view_id
+        || captured_target->view_id() != view_id)
+        return;
     context->revision = state.revision;
     if (!state.error_message.is_empty()) {
         auto* unavailable = menu.addAction(qstring_from_ak_string(state.error_message));
