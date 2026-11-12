@@ -1548,6 +1548,14 @@ void Tab::leave_report_review()
     });
 }
 
+void Tab::mark_unread()
+{
+    if (m_needs_attention)
+        return;
+    m_needs_attention = true;
+    update_tab_title();
+}
+
 void Tab::update_tab_title()
 {
     emit title_changed(tab_index(), title());

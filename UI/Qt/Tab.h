@@ -141,8 +141,9 @@ public:
     // How far the favicon has shrunk to sit inside the loading ring: it shrinks as the tab starts loading, and grows back
     // as the ring fades out.
     qreal loading_favicon_shrink() const;
-    // A tab in the background whose title changes after it has loaded has news, until it is selected.
+    // A newly opened background tab or a background tab with a post-load title change has news until selected.
     bool needs_attention() const { return m_needs_attention; }
+    void mark_unread();
     void clear_attention() { m_needs_attention = false; }
     QString title() const;
     QString document_title() const { return m_title; }

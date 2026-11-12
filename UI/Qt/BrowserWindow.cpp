@@ -2033,6 +2033,8 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, Optional
         set_current_tab(tab);
         if (activate_tab == Web::HTML::ActivateTab::Yes && Application::settings().tab_settings().focus_page_on_new_tab)
             tab->view().setFocus(Qt::OtherFocusReason);
+    } else if (activate_tab == Web::HTML::ActivateTab::No) {
+        tab->mark_unread();
     }
     if (placement.created_stack.has_value())
         maybe_open_stack_name_editor(placement.created_stack.value(), m_current_tab == tab);
@@ -2090,8 +2092,11 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocat
         set_current_tab(tab);
         if (Application::settings().tab_settings().focus_page_on_new_tab)
             tab->view().setFocus(Qt::OtherFocusReason);
-    } else if (location.kind() == TabLocation::Kind::AfterCurrentTab)
-        m_background_tabs_from_current_tab.append(tab);
+    } else {
+        tab->mark_unread();
+        if (location.kind() == TabLocation::Kind::AfterCurrentTab)
+            m_background_tabs_from_current_tab.append(tab);
+    }
     if (placement.created_stack.has_value())
         maybe_open_stack_name_editor(placement.created_stack.value(), m_current_tab == tab);
     update_audio_policy();
