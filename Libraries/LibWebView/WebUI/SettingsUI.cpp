@@ -29,6 +29,18 @@
 
 namespace WebView {
 
+static JsonValue merge_settings_group(JsonValue const& root_settings, StringView key, JsonValue const& changes)
+{
+    JsonObject merged;
+    if (root_settings.is_object()) {
+        if (auto current = root_settings.as_object().get_object(key); current.has_value())
+            merged = current.value();
+    }
+    if (changes.is_object())
+        changes.as_object().for_each_member([&](auto const& name, JsonValue const& value) { merged.set(name, value); });
+    return JsonValue { move(merged) };
+}
+
 static StringView config_variable_type_to_string(JsonValue::Type type)
 {
     switch (type) {
@@ -101,6 +113,15 @@ void SettingsUI::register_interfaces()
 
     register_interface("setTabSettings"sv, [this](auto const& data) {
         set_tab_settings(data);
+    });
+    register_interface("setStartupSettings"sv, [this](auto const& data) {
+        if (!data.is_object())
+            return;
+        auto& settings = Application::settings();
+        auto current = settings.serialize_json();
+        auto merged = merge_settings_group(current, "startup"sv, data);
+        auto startup = Settings::parse_startup_settings(merged, settings.startup_settings());
+        settings.set_startup_settings(move(startup));
     });
     register_interface("setGestureSettings"sv, [this](auto const& data) {
         set_gesture_settings(data);
@@ -447,7 +468,11 @@ void SettingsUI::set_languages(JsonValue const& languages)
 
 void SettingsUI::set_appearance(JsonValue const& appearance)
 {
-    auto parsed_appearance = Settings::parse_appearance(appearance);
+    if (!appearance.is_object())
+        return;
+    auto current = Application::settings().serialize_json();
+    auto merged = merge_settings_group(current, "appearance"sv, appearance);
+    auto parsed_appearance = Settings::parse_appearance(merged);
     Application::settings().set_appearance(parsed_appearance);
 }
 
@@ -484,8 +509,12 @@ void SettingsUI::reset_host_setting(JsonValue const& data)
 
 void SettingsUI::set_tab_settings(JsonValue const& tab_settings)
 {
+    if (!tab_settings.is_object())
+        return;
     auto& settings = Application::settings();
-    auto parsed_tab_settings = Settings::parse_tab_settings(tab_settings);
+    auto current = settings.serialize_json();
+    auto merged = merge_settings_group(current, "tabs"sv, tab_settings);
+    auto parsed_tab_settings = Settings::parse_tab_settings(merged, settings.tab_settings());
     auto const& current_tab_settings = settings.tab_settings();
 
     // Collapsed/expanded vertical tabs and their width are not controlled by the settings UI. Don't overwrite them.

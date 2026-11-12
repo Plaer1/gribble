@@ -10,6 +10,7 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/Optional.h>
 #include <AK/WeakPtr.h>
@@ -67,12 +68,21 @@ enum class ColorTheme : u8 {
 #undef __ENUMERATE_COLOR_THEME
 };
 
+enum class BrowserUIDensity : u8 {
+    Regular,
+    Compact,
+};
+
 struct Appearance {
     bool show_menu_bar { false };
     ShowBookmarksBar show_bookmarks_bar { ShowBookmarksBar::Never };
     ThemePreference interface_theme { ThemePreference::System };
     ThemePreference website_color_scheme { ThemePreference::System };
     ColorTheme color_theme { ColorTheme::Neutral };
+    BrowserUIDensity density { BrowserUIDensity::Regular };
+    bool compact_tab_titles { false };
+    Optional<String> browser_font_family;
+    Optional<u8> browser_font_size;
 };
 
 enum class HostSetting : u8 {
@@ -93,6 +103,52 @@ enum class VerticalTabsPosition : u8 {
     Right,
 };
 
+enum class TabBarPosition : u8 {
+    Top,
+    Bottom,
+    Left,
+    Right,
+};
+
+enum class TabCloseButtonPolicy : u8 {
+    SelectedOrHover,
+    Always,
+};
+
+enum class TabCloseButtonSide : u8 {
+    Left,
+    Right,
+};
+
+enum class CloseTabActivationPolicy : u8 {
+    RightInTabOrder,
+    RecentlyUsed,
+    LeftInTabOrder,
+};
+
+enum class TabOverflowMode : u8 {
+    ShrinkThenScroll,
+    FixedWidthScroll,
+};
+
+enum class NewTabPosition : u8 {
+    AfterRelated,
+    AfterActive,
+    Last,
+    StackRelated,
+};
+
+enum class DuplicateTabPosition : u8 {
+    NextToOriginal,
+    Last,
+};
+
+enum class LeafDoubleClickAction : u8 {
+    Rename,
+    Close,
+    Ignore,
+};
+
 enum class TabStackPresentation : u8 {
     TwoLevel,
     Accordion,
@@ -100,6 +156,27 @@ enum class TabStackPresentation : u8 {
 };
 
 struct TabSettings {
+    // Canonical placement. The legacy vertical fields below are maintained as aliases for existing consumers.
+    TabBarPosition tab_bar_position { TabBarPosition::Top };
+    bool show_tab_close_button { true };
+    TabCloseButtonPolicy tab_close_button_policy { TabCloseButtonPolicy::SelectedOrHover };
+    TabCloseButtonSide tab_close_button_side { TabCloseButtonSide::Right };
+    TabOverflowMode tab_overflow_mode { TabOverflowMode::ShrinkThenScroll };
+    u16 active_tab_minimum_width { 60 };
+    bool compact_tab_style { false };
+    bool stacking_enabled { true };
+    u16 stacking_drop_delay_ms { 450 };
+    bool open_new_tabs_in_current_stack { true };
+    bool activate_related_tab_on_close { true };
+    CloseTabActivationPolicy close_tab_activation_policy { CloseTabActivationPolicy::RightInTabOrder };
+    bool focus_page_on_new_tab { false };
+    NewTabPosition new_tab_position { NewTabPosition::AfterRelated };
+    DuplicateTabPosition duplicate_tab_position { DuplicateTabPosition::NextToOriginal };
+    bool open_links_in_background { false };
+    bool keep_window_open_on_last_tab { true };
+    bool confirm_close_tabs { true };
+    u16 confirm_close_tab_threshold { 10 };
+    LeafDoubleClickAction leaf_double_click_action { LeafDoubleClickAction::Rename };
     bool vertical_tabs_enabled { false };
     bool vertical_tabs_expanded { true };
     bool vertical_tabs_expand_on_hover { false };
@@ -119,6 +196,21 @@ struct TabSettings {
     // Exact canonical HTTP(S) hostnames protected from automatic and manual hibernation.
     // These are user preferences, not browsing history, and are never modified by private windows.
     OrderedHashTable<String> hibernation_site_exclusions;
+};
+
+enum class StartupMode : u8 {
+    LastSession,
+    Homepage,
+    StartPage,
+    SpecificPages,
+};
+
+struct StartupSettings {
+    StartupMode mode { StartupMode::StartPage };
+    URL::URL homepage_url;
+    URL::URL start_page_url;
+    Vector<URL::URL> startup_urls;
+    bool lazy_restore_tabs { true };
 };
 
 struct SearchEngineSettings {
@@ -240,12 +332,16 @@ struct WEBVIEW_API SettingsData {
 
     URL::URL m_new_tab_page_url;
     bool m_restore_previous_session { false };
+    StartupSettings m_startup_settings;
+    JsonObject m_startup_extension_fields;
     Vector<String> m_languages;
     bool m_translation_prefers_higher_quality { false };
 
     Appearance m_appearance;
+    JsonObject m_appearance_extension_fields;
     ContentSettings m_content_settings;
     TabSettings m_tab_settings;
+    JsonObject m_tab_settings_extension_fields;
     Web::Interaction::GestureConfiguration m_gesture_settings { Web::Interaction::default_gesture_configuration() };
     BrowsingBehavior m_browsing_behavior;
 
@@ -313,6 +409,10 @@ public:
     bool restore_previous_session() const { return m_restore_previous_session; }
     void set_restore_previous_session(bool);
 
+    static StartupSettings parse_startup_settings(JsonValue const&, StartupSettings fallback);
+    StartupSettings const& startup_settings() const { return m_startup_settings; }
+    void set_startup_settings(StartupSettings);
+
     static Vector<String> parse_json_languages(JsonValue const&);
     Vector<String> const& languages() const { return m_languages; }
     void set_languages(Vector<String>);
@@ -338,7 +438,7 @@ public:
     // Omitting the host resets every override for this setting.
     void reset_host_setting(HostSetting, Optional<StringView> host = {});
 
-    static TabSettings parse_tab_settings(JsonValue const&);
+    static TabSettings parse_tab_settings(JsonValue const&, TabSettings fallback = {});
     TabSettings const& tab_settings() const { return m_tab_settings; }
     void set_tab_settings(TabSettings);
     bool is_hibernation_site_excluded(URL::URL const&) const;

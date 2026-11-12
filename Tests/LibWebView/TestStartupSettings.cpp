@@ -194,3 +194,115 @@ TEST_CASE(hibernation_site_pre_replace_failure_preserves_file_and_memory)
     remove_settings_file();
 #endif
 }
+
+TEST_CASE(legacy_vertical_tab_setters_and_stale_webui_payloads_preserve_layout_intent)
+{
+    remove_settings_file();
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        auto tabs = settings.tab_settings();
+        tabs.active_tab_minimum_width = 132;
+        tabs.stacking_drop_delay_ms = 777;
+        tabs.vertical_tabs_enabled = true;
+        tabs.vertical_tabs_position = WebView::VerticalTabsPosition::Left;
+        settings.set_tab_settings(tabs);
+        EXPECT_EQ(settings.tab_settings().tab_bar_position, WebView::TabBarPosition::Left);
+
+        tabs = settings.tab_settings();
+        tabs.vertical_tabs_position = WebView::VerticalTabsPosition::Right;
+        settings.set_tab_settings(tabs);
+        EXPECT_EQ(settings.tab_settings().tab_bar_position, WebView::TabBarPosition::Right);
+
+        tabs = settings.tab_settings();
+        tabs.vertical_tabs_enabled = false;
+        settings.set_tab_settings(tabs);
+        EXPECT_EQ(settings.tab_settings().tab_bar_position, WebView::TabBarPosition::Top);
+        EXPECT_EQ(settings.tab_settings().active_tab_minimum_width, 132);
+        EXPECT_EQ(settings.tab_settings().stacking_drop_delay_ms, 777);
+    }
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        EXPECT_EQ(settings.tab_settings().tab_bar_position, WebView::TabBarPosition::Top);
+        EXPECT_EQ(settings.tab_settings().active_tab_minimum_width, 132);
+        EXPECT_EQ(settings.tab_settings().stacking_drop_delay_ms, 777);
+
+        auto current_json = settings.serialize_json();
+        auto tab_json = current_json.as_object().get_object("tabs"sv).value();
+        // Simulate tabs.js returning its full settings object with the prior canonical value,
+        // while a legacy control changed the vertical position.
+        tab_json.set("verticalTabsEnabled"sv, true);
+        tab_json.set("verticalTabsPosition"sv, "right"sv);
+        auto parsed = WebView::Settings::parse_tab_settings(JsonValue { tab_json }, settings.tab_settings());
+        EXPECT_EQ(parsed.tab_bar_position, WebView::TabBarPosition::Right);
+        EXPECT_EQ(parsed.active_tab_minimum_width, 132);
+        EXPECT_EQ(parsed.stacking_drop_delay_ms, 777);
+
+        // An explicitly changed canonical value wins over untouched legacy aliases.
+        tab_json.set("tabBarPosition"sv, "bottom"sv);
+        parsed = WebView::Settings::parse_tab_settings(JsonValue { tab_json }, settings.tab_settings());
+        EXPECT_EQ(parsed.tab_bar_position, WebView::TabBarPosition::Bottom);
+        settings.set_tab_settings(parsed);
+
+        // An invalid canonical string is treated as absent, so an intentional valid legacy edit still applies.
+        tab_json.set("tabBarPosition"sv, "not-a-position"sv);
+        tab_json.set("verticalTabsEnabled"sv, true);
+        tab_json.set("verticalTabsPosition"sv, "left"sv);
+        parsed = WebView::Settings::parse_tab_settings(JsonValue { tab_json }, settings.tab_settings());
+        EXPECT_EQ(parsed.tab_bar_position, WebView::TabBarPosition::Left);
+    }
+    {
+        auto reloaded = WebView::Settings::create(settings_path());
+        EXPECT_EQ(reloaded.tab_settings().tab_bar_position, WebView::TabBarPosition::Bottom);
+        EXPECT_EQ(reloaded.tab_settings().active_tab_minimum_width, 132);
+        EXPECT_EQ(reloaded.tab_settings().stacking_drop_delay_ms, 777);
+
+        auto tabs = reloaded.tab_settings();
+        tabs.everything_in_sidebar = true;
+        reloaded.set_tab_settings(tabs);
+        EXPECT_EQ(reloaded.tab_settings().tab_bar_position, WebView::TabBarPosition::Left);
+        tabs = reloaded.tab_settings();
+        tabs.tab_bar_position = WebView::TabBarPosition::Bottom;
+        reloaded.set_tab_settings(tabs);
+        EXPECT_EQ(reloaded.tab_settings().tab_bar_position, WebView::TabBarPosition::Bottom);
+        EXPECT(!reloaded.tab_settings().everything_in_sidebar);
+        tabs = reloaded.tab_settings();
+        tabs.tab_bar_position = WebView::TabBarPosition::Right;
+        reloaded.set_tab_settings(tabs);
+        EXPECT_EQ(reloaded.tab_settings().tab_bar_position, WebView::TabBarPosition::Right);
+        tabs = reloaded.tab_settings();
+        tabs.tab_bar_position = WebView::TabBarPosition::Top;
+        reloaded.set_tab_settings(tabs);
+        EXPECT_EQ(reloaded.tab_settings().tab_bar_position, WebView::TabBarPosition::Top);
+    }
+    remove_settings_file();
+}
+
+TEST_CASE(legacy_startup_custom_url_migrates_to_start_page)
+{
+    remove_settings_file();
+    write_settings_file(R"({"restorePreviousSession":false,"newTabPageURL":"https://example.test/custom"})"sv);
+    auto settings = WebView::Settings::create(settings_path());
+    EXPECT_EQ(settings.startup_settings().mode, WebView::StartupMode::StartPage);
+    EXPECT_EQ(settings.startup_settings().start_page_url.serialize(), "https://example.test/custom"sv);
+    remove_settings_file();
+}
+
+TEST_CASE(unknown_settings_members_roundtrip)
+{
+    remove_settings_file();
+    write_settings_file(R"({"appearance":{"futureAppearance":"keep-appearance"},"tabs":{"futureTabs":"keep-tabs"},"startup":{"mode":"start-page","futureStartup":"keep-startup"}})"sv);
+
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        settings.set_tab_settings(settings.tab_settings());
+    }
+    auto settings = WebView::Settings::create(settings_path());
+    auto serialized = settings.serialize_json();
+    auto appearance = serialized.as_object().get_object("appearance"sv).value();
+    auto tabs = serialized.as_object().get_object("tabs"sv).value();
+    auto startup = serialized.as_object().get_object("startup"sv).value();
+    EXPECT_EQ(appearance.get_string("futureAppearance"sv).value_or(String {}), "keep-appearance"sv);
+    EXPECT_EQ(tabs.get_string("futureTabs"sv).value_or(String {}), "keep-tabs"sv);
+    EXPECT_EQ(startup.get_string("futureStartup"sv).value_or(String {}), "keep-startup"sv);
+    remove_settings_file();
+}

@@ -48,6 +48,10 @@ static constexpr auto SHOW_BOOKMARKS_BAR_KEY = "showBookmarksBar"sv;
 static constexpr auto INTERFACE_THEME_KEY = "interfaceTheme"sv;
 static constexpr auto WEBSITE_COLOR_SCHEME_KEY = "websiteColorScheme"sv;
 static constexpr auto COLOR_THEME_KEY = "colorTheme"sv;
+static constexpr auto UI_DENSITY_KEY = "density"sv;
+static constexpr auto COMPACT_TAB_TITLES_KEY = "compactTabTitles"sv;
+static constexpr auto BROWSER_FONT_FAMILY_KEY = "browserFontFamily"sv;
+static constexpr auto BROWSER_FONT_SIZE_KEY = "browserFontSize"sv;
 
 static constexpr auto WINDOW_SETTINGS_KEY = "window"sv;
 static constexpr auto WINDOW_POSITION_KEY = "position"sv;
@@ -65,6 +69,36 @@ static constexpr auto ZOOM_PER_HOST_KEY = "zoomPerHost"sv;
 static constexpr auto ENABLE_FORCE_DARK_KEY = "enableForceDark"sv;
 
 static constexpr auto TAB_SETTINGS_KEY = "tabs"sv;
+static constexpr auto TAB_BAR_POSITION_KEY = "tabBarPosition"sv;
+static constexpr auto SHOW_TAB_CLOSE_BUTTON_KEY = "showTabCloseButton"sv;
+static constexpr auto TAB_CLOSE_BUTTON_POLICY_KEY = "tabCloseButtonPolicy"sv;
+static constexpr auto TAB_CLOSE_BUTTON_SIDE_KEY = "tabCloseButtonSide"sv;
+static constexpr auto TAB_OVERFLOW_MODE_KEY = "tabOverflowMode"sv;
+static constexpr auto ACTIVE_TAB_MINIMUM_WIDTH_KEY = "activeTabMinimumWidth"sv;
+static constexpr auto COMPACT_TAB_STYLE_KEY = "compactTabStyle"sv;
+static constexpr auto STACKING_ENABLED_KEY = "stackingEnabled"sv;
+static constexpr auto STACKING_DROP_DELAY_MS_KEY = "stackingDropDelayMs"sv;
+static constexpr auto OPEN_NEW_TABS_IN_CURRENT_STACK_KEY = "openNewTabsInCurrentStack"sv;
+static constexpr auto ACTIVATE_RELATED_TAB_ON_CLOSE_KEY = "activateRelatedTabOnClose"sv;
+static constexpr auto CLOSE_TAB_ACTIVATION_POLICY_KEY = "closeTabActivationPolicy"sv;
+static constexpr auto FOCUS_PAGE_ON_NEW_TAB_KEY = "focusPageOnNewTab"sv;
+static constexpr auto NEW_TAB_POSITION_KEY = "newTabPosition"sv;
+static constexpr auto DUPLICATE_TAB_POSITION_KEY = "duplicateTabPosition"sv;
+static constexpr auto OPEN_LINKS_IN_BACKGROUND_KEY = "openLinksInBackground"sv;
+static constexpr auto KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY = "keepWindowOpenOnLastTab"sv;
+static constexpr auto CONFIRM_CLOSE_TABS_KEY = "confirmCloseTabs"sv;
+static constexpr auto CONFIRM_CLOSE_TAB_THRESHOLD_KEY = "confirmCloseTabThreshold"sv;
+static constexpr auto LEAF_DOUBLE_CLICK_ACTION_KEY = "leafDoubleClickAction"sv;
+static constexpr auto STARTUP_SETTINGS_KEY = "startup"sv;
+static constexpr auto STARTUP_MODE_KEY = "mode"sv;
+static constexpr auto HOMEPAGE_URL_KEY = "homepageURL"sv;
+static constexpr auto START_PAGE_URL_KEY = "startPageURL"sv;
+static constexpr auto STARTUP_URLS_KEY = "startupURLs"sv;
+static constexpr auto LAZY_RESTORE_TABS_KEY = "lazyRestoreTabs"sv;
+static constexpr auto SETTINGS_SCHEMA_VERSION_KEY = "settingsSchemaVersion"sv;
+static constexpr size_t MAX_STARTUP_URLS = 32;
+static constexpr size_t MAX_STARTUP_URL_BYTES = 4096;
+static constexpr size_t MAX_BROWSER_FONT_FAMILY_BYTES = 128;
 static constexpr auto GESTURE_SETTINGS_KEY = "gestures"sv;
 static constexpr auto VERTICAL_TABS_ENABLED_KEY = "verticalTabsEnabled"sv;
 static constexpr auto VERTICAL_TABS_EXPANDED_KEY = "verticalTabsExpanded"sv;
@@ -387,6 +421,245 @@ static constexpr Optional<VerticalTabsPosition> vertical_tabs_position_from_stri
     return {};
 }
 
+static constexpr StringView tab_bar_position_to_string(TabBarPosition position)
+{
+    switch (position) {
+    case TabBarPosition::Top: return "top"sv;
+    case TabBarPosition::Bottom: return "bottom"sv;
+    case TabBarPosition::Left: return "left"sv;
+    case TabBarPosition::Right: return "right"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static constexpr Optional<TabBarPosition> tab_bar_position_from_string(StringView position)
+{
+    if (position == "top"sv) return TabBarPosition::Top;
+    if (position == "bottom"sv) return TabBarPosition::Bottom;
+    if (position == "left"sv) return TabBarPosition::Left;
+    if (position == "right"sv) return TabBarPosition::Right;
+    return {};
+}
+
+static constexpr Optional<TabCloseButtonPolicy> tab_close_button_policy_from_string(StringView value)
+{
+    if (value == "selected-or-hover"sv) return TabCloseButtonPolicy::SelectedOrHover;
+    if (value == "always"sv) return TabCloseButtonPolicy::Always;
+    return {};
+}
+
+static constexpr StringView tab_close_button_policy_to_string(TabCloseButtonPolicy value)
+{
+    switch (value) {
+    case TabCloseButtonPolicy::SelectedOrHover: return "selected-or-hover"sv;
+    case TabCloseButtonPolicy::Always: return "always"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static constexpr Optional<TabCloseButtonSide> tab_close_button_side_from_string(StringView value)
+{
+    if (value == "left"sv) return TabCloseButtonSide::Left;
+    if (value == "right"sv) return TabCloseButtonSide::Right;
+    return {};
+}
+
+static constexpr StringView tab_close_button_side_to_string(TabCloseButtonSide value)
+{
+    return value == TabCloseButtonSide::Left ? "left"sv : "right"sv;
+}
+
+static constexpr Optional<CloseTabActivationPolicy> close_tab_activation_policy_from_string(StringView value)
+{
+    if (value == "right-in-tab-order"sv) return CloseTabActivationPolicy::RightInTabOrder;
+    if (value == "recently-used"sv) return CloseTabActivationPolicy::RecentlyUsed;
+    if (value == "left-in-tab-order"sv) return CloseTabActivationPolicy::LeftInTabOrder;
+    return {};
+}
+
+static constexpr StringView close_tab_activation_policy_to_string(CloseTabActivationPolicy value)
+{
+    switch (value) {
+    case CloseTabActivationPolicy::RightInTabOrder: return "right-in-tab-order"sv;
+    case CloseTabActivationPolicy::RecentlyUsed: return "recently-used"sv;
+    case CloseTabActivationPolicy::LeftInTabOrder: return "left-in-tab-order"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static constexpr Optional<NewTabPosition> new_tab_position_from_string(StringView value)
+{
+    if (value == "after-related"sv) return NewTabPosition::AfterRelated;
+    if (value == "after-active"sv) return NewTabPosition::AfterActive;
+    if (value == "last"sv) return NewTabPosition::Last;
+    if (value == "stack-related"sv) return NewTabPosition::StackRelated;
+    return {};
+}
+
+static constexpr StringView new_tab_position_to_string(NewTabPosition value)
+{
+    switch (value) {
+    case NewTabPosition::AfterRelated: return "after-related"sv;
+    case NewTabPosition::AfterActive: return "after-active"sv;
+    case NewTabPosition::Last: return "last"sv;
+    case NewTabPosition::StackRelated: return "stack-related"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static constexpr Optional<DuplicateTabPosition> duplicate_tab_position_from_string(StringView value)
+{
+    if (value == "next-to-original"sv) return DuplicateTabPosition::NextToOriginal;
+    if (value == "last"sv) return DuplicateTabPosition::Last;
+    return {};
+}
+
+static constexpr StringView duplicate_tab_position_to_string(DuplicateTabPosition value)
+{
+    return value == DuplicateTabPosition::NextToOriginal ? "next-to-original"sv : "last"sv;
+}
+
+static constexpr Optional<LeafDoubleClickAction> leaf_double_click_action_from_string(StringView value)
+{
+    if (value == "rename"sv) return LeafDoubleClickAction::Rename;
+    if (value == "close"sv) return LeafDoubleClickAction::Close;
+    if (value == "ignore"sv) return LeafDoubleClickAction::Ignore;
+    return {};
+}
+
+static constexpr StringView leaf_double_click_action_to_string(LeafDoubleClickAction value)
+{
+    switch (value) {
+    case LeafDoubleClickAction::Rename: return "rename"sv;
+    case LeafDoubleClickAction::Close: return "close"sv;
+    case LeafDoubleClickAction::Ignore: return "ignore"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static constexpr Optional<TabOverflowMode> tab_overflow_mode_from_string(StringView value)
+{
+    if (value == "shrink-then-scroll"sv) return TabOverflowMode::ShrinkThenScroll;
+    if (value == "fixed-width-scroll"sv) return TabOverflowMode::FixedWidthScroll;
+    return {};
+}
+
+static constexpr StringView tab_overflow_mode_to_string(TabOverflowMode value)
+{
+    return value == TabOverflowMode::ShrinkThenScroll ? "shrink-then-scroll"sv : "fixed-width-scroll"sv;
+}
+
+static constexpr Optional<StartupMode> startup_mode_from_string(StringView value)
+{
+    if (value == "last-session"sv) return StartupMode::LastSession;
+    if (value == "homepage"sv) return StartupMode::Homepage;
+    if (value == "start-page"sv) return StartupMode::StartPage;
+    if (value == "specific-pages"sv) return StartupMode::SpecificPages;
+    return {};
+}
+
+static constexpr StringView startup_mode_to_string(StartupMode value)
+{
+    switch (value) {
+    case StartupMode::LastSession: return "last-session"sv;
+    case StartupMode::Homepage: return "homepage"sv;
+    case StartupMode::StartPage: return "start-page"sv;
+    case StartupMode::SpecificPages: return "specific-pages"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+template<typename IsKnownKey>
+static JsonObject copy_unknown_settings_members(JsonObject const& object, IsKnownKey is_known_key)
+{
+    JsonObject unknown;
+    object.for_each_member([&](auto const& name, JsonValue const& value) {
+        if (!is_known_key(name))
+            unknown.set(name, value);
+    });
+    return unknown;
+}
+
+static bool is_known_appearance_key(StringView key)
+{
+    return key.is_one_of(SHOW_MENU_BAR_KEY, SHOW_BOOKMARKS_BAR_KEY, INTERFACE_THEME_KEY, WEBSITE_COLOR_SCHEME_KEY,
+        COLOR_THEME_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY);
+}
+
+static bool is_known_tab_settings_key(StringView key)
+{
+    return key.is_one_of(TAB_BAR_POSITION_KEY, SHOW_TAB_CLOSE_BUTTON_KEY, TAB_CLOSE_BUTTON_POLICY_KEY,
+        TAB_CLOSE_BUTTON_SIDE_KEY, TAB_OVERFLOW_MODE_KEY, ACTIVE_TAB_MINIMUM_WIDTH_KEY, COMPACT_TAB_STYLE_KEY,
+        STACKING_ENABLED_KEY, STACKING_DROP_DELAY_MS_KEY, OPEN_NEW_TABS_IN_CURRENT_STACK_KEY,
+        ACTIVATE_RELATED_TAB_ON_CLOSE_KEY, CLOSE_TAB_ACTIVATION_POLICY_KEY, FOCUS_PAGE_ON_NEW_TAB_KEY,
+        NEW_TAB_POSITION_KEY, DUPLICATE_TAB_POSITION_KEY, OPEN_LINKS_IN_BACKGROUND_KEY, KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY,
+        CONFIRM_CLOSE_TABS_KEY, CONFIRM_CLOSE_TAB_THRESHOLD_KEY, LEAF_DOUBLE_CLICK_ACTION_KEY,
+        VERTICAL_TABS_ENABLED_KEY, VERTICAL_TABS_EXPANDED_KEY, VERTICAL_TABS_EXPAND_ON_HOVER_KEY,
+        VERTICAL_TABS_POSITION_KEY, VERTICAL_TABS_EXPANDED_WIDTH_KEY, EVERYTHING_IN_SIDEBAR_KEY,
+        TAB_STACK_PRESENTATION_KEY, AUTOMATIC_HIBERNATION_ENABLED_KEY, AUTOMATIC_HIBERNATION_TIMEOUT_MINUTES_KEY,
+        HIBERNATION_SITE_EXCLUSIONS_KEY);
+}
+
+static bool is_known_startup_key(StringView key)
+{
+    return key.is_one_of(STARTUP_MODE_KEY, HOMEPAGE_URL_KEY, START_PAGE_URL_KEY, STARTUP_URLS_KEY, LAZY_RESTORE_TABS_KEY);
+}
+
+static URL::URL default_startup_url()
+{
+    return URL::Parser::basic_parse("about:newtab"sv).release_value();
+}
+
+static bool startup_url_is_acceptable(URL::URL const& url)
+{
+    return !url.serialize().is_empty() && url.serialize().bytes().size() <= MAX_STARTUP_URL_BYTES;
+}
+
+static void normalize_tab_settings(TabSettings& tabs, TabSettings const& previous)
+{
+    bool const canonical_position_changed = tabs.tab_bar_position != previous.tab_bar_position;
+    bool const legacy_position_changed = tabs.vertical_tabs_enabled != previous.vertical_tabs_enabled
+        || tabs.vertical_tabs_position != previous.vertical_tabs_position
+        || tabs.everything_in_sidebar != previous.everything_in_sidebar;
+    if (canonical_position_changed) {
+        // Explicitly selecting a non-sidebar position exits the unified-sidebar mode even when
+        // the caller copied the old setting and did not clear this legacy alias itself.
+        if (tabs.tab_bar_position != TabBarPosition::Left)
+            tabs.everything_in_sidebar = false;
+    } else if (legacy_position_changed) {
+        if (tabs.everything_in_sidebar)
+            tabs.tab_bar_position = TabBarPosition::Left;
+        else if (tabs.vertical_tabs_enabled)
+            tabs.tab_bar_position = tabs.vertical_tabs_position == VerticalTabsPosition::Left ? TabBarPosition::Left : TabBarPosition::Right;
+        else
+            tabs.tab_bar_position = TabBarPosition::Top;
+    }
+
+    tabs.active_tab_minimum_width = clamp(tabs.active_tab_minimum_width, static_cast<u16>(60), static_cast<u16>(480));
+    tabs.stacking_drop_delay_ms = clamp(tabs.stacking_drop_delay_ms, static_cast<u16>(100), static_cast<u16>(2000));
+    tabs.confirm_close_tab_threshold = clamp(tabs.confirm_close_tab_threshold, static_cast<u16>(1), static_cast<u16>(9999));
+    if (tabs.everything_in_sidebar) {
+        tabs.tab_bar_position = TabBarPosition::Left;
+        tabs.vertical_tabs_enabled = true;
+        tabs.vertical_tabs_position = VerticalTabsPosition::Left;
+        return;
+    }
+    switch (tabs.tab_bar_position) {
+    case TabBarPosition::Top:
+    case TabBarPosition::Bottom:
+        tabs.vertical_tabs_enabled = false;
+        break;
+    case TabBarPosition::Left:
+        tabs.vertical_tabs_enabled = true;
+        tabs.vertical_tabs_position = VerticalTabsPosition::Left;
+        break;
+    case TabBarPosition::Right:
+        tabs.vertical_tabs_enabled = true;
+        tabs.vertical_tabs_position = VerticalTabsPosition::Right;
+        break;
+    }
+}
+
 static bool json_value_matches_type(JsonValue const& value, JsonValue::Type type)
 {
     switch (type) {
@@ -448,21 +721,47 @@ void Settings::load_from_json(JsonValue const& json_value)
             m_new_tab_page_url = parsed_new_tab_page_url.release_value();
     }
 
-    m_restore_previous_session = json.get_bool(RESTORE_PREVIOUS_SESSION_KEY).value_or(false);
+    auto legacy_restore_previous_session = json.get_bool(RESTORE_PREVIOUS_SESSION_KEY).value_or(false);
+    m_restore_previous_session = legacy_restore_previous_session;
+
+    if (auto startup = json.get(STARTUP_SETTINGS_KEY); startup.has_value()) {
+        if (startup->is_object())
+            m_startup_extension_fields = copy_unknown_settings_members(startup->as_object(), is_known_startup_key);
+        auto fallback = m_startup_settings;
+        fallback.homepage_url = m_new_tab_page_url;
+        fallback.start_page_url = m_new_tab_page_url;
+        m_startup_settings = parse_startup_settings(*startup, move(fallback));
+        bool has_valid_mode = false;
+        if (startup->is_object()) {
+            if (auto mode = startup->as_object().get_string(STARTUP_MODE_KEY); mode.has_value())
+                has_valid_mode = startup_mode_from_string(*mode).has_value();
+        }
+        if (!has_valid_mode)
+            m_startup_settings.mode = legacy_restore_previous_session ? StartupMode::LastSession : StartupMode::StartPage;
+    } else {
+        m_startup_settings.mode = legacy_restore_previous_session ? StartupMode::LastSession : StartupMode::StartPage;
+        m_startup_settings.homepage_url = m_new_tab_page_url;
+        m_startup_settings.start_page_url = m_new_tab_page_url;
+    }
+    m_restore_previous_session = m_startup_settings.mode == StartupMode::LastSession;
 
     if (auto languages = json.get(LANGUAGES_KEY); languages.has_value())
         m_languages = parse_json_languages(*languages);
 
     m_translation_prefers_higher_quality = json.get_bool(TRANSLATION_PREFERS_HIGHER_QUALITY_KEY).value_or(false);
 
-    if (auto appearance = json.get(APPEARANCE_KEY); appearance.has_value())
-        m_appearance = parse_appearance(*appearance);
+    if (auto appearance = json.get_object(APPEARANCE_KEY); appearance.has_value()) {
+        m_appearance = parse_appearance(JsonValue { *appearance });
+        m_appearance_extension_fields = copy_unknown_settings_members(*appearance, is_known_appearance_key);
+    }
 
     if (auto content_settings = json.get(CONTENT_SETTINGS_KEY); content_settings.has_value())
         m_content_settings = parse_content_settings(*content_settings);
 
-    if (auto tab_settings = json.get(TAB_SETTINGS_KEY); tab_settings.has_value())
-        m_tab_settings = parse_tab_settings(*tab_settings);
+    if (auto tab_settings = json.get_object(TAB_SETTINGS_KEY); tab_settings.has_value()) {
+        m_tab_settings = parse_tab_settings(JsonValue { *tab_settings });
+        m_tab_settings_extension_fields = copy_unknown_settings_members(*tab_settings, is_known_tab_settings_key);
+    }
 
     if (auto gesture_settings = json.get(GESTURE_SETTINGS_KEY); gesture_settings.has_value()) {
         auto serialized_gesture_settings = gesture_settings->serialized();
@@ -684,7 +983,7 @@ void Settings::replace_with_json(JsonValue const& json, PersistChange persist_ch
         return previous.has_value() && !previous->equals(*current);
     };
     auto new_tab_page_url_changed = changed(NEW_TAB_PAGE_URL_KEY);
-    auto restore_previous_session_changed = changed(RESTORE_PREVIOUS_SESSION_KEY);
+    auto restore_previous_session_changed = changed(RESTORE_PREVIOUS_SESSION_KEY) || changed(STARTUP_SETTINGS_KEY);
     auto languages_changed = changed(LANGUAGES_KEY);
     auto appearance_changed = changed(APPEARANCE_KEY);
     auto content_settings_changed = changed(CONTENT_SETTINGS_KEY);
@@ -827,7 +1126,10 @@ Settings::Settings(ByteString settings_path)
 void Settings::reset_to_defaults()
 {
     static_cast<SettingsData&>(*this) = SettingsData();
-    m_new_tab_page_url = URL::Parser::basic_parse("about:newtab"sv).release_value();
+    m_new_tab_page_url = default_startup_url();
+    m_startup_settings = {};
+    m_startup_settings.homepage_url = m_new_tab_page_url;
+    m_startup_settings.start_page_url = m_new_tab_page_url;
     m_languages = Web::default_preferred_languages();
     m_filter_list_updates_enabled = true;
     m_content_blocker_enabled = true;
@@ -958,9 +1260,21 @@ void Settings::merge_content_blocking_catalog(ContentBlockingCatalog const& cata
 JsonValue Settings::serialize_json() const
 {
     JsonObject settings;
+    settings.set(SETTINGS_SCHEMA_VERSION_KEY, 2);
     settings.set(FIRST_RUN_COMPLETE_KEY, m_first_run_complete);
     settings.set(NEW_TAB_PAGE_URL_KEY, m_new_tab_page_url.serialize());
     settings.set(RESTORE_PREVIOUS_SESSION_KEY, m_restore_previous_session);
+    JsonObject startup = m_startup_extension_fields;
+    startup.set(STARTUP_MODE_KEY, startup_mode_to_string(m_startup_settings.mode));
+    startup.set(HOMEPAGE_URL_KEY, m_startup_settings.homepage_url.serialize());
+    startup.set(START_PAGE_URL_KEY, m_startup_settings.start_page_url.serialize());
+    JsonArray startup_urls;
+    startup_urls.ensure_capacity(m_startup_settings.startup_urls.size());
+    for (auto const& url : m_startup_settings.startup_urls)
+        startup_urls.must_append(url.serialize());
+    startup.set(STARTUP_URLS_KEY, move(startup_urls));
+    startup.set(LAZY_RESTORE_TABS_KEY, m_startup_settings.lazy_restore_tabs);
+    settings.set(STARTUP_SETTINGS_KEY, move(startup));
 
     JsonObject window_settings;
     if (m_window_settings.position.has_value()) {
@@ -984,12 +1298,18 @@ JsonValue Settings::serialize_json() const
     settings.set(LANGUAGES_KEY, move(languages));
     settings.set(TRANSLATION_PREFERS_HIGHER_QUALITY_KEY, m_translation_prefers_higher_quality);
 
-    JsonObject appearance;
+    JsonObject appearance = m_appearance_extension_fields;
     appearance.set(SHOW_MENU_BAR_KEY, m_appearance.show_menu_bar);
     appearance.set(SHOW_BOOKMARKS_BAR_KEY, show_bookmarks_bar_to_string(m_appearance.show_bookmarks_bar));
     appearance.set(INTERFACE_THEME_KEY, theme_preference_to_string(m_appearance.interface_theme));
     appearance.set(WEBSITE_COLOR_SCHEME_KEY, theme_preference_to_string(m_appearance.website_color_scheme));
     appearance.set(COLOR_THEME_KEY, color_theme_to_string(m_appearance.color_theme));
+    appearance.set(UI_DENSITY_KEY, m_appearance.density == BrowserUIDensity::Compact ? "compact"sv : "regular"sv);
+    appearance.set(COMPACT_TAB_TITLES_KEY, m_appearance.compact_tab_titles);
+    if (m_appearance.browser_font_family.has_value() && !m_appearance.browser_font_family->is_empty())
+        appearance.set(BROWSER_FONT_FAMILY_KEY, *m_appearance.browser_font_family);
+    if (m_appearance.browser_font_size.has_value() && *m_appearance.browser_font_size >= 10 && *m_appearance.browser_font_size <= 24)
+        appearance.set(BROWSER_FONT_SIZE_KEY, *m_appearance.browser_font_size);
     settings.set(APPEARANCE_KEY, move(appearance));
 
     JsonObject zoom_per_host;
@@ -1006,7 +1326,27 @@ JsonValue Settings::serialize_json() const
     content_settings.set(FORCE_DARK_PER_HOST_KEY, move(force_dark_per_host));
     settings.set(CONTENT_SETTINGS_KEY, move(content_settings));
 
-    JsonObject tab_settings;
+    JsonObject tab_settings = m_tab_settings_extension_fields;
+    tab_settings.set(TAB_BAR_POSITION_KEY, tab_bar_position_to_string(m_tab_settings.tab_bar_position));
+    tab_settings.set(SHOW_TAB_CLOSE_BUTTON_KEY, m_tab_settings.show_tab_close_button);
+    tab_settings.set(TAB_CLOSE_BUTTON_POLICY_KEY, tab_close_button_policy_to_string(m_tab_settings.tab_close_button_policy));
+    tab_settings.set(TAB_CLOSE_BUTTON_SIDE_KEY, tab_close_button_side_to_string(m_tab_settings.tab_close_button_side));
+    tab_settings.set(TAB_OVERFLOW_MODE_KEY, tab_overflow_mode_to_string(m_tab_settings.tab_overflow_mode));
+    tab_settings.set(ACTIVE_TAB_MINIMUM_WIDTH_KEY, m_tab_settings.active_tab_minimum_width);
+    tab_settings.set(COMPACT_TAB_STYLE_KEY, m_tab_settings.compact_tab_style);
+    tab_settings.set(STACKING_ENABLED_KEY, m_tab_settings.stacking_enabled);
+    tab_settings.set(STACKING_DROP_DELAY_MS_KEY, m_tab_settings.stacking_drop_delay_ms);
+    tab_settings.set(OPEN_NEW_TABS_IN_CURRENT_STACK_KEY, m_tab_settings.open_new_tabs_in_current_stack);
+    tab_settings.set(ACTIVATE_RELATED_TAB_ON_CLOSE_KEY, m_tab_settings.activate_related_tab_on_close);
+    tab_settings.set(CLOSE_TAB_ACTIVATION_POLICY_KEY, close_tab_activation_policy_to_string(m_tab_settings.close_tab_activation_policy));
+    tab_settings.set(FOCUS_PAGE_ON_NEW_TAB_KEY, m_tab_settings.focus_page_on_new_tab);
+    tab_settings.set(NEW_TAB_POSITION_KEY, new_tab_position_to_string(m_tab_settings.new_tab_position));
+    tab_settings.set(DUPLICATE_TAB_POSITION_KEY, duplicate_tab_position_to_string(m_tab_settings.duplicate_tab_position));
+    tab_settings.set(OPEN_LINKS_IN_BACKGROUND_KEY, m_tab_settings.open_links_in_background);
+    tab_settings.set(KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY, m_tab_settings.keep_window_open_on_last_tab);
+    tab_settings.set(CONFIRM_CLOSE_TABS_KEY, m_tab_settings.confirm_close_tabs);
+    tab_settings.set(CONFIRM_CLOSE_TAB_THRESHOLD_KEY, m_tab_settings.confirm_close_tab_threshold);
+    tab_settings.set(LEAF_DOUBLE_CLICK_ACTION_KEY, leaf_double_click_action_to_string(m_tab_settings.leaf_double_click_action));
     tab_settings.set(VERTICAL_TABS_ENABLED_KEY, m_tab_settings.vertical_tabs_enabled);
     tab_settings.set(VERTICAL_TABS_EXPANDED_KEY, m_tab_settings.vertical_tabs_expanded);
     tab_settings.set(VERTICAL_TABS_EXPAND_ON_HOVER_KEY, m_tab_settings.vertical_tabs_expand_on_hover);
@@ -1253,7 +1593,30 @@ void Settings::set_new_tab_page_url(URL::URL new_tab_page_url)
 
 void Settings::set_restore_previous_session(bool restore_previous_session)
 {
-    m_restore_previous_session = restore_previous_session;
+    auto startup = m_startup_settings;
+    startup.mode = restore_previous_session ? StartupMode::LastSession : StartupMode::StartPage;
+    set_startup_settings(move(startup));
+}
+
+void Settings::set_startup_settings(StartupSettings startup)
+{
+    if (!startup_url_is_acceptable(startup.homepage_url))
+        startup.homepage_url = m_new_tab_page_url;
+    if (!startup_url_is_acceptable(startup.start_page_url))
+        startup.start_page_url = m_new_tab_page_url;
+    Vector<URL::URL> valid_urls;
+    valid_urls.ensure_capacity(min(startup.startup_urls.size(), MAX_STARTUP_URLS));
+    for (auto const& url : startup.startup_urls) {
+        if (valid_urls.size() >= MAX_STARTUP_URLS)
+            break;
+        if (startup_url_is_acceptable(url))
+            valid_urls.append(url);
+    }
+    startup.startup_urls = move(valid_urls);
+    if (startup.mode == StartupMode::SpecificPages && startup.startup_urls.is_empty())
+        startup.mode = StartupMode::StartPage;
+    m_startup_settings = move(startup);
+    m_restore_previous_session = m_startup_settings.mode == StartupMode::LastSession;
     persist_settings();
 
     for (auto& observer : m_observers)
@@ -1294,6 +1657,42 @@ void Settings::set_translation_prefers_higher_quality(bool translation_prefers_h
     persist_settings();
 }
 
+StartupSettings Settings::parse_startup_settings(JsonValue const& settings, StartupSettings startup)
+{
+    if (!settings.is_object())
+        return startup;
+
+    auto const& object = settings.as_object();
+    if (auto mode = object.get_string(STARTUP_MODE_KEY); mode.has_value()) {
+        if (auto parsed = startup_mode_from_string(*mode); parsed.has_value())
+            startup.mode = *parsed;
+    }
+    auto parse_url = [](Optional<String const&> const& serialized, URL::URL& destination) {
+        if (!serialized.has_value() || serialized->bytes().size() > MAX_STARTUP_URL_BYTES)
+            return;
+        if (auto parsed = URL::Parser::basic_parse(*serialized); parsed.has_value() && startup_url_is_acceptable(*parsed))
+            destination = parsed.release_value();
+    };
+    parse_url(object.get_string(HOMEPAGE_URL_KEY), startup.homepage_url);
+    parse_url(object.get_string(START_PAGE_URL_KEY), startup.start_page_url);
+    if (auto urls = object.get_array(STARTUP_URLS_KEY); urls.has_value()) {
+        Vector<URL::URL> parsed_urls;
+        parsed_urls.ensure_capacity(min(urls->size(), MAX_STARTUP_URLS));
+        urls->for_each([&](JsonValue const& value) {
+            if (parsed_urls.size() >= MAX_STARTUP_URLS || !value.is_string() || value.as_string().bytes().size() > MAX_STARTUP_URL_BYTES)
+                return;
+            if (auto parsed = URL::Parser::basic_parse(value.as_string()); parsed.has_value() && startup_url_is_acceptable(*parsed))
+                parsed_urls.append(parsed.release_value());
+        });
+        startup.startup_urls = move(parsed_urls);
+    }
+    if (auto lazy = object.get_bool(LAZY_RESTORE_TABS_KEY); lazy.has_value())
+        startup.lazy_restore_tabs = *lazy;
+    if (startup.mode == StartupMode::SpecificPages && startup.startup_urls.is_empty())
+        startup.mode = StartupMode::StartPage;
+    return startup;
+}
+
 Appearance Settings::parse_appearance(JsonValue const& settings)
 {
     if (!settings.is_object())
@@ -1319,6 +1718,19 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
         if (auto parsed = color_theme_from_string(*color_theme); parsed.has_value())
             appearance.color_theme = *parsed;
     }
+    if (auto density = settings.as_object().get_string(UI_DENSITY_KEY); density.has_value()) {
+        if (*density == "compact"sv)
+            appearance.density = BrowserUIDensity::Compact;
+        else if (*density == "regular"sv)
+            appearance.density = BrowserUIDensity::Regular;
+    }
+    if (auto compact_titles = settings.as_object().get_bool(COMPACT_TAB_TITLES_KEY); compact_titles.has_value())
+        appearance.compact_tab_titles = *compact_titles;
+    if (auto family = settings.as_object().get_string(BROWSER_FONT_FAMILY_KEY); family.has_value()
+        && !family->is_empty() && family->bytes().size() <= MAX_BROWSER_FONT_FAMILY_BYTES)
+        appearance.browser_font_family = *family;
+    if (auto size = settings.as_object().get_integer<u8>(BROWSER_FONT_SIZE_KEY); size.has_value() && *size >= 10 && *size <= 24)
+        appearance.browser_font_size = *size;
 
     return appearance;
 }
@@ -1443,12 +1855,13 @@ void Settings::set_zoom_for_host(String const& host, double zoom_level)
         observer.content_settings_changed();
 }
 
-TabSettings Settings::parse_tab_settings(JsonValue const& settings)
+TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings fallback)
 {
     if (!settings.is_object())
-        return {};
+        return fallback;
 
-    TabSettings tab_settings;
+    auto previous = fallback;
+    TabSettings tab_settings = move(fallback);
 
     if (auto vertical_tabs_enabled = settings.as_object().get_bool(VERTICAL_TABS_ENABLED_KEY); vertical_tabs_enabled.has_value())
         tab_settings.vertical_tabs_enabled = *vertical_tabs_enabled;
@@ -1491,11 +1904,69 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings)
     if (auto everything_in_sidebar = settings.as_object().get_bool(EVERYTHING_IN_SIDEBAR_KEY); everything_in_sidebar.has_value())
         tab_settings.everything_in_sidebar = *everything_in_sidebar;
 
+    if (auto position = settings.as_object().get_string(TAB_BAR_POSITION_KEY); position.has_value()) {
+        if (auto parsed = tab_bar_position_from_string(*position); parsed.has_value())
+            tab_settings.tab_bar_position = *parsed;
+    }
+    if (auto enabled = settings.as_object().get_bool(SHOW_TAB_CLOSE_BUTTON_KEY); enabled.has_value())
+        tab_settings.show_tab_close_button = *enabled;
+    if (auto policy = settings.as_object().get_string(TAB_CLOSE_BUTTON_POLICY_KEY); policy.has_value()) {
+        if (auto parsed = tab_close_button_policy_from_string(*policy); parsed.has_value())
+            tab_settings.tab_close_button_policy = *parsed;
+    }
+    if (auto side = settings.as_object().get_string(TAB_CLOSE_BUTTON_SIDE_KEY); side.has_value()) {
+        if (auto parsed = tab_close_button_side_from_string(*side); parsed.has_value())
+            tab_settings.tab_close_button_side = *parsed;
+    }
+    if (auto overflow = settings.as_object().get_string(TAB_OVERFLOW_MODE_KEY); overflow.has_value()) {
+        if (auto parsed = tab_overflow_mode_from_string(*overflow); parsed.has_value())
+            tab_settings.tab_overflow_mode = *parsed;
+    }
+    if (auto width = settings.as_object().get_integer<u16>(ACTIVE_TAB_MINIMUM_WIDTH_KEY); width.has_value())
+        tab_settings.active_tab_minimum_width = clamp(*width, static_cast<u16>(60), static_cast<u16>(480));
+    if (auto compact = settings.as_object().get_bool(COMPACT_TAB_STYLE_KEY); compact.has_value())
+        tab_settings.compact_tab_style = *compact;
+    if (auto stacking = settings.as_object().get_bool(STACKING_ENABLED_KEY); stacking.has_value())
+        tab_settings.stacking_enabled = *stacking;
+    if (auto delay = settings.as_object().get_integer<u16>(STACKING_DROP_DELAY_MS_KEY); delay.has_value())
+        tab_settings.stacking_drop_delay_ms = clamp(*delay, static_cast<u16>(100), static_cast<u16>(2000));
+    if (auto current_stack = settings.as_object().get_bool(OPEN_NEW_TABS_IN_CURRENT_STACK_KEY); current_stack.has_value())
+        tab_settings.open_new_tabs_in_current_stack = *current_stack;
+    if (auto related = settings.as_object().get_bool(ACTIVATE_RELATED_TAB_ON_CLOSE_KEY); related.has_value())
+        tab_settings.activate_related_tab_on_close = *related;
+    if (auto policy = settings.as_object().get_string(CLOSE_TAB_ACTIVATION_POLICY_KEY); policy.has_value()) {
+        if (auto parsed = close_tab_activation_policy_from_string(*policy); parsed.has_value())
+            tab_settings.close_tab_activation_policy = *parsed;
+    }
+    if (auto focus = settings.as_object().get_bool(FOCUS_PAGE_ON_NEW_TAB_KEY); focus.has_value())
+        tab_settings.focus_page_on_new_tab = *focus;
+    if (auto position = settings.as_object().get_string(NEW_TAB_POSITION_KEY); position.has_value()) {
+        if (auto parsed = new_tab_position_from_string(*position); parsed.has_value())
+            tab_settings.new_tab_position = *parsed;
+    }
+    if (auto position = settings.as_object().get_string(DUPLICATE_TAB_POSITION_KEY); position.has_value()) {
+        if (auto parsed = duplicate_tab_position_from_string(*position); parsed.has_value())
+            tab_settings.duplicate_tab_position = *parsed;
+    }
+    if (auto background = settings.as_object().get_bool(OPEN_LINKS_IN_BACKGROUND_KEY); background.has_value())
+        tab_settings.open_links_in_background = *background;
+    if (auto keep_open = settings.as_object().get_bool(KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY); keep_open.has_value())
+        tab_settings.keep_window_open_on_last_tab = *keep_open;
+    if (auto confirm = settings.as_object().get_bool(CONFIRM_CLOSE_TABS_KEY); confirm.has_value())
+        tab_settings.confirm_close_tabs = *confirm;
+    if (auto threshold = settings.as_object().get_integer<u16>(CONFIRM_CLOSE_TAB_THRESHOLD_KEY); threshold.has_value())
+        tab_settings.confirm_close_tab_threshold = clamp(*threshold, static_cast<u16>(1), static_cast<u16>(9999));
+    if (auto action = settings.as_object().get_string(LEAF_DOUBLE_CLICK_ACTION_KEY); action.has_value()) {
+        if (auto parsed = leaf_double_click_action_from_string(*action); parsed.has_value())
+            tab_settings.leaf_double_click_action = *parsed;
+    }
+    normalize_tab_settings(tab_settings, previous);
     return tab_settings;
 }
 
 void Settings::set_tab_settings(TabSettings tab_settings)
 {
+    normalize_tab_settings(tab_settings, m_tab_settings);
     OrderedHashTable<String> canonical_sites;
     size_t examined_sites = 0;
     for (auto const& site : tab_settings.hibernation_site_exclusions) {
