@@ -75,6 +75,8 @@ public:
         int preferred_horizontal_item_width { 184 };
         int vertical_item_height { 32 };
         int horizontal_row_height { 36 };
+        bool align_next_close_button { true };
+        bool remove_tab_spacing_when_maximized { false };
         bool stacking_enabled { true };
         u64 stacking_drop_delay_ms { 450 };
     };
@@ -220,6 +222,8 @@ private:
     QRect item_rect(size_t index) const;
     QRect close_button_rect(size_t index) const;
     bool close_button_visible(WebView::ModelItemId) const;
+    void restore_close_alignment();
+    void align_next_close_target(QPoint global_position);
     size_t horizontal_item_extent() const;
     size_t horizontal_item_extent_at(size_t index) const;
     size_t horizontal_item_start(size_t index) const;
@@ -249,6 +253,10 @@ private:
     Optional<WebView::ModelItemId> m_hovered;
     Optional<WebView::ModelItemId> m_close_button_hovered;
     Optional<WebView::ModelItemId> m_close_button_pressed;
+    Optional<WebView::ModelItemId> m_close_alignment_waiting_for_removal;
+    Optional<QPoint> m_close_alignment_global_position;
+    Optional<int> m_close_alignment_original_scroll_value;
+    int m_close_alignment_transient_offset { 0 };
     Optional<WebView::ModelItemId> m_left_pressed_item;
     QPoint m_left_press_position;
     QPoint m_last_drag_global_position;

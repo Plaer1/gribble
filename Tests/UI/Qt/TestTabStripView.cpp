@@ -14,6 +14,7 @@
 #include <QAccessibleActionInterface>
 #include <QApplication>
 #include <QColor>
+#include <QCursor>
 #include <QImage>
 #include <QRect>
 #include <QKeyEvent>
@@ -448,6 +449,49 @@ TEST_CASE(preferred_horizontal_extent_does_not_feedback_from_the_viewport)
     view.resize(1200, 36);
     QApplication::processEvents();
     EXPECT_EQ(view.preferred_projection_content_extent(), preferred_extent);
+}
+
+TEST_CASE(close_alignment_keeps_next_close_target_under_pointer_without_overflow)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "One"_string, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .title = "Two"_string, .url = strip_test_url() },
+        { .id = 3, .window_id = 1, .title = "Three"_string, .url = strip_test_url() },
+    }));
+    Ladybird::TabStripView view(model, 1);
+    view.resize(400, 36);
+    view.show();
+    view.set_selected(ModelItemId::tab(1));
+    Optional<ModelItemId> close_request;
+    view.set_on_close_requested([&](auto item) { close_request = item; });
+    QApplication::processEvents();
+    EXPECT_EQ(view.horizontalScrollBar()->maximum(), 0);
+
+    auto first_rect = view.item_rect_global(ModelItemId::tab(1));
+    ASSERT(first_rect.has_value());
+    auto pointer_global = QPoint(first_rect->right() - 17, first_rect->center().y());
+    auto original_cursor_position = QCursor::pos();
+    QCursor::setPos(pointer_global);
+    auto pointer_local = view.viewport()->mapFromGlobal(pointer_global);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(pointer_local), QPointF(pointer_local), QPointF(pointer_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(pointer_local), QPointF(pointer_local), QPointF(pointer_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &release);
+    EXPECT(close_request.has_value() && close_request.value() == ModelItemId::tab(1));
+
+    MUST(model.close_snapshot({ 1 }));
+    TabModelDelta removed;
+    removed.removed.append(ModelItemId::tab(1));
+    view.refresh(removed);
+    QApplication::processEvents();
+
+    auto next_rect = view.item_rect_global(ModelItemId::tab(2));
+    ASSERT(next_rect.has_value());
+    EXPECT_EQ(view.horizontalScrollBar()->maximum(), 0);
+    EXPECT(view.item_at_global(pointer_global).has_value() && view.item_at_global(pointer_global).value() == ModelItemId::tab(2));
+    EXPECT_EQ(next_rect->right() - 18, pointer_global.x());
+    QCursor::setPos(original_cursor_position);
 }
 
 TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_keeps_viewport)

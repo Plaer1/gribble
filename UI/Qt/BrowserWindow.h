@@ -338,8 +338,12 @@ private:
         Optional<WebView::StackId> parent_stack;
         size_t sibling_index { 0 };
         Optional<WebView::SessionTabId> source_tab;
+        Optional<WebView::SessionTabId> create_stack_with_source;
+        Optional<WebView::StackId> created_stack;
     };
     TabInsertionPlacement resolve_tab_insertion_placement(TabLocation, Web::HTML::ActivateTab);
+    void complete_tab_insertion_placement(TabInsertionPlacement&, WebView::SessionTabId);
+    void maybe_open_stack_name_editor(WebView::StackId, bool foreground);
     Optional<size_t> flat_model_index(WebView::SessionTabId) const;
     void apply_tab_presentation_settings();
     void handle_leaf_double_click(WebView::SessionTabId);

@@ -1125,10 +1125,19 @@ BrowserWindow::TabInsertionPlacement BrowserWindow::resolve_tab_insertion_placem
             return placement;
         }
         bool keep_in_related_stack = Application::settings().tab_settings().open_new_tabs_in_current_stack;
-        if (source->parent_stack.has_value() && position == WebView::NewTabPosition::StackRelated) {
+        if (position == WebView::NewTabPosition::StackRelated && source->parent_stack.has_value()) {
             placement.parent_stack = source->parent_stack;
             placement.sibling_index = model.children(m_logical_window_id, placement.parent_stack).size();
             return placement;
+        }
+        if (position == WebView::NewTabPosition::StackRelated && !source->pinned) {
+            auto siblings = model.children(m_logical_window_id, source->parent_stack);
+            auto source_position = siblings.find_first_index(WebView::ModelItemId::tab(source->id));
+            if (source_position.has_value()) {
+                placement.create_stack_with_source = source->id;
+                placement.sibling_index = source_position.value() + 1;
+                return placement;
+            }
         }
         if (source->parent_stack.has_value() && keep_in_related_stack)
             placement.parent_stack = source->parent_stack;
@@ -1183,6 +1192,85 @@ BrowserWindow::TabInsertionPlacement BrowserWindow::resolve_tab_insertion_placem
         placement.sibling_index = max(placement.sibling_index, pinned_prefix);
     }
     return placement;
+}
+
+void BrowserWindow::complete_tab_insertion_placement(TabInsertionPlacement& placement, WebView::SessionTabId new_tab_id)
+{
+    if (!placement.create_stack_with_source.has_value())
+        return;
+
+    auto source_id = placement.create_stack_with_source.value();
+    auto& model = session().tab_model();
+    auto const* source = model.tab(source_id);
+    auto const* new_tab = model.tab(new_tab_id);
+    if (!source || !new_tab || source->window_id != m_logical_window_id || new_tab->window_id != m_logical_window_id
+        || source->parent_stack.has_value() || new_tab->parent_stack.has_value() || source->pinned || new_tab->pinned
+        || hibernation_tab_is_blocked(source_id)) {
+        statusBar()->showMessage("Could not place the new tab in a related stack", 6000);
+        placement.create_stack_with_source.clear();
+        return;
+    }
+
+    auto stack_id = unused_stack_id();
+    if (!stack_id.has_value()) {
+        statusBar()->showMessage("No stack identifiers are available", 6000);
+        placement.create_stack_with_source.clear();
+        return;
+    }
+
+    auto stack_name = source->display_title_override.has_value() ? source->display_title_override.value() : source->title;
+    if (stack_name.is_empty())
+        stack_name = "Related tabs"_string;
+    Vector<WebView::SessionTabId> stack_children;
+    stack_children.append(source_id);
+    stack_children.append(new_tab_id);
+    auto created = model.create_stack_with_tabs({ .id = stack_id.value(), .window_id = m_logical_window_id, .name = move(stack_name) }, move(stack_children));
+    if (created.is_error()) {
+        dbgln("Unable to create the related stack: {}", created.error());
+        statusBar()->showMessage("Could not place the new tab in a related stack", 6000);
+        placement.create_stack_with_source.clear();
+        return;
+    }
+
+    placement.parent_stack = stack_id.value();
+    placement.sibling_index = 1;
+    placement.create_stack_with_source.clear();
+    placement.created_stack = stack_id.value();
+    persist_stack_mutation();
+}
+
+void BrowserWindow::maybe_open_stack_name_editor(WebView::StackId stack_id, bool foreground)
+{
+    auto const& settings = Application::settings().tab_settings();
+    if (!settings.auto_open_stack_editor || !foreground || !isActiveWindow())
+        return;
+    auto const* stack = session().tab_model().stack(stack_id);
+    if (!stack || stack->window_id != m_logical_window_id)
+        return;
+
+    auto* dialog = new QInputDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowModality(Qt::NonModal);
+    dialog->setInputMode(QInputDialog::TextInput);
+    dialog->setWindowTitle("Name Stack");
+    dialog->setLabelText("Stack name:");
+    dialog->setTextValue(qstring_from_ak_string(stack->name));
+    QObject::connect(dialog, &QInputDialog::textValueSelected, this, [this, stack_id](QString value) {
+        auto name = value.trimmed();
+        if (name.isEmpty())
+            return;
+        auto& model = session().tab_model();
+        auto const* current = model.stack(stack_id);
+        if (!current || current->window_id != m_logical_window_id)
+            return;
+        auto renamed = model.rename_stack(stack_id, ak_string_from_qstring(name), current->color);
+        if (renamed.is_error()) {
+            statusBar()->showMessage(qformatted("Unable to rename the stack: {}", renamed.error()), 8000);
+            return;
+        }
+        persist_stack_mutation();
+    });
+    dialog->open();
 }
 
 Optional<size_t> BrowserWindow::flat_model_index(WebView::SessionTabId id) const
@@ -1781,6 +1869,7 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, Optional
     auto placement = resolve_tab_insertion_placement(location, activate_tab);
     auto logical_id = create_logical_tab_record(URL::about_blank(), "New Tab"_string, false, activate_tab == Web::HTML::ActivateTab::Yes, {}, nullptr, placement.parent_stack);
     VERIFY(logical_id.has_value());
+    complete_tab_insertion_placement(placement, *logical_id);
     auto siblings = session().tab_model().children(m_logical_window_id, placement.parent_stack);
     auto insertion_sibling_index = min(placement.sibling_index, siblings.size() - 1);
     if (auto result = session().tab_model().reorder(WebView::ModelItemId::tab(*logical_id), insertion_sibling_index); result.is_error())
@@ -1797,6 +1886,8 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, Optional
         if (activate_tab == Web::HTML::ActivateTab::Yes && Application::settings().tab_settings().focus_page_on_new_tab)
             tab->view().setFocus(Qt::OtherFocusReason);
     }
+    if (placement.created_stack.has_value())
+        maybe_open_stack_name_editor(placement.created_stack.value(), m_current_tab == tab);
     if (placement.source_tab.has_value()) {
         m_opener_by_tab.set(*logical_id, placement.source_tab.value());
         if (activate_tab == Web::HTML::ActivateTab::No && location.kind() == TabLocation::Kind::RelatedTab)
@@ -1828,6 +1919,7 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocat
     auto placement = resolve_tab_insertion_placement(location, activate_tab);
     auto logical_id = create_logical_tab_record(URL::about_blank(), "New Tab"_string, false, activate_tab == Web::HTML::ActivateTab::Yes, {}, nullptr, placement.parent_stack);
     VERIFY(logical_id.has_value());
+    complete_tab_insertion_placement(placement, *logical_id);
     auto siblings = session().tab_model().children(m_logical_window_id, placement.parent_stack);
     auto insertion_sibling_index = min(placement.sibling_index, siblings.size() - 1);
     if (auto result = session().tab_model().reorder(WebView::ModelItemId::tab(*logical_id), insertion_sibling_index); result.is_error())
@@ -1852,6 +1944,8 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocat
             tab->view().setFocus(Qt::OtherFocusReason);
     } else if (location.kind() == TabLocation::Kind::AfterCurrentTab)
         m_background_tabs_from_current_tab.append(tab);
+    if (placement.created_stack.has_value())
+        maybe_open_stack_name_editor(placement.created_stack.value(), m_current_tab == tab);
     update_audio_policy();
     sync_session_tab_order();
     return *tab;
@@ -2268,6 +2362,9 @@ void BrowserWindow::handle_tab_stack_drop_intent(TabStackDragIntent::DropIntent 
             return;
         }
         persist_stack_mutation();
+        auto active_tab = model.active_tab(m_logical_window_id);
+        bool foreground = active_tab.has_value() && (active_tab.value() == intent.source.value || active_tab.value() == intent.target.value);
+        maybe_open_stack_name_editor(stack_id.value(), foreground);
         return;
     }
 
@@ -5392,6 +5489,7 @@ void BrowserWindow::changeEvent(QEvent* event)
         update_menu_bar_window_control_icons();
         update_tab_button_icons();
     } else if (event->type() == QEvent::WindowStateChange) {
+        apply_tab_presentation_settings();
         update_menu_bar_visibility();
         update_menu_bar_window_control_icons();
         update_tab_button_icons();
@@ -6508,6 +6606,8 @@ void BrowserWindow::apply_tab_presentation_settings()
     auto strip_font_height = QFontMetrics(m_tabs_container->font()).height();
     options.horizontal_row_height = max(ChromeStyle::density_metric(36, 32), strip_font_height + 8);
     options.vertical_item_height = max(ChromeStyle::density_metric(32, 28), strip_font_height + 8);
+    options.align_next_close_button = settings.align_next_close_button;
+    options.remove_tab_spacing_when_maximized = settings.remove_tab_spacing_maximized && isMaximized();
     options.stacking_enabled = settings.stacking_enabled;
     options.stacking_drop_delay_ms = settings.stacking_drop_delay_ms;
     m_tabs_container->set_tab_presentation_options(options);
