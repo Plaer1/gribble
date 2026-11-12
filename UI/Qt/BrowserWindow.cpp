@@ -1070,7 +1070,13 @@ BrowserWindow::TabInsertionPlacement BrowserWindow::resolve_tab_insertion_placem
 {
     auto const& model = session().tab_model();
     auto root_children = model.children(m_logical_window_id);
-    TabInsertionPlacement placement { .sibling_index = root_children.size() };
+    TabInsertionPlacement placement {
+        .parent_stack = {},
+        .sibling_index = root_children.size(),
+        .source_tab = {},
+        .create_stack_with_source = {},
+        .created_stack = {},
+    };
 
     auto source_id = location.related_tab_id();
     if (!source_id.has_value() && location.kind() == TabLocation::Kind::AfterCurrentTab && m_current_tab)
@@ -1224,7 +1230,7 @@ void BrowserWindow::complete_tab_insertion_placement(TabInsertionPlacement& plac
     Vector<WebView::SessionTabId> stack_children;
     stack_children.append(source_id);
     stack_children.append(new_tab_id);
-    auto created = model.create_stack_with_tabs({ .id = stack_id.value(), .window_id = m_logical_window_id, .name = move(stack_name) }, move(stack_children));
+    auto created = model.create_stack_with_tabs({ .id = stack_id.value(), .window_id = m_logical_window_id, .name = AK::move(stack_name) }, AK::move(stack_children));
     if (created.is_error()) {
         dbgln("Unable to create the related stack: {}", created.error());
         statusBar()->showMessage("Could not place the new tab in a related stack", 6000);
