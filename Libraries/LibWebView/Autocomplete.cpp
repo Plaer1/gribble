@@ -482,8 +482,15 @@ void Autocomplete::deliver_current_result()
         move(additional_suggestions),
         make_remote_suggestions(m_remote_suggestions),
         m_max_suggestions);
-    for (auto& suggestion : merged_suggestions)
+    for (auto& suggestion : merged_suggestions) {
         suggestion.highlight_input = m_trimmed_query;
+        if (suggestion.source == AutocompleteSuggestionSource::Search && m_search_engine_for_query.has_value()) {
+            suggestion.search_target = AutocompleteSearchTarget {
+                .engine = *m_search_engine_for_query,
+                .used_nickname = m_search_query_used_nickname,
+            };
+        }
+    }
     auto result_kind = m_local_query_complete && m_remote_query_complete && m_external_url_handler_query_complete
         ? AutocompleteResultKind::Final
         : AutocompleteResultKind::Intermediate;

@@ -67,6 +67,11 @@ struct LocalTabSuggestionTarget {
     bool operator==(LocalTabSuggestionTarget const&) const = default;
 };
 
+struct AutocompleteSearchTarget {
+    SearchEngine engine;
+    bool used_nickname { false };
+};
+
 struct WEBVIEW_API AutocompleteSuggestion {
     AutocompleteSuggestionSource source { AutocompleteSuggestionSource::Search };
     String text;
@@ -84,6 +89,7 @@ struct WEBVIEW_API AutocompleteSuggestion {
     bool is_verbatim { false };
     bool can_be_automatically_selected { true };
     bool can_be_inline_completed { false };
+    Optional<AutocompleteSearchTarget> search_target {};
 };
 
 struct AutocompleteMatchRange {

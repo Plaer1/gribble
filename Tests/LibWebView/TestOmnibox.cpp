@@ -1153,6 +1153,55 @@ TEST_CASE(committing_may_reentrantly_end_editing)
     EXPECT(!harness.omnibox.is_popup_visible());
 }
 
+TEST_CASE(search_suggestion_commit_retains_its_engine_and_query)
+{
+    WebView::SearchEngine default_get_engine {
+        .name = "Default GET"_string,
+        .query_url = "https://get.example/search?q=%s"_string,
+        .id = "builtin:default-get"_string,
+    };
+    WebView::SearchEngine nickname_post_engine {
+        .name = "Nickname POST"_string,
+        .query_url = "https://post.example/search"_string,
+        .id = "custom:nickname-post"_string,
+        .nickname = "post"_string,
+        .query_method = WebView::SearchRequestMethod::PostForm,
+        .query_parameters = { { .name = "q"_string, .value_template = "{{searchTerms}}"_string } },
+    };
+    EXPECT_EQ(default_get_engine.query_method, WebView::SearchRequestMethod::Get);
+
+    Harness harness;
+    harness.begin_editing("ordinary terms"sv);
+    harness.omnibox.text_edited("ordinary terms"_string, true);
+    auto default_suggestion = search_row("ordinary terms"sv);
+    default_suggestion.search_target = WebView::AutocompleteSearchTarget {
+        .engine = default_get_engine,
+        .used_nickname = false,
+    };
+    harness.provider->deliver({ move(default_suggestion) });
+    harness.omnibox.suggestion_clicked(0);
+    VERIFY(harness.omnibox.search_target_for_last_commit().has_value());
+    EXPECT_EQ(harness.omnibox.search_target_for_last_commit()->engine.id, "builtin:default-get"sv);
+    EXPECT_EQ(harness.omnibox.search_target_for_last_commit()->engine.query_method, WebView::SearchRequestMethod::Get);
+    EXPECT_EQ(harness.commits.last(), "ordinary terms"sv);
+
+    harness.begin_editing();
+    harness.omnibox.text_edited("@post café & tea?#"_string, true);
+    auto suggestion = search_row("café & tea?#"sv);
+    suggestion.search_target = WebView::AutocompleteSearchTarget {
+        .engine = nickname_post_engine,
+        .used_nickname = true,
+    };
+    harness.provider->deliver({ move(suggestion) });
+    harness.omnibox.suggestion_clicked(0);
+
+    VERIFY(harness.omnibox.search_target_for_last_commit().has_value());
+    EXPECT_EQ(harness.omnibox.search_target_for_last_commit()->engine.id, "custom:nickname-post"sv);
+    EXPECT_EQ(harness.omnibox.search_target_for_last_commit()->engine.query_method, WebView::SearchRequestMethod::PostForm);
+    EXPECT(harness.omnibox.search_target_for_last_commit()->used_nickname);
+    EXPECT_EQ(harness.commits.last(), "café & tea?#"sv);
+}
+
 TEST_CASE(local_tab_suggestion_activates_exact_native_target)
 {
     Harness harness;

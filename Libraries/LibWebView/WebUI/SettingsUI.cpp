@@ -620,6 +620,16 @@ void SettingsUI::set_config_variable(JsonValue const& variable)
 void SettingsUI::load_available_engines()
 {
     JsonArray search_engines;
+    auto serialize_parameters = [](ReadonlySpan<WebView::SearchParameter> parameters) {
+        JsonArray serialized;
+        for (auto const& parameter : parameters) {
+            JsonObject field;
+            field.set("name"sv, parameter.name);
+            field.set("value"sv, parameter.value_template);
+            serialized.must_append(move(field));
+        }
+        return serialized;
+    };
     auto append_engine = [&](WebView::SearchEngine const& engine, bool builtin) {
         JsonObject object;
         object.set("id"sv, engine.id);
@@ -629,6 +639,18 @@ void SettingsUI::load_available_engines()
         object.set("supportsImageSearch"sv, engine.image_search.has_value());
         object.set("builtin"sv, builtin);
         object.set("order"sv, engine.order);
+        object.set("url"sv, engine.query_url);
+        object.set("method"sv, engine.query_method == WebView::SearchRequestMethod::Get ? "get"sv : "post-form"sv);
+        object.set("parameters"sv, serialize_parameters(engine.query_parameters));
+        if (engine.suggestions.has_value())
+            object.set("suggestionsUrl"sv, engine.suggestions->query_url);
+        if (engine.image_search.has_value()) {
+            JsonObject image;
+            image.set("url"sv, engine.image_search->action_url);
+            image.set("method"sv, engine.image_search->method == WebView::SearchRequestMethod::Get ? "get"sv : "post-form"sv);
+            image.set("parameters"sv, serialize_parameters(engine.image_search->parameters));
+            object.set("imageSearch"sv, move(image));
+        }
         search_engines.must_append(move(object));
     };
     for (auto const& engine : WebView::builtin_search_engines())

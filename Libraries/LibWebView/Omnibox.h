@@ -96,6 +96,7 @@ public:
     // State for the chrome:
     String const& query() const { return m_query; }
     OmniboxDestinationKind destination_kind_for_last_commit() const { return m_destination_kind_for_last_commit; }
+    Optional<AutocompleteSearchTarget> const& search_target_for_last_commit() const { return m_search_target_for_last_commit; }
     bool is_editing() const { return m_is_editing; }
     bool is_popup_visible() const { return m_popup_visible; }
     Vector<AutocompleteSuggestion> const& suggestions() const { return m_suggestions; }
@@ -210,6 +211,7 @@ private:
     u64 m_next_query_id { 0 };
     Optional<AutocompleteQueryID> m_active_query_id;
     OmniboxDestinationKind m_destination_kind_for_last_commit { OmniboxDestinationKind::URL };
+    Optional<AutocompleteSearchTarget> m_search_target_for_last_commit;
 };
 
 }

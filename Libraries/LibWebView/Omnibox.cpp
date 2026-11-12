@@ -159,6 +159,7 @@ void Omnibox::begin_editing(String text)
     m_cursor_at_end = true;
     m_completion_suggestion = {};
     m_retained_engagement_input = {};
+    m_search_target_for_last_commit = {};
     m_completion_suppression = Empty {};
     m_user_rejected_completion = false;
     m_active_query_id = {};
@@ -620,6 +621,7 @@ void Omnibox::activate_selected_suggestion()
 void Omnibox::commit_suggestion(size_t suggestion_index, bool should_record_engagement, bool was_explicit)
 {
     auto suggestion = m_suggestions[suggestion_index];
+    m_search_target_for_last_commit = suggestion.source == AutocompleteSuggestionSource::Search ? suggestion.search_target : Optional<AutocompleteSearchTarget> {};
     if (suggestion.local_tab_target.has_value()) {
         auto target = *suggestion.local_tab_target;
         end_editing();
@@ -654,6 +656,7 @@ void Omnibox::commit_suggestion_text(String text, OmniboxDestinationKind destina
 
 void Omnibox::commit_verbatim(String text)
 {
+    m_search_target_for_last_commit = {};
     auto destination_kind = classify_user_input(text).classification != UserInputClassification::Search
         ? OmniboxDestinationKind::URL
         : OmniboxDestinationKind::Search;

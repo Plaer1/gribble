@@ -485,27 +485,47 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::IsPrivate is_private, Optio
         auto ctrl_held = QApplication::keyboardModifiers() & Qt::ControlModifier;
         auto append_tld = ctrl_held ? WebView::AppendTLD::Yes : WebView::AppendTLD::No;
 
-        auto search_engine = Application::settings().search_engine_settings().address_search_enabled
-            ? Application::settings().search_engine_for(m_is_private)
-            : Optional<WebView::SearchEngine> {};
+        auto committed_search_target = m_omnibox.search_target_for_last_commit();
+        auto search_engine = committed_search_target.has_value()
+            ? Optional<WebView::SearchEngine> { committed_search_target->engine }
+            : Application::settings().search_engine_settings().address_search_enabled
+                ? Application::settings().search_engine_for(m_is_private)
+                : Optional<WebView::SearchEngine> {};
         auto url = WebView::sanitize_url(input, search_engine, append_tld);
         auto classified_input = WebView::classify_user_input(input, append_tld);
-        if (destination_kind == WebView::OmniboxDestinationKind::Search
-            || classified_input.classification != WebView::UserInputClassification::ExternalURL)
-            set_url(url);
 
         Optional<Web::HTML::PreparedNavigationDescriptor> prepared_navigation;
         if (destination_kind == WebView::OmniboxDestinationKind::Search) {
-            auto resolved = Application::settings().search_engine_settings().address_search_enabled
-                ? Application::settings().resolve_search_query(m_is_private, input.bytes_as_string_view())
-                : Optional<WebView::ResolvedSearchQuery> {};
-            if (resolved.has_value()) {
-                if (resolved->used_nickname)
-                    Application::settings().remember_search_engine_use(resolved->engine);
-                if (auto prepared = WebView::prepare_search_navigation(resolved->engine, resolved->query); !prepared.is_error())
+            if (committed_search_target.has_value()) {
+                if (committed_search_target->used_nickname)
+                    Application::settings().remember_search_engine_use(committed_search_target->engine);
+                auto prepared = WebView::prepare_search_navigation(committed_search_target->engine, input.bytes_as_string_view());
+                if (prepared.is_error()) {
+                    url = {};
+                } else {
                     prepared_navigation = prepared.release_value();
+                    url = prepared_navigation->url;
+                }
+            } else {
+                auto resolved = Application::settings().search_engine_settings().address_search_enabled
+                    ? Application::settings().resolve_search_query(m_is_private, input.bytes_as_string_view())
+                    : Optional<WebView::ResolvedSearchQuery> {};
+                if (resolved.has_value()) {
+                    if (resolved->used_nickname)
+                        Application::settings().remember_search_engine_use(resolved->engine);
+                    if (auto prepared = WebView::prepare_search_navigation(resolved->engine, resolved->query); !prepared.is_error()) {
+                        prepared_navigation = prepared.release_value();
+                        url = prepared_navigation->url;
+                    } else {
+                        url = {};
+                    }
+                }
             }
         }
+
+        if (destination_kind == WebView::OmniboxDestinationKind::Search
+            || classified_input.classification != WebView::UserInputClassification::ExternalURL)
+            set_url(url);
 
         if (on_navigation)
             on_navigation(input, AK::move(url), destination_kind, AK::move(prepared_navigation));
