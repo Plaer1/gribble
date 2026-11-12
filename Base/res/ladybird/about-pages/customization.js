@@ -364,7 +364,7 @@ function updateLibraryControls() {
     const canReorder = currentFilter !== "menu" && currentFilter !== "all" && searchQuery === ""
         && enabledFilter === "all" && scopeFilter === "all" && sortOrder === "execution";
     const notice = document.querySelector("#order-notice");
-    notice.hidden = canReorder || currentFilter === "menu";
+    notice.hidden = lastListItems.length === 0 || canReorder || currentFilter === "menu";
     if (currentFilter === "all") {
         notice.textContent = "Choose Scripts or Styles to reorder items; moves follow each kind's execution order.";
     } else if (sortOrder !== "execution") {
@@ -481,7 +481,7 @@ async function loadPage(statusSelectionGeneration = null) {
             return;
         hasMore = result.hasMore;
         if (status.textContent === "Loading saved customizations…")
-            setStatus(result.items.length ? "Library loaded." : "Library loaded. No saved customizations yet.");
+            setStatus("Library loaded.");
         document.querySelector("#previous-page").disabled = pageOffset === 0;
         document.querySelector("#next-page").disabled = !hasMore;
         list.replaceChildren();
@@ -493,13 +493,10 @@ async function loadPage(statusSelectionGeneration = null) {
         const lastShown = requestedOffset + result.items.length;
         document.querySelector("#library-summary").textContent = result.items.length
             ? "Showing " + firstShown + "–" + lastShown + ". Use search, type, status, or site-scope filters to narrow the library."
-            : "No saved items match the current search and filters.";
+            : hasAnyFilter ? "No saved items match the current search and filters." : "0 saved items.";
         updateLibraryControls();
         if (visibleItems.length === 0) {
-            const emptyText = !hasAnyFilter
-                ? "No " + (requestedKind === "style" ? "user styles" : requestedKind === "script" ? "userscripts" : "customizations") + " are saved yet."
-                : "No saved items match the current search and filters.";
-            appendTextItem(list, emptyText);
+            // The summary handles filtered no-results; the visible empty-library note gives the unfiltered next step.
             void refreshRuntimeStatus();
             return;
         }
