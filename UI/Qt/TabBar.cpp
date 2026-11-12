@@ -1457,14 +1457,30 @@ void TabBar::paintEvent(QPaintEvent*)
 
         auto icon = tabIcon(index);
         auto* tab_for_index = m_tab_widget ? m_tab_widget->tab(index) : nullptr;
-        auto needs_attention = tab_for_index && tab_for_index->needs_attention() && !is_selected;
-        auto favicon_shrink = tab_for_index ? tab_for_index->loading_favicon_shrink() : 0;
+        auto needs_attention = Application::settings().tab_settings().show_unread_indicators && tab_for_index && tab_for_index->needs_attention() && !is_selected;
+        auto favicon_shrink = tab_for_index && m_load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner ? tab_for_index->loading_favicon_shrink() : 0;
         auto paint_icon = [&](QRect const& icon_rect) {
             if (ring_opacity > 0) {
                 painter.save();
                 painter.setOpacity(ring_opacity);
                 ChromeStyle::paint_loading_ring(painter, Theme::chrome_palette(*this), QRectF(icon_rect).center(), ChromeStyle::LoadingRingSize::Favicon, tab_for_index && tab_for_index->is_waiting_for_response() ? ChromeStyle::LoadingPhase::WaitingForResponse : ChromeStyle::LoadingPhase::Receiving);
                 painter.restore();
+            }
+            if (tab_for_index && tab_for_index->is_loading() && m_load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress) {
+                painter.save();
+                painter.setPen(QPen(palette().color(QPalette::Highlight), 2));
+                painter.setBrush(Qt::NoBrush);
+                auto phase = SystemAppearance::prefers_reduced_motion() ? 0.5 : m_loading_ring_animation->currentValue().toReal();
+                painter.drawArc(icon_rect.adjusted(1, 1, -1, -1), qRound(phase * 360) * 16, 110 * 16);
+                painter.restore();
+            }
+            if (tab_for_index && tab_for_index->is_loading() && m_load_progress_mode == WebView::TabLoadProgressMode::ProgressBar) {
+                auto bar = QRect(shape_rect.left() + 5, shape_rect.bottom() - 3, max(0, shape_rect.width() - 10), 2);
+                painter.fillRect(bar, palette().color(QPalette::Mid));
+                auto moving_width = max(8, bar.width() / 3);
+                qreal phase = SystemAppearance::prefers_reduced_motion() ? 0.5 : m_loading_ring_animation->currentValue().toReal();
+                auto x = bar.left() + qRound((bar.width() - moving_width) * phase);
+                painter.fillRect(QRect(x, bar.top(), min(moving_width, bar.right() - x + 1), bar.height()), palette().color(QPalette::Highlight));
             }
             // NB: The fallback globe is drawn on a chrome icon's larger canvas, with room around it, so it is painted at
             //     that size to be about as large as a favicon.
@@ -1895,7 +1911,53 @@ void TabBar::mouseDoubleClickEvent(QMouseEvent* event)
 
 void TabBar::wheelEvent(QWheelEvent* event)
 {
-    // Scrolling moves the tabs when they overflow, and never switches tabs.
+    auto const& tab_settings = Application::settings().tab_settings();
+    bool wheel_modifier_cycles_tabs = event->modifiers().testFlag(Qt::AltModifier) || event->buttons().testFlag(Qt::RightButton);
+    if ((tab_settings.switch_tabs_by_scrolling || wheel_modifier_cycles_tabs) && m_tab_widget && m_tab_widget->count() > 1
+        && !event->modifiers().testFlag(Qt::ShiftModifier)) {
+        auto is_horizontal = tab_layout() == TabLayout::Horizontal;
+        auto dominant_delta = [&](QPoint delta) {
+            if (!is_horizontal)
+                return delta.y();
+            return abs(delta.x()) > abs(delta.y()) ? delta.x() : delta.y();
+        };
+        auto pixel_delta = dominant_delta(event->pixelDelta());
+        auto angle_delta = dominant_delta(event->angleDelta());
+        if (pixel_delta != 0) {
+            if (!m_wheel_accumulator_uses_pixels)
+                m_wheel_tab_switch_accumulator = 0;
+            m_wheel_accumulator_uses_pixels = true;
+            m_wheel_tab_switch_accumulator += pixel_delta;
+            constexpr int TRACKPAD_TAB_SWITCH_DISTANCE = 48;
+            while (abs(m_wheel_tab_switch_accumulator) >= TRACKPAD_TAB_SWITCH_DISTANCE) {
+                auto direction = m_wheel_tab_switch_accumulator > 0 ? 1 : -1;
+                auto current = m_tab_widget->currentIndex();
+                auto next = (current - direction + m_tab_widget->count()) % m_tab_widget->count();
+                m_tab_widget->set_current_index(next);
+                m_wheel_tab_switch_accumulator -= direction * TRACKPAD_TAB_SWITCH_DISTANCE;
+            }
+            event->accept();
+            return;
+        }
+        if (angle_delta != 0) {
+            if (m_wheel_accumulator_uses_pixels)
+                m_wheel_tab_switch_accumulator = 0;
+            m_wheel_accumulator_uses_pixels = false;
+            m_wheel_tab_switch_accumulator += angle_delta;
+            while (abs(m_wheel_tab_switch_accumulator) >= 120) {
+                auto direction = m_wheel_tab_switch_accumulator > 0 ? 1 : -1;
+                auto current = m_tab_widget->currentIndex();
+                auto next = (current - direction + m_tab_widget->count()) % m_tab_widget->count();
+                m_tab_widget->set_current_index(next);
+                m_wheel_tab_switch_accumulator -= direction * 120;
+            }
+            event->accept();
+            return;
+        }
+    }
+
+    // Shift+wheel remains the explicit escape for scrolling the strip when tab switching is enabled.
+    m_wheel_tab_switch_accumulator = 0;
     if (max_scroll_offset() <= 0) {
         event->ignore();
         return;
@@ -2677,6 +2739,8 @@ void TabBar::start_hover_animation(int tab_index, qreal target_progress)
 
 qreal TabBar::loading_ring_opacity(int index) const
 {
+    if (m_load_progress_mode != WebView::TabLoadProgressMode::FaviconSpinner)
+        return 0;
     if (!m_tab_widget || index < 0 || index >= count())
         return 0;
     auto* tab = m_tab_widget->tab(index);
@@ -2687,15 +2751,34 @@ qreal TabBar::loading_ring_opacity(int index) const
 void TabBar::update_loading_ring_animation()
 {
     auto any_tab_loading = false;
-    for (int index = 0; index < count() && !any_tab_loading; ++index)
-        any_tab_loading = loading_ring_opacity(index) > 0;
+    for (int index = 0; index < count() && !any_tab_loading; ++index) {
+        if (!visual_tab_rect(index).intersects(rect()))
+            continue;
+        auto* tab = m_tab_widget ? m_tab_widget->tab(index) : nullptr;
+        if (m_load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner)
+            any_tab_loading = loading_ring_opacity(index) > 0;
+        else if (m_load_progress_mode == WebView::TabLoadProgressMode::ProgressBar || m_load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress)
+            any_tab_loading = tab && tab->is_loading();
+    }
 
-    auto should_run = any_tab_loading && isVisible();
+    auto should_run = any_tab_loading && isVisible()
+        && (m_load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner
+            || m_load_progress_mode == WebView::TabLoadProgressMode::ProgressBar
+            || m_load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress)
+        && !SystemAppearance::prefers_reduced_motion();
     if (should_run && m_loading_ring_animation->state() != QAbstractAnimation::Running)
         m_loading_ring_animation->start();
     else if (!should_run && m_loading_ring_animation->state() != QAbstractAnimation::Stopped)
         m_loading_ring_animation->stop();
     update();
+}
+
+void TabBar::set_load_progress_mode(WebView::TabLoadProgressMode mode)
+{
+    if (m_load_progress_mode == mode)
+        return;
+    m_load_progress_mode = mode;
+    update_loading_ring_animation();
 }
 
 void TabBar::update_microphone_indicators()
@@ -2736,6 +2819,11 @@ void TabBar::schedule_tab_preview(int index)
     if (!m_tab_preview_timer || !m_tab_preview_popup)
         return;
 
+    if (!m_preview_enabled) {
+        hide_tab_preview();
+        return;
+    }
+
     if (!m_tab_widget || index < 0 || index == currentIndex() || index >= count() || m_pressed_tab) {
         hide_tab_preview();
         return;
@@ -2752,7 +2840,7 @@ void TabBar::schedule_tab_preview(int index)
 
 void TabBar::show_tab_preview()
 {
-    if (!m_tab_widget || !m_tab_preview_popup)
+    if (!m_preview_enabled || !m_tab_widget || !m_tab_preview_popup)
         return;
 
     auto index = m_tab_preview_index;
@@ -2769,6 +2857,15 @@ void TabBar::show_tab_preview()
 
     // A tab that hasn't loaded has no page to show, so its preview is its title and URL.
     if (!tab->is_loaded()) {
+        m_tab_preview_popup->set_preview(palette(), tab->title(), qstring_from_ak_string(tab->url().serialize()), {});
+        m_tab_preview_popup->move(tab_preview_position_for(index, m_tab_preview_popup->sizeHint()));
+        m_tab_preview_popup->show();
+        m_tab_preview_popup->raise();
+        m_tab_preview_pointer_timer->start();
+        return;
+    }
+
+    if (!m_preview_thumbnails_enabled) {
         m_tab_preview_popup->set_preview(palette(), tab->title(), qstring_from_ak_string(tab->url().serialize()), {});
         m_tab_preview_popup->move(tab_preview_position_for(index, m_tab_preview_popup->sizeHint()));
         m_tab_preview_popup->show();
@@ -2813,6 +2910,23 @@ void TabBar::hide_tab_preview()
 
     if (m_tab_preview_popup)
         m_tab_preview_popup->hide();
+}
+
+void TabBar::set_preview_enabled(bool enabled)
+{
+    m_preview_enabled = enabled;
+    if (!enabled)
+        hide_tab_preview();
+}
+
+void TabBar::set_preview_thumbnails_enabled(bool enabled)
+{
+    if (m_preview_thumbnails_enabled == enabled)
+        return;
+    m_preview_thumbnails_enabled = enabled;
+    // Closing restores the background page's prior visibility. A later hover may request a fresh
+    // single-tab thumbnail under the new setting.
+    hide_tab_preview();
 }
 
 QPoint TabBar::tab_preview_position_for(int index, QSize const& popup_size) const
@@ -3036,6 +3150,7 @@ void TabBar::set_scroll_offset(int offset)
     m_scroll_offset = clamped_offset;
     update_tab_button_geometry();
     update();
+    update_loading_ring_animation();
 }
 
 void TabBar::ensure_tab_visible(int index)

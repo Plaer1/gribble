@@ -53,6 +53,49 @@
                 cursor: pointer;
             }
 
+            .unread-indicator-style-preview {
+                position: relative;
+                display: inline-block;
+                flex: 0 0 24px;
+                width: 24px;
+                height: 20px;
+                border: 1px solid var(--border-color);
+                border-radius: 4px;
+                background: var(--surface-color, transparent);
+            }
+
+            .unread-indicator-style-preview::after {
+                position: absolute;
+                content: "";
+                background: var(--accent-color, currentColor);
+            }
+
+            .unread-indicator-style-preview[data-style="dot"]::after {
+                width: 7px;
+                height: 7px;
+                right: 4px;
+                top: 4px;
+                border-radius: 50%;
+            }
+
+            .unread-indicator-style-preview[data-style="corner"]::after {
+                width: 0;
+                height: 0;
+                right: 0;
+                top: 0;
+                background: transparent;
+                border-top: 9px solid var(--accent-color, currentColor);
+                border-left: 9px solid transparent;
+            }
+
+            .unread-indicator-style-preview[data-style="underline"]::after {
+                left: 3px;
+                right: 3px;
+                bottom: 2px;
+                height: 3px;
+                border-radius: 2px;
+            }
+
             .input-reset-button:hover {
                 opacity: 0.8;
             }
@@ -1179,132 +1222,6 @@
                                 <button id="force-dark-settings" class="secondary-button" hidden>Overrides…</button>
                             </div>
                         </div>
-                        <div id="tab-layout-group" class="card-group">
-                            <span id="tab-layout-title">Layout</span>
-                            <div class="tab-options" role="radiogroup" aria-labelledby="tab-layout-title">
-                                <label class="tab-option">
-                                    <input type="radio" name="tab-layout" value="horizontal" />
-                                    <span class="tab-preview horizontal-preview" aria-hidden="true">
-                                        <span class="preview-strip"><i class="active"></i><i></i><i></i></span>
-                                        <span class="preview-toolbar"><i></i></span>
-                                    </span>
-                                    <span class="tab-option-label">Tabs on top</span>
-                                </label>
-                                <label class="tab-option">
-                                    <input type="radio" name="tab-layout" value="vertical" />
-                                    <span class="tab-preview vertical-preview" aria-hidden="true">
-                                        <span class="preview-sidebar"><i></i><i class="active"></i><i></i></span>
-                                        <span class="preview-main"
-                                            ><span class="preview-toolbar"><i></i></span
-                                        ></span>
-                                    </span>
-                                    <span class="tab-option-label">Tabs on the side</span>
-                                </label>
-                                <label class="tab-option">
-                                    <input type="radio" name="tab-layout" value="sidebar" />
-                                    <span class="tab-preview vertical-preview" aria-hidden="true">
-                                        <span class="preview-sidebar"><b></b><i></i><i class="active"></i><i></i></span>
-                                        <span class="preview-main"></span>
-                                    </span>
-                                    <span class="tab-option-label">Everything in the sidebar</span>
-                                </label>
-                            </div>
-                        </div>
-                        <div class="card-group inline-container hidden">
-                            <label for="vertical-tabs-expand-on-hover"
-                                >Expand vertical tabs on hover when collapsed</label
-                            >
-                            <input id="vertical-tabs-expand-on-hover" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container hidden">
-                            <label for="vertical-tabs-position">Sidebar on</label>
-                            <select id="vertical-tabs-position">
-                                <option value="left">Left</option>
-                                <option value="right">Right</option>
-                            </select>
-                        </div>
-                        <h4>Tab strip</h4>
-                        <div class="card-group inline-container">
-                            <label for="show-tab-close-button">Show close buttons</label>
-                            <input id="show-tab-close-button" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="tab-close-button-policy">Show close button</label>
-                            <select id="tab-close-button-policy">
-                                <option value="selected-or-hover">On the selected or hovered tab</option>
-                                <option value="always">On every tab</option>
-                            </select>
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="tab-close-button-side">Close button side</label>
-                            <select id="tab-close-button-side"><option value="right">Right</option><option value="left">Left</option></select>
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="tab-overflow-mode">When tabs do not fit</label>
-                            <select id="tab-overflow-mode"><option value="shrink-then-scroll">Shrink, then scroll</option><option value="fixed-width-scroll">Keep width and scroll</option></select>
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="active-tab-minimum-width">Minimum active tab width</label>
-                            <input id="active-tab-minimum-width" type="number" min="60" max="480" step="1" />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="compact-tab-style">Use compact tabs</label>
-                            <input id="compact-tab-style" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="stacking-enabled">Allow tab stacks</label>
-                            <input id="stacking-enabled" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="stacking-drop-delay">Stack tabs after hovering for (ms)</label>
-                            <input id="stacking-drop-delay" type="number" min="100" max="2000" step="50" />
-                        </div>
-                        <hr />
-                        <h4>Opening and closing tabs</h4>
-                        <div class="card-group inline-container">
-                            <label for="open-new-tabs-in-current-stack">Open related tabs in the current stack</label>
-                            <input id="open-new-tabs-in-current-stack" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="new-tab-position">Position for new tabs</label>
-                            <select id="new-tab-position"><option value="after-related">After the related tab</option><option value="after-active">After the active tab</option><option value="last">At the end</option><option value="stack-related">At the end of the current stack</option></select>
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="duplicate-tab-position">Position for duplicates</label>
-                            <select id="duplicate-tab-position"><option value="next-to-original">Next to the original</option><option value="last">At the end</option></select>
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="open-links-in-background">Open links in background</label>
-                            <input id="open-links-in-background" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="focus-page-on-new-tab">Focus the page when a new tab opens</label>
-                            <input id="focus-page-on-new-tab" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="activate-related-tab-on-close">Activate a related tab when closing</label>
-                            <input id="activate-related-tab-on-close" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="close-tab-activation-policy">Otherwise select</label>
-                            <select id="close-tab-activation-policy"><option value="right-in-tab-order">The tab to the right</option><option value="recently-used">The most recently used tab</option><option value="left-in-tab-order">The tab to the left</option></select>
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="keep-window-open-on-last-tab">Keep the window open after closing its last tab</label>
-                            <input id="keep-window-open-on-last-tab" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="confirm-close-tabs">Confirm when closing many tabs</label>
-                            <input id="confirm-close-tabs" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="confirm-close-tab-threshold">Ask when closing this many tabs</label>
-                            <input id="confirm-close-tab-threshold" type="number" min="1" max="9999" step="1" />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="leaf-double-click-action">Double-click a tab stack leaf to</label>
-                            <select id="leaf-double-click-action"><option value="rename">Rename it</option><option value="close">Close it</option><option value="ignore">Do nothing</option></select>
-                        </div>
                         <div class="card-group inline-container" id="show-menu-bar-group">
                             <label for="show-menu-bar">Show system menu bar</label>
                             <input id="show-menu-bar" type="checkbox" switch />
@@ -1322,23 +1239,6 @@
                             </select>
                         </div>
                         <div class="card-group inline-container">
-                            <label for="tab-stack-presentation">Show tab stacks</label>
-                            <select id="tab-stack-presentation">
-                                <option value="two-level">In a second row</option>
-                                <option value="accordion">Inline, expanded in place</option>
-                                <option value="compact">Compact, one tab per stack</option>
-                            </select>
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="tab-audio-policy">Audio across tabs<p class="description">Applies independently in each window. Manual mute remains in effect.</p></label>
-                            <select id="tab-audio-policy">
-                                <option value="play-all">Play all tabs</option>
-                                <option value="only-active">Play only the active tab in each window</option>
-                                <option value="prioritize-active">Prioritize the active tab while it is playing</option>
-                            </select>
-                        </div>
-                        <div class="card-group inline-container" id="automatic-hibernation-group"><label for="automatic-hibernation-policy">Automatically hibernate inactive tabs<p class="description">Pages that cannot be saved safely stay awake.</p></label><select id="automatic-hibernation-policy"><option value="never">Never</option><option value="480">After 8 hours (Minimum)</option><option value="240">After 4 hours (Balanced)</option><option value="60">After 1 hour (Maximum)</option><option value="custom">Custom interval</option></select></div>
-                        <div class="card-group inline-container"><label for="automatic-hibernation-timeout">Custom interval in minutes</label><input id="automatic-hibernation-timeout" type="number" min="1" max="10080" step="1" /></div>
                         <div class="card-group inline-container">
                             <label for="default-zoom-level">Default page zoom</label>
                             <div class="setting-controls">
@@ -1517,6 +1417,152 @@
             </div>
 
             <div class="tab-panel" id="tab-tabs" data-title="Tabs and startup">
+                <h3 class="card-title">Tabs and tab strip</h3>
+                <div class="card"><div class="card-body">
+                        <div id="tab-layout-group" class="card-group inline-container">
+                            <label for="tab-bar-position">Tab bar position<p class="description">The tab strip can sit at the top, bottom, or either side. Unified puts navigation controls in the side panel.</p></label>
+                            <select id="tab-bar-position">
+                                <option value="top">Top</option><option value="bottom">Bottom</option><option value="left">Left</option><option value="right">Right</option><option value="unified">Unified side panel</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container hidden" id="vertical-tabs-expand-row">
+                            <label for="vertical-tabs-expand-on-hover">Expand the side tabs on hover when collapsed</label>
+                            <input id="vertical-tabs-expand-on-hover" type="checkbox" switch />
+                        </div>
+                        <h4>Tab strip</h4>
+                        <div class="card-group inline-container">
+                            <label for="show-tab-close-button">Show close buttons</label>
+                            <input id="show-tab-close-button" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tab-close-button-policy">Show close button</label>
+                            <select id="tab-close-button-policy">
+                                <option value="selected-or-hover">On the selected or hovered tab</option>
+                                <option value="always">On every tab</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tab-close-button-side">Close button side</label>
+                            <select id="tab-close-button-side"><option value="right">Right</option><option value="left">Left</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="align-next-close-button">Keep the next tab close button in the same position</label>
+                            <input id="align-next-close-button" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="remove-tab-spacing-maximized">Remove spacing between tabs when maximized</label>
+                            <input id="remove-tab-spacing-maximized" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tab-overflow-mode">When tabs do not fit</label>
+                            <select id="tab-overflow-mode"><option value="shrink-then-scroll">Shrink, then scroll</option><option value="fixed-width-scroll">Keep width and scroll</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="active-tab-minimum-width">Minimum active tab width</label>
+                            <input id="active-tab-minimum-width" type="number" min="60" max="480" step="1" />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="compact-tab-style">Use compact tabs</label>
+                            <input id="compact-tab-style" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="stacking-enabled">Allow tab stacks</label>
+                            <input id="stacking-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="stacking-drop-delay">Stack tabs after hovering for (ms)</label>
+                            <input id="stacking-drop-delay" type="number" min="100" max="2000" step="50" />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="auto-open-stack-editor">Open the stack name editor for a new foreground stack<p class="description">Background stacks do not open a dialog.</p></label>
+                            <input id="auto-open-stack-editor" type="checkbox" switch />
+                        </div>
+                        <hr />
+                        <h4>Opening and closing tabs</h4>
+                        <div class="card-group inline-container">
+                            <label for="open-new-tabs-in-current-stack">Open related tabs in the current stack</label>
+                            <input id="open-new-tabs-in-current-stack" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="new-tab-position">Position for new tabs</label>
+                            <select id="new-tab-position"><option value="after-related">After the related tab</option><option value="after-active">After the active tab</option><option value="last">At the end</option><option value="stack-related">At the end of the current stack</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="duplicate-tab-position">Position for duplicates</label>
+                            <select id="duplicate-tab-position"><option value="next-to-original">Next to the original</option><option value="last">At the end</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="open-links-in-background">Open links in background</label>
+                            <input id="open-links-in-background" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="focus-page-on-new-tab">Focus the page when a new tab opens</label>
+                            <input id="focus-page-on-new-tab" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="activate-related-tab-on-close">Activate a related tab when closing</label>
+                            <input id="activate-related-tab-on-close" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="minimize-active-tab">Clicking the active tab switches to the previous tab</label>
+                            <input id="minimize-active-tab" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="close-tab-activation-policy">Otherwise select</label>
+                            <select id="close-tab-activation-policy"><option value="right-in-tab-order">The tab to the right</option><option value="recently-used">The most recently used tab</option><option value="left-in-tab-order">The tab to the left</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="keep-window-open-on-last-tab">Keep the window open after closing its last tab</label>
+                            <input id="keep-window-open-on-last-tab" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="confirm-close-tabs">Confirm when closing many tabs</label>
+                            <input id="confirm-close-tabs" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="confirm-close-tab-threshold">Ask when closing this many tabs</label>
+                            <input id="confirm-close-tab-threshold" type="number" min="1" max="9999" step="1" />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="leaf-double-click-action">Double-click a tab stack leaf to</label>
+                            <select id="leaf-double-click-action"><option value="rename">Rename it</option><option value="close">Close it</option><option value="ignore">Do nothing</option></select>
+                        </div>
+                        <h4>Tab state</h4>
+                        <div class="card-group inline-container"><label for="dim-hibernated-tabs">Dim hibernated tabs</label><input id="dim-hibernated-tabs" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="tab-selection-enabled">Allow multi-selection in the tab strip</label><input id="tab-selection-enabled" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="include-active-tab-in-initial-selection">Include the active tab when selecting its group</label><input id="include-active-tab-in-initial-selection" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="tab-load-progress-mode">Page loading indicator<p class="description">Shows loading activity, not a completion percentage.</p></label><select id="tab-load-progress-mode"><option value="favicon-spinner">Favicon spinner</option><option value="progress-bar">Indeterminate bar</option><option value="favicon-progress">Favicon ring</option><option value="none">None</option></select></div>
+                        <div class="card-group inline-container"><label for="show-tab-preview-popup">Show tab preview popup on hover<p class="description">Shows the hovered tab title, address, and a page thumbnail when available. Sleeping tabs are not opened.</p></label><input id="show-tab-preview-popup" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="show-tab-thumbnails">Show inline tab thumbnails<p class="description">Adds a preview beside the hovered tab in the visible strip. Sleeping tabs remain asleep.</p></label><input id="show-tab-thumbnails" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="tab-thumbnail-height">Inline thumbnail height (px)</label><input id="tab-thumbnail-height" type="number" min="24" max="48" step="2" /></div>
+                        <div class="card-group inline-container"><label for="show-tab-cycler">Show the tab cycler while switching<p class="description">Hold Ctrl+Tab to open it; release Ctrl to switch or press Escape to cancel.</p></label><input id="show-tab-cycler" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="tab-cycle-order">Cycle tabs in</label><select id="tab-cycle-order"><option value="tab-order">Tab strip order</option><option value="recently-used">Recently used order</option></select></div>
+                        <div class="card-group inline-container"><label for="cycler-presentation">Tab cycler preview</label><select id="cycler-presentation"><option value="list">List</option><option value="thumbnails">List and selected-tab thumbnail</option></select></div>
+                        <div class="card-group inline-container"><label for="show-tab-memory-usage">Show memory estimates in previews<p class="description">Estimates include shared processes and say how many other tabs share them.</p></label><input id="show-tab-memory-usage" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="inactive-tab-days">Treat tabs as inactive after (days)<p class="description">The cycler can filter to tabs older than this without loading them.</p></label><input id="inactive-tab-days" type="number" min="1" max="3650" step="1" value="30" /></div>
+                        <div class="card-group inline-container"><label for="switch-tabs-by-scrolling">Switch tabs when scrolling over the tab strip<p class="description">Hover over the strip to cycle. Alt or right-button wheel also cycles. Hold Shift to scroll the strip instead.</p></label><input id="switch-tabs-by-scrolling" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="detect-page-title-notifications">Notice title changes in background tabs</label><input id="detect-page-title-notifications" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="show-unread-indicators">Show the unread indicator on tabs</label><input id="show-unread-indicators" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="unread-indicator-style">Unread indicator appearance<p class="description">Choose a dot, corner marker, or underline. The preview updates as you choose.</p></label><select id="unread-indicator-style"><option value="dot">Dot</option><option value="corner">Corner marker</option><option value="underline">Underline</option></select><span id="unread-indicator-style-preview" class="unread-indicator-style-preview" data-style="dot" role="img" aria-label="Dot preview"></span></div>
+                        <div class="card-group inline-container">
+                            <label for="tab-stack-presentation">Show tab stacks</label>
+                            <select id="tab-stack-presentation">
+                                <option value="two-level">In a second row</option>
+                                <option value="accordion">Inline, expanded in place</option>
+                                <option value="compact">Compact, one tab per stack</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tab-audio-policy">Audio across tabs<p class="description">Applies independently in each window. Manual mute remains in effect.</p></label>
+                            <select id="tab-audio-policy">
+                                <option value="play-all">Play all tabs</option>
+                                <option value="only-active">Play only the active tab in each window</option>
+                                <option value="prioritize-active">Prioritize the active tab while it is playing</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container" id="automatic-hibernation-group"><label for="automatic-hibernation-policy">Automatically hibernate inactive tabs<p class="description">Pages that cannot be saved safely stay awake.</p></label><select id="automatic-hibernation-policy"><option value="never">Never</option><option value="480">After 8 hours (Minimum)</option><option value="240">After 4 hours (Balanced)</option><option value="60">After 1 hour (Maximum)</option><option value="custom">Custom interval</option></select></div>
+                        <div class="card-group inline-container"><label for="automatic-hibernation-timeout">Custom interval in minutes</label><input id="automatic-hibernation-timeout" type="number" min="1" max="10080" step="1" /></div>
+                    </div></div>
                 <h3 class="card-title">Startup</h3>
                 <div class="card">
                     <div class="card-body">

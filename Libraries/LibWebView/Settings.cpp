@@ -117,10 +117,12 @@ static constexpr auto ALIGN_NEXT_CLOSE_BUTTON_KEY = "alignNextCloseButton"sv;
 static constexpr auto AUTO_OPEN_STACK_EDITOR_KEY = "autoOpenStackEditor"sv;
 static constexpr auto SHOW_TAB_PREVIEW_POPUP_KEY = "showTabPreviewPopup"sv;
 static constexpr auto SHOW_TAB_THUMBNAILS_KEY = "showTabThumbnails"sv;
+static constexpr auto TAB_THUMBNAIL_HEIGHT_KEY = "tabThumbnailHeight"sv;
 static constexpr auto SHOW_TAB_MEMORY_USAGE_KEY = "showTabMemoryUsage"sv;
 static constexpr auto DIM_HIBERNATED_TABS_KEY = "dimHibernatedTabs"sv;
 static constexpr auto DETECT_PAGE_TITLE_NOTIFICATIONS_KEY = "detectPageTitleNotifications"sv;
 static constexpr auto SHOW_UNREAD_INDICATORS_KEY = "showUnreadIndicators"sv;
+static constexpr auto UNREAD_INDICATOR_STYLE_KEY = "unreadIndicatorStyle"sv;
 static constexpr auto INACTIVE_TAB_DAYS_KEY = "inactiveTabDays"sv;
 static constexpr auto LOAD_PROGRESS_MODE_KEY = "loadProgressMode"sv;
 static constexpr auto CYCLE_ORDER_KEY = "cycleOrder"sv;
@@ -549,6 +551,24 @@ static constexpr StringView tab_load_progress_mode_to_string(TabLoadProgressMode
     VERIFY_NOT_REACHED();
 }
 
+static constexpr Optional<TabUnreadIndicatorStyle> tab_unread_indicator_style_from_string(StringView value)
+{
+    if (value == "dot"sv) return TabUnreadIndicatorStyle::Dot;
+    if (value == "corner"sv) return TabUnreadIndicatorStyle::Corner;
+    if (value == "underline"sv) return TabUnreadIndicatorStyle::Underline;
+    return {};
+}
+
+static constexpr StringView tab_unread_indicator_style_to_string(TabUnreadIndicatorStyle value)
+{
+    switch (value) {
+    case TabUnreadIndicatorStyle::Dot: return "dot"sv;
+    case TabUnreadIndicatorStyle::Corner: return "corner"sv;
+    case TabUnreadIndicatorStyle::Underline: return "underline"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 static constexpr StringView tab_close_button_side_to_string(TabCloseButtonSide value)
 {
     return value == TabCloseButtonSide::Left ? "left"sv : "right"sv;
@@ -683,8 +703,8 @@ static bool is_known_tab_settings_key(StringView key)
         VERTICAL_TABS_POSITION_KEY, VERTICAL_TABS_EXPANDED_WIDTH_KEY, EVERYTHING_IN_SIDEBAR_KEY,
         TAB_STACK_PRESENTATION_KEY, AUTOMATIC_HIBERNATION_ENABLED_KEY, AUTOMATIC_HIBERNATION_TIMEOUT_MINUTES_KEY,
         HIBERNATION_SITE_EXCLUSIONS_KEY, REMOVE_TAB_SPACING_MAXIMIZED_KEY, ALIGN_NEXT_CLOSE_BUTTON_KEY,
-        AUTO_OPEN_STACK_EDITOR_KEY, SHOW_TAB_PREVIEW_POPUP_KEY, SHOW_TAB_THUMBNAILS_KEY, SHOW_TAB_MEMORY_USAGE_KEY,
-        DIM_HIBERNATED_TABS_KEY, DETECT_PAGE_TITLE_NOTIFICATIONS_KEY, SHOW_UNREAD_INDICATORS_KEY, INACTIVE_TAB_DAYS_KEY,
+        AUTO_OPEN_STACK_EDITOR_KEY, SHOW_TAB_PREVIEW_POPUP_KEY, SHOW_TAB_THUMBNAILS_KEY, TAB_THUMBNAIL_HEIGHT_KEY, SHOW_TAB_MEMORY_USAGE_KEY,
+        DIM_HIBERNATED_TABS_KEY, DETECT_PAGE_TITLE_NOTIFICATIONS_KEY, SHOW_UNREAD_INDICATORS_KEY, UNREAD_INDICATOR_STYLE_KEY, INACTIVE_TAB_DAYS_KEY,
         LOAD_PROGRESS_MODE_KEY, CYCLE_ORDER_KEY, SHOW_TAB_CYCLER_KEY, CYCLER_PRESENTATION_KEY,
         SWITCH_TABS_BY_SCROLLING_KEY, MINIMIZE_ACTIVE_TAB_KEY, TAB_SELECTION_ENABLED_KEY,
         INCLUDE_ACTIVE_TAB_IN_INITIAL_SELECTION_KEY, AUDIO_POLICY_KEY, TILING_ENABLED_KEY, SHOW_TITLE_BAR_ON_EACH_TILE_KEY);
@@ -1497,10 +1517,12 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(AUTO_OPEN_STACK_EDITOR_KEY, m_tab_settings.auto_open_stack_editor);
     tab_settings.set(SHOW_TAB_PREVIEW_POPUP_KEY, m_tab_settings.show_tab_preview_popup);
     tab_settings.set(SHOW_TAB_THUMBNAILS_KEY, m_tab_settings.show_tab_thumbnails);
+    tab_settings.set(TAB_THUMBNAIL_HEIGHT_KEY, m_tab_settings.tab_thumbnail_height);
     tab_settings.set(SHOW_TAB_MEMORY_USAGE_KEY, m_tab_settings.show_tab_memory_usage);
     tab_settings.set(DIM_HIBERNATED_TABS_KEY, m_tab_settings.dim_hibernated_tabs);
     tab_settings.set(DETECT_PAGE_TITLE_NOTIFICATIONS_KEY, m_tab_settings.detect_page_title_notifications);
     tab_settings.set(SHOW_UNREAD_INDICATORS_KEY, m_tab_settings.show_unread_indicators);
+    tab_settings.set(UNREAD_INDICATOR_STYLE_KEY, tab_unread_indicator_style_to_string(m_tab_settings.unread_indicator_style));
     tab_settings.set(INACTIVE_TAB_DAYS_KEY, m_tab_settings.inactive_tab_days);
     tab_settings.set(LOAD_PROGRESS_MODE_KEY, tab_load_progress_mode_to_string(m_tab_settings.load_progress_mode));
     tab_settings.set(CYCLE_ORDER_KEY, tab_cycle_order_to_string(m_tab_settings.cycle_order));
@@ -2142,10 +2164,14 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
     if (auto value = settings.as_object().get_bool(AUTO_OPEN_STACK_EDITOR_KEY); value.has_value()) tab_settings.auto_open_stack_editor = *value;
     if (auto value = settings.as_object().get_bool(SHOW_TAB_PREVIEW_POPUP_KEY); value.has_value()) tab_settings.show_tab_preview_popup = *value;
     if (auto value = settings.as_object().get_bool(SHOW_TAB_THUMBNAILS_KEY); value.has_value()) tab_settings.show_tab_thumbnails = *value;
+    if (auto value = settings.as_object().get_integer<u16>(TAB_THUMBNAIL_HEIGHT_KEY); value.has_value()) tab_settings.tab_thumbnail_height = clamp(*value, static_cast<u16>(24), static_cast<u16>(48));
     if (auto value = settings.as_object().get_bool(SHOW_TAB_MEMORY_USAGE_KEY); value.has_value()) tab_settings.show_tab_memory_usage = *value;
     if (auto value = settings.as_object().get_bool(DIM_HIBERNATED_TABS_KEY); value.has_value()) tab_settings.dim_hibernated_tabs = *value;
     if (auto value = settings.as_object().get_bool(DETECT_PAGE_TITLE_NOTIFICATIONS_KEY); value.has_value()) tab_settings.detect_page_title_notifications = *value;
     if (auto value = settings.as_object().get_bool(SHOW_UNREAD_INDICATORS_KEY); value.has_value()) tab_settings.show_unread_indicators = *value;
+    if (auto value = settings.as_object().get_string(UNREAD_INDICATOR_STYLE_KEY); value.has_value()) {
+        if (auto parsed = tab_unread_indicator_style_from_string(*value); parsed.has_value()) tab_settings.unread_indicator_style = *parsed;
+    }
     if (auto value = settings.as_object().get_integer<u16>(INACTIVE_TAB_DAYS_KEY); value.has_value()) tab_settings.inactive_tab_days = clamp(*value, static_cast<u16>(1), static_cast<u16>(3650));
     if (auto value = settings.as_object().get_string(LOAD_PROGRESS_MODE_KEY); value.has_value()) {
         if (auto parsed = tab_load_progress_mode_from_string(*value); parsed.has_value()) tab_settings.load_progress_mode = *parsed;

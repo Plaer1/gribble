@@ -32,6 +32,10 @@
 #include <QPushButton>
 
 class QIcon;
+class QFrame;
+class QCheckBox;
+class QLabel;
+class QListWidget;
 class QMenu;
 class QPropertyAnimation;
 class QTimer;
@@ -381,6 +385,14 @@ private:
     void add_stack_presentation_submenu(QMenu&);
     void apply_stack_presentation_setting();
     void update_audio_policy();
+    void begin_tab_cycler(int direction);
+    void advance_tab_cycler(int direction);
+    void refresh_tab_cycler_filter(bool only_inactive);
+    void rebuild_tab_cycler_list();
+    void update_tab_cycler();
+    void cycle_tab(int direction);
+    void activate_previous_usable_tab();
+    void finish_tab_cycler(bool commit);
     virtual void tab_settings_changed() override;
     void show_model_item_context_menu(WebView::ModelItemId, QPoint);
     bool show_tab_context_menu(Tab&, QPoint);
@@ -456,6 +468,18 @@ private:
     QPushButton* m_new_tab_button { nullptr };
     LadybirdButton* m_ladybird_button { nullptr };
     Tab* m_current_tab { nullptr };
+    bool m_tab_cycler_active { false };
+    Qt::KeyboardModifier m_tab_cycler_modifier { Qt::ControlModifier };
+    Vector<WebView::SessionTabId> m_tab_cycler_snapshot;
+    Vector<WebView::SessionTabId> m_tab_cycler_all_tabs;
+    HashMap<WebView::SessionTabId, int> m_tab_cycler_row_by_id;
+    Optional<WebView::SessionTabId> m_tab_cycler_current;
+    QPointer<QFrame> m_tab_cycler_popup;
+    QPointer<QCheckBox> m_tab_cycler_only_inactive;
+    QPointer<QListWidget> m_tab_cycler_list;
+    QPointer<QLabel> m_tab_cycler_status;
+    QPointer<QLabel> m_tab_cycler_preview;
+    bool m_tab_cycler_inactive_only { false };
     Vector<QPointer<Tab>> m_background_tabs_from_current_tab;
     HashMap<WebView::SessionTabId, Vector<WebView::SessionTabId>> m_background_tabs_from_related_tab;
     Vector<WebView::SessionTabId> m_recently_used_tab_ids;

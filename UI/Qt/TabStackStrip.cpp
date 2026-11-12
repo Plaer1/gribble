@@ -151,6 +151,10 @@ void TabStackStrip::forward_requested_actions()
 {
     auto install = [this](TabStripView& view) {
         view.set_on_activate([this](auto item) { handle_user_activation(item); });
+        view.set_cycle_callback([this](int direction) {
+            if (m_cycle_callback)
+                m_cycle_callback(direction);
+        });
         view.set_on_leaf_double_clicked([this](auto item) {
             if (item.kind == WebView::ModelItemId::Kind::Tab && m_on_leaf_double_clicked)
                 m_on_leaf_double_clicked(item.value);
@@ -604,7 +608,10 @@ void TabStackStrip::set_primary_width(Optional<int> width)
 void TabStackStrip::update_horizontal_row_heights()
 {
     auto update_height = [this](TabStripView* view) {
-        view->setFixedHeight(m_presentation_options.horizontal_row_height);
+        auto row_height = m_presentation_options.show_tab_thumbnails
+            ? max(m_presentation_options.horizontal_row_height, m_presentation_options.tab_thumbnail_height + 8)
+            : m_presentation_options.horizontal_row_height;
+        view->setFixedHeight(row_height);
     };
 
     if (m_mode == Mode::Horizontal && m_primary_strip)
@@ -619,10 +626,13 @@ void TabStackStrip::set_mode(Mode mode)
     cancel_drag();
     m_mode = mode;
     if (m_mode == Mode::Horizontal) {
+        auto row_height = m_presentation_options.show_tab_thumbnails
+            ? max(m_presentation_options.horizontal_row_height, m_presentation_options.tab_thumbnail_height + 8)
+            : m_presentation_options.horizontal_row_height;
         m_primary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        m_primary_strip->setFixedHeight(m_presentation_options.horizontal_row_height);
+        m_primary_strip->setFixedHeight(row_height);
         m_secondary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        m_secondary_strip->setFixedHeight(m_presentation_options.horizontal_row_height);
+        m_secondary_strip->setFixedHeight(row_height);
     } else {
         m_primary_strip->setMinimumHeight(0);
         m_primary_strip->setMaximumHeight(QWIDGETSIZE_MAX);
@@ -795,11 +805,26 @@ void TabStackStrip::show_compact_stack_popup(WebView::StackId stack_id)
             return m_icon_provider ? m_icon_provider(id) : QIcon {};
         });
     }
+    if (m_loading_provider) {
+        list->set_loading_provider([this](WebView::SessionTabId id) {
+            return m_loading_provider && m_loading_provider(id);
+        });
+    }
+    if (m_attention_provider)
+        list->set_attention_provider([this](WebView::SessionTabId id) { return m_attention_provider && m_attention_provider(id); });
+    if (m_thumbnail_provider)
+        list->set_thumbnail_provider([this](WebView::SessionTabId id, QSize size) { return m_thumbnail_provider ? m_thumbnail_provider(id, size) : Optional<QPixmap> {}; });
+    if (m_memory_details_provider)
+        list->set_memory_details_provider([this](WebView::SessionTabId id) { return m_memory_details_provider ? m_memory_details_provider(id) : QString {}; });
     list->set_on_activate([this](WebView::ModelItemId item) {
         if (item.kind != WebView::ModelItemId::Kind::Tab)
             return;
         close_compact_stack_popup();
         handle_user_activation(item);
+    });
+    list->set_cycle_callback([this](int direction) {
+        if (m_cycle_callback)
+            m_cycle_callback(direction);
     });
     list->set_on_context_requested([this](auto item, auto position) {
         if (m_on_context_requested)
@@ -1072,6 +1097,64 @@ void TabStackStrip::set_icon_provider(Function<QIcon(WebView::SessionTabId)> pro
     m_secondary_strip->set_icon_provider([this](WebView::SessionTabId id) -> QIcon {
         return m_icon_provider ? m_icon_provider(id) : QIcon {};
     });
+}
+
+void TabStackStrip::set_loading_provider(Function<bool(WebView::SessionTabId)> provider)
+{
+    m_loading_provider = AK::move(provider);
+    m_primary_strip->set_loading_provider([this](WebView::SessionTabId id) {
+        return m_loading_provider && m_loading_provider(id);
+    });
+    m_secondary_strip->set_loading_provider([this](WebView::SessionTabId id) {
+        return m_loading_provider && m_loading_provider(id);
+    });
+    if (auto* popup_strip = compact_stack_popup_strip()) {
+        popup_strip->set_loading_provider([this](WebView::SessionTabId id) {
+            return m_loading_provider && m_loading_provider(id);
+        });
+    }
+}
+
+void TabStackStrip::set_attention_provider(Function<bool(WebView::SessionTabId)> provider)
+{
+    m_attention_provider = AK::move(provider);
+    auto install = [this](TabStripView& strip) {
+        strip.set_attention_provider([this](WebView::SessionTabId id) {
+            return m_attention_provider && m_attention_provider(id);
+        });
+    };
+    install(*m_primary_strip);
+    install(*m_secondary_strip);
+    if (auto* popup = compact_stack_popup_strip())
+        install(*popup);
+}
+
+void TabStackStrip::set_thumbnail_provider(Function<Optional<QPixmap>(WebView::SessionTabId, QSize)> provider)
+{
+    m_thumbnail_provider = AK::move(provider);
+    auto install = [this](TabStripView& strip) {
+        strip.set_thumbnail_provider([this](WebView::SessionTabId id, QSize size) {
+            return m_thumbnail_provider ? m_thumbnail_provider(id, size) : Optional<QPixmap> {};
+        });
+    };
+    install(*m_primary_strip);
+    install(*m_secondary_strip);
+    if (auto* popup = compact_stack_popup_strip())
+        install(*popup);
+}
+
+void TabStackStrip::set_memory_details_provider(Function<QString(WebView::SessionTabId)> provider)
+{
+    m_memory_details_provider = AK::move(provider);
+    auto install = [this](TabStripView& strip) {
+        strip.set_memory_details_provider([this](WebView::SessionTabId id) {
+            return m_memory_details_provider ? m_memory_details_provider(id) : QString {};
+        });
+    };
+    install(*m_primary_strip);
+    install(*m_secondary_strip);
+    if (auto* popup = compact_stack_popup_strip())
+        install(*popup);
 }
 
 }

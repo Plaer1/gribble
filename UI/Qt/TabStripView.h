@@ -12,6 +12,7 @@
 #include <AK/StdLibExtras.h>
 #include <AK/Vector.h>
 #include <LibWebView/TabModel.h>
+#include <LibWebView/Settings.h>
 
 #include <QAbstractScrollArea>
 #include <QIcon>
@@ -22,9 +23,11 @@
 class QDragEnterEvent;
 class QDragLeaveEvent;
 class QDragMoveEvent;
+class QLabel;
 class QDropEvent;
 class QMimeData;
 class QObject;
+class QTimer;
 
 namespace Ladybird {
 
@@ -79,6 +82,17 @@ public:
         bool remove_tab_spacing_when_maximized { false };
         bool stacking_enabled { true };
         u64 stacking_drop_delay_ms { 450 };
+        bool dim_hibernated_tabs { true };
+        bool show_unread_indicators { true };
+        WebView::TabUnreadIndicatorStyle unread_indicator_style { WebView::TabUnreadIndicatorStyle::Dot };
+        bool show_tab_thumbnails { false };
+        bool show_tab_preview_popup { true };
+        bool show_tab_memory_usage { false };
+        int tab_thumbnail_height { 32 };
+        bool selection_enabled { true };
+        bool include_active_tab_in_initial_selection { true };
+        WebView::TabLoadProgressMode load_progress_mode { WebView::TabLoadProgressMode::FaviconSpinner };
+        bool switch_tabs_by_scrolling { false };
     };
 
     struct DragEvent {
@@ -106,6 +120,11 @@ public:
     using NativeDragFinishCallback = Function<void(StringView, bool accepted)>;
     // Supplies a cached icon for a tab without materializing it; called only for painted rows.
     using IconProvider = Function<QIcon(WebView::SessionTabId)>;
+    using LoadingProvider = Function<bool(WebView::SessionTabId)>;
+    using AttentionProvider = Function<bool(WebView::SessionTabId)>;
+    using ThumbnailProvider = Function<Optional<QPixmap>(WebView::SessionTabId, QSize)>;
+    using MemoryDetailsProvider = Function<QString(WebView::SessionTabId)>;
+    using CycleCallback = Function<void(int direction)>;
 
     TabStripView(WebView::TabModel const&, WebView::SessionWindowId, QWidget* parent = nullptr);
     virtual ~TabStripView() override;
@@ -171,6 +190,18 @@ public:
         m_icon_provider = AK::move(provider);
         viewport()->update();
     }
+    void set_loading_provider(LoadingProvider provider)
+    {
+        m_loading_provider = AK::move(provider);
+        refresh_loading_activity();
+        viewport()->update();
+    }
+    void refresh_loading_activity();
+    void set_attention_provider(AttentionProvider provider) { m_attention_provider = AK::move(provider); viewport()->update(); }
+    void set_thumbnail_provider(ThumbnailProvider provider) { m_thumbnail_provider = AK::move(provider); m_inline_thumbnail_cache.clear(); viewport()->update(); }
+    void set_memory_details_provider(MemoryDetailsProvider provider) { m_memory_details_provider = AK::move(provider); }
+    void set_cycle_callback(CycleCallback callback) { m_cycle_callback = AK::move(callback); }
+    void refresh_hover_preview();
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -212,6 +243,8 @@ private:
     void prune_multi_selection();
     void invalidate_removed_accessible_items();
     void invalidate_all_accessible_items();
+    void schedule_hover_preview();
+    void hide_hover_preview();
     void notify_accessible_structure_changed();
     void notify_accessible_selection_changed();
     void notify_accessible_item_name_changed(WebView::ModelItemId);
@@ -296,6 +329,20 @@ private:
     NativeDragEventCallback m_native_drag_event_callback;
     NativeDragFinishCallback m_native_drag_finish_callback;
     IconProvider m_icon_provider;
+    LoadingProvider m_loading_provider;
+    AttentionProvider m_attention_provider;
+    ThumbnailProvider m_thumbnail_provider;
+    MemoryDetailsProvider m_memory_details_provider;
+    CycleCallback m_cycle_callback;
+    int m_wheel_tab_switch_accumulator { 0 };
+    bool m_wheel_accumulator_uses_pixels { false };
+    QTimer* m_hover_preview_timer { nullptr };
+    QFrame* m_hover_preview_popup { nullptr };
+    QLabel* m_hover_preview_image { nullptr };
+    QLabel* m_hover_preview_text { nullptr };
+    HashMap<WebView::SessionTabId, QPixmap> m_inline_thumbnail_cache;
+    QTimer* m_loading_activity_timer { nullptr };
+    u8 m_loading_activity_phase { 0 };
 };
 
 }

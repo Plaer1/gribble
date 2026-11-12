@@ -174,6 +174,12 @@ enum class TabLoadProgressMode : u8 {
     None,
 };
 
+enum class TabUnreadIndicatorStyle : u8 {
+    Dot,
+    Corner,
+    Underline,
+};
+
 struct TabSettings {
     // Canonical placement. The legacy vertical fields below are maintained as aliases for existing consumers.
     TabBarPosition tab_bar_position { TabBarPosition::Top };
@@ -211,10 +217,12 @@ struct TabSettings {
     bool auto_open_stack_editor { false };
     bool show_tab_preview_popup { true };
     bool show_tab_thumbnails { false };
+    u16 tab_thumbnail_height { 32 };
     bool show_tab_memory_usage { false };
     bool dim_hibernated_tabs { true };
-    bool detect_page_title_notifications { false };
-    bool show_unread_indicators { false };
+    bool detect_page_title_notifications { true };
+    bool show_unread_indicators { true };
+    TabUnreadIndicatorStyle unread_indicator_style { TabUnreadIndicatorStyle::Dot };
     u16 inactive_tab_days { 30 };
     TabLoadProgressMode load_progress_mode { TabLoadProgressMode::FaviconSpinner };
     TabCycleOrder cycle_order { TabCycleOrder::TabOrder };

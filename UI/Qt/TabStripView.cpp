@@ -5,6 +5,7 @@
  */
 
 #include <UI/Qt/TabStripView.h>
+#include <UI/Qt/SystemAppearance.h>
 
 #include <AK/NumericLimits.h>
 #include <LibWebView/TabModel.h>
@@ -21,22 +22,27 @@
 #include <QDragMoveEvent>
 #include <QDropEvent>
 #include <QFocusEvent>
+#include <QFrame>
 #include <QFontMetrics>
 #include <QGuiApplication>
 #include <QHideEvent>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QLinearGradient>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPainter>
+#include <QPolygon>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QResizeEvent>
 #include <QScrollBar>
-#include <QTextEdit>
+#include <QScreen>
 #include <QTimer>
+#include <QTextEdit>
+#include <QVBoxLayout>
 #include <QWheelEvent>
 
 namespace Ladybird {
@@ -150,10 +156,10 @@ public:
         if (!tab)
             return {};
         auto const& display_title = tab->display_title_override.has_value() ? tab->display_title_override.value() : tab->title;
-        if (!display_title.is_empty())
-            return qstring_from_string(display_title);
-        auto url = tab->url.serialize();
-        return qstring_from_string(url);
+        auto name = !display_title.is_empty() ? qstring_from_string(display_title) : qstring_from_string(tab->url.serialize());
+        if (m_view.m_presentation_options.show_unread_indicators && m_view.m_attention_provider && m_view.m_attention_provider(tab->id))
+            name.append(QStringLiteral(", unread"));
+        return name;
     }
 
     QRect rect() const override
@@ -349,6 +355,29 @@ TabStripView::TabStripView(WebView::TabModel const& model, WebView::SessionWindo
     viewport()->setAcceptDrops(true);
     setFrameShape(QFrame::NoFrame);
     setAccessibleDescription(QStringLiteral("Tab strip. Use the wheel or Left and Right keys to reveal more tabs; click the edge arrows to page through the strip."));
+    m_loading_activity_timer = new QTimer(this);
+    m_loading_activity_timer->setInterval(90);
+    QObject::connect(m_loading_activity_timer, &QTimer::timeout, this, [this] {
+        auto range = visible_range();
+        bool visible_loading_tab = false;
+        for (size_t index = range.first; index < range.end; ++index) {
+            auto const& item = m_projection[index];
+            if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_loading_provider && m_loading_provider(item.id.value)) {
+                visible_loading_tab = true;
+                break;
+            }
+        }
+        if (!visible_loading_tab || !isVisible() || SystemAppearance::prefers_reduced_motion()) {
+            m_loading_activity_timer->stop();
+            return;
+        }
+        m_loading_activity_phase = static_cast<u8>((m_loading_activity_phase + 1) % 16);
+        viewport()->update();
+    });
+    m_hover_preview_timer = new QTimer(this);
+    m_hover_preview_timer->setSingleShot(true);
+    m_hover_preview_timer->setInterval(350);
+    QObject::connect(m_hover_preview_timer, &QTimer::timeout, this, &TabStripView::refresh_hover_preview);
     rebuild_projection();
 }
 
@@ -405,6 +434,11 @@ void TabStripView::set_presentation_options(PresentationOptions options)
     options.preferred_horizontal_item_width = max(36, options.preferred_horizontal_item_width);
     options.vertical_item_height = clamp(options.vertical_item_height, 24, 96);
     options.horizontal_row_height = clamp(options.horizontal_row_height, 24, 96);
+    options.tab_thumbnail_height = clamp(options.tab_thumbnail_height, 24, 48);
+    if (options.show_tab_thumbnails) {
+        options.horizontal_row_height = max(options.horizontal_row_height, options.tab_thumbnail_height + 8);
+        options.vertical_item_height = max(options.vertical_item_height, options.tab_thumbnail_height + 8);
+    }
     options.stacking_drop_delay_ms = clamp(options.stacking_drop_delay_ms, static_cast<u64>(100), static_cast<u64>(2000));
     if (m_presentation_options.show_close_button == options.show_close_button
         && m_presentation_options.close_button_policy == options.close_button_policy
@@ -419,18 +453,65 @@ void TabStripView::set_presentation_options(PresentationOptions options)
         && m_presentation_options.align_next_close_button == options.align_next_close_button
         && m_presentation_options.remove_tab_spacing_when_maximized == options.remove_tab_spacing_when_maximized
         && m_presentation_options.stacking_enabled == options.stacking_enabled
-        && m_presentation_options.stacking_drop_delay_ms == options.stacking_drop_delay_ms)
+        && m_presentation_options.stacking_drop_delay_ms == options.stacking_drop_delay_ms
+        && m_presentation_options.dim_hibernated_tabs == options.dim_hibernated_tabs
+        && m_presentation_options.show_unread_indicators == options.show_unread_indicators
+        && m_presentation_options.unread_indicator_style == options.unread_indicator_style
+        && m_presentation_options.show_tab_thumbnails == options.show_tab_thumbnails
+        && m_presentation_options.show_tab_preview_popup == options.show_tab_preview_popup
+        && m_presentation_options.show_tab_memory_usage == options.show_tab_memory_usage
+        && m_presentation_options.tab_thumbnail_height == options.tab_thumbnail_height
+        && m_presentation_options.selection_enabled == options.selection_enabled
+        && m_presentation_options.include_active_tab_in_initial_selection == options.include_active_tab_in_initial_selection
+        && m_presentation_options.load_progress_mode == options.load_progress_mode
+        && m_presentation_options.switch_tabs_by_scrolling == options.switch_tabs_by_scrolling)
         return;
+    if (m_presentation_options.switch_tabs_by_scrolling != options.switch_tabs_by_scrolling) {
+        m_wheel_tab_switch_accumulator = 0;
+        m_wheel_accumulator_uses_pixels = false;
+    }
     m_presentation_options = options;
+    m_inline_thumbnail_cache.clear();
+    if (!options.show_tab_preview_popup) {
+        hide_hover_preview();
+    } else if (m_hovered.has_value() && m_hovered->kind == WebView::ModelItemId::Kind::Tab) {
+        schedule_hover_preview();
+    }
     if (!options.align_next_close_button)
         restore_close_alignment();
+    if (!options.selection_enabled)
+        clear_multi_selection();
     m_close_button_pressed.clear();
     m_close_button_hovered.clear();
     setToolTip(QString {});
     update_scrollbars();
     if (m_selected.has_value())
         ensure_visible(m_selected.value());
+    refresh_loading_activity();
     viewport()->update();
+}
+
+void TabStripView::refresh_loading_activity()
+{
+    if (!m_loading_activity_timer || !m_loading_provider
+        || (m_presentation_options.load_progress_mode != WebView::TabLoadProgressMode::ProgressBar
+            && m_presentation_options.load_progress_mode != WebView::TabLoadProgressMode::FaviconProgress
+            && m_presentation_options.load_progress_mode != WebView::TabLoadProgressMode::FaviconSpinner)
+        || SystemAppearance::prefers_reduced_motion() || !isVisible()) {
+        if (m_loading_activity_timer)
+            m_loading_activity_timer->stop();
+        return;
+    }
+    auto range = visible_range();
+    for (size_t index = range.first; index < range.end; ++index) {
+        auto const& item = m_projection[index];
+        if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_loading_provider(item.id.value)) {
+            if (!m_loading_activity_timer->isActive())
+                m_loading_activity_timer->start();
+            return;
+        }
+    }
+    m_loading_activity_timer->stop();
 }
 
 void TabStripView::refresh(WebView::TabModelDelta const& delta)
@@ -441,10 +522,16 @@ void TabStripView::refresh(WebView::TabModelDelta const& delta)
     Vector<WebView::ModelItemId> expanded_or_collapsed;
     if (has_structural_change) {
         rebuild_projection();
+        m_inline_thumbnail_cache.clear();
+        if (m_hovered.has_value() && !index_of(m_hovered.value()).has_value()) {
+            m_hovered.clear();
+            hide_hover_preview();
+        }
         prune_multi_selection();
         notify_accessible_structure_changed();
         if (old_selection != m_selected || old_focus != m_focus_id)
             notify_accessible_selection_changed();
+        refresh_loading_activity();
         return;
     }
 
@@ -492,10 +579,13 @@ void TabStripView::refresh(WebView::TabModelDelta const& delta)
         }
         if (old_selection != m_selected || old_focus != m_focus_id)
             notify_accessible_selection_changed();
+        refresh_loading_activity();
         return;
     }
     prune_multi_selection();
     for (auto item : delta.updated) {
+        if (item.kind == WebView::ModelItemId::Kind::Tab)
+            m_inline_thumbnail_cache.remove(item.value);
         if (auto index = index_of(item); index.has_value())
             viewport()->update(item_rect(index.value()));
     }
@@ -506,6 +596,7 @@ void TabStripView::refresh(WebView::TabModelDelta const& delta)
         QAccessibleEvent event(this, QAccessible::VisibleDataChanged);
         QAccessible::updateAccessibility(&event);
     }
+    refresh_loading_activity();
 }
 
 void TabStripView::prune_multi_selection()
@@ -1283,7 +1374,8 @@ void TabStripView::paintEvent(QPaintEvent* event)
 
         QString label;
         QIcon icon;
-        bool asleep = false;
+        bool hibernated = false;
+        bool loading = false;
         QColor stack_accent;
         if (item.id.kind == WebView::ModelItemId::Kind::Stack) {
             auto* stack = m_model.stack({ item.id.value });
@@ -1322,7 +1414,8 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 auto url_view = serialized_url.bytes_as_string_view();
                 label = QString::fromUtf8(url_view.characters_without_null_termination(), static_cast<qsizetype>(url_view.length()));
             }
-            asleep = tab->lifecycle == WebView::TabLifecycle::Hibernated || tab->lifecycle == WebView::TabLifecycle::Dormant;
+            hibernated = tab->lifecycle == WebView::TabLifecycle::Hibernated || tab->lifecycle == WebView::TabLifecycle::Dormant;
+            loading = m_loading_provider && m_loading_provider(tab->id);
             if (tab->lifecycle == WebView::TabLifecycle::Hibernated)
                 label.prepend(QStringLiteral("zZ "));
             if (m_icon_provider)
@@ -1341,14 +1434,60 @@ void TabStripView::paintEvent(QPaintEvent* event)
         }
         painter.save();
         painter.setClipRect(rect);
-        if (!icon.isNull()) {
+        if (!icon.isNull() || (loading && (m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress
+                                              || m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner))) {
             constexpr int icon_size = 16;
             QRect icon_rect { text_rect.left(), text_rect.center().y() - icon_size / 2, icon_size, icon_size };
-            icon.paint(&painter, icon_rect, Qt::AlignCenter, asleep && !selected ? QIcon::Disabled : QIcon::Normal);
+            if (!icon.isNull())
+                icon.paint(&painter, icon_rect, Qt::AlignCenter, hibernated && m_presentation_options.dim_hibernated_tabs && !selected ? QIcon::Disabled : QIcon::Normal);
+            if (loading && (m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress
+                               || m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner)) {
+                auto ring_color = selected ? palette().color(QPalette::HighlightedText) : palette().color(QPalette::Highlight);
+                painter.setPen(QPen(ring_color, m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner ? 2 : 1));
+                painter.setBrush(Qt::NoBrush);
+                auto start_angle = SystemAppearance::prefers_reduced_motion() ? 30 : static_cast<int>(m_loading_activity_phase) * 22;
+                auto span = m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner ? 245 : 110;
+                painter.drawArc(icon_rect.adjusted(1, 1, -1, -1), start_angle * 16, span * 16);
+            }
             text_rect.adjust(icon_size + 6, 0, 0, 0);
         }
-        // NB: A tab without a live page (dormant or hibernated) is drawn dimmed, so sleeping tabs read at a glance.
-        if (asleep && !selected) {
+        if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_tab_thumbnails) {
+            auto desired_thumbnail_size = QSize(m_presentation_options.tab_thumbnail_height * 16 / 9, m_presentation_options.tab_thumbnail_height);
+            auto available_width = max(0, text_rect.width() - 6);
+            auto thumbnail_width = min(desired_thumbnail_size.width(), available_width);
+            // Small active-tab widths can leave less room than the preview aspect ratio. Suppress tiny
+            // images rather than paint under the close button or obscure the tab label.
+            if (thumbnail_width >= 16) {
+                auto thumbnail_height = min(desired_thumbnail_size.height(), max(9, thumbnail_width * 9 / 16));
+                auto thumbnail_size = QSize(thumbnail_width, thumbnail_height);
+                auto thumbnail_rect = QRect(text_rect.left(), inset.center().y() - thumbnail_size.height() / 2, thumbnail_size.width(), thumbnail_size.height());
+                auto thumbnail = m_inline_thumbnail_cache.find(item.id.value);
+                if (thumbnail == m_inline_thumbnail_cache.end() && index >= range.first && index < range.end && m_thumbnail_provider) {
+                    if (m_inline_thumbnail_cache.size() >= 128) {
+                        m_inline_thumbnail_cache.clear();
+                        thumbnail = m_inline_thumbnail_cache.end();
+                    }
+                    if (auto pixmap = m_thumbnail_provider(item.id.value, thumbnail_size * 2); pixmap.has_value() && !pixmap->isNull()) {
+                        m_inline_thumbnail_cache.set(item.id.value, pixmap->scaled(thumbnail_size, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                        thumbnail = m_inline_thumbnail_cache.find(item.id.value);
+                    }
+                }
+                if (thumbnail != m_inline_thumbnail_cache.end()) {
+                    painter.save();
+                    painter.setClipRect(text_rect);
+                    painter.drawPixmap(thumbnail_rect, thumbnail->value);
+                    painter.restore();
+                } else if (hibernated) {
+                    painter.setPen(palette().color(QPalette::Mid));
+                    painter.setBrush(palette().color(QPalette::AlternateBase));
+                    painter.drawRoundedRect(thumbnail_rect, 3, 3);
+                    painter.setPen(foreground);
+                    painter.drawText(thumbnail_rect, Qt::AlignCenter, QStringLiteral("Sleeping"));
+                }
+                text_rect.adjust(thumbnail_size.width() + 6, 0, 0, 0);
+            }
+        }
+        if (hibernated && m_presentation_options.dim_hibernated_tabs && !selected) {
             auto dimmed = foreground;
             dimmed.setAlphaF(0.6f);
             painter.setPen(dimmed);
@@ -1356,6 +1495,40 @@ void TabStripView::paintEvent(QPaintEvent* event)
         if (m_axis == Axis::Horizontal && m_presentation_options.compact_tab_titles && !horizontal_item_is_active(index) && !icon.isNull())
             label.clear();
         painter.drawText(text_rect, Qt::AlignVCenter | Qt::AlignLeft, painter.fontMetrics().elidedText(label, Qt::ElideRight, text_rect.width()));
+        if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_unread_indicators
+            && m_attention_provider && m_attention_provider(item.id.value)) {
+            auto indicator_color = selected ? palette().color(QPalette::HighlightedText) : palette().color(QPalette::Highlight);
+            painter.setPen(QPen(indicator_color, 2));
+            painter.setBrush(indicator_color);
+            switch (m_presentation_options.unread_indicator_style) {
+            case WebView::TabUnreadIndicatorStyle::Dot:
+                painter.setPen(Qt::NoPen);
+                painter.drawEllipse(QRect(inset.right() - 8, inset.top() + 5, 6, 6));
+                break;
+            case WebView::TabUnreadIndicatorStyle::Corner:
+                {
+                    QPolygon corner_marker;
+                    corner_marker << QPoint { inset.right() - 2, inset.top() + 2 }
+                                  << QPoint { inset.right() - 10, inset.top() + 2 }
+                                  << QPoint { inset.right() - 2, inset.top() + 10 };
+                    painter.drawPolygon(corner_marker);
+                }
+                break;
+            case WebView::TabUnreadIndicatorStyle::Underline:
+                painter.drawLine(inset.left() + 5, inset.top() + 2, inset.right() - 5, inset.top() + 2);
+                break;
+            }
+        }
+        if (loading && m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::ProgressBar) {
+            auto bar = QRect { inset.left() + 2, inset.bottom() - 3, max(0, inset.width() - 4), 2 };
+            painter.fillRect(bar, palette().color(QPalette::Mid));
+            auto activity_width = max(8, bar.width() / 3);
+            auto travel = max(0, bar.width() - activity_width);
+            auto x = bar.left() + (travel * m_loading_activity_phase / 15);
+            if (SystemAppearance::prefers_reduced_motion())
+                x = bar.left() + travel / 2;
+            painter.fillRect(QRect { x, bar.top(), min(activity_width, bar.right() - x + 1), bar.height() }, palette().color(QPalette::Highlight));
+        }
         painter.restore();
         painter.setPen(palette().color(QPalette::Mid));
         if (m_axis == Axis::Horizontal && m_horizontal_tabs_at_bottom)
@@ -1484,13 +1657,19 @@ void TabStripView::paintEvent(QPaintEvent* event)
 void TabStripView::resizeEvent(QResizeEvent* event)
 {
     QAbstractScrollArea::resizeEvent(event);
+    m_inline_thumbnail_cache.clear();
     update_scrollbars();
+    refresh_loading_activity();
     if (!m_is_dragging && !m_native_drag_active && m_selected.has_value())
         ensure_visible(m_selected.value());
 }
 
 void TabStripView::scrollContentsBy(int, int)
 {
+    hide_hover_preview();
+    m_hovered.clear();
+    m_inline_thumbnail_cache.clear();
+    refresh_loading_activity();
     viewport()->update();
 }
 
@@ -1562,22 +1741,42 @@ void TabStripView::mousePressEvent(QMouseEvent* event)
         }
         m_left_pressed_item = item.value();
         m_left_press_position = event->position().toPoint();
-        m_selection_gesture_only = event->modifiers().testFlag(Qt::ControlModifier) || event->modifiers().testFlag(Qt::ShiftModifier);
+        m_selection_gesture_only = m_presentation_options.selection_enabled && (event->modifiers().testFlag(Qt::ControlModifier) || event->modifiers().testFlag(Qt::ShiftModifier));
         if (item->kind == WebView::ModelItemId::Kind::Tab && m_selection_gesture_only) {
             auto old_focus = m_focus_id;
             m_focus_id = item.value();
             bool selection_notified = false;
             if (event->modifiers().testFlag(Qt::ShiftModifier)) {
+                if (m_multi_selection.is_empty() && m_presentation_options.include_active_tab_in_initial_selection) {
+                    auto active_tab = m_model.active_tab(m_window_id);
+                    auto* active_record = active_tab.has_value() ? m_model.tab(active_tab.value()) : nullptr;
+                    auto* target_record = m_model.tab(item->value);
+                    if (active_tab.has_value() && active_record && target_record && active_record->window_id == m_window_id
+                        && active_record->parent_stack == target_record->parent_stack && !active_record->pinned
+                        && index_of(WebView::ModelItemId::tab(active_tab.value())).has_value())
+                        m_selection_anchor = WebView::ModelItemId::tab(active_tab.value());
+                }
                 select_range_to(item.value());
                 selection_notified = true;
             } else {
                 auto* record = m_model.tab(item->value);
                 if (record && record->window_id == m_window_id && !record->pinned) {
-                    if (m_multi_selection.contains(item->value))
+                    Optional<WebView::SessionTabId> initial_active;
+                    if (m_multi_selection.is_empty() && m_presentation_options.include_active_tab_in_initial_selection) {
+                        auto active_tab = m_model.active_tab(m_window_id);
+                        auto* active_record = active_tab.has_value() ? m_model.tab(active_tab.value()) : nullptr;
+                        if (active_tab.has_value() && active_record && active_record->window_id == m_window_id
+                            && active_record->parent_stack == record->parent_stack && !active_record->pinned
+                            && index_of(WebView::ModelItemId::tab(active_tab.value())).has_value()) {
+                            initial_active = active_tab;
+                            m_multi_selection.set(active_tab.value(), true);
+                        }
+                    }
+                    if (m_multi_selection.contains(item->value) && (!initial_active.has_value() || initial_active.value() != item->value))
                         m_multi_selection.remove(item->value);
-                    else
+                    else if (!m_multi_selection.contains(item->value))
                         m_multi_selection.set(item->value, true);
-                    m_selection_anchor = item.value();
+                    m_selection_anchor = initial_active.has_value() ? WebView::ModelItemId::tab(initial_active.value()) : item.value();
                     notify_accessible_selection_changed();
                     selection_notified = true;
                 }
@@ -1637,6 +1836,8 @@ void TabStripView::mouseMoveEvent(QMouseEvent* event)
     auto item = item_at(event->position().toPoint());
     if (item != m_hovered) {
         m_hovered = item;
+        hide_hover_preview();
+        schedule_hover_preview();
         update_scrollbars();
         viewport()->update();
     }
@@ -1991,11 +2192,15 @@ void TabStripView::focusOutEvent(QFocusEvent* event)
 void TabStripView::hideEvent(QHideEvent* event)
 {
     cancel_pointer_drag();
+    hide_hover_preview();
+    m_inline_thumbnail_cache.clear();
     QAbstractScrollArea::hideEvent(event);
 }
 
 bool TabStripView::event(QEvent* event)
 {
+    if (event->type() == QEvent::Show)
+        refresh_loading_activity();
     if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::ApplicationDeactivate) {
         cancel_pointer_drag();
         restore_close_alignment();
@@ -2010,10 +2215,103 @@ void TabStripView::leaveEvent(QEvent* event)
 {
     restore_close_alignment();
     m_hovered.clear();
+    m_inline_thumbnail_cache.clear();
+    hide_hover_preview();
     m_close_button_hovered.clear();
     setToolTip(QString {});
     viewport()->update();
     QAbstractScrollArea::leaveEvent(event);
+}
+
+void TabStripView::schedule_hover_preview()
+{
+    if (m_hover_preview_timer)
+        m_hover_preview_timer->stop();
+    if (!m_hovered.has_value() || m_hovered->kind != WebView::ModelItemId::Kind::Tab)
+        return;
+    if (m_presentation_options.show_tab_preview_popup && m_hover_preview_timer)
+        m_hover_preview_timer->start();
+}
+
+void TabStripView::refresh_hover_preview()
+{
+    if (!m_presentation_options.show_tab_preview_popup || !m_hovered.has_value() || m_hovered->kind != WebView::ModelItemId::Kind::Tab)
+        return;
+    auto tab_id = m_hovered->value;
+    auto const* record = m_model.tab(tab_id);
+    if (!record || record->window_id != m_window_id)
+        return;
+    if (!m_hover_preview_popup) {
+        m_hover_preview_popup = new QFrame(this, Qt::ToolTip | Qt::FramelessWindowHint);
+        m_hover_preview_popup->setObjectName(QStringLiteral("TabStripHoverPreview"));
+        m_hover_preview_popup->setAccessibleName(QStringLiteral("Tab preview"));
+        m_hover_preview_popup->setFrameShape(QFrame::StyledPanel);
+        auto* layout = new QVBoxLayout(m_hover_preview_popup);
+        layout->setContentsMargins(8, 8, 8, 8);
+        layout->setSpacing(4);
+        m_hover_preview_image = new QLabel(m_hover_preview_popup);
+        m_hover_preview_image->setAccessibleName(QStringLiteral("Page thumbnail"));
+        m_hover_preview_image->setAlignment(Qt::AlignCenter);
+        m_hover_preview_image->setMinimumSize(160, 90);
+        m_hover_preview_image->setMaximumSize(240, 135);
+        m_hover_preview_image->hide();
+        layout->addWidget(m_hover_preview_image);
+        m_hover_preview_text = new QLabel(m_hover_preview_popup);
+        m_hover_preview_text->setAccessibleName(QStringLiteral("Tab title, address, and memory estimate"));
+        m_hover_preview_text->setWordWrap(true);
+        m_hover_preview_text->setMaximumWidth(260);
+        layout->addWidget(m_hover_preview_text);
+    }
+
+    auto const& title = record->display_title_override.value_or(record->title);
+    auto title_bytes = title.bytes_as_string_view();
+    auto title_text = QString::fromUtf8(title_bytes.characters_without_null_termination(), static_cast<qsizetype>(title_bytes.length()));
+    auto serialized_url = record->url.serialize();
+    auto url_bytes = serialized_url.bytes_as_string_view();
+    auto details = QString::fromUtf8(url_bytes.characters_without_null_termination(), static_cast<qsizetype>(url_bytes.length()));
+    if (m_presentation_options.show_tab_memory_usage && m_memory_details_provider) {
+        auto memory = m_memory_details_provider(tab_id);
+        if (!memory.isEmpty())
+            details.append(QStringLiteral("\n%1").arg(memory));
+        else
+            details.append(QStringLiteral("\nMemory estimate unavailable"));
+    }
+    m_hover_preview_text->setText(QStringLiteral("%1\n%2").arg(title_text, details));
+    auto preview = m_thumbnail_provider ? m_thumbnail_provider(tab_id, { 480, 270 }) : Optional<QPixmap> {};
+    if (preview.has_value() && !preview->isNull()) {
+        m_hover_preview_image->setPixmap(preview->scaled({ 240, 135 }, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        m_hover_preview_image->show();
+    } else {
+        m_hover_preview_image->clear();
+        m_hover_preview_image->hide();
+        if (record->lifecycle == WebView::TabLifecycle::Dormant || record->lifecycle == WebView::TabLifecycle::Hibernated)
+            m_hover_preview_text->setText(QStringLiteral("%1\n%2\nSleeping tab; no live thumbnail is available.").arg(title_text, details));
+    }
+
+    m_hover_preview_popup->adjustSize();
+    auto item_index = index_of(m_hovered.value());
+    if (!item_index.has_value())
+        return;
+    auto anchor = item_rect(*item_index);
+    anchor.moveTopLeft(viewport()->mapToGlobal(anchor.topLeft()));
+    auto position = QPoint(anchor.left(), anchor.bottom() + 4);
+    if (auto* screen = QGuiApplication::screenAt(anchor.center())) {
+        auto bounds = screen->availableGeometry();
+        if (position.y() + m_hover_preview_popup->height() > bounds.bottom())
+            position.setY(anchor.top() - m_hover_preview_popup->height() - 4);
+        position.setX(clamp(position.x(), bounds.left(), bounds.right() - m_hover_preview_popup->width()));
+        position.setY(clamp(position.y(), bounds.top(), bounds.bottom() - m_hover_preview_popup->height()));
+    }
+    m_hover_preview_popup->move(position);
+    m_hover_preview_popup->show();
+}
+
+void TabStripView::hide_hover_preview()
+{
+    if (m_hover_preview_timer)
+        m_hover_preview_timer->stop();
+    if (m_hover_preview_popup)
+        m_hover_preview_popup->hide();
 }
 
 void TabStripView::keyPressEvent(QKeyEvent* event)
@@ -2117,15 +2415,26 @@ void TabStripView::keyPressEvent(QKeyEvent* event)
     if (event->key() == Qt::Key_Space && event->modifiers().testFlag(Qt::ControlModifier)
         && !event->modifiers().testFlag(Qt::ShiftModifier) && !event->modifiers().testFlag(Qt::AltModifier)
         && !event->modifiers().testFlag(Qt::MetaModifier)) {
-        if (m_focus_id.has_value() && m_focus_id->kind == WebView::ModelItemId::Kind::Tab) {
+        if (m_presentation_options.selection_enabled && m_focus_id.has_value() && m_focus_id->kind == WebView::ModelItemId::Kind::Tab) {
             auto id = m_focus_id->value;
             auto* record = m_model.tab(id);
             if (record && record->window_id == m_window_id && !record->pinned) {
-                if (m_multi_selection.contains(id))
+                Optional<WebView::SessionTabId> initial_active;
+                if (m_multi_selection.is_empty() && m_presentation_options.include_active_tab_in_initial_selection) {
+                    auto active_tab = m_model.active_tab(m_window_id);
+                    auto* active_record = active_tab.has_value() ? m_model.tab(active_tab.value()) : nullptr;
+                    if (active_tab.has_value() && active_record && active_record->window_id == m_window_id
+                        && active_record->parent_stack == record->parent_stack && !active_record->pinned
+                        && index_of(WebView::ModelItemId::tab(active_tab.value())).has_value()) {
+                        initial_active = active_tab;
+                        m_multi_selection.set(active_tab.value(), true);
+                    }
+                }
+                if (m_multi_selection.contains(id) && (!initial_active.has_value() || initial_active.value() != id))
                     m_multi_selection.remove(id);
-                else
+                else if (!m_multi_selection.contains(id))
                     m_multi_selection.set(id, true);
-                m_selection_anchor = WebView::ModelItemId::tab(id);
+                m_selection_anchor = initial_active.has_value() ? WebView::ModelItemId::tab(initial_active.value()) : WebView::ModelItemId::tab(id);
                 notify_accessible_selection_changed();
                 viewport()->update();
             }
@@ -2148,18 +2457,21 @@ void TabStripView::keyPressEvent(QKeyEvent* event)
         // Select only visible direct siblings of the focused leaf. This keeps a
         // single selection eligible for the existing atomic create-stack action,
         // even when the projection also contains nested stack headers/children.
-        if (m_focus_id.has_value()
+        if (m_presentation_options.selection_enabled && m_focus_id.has_value()
             && m_focus_id->kind == WebView::ModelItemId::Kind::Tab
             && index_of(m_focus_id.value()).has_value()) {
             auto* anchor = m_model.tab(m_focus_id->value);
             if (anchor && anchor->window_id == m_window_id && !anchor->pinned) {
                 HashMap<WebView::SessionTabId, bool> selected_siblings;
+                auto active_tab = m_model.active_tab(m_window_id);
                 for (auto const& row : m_projection) {
                     if (row.id.kind != WebView::ModelItemId::Kind::Tab)
                         continue;
                     auto* candidate = m_model.tab(row.id.value);
                     if (!candidate || candidate->window_id != m_window_id || candidate->pinned
                         || candidate->parent_stack != anchor->parent_stack)
+                        continue;
+                    if (!m_presentation_options.include_active_tab_in_initial_selection && active_tab.has_value() && active_tab.value() == candidate->id)
                         continue;
                     selected_siblings.set(candidate->id, true);
                 }
@@ -2200,9 +2512,19 @@ void TabStripView::keyPressEvent(QKeyEvent* event)
         destination = min(current + 1, m_projection.size() - 1);
     if (destination.has_value()) {
         auto target = m_projection[destination.value()].id;
-        if (event->modifiers().testFlag(Qt::ShiftModifier))
+        if (event->modifiers().testFlag(Qt::ShiftModifier)) {
+            if (m_multi_selection.is_empty() && m_presentation_options.include_active_tab_in_initial_selection
+                && target.kind == WebView::ModelItemId::Kind::Tab) {
+                auto active_tab = m_model.active_tab(m_window_id);
+                auto* active_record = active_tab.has_value() ? m_model.tab(active_tab.value()) : nullptr;
+                auto* target_record = m_model.tab(target.value);
+                if (active_tab.has_value() && active_record && target_record && active_record->window_id == m_window_id
+                    && active_record->parent_stack == target_record->parent_stack && !active_record->pinned
+                    && index_of(WebView::ModelItemId::tab(active_tab.value())).has_value())
+                    m_selection_anchor = WebView::ModelItemId::tab(active_tab.value());
+            }
             select_range_to(target);
-        else {
+        } else {
             clear_multi_selection();
             m_selection_anchor = target;
         }
@@ -2217,6 +2539,49 @@ void TabStripView::wheelEvent(QWheelEvent* event)
 {
     if (m_close_alignment_original_scroll_value.has_value())
         discard_close_alignment();
+    else
+        restore_close_alignment();
+    auto modifiers = event->modifiers();
+    bool explicit_cycle = modifiers.testFlag(Qt::AltModifier) || event->buttons().testFlag(Qt::RightButton);
+    bool shift_scroll = modifiers.testFlag(Qt::ShiftModifier);
+    if (!shift_scroll && m_cycle_callback && (m_presentation_options.switch_tabs_by_scrolling || explicit_cycle)) {
+        auto delta_for_axis = [&](QPoint delta) {
+            if (m_axis == Axis::Vertical)
+                return delta.y();
+            return qAbs(delta.x()) > qAbs(delta.y()) ? delta.x() : delta.y();
+        };
+        auto pixel_delta = delta_for_axis(event->pixelDelta());
+        auto angle_delta = delta_for_axis(event->angleDelta());
+        if (pixel_delta != 0) {
+            if (!m_wheel_accumulator_uses_pixels)
+                m_wheel_tab_switch_accumulator = 0;
+            m_wheel_accumulator_uses_pixels = true;
+            m_wheel_tab_switch_accumulator += pixel_delta;
+            constexpr int TRACKPAD_TAB_SWITCH_DISTANCE = 48;
+            while (qAbs(m_wheel_tab_switch_accumulator) >= TRACKPAD_TAB_SWITCH_DISTANCE) {
+                auto direction = m_wheel_tab_switch_accumulator > 0 ? -1 : 1;
+                m_cycle_callback(direction);
+                m_wheel_tab_switch_accumulator += direction > 0 ? -TRACKPAD_TAB_SWITCH_DISTANCE : TRACKPAD_TAB_SWITCH_DISTANCE;
+            }
+            event->accept();
+            return;
+        }
+        if (angle_delta != 0) {
+            if (m_wheel_accumulator_uses_pixels)
+                m_wheel_tab_switch_accumulator = 0;
+            m_wheel_accumulator_uses_pixels = false;
+            m_wheel_tab_switch_accumulator += angle_delta;
+            while (qAbs(m_wheel_tab_switch_accumulator) >= 120) {
+                auto direction = m_wheel_tab_switch_accumulator > 0 ? -1 : 1;
+                m_cycle_callback(direction);
+                m_wheel_tab_switch_accumulator += direction > 0 ? -120 : 120;
+            }
+            event->accept();
+            return;
+        }
+    }
+    m_wheel_tab_switch_accumulator = 0;
+    m_wheel_accumulator_uses_pixels = false;
     if (m_axis == Axis::Horizontal) {
         auto delta = event->pixelDelta().x() != 0 ? event->pixelDelta().x() : event->angleDelta().x() / 2;
         if (delta == 0)

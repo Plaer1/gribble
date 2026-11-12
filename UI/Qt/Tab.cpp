@@ -666,7 +666,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
 
     view().on_title_change = [this](auto const& title) {
         auto new_title = qstring_from_utf16_string(title);
-        if (!m_is_loading && !m_title.isEmpty() && new_title != m_title && m_window->current_tab() != this)
+        if (Application::settings().tab_settings().detect_page_title_notifications
+            && !m_is_loading && !m_title.isEmpty() && new_title != m_title && m_window->current_tab() != this)
             m_needs_attention = true;
         m_title = AK::move(new_title);
         update_tab_title();

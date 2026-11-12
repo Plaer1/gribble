@@ -50,6 +50,7 @@ public:
     using ActivateCallback = Function<void(WebView::SessionTabId)>;
     using DoubleClickCallback = Function<void(WebView::SessionTabId)>;
     using ItemCallback = Function<void(WebView::ModelItemId)>;
+    using CycleCallback = Function<void(int direction)>;
     using ContextCallback = Function<void(WebView::ModelItemId, QPoint)>;
     using ReorderCallback = Function<void(WebView::ModelItemId, int direction)>;
     using DropCallback = Function<void(TabStackDragIntent::DropIntent const&)>;
@@ -88,6 +89,17 @@ public:
     size_t breadcrumb_control_count() const;
 
     void set_on_activate(ActivateCallback callback) { m_on_activate = AK::move(callback); }
+    void set_cycle_callback(CycleCallback callback)
+    {
+        m_cycle_callback = AK::move(callback);
+        forward_requested_actions();
+        if (auto* popup = compact_stack_popup_strip()) {
+            popup->set_cycle_callback([this](int direction) {
+                if (m_cycle_callback)
+                    m_cycle_callback(direction);
+            });
+        }
+    }
     void set_on_leaf_double_clicked(DoubleClickCallback callback) { m_on_leaf_double_clicked = AK::move(callback); }
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
     void set_on_reorder_requested(ReorderCallback callback) { m_on_reorder_requested = AK::move(callback); }
@@ -97,6 +109,10 @@ public:
     void set_native_drag_callbacks(NativeDragTicketCallback ticket, NativeDragResolveCallback resolve, NativeCrossWindowDropCallback cross_drop, NativeDragFinishCallback finish, NativeContentDropCallback content_drop = {});
     bool dispatch_native_content_drop(QObject const* source, QMimeData const&, QPoint global_position, bool is_drop);
     void set_icon_provider(Function<QIcon(WebView::SessionTabId)> provider);
+    void set_loading_provider(Function<bool(WebView::SessionTabId)> provider);
+    void set_attention_provider(Function<bool(WebView::SessionTabId)> provider);
+    void set_thumbnail_provider(Function<Optional<QPixmap>(WebView::SessionTabId, QSize)> provider);
+    void set_memory_details_provider(Function<QString(WebView::SessionTabId)> provider);
 
 private:
     void handle_user_activation(WebView::ModelItemId);
@@ -147,6 +163,7 @@ private:
     Optional<WebView::SessionTabId> m_current_tab;
     Optional<WebView::StackId> m_shown_stack;
     ActivateCallback m_on_activate;
+    CycleCallback m_cycle_callback;
     DoubleClickCallback m_on_leaf_double_clicked;
     ContextCallback m_on_context_requested;
     ReorderCallback m_on_reorder_requested;
@@ -159,6 +176,10 @@ private:
     NativeContentDropCallback m_native_content_drop_callback;
     NativeDragFinishCallback m_native_drag_finish_callback;
     Function<QIcon(WebView::SessionTabId)> m_icon_provider;
+    Function<bool(WebView::SessionTabId)> m_loading_provider;
+    Function<bool(WebView::SessionTabId)> m_attention_provider;
+    Function<Optional<QPixmap>(WebView::SessionTabId, QSize)> m_thumbnail_provider;
+    Function<QString(WebView::SessionTabId)> m_memory_details_provider;
 };
 
 }

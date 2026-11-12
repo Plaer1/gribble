@@ -61,12 +61,16 @@
 #include <QClipboard>
 #include <QColor>
 #include <QContextMenuEvent>
+#include <QCheckBox>
 #include <QCursor>
 #include <QGuiApplication>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QInputDialog>
 #include <QLabel>
+#include <QListWidget>
+#include <QKeyEvent>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -404,6 +408,9 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
         auto stack_model = m_tabs_container->bind_stack_model(session().tab_model(), m_logical_window_id);
         if (stack_model.is_error())
             dbgln("Unable to attach the tab stack view: {}", stack_model.error());
+        connect(m_tabs_container, &TabWidget::tile_layout_changed, this, [this] {
+            update_audio_policy();
+        });
         auto observer = session().tab_model().add_change_observer([this](WebView::TabModelDelta const& delta) {
             if (delta.inserted.is_empty() && delta.removed.is_empty() && delta.moved.is_empty())
                 return;
@@ -424,10 +431,15 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
         return nullptr;
     };
     if (stack_strip) {
+        stack_strip->set_cycle_callback([this](int direction) { cycle_tab(direction); });
     stack_strip->set_on_activate([this, find_tab_for_model_id](auto id) {
         auto* tab = find_tab_for_model_id(id);
         if (!tab)
             return;
+        if (Application::settings().tab_settings().minimize_active_tab && m_current_tab == tab) {
+            activate_previous_usable_tab();
+            return;
+        }
         auto focus_was_in_location_edit = focus_is_in_location_edit_of(*this);
         set_current_tab(tab);
         auto& focus_widget = focus_widget_for_tab(*tab);
@@ -628,8 +640,42 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
             return icon.value();
         return {};
     });
+    stack_strip->set_loading_provider([this](WebView::SessionTabId id) {
+        auto* tab = tab_host_for_id(id);
+        return tab && tab->is_loading();
+    });
+    stack_strip->set_attention_provider([this](WebView::SessionTabId id) {
+        auto* tab = tab_host_for_id(id);
+        return Application::settings().tab_settings().show_unread_indicators
+            && tab && tab->needs_attention() && (!m_current_tab || m_current_tab->logical_tab_id() != id);
+    });
+    stack_strip->set_thumbnail_provider([this](WebView::SessionTabId id, QSize maximum_size) -> Optional<QPixmap> {
+        auto* tab = tab_host_for_id(id);
+        if (!tab || !tab->is_loaded())
+            return {};
+        return tab->view().tab_preview_pixmap(maximum_size);
+    });
+    stack_strip->set_memory_details_provider([this](WebView::SessionTabId id) {
+        auto* tab = tab_host_for_id(id);
+        if (!tab || !tab->is_loaded())
+            return QString {};
+        auto const& stats = tab->performance_stats();
+        if (!stats.memory_bytes.has_value())
+            return QString {};
+        auto memory = WebView::format_performance_bytes(stats.memory_bytes.value());
+        if (stats.other_tabs_sharing_processes > 0)
+            return QStringLiteral("Estimated memory: %1; shared with %2 other tabs").arg(qstring_from_ak_string(memory)).arg(stats.other_tabs_sharing_processes);
+        return QStringLiteral("Estimated memory: %1").arg(qstring_from_ak_string(memory));
+    });
     apply_stack_presentation_setting();
     }
+    connect(m_tabs_container->tab_bar(), &QTabBar::tabBarClicked, this, [this](int index) {
+        auto const& settings = Application::settings().tab_settings();
+        if (!settings.minimize_active_tab || !m_current_tab || index < 0 || index >= m_tabs_container->count())
+            return;
+        if (m_tabs_container->tab(index) == m_current_tab)
+            activate_previous_usable_tab();
+    });
 
 #if defined(AK_OS_MACOS)
     setWindowFlag(Qt::ExpandedClientAreaHint);
@@ -2083,6 +2129,11 @@ void BrowserWindow::initialize_tab(Tab* tab)
     });
     QObject::connect(tab, &Tab::loading_changed, this, [this] {
         m_tabs_container->update();
+        m_tabs_container->tab_bar()->update_loading_ring_animation();
+        m_tabs_container->tab_strip().primary_strip().refresh_loading_activity();
+        m_tabs_container->tab_strip().secondary_strip().refresh_loading_activity();
+        if (auto* popup = m_tabs_container->tab_strip().compact_stack_popup_strip())
+            popup->refresh_loading_activity();
     });
 
     if (tab->is_loaded())
@@ -5160,16 +5211,21 @@ void BrowserWindow::tab_audio_state_changed(int index)
 
 void BrowserWindow::update_audio_policy()
 {
-    bool active_is_audible = m_current_tab && m_current_tab->is_loaded() && m_current_tab->view().is_playing_audio();
-    bool active_is_manually_muted = m_current_tab && m_current_tab->is_loaded()
-        && m_current_tab->view().page_mute_state() == Web::HTML::MuteState::Muted;
+    auto* policy_active_tab = m_current_tab;
+    if (auto focused_tile = m_tabs_container->focused_tile_tab_id(); focused_tile.has_value()) {
+        if (auto* focused_tab = tab_host_for_id(focused_tile.value()))
+            policy_active_tab = focused_tab;
+    }
+    bool active_is_audible = policy_active_tab && policy_active_tab->is_loaded() && policy_active_tab->view().is_playing_audio();
+    bool active_is_manually_muted = policy_active_tab && policy_active_tab->is_loaded()
+        && policy_active_tab->view().page_mute_state() == Web::HTML::MuteState::Muted;
     auto const& settings = Application::settings().tab_settings();
 
     for (int index = 0; index < tab_count(); ++index) {
         auto* tab = tab_at(index);
         if (!tab || !tab->is_loaded())
             continue;
-        bool suppress = tab != m_current_tab && settings.suppresses_background_audio(active_is_audible, active_is_manually_muted);
+        bool suppress = tab != policy_active_tab && settings.suppresses_background_audio(active_is_audible, active_is_manually_muted);
         tab->view().set_audio_policy_suppressed(suppress);
         update_tab_audio_button(*tab);
     }
@@ -5315,10 +5371,17 @@ void BrowserWindow::open_next_tab()
     if (tab_count() <= 1)
         return;
 
-    auto next_index = current_tab_index() + 1;
-    if (next_index >= tab_count())
-        next_index = 0;
-    activate_tab(next_index);
+    if (m_tab_cycler_active) {
+        advance_tab_cycler(1);
+        return;
+    }
+    auto modifiers = QGuiApplication::keyboardModifiers();
+    if (modifiers.testFlag(Qt::ControlModifier) || modifiers.testFlag(Qt::MetaModifier)) {
+        begin_tab_cycler(1);
+        return;
+    }
+
+    cycle_tab(1);
 }
 
 void BrowserWindow::open_previous_tab()
@@ -5326,10 +5389,389 @@ void BrowserWindow::open_previous_tab()
     if (tab_count() <= 1)
         return;
 
-    auto next_index = current_tab_index() - 1;
-    if (next_index < 0)
-        next_index = tab_count() - 1;
-    activate_tab(next_index);
+    if (m_tab_cycler_active) {
+        advance_tab_cycler(-1);
+        return;
+    }
+    auto modifiers = QGuiApplication::keyboardModifiers();
+    if (modifiers.testFlag(Qt::ControlModifier) || modifiers.testFlag(Qt::MetaModifier)) {
+        begin_tab_cycler(-1);
+        return;
+    }
+
+    cycle_tab(-1);
+}
+
+void BrowserWindow::cycle_tab(int direction)
+{
+    auto current_index = current_tab_index();
+    if (current_index < 0 || tab_count() <= 1)
+        return;
+    if (Application::settings().tab_settings().cycle_order != WebView::TabCycleOrder::RecentlyUsed) {
+        auto next_index = current_index + direction;
+        if (next_index < 0)
+            next_index = tab_count() - 1;
+        else if (next_index >= tab_count())
+            next_index = 0;
+        activate_tab(next_index);
+        return;
+    }
+
+    Vector<WebView::SessionTabId> ids;
+    for (int index = 0; index < tab_count(); ++index) {
+        if (auto id = tab_id_at_index(index); id.has_value())
+            ids.append(id.value());
+    }
+    if (ids.is_empty())
+        return;
+    quick_sort(ids, [this](auto left, auto right) {
+        auto const* left_record = session().tab_model().tab(left);
+        auto const* right_record = session().tab_model().tab(right);
+        if (!left_record || !right_record)
+            return left < right;
+        if (left_record->last_active == right_record->last_active)
+            return left < right;
+        return left_record->last_active > right_record->last_active;
+    });
+    auto current_id = tab_id_at_index(current_index);
+    if (!current_id.has_value())
+        return;
+    auto current = ids.find_first_index(current_id.value());
+    if (!current.has_value())
+        return;
+    auto next = direction > 0
+        ? (current.value() + 1) % ids.size()
+        : (current.value() == 0 ? ids.size() - 1 : current.value() - 1);
+    for (size_t attempt = 0; attempt < ids.size(); ++attempt) {
+        if (auto index = m_tabs_container->index_of(ids[next]); index.has_value()) {
+            activate_tab(*index);
+            return;
+        }
+        next = direction > 0 ? (next + 1) % ids.size() : (next == 0 ? ids.size() - 1 : next - 1);
+    }
+}
+
+void BrowserWindow::activate_previous_usable_tab()
+{
+    auto current_id = m_current_tab ? Optional<WebView::SessionTabId> { m_current_tab->logical_tab_id() } : Optional<WebView::SessionTabId> {};
+    auto try_activate = [&](WebView::SessionTabId id) {
+        if (current_id.has_value() && id == current_id.value())
+            return false;
+        auto const* record = session().tab_model().tab(id);
+        auto index = m_tabs_container->index_of(id);
+        if (!record || record->window_id != m_logical_window_id || record->lifecycle == WebView::TabLifecycle::Failed
+            || !index.has_value() || hibernation_tab_is_blocked(id))
+            return false;
+        activate_tab(*index);
+        return m_current_tab && m_current_tab->logical_tab_id() == id;
+    };
+    for (size_t index = m_recently_used_tab_ids.size(); index > 0; --index) {
+        if (try_activate(m_recently_used_tab_ids[index - 1]))
+            return;
+    }
+    Vector<WebView::SessionTabId> candidates;
+    for (int index = 0; index < tab_count(); ++index) {
+        if (auto id = tab_id_at_index(index); id.has_value())
+            candidates.append(id.value());
+    }
+    quick_sort(candidates, [this](auto left, auto right) {
+        auto const* left_record = session().tab_model().tab(left);
+        auto const* right_record = session().tab_model().tab(right);
+        if (!left_record || !right_record)
+            return left < right;
+        if (left_record->last_active == right_record->last_active)
+            return left < right;
+        return left_record->last_active > right_record->last_active;
+    });
+    for (auto id : candidates) {
+        if (try_activate(id))
+            return;
+    }
+}
+
+void BrowserWindow::begin_tab_cycler(int direction)
+{
+    auto const& settings = Application::settings().tab_settings();
+    m_tab_cycler_snapshot.clear();
+    m_tab_cycler_all_tabs.clear();
+    for (int index = 0; index < tab_count(); ++index) {
+        if (auto id = tab_id_at_index(index); id.has_value())
+            m_tab_cycler_all_tabs.append(id.value());
+    }
+    if (m_tab_cycler_all_tabs.size() < 2)
+        return;
+
+    if (settings.cycle_order == WebView::TabCycleOrder::RecentlyUsed) {
+        quick_sort(m_tab_cycler_all_tabs, [this](auto left, auto right) {
+            auto const* left_record = session().tab_model().tab(left);
+            auto const* right_record = session().tab_model().tab(right);
+            if (!left_record || !right_record)
+                return left < right;
+            if (left_record->last_active == right_record->last_active)
+                return left < right;
+            return left_record->last_active > right_record->last_active;
+        });
+    }
+
+    auto modifiers = QGuiApplication::keyboardModifiers();
+    m_tab_cycler_modifier = modifiers.testFlag(Qt::MetaModifier) ? Qt::MetaModifier : Qt::ControlModifier;
+    m_tab_cycler_active = true;
+    auto active = session().tab_model().active_tab(m_logical_window_id);
+    m_tab_cycler_current = active.has_value() ? active : Optional<WebView::SessionTabId> { m_tab_cycler_all_tabs.first() };
+
+    if (!settings.show_tab_cycler) {
+        m_tab_cycler_inactive_only = false;
+        m_tab_cycler_snapshot = m_tab_cycler_all_tabs;
+        advance_tab_cycler(direction);
+        return;
+    }
+
+    if (!m_tab_cycler_popup) {
+        auto* popup = new QFrame(this, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
+        popup->setObjectName("TabCyclerPopup");
+        popup->setAttribute(Qt::WA_ShowWithoutActivating);
+        popup->setFrameShape(QFrame::StyledPanel);
+        auto* layout = new QVBoxLayout(popup);
+        layout->setContentsMargins(10, 10, 10, 10);
+        layout->setSpacing(8);
+        auto* list = new QListWidget(popup);
+        list->setObjectName("TabCyclerList");
+        list->setAccessibleName("Open tabs");
+        list->setFocusPolicy(Qt::NoFocus);
+        list->setSelectionMode(QAbstractItemView::SingleSelection);
+        list->setWordWrap(true);
+        list->setUniformItemSizes(false);
+        QObject::connect(list, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
+            if (!item)
+                return;
+            auto id = static_cast<WebView::SessionTabId>(item->data(Qt::UserRole).toLongLong());
+            if (!m_tab_cycler_row_by_id.contains(id))
+                return;
+            m_tab_cycler_current = id;
+            // Rebuild the list after Qt finishes dispatching itemClicked; clearing the clicked item
+            // synchronously would destroy it while the view is still handling the event.
+            QTimer::singleShot(0, this, [this] {
+                if (m_tab_cycler_active)
+                    update_tab_cycler();
+            });
+        });
+        auto* inactive_only = new QCheckBox(popup);
+        inactive_only->setObjectName("TabCyclerOnlyInactive");
+        inactive_only->setText(QStringLiteral("Only inactive tabs (%1 days)").arg(static_cast<int>(Application::settings().tab_settings().inactive_tab_days)));
+        inactive_only->setAccessibleDescription(QStringLiteral("Filters by saved last-active time. Sleeping tabs are not loaded."));
+        layout->addWidget(inactive_only);
+        layout->addWidget(list);
+        auto* status = new QLabel(popup);
+        status->setObjectName("TabCyclerStatus");
+        status->setWordWrap(true);
+        status->hide();
+        layout->addWidget(status);
+        auto* preview = new QLabel(popup);
+        preview->setObjectName("TabCyclerPreview");
+        preview->setAlignment(Qt::AlignCenter);
+        preview->setMinimumHeight(90);
+        preview->setMaximumHeight(220);
+        preview->hide();
+        layout->addWidget(preview);
+        m_tab_cycler_popup = popup;
+        m_tab_cycler_only_inactive = inactive_only;
+        m_tab_cycler_list = list;
+        m_tab_cycler_status = status;
+        m_tab_cycler_preview = preview;
+        QObject::connect(inactive_only, &QCheckBox::toggled, this, [this](bool checked) {
+            refresh_tab_cycler_filter(checked);
+        });
+    }
+
+    m_tab_cycler_only_inactive->setText(QStringLiteral("Only inactive tabs (%1 days)").arg(static_cast<int>(settings.inactive_tab_days)));
+    if (m_tab_cycler_only_inactive->isChecked() != m_tab_cycler_inactive_only)
+        m_tab_cycler_only_inactive->setChecked(m_tab_cycler_inactive_only);
+    else
+        refresh_tab_cycler_filter(m_tab_cycler_inactive_only);
+    if (!m_tab_cycler_snapshot.is_empty()) {
+        auto active = session().tab_model().active_tab(m_logical_window_id);
+        if (active.has_value() && !m_tab_cycler_snapshot.contains_slow(active.value()))
+            m_tab_cycler_current = active;
+        advance_tab_cycler(direction);
+    }
+    if (m_tab_cycler_popup) {
+        m_tab_cycler_popup->setMaximumSize(640, max(260, height() * 2 / 3));
+        m_tab_cycler_popup->adjustSize();
+        auto center = mapToGlobal(rect().center());
+        m_tab_cycler_popup->move(center - QPoint { m_tab_cycler_popup->width() / 2, m_tab_cycler_popup->height() / 2 });
+        m_tab_cycler_popup->show();
+        m_tab_cycler_popup->raise();
+    }
+}
+
+void BrowserWindow::refresh_tab_cycler_filter(bool only_inactive)
+{
+    m_tab_cycler_inactive_only = only_inactive;
+    auto previous = m_tab_cycler_current;
+    m_tab_cycler_snapshot.clear();
+    auto now_ms = UnixDateTime::now().milliseconds_since_epoch();
+    auto inactive_threshold_ms = static_cast<i64>(Application::settings().tab_settings().inactive_tab_days) * 24 * 60 * 60 * 1000;
+    for (auto id : m_tab_cycler_all_tabs) {
+        auto const* record = session().tab_model().tab(id);
+        if (!record || record->window_id != m_logical_window_id)
+            continue;
+        auto last_active_ms = record->last_active.milliseconds_since_epoch();
+        bool is_inactive = last_active_ms > 0 && now_ms >= last_active_ms && now_ms - last_active_ms >= inactive_threshold_ms;
+        if (!only_inactive || is_inactive)
+            m_tab_cycler_snapshot.append(id);
+    }
+    if (previous.has_value() && m_tab_cycler_snapshot.contains_slow(previous.value())) {
+        m_tab_cycler_current = previous;
+    } else if (!m_tab_cycler_snapshot.is_empty()) {
+        m_tab_cycler_current = m_tab_cycler_snapshot.first();
+    } else {
+        m_tab_cycler_current.clear();
+    }
+    rebuild_tab_cycler_list();
+}
+
+void BrowserWindow::advance_tab_cycler(int direction)
+{
+    if (m_tab_cycler_snapshot.is_empty()) {
+        finish_tab_cycler(false);
+        return;
+    }
+    auto current_index = m_tab_cycler_current.has_value() ? m_tab_cycler_snapshot.find_first_index(m_tab_cycler_current.value()) : Optional<size_t> {};
+    auto index = current_index.value_or(direction > 0 ? m_tab_cycler_snapshot.size() - 1 : 0);
+    for (size_t attempt = 0; attempt < m_tab_cycler_snapshot.size(); ++attempt) {
+        if (direction > 0)
+            index = (index + 1) % m_tab_cycler_snapshot.size();
+        else
+            index = index == 0 ? m_tab_cycler_snapshot.size() - 1 : index - 1;
+        auto id = m_tab_cycler_snapshot[index];
+        auto const* record = session().tab_model().tab(id);
+        if (record && record->window_id == m_logical_window_id) {
+            m_tab_cycler_current = id;
+            update_tab_cycler();
+            return;
+        }
+    }
+    finish_tab_cycler(false);
+}
+
+void BrowserWindow::rebuild_tab_cycler_list()
+{
+    if (!m_tab_cycler_list || !m_tab_cycler_popup || !m_tab_cycler_status)
+        return;
+    QSignalBlocker block_list_signals(m_tab_cycler_list);
+    m_tab_cycler_list->clear();
+    m_tab_cycler_row_by_id.clear();
+    auto const& settings = Application::settings().tab_settings();
+    auto now_ms = UnixDateTime::now().milliseconds_since_epoch();
+    auto inactive_threshold_ms = static_cast<i64>(settings.inactive_tab_days) * 24 * 60 * 60 * 1000;
+    for (auto id : m_tab_cycler_snapshot) {
+        auto const* record = session().tab_model().tab(id);
+        if (!record || record->window_id != m_logical_window_id)
+            continue;
+        auto const& title = record->display_title_override.value_or(record->title);
+        auto* item = new QListWidgetItem(m_tab_favicons.get(id).value_or(QIcon {}), qstring_from_ak_string(title), m_tab_cycler_list);
+        item->setData(Qt::UserRole, QVariant::fromValue<qlonglong>(id));
+        m_tab_cycler_row_by_id.set(id, m_tab_cycler_list->row(item));
+        Vector<String> details;
+        auto last_active_ms = record->last_active.milliseconds_since_epoch();
+        if (last_active_ms > 0 && now_ms >= last_active_ms && now_ms - last_active_ms >= inactive_threshold_ms) {
+            auto age_days = (now_ms - last_active_ms) / (24 * 60 * 60 * 1000);
+            details.append(MUST(String::formatted("Inactive for {} days", age_days)));
+        }
+        if (settings.show_tab_memory_usage) {
+            bool memory_reported = false;
+            if (auto* tab = tab_host_for_id(id); tab && tab->is_loaded()) {
+                auto const& stats = tab->performance_stats();
+                if (stats.memory_bytes.has_value()) {
+                    auto memory = WebView::format_performance_bytes(stats.memory_bytes.value());
+                    if (stats.other_tabs_sharing_processes > 0)
+                        details.append(MUST(String::formatted("Estimated memory: {}; shared with {} other tabs", memory, stats.other_tabs_sharing_processes)));
+                    else
+                        details.append(MUST(String::formatted("Estimated memory: {}", memory)));
+                    memory_reported = true;
+                }
+            }
+            if (!memory_reported)
+                details.append("Memory estimate unavailable"_string);
+        }
+        if (!details.is_empty()) {
+            StringBuilder detail_text;
+            for (size_t index = 0; index < details.size(); ++index) {
+                if (index > 0)
+                    detail_text.append(" · "sv);
+                detail_text.append(details[index]);
+            }
+            auto details_string = detail_text.to_string_without_validation();
+            item->setToolTip(qstring_from_ak_string(details_string));
+            item->setData(Qt::AccessibleDescriptionRole, qstring_from_ak_string(details_string));
+            item->setText(QStringLiteral("%1\n%2").arg(qstring_from_ak_string(title), qstring_from_ak_string(details_string)));
+            item->setSizeHint(QSize(600, m_tab_cycler_list->fontMetrics().height() * 3 + 12));
+        }
+    }
+    update_tab_cycler();
+}
+
+void BrowserWindow::update_tab_cycler()
+{
+    if (!m_tab_cycler_list || !m_tab_cycler_popup || !m_tab_cycler_status)
+        return;
+    QSignalBlocker block_list_signals(m_tab_cycler_list);
+    auto const& settings = Application::settings().tab_settings();
+    bool no_results = m_tab_cycler_snapshot.is_empty();
+    m_tab_cycler_status->setText(no_results
+            ? QStringLiteral("No tabs have been inactive for at least %1 days.").arg(static_cast<int>(settings.inactive_tab_days))
+            : QStringLiteral("%1 tabs in this window").arg(static_cast<qulonglong>(m_tab_cycler_snapshot.size())));
+    m_tab_cycler_status->setVisible(no_results);
+    auto selected_row = m_tab_cycler_current.has_value() ? m_tab_cycler_row_by_id.get(m_tab_cycler_current.value()) : Optional<int> {};
+    if (selected_row.has_value() && selected_row.value() < m_tab_cycler_list->count())
+        m_tab_cycler_list->setCurrentRow(selected_row.value());
+    else
+        m_tab_cycler_list->setCurrentRow(-1);
+
+    if (!m_tab_cycler_preview)
+        return;
+    if (no_results) {
+        m_tab_cycler_preview->hide();
+        return;
+    }
+    if (Application::settings().tab_settings().cycler_presentation != WebView::TabCyclerPresentation::Thumbnails) {
+        m_tab_cycler_preview->hide();
+        return;
+    }
+    m_tab_cycler_preview->show();
+    m_tab_cycler_preview->clear();
+    if (m_tab_cycler_current.has_value()) {
+        if (auto* tab = tab_host_for_id(m_tab_cycler_current.value()); tab && tab->is_loaded()) {
+            if (auto thumbnail = tab->view().tab_preview_pixmap({ 360, 200 }); thumbnail.has_value()) {
+                m_tab_cycler_preview->setPixmap(*thumbnail);
+                return;
+            }
+        }
+    }
+    m_tab_cycler_preview->setText("A thumbnail is not available for this tab.");
+}
+
+void BrowserWindow::finish_tab_cycler(bool commit)
+{
+    auto target = m_tab_cycler_current;
+    m_tab_cycler_active = false;
+    m_tab_cycler_current.clear();
+    m_tab_cycler_snapshot.clear();
+    m_tab_cycler_all_tabs.clear();
+    m_tab_cycler_row_by_id.clear();
+    if (m_tab_cycler_popup)
+        m_tab_cycler_popup->hide();
+    if (m_tab_cycler_list)
+        m_tab_cycler_list->clear();
+    if (!commit || !target.has_value())
+        return;
+    for (int index = 0; index < tab_count(); ++index) {
+        auto id = tab_id_at_index(index);
+        if (id.has_value() && id.value() == target.value()) {
+            activate_tab(index);
+            return;
+        }
+    }
 }
 
 void BrowserWindow::show_find_in_page()
@@ -5429,6 +5871,36 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
     auto* widget = as_if<QWidget>(object);
     if (!widget || widget->window() != this)
         return QMainWindow::eventFilter(object, event);
+    if (m_tab_cycler_active) {
+        if (event->type() == QEvent::KeyPress) {
+            auto* key_event = static_cast<QKeyEvent*>(event);
+            if (key_event->key() == Qt::Key_Escape) {
+                finish_tab_cycler(false);
+                return true;
+            }
+            if (key_event->key() == Qt::Key_Down || key_event->key() == Qt::Key_Right) {
+                advance_tab_cycler(1);
+                return true;
+            }
+            if (key_event->key() == Qt::Key_Up || key_event->key() == Qt::Key_Left) {
+                advance_tab_cycler(-1);
+                return true;
+            }
+            if (key_event->key() == Qt::Key_Return || key_event->key() == Qt::Key_Enter) {
+                finish_tab_cycler(true);
+                return true;
+            }
+        } else if (event->type() == QEvent::KeyRelease) {
+            auto* key_event = static_cast<QKeyEvent*>(event);
+            auto released_modifier = m_tab_cycler_modifier == Qt::MetaModifier ? Qt::Key_Meta : Qt::Key_Control;
+            if (key_event->key() == released_modifier) {
+                finish_tab_cycler(true);
+                return true;
+            }
+        } else if (event->type() == QEvent::WindowDeactivate) {
+            finish_tab_cycler(false);
+        }
+    }
     if (!has_chrome_in_titlebar())
         return QMainWindow::eventFilter(object, event);
 
@@ -6158,8 +6630,11 @@ void BrowserWindow::add_hibernate_submenu(QMenu& menu, Optional<WebView::Session
             });
         } else {
             auto reason = hibernation_eligibility(id, HibernationRequest::Manual);
+            bool visible_split_pane = m_tabs_container->visible_tile_tab_ids().contains_slow(id) && (!m_current_tab || m_current_tab->logical_tab_id() != id);
             auto label = reason == Reason::Eligible
                 ? QStringLiteral("Hibernate Tab")
+                : reason == Reason::Active && visible_split_pane
+                    ? QStringLiteral("Hibernate Tab (visible in split pane)")
                 : qformatted("Hibernate Tab ({})", WebView::TabHibernationPolicy::reason_description(reason));
             auto* hibernate = hibernate_menu->addAction(label);
             hibernate->setObjectName("HibernateTabAction");
@@ -6369,10 +6844,12 @@ WebView::TabHibernationPolicy::Reason BrowserWindow::evaluate_hibernation(WebVie
         parent = stack->parent_stack;
     }
 
+    auto visible_tile_ids = m_tabs_container->visible_tile_tab_ids();
+    auto visible_tile = visible_tile_ids.contains_slow(id);
     WebView::TabHibernationPolicy::Input input {
         .lifecycle = record->lifecycle,
         .host_generation = record->generation,
-        .active = tab == m_current_tab || model.active_tab(m_logical_window_id) == id,
+        .active = tab == m_current_tab || model.active_tab(m_logical_window_id) == id || visible_tile,
         .audible = tab->view().tab_indicator_visible(WebView::TabIndicator::PlayingAudio),
         .capturing = tab->has_capture_permission_activity(),
         .downloads = RemoteDownloads::the().has_active_downloads(),
@@ -6645,7 +7122,12 @@ void BrowserWindow::continue_hibernation_batch()
             continue;
         }
         if (reason != WebView::TabHibernationPolicy::Reason::Eligible) {
-            add_issue(MUST(String::formatted("not hibernated: {}", hibernation_reason_for_user(reason))));
+            bool visible_split_pane = m_tabs_container->visible_tile_tab_ids().contains_slow(id)
+                && (!m_current_tab || m_current_tab->logical_tab_id() != id);
+            if (visible_split_pane)
+                add_issue("not hibernated: visible in a split pane; remove the pane before hibernating this tab"_string);
+            else
+                add_issue(MUST(String::formatted("not hibernated: {}", hibernation_reason_for_user(reason))));
             if (batch.request == HibernationRequest::Automatic)
                 m_background_since.set(id, MonotonicTime::now());
             continue;
@@ -6786,6 +7268,23 @@ void BrowserWindow::apply_tab_presentation_settings()
 void BrowserWindow::apply_stack_presentation_setting()
 {
     auto const& settings = Application::settings().tab_settings();
+    auto options = m_tabs_container->tab_strip().presentation_options();
+    options.dim_hibernated_tabs = settings.dim_hibernated_tabs;
+    options.show_unread_indicators = settings.show_unread_indicators;
+    options.unread_indicator_style = settings.unread_indicator_style;
+    options.show_tab_thumbnails = settings.show_tab_thumbnails;
+    options.show_tab_preview_popup = settings.show_tab_preview_popup;
+    options.show_tab_memory_usage = settings.show_tab_memory_usage;
+    options.tab_thumbnail_height = settings.tab_thumbnail_height;
+    options.selection_enabled = settings.tab_selection_enabled;
+    options.include_active_tab_in_initial_selection = settings.include_active_tab_in_initial_selection;
+    options.load_progress_mode = settings.load_progress_mode;
+    options.switch_tabs_by_scrolling = settings.switch_tabs_by_scrolling;
+    m_tabs_container->tab_strip().set_presentation_options(options);
+    m_tabs_container->tab_bar()->set_preview_enabled(settings.show_tab_preview_popup);
+    m_tabs_container->tab_bar()->set_preview_thumbnails_enabled(true);
+    m_tabs_container->tab_bar()->set_load_progress_mode(settings.load_progress_mode);
+    m_tabs_container->tab_bar()->update();
     auto presentation = TabStackStrip::StackPresentation::TwoLevel;
     switch (settings.stack_presentation) {
     case WebView::TabStackPresentation::TwoLevel:
@@ -6832,12 +7331,16 @@ void BrowserWindow::run_automatic_hibernation()
     };
     Vector<Candidate> candidates;
     Vector<WebView::SessionTabId> live_ids;
+    auto visible_tile_ids = m_tabs_container->visible_tile_tab_ids();
     for (auto const& entry : m_logical_id_by_tab) {
         if (entry.key == m_current_tab)
             continue;
         live_ids.append(entry.value);
     }
     for (auto id : live_ids) {
+        // A page visible in any split pane remains user-facing even when another pane has audio focus.
+        if (visible_tile_ids.contains_slow(id))
+            continue;
         auto since = m_background_since.get(id);
         if (!since.has_value()) {
             // A tab opened in the background, or one we had no record of, starts its idle time now.

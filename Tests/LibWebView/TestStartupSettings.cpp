@@ -418,6 +418,7 @@ TEST_CASE(tab_state_settings_preserve_legacy_defaults_and_roundtrip_new_modes)
     input.set("dimHibernatedTabs"sv, false);
     input.set("detectPageTitleNotifications"sv, true);
     input.set("showUnreadIndicators"sv, true);
+    input.set("unreadIndicatorStyle"sv, "corner"sv);
     input.set("inactiveTabDays"sv, 12);
     input.set("removeTabSpacingMaximized"sv, true);
     input.set("alignNextCloseButton"sv, false);
@@ -439,6 +440,7 @@ TEST_CASE(tab_state_settings_preserve_legacy_defaults_and_roundtrip_new_modes)
     EXPECT(!parsed.dim_hibernated_tabs);
     EXPECT(parsed.detect_page_title_notifications);
     EXPECT(parsed.show_unread_indicators);
+    EXPECT_EQ(parsed.unread_indicator_style, WebView::TabUnreadIndicatorStyle::Corner);
     EXPECT_EQ(parsed.inactive_tab_days, 12);
     EXPECT(parsed.remove_tab_spacing_maximized);
     EXPECT(!parsed.align_next_close_button);
@@ -499,4 +501,33 @@ TEST_CASE(tab_audio_policy_suppression_respects_manual_mute_and_audibility)
     EXPECT(!settings.suppresses_background_audio(false, false));
     EXPECT(settings.suppresses_background_audio(true, false));
     EXPECT(!settings.suppresses_background_audio(true, true));
+}
+
+TEST_CASE(tab_thumbnail_height_is_bounded_and_persisted)
+{
+    remove_settings_file();
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        auto tabs = settings.tab_settings();
+        tabs.show_tab_thumbnails = true;
+        tabs.unread_indicator_style = WebView::TabUnreadIndicatorStyle::Underline;
+        tabs.tab_thumbnail_height = 46;
+        settings.set_tab_settings(tabs);
+        EXPECT(settings.tab_settings().show_tab_thumbnails);
+        EXPECT_EQ(settings.tab_settings().unread_indicator_style, WebView::TabUnreadIndicatorStyle::Underline);
+        EXPECT_EQ(settings.tab_settings().tab_thumbnail_height, 46);
+
+        auto json = settings.serialize_json().as_object().get_object("tabs"sv).value();
+        json.set("tabThumbnailHeight"sv, 96);
+        auto parsed = WebView::Settings::parse_tab_settings(JsonValue { json }, settings.tab_settings());
+        EXPECT_EQ(parsed.tab_thumbnail_height, 48);
+        json.set("tabThumbnailHeight"sv, 12);
+        parsed = WebView::Settings::parse_tab_settings(JsonValue { json }, settings.tab_settings());
+        EXPECT_EQ(parsed.tab_thumbnail_height, 24);
+    }
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        EXPECT(settings.tab_settings().show_tab_thumbnails);
+        EXPECT_EQ(settings.tab_settings().tab_thumbnail_height, 46);
+    }
 }

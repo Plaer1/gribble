@@ -1,58 +1,79 @@
 const tabLayoutGroup = document.querySelector("#tab-layout-group");
-const tabLayoutInputs = tabLayoutGroup.querySelectorAll('input[name="tab-layout"]');
+const tabBarPosition = document.querySelector("#tab-bar-position");
 const verticalTabsExpandOnHover = document.querySelector("#vertical-tabs-expand-on-hover");
-const verticalTabsPosition = document.querySelector("#vertical-tabs-position");
+const verticalTabsExpandRow = document.querySelector("#vertical-tabs-expand-row");
 const tabStackPresentation = document.querySelector("#tab-stack-presentation");
 const automaticHibernationPolicy = document.querySelector("#automatic-hibernation-policy");
 const automaticHibernationTimeout = document.querySelector("#automatic-hibernation-timeout");
 const tabAudioPolicy = document.querySelector("#tab-audio-policy");
+const tabThumbnails = document.querySelector("#show-tab-thumbnails");
+const tabThumbnailHeight = document.querySelector("#tab-thumbnail-height");
+const showUnreadIndicators = document.querySelector("#show-unread-indicators");
+const unreadIndicatorStylePreview = document.querySelector("#unread-indicator-style-preview");
 const tabBehaviorControls = [
     ["show-tab-close-button", "showTabCloseButton", "checked"],
     ["tab-close-button-policy", "tabCloseButtonPolicy", "value"],
     ["tab-close-button-side", "tabCloseButtonSide", "value"],
+    ["align-next-close-button", "alignNextCloseButton", "checked"],
+    ["remove-tab-spacing-maximized", "removeTabSpacingMaximized", "checked"],
     ["tab-overflow-mode", "tabOverflowMode", "value"],
     ["active-tab-minimum-width", "activeTabMinimumWidth", "value"],
     ["compact-tab-style", "compactTabStyle", "checked"],
     ["stacking-enabled", "stackingEnabled", "checked"],
     ["stacking-drop-delay", "stackingDropDelayMs", "value"],
+    ["auto-open-stack-editor", "autoOpenStackEditor", "checked"],
     ["open-new-tabs-in-current-stack", "openNewTabsInCurrentStack", "checked"],
     ["new-tab-position", "newTabPosition", "value"],
     ["duplicate-tab-position", "duplicateTabPosition", "value"],
     ["open-links-in-background", "openLinksInBackground", "checked"],
     ["focus-page-on-new-tab", "focusPageOnNewTab", "checked"],
     ["activate-related-tab-on-close", "activateRelatedTabOnClose", "checked"],
+    ["minimize-active-tab", "minimizeActiveTab", "checked"],
     ["close-tab-activation-policy", "closeTabActivationPolicy", "value"],
     ["keep-window-open-on-last-tab", "keepWindowOpenOnLastTab", "checked"],
     ["confirm-close-tabs", "confirmCloseTabs", "checked"],
     ["confirm-close-tab-threshold", "confirmCloseTabThreshold", "value"],
     ["leaf-double-click-action", "leafDoubleClickAction", "value"],
+    ["dim-hibernated-tabs", "dimHibernatedTabs", "checked"],
+    ["tab-selection-enabled", "tabSelectionEnabled", "checked"],
+    ["include-active-tab-in-initial-selection", "includeActiveTabInInitialSelection", "checked"],
+    ["tab-load-progress-mode", "loadProgressMode", "value"],
+    ["show-tab-preview-popup", "showTabPreviewPopup", "checked"],
+    ["show-tab-thumbnails", "showTabThumbnails", "checked"],
+    ["tab-thumbnail-height", "tabThumbnailHeight", "value"],
+    ["show-tab-cycler", "showTabCycler", "checked"],
+    ["tab-cycle-order", "cycleOrder", "value"],
+    ["cycler-presentation", "cyclerPresentation", "value"],
+    ["show-tab-memory-usage", "showTabMemoryUsage", "checked"],
+    ["inactive-tab-days", "inactiveTabDays", "value"],
+    ["switch-tabs-by-scrolling", "switchTabsByScrolling", "checked"],
+    ["detect-page-title-notifications", "detectPageTitleNotifications", "checked"],
+    ["show-unread-indicators", "showUnreadIndicators", "checked"],
+    ["unread-indicator-style", "unreadIndicatorStyle", "value"],
 ];
 
 let TAB_SETTINGS = {};
 let customHibernationDraft = null;
+let verticalTabsAvailable = false;
 
 const loadFeatures = features => {
-    // Without vertical tabs, there is no choice of tab layout to make.
-    tabLayoutGroup.classList.toggle("hidden", !features?.verticalTabs);
-    if (!features?.verticalTabs) {
-        verticalTabsExpandOnHover.parentElement.classList.add("hidden");
-        verticalTabsPosition.parentElement.classList.add("hidden");
-    }
+    // Horizontal positions remain available even in builds without the vertical-sidebar feature.
+    tabLayoutGroup.classList.remove("hidden");
+    verticalTabsAvailable = !!features?.verticalTabs;
+    updateVerticalTabsDependentSettings();
 };
 
 const updateVerticalTabsDependentSettings = () => {
-    const verticalTabsEnabled = !!TAB_SETTINGS.verticalTabsEnabled && !tabLayoutGroup.classList.contains("hidden");
-    verticalTabsExpandOnHover.parentElement.classList.toggle("hidden", !verticalTabsEnabled);
-    // With everything in the sidebar, the sidebar is always on the left.
-    verticalTabsPosition.parentElement.classList.toggle(
-        "hidden",
-        !verticalTabsEnabled || !!TAB_SETTINGS.everythingInSidebar
-    );
+    const position = tabBarPosition.value;
+    const verticalTabsEnabled = position === "left" || position === "right";
+    verticalTabsExpandRow.classList.toggle("hidden", !verticalTabsAvailable || !verticalTabsEnabled);
 };
 
-const tabLayout = () => {
-    if (!TAB_SETTINGS.verticalTabsEnabled) return "horizontal";
-    return TAB_SETTINGS.everythingInSidebar ? "sidebar" : "vertical";
+const configuredTabBarPosition = () => {
+    if (TAB_SETTINGS.everythingInSidebar) return "unified";
+    if (TAB_SETTINGS.tabBarPosition) return TAB_SETTINGS.tabBarPosition;
+    if (TAB_SETTINGS.verticalTabsEnabled) return TAB_SETTINGS.verticalTabsPosition || "left";
+    return "top";
 };
 
 const loadSettings = settings => {
@@ -62,10 +83,8 @@ const loadSettings = settings => {
 
     TAB_SETTINGS = settings.tabs || {};
 
-    const layout = tabLayout();
-    for (const input of tabLayoutInputs) input.checked = input.value === layout;
+    tabBarPosition.value = configuredTabBarPosition();
     verticalTabsExpandOnHover.checked = !!TAB_SETTINGS.verticalTabsExpandOnHover;
-    verticalTabsPosition.value = TAB_SETTINGS.verticalTabsPosition || "left";
     tabStackPresentation.value = TAB_SETTINGS.tabStackPresentation || "two-level";
     tabAudioPolicy.value = TAB_SETTINGS.audioPolicy || "play-all";
     const timeout = String(TAB_SETTINGS.automaticHibernationTimeoutMinutes || 240);
@@ -91,8 +110,20 @@ const loadSettings = settings => {
         const control = document.querySelector(`#${id}`);
         if (control) control[property] = property === "checked" ? !!TAB_SETTINGS[key] : String(TAB_SETTINGS[key] ?? control.value);
     }
+    tabThumbnailHeight.disabled = !tabThumbnails.checked;
+    updateUnreadIndicatorPreview();
     updateVerticalTabsDependentSettings();
 };
+
+function updateUnreadIndicatorPreview() {
+    const selector = document.querySelector("#unread-indicator-style");
+    const style = selector.value;
+    selector.disabled = !showUnreadIndicators.checked;
+    unreadIndicatorStylePreview.style.opacity = showUnreadIndicators.checked ? "1" : "0.45";
+    unreadIndicatorStylePreview.dataset.style = style;
+    const label = style === "corner" ? "Corner marker" : style === "underline" ? "Underline" : "Dot";
+    unreadIndicatorStylePreview.setAttribute("aria-label", `${label} preview`);
+}
 
 function saveTabSettings() {
     ladybird.sendMessage("setTabSettings", TAB_SETTINGS);
@@ -121,35 +152,52 @@ for (const [id, key, property] of tabBehaviorControls) {
                 control.reportValidity();
                 return;
             }
+            if (id === "inactive-tab-days" && (!Number.isInteger(value) || value < 1 || value > 3650)) {
+                control.setCustomValidity("Enter a whole number from 1 to 3650 days.");
+                control.reportValidity();
+                return;
+            }
+            if (id === "tab-thumbnail-height" && (!Number.isInteger(value) || value < 24 || value > 48)) {
+                control.setCustomValidity("Enter a whole number from 24 to 48 pixels.");
+                control.reportValidity();
+                return;
+            }
             control.setCustomValidity("");
-            TAB_SETTINGS[key] = ["activeTabMinimumWidth", "stackingDropDelayMs", "confirmCloseTabThreshold"].includes(key) ? value : control.value;
+            TAB_SETTINGS[key] = ["activeTabMinimumWidth", "stackingDropDelayMs", "confirmCloseTabThreshold", "inactiveTabDays", "tabThumbnailHeight"].includes(key) ? value : control.value;
         }
         saveTabSettings();
     });
 }
 
-for (const input of tabLayoutInputs) {
-    input.addEventListener("change", () => {
-        if (!input.checked) return;
-        TAB_SETTINGS.verticalTabsEnabled = input.value !== "horizontal";
-        TAB_SETTINGS.everythingInSidebar = input.value === "sidebar";
-        updateVerticalTabsDependentSettings();
-        saveTabSettings();
-    });
-}
+document.querySelector("#unread-indicator-style").addEventListener("change", updateUnreadIndicatorPreview);
+showUnreadIndicators.addEventListener("change", updateUnreadIndicatorPreview);
+
+tabThumbnails.addEventListener("change", () => {
+    tabThumbnailHeight.disabled = !tabThumbnails.checked;
+});
+
+tabBarPosition.addEventListener("change", () => {
+    const position = tabBarPosition.value;
+    TAB_SETTINGS.tabBarPosition = position === "unified" ? "left" : position;
+    TAB_SETTINGS.verticalTabsEnabled = ["left", "right", "unified"].includes(position);
+    TAB_SETTINGS.verticalTabsPosition = position === "right" ? "right" : "left";
+    TAB_SETTINGS.everythingInSidebar = position === "unified";
+    updateVerticalTabsDependentSettings();
+    saveTabSettings();
+});
 
 verticalTabsExpandOnHover.addEventListener("change", () => {
     TAB_SETTINGS.verticalTabsExpandOnHover = verticalTabsExpandOnHover.checked;
     saveTabSettings();
 });
 
-verticalTabsPosition.addEventListener("change", () => {
-    TAB_SETTINGS.verticalTabsPosition = verticalTabsPosition.value;
+tabStackPresentation.addEventListener("change", () => {
+    TAB_SETTINGS.tabStackPresentation = tabStackPresentation.value;
     saveTabSettings();
 });
 
-tabStackPresentation.addEventListener("change", () => {
-    TAB_SETTINGS.tabStackPresentation = tabStackPresentation.value;
+tabAudioPolicy.addEventListener("change", () => {
+    TAB_SETTINGS.audioPolicy = tabAudioPolicy.value;
     saveTabSettings();
 });
 

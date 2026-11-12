@@ -88,6 +88,8 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     explicit TabBar(TabWidget*);
+    void set_preview_enabled(bool);
+    void set_preview_thumbnails_enabled(bool);
 
     void set_available_width(int width);
 
@@ -109,6 +111,7 @@ public:
     int pinned_tab_count() const;
 
     void update_loading_ring_animation();
+    void set_load_progress_mode(WebView::TabLoadProgressMode);
     void update_microphone_indicators();
     // How far the end of the horizontal tabs is from where it settles, while tabs open and close.
     int horizontal_tabs_end_offset() const;
@@ -248,6 +251,8 @@ private:
     int m_hovered_tab_index { -1 };
     int m_hover_animation_tab_index { -1 };
     int m_scroll_offset { 0 };
+    int m_wheel_tab_switch_accumulator { 0 };
+    bool m_wheel_accumulator_uses_pixels { false };
     qreal m_hover_progress { 0.0 };
     QVariantAnimation* m_hover_animation { nullptr };
 
@@ -305,6 +310,9 @@ private:
     int m_tab_preview_index { -1 };
     QPointer<Tab> m_previewed_tab;
     QMetaObject::Connection m_tab_preview_paint_connection;
+    bool m_preview_enabled { true };
+    bool m_preview_thumbnails_enabled { true };
+    WebView::TabLoadProgressMode m_load_progress_mode { WebView::TabLoadProgressMode::FaviconSpinner };
 };
 
 class TabWidget final : public QWidget {
