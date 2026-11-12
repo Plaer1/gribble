@@ -494,6 +494,105 @@ TEST_CASE(close_alignment_keeps_next_close_target_under_pointer_without_overflow
     QCursor::setPos(original_cursor_position);
 }
 
+TEST_CASE(tab_strip_geometry_scales_across_root_and_child_projections)
+{
+    auto verify_projection = [](TabModel const& model, Optional<StackId> root, TabStripView::Axis axis, size_t count, bool exercise_close) {
+        TabStripView view(model, 1);
+        view.set_projection(axis, root, false);
+        view.set_presentation_options({ .align_next_close_button = false });
+        if (axis == TabStripView::Axis::Horizontal)
+            view.resize(900, 36);
+        else
+            view.resize(300, 520);
+        view.show();
+        auto selected_id = static_cast<SessionTabId>(count);
+        view.set_selected(ModelItemId::tab(selected_id));
+        view.ensure_visible(ModelItemId::tab(selected_id));
+        QApplication::processEvents();
+
+        bool valid = view.projection_count() == count;
+        auto visible = view.visible_range();
+        valid &= visible.first <= count - 1 && count - 1 < visible.end;
+        auto selected_rect = view.item_rect_global(ModelItemId::tab(selected_id));
+        valid &= selected_rect.has_value();
+        if (selected_rect.has_value()) {
+            if (axis == TabStripView::Axis::Horizontal)
+                valid &= selected_rect->width() >= view.presentation_options().active_tab_minimum_width;
+            else
+                valid &= selected_rect->height() >= view.presentation_options().vertical_item_height;
+        }
+
+        Optional<QRect> previous_rect;
+        for (auto index = visible.first; index < visible.end; ++index) {
+            auto rect = view.item_rect_global(ModelItemId::tab(static_cast<SessionTabId>(index + 1)));
+            if (!rect.has_value()) {
+                valid = false;
+                continue;
+            }
+            if (previous_rect.has_value()) {
+                if (axis == TabStripView::Axis::Horizontal)
+                    valid &= previous_rect->right() < rect->left();
+                else
+                    valid &= previous_rect->bottom() < rect->top();
+            }
+            previous_rect = rect;
+        }
+
+        valid &= view.projection_content_extent() >= count * (axis == TabStripView::Axis::Horizontal ? 36u : static_cast<unsigned>(view.presentation_options().vertical_item_height));
+        if (count == 1) {
+            if (axis == TabStripView::Axis::Horizontal)
+                valid &= view.horizontalScrollBar()->maximum() == 0;
+            else
+                valid &= view.verticalScrollBar()->maximum() == 0;
+        }
+        if (count == 42) {
+            if (axis == TabStripView::Axis::Horizontal)
+                valid &= view.horizontalScrollBar()->maximum() > 0;
+            else
+                valid &= view.verticalScrollBar()->maximum() > 0;
+        }
+        if (exercise_close && selected_rect.has_value()) {
+            Optional<ModelItemId> close_request;
+            view.set_on_close_requested([&](auto item) { close_request = item; });
+            auto global_position = QPoint(selected_rect->right() - 17, selected_rect->center().y());
+            auto local_position = view.viewport()->mapFromGlobal(global_position);
+            valid &= view.viewport()->rect().contains(local_position);
+            QMouseEvent press(QEvent::MouseButtonPress, QPointF(local_position), QPointF(local_position), QPointF(global_position), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(view.viewport(), &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local_position), QPointF(local_position), QPointF(global_position), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(view.viewport(), &release);
+            valid &= close_request.has_value() && close_request.value() == ModelItemId::tab(selected_id);
+        }
+        return valid;
+    };
+
+    for (size_t count = 1; count <= 42; ++count) {
+        TabModel roots;
+        Vector<TabModelRecord> root_records;
+        Vector<TabModelRecord> child_records;
+        Vector<SessionTabId> child_ids;
+        root_records.ensure_capacity(count);
+        child_records.ensure_capacity(count);
+        child_ids.ensure_capacity(count);
+        for (size_t index = 1; index <= count; ++index) {
+            auto id = static_cast<SessionTabId>(index);
+            root_records.append({ .id = id, .window_id = 1, .title = "Root tab"_string, .url = strip_test_url() });
+            child_records.append({ .id = id, .window_id = 1, .title = "Child tab"_string, .url = strip_test_url() });
+            child_ids.append(id);
+        }
+        MUST(roots.insert_tabs(move(root_records)));
+
+        TabModel children;
+        MUST(children.insert_tabs(move(child_records)));
+        MUST(children.create_stack_with_tabs({ .id = StackId { 500 }, .window_id = 1, .name = "Child lane"_string }, move(child_ids)));
+
+        EXPECT(verify_projection(roots, {}, TabStripView::Axis::Horizontal, count, count == 42));
+        EXPECT(verify_projection(roots, {}, TabStripView::Axis::Vertical, count, count == 42));
+        EXPECT(verify_projection(children, StackId { 500 }, TabStripView::Axis::Horizontal, count, count == 42));
+        EXPECT(verify_projection(children, StackId { 500 }, TabStripView::Axis::Vertical, count, count == 42));
+    }
+}
+
 TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_keeps_viewport)
 {
     TabModel model;
