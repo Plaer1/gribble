@@ -128,7 +128,7 @@ public:
     {
         auto response = dispatch_response<Messages::RequestServer::StartBrowserNavigationResponse>(make<Messages::RequestServer::StartBrowserNavigation>(
             request_id, move(url), Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, move(network_isolation_key), HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(),
-            permitted_client_id, Core::System::getpid(), 1));
+            false, Optional<HTTP::Cookie::SameSiteStatus> {}, permitted_client_id, Core::System::getpid(), 1));
         return response->accepted();
     }
 
@@ -874,6 +874,9 @@ TEST_CASE(stopped_redirect_tombstone_cancel_does_not_remove_reused_consumer_requ
         .permitted_consumer_client_id = consumer.client_id(),
         .request_url = url,
         .network_isolation_key = key,
+        .same_site_context = same_site_top_level_get(),
+        .reload_navigation = false,
+        .reloaded_document_same_site_status = {},
         .expires_at = MonotonicTime::now() + AK::Duration::from_seconds(120),
         .expiry_timer = nullptr,
         .stopped_redirect_metadata = move(snapshot),
