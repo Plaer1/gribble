@@ -35,7 +35,7 @@ TEST_CASE(web_compat_report_draft_and_local_export)
     auto issue_url = report.new_website_issue_url("The menu & tab #1 + café"sv);
     VERIFY(issue_url.has_value());
     auto serialized_url = issue_url->serialize();
-    VERIFY(serialized_url.starts_with("https://github.com/Plaer1/gribble/issues/new?template=website_compatibility_report.yml"sv));
+    VERIFY(serialized_url.bytes_as_string_view().starts_with("https://github.com/Plaer1/gribble/issues/new?template=website_compatibility_report.yml"sv));
     VERIFY(serialized_url.contains("summary=The%20menu%20%26%20tab%20%231%20%2B%20caf%C3%A9"sv));
     VERIFY(serialized_url.contains("site-url=https%3A%2F%2Fexample.com%2Fbroken%3Fprivate%3Dvalue"sv));
     VERIFY(!serialized_url.contains("user%3Asecret"sv));
@@ -47,7 +47,7 @@ TEST_CASE(web_compat_report_draft_and_local_export)
     VERIFY(!report.new_website_issue_url(too_long_for_url).has_value());
 
     auto diagnostics_without_dumps = report.diagnostics(WebCompatReport::IncludePageDumps::Yes);
-    VERIFY(diagnostics_without_dumps.starts_with("Gribble web compatibility report, format 1\n"sv));
+    VERIFY(diagnostics_without_dumps.bytes_as_string_view().starts_with("Gribble web compatibility report, format 1\n"sv));
     VERIFY(diagnostics_without_dumps.contains("Upstream base: 37fc28c05f7a8be4227bf9c1efd570abe183ff44\n"sv));
     VERIFY(diagnostics_without_dumps.contains("URL: https://example.com/broken?private=value\n"sv));
     VERIFY(!diagnostics_without_dumps.contains("secret"sv));
