@@ -681,6 +681,41 @@
                 border-top: 1px solid var(--separator-soft);
             }
 
+            /* Request log rows contain a summary, a potentially long URL/filter description,
+               wrapped controls, and a status message. Keep those fields within the panel
+               instead of letting the generic boxed-list flex row force horizontal overflow. */
+            #content-blocking-log-entries > .content-blocking-log-entry {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr);
+                align-items: start;
+                justify-items: stretch;
+                gap: 6px;
+                min-width: 0;
+                width: 100%;
+            }
+
+            #content-blocking-log-entries .content-blocking-log-entry > div,
+            #content-blocking-log-entries .content-blocking-log-entry > [role="status"] {
+                min-width: 0;
+                max-width: 100%;
+                overflow-wrap: anywhere;
+                white-space: normal;
+            }
+
+            #content-blocking-log-entries .content-blocking-log-entry > .inline-container {
+                display: flex;
+                flex-wrap: wrap;
+                justify-content: flex-start;
+                min-width: 0;
+                max-width: 100%;
+                gap: 8px;
+            }
+
+            #content-blocking-log-entries .content-blocking-log-entry select,
+            #content-blocking-log-entries .content-blocking-log-entry button {
+                max-width: 100%;
+            }
+
             .boxed-list .item-name {
                 display: flex;
                 flex: 1;
