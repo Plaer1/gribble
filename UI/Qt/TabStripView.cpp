@@ -1515,7 +1515,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 }
                 break;
             case WebView::TabUnreadIndicatorStyle::Underline:
-                painter.drawLine(inset.left() + 5, inset.top() + 2, inset.right() - 5, inset.top() + 2);
+                painter.drawLine(inset.left() + 5, inset.bottom() - 2, inset.right() - 5, inset.bottom() - 2);
                 break;
             }
         }
