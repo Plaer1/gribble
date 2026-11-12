@@ -3710,6 +3710,7 @@ void Application::appearance_changed(Badge<ApplicationSettingsObserver>)
     auto presentation = browser_ui_presentation();
     WebContentClient::for_each_client([&](WebContentClient& client) {
         client.async_set_browser_ui_presentation(presentation.font_family, presentation.font_size, to_underlying(presentation.density), presentation.compact_tab_titles);
+        return IterationDecision::Continue;
     });
 }
 
