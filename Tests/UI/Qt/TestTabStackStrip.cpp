@@ -12,6 +12,7 @@
 #include <UI/Qt/TabWindowDragRegistry.h>
 
 #include <QApplication>
+#include <QAbstractScrollArea>
 #include <QHBoxLayout>
 #include <QEventLoop>
 #include <QImage>
@@ -33,6 +34,16 @@ static void wait_for_qt_timers(int duration_ms);
 namespace Ladybird {
 class TabStripViewTestAccess {
 public:
+    static Optional<size_t> index_of(TabStripView const& view, ModelItemId item)
+    {
+        return view.index_of(item);
+    }
+
+    static QRect close_button_rect(TabStripView const& view, size_t index)
+    {
+        return view.close_button_rect(index);
+    }
+
     static bool dispatch(TabStripView& target, QObject const* source, QMimeData const& mime, QPoint global_position, Optional<ModelItemId> item, bool is_drop)
     {
         return target.dispatch_native_drag_payload(source, mime, global_position, item, is_drop);
@@ -1031,7 +1042,7 @@ TEST_CASE(nested_two_level_rows_follow_path_repair_actions_and_large_leaf_projec
     EXPECT(strip.intermediate_strip_at(1)->selected() == Optional<ModelItemId> { ModelItemId::stack({ 32 }) });
     EXPECT(strip.secondary_strip().selected() == Optional<ModelItemId> { ModelItemId::tab(100) });
     EXPECT_EQ(strip.secondary_strip().projection_count(), 3000u);
-    EXPECT_EQ(strip.findChildren<Ladybird::TabStripView*>(QString {}, Qt::FindDirectChildrenOnly).size(), 4);
+    EXPECT_EQ(strip.findChildren<QAbstractScrollArea*>(QString {}, Qt::FindDirectChildrenOnly).size(), 4);
 
     Optional<ModelItemId> context_item;
     strip.set_on_context_requested([&](auto item, auto) { context_item = item; });
@@ -1043,9 +1054,9 @@ TEST_CASE(nested_two_level_rows_follow_path_repair_actions_and_large_leaf_projec
     Optional<ModelItemId> close_item;
     strip.set_on_close_requested([&](auto item) { close_item = item; });
     auto& root_children = *strip.intermediate_strip_at(0);
-    auto close_index = root_children.index_of(ModelItemId::tab(99));
+    auto close_index = Ladybird::TabStripViewTestAccess::index_of(root_children, ModelItemId::tab(99));
     ASSERT(close_index.has_value());
-    auto close_position = root_children.close_button_rect(close_index.value()).center();
+    auto close_position = Ladybird::TabStripViewTestAccess::close_button_rect(root_children, close_index.value()).center();
     QMouseEvent hover(QEvent::MouseMove, QPointF(close_position), QPointF(close_position), QPointF(root_children.viewport()->mapToGlobal(close_position)), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
     QApplication::sendEvent(root_children.viewport(), &hover);
     QMouseEvent close_press(QEvent::MouseButtonPress, QPointF(close_position), QPointF(close_position), QPointF(root_children.viewport()->mapToGlobal(close_position)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);

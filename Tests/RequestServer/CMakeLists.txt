@@ -21,6 +21,7 @@ target_include_directories(TestRequestServer PRIVATE ${LADYBIRD_SOURCE_DIR}/Serv
 
 ladybird_test(TestResponseBodyFilterBuffer.cpp RequestServer LIBS LibRequests)
 ladybird_test(TestExportImport.cpp RequestServer LIBS requestserverservice)
+target_sources(TestExportImport PRIVATE ResourceSubstitutionMap.cpp)
 target_include_directories(TestExportImport PRIVATE ${LADYBIRD_SOURCE_DIR}/Services)
 
 ladybird_test(TestSiteBinding.cpp RequestServer LIBS requestserverservice)
