@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Checked.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/ImmutableBytes.h>
 #include <LibCore/Socket.h>
 #include <LibCore/System.h>
 #include <LibCore/TCPServer.h>
@@ -250,6 +252,41 @@ public:
         if (!completed)
             return {};
         return m_bodies.take(request_id).release_value();
+    }
+
+    Optional<ByteBuffer> read_body_file_bounded(Core::EventLoop& event_loop, u64 request_id, size_t expected_size, AK::Duration timeout)
+    {
+        OwnPtr<IPC::File> body_file;
+        u64 body_file_offset = 0;
+        u64 body_file_size = 0;
+        bool received_file = spin_until_bounded(event_loop, [&] {
+            read_client_messages();
+            if (auto message = take_message<Messages::RequestClient::RequestBodyFileAvailable>(request_id)) {
+                body_file_offset = message->offset();
+                body_file_size = message->size();
+                body_file = make<IPC::File>(message->take_fd());
+                return true;
+            }
+            if (auto message = take_message<Messages::RequestClient::RequestCachedBodyFileAvailable>(request_id)) {
+                body_file_offset = message->offset();
+                body_file_size = message->size();
+                body_file = make<IPC::File>(message->take_fd());
+                return true;
+            }
+            return false;
+        }, timeout);
+        if (!received_file || !body_file || body_file_size != expected_size || body_file_offset > NumericLimits<i64>::max())
+            return {};
+
+        if (!AK::is_within_range<off_t>(body_file_offset))
+            return {};
+        auto body = Core::ImmutableBytes::map_from_fd_range_and_close(body_file->take_fd(), "TestExportImport body"sv, static_cast<off_t>(body_file_offset), expected_size);
+        if (body.is_error())
+            return {};
+        auto copy = body.value().copy_to_byte_buffer();
+        if (copy.is_error())
+            return {};
+        return copy.release_value();
     }
 
     Optional<ByteBuffer> read_body_bytes_bounded(Core::EventLoop& event_loop, u64 request_id, size_t expected_size, AK::Duration timeout)
@@ -548,7 +585,7 @@ TEST_CASE(exported_response_is_delivered_and_cached_by_the_importing_request_ser
     EXPECT(cached_finished);
     if (!cached_finished)
         return;
-    auto imported_cache_body = target.read_whole_body_bounded(event_loop, 31, stage_timeout);
+    auto imported_cache_body = target.read_body_file_bounded(event_loop, 31, 300 * KiB, stage_timeout);
     EXPECT(imported_cache_body.has_value());
     if (!imported_cache_body.has_value())
         return;
@@ -570,7 +607,7 @@ TEST_CASE(exported_response_is_delivered_and_cached_by_the_importing_request_ser
     EXPECT(network_cache_finished);
     if (!network_cache_finished)
         return;
-    auto network_cache_body = network_cache_reader.read_whole_body_bounded(event_loop, 32, stage_timeout);
+    auto network_cache_body = network_cache_reader.read_body_file_bounded(event_loop, 32, 300 * KiB, stage_timeout);
     EXPECT(network_cache_body.has_value());
     if (!network_cache_body.has_value())
         return;
