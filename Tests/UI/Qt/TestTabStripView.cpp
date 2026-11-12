@@ -152,7 +152,7 @@ TEST_CASE(selected_hidden_leaf_keeps_root_stack_minimum_width)
     view.set_selected(ModelItemId::tab(1));
     QApplication::processEvents();
 
-    ASSERT_EQ(view.projection_count(), 8u);
+    EXPECT_EQ(view.projection_count(), 8u);
     auto root_rect = view.item_rect_global(ModelItemId::stack({ 500 }));
     ASSERT(root_rect.has_value());
     EXPECT(root_rect->width() >= 60);
@@ -383,7 +383,7 @@ TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_
     TabModel model;
     Vector<TabModelRecord> records;
     for (SessionTabId id = 1; id <= 8; ++id)
-        records.append({ .id = id, .window_id = 1, .url = strip_test_url(), .title = "Visible tab"_string, .lifecycle = TabLifecycle::Live });
+        records.append({ .id = id, .window_id = 1, .title = "Visible tab"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live });
     MUST(model.insert_tabs(move(records)));
 
     Ladybird::TabStripView view(model, 1);
@@ -500,8 +500,8 @@ TEST_CASE(drag_preview_uses_leaf_favicon_and_stack_count)
     TabModel model;
     MUST(model.create_stack({ .id = { 90 }, .window_id = 1, .name = "Research"_string }));
     MUST(model.insert_tabs({
-        { .id = 1, .window_id = 1, .parent_stack = StackId { 90 }, .url = strip_test_url(), .title = "First"_string },
-        { .id = 2, .window_id = 1, .parent_stack = StackId { 90 }, .url = strip_test_url(), .title = "Second"_string },
+        { .id = 1, .window_id = 1, .parent_stack = StackId { 90 }, .title = "First"_string, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .parent_stack = StackId { 90 }, .title = "Second"_string, .url = strip_test_url() },
     }));
     MUST(model.restore_stack_last_active({ 90 }, Optional<SessionTabId> { 2 }));
     Ladybird::TabStripView view(model, 1);
