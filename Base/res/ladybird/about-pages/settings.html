@@ -709,7 +709,7 @@
                 max-width: none;
                 min-height: 100vh;
                 padding: 0;
-                font-size: 13px;
+                font-size: var(--browser-ui-font-size, 13px);
             }
 
             .settings-sidebar {
@@ -779,11 +779,15 @@
             }
 
             .tab-button {
-                height: 30px;
+                min-width: 0;
+                min-height: 30px;
+                height: auto;
                 padding: 0 10px;
+                white-space: normal;
+                overflow-wrap: anywhere;
                 border: none;
                 border-radius: 6px;
-                font-size: 13px;
+                font-size: var(--browser-ui-font-size, 13px);
                 font-weight: 400;
                 text-align: left;
                 opacity: 1;

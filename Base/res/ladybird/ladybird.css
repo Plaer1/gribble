@@ -182,9 +182,10 @@ body {
 button.primary-button,
 button.secondary-button {
     font: inherit;
-    font-size: 13px;
+    font-size: var(--browser-ui-font-size, 13px);
 
-    height: 28px;
+    min-height: 28px;
+    height: auto;
     padding: 0 16px;
 
     border: none;
@@ -246,9 +247,10 @@ select {
     background-color: var(--control);
 
     font: inherit;
-    font-size: 13px;
+    font-size: var(--browser-ui-font-size, 13px);
 
-    height: 28px;
+    min-height: 28px;
+    height: auto;
     padding: 0 10px;
 
     border: none;
