@@ -140,6 +140,10 @@ TEST_CASE(resize_keeps_selected_tail_item_visible_in_both_axes)
 TEST_CASE(selected_hidden_leaf_keeps_root_stack_minimum_width)
 {
     TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "First"_string, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .title = "Second"_string, .url = strip_test_url() },
+    }));
     MUST(model.create_stack_with_tabs({ .id = { 500 }, .window_id = 1, .name = "Pinned group"_string, .collapsed = true }, { 1, 2 }));
     Vector<TabModelRecord> records;
     for (SessionTabId id = 3; id <= 9; ++id)

@@ -546,7 +546,9 @@ TEST_CASE(horizontal_stack_strip_virtualizes_large_secondary_row)
 
     EXPECT_EQ(strip.mode(), Ladybird::TabStackStrip::Mode::Horizontal);
     EXPECT(strip.primary_strip().maximumHeight() >= 36);
-    EXPECT(strip.secondary_strip().maximumHeight() > 36);
+    EXPECT_EQ(strip.secondary_strip().maximumHeight(), 36);
+    EXPECT(strip.secondary_strip().horizontalScrollBar()->maximum() > 0);
+    EXPECT(!strip.secondary_strip().horizontalScrollBar()->isVisible());
     EXPECT_EQ(strip.primary_strip().projection_count(), 1u);
     EXPECT_EQ(strip.secondary_strip().projection_count(), 3000u);
     EXPECT(&strip.primary_strip() != &strip.secondary_strip());
