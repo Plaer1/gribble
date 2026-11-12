@@ -61,7 +61,7 @@
 #include <QClipboard>
 #include <QColor>
 #include <QContextMenuEvent>
-#include <QCheckBox>
+#include <QToolButton>
 #include <QCursor>
 #include <QGuiApplication>
 #include <QFrame>
@@ -5599,8 +5599,12 @@ void BrowserWindow::begin_tab_cycler(int direction)
                     update_tab_cycler();
             });
         });
-        auto* inactive_only = new QCheckBox(popup);
+        auto* inactive_only = new QToolButton(popup);
         inactive_only->setObjectName("TabCyclerOnlyInactive");
+        inactive_only->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        inactive_only->setCheckable(true);
+        inactive_only->setFocusPolicy(Qt::NoFocus);
+        inactive_only->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         inactive_only->setText(QStringLiteral("Only inactive tabs (%1 days)").arg(static_cast<int>(Application::settings().tab_settings().inactive_tab_days)));
         inactive_only->setAccessibleDescription(QStringLiteral("Filters by saved last-active time. Sleeping tabs are not loaded."));
         layout->addWidget(inactive_only);
@@ -5622,7 +5626,7 @@ void BrowserWindow::begin_tab_cycler(int direction)
         m_tab_cycler_list = list;
         m_tab_cycler_status = status;
         m_tab_cycler_preview = preview;
-        QObject::connect(inactive_only, &QCheckBox::toggled, this, [this](bool checked) {
+        QObject::connect(inactive_only, &QToolButton::toggled, this, [this](bool checked) {
             refresh_tab_cycler_filter(checked);
         });
     }
@@ -5702,8 +5706,11 @@ void BrowserWindow::update_tab_cycler_chrome()
         "QListWidget#TabCyclerList::item { padding: 6px 8px; border-radius: 4px; }"
         "QListWidget#TabCyclerList::item:selected { background-color: %5; color: #ffffff; }"
         "QListWidget#TabCyclerList::item:selected:focus { border: 1px solid %6; }"
-        "QCheckBox#TabCyclerOnlyInactive, QLabel#TabCyclerStatus, QLabel#TabCyclerPreview { color: %2; }"
-        "QCheckBox#TabCyclerOnlyInactive:disabled { color: %7; }"
+        "QToolButton#TabCyclerOnlyInactive { background-color: %4; color: %2; border: 1px solid %3; border-radius: 4px; padding: 5px 8px; text-align: left; }"
+        "QToolButton#TabCyclerOnlyInactive:checked { background-color: %5; color: #ffffff; border-color: %5; }"
+        "QToolButton#TabCyclerOnlyInactive:hover, QToolButton#TabCyclerOnlyInactive:focus { border-color: %6; }"
+        "QToolButton#TabCyclerOnlyInactive:disabled { color: %7; }"
+        "QLabel#TabCyclerStatus, QLabel#TabCyclerPreview { color: %2; }"
         "QLabel#TabCyclerPreview { background-color: %4; border: 1px solid %3; }")
                    .arg(ChromeStyle::style_sheet_color(surface),
                        ChromeStyle::style_sheet_color(text),

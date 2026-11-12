@@ -33,7 +33,6 @@
 
 class QIcon;
 class QFrame;
-class QCheckBox;
 class QLabel;
 class QListWidget;
 class QMenu;
@@ -478,7 +477,7 @@ private:
     HashMap<WebView::SessionTabId, int> m_tab_cycler_row_by_id;
     Optional<WebView::SessionTabId> m_tab_cycler_current;
     QPointer<QFrame> m_tab_cycler_popup;
-    QPointer<QCheckBox> m_tab_cycler_only_inactive;
+    QPointer<QToolButton> m_tab_cycler_only_inactive;
     QPointer<QListWidget> m_tab_cycler_list;
     QPointer<QLabel> m_tab_cycler_status;
     QPointer<QLabel> m_tab_cycler_preview;
