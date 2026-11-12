@@ -166,7 +166,7 @@ Optional<URL::URL> WebCompatReport::new_website_issue_url(StringView description
         return {};
 
     auto parsed = URL::Parser::basic_parse(url.string_view());
-    if (parsed.is_error())
+    if (!parsed.has_value())
         return {};
     return parsed.release_value();
 }
