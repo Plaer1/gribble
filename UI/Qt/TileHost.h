@@ -94,7 +94,6 @@ private:
     Optional<u32> m_root_node;
     QPointer<Tab> m_focused_tab;
     bool m_title_bars_visible { true };
-    bool m_native_geometry_diagnostic_queued_or_emitted { false };
 };
 
 }
