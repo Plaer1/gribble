@@ -1598,3 +1598,54 @@ TEST_CASE(cache_snapshot_is_consistent_against_a_second_sqlite_connection)
     VERIFY(refreshed.has_value());
     EXPECT_EQ(refreshed->body_base64, new_body_base64);
 }
+
+
+TEST_CASE(summary_status_and_site_scope_filters_apply_before_pagination)
+{
+    auto database = create_database();
+    auto store = create_store(*database);
+
+    constexpr size_t installation_count = 105;
+    for (size_t index = 0; index < installation_count; ++index) {
+        auto installation = make_installation("1"sv, "source"sv);
+        installation.id = MUST(String::formatted("bulk-{:03}", index));
+        installation.name = MUST(String::formatted("Bulk item {:03}", installation_count - index));
+        installation.order = 0;
+        auto revision = MUST(store->stage_install(installation));
+        MUST(promote_with_current_incarnation(*store, installation.id, revision, {}));
+        if (index % 4 != 0)
+            MUST(set_enabled_current(*store, installation.id, false));
+        if (index % 2 == 0)
+            MUST(store->set_site_disabled(installation.id, "scope.example"sv, true));
+    }
+
+    // The 27 rows matching both predicates are interleaved across the unfiltered
+    // 105-row set. A filtered first page must start at bulk-000, not miss matches
+    // hidden beyond the first 100 unfiltered rows.
+    auto first = MUST(store->search_installations_page("Bulk"sv, {}, 0, 10, Optional<bool> { true }, Optional<bool> { true }, SummarySortOrder::ExecutionOrder));
+    EXPECT_EQ(first.items.size(), 10u);
+    EXPECT(first.has_more);
+    for (size_t index = 0; index < first.items.size(); ++index)
+        EXPECT_EQ(first.items[index].id, MUST(String::formatted("bulk-{:03}", index * 4)));
+
+    auto second = MUST(store->search_installations_page("Bulk"sv, {}, 10, 10, Optional<bool> { true }, Optional<bool> { true }, SummarySortOrder::ExecutionOrder));
+    EXPECT_EQ(second.items.size(), 10u);
+    EXPECT(second.has_more);
+    EXPECT_EQ(second.items.first().id, "bulk-040"sv);
+
+    auto final = MUST(store->search_installations_page("Bulk"sv, {}, 20, 10, Optional<bool> { true }, Optional<bool> { true }, SummarySortOrder::ExecutionOrder));
+    EXPECT_EQ(final.items.size(), 7u);
+    EXPECT(!final.has_more);
+    EXPECT_EQ(final.items.first().id, "bulk-080"sv);
+    EXPECT_EQ(final.items.last().id, "bulk-104"sv);
+
+    auto name_sorted = MUST(store->search_installations_page("Bulk"sv, {}, 0, 10, Optional<bool> { true }, Optional<bool> { true }, SummarySortOrder::Name));
+    EXPECT_EQ(name_sorted.items.first().id, "bulk-104"sv);
+    EXPECT_EQ(name_sorted.items.last().id, "bulk-068"sv);
+    EXPECT(name_sorted.has_more);
+
+    auto disabled_and_unrestricted = MUST(store->search_installations_page("Bulk"sv, {}, 0, 10, Optional<bool> { false }, Optional<bool> { false }, SummarySortOrder::ExecutionOrder));
+    EXPECT_EQ(disabled_and_unrestricted.items.size(), 10u);
+    EXPECT(disabled_and_unrestricted.has_more);
+    EXPECT_EQ(disabled_and_unrestricted.items.first().id, "bulk-001"sv);
+}

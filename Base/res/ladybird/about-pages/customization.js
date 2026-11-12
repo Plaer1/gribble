@@ -22,7 +22,8 @@ let pageGeneration = 0;
 let selectionGeneration = 0;
 let sourceGeneration = 0;
 let stageRequestGeneration = 0;
-let currentFilter = "script";
+let currentFilter = "all";
+let editorBaselineSource = "";
 let searchQuery = "";
 let searchTimer = null;
 let runtimeStatusGeneration = 0;
@@ -119,6 +120,7 @@ async function refreshRuntimeStatus(userInitiated = false) {
             appendTextItem(issueList, `${identity} (${diagnostic.installationId}, revision ${diagnostic.revision}, ${diagnostic.stage}): reported ${diagnostic.code}`);
         }
         panel.hidden = issueList.childElementCount === 0;
+        document.querySelector("#runtime-issues-disclosure").hidden = issueList.childElementCount === 0;
         if (userInitiated)
             refreshStatus.textContent = "Runtime status refreshed.";
     } catch {
@@ -127,6 +129,7 @@ async function refreshRuntimeStatus(userInitiated = false) {
             refreshStatus.dataset.error = "true";
         } else if (generation === runtimeStatusGeneration) {
             panel.hidden = true;
+            document.querySelector("#runtime-issues-disclosure").hidden = true;
         }
     } finally {
         if (userInitiated)
@@ -354,27 +357,149 @@ function validateSourceSize(source) {
         throw new Error("Source exceeds the 2 MiB limit.");
 }
 
+function updateLibraryControls() {
+    const enabledFilter = document.querySelector("#enabled-filter").value;
+    const scopeFilter = document.querySelector("#scope-filter").value;
+    const sortOrder = document.querySelector("#sort-order").value;
+    const canReorder = currentFilter !== "menu" && currentFilter !== "all" && searchQuery === ""
+        && enabledFilter === "all" && scopeFilter === "all" && sortOrder === "execution";
+    const notice = document.querySelector("#order-notice");
+    notice.hidden = canReorder || currentFilter === "menu";
+    if (currentFilter === "all") {
+        notice.textContent = "Choose Scripts or Styles to reorder items; moves follow each kind's execution order.";
+    } else if (sortOrder !== "execution") {
+        notice.textContent = "Select Execution order to move items.";
+    } else {
+        notice.textContent = "Clear search and status/site-scope filters to move items in execution order.";
+    }
+    return canReorder;
+}
+
+function updateSelectedRow() {
+    for (const row of list.querySelectorAll(".list-row[data-installation-id]")) {
+        const selected = selectedId !== null && row.dataset.installationId === selectedId;
+        row.classList.toggle("selected", selected);
+        if (selected)
+            row.setAttribute("aria-current", "true");
+        else
+            row.removeAttribute("aria-current");
+    }
+}
+
+function updateSourceLineNumbers() {
+    let totalLines = 1;
+    for (const character of editor.value) {
+        if (character === "\n")
+            totalLines++;
+    }
+    document.querySelector("#source-line-count").textContent = totalLines + (totalLines === 1 ? " line" : " lines");
+    const lineHeight = Number.parseFloat(getComputedStyle(editor).lineHeight) || 20;
+    const firstVisible = Math.floor(editor.scrollTop / lineHeight) + 1;
+    const visibleCount = Math.ceil(editor.clientHeight / lineHeight) + 2;
+    const lastVisible = Math.min(totalLines, firstVisible + visibleCount - 1);
+    document.querySelector("#source-line-numbers").textContent = Array.from(
+        { length: lastVisible - firstVisible + 1 },
+        (_, index) => String(firstVisible + index),
+    ).join("\n");
+    document.querySelector("#source-line-numbers").style.transform = "translateY(-" + (editor.scrollTop % lineHeight) + "px)";
+}
+
+function updateDraftIndicator() {
+    const dirty = editor.value !== editorBaselineSource;
+    const indicator = document.querySelector("#draft-indicator");
+    indicator.textContent = dirty ? "Unsaved draft" : selectedId === null ? "New draft" : "Saved source";
+    indicator.dataset.dirty = dirty ? "true" : "false";
+    updateSourceLineNumbers();
+}
+
+function showEditor() {
+    document.querySelector("#editor-workspace").hidden = false;
+    document.querySelector("#customization-main").classList.add("editor-open");
+}
+
+function hideEditor() {
+    document.querySelector("#editor-workspace").hidden = true;
+    document.querySelector("#customization-main").classList.remove("editor-open");
+    document.querySelector("#list-heading").focus();
+}
+
+function setEditorTab(name) {
+    for (const tab of document.querySelectorAll("[data-editor-tab]")) {
+        const selected = tab.dataset.editorTab === name && !tab.disabled;
+        tab.setAttribute("aria-selected", selected ? "true" : "false");
+        tab.tabIndex = selected ? 0 : -1;
+    }
+    for (const pane of document.querySelectorAll("[data-editor-pane]"))
+        pane.hidden = pane.dataset.editorPane !== name;
+}
+
+function configureEditorTabs(kind, isSaved) {
+    const nav = document.querySelector("#editor-tabs");
+    nav.hidden = !isSaved;
+    for (const tab of nav.querySelectorAll("[data-editor-tab]")) {
+        const itemOnly = ["settings", "applies", "versions"].includes(tab.dataset.editorTab);
+        const styleOnly = tab.dataset.editorTab === "variables";
+        const scriptOnly = tab.dataset.editorTab === "storage";
+        tab.disabled = (!isSaved && (itemOnly || tab.dataset.editorTab !== "source"))
+            || (styleOnly && kind !== "style") || (scriptOnly && kind !== "script");
+    }
+    document.querySelector("#editor-source-pane").hidden = false;
+    document.querySelector("#selected-actions").hidden = !isSaved;
+    setEditorTab("source");
+}
+
+async function confirmDiscardDraft() {
+    if (editor.value === editorBaselineSource && !currentReview)
+        return true;
+    return window.confirm("Discard the unsaved source draft or review and continue?");
+}
+
 async function loadPage(statusSelectionGeneration = null) {
     const generation = ++pageGeneration;
     const requestedOffset = pageOffset;
     const requestedQuery = searchQuery;
     const requestedKind = currentFilter;
+    const requestedEnabledFilter = document.querySelector("#enabled-filter").value;
+    const requestedScopeFilter = document.querySelector("#scope-filter").value;
+    const requestedSortOrder = document.querySelector("#sort-order").value;
+    const requestCurrent = () => generation === pageGeneration && requestedOffset === pageOffset
+        && requestedQuery === searchQuery && requestedKind === currentFilter
+        && requestedEnabledFilter === document.querySelector("#enabled-filter").value
+        && requestedScopeFilter === document.querySelector("#scope-filter").value
+        && requestedSortOrder === document.querySelector("#sort-order").value;
     try {
-        const result = await sendRequest("listCustomizations", { offset: requestedOffset, limit: PAGE_SIZE, query: requestedQuery, kind: requestedKind }, "customizationsListed");
-        if (generation !== pageGeneration || requestedOffset !== pageOffset || requestedQuery !== searchQuery || requestedKind !== currentFilter || result.query !== requestedQuery || result.kind !== requestedKind)
+        const request = { offset: requestedOffset, limit: PAGE_SIZE, query: requestedQuery, sortOrder: requestedSortOrder };
+        if (requestedKind !== "all")
+            request.kind = requestedKind;
+        if (requestedEnabledFilter !== "all")
+            request.enabled = requestedEnabledFilter === "enabled";
+        if (requestedScopeFilter !== "all")
+            request.hasSiteOverrides = requestedScopeFilter === "restricted";
+        const result = await sendRequest("listCustomizations", request, "customizationsListed");
+        const expectedKind = requestedKind === "all" ? "" : requestedKind;
+        if (!requestCurrent() || result.query !== requestedQuery || result.kind !== expectedKind)
             return;
         hasMore = result.hasMore;
         if (status.textContent === "Loading saved customizations…")
-            setStatus("");
+            setStatus(result.items.length ? "Library loaded." : "Library loaded. No saved customizations yet.");
         document.querySelector("#previous-page").disabled = pageOffset === 0;
         document.querySelector("#next-page").disabled = !hasMore;
         list.replaceChildren();
         lastListItems = result.items;
         const visibleItems = result.items;
+        const hasAnyFilter = requestedQuery !== "" || requestedKind !== "all" || requestedEnabledFilter !== "all" || requestedScopeFilter !== "all";
+        document.querySelector("#empty-library-note").hidden = !(requestedOffset === 0 && !hasAnyFilter && result.items.length === 0 && !result.hasMore);
+        const firstShown = result.items.length ? requestedOffset + 1 : 0;
+        const lastShown = requestedOffset + result.items.length;
+        document.querySelector("#library-summary").textContent = result.items.length
+            ? "Showing " + firstShown + "–" + lastShown + ". Use search, type, status, or site-scope filters to narrow the library."
+            : "No saved items match the current search and filters.";
+        updateLibraryControls();
         if (visibleItems.length === 0) {
-            appendTextItem(list, requestedQuery
-                ? `No ${requestedKind === "style" ? "user styles" : "userscripts"} match “${requestedQuery}”.`
-                : requestedKind === "style" ? "No saved user styles yet." : "No saved userscripts yet.");
+            const emptyText = !hasAnyFilter
+                ? "No " + (requestedKind === "style" ? "user styles" : requestedKind === "script" ? "userscripts" : "customizations") + " are saved yet."
+                : "No saved items match the current search and filters.";
+            appendTextItem(list, emptyText);
             void refreshRuntimeStatus();
             return;
         }
@@ -382,15 +507,29 @@ async function loadPage(statusSelectionGeneration = null) {
             const row = document.createElement("li");
             row.className = "list-row";
             row.dataset.installationId = item.id;
+            if (selectedId === item.id) {
+                row.classList.add("selected");
+                row.setAttribute("aria-current", "true");
+            }
             const select = document.createElement("button");
             select.className = "item-select";
             select.type = "button";
-            select.textContent = `${item.name} · ${item.kind} · ${item.version || "no version"}`;
+            const itemTitle = document.createElement("span");
+            itemTitle.className = "item-title";
+            itemTitle.textContent = item.name;
+            const itemMeta = document.createElement("span");
+            itemMeta.className = "item-meta";
+            itemMeta.textContent = `${item.kind === "style" ? "UserCSS" : "Userscript"} · ${item.version || "no version"}`;
+            select.append(itemTitle, itemMeta);
             select.setAttribute("aria-label", `Edit ${item.name}, ${item.kind}`);
-            select.addEventListener("click", () => loadItem(item));
+            select.addEventListener("click", async () => {
+                if (!await confirmDiscardDraft())
+                    return;
+                await loadItem(item);
+            });
             const statusText = document.createElement("span");
             statusText.className = "execution-status";
-            statusText.textContent = item.executionStatus || "";
+            statusText.textContent = item.executionStatus || (item.enabled ? "Enabled" : "Disabled");
             const enabledLabel = document.createElement("label");
             enabledLabel.className = "list-enabled";
             const enabled = document.createElement("input");
@@ -418,6 +557,7 @@ async function loadPage(statusSelectionGeneration = null) {
                     setStatus(typeof mutation.message === "string" && mutation.message
                         ? mutation.message
                         : requestedEnabled ? `Enablement saved: ${item.name} enabled.` : `Enablement saved: ${item.name} disabled; running instances were stopped.`);
+                    void loadPage();
                 } catch (error) {
                     enabled.checked = !requestedEnabled;
                     if (await refreshAfterStaleMutation(error))
@@ -490,13 +630,17 @@ async function loadPage(statusSelectionGeneration = null) {
                 button.addEventListener("click", () => moveItem(direction, button));
                 orderControls.append(button);
             }
-            row.append(select, statusText, orderControls, enabledLabel);
+            const scopeLabel = document.createElement("span");
+            scopeLabel.className = "scope-status";
+            scopeLabel.textContent = typeof item.hasSiteOverrides !== "boolean" ? "Scope status unavailable"
+                : item.hasSiteOverrides ? "Has host exclusions" : "No host exclusions";
+            orderControls.hidden = !updateLibraryControls();
+            row.append(select, statusText, scopeLabel, orderControls, enabledLabel);
             list.append(row);
         }
         void refreshRuntimeStatus();
     } catch (error) {
-        if (generation === pageGeneration && requestedOffset === pageOffset && requestedQuery === searchQuery && requestedKind === currentFilter
-            && (statusSelectionGeneration === null || statusSelectionGeneration === selectionGeneration))
+        if (requestCurrent() && (statusSelectionGeneration === null || statusSelectionGeneration === selectionGeneration))
             setStatus(error.message, true);
     }
 }
@@ -520,6 +664,7 @@ async function loadItem(item) {
         if (intent !== stageRequestGeneration || generation !== selectionGeneration)
             return;
         selectedId = result.id;
+        updateSelectedRow();
         selectedName = result.name;
         selectedRevision = result.revision;
         selectedIncarnation = result.installationIncarnation;
@@ -535,7 +680,11 @@ async function loadItem(item) {
             configureMatchPreview(result.kind);
         document.querySelector("#editor-context").textContent = `Editing ${result.name} at revision ${result.revision}. Changes are staged for review.`;
         editor.value = result.source;
+        editorBaselineSource = result.source;
         ++sourceGeneration;
+        showEditor();
+        configureEditorTabs(result.kind, true);
+        updateDraftIndicator();
         selectedActions.hidden = false;
         const storedValuesPanel = document.querySelector("#stored-values-panel");
         storedValuesPanel.hidden = result.kind !== "script";
@@ -566,6 +715,7 @@ function beginNew(kind, existingIntent = null, exceptCandidateRequestToken = nul
     document.querySelector("#match-preview-result").textContent = "";
     ++sourceGeneration;
     selectedId = null;
+    updateSelectedRow();
     selectedName = "";
     selectedRevision = 0;
     selectedIncarnation = "";
@@ -576,10 +726,14 @@ function beginNew(kind, existingIntent = null, exceptCandidateRequestToken = nul
     selectedSiteDisabledHosts = [];
     renderSiteDisabledHosts();
     setKind(kind);
+    showEditor();
+    configureEditorTabs(kind, false);
     document.querySelector("#editor-context").textContent = "New source is parsed for metadata only and will be saved only after review.";
     editor.value = kind === "style"
         ? "/* ==UserStyle==\n@name        New user style\n@namespace   local\n@version     1.0.0\n==/UserStyle== */\n\n"
         : "// ==UserScript==\n// @name        New userscript\n// @namespace   local\n// @version     1.0.0\n// @grant       none\n// ==/UserScript==\n\n";
+    editorBaselineSource = editor.value;
+    updateDraftIndicator();
     selectedActions.hidden = true;
     document.querySelector("#stored-values-panel").hidden = true;
     resetStoredValues();
@@ -1019,6 +1173,8 @@ async function confirmSave() {
             && stageRequestGeneration === submittedStageRequestGeneration
             && currentReview === null;
         if (contextStillMatches) {
+            editorBaselineSource = editor.value;
+            updateDraftIndicator();
             const matchingButton = [...document.querySelectorAll("#customization-list .list-row")]
                 .find(row => row.dataset.installationId === submittedReview.id)?.querySelector(".item-select");
             if (matchingButton)
@@ -1072,6 +1228,8 @@ async function readSelectedFile(file, intent) {
         if (!began || intent !== stageRequestGeneration)
             return;
         editor.value = imported.source;
+        editorBaselineSource = editor.value;
+        updateDraftIndicator();
         ++sourceGeneration;
         selectedOrder = Number.isSafeInteger(imported.order) ? imported.order : 0;
         selectedEnabled = typeof imported.enabled === "boolean" ? imported.enabled : true;
@@ -1100,6 +1258,8 @@ async function readSelectedFile(file, intent) {
     if (!began || intent !== stageRequestGeneration)
         return;
     editor.value = text;
+    editorBaselineSource = editor.value;
+    updateDraftIndicator();
     ++sourceGeneration;
     await stageCurrentSource();
 }
@@ -1488,8 +1648,11 @@ async function installFromUrl(url) {
             stagedReview = null;
             return;
         }
-        if (typeof result.source === "string")
+        if (typeof result.source === "string") {
             editor.value = result.source;
+            editorBaselineSource = editor.value;
+            updateDraftIndicator();
+        }
         document.querySelector("#editor-context").textContent = `Reviewing ${result.name} downloaded from ${url}. Nothing runs until you save.`;
         renderReview(result);
         stagedReview = null;
@@ -1690,12 +1853,20 @@ async function loadMenuCommands() {
 
 function selectTab(filter) {
     currentFilter = filter;
-    for (const tab of document.querySelectorAll(".tabs [role=tab]"))
-        tab.setAttribute("aria-selected", tab.dataset.filter === filter ? "true" : "false");
+    for (const tab of document.querySelectorAll(".tabs [role=tab]")) {
+        const selected = tab.dataset.filter === filter;
+        tab.setAttribute("aria-selected", selected ? "true" : "false");
+        tab.tabIndex = selected ? 0 : -1;
+    }
     const showMenu = filter === "menu";
     document.querySelector("#menu-panel").hidden = !showMenu;
     list.hidden = showMenu;
-    document.querySelector("#customization-search").hidden = showMenu;
+    document.querySelector("#library-filter-controls").hidden = showMenu;
+    document.querySelector("#library-summary").hidden = showMenu;
+    document.querySelector("#empty-library-note").hidden = true;
+    document.querySelector("#previous-page").hidden = showMenu;
+    document.querySelector("#next-page").hidden = showMenu;
+    updateLibraryControls();
     pageOffset = 0;
     if (showMenu)
         loadMenuCommands();
@@ -1703,8 +1874,22 @@ function selectTab(filter) {
         loadPage();
 }
 
-for (const tab of document.querySelectorAll(".tabs [role=tab]"))
+for (const tab of document.querySelectorAll(".tabs [role=tab]")) {
+    tab.tabIndex = tab.dataset.filter === currentFilter ? 0 : -1;
     tab.addEventListener("click", () => selectTab(tab.dataset.filter));
+    tab.addEventListener("keydown", event => {
+        const tabs = [...document.querySelectorAll(".tabs [role=tab]")];
+        const index = tabs.indexOf(tab);
+        const next = event.key === "ArrowRight" ? (index + 1) % tabs.length
+            : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length
+                : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;
+        if (next < 0)
+            return;
+        event.preventDefault();
+        tabs[next].focus();
+        tabs[next].click();
+    });
+}
 document.querySelector("#refresh-menu").addEventListener("click", loadMenuCommands);
 document.querySelector("#customization-search").addEventListener("input", event => {
     const value = event.target.value;
@@ -1715,6 +1900,7 @@ document.querySelector("#customization-search").addEventListener("input", event 
         clearTimeout(searchTimer);
     pageOffset = 0;
     searchQuery = value;
+    updateLibraryControls();
     if (new TextEncoder().encode(value).byteLength > 128) {
         setStatus("Search text is limited to 128 UTF-8 bytes.", true);
         list.replaceChildren();
@@ -1726,8 +1912,10 @@ document.querySelector("#customization-search").addEventListener("input", event 
         loadPage();
     }, 180);
 });
-document.querySelector("#install-url-form").addEventListener("submit", event => {
+document.querySelector("#install-url-form").addEventListener("submit", async event => {
     event.preventDefault();
+    if (!await confirmDiscardDraft())
+        return;
     const url = document.querySelector("#install-url").value.trim();
     if (url)
         installFromUrl(url);
@@ -1753,8 +1941,126 @@ document.querySelector("#next-value-page").addEventListener("click", () => {
     storedValuesOffset += 10;
     loadStoredValueKeys();
 });
-document.querySelector("#new-script").addEventListener("click", () => { void beginNew("script").catch(() => {}); });
-document.querySelector("#new-style").addEventListener("click", () => { void beginNew("style").catch(() => {}); });
+document.querySelector("#new-script").addEventListener("click", async () => {
+    if (await confirmDiscardDraft())
+        void beginNew("script").catch(() => {});
+});
+document.querySelector("#new-style").addEventListener("click", async () => {
+    if (await confirmDiscardDraft())
+        void beginNew("style").catch(() => {});
+});
+document.querySelector("#back-to-library").addEventListener("click", hideEditor);
+for (const tab of document.querySelectorAll("[data-editor-tab]")) {
+    tab.addEventListener("click", () => setEditorTab(tab.dataset.editorTab));
+    tab.addEventListener("keydown", event => {
+        const tabs = [...document.querySelectorAll("[data-editor-tab]:not(:disabled)")];
+        const index = tabs.indexOf(tab);
+        const next = event.key === "ArrowRight" ? (index + 1) % tabs.length
+            : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length
+                : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;
+        if (next < 0)
+            return;
+        event.preventDefault();
+        tabs[next].focus();
+        tabs[next].click();
+    });
+}
+for (const filter of [document.querySelector("#enabled-filter"), document.querySelector("#scope-filter"), document.querySelector("#sort-order")])
+    filter.addEventListener("change", () => { pageOffset = 0; updateLibraryControls(); void loadPage(); });
+window.addEventListener("beforeunload", event => {
+    if (editor.value === editorBaselineSource && !currentReview)
+        return;
+    event.preventDefault();
+    event.returnValue = "";
+});
+
+document.querySelector("#source-find-toggle").addEventListener("click", () => {
+    const panel = document.querySelector("#source-find");
+    panel.hidden = !panel.hidden;
+    document.querySelector("#source-find-toggle").setAttribute("aria-expanded", panel.hidden ? "false" : "true");
+    if (!panel.hidden)
+        document.querySelector("#source-find-query").focus();
+});
+document.querySelector("#source-find-close").addEventListener("click", () => {
+    document.querySelector("#source-find").hidden = true;
+    document.querySelector("#source-find-toggle").setAttribute("aria-expanded", "false");
+    document.querySelector("#source-find-toggle").focus();
+});
+function findInSource(direction) {
+    const query = document.querySelector("#source-find-query").value;
+    const output = document.querySelector("#source-find-status");
+    if (!query) {
+        output.textContent = "Enter text to find.";
+        return;
+    }
+    const source = editor.value;
+    const needle = query;
+    const cursor = direction > 0 ? editor.selectionEnd : Math.max(0, editor.selectionStart - 1);
+    let index = direction > 0 ? source.indexOf(needle, cursor) : source.lastIndexOf(needle, cursor);
+    if (index < 0)
+        index = direction > 0 ? source.indexOf(needle) : source.lastIndexOf(needle);
+    if (index < 0) {
+        output.textContent = "No match in this source.";
+        return;
+    }
+    editor.focus();
+    editor.setSelectionRange(index, index + query.length);
+    output.textContent = "Match selected.";
+}
+document.querySelector("#source-find-next").addEventListener("click", () => findInSource(1));
+document.querySelector("#source-find-previous").addEventListener("click", () => findInSource(-1));
+document.querySelector("#source-find-query").addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+        event.preventDefault();
+        findInSource(event.shiftKey ? -1 : 1);
+    } else if (event.key === "Escape") {
+        document.querySelector("#source-find-close").click();
+    }
+});
+editor.addEventListener("scroll", updateSourceLineNumbers);
+editor.addEventListener("keydown", event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        if (currentReview) {
+            setStatus("Review is already open. Cancel it or save the reviewed version.");
+            return;
+        }
+        void stageCurrentSource();
+        return;
+    }
+    if (event.key !== "Tab")
+        return;
+    event.preventDefault();
+    const value = editor.value;
+    const selectionStart = editor.selectionStart;
+    const selectionEnd = editor.selectionEnd;
+    const lineStart = selectionStart === 0 ? 0 : value.lastIndexOf("\n", selectionStart - 1) + 1;
+    let lineEnd = value.indexOf("\n", selectionEnd);
+    if (lineEnd < 0)
+        lineEnd = value.length;
+    else
+        lineEnd++;
+    const selectedLines = value.slice(lineStart, lineEnd);
+    let replacement;
+    if (event.shiftKey) {
+        replacement = selectedLines.replace(/^(\t| {1,4})/gm, "");
+        const removedBeforeStart = selectedLines.slice(0, selectionStart - lineStart).split("\n").reduce((count, line) => count + (line.startsWith("\t") ? 1 : line.match(/^ {1,4}/)?.[0].length || 0), 0);
+        const removedBeforeEnd = selectedLines.slice(0, selectionEnd - lineStart).split("\n").reduce((count, line) => count + (line.startsWith("\t") ? 1 : line.match(/^ {1,4}/)?.[0].length || 0), 0);
+        editor.value = value.slice(0, lineStart) + replacement + value.slice(lineEnd);
+        editor.setSelectionRange(Math.max(lineStart, selectionStart - removedBeforeStart), Math.max(lineStart, selectionEnd - removedBeforeEnd));
+    } else if (selectionStart === selectionEnd) {
+        editor.value = value.slice(0, selectionStart) + "\t" + value.slice(selectionEnd);
+        editor.setSelectionRange(selectionStart + 1, selectionStart + 1);
+    } else {
+        replacement = selectedLines.split("\n").map(line => line ? "\t" + line : line).join("\n");
+        const addedBeforeStart = selectedLines.slice(0, selectionStart - lineStart).split("\n").filter(Boolean).length;
+        const addedBeforeEnd = selectedLines.slice(0, selectionEnd - lineStart).split("\n").filter(Boolean).length;
+        editor.value = value.slice(0, lineStart) + replacement + value.slice(lineEnd);
+        editor.setSelectionRange(selectionStart + addedBeforeStart, selectionEnd + addedBeforeEnd);
+    }
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+});
+
 editor.addEventListener("input", () => {
     ++stageRequestGeneration;
     const intent = stageRequestGeneration;
@@ -1763,6 +2069,7 @@ editor.addEventListener("input", () => {
     const source = editor.value;
     const generation = sourceGeneration;
     hidePreview();
+    updateDraftIndicator();
     if (currentReview) {
         discardCurrentReview().catch(error => {
             if (intent === stageRequestGeneration && selection === selectionGeneration && generation === sourceGeneration && source === editor.value)
@@ -1836,6 +2143,8 @@ document.querySelector("#source-file").addEventListener("change", async event =>
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file)
+        return;
+    if (!await confirmDiscardDraft())
         return;
     const intent = ++stageRequestGeneration;
     try {

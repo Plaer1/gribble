@@ -8,53 +8,93 @@
     <script type="module" src="resource://ladybird/about-pages/customization.js"></script>
 </head>
 <body>
-    <header>
+    <header class="page-header">
         <div>
-            <p class="eyebrow">Ladybird</p>
+            <p class="eyebrow">Gribble</p>
             <h1>Customizations</h1>
-            <p class="intro">Website customization: userscripts (Greasemonkey/Violentmonkey/Tampermonkey style) and UserCSS styles (Stylus style).</p>
+            <p class="intro">Manage userscripts and UserCSS styles for matching sites.</p>
         </div>
         <div class="header-actions">
+            <div class="new-actions" aria-label="Create customization">
+                <button id="new-script" type="button" class="primary">New script</button>
+                <button id="new-style" type="button">New style</button>
+            </div>
             <form id="install-url-form" class="install-url">
                 <label for="install-url">Install from URL</label>
                 <input id="install-url" type="url" placeholder="https://example.org/script.user.js" autocomplete="off">
-                <button id="install-url-button" type="submit">Install…</button>
+                <button id="install-url-button" type="submit">Review install</button>
             </form>
-            <button id="import-source" type="button">Import file</button>
-            <button id="export-backup" type="button">Export backup</button>
-            <input id="source-file" type="file" accept=".user.js,.user.css,.js,.css,.json,text/javascript,text/css,application/json" hidden>
-            <button id="new-script" type="button">New script</button>
-            <button id="new-style" type="button">New style</button>
+            <div class="transfer-actions" aria-label="Import and export">
+                <button id="import-source" type="button">Import file</button>
+                <button id="export-backup" type="button">Export backup</button>
+                <input id="source-file" type="file" accept=".user.js,.user.css,.js,.css,.json,text/javascript,text/css,application/json" hidden>
+            </div>
         </div>
     </header>
 
     <p id="global-status" role="status" aria-live="polite">Loading saved customizations…</p>
-    <div class="runtime-refresh-controls">
-        <button id="refresh-runtime-status" type="button">Refresh runtime status</button>
-        <span id="runtime-refresh-status" role="status" aria-live="polite"></span>
-    </div>
-
-    <main>
+    <details id="advanced-status" class="advanced-diagnostics">
+        <summary>Advanced status and diagnostics</summary>
+        <div class="runtime-refresh-controls">
+            <button id="refresh-runtime-status" type="button">Refresh runtime status</button>
+            <span id="runtime-refresh-status" role="status" aria-live="polite"></span>
+        </div>
+        <details id="runtime-issues-disclosure" hidden>
+            <summary>Runtime reports</summary>
         <section id="runtime-issues" class="panel runtime-issues" aria-labelledby="runtime-issues-heading" hidden>
-            <h2 id="runtime-issues-heading">Userscript diagnostics</h2>
-            <p>These bounded reports describe snapshot omissions or script errors. Execution reports come from WebContent and are advisory, not proof that a script ran.</p>
+            <h2 id="runtime-issues-heading">Runtime reports</h2>
+            <p>Reports describe bounded snapshot omissions or script errors. They are advisory and do not prove that a script ran.</p>
             <ul id="runtime-issues-list"></ul>
         </section>
+        </details>
+    </details>
+
+    <main id="customization-main" class="manager-layout">
         <section class="panel list-panel" aria-labelledby="list-heading">
             <div class="section-heading">
                 <div>
-                    <h2 id="list-heading">Saved items</h2>
-                    <div class="tabs" role="tablist" aria-label="Customization kinds">
-                        <button id="tab-script" type="button" role="tab" aria-selected="true" data-filter="script">Scripts</button>
+                    <h2 id="list-heading" tabindex="-1">Your library</h2>
+                    <div class="tabs" role="tablist" aria-label="Customization library">
+                        <button id="tab-all" type="button" role="tab" aria-selected="true" data-filter="all">All</button>
+                        <button id="tab-script" type="button" role="tab" aria-selected="false" data-filter="script">Scripts</button>
                         <button id="tab-style" type="button" role="tab" aria-selected="false" data-filter="style">Styles</button>
-                        <button id="tab-menu" type="button" role="tab" aria-selected="false" data-filter="menu">Script menu</button>
+                        <button id="tab-menu" type="button" role="tab" aria-selected="false" data-filter="menu">Menu commands</button>
                     </div>
                 </div>
                 <button id="previous-page" type="button" aria-label="Previous page" disabled>Previous</button>
                 <button id="next-page" type="button" aria-label="Next page" disabled>Next</button>
             </div>
-            <label class="search-label" for="customization-search">Search saved names</label>
-            <input id="customization-search" type="search" maxlength="128" autocomplete="off" aria-label="Search saved customization names">
+            <div id="library-filter-controls" class="library-filters">
+                <div class="library-search">
+                    <label class="search-label" for="customization-search">Search library</label>
+                    <input id="customization-search" type="search" maxlength="128" autocomplete="off" aria-label="Search saved customization names" placeholder="Name">
+                </div>
+                <div>
+                    <label class="search-label" for="sort-order">Sort</label>
+                    <select id="sort-order" aria-label="Sort customizations">
+                        <option value="execution">Execution order</option>
+                        <option value="name">Name</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="search-label" for="enabled-filter">Status</label>
+                    <select id="enabled-filter" aria-label="Filter by enabled state">
+                        <option value="all">Any status</option>
+                        <option value="enabled">Enabled</option>
+                        <option value="disabled">Disabled</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="search-label" for="scope-filter">Site scope</label>
+                    <select id="scope-filter" aria-label="Filter by host exclusions">
+                        <option value="all">Any scope</option>
+                        <option value="restricted">Has host exclusions</option>
+                        <option value="unrestricted">No host exclusions</option>
+                    </select>
+                </div>
+            </div>
+            <p id="library-summary" class="library-summary" aria-live="polite">Search and filters apply across your library.</p>\n            <p id="order-notice" class="order-notice" role="status" hidden>Choose Scripts or Styles to reorder items; move controls require Execution order with search and filters clear.</p>
+            <p id="empty-library-note" class="empty-library-note" hidden>No saved customizations yet. Install, import, or create a script or style above.</p>
             <ul id="customization-list" aria-label="Saved customizations"></ul>
             <div id="menu-panel" hidden>
                 <p>Commands registered with GM_registerMenuCommand by scripts running in open tabs.</p>
@@ -63,16 +103,46 @@
             </div>
         </section>
 
-        <section class="panel editor-panel" aria-labelledby="editor-heading">
-            <div class="section-heading">
+        <section id="editor-workspace" class="panel editor-panel" aria-labelledby="editor-heading" hidden>
+            <div class="editor-heading">
                 <div>
-                    <h2 id="editor-heading">Source editor</h2>
+                    <p class="eyebrow">Item workspace</p>
+                    <h2 id="editor-heading">Customization editor</h2>
                     <p id="editor-context">Choose a saved item or start a new script/style. Source is previewed as metadata only.</p>
                 </div>
-                <span id="kind-label" class="kind-label">Script</span>
+                <div class="editor-heading-actions">
+                    <span id="kind-label" class="kind-label">Userscript</span>
+                    <span id="draft-indicator" class="draft-indicator" role="status" aria-live="polite"></span>
+                    <button id="back-to-library" type="button">Back to library</button>
+                </div>
             </div>
-            <label class="source-label" for="source-editor">Source</label>
-            <textarea id="source-editor" spellcheck="false" aria-label="Customization source" autocomplete="off" autocapitalize="off"></textarea>
+            <nav id="editor-tabs" class="editor-tabs" role="tablist" aria-label="Selected customization" hidden>
+                <button type="button" role="tab" aria-selected="true" data-editor-tab="source" aria-controls="editor-source-pane">Source</button>
+                <button type="button" role="tab" aria-selected="false" data-editor-tab="settings" aria-controls="editor-settings-pane">Settings</button>
+                <button type="button" role="tab" aria-selected="false" data-editor-tab="applies" aria-controls="editor-applies-pane">Applies to</button>
+                <button type="button" role="tab" aria-selected="false" data-editor-tab="variables" aria-controls="editor-variables-pane">Variables</button>
+                <button type="button" role="tab" aria-selected="false" data-editor-tab="versions" aria-controls="editor-versions-pane">Updates &amp; versions</button>
+                <button type="button" role="tab" aria-selected="false" data-editor-tab="storage" aria-controls="editor-storage-pane">Storage</button>
+            </nav>
+            <section id="editor-source-pane" class="editor-pane" data-editor-pane="source">
+                <label class="source-label" for="source-editor">Source</label>
+                <div class="source-toolbar">
+                    <button id="source-find-toggle" type="button" aria-expanded="false" aria-controls="source-find">Find</button>
+                    <span id="source-line-count" class="source-line-count" aria-live="polite">1 line</span>
+                    <span class="editor-shortcut">Ctrl/⌘ S · Review source</span>
+                </div>
+                <div id="source-find" class="source-find" hidden>
+                    <label for="source-find-query">Find in source</label>
+                    <input id="source-find-query" type="search" autocomplete="off">
+                    <button id="source-find-previous" type="button">Previous</button>
+                    <button id="source-find-next" type="button">Next</button>
+                    <button id="source-find-close" type="button">Close</button>
+                    <span id="source-find-status" role="status" aria-live="polite"></span>
+                </div>
+                <div class="source-editor-shell">
+                    <pre id="source-line-numbers" aria-hidden="true">1</pre>
+            <textarea id="source-editor" wrap="off" spellcheck="false" aria-label="Customization source" autocomplete="off" autocapitalize="off"></textarea>
+                </div>
             <div class="editor-actions">
                 <button id="preview-source" type="button">Check metadata</button>
                 <button id="stage-source" type="button" class="primary">Review changes</button>
@@ -107,25 +177,26 @@
                     <button id="confirm-save" type="button" class="primary">Save reviewed version</button>
                 </div>
             </section>
-            <section id="selected-actions" class="selected-actions" hidden aria-label="Selected customization actions">
-                <label class="check-row">
+            </section>
+            <div id="selected-actions" class="selected-item-panes" hidden aria-label="Selected customization actions">
+                <section id="editor-settings-pane" class="editor-pane" data-editor-pane="settings" hidden>
+                    <h3>Settings</h3>
+                    <label class="check-row">
                     <input id="enabled-toggle" type="checkbox">
                     <span>Enabled</span>
                 </label>
-                <section id="site-overrides-panel" class="review-panel" aria-labelledby="site-overrides-heading">
+                </section>
+                <section id="editor-applies-pane" class="editor-pane" data-editor-pane="applies" hidden>
+                    <section id="site-overrides-panel" class="review-panel" aria-labelledby="site-overrides-heading">
                     <h3 id="site-overrides-heading">Host-specific exclusions</h3>
-                    <p>Exclusions use the exact hostname; scheme, port, path, and subdomains do not change the match. UserCSS updates apply per document host. Userscripts are admitted with exclusions only on browser-owned one-hop navigations; other navigation paths conservatively omit scripts that have host exclusions. Reload a page to apply userscript changes. Existing script side effects cannot be undone.</p>
+                    <p>Exclusions match the exact hostname; scheme, port, path, and subdomains do not change the match. Styles follow each document’s hostname. Scripts with exclusions run only on verified browser navigations; other navigation types skip them. Reload a page to apply script changes. Existing script side effects cannot be undone.</p>
                     <label for="site-override-url">Website URL</label>
                     <input id="site-override-url" type="url" maxlength="8192" autocomplete="url" placeholder="https://example.com/">
                     <button id="add-site-override" type="button">Exclude hostname</button>
                     <ul id="site-override-list" aria-label="Excluded hostnames"></ul>
                     <p id="site-override-status" role="status" aria-live="polite"></p>
                 </section>
-                <button id="check-update" type="button">Check for update</button>
-                <button id="recompile-less" type="button" hidden>Compile style output</button>
-                <button id="rollback-source" type="button">Restore previous source</button>
-                <button id="remove-source" type="button" class="danger">Remove item</button>
-                <section id="match-preview" class="match-preview" hidden aria-labelledby="match-preview-heading">
+                    <section id="match-preview" class="match-preview" hidden aria-labelledby="match-preview-heading">
                     <h3 id="match-preview-heading">Metadata match preview</h3>
                     <p id="match-preview-advisory">This advisory checks the saved metadata for this revision only. It does not predict execution, grants, current site restrictions, or an authenticated destination.</p>
                     <label for="match-preview-url">Page URL</label>
@@ -145,8 +216,27 @@
                         <button id="match-preview-next-section-page" type="button">Next sections</button>
                     </div>
                 </section>
+                </section>
+                <section id="editor-versions-pane" class="editor-pane" data-editor-pane="versions" hidden>
+                    <h3>Updates and versions</h3>
+                    <p>Updates and restores are reviewed against the currently saved source before changing it.</p>
+                    <div class="version-actions"><button id="check-update" type="button">Check for update</button>
+                <button id="recompile-less" type="button" hidden>Compile style output</button>
+                <button id="rollback-source" type="button">Restore previous source</button>
+                <button id="remove-source" type="button" class="danger">Remove item</button></div>
+                    <p class="description">The manager keeps the available previous source for restore; it does not show a full revision timeline.</p>
+                </section>
+                <section id="editor-variables-pane" class="editor-pane" data-editor-pane="variables" hidden>
+                    <section id="variables-panel" class="review-panel" aria-labelledby="variables-heading" hidden>
+                <h3 id="variables-heading">Style variables</h3>
+                <form id="variables-form"></form>
+                <div class="editor-actions">
+                    <button id="save-variables" type="button" class="primary">Apply variables</button>
+                </div>
             </section>
-            <section id="stored-values-panel" class="review-panel" aria-labelledby="stored-values-heading" hidden>
+                </section>
+                <section id="editor-storage-pane" class="editor-pane" data-editor-pane="storage" hidden>
+                    <section id="stored-values-panel" class="review-panel" aria-labelledby="stored-values-heading" hidden>
                 <h3 id="stored-values-heading">Userscript stored values</h3>
                 <p>Choose a key to explicitly reveal it. Nothing is loaded until you open this panel. Deleting a value requires a second confirmation.</p>
                 <button id="load-stored-value-keys" type="button">Show stored value keys</button>
@@ -167,17 +257,12 @@
                     </div>
                 </section>
             </section>
-            <section id="variables-panel" class="review-panel" aria-labelledby="variables-heading" hidden>
-                <h3 id="variables-heading">Style variables</h3>
-                <form id="variables-form"></form>
-                <div class="editor-actions">
-                    <button id="save-variables" type="button" class="primary">Apply variables</button>
-                </div>
-            </section>
+                </section>
+            </div>
         </section>
     </main>
     <footer>
-        <p>Source is never executed on this page. Scripts run in isolated worlds on matching pages; GM APIs are limited to the reviewed @grant list and @connect hosts. @require/@resource files are downloaded when you review an install or update.</p>
+        <p>Source is reviewed before it is saved. Scripts run only on matching pages and approved network hosts; dependencies are downloaded during install or update review.</p>
     </footer>
 </body>
 </html>

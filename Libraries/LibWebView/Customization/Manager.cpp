@@ -593,13 +593,15 @@ ErrorOr<Vector<Summary>> Manager::list(StringView query, Optional<Kind> kind, si
     return AK::move(page.items);
 }
 
-ErrorOr<SummarySearchPage> Manager::list_page(StringView query, Optional<Kind> kind, size_t offset, size_t limit)
+ErrorOr<SummarySearchPage> Manager::list_page(StringView query, Optional<Kind> kind, size_t offset, size_t limit, Optional<bool> enabled, Optional<bool> has_site_overrides, SummarySortOrder sort_order)
 {
     if (limit == 0 || limit > 100)
         return invalid_source("Customization page size must be between 1 and 100"sv);
     if (query.bytes().size() > 128 || String::from_utf8(query).is_error())
         return invalid_source("Customization search must be valid UTF-8 and at most 128 bytes"sv);
-    return m_store->search_installations_page(query, kind, offset, limit);
+    if (sort_order != SummarySortOrder::ExecutionOrder && sort_order != SummarySortOrder::Name)
+        return invalid_source("Invalid customization list sort order"sv);
+    return m_store->search_installations_page(query, kind, offset, limit, enabled, has_site_overrides, sort_order);
 }
 
 ErrorOr<Optional<RevisionedInstallation>> Manager::active(StringView installation_id)

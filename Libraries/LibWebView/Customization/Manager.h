@@ -108,7 +108,7 @@ public:
 
     ErrorOr<Vector<Summary>> list(size_t offset, size_t limit);
     ErrorOr<Vector<Summary>> list(StringView query, Optional<Kind> kind, size_t offset, size_t limit);
-    ErrorOr<SummarySearchPage> list_page(StringView query, Optional<Kind> kind, size_t offset, size_t limit);
+    ErrorOr<SummarySearchPage> list_page(StringView query, Optional<Kind> kind, size_t offset, size_t limit, Optional<bool> enabled = {}, Optional<bool> has_site_overrides = {}, SummarySortOrder sort_order = SummarySortOrder::ExecutionOrder);
     ErrorOr<Optional<RevisionedInstallation>> active(StringView installation_id);
     // Advisory metadata-only match preview. This does not predict runtime execution or destination policy.
     ErrorOr<bool> preview_script_match(StringView installation_id, StringView expected_installation_incarnation, u32 expected_active_revision, URL::URL const&, bool is_subframe);

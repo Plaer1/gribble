@@ -23,6 +23,11 @@ enum class Kind : u8 {
     Style,
 };
 
+enum class SummarySortOrder : u8 {
+    ExecutionOrder,
+    Name,
+};
+
 struct WEBVIEW_API Installation {
     String id;
     Kind kind { Kind::Script };
@@ -156,7 +161,7 @@ public:
     // Literal, ASCII-case-insensitive name search. Query text is always bound as data and
     // summaries deliberately omit source and user values.
     ErrorOr<Vector<Summary>> search_installations(StringView query, Optional<Kind> kind, size_t offset, size_t limit);
-    ErrorOr<SummarySearchPage> search_installations_page(StringView query, Optional<Kind> kind, size_t offset, size_t limit);
+    ErrorOr<SummarySearchPage> search_installations_page(StringView query, Optional<Kind> kind, size_t offset, size_t limit, Optional<bool> enabled = {}, Optional<bool> has_site_overrides = {}, SummarySortOrder sort_order = SummarySortOrder::ExecutionOrder);
     ErrorOr<Optional<RevisionedInstallation>> active_revisioned_installation(StringView installation_id);
     ErrorOr<Optional<RevisionedInstallation>> pending_installation(StringView installation_id);
     ErrorOr<Optional<RevisionedInstallation>> revisioned_installation(StringView installation_id, u32 revision);

@@ -1374,21 +1374,34 @@ ErrorOr<Vector<Summary>> Store::search_installations(StringView query, Optional<
     return AK::move(page.items);
 }
 
-ErrorOr<SummarySearchPage> Store::search_installations_page(StringView query, Optional<Kind> kind, size_t offset, size_t limit)
+ErrorOr<SummarySearchPage> Store::search_installations_page(StringView query, Optional<Kind> kind, size_t offset, size_t limit, Optional<bool> enabled, Optional<bool> has_site_overrides, SummarySortOrder sort_order)
 {
-    if (query.bytes().size() > MAX_SEARCH_QUERY_BYTES || String::from_utf8(query).is_error() || (kind.has_value() && *kind != Kind::Script && *kind != Kind::Style) || limit == 0 || limit > MAX_PAGE_SIZE || offset > MAX_INSTALLATIONS)
+    if (query.bytes().size() > MAX_SEARCH_QUERY_BYTES || String::from_utf8(query).is_error() || (kind.has_value() && *kind != Kind::Script && *kind != Kind::Style) || limit == 0 || limit > MAX_PAGE_SIZE || offset > MAX_INSTALLATIONS || (sort_order != SummarySortOrder::ExecutionOrder && sort_order != SummarySortOrder::Name))
         return invalid_input();
     auto owned_query = TRY(String::from_utf8(query));
     auto statement = TRY(m_database->prepare_statement(R"#(
         SELECT i.id, r.kind, r.name, r.version, r.item_order, r.enabled, r.local_edits, i.active_revision, g.generation AS order_generation, i.incarnation, i.mutation_generation
         FROM CustomizationInstallations AS i JOIN CustomizationRevisions AS r ON r.id = i.id AND r.revision = i.active_revision
         JOIN CustomizationOrderGenerations AS g ON g.kind = r.kind
-        WHERE instr(lower(r.name), lower(:query)) > 0 AND (:kind < 0 OR r.kind = :kind)
-        ORDER BY r.item_order, i.id LIMIT :limit OFFSET :offset;
+        WHERE instr(lower(r.name), lower(:query)) > 0
+            AND (:kind < 0 OR r.kind = :kind)
+            AND (:enabled < 0 OR r.enabled = :enabled)
+            AND (:has_site_overrides < 0 OR EXISTS (
+                SELECT 1 FROM CustomizationSiteOverrides AS site
+                WHERE site.installation_id = i.id
+            ) = :has_site_overrides)
+        ORDER BY
+            CASE WHEN :sort_order = 0 THEN r.item_order END ASC,
+            CASE WHEN :sort_order = 1 THEN lower(r.name) END ASC,
+            i.id ASC
+        LIMIT :limit OFFSET :offset;
     )#"sv));
     auto items = TRY(m_database->try_collect_bound_statement<Summary>(statement, limit + 1, [&](auto& bind) -> ErrorOr<void> {
         TRY(bind("query"sv, owned_query));
         TRY(bind("kind"sv, kind.has_value() ? static_cast<i64>(*kind) : -1));
+        TRY(bind("enabled"sv, enabled.has_value() ? (*enabled ? 1 : 0) : -1));
+        TRY(bind("has_site_overrides"sv, has_site_overrides.has_value() ? (*has_site_overrides ? 1 : 0) : -1));
+        TRY(bind("sort_order"sv, static_cast<i64>(sort_order)));
         TRY(bind("limit"sv, static_cast<i64>(limit + 1)));
         return bind("offset"sv, static_cast<i64>(offset));
     }, [](Database::ResultRow& row) -> ErrorOr<Summary> {

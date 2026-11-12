@@ -187,7 +187,7 @@ static String execution_status_for(Customization::Kind kind, bool enabled, bool 
     return "Applied on new matching documents; existing pages update on navigation"_string;
 }
 
-static void append_summary(JsonArray& summaries, Customization::Summary const& summary, String const& execution_status)
+static void append_summary(JsonArray& summaries, Customization::Summary const& summary, String const& execution_status, Optional<bool> has_site_overrides)
 {
     JsonObject object;
     object.set("id"sv, summary.id);
@@ -202,6 +202,8 @@ static void append_summary(JsonArray& summaries, Customization::Summary const& s
     object.set("installationIncarnation"sv, summary.installation_incarnation);
     object.set("mutationGeneration"sv, MUST(String::formatted("{}", summary.mutation_generation)));
     object.set("executionStatus"sv, execution_status);
+    if (has_site_overrides.has_value())
+        object.set("hasSiteOverrides"sv, *has_site_overrides);
     summaries.must_append(move(object));
 }
 
@@ -410,14 +412,25 @@ void CustomizationUI::list_customizations(JsonValue const& request)
     auto query = object.get_string("query"sv);
     StringView query_view = query.has_value() ? query->bytes_as_string_view() : ""sv;
     auto kind_text = object.get_string("kind"sv);
+    auto enabled_filter = object.get_bool("enabled"sv);
+    auto scope_filter = object.get_bool("hasSiteOverrides"sv);
+    auto sort_text = object.get_string("sortOrder"sv);
     Optional<Customization::Kind> kind;
+    auto sort_order = Customization::SummarySortOrder::ExecutionOrder;
+    bool invalid_sort_order = false;
     if (kind_text.has_value()) {
         if (*kind_text == "script"sv)
             kind = Customization::Kind::Script;
         else if (*kind_text == "style"sv)
             kind = Customization::Kind::Style;
     }
-    if (!valid_request_id(request_id) || !offset.has_value() || !limit.has_value() || *limit == 0 || *limit > 100 || query_view.bytes().size() > 128 || String::from_utf8(query_view).is_error() || (kind_text.has_value() && !kind.has_value())) {
+    if (sort_text.has_value()) {
+        if (*sort_text == "name"sv)
+            sort_order = Customization::SummarySortOrder::Name;
+        else if (*sort_text != "execution"sv)
+            invalid_sort_order = true;
+    }
+    if (!valid_request_id(request_id) || !offset.has_value() || !limit.has_value() || *limit == 0 || *limit > 100 || query_view.bytes().size() > 128 || String::from_utf8(query_view).is_error() || (kind_text.has_value() && !kind.has_value()) || (object.has("enabled"sv) && !enabled_filter.has_value()) || (object.has("hasSiteOverrides"sv) && !scope_filter.has_value()) || (object.has("sortOrder"sv) && !sort_text.has_value()) || invalid_sort_order) {
         report_error(response_name, request, "Invalid request ID or page bounds"sv);
         return;
     }
@@ -426,17 +439,15 @@ void CustomizationUI::list_customizations(JsonValue const& request)
         report_error(response_name, request, bounded_error_text("Unable to open customizations"sv, manager_result.error()));
         return;
     }
-    auto summaries = manager_result.value()->list_page(query_view, kind, *offset, *limit);
+    auto summaries = manager_result.value()->list_page(query_view, kind, *offset, *limit, enabled_filter, scope_filter, sort_order);
     if (summaries.is_error()) {
         report_error(response_name, request, bounded_error_text("Unable to list customizations"sv, summaries.error()));
         return;
     }
-    Vector<String> enabled_installation_ids;
-    for (auto const& summary : summaries.value().items) {
-        if (summary.enabled)
-            enabled_installation_ids.append(summary.id);
-    }
-    auto restricted_installations = manager_result.value()->installations_with_site_overrides(enabled_installation_ids);
+    Vector<String> installation_ids;
+    for (auto const& summary : summaries.value().items)
+        installation_ids.append(summary.id);
+    auto restricted_installations = manager_result.value()->installations_with_site_overrides(installation_ids);
 
     JsonObject result;
     result.set("requestId"sv, *request_id);
@@ -448,9 +459,12 @@ void CustomizationUI::list_customizations(JsonValue const& request)
     result.set("hasMore"sv, summaries.value().has_more);
     JsonArray items;
     for (auto const& summary : summaries.value().items) {
+        auto has_site_overrides = restricted_installations.is_error()
+            ? Optional<bool> {}
+            : Optional<bool> { restricted_installations.value().contains_slow(summary.id) };
         auto execution_status = execution_status_for(summary.kind, summary.enabled, restricted_installations.is_error(),
-            !restricted_installations.is_error() && restricted_installations.value().contains_slow(summary.id));
-        append_summary(items, summary, execution_status);
+            has_site_overrides.value_or(false));
+        append_summary(items, summary, execution_status, has_site_overrides);
     }
     result.set("items"sv, move(items));
     auto serialized = result.serialized();
