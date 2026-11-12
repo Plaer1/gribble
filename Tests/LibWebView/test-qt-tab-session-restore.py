@@ -302,7 +302,7 @@ def prepare_profile(profile, seed_binary, tab_count, url_prefix, mode):
     )
     config = profile / "config"
     config.mkdir()
-    (config / "Settings.json").write_text(json.dumps({"restorePreviousSession": True}))
+    (config / "Settings.json").write_text(json.dumps({"firstRunComplete": True, "restorePreviousSession": True}))
 
 
 def run_restore_case(browser_binary, seed_binary, server, mode, tab_count, qpa_platform="offscreen", extra_browser_arguments=()):
@@ -328,13 +328,12 @@ def run_restore_case(browser_binary, seed_binary, server, mode, tab_count, qpa_p
                 "logicalTabCount": tab_count,
                 "dormantTabCount": tab_count - 1,
                 "liveTabCount": 1,
-                "materializedHostCount": 1,
-                "liveViewCount": 1,
-                "pendingHostCount": 0,
                 "stackCount": 1 if mode == "stack" else 0,
             }
             for key, value in expected.items():
                 assert stats.get(key) == value, f"{mode}: {key} expected {value}, got {stats.get(key)!r}; stats={stats}"
+            for key in ("liveViewCount", "materializedHostCount", "pendingHostCount"):
+                assert key in stats and stats[key] is None, f"{mode}: expected unavailable host metric {key}=null, got {stats.get(key)!r}; stats={stats}"
 
             # Repeated dashboard sampling must not wake a background URL. Keep checking through an elapsed interval.
             for _ in range(3):
@@ -346,8 +345,8 @@ def run_restore_case(browser_binary, seed_binary, server, mode, tab_count, qpa_p
             rss_text = "unavailable" if rss_kib is None else f"{rss_kib} KiB"
             print(
                 f"PASS: ordinary Qt {mode} restore: {tab_count} logical, {tab_count - 1} dormant, "
-                f"1 host/view; startup-to-stats {restore_seconds:.2f}s; browser-tree RSS {rss_text}; "
-                "no dormant HTTP requests"
+                f"1 live model tab; startup-to-stats {restore_seconds:.2f}s; browser-tree RSS {rss_text}; "
+                "host/view counts unavailable (dashboard JSON null); no dormant HTTP requests"
             )
         finally:
             client.close()
@@ -386,13 +385,12 @@ def run_multi_window_case(browser_binary, seed_binary, server):
                 "logicalTabCount": 2 * tab_count_per_window,
                 "dormantTabCount": 2 * (tab_count_per_window - 1),
                 "liveTabCount": 2,
-                "materializedHostCount": 2,
-                "liveViewCount": 2,
-                "pendingHostCount": 0,
                 "stackCount": 4,
             }
             for key, value in expected.items():
                 assert stats.get(key) == value, f"multi-window: {key} expected {value}, got {stats.get(key)!r}; stats={stats}"
+            for key in ("liveViewCount", "materializedHostCount", "pendingHostCount"):
+                assert key in stats and stats[key] is None, f"multi-window: expected unavailable host metric {key}=null, got {stats.get(key)!r}; stats={stats}"
 
             restored_snapshots = read_session_snapshots(profile)
             assert len(restored_snapshots) == 2, f"restored snapshots: {restored_snapshots}"
@@ -562,9 +560,9 @@ def run_multi_window_case(browser_binary, seed_binary, server):
 
             rss_text = "unavailable" if rss_kib is None else f"{rss_kib} KiB"
             print(
-                f"PASS: ordinary Qt multi-window restore: 2 windows, 8 logical, 6 dormant, 2 hosts/views; "
+                f"PASS: ordinary Qt multi-window restore: 2 windows, 8 logical, 6 dormant, 2 live model tabs; "
                 f"distinct nested topology; startup-to-stats {restore_seconds:.2f}s; browser-tree RSS {rss_text}; "
-                "only the selected nested-stack descendant loaded; siblings remained dormant"
+                "host/view counts unavailable (dashboard JSON null); only the selected nested-stack descendant loaded; siblings remained dormant"
             )
         finally:
             client.close()
@@ -594,7 +592,7 @@ def prepare_bounded_restore_profile(profile, seed_binary, server, lazy_restore, 
     startup = {"mode": startup_mode, "lazyRestoreTabs": lazy_restore}
     if startup_mode == "specific-pages":
         startup["startupURLs"] = [url_prefix + "configured"]
-    settings = {"restorePreviousSession": startup_mode == "last-session", "startup": startup}
+    settings = {"firstRunComplete": True, "restorePreviousSession": startup_mode == "last-session", "startup": startup}
     (profile / "config" / "Settings.json").write_text(json.dumps(settings))
 
 
