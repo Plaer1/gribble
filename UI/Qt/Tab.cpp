@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Assertions.h>
 #include <AK/Debug.h>
 #include <AK/kmalloc.h>
 #include <LibCore/EventLoop.h>
@@ -2127,10 +2126,6 @@ void Tab::find_next()
 
 void Tab::request_close()
 {
-    if (qEnvironmentVariableIsSet("GRIBBLE_TEMP_CYCLER_TRACE")) {
-        dbgln("TEMP_CYCLER_TAB_REQUEST_CLOSE tab_id={}", logical_tab_id());
-        dump_backtrace(1, 14);
-    }
     m_window->cancel_window_close_preflight();
 
     // A tab that hasn't loaded has no page to ask, so it closes at once.

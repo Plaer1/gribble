@@ -5905,11 +5905,6 @@ void BrowserWindow::update_tab_cycler()
 void BrowserWindow::finish_tab_cycler(bool commit)
 {
     auto target = m_tab_cycler_current;
-    if (qEnvironmentVariableIsSet("GRIBBLE_TEMP_CYCLER_TRACE")) {
-        auto active = session().tab_model().active_tab(m_logical_window_id);
-        dbgln("TEMP_CYCLER_FINISH commit={} active_tab={} candidate_tab={} tab_count={}", commit,
-            active.value_or(0), target.value_or(0), tab_count());
-    }
     m_tab_cycler_active = false;
     m_tab_cycler_current.clear();
     m_tab_cycler_snapshot.clear();
@@ -6025,17 +6020,17 @@ bool BrowserWindow::event(QEvent* event)
 bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
 {
     auto* widget = as_if<QWidget>(object);
-    if (m_tab_cycler_active && qEnvironmentVariableIsSet("GRIBBLE_TEMP_CYCLER_TRACE")
-        && (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease || event->type() == QEvent::ShortcutOverride)) {
-        auto* key_event = static_cast<QKeyEvent*>(event);
-        dbgln("TEMP_CYCLER_EVENT event={} key={} modifiers={} receiver={} belongs_to_window={}",
-            static_cast<unsigned>(event->type()), key_event->key(), static_cast<int>(key_event->modifiers()),
-            object->metaObject()->className(), widget && widget->window() == this);
-    }
     if (!widget || widget->window() != this)
         return QMainWindow::eventFilter(object, event);
     if (m_tab_cycler_active) {
-        if (event->type() == QEvent::KeyPress) {
+        if (event->type() == QEvent::ShortcutOverride) {
+            auto* key_event = static_cast<QKeyEvent*>(event);
+            if (key_event->key() == Qt::Key_Escape || key_event->key() == Qt::Key_Return || key_event->key() == Qt::Key_Enter
+                || key_event->key() == Qt::Key_Up || key_event->key() == Qt::Key_Down || key_event->key() == Qt::Key_Left || key_event->key() == Qt::Key_Right) {
+                key_event->accept();
+                return true;
+            }
+        } else if (event->type() == QEvent::KeyPress) {
             auto* key_event = static_cast<QKeyEvent*>(event);
             if (key_event->key() == Qt::Key_Escape) {
                 finish_tab_cycler(false);
