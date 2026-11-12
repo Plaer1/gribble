@@ -2119,7 +2119,17 @@ QPixmap TabStripView::drag_preview(WebView::ModelItemId source, QPoint& hot_spot
     auto index = index_of(source);
     auto source_rect = index.has_value() ? item_rect(index.value()) : QRect {};
     hot_spot = { clamp(m_left_press_position.x() - source_rect.left(), 0, preview_width - 1), clamp(m_left_press_position.y() - source_rect.top(), 0, preview_height - 1) };
-    return pixmap;
+
+    // Keep the pointer position anchored in transparent space above the card. This makes
+    // grouping feedback at the actual pointer visible during both QDrag and the local ghost.
+    constexpr int preview_below_pointer_gap = 48;
+    auto preview_top_padding = hot_spot.y() + preview_below_pointer_gap;
+    QPixmap offset_preview(QSize(qRound(preview_width * dpr), qRound((preview_height + preview_top_padding) * dpr)));
+    offset_preview.setDevicePixelRatio(dpr);
+    offset_preview.fill(Qt::transparent);
+    QPainter offset_painter(&offset_preview);
+    offset_painter.drawPixmap(0, preview_top_padding, pixmap);
+    return offset_preview;
 }
 
 Optional<String> TabStripView::ticket_from_drag_payload(QObject const* source, QMimeData const& mime_data)

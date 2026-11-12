@@ -856,8 +856,10 @@ TEST_CASE(drag_preview_uses_leaf_favicon_and_stack_count)
     ASSERT(!preview.isNull());
     auto device_ratio = preview.devicePixelRatio();
     auto image = preview.toImage();
-    EXPECT_EQ(image.pixelColor(qRound(24 * device_ratio), qRound(24 * device_ratio)), QColor(Qt::red));
-    EXPECT_EQ(image.pixelColor(qRound(212 * device_ratio), qRound(18 * device_ratio)), view.palette().color(QPalette::Highlight));
+    auto card_center_y = image.height() - qRound(24 * device_ratio);
+    EXPECT_EQ(image.pixelColor(qRound(24 * device_ratio), qRound(24 * device_ratio)), QColor(Qt::transparent));
+    EXPECT_EQ(image.pixelColor(qRound(24 * device_ratio), card_center_y), QColor(Qt::red));
+    EXPECT_EQ(image.pixelColor(qRound(212 * device_ratio), card_center_y), view.palette().color(QPalette::Highlight));
 }
 
 TEST_CASE(selection_keyboard_and_close_callbacks_use_stable_ids)
