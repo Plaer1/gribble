@@ -9,6 +9,7 @@
 
 #include <AK/Function.h>
 #include <AK/kmalloc.h>
+#include <LibWebView/Autocomplete.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebView/Omnibox.h>
@@ -90,6 +91,8 @@ public:
     QWidget& trailing_action_button() const;
     QWidget& site_settings_button() const;
     Function<void(String, Optional<URL::URL>, WebView::OmniboxDestinationKind, Optional<Web::HTML::PreparedNavigationDescriptor>)> on_navigation;
+    Function<void(WebView::LocalTabSuggestionTarget const&)> on_local_tab_suggestion_activated;
+    Function<void()> on_local_scope_submitted_without_result;
 
 signals:
     void focus_return_requested();

@@ -12,6 +12,7 @@
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/BrowsingSession.h>
 
 namespace WebView {
 

@@ -310,9 +310,9 @@ struct SearchEngineSettings {
     // `engine` remains as a resolved compatibility value for existing URL parsing and autocomplete callers.
     Optional<SearchEngine> engine;
     bool suggestions { false };
-    Optional<String> private_engine_id;
-    Optional<String> last_selected_engine_id;
-    Optional<String> image_engine_id;
+    Optional<String> private_engine_id {};
+    Optional<String> last_selected_engine_id {};
+    Optional<String> image_engine_id {};
     bool address_search_enabled { true };
     bool address_suggestions_enabled { false };
     bool direct_site_suggestions_enabled { true };

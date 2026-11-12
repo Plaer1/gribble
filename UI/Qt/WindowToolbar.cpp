@@ -11,6 +11,7 @@
 #include <AK/kmalloc.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/SearchEngine.h>
+#include <LibURL/Parser.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/WebCompatReport.h>
 #include <UI/Qt/Application.h>
@@ -58,6 +59,7 @@
 #include <QScrollArea>
 #include <QStringList>
 #include <QStringListModel>
+#include <QStatusBar>
 #include <QStyleOptionToolButton>
 #include <QStylePainter>
 #include <QTimer>
@@ -1302,7 +1304,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_search_field_completer->setCompletionMode(QCompleter::UnfilteredPopupCompletion);
     m_search_field_completer->setMaxVisibleItems(8);
     m_search_field->setCompleter(m_search_field_completer);
-    m_search_field_suggestion_provider->on_suggestions = [this](auto query_id, auto suggestions) {
+    m_search_field_suggestion_provider->on_suggestions = [this](WebView::AutocompleteQueryID query_id, Vector<WebView::AutocompleteSuggestion> suggestions) {
         if (query_id != m_search_field_suggestion_query_id)
             return;
         auto query = ak_string_from_qstring(m_search_field->text());
@@ -1322,12 +1324,11 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
             } else if (suggestion.source == WebView::AutocompleteSuggestionSource::Search
                 && resolved_search.has_value() && !resolved_search->engine.nickname.is_empty()
                 && (resolved_search->used_nickname || search_settings.show_engine_nickname)) {
-                auto labeled_query = MUST(String::formatted("@{} {}", resolved_search->engine.nickname, suggestion.text));
-                completions.append(qstring_from_ak_string(labeled_query));
+                completions.append(QStringLiteral("@") + qstring_from_ak_string(resolved_search->engine.nickname) + QStringLiteral(" ") + qstring_from_ak_string(suggestion.text));
             } else {
                 completions.append(qstring_from_ak_string(suggestion.text));
             }
-            m_search_field_suggestions.append(move(suggestion));
+            m_search_field_suggestions.append(AK::move(suggestion));
         }
         m_search_field_suggestion_model->setStringList(completions);
         if (!completions.isEmpty() && m_search_field->hasFocus())
@@ -2045,10 +2046,10 @@ void WindowToolbar::update_search_field()
     m_search_field_button->setVisible(show_button);
     if (auto engine = Application::settings().search_engine_for(m_is_private); engine.has_value()) {
         if (settings.show_engine_nickname && !engine->nickname.is_empty())
-            m_search_field->setPlaceholderText(qstring_from_ak_string(MUST(String::formatted("Search with @{}", engine->nickname))));
+            m_search_field->setPlaceholderText(QStringLiteral("Search with @") + qstring_from_ak_string(engine->nickname));
         else
-            m_search_field->setPlaceholderText(qstring_from_ak_string(MUST(String::formatted("Search with {}", engine->name))));
-        auto accessible_search_name = qstring_from_ak_string(MUST(String::formatted("Search with {}", engine->name)));
+            m_search_field->setPlaceholderText(QStringLiteral("Search with ") + qstring_from_ak_string(engine->name));
+        auto accessible_search_name = QStringLiteral("Search with ") + qstring_from_ak_string(engine->name);
         m_search_field->setAccessibleName(accessible_search_name);
         m_search_field_button->setAccessibleName(accessible_search_name);
         auto search_icon = settings.show_engine_icon ? create_chrome_icon(ChromeIcon::Search, Theme::chrome(*m_search_field_button).text) : QIcon {};
@@ -2086,35 +2087,40 @@ void WindowToolbar::query_search_field_suggestions(QString const& text)
     bool local_scope_query = Application::settings().resolve_local_search_query(query).has_value();
     if (!local_scope_query && !Application::settings().search_engine_settings().search_field_suggestions_enabled)
         return;
-    m_search_field_suggestion_provider->query(m_search_field_suggestion_query_id, move(query), WebView::default_autocomplete_suggestion_limit);
+    m_search_field_suggestion_provider->query(m_search_field_suggestion_query_id, AK::move(query), WebView::default_autocomplete_suggestion_limit);
 }
 
 void WindowToolbar::submit_search_field()
 {
+    auto show_error = [this](StringView message) {
+        auto owned_message = MUST(String::from_utf8(message));
+        browser_window().statusBar()->showMessage(qstring_from_ak_string(owned_message), 8000);
+    };
     VERIFY(++m_search_field_suggestion_query_id != 0);
     m_search_field_suggestion_provider->cancel();
     m_search_field_suggestion_model->setStringList({});
     auto query = m_search_field->text().trimmed();
     if (query.isEmpty())
         return;
-    if (Application::settings().resolve_local_search_query(ak_string_from_qstring(query)).has_value()) {
-        Application::the().display_error_dialog("Choose a local result to open; this query is not sent to a search service"sv);
+    auto query_string = ak_string_from_qstring(query);
+    if (Application::settings().resolve_local_search_query(query_string).has_value()) {
+        show_error("Choose a local result to open; this query is not sent to a search service"sv);
         return;
     }
-    auto resolved = Application::settings().resolve_search_query(m_is_private, ak_string_from_qstring(query).bytes_as_string_view());
+    auto resolved = Application::settings().resolve_search_query(m_is_private, query_string.bytes_as_string_view());
     if (!resolved.has_value()) {
-        Application::the().display_error_dialog("Choose a search engine in Settings before searching"sv);
+        show_error("Choose a search engine in Settings before searching"sv);
         return;
     }
     if (resolved->used_nickname)
         Application::settings().remember_search_engine_use(resolved->engine);
     auto prepared = WebView::prepare_search_navigation(resolved->engine, resolved->query);
     if (prepared.is_error()) {
-        Application::the().display_error_dialog(MUST(String::from_utf8(prepared.error().string_literal())));
+        show_error(prepared.error().string_literal());
         return;
     }
     if (!m_tab) {
-        Application::the().display_error_dialog("Select a tab before searching"sv);
+        show_error("Select a tab before searching"sv);
         return;
     }
     if (Application::settings().search_engine_settings().always_search_in_new_tab)

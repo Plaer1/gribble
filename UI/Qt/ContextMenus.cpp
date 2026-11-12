@@ -13,12 +13,21 @@
 #include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteView.h>
+#include <UI/Qt/StringUtils.h>
+
+#include <QApplication>
+#include <QMessageBox>
 
 namespace Ladybird {
 
 using WebView::ContextMenuKind;
 using WebView::ContextMenuMediaAction;
 using WebView::ContextMenuRequest;
+
+static void show_search_error(StringView message)
+{
+    QMessageBox::warning(QApplication::activeWindow(), QStringLiteral("Image search"), qstring_from_ak_string(MUST(String::from_utf8(message))));
+}
 
 // NB: A shown menu can outlive its view, so its actions find the view again when the user picks them.
 template<typename Callback>
@@ -244,7 +253,7 @@ static NonnullRefPtr<Menu> create_page_context_menu(RemoteView& view, ContextMen
     menu->add_separator();
     add_text_edit_actions(*menu, view_id, request.is_editable, request.selected_text.has_value());
     menu->add_separator();
-    add_search_action(*menu, view_id, request.selected_text);
+    add_search_action(*menu, view, request.selected_text);
     add_copy_link_to_highlight_action(*menu, view, request);
     add_content_blocking_actions(*menu, view);
     menu->add_separator();
@@ -281,7 +290,7 @@ static NonnullRefPtr<Menu> create_selected_text_link_context_menu(RemoteView& vi
     menu->add_separator();
     add_text_edit_actions(*menu, view_id, request.is_editable, true);
     menu->add_separator();
-    add_search_action(*menu, view_id, request.selected_text);
+    add_search_action(*menu, view, request.selected_text);
     add_copy_link_to_highlight_action(*menu, view, request);
     add_inspect_element_action(*menu, view_id, request);
     return menu;
@@ -339,30 +348,30 @@ static NonnullRefPtr<Menu> create_image_context_menu(RemoteView& view, ContextMe
             Optional<ByteBuffer> png;
             if (requires_image_data) {
                 if (!bitmap.has_value() || !bitmap->is_valid()) {
-                    Application::the().display_error_dialog("This image search engine requires image data, but the selected image is unavailable"sv);
+                    show_search_error("This image search engine requires image data, but the selected image is unavailable"sv);
                     return;
                 }
                 auto const& image = *bitmap->bitmap();
                 constexpr size_t max_image_pixels = 2 * 1024 * 1024;
                 auto dimensions = image.size();
                 if (dimensions.width() <= 0 || dimensions.height() <= 0 || static_cast<size_t>(dimensions.width()) > max_image_pixels / static_cast<size_t>(dimensions.height())) {
-                    Application::the().display_error_dialog("Image is too large for this search engine"sv);
+                    show_search_error("Image is too large for this search engine"sv);
                     return;
                 }
                 auto encoded = Gfx::PNGWriter::encode(image);
                 if (encoded.is_error()) {
-                    Application::the().display_error_dialog("Unable to encode the selected image"sv);
+                    show_search_error("Unable to encode the selected image"sv);
                     return;
                 }
                 if (encoded.value().size() > 2 * 1024 * 1024) {
-                    Application::the().display_error_dialog("Image is too large for this search engine"sv);
+                    show_search_error("Image is too large for this search engine"sv);
                     return;
                 }
                 png = encoded.release_value();
             }
             auto prepared = WebView::prepare_image_search_navigation(engine, navigation.url, png);
             if (prepared.is_error()) {
-                Application::the().display_error_dialog(MUST(String::from_utf8(prepared.error().string_literal())));
+                show_search_error(prepared.error().string_literal());
                 return;
             }
             view.open_navigation_in_new_tab(prepared.release_value(), Web::HTML::ActivateTab::Yes);

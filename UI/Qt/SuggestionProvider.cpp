@@ -69,14 +69,15 @@ static Vector<WebView::AutocompleteSuggestion> suggestions_for_open_tabs(Session
             .text = move(url),
             .title = title,
             .subtitle = "Open tab"_string,
-            .highlight_input = MUST(String::from_utf8(query)),
-            .relevance = static_cast<i32>(max(1, 1000 - static_cast<i32>(suggestions.size()))),
-            .can_be_automatically_selected = true,
+            .favicon_png = {},
             .local_tab_target = WebView::LocalTabSuggestionTarget {
                 .window_id = window_id,
                 .tab_id = tab_id,
                 .tab_identity = identity.release_value().release_value(),
             },
+            .highlight_input = MUST(String::from_utf8(query)),
+            .relevance = static_cast<i32>(max(1, 1000 - static_cast<i32>(suggestions.size()))),
+            .can_be_automatically_selected = true,
         });
     }
     return suggestions;

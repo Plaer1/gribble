@@ -572,7 +572,7 @@ TEST_CASE(image_search_get_and_post_encode_reserved_url_as_single_value)
         return;
     auto const& post = post_navigation.value().document_resource.get<Web::HTML::POSTResource>();
     auto expected_post_body = MUST(String::formatted("image_url={}"sv, URL::percent_encode(image_url_text, URL::PercentEncodeSet::ApplicationXWWWFormUrlencoded, URL::SpaceAsPlus::Yes)));
-    EXPECT_EQ(ByteString { post.request_body->bytes() }, expected_post_body);
+    EXPECT_EQ(ByteString { post.request_body->bytes() }, ByteString { expected_post_body.bytes() });
 }
 
 TEST_CASE(image_search_url_only_does_not_require_png_data)
