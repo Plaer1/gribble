@@ -643,7 +643,14 @@ TEST_CASE(tab_strip_geometry_scales_across_root_and_child_projections)
 
         TabModel children;
         MUST(children.insert_tabs(move(child_records)));
-        MUST(children.create_stack_with_tabs({ .id = StackId { 500 }, .window_id = 1, .name = "Child lane"_string }, move(child_ids)));
+        if (count == 1) {
+            // The native bulk grouping operation requires at least two leaves. Create a real
+            // empty stack first, then move its one leaf into it through the ordinary model API.
+            MUST(children.create_stack({ .id = StackId { 500 }, .window_id = 1, .name = "Child lane"_string }));
+            MUST(children.move_items({ ModelItemId::tab(1) }, 1, StackId { 500 }, 0));
+        } else {
+            MUST(children.create_stack_with_tabs({ .id = StackId { 500 }, .window_id = 1, .name = "Child lane"_string }, move(child_ids)));
+        }
 
         EXPECT(verify_projection(roots, {}, TabStripView::Axis::Horizontal, count, count == 42));
         EXPECT(verify_projection(roots, {}, TabStripView::Axis::Vertical, count, count == 42));
