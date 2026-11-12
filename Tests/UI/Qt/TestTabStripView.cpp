@@ -15,6 +15,7 @@
 #include <QApplication>
 #include <QColor>
 #include <QImage>
+#include <QRect>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QScrollBar>
@@ -89,6 +90,50 @@ TEST_CASE(stack_colors_render_as_theme_safe_header_accents)
     view.refresh(invalid_color);
     view.viewport()->render(&image);
     EXPECT_EQ(image.pixelColor(4, 16), view.palette().color(QPalette::Highlight));
+}
+
+TEST_CASE(resize_keeps_selected_tail_item_visible_in_both_axes)
+{
+    TabModel model;
+    Vector<TabModelRecord> records;
+    for (SessionTabId id = 1; id <= 42; ++id)
+        records.append({ .id = id, .window_id = 1, .url = strip_test_url() });
+    MUST(model.insert_tabs(move(records)));
+
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    view.resize(1200, 40);
+    view.show();
+    QApplication::processEvents();
+    auto tail = ModelItemId::tab(42);
+    view.set_selected(tail);
+    auto is_fully_visible = [&] {
+        auto rect = view.item_rect_global(tail);
+        if (!rect.has_value())
+            return false;
+        QRect viewport_rect(view.viewport()->mapToGlobal(QPoint {}), view.viewport()->size());
+        return viewport_rect.contains(rect.value());
+    };
+    ASSERT(is_fully_visible());
+
+    view.resize(800, 40);
+    QApplication::processEvents();
+    EXPECT(is_fully_visible());
+    view.resize(1200, 40);
+    QApplication::processEvents();
+    EXPECT(is_fully_visible());
+
+    view.set_projection(Ladybird::TabStripView::Axis::Vertical, {}, false);
+    view.resize(400, 600);
+    QApplication::processEvents();
+    view.set_selected(tail);
+    ASSERT(is_fully_visible());
+    view.resize(400, 160);
+    QApplication::processEvents();
+    EXPECT(is_fully_visible());
+    view.resize(400, 600);
+    QApplication::processEvents();
+    EXPECT(is_fully_visible());
 }
 
 TEST_CASE(virtualized_projection_scroll_and_metadata_refresh)

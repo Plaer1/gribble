@@ -1048,6 +1048,8 @@ void TabStripView::resizeEvent(QResizeEvent* event)
 {
     QAbstractScrollArea::resizeEvent(event);
     update_scrollbars();
+    if (!m_is_dragging && !m_native_drag_active && m_selected.has_value())
+        ensure_visible(m_selected.value());
 }
 
 void TabStripView::scrollContentsBy(int, int)
