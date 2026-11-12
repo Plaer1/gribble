@@ -257,6 +257,9 @@ TEST_CASE(root_stack_collapse_and_horizontal_wheel)
 
     view.set_projection(Ladybird::TabStripView::Axis::Horizontal);
     EXPECT_EQ(view.projection_count(), 21u);
+    auto presentation_options = view.presentation_options();
+    presentation_options.overflow_mode = Ladybird::TabStripView::OverflowMode::FixedWidthScroll;
+    view.set_presentation_options(presentation_options);
     auto image = QImage(view.viewport()->size(), QImage::Format_ARGB32_Premultiplied);
     view.viewport()->render(&image);
     EXPECT(view.last_painted_count() <= 4u);
@@ -1016,7 +1019,17 @@ TEST_CASE(multi_selection_uses_ordered_window_over_a_virtualized_three_thousand_
         EXPECT(rect.has_value());
         if (!rect.has_value())
             return;
-        auto point = view.viewport()->mapFromGlobal(rect->center());
+        auto local_rect = QRect(view.viewport()->mapFromGlobal(rect->topLeft()), rect->size());
+        auto visible_rect = local_rect.intersected(view.viewport()->rect());
+        EXPECT(!visible_rect.isEmpty());
+        if (visible_rect.isEmpty())
+            return;
+        auto point = visible_rect.center();
+        auto hit = view.item_at(point);
+        EXPECT(hit.has_value());
+        if (!hit.has_value())
+            return;
+        EXPECT_EQ(hit.value(), ModelItemId::tab(id));
         auto global = view.viewport()->mapToGlobal(point);
         QMouseEvent press(QEvent::MouseButtonPress, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::LeftButton, modifiers);
         QApplication::sendEvent(view.viewport(), &press);

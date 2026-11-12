@@ -1003,7 +1003,7 @@ Optional<size_t> TabStripView::projected_horizontal_index(Optional<WebView::Mode
         return {};
     if (auto direct_index = index_of(item.value()); direct_index.has_value())
         return direct_index;
-    if (!m_root_stack.has_value() || item->kind != WebView::ModelItemId::Kind::Tab)
+    if (item->kind != WebView::ModelItemId::Kind::Tab)
         return {};
 
     auto* tab = m_model.tab(item->value);
@@ -1011,8 +1011,8 @@ Optional<size_t> TabStripView::projected_horizontal_index(Optional<WebView::Mode
         return {};
     auto parent = tab->parent_stack;
     for (size_t depth = 0; parent.has_value() && depth < MAX_TREE_DEPTH; ++depth) {
-        if (parent.value() == m_root_stack.value())
-            return index_of(WebView::ModelItemId::stack(m_root_stack.value()));
+        if (auto projected_parent = index_of(WebView::ModelItemId::stack(parent.value())); projected_parent.has_value())
+            return projected_parent;
         auto* stack = m_model.stack(parent.value());
         if (!stack)
             break;
