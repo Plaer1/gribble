@@ -203,7 +203,6 @@ void ConnectionFromClient::prepare_hibernation(Web::PageId page_id, i64 session_
             only_page = &candidate;
     });
     bool exact_only_page = page_count == 1 && source_page.has_value() && only_page == &source_page.value();
-    dbgln("HIB_CAPTURE gate page_found={} devtools={} page_count={} exact_only_page={}", source_page.has_value(), has_devtools_client, page_count, exact_only_page);
     if (source_page.has_value() && !has_devtools_client && exact_only_page) {
         capture = source_page->capture_hibernation_state(session_window_id, session_tab_id, host_generation, operation_nonce,
             traversable_id, document_id, entry_identity);

@@ -6,7 +6,6 @@
 
 #include <AK/Array.h>
 #include <AK/Checked.h>
-#include <AK/Debug.h>
 #include <AK/StringBuilder.h>
 #include <LibCrypto/Hash/SHA2.h>
 #include <LibHTTP/Port.h>
@@ -54,77 +53,6 @@ static ErrorOr<void> update_string(Crypto::Hash::SHA256& hash, StringView value)
 {
     TRY(update_length(hash, value.bytes().size()));
     hash.update(value.bytes());
-    return {};
-}
-
-static ErrorOr<String> diagnostic_sha256_hex(StringView value)
-{
-    auto hash = Crypto::Hash::SHA256::create();
-    hash->update(value.bytes());
-    auto digest = hash->digest();
-    static constexpr char hex[] = "0123456789abcdef";
-    StringBuilder builder(digest.data_length() * 2);
-    for (auto byte : digest.bytes()) {
-        TRY(builder.try_append(hex[byte >> 4]));
-        TRY(builder.try_append(hex[byte & 0x0f]));
-    }
-    return builder.to_string();
-}
-
-static ErrorOr<String> diagnostic_sha256_hex(Utf16String const& value)
-{
-    auto hash = Crypto::Hash::SHA256::create();
-    auto view = value.utf16_view();
-    Array<u8, 256> buffer {};
-    size_t offset = 0;
-    while (offset < view.length_in_code_units()) {
-        auto units = min(buffer.size() / 2, view.length_in_code_units() - offset);
-        for (size_t i = 0; i < units; ++i) {
-            auto code_unit = view.code_unit_at(offset + i);
-            buffer[i * 2] = static_cast<u8>(code_unit);
-            buffer[i * 2 + 1] = static_cast<u8>(code_unit >> 8);
-        }
-        hash->update(buffer.data(), units * 2);
-        offset += units;
-    }
-    auto digest = hash->digest();
-    static constexpr char hex[] = "0123456789abcdef";
-    StringBuilder builder(digest.data_length() * 2);
-    for (auto byte : digest.bytes()) {
-        TRY(builder.try_append(hex[byte >> 4]));
-        TRY(builder.try_append(hex[byte & 0x0f]));
-    }
-    return builder.to_string();
-}
-
-static ErrorOr<void> log_reload_fingerprint_components(BrowserNavigationRequest const& request, StringView fingerprint)
-{
-    auto serialized_url = request.url.serialize();
-    auto url_hash = TRY(diagnostic_sha256_hex(serialized_url.bytes_as_string_view()));
-    dbgln("TEMP_RELOAD_TUPLE fingerprint={} url_bytes={} url_sha256={}", fingerprint, serialized_url.bytes().size(), url_hash);
-    dbgln("TEMP_RELOAD_TUPLE cache_mode={} reload={} reload_status_present={} reload_status={} credentials={} same_site_status={} top_level={} safe_method={}",
-        to_underlying(request.cache_mode), request.reload_navigation, request.reloaded_document_same_site_status.has_value(),
-        request.reloaded_document_same_site_status.has_value() ? to_underlying(*request.reloaded_document_same_site_status) : 0,
-        to_underlying(request.include_credentials), to_underlying(request.same_site_context.status),
-        request.same_site_context.is_top_level_navigation, request.same_site_context.is_safe_method);
-    for (size_t index = 0; index < request.headers.size(); ++index) {
-        auto const& header = request.headers[index];
-        auto name = header.name.view();
-        auto value = header.value.view();
-        auto name_hash = TRY(diagnostic_sha256_hex(name));
-        auto value_hash = TRY(diagnostic_sha256_hex(value));
-        dbgln("TEMP_RELOAD_TUPLE header_index={} name_bytes={} name_sha256={} value_bytes={} value_sha256={}", index,
-            name.bytes().size(), name_hash, value.bytes().size(), value_hash);
-    }
-    auto const& key = request.network_isolation_key;
-    auto top_site_hash = TRY(diagnostic_sha256_hex(key.top_level_site));
-    String frame_site_hash = "none"_string;
-    if (key.frame_site.has_value())
-        frame_site_hash = TRY(diagnostic_sha256_hex(*key.frame_site));
-    dbgln("TEMP_RELOAD_TUPLE nik_top_bytes={} nik_top_sha256={} nik_frame_present={} nik_frame_bytes={} nik_frame_sha256={} subframe={} cross_site_main_frame={} cross_site_ancestor={}",
-        key.top_level_site.length_in_code_units(), top_site_hash, key.frame_site.has_value(),
-        key.frame_site.has_value() ? key.frame_site->length_in_code_units() : 0, frame_site_hash,
-        key.is_subframe_document, key.is_cross_site_main_frame_navigation, key.has_cross_site_ancestor);
     return {};
 }
 
@@ -280,10 +208,7 @@ ErrorOr<String> browser_navigation_request_fingerprint(BrowserNavigationRequest 
         TRY(builder.try_append(hex[byte >> 4]));
         TRY(builder.try_append(hex[byte & 0x0f]));
     }
-    auto fingerprint = TRY(builder.to_string());
-    if (request.reload_navigation)
-        TRY(log_reload_fingerprint_components(request, fingerprint));
-    return fingerprint;
+    return builder.to_string();
 }
 
 ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL const& url, LoaderConfig const& loader_config, HTTP::Cookie::SameSiteContext same_site_context, bool has_user_activation, Identity::SharedDocumentIdentity const* identity, Optional<HTTP::CacheMode> cache_mode_override, bool reload_navigation, Optional<HTTP::Cookie::SameSiteStatus> reloaded_document_same_site_status, bool user_agent_initiated, Optional<URL::Origin> request_origin, Optional<URL::URL> referrer_url)
