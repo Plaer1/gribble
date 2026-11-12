@@ -256,7 +256,7 @@ public:
 
     Optional<ByteBuffer> read_body_file_bounded(Core::EventLoop& event_loop, u64 request_id, size_t expected_size, AK::Duration timeout)
     {
-        OwnPtr<IPC::File> body_file;
+        Optional<IPC::File> body_file;
         u64 body_file_offset = 0;
         u64 body_file_size = 0;
         bool received_file = spin_until_bounded(event_loop, [&] {
@@ -264,18 +264,18 @@ public:
             if (auto message = take_message<Messages::RequestClient::RequestBodyFileAvailable>(request_id)) {
                 body_file_offset = message->offset();
                 body_file_size = message->size();
-                body_file = make<IPC::File>(message->take_fd());
+                body_file = message->take_fd();
                 return true;
             }
             if (auto message = take_message<Messages::RequestClient::RequestCachedBodyFileAvailable>(request_id)) {
                 body_file_offset = message->offset();
                 body_file_size = message->size();
-                body_file = make<IPC::File>(message->take_fd());
+                body_file = message->take_fd();
                 return true;
             }
             return false;
         }, timeout);
-        if (!received_file || !body_file || body_file_size != expected_size || body_file_offset > NumericLimits<i64>::max())
+        if (!received_file || !body_file.has_value() || body_file_size != expected_size || body_file_offset > NumericLimits<i64>::max())
             return {};
 
         if (!AK::is_within_range<off_t>(body_file_offset))
