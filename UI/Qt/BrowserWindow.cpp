@@ -5682,6 +5682,19 @@ void BrowserWindow::update_tab_cycler_chrome()
         m_tab_cycler_list->viewport()->setAutoFillBackground(true);
         m_tab_cycler_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     }
+    if (m_tab_cycler_only_inactive) {
+        m_tab_cycler_only_inactive->setPalette(palette);
+        m_tab_cycler_only_inactive->setFont(QApplication::font());
+    }
+    if (m_tab_cycler_status) {
+        m_tab_cycler_status->setPalette(palette);
+        m_tab_cycler_status->setFont(QApplication::font());
+    }
+    if (m_tab_cycler_preview) {
+        m_tab_cycler_preview->setPalette(palette);
+        m_tab_cycler_preview->setFont(QApplication::font());
+        m_tab_cycler_preview->setAutoFillBackground(true);
+    }
 
     auto css = QStringLiteral(
         "QFrame#TabCyclerPopup { background-color: %1; color: %2; border: 1px solid %3; }"
