@@ -294,7 +294,7 @@ ErrorOr<String> DocumentCosmeticRuntime::filter_for_picked_selector(DOM::Documen
     return filter;
 }
 
-ErrorOr<void> DocumentCosmeticRuntime::start_element_picker(DOM::Document& document, PickerMode mode, GC::Ref<GC::Function<bool(String const&)>> on_filter_created)
+ErrorOr<void> DocumentCosmeticRuntime::start_element_picker(DOM::Document& document, PickerMode mode, Optional<String> browser_ui_font_family, Optional<u8> browser_ui_font_size, GC::Ref<GC::Function<bool(String const&)>> on_filter_created)
 {
     if (document.has_been_destroyed() || !document.is_fully_active() || !document.document_element())
         return Error::from_string_literal("The document cannot host the element picker");
@@ -331,9 +331,11 @@ ErrorOr<void> DocumentCosmeticRuntime::start_element_picker(DOM::Document& docum
     };
 
     return call_in_world(*runtime.m_picker_world, element_picker_source, [&](JS::Realm& realm) {
-        Vector<JS::Value, 2> arguments;
+        Vector<JS::Value, 4> arguments;
         arguments.append(JS::Value(make_commit(realm)));
         arguments.append(JS::PrimitiveString::create(realm.vm(), mode == PickerMode::Zap ? "zap"_utf16 : "pick"_utf16));
+        arguments.append(browser_ui_font_family.has_value() ? JS::Value(JS::PrimitiveString::create(realm.vm(), Utf16String::from_utf8(browser_ui_font_family.value()))) : JS::js_null());
+        arguments.append(browser_ui_font_size.has_value() ? JS::Value(static_cast<double>(browser_ui_font_size.value())) : JS::js_null());
         return arguments;
     });
 }

@@ -733,7 +733,7 @@ return () => {
 })
 )~~~"sv;
 
-StringView const element_picker_source = R"~~~((function (commit, requestedMode) {
+StringView const element_picker_source = R"~~~((function (commit, requestedMode, browserUiFontFamily, browserUiFontSize) {
 "use strict";
 const mode = requestedMode === "zap" ? "zap" : "pick";
 const root = document.documentElement;
@@ -755,7 +755,7 @@ shadow.innerHTML = `
 .box.preview { border-color: #d93025; background: rgba(217, 48, 37, 0.18); }
 .panel { position: fixed; right: 16px; bottom: 16px; width: min(410px, calc(100vw - 24px)); max-height: calc(100vh - 32px); overflow: auto; box-sizing: border-box; padding: 16px;
     background: Canvas; color: CanvasText; border: 1px solid color-mix(in srgb, CanvasText 24%, transparent); border-radius: 12px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.28);
-    font: 14px/1.45 system-ui, sans-serif; pointer-events: auto; }
+    font-family: system-ui, sans-serif; font-size: 14px; line-height: 1.45; pointer-events: auto; }
 .panel[hidden] { display: none; }
 .title { font-size: 1.05rem; font-weight: 650; margin-bottom: 4px; }
 .scope { margin: 0 0 10px; opacity: .78; }
@@ -768,7 +768,7 @@ button { min-height: 34px; border: 1px solid color-mix(in srgb, CanvasText 24%, 
 button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px solid #1a73e8; outline-offset: 2px; }
 button.primary { background: #1a73e8; border-color: #1a73e8; color: white; }
 .hint { position: fixed; left: 50%; top: 12px; transform: translateX(-50%); max-width: calc(100vw - 24px); padding: 7px 12px; border-radius: 8px; background: CanvasText; color: Canvas;
-    font: 14px/1.4 system-ui, sans-serif; pointer-events: none; box-shadow: 0 3px 14px rgba(0, 0, 0, .24); }
+    font-family: system-ui, sans-serif; font-size: 14px; line-height: 1.4; pointer-events: none; box-shadow: 0 3px 14px rgba(0, 0, 0, .24); }
 @media (max-width: 480px) { .panel { right: 8px; bottom: 8px; width: calc(100vw - 16px); max-height: calc(100vh - 16px); } .row > button { flex: 1 1 auto; } }
 </style>
 <div class="hint"></div>
@@ -786,6 +786,30 @@ const panel = shadow.querySelector(".panel");
 const textarea = shadow.querySelector("textarea");
 const count = shadow.querySelector(".count");
 const status = shadow.querySelector(".status");
+// These presentation values came through native browser-owned UI state. Apply them through CSSOM to this closed
+// shadow tree only; never read website CSS variables or interpolate values into the injected source string.
+const serializeSingleFontFamily = value => {
+    if (typeof value !== "string" || value.length === 0 || value.length > 256 || value.trim() === "")
+        return null;
+    let serialized = "\"";
+    for (const character of value) {
+        const codePoint = character.codePointAt(0);
+        if (codePoint === 0)
+            serialized += "\\fffd ";
+        else if (codePoint <= 0x1f || codePoint === 0x7f || character === "\"" || character === "\\")
+            serialized += `\\${codePoint.toString(16)} `;
+        else
+            serialized += character;
+    }
+    return serialized + "\"";
+};
+const serializedFontFamily = serializeSingleFontFamily(browserUiFontFamily);
+for (const element of [panel, hint]) {
+    if (serializedFontFamily !== null)
+        element.style.fontFamily = serializedFontFamily;
+    if (Number.isInteger(browserUiFontSize) && browserUiFontSize > 0 && browserUiFontSize <= 96)
+        element.style.fontSize = `${browserUiFontSize}px`;
+}
 const previewToggle = shadow.querySelector(".preview");
 let previewEnabled = true;
 hint.textContent = mode === "zap" ? "Click an element to hide it until this page reloads. Press Escape to stop." : "Hover to highlight an element, then click to review a site filter. Press Escape to cancel.";

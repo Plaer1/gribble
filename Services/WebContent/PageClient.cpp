@@ -2984,7 +2984,8 @@ ErrorOr<void> PageClient::start_content_blocker_element_picker(bool zapper)
         page_client->client().async_did_create_content_blocker_filter(page_client->id(), filter);
         return true;
     });
-    return Web::ContentBlocking::DocumentCosmeticRuntime::start_element_picker(*document, mode, move(on_filter_created));
+    auto browser_ui_presentation = this->browser_ui_presentation();
+    return Web::ContentBlocking::DocumentCosmeticRuntime::start_element_picker(*document, mode, browser_ui_presentation.font_family, browser_ui_presentation.font_size, move(on_filter_created));
 }
 
 void PageClient::acknowledge_content_blocking_log_batch(u64 epoch, u64 batch_id)

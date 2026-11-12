@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Utf16View.h>
+#include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
 #include <LibGC/Cell.h>
@@ -52,7 +53,7 @@ public:
         Zap,
     };
     // `on_filter_created` receives a validated `host##selector` line; it returns whether the browser stored it.
-    static ErrorOr<void> start_element_picker(DOM::Document&, PickerMode, GC::Ref<GC::Function<bool(String const&)>> on_filter_created);
+    static ErrorOr<void> start_element_picker(DOM::Document&, PickerMode, Optional<String> browser_ui_font_family, Optional<u8> browser_ui_font_size, GC::Ref<GC::Function<bool(String const&)>> on_filter_created);
 
     // Builds the site-scoped filter for a selector picked on the document, or an error if it is unsafe or invalid.
     static ErrorOr<String> filter_for_picked_selector(DOM::Document&, StringView selector);
