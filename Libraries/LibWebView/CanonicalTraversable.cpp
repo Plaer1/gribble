@@ -1790,7 +1790,7 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
                     || request.history_entry.document_state.reload_pending != true
                     || request.history_entry.document_state.reload_bypasses_cache != changing_navigable->target_entry_reload_bypasses_cache
                     || !operation->browser_owned_history_owner->request_data().reload_navigation
-                    || operation->browser_owned_history_owner->request_data().reloaded_document_same_site_status != Optional<HTTP::Cookie::SameSiteStatus> { target_entry.document_state.navigation_same_site_status })
+                    || operation->browser_owned_history_owner->request_data().reloaded_document_same_site_status != Optional<HTTP::Cookie::SameSiteStatus> { target_entry.document_state->navigation_same_site_status })
                 : (operation->parameters.has<Web::ReloadHistoryOperationParameters>()
                     || request.history_entry.document_state.reload_pending
                     || request.history_entry.document_state.reload_bypasses_cache))) {
