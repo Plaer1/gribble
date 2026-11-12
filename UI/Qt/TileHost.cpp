@@ -282,7 +282,7 @@ bool TileHost::remove_tab(Tab& tab)
         removed_pane.container->setParent(nullptr);
     m_panes.remove(removed_index);
     if (removed_pane.container)
-        delete removed_pane.container;
+        removed_pane.container->deleteLater();
 
     Vector<LayoutNode> new_nodes;
     auto rebuild_tree = [&](auto&& self, u32 old_index) -> Optional<u32> {
