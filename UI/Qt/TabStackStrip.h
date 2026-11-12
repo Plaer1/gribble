@@ -174,6 +174,7 @@ private:
     bool m_drag_group_ready { false };
     TabStripView::PresentationOptions m_presentation_options;
     Optional<WebView::SessionTabId> m_current_tab;
+    Optional<WebView::StackId> m_current_tab_parent_stack;
     Optional<WebView::StackId> m_shown_stack;
     ActivateCallback m_on_activate;
     CycleCallback m_cycle_callback;

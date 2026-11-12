@@ -10,6 +10,7 @@
 #include <UI/Qt/TabStripView.h>
 
 #include <QApplication>
+#include <QBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QScrollBar>
@@ -749,6 +750,7 @@ void TabStackStrip::set_horizontal_tabs_at_bottom(bool value)
     if (m_horizontal_tabs_at_bottom == value)
         return;
     m_horizontal_tabs_at_bottom = value;
+    m_layout->setDirection(value ? QBoxLayout::BottomToTop : QBoxLayout::TopToBottom);
     for (auto* strip : all_projection_views())
         strip->set_horizontal_tabs_at_bottom(value);
 }
@@ -758,9 +760,11 @@ void TabStackStrip::set_current_tab(WebView::SessionTabId id)
     auto* record = m_model.tab(id);
     if (!record || record->window_id != m_window_id) {
         m_current_tab.clear();
+        m_current_tab_parent_stack.clear();
         m_shown_stack.clear();
     } else {
         m_current_tab = id;
+        m_current_tab_parent_stack = record->parent_stack;
         m_shown_stack = record->parent_stack;
     }
     update_projections_and_selection();
@@ -872,6 +876,7 @@ void TabStackStrip::handle_user_activation(WebView::ModelItemId item)
 
     m_shown_stack = stack->id;
     m_current_tab = preferred_descendant(stack->id);
+    m_current_tab_parent_stack = m_current_tab.has_value() ? m_model.tab(m_current_tab.value())->parent_stack : Optional<WebView::StackId> {};
     update_projections_and_selection();
     if (m_current_tab.has_value() && m_on_activate)
         m_on_activate(m_current_tab.value());
@@ -998,8 +1003,10 @@ void TabStackStrip::navigate_to_stack(WebView::StackId id, bool preserve_current
     if (!stack || stack->window_id != m_window_id)
         return;
     m_shown_stack = id;
-    if (!preserve_current_tab)
+    if (!preserve_current_tab) {
         m_current_tab = preferred_descendant(id);
+        m_current_tab_parent_stack = m_current_tab.has_value() ? m_model.tab(m_current_tab.value())->parent_stack : Optional<WebView::StackId> {};
+    }
     update_projections_and_selection();
 }
 
@@ -1097,12 +1104,19 @@ void TabStackStrip::repair_navigation_after_change()
 {
     if (m_current_tab.has_value()) {
         auto* current = m_model.tab(m_current_tab.value());
-        if (!current || current->window_id != m_window_id)
+        if (!current || current->window_id != m_window_id) {
             m_current_tab.clear();
-        else if (m_shown_stack.has_value() && !is_descendant_of(current->id, m_shown_stack.value()))
+            m_current_tab_parent_stack.clear();
+        } else if (m_current_tab_parent_stack != current->parent_stack) {
+            // Follow a selected tab when grouping/reparenting changes its actual parent.
+            // Ordinary refreshes leave intentional browsing at an ancestor untouched.
+            m_current_tab_parent_stack = current->parent_stack;
             m_shown_stack = current->parent_stack;
-        else if (!m_shown_stack.has_value())
+        } else if (m_shown_stack.has_value() && !is_descendant_of(current->id, m_shown_stack.value())) {
             m_shown_stack = current->parent_stack;
+        } else if (!m_shown_stack.has_value()) {
+            m_shown_stack = current->parent_stack;
+        }
     }
     if (m_shown_stack.has_value()) {
         auto* stack = m_model.stack(m_shown_stack.value());

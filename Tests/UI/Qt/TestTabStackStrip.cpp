@@ -1076,6 +1076,54 @@ TEST_CASE(nested_two_level_rows_follow_path_repair_actions_and_large_leaf_projec
     EXPECT(!strip.secondary_strip().isVisible());
 }
 
+TEST_CASE(nested_current_tab_parent_change_opens_new_rows_without_overriding_ancestor_browsing)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 50 }, .window_id = 1, .name = "Outer"_string }));
+    MUST(model.insert_tabs({
+        { .id = 51, .window_id = 1, .parent_stack = StackId { 50 }, .url = stack_strip_url() },
+        { .id = 52, .window_id = 1, .parent_stack = StackId { 50 }, .url = stack_strip_url() },
+    }));
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(600, 180);
+    strip.show();
+    QApplication::processEvents();
+    strip.set_current_tab(51);
+    EXPECT(strip.shown_stack() == Optional<StackId> { StackId { 50 } });
+    EXPECT_EQ(strip.intermediate_strip_count(), 0u);
+
+    Optional<TabModelDelta> latest_delta;
+    model.set_change_callback([&](auto const& delta) { latest_delta = delta; });
+    MUST(model.create_stack({ .id = { 53 }, .window_id = 1, .parent_stack = StackId { 50 }, .name = "Middle"_string }));
+    ASSERT(latest_delta.has_value());
+    strip.refresh(latest_delta.value());
+    EXPECT(strip.shown_stack() == Optional<StackId> { StackId { 50 } });
+    EXPECT_EQ(strip.intermediate_strip_count(), 0u);
+
+    latest_delta.clear();
+    MUST(model.move_items({ ModelItemId::tab(51) }, 1, StackId { 53 }, 0));
+    ASSERT(latest_delta.has_value());
+    strip.refresh(latest_delta.value());
+    EXPECT(strip.shown_stack() == Optional<StackId> { StackId { 53 } });
+    EXPECT(strip.breadcrumb_path() == (Vector<StackId> { StackId { 50 }, StackId { 53 } }));
+    EXPECT_EQ(strip.intermediate_strip_count(), 1u);
+    EXPECT(strip.intermediate_strip_at(0)->selected() == Optional<ModelItemId> { ModelItemId::stack({ 53 }) });
+    EXPECT(strip.secondary_strip().selected() == Optional<ModelItemId> { ModelItemId::tab(51) });
+
+    auto outer_position = position_of_item(strip.primary_strip(), ModelItemId::stack({ 50 }));
+    ASSERT(outer_position.has_value());
+    click_item(strip.primary_strip(), outer_position.value());
+    EXPECT(strip.shown_stack() == Optional<StackId> { StackId { 50 } });
+    EXPECT_EQ(strip.intermediate_strip_count(), 0u);
+
+    latest_delta.clear();
+    MUST(model.set_tab_metadata(52, "Unrelated update"_string, stack_strip_url()));
+    ASSERT(latest_delta.has_value());
+    strip.refresh(latest_delta.value());
+    EXPECT(strip.shown_stack() == Optional<StackId> { StackId { 50 } });
+    EXPECT_EQ(strip.intermediate_strip_count(), 0u);
+}
+
 TEST_CASE(drag_autoscroll_rehits_virtualized_targets_across_rows_and_axes)
 {
     TabModel model;
