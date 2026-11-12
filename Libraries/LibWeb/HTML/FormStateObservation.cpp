@@ -17,6 +17,7 @@
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLHRElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
+#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLOptGroupElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
@@ -722,6 +723,8 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
                     return result;
                 }
                 structural_control = StructuralControl { .kind = select->has_attribute("multiple"_utf16_fly_string) ? FormControlKind::SelectMultiple : FormControlKind::SelectOne };
+            } else if (is<HTMLImageElement>(*element)) {
+                // Images participate in legacy form named access but have no user-editable control state to capture.
             } else if (auto* html_element = as_if<HTMLElement>(element); html_element && html_element->is_form_associated_element()) {
                 // Controls with state models outside the explicitly supported set cannot
                 // silently disappear from a purported complete structural target.

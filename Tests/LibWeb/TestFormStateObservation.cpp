@@ -215,6 +215,28 @@ TEST_CASE(single_pass_form_candidate_captures_dirty_text_radio_group_and_select_
     EXPECT_EQ(capture.controls[3].state->selected_option_indexes[0], 2u);
 }
 
+TEST_CASE(structural_roster_ignores_stateless_form_associated_images_but_rejects_unknown_controls)
+{
+    auto fixture = make_fixture();
+    auto& document = *fixture.document;
+    auto form = MUST(DOM::create_element(document, "form"_utf16_fly_string, Namespace::HTML));
+    auto image = MUST(DOM::create_element(document, "img"_utf16_fly_string, Namespace::HTML));
+    image->set_attribute("name"_fly_string, "legacyImage"_utf16);
+    MUST(form->append_child(image));
+    MUST(document.body()->append_child(form));
+
+    auto image_roster = FormStateObservation::observe_structure(document, expected_document(document));
+    EXPECT_EQ(image_roster.status, FormStateObservation::Status::Complete);
+    EXPECT(image_roster.controls.is_empty());
+
+    auto button = MUST(DOM::create_element(document, "button"_utf16_fly_string, Namespace::HTML));
+    MUST(document.body()->append_child(button));
+    auto button_roster = FormStateObservation::observe_structure(document, expected_document(document));
+    EXPECT_EQ(button_roster.status, FormStateObservation::Status::Unsupported);
+    EXPECT_EQ(button_roster.unsupported_reason, FormStateObservation::UnsupportedReason::UnsupportedFormControl);
+    EXPECT(button_roster.controls.is_empty());
+}
+
 TEST_CASE(form_candidate_rejects_sensitive_state_atomically)
 {
     auto fixture = make_fixture();
