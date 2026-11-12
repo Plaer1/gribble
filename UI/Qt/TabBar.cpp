@@ -3810,8 +3810,7 @@ ErrorOr<void> TabWidget::bind_stack_model(WebView::TabModel& model, WebView::Ses
 
     auto settings = Application::settings().tab_settings();
     m_tab_stack_strip->set_mode(settings.vertical_tabs_enabled ? TabStackStrip::Mode::Vertical : TabStackStrip::Mode::Horizontal);
-    m_tab_stack_strip->primary_strip().set_horizontal_tabs_at_bottom(settings.tab_bar_position == WebView::TabBarPosition::Bottom);
-    m_tab_stack_strip->secondary_strip().set_horizontal_tabs_at_bottom(settings.tab_bar_position == WebView::TabBarPosition::Bottom);
+    m_tab_stack_strip->set_horizontal_tabs_at_bottom(settings.tab_bar_position == WebView::TabBarPosition::Bottom);
     m_tab_bar->hide();
     m_tab_stack_strip->show();
     if (m_main_layout)
@@ -4380,10 +4379,8 @@ void TabWidget::set_horizontal_tabs_at_bottom(bool value)
         return;
     m_horizontal_tabs_at_bottom = value;
     m_tab_bar->set_horizontal_tabs_at_bottom(value);
-    if (m_tab_stack_strip) {
-        m_tab_stack_strip->primary_strip().set_horizontal_tabs_at_bottom(value);
-        m_tab_stack_strip->secondary_strip().set_horizontal_tabs_at_bottom(value);
-    }
+    if (m_tab_stack_strip)
+        m_tab_stack_strip->set_horizontal_tabs_at_bottom(value);
     if (!m_vertical_tabs_enabled)
         rebuild_layout();
 }

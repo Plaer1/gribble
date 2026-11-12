@@ -220,6 +220,7 @@ void TabStackStrip::ensure_intermediate_strip_count(size_t count)
         auto* strip = new TabStripView(m_model, m_window_id, this);
         strip->set_drag_autoscroll_enabled(false);
         strip->set_projection(TabStripView::Axis::Horizontal, WebView::StackId { 0 }, false);
+        strip->set_horizontal_tabs_at_bottom(m_horizontal_tabs_at_bottom);
         strip->setFont(QApplication::font());
         strip->setPalette(palette());
         strip->viewport()->setPalette(palette());
@@ -741,6 +742,15 @@ void TabStackStrip::set_mode(Mode mode)
     }
     update_projections_and_selection();
     update_horizontal_row_heights();
+}
+
+void TabStackStrip::set_horizontal_tabs_at_bottom(bool value)
+{
+    if (m_horizontal_tabs_at_bottom == value)
+        return;
+    m_horizontal_tabs_at_bottom = value;
+    for (auto* strip : all_projection_views())
+        strip->set_horizontal_tabs_at_bottom(value);
 }
 
 void TabStackStrip::set_current_tab(WebView::SessionTabId id)

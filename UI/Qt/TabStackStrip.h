@@ -65,6 +65,7 @@ public:
 
     void set_mode(Mode);
     Mode mode() const { return m_mode; }
+    void set_horizontal_tabs_at_bottom(bool);
     void apply_chrome_palette(QPalette const&);
     void set_presentation_options(TabStripView::PresentationOptions);
     TabStripView::PresentationOptions const& presentation_options() const { return m_presentation_options; }
@@ -148,6 +149,7 @@ private:
     WebView::SessionWindowId m_window_id { 0 };
     Mode m_mode { Mode::Horizontal };
     StackPresentation m_stack_presentation { StackPresentation::TwoLevel };
+    bool m_horizontal_tabs_at_bottom { false };
     QPointer<QFrame> m_compact_popup;
     QLabel* m_drag_ghost { nullptr };
     QPoint m_drag_ghost_hot_spot;
