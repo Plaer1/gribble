@@ -247,9 +247,9 @@ TEST_CASE(urlhaus_neutral_mirrors_are_one_subscription)
 
     EXPECT_EQ(catalog.entries().size(), 1u);
     auto const& entry = find_entry(catalog, "Online Malicious URL Blocklist"sv);
-    EXPECT_EQ(entry.url.serialize(), "https://malware-filter.gitlab.io/urlhaus-filter/urlhaus-filter-ag-online.txt"sv);
+    EXPECT_EQ(entry.url.serialize(), "https://curbengh.github.io/malware-filter/urlhaus-filter-ag-online.txt"sv);
     EXPECT_EQ(entry.mirrors.size(), 1u);
-    EXPECT_EQ(entry.mirrors[0].serialize(), "https://curbengh.github.io/malware-filter/urlhaus-filter-ag-online.txt"sv);
+    EXPECT_EQ(entry.mirrors[0].serialize(), "https://malware-filter.gitlab.io/urlhaus-filter/urlhaus-filter-ag-online.txt"sv);
     EXPECT_EQ(entry.provenance.size(), 1u);
     EXPECT_EQ(entry.provenance[0].source_id, "urlhaus-1"sv);
 }

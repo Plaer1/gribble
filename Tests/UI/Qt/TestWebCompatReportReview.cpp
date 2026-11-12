@@ -177,7 +177,7 @@ TEST_CASE(opening_a_draft_does_not_send_or_close_the_local_review)
     child<QPushButton>(review, "WebCompatReportSendButton").click();
 
     EXPECT(opened_url.has_value());
-    EXPECT(opened_url->serialize().starts_with("https://github.com/Plaer1/gribble/issues/new?template=website_compatibility_report.yml"sv));
+    EXPECT(opened_url->serialize().bytes_as_string_view().starts_with("https://github.com/Plaer1/gribble/issues/new?template=website_compatibility_report.yml"sv));
     EXPECT(review.isVisible());
     EXPECT(child<QPushButton>(review, "WebCompatReportReviewCloseButton").isVisible());
     EXPECT(child<QLabel>(review, "WebCompatReportValidation").text().contains("Nothing was submitted"));
