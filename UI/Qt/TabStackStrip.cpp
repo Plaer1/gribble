@@ -10,6 +10,7 @@
 #include <UI/Qt/TabStripView.h>
 
 #include <QHBoxLayout>
+#include <QLabel>
 #include <QScrollBar>
 #include <QString>
 #include <QTimer>
@@ -38,6 +39,12 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
 
     m_primary_strip = new TabStripView(m_model, m_window_id, this);
     m_secondary_strip = new TabStripView(m_model, m_window_id, this);
+    m_drag_ghost = new QLabel(nullptr, Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
+    m_drag_ghost->setObjectName(QStringLiteral("tabStackDragGhost"));
+    m_drag_ghost->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_drag_ghost->setAttribute(Qt::WA_ShowWithoutActivating);
+    m_drag_ghost->setFocusPolicy(Qt::NoFocus);
+    m_drag_ghost->hide();
     m_primary_strip->set_drag_autoscroll_enabled(false);
     m_secondary_strip->set_drag_autoscroll_enabled(false);
     m_primary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -85,6 +92,9 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
 
 TabStackStrip::~TabStackStrip()
 {
+    cancel_drag();
+    delete m_drag_ghost;
+    m_drag_ghost = nullptr;
     set_primary_host(nullptr);
 }
 
@@ -121,6 +131,20 @@ void TabStackStrip::apply_chrome_palette(QPalette const& palette)
         popup_strip->setPalette(palette);
         popup_strip->viewport()->setPalette(palette);
     }
+}
+
+void TabStackStrip::set_presentation_options(TabStripView::PresentationOptions options)
+{
+    options.active_tab_minimum_width = clamp(options.active_tab_minimum_width, 60, 480);
+    options.stacking_drop_delay_ms = clamp(options.stacking_drop_delay_ms, static_cast<u64>(100), static_cast<u64>(2000));
+    if (m_drag_source.has_value())
+        cancel_drag();
+    m_presentation_options = options;
+    m_primary_strip->set_presentation_options(options);
+    m_secondary_strip->set_presentation_options(options);
+    if (auto* popup_strip = compact_stack_popup_strip())
+        popup_strip->set_presentation_options(options);
+    update_horizontal_row_heights();
 }
 
 void TabStackStrip::forward_requested_actions()
@@ -241,23 +265,44 @@ bool TabStackStrip::model_item_exists_in_window(WebView::ModelItemId item) const
 
 void TabStackStrip::update_drag_feedback(QPoint global_position, Optional<QRect> const& target_rect)
 {
-    m_primary_strip->set_drag_feedback({}, {});
-    m_secondary_strip->set_drag_feedback({}, {});
+    m_primary_strip->set_drag_feedback({}, {}, 0.0, {});
+    m_secondary_strip->set_drag_feedback({}, {}, 0.0, {});
     if (!m_drag_target.has_value() || !target_rect.has_value())
         return;
 
     auto target = m_drag_target.value();
     auto* target_view = m_primary_strip->item_rect_global(target).has_value() ? m_primary_strip.data() : m_secondary_strip;
     auto feedback = TabStripView::DragFeedback::ReorderBefore;
+    auto progress = m_drag_intent.group_progress(static_cast<u64>(max<qint64>(0, m_drag_clock.elapsed())));
+    QString hint;
     // NB: A dwell over a stack groups into it; a dwell over a tab stacks the two tabs together.
-    if (m_drag_group_ready) {
+    if (!m_presentation_options.stacking_enabled) {
+        auto coordinate = m_mode == Mode::Horizontal ? global_position.x() : global_position.y();
+        auto center = m_mode == Mode::Horizontal ? target_rect->center().x() : target_rect->center().y();
+        feedback = coordinate < center ? TabStripView::DragFeedback::ReorderBefore : TabStripView::DragFeedback::ReorderAfter;
+    } else if (m_drag_group_ready) {
         feedback = TabStripView::DragFeedback::Group;
+        if (target.kind == WebView::ModelItemId::Kind::Stack) {
+            if (auto* stack = m_model.stack({ target.value }); stack && !stack->name.is_empty()) {
+                auto bytes = stack->name.bytes_as_string_view();
+                hint = QStringLiteral("Add to %1").arg(QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length())));
+            } else {
+                hint = QStringLiteral("Add to stack");
+            }
+        } else if (auto* tab = m_model.tab(target.value); tab && !tab->title.is_empty()) {
+            auto bytes = tab->title.bytes_as_string_view();
+            hint = QStringLiteral("Stack with %1").arg(QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length())));
+        } else {
+            hint = QStringLiteral("Stack with tab");
+        }
+    } else if (progress > 0.0) {
+        feedback = TabStripView::DragFeedback::GroupPending;
     } else {
         auto coordinate = m_mode == Mode::Horizontal ? global_position.x() : global_position.y();
         auto center = m_mode == Mode::Horizontal ? target_rect->center().x() : target_rect->center().y();
         feedback = coordinate < center ? TabStripView::DragFeedback::ReorderBefore : TabStripView::DragFeedback::ReorderAfter;
     }
-    target_view->set_drag_feedback(target, feedback);
+    target_view->set_drag_feedback(target, feedback, progress, hint);
 }
 
 void TabStackStrip::update_drag_target(QPoint global_position, u64 now_ms)
@@ -435,12 +480,29 @@ void TabStackStrip::handle_drag_event(TabStripView::DragEvent const& event)
             return;
         TabStackDragIntent::Config config;
         config.axis = m_mode == Mode::Horizontal ? TabStackDragIntent::Axis::Horizontal : TabStackDragIntent::Axis::Vertical;
+        config.group_dwell_ms = m_presentation_options.stacking_drop_delay_ms;
+        config.grouping_enabled = m_presentation_options.stacking_enabled;
         m_drag_intent = TabStackDragIntent(config);
         auto result = m_drag_intent.begin(event.source, m_window_id,
             { static_cast<double>(event.global_position.x()), static_cast<double>(event.global_position.y()) }, now_ms);
         if (result.is_error())
             return;
         m_drag_source = event.source;
+        return;
+    }
+
+    if (event.kind == TabStripView::DragEvent::Kind::FallbackStarted) {
+        TabStripView* source_view = m_primary_strip.data();
+        if (!source_view->projects(event.source))
+            source_view = m_secondary_strip;
+        m_drag_ghost_hot_spot = {};
+        auto preview = source_view->drag_preview(event.source, m_drag_ghost_hot_spot);
+        m_drag_ghost->setPixmap(preview);
+        m_drag_ghost->setAccessibleName(QStringLiteral("Moving tab"));
+        m_drag_ghost->adjustSize();
+        m_drag_ghost->move(event.global_position - m_drag_ghost_hot_spot);
+        m_drag_ghost->show();
+        m_drag_ghost->raise();
         return;
     }
 
@@ -452,6 +514,8 @@ void TabStackStrip::handle_drag_event(TabStripView::DragEvent const& event)
     }
 
     update_drag_target(event.global_position, now_ms);
+    if (m_drag_ghost->isVisible())
+        m_drag_ghost->move(event.global_position - m_drag_ghost_hot_spot);
     if (event.kind != TabStripView::DragEvent::Kind::Dropped || !m_drag_source.has_value())
         return;
 
@@ -473,6 +537,8 @@ void TabStackStrip::cancel_drag()
     m_drag_target.clear();
     m_drag_group_ready = false;
     m_drag_pointer_global = {};
+    if (m_drag_ghost)
+        m_drag_ghost->hide();
     if (m_primary_strip)
         m_primary_strip->set_drag_feedback({}, {});
     if (m_secondary_strip)
@@ -506,11 +572,8 @@ void TabStackStrip::set_primary_width(Optional<int> width)
 
 void TabStackStrip::update_horizontal_row_heights()
 {
-    auto update_height = [](TabStripView* view) {
-        auto height = horizontal_strip_row_height;
-        auto* scrollbar = view->horizontalScrollBar();
-        if (scrollbar->maximum() > scrollbar->minimum())
-            height += scrollbar->sizeHint().height();
+    auto update_height = [this](TabStripView* view) {
+        auto height = m_presentation_options.compact_tab_style ? horizontal_strip_row_height - 4 : horizontal_strip_row_height;
         view->setFixedHeight(height);
     };
 
@@ -691,6 +754,7 @@ void TabStackStrip::show_compact_stack_popup(WebView::StackId stack_id)
     auto* list = new TabStripView(m_model, m_window_id, popup);
     list->setPalette(popup_palette);
     list->viewport()->setPalette(popup_palette);
+    list->set_presentation_options(m_presentation_options);
     list->set_drag_autoscroll_enabled(false);
     list->set_projection(TabStripView::Axis::Vertical, stack_id, true);
     if (m_current_tab.has_value())

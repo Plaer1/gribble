@@ -21,6 +21,7 @@
 #include <QWidget>
 
 class QHBoxLayout;
+class QLabel;
 class QLayout;
 class QPalette;
 class QTimer;
@@ -36,7 +37,7 @@ public:
         Vertical,
     };
 
-    // How a horizontal strip presents stacks: a second row for the selected stack (Vivaldi two-level), stacks
+    // How a horizontal strip presents stacks: a second row for the selected stack (two-level), stacks
     // expanded inline in one row (accordion), or one header per stack whose tabs open in a popup list (compact).
     enum class StackPresentation : u8 {
         TwoLevel,
@@ -60,6 +61,8 @@ public:
     void set_mode(Mode);
     Mode mode() const { return m_mode; }
     void apply_chrome_palette(QPalette const&);
+    void set_presentation_options(TabStripView::PresentationOptions);
+    TabStripView::PresentationOptions const& presentation_options() const { return m_presentation_options; }
     void set_stack_presentation(StackPresentation);
     StackPresentation stack_presentation() const { return m_stack_presentation; }
     // The compact popup is one virtualized list rooted at a stack; it exists only while shown.
@@ -115,6 +118,8 @@ private:
     Mode m_mode { Mode::Horizontal };
     StackPresentation m_stack_presentation { StackPresentation::TwoLevel };
     QPointer<QFrame> m_compact_popup;
+    QLabel* m_drag_ghost { nullptr };
+    QPoint m_drag_ghost_hot_spot;
     TabStripView* m_compact_popup_strip { nullptr };
     Mode m_configured_mode { Mode::Horizontal };
     Optional<WebView::StackId> m_configured_secondary_root { WebView::StackId { 0 } };
@@ -132,6 +137,7 @@ private:
     Optional<WebView::ModelItemId> m_drag_source;
     Optional<WebView::ModelItemId> m_drag_target;
     bool m_drag_group_ready { false };
+    TabStripView::PresentationOptions m_presentation_options;
     Optional<WebView::SessionTabId> m_current_tab;
     Optional<WebView::StackId> m_shown_stack;
     ActivateCallback m_on_activate;

@@ -18,6 +18,7 @@
 #include <QRect>
 #include <QKeyEvent>
 #include <QLineEdit>
+#include <QMouseEvent>
 #include <QScrollBar>
 #include <QWheelEvent>
 
@@ -134,6 +135,27 @@ TEST_CASE(resize_keeps_selected_tail_item_visible_in_both_axes)
     view.resize(400, 600);
     QApplication::processEvents();
     EXPECT(is_fully_visible());
+}
+
+TEST_CASE(selected_hidden_leaf_keeps_root_stack_minimum_width)
+{
+    TabModel model;
+    MUST(model.create_stack_with_tabs({ .id = { 500 }, .window_id = 1, .name = "Pinned group"_string, .collapsed = true }, { 1, 2 }));
+    Vector<TabModelRecord> records;
+    for (SessionTabId id = 3; id <= 9; ++id)
+        records.append({ .id = id, .window_id = 1, .url = strip_test_url() });
+    MUST(model.insert_tabs(move(records)));
+
+    Ladybird::TabStripView view(model, 1);
+    view.resize(360, 40);
+    view.show();
+    view.set_selected(ModelItemId::tab(1));
+    QApplication::processEvents();
+
+    ASSERT_EQ(view.projection_count(), 8u);
+    auto root_rect = view.item_rect_global(ModelItemId::stack({ 500 }));
+    ASSERT(root_rect.has_value());
+    EXPECT(root_rect->width() >= 60);
 }
 
 TEST_CASE(virtualized_projection_scroll_and_metadata_refresh)
@@ -354,6 +376,145 @@ TEST_CASE(horizontal_accessibility_uses_tab_roles)
     ASSERT(tab);
     EXPECT_EQ(tab->role(), QAccessible::PageTab);
     EXPECT_EQ(tab->text(QAccessible::Name), QStringLiteral("Horizontal tab"));
+}
+
+TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_keeps_viewport)
+{
+    TabModel model;
+    Vector<TabModelRecord> records;
+    for (SessionTabId id = 1; id <= 8; ++id)
+        records.append({ .id = id, .window_id = 1, .url = strip_test_url(), .title = "Visible tab"_string, .lifecycle = TabLifecycle::Live });
+    MUST(model.insert_tabs(move(records)));
+
+    Ladybird::TabStripView view(model, 1);
+    view.resize(360, 40);
+    view.show();
+    view.set_selected(ModelItemId::tab(1));
+    size_t activations = 0;
+    size_t closes = 0;
+    Vector<ModelItemId> closed_items;
+    view.set_on_activate([&](auto) { ++activations; });
+    view.set_on_close_requested([&](auto item) { closed_items.append(item); ++closes; });
+    QApplication::processEvents();
+
+    auto first_rect = view.item_rect_global(ModelItemId::tab(1));
+    ASSERT(first_rect.has_value());
+    auto close_point = view.viewport()->mapFromGlobal(QPoint(first_rect->right() - 17, first_rect->center().y()));
+    auto global = view.viewport()->mapToGlobal(close_point);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(close_point), QPointF(close_point), QPointF(global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(close_point), QPointF(close_point), QPointF(global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &release);
+    EXPECT_EQ(closes, 1u);
+    EXPECT_EQ(closed_items[0], ModelItemId::tab(1));
+    EXPECT_EQ(activations, 0u);
+
+    auto second_rect = view.item_rect_global(ModelItemId::tab(2));
+    ASSERT(second_rect.has_value());
+    auto second_close_global = QPoint(second_rect->right() - 17, second_rect->center().y());
+    auto second_close_point = view.viewport()->mapFromGlobal(second_close_global);
+    auto second_close_local_global = view.viewport()->mapToGlobal(second_close_point);
+    QMouseEvent hover(QEvent::MouseMove, QPointF(second_close_point), QPointF(second_close_point), QPointF(second_close_local_global), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &hover);
+    second_rect = view.item_rect_global(ModelItemId::tab(2));
+    ASSERT(second_rect.has_value());
+    auto selected_rect = view.item_rect_global(ModelItemId::tab(1));
+    ASSERT(selected_rect.has_value());
+    EXPECT(selected_rect->width() >= 60);
+    EXPECT(second_rect->width() >= 60);
+    EXPECT(view.projection_content_extent() >= 6u * 36u + 2u * 60u);
+    second_close_global = QPoint(second_rect->right() - 17, second_rect->center().y());
+    second_close_point = view.viewport()->mapFromGlobal(second_close_global);
+    second_close_local_global = view.viewport()->mapToGlobal(second_close_point);
+    QMouseEvent hover_press(QEvent::MouseButtonPress, QPointF(second_close_point), QPointF(second_close_point), QPointF(second_close_local_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &hover_press);
+    QMouseEvent hover_release(QEvent::MouseButtonRelease, QPointF(second_close_point), QPointF(second_close_point), QPointF(second_close_local_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &hover_release);
+    EXPECT_EQ(closes, 2u);
+    EXPECT_EQ(closed_items[1], ModelItemId::tab(2));
+    EXPECT_EQ(activations, 0u);
+
+    auto* list = QAccessible::queryAccessibleInterface(&view);
+    ASSERT(list && list->childCount() > 0);
+    auto* tab_interface = list->child(0);
+    ASSERT(tab_interface);
+    auto* actions = static_cast<QAccessibleActionInterface*>(tab_interface->interface_cast(QAccessible::ActionInterface));
+    ASSERT(actions);
+    EXPECT(actions->actionNames().contains(QStringLiteral("Close tab")));
+
+    auto full_height = view.viewport()->height();
+    EXPECT(view.horizontalScrollBar()->maximum() > 0);
+    EXPECT(!view.horizontalScrollBar()->isVisible());
+    EXPECT(view.projection_content_extent() >= 7u * 36u + 60u);
+    EXPECT(first_rect->width() >= 60);
+    EXPECT(full_height >= 36);
+    EXPECT(view.accessibleDescription().contains(QStringLiteral("edge arrows")));
+    view.ensure_visible(ModelItemId::tab(8));
+    EXPECT(view.horizontalScrollBar()->value() > 0);
+    EXPECT(view.item_rect_global(ModelItemId::tab(8)).has_value());
+    auto before_edge_scroll = view.horizontalScrollBar()->value();
+    QPoint edge_point(2, view.viewport()->height() / 2);
+    auto edge_global = view.viewport()->mapToGlobal(edge_point);
+    QMouseEvent edge_hover(QEvent::MouseMove, QPointF(edge_point), QPointF(edge_point), QPointF(edge_global), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &edge_hover);
+    EXPECT_EQ(view.toolTip(), QStringLiteral("Scroll to earlier tabs"));
+    QMouseEvent edge_press(QEvent::MouseButtonPress, QPointF(edge_point), QPointF(edge_point), QPointF(edge_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &edge_press);
+    QMouseEvent edge_release(QEvent::MouseButtonRelease, QPointF(edge_point), QPointF(edge_point), QPointF(edge_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &edge_release);
+    EXPECT(view.horizontalScrollBar()->value() < before_edge_scroll);
+
+    Ladybird::TabStripView::PresentationOptions options;
+    options.close_button_side = Ladybird::TabStripView::CloseButtonSide::Left;
+    options.overflow_mode = Ladybird::TabStripView::OverflowMode::FixedWidthScroll;
+    view.set_presentation_options(options);
+    EXPECT_EQ(view.projection_content_extent(), 8u * 184u);
+    view.ensure_visible(ModelItemId::tab(1));
+    auto first_after_scroll = view.item_rect_global(ModelItemId::tab(1));
+    ASSERT(first_after_scroll.has_value());
+    close_point = view.viewport()->mapFromGlobal(QPoint(first_after_scroll->left() + 17, first_after_scroll->center().y()));
+    global = view.viewport()->mapToGlobal(close_point);
+    QMouseEvent left_press(QEvent::MouseButtonPress, QPointF(close_point), QPointF(close_point), QPointF(global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &left_press);
+    QMouseEvent left_release(QEvent::MouseButtonRelease, QPointF(close_point), QPointF(close_point), QPointF(global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &left_release);
+    EXPECT_EQ(closes, 3u);
+    EXPECT_EQ(closed_items[2], ModelItemId::tab(1));
+    EXPECT_EQ(activations, 0u);
+
+    options.close_button_policy = Ladybird::TabStripView::CloseButtonPolicy::Always;
+    options.active_tab_minimum_width = 132;
+    options.close_button_side = Ladybird::TabStripView::CloseButtonSide::Right;
+    options.overflow_mode = Ladybird::TabStripView::OverflowMode::ShrinkThenScroll;
+    view.set_presentation_options(options);
+    auto selected_minimum = view.item_rect_global(ModelItemId::tab(1));
+    auto inactive_width = view.item_rect_global(ModelItemId::tab(3));
+    ASSERT(selected_minimum.has_value() && inactive_width.has_value());
+    EXPECT(selected_minimum->width() >= 132);
+    EXPECT(inactive_width->width() >= 72);
+    EXPECT(inactive_width->width() < 132);
+}
+
+TEST_CASE(drag_preview_uses_leaf_favicon_and_stack_count)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 90 }, .window_id = 1, .name = "Research"_string }));
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .parent_stack = StackId { 90 }, .url = strip_test_url(), .title = "First"_string },
+        { .id = 2, .window_id = 1, .parent_stack = StackId { 90 }, .url = strip_test_url(), .title = "Second"_string },
+    }));
+    MUST(model.restore_stack_last_active({ 90 }, Optional<SessionTabId> { 2 }));
+    Ladybird::TabStripView view(model, 1);
+    QPixmap favicon(16, 16);
+    favicon.fill(Qt::red);
+    view.set_icon_provider([&](auto) { return QIcon(favicon); });
+    QPoint hot_spot;
+    auto preview = view.drag_preview(ModelItemId::stack({ 90 }), hot_spot);
+    ASSERT(!preview.isNull());
+    auto device_ratio = preview.devicePixelRatio();
+    auto image = preview.toImage();
+    EXPECT_EQ(image.pixelColor(qRound(24 * device_ratio), qRound(24 * device_ratio)), QColor(Qt::red));
+    EXPECT_EQ(image.pixelColor(qRound(212 * device_ratio), qRound(18 * device_ratio)), view.palette().color(QPalette::Highlight));
 }
 
 TEST_CASE(selection_keyboard_and_close_callbacks_use_stable_ids)

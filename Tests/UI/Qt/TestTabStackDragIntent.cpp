@@ -42,6 +42,29 @@ TEST_CASE(short_hover_drops_as_reorder_and_dwell_boundary_groups)
     EXPECT_EQ(grouped->kind, TabStackDragIntent::DropKind::Group);
 }
 
+TEST_CASE(group_progress_reports_pending_readiness_and_can_be_disabled)
+{
+    TabStackDragIntent::Config config;
+    config.group_dwell_ms = 1000;
+    TabStackDragIntent drag(config);
+    EXPECT(!drag.begin(ModelItemId::tab(1), 10, point, 100).is_error());
+    EXPECT(!drag.update_hover(ModelItemId::stack({ 5 }), 10, target_rect, point, 100).is_error());
+    EXPECT_EQ(drag.group_progress(100), 0.0);
+    EXPECT_EQ(drag.group_progress(600), 0.5);
+    EXPECT_EQ(drag.group_progress(1100), 1.0);
+    EXPECT(drag.advance(point, 1100).release_value().has_value());
+    EXPECT_EQ(drag.group_progress(1100), 1.0);
+
+    config.grouping_enabled = false;
+    TabStackDragIntent reorder_only(config);
+    EXPECT(!reorder_only.begin(ModelItemId::tab(2), 10, point, 2000).is_error());
+    EXPECT(!reorder_only.update_hover(ModelItemId::tab(3), 10, target_rect, point, 2000).is_error());
+    EXPECT_EQ(reorder_only.group_progress(4000), 0.0);
+    auto dropped = reorder_only.drop(point, 4000).release_value();
+    ASSERT(dropped.has_value());
+    EXPECT_EQ(dropped->kind, TabStackDragIntent::DropKind::Reorder);
+}
+
 TEST_CASE(target_and_pointer_changes_restart_dwell)
 {
     TabStackDragIntent drag;

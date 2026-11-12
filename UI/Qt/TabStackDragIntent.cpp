@@ -92,6 +92,8 @@ void TabStackDragIntent::restart_hover(WebView::ModelItemId target, WebView::Ses
 
 Optional<TabStackDragIntent::GroupReady> TabStackDragIntent::maybe_group_ready(u64 now_ms)
 {
+    if (!m_config.grouping_enabled)
+        return {};
     if (!m_source.has_value() || !m_target.has_value() || m_group_ready_emitted)
         return {};
     if (now_ms - m_hover_started_at_ms < m_config.group_dwell_ms)
@@ -201,7 +203,7 @@ ErrorOr<Optional<TabStackDragIntent::DropIntent>> TabStackDragIntent::drop(Point
     auto target_window = m_target_window;
     auto coordinate = m_config.axis == Axis::Horizontal ? point.x : point.y;
     auto center = m_config.axis == Axis::Horizontal ? rect.x + rect.width / 2 : rect.y + rect.height / 2;
-    auto kind = now_ms - m_hover_started_at_ms >= m_config.group_dwell_ms ? DropKind::Group : DropKind::Reorder;
+    auto kind = m_config.grouping_enabled && now_ms - m_hover_started_at_ms >= m_config.group_dwell_ms ? DropKind::Group : DropKind::Reorder;
     cancel();
     return DropIntent {
         .kind = kind,
@@ -211,6 +213,18 @@ ErrorOr<Optional<TabStackDragIntent::DropIntent>> TabStackDragIntent::drop(Point
         .target_window = target_window,
         .side = coordinate < center ? Side::Before : Side::After,
     };
+}
+
+double TabStackDragIntent::group_progress(u64 now_ms) const
+{
+    if (!m_config.grouping_enabled || !m_source.has_value() || !m_target.has_value())
+        return 0.0;
+    if (m_group_ready_emitted)
+        return 1.0;
+    if (now_ms <= m_hover_started_at_ms)
+        return 0.0;
+    auto elapsed = now_ms - m_hover_started_at_ms;
+    return min(1.0, static_cast<double>(elapsed) / static_cast<double>(m_config.group_dwell_ms));
 }
 
 void TabStackDragIntent::cancel()

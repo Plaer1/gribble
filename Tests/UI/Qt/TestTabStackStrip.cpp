@@ -15,6 +15,8 @@
 #include <QHBoxLayout>
 #include <QEventLoop>
 #include <QImage>
+#include <QLabel>
+#include <QPointer>
 #include <QMouseEvent>
 #include <QMimeData>
 #include <QScrollBar>
@@ -670,12 +672,14 @@ TEST_CASE(stationary_dwell_feedback_restarts_on_target_change_and_cancels)
     send_mouse(QEvent::MouseMove, first_target_position.value(), Qt::NoButton, Qt::LeftButton);
     wait_for_qt_timers(240);
     EXPECT(view.drag_feedback() != Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
+    EXPECT(view.drag_feedback() == Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::GroupPending });
 
     // Changing the target restarts the dwell, even though the original target's timer has elapsed.
     send_mouse(QEvent::MouseMove, second_target_position.value(), Qt::NoButton, Qt::LeftButton);
     wait_for_qt_timers(240);
     EXPECT(view.drag_feedback_item() == Optional<ModelItemId> { ModelItemId::tab(3) });
     EXPECT(view.drag_feedback() != Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
+    EXPECT(view.drag_feedback() == Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::GroupPending });
     wait_for_qt_timers(260);
     EXPECT(view.drag_feedback() == Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
 
@@ -687,6 +691,66 @@ TEST_CASE(stationary_dwell_feedback_restarts_on_target_change_and_cancels)
     EXPECT_EQ(drop_count, 0u);
     EXPECT(model.tab(1)->parent_stack == Optional<StackId> {});
     EXPECT(model.tab(3)->parent_stack == Optional<StackId> {});
+}
+
+TEST_CASE(local_fallback_drag_shows_same_title_ghost_and_clears_on_ungrab)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .url = stack_strip_url(), .title = "Source tab"_string },
+        { .id = 2, .window_id = 1, .url = stack_strip_url(), .title = "Target tab"_string },
+    }));
+    QPointer<QLabel> ghost_guard;
+    {
+        Ladybird::TabStackStrip strip(model, 1);
+        strip.resize(520, 80);
+        strip.show();
+        QApplication::processEvents();
+        auto& view = strip.primary_strip();
+        auto source = position_of_item(view, ModelItemId::tab(1));
+        auto target = position_of_item(view, ModelItemId::tab(2));
+        ASSERT(source.has_value());
+        ASSERT(target.has_value());
+        auto source_rect = view.item_rect_global(ModelItemId::tab(1));
+        ASSERT(source_rect.has_value());
+        auto source_global = view.viewport()->mapToGlobal(source.value());
+        auto hot_spot = source_global - source_rect->topLeft();
+        auto send_mouse = [&](QEvent::Type type, QPoint local, Qt::MouseButton button, Qt::MouseButtons buttons) {
+            auto global = view.viewport()->mapToGlobal(local);
+            QMouseEvent event(type, QPointF(local), QPointF(local), QPointF(global), button, buttons, Qt::NoModifier);
+            QApplication::sendEvent(view.viewport(), &event);
+        };
+        send_mouse(QEvent::MouseButtonPress, source.value(), Qt::LeftButton, Qt::LeftButton);
+        auto crossed_threshold = source.value() + QPoint(12, 0);
+        auto crossed_global = view.viewport()->mapToGlobal(crossed_threshold);
+        send_mouse(QEvent::MouseMove, crossed_threshold, Qt::NoButton, Qt::LeftButton);
+        QLabel* ghost = nullptr;
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            if (widget->objectName() == QStringLiteral("tabStackDragGhost")) {
+                ghost = qobject_cast<QLabel*>(widget);
+                break;
+            }
+        }
+        ASSERT(ghost);
+        ghost_guard = ghost;
+        EXPECT(ghost->isWindow());
+        EXPECT(ghost->parentWidget() == nullptr);
+        EXPECT(ghost->windowFlags().testFlag(Qt::ToolTip));
+        EXPECT(ghost->testAttribute(Qt::WA_TransparentForMouseEvents));
+        EXPECT(ghost->testAttribute(Qt::WA_ShowWithoutActivating));
+        EXPECT_EQ(ghost->focusPolicy(), Qt::NoFocus);
+        EXPECT(ghost->isVisible());
+        EXPECT(ghost->width() > 0 && ghost->height() > 0);
+        EXPECT_EQ(ghost->pos(), crossed_global - hot_spot);
+        auto target_global = view.viewport()->mapToGlobal(target.value());
+        send_mouse(QEvent::MouseMove, target.value(), Qt::NoButton, Qt::LeftButton);
+        EXPECT_EQ(ghost->pos(), target_global - hot_spot);
+        QEvent ungrab(QEvent::UngrabMouse);
+        QApplication::sendEvent(view.viewport(), &ungrab);
+        EXPECT(!ghost->isVisible());
+        EXPECT(!strip.primary_strip().drag_feedback_item().has_value());
+    }
+    EXPECT(ghost_guard.isNull());
 }
 
 TEST_CASE(disappearing_drag_target_cancels_before_drop_callback)

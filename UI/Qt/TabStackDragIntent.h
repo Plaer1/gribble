@@ -49,6 +49,7 @@ public:
         u64 group_dwell_ms { 450 };
         double hover_slop { 4 };
         Axis axis { Axis::Horizontal };
+        bool grouping_enabled { true };
     };
 
     struct GroupReady {
@@ -80,6 +81,7 @@ public:
 
     bool is_dragging() const { return m_source.has_value(); }
     bool is_group_ready() const { return m_group_ready_emitted; }
+    double group_progress(u64 now_ms) const;
 
 private:
     static bool valid_item_id(WebView::ModelItemId);

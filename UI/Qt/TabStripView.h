@@ -16,6 +16,8 @@
 #include <QAbstractScrollArea>
 #include <QIcon>
 #include <QPoint>
+#include <QPixmap>
+#include <QString>
 
 class QDragEnterEvent;
 class QDragLeaveEvent;
@@ -42,13 +44,41 @@ public:
 
     enum class DragFeedback : u8 {
         Group,
+        GroupPending,
         ReorderBefore,
         ReorderAfter,
+    };
+
+    enum class CloseButtonPolicy : u8 {
+        SelectedOrHover,
+        Always,
+    };
+
+    enum class CloseButtonSide : u8 {
+        Left,
+        Right,
+    };
+
+    enum class OverflowMode : u8 {
+        ShrinkThenScroll,
+        FixedWidthScroll,
+    };
+
+    struct PresentationOptions {
+        bool show_close_button { true };
+        CloseButtonPolicy close_button_policy { CloseButtonPolicy::SelectedOrHover };
+        CloseButtonSide close_button_side { CloseButtonSide::Right };
+        OverflowMode overflow_mode { OverflowMode::ShrinkThenScroll };
+        int active_tab_minimum_width { 60 };
+        bool compact_tab_style { false };
+        bool stacking_enabled { true };
+        u64 stacking_drop_delay_ms { 450 };
     };
 
     struct DragEvent {
         enum class Kind : u8 {
             Started,
+            FallbackStarted,
             Moved,
             Dropped,
             Canceled,
@@ -80,6 +110,8 @@ public:
     bool horizontal_nesting() const { return m_horizontal_nesting; }
     // A compact stack header names the tab it would activate, so the hidden children stay identifiable.
     void set_stack_headers_show_active_tab(bool);
+    void set_presentation_options(PresentationOptions);
+    PresentationOptions const& presentation_options() const { return m_presentation_options; }
     // Standalone strips retain immediate edge scrolling. Composite owners can disable it and
     // provide one coordinated timer for multiple managed rows.
     void set_drag_autoscroll_enabled(bool enabled) { m_drag_autoscroll_enabled = enabled; }
@@ -103,7 +135,8 @@ public:
     Optional<QRect> item_rect_global(WebView::ModelItemId) const;
     Optional<WebView::ModelItemId> drag_feedback_item() const { return m_drag_feedback_item; }
     Optional<DragFeedback> drag_feedback() const { return m_drag_feedback; }
-    void set_drag_feedback(Optional<WebView::ModelItemId>, Optional<DragFeedback>);
+    void set_drag_feedback(Optional<WebView::ModelItemId>, Optional<DragFeedback>, double group_progress = 0.0, QString hint = {});
+    QPixmap drag_preview(WebView::ModelItemId, QPoint& hot_spot) const;
 
     void set_on_activate(ItemCallback callback) { m_on_activate = AK::move(callback); }
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
@@ -175,7 +208,13 @@ private:
     Optional<WebView::ModelItemId> accessible_item_at_global_position(QPoint) const;
     Optional<size_t> index_of(WebView::ModelItemId) const;
     QRect item_rect(size_t index) const;
-    size_t item_extent() const;
+    QRect close_button_rect(size_t index) const;
+    bool close_button_visible(WebView::ModelItemId) const;
+    size_t horizontal_item_extent() const;
+    size_t horizontal_item_extent_at(size_t index) const;
+    size_t horizontal_item_start(size_t index) const;
+    bool horizontal_item_is_active(size_t index) const;
+    Optional<size_t> projected_horizontal_index(Optional<WebView::ModelItemId> const&) const;
     size_t viewport_extent() const;
 
     WebView::TabModel const& m_model;
@@ -197,6 +236,8 @@ private:
     HashMap<WebView::SessionTabId, bool> m_multi_selection;
     Optional<WebView::ModelItemId> m_selection_anchor;
     Optional<WebView::ModelItemId> m_hovered;
+    Optional<WebView::ModelItemId> m_close_button_hovered;
+    Optional<WebView::ModelItemId> m_close_button_pressed;
     Optional<WebView::ModelItemId> m_left_pressed_item;
     QPoint m_left_press_position;
     QPoint m_last_drag_global_position;
@@ -205,6 +246,9 @@ private:
     bool m_native_drag_active { false };
     Optional<WebView::ModelItemId> m_drag_feedback_item;
     Optional<DragFeedback> m_drag_feedback;
+    double m_drag_group_progress { 0.0 };
+    QString m_drag_feedback_hint;
+    PresentationOptions m_presentation_options;
     size_t m_last_painted_count { 0 };
     size_t m_projection_rebuild_count { 0 };
     ItemCallback m_on_activate;

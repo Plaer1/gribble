@@ -20,10 +20,12 @@
 #include <QDragMoveEvent>
 #include <QDropEvent>
 #include <QFocusEvent>
+#include <QFontMetrics>
 #include <QGuiApplication>
 #include <QHideEvent>
 #include <QKeyEvent>
 #include <QLineEdit>
+#include <QLinearGradient>
 #include <QMouseEvent>
 #include <QMimeData>
 #include <QPaintEvent>
@@ -204,7 +206,7 @@ public:
     {
         if (m_item.kind == WebView::ModelItemId::Kind::Stack)
             return { QAccessibleActionInterface::toggleAction(), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
-        return { QAccessibleActionInterface::pressAction(), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
+        return { QAccessibleActionInterface::pressAction(), QStringLiteral("Close tab"), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
     }
 
     void doAction(QString const& action_name) override
@@ -221,6 +223,9 @@ public:
         } else if (action_name == QAccessibleActionInterface::pressAction() && m_item.kind == WebView::ModelItemId::Kind::Tab) {
             if (m_view.m_on_activate)
                 m_view.m_on_activate(m_item);
+        } else if (action_name == QStringLiteral("Close tab") && m_item.kind == WebView::ModelItemId::Kind::Tab) {
+            if (m_view.m_on_close_requested)
+                m_view.m_on_close_requested(m_item);
         } else if (action_name == QAccessibleActionInterface::toggleAction() && m_item.kind == WebView::ModelItemId::Kind::Stack) {
             if (m_view.m_on_stack_toggle_requested)
                 m_view.m_on_stack_toggle_requested(m_item);
@@ -342,6 +347,7 @@ TabStripView::TabStripView(WebView::TabModel const& model, WebView::SessionWindo
     viewport()->setMouseTracking(true);
     viewport()->setAcceptDrops(true);
     setFrameShape(QFrame::NoFrame);
+    setAccessibleDescription(QStringLiteral("Tab strip. Use the wheel or Left and Right keys to reveal more tabs; click the edge arrows to page through the strip."));
     rebuild_projection();
 }
 
@@ -359,6 +365,9 @@ void TabStripView::set_projection(Axis axis, Optional<WebView::StackId> root, bo
     m_axis = axis;
     m_root_stack = root;
     m_expand_nested = expand_nested;
+    setAccessibleDescription(axis == Axis::Horizontal
+            ? QStringLiteral("Tab strip. Use the wheel, Shift+wheel, or Left and Right keys to reveal more tabs; click the edge arrows to page through the strip.")
+            : QStringLiteral("Tab list. Use the wheel or Up and Down keys to reveal more tabs."));
     rebuild_projection();
     notify_accessible_structure_changed();
     if (old_selection != m_selected || old_focus != m_focus_id)
@@ -384,6 +393,29 @@ void TabStripView::set_stack_headers_show_active_tab(bool show)
     if (m_stack_headers_show_active_tab == show)
         return;
     m_stack_headers_show_active_tab = show;
+    viewport()->update();
+}
+
+void TabStripView::set_presentation_options(PresentationOptions options)
+{
+    options.active_tab_minimum_width = clamp(options.active_tab_minimum_width, 60, 480);
+    options.stacking_drop_delay_ms = clamp(options.stacking_drop_delay_ms, static_cast<u64>(100), static_cast<u64>(2000));
+    if (m_presentation_options.show_close_button == options.show_close_button
+        && m_presentation_options.close_button_policy == options.close_button_policy
+        && m_presentation_options.close_button_side == options.close_button_side
+        && m_presentation_options.overflow_mode == options.overflow_mode
+        && m_presentation_options.active_tab_minimum_width == options.active_tab_minimum_width
+        && m_presentation_options.compact_tab_style == options.compact_tab_style
+        && m_presentation_options.stacking_enabled == options.stacking_enabled
+        && m_presentation_options.stacking_drop_delay_ms == options.stacking_drop_delay_ms)
+        return;
+    m_presentation_options = options;
+    m_close_button_pressed.clear();
+    m_close_button_hovered.clear();
+    setToolTip(QString {});
+    update_scrollbars();
+    if (m_selected.has_value())
+        ensure_visible(m_selected.value());
     viewport()->update();
 }
 
@@ -487,6 +519,7 @@ void TabStripView::set_selected(Optional<WebView::ModelItemId> item)
     }
     m_selected = item;
     m_focus_id = item;
+    update_scrollbars();
     if (item.has_value()) {
         if (!index_of(item.value()).has_value())
             repair_selection();
@@ -569,8 +602,8 @@ void TabStripView::ensure_visible(WebView::ModelItemId item)
     auto index = index_of(item);
     if (!index.has_value())
         return;
-    auto extent = item_extent();
-    auto start = index.value() * extent;
+    auto start = m_axis == Axis::Horizontal ? horizontal_item_start(index.value()) : index.value() * VERTICAL_ITEM_HEIGHT;
+    auto extent = m_axis == Axis::Horizontal ? horizontal_item_extent_at(index.value()) : VERTICAL_ITEM_HEIGHT;
     auto end = start + extent;
     auto* scrollbar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
     auto current = static_cast<size_t>(max(scrollbar->value(), 0));
@@ -587,10 +620,33 @@ TabStripView::VisibleRange TabStripView::visible_range() const
         return {};
     auto* scrollbar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
     auto offset = static_cast<size_t>(max(scrollbar->value(), 0));
-    auto extent = item_extent();
-    auto first = min(offset / extent, m_projection.size());
-    auto visible_count = ((offset % extent) + viewport_extent() + extent - 1) / extent;
-    return { first, min(m_projection.size(), first + visible_count) };
+    auto end_offset = offset + viewport_extent();
+    auto item_start = [&](size_t index) {
+        return m_axis == Axis::Horizontal ? horizontal_item_start(index) : index * VERTICAL_ITEM_HEIGHT;
+    };
+    auto item_end = [&](size_t index) {
+        return item_start(index) + (m_axis == Axis::Horizontal ? horizontal_item_extent_at(index) : VERTICAL_ITEM_HEIGHT);
+    };
+    size_t low = 0;
+    size_t high = m_projection.size();
+    while (low < high) {
+        auto middle = low + (high - low) / 2;
+        if (item_end(middle) <= offset)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    auto first = low;
+    low = first;
+    high = m_projection.size();
+    while (low < high) {
+        auto middle = low + (high - low) / 2;
+        if (item_start(middle) < end_offset)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    return { first, low };
 }
 
 Optional<WebView::ModelItemId> TabStripView::item_at(QPoint position) const
@@ -602,7 +658,23 @@ Optional<WebView::ModelItemId> TabStripView::item_at(QPoint position) const
         return {};
     auto* scrollbar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
     auto absolute = static_cast<size_t>(max(scrollbar->value(), 0)) + static_cast<size_t>(coordinate);
-    auto index = absolute / item_extent();
+    size_t index;
+    if (m_axis == Axis::Horizontal) {
+        size_t low = 0;
+        size_t high = m_projection.size();
+        while (low < high) {
+            auto middle = low + (high - low) / 2;
+            auto start = horizontal_item_start(middle);
+            if (absolute < start)
+                high = middle;
+            else if (absolute >= start + horizontal_item_extent_at(middle))
+                low = middle + 1;
+            else
+                return m_projection[middle].id;
+        }
+        return {};
+    }
+    index = absolute / VERTICAL_ITEM_HEIGHT;
     if (index >= m_projection.size())
         return {};
     return m_projection[index].id;
@@ -629,7 +701,7 @@ Optional<QRect> TabStripView::item_rect_global(WebView::ModelItemId item) const
     return QRect(viewport()->mapToGlobal(rect.topLeft()), rect.size());
 }
 
-void TabStripView::set_drag_feedback(Optional<WebView::ModelItemId> item, Optional<DragFeedback> feedback)
+void TabStripView::set_drag_feedback(Optional<WebView::ModelItemId> item, Optional<DragFeedback> feedback, double group_progress, QString hint)
 {
     if (m_drag_feedback_item.has_value()) {
         auto old_index = index_of(m_drag_feedback_item.value());
@@ -638,6 +710,8 @@ void TabStripView::set_drag_feedback(Optional<WebView::ModelItemId> item, Option
     }
     m_drag_feedback_item = item;
     m_drag_feedback = feedback;
+    m_drag_group_progress = clamp(group_progress, 0.0, 1.0);
+    m_drag_feedback_hint = AK::move(hint);
     if (m_drag_feedback_item.has_value()) {
         auto new_index = index_of(m_drag_feedback_item.value());
         if (new_index.has_value())
@@ -713,19 +787,24 @@ void TabStripView::rebuild_projection()
     }
 
     ++m_projection_rebuild_count;
-    update_scrollbars();
+    if (m_close_button_pressed.has_value() && !index_of(m_close_button_pressed.value()).has_value())
+        m_close_button_pressed.clear();
+    if (m_close_button_hovered.has_value() && !index_of(m_close_button_hovered.value()).has_value())
+        m_close_button_hovered.clear();
+    if (m_hovered.has_value() && !index_of(m_hovered.value()).has_value())
+        m_hovered.clear();
     repair_selection();
+    update_scrollbars();
     invalidate_removed_accessible_items();
     viewport()->update();
 }
 
 void TabStripView::update_scrollbars()
 {
-    auto extent = item_extent();
-    auto content = min(m_projection.size() * extent, static_cast<size_t>(NumericLimits<int>::max()));
+    auto content = min(projection_content_extent(), static_cast<size_t>(NumericLimits<int>::max()));
     if (m_axis == Axis::Horizontal) {
         setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         horizontalScrollBar()->setPageStep(viewport()->width());
         horizontalScrollBar()->setRange(0, max(0, static_cast<int>(content) - viewport()->width()));
         verticalScrollBar()->setRange(0, 0);
@@ -894,16 +973,98 @@ Optional<size_t> TabStripView::index_of(WebView::ModelItemId item) const
 QRect TabStripView::item_rect(size_t index) const
 {
     if (m_axis == Axis::Horizontal) {
-        auto x = static_cast<int>(index * HORIZONTAL_ITEM_WIDTH) - horizontalScrollBar()->value();
-        return { x, 0, HORIZONTAL_ITEM_WIDTH, viewport()->height() };
+        auto extent = horizontal_item_extent_at(index);
+        auto x = static_cast<int>(horizontal_item_start(index)) - horizontalScrollBar()->value();
+        return { x, 0, static_cast<int>(extent), viewport()->height() };
     }
     auto y = static_cast<int>(index * VERTICAL_ITEM_HEIGHT) - verticalScrollBar()->value();
     return { 0, y, viewport()->width(), VERTICAL_ITEM_HEIGHT };
 }
 
-size_t TabStripView::item_extent() const
+size_t TabStripView::horizontal_item_extent() const
 {
-    return m_axis == Axis::Horizontal ? HORIZONTAL_ITEM_WIDTH : VERTICAL_ITEM_HEIGHT;
+    auto preferred = static_cast<size_t>(m_presentation_options.compact_tab_style ? 156 : HORIZONTAL_ITEM_WIDTH);
+    if (m_presentation_options.overflow_mode == OverflowMode::FixedWidthScroll || m_projection.is_empty())
+        return preferred;
+    auto available = static_cast<size_t>(max(0, viewport()->width()));
+    if (available == 0)
+        return preferred;
+    auto fit_width = available / m_projection.size();
+    constexpr size_t minimum_width_with_always_visible_close = 72;
+    auto minimum_unselected_width = m_presentation_options.show_close_button && m_presentation_options.close_button_policy == CloseButtonPolicy::Always
+        ? minimum_width_with_always_visible_close
+        : 36;
+    return max(minimum_unselected_width, min(preferred, fit_width));
+}
+
+Optional<size_t> TabStripView::projected_horizontal_index(Optional<WebView::ModelItemId> const& item) const
+{
+    if (m_axis != Axis::Horizontal || !item.has_value())
+        return {};
+    if (auto direct_index = index_of(item.value()); direct_index.has_value())
+        return direct_index;
+    if (!m_root_stack.has_value() || item->kind != WebView::ModelItemId::Kind::Tab)
+        return {};
+
+    auto* tab = m_model.tab(item->value);
+    if (!tab)
+        return {};
+    auto parent = tab->parent_stack;
+    for (size_t depth = 0; parent.has_value() && depth < MAX_TREE_DEPTH; ++depth) {
+        if (parent.value() == m_root_stack.value())
+            return index_of(WebView::ModelItemId::stack(m_root_stack.value()));
+        auto* stack = m_model.stack(parent.value());
+        if (!stack)
+            break;
+        parent = stack->parent_stack;
+    }
+    return {};
+}
+
+bool TabStripView::horizontal_item_is_active(size_t index) const
+{
+    if (m_axis != Axis::Horizontal || index >= m_projection.size())
+        return false;
+    return projected_horizontal_index(m_selected) == index || projected_horizontal_index(m_hovered) == index;
+}
+
+size_t TabStripView::horizontal_item_extent_at(size_t index) const
+{
+    auto base = horizontal_item_extent();
+    if (!horizontal_item_is_active(index))
+        return base;
+    return max(base, static_cast<size_t>(m_presentation_options.active_tab_minimum_width));
+}
+
+size_t TabStripView::horizontal_item_start(size_t index) const
+{
+    auto base = horizontal_item_extent();
+    auto start = index * base;
+    auto add_active_width = [&](Optional<WebView::ModelItemId> const& item) {
+        auto active_index = projected_horizontal_index(item);
+        if (active_index.has_value() && active_index.value() < index)
+            start += max(base, static_cast<size_t>(m_presentation_options.active_tab_minimum_width)) - base;
+    };
+    add_active_width(m_selected);
+    if (projected_horizontal_index(m_hovered) != projected_horizontal_index(m_selected))
+        add_active_width(m_hovered);
+    return start;
+}
+
+QRect TabStripView::close_button_rect(size_t index) const
+{
+    auto rect = item_rect(index);
+    auto edge = m_presentation_options.close_button_side == CloseButtonSide::Right ? rect.right() - 26 : rect.left() + 8;
+    return { edge, rect.center().y() - 9, 18, 18 };
+}
+
+bool TabStripView::close_button_visible(WebView::ModelItemId item) const
+{
+    if (!m_presentation_options.show_close_button || item.kind != WebView::ModelItemId::Kind::Tab)
+        return false;
+    if (m_presentation_options.close_button_policy == CloseButtonPolicy::Always)
+        return true;
+    return m_selected == item || m_hovered == item || m_close_button_hovered == item || m_close_button_pressed == item;
 }
 
 size_t TabStripView::viewport_extent() const
@@ -913,7 +1074,13 @@ size_t TabStripView::viewport_extent() const
 
 size_t TabStripView::projection_content_extent() const
 {
-    return m_projection.size() * item_extent();
+    if (m_axis != Axis::Horizontal)
+        return m_projection.size() * VERTICAL_ITEM_HEIGHT;
+    auto base = horizontal_item_extent();
+    auto extent = m_projection.size() * base;
+    for (size_t index = 0; index < m_projection.size(); ++index)
+        extent += horizontal_item_extent_at(index) - base;
+    return extent;
 }
 
 void TabStripView::paintEvent(QPaintEvent* event)
@@ -940,6 +1107,17 @@ void TabStripView::paintEvent(QPaintEvent* event)
         painter.setPen(Qt::NoPen);
         painter.setBrush(background);
         painter.drawRoundedRect(inset, 4, 4);
+        if (m_is_dragging && m_left_pressed_item == item.id) {
+            auto placeholder = palette().color(QPalette::Highlight);
+            placeholder.setAlpha(34);
+            painter.fillRect(inset, placeholder);
+            auto outline = palette().color(QPalette::Highlight);
+            outline.setAlpha(150);
+            auto pen = QPen(outline, 1, Qt::DashLine);
+            painter.setPen(pen);
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRoundedRect(inset.adjusted(1, 1, -1, -1), 4, 4);
+        }
         if (m_axis == Axis::Horizontal && item.depth > 0) {
             // NB: Inline (accordion) children carry an accent under the row so the stack's extent stays visible.
             painter.fillRect(QRect { inset.left(), inset.bottom() - 2, inset.width(), 3 }, palette().color(QPalette::Highlight).lighter(110 + static_cast<int>(min<size_t>(item.depth, 4)) * 15));
@@ -996,6 +1174,12 @@ void TabStripView::paintEvent(QPaintEvent* event)
         auto text_rect = inset.adjusted(8, 0, -6, 0);
         if (item.id.kind == WebView::ModelItemId::Kind::Stack && item.depth > 0)
             text_rect.adjust(10, 0, 0, 0);
+        if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_close_button) {
+            if (m_presentation_options.close_button_side == CloseButtonSide::Right)
+                text_rect.setRight(close_button_rect(index).left() - 4);
+            else
+                text_rect.setLeft(close_button_rect(index).right() + 4);
+        }
         painter.save();
         painter.setClipRect(rect);
         if (!icon.isNull()) {
@@ -1025,10 +1209,45 @@ void TabStripView::paintEvent(QPaintEvent* event)
         if (m_drag_feedback_item == item.id && m_drag_feedback.has_value()) {
             auto feedback = m_drag_feedback.value();
             painter.save();
-            if (feedback == DragFeedback::Group) {
+            if (feedback == DragFeedback::GroupPending) {
                 painter.setBrush(Qt::NoBrush);
-                painter.setPen(QPen(palette().color(QPalette::Highlight), 2));
-                painter.drawRoundedRect(inset, 4, 4);
+                auto pen = QPen(palette().color(QPalette::Link), 3);
+                pen.setDashPattern({ 2, 2 });
+                painter.setPen(pen);
+                painter.drawRoundedRect(inset, 7, 7);
+                auto progress_width = max(0, inset.width() - 16);
+                if (progress_width > 0 && m_drag_group_progress > 0.0) {
+                    painter.setPen(QPen(palette().color(QPalette::Link), 2));
+                    auto progress_end = inset.left() + 8 + qRound(progress_width * m_drag_group_progress);
+                    painter.drawLine(inset.left() + 8, inset.top() + 2, progress_end, inset.top() + 2);
+                }
+                auto pending = QStringLiteral("Grouping… %1%").arg(qRound(m_drag_group_progress * 100));
+                auto cue_area = text_rect;
+                if (item.id.kind == WebView::ModelItemId::Kind::Stack)
+                    cue_area.adjust(14, 0, 0, 0);
+                auto cue = QRect(cue_area.left(), inset.bottom() - 19, max(0, cue_area.width()), 15);
+                if (cue.width() >= 52) {
+                    painter.setPen(Qt::NoPen);
+                    painter.setBrush(palette().color(QPalette::AlternateBase));
+                    painter.drawRoundedRect(cue.adjusted(-2, 0, 2, 0), 6, 6);
+                    painter.setPen(palette().color(QPalette::Text));
+                    painter.drawText(cue, Qt::AlignCenter, painter.fontMetrics().elidedText(pending, Qt::ElideRight, cue.width()));
+                }
+            } else if (feedback == DragFeedback::Group) {
+                painter.setBrush(Qt::NoBrush);
+                painter.setPen(QPen(palette().color(QPalette::Highlight), 3));
+                painter.drawRoundedRect(inset.adjusted(1, 1, -1, -1), 7, 7);
+                auto ready = m_drag_feedback_hint.isEmpty() ? QStringLiteral("Stack with…") : m_drag_feedback_hint;
+                auto cue_area = text_rect;
+                if (item.id.kind == WebView::ModelItemId::Kind::Stack)
+                    cue_area.adjust(14, 0, 0, 0);
+                auto cue = QRect(cue_area.left(), inset.top() + 3, max(0, cue_area.width()), 18);
+                if (cue.width() >= 52) {
+                    painter.setPen(palette().color(QPalette::HighlightedText));
+                    painter.setBrush(palette().color(QPalette::Highlight));
+                    painter.drawRoundedRect(cue.adjusted(-2, 0, 2, 0), 7, 7);
+                    painter.drawText(cue, Qt::AlignCenter, painter.fontMetrics().elidedText(ready, Qt::ElideRight, cue.width()));
+                }
             } else {
                 painter.setPen(QPen(palette().color(QPalette::Highlight), 3));
                 if (m_axis == Axis::Horizontal) {
@@ -1040,6 +1259,60 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 }
             }
             painter.restore();
+        }
+
+        if (close_button_visible(item.id)) {
+            auto close_rect = close_button_rect(index);
+            auto hovered_close = m_close_button_hovered == item.id;
+            auto pressed_close = m_close_button_pressed == item.id;
+            auto focused_close = hasFocus() && m_focus_id == item.id;
+            painter.save();
+            painter.setPen(Qt::NoPen);
+            if (pressed_close)
+                painter.setBrush(palette().color(QPalette::Highlight));
+            else if (hovered_close)
+                painter.setBrush(palette().color(QPalette::Button));
+            else
+                painter.setBrush(Qt::NoBrush);
+            if (pressed_close || hovered_close)
+                painter.drawEllipse(close_rect);
+            if (focused_close) {
+                painter.setBrush(Qt::NoBrush);
+                painter.setPen(QPen(palette().color(QPalette::Highlight), 1.5));
+                painter.drawEllipse(close_rect.adjusted(-2, -2, 2, 2));
+                painter.setPen(QPen(pressed_close ? palette().color(QPalette::HighlightedText) : foreground, 1.5, Qt::SolidLine, Qt::RoundCap));
+            }
+            auto glyph = pressed_close ? palette().color(QPalette::HighlightedText) : foreground;
+            painter.setPen(QPen(glyph, 1.5, Qt::SolidLine, Qt::RoundCap));
+            painter.drawLine(close_rect.topLeft() + QPoint(5, 5), close_rect.bottomRight() - QPoint(5, 5));
+            painter.drawLine(close_rect.topRight() + QPoint(-5, 5), close_rect.bottomLeft() + QPoint(5, -5));
+            painter.restore();
+        }
+    }
+
+    if (m_axis == Axis::Horizontal && horizontalScrollBar()->maximum() > 0) {
+        auto width = min(16, viewport()->width() / 4);
+        if (horizontalScrollBar()->value() > 0) {
+            QLinearGradient fade(0, 0, width, 0);
+            auto base = palette().color(QPalette::Base);
+            base.setAlpha(235);
+            fade.setColorAt(0, base);
+            base.setAlpha(0);
+            fade.setColorAt(1, base);
+            painter.fillRect(QRect(0, 0, width, viewport()->height()), fade);
+            painter.setPen(palette().color(QPalette::Mid));
+            painter.drawText(QRect(0, 0, width, viewport()->height()), Qt::AlignCenter, QStringLiteral("‹"));
+        }
+        if (horizontalScrollBar()->value() < horizontalScrollBar()->maximum()) {
+            QLinearGradient fade(viewport()->width() - width, 0, viewport()->width(), 0);
+            auto base = palette().color(QPalette::Base);
+            base.setAlpha(0);
+            fade.setColorAt(0, base);
+            base.setAlpha(235);
+            fade.setColorAt(1, base);
+            painter.fillRect(QRect(viewport()->width() - width, 0, width, viewport()->height()), fade);
+            painter.setPen(palette().color(QPalette::Mid));
+            painter.drawText(QRect(viewport()->width() - width, 0, width, viewport()->height()), Qt::AlignCenter, QStringLiteral("›"));
         }
     }
 }
@@ -1062,12 +1335,50 @@ void TabStripView::mousePressEvent(QMouseEvent* event)
     // A lost release can leave a previous drag active. Cancel it before this
     // press replaces the source so the shared two-row controller is cleared.
     cancel_pointer_drag();
+    if (event->button() == Qt::LeftButton && m_axis == Axis::Horizontal) {
+        constexpr int edge_width = 12;
+        auto x = event->position().toPoint().x();
+        if (x < edge_width && horizontalScrollBar()->value() > 0) {
+            horizontalScrollBar()->setValue(horizontalScrollBar()->value() - max(48, horizontalScrollBar()->pageStep() * 3 / 4));
+            event->accept();
+            return;
+        }
+        if (x >= viewport()->width() - edge_width && horizontalScrollBar()->value() < horizontalScrollBar()->maximum()) {
+            horizontalScrollBar()->setValue(horizontalScrollBar()->value() + max(48, horizontalScrollBar()->pageStep() * 3 / 4));
+            event->accept();
+            return;
+        }
+    }
     auto item = item_at(event->position().toPoint());
     if (!item.has_value()) {
+        if (event->button() == Qt::LeftButton && m_axis == Axis::Horizontal) {
+            constexpr int edge_width = 12;
+            auto x = event->position().toPoint().x();
+            if (x < edge_width && horizontalScrollBar()->value() > 0) {
+                horizontalScrollBar()->setValue(horizontalScrollBar()->value() - max(48, horizontalScrollBar()->pageStep() * 3 / 4));
+                event->accept();
+                return;
+            }
+            if (x >= viewport()->width() - edge_width && horizontalScrollBar()->value() < horizontalScrollBar()->maximum()) {
+                horizontalScrollBar()->setValue(horizontalScrollBar()->value() + max(48, horizontalScrollBar()->pageStep() * 3 / 4));
+                event->accept();
+                return;
+            }
+        }
         QAbstractScrollArea::mousePressEvent(event);
         return;
     }
     setFocus(Qt::MouseFocusReason);
+    if (event->button() == Qt::LeftButton && item->kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_close_button) {
+        auto index = index_of(item.value());
+        if (index.has_value() && close_button_rect(index.value()).contains(event->position().toPoint())) {
+            m_close_button_pressed = item.value();
+            m_close_button_hovered = item.value();
+            viewport()->update(item_rect(index.value()));
+            event->accept();
+            return;
+        }
+    }
     if (event->button() == Qt::RightButton) {
         if (m_on_context_requested)
             m_on_context_requested(item.value(), event->globalPosition().toPoint());
@@ -1141,6 +1452,8 @@ void TabStripView::mouseMoveEvent(QMouseEvent* event)
                 event->accept();
                 return;
             }
+            if (m_on_drag_event)
+                m_on_drag_event({ .kind = DragEvent::Kind::FallbackStarted, .source = m_left_pressed_item.value(), .global_position = event->globalPosition().toPoint() });
         }
         if (m_is_dragging && m_drag_autoscroll_enabled) {
             // Near either end of the strip, scroll so drop targets beyond the viewport stay reachable.
@@ -1160,8 +1473,40 @@ void TabStripView::mouseMoveEvent(QMouseEvent* event)
     auto item = item_at(event->position().toPoint());
     if (item != m_hovered) {
         m_hovered = item;
+        update_scrollbars();
         viewport()->update();
     }
+    Optional<WebView::ModelItemId> close_hovered;
+    if (item.has_value() && item->kind == WebView::ModelItemId::Kind::Tab && close_button_visible(item.value())) {
+        auto index = index_of(item.value());
+        if (index.has_value() && close_button_rect(index.value()).contains(event->position().toPoint()))
+            close_hovered = item.value();
+    }
+    if (close_hovered != m_close_button_hovered) {
+        auto old = m_close_button_hovered;
+        m_close_button_hovered = close_hovered;
+        if (old.has_value()) {
+            auto old_index = index_of(old.value());
+            if (old_index.has_value())
+                viewport()->update(item_rect(old_index.value()));
+        }
+        if (close_hovered.has_value()) {
+            auto new_index = index_of(close_hovered.value());
+            if (new_index.has_value())
+                viewport()->update(item_rect(new_index.value()));
+        }
+    }
+    auto pointer = event->position().toPoint();
+    if (close_hovered.has_value())
+        setToolTip(QStringLiteral("Close tab"));
+    else if (m_axis == Axis::Horizontal && horizontalScrollBar()->maximum() > 0
+        && pointer.x() < 12 && horizontalScrollBar()->value() > 0)
+        setToolTip(QStringLiteral("Scroll to earlier tabs"));
+    else if (m_axis == Axis::Horizontal && horizontalScrollBar()->maximum() > 0
+        && pointer.x() >= viewport()->width() - 12 && horizontalScrollBar()->value() < horizontalScrollBar()->maximum())
+        setToolTip(QStringLiteral("Scroll to later tabs"));
+    else
+        setToolTip(QString {});
     QAbstractScrollArea::mouseMoveEvent(event);
 }
 
@@ -1170,6 +1515,18 @@ void TabStripView::mouseReleaseEvent(QMouseEvent* event)
     // QDrag::exec() owns release/drop processing. If Qt also forwards the initiating
     // release to this widget, do not dispatch the legacy synthetic Dropped event.
     if (m_native_drag_active) {
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::LeftButton && m_close_button_pressed.has_value()) {
+        auto target = m_close_button_pressed.value();
+        auto index = index_of(target);
+        bool activate_close = index.has_value() && item_at(event->position().toPoint()) == target
+            && close_button_rect(index.value()).contains(event->position().toPoint());
+        m_close_button_pressed.clear();
+        viewport()->update();
+        if (activate_close && m_on_close_requested)
+            m_on_close_requested(target);
         event->accept();
         return;
     }
@@ -1225,6 +1582,12 @@ bool TabStripView::start_native_drag(WebView::ModelItemId source)
     auto ticket_bytes = ticket->bytes();
     mime_data->setData(tab_drag_mime_type, QByteArray(reinterpret_cast<char const*>(ticket_bytes.data()), static_cast<qsizetype>(ticket_bytes.size())));
     drag->setMimeData(mime_data);
+    QPoint hot_spot;
+    auto preview = drag_preview(source, hot_spot);
+    drag->setPixmap(preview);
+    // hot_spot is in widget-logical coordinates, matching QDrag's pixmap-relative
+    // hotspot even when the pixmap carries a high-DPI device-pixel ratio.
+    drag->setHotSpot(hot_spot);
     auto action = drag->exec(Qt::MoveAction, Qt::MoveAction);
     // A successful cross-window move can close the last-tab source window while the
     // native drag loop is nested. The source owns QDrag, so both objects are guarded
@@ -1252,6 +1615,74 @@ bool TabStripView::start_native_drag(WebView::ModelItemId source)
         m_selection_gesture_only = false;
     }
     return true;
+}
+
+QPixmap TabStripView::drag_preview(WebView::ModelItemId source, QPoint& hot_spot) const
+{
+    constexpr int preview_width = 248;
+    constexpr int preview_height = 48;
+    auto dpr = devicePixelRatioF();
+    QPixmap pixmap(QSize(qRound(preview_width * dpr), qRound(preview_height * dpr)));
+    pixmap.setDevicePixelRatio(dpr);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    auto card = QRect(1, 1, preview_width - 2, preview_height - 2);
+    painter.setPen(QPen(palette().color(QPalette::Mid), 1));
+    painter.setBrush(palette().brush(QPalette::Base));
+    painter.drawRoundedRect(card, 9, 9);
+
+    QString title;
+    QIcon icon;
+    size_t count = 1;
+    if (source.kind == WebView::ModelItemId::Kind::Stack) {
+        if (auto* stack = m_model.stack({ source.value })) {
+            auto bytes = stack->name.bytes_as_string_view();
+            title = bytes.is_empty() ? QStringLiteral("Tab stack") : QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length()));
+            if (stack->last_active_tab.has_value()) {
+                if (auto* active = m_model.tab(stack->last_active_tab.value()); active && m_icon_provider)
+                    icon = m_icon_provider(active->id);
+            }
+        }
+        if (auto index = index_of(source); index.has_value())
+            count = m_projection[index.value()].leaf_count;
+    } else if (auto* tab = m_model.tab(source.value)) {
+        auto bytes = tab->title.bytes_as_string_view();
+        if (tab->title.is_empty()) {
+            auto serialized = tab->url.serialize();
+            auto url_bytes = serialized.bytes_as_string_view();
+            title = QString::fromUtf8(url_bytes.characters_without_null_termination(), static_cast<qsizetype>(url_bytes.length()));
+        } else {
+            title = QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length()));
+        }
+        if (m_icon_provider)
+            icon = m_icon_provider(tab->id);
+        if (m_multi_selection.contains(tab->id))
+            count = m_multi_selection.size();
+    }
+    if (title.isEmpty())
+        title = QStringLiteral("Tab");
+    if (!icon.isNull())
+        icon.paint(&painter, QRect(12, 12, 24, 24), Qt::AlignCenter);
+    auto text_left = icon.isNull() ? 14 : 44;
+    auto badge_width = count > 1 ? 30 : 0;
+    auto text_right = preview_width - 12 - badge_width;
+    painter.setPen(palette().color(QPalette::Text));
+    painter.drawText(QRect(text_left, 7, max(0, text_right - text_left), 34), Qt::AlignVCenter | Qt::AlignLeft,
+        painter.fontMetrics().elidedText(title, Qt::ElideRight, max(0, text_right - text_left)));
+    if (count > 1) {
+        auto badge = QRect(preview_width - 42, 13, 28, 22);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(palette().color(QPalette::Highlight));
+        painter.drawRoundedRect(badge, 11, 11);
+        painter.setPen(palette().color(QPalette::HighlightedText));
+        painter.drawText(badge, Qt::AlignCenter, QString::number(count));
+    }
+    painter.end();
+    auto index = index_of(source);
+    auto source_rect = index.has_value() ? item_rect(index.value()) : QRect {};
+    hot_spot = { clamp(m_left_press_position.x() - source_rect.left(), 0, preview_width - 1), clamp(m_left_press_position.y() - source_rect.top(), 0, preview_height - 1) };
+    return pixmap;
 }
 
 Optional<String> TabStripView::ticket_from_drag_payload(QObject const* source, QMimeData const& mime_data) const
@@ -1316,14 +1747,19 @@ void TabStripView::dropEvent(QDropEvent* event)
 
 bool TabStripView::viewportEvent(QEvent* event)
 {
-    if (event->type() == QEvent::UngrabMouse)
+    if (event->type() == QEvent::UngrabMouse) {
         cancel_pointer_drag();
+        m_close_button_pressed.clear();
+        viewport()->update();
+    }
     return QAbstractScrollArea::viewportEvent(event);
 }
 
 void TabStripView::focusOutEvent(QFocusEvent* event)
 {
     cancel_pointer_drag();
+    m_close_button_pressed.clear();
+    viewport()->update();
     QAbstractScrollArea::focusOutEvent(event);
 }
 
@@ -1335,14 +1771,20 @@ void TabStripView::hideEvent(QHideEvent* event)
 
 bool TabStripView::event(QEvent* event)
 {
-    if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::ApplicationDeactivate)
+    if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::ApplicationDeactivate) {
         cancel_pointer_drag();
+        m_close_button_pressed.clear();
+        m_close_button_hovered.clear();
+        viewport()->update();
+    }
     return QAbstractScrollArea::event(event);
 }
 
 void TabStripView::leaveEvent(QEvent* event)
 {
     m_hovered.clear();
+    m_close_button_hovered.clear();
+    setToolTip(QString {});
     viewport()->update();
     QAbstractScrollArea::leaveEvent(event);
 }
