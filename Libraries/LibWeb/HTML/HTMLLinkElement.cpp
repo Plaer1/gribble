@@ -1762,10 +1762,18 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
         auto process_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) {
         });
 
-        // Check for failed favicon response
-        if (!Fetch::Infrastructure::is_ok_status(response->status()) || !response->body()) {
+        // Check for failed favicon response. Still consume an error response body:
+        // Fetch marks the request complete only after its response body reaches EOF.
+        if (!Fetch::Infrastructure::is_ok_status(response->status())) {
+            if (auto body = response->unsafe_response()->body()) {
+                auto discard_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
+                auto discard_end_of_body = GC::create_function(GC::Heap::the(), [] { });
+                (void)body->incrementally_read(realm, discard_chunk, discard_end_of_body, process_body_error, global);
+            }
             return;
         }
+        if (!response->body())
+            return;
 
         // 3. Use response's unsafe response as an icon as if it had been declared using the icon keyword.
         if (auto body = response->unsafe_response()->body())

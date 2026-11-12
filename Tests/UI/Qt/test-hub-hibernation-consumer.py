@@ -30,6 +30,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         status = 200
         if self.path == "/a":
             title, body = "Active hibernation fixture tab", '<link rel="icon" href="data:,"><p>Keep this tab current while the candidate sleeps.</p>'
+        elif self.path == "/favicon.ico":
+            payload = b"not found"
+            with self.server.request_lock:
+                self.server.responses.append((self.path, 404))
+                self.server.favicon_error_body_bytes += len(payload)
+            self.send_response(404)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         elif self.path == "/hibernation-live":
             if fail_hibernation_request:
                 status = 500
@@ -37,7 +49,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 body = "<script>document.title='hibernation-error-body-executed'</script>"
             else:
                 title = "Hibernation storage consumer"
-                body = """<link rel="icon" href="data:,"><script>
+                body = """<script>
                     const value = sessionStorage.getItem('hibernation-live-state');
                     document.title = 'hibernation-seen:' + (value ?? 'MISSING');
                     const nextValue = value === null ? 'v1' : value === 'v1' ? 'v2' : value === 'v2' ? 'v3' : 'unexpected';
@@ -203,7 +215,8 @@ def run_restart_mode(executable, profile, config, server):
     rows, requests, errors, failure_wait_timed_out = request_snapshot(server)
     assert not failure_wait_timed_out
     assert Counter(requests)["/hibernation-live"] == 2, f"restart fetched candidate URL other than once on selection: {requests}"
-    assert set(requests) == {"/a", "/hibernation-live"} and errors == 0
+    assert set(requests) == {"/a", "/hibernation-live", "/favicon.ico"} and errors == 0
+    assert Counter(requests)["/favicon.ico"] >= 1 and server.favicon_error_body_bytes > 0
     assert not source_cleanup["process_group_alive"] and not wake_cleanup["process_group_alive"]
     print(json.dumps({"mode": "restart", "source_exit": source_exit, "wake_exit": wake_exit, "requests": requests, "durable_candidate": True, "cleanup": [source_cleanup, wake_cleanup]}, sort_keys=True), flush=True)
     print("PASS: exact dormant candidate survived a clean process restart and restored storage before its first script.")
@@ -273,7 +286,8 @@ def run_http_failure_mode(executable, profile, config, server):
     live_statuses = [status for path, status in responses if path == "/hibernation-live"]
     assert live_statuses == [200, 500, 200], f"expected initial success, one controlled 500, and successful retry: {live_statuses}"
     assert Counter(requests)["/hibernation-live"] == 3 and Counter(requests)["/a"] == 1
-    assert set(requests) == {"/a", "/hibernation-live"}
+    assert set(requests) == {"/a", "/hibernation-live", "/favicon.ico"}
+    assert Counter(requests)["/favicon.ico"] >= 1 and server.favicon_error_body_bytes > 0
     assert error_bodies == 1 and not cleanup["process_group_alive"]
     print(json.dumps({"mode": "http-failure", "exit": exit_code, "responses": responses, "requests": requests, "failed_birth": failed_birth, "retry_live": retry_live, "cleanup": cleanup}, sort_keys=True), flush=True)
     print("PASS: HTTP 500 body did not run, exact candidate survived until explicit Retry Restore, and original storage was restored.")
@@ -377,6 +391,7 @@ def main():
     server.failure_response_release = threading.Event()
     server.failure_response_release.set()
     server.failure_response_timed_out = False
+    server.favicon_error_body_bytes = 0
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
 
@@ -464,7 +479,8 @@ def main():
             with server.request_lock:
                 requests = Counter(server.requests)
             assert requests["/hibernation-live"] == 3, f"expected initial GET plus two wake GETs, got {requests}"
-            assert requests["/a"] == 1 and set(requests) == {"/a", "/hibernation-live"}, requests
+            assert requests["/a"] == 1 and set(requests) == {"/a", "/hibernation-live", "/favicon.ico"}, requests
+            assert requests["/favicon.ico"] >= 1 and server.favicon_error_body_bytes > 0
             print("PASS: two native Hub releases reached exact terminal process births; each activation restored storage before the first script.")
     finally:
         server.shutdown()

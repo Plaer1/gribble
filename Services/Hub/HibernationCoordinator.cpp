@@ -58,7 +58,9 @@ static ErrorOr<void> validate_prepare_reply(WebView::HibernationPrepareReply con
     Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id,
     Web::HTML::SessionHistoryEntryIdentity const& entry_identity, URL::URL const& url, URL::Origin const& origin)
 {
-    if (!reply.captured || !reply.viewport_state.has_value() || reply.viewport_state->entry_identity != entry_identity)
+    if (!reply.captured)
+        return Error::from_string_literal("This page has activity or state that cannot yet be saved safely");
+    if (!reply.viewport_state.has_value() || reply.viewport_state->entry_identity != entry_identity)
         return Error::from_string_literal("The renderer did not capture the exact root history entry");
 
     auto const& activity = reply.activity;

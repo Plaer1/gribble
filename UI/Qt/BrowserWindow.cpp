@@ -3986,6 +3986,41 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
         return false;
     }
     bool was_current = tab == m_current_tab;
+    Optional<WebView::SessionTabId> stack_sibling_activation;
+    auto const& model = session().tab_model();
+    auto const* closing_record = model.tab(*id);
+    if (was_current && closing_record && closing_record->parent_stack.has_value()) {
+        auto siblings = model.children(m_logical_window_id, closing_record->parent_stack);
+        auto closing_position = siblings.find_first_index(WebView::ModelItemId::tab(*id));
+        if (closing_position.has_value()) {
+            auto resolve_sibling = [&](WebView::ModelItemId sibling) -> Optional<WebView::SessionTabId> {
+                Optional<WebView::SessionTabId> candidate;
+                if (sibling.kind == WebView::ModelItemId::Kind::Tab) {
+                    candidate = sibling.value;
+                } else {
+                    auto preferred = model.preferred_descendant(WebView::StackId { sibling.value }, model.tab_count() + model.stack_count());
+                    if (!preferred.is_error() && preferred.value().has_value())
+                        candidate = preferred.value().value();
+                }
+                if (!candidate.has_value() || candidate.value() == *id)
+                    return {};
+                auto const* record = model.tab(candidate.value());
+                if (!record || record->window_id != m_logical_window_id || hibernation_tab_is_blocked(candidate.value()))
+                    return {};
+                return candidate;
+            };
+
+            // Stay in the selected stack when closing its active tail item. Try later siblings first,
+            // then earlier siblings; unusable/empty nested stacks do not pull selection out of scope.
+            for (size_t position = closing_position.value() + 1; position < siblings.size(); ++position) {
+                stack_sibling_activation = resolve_sibling(siblings[position]);
+                if (stack_sibling_activation.has_value())
+                    break;
+            }
+            for (size_t position = closing_position.value(); !stack_sibling_activation.has_value() && position > 0; --position)
+                stack_sibling_activation = resolve_sibling(siblings[position - 1]);
+        }
+    }
     if (auto result = session().tab_closed({
             .tab_id = *id,
             .closed_at = UnixDateTime::now(),
@@ -4014,8 +4049,13 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     persist_tab_model_snapshot();
     Application::the().update_reopen_recently_closed_actions();
 
-    if (was_current && tab_count() > 0)
-        activate_tab(min(index, tab_count() - 1));
+    if (was_current && tab_count() > 0) {
+        auto replacement_index = stack_sibling_activation.has_value() ? m_tabs_container->index_of(stack_sibling_activation.value()) : Optional<int> {};
+        if (replacement_index.has_value())
+            activate_tab(replacement_index.value());
+        else
+            activate_tab(min(index, tab_count() - 1));
+    }
 
     // The replacement tab must become current and finish any deferred initialization
     // before the removed QWidget is destroyed. Close can be reached from its own menu.
@@ -5332,7 +5372,10 @@ void BrowserWindow::add_hibernate_submenu(QMenu& menu, Optional<WebView::Session
             wake->setEnabled(true);
             QObject::connect(wake, &QAction::triggered, this, [this, id] {
                 auto const* current = m_session->tab_model().tab(id);
-                if (!current || current->window_id != m_logical_window_id || tab_host_for_id(id))
+                auto* current_host = tab_host_for_id(id);
+                if (!current || current->window_id != m_logical_window_id
+                    || (current->lifecycle != WebView::TabLifecycle::Dormant && current->lifecycle != WebView::TabLifecycle::Hibernated)
+                    || (current_host && current_host->is_loaded()))
                     return;
                 if (try_materialize_tab(id))
                     note_tab_entered_background(id);

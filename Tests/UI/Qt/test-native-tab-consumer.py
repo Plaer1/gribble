@@ -162,8 +162,8 @@ def summarize_memory(stdout, samples):
     return result
 
 def main():
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("baseline", "phases")):
-        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestNativeTabConsumer [baseline|phases]")
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("baseline", "phases", "stack-close-scope")):
+        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestNativeTabConsumer [baseline|phases|stack-close-scope]")
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
@@ -273,7 +273,12 @@ def main():
             assert not any(path.startswith("/nested/") for path in requests), f"a dormant nested leaf unexpectedly loaded: {requests}"
             return counts
 
-        if selected_mode == "baseline":
+        if selected_mode == "stack-close-scope":
+            stdout, requests = fresh_profile_case("stack-close-scope")
+            assert "PASS: closing the active tail child kept selection and the secondary strip within its sibling stack." in stdout
+            assert requests == ["/start"], f"stack close fixture caused unexpected network traffic: {requests}"
+            print("PASS: active tail-child close kept same-stack selection; following root remained untouched.")
+        elif selected_mode == "baseline":
             stdout, requests = fresh_profile_case("baseline")
             assert "PASS: ordinary background navigation loaded once" in stdout
             counts = assert_common(requests, True)

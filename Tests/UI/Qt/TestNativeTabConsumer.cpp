@@ -407,7 +407,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     bool nested_mode = nested_seed || nested_restore;
     bool bulk_foreground = fixture_mode == QStringLiteral("bulk-foreground");
     bool bulk_mode = bulk_foreground || fixture_mode == QStringLiteral("bulk-background");
-    if (fixture_mode != QStringLiteral("baseline") && !nested_mode && !bulk_mode)
+    bool stack_close_scope_mode = fixture_mode == QStringLiteral("stack-close-scope");
+    if (fixture_mode != QStringLiteral("baseline") && !nested_mode && !bulk_mode && !stack_close_scope_mode)
         return Error::from_string_literal("Unknown native tab fixture mode");
 
     auto start_url = parse_url(MUST(String::formatted("{}/start", base_url)));
@@ -451,7 +452,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         if (!nested_parent_id.has_value() || !nested_100_id.has_value() || !nested_1000_id.has_value())
             return Error::from_string_literal("Unable to seed nested bookmark fixture");
         Application::settings().set_restore_previous_session(true);
-    } else if (!nested_restore) {
+    } else if (!nested_restore && !stack_close_scope_mode) {
         folder_id = TRY(Application::bookmark_store().add_folder_with_bookmarks(
             "Native stack scale fixture"_string,
             TRY(make_bookmarks(base_url, "bulk"sv, 3000, "Bulk leaf"sv))));
@@ -492,8 +493,120 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     size_t inserted_item_count = 0;
     size_t removed_item_count = 0;
     size_t moved_item_count = 0;
+    bool stack_close_scope_prepared = false;
+    bool stack_close_requested = false;
+    Optional<WebView::StackId> stack_close_scope_stack;
+    Optional<WebView::SessionTabId> stack_close_previous_child;
+    Optional<WebView::SessionTabId> stack_close_tail_child;
+    Optional<WebView::SessionTabId> stack_close_following_root;
 
     QObject::connect(poll_timer, &QTimer::timeout, &window, [&] {
+        if (stack_close_scope_mode) {
+            if (!original_tab)
+                original_tab = window.current_tab();
+            if (!original_tab)
+                return;
+            if (!stack_close_scope_prepared
+                && (!original_tab->is_loaded() || original_tab->view().is_loading() || original_tab->url() != start_url))
+                return;
+
+            if (!stack_close_scope_prepared) {
+                auto owner_identity = window.session().logical_tab_identity(original_tab->logical_tab_id());
+                if (owner_identity.is_error() || !owner_identity.value().has_value()) {
+                    fail_fixture("the active owner tab has no native identity for the stack-close scenario"sv);
+                    return;
+                }
+                Vector<BookmarkItem::Bookmark> bookmarks;
+                for (auto index : { 1, 2 }) {
+                    bookmarks.append({
+                        .url = URL::about_blank(),
+                        .title = MUST(String::formatted("Close scope child {}", index)),
+                        .favicon_hash = {},
+                    });
+                }
+                auto folder_result = Application::bookmark_store().add_folder_with_bookmarks("Close scope stack fixture"_string, move(bookmarks));
+                if (folder_result.is_error()) {
+                    fail_fixture("could not create the two-child stack-close fixture"sv);
+                    return;
+                }
+                auto import_result = window.open_bookmark_folder_as_stack_from_dashboard(owner_identity.value().value(), folder_result.release_value(), false);
+                if (import_result.is_error()) {
+                    fail_fixture("could not import the two-child stack-close fixture"sv);
+                    return;
+                }
+                auto following_root = window.try_new_tab_from_url(URL::about_blank(), Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+                if (!following_root) {
+                    fail_fixture("could not create a root tab after the test stack"sv);
+                    return;
+                }
+                stack_close_following_root = following_root->logical_tab_id();
+
+                auto window_id = window.session_window_id();
+                if (!window_id.has_value()) {
+                    fail_fixture("the stack-close fixture window has no native session ID"sv);
+                    return;
+                }
+                auto stack = root_stack_named(window.session().tab_model(), window_id.value(), "Close scope stack fixture"sv);
+                if (!stack.has_value()) {
+                    fail_fixture("the imported close-scope stack is missing from the native model"sv);
+                    return;
+                }
+                auto children = window.session().tab_model().children(window_id.value(), stack.value());
+                if (children.size() != 2 || children[0].kind != WebView::ModelItemId::Kind::Tab || children[1].kind != WebView::ModelItemId::Kind::Tab) {
+                    fail_fixture("the close-scope stack does not contain its two expected direct children"sv);
+                    return;
+                }
+                stack_close_scope_stack = stack.value();
+                stack_close_previous_child = children[0].value;
+                stack_close_tail_child = children[1].value;
+                auto tail_index = window.tab_widget().index_of(stack_close_tail_child.value());
+                auto root_index = window.tab_widget().index_of(stack_close_following_root.value());
+                if (!tail_index.has_value() || !root_index.has_value() || tail_index.value() >= root_index.value()) {
+                    fail_fixture("the active tail child is not ordered before the following root tab"sv);
+                    return;
+                }
+                window.activate_tab(tail_index.value());
+                stack_close_scope_prepared = true;
+                return;
+            }
+
+            if (!stack_close_requested) {
+                auto* current = window.current_tab();
+                if (!current || current->logical_tab_id() != stack_close_tail_child.value() || !current->is_loaded() || current->view().is_loading())
+                    return;
+                auto tail_index = window.tab_widget().index_of(stack_close_tail_child.value());
+                if (!tail_index.has_value()) {
+                    fail_fixture("the active stack tail disappeared before close"sv);
+                    return;
+                }
+                window.close_tab_without_keeping_it(tail_index.value());
+                stack_close_requested = true;
+                return;
+            }
+
+            auto* current = window.current_tab();
+            if (!current)
+                return;
+            if (current->logical_tab_id() != stack_close_previous_child.value()) {
+                if (current->is_loaded() && !current->view().is_loading())
+                    fail_fixture("closing the active stack tail selected the following root instead of its previous sibling"sv);
+                return;
+            }
+            if (!current->is_loaded() || current->view().is_loading())
+                return;
+            auto const* selected_record = window.session().tab_model().tab(current->logical_tab_id());
+            auto window_id = window.session_window_id();
+            if (!selected_record || selected_record->parent_stack != stack_close_scope_stack || !window_id.has_value()
+                || window.tab_widget().tab_strip().shown_stack() != stack_close_scope_stack
+                || !window.tab_widget().index_of(stack_close_following_root.value()).has_value()) {
+                fail_fixture("closing the active stack tail moved selection to the following root instead of its previous sibling"sv);
+                return;
+            }
+            timeout_timer->stop();
+            outln("PASS: closing the active tail child kept selection and the secondary strip within its sibling stack.");
+            QCoreApplication::exit(0);
+            return;
+        }
         if (!ordinary_tab_started) {
             original_tab = window.current_tab();
             if (!original_tab || !original_tab->is_loaded() || original_tab->view().is_loading()
