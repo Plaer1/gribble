@@ -6194,6 +6194,14 @@ void BrowserWindow::appearance_changed()
     update_menu_bar_visibility();
     update_chrome_style();
 
+    auto const& appearance = Application::settings().appearance();
+    auto application_font = QApplication::font();
+    m_tabs_container->setFont(application_font);
+    statusBar()->setFont(application_font);
+    auto has_browser_font_override = appearance.browser_font_family.has_value() || appearance.browser_font_size.has_value();
+    statusBar()->setMinimumHeight(has_browser_font_override ? QFontMetrics(statusBar()->font()).height() + 8 : 0);
+    statusBar()->updateGeometry();
+
     m_tabs_container->update_bookmarks_bar_visibility();
     apply_tab_presentation_settings();
     for_each_tab([](Tab& tab) {
@@ -7274,6 +7282,7 @@ void BrowserWindow::tab_settings_changed()
 void BrowserWindow::apply_tab_presentation_settings()
 {
     auto const& settings = Application::settings().tab_settings();
+    m_tabs_container->setFont(QApplication::font());
     m_tabs_container->set_tile_title_bars_visible(settings.show_title_bar_on_each_tile);
     auto options = m_tabs_container->tab_strip().presentation_options();
     options.show_close_button = settings.show_tab_close_button;

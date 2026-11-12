@@ -9,6 +9,7 @@
 #include <AK/NumericLimits.h>
 #include <UI/Qt/TabStripView.h>
 
+#include <QApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QScrollBar>
@@ -140,10 +141,15 @@ void TabStackStrip::set_presentation_options(TabStripView::PresentationOptions o
     if (m_drag_source.has_value())
         cancel_drag();
     m_presentation_options = options;
+    auto application_font = QApplication::font();
+    m_primary_strip->setFont(application_font);
+    m_secondary_strip->setFont(application_font);
     m_primary_strip->set_presentation_options(options);
     m_secondary_strip->set_presentation_options(options);
-    if (auto* popup_strip = compact_stack_popup_strip())
+    if (auto* popup_strip = compact_stack_popup_strip()) {
+        popup_strip->setFont(application_font);
         popup_strip->set_presentation_options(options);
+    }
     update_horizontal_row_heights();
 }
 
@@ -792,6 +798,7 @@ void TabStackStrip::show_compact_stack_popup(WebView::StackId stack_id)
     layout->setContentsMargins(2, 2, 2, 2);
     // One virtualized view lists the whole stack, so a stack of thousands of tabs costs one widget.
     auto* list = new TabStripView(m_model, m_window_id, popup);
+    list->setFont(QApplication::font());
     list->setPalette(popup_palette);
     list->viewport()->setPalette(popup_palette);
     list->set_presentation_options(m_presentation_options);

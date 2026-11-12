@@ -1180,6 +1180,7 @@ void LocationEdit::update_trailing_item_positions()
 
 void LocationEdit::appearance_changed()
 {
+    setFont(QApplication::font());
     update_chrome_style();
     updateGeometry();
 }

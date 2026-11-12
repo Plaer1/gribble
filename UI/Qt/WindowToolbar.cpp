@@ -1176,7 +1176,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
 
     m_toolbar = new QWidget(this);
     m_toolbar->setObjectName("LadybirdNavigationToolbar");
-    m_toolbar->setFixedHeight(browser_chrome_layout_policy().toolbar_height);
+    m_toolbar->setFixedHeight(toolbar_height(false));
     m_toolbar->setSizePolicy(QSizePolicy::MinimumExpanding, QSizePolicy::Fixed);
 
     auto* toolbar_container_layout = new QVBoxLayout(this);
@@ -1776,7 +1776,13 @@ void WindowToolbar::set_field_clip(Optional<QRect> clip)
 
 int WindowToolbar::toolbar_height(bool)
 {
-    return browser_chrome_layout_policy().toolbar_height;
+    auto base_height = browser_chrome_layout_policy().toolbar_height;
+    if (!Application::is_initialized())
+        return base_height;
+    auto const& appearance = Application::settings().appearance();
+    if (!appearance.browser_font_family.has_value() && !appearance.browser_font_size.has_value())
+        return base_height;
+    return max(base_height, QFontMetrics(QApplication::font()).height() + 18);
 }
 
 BrowserWindow& WindowToolbar::browser_window() const
@@ -2016,6 +2022,10 @@ bool WindowToolbar::event(QEvent* event)
 
 void WindowToolbar::appearance_changed()
 {
+    auto application_font = QApplication::font();
+    setFont(application_font);
+    m_toolbar->setFont(application_font);
+    m_toolbar->setFixedHeight(toolbar_height(m_window_controls_visible));
     update_chrome_style();
     updateGeometry();
 }
