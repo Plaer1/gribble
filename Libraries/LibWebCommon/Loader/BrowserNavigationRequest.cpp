@@ -278,13 +278,14 @@ ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL con
         return append_header(HTTP::Header::isomorphic_encode(name, value));
     };
 
-    // Main fetch applies Upgrade Insecure Requests before appending Accept and Accept-Language.
-    TRY(append_raw_header("Upgrade-Insecure-Requests"sv, "1"sv));
     TRY(append_isomorphic_header("Accept"sv, Fetch::Fetching::document_accept_header_value));
 
     StringBuilder accept_language(accept_language_bytes);
     accept_language.join(","sv, loader_config.preferred_languages);
     TRY(append_isomorphic_header("Accept-Language"sv, accept_language.string_view()));
+
+    // Fetching navigations append this header after the language preferences.
+    TRY(append_raw_header("Upgrade-Insecure-Requests"sv, "1"sv));
 
     if (referrer_url.has_value()) {
         auto serialized_referrer = referrer_url->serialize();

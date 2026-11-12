@@ -87,9 +87,9 @@ TEST_CASE(browser_navigation_request_builder_constructs_trustworthy_native_tuple
     EXPECT_EQ(request.cache_mode, HTTP::CacheMode::Default);
     EXPECT_EQ(request.include_credentials, HTTP::Cookie::IncludeCredentials::Yes);
     EXPECT_EQ(request.headers.size(), 9uz);
-    expect_header(request, 0, "Upgrade-Insecure-Requests"sv, "1"sv);
-    expect_header(request, 1, "Accept"sv, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"sv);
-    expect_header(request, 2, "Accept-Language"sv, "en-US,fr"sv);
+    expect_header(request, 0, "Accept"sv, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"sv);
+    expect_header(request, 1, "Accept-Language"sv, "en-US,fr"sv);
+    expect_header(request, 2, "Upgrade-Insecure-Requests"sv, "1"sv);
     expect_header(request, 3, "Sec-Fetch-Dest"sv, "document"sv);
     expect_header(request, 4, "Sec-Fetch-Mode"sv, "navigate"sv);
     expect_header(request, 5, "Sec-Fetch-Site"sv, "none"sv);
@@ -128,7 +128,7 @@ TEST_CASE(browser_navigation_request_builder_uses_resolved_wire_identity_and_cac
     auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/path"sv), make_loader_config(), same_site_top_level_get(), true, shared_identity.ptr()));
     EXPECT_EQ(request.cache_mode, HTTP::CacheMode::NoStore);
     EXPECT_EQ(request.headers.size(), 13uz);
-    expect_header(request, 0, "Upgrade-Insecure-Requests"sv, "1"sv);
+    expect_header(request, 2, "Upgrade-Insecure-Requests"sv, "1"sv);
     expect_header(request, 7, "User-Agent"sv, ""sv);
     expect_header(request, 8, "Pragma"sv, "no-cache"sv);
     expect_header(request, 9, "Cache-Control"sv, "no-cache"sv);
@@ -148,7 +148,7 @@ TEST_CASE(browser_navigation_request_builder_honors_hint_omission_and_untrusted_
 
     auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/path"sv), make_loader_config(), same_site_top_level_get(), true, shared_identity.ptr()));
     EXPECT_EQ(request.headers.size(), 10uz);
-    EXPECT_EQ(request.headers[0].name.view(), "Upgrade-Insecure-Requests"sv);
+    EXPECT_EQ(request.headers[2].name.view(), "Upgrade-Insecure-Requests"sv);
     EXPECT_EQ(request.headers[3].name.view(), "Sec-Fetch-Dest"sv);
     EXPECT_EQ(request.headers[7].name.view(), "User-Agent"sv);
     EXPECT_EQ(request.headers[8].name.view(), "Pragma"sv);
@@ -156,9 +156,9 @@ TEST_CASE(browser_navigation_request_builder_honors_hint_omission_and_untrusted_
 
     request = MUST(create_browser_navigation_request(parse_url("http://example.com/path"sv), make_loader_config(), same_site_top_level_get(), true, shared_identity.ptr()));
     EXPECT_EQ(request.headers.size(), 6uz);
-    expect_header(request, 0, "Upgrade-Insecure-Requests"sv, "1"sv);
-    expect_header(request, 1, "Accept"sv, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"sv);
-    expect_header(request, 2, "Accept-Language"sv, "en-US,fr"sv);
+    expect_header(request, 0, "Accept"sv, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"sv);
+    expect_header(request, 1, "Accept-Language"sv, "en-US,fr"sv);
+    expect_header(request, 2, "Upgrade-Insecure-Requests"sv, "1"sv);
     expect_header(request, 3, "User-Agent"sv, "Fallback/2.0"sv);
     EXPECT_EQ(request.headers[4].name.view(), "Pragma"sv);
     EXPECT_EQ(request.headers[5].name.view(), "Cache-Control"sv);
@@ -171,7 +171,7 @@ TEST_CASE(browser_navigation_request_builder_derives_hints_from_final_wire_user_
     loader.user_agent = "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0 Safari/537.36 Ladybird/120.3.0"_string;
     auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/"sv), loader, same_site_top_level_get(), true));
     EXPECT_EQ(request.headers.size(), 11uz);
-    expect_header(request, 0, "Upgrade-Insecure-Requests"sv, "1"sv);
+    expect_header(request, 2, "Upgrade-Insecure-Requests"sv, "1"sv);
     expect_header(request, 7, "User-Agent"sv, "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0 Safari/537.36 Ladybird/120.3.0"sv);
     expect_header(request, 8, "Sec-CH-UA"sv, "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Ladybird\";v=\"120\""sv);
     expect_header(request, 9, "Sec-CH-UA-Mobile"sv, "?0"sv);
@@ -184,11 +184,11 @@ TEST_CASE(browser_navigation_request_builder_keeps_raw_wire_bytes_distinct_from_
     loader.user_agent = "Brøwser/1"_string;
     auto request = MUST(create_browser_navigation_request(parse_url("http://example.com/"sv), loader, same_site_top_level_get(), true));
 
-    auto const& accept_language = request.headers[2].value;
+    auto const& accept_language = request.headers[1].value;
     EXPECT_EQ(accept_language.bytes().size(), 1uz);
     EXPECT_EQ(accept_language.bytes()[0], 0xE9);
 
-    expect_header(request, 0, "Upgrade-Insecure-Requests"sv, "1"sv);
+    expect_header(request, 2, "Upgrade-Insecure-Requests"sv, "1"sv);
     auto const& user_agent = request.headers[3].value;
     auto expected_user_agent = "Brøwser/1"_string;
     EXPECT_EQ(user_agent.bytes().size(), expected_user_agent.bytes().size());
@@ -208,7 +208,7 @@ TEST_CASE(browser_navigation_request_builder_uses_site_compatibility_for_native_
 
     auto native_request = MUST(create_browser_navigation_request(parse_url("https://example.com/"sv), loader, same_site_top_level_get(), true));
     EXPECT_EQ(native_request.cache_mode, HTTP::CacheMode::Default);
-    EXPECT_EQ(native_request.headers[0].name.view(), "Upgrade-Insecure-Requests"sv);
+    EXPECT_EQ(native_request.headers[2].name.view(), "Upgrade-Insecure-Requests"sv);
     EXPECT_EQ(native_request.headers[3].name.view(), "Sec-Fetch-Dest"sv);
     EXPECT_EQ(native_request.headers[7].value.view(), "Chrome/120.0.0.0"sv);
 
