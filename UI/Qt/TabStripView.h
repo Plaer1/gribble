@@ -245,6 +245,8 @@ private:
     void invalidate_all_accessible_items();
     void schedule_hover_preview();
     void hide_hover_preview();
+    void clear_hover_state();
+    bool hover_preview_interaction_is_blocked() const;
     void notify_accessible_structure_changed();
     void notify_accessible_selection_changed();
     void notify_accessible_item_name_changed(WebView::ModelItemId);

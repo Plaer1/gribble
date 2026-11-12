@@ -2186,6 +2186,8 @@ void TabStripView::dropEvent(QDropEvent* event)
 
 bool TabStripView::viewportEvent(QEvent* event)
 {
+    if (event->type() == QEvent::Leave)
+        clear_hover_state();
     if (event->type() == QEvent::UngrabMouse) {
         cancel_pointer_drag();
         m_close_button_pressed.clear();
@@ -2197,6 +2199,7 @@ bool TabStripView::viewportEvent(QEvent* event)
 void TabStripView::focusOutEvent(QFocusEvent* event)
 {
     cancel_pointer_drag();
+    clear_hover_state();
     m_close_button_pressed.clear();
     viewport()->update();
     QAbstractScrollArea::focusOutEvent(event);
@@ -2216,6 +2219,7 @@ bool TabStripView::event(QEvent* event)
         refresh_loading_activity();
     if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::ApplicationDeactivate) {
         cancel_pointer_drag();
+        clear_hover_state();
         restore_close_alignment();
         m_close_button_pressed.clear();
         m_close_button_hovered.clear();
@@ -2226,6 +2230,12 @@ bool TabStripView::event(QEvent* event)
 
 void TabStripView::leaveEvent(QEvent* event)
 {
+    clear_hover_state();
+    QAbstractScrollArea::leaveEvent(event);
+}
+
+void TabStripView::clear_hover_state()
+{
     restore_close_alignment();
     m_hovered.clear();
     m_inline_thumbnail_cache.clear();
@@ -2233,17 +2243,21 @@ void TabStripView::leaveEvent(QEvent* event)
     m_close_button_hovered.clear();
     setToolTip(QString {});
     viewport()->update();
-    QAbstractScrollArea::leaveEvent(event);
+}
+
+bool TabStripView::hover_preview_interaction_is_blocked() const
+{
+    auto* active_popup = QApplication::activePopupWidget();
+    auto* active_modal = QApplication::activeModalWidget();
+    return m_is_dragging || m_native_drag_active || m_left_pressed_item.has_value()
+        || QApplication::mouseButtons() != Qt::NoButton
+        || (active_popup && active_popup != m_hover_preview_popup)
+        || (active_modal && active_modal != m_hover_preview_popup);
 }
 
 void TabStripView::schedule_hover_preview()
 {
-    if (m_is_dragging || m_native_drag_active || m_left_pressed_item.has_value() || QApplication::mouseButtons() != Qt::NoButton) {
-        hide_hover_preview();
-        return;
-    }
-    auto* active_popup = QApplication::activePopupWidget();
-    if (active_popup && active_popup != m_hover_preview_popup) {
+    if (hover_preview_interaction_is_blocked()) {
         hide_hover_preview();
         return;
     }
@@ -2257,9 +2271,8 @@ void TabStripView::schedule_hover_preview()
 
 void TabStripView::refresh_hover_preview()
 {
-    auto* active_popup = QApplication::activePopupWidget();
-    if (m_is_dragging || m_native_drag_active || m_left_pressed_item.has_value() || QApplication::mouseButtons() != Qt::NoButton
-        || (active_popup && active_popup != m_hover_preview_popup)) {
+    auto cursor_position = viewport()->mapFromGlobal(QCursor::pos());
+    if (hover_preview_interaction_is_blocked() || !viewport()->rect().contains(cursor_position)) {
         hide_hover_preview();
         return;
     }
@@ -2344,6 +2357,7 @@ void TabStripView::hide_hover_preview()
 
 void TabStripView::keyPressEvent(QKeyEvent* event)
 {
+    hide_hover_preview();
     auto is_keyboard_context_menu = (event->key() == Qt::Key_F10 && event->modifiers() == Qt::ShiftModifier)
         || (event->key() == Qt::Key_Menu && event->modifiers() == Qt::NoModifier);
     if (is_keyboard_context_menu)
