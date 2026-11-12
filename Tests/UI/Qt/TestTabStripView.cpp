@@ -496,6 +496,7 @@ TEST_CASE(close_alignment_keeps_next_close_target_under_pointer_without_overflow
 
 TEST_CASE(tab_strip_geometry_scales_across_root_and_child_projections)
 {
+    using Ladybird::TabStripView;
     auto verify_projection = [](TabModel const& model, Optional<StackId> root, TabStripView::Axis axis, size_t count, bool exercise_close) {
         TabStripView view(model, 1);
         view.set_projection(axis, root, false);
