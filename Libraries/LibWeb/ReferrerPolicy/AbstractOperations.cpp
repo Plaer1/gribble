@@ -12,7 +12,6 @@
 #include <LibWeb/ReferrerPolicy/AbstractOperations.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
-#include <LibWebCommon/SecureContexts/AbstractOperations.h>
 
 namespace Web::ReferrerPolicy {
 
@@ -53,169 +52,19 @@ void set_request_referrer_policy_on_redirect(Fetch::Infrastructure::Request& req
 // https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
 Optional<URL::URL> determine_requests_referrer(Fetch::Infrastructure::Request const& request)
 {
-    // 1. Let policy be request’s referrer policy.
-    auto const& policy = request.referrer_policy();
-
-    // 2. Let environment be request’s client.
     auto const& environment = request.client_snapshot();
-
-    // 3. Switch on request’s referrer:
     auto referrer_source = request.referrer().visit(
-        // "client"
         [&](Fetch::Infrastructure::Request::Referrer referrer) -> Optional<URL::URL> {
-            // Note: If request’s referrer is "no-referrer", Fetch will not call into this algorithm.
             VERIFY(referrer == Fetch::Infrastructure::Request::Referrer::Client);
-
-            // 1. If environment is null, then return no referrer.
             if (!environment)
                 return {};
-
-            // AD-HOC: Steps 2 and 3 ran when the client's snapshot was taken, which holds their result.
             return environment->referrer_source;
         },
-        // a URL
         [&](URL::URL const& url) -> Optional<URL::URL> {
-            // Let referrerSource be request’s referrer.
             return url;
         });
-    // NOTE: This only happens in steps 1 and 2.2. of the "client" case above.
-    if (!referrer_source.has_value())
-        return {};
-
-    // 4. Let request’s referrerURL be the result of stripping referrerSource for use as a referrer.
-    auto referrer_url = strip_url_for_use_as_referrer(referrer_source);
-
-    // 5. Let referrerOrigin be the result of stripping referrerSource for use as a referrer, with the origin-only flag
-    //    set to true.
-    auto referrer_origin = strip_url_for_use_as_referrer(referrer_source, OriginOnly::Yes);
-
-    // 6. If the result of serializing referrerURL is a string whose length is greater than 4096, set referrerURL to
-    //    referrerOrigin.
-    if (referrer_url.has_value()) {
-        auto serialized_referrer_url = referrer_url.value().serialize();
-        if (serialized_referrer_url.bytes().size() > 4096)
-            referrer_url = referrer_origin;
-    }
-
-    // 7. The user agent MAY alter referrerURL or referrerOrigin at this point to enforce arbitrary policy
-    //    considerations in the interests of minimizing data leakage. For example, the user agent could strip the URL
-    //    down to an origin, modify its host, replace it with an empty string, etc.
-
-    // 8. Execute the statements corresponding to the value of policy:
-    // Note: If request’s referrer policy is the empty string, Fetch will not call into this algorithm.
-    VERIFY(policy != ReferrerPolicy::EmptyString);
-    switch (policy) {
-    // "no-referrer"
-    case ReferrerPolicy::NoReferrer:
-        // Return no referrer
-        return {};
-    // "origin"
-    case ReferrerPolicy::Origin:
-        // Return referrerOrigin
-        return referrer_origin;
-    // "unsafe-url"
-    case ReferrerPolicy::UnsafeURL:
-        // Return referrerURL.
-        return referrer_url;
-    // "strict-origin"
-    case ReferrerPolicy::StrictOrigin:
-        // 1. If referrerURL is a potentially trustworthy URL and request’s current URL is not a potentially
-        //    trustworthy URL, then return no referrer.
-        if (referrer_url.has_value()
-            && SecureContexts::is_url_potentially_trustworthy(*referrer_url) == SecureContexts::Trustworthiness::PotentiallyTrustworthy
-            && SecureContexts::is_url_potentially_trustworthy(request.current_url()) == SecureContexts::Trustworthiness::NotTrustworthy) {
-            return {};
-        }
-
-        // 2. Return referrerOrigin.
-        return referrer_origin;
-    // "strict-origin-when-cross-origin"
-    case ReferrerPolicy::StrictOriginWhenCrossOrigin:
-        // 1. If the origin of referrerURL and the origin of request’s current URL are the same, then return
-        //    referrerURL.
-        if (referrer_url.has_value() && referrer_url->origin().is_same_origin(request.current_url().origin()))
-            return referrer_url;
-
-        // 2. If referrerURL is a potentially trustworthy URL and request’s current URL is not a potentially
-        //    trustworthy URL, then return no referrer.
-        if (referrer_url.has_value()
-            && SecureContexts::is_url_potentially_trustworthy(*referrer_url) == SecureContexts::Trustworthiness::PotentiallyTrustworthy
-            && SecureContexts::is_url_potentially_trustworthy(request.current_url()) == SecureContexts::Trustworthiness::NotTrustworthy) {
-            return {};
-        }
-
-        // 3. Return referrerOrigin.
-        return referrer_origin;
-    // "same-origin"
-    case ReferrerPolicy::SameOrigin:
-        // 1. If the origin of referrerURL and the origin of request’s current URL are the same, then return
-        //    referrerURL.
-        if (referrer_url.has_value()
-            && referrer_url->origin().is_same_origin(request.current_url().origin())) {
-            return referrer_url;
-        }
-
-        // 2. Return no referrer.
-        return {};
-    // "origin-when-cross-origin"
-    case ReferrerPolicy::OriginWhenCrossOrigin:
-        // 1. If the origin of referrerURL and the origin of request’s current URL are the same, then return
-        //    referrerURL.
-        if (referrer_url.has_value()
-            && referrer_url->origin().is_same_origin(request.current_url().origin())) {
-            return referrer_url;
-        }
-
-        // 2. Return referrerOrigin.
-        return referrer_origin;
-    // "no-referrer-when-downgrade"
-    case ReferrerPolicy::NoReferrerWhenDowngrade:
-        // 1. If referrerURL is a potentially trustworthy URL and request’s current URL is not a potentially
-        //    trustworthy URL, then return no referrer.
-        if (referrer_url.has_value()
-            && SecureContexts::is_url_potentially_trustworthy(*referrer_url) == SecureContexts::Trustworthiness::PotentiallyTrustworthy
-            && SecureContexts::is_url_potentially_trustworthy(request.current_url()) == SecureContexts::Trustworthiness::NotTrustworthy) {
-            return {};
-        }
-
-        // 2. Return referrerURL.
-        return referrer_url;
-    default:
-        VERIFY_NOT_REACHED();
-    }
+    return determine_requests_referrer(move(referrer_source), request.current_url(), request.referrer_policy());
 }
 
-// https://w3c.github.io/webappsec-referrer-policy/#strip-url
-Optional<URL::URL> strip_url_for_use_as_referrer(Optional<URL::URL> url, OriginOnly origin_only)
-{
-    // 1. If url is null, return no referrer.
-    if (!url.has_value())
-        return {};
-
-    // 2. If url’s scheme is a local scheme, then return no referrer.
-    if (Fetch::Infrastructure::LOCAL_SCHEMES.span().contains_slow(url->scheme()))
-        return {};
-
-    // 3. Set url’s username to the empty string.
-    url->set_username(""sv);
-
-    // 4. Set url’s password to the empty string.
-    url->set_password(""sv);
-
-    // 5. Set url’s fragment to null.
-    url->set_fragment({});
-
-    // 6. If the origin-only flag is true, then:
-    if (origin_only == OriginOnly::Yes) {
-        // 1. Set url’s path to « the empty string ».
-        url->set_path(Array { ""sv });
-
-        // 2. Set url’s query to null.
-        url->set_query({});
-    }
-
-    // 7. Return url.
-    return url;
-}
 
 }

@@ -66,7 +66,8 @@ public:
 
     // Best-effort index into the resolved address pool.
     RefPtr<Request> start_request(ByteString const& method, URL::URL const&, HTTP::Cookie::SameSiteContext, Optional<HTTP::HeaderList const&> request_headers = {}, ReadonlyBytes request_body = {}, HTTP::CacheMode = HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials = HTTP::Cookie::IncludeCredentials::Yes, TransferLease = TransferLease::No, Optional<u32> address_selection_hint = {}, CacheMissNotification = CacheMissNotification::No, u64 originating_page_id = 0, Optional<HTTP::NetworkIsolationKey> = {});
-    ErrorOr<RefPtr<Request>> start_browser_navigation(URL::URL const&, Optional<HTTP::HeaderList const&>, HTTP::CacheMode, HTTP::NetworkIsolationKey, HTTP::Cookie::IncludeCredentials, HTTP::Cookie::SameSiteContext, int permitted_client_id, i32 originating_process_id, u64 originating_page_id, bool* rejected_before_start = nullptr);
+    // Browser-derived reload metadata follows the original optional out-parameter so existing nonreload callers retain their argument order.
+    ErrorOr<RefPtr<Request>> start_browser_navigation(URL::URL const&, Optional<HTTP::HeaderList const&>, HTTP::CacheMode, HTTP::NetworkIsolationKey, HTTP::Cookie::IncludeCredentials, HTTP::Cookie::SameSiteContext, int permitted_client_id, i32 originating_process_id, u64 originating_page_id, bool* rejected_before_start = nullptr, bool reload_navigation = false, Optional<HTTP::Cookie::SameSiteStatus> reloaded_document_same_site_status = {});
     ErrorOr<Optional<BrowserNavigationMetadata>> browser_navigation_metadata(u64 original_request_id);
     ErrorOr<bool> seal_browser_navigation(u64 original_request_id, int final_client_id);
     ErrorOr<bool> finish_browser_navigation_as_download(u64 original_request_id);

@@ -85,6 +85,8 @@ public:
             URL::URL request_url;
             HTTP::NetworkIsolationKey network_isolation_key;
             HTTP::Cookie::SameSiteContext same_site_context;
+            bool reload_navigation { false };
+            Optional<HTTP::Cookie::SameSiteStatus> reloaded_document_same_site_status;
             MonotonicTime expires_at;
             RefPtr<Core::Timer> expiry_timer;
             Optional<StoppedRedirectMetadata> stopped_redirect_metadata;
@@ -120,7 +122,7 @@ private:
     virtual Messages::RequestServer::IsSupportedProtocolResponse is_supported_protocol(ByteString) override;
     virtual Messages::RequestServer::GetClientIdResponse get_client_id() override;
     virtual void start_request(u64 request_id, ByteString, URL::URL, Vector<HTTP::Header>, ByteBuffer, HTTP::CacheMode, Optional<HTTP::NetworkIsolationKey>, HTTP::Cookie::IncludeCredentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, i32 originating_process_id, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context) override;
-    virtual Messages::RequestServer::StartBrowserNavigationResponse start_browser_navigation(u64 request_id, URL::URL, Vector<HTTP::Header>, HTTP::CacheMode, HTTP::NetworkIsolationKey, HTTP::Cookie::IncludeCredentials, HTTP::Cookie::SameSiteContext, int permitted_client_id, i32 originating_process_id, u64 originating_page_id) override;
+    virtual Messages::RequestServer::StartBrowserNavigationResponse start_browser_navigation(u64 request_id, URL::URL, Vector<HTTP::Header>, HTTP::CacheMode, HTTP::NetworkIsolationKey, HTTP::Cookie::IncludeCredentials, HTTP::Cookie::SameSiteContext, bool reload_navigation, Optional<HTTP::Cookie::SameSiteStatus> reloaded_document_same_site_status, int permitted_client_id, i32 originating_process_id, u64 originating_page_id) override;
     virtual Messages::RequestServer::SealBrowserNavigationResponse seal_browser_navigation(u64 original_request_id, int final_client_id) override;
     virtual Messages::RequestServer::FinishBrowserNavigationAsDownloadResponse finish_browser_navigation_as_download(u64 original_request_id) override;
     virtual Messages::RequestServer::BrowserNavigationMetadataResponse browser_navigation_metadata(u64 original_request_id) override;

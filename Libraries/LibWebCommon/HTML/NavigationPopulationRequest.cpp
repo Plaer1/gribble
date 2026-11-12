@@ -155,6 +155,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::BrowserOwnedHistoryNavigationC
     TRY(encoder.encode(context.navigation_id));
     TRY(encoder.encode(context.document_identity));
     TRY(encoder.encode(context.browser_owned_get_network_seam));
+    TRY(encoder.encode(context.is_reload_navigation));
     return {};
 }
 
@@ -165,6 +166,7 @@ ErrorOr<Web::HTML::BrowserOwnedHistoryNavigationContext> decode(Decoder& decoder
         .navigation_id = TRY(decoder.decode<Utf16String>()),
         .document_identity = TRY(decoder.decode<String>()),
         .browser_owned_get_network_seam = TRY(decoder.decode<bool>()),
+        .is_reload_navigation = TRY(decoder.decode<bool>()),
     };
 }
 

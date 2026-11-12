@@ -47,12 +47,13 @@ struct NavigationStartRequest {
     Optional<String> directive_state_value;
 };
 
-// UI-issued, one-operation context for repopulating a wake-restored history entry through the browser-owned GET seam.
+// UI-issued, one-operation context for a wake restore or an admitted browser UI reload through the browser-owned GET seam.
 // The renderer receives only correlation and resolved identity data; authority remains in the matching UI history op.
 struct BrowserOwnedHistoryNavigationContext {
     Utf16String navigation_id;
     String document_identity;
     bool browser_owned_get_network_seam { true };
+    bool is_reload_navigation { false };
 };
 
 // The serializable inputs needed to continue the navigate algorithm in the process selected to

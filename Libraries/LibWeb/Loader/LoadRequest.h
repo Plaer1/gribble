@@ -70,6 +70,12 @@ public:
     HTTP::Cookie::SameSiteContext same_site_context() const { return m_same_site_context; }
     void set_same_site_context(HTTP::Cookie::SameSiteContext context) { m_same_site_context = context; }
 
+    bool reload_navigation() const { return m_reload_navigation; }
+    void set_reload_navigation(bool reload_navigation) { m_reload_navigation = reload_navigation; }
+
+    Optional<HTTP::Cookie::SameSiteStatus> const& reloaded_document_same_site_status() const { return m_reloaded_document_same_site_status; }
+    void set_reloaded_document_same_site_status(HTTP::Cookie::SameSiteStatus status) { m_reloaded_document_same_site_status = status; }
+
     Optional<HTTP::NetworkIsolationKey> const& network_isolation_key() const { return m_network_isolation_key; }
     void set_network_isolation_key(Optional<HTTP::NetworkIsolationKey> network_isolation_key) { m_network_isolation_key = move(network_isolation_key); }
 
@@ -116,6 +122,8 @@ private:
     Optional<URL::URL> m_top_level_creation_url;
     Optional<URL::URL> m_content_blocking_site_url;
     HTTP::Cookie::SameSiteContext m_same_site_context;
+    bool m_reload_navigation { false };
+    Optional<HTTP::Cookie::SameSiteStatus> m_reloaded_document_same_site_status;
     Optional<HTTP::NetworkIsolationKey> m_network_isolation_key;
     Optional<Loader::BrowserNavigationCorrelation> m_browser_navigation_correlation;
 };

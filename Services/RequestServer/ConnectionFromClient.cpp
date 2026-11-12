@@ -434,7 +434,7 @@ void ConnectionFromClient::start_request(u64 request_id, ByteString method, URL:
         m_request_transfer_leases.set(*transfer_lease, RequestTransferLease { .owner = *this, .request_id = request_id, .browser_navigation = {} });
 }
 
-Messages::RequestServer::StartBrowserNavigationResponse ConnectionFromClient::start_browser_navigation(u64 request_id, URL::URL url, Vector<HTTP::Header> request_headers, HTTP::CacheMode cache_mode, HTTP::NetworkIsolationKey network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, HTTP::Cookie::SameSiteContext same_site_context, int permitted_client_id, i32 originating_process_id, u64 originating_page_id)
+Messages::RequestServer::StartBrowserNavigationResponse ConnectionFromClient::start_browser_navigation(u64 request_id, URL::URL url, Vector<HTTP::Header> request_headers, HTTP::CacheMode cache_mode, HTTP::NetworkIsolationKey network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, HTTP::Cookie::SameSiteContext same_site_context, bool reload_navigation, Optional<HTTP::Cookie::SameSiteStatus> reloaded_document_same_site_status, int permitted_client_id, i32 originating_process_id, u64 originating_page_id)
 {
     // The increasing request ID belongs to this authenticated BrowserUI connection. Consume it before doing any
     // admission work so a rejected or malformed ID cannot later name a different restricted object.
@@ -453,7 +453,11 @@ Messages::RequestServer::StartBrowserNavigationResponse ConnectionFromClient::st
         return { false };
 
     if (!is_fetchable_url(url) || !url.username().is_empty() || !url.password().is_empty() || !is_valid_cache_mode(cache_mode)
-        || !is_valid_include_credentials(include_credentials) || !is_valid_same_site_context(same_site_context) || !are_valid_headers(request_headers))
+        || !is_valid_include_credentials(include_credentials) || !is_valid_same_site_context(same_site_context) || !are_valid_headers(request_headers)
+        || (reload_navigation != reloaded_document_same_site_status.has_value())
+        || (reloaded_document_same_site_status.has_value() && *reloaded_document_same_site_status != HTTP::Cookie::SameSiteStatus::CrossSite && *reloaded_document_same_site_status != HTTP::Cookie::SameSiteStatus::SameSite)
+        || (reload_navigation && (!same_site_context.is_top_level_navigation || !same_site_context.is_safe_method
+            || (cache_mode != HTTP::CacheMode::NoCache && cache_mode != HTTP::CacheMode::Reload && cache_mode != HTTP::CacheMode::NoStore))))
         return { false };
 
     auto serialized_url = url.serialize();
@@ -507,6 +511,8 @@ Messages::RequestServer::StartBrowserNavigationResponse ConnectionFromClient::st
         .request_url = move(retained_request_url),
         .network_isolation_key = move(retained_network_isolation_key),
         .same_site_context = same_site_context,
+        .reload_navigation = reload_navigation,
+        .reloaded_document_same_site_status = reloaded_document_same_site_status,
         .expires_at = expiry,
         .expiry_timer = move(expiry_timer),
         .stopped_redirect_metadata = {},

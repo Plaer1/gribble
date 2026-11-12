@@ -14,6 +14,7 @@
 #include <LibHTTP/Cookie/IncludeCredentials.h>
 #include <LibHTTP/Header.h>
 #include <LibHTTP/NetworkIsolationKey.h>
+#include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Export.h>
 #include <LibWebCommon/Loader/DocumentIdentity.h>
@@ -27,6 +28,9 @@ struct WEBCOMMON_API BrowserNavigationRequest {
     URL::URL url;
     Vector<HTTP::Header> headers;
     HTTP::CacheMode cache_mode { HTTP::CacheMode::Default };
+    // These are browser-authored inputs. The renderer's native request flags still come from its exact history entry.
+    bool reload_navigation { false };
+    Optional<HTTP::Cookie::SameSiteStatus> reloaded_document_same_site_status;
     HTTP::Cookie::IncludeCredentials include_credentials { HTTP::Cookie::IncludeCredentials::No };
     HTTP::Cookie::SameSiteContext same_site_context;
     HTTP::NetworkIsolationKey network_isolation_key;
@@ -36,7 +40,7 @@ struct WEBCOMMON_API BrowserNavigationRequest {
 WEBCOMMON_API ErrorOr<String> browser_navigation_request_fingerprint(BrowserNavigationRequest const&);
 
 // Build the captured header/cache/partition/SameSite tuple for a source-less top-level GET. The caller supplies native
-// navigation context explicitly. This constructs data only and does not issue a request or grant navigation authority.
-WEBCOMMON_API ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL const&, LoaderConfig const&, HTTP::Cookie::SameSiteContext same_site_context, bool has_user_activation, Identity::SharedDocumentIdentity const* = nullptr);
+// navigation context explicitly. A reload may override the identity-derived cache mode with its canonical reload mode. This constructs data only and does not issue a request or grant navigation authority.
+WEBCOMMON_API ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL const&, LoaderConfig const&, HTTP::Cookie::SameSiteContext same_site_context, bool has_user_activation, Identity::SharedDocumentIdentity const* = nullptr, Optional<HTTP::CacheMode> cache_mode_override = {}, bool reload_navigation = false, Optional<HTTP::Cookie::SameSiteStatus> reloaded_document_same_site_status = {}, bool user_agent_initiated = false, Optional<URL::Origin> request_origin = {}, Optional<URL::URL> referrer_url = {});
 
 }

@@ -827,6 +827,8 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(LoadRequest cons
                     .url = *request.url(),
                     .headers = headers->headers(),
                     .cache_mode = request.cache_mode(),
+                    .reload_navigation = request.reload_navigation(),
+                    .reloaded_document_same_site_status = request.reloaded_document_same_site_status(),
                     .include_credentials = request.include_credentials(),
                     .same_site_context = request.same_site_context(),
                     .network_isolation_key = network_isolation_key,

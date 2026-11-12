@@ -2931,13 +2931,15 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     auto* creating = navigation ? navigation->state.get_pointer<CanonicalNavigation::CreatingNavigationParams>() : nullptr;
     RefPtr<NavigationLoader> loader;
     RefPtr<BrowserOwnedNavigation> owner;
-    bool is_wake_history_owner = false;
+    bool is_history_owner = false;
+    bool is_reload_history_owner = false;
     if (creating && navigation->worker() == this) {
         loader = creating->loader;
         owner = loader->browser_owned_navigation();
     } else if (navigable->is_top_level_traversable()) {
         owner = traversable().browser_owned_history_navigation_for_request(*this, navigable_id, navigation_id);
-        is_wake_history_owner = !!owner;
+        is_history_owner = !!owner;
+        is_reload_history_owner = is_history_owner && traversable().browser_owned_history_navigation_is_reload_for_request(*this, navigable_id, navigation_id);
     }
     if (!owner) {
         bool pending_history_owner = navigable->is_top_level_traversable() && traversable().has_pending_browser_owned_history_navigation();
@@ -2949,23 +2951,29 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     auto target_site = Optional<Utf16String> { owner->request_data().network_isolation_key.top_level_site };
     auto permitted_client_id = client().request_server_site_bindings().client_id_for(target_site);
     if (!permitted_client_id.has_value()) {
-        if (is_wake_history_owner) {
+        if (is_history_owner && !is_reload_history_owner) {
             owner->cancel();
             return failure();
         }
-        if (owner->decline_before_start())
+        if (owner->decline_before_start()) {
+            if (is_reload_history_owner && !traversable().clear_declined_browser_owned_reload_for_request(*this, navigable_id, navigation_id, *owner))
+                return failure();
             return { declined, -1, 0 };
+        }
         owner->cancel();
         return failure();
     }
     auto request_server = RequestServerManager::the().instance_for_client(*permitted_client_id);
     if (!request_server) {
-        if (is_wake_history_owner) {
+        if (is_history_owner && !is_reload_history_owner) {
             owner->cancel();
             return failure();
         }
-        if (owner->decline_before_start())
+        if (owner->decline_before_start()) {
+            if (is_reload_history_owner && !traversable().clear_declined_browser_owned_reload_for_request(*this, navigable_id, navigation_id, *owner))
+                return failure();
             return { declined, -1, 0 };
+        }
         owner->cancel();
         return failure();
     }
@@ -2976,7 +2984,7 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     auto current_navigable = population_worker_navigable(navigable_id);
     auto current_navigation = current_navigable.has_value() ? current_navigable->navigation_with_id(navigation_id) : nullptr;
     auto* current_creating = current_navigation ? current_navigation->state.get_pointer<CanonicalNavigation::CreatingNavigationParams>() : nullptr;
-    bool still_owned = is_wake_history_owner
+    bool still_owned = is_history_owner
         ? traversable().browser_owned_history_navigation_for_request(*this, navigable_id, navigation_id).ptr() == owner.ptr()
         : current_creating && current_navigation->worker() == this && current_creating->loader.ptr() == loader.ptr()
             && current_creating->loader->browser_owned_navigation().ptr() == owner.ptr();
@@ -2987,7 +2995,7 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
 
     switch (result.disposition) {
     case BrowserOwnedNavigation::NetworkDisposition::Declined:
-        return is_wake_history_owner ? failure() : Response { declined, -1, 0 };
+        return is_history_owner ? failure() : Response { declined, -1, 0 };
     case BrowserOwnedNavigation::NetworkDisposition::Issued:
         return { issued, result.request_server_client_id, result.request_server_request_id };
     case BrowserOwnedNavigation::NetworkDisposition::Failed:

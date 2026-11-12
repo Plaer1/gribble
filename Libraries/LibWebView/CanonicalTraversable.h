@@ -219,6 +219,8 @@ public:
     ErrorOr<URL::URL> restore_session_history_from_ui_snapshot(SessionHistorySnapshot);
     ErrorOr<void> arm_wake_history_restore(Badge<Hub::HibernationCoordinator>, u64 operation_nonce, SessionHistorySnapshot const&, Web::HTML::BrowserOwnedHistoryNavigationContext, NonnullRefPtr<BrowserOwnedNavigation>, Function<ErrorOr<void>()> on_response_ready, Function<void()> on_failed);
     RefPtr<BrowserOwnedNavigation> browser_owned_history_navigation_for_request(WebContentPage const&, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id) const;
+    bool browser_owned_history_navigation_is_reload_for_request(WebContentPage const&, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id) const;
+    bool clear_declined_browser_owned_reload_for_request(WebContentPage const&, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, BrowserOwnedNavigation const&);
     bool has_pending_browser_owned_history_navigation() const;
     void recover_from_web_content_process_crash();
     void reset_session_history_for_testing(Web::HTML::SessionHistoryEntryDescriptor);

@@ -54,6 +54,7 @@ public:
 
     NetworkResult request_network(RequestServerInstance&, int permitted_consumer_client_id, i32 native_process_id, u64 native_page_id, StringView fingerprint);
     bool decline_before_start();
+    bool is_declined() const;
     ErrorOr<void> normalize_population_result(Web::HTML::NavigationPopulationResult&);
     void acquire_response_body(Function<void(bool)> completion);
     ErrorOr<bool> seal_for_final_consumer(RequestServerInstance&, int final_client_id);

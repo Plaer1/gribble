@@ -108,7 +108,7 @@ RefPtr<Request> RequestClient::start_request(ByteString const& method, URL::URL 
 }
 
 
-ErrorOr<RefPtr<Request>> RequestClient::start_browser_navigation(URL::URL const& url, Optional<HTTP::HeaderList const&> request_headers, HTTP::CacheMode cache_mode, HTTP::NetworkIsolationKey network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, HTTP::Cookie::SameSiteContext same_site_context, int permitted_client_id, i32 originating_process_id, u64 originating_page_id, bool* rejected_before_start)
+ErrorOr<RefPtr<Request>> RequestClient::start_browser_navigation(URL::URL const& url, Optional<HTTP::HeaderList const&> request_headers, HTTP::CacheMode cache_mode, HTTP::NetworkIsolationKey network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, HTTP::Cookie::SameSiteContext same_site_context, int permitted_client_id, i32 originating_process_id, u64 originating_page_id, bool* rejected_before_start, bool reload_navigation, Optional<HTTP::Cookie::SameSiteStatus> reloaded_document_same_site_status)
 {
     if (rejected_before_start)
         *rejected_before_start = false;
@@ -128,7 +128,7 @@ ErrorOr<RefPtr<Request>> RequestClient::start_browser_navigation(URL::URL const&
     request->set_body_delivery_paused(true);
     m_requests.set(request_id, request);
 
-    auto response = send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(request_id, url, move(headers), cache_mode, move(network_isolation_key), include_credentials, same_site_context, permitted_client_id, originating_process_id, originating_page_id);
+    auto response = send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(request_id, url, move(headers), cache_mode, move(network_isolation_key), include_credentials, same_site_context, reload_navigation, reloaded_document_same_site_status, permitted_client_id, originating_process_id, originating_page_id);
     if (!response) {
         // A synchronous wait can close the connection and drain the local map before returning.
         m_requests.remove(request_id);

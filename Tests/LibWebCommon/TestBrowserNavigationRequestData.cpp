@@ -12,6 +12,7 @@
 #include <LibWebCommon/Loader/BrowserNavigationRequest.h>
 #include <LibWebCommon/Loader/IdentityClientHints.h>
 #include <LibWebCommon/Loader/SiteCompatibility.h>
+#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 
 using namespace Web::Loader;
 
@@ -242,6 +243,89 @@ TEST_CASE(browser_navigation_request_fingerprint_has_stable_versioned_vector)
     auto actual = fingerprint(request);
     EXPECT_EQ(actual.bytes().size(), 64uz);
     EXPECT_EQ(actual, "8667fcc779734ef114e1060a323eaf57297c97deb63330d2712e73e59a95ca8d"sv);
+}
+
+TEST_CASE(browser_navigation_reload_request_fingerprints_reload_controls_without_changing_ordinary_fingerprint)
+{
+    auto loader = make_loader_config();
+    auto url = parse_url("https://example.com/path"sv);
+    auto ordinary = MUST(create_browser_navigation_request(url, loader, same_site_top_level_get(), false));
+    auto reload = MUST(create_browser_navigation_request(url, loader, same_site_top_level_get(), false, nullptr,
+        HTTP::CacheMode::NoCache, true, HTTP::Cookie::SameSiteStatus::SameSite));
+    auto bypass_reload = MUST(create_browser_navigation_request(url, loader, same_site_top_level_get(), false, nullptr,
+        HTTP::CacheMode::Reload, true, HTTP::Cookie::SameSiteStatus::SameSite));
+
+    EXPECT_EQ(ordinary.cache_mode, HTTP::CacheMode::Default);
+    EXPECT(!ordinary.reload_navigation);
+    EXPECT(!ordinary.reloaded_document_same_site_status.has_value());
+    EXPECT_EQ(reload.cache_mode, HTTP::CacheMode::NoCache);
+    EXPECT(reload.reload_navigation);
+    EXPECT_EQ(reload.reloaded_document_same_site_status, Optional<HTTP::Cookie::SameSiteStatus> { HTTP::Cookie::SameSiteStatus::SameSite });
+    EXPECT_EQ(bypass_reload.cache_mode, HTTP::CacheMode::Reload);
+    EXPECT(fingerprint(reload) != fingerprint(ordinary));
+    EXPECT(fingerprint(bypass_reload) != fingerprint(reload));
+
+    auto malformed = reload;
+    malformed.reload_navigation = false;
+    EXPECT(browser_navigation_request_fingerprint(malformed).is_error());
+}
+
+TEST_CASE(browser_navigation_reload_preserves_resolved_identity_no_store_policy)
+{
+    Web::Identity::DocumentIdentity identity;
+    identity.policy_revision = 1;
+    identity.mode = Web::Identity::DocumentIdentityMode::Resolved;
+    identity.user_agent = "Resolved/2.0"_string;
+    auto shared_identity = adopt_ref(*new Web::Identity::SharedDocumentIdentity(move(identity)));
+    auto loader = make_loader_config();
+    auto url = parse_url("https://example.com/reload"sv);
+
+    for (auto reload_cache_intent : { HTTP::CacheMode::NoCache, HTTP::CacheMode::Reload }) {
+        auto request = MUST(create_browser_navigation_request(url, loader, same_site_top_level_get(), false, shared_identity.ptr(),
+            reload_cache_intent, true, HTTP::Cookie::SameSiteStatus::SameSite));
+        EXPECT(request.reload_navigation);
+        EXPECT_EQ(request.cache_mode, HTTP::CacheMode::NoStore);
+        EXPECT(!browser_navigation_request_fingerprint(request).is_error());
+        auto pragma = request.headers.find_if([](auto const& header) { return header.name.view() == "Pragma"sv; });
+        auto cache_control = request.headers.find_if([](auto const& header) { return header.name.view() == "Cache-Control"sv; });
+        EXPECT(pragma != request.headers.end());
+        EXPECT(cache_control != request.headers.end());
+        if (pragma != request.headers.end())
+            EXPECT_EQ(pragma->value.view(), "no-cache"sv);
+        if (cache_control != request.headers.end())
+            EXPECT_EQ(cache_control->value.view(), "no-cache"sv);
+    }
+}
+
+TEST_CASE(browser_reload_request_replays_sec_fetch_metadata_and_referrer_policy)
+{
+    auto source_url = parse_url("https://example.com/source?q=1#fragment"sv);
+    auto target_url = parse_url("https://example.com/reload"sv);
+    auto referrer = Web::ReferrerPolicy::determine_requests_referrer(Optional<URL::URL> { source_url }, target_url, Web::ReferrerPolicy::ReferrerPolicy::StrictOriginWhenCrossOrigin);
+    EXPECT(referrer.has_value());
+    if (!referrer.has_value())
+        return;
+    EXPECT_EQ(referrer->serialize(), "https://example.com/source?q=1"sv);
+
+    auto source_origin = source_url.origin();
+    auto request = MUST(create_browser_navigation_request(target_url, make_loader_config(), same_site_top_level_get(), true, nullptr,
+        HTTP::CacheMode::NoCache, true, HTTP::Cookie::SameSiteStatus::SameSite, false, source_origin, referrer));
+    auto site_header = request.headers.find_if([](auto const& header) { return header.name.view() == "Sec-Fetch-Site"sv; });
+    auto user_header = request.headers.find_if([](auto const& header) { return header.name.view() == "Sec-Fetch-User"sv; });
+    auto referrer_header = request.headers.find_if([](auto const& header) { return header.name.view() == "Referer"sv; });
+    EXPECT(site_header != request.headers.end() && user_header != request.headers.end() && referrer_header != request.headers.end());
+    if (site_header == request.headers.end() || user_header == request.headers.end() || referrer_header == request.headers.end())
+        return;
+    EXPECT_EQ(site_header->value.view(), "same-origin"sv);
+    EXPECT_EQ(user_header->value.view(), "?1"sv);
+    EXPECT_EQ(referrer_header->value.view(), "https://example.com/source?q=1"sv);
+
+    auto cross_site_referrer = Web::ReferrerPolicy::determine_requests_referrer(Optional<URL::URL> { source_url }, parse_url("https://other.test/"sv), Web::ReferrerPolicy::ReferrerPolicy::StrictOriginWhenCrossOrigin);
+    EXPECT(cross_site_referrer.has_value());
+    if (!cross_site_referrer.has_value())
+        return;
+    EXPECT_EQ(cross_site_referrer->serialize(), "https://example.com/"sv);
+    EXPECT(!Web::ReferrerPolicy::determine_requests_referrer(Optional<URL::URL> { source_url }, parse_url("http://example.com/"sv), Web::ReferrerPolicy::ReferrerPolicy::StrictOriginWhenCrossOrigin).has_value());
 }
 
 TEST_CASE(browser_navigation_request_fingerprint_is_canonical_and_ordered)

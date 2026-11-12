@@ -152,7 +152,9 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
             permitted_consumer_client_id,
             native_process_id,
             native_page_id,
-            &rejected_before_start);
+            &rejected_before_start,
+            m_request_data.reload_navigation,
+            m_request_data.reloaded_document_same_site_status);
         if (m_state != State::Admitting) {
             if (!request.is_error() && request.value())
                 (void)server.ui_client().cancel_browser_navigation(request.value()->id());
@@ -206,6 +208,11 @@ bool BrowserOwnedNavigation::decline_before_start()
         m_state = State::Declined;
         return true;
     }
+    return m_state == State::Declined;
+}
+
+bool BrowserOwnedNavigation::is_declined() const
+{
     return m_state == State::Declined;
 }
 
