@@ -35,6 +35,8 @@ static BrowserNavigationRequest make_request(StringView input = "https://example
         .url = url.release_value(),
         .headers = {},
         .cache_mode = HTTP::CacheMode::Default,
+        .reload_navigation = false,
+        .reloaded_document_same_site_status = {},
         .include_credentials = HTTP::Cookie::IncludeCredentials::Yes,
         .same_site_context = same_site_top_level_get(),
         .network_isolation_key = {
@@ -260,7 +262,7 @@ TEST_CASE(browser_navigation_reload_request_fingerprints_reload_controls_without
     EXPECT(!ordinary.reloaded_document_same_site_status.has_value());
     EXPECT_EQ(reload.cache_mode, HTTP::CacheMode::NoCache);
     EXPECT(reload.reload_navigation);
-    EXPECT_EQ(reload.reloaded_document_same_site_status, Optional<HTTP::Cookie::SameSiteStatus> { HTTP::Cookie::SameSiteStatus::SameSite });
+    EXPECT(reload.reloaded_document_same_site_status == Optional<HTTP::Cookie::SameSiteStatus> { HTTP::Cookie::SameSiteStatus::SameSite });
     EXPECT_EQ(bypass_reload.cache_mode, HTTP::CacheMode::Reload);
     EXPECT(fingerprint(reload) != fingerprint(ordinary));
     EXPECT(fingerprint(bypass_reload) != fingerprint(reload));
