@@ -315,11 +315,11 @@ def run_restore_case(browser_binary, seed_binary, server, mode, tab_count, qpa_p
         environment["QT_QPA_PLATFORM"] = qpa_platform
         process, client, devtools_port, started = start_browser(browser_binary, profile, environment, extra_browser_arguments)
         try:
-            wait_until(
+            restored_tab = wait_until(
                 "the restored about:newtab page",
-                lambda: client.tab().get("url") == "about:newtab",
+                lambda: next((tab for tab in list_devtools_tabs(client) if tab.get("url") == "about:newtab"), None),
             )
-            client.watch_frame_targets()
+            watch_frame_target_for_tab(client, restored_tab)
             stats = collect_stats(client)
             restore_seconds = time.monotonic() - started
             rss_kib = process_tree_rss_kib(process.pid)
