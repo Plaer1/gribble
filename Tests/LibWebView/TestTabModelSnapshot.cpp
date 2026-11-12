@@ -330,8 +330,10 @@ TEST_CASE(tile_layout_round_trips_and_rejects_invalid_tree_metadata)
     auto version_one = stack_snapshot;
     version_one.version = 1;
     version_one.tiling.clear();
-    auto decoded_version_one = MUST(TabModelStackSnapshot::decode(MUST(version_one.encode())));
-    EXPECT_EQ(decoded_version_one.version, 1u);
+    auto encoded_version_one = MUST(version_one.encode());
+    EXPECT(encoded_version_one.bytes_as_string_view().contains("\"version\":1"sv));
+    auto decoded_version_one = MUST(TabModelStackSnapshot::decode(encoded_version_one));
+    EXPECT_EQ(decoded_version_one.version, TabModelStackSnapshot::current_version);
     EXPECT(!decoded_version_one.tiling.has_value());
 
     auto duplicate_tab = stack_snapshot;
