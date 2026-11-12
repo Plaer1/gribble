@@ -66,14 +66,14 @@ ladybird_import_qt_plugin(TestGestureInputFilter QOffscreenIntegrationPlugin)
 
 ladybird_test("TestTabStripView.cpp" UI/Qt
     CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
-    LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets
+    LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets ladybird_impl
 )
 target_sources(TestTabStripView PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStripView.cpp")
 ladybird_import_qt_plugin(TestTabStripView QOffscreenIntegrationPlugin)
 
 ladybird_test("TestTabStackStrip.cpp" UI/Qt
     CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
-    LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets
+    LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets ladybird_impl
 )
 target_sources(TestTabStackStrip PRIVATE
     "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackDragIntent.cpp"

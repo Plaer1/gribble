@@ -1932,7 +1932,7 @@ void TabBar::wheelEvent(QWheelEvent* event)
             constexpr int TRACKPAD_TAB_SWITCH_DISTANCE = 48;
             while (abs(m_wheel_tab_switch_accumulator) >= TRACKPAD_TAB_SWITCH_DISTANCE) {
                 auto direction = m_wheel_tab_switch_accumulator > 0 ? 1 : -1;
-                auto current = m_tab_widget->currentIndex();
+                auto current = m_tab_widget->current_index();
                 auto next = (current - direction + m_tab_widget->count()) % m_tab_widget->count();
                 m_tab_widget->set_current_index(next);
                 m_wheel_tab_switch_accumulator -= direction * TRACKPAD_TAB_SWITCH_DISTANCE;
@@ -1947,7 +1947,7 @@ void TabBar::wheelEvent(QWheelEvent* event)
             m_wheel_tab_switch_accumulator += angle_delta;
             while (abs(m_wheel_tab_switch_accumulator) >= 120) {
                 auto direction = m_wheel_tab_switch_accumulator > 0 ? 1 : -1;
-                auto current = m_tab_widget->currentIndex();
+                auto current = m_tab_widget->current_index();
                 auto next = (current - direction + m_tab_widget->count()) % m_tab_widget->count();
                 m_tab_widget->set_current_index(next);
                 m_wheel_tab_switch_accumulator -= direction * 120;

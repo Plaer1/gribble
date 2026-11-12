@@ -5747,7 +5747,11 @@ void BrowserWindow::update_tab_cycler()
             ? QStringLiteral("No tabs have been inactive for at least %1 days.").arg(static_cast<int>(settings.inactive_tab_days))
             : QStringLiteral("%1 tabs in this window").arg(static_cast<qulonglong>(m_tab_cycler_snapshot.size())));
     m_tab_cycler_status->setVisible(no_results);
-    auto selected_row = m_tab_cycler_current.has_value() ? m_tab_cycler_row_by_id.get(m_tab_cycler_current.value()) : Optional<int> {};
+    Optional<int> selected_row;
+    if (m_tab_cycler_current.has_value()) {
+        if (auto row = m_tab_cycler_row_by_id.get(m_tab_cycler_current.value()); row.has_value())
+            selected_row = row.value();
+    }
     if (selected_row.has_value() && selected_row.value() < m_tab_cycler_list->count())
         m_tab_cycler_list->setCurrentRow(selected_row.value());
     else
