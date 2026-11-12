@@ -32,6 +32,8 @@
 
 namespace WebView {
 
+enum class IsPrivate : u8;
+
 struct WindowSettings {
     Optional<Gfx::IntPoint> position;
     Gfx::IntSize size { 1200, 900 };

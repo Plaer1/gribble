@@ -195,7 +195,7 @@ static String generated_search_engine_nickname(StringView name)
 {
     StringBuilder nickname;
     bool pending_separator = false;
-    auto lower_name = name.to_ascii_lowercase();
+    auto lower_name = name.to_ascii_lowercase_string();
     for (auto byte : lower_name.bytes()) {
         if (is_ascii_alphanumeric(byte) || byte == '.' || byte == '_' || byte == '-') {
             if (pending_separator && !nickname.is_empty() && nickname.length() < 32)
@@ -207,7 +207,7 @@ static String generated_search_engine_nickname(StringView name)
             pending_separator = true;
         }
     }
-    auto result = nickname.to_string();
+    auto result = MUST(nickname.to_string());
     if (result.is_empty())
         return "engine"_string;
     return result;
@@ -236,8 +236,9 @@ static String unique_search_engine_nickname(StringView name, Vector<SearchEngine
     auto maximum_suffix = custom_engines.size() + builtin_search_engines().size() + 4;
     for (size_t suffix = 2; suffix <= maximum_suffix; ++suffix) {
         auto suffix_text = MUST(String::formatted("-{}", suffix));
-        auto max_base_length = 32 - suffix_text.length();
-        auto candidate = MUST(String::formatted("{}{}", base.substring(0, min(base.length(), max_base_length)), suffix_text));
+        auto max_base_length = 32 - suffix_text.bytes().size();
+        auto base_view = base.bytes_as_string_view().substring_view(0, min(base.bytes().size(), max_base_length));
+        auto candidate = MUST(String::formatted("{}{}", base_view, suffix_text));
         if (!search_engine_nickname_is_in_use(candidate, custom_engines, settings, ignored_engine_id))
             return candidate;
     }
@@ -2575,14 +2576,16 @@ Optional<SearchEngine> Settings::parse_custom_search_engine(JsonValue const& val
     auto parse_parameters = [](JsonValue const& list, Vector<SearchParameter>& output) {
         if (!list.is_array() || list.as_array().size() > 64)
             return false;
-        for (auto const& item : list.as_array()) {
+        auto const& items = list.as_array();
+        for (size_t index = 0; index < items.size(); ++index) {
+            auto const& item = items.at(index);
             if (!item.is_object())
                 return false;
             auto parameter_name = item.as_object().get_string("name"sv);
             auto field_value = item.as_object().get_string("value"sv);
             if (!parameter_name.has_value() || parameter_name->is_empty() || parameter_name->bytes().size() > 4096 || !field_value.has_value() || field_value->bytes().size() > 4096)
                 return false;
-            output.append({ *parameter_name, *field_value });
+            output.append(SearchParameter { .name = *parameter_name, .value_template = *field_value });
         }
         return true;
     };
@@ -2596,16 +2599,16 @@ Optional<SearchEngine> Settings::parse_custom_search_engine(JsonValue const& val
 
     if (auto image_value = value.as_object().get_object(SEARCH_ENGINE_IMAGE_KEY); image_value.has_value()) {
         auto image_url = image_value->get_string("url"sv);
-        auto image_method = image_value->get_string("method"sv).value_or("get"sv);
+        auto image_method = image_value->get_string("method"sv);
         if (!image_url.has_value())
             return {};
         auto parsed_image_url = URL::Parser::basic_parse(*image_url);
         if (!parsed_image_url.has_value() || !parsed_image_url->scheme().is_one_of("http"sv, "https"sv) || !parsed_image_url->username().is_empty() || !parsed_image_url->password().is_empty())
             return {};
         ImageSearchTemplate image_template { .action_url = *image_url };
-        if (image_method == "post-form"sv)
+        if (image_method.has_value() && *image_method == "post-form"sv)
             image_template.method = SearchRequestMethod::PostForm;
-        else if (image_method != "get"sv)
+        else if (image_method.has_value() && *image_method != "get"sv)
             return {};
         if (auto parameters = image_value->get("parameters"sv); parameters.has_value() && !parse_parameters(*parameters, image_template.parameters))
             return {};
@@ -2694,7 +2697,7 @@ ErrorOr<void> Settings::move_custom_search_engine(StringView id, i32 offset)
     auto target = static_cast<ssize_t>(index) + offset;
     if (target < 0 || target >= static_cast<ssize_t>(m_custom_search_engines.size()))
         return Error::from_string_literal("The search engine is already at that end of the list");
-    m_custom_search_engines.swap(index, static_cast<size_t>(target));
+    AK::swap(m_custom_search_engines[index], m_custom_search_engines[static_cast<size_t>(target)]);
     for (size_t i = 0; i < m_custom_search_engines.size(); ++i)
         m_custom_search_engines[i].order = static_cast<u32>(i);
     persist_settings();

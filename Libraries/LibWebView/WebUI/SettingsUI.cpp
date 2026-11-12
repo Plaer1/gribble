@@ -810,12 +810,12 @@ void SettingsUI::move_custom_search_engine(JsonValue const& value)
     if (!value.is_object())
         return;
     auto id = value.as_object().get_string("id"sv);
-    auto offset = value.as_object().get_int("offset"sv);
+    auto offset = value.as_object().get_i32("offset"sv);
     if (!id.has_value() || !offset.has_value())
         return;
     auto result = Application::settings().move_custom_search_engine(*id, static_cast<i32>(*offset));
     if (result.is_error())
-        async_send_message("searchEngineEditResult"sv, MUST(String::from_utf8(result.error().string_literal())));
+        async_send_message("searchEngineEditResult"sv, result.error().string_literal());
 }
 
 void SettingsUI::remove_custom_search_engine(JsonValue const& engine)
