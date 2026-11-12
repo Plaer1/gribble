@@ -107,6 +107,11 @@ static QPalette tab_stack_strip_palette(QPalette palette)
 // strip. What belongs to the window, such as the window controls and the Ladybird button, is centered on the traffic
 // lights' line, 18 px down the strip.
 static constexpr int HORIZONTAL_TAB_HEIGHT = 34;
+
+static int horizontal_tab_height(QWidget const& widget)
+{
+    return max(ChromeStyle::density_metric(HORIZONTAL_TAB_HEIGHT, 30), QFontMetrics(widget.font()).height() + 8);
+}
 // NB: This is where the 12 px traffic lights are centered, at their inset from the window's top.
 static constexpr int HORIZONTAL_WINDOW_ITEM_CENTER = 18;
 // NB: The tab row starts below the top of the strip, so a window control as tall as this, at the top of the row, is
@@ -1030,8 +1035,8 @@ void TabBar::set_tab_layout(TabLayout tab_layout)
     m_locked_tab_width = {};
 
     if (m_tab_layout == TabLayout::Horizontal) {
-        setShape(QTabBar::RoundedNorth);
-        setMinimumSize({ 0, HORIZONTAL_TAB_HEIGHT });
+        setShape(m_horizontal_tabs_at_bottom ? QTabBar::RoundedSouth : QTabBar::RoundedNorth);
+        setMinimumSize({ 0, horizontal_tab_height(*this) });
         setMaximumWidth(QWIDGETSIZE_MAX);
         setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         setUsesScrollButtons(false);
@@ -1064,6 +1069,16 @@ void TabBar::set_vertical_tabs_position(WebView::VerticalTabsPosition position)
     if (m_tab_layout != TabLayout::Horizontal)
         setShape(vertical_tabs_are_on_right() ? QTabBar::RoundedEast : QTabBar::RoundedWest);
     hide_tab_preview();
+    refresh_tab_layout();
+}
+
+void TabBar::set_horizontal_tabs_at_bottom(bool value)
+{
+    if (m_horizontal_tabs_at_bottom == value)
+        return;
+    m_horizontal_tabs_at_bottom = value;
+    if (m_tab_layout == TabLayout::Horizontal)
+        setShape(value ? QTabBar::RoundedSouth : QTabBar::RoundedNorth);
     refresh_tab_layout();
 }
 
@@ -1141,19 +1156,20 @@ QSize TabBar::tabSizeHint(int index) const
         return hint;
     }
 
+    auto tab_height = horizontal_tab_height(*this);
     if (auto count = this->count(); count > 0) {
         auto pinned_count = pinned_tab_count();
         // The first and last tabs also take room for their feet at the ends of the tab bar.
         auto end_room = (index == 0 ? HORIZONTAL_TAB_END_ROOM : 0) + (index == count - 1 ? HORIZONTAL_TAB_END_ROOM : 0);
         if (index < pinned_count) {
             hint.setWidth(HORIZONTAL_PINNED_TAB_WIDTH + end_room);
-            hint.setHeight(HORIZONTAL_TAB_HEIGHT);
+            hint.setHeight(tab_height);
             return hint;
         }
 
         if (m_locked_tab_width.has_value()) {
             hint.setWidth(*m_locked_tab_width + end_room);
-            hint.setHeight(HORIZONTAL_TAB_HEIGHT);
+            hint.setHeight(tab_height);
             return hint;
         }
 
@@ -1166,7 +1182,7 @@ QSize TabBar::tabSizeHint(int index) const
         hint.setWidth(width + end_room);
     }
 
-    hint.setHeight(HORIZONTAL_TAB_HEIGHT);
+    hint.setHeight(tab_height);
     return hint;
 }
 
@@ -3611,6 +3627,8 @@ ErrorOr<void> TabWidget::bind_stack_model(WebView::TabModel& model, WebView::Ses
 
     auto settings = Application::settings().tab_settings();
     m_tab_stack_strip->set_mode(settings.vertical_tabs_enabled ? TabStackStrip::Mode::Vertical : TabStackStrip::Mode::Horizontal);
+    m_tab_stack_strip->primary_strip().set_horizontal_tabs_at_bottom(settings.tab_bar_position == WebView::TabBarPosition::Bottom);
+    m_tab_stack_strip->secondary_strip().set_horizontal_tabs_at_bottom(settings.tab_bar_position == WebView::TabBarPosition::Bottom);
     m_tab_bar->hide();
     m_tab_stack_strip->show();
     if (m_main_layout)
@@ -3975,6 +3993,42 @@ void TabWidget::set_vertical_tabs_enabled(bool enabled)
     if (!m_vertical_tabs_enabled)
         set_vertical_tabs_hover_expanded(false);
     m_toolbar->set_vertical_tabs_enabled(enabled);
+    rebuild_layout();
+}
+
+void TabWidget::set_horizontal_tabs_at_bottom(bool value)
+{
+    if (m_horizontal_tabs_at_bottom == value)
+        return;
+    m_horizontal_tabs_at_bottom = value;
+    m_tab_bar->set_horizontal_tabs_at_bottom(value);
+    if (m_tab_stack_strip) {
+        m_tab_stack_strip->primary_strip().set_horizontal_tabs_at_bottom(value);
+        m_tab_stack_strip->secondary_strip().set_horizontal_tabs_at_bottom(value);
+    }
+    if (!m_vertical_tabs_enabled)
+        rebuild_layout();
+}
+
+void TabWidget::set_tab_presentation_options(TabStripView::PresentationOptions options)
+{
+    if (!m_tab_stack_strip)
+        return;
+    auto const& previous = m_tab_stack_strip->presentation_options();
+    bool geometry_changed = previous.show_close_button != options.show_close_button
+        || previous.close_button_policy != options.close_button_policy
+        || previous.overflow_mode != options.overflow_mode
+        || previous.active_tab_minimum_width != options.active_tab_minimum_width
+        || previous.preferred_horizontal_item_width != options.preferred_horizontal_item_width
+        || previous.vertical_item_height != options.vertical_item_height
+        || previous.horizontal_row_height != options.horizontal_row_height;
+    m_tab_stack_strip->set_presentation_options(options);
+    if (!geometry_changed)
+        return;
+
+    m_tab_bar->updateGeometry();
+    // Reuse the existing owner layout rebuild, which clears and reconstructs
+    // row spacers before recomputing margins and the hosted primary width.
     rebuild_layout();
 }
 
@@ -4645,7 +4699,7 @@ int TabWidget::vertical_tabs_layout_width() const
 
 bool TabWidget::should_show_window_controls_in_tab_toolbar() const
 {
-    return m_window_controls_visible && m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar();
+    return m_window_controls_visible && (m_horizontal_tabs_at_bottom || (m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar()));
 }
 
 // The native window controls sit in the window's top left corner, so the open sidebar on the left holds them.
@@ -4788,10 +4842,17 @@ void TabWidget::rebuild_layout()
         rebuild_layout_for_horizontal_tabs();
         rebuild_page_column();
 
-        m_main_layout->addWidget(m_tab_bar_row);
-        if (m_tab_stack_strip)
-            m_main_layout->addWidget(m_tab_stack_strip);
-        m_main_layout->addWidget(m_page_column, 1);
+        if (m_horizontal_tabs_at_bottom) {
+            m_main_layout->addWidget(m_page_column, 1);
+            if (m_tab_stack_strip)
+                m_main_layout->addWidget(m_tab_stack_strip);
+            m_main_layout->addWidget(m_tab_bar_row);
+        } else {
+            m_main_layout->addWidget(m_tab_bar_row);
+            if (m_tab_stack_strip)
+                m_main_layout->addWidget(m_tab_stack_strip);
+            m_main_layout->addWidget(m_page_column, 1);
+        }
         m_page_column->show();
         m_vertical_tabs_content->hide();
     }
@@ -4806,12 +4867,17 @@ void TabWidget::rebuild_layout()
 
 void TabWidget::rebuild_layout_for_horizontal_tabs()
 {
-    m_tab_bar_row->setMinimumHeight(HORIZONTAL_TAB_STRIP_HEIGHT);
+    auto tab_height = m_tab_stack_strip ? m_tab_stack_strip->primary_strip().height() : horizontal_tab_height(*m_tab_bar);
+    auto row_height = max(ChromeStyle::density_metric(HORIZONTAL_TAB_STRIP_HEIGHT, 32), tab_height + 1);
+    m_tab_bar_row->setMinimumHeight(row_height);
     m_tab_bar_row_layout->setSpacing(0);
     // NB: Without the traffic lights, the Ladybird button starts the strip, and its room for its focus ring takes part of
     //     the strip's margin.
     auto leading_margin = HORIZONTAL_TAB_STRIP_LEADING_MARGIN - (use_native_macos_window_controls() ? 0 : LADYBIRD_BUTTON_FOCUS_RING_ROOM);
-    m_tab_bar_row_layout->setContentsMargins(leading_margin, HORIZONTAL_TAB_STRIP_HEIGHT - HORIZONTAL_TAB_HEIGHT, HORIZONTAL_TAB_STRIP_TRAILING_MARGIN, 0);
+    m_tab_bar_row_layout->setContentsMargins(leading_margin,
+        m_horizontal_tabs_at_bottom ? 0 : row_height - tab_height,
+        HORIZONTAL_TAB_STRIP_TRAILING_MARGIN,
+        m_horizontal_tabs_at_bottom ? row_height - tab_height : 0);
 
     set_dynamic_property_if_needed(*m_new_tab_button, VERTICAL_TABS_EXPANDED_PROPERTY, false);
     set_dynamic_property_if_needed(*m_new_tab_button, VERTICAL_TABS_BUTTON_PROPERTY, true);
@@ -4830,9 +4896,9 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
         m_tab_stack_strip->primary_strip().setVisible(m_tab_bar_visible);
     }
     auto* horizontal_tabs_widget = m_tab_stack_strip ? static_cast<QWidget*>(&m_tab_stack_strip->primary_strip()) : static_cast<QWidget*>(m_tab_bar);
-    auto tab_contents_alignment = m_tab_stack_strip ? Qt::AlignTop : Qt::AlignBottom;
-    auto window_controls_alignment = m_tab_stack_strip ? Qt::AlignTop : Qt::AlignVCenter;
-    auto ladybird_buttons_alignment = m_tab_stack_strip ? Qt::AlignTop : Qt::AlignBottom;
+    auto tab_contents_alignment = m_tab_stack_strip ? (m_horizontal_tabs_at_bottom ? Qt::AlignBottom : Qt::AlignTop) : (m_horizontal_tabs_at_bottom ? Qt::AlignTop : Qt::AlignBottom);
+    auto window_controls_alignment = m_tab_stack_strip ? (m_horizontal_tabs_at_bottom ? Qt::AlignBottom : Qt::AlignTop) : Qt::AlignVCenter;
+    auto ladybird_buttons_alignment = m_tab_stack_strip ? (m_horizontal_tabs_at_bottom ? Qt::AlignBottom : Qt::AlignTop) : (m_horizontal_tabs_at_bottom ? Qt::AlignTop : Qt::AlignBottom);
     // The Ladybird button comes first after the traffic lights, and first on the strip where the window controls are
     // on the other side. The all-tabs button follows it.
     // NB: The first tab's room for its foot takes part of the gap after the all-tabs button.
@@ -4844,8 +4910,19 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
         m_tab_bar_row_layout->addWidget(m_ladybird_buttons, 0, ladybird_buttons_alignment);
         m_tab_bar_row_layout->addSpacing(LADYBIRD_BUTTONS_TRAILING_GAP - HORIZONTAL_TAB_END_ROOM);
     };
+    if (m_horizontal_tabs_at_bottom) {
+        // The tab row is below the page in this mode. Keep the actual window
+        // controls in the toolbar above the page instead of duplicating them
+        // at the bottom of the window.
+        m_window_controls->setParent(this);
+        m_window_controls->hide();
+    } else {
+        m_window_controls->setParent(m_tab_bar_row);
+        m_window_controls->show();
+    }
     if constexpr (use_native_macos_window_controls()) {
-        m_tab_bar_row_layout->addWidget(m_window_controls, 0, window_controls_alignment);
+        if (!m_horizontal_tabs_at_bottom)
+            m_tab_bar_row_layout->addWidget(m_window_controls, 0, window_controls_alignment);
         add_ladybird_buttons();
         m_tab_bar_row_layout->addWidget(horizontal_tabs_widget, 0, tab_contents_alignment);
         if (!m_tab_stack_strip)
@@ -4857,7 +4934,8 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
         if (!m_tab_stack_strip)
             m_tab_bar_row_layout->addSpacing(new_tab_button_room);
         m_tab_bar_row_layout->addStretch(1);
-        m_tab_bar_row_layout->addWidget(m_window_controls, 0, Qt::AlignTop);
+        if (!m_horizontal_tabs_at_bottom)
+            m_tab_bar_row_layout->addWidget(m_window_controls, 0, Qt::AlignTop);
     }
     place_horizontal_new_tab_button();
 }
@@ -4875,7 +4953,8 @@ void TabWidget::place_horizontal_new_tab_button()
     auto horizontal_end_offset = m_tab_stack_strip ? 0 : m_tab_bar->horizontal_tabs_end_offset();
     auto x = tab_bar_geometry.right() + 1 - HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_GAP + min(0, horizontal_end_offset);
     // NB: The buttons are centered on the tabs' cards, which the strip's line runs through.
-    auto card_height = HORIZONTAL_TAB_HEIGHT - HORIZONTAL_TAB_CARD_SHAPE_TOP_INSET - HORIZONTAL_TAB_CARD_SHAPE_BOTTOM_INSET;
+    auto tabs_height = m_tab_stack_strip ? m_tab_stack_strip->primary_strip().height() : horizontal_tab_height(*m_tab_bar);
+    auto card_height = tabs_height - HORIZONTAL_TAB_CARD_SHAPE_TOP_INSET - HORIZONTAL_TAB_CARD_SHAPE_BOTTOM_INSET;
     auto y = tab_bar_geometry.top() + HORIZONTAL_TAB_CARD_SHAPE_TOP_INSET + ((card_height - m_new_tab_button->height()) / 2);
     m_new_tab_button->move(x + ((HORIZONTAL_NEW_TAB_BUTTON_SIZE - m_new_tab_button->width()) / 2), y);
     m_new_tab_button->raise();
@@ -5506,7 +5585,7 @@ void TabWidget::update_tab_layout()
     m_tab_bar->set_available_width(available_for_tabs);
 
     auto tabs_width = m_tab_stack_strip
-        ? static_cast<int>(m_tab_stack_strip->primary_strip().projection_content_extent()) + (2 * HORIZONTAL_TAB_END_ROOM)
+        ? static_cast<int>(m_tab_stack_strip->primary_strip().preferred_projection_content_extent()) + (2 * HORIZONTAL_TAB_END_ROOM)
         : (pinned_count * HORIZONTAL_PINNED_TAB_WIDTH) + ((m_tab_bar->count() - pinned_count) * HORIZONTAL_TAB_MAX_WIDTH) + (2 * HORIZONTAL_TAB_END_ROOM);
     auto tab_bar_width = min(max(0, available_for_tabs - (m_tab_stack_strip ? new_tab_button_room : 0)), tabs_width + max(0, m_tab_stack_strip ? 0 : m_tab_bar->horizontal_tabs_end_offset()));
     if (m_tab_stack_strip) {
@@ -5555,7 +5634,7 @@ void TabWidget::update_tab_chrome_visibility()
 
     auto show_window_controls = m_window_controls_visible
         && m_tab_bar_visible
-        && (is_horizontal || (!use_native_macos_window_controls() && toolbar_is_in_sidebar()));
+        && ((is_horizontal && !m_horizontal_tabs_at_bottom) || (!use_native_macos_window_controls() && toolbar_is_in_sidebar()));
     if (m_window_controls_reveal) {
         // NB: Without a toolbar row or a tab strip, nothing holds the window controls, so they stay out of sight.
         if (show_window_controls && !is_horizontal) {

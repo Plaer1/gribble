@@ -578,8 +578,7 @@ void TabStackStrip::set_primary_width(Optional<int> width)
 void TabStackStrip::update_horizontal_row_heights()
 {
     auto update_height = [this](TabStripView* view) {
-        auto height = m_presentation_options.compact_tab_style ? horizontal_strip_row_height - 4 : horizontal_strip_row_height;
-        view->setFixedHeight(height);
+        view->setFixedHeight(m_presentation_options.horizontal_row_height);
     };
 
     if (m_mode == Mode::Horizontal && m_primary_strip)
@@ -595,9 +594,9 @@ void TabStackStrip::set_mode(Mode mode)
     m_mode = mode;
     if (m_mode == Mode::Horizontal) {
         m_primary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        m_primary_strip->setFixedHeight(horizontal_strip_row_height);
+        m_primary_strip->setFixedHeight(m_presentation_options.horizontal_row_height);
         m_secondary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        m_secondary_strip->setFixedHeight(horizontal_strip_row_height);
+        m_secondary_strip->setFixedHeight(m_presentation_options.horizontal_row_height);
     } else {
         m_primary_strip->setMinimumHeight(0);
         m_primary_strip->setMaximumHeight(QWIDGETSIZE_MAX);

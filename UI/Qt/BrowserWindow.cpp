@@ -924,6 +924,7 @@ void BrowserWindow::update_ladybird_menu_zoom_level()
 
 enum class TabLayoutChoice : u8 {
     AlongTheTop,
+    AlongTheBottom,
     DownTheLeftSide,
     DownTheRightSide,
     InTheSidebar,
@@ -931,11 +932,19 @@ enum class TabLayoutChoice : u8 {
 
 static TabLayoutChoice tab_layout_choice(WebView::TabSettings const& tab_settings)
 {
-    if (!tab_settings.vertical_tabs_enabled)
-        return TabLayoutChoice::AlongTheTop;
     if (tab_settings.everything_in_sidebar)
         return TabLayoutChoice::InTheSidebar;
-    return tab_settings.vertical_tabs_position == WebView::VerticalTabsPosition::Right ? TabLayoutChoice::DownTheRightSide : TabLayoutChoice::DownTheLeftSide;
+    switch (tab_settings.tab_bar_position) {
+    case WebView::TabBarPosition::Top:
+        return TabLayoutChoice::AlongTheTop;
+    case WebView::TabBarPosition::Bottom:
+        return TabLayoutChoice::AlongTheBottom;
+    case WebView::TabBarPosition::Left:
+        return TabLayoutChoice::DownTheLeftSide;
+    case WebView::TabBarPosition::Right:
+        return TabLayoutChoice::DownTheRightSide;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 void BrowserWindow::initialize_window_context_menu()
@@ -968,16 +977,29 @@ void BrowserWindow::initialize_window_context_menu()
         m_tab_layout_actions->addAction(action);
         QObject::connect(action, &QAction::triggered, this, [choice] {
             auto tab_settings = Application::settings().tab_settings();
-            tab_settings.vertical_tabs_enabled = choice != TabLayoutChoice::AlongTheTop;
             tab_settings.everything_in_sidebar = choice == TabLayoutChoice::InTheSidebar;
-            if (choice == TabLayoutChoice::DownTheLeftSide)
-                tab_settings.vertical_tabs_position = WebView::VerticalTabsPosition::Left;
-            else if (choice == TabLayoutChoice::DownTheRightSide)
-                tab_settings.vertical_tabs_position = WebView::VerticalTabsPosition::Right;
+            switch (choice) {
+            case TabLayoutChoice::AlongTheTop:
+                tab_settings.tab_bar_position = WebView::TabBarPosition::Top;
+                break;
+            case TabLayoutChoice::AlongTheBottom:
+                tab_settings.tab_bar_position = WebView::TabBarPosition::Bottom;
+                break;
+            case TabLayoutChoice::DownTheLeftSide:
+                tab_settings.tab_bar_position = WebView::TabBarPosition::Left;
+                break;
+            case TabLayoutChoice::DownTheRightSide:
+                tab_settings.tab_bar_position = WebView::TabBarPosition::Right;
+                break;
+            case TabLayoutChoice::InTheSidebar:
+                tab_settings.tab_bar_position = WebView::TabBarPosition::Left;
+                break;
+            }
             Application::settings().set_tab_settings(tab_settings);
         });
     };
     add_tab_layout("Along the &Top", TabLayoutChoice::AlongTheTop);
+    add_tab_layout("Along the &Bottom", TabLayoutChoice::AlongTheBottom);
     add_tab_layout("Down the &Left Side", TabLayoutChoice::DownTheLeftSide);
     add_tab_layout("Down the &Right Side", TabLayoutChoice::DownTheRightSide);
     add_tab_layout("In the &Sidebar", TabLayoutChoice::InTheSidebar);
@@ -998,6 +1020,7 @@ void BrowserWindow::update_tabs_display()
 {
     auto const& settings = Application::settings().tab_settings();
     m_tabs_container->set_vertical_tabs_enabled(settings.vertical_tabs_enabled);
+    m_tabs_container->set_horizontal_tabs_at_bottom(settings.tab_bar_position == WebView::TabBarPosition::Bottom);
     m_tabs_container->set_vertical_tabs_expanded(settings.vertical_tabs_expanded);
     m_tabs_container->set_vertical_tabs_expand_on_hover(settings.vertical_tabs_expand_on_hover);
     // NB: With everything in the sidebar, the sidebar is on the left, beside the traffic lights.
@@ -5365,6 +5388,7 @@ void BrowserWindow::appearance_changed()
     update_menu_bar_visibility();
 
     m_tabs_container->update_bookmarks_bar_visibility();
+    apply_tab_presentation_settings();
     for_each_tab([](Tab& tab) {
         tab.view().update_palette();
     });
@@ -6446,9 +6470,14 @@ void BrowserWindow::apply_tab_presentation_settings()
         : TabStripView::OverflowMode::ShrinkThenScroll;
     options.active_tab_minimum_width = settings.active_tab_minimum_width;
     options.compact_tab_style = settings.compact_tab_style;
+    options.compact_tab_titles = ChromeStyle::compact_tab_titles_enabled();
+    options.preferred_horizontal_item_width = ChromeStyle::density_metric(settings.compact_tab_style ? 156 : 184, settings.compact_tab_style ? 140 : 164);
+    auto strip_font_height = QFontMetrics(m_tabs_container->font()).height();
+    options.horizontal_row_height = max(ChromeStyle::density_metric(36, 32), strip_font_height + 8);
+    options.vertical_item_height = max(ChromeStyle::density_metric(32, 28), strip_font_height + 8);
     options.stacking_enabled = settings.stacking_enabled;
     options.stacking_drop_delay_ms = settings.stacking_drop_delay_ms;
-    m_tabs_container->tab_strip().set_presentation_options(options);
+    m_tabs_container->set_tab_presentation_options(options);
 }
 
 void BrowserWindow::apply_stack_presentation_setting()

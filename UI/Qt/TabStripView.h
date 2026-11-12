@@ -71,6 +71,10 @@ public:
         OverflowMode overflow_mode { OverflowMode::ShrinkThenScroll };
         int active_tab_minimum_width { 60 };
         bool compact_tab_style { false };
+        bool compact_tab_titles { false };
+        int preferred_horizontal_item_width { 184 };
+        int vertical_item_height { 32 };
+        int horizontal_row_height { 36 };
         bool stacking_enabled { true };
         u64 stacking_drop_delay_ms { 450 };
     };
@@ -127,6 +131,9 @@ public:
 
     size_t projection_count() const { return m_projection.size(); }
     size_t projection_content_extent() const;
+    // Width the projection would request before viewport fitting; used by its owner to avoid a self-limiting viewport.
+    size_t preferred_projection_content_extent() const;
+    void set_horizontal_tabs_at_bottom(bool value) { m_horizontal_tabs_at_bottom = value; viewport()->update(); }
     bool projects(WebView::ModelItemId item) const { return index_of(item).has_value(); }
     size_t last_painted_count() const { return m_last_painted_count; }
     size_t projection_rebuild_count() const { return m_projection_rebuild_count; }
@@ -229,6 +236,7 @@ private:
     bool m_horizontal_nesting { false };
     bool m_stack_headers_show_active_tab { false };
     bool m_drag_autoscroll_enabled { true };
+    bool m_horizontal_tabs_at_bottom { false };
     Vector<ProjectionItem> m_projection;
     Vector<size_t> m_root_projection_indexes;
     HashMap<WebView::SessionTabId, size_t> m_tab_indexes;

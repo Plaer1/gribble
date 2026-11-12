@@ -98,6 +98,7 @@ public:
     // forming the grid, so no tab moves out from under the pointer.
     void set_pinned_tabs_in_rows(bool);
     void set_vertical_tabs_position(WebView::VerticalTabsPosition);
+    void set_horizontal_tabs_at_bottom(bool);
     void refresh_tab_layout();
     // After a tab is closed with a click, the tabs keep their width until the pointer leaves the tab bar, so the next
     // close button lands under the pointer.
@@ -238,6 +239,7 @@ private:
     TabLayout m_tab_layout { TabLayout::Horizontal };
     bool m_pinned_tabs_in_rows { false };
     WebView::VerticalTabsPosition m_vertical_tabs_position { WebView::VerticalTabsPosition::Left };
+    bool m_horizontal_tabs_at_bottom { false };
     int m_available_width { 0 };
     Optional<int> m_locked_tab_width;
     QTimer* m_tab_width_unlock_timer { nullptr };
@@ -386,6 +388,8 @@ public:
     void set_window_controls_visible(bool);
     void update_window_button_icons();
     void set_vertical_tabs_enabled(bool);
+    void set_horizontal_tabs_at_bottom(bool);
+    void set_tab_presentation_options(TabStripView::PresentationOptions);
     void set_everything_in_sidebar(bool);
     void set_vertical_tabs_expanded(bool);
     void set_vertical_tabs_expand_on_hover(bool);
@@ -532,6 +536,7 @@ private:
     bool m_tab_bar_visible { true };
     bool m_window_controls_visible { true };
     bool m_vertical_tabs_enabled { false };
+    bool m_horizontal_tabs_at_bottom { false };
     bool m_everything_in_sidebar { false };
     bool m_vertical_tabs_expanded { true };
     bool m_vertical_tabs_expand_on_hover { false };

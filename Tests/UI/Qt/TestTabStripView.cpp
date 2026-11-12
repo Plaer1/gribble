@@ -428,6 +428,28 @@ TEST_CASE(hidden_or_modified_close_glyph_hit_regions_remain_tab_selection)
     EXPECT(view.selected_tab_ids().contains_slow(SessionTabId { 2 }));
 }
 
+TEST_CASE(preferred_horizontal_extent_does_not_feedback_from_the_viewport)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "One"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+        { .id = 2, .window_id = 1, .title = "Two"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+        { .id = 3, .window_id = 1, .title = "Three"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+    }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    view.resize(240, 36);
+    view.show();
+    QApplication::processEvents();
+    auto preferred_extent = view.preferred_projection_content_extent();
+    EXPECT(preferred_extent > view.projection_content_extent());
+
+    view.resize(1200, 36);
+    QApplication::processEvents();
+    EXPECT_EQ(view.preferred_projection_content_extent(), preferred_extent);
+}
+
 TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_keeps_viewport)
 {
     TabModel model;

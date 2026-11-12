@@ -327,8 +327,6 @@ static void install_tab_strip_accessibility_factory()
     }
 }
 
-static constexpr int HORIZONTAL_ITEM_WIDTH = 184;
-static constexpr int VERTICAL_ITEM_HEIGHT = 32;
 static constexpr size_t PAINT_OVERSCAN_ITEMS = 2;
 static constexpr size_t MAX_TREE_DEPTH = 64;
 
@@ -400,6 +398,9 @@ void TabStripView::set_stack_headers_show_active_tab(bool show)
 void TabStripView::set_presentation_options(PresentationOptions options)
 {
     options.active_tab_minimum_width = clamp(options.active_tab_minimum_width, 60, 480);
+    options.preferred_horizontal_item_width = max(36, options.preferred_horizontal_item_width);
+    options.vertical_item_height = clamp(options.vertical_item_height, 24, 96);
+    options.horizontal_row_height = clamp(options.horizontal_row_height, 24, 96);
     options.stacking_drop_delay_ms = clamp(options.stacking_drop_delay_ms, static_cast<u64>(100), static_cast<u64>(2000));
     if (m_presentation_options.show_close_button == options.show_close_button
         && m_presentation_options.close_button_policy == options.close_button_policy
@@ -407,6 +408,10 @@ void TabStripView::set_presentation_options(PresentationOptions options)
         && m_presentation_options.overflow_mode == options.overflow_mode
         && m_presentation_options.active_tab_minimum_width == options.active_tab_minimum_width
         && m_presentation_options.compact_tab_style == options.compact_tab_style
+        && m_presentation_options.compact_tab_titles == options.compact_tab_titles
+        && m_presentation_options.preferred_horizontal_item_width == options.preferred_horizontal_item_width
+        && m_presentation_options.vertical_item_height == options.vertical_item_height
+        && m_presentation_options.horizontal_row_height == options.horizontal_row_height
         && m_presentation_options.stacking_enabled == options.stacking_enabled
         && m_presentation_options.stacking_drop_delay_ms == options.stacking_drop_delay_ms)
         return;
@@ -603,8 +608,8 @@ void TabStripView::ensure_visible(WebView::ModelItemId item)
     auto index = index_of(item);
     if (!index.has_value())
         return;
-    auto start = m_axis == Axis::Horizontal ? horizontal_item_start(index.value()) : index.value() * VERTICAL_ITEM_HEIGHT;
-    auto extent = m_axis == Axis::Horizontal ? horizontal_item_extent_at(index.value()) : VERTICAL_ITEM_HEIGHT;
+    auto start = m_axis == Axis::Horizontal ? horizontal_item_start(index.value()) : index.value() * static_cast<size_t>(m_presentation_options.vertical_item_height);
+    auto extent = m_axis == Axis::Horizontal ? horizontal_item_extent_at(index.value()) : static_cast<size_t>(m_presentation_options.vertical_item_height);
     auto end = start + extent;
     auto* scrollbar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
     auto current = static_cast<size_t>(max(scrollbar->value(), 0));
@@ -623,10 +628,10 @@ TabStripView::VisibleRange TabStripView::visible_range() const
     auto offset = static_cast<size_t>(max(scrollbar->value(), 0));
     auto end_offset = offset + viewport_extent();
     auto item_start = [&](size_t index) {
-        return m_axis == Axis::Horizontal ? horizontal_item_start(index) : index * VERTICAL_ITEM_HEIGHT;
+        return m_axis == Axis::Horizontal ? horizontal_item_start(index) : index * static_cast<size_t>(m_presentation_options.vertical_item_height);
     };
     auto item_end = [&](size_t index) {
-        return item_start(index) + (m_axis == Axis::Horizontal ? horizontal_item_extent_at(index) : VERTICAL_ITEM_HEIGHT);
+        return item_start(index) + (m_axis == Axis::Horizontal ? horizontal_item_extent_at(index) : static_cast<size_t>(m_presentation_options.vertical_item_height));
     };
     size_t low = 0;
     size_t high = m_projection.size();
@@ -675,7 +680,7 @@ Optional<WebView::ModelItemId> TabStripView::item_at(QPoint position) const
         }
         return {};
     }
-    index = absolute / VERTICAL_ITEM_HEIGHT;
+    index = absolute / static_cast<size_t>(m_presentation_options.vertical_item_height);
     if (index >= m_projection.size())
         return {};
     return m_projection[index].id;
@@ -978,13 +983,13 @@ QRect TabStripView::item_rect(size_t index) const
         auto x = static_cast<int>(horizontal_item_start(index)) - horizontalScrollBar()->value();
         return { x, 0, static_cast<int>(extent), viewport()->height() };
     }
-    auto y = static_cast<int>(index * VERTICAL_ITEM_HEIGHT) - verticalScrollBar()->value();
-    return { 0, y, viewport()->width(), VERTICAL_ITEM_HEIGHT };
+    auto y = static_cast<int>(index * static_cast<size_t>(m_presentation_options.vertical_item_height)) - verticalScrollBar()->value();
+    return { 0, y, viewport()->width(), m_presentation_options.vertical_item_height };
 }
 
 size_t TabStripView::horizontal_item_extent() const
 {
-    auto preferred = static_cast<size_t>(m_presentation_options.compact_tab_style ? 156 : HORIZONTAL_ITEM_WIDTH);
+    auto preferred = static_cast<size_t>(max(36, m_presentation_options.preferred_horizontal_item_width));
     if (m_presentation_options.overflow_mode == OverflowMode::FixedWidthScroll || m_projection.is_empty())
         return preferred;
     auto available = static_cast<size_t>(max(0, viewport()->width()));
@@ -1076,11 +1081,31 @@ size_t TabStripView::viewport_extent() const
 size_t TabStripView::projection_content_extent() const
 {
     if (m_axis != Axis::Horizontal)
-        return m_projection.size() * VERTICAL_ITEM_HEIGHT;
+        return m_projection.size() * static_cast<size_t>(m_presentation_options.vertical_item_height);
     auto base = horizontal_item_extent();
     auto extent = m_projection.size() * base;
     for (size_t index = 0; index < m_projection.size(); ++index)
         extent += horizontal_item_extent_at(index) - base;
+    return extent;
+}
+
+size_t TabStripView::preferred_projection_content_extent() const
+{
+    if (m_axis != Axis::Horizontal)
+        return projection_content_extent();
+
+    auto base = static_cast<size_t>(max(36, m_presentation_options.preferred_horizontal_item_width));
+    auto extent = m_projection.size() * base;
+    auto add_active_extra = [&](Optional<WebView::ModelItemId> const& item) {
+        auto active_index = projected_horizontal_index(item);
+        if (!active_index.has_value())
+            return;
+        auto active_width = max(base, static_cast<size_t>(m_presentation_options.active_tab_minimum_width));
+        extent += active_width - base;
+    };
+    add_active_extra(m_selected);
+    if (projected_horizontal_index(m_hovered) != projected_horizontal_index(m_selected))
+        add_active_extra(m_hovered);
     return extent;
 }
 
@@ -1197,15 +1222,20 @@ void TabStripView::paintEvent(QPaintEvent* event)
             dimmed.setAlphaF(0.6f);
             painter.setPen(dimmed);
         }
+        if (m_axis == Axis::Horizontal && m_presentation_options.compact_tab_titles && !horizontal_item_is_active(index) && !icon.isNull())
+            label.clear();
         painter.drawText(text_rect, Qt::AlignVCenter | Qt::AlignLeft, painter.fontMetrics().elidedText(label, Qt::ElideRight, text_rect.width()));
         painter.restore();
         painter.setPen(palette().color(QPalette::Mid));
-        painter.drawLine(rect.bottomLeft(), rect.bottomRight());
+        if (m_axis == Axis::Horizontal && m_horizontal_tabs_at_bottom)
+            painter.drawLine(rect.topLeft(), rect.topRight());
+        else
+            painter.drawLine(rect.bottomLeft(), rect.bottomRight());
         if (stack_accent.isValid()) {
             painter.setPen(Qt::NoPen);
             painter.setBrush(stack_accent);
             if (m_axis == Axis::Horizontal)
-                painter.drawRect(QRect { rect.left() + 5, rect.bottom() - 3, max(0, rect.width() - 10), 3 });
+                painter.drawRect(QRect { rect.left() + 5, m_horizontal_tabs_at_bottom ? rect.top() : rect.bottom() - 3, max(0, rect.width() - 10), 3 });
             else
                 painter.drawRect(QRect { rect.left() + 3, rect.top() + 5, 3, max(0, rect.height() - 10) });
         }
@@ -1651,8 +1681,12 @@ QPixmap TabStripView::drag_preview(WebView::ModelItemId source, QPoint& hot_spot
     QPainter painter(&pixmap);
     painter.setRenderHint(QPainter::Antialiasing);
     auto card = QRect(1, 1, preview_width - 2, preview_height - 2);
-    painter.setPen(QPen(palette().color(QPalette::Mid), 1));
-    painter.setBrush(palette().brush(QPalette::Base));
+    auto border = palette().color(QPalette::Mid);
+    border.setAlpha(220);
+    painter.setPen(QPen(border, 1));
+    auto face = palette().color(QPalette::Base);
+    face.setAlpha(160);
+    painter.setBrush(face);
     painter.drawRoundedRect(card, 9, 9);
 
     QString title;
