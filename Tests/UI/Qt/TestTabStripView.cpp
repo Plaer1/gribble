@@ -738,6 +738,7 @@ TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_
     auto edge_global = view.viewport()->mapToGlobal(edge_point);
     QMouseEvent edge_hover(QEvent::MouseMove, QPointF(edge_point), QPointF(edge_point), QPointF(edge_global), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
     QApplication::sendEvent(view.viewport(), &edge_hover);
+    EXPECT_EQ(view.horizontalScrollBar()->value(), before_edge_scroll);
     EXPECT_EQ(view.toolTip(), QStringLiteral("Scroll to earlier tabs"));
     QMouseEvent edge_press(QEvent::MouseButtonPress, QPointF(edge_point), QPointF(edge_point), QPointF(edge_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(view.viewport(), &edge_press);

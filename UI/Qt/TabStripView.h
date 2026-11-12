@@ -222,7 +222,9 @@ private:
     QRect item_rect(size_t index) const;
     QRect close_button_rect(size_t index) const;
     bool close_button_visible(WebView::ModelItemId) const;
+    void clear_close_alignment_state();
     void restore_close_alignment();
+    void discard_close_alignment();
     void align_next_close_target(QPoint global_position);
     size_t horizontal_item_extent() const;
     size_t horizontal_item_extent_at(size_t index) const;

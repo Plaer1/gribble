@@ -613,6 +613,10 @@ void TabStripView::select_range_to(WebView::ModelItemId target)
 
 void TabStripView::ensure_visible(WebView::ModelItemId item)
 {
+    // Explicit navigation takes ownership of the viewport; a pending or completed close
+    // alignment must not later restore an older scroll position over this request.
+    if (m_close_alignment_original_scroll_value.has_value())
+        discard_close_alignment();
     auto index = index_of(item);
     if (!index.has_value())
         return;
@@ -838,7 +842,7 @@ void TabStripView::rebuild_projection()
     }
 }
 
-void TabStripView::restore_close_alignment()
+void TabStripView::clear_close_alignment_state()
 {
     m_close_alignment_transient_offset = 0;
     m_close_alignment_frozen_base_extent.clear();
@@ -850,13 +854,29 @@ void TabStripView::restore_close_alignment()
     m_close_alignment_preclose_selected.clear();
     m_close_alignment_preclose_hovered.clear();
     m_close_alignment_geometry_frozen = false;
-    if (m_close_alignment_original_scroll_value.has_value()) {
-        auto* bar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
-        bar->setValue(m_close_alignment_original_scroll_value.value());
-    }
     m_close_alignment_waiting_for_removal.clear();
     m_close_alignment_global_position.clear();
     m_close_alignment_original_scroll_value.clear();
+}
+
+void TabStripView::restore_close_alignment()
+{
+    auto original_scroll_value = m_close_alignment_original_scroll_value;
+    bool close_target_remains = m_close_alignment_waiting_for_removal.has_value() && index_of(m_close_alignment_waiting_for_removal.value()).has_value();
+    clear_close_alignment_state();
+    update_scrollbars();
+    if (original_scroll_value.has_value() && !close_target_remains) {
+        auto* bar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
+        bar->setValue(original_scroll_value.value());
+    }
+    viewport()->update();
+}
+
+void TabStripView::discard_close_alignment()
+{
+    clear_close_alignment_state();
+    update_scrollbars();
+    viewport()->update();
 }
 
 void TabStripView::align_next_close_target(QPoint global_position)
@@ -1656,8 +1676,13 @@ void TabStripView::mouseMoveEvent(QMouseEvent* event)
         auto index = item.has_value() ? index_of(item.value()) : Optional<size_t> {};
         bool pointer_over_close = item.has_value() && item->kind == WebView::ModelItemId::Kind::Tab
             && close_button_visible(item.value()) && index.has_value() && close_button_rect(index.value()).contains(point);
-        if (!pointer_over_close)
-            restore_close_alignment();
+        if (!pointer_over_close) {
+            bool close_target_remains = m_close_alignment_waiting_for_removal.has_value() && index_of(m_close_alignment_waiting_for_removal.value()).has_value();
+            if (close_target_remains)
+                discard_close_alignment();
+            else
+                restore_close_alignment();
+        }
     }
     QAbstractScrollArea::mouseMoveEvent(event);
 }
@@ -2190,7 +2215,8 @@ void TabStripView::keyPressEvent(QKeyEvent* event)
 
 void TabStripView::wheelEvent(QWheelEvent* event)
 {
-    restore_close_alignment();
+    if (m_close_alignment_original_scroll_value.has_value())
+        discard_close_alignment();
     if (m_axis == Axis::Horizontal) {
         auto delta = event->pixelDelta().x() != 0 ? event->pixelDelta().x() : event->angleDelta().x() / 2;
         if (delta == 0)
