@@ -1252,7 +1252,7 @@ void Application::apply_browser_ui_appearance()
     }
     if (appearance.browser_font_size.has_value())
         font.setPixelSize(*appearance.browser_font_size);
-    QGuiApplication::setFont(font);
+    QApplication::setFont(font);
 
     if (auto* hub = HubConnection::the_if_connected())
         hub->async_ui_info_changed(current_ui_info());
