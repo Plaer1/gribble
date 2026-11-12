@@ -27,16 +27,16 @@
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QLinearGradient>
-#include <QMouseEvent>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QResizeEvent>
 #include <QScrollBar>
-#include <QTimer>
 #include <QTextEdit>
+#include <QTimer>
 #include <QWheelEvent>
 
 namespace Ladybird {
@@ -1910,7 +1910,7 @@ QPixmap TabStripView::drag_preview(WebView::ModelItemId source, QPoint& hot_spot
     return pixmap;
 }
 
-Optional<String> TabStripView::ticket_from_drag_payload(QObject const* source, QMimeData const& mime_data) const
+Optional<String> TabStripView::ticket_from_drag_payload(QObject const* source, QMimeData const& mime_data)
 {
     // QDropEvent::source() is non-null for an in-process QDrag. The random registry
     // nonce remains the authority; this also avoids copying arbitrary external MIME data.

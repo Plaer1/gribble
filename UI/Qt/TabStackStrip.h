@@ -10,9 +10,9 @@
 #include <AK/Optional.h>
 #include <AK/Vector.h>
 #include <LibWebView/TabModel.h>
-#include <UI/Qt/TabWindowDragRegistry.h>
 #include <UI/Qt/TabStackDragIntent.h>
 #include <UI/Qt/TabStripView.h>
+#include <UI/Qt/TabWindowDragRegistry.h>
 
 #include <QElapsedTimer>
 #include <QFrame>
@@ -23,6 +23,8 @@
 class QHBoxLayout;
 class QLabel;
 class QLayout;
+class QMimeData;
+class QObject;
 class QPalette;
 class QTimer;
 class QToolButton;
@@ -54,6 +56,7 @@ public:
     using NativeDragTicketCallback = Function<Optional<String>(WebView::ModelItemId)>;
     using NativeDragResolveCallback = Function<Optional<TabWindowDragRegistry::Source>(StringView, bool consume)>;
     using NativeCrossWindowDropCallback = Function<bool(TabWindowDragRegistry::Source const&, QPoint, bool is_primary, bool is_drop)>;
+    using NativeContentDropCallback = Function<bool(TabWindowDragRegistry::Source const&, QPoint, bool is_drop)>;
     using NativeDragFinishCallback = Function<void(StringView, bool accepted)>;
 
     TabStackStrip(WebView::TabModel const&, WebView::SessionWindowId, QWidget* parent = nullptr);
@@ -91,7 +94,8 @@ public:
     void set_on_close_requested(ItemCallback callback) { m_on_close_requested = AK::move(callback); }
     void set_on_stack_toggle_requested(ItemCallback callback) { m_on_stack_toggle_requested = AK::move(callback); }
     void set_on_drop_requested(DropCallback callback) { m_on_drop_requested = AK::move(callback); }
-    void set_native_drag_callbacks(NativeDragTicketCallback ticket, NativeDragResolveCallback resolve, NativeCrossWindowDropCallback cross_drop, NativeDragFinishCallback finish);
+    void set_native_drag_callbacks(NativeDragTicketCallback ticket, NativeDragResolveCallback resolve, NativeCrossWindowDropCallback cross_drop, NativeDragFinishCallback finish, NativeContentDropCallback content_drop = {});
+    bool dispatch_native_content_drop(QObject const* source, QMimeData const&, QPoint global_position, bool is_drop);
     void set_icon_provider(Function<QIcon(WebView::SessionTabId)> provider);
 
 private:
@@ -152,6 +156,7 @@ private:
     NativeDragTicketCallback m_native_drag_ticket_callback;
     NativeDragResolveCallback m_native_drag_resolve_callback;
     NativeCrossWindowDropCallback m_native_cross_window_drop_callback;
+    NativeContentDropCallback m_native_content_drop_callback;
     NativeDragFinishCallback m_native_drag_finish_callback;
     Function<QIcon(WebView::SessionTabId)> m_icon_provider;
 };

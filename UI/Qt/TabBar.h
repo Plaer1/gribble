@@ -8,16 +8,17 @@
 
 #pragma once
 
+#include <AK/Error.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/Optional.h>
-#include <AK/Error.h>
 #include <AK/Span.h>
 #include <AK/TypeCasts.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/TabModelSnapshot.h>
 #include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/PlainText.h>
 #include <UI/Qt/Tab.h>
@@ -61,6 +62,7 @@ class SandboxOffBar;
 
 class TabMicrophoneIndicator;
 class TabPreviewPopup;
+class TileHost;
 class TabWidget;
 class WindowControlsReveal;
 
@@ -309,6 +311,12 @@ class TabWidget final : public QWidget {
     Q_OBJECT
 
 public:
+    struct TileDropTarget {
+        Tab* tab { nullptr };
+        Qt::Orientation orientation { Qt::Horizontal };
+        QRect highlight_rect;
+    };
+
     class ScopedDeferredTabInsertBatch final {
     public:
         ScopedDeferredTabInsertBatch(ScopedDeferredTabInsertBatch&&);
@@ -357,6 +365,20 @@ public:
 
     int count() const { return m_tab_bar->count(); }
 
+    bool can_add_tab_to_tile_group(Tab const&, Tab const* split_target = nullptr) const;
+    bool can_add_tab_to_tile_group(SessionTabId, Tab const* split_target = nullptr) const;
+    Optional<TileDropTarget> tile_drop_target_at(QPoint global_position, Optional<SessionTabId> dragged_tab = {}) const;
+    bool is_tiled(Tab const&) const;
+    bool add_tab_to_tile_group(Tab&, Qt::Orientation = Qt::Horizontal, Tab* split_target = nullptr);
+    bool untile_tab(Tab&);
+    void clear_tile_layout();
+    Optional<WebView::TabModelStackSnapshotTiling> tile_layout_snapshot() const;
+    bool restore_tile_layout(WebView::TabModelStackSnapshotTiling const&);
+    void set_tile_title_bars_visible(bool);
+    void set_tile_materializer(Function<Tab*(SessionTabId)> callback) { m_tile_materializer = AK::move(callback); }
+    Vector<SessionTabId> visible_tile_tab_ids() const;
+    Optional<SessionTabId> focused_tile_tab_id() const;
+
     int current_index() const { return m_tab_bar->currentIndex(); }
     void set_current_index(int index) { m_tab_bar->setCurrentIndex(index); }
 
@@ -366,7 +388,11 @@ public:
     // The native TabWidget remains the owner of page widgets. The optional stack strip is only a view over the
     // session's logical tab model and never owns or creates a page.
     ErrorOr<void> bind_stack_model(WebView::TabModel&, WebView::SessionWindowId);
-    TabStackStrip& tab_strip() const { VERIFY(m_tab_stack_strip); return *m_tab_stack_strip; }
+    TabStackStrip& tab_strip() const
+    {
+        VERIFY(m_tab_stack_strip);
+        return *m_tab_stack_strip;
+    }
     TabStackStrip* tab_stack_strip() const { return m_tab_stack_strip; }
     WebView::SessionWindowId window_id() const { return m_stack_window_id.value_or(0); }
 
@@ -412,6 +438,7 @@ public:
 signals:
     void current_tab_changed(int index);
     void tab_close_requested(int index);
+    void tile_layout_changed();
 
 protected:
     virtual void dragEnterEvent(QDragEnterEvent*) override;
@@ -486,6 +513,9 @@ private:
     bool start_window_move();
     void accept_tab_drag(QDragMoveEvent*, QWidget* target);
     void accept_tab_drop(QDropEvent*, int index);
+    bool handle_tile_drag_event(QObject*, QEvent*);
+    bool is_tile_drop_target(QObject*, QPoint) const;
+    void update_tile_drop_hint(QRect target_rect, Qt::Orientation, bool visible);
 
     TabBar* m_tab_bar { nullptr };
     WebView::TabModel* m_stack_model { nullptr };
@@ -495,6 +525,9 @@ private:
     void size_hidden_pages_like_the_current_one();
 
     QStackedWidget* m_stacked_widget { nullptr };
+    TileHost* m_tile_host { nullptr };
+    Function<Tab*(SessionTabId)> m_tile_materializer;
+    QLabel* m_tile_drop_hint { nullptr };
     QToolButton* m_new_tab_button { nullptr };
     QToolButton* m_all_tabs_button { nullptr };
     AllTabsPopover* m_all_tabs_popover { nullptr };

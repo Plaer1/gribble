@@ -192,14 +192,40 @@ void TabStackStrip::forward_requested_actions()
     install(*m_secondary_strip);
 }
 
-void TabStackStrip::set_native_drag_callbacks(NativeDragTicketCallback ticket, NativeDragResolveCallback resolve, NativeCrossWindowDropCallback cross_drop, NativeDragFinishCallback finish)
+void TabStackStrip::set_native_drag_callbacks(NativeDragTicketCallback ticket, NativeDragResolveCallback resolve, NativeCrossWindowDropCallback cross_drop, NativeDragFinishCallback finish, NativeContentDropCallback content_drop)
 {
     m_native_drag_ticket_callback = AK::move(ticket);
     m_native_drag_resolve_callback = AK::move(resolve);
     m_native_cross_window_drop_callback = AK::move(cross_drop);
     m_native_drag_finish_callback = AK::move(finish);
+    m_native_content_drop_callback = AK::move(content_drop);
     // Reinstall the event closures now that owner callbacks are available.
     forward_requested_actions();
+}
+
+bool TabStackStrip::dispatch_native_content_drop(QObject const* source_object, QMimeData const& mime_data, QPoint global_position, bool is_drop)
+{
+    if (!m_native_drag_resolve_callback || !m_native_content_drop_callback)
+        return false;
+    auto ticket = TabStripView::ticket_from_drag_payload(source_object, mime_data);
+    if (!ticket.has_value())
+        return false;
+    auto source = m_native_drag_resolve_callback(ticket->bytes_as_string_view(), is_drop);
+    if (!source.has_value() || source->owner.isNull())
+        return false;
+
+    if (source->item.kind == WebView::ModelItemId::Kind::Tab) {
+        auto* record = m_model.tab(source->item.value);
+        if (!record || record->window_id != source->window_id || record->pinned)
+            return false;
+    } else if (source->item.kind == WebView::ModelItemId::Kind::Stack) {
+        auto* record = m_model.stack({ source->item.value });
+        if (!record || record->window_id != source->window_id || record->parent_stack.has_value())
+            return false;
+    } else {
+        return false;
+    }
+    return m_native_content_drop_callback(source.value(), global_position, is_drop);
 }
 
 bool TabStackStrip::handle_native_drag_event(StringView nonce, QPoint global_position, Optional<WebView::ModelItemId> target, bool is_drop, bool is_primary)

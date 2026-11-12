@@ -72,6 +72,7 @@ add_library(ladybird_impl STATIC
     SystemAppearance.cpp
     Tab.cpp
     TabBar.cpp
+    TileHost.cpp
     TabStackDragIntent.cpp
     TabStackStrip.cpp
     TabStripView.cpp

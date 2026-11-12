@@ -15,8 +15,8 @@
 
 #include <QAbstractScrollArea>
 #include <QIcon>
-#include <QPoint>
 #include <QPixmap>
+#include <QPoint>
 #include <QString>
 
 class QDragEnterEvent;
@@ -135,7 +135,11 @@ public:
     size_t projection_content_extent() const;
     // Width the projection would request before viewport fitting; used by its owner to avoid a self-limiting viewport.
     size_t preferred_projection_content_extent() const;
-    void set_horizontal_tabs_at_bottom(bool value) { m_horizontal_tabs_at_bottom = value; viewport()->update(); }
+    void set_horizontal_tabs_at_bottom(bool value)
+    {
+        m_horizontal_tabs_at_bottom = value;
+        viewport()->update();
+    }
     bool projects(WebView::ModelItemId item) const { return index_of(item).has_value(); }
     size_t last_painted_count() const { return m_last_painted_count; }
     size_t projection_rebuild_count() const { return m_projection_rebuild_count; }
@@ -147,6 +151,7 @@ public:
     Optional<DragFeedback> drag_feedback() const { return m_drag_feedback; }
     void set_drag_feedback(Optional<WebView::ModelItemId>, Optional<DragFeedback>, double group_progress = 0.0, QString hint = {});
     QPixmap drag_preview(WebView::ModelItemId, QPoint& hot_spot) const;
+    static Optional<String> ticket_from_drag_payload(QObject const* source, QMimeData const&);
 
     void set_on_activate(ItemCallback callback) { m_on_activate = AK::move(callback); }
     void set_on_leaf_double_clicked(DoubleClickCallback callback) { m_on_leaf_double_clicked = AK::move(callback); }
@@ -213,7 +218,6 @@ private:
     void notify_accessible_item_state_changed(WebView::ModelItemId);
     void cancel_pointer_drag();
     bool start_native_drag(WebView::ModelItemId);
-    Optional<String> ticket_from_drag_payload(QObject const* source, QMimeData const&) const;
     bool dispatch_native_drag_payload(QObject const* source, QMimeData const&, QPoint global_position, Optional<WebView::ModelItemId>, bool is_drop);
     void select_range_to(WebView::ModelItemId);
     TabStripItemAccessible* accessible_item(WebView::ModelItemId);

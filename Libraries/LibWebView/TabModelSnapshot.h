@@ -15,7 +15,9 @@
 #include <LibWebView/TabModel.h>
 
 namespace Ladybird {
+
 class BookmarkStackImport;
+
 }
 
 namespace WebView {
@@ -73,6 +75,27 @@ struct WEBVIEW_API TabModelStackSnapshotStack {
     Vector<ModelItemId> children;
 };
 
+enum class TabModelStackSnapshotTileAxis : u8 {
+    Horizontal,
+    Vertical,
+};
+
+struct WEBVIEW_API TabModelStackSnapshotTileNode {
+    Optional<SessionTabId> tab {};
+    Optional<TabModelStackSnapshotTileAxis> axis {};
+    u16 ratio_basis_points { 5000 };
+    Optional<u32> first_child {};
+    Optional<u32> second_child {};
+};
+
+struct WEBVIEW_API TabModelStackSnapshotTiling {
+    static constexpr u32 current_version = 1;
+    u32 version { current_version };
+    SessionTabId focused_tab { 0 };
+    u32 root_node { 0 };
+    Vector<TabModelStackSnapshotTileNode> nodes;
+};
+
 struct WEBVIEW_API TabModelStackSnapshot {
     static constexpr u32 current_version = 2;
     static constexpr size_t maximum_serialized_bytes = 16 * 1024 * 1024;
@@ -82,6 +105,7 @@ struct WEBVIEW_API TabModelStackSnapshot {
     Vector<ModelItemId> root_children;
     Vector<TabModelStackSnapshotTab> tabs;
     Vector<TabModelStackSnapshotStack> stacks;
+    Optional<TabModelStackSnapshotTiling> tiling;
 
     static ErrorOr<TabModelStackSnapshot> from_snapshot(TabModelSnapshot const&, ReadonlySpan<LogicalTabIdentity>);
     static ErrorOr<TabModelStackSnapshot> decode(StringView);

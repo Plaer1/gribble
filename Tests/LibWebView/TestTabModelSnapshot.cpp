@@ -288,6 +288,78 @@ TEST_CASE(snapshot_value_emission_matches_generic_json_string_serializer)
     }
 }
 
+TEST_CASE(tile_layout_round_trips_and_rejects_invalid_tree_metadata)
+{
+    constexpr SessionWindowId window = 9'007'199'254'741'111;
+    constexpr SessionTabId first_tab = 9'007'199'254'741'000;
+    TabModel model;
+    for (SessionTabId id = first_tab; id < first_tab + 4; ++id)
+        MUST(model.insert_tab({ .id = id, .window_id = window, .title = "Page"_string, .url = parse_url("https://example.test/"sv) }));
+    MUST(model.select_tab(first_tab));
+    MUST(model.activate_tab(first_tab + 3));
+
+    auto native_snapshot = MUST(TabModelSnapshot::capture(model, window));
+    Vector<LogicalTabIdentity> identities;
+    for (SessionTabId id = first_tab; id < first_tab + 4; ++id) {
+        StringBuilder incarnation;
+        incarnation.appendff("{:032x}", static_cast<u64>(id));
+        identities.append({ .tab_id = id, .incarnation = MUST(incarnation.to_string()) });
+    }
+    auto stack_snapshot = MUST(TabModelStackSnapshot::from_snapshot(native_snapshot, identities));
+    TabModelStackSnapshotTiling tiling;
+    tiling.focused_tab = first_tab + 3;
+    tiling.nodes.append({ .axis = TabModelStackSnapshotTileAxis::Horizontal, .first_child = 1, .second_child = 2 });
+    tiling.nodes.append({ .axis = TabModelStackSnapshotTileAxis::Vertical, .first_child = 3, .second_child = 4 });
+    tiling.nodes.append({ .axis = TabModelStackSnapshotTileAxis::Vertical, .first_child = 5, .second_child = 6 });
+    tiling.nodes.append({ .tab = first_tab });
+    tiling.nodes.append({ .tab = first_tab + 1 });
+    tiling.nodes.append({ .tab = first_tab + 2 });
+    tiling.nodes.append({ .tab = first_tab + 3 });
+    stack_snapshot.tiling = tiling;
+
+    auto encoded = MUST(stack_snapshot.encode());
+    EXPECT(encoded.bytes_as_string_view().contains("\"focusedTab\":\"9007199254741003\""sv));
+    EXPECT(encoded.bytes_as_string_view().contains("\"tab\":\"9007199254741000\""sv));
+    auto decoded = MUST(TabModelStackSnapshot::decode(encoded));
+    ASSERT(decoded.tiling.has_value());
+    EXPECT_EQ(decoded.tiling->focused_tab, first_tab + 3);
+    EXPECT_EQ(decoded.tiling->nodes.size(), 7u);
+    EXPECT(decoded.tiling->nodes[0].axis.has_value() && decoded.tiling->nodes[0].axis.value() == TabModelStackSnapshotTileAxis::Horizontal);
+    MUST(decoded.apply_to(native_snapshot, identities));
+
+    auto version_one = stack_snapshot;
+    version_one.version = 1;
+    version_one.tiling.clear();
+    auto decoded_version_one = MUST(TabModelStackSnapshot::decode(MUST(version_one.encode())));
+    EXPECT_EQ(decoded_version_one.version, 1u);
+    EXPECT(!decoded_version_one.tiling.has_value());
+
+    auto duplicate_tab = stack_snapshot;
+    duplicate_tab.tiling->nodes[4].tab = first_tab;
+    EXPECT(duplicate_tab.encode().is_error());
+
+    auto too_deep = stack_snapshot;
+    auto& deep_tiling = too_deep.tiling.value();
+    deep_tiling.nodes.clear();
+    deep_tiling.root_node = 0;
+    deep_tiling.nodes.append({ .axis = TabModelStackSnapshotTileAxis::Horizontal, .first_child = 1, .second_child = 6 });
+    deep_tiling.nodes.append({ .axis = TabModelStackSnapshotTileAxis::Vertical, .first_child = 2, .second_child = 5 });
+    deep_tiling.nodes.append({ .axis = TabModelStackSnapshotTileAxis::Vertical, .first_child = 3, .second_child = 4 });
+    deep_tiling.nodes.append({ .tab = first_tab });
+    deep_tiling.nodes.append({ .tab = first_tab + 1 });
+    deep_tiling.nodes.append({ .tab = first_tab + 2 });
+    deep_tiling.nodes.append({ .tab = first_tab + 3 });
+    EXPECT(too_deep.encode().is_error());
+
+    auto invalid_axis = stack_snapshot;
+    invalid_axis.tiling->nodes[0].axis = static_cast<TabModelStackSnapshotTileAxis>(0xff);
+    EXPECT(invalid_axis.encode().is_error());
+
+    auto wrong_focus = stack_snapshot;
+    wrong_focus.tiling->focused_tab = first_tab;
+    EXPECT(wrong_focus.apply_to(native_snapshot, identities).is_error());
+}
+
 TEST_CASE(display_title_override_is_stack_metadata_and_round_trips_without_changing_document_title)
 {
     constexpr SessionWindowId window = 9;

@@ -6,8 +6,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/kmalloc.h>
 #include <AK/Debug.h>
+#include <AK/kmalloc.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
 #include <LibURL/Parser.h>
@@ -70,8 +70,8 @@
 #include <QTimeEdit>
 #include <QTimer>
 #include <QToolButton>
-#include <QVariantAnimation>
 #include <QVBoxLayout>
+#include <QVariantAnimation>
 
 namespace Ladybird {
 
@@ -1192,7 +1192,6 @@ void Tab::initialize(Optional<u64> hub_view_id)
     view().on_screen_wake_lock_state_changed = [this](auto wake_lock_state) {
         set_screen_wake_lock_state(wake_lock_state);
     };
-
 }
 
 void Tab::create_tab_context_menu()
@@ -1292,9 +1291,31 @@ void Tab::create_tab_context_menu()
 
 Tab::~Tab()
 {
+    restore_view_from_tile();
     if (m_gesture_input_filter)
         m_gesture_input_filter->cancel();
     delete m_location_edit;
+}
+
+WebContentView& Tab::detach_view_for_tile(QWidget* parent)
+{
+    VERIFY(m_view);
+    VERIFY(parent);
+    if (auto* tab_layout = qobject_cast<QBoxLayout*>(layout()))
+        tab_layout->removeWidget(m_view);
+    m_view->setParent(parent);
+    m_view->show();
+    return *m_view;
+}
+
+void Tab::restore_view_from_tile()
+{
+    if (!m_view || m_view->parentWidget() == this)
+        return;
+    m_view->setParent(this);
+    if (auto* tab_layout = qobject_cast<QBoxLayout*>(layout()))
+        tab_layout->addWidget(m_view);
+    m_view->show();
 }
 
 void Tab::park_location_editing()

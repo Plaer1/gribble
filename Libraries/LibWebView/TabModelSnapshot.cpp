@@ -4,16 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Checked.h>
+#include <AK/Format.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
-#include <AK/Checked.h>
-#include <AK/Format.h>
 #include <AK/StringBuilder.h>
 #include <AK/Time.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/TabModelSnapshot.h>
-
 
 namespace WebView {
 
@@ -681,6 +680,43 @@ static ErrorOr<void> validate_stack_snapshot(TabModelStackSnapshot const& snapsh
         if (!descendant)
             return invalid_snapshot();
     }
+
+    if (snapshot.tiling.has_value()) {
+        auto const& tiling = snapshot.tiling.value();
+        if (snapshot.version < 2 || tiling.version != TabModelStackSnapshotTiling::current_version
+            || tiling.nodes.size() < 3 || tiling.nodes.size() > 7 || tiling.root_node >= tiling.nodes.size())
+            return invalid_snapshot();
+        struct PendingTileNode {
+            u32 index;
+            size_t depth;
+        };
+        Vector<PendingTileNode> pending { { tiling.root_node, 0 } };
+        HashMap<u32, bool> visited_nodes;
+        HashMap<SessionTabId, bool> tiled_tabs;
+        while (!pending.is_empty()) {
+            auto current = pending.take_last();
+            if (current.index >= tiling.nodes.size() || current.depth > 2 || visited_nodes.contains(current.index))
+                return invalid_snapshot();
+            visited_nodes.set(current.index, true);
+            auto const& node = tiling.nodes[current.index];
+            if (node.tab.has_value()) {
+                if (node.axis.has_value() || node.first_child.has_value() || node.second_child.has_value()
+                    || !tabs.contains(node.tab.value()) || tiled_tabs.contains(node.tab.value()))
+                    return invalid_snapshot();
+                tiled_tabs.set(node.tab.value(), true);
+                continue;
+            }
+            if (!node.axis.has_value()
+                || (node.axis.value() != TabModelStackSnapshotTileAxis::Horizontal && node.axis.value() != TabModelStackSnapshotTileAxis::Vertical)
+                || !node.first_child.has_value() || !node.second_child.has_value()
+                || node.ratio_basis_points < 100 || node.ratio_basis_points > 9900)
+                return invalid_snapshot();
+            pending.append({ node.second_child.value(), current.depth + 1 });
+            pending.append({ node.first_child.value(), current.depth + 1 });
+        }
+        if (visited_nodes.size() != tiling.nodes.size() || tiled_tabs.size() < 2 || tiled_tabs.size() > 4 || !tiled_tabs.contains(tiling.focused_tab))
+            return invalid_snapshot();
+    }
     return {};
 }
 
@@ -778,7 +814,35 @@ ErrorOr<String> TabModelStackSnapshot::encode() const
         if (builder.length() > maximum_serialized_bytes)
             return invalid_snapshot();
     }
-    TRY(builder.try_append("]}"sv));
+    TRY(builder.try_append(']'));
+    if (tiling.has_value()) {
+        TRY(append_json_field_prefix(builder, "tiling"sv, first_root_field));
+        auto append_node = [&](auto&& self, u32 node_index) -> ErrorOr<void> {
+            auto const& node = tiling->nodes[node_index];
+            TRY(builder.try_append('{'));
+            bool first_field = true;
+            if (node.tab.has_value()) {
+                TRY(append_json_signed_decimal_field(builder, "tab"sv, node.tab.value(), first_field));
+            } else {
+                auto axis = node.axis.value() == TabModelStackSnapshotTileAxis::Horizontal ? "horizontal"sv : "vertical"sv;
+                TRY(append_json_string_field(builder, "axis"sv, axis, first_field));
+                TRY(append_json_unsigned_number_field(builder, "ratio"sv, node.ratio_basis_points, first_field));
+                TRY(append_json_field_prefix(builder, "first"sv, first_field));
+                TRY(self(self, node.first_child.value()));
+                TRY(append_json_field_prefix(builder, "second"sv, first_field));
+                TRY(self(self, node.second_child.value()));
+            }
+            return builder.try_append('}');
+        };
+        TRY(builder.try_append('{'));
+        bool first_tiling_field = true;
+        TRY(append_json_unsigned_number_field(builder, "version"sv, tiling->version, first_tiling_field));
+        TRY(append_json_signed_decimal_field(builder, "focusedTab"sv, tiling->focused_tab, first_tiling_field));
+        TRY(append_json_field_prefix(builder, "root"sv, first_tiling_field));
+        TRY(append_node(append_node, tiling->root_node));
+        TRY(builder.try_append('}'));
+    }
+    TRY(builder.try_append('}'));
     if (builder.length() > maximum_serialized_bytes)
         return invalid_snapshot();
     return builder.to_string();
@@ -870,6 +934,68 @@ ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::decode(StringView serializ
         stack.children = TRY(decode_items(object, "children"sv));
         snapshot.stacks.append(move(stack));
     }
+    if (root.has("tiling"sv)) {
+        if (version.value() < 2)
+            return invalid_snapshot();
+        auto tiling_object = root.get_object("tiling"sv);
+        if (!tiling_object.has_value() || tiling_object->size() != 3)
+            return invalid_snapshot();
+        auto tiling_version = tiling_object->get_integer<u32>("version"sv);
+        auto focused_tab = TRY(parse_decimal(*tiling_object, "focusedTab"sv, true));
+        auto root_value = tiling_object->get("root"sv);
+        if (!tiling_version.has_value() || !root_value.has_value() || !root_value->is_object())
+            return invalid_snapshot();
+        TabModelStackSnapshotTiling tiling;
+        tiling.version = tiling_version.value();
+        tiling.focused_tab = focused_tab;
+        auto decode_node = [&](auto&& self, JsonValue const& value, size_t depth) -> ErrorOr<u32> {
+            if (!value.is_object() || depth > 2 || tiling.nodes.size() >= 7)
+                return invalid_snapshot();
+            auto const& object = value.as_object();
+            auto node_index = static_cast<u32>(tiling.nodes.size());
+            tiling.nodes.append({});
+            if (object.has("tab"sv)) {
+                if (object.size() != 1)
+                    return invalid_snapshot();
+                auto tab_text = object.get_string("tab"sv);
+                if (!tab_text.has_value())
+                    return invalid_snapshot();
+                auto tab_id = tab_text->bytes_as_string_view().to_number<i64>();
+                if (!tab_id.has_value() || tab_id.value() <= 0 || TRY(decimal_string(tab_id.value())) != tab_text.value())
+                    return invalid_snapshot();
+                tiling.nodes[node_index].tab = tab_id.value();
+                return node_index;
+            }
+            if (object.size() != 4)
+                return invalid_snapshot();
+            auto axis = object.get_string("axis"sv);
+            auto ratio = object.get_integer<u32>("ratio"sv);
+            auto first = object.get("first"sv);
+            auto second = object.get("second"sv);
+            if (!axis.has_value() || !ratio.has_value() || !first.has_value() || !second.has_value())
+                return invalid_snapshot();
+            Optional<TabModelStackSnapshotTileAxis> parsed_axis;
+            if (axis.value() == "horizontal"sv)
+                parsed_axis = TabModelStackSnapshotTileAxis::Horizontal;
+            else if (axis.value() == "vertical"sv)
+                parsed_axis = TabModelStackSnapshotTileAxis::Vertical;
+            if (!parsed_axis.has_value())
+                return invalid_snapshot();
+            if (ratio.value() > NumericLimits<u16>::max())
+                return invalid_snapshot();
+            if (!first->is_object() || !second->is_object())
+                return invalid_snapshot();
+            auto first_index = TRY(self(self, first.value(), depth + 1));
+            auto second_index = TRY(self(self, second.value(), depth + 1));
+            tiling.nodes[node_index].axis = parsed_axis.value();
+            tiling.nodes[node_index].ratio_basis_points = static_cast<u16>(ratio.value());
+            tiling.nodes[node_index].first_child = first_index;
+            tiling.nodes[node_index].second_child = second_index;
+            return node_index;
+        };
+        tiling.root_node = TRY(decode_node(decode_node, root_value.value(), 0));
+        snapshot.tiling = move(tiling);
+    }
     TRY(validate_stack_snapshot(snapshot));
     return snapshot;
 }
@@ -915,6 +1041,8 @@ ErrorOr<TabModelSnapshot> TabModelStackSnapshot::apply_to(TabModelSnapshot nativ
     TRY(validate_stack_snapshot(*this));
     TRY(validate_snapshot(native_snapshot));
     if (native_snapshot.window_id != window_id || native_snapshot.tabs.size() != tabs.size() || native_identities.size() != tabs.size())
+        return invalid_snapshot();
+    if (tiling.has_value() && (!native_snapshot.active_tab.has_value() || native_snapshot.active_tab.value() != tiling->focused_tab))
         return invalid_snapshot();
 
     HashMap<SessionTabId, LogicalTabIdentity> expected_identities;

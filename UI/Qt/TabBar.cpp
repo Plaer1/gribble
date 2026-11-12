@@ -7,8 +7,8 @@
  */
 
 #include <AK/Array.h>
-#include <AK/Function.h>
 #include <AK/Debug.h>
+#include <AK/Function.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StdLibExtras.h>
 #include <AK/kmalloc.h>
@@ -35,6 +35,7 @@
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/TabBar.h>
 #include <UI/Qt/Theme.h>
+#include <UI/Qt/TileHost.h>
 #if defined(LADYBIRD_HAS_WAYLAND_CLIENT)
 #    include <UI/Qt/WaylandWindow.h>
 #endif
@@ -283,6 +284,10 @@ static void set_dynamic_property_if_needed(QWidget& widget, char const* property
 static QPointer<TabWidget> s_active_tab_drag_source;
 static QPointer<Tab> s_active_tab_dragged_tab;
 static QPointer<TabWidget> s_pending_tab_drop_target;
+static QPointer<TabWidget> s_pending_tile_drop_target;
+static QPointer<Tab> s_pending_tile_split_target;
+static Qt::Orientation s_pending_tile_drop_orientation { Qt::Horizontal };
+static bool s_pending_tile_drop_rejected { false };
 static int s_pending_tab_drop_index { -1 };
 // A tab dragged in a window of its own stays in that window's strip, rather than leaving a gap there.
 static bool s_dragged_tab_has_own_window { false };
@@ -2417,6 +2422,9 @@ void TabBar::drag_tab_loose(Tab& tab, QPixmap card)
     s_active_tab_dragged_tab = dragged_tab;
     s_pending_tab_drop_target = nullptr;
     s_pending_tab_drop_index = -1;
+    s_pending_tile_drop_target = nullptr;
+    s_pending_tile_split_target = nullptr;
+    s_pending_tile_drop_rejected = false;
     update_tab_button_geometry();
     update();
 
@@ -2440,13 +2448,22 @@ void TabBar::drag_tab_loose(Tab& tab, QPixmap card)
     auto was_canceled = cancellation_filter.was_canceled();
 
     auto drop_target = s_pending_tab_drop_target;
+    auto tile_drop_target = s_pending_tile_drop_target;
+    auto tile_split_target = s_pending_tile_split_target;
+    auto tile_drop_orientation = s_pending_tile_drop_orientation;
+
+    if (tile_drop_target && dragged_tab && action == Qt::MoveAction) {
+        if (!tile_drop_target->add_tab_to_tile_group(*dragged_tab, tile_drop_orientation, tile_split_target))
+            if (auto* target_window = qobject_cast<BrowserWindow*>(tile_drop_target->window()))
+                target_window->statusBar()->showMessage("The selected page could not be added to split view", 6000);
+    }
 
     if (auto* source_window = qobject_cast<BrowserWindow*>(window()); source_window && dragged_tab) {
         if (auto current_index = source_window->tab_index(dragged_tab); current_index >= 0) {
             if (action == Qt::MoveAction && drop_target) {
                 if (auto* target_window = qobject_cast<BrowserWindow*>(drop_target->window()))
                     source_window->move_tab_to_window(current_index, *target_window, s_pending_tab_drop_index);
-            } else if (!drop_target && !was_canceled && m_tab_widget->count() > 1) {
+            } else if (!drop_target && !tile_drop_target && !s_pending_tile_drop_rejected && !was_canceled && m_tab_widget->count() > 1) {
                 source_window->detach_tab_to_new_window(current_index, QCursor::pos());
             }
         }
@@ -2456,6 +2473,9 @@ void TabBar::drag_tab_loose(Tab& tab, QPixmap card)
     s_active_tab_dragged_tab = nullptr;
     s_pending_tab_drop_target = nullptr;
     s_pending_tab_drop_index = -1;
+    s_pending_tile_drop_target = nullptr;
+    s_pending_tile_split_target = nullptr;
+    s_pending_tile_drop_rejected = false;
     m_pressed_tab = nullptr;
 
     // The dropped tab has taken its place in the target's layout by now, so the tabs can go back to their own places.
@@ -2487,6 +2507,9 @@ void TabBar::start_strip_drag(int index)
     s_active_tab_drag_source = m_tab_widget;
     s_active_tab_dragged_tab = m_tab_widget->tab(index);
     s_pending_tab_drop_target = nullptr;
+    s_pending_tile_drop_target = nullptr;
+    s_pending_tile_split_target = nullptr;
+    s_pending_tile_drop_rejected = false;
     s_pending_tab_drop_index = -1;
 
     m_strip_drag_card->show();
@@ -2602,6 +2625,9 @@ void TabBar::drag_tab_in_own_window(Tab& tab)
     s_dragged_tab_has_own_window = true;
     s_pending_tab_drop_target = nullptr;
     s_pending_tab_drop_index = -1;
+    s_pending_tile_drop_target = nullptr;
+    s_pending_tile_split_target = nullptr;
+    s_pending_tile_drop_rejected = false;
 
     auto action = drag->exec(Qt::MoveAction, Qt::MoveAction);
 
@@ -2612,6 +2638,9 @@ void TabBar::drag_tab_in_own_window(Tab& tab)
     s_dragged_tab_has_own_window = false;
     s_pending_tab_drop_target = nullptr;
     s_pending_tab_drop_index = -1;
+    s_pending_tile_drop_target = nullptr;
+    s_pending_tile_split_target = nullptr;
+    s_pending_tile_drop_rejected = false;
 
     // A tab dropped on another window's strip joins that window. Dropped anywhere else, it stays in its own window.
     // NB: Moving the window's last tab away closes the window, which may be the one this tab bar is in.
@@ -3373,6 +3402,31 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     m_page_column_layout = new QVBoxLayout(m_page_column);
     m_page_column_layout->setSpacing(0);
     m_page_column_layout->setContentsMargins(0, 0, 0, 0);
+    m_tile_host = new TileHost(*this, m_page_column);
+    m_tile_host->set_title_bars_visible(Application::settings().tab_settings().show_title_bar_on_each_tile);
+    m_tile_host->setAcceptDrops(true);
+    m_tile_host->installEventFilter(this);
+    m_tile_host->on_focus = [this](Tab& tab) {
+        set_current_tab(&tab);
+        emit tile_layout_changed();
+    };
+    m_tile_host->on_remove = [this](Tab& tab) { (void)untile_tab(tab); };
+    m_tile_host->on_layout_changed = [this] { emit tile_layout_changed(); };
+    m_tile_drop_hint = new QLabel(QStringLiteral("Drop tab to add a split pane"), m_page_column);
+    m_tile_drop_hint->setObjectName("LadybirdTileDropHint");
+    m_tile_drop_hint->setAlignment(Qt::AlignCenter);
+    m_tile_drop_hint->setWordWrap(true);
+    m_tile_drop_hint->setStyleSheet(qformatted(
+        "QLabel#LadybirdTileDropHint { color: {}; background-color: {}; border: 1px solid {}; border-radius: 9px; padding: 7px 10px; }",
+        ChromeStyle::style_sheet_color(ChromeStyle::chrome_button_text(Theme::chrome_palette(*this))),
+        ChromeStyle::style_sheet_color(ChromeStyle::chrome_surface(Theme::chrome_palette(*this))),
+        ChromeStyle::style_sheet_color(ChromeStyle::chrome_border(Theme::chrome_palette(*this)))));
+    m_tile_drop_hint->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_tile_drop_hint->hide();
+    m_page_column->setAcceptDrops(true);
+    m_page_column->installEventFilter(this);
+    m_stacked_widget->setAcceptDrops(true);
+    m_stacked_widget->installEventFilter(this);
     m_bookmarks_bar = new BookmarksBarContainer(*m_toolbar, *m_stacked_widget, m_page_column);
     m_bookmarks_bar->bar().installEventFilter(this);
     if (Application::browser_options().disable_sandbox == WebView::DisableSandbox::Yes)
@@ -3551,6 +3605,13 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
                 m_tab_stack_strip->set_current_tab(*tab->session_tab_id());
         }
 
+        if (m_tile_host && m_tile_host->tile_count() >= 2) {
+            if (auto* tab = as_if<Tab>(m_stacked_widget->widget(index)); tab && m_tile_host->contains(*tab))
+                m_tile_host->focus_tab(*tab);
+            else
+                clear_tile_layout();
+        }
+
         m_bookmarks_bar->bind(as_if<Tab>(m_stacked_widget->widget(index)));
         emit current_tab_changed(index);
 
@@ -3591,6 +3652,8 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
 
 TabWidget::~TabWidget()
 {
+    if (m_tile_host)
+        m_tile_host->clear();
     if (m_stack_model && m_stack_model_observer_id.has_value())
         m_stack_model->remove_change_observer(*m_stack_model_observer_id);
 }
@@ -3840,6 +3903,198 @@ void TabWidget::remove_tab(int index)
     take_tab(index);
 }
 
+bool TabWidget::can_add_tab_to_tile_group(Tab const& tab, Tab const* split_target) const
+{
+    if (!tab.session_tab_id().has_value())
+        return false;
+    return can_add_tab_to_tile_group(*tab.session_tab_id(), split_target);
+}
+
+bool TabWidget::can_add_tab_to_tile_group(SessionTabId tab_id, Tab const* split_target) const
+{
+    if (tab_id <= 0 || visible_tile_tab_ids().contains_slow(tab_id) || m_tab_bar->count() <= 1 || !m_tile_host || m_tile_host->tile_count() >= 4)
+        return false;
+    if (m_tile_host->tile_count() < 2)
+        return true;
+    auto* target = split_target ? split_target : m_tile_host->focused_tab();
+    return target && m_tile_host->can_split_tab(*target);
+}
+
+Optional<TabWidget::TileDropTarget> TabWidget::tile_drop_target_at(QPoint global_position, Optional<SessionTabId> dragged_tab) const
+{
+    if (!m_page_column || !m_stacked_widget || !m_tile_host)
+        return {};
+    auto page_position = m_page_column->mapFromGlobal(global_position);
+    auto* content = m_tile_host->tile_count() >= 2 ? static_cast<QWidget*>(m_tile_host) : static_cast<QWidget*>(m_stacked_widget);
+    if (!content->geometry().contains(page_position))
+        return {};
+
+    Tab* target_tab = nullptr;
+    QRect target_rect = content->geometry();
+    if (m_tile_host->tile_count() >= 2) {
+        target_tab = m_tile_host->tab_at_position(m_tile_host->mapFrom(m_page_column, page_position));
+        if (!target_tab)
+            return {};
+        target_rect = m_tile_host->pane_rect(*target_tab).translated(m_tile_host->pos());
+    } else {
+        target_tab = as_if<Tab>(m_stacked_widget->currentWidget());
+        if (target_tab && dragged_tab.has_value() && target_tab->session_tab_id() == dragged_tab)
+            target_tab = nullptr;
+        if (!target_tab) {
+            for (int index = 0; index < count(); ++index) {
+                auto* candidate = tab(index);
+                if (candidate && (!dragged_tab.has_value() || candidate->session_tab_id() != dragged_tab)) {
+                    target_tab = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    if (!target_tab)
+        return {};
+    auto target_position = page_position - target_rect.topLeft();
+    auto horizontal_edge_distance = min(target_position.x(), target_rect.width() - target_position.x()) / static_cast<qreal>(max(target_rect.width(), 1));
+    auto vertical_edge_distance = min(target_position.y(), target_rect.height() - target_position.y()) / static_cast<qreal>(max(target_rect.height(), 1));
+    auto orientation = target_rect.width() >= target_rect.height() ? Qt::Horizontal : Qt::Vertical;
+    constexpr qreal edge_target_fraction = 0.22;
+    if (horizontal_edge_distance < edge_target_fraction && horizontal_edge_distance < vertical_edge_distance)
+        orientation = Qt::Horizontal;
+    else if (vertical_edge_distance < edge_target_fraction && vertical_edge_distance < horizontal_edge_distance)
+        orientation = Qt::Vertical;
+    return TileDropTarget {
+        .tab = target_tab,
+        .orientation = orientation,
+        .highlight_rect = target_rect,
+    };
+}
+
+bool TabWidget::is_tiled(Tab const& tab) const
+{
+    return m_tile_host && m_tile_host->contains(tab);
+}
+
+Optional<WebView::TabModelStackSnapshotTiling> TabWidget::tile_layout_snapshot() const
+{
+    if (!m_tile_host || m_tile_host->tile_count() < 2)
+        return {};
+    return m_tile_host->tiling_snapshot();
+}
+
+bool TabWidget::restore_tile_layout(WebView::TabModelStackSnapshotTiling const& tiling)
+{
+    auto restored = m_tile_host->restore_layout(tiling, [this](SessionTabId id) -> Tab* {
+        auto index = index_of(id);
+        return index.has_value() ? tab(index.value()) : nullptr;
+    });
+    if (!restored)
+        return false;
+    rebuild_page_column();
+    emit tile_layout_changed();
+    return true;
+}
+
+void TabWidget::set_tile_title_bars_visible(bool visible)
+{
+    if (m_tile_host)
+        m_tile_host->set_title_bars_visible(visible);
+}
+
+Vector<SessionTabId> TabWidget::visible_tile_tab_ids() const
+{
+    return m_tile_host ? m_tile_host->visible_tab_ids() : Vector<SessionTabId> {};
+}
+
+Optional<SessionTabId> TabWidget::focused_tile_tab_id() const
+{
+    return m_tile_host ? m_tile_host->focused_tab_id() : Optional<SessionTabId> {};
+}
+
+bool TabWidget::add_tab_to_tile_group(Tab& tab, Qt::Orientation orientation, Tab* split_target)
+{
+    if (!can_add_tab_to_tile_group(tab, split_target) || !m_tile_materializer)
+        return false;
+
+    auto resolve_live_tab = [this](Tab* candidate) -> Tab* {
+        if (!candidate || !candidate->session_tab_id().has_value())
+            return nullptr;
+        auto* resolved = m_tile_materializer(*candidate->session_tab_id());
+        if (resolved != candidate || !resolved->is_loaded()
+            || resolved->view().tab_restore_disposition() == WebView::TabRestoreDisposition::FailedClosed)
+            return nullptr;
+        return resolved;
+    };
+    auto* source_tab = resolve_live_tab(&tab);
+    if (!source_tab)
+        return false;
+
+    auto has_existing_layout = m_tile_host && m_tile_host->tile_count() > 0;
+    Tab* target_tab = split_target;
+    if (!target_tab && has_existing_layout)
+        target_tab = m_tile_host->focused_tab();
+    if (!target_tab && !has_existing_layout) {
+        target_tab = as_if<Tab>(m_stacked_widget->currentWidget());
+        if (!target_tab || target_tab == source_tab) {
+            for (int index = 0; index < count(); ++index) {
+                auto* candidate = this->tab(index);
+                if (candidate && candidate != source_tab) {
+                    target_tab = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    if (has_existing_layout && target_tab && m_tile_host->contains(*target_tab)) {
+        if (!target_tab->is_loaded() || target_tab->view().tab_restore_disposition() == WebView::TabRestoreDisposition::FailedClosed)
+            return false;
+    } else {
+        target_tab = resolve_live_tab(target_tab);
+    }
+    if (!target_tab || target_tab == source_tab)
+        return false;
+
+    if (!has_existing_layout) {
+        if (!m_tile_host->add_tab(*target_tab, orientation) || !m_tile_host->add_tab(*source_tab, orientation, target_tab)) {
+            m_tile_host->clear();
+            return false;
+        }
+        rebuild_page_column();
+    } else if (!m_tile_host->add_tab(*source_tab, orientation, target_tab)) {
+        return false;
+    }
+
+    m_tile_host->focus_tab(*source_tab);
+    emit tile_layout_changed();
+    return true;
+}
+
+bool TabWidget::untile_tab(Tab& tab)
+{
+    if (!m_tile_host || !m_tile_host->remove_tab(tab))
+        return false;
+    if (m_tile_host->tile_count() < 2) {
+        auto* remaining_focus = m_tile_host->focused_tab();
+        m_tile_host->clear();
+        if (remaining_focus)
+            set_current_tab(remaining_focus);
+        rebuild_page_column();
+        emit tile_layout_changed();
+        return true;
+    }
+    if (auto* focused = m_tile_host->focused_tab())
+        set_current_tab(focused);
+    emit tile_layout_changed();
+    return true;
+}
+
+void TabWidget::clear_tile_layout()
+{
+    if (!m_tile_host || m_tile_host->tile_count() == 0)
+        return;
+    m_tile_host->clear();
+    rebuild_page_column();
+    emit tile_layout_changed();
+}
+
 Tab* TabWidget::take_tab(int index)
 {
     auto* widget = m_stacked_widget->widget(index);
@@ -3847,6 +4102,9 @@ Tab* TabWidget::take_tab(int index)
         return nullptr;
 
     update_all_tabs_entries_soon();
+
+    if (auto* tab = as_if<Tab>(widget); tab && is_tiled(*tab))
+        (void)untile_tab(*tab);
 
     m_tab_bar->prepare_for_tab_removal(index);
     m_stacked_widget->removeWidget(widget);
@@ -4389,17 +4647,22 @@ bool TabWidget::event(QEvent* event)
 
 void TabWidget::dragEnterEvent(QDragEnterEvent* event)
 {
+    if (handle_tile_drag_event(this, event))
+        return;
     accept_tab_drag(event, this);
 }
 
 void TabWidget::dragLeaveEvent(QDragLeaveEvent* event)
 {
     m_tab_bar->hide_drop_preview();
+    update_tile_drop_hint({}, Qt::Horizontal, false);
     QWidget::dragLeaveEvent(event);
 }
 
 void TabWidget::dragMoveEvent(QDragMoveEvent* event)
 {
+    if (handle_tile_drag_event(this, event))
+        return;
     accept_tab_drag(event, this);
 }
 
@@ -4407,11 +4670,135 @@ void TabWidget::dragMoveEvent(QDragMoveEvent* event)
 // strip.
 void TabWidget::dropEvent(QDropEvent* event)
 {
+    if (handle_tile_drag_event(this, event))
+        return;
     accept_tab_drop(event, m_tab_bar->drop_index_at(m_tab_bar->mapFrom(this, event->position().toPoint())));
+}
+
+bool TabWidget::is_tile_drop_target(QObject* watched, QPoint position) const
+{
+    if (!m_page_column || !m_stacked_widget || !m_tile_host)
+        return false;
+    auto* widget = qobject_cast<QWidget*>(watched);
+    if (!widget)
+        return false;
+    auto page_position = widget->mapTo(m_page_column, position);
+    QRect content_rect;
+    auto* content = m_tile_host->tile_count() >= 2 ? static_cast<QWidget*>(m_tile_host) : static_cast<QWidget*>(m_stacked_widget);
+    content_rect = content->geometry();
+    return content_rect.contains(page_position);
+}
+
+void TabWidget::update_tile_drop_hint(QRect target_rect, Qt::Orientation orientation, bool visible)
+{
+    if (!m_tile_drop_hint || !m_page_column)
+        return;
+    if (!visible) {
+        m_tile_drop_hint->hide();
+        return;
+    }
+    m_tile_drop_hint->setText(orientation == Qt::Horizontal
+            ? QStringLiteral("Drop tab to add a side-by-side pane")
+            : QStringLiteral("Drop tab to add a stacked pane"));
+    auto hint_width = min(360, max(target_rect.width() - 24, 1));
+    auto hint_height = min(56, max(target_rect.height() - 24, 1));
+    QRect hint_rect { 0, 0, hint_width, hint_height };
+    hint_rect.moveCenter(target_rect.center());
+    m_tile_drop_hint->setGeometry(hint_rect);
+    m_tile_drop_hint->raise();
+    m_tile_drop_hint->show();
+}
+
+bool TabWidget::handle_tile_drag_event(QObject* watched, QEvent* event)
+{
+    if (event->type() == QEvent::DragLeave) {
+        update_tile_drop_hint({}, Qt::Horizontal, false);
+        return false;
+    }
+    if (event->type() != QEvent::DragEnter && event->type() != QEvent::DragMove && event->type() != QEvent::Drop)
+        return false;
+
+    auto* drop_event = static_cast<QDropEvent*>(event);
+    auto* watched_widget = qobject_cast<QWidget*>(watched);
+    if (!watched_widget || !is_tile_drop_target(watched, drop_event->position().toPoint())) {
+        update_tile_drop_hint({}, Qt::Horizontal, false);
+        return false;
+    }
+    auto global_position = watched_widget->mapToGlobal(drop_event->position().toPoint());
+    bool is_drop = event->type() == QEvent::Drop;
+
+    if (m_tab_stack_strip) {
+        auto ticket = TabStripView::ticket_from_drag_payload(drop_event->source(), *drop_event->mimeData());
+        if (ticket.has_value()) {
+            bool tiling_enabled = Application::settings().tab_settings().tiling_enabled;
+            auto target = tile_drop_target_at(global_position);
+            if (tiling_enabled && target.has_value())
+                update_tile_drop_hint(target->highlight_rect, target->orientation, !is_drop);
+            else
+                update_tile_drop_hint({}, Qt::Horizontal, false);
+            if (!m_tab_stack_strip->dispatch_native_content_drop(drop_event->source(), *drop_event->mimeData(), global_position, is_drop))
+                return false;
+            drop_event->setDropAction(Qt::MoveAction);
+            drop_event->accept();
+            return true;
+        }
+    }
+
+    if (!Application::settings().tab_settings().tiling_enabled) {
+        update_tile_drop_hint({}, Qt::Horizontal, false);
+        return false;
+    }
+    bool active_legacy_tab_drag = s_active_tab_drag_source && s_active_tab_dragged_tab
+        && drop_event->mimeData()->hasFormat(LADYBIRD_TAB_MIME_TYPE);
+    if (!active_legacy_tab_drag)
+        return false;
+    auto* source_window = qobject_cast<BrowserWindow*>(s_active_tab_drag_source->window());
+    auto* target_window = qobject_cast<BrowserWindow*>(window());
+    auto* source_tab = s_active_tab_dragged_tab.data();
+    if (!source_window || !target_window || !source_tab)
+        return false;
+    if (source_window != target_window) {
+        update_tile_drop_hint({}, Qt::Horizontal, false);
+        if (is_drop) {
+            s_pending_tile_drop_rejected = true;
+            target_window->statusBar()->showMessage("Split view accepts tabs from this window only. Drop on the tab strip to move between windows.", 6000);
+        }
+        drop_event->acceptProposedAction();
+        return true;
+    }
+    auto target = tile_drop_target_at(global_position, source_tab->session_tab_id());
+    if (!target.has_value()) {
+        update_tile_drop_hint({}, Qt::Horizontal, false);
+        return false;
+    }
+    if (!can_add_tab_to_tile_group(*source_tab, target->tab)) {
+        update_tile_drop_hint({}, Qt::Horizontal, false);
+        if (is_drop) {
+            s_pending_tile_drop_rejected = true;
+            auto message = m_tile_host->tile_count() >= 4
+                ? "Split view is limited to four panes"
+                : "That pane has reached the maximum split depth; drop on a shallower pane to add another tab";
+            target_window->statusBar()->showMessage(message, 6000);
+        }
+        drop_event->acceptProposedAction();
+        return true;
+    }
+    update_tile_drop_hint(target->highlight_rect, target->orientation, !is_drop);
+    if (is_drop) {
+        s_pending_tile_drop_target = this;
+        s_pending_tile_split_target = target->tab;
+        s_pending_tile_drop_orientation = target->orientation;
+        s_pending_tile_drop_rejected = true;
+    }
+    drop_event->setDropAction(Qt::MoveAction);
+    drop_event->accept();
+    return true;
 }
 
 bool TabWidget::eventFilter(QObject* watched, QEvent* event)
 {
+    if (handle_tile_drag_event(watched, event))
+        return true;
     if (watched == m_tab_bar && (event->type() == QEvent::Move || event->type() == QEvent::Resize))
         place_horizontal_new_tab_button();
 
@@ -5341,7 +5728,20 @@ void TabWidget::add_page_to_page_column()
         m_page_column_layout->addWidget(m_sandbox_off_bar);
     if (!m_bookmarks_bar->shows_over_page())
         m_page_column_layout->addWidget(m_bookmarks_bar);
+    if (m_tile_host && m_tile_host->tile_count() >= 2) {
+        // The current Tab remains a visible native stack page so browser input/gesture guards retain their normal
+        // visibility semantics. Its WebContentView is detached into the TileHost; this one-pixel shell has no page
+        // surface and the real panes receive all rendering/input.
+        m_stacked_widget->setMinimumSize(1, 1);
+        m_stacked_widget->setMaximumSize(1, 1);
+        m_stacked_widget->show();
+        m_page_column_layout->addWidget(m_stacked_widget, 0);
+        m_page_column_layout->addWidget(m_tile_host, 1);
+    } else {
+        m_stacked_widget->setMinimumSize(0, 0);
+        m_stacked_widget->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
     m_page_column_layout->addWidget(m_stacked_widget, 1);
+    }
     m_page_column_layout->addWidget(&m_toolbar->performance_monitor_row());
 }
 

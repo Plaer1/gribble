@@ -96,6 +96,8 @@ public:
     }
 
     bool is_loaded() const { return m_view != nullptr; }
+    WebContentView& detach_view_for_tile(QWidget* parent);
+    void restore_view_from_tile();
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
     void ensure_loaded();
     void restore_native_session_history(Optional<WebView::SessionHistorySnapshot>, URL::URL const& fallback_url);

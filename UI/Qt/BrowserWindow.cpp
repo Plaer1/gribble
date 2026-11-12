@@ -9,23 +9,23 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Platform.h>
 #include <AK/Checked.h>
+#include <AK/Platform.h>
 #include <AK/QuickSort.h>
-#include <AK/StringBuilder.h>
 #include <AK/StdLibExtras.h>
+#include <AK/StringBuilder.h>
 #include <AK/TypeCasts.h>
-#include <LibURL/Parser.h>
-#include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
-#include <UI/Qt/BookmarkStackImport.h>
+#include <LibURL/Parser.h>
+#include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebView/Customization/Manager.h>
 #include <LibWebView/Customization/Runtime.h>
 #include <LibWebView/HistoryStore.h>
-#include <UI/Qt/SessionStore.h>
 #include <LibWebView/TabModelSnapshot.h>
 #include <LibWebView/URL.h>
+#include <UI/Qt/BookmarkStackImport.h>
+#include <UI/Qt/SessionStore.h>
 #ifndef LADYBIRD_HUB_IN_OWN_PROCESS
 #    include <Hub/Application.h>
 #endif
@@ -50,8 +50,8 @@
 #if defined(AK_OS_MACOS)
 #    include <UI/Qt/MacWindow.h>
 #endif
-#include <UI/Qt/Theme.h>
 #include <UI/Qt/TabWindowDragRegistry.h>
+#include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WindowControlButton.h>
 
@@ -68,12 +68,12 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QMenuBar>
-#include <QMouseEvent>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPlatformSurfaceEvent>
-#include <QPropertyAnimation>
 #include <QPointer>
+#include <QPropertyAnimation>
 #include <QPushButton>
 #include <QScreen>
 #include <QShortcut>
@@ -385,6 +385,9 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     , m_tabs_container(new TabWidget(is_private, this))
     , m_is_popup_window(is_popup_window)
 {
+    m_tabs_container->set_tile_materializer([this](WebView::SessionTabId id) {
+        return try_materialize_tab(id);
+    });
     // NB: The toolbar is made before the rest of the window, so it learns of the session's downloads once it is all here.
     toolbar().update_downloads_button();
 
@@ -477,7 +480,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                 return {};
             if (item.kind == WebView::ModelItemId::Kind::Tab) {
                 auto* record = session().tab_model().tab(item.value);
-                if (!record || record->window_id != m_logical_window_id || record->parent_stack.has_value() || record->pinned)
+                    if (!record || record->window_id != m_logical_window_id || record->pinned)
                     return {};
             } else if (item.kind == WebView::ModelItemId::Kind::Stack) {
                 auto* record = session().tab_model().stack({ item.value });
@@ -504,7 +507,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                     return false;
                 if (source_item.kind == WebView::ModelItemId::Kind::Tab) {
                     auto* record = source_window->session().tab_model().tab(source_item.value);
-                    return record && record->window_id == source_window_id && !record->parent_stack.has_value() && !record->pinned;
+                        return record && record->window_id == source_window_id && !record->pinned;
                 }
                 if (source_item.kind == WebView::ModelItemId::Kind::Stack) {
                     auto* record = source_window->session().tab_model().stack({ source_item.value });
@@ -559,6 +562,66 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
             auto ticket_string = String::from_utf8(nonce);
             if (!ticket_string.is_error())
                 TabWindowDragRegistry::the().cancel({ ticket_string.release_value() });
+            },
+            [this](TabWindowDragRegistry::Source const& source, QPoint global_position, bool is_drop) {
+                if (source.owner.isNull())
+                    return false;
+                auto* source_window = qobject_cast<BrowserWindow*>(source.owner.data());
+                if (!source_window || &source_window->session() != &session() || source_window->is_private() != is_private())
+                    return false;
+                if (source_window != this) {
+                    if (is_drop)
+                        statusBar()->showMessage("Split view accepts tabs from this window only. Drop on the tab strip to move between windows.", 6000);
+                    return true;
+                }
+                if (source.item.kind != WebView::ModelItemId::Kind::Tab) {
+                    if (is_drop)
+                        statusBar()->showMessage("Drag an individual tab into a split pane; moving a stack into a pane is not supported.", 6000);
+                    return true;
+                }
+                auto id = static_cast<WebView::SessionTabId>(source.item.value);
+                auto const* record = session().tab_model().tab(id);
+                if (!record || record->window_id != m_logical_window_id || record->pinned)
+                    return false;
+                if (!Application::settings().tab_settings().tiling_enabled) {
+                    if (is_drop)
+                        statusBar()->showMessage("Enable Drag and Drop Tiling in tab settings to drop a tab into split view.", 6000);
+                    return true;
+                }
+                auto target = m_tabs_container->tile_drop_target_at(global_position, id);
+                if (!target.has_value())
+                    return false;
+                auto* target_tab = target->tab;
+                if (!m_tabs_container->can_add_tab_to_tile_group(id, target_tab)) {
+                    if (is_drop) {
+                        auto visible_tiles = m_tabs_container->visible_tile_tab_ids();
+                        auto message = visible_tiles.contains_slow(id)
+                            ? "That tab is already in split view"
+                            : visible_tiles.size() >= 4
+                            ? "Split view is limited to four panes"
+                            : "That pane has reached the maximum split depth; drop on a shallower pane to add another tab";
+                        statusBar()->showMessage(message, 6000);
+                    }
+                    return true;
+                }
+                if (!is_drop)
+                    return true;
+                auto* source_tab = try_materialize_tab(id);
+                if (!source_tab) {
+                    statusBar()->showMessage("That tab could not be loaded for split view", 6000);
+                    return true;
+                }
+                if (!target_tab->is_loaded()) {
+                    auto target_id = target_tab->session_tab_id();
+                    target_tab = target_id.has_value() ? try_materialize_tab(*target_id) : nullptr;
+                    if (!target_tab) {
+                        statusBar()->showMessage("The target tab could not be loaded for split view", 6000);
+                        return true;
+                    }
+                }
+                if (!m_tabs_container->add_tab_to_tile_group(*source_tab, target->orientation, target_tab))
+                    statusBar()->showMessage("That pane could not be split at its current size", 6000);
+                return true;
         });
     stack_strip->set_icon_provider([this](WebView::SessionTabId id) -> QIcon {
         if (auto icon = m_tab_favicons.get(id); icon.has_value())
@@ -635,6 +698,9 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                 location_edit->show_focus_ring_at_once();
         }
         fullscreen_mode().exit(FullscreenMode::ExitInitiatedBy::UI);
+    });
+    QObject::connect(m_tabs_container, &TabWidget::tile_layout_changed, this, [this] {
+        persist_tab_model_snapshot();
     });
     QObject::connect(m_tabs_container, &TabWidget::tab_close_requested, this, &BrowserWindow::request_to_close_tab);
     QObject::connect(m_tabs_container->tab_bar(), &QTabBar::tabMoved, this, [this](int from, int to) {
@@ -1431,6 +1497,7 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
     }
 
     Optional<WebView::TabModelSnapshot> topology_snapshot;
+    Optional<WebView::TabModelStackSnapshotTiling> restored_tiling;
     bool protection_metadata_available = all_identities_available;
     if (all_identities_available && m_session_window_id.has_value()) {
         auto serialized = session().load_tab_model_stack_snapshot(*m_session_window_id);
@@ -1511,6 +1578,7 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
                         dbgln("Saved stack metadata does not match the native tab identities or order");
                     } else {
                         topology_snapshot = applied.release_value();
+                            restored_tiling = stack_snapshot.tiling;
                     }
                     if (!stack_ids_remapped)
                         protection_metadata_available = false;
@@ -1590,6 +1658,16 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
 
     create_restored_tab(tabs[active_index], 0, false);
     auto lazy_restore = Application::settings().startup_settings().lazy_restore_tabs;
+    HashMap<WebView::SessionTabId, bool> tiled_tab_ids;
+    Vector<WebView::SessionTabId> tiled_tab_order;
+    if (restored_tiling.has_value()) {
+        for (auto const& node : restored_tiling->nodes) {
+            if (node.tab.has_value()) {
+                tiled_tab_ids.set(node.tab.value(), true);
+                tiled_tab_order.append(node.tab.value());
+            }
+        }
+    }
     {
         auto insertion_batch = m_tabs_container->defer_expensive_tab_insert_updates();
         for (size_t i = 0; i < tabs.size(); ++i) {
@@ -1599,10 +1677,29 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
             // With lazy restore off, build the same safe placeholder topology first and then dispatch actual loads
             // through the four-slot queue so a large saved session does not monopolize startup.
             create_restored_tab(tabs[i], static_cast<int>(i), true);
-            if (!lazy_restore)
+            if (!lazy_restore && !tiled_tab_ids.contains(tabs[i].tab_id))
                 m_background_restore_queue.append(tabs[i].tab_id);
         }
         sync_session_tab_order();
+    }
+    if (restored_tiling.has_value()) {
+        bool materialized_all = true;
+        for (auto tab_id : tiled_tab_order) {
+            if (tab_id == tabs[active_index].tab_id)
+                continue;
+            if (!try_materialize_tab(tab_id)) {
+                materialized_all = false;
+                break;
+            }
+        }
+        bool restored = materialized_all && m_tabs_container->restore_tile_layout(restored_tiling.value());
+        if (!restored) {
+            dbgln("Saved split layout could not be restored; keeping tabs in the native stack");
+            for (auto tab_id : tiled_tab_order) {
+                if (!lazy_restore && tab_id != tabs[active_index].tab_id && !m_background_restore_queue.contains_slow(tab_id))
+                    m_background_restore_queue.append(tab_id);
+            }
+        }
     }
     if (!m_background_restore_queue.is_empty())
         schedule_background_restore_batch();
@@ -1636,8 +1733,7 @@ void BrowserWindow::materialize_next_background_restore_batch()
             QTimer::singleShot(0, this, [this, tab_id] {
                 m_background_restore_phase_ready.set(tab_id, true);
                 evaluate_background_restore_slot(tab_id);
-            });
-        }, Qt::SingleShotConnection);
+            }); }, Qt::SingleShotConnection);
         QObject::connect(tab, &Tab::loading_changed, this, [this, tab_id] {
             evaluate_background_restore_slot(tab_id);
         });
@@ -2058,7 +2154,7 @@ void BrowserWindow::persist_tab_model_snapshot()
     });
 }
 
-static ErrorOr<String> encode_stack_snapshot_for_window(SessionStore& store, SessionWindowId window_id)
+static ErrorOr<String> encode_stack_snapshot_for_window(SessionStore& store, SessionWindowId window_id, Optional<WebView::TabModelStackSnapshotTiling> tiling = {})
 {
     auto snapshot = TRY(WebView::TabModelSnapshot::capture(store.tab_model(), window_id));
     Vector<WebView::LogicalTabIdentity> identities;
@@ -2070,6 +2166,7 @@ static ErrorOr<String> encode_stack_snapshot_for_window(SessionStore& store, Ses
         identities.append(identity.release_value());
     }
     auto stack_snapshot = TRY(WebView::TabModelStackSnapshot::from_snapshot(snapshot, identities));
+    stack_snapshot.tiling = AK::move(tiling);
     return stack_snapshot.encode();
 }
 
@@ -2127,6 +2224,18 @@ static ErrorOr<StackSnapshotMoveResult> move_root_item_in_stack_snapshots(WebVie
     if (result.moved_tab_ids.is_empty())
         return Error::from_string_literal("The root item has no transferable tabs");
 
+    if (source.tiling.has_value()) {
+        bool moves_visible_pane = false;
+        for (auto const& node : source.tiling->nodes) {
+            if (node.tab.has_value() && moved_tab_ids.contains(node.tab.value())) {
+                moves_visible_pane = true;
+                break;
+            }
+        }
+        if (moves_visible_pane)
+            source.tiling.clear();
+    }
+
     source.root_children.remove(*root_position);
     target.root_children.insert(target_root_index, root_item);
 
@@ -2168,7 +2277,7 @@ ErrorOr<void> BrowserWindow::flush_live_tab_model_snapshot()
     m_tab_model_snapshot_flush_pending = false;
     if (m_tab_model_snapshot_writes_closed || !m_stack_protection_metadata_available || !m_session_window_id.has_value() || !m_untracked_tab_ids.is_empty())
         return Error::from_string_literal("Stack metadata is unavailable for this window");
-    auto snapshot = TRY(encode_stack_snapshot_for_window(session(), m_logical_window_id));
+    auto snapshot = TRY(encode_stack_snapshot_for_window(session(), m_logical_window_id, m_tabs_container->tile_layout_snapshot()));
     return session().save_tab_model_stack_snapshot(*m_session_window_id, AK::move(snapshot));
 }
 
@@ -3023,6 +3132,24 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
     reload->setEnabled(initially_loaded);
     auto* mute = menu.addAction("Mute / Unmute Tab");
     mute->setEnabled(initially_loaded);
+    auto* split_side_by_side = menu.addAction("Add Side-by-Side Pane");
+    auto* split_above_below = menu.addAction("Add Pane Above or Below");
+    auto* remove_from_split = menu.addAction("Remove from Split");
+    auto* tile_tab = tab_host_for_id(tab_id);
+    bool can_split_tab = m_tabs_container->can_add_tab_to_tile_group(tab_id);
+    split_side_by_side->setEnabled(can_split_tab);
+    split_above_below->setEnabled(can_split_tab);
+    if (!can_split_tab && tile_tab) {
+        auto visible_panes = m_tabs_container->visible_tile_tab_ids();
+        auto reason = visible_panes.size() >= 4
+            ? "Split view is limited to four panes"
+            : visible_panes.size() >= 2
+            ? "The focused pane is at maximum split depth; focus a shallower pane first"
+            : "Open another tab before adding a split pane";
+        split_side_by_side->setToolTip(reason);
+        split_above_below->setToolTip(reason);
+    }
+    remove_from_split->setEnabled(tile_tab && m_tabs_container->is_tiled(*tile_tab));
     auto* move = menu.addAction("Move to New Window");
     struct MoveToWindowChoice {
         WebView::SessionWindowId window_id;
@@ -3103,8 +3230,11 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
     auto* reopen_closed = menu.addAction("Reopen Closed Tab");
     reopen_closed->setEnabled(m_session->has_closed_units());
     auto* selected = menu.exec(position);
-    if (hibernation_tab_is_blocked(tab_id))
+    if (hibernation_tab_is_blocked(tab_id)) {
+        if (selected == split_side_by_side || selected == split_above_below)
+            statusBar()->showMessage("This tab is already being safely released or restored", 5000);
         return;
+    }
     auto current_tab_is_present = [&] {
         auto const* current = model.tab(tab_id);
         return current && current->window_id == m_logical_window_id;
@@ -3112,6 +3242,18 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
     if (selected == new_right && current_tab_is_present()) {
         if (auto current_index = m_tabs_container->index_of(tab_id); current_index.has_value())
             (void)try_new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, TabLocation::after_related_tab(tab_id));
+    } else if ((selected == split_side_by_side || selected == split_above_below) && current_tab_is_present()) {
+        auto* current = try_materialize_tab(tab_id);
+        if (!current) {
+            statusBar()->showMessage("This tab could not be safely loaded for split view", 5000);
+        } else {
+            auto orientation = selected == split_side_by_side ? Qt::Horizontal : Qt::Vertical;
+            if (!m_tabs_container->add_tab_to_tile_group(*current, orientation))
+                statusBar()->showMessage("This tab or its target pane could not be safely loaded for split view", 5000);
+        }
+    } else if (selected == remove_from_split && current_tab_is_present()) {
+        if (auto* current = tab_host_for_id(tab_id); current && !m_tabs_container->untile_tab(*current))
+            statusBar()->showMessage("This tab is not in a split view", 5000);
     } else if (selected == duplicate && current_tab_is_present()) {
         if (auto current_index = m_tabs_container->index_of(tab_id); current_index.has_value())
             duplicate_tab_at(static_cast<int>(current_index.value()));
@@ -3687,7 +3829,6 @@ void BrowserWindow::uninitialize_tab(Tab* tab)
         QObject::disconnect(&tab->view(), nullptr, this, nullptr);
 }
 
-
 void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, int target_index)
 {
     if (index < 0 || index >= tab_count())
@@ -3844,6 +3985,11 @@ void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, 
         statusBar()->showMessage("The tab's saved stack metadata could not be moved safely", 8000);
         return;
     }
+    bool target_tile_layout_was_cleared = false;
+    if (target_snapshot.tiling.has_value() && target_snapshot.tiling->focused_tab != *id) {
+        target_snapshot.tiling.clear();
+        target_tile_layout_was_cleared = true;
+    }
     auto source_tabs_after = source_snapshot.ordered_tab_ids();
     auto target_tabs_after = target_snapshot.ordered_tab_ids();
     auto encoded_source = source_snapshot.encode();
@@ -3887,6 +4033,11 @@ void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, 
         statusBar()->showMessage(qformatted("Unable to transfer tab: {}", persisted.error()), 10000);
         return;
     }
+
+    if (!source_snapshot.tiling.has_value() && m_tabs_container->tile_layout_snapshot().has_value())
+        m_tabs_container->clear_tile_layout();
+    if (target_tile_layout_was_cleared)
+        target_window.m_tabs_container->clear_tile_layout();
 
     if (was_current)
         set_current_tab(nullptr);
@@ -4172,6 +4323,12 @@ void BrowserWindow::move_root_stack_to_window(WebView::StackId stack_id, Browser
     if (source_active_after.has_value() && moved_tabs.contains_slow(*source_active_after))
         source_active_after = source_tabs_after.is_empty() ? Optional<WebView::SessionTabId> {} : Optional<WebView::SessionTabId> { source_tabs_after[0] };
     auto target_active_after = model.active_tab(target_window.m_logical_window_id);
+    bool target_tile_layout_was_cleared = false;
+    if (target_snapshot.tiling.has_value()
+        && (!target_active_after.has_value() || target_snapshot.tiling->focused_tab != target_active_after.value())) {
+        target_snapshot.tiling.clear();
+        target_tile_layout_was_cleared = true;
+    }
     auto encoded_source = source_snapshot.encode();
     auto encoded_target = target_snapshot.encode();
     if (encoded_source.is_error() || encoded_target.is_error()) {
@@ -4198,6 +4355,11 @@ void BrowserWindow::move_root_stack_to_window(WebView::StackId stack_id, Browser
         statusBar()->showMessage(qformatted("Unable to transfer stack: {}", persisted.error()), 10000);
         return;
     }
+
+    if (!source_snapshot.tiling.has_value() && m_tabs_container->tile_layout_snapshot().has_value())
+        m_tabs_container->clear_tile_layout();
+    if (target_tile_layout_was_cleared)
+        target_window.m_tabs_container->clear_tile_layout();
 
     bool was_current = m_current_tab && moved_tabs.contains_slow(m_current_tab->logical_tab_id());
     if (was_current)
@@ -4442,7 +4604,8 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
             .tab_id = *id,
             .closed_at = UnixDateTime::now(),
             .keep_for_reopening = keep_for_reopening,
-        }); result.is_error()) {
+        });
+        result.is_error()) {
         dbgln("Unable to record the closed tab in the session store: {}", result.error());
         return false;
     }
@@ -4500,7 +4663,8 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
                 }
             }
         }
-        auto chosen = opener_activation.has_value() ? opener_activation : stack_sibling_activation.has_value() ? stack_sibling_activation : fallback_activation;
+        auto chosen = opener_activation.has_value() ? opener_activation : stack_sibling_activation.has_value() ? stack_sibling_activation
+                                                                                                               : fallback_activation;
         auto replacement_index = chosen.has_value() ? m_tabs_container->index_of(chosen.value()) : Optional<int> {};
         if (replacement_index.has_value())
             activate_tab(replacement_index.value());
@@ -6514,8 +6678,7 @@ void BrowserWindow::continue_hibernation_batch()
                 QTimer::singleShot(0, window, [weak_window] {
                     if (auto* window = weak_window.data())
                         window->continue_hibernation_batch();
-                });
-            }, &start_error))
+                }); }, &start_error))
             return;
         if (start_error.is_empty()) {
             auto retry_reason = evaluate_hibernation(id, batch.request, nullptr);
@@ -6594,6 +6757,7 @@ void BrowserWindow::tab_settings_changed()
 void BrowserWindow::apply_tab_presentation_settings()
 {
     auto const& settings = Application::settings().tab_settings();
+    m_tabs_container->set_tile_title_bars_visible(settings.show_title_bar_on_each_tile);
     auto options = m_tabs_container->tab_strip().presentation_options();
     options.show_close_button = settings.show_tab_close_button;
     options.close_button_policy = settings.tab_close_button_policy == WebView::TabCloseButtonPolicy::Always
