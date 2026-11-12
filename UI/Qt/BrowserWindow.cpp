@@ -6229,6 +6229,13 @@ void BrowserWindow::update_window_border()
 
 void BrowserWindow::paintEvent(QPaintEvent* event)
 {
+    // WA_OpaquePaintEvent promises that every damaged pixel is repainted. Fill the damaged
+    // background so transparent chrome and native page surfaces cannot expose stale backing-store
+    // contents while the child widgets paint over it.
+    {
+        QPainter painter(this);
+        painter.fillRect(event->rect(), Theme::chrome(*this).toolbar);
+    }
     QMainWindow::paintEvent(event);
 
     if (!should_draw_window_border())
