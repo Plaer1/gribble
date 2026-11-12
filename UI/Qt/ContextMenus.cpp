@@ -341,10 +341,12 @@ static NonnullRefPtr<Menu> create_image_context_menu(RemoteView& view, ContextMe
     })));
     auto image_engine = Application::settings().image_search_engine();
     if (image_engine.has_value()) {
-        auto requires_image_data = image_engine->image_search.has_value()
-            && (image_engine->image_search->action_url.contains("{{imageDataBase64}}"sv)
-                || any_of(image_engine->image_search->parameters, [](auto const& parameter) { return parameter.value_template.contains("{{imageDataBase64}}"sv); }));
-        auto image_search = Action::create(MUST(String::formatted("Search {} for Image", image_engine->name)), ActionID::SearchImage, on_view(view_id, [navigation, bitmap = request.image_bitmap, requires_image_data, engine = image_engine.release_value()](RemoteView& view) mutable {
+        auto engine = image_engine.release_value();
+        auto requires_image_data = engine.image_search.has_value()
+            && (engine.image_search->action_url.contains("{{imageDataBase64}}"sv)
+                || any_of(engine.image_search->parameters, [](auto const& parameter) { return parameter.value_template.contains("{{imageDataBase64}}"sv); }));
+        auto label = MUST(String::formatted("Search {} for Image", engine.name));
+        auto image_search = Action::create(move(label), ActionID::SearchImage, on_view(view_id, [navigation, bitmap = request.image_bitmap, requires_image_data, engine = move(engine)](RemoteView& view) mutable {
             Optional<ByteBuffer> png;
             if (requires_image_data) {
                 if (!bitmap.has_value() || !bitmap->is_valid()) {
