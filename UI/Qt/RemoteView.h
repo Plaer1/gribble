@@ -208,7 +208,16 @@ public:
     void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0) { HubConnection::the().async_view_commit_text_from_input_method(view_id(), text, replacement_start, replacement_length); }
     InputMethodState const& input_method_state() const { return m_state.input_method_state; }
     Web::HTML::MuteState page_mute_state() const { return m_state.page_mute_state; }
+    bool audio_policy_suppressed() const { return m_state.audio_policy_suppressed; }
+    bool is_playing_audio() const { return m_state.plays_audio_indicator_active; }
     void toggle_page_mute_state() { HubConnection::the().async_view_toggle_page_mute_state(view_id()); }
+    void set_audio_policy_suppressed(bool suppressed)
+    {
+        if (m_audio_policy_suppression_requested.value_or(m_state.audio_policy_suppressed) == suppressed)
+            return;
+        m_audio_policy_suppression_requested = suppressed;
+        HubConnection::the().async_view_set_audio_policy_suppressed(view_id(), suppressed);
+    }
     bool tab_indicator_visible(WebView::TabIndicator indicator) const
     {
         switch (indicator) {
@@ -328,6 +337,7 @@ private:
     bool m_external_url_pending { false };
     bool m_scales_frames_to_fit { false };
     Hub::ViewState m_state;
+    Optional<bool> m_audio_policy_suppression_requested;
     HashMap<u64, NavigationListener> m_navigation_listeners;
     HashMap<u64, NonnullRefPtr<Core::Promise<ByteString>>> m_pending_selected_text;
     HashMap<u64, Function<void(bool)>> m_pending_close_preflights;

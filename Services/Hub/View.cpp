@@ -642,6 +642,11 @@ void View::forward_callbacks_to_ui(bool is_tab)
         }
     };
 
+    on_audio_activity_change = [this] {
+        if (ConnectionFromUI::the())
+            push_state_to_ui();
+    };
+
     on_request_file_picker = [this](auto const&... arguments) {
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
@@ -746,6 +751,8 @@ ViewState View::current_state() const
     state.logical_tab_identity = m_logical_tab_identity;
     state.logical_window_id = m_logical_window_id;
     state.page_mute_state = page_mute_state();
+    state.audio_policy_suppressed = audio_policy_suppressed();
+    state.plays_audio_indicator_active = is_playing_audio();
     state.tab_restore_disposition = m_tab_restore_disposition;
     state.restore_failure_message = m_restore_failure_message;
     state.hibernation_operation_nonce = m_hibernation_operation_nonce;

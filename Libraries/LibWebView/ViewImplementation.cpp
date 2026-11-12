@@ -2924,19 +2924,43 @@ void ViewImplementation::start_content_blocker_element_picker(bool zapper)
 void ViewImplementation::toggle_page_mute_state()
 {
     m_mute_state = Web::HTML::invert_mute_state(m_mute_state);
+    update_audio_mute_state_for_hosted_pages();
+}
+
+Web::HTML::MuteState ViewImplementation::effective_audio_mute_state() const
+{
+    if (m_audio_policy_suppressed || m_mute_state == Web::HTML::MuteState::Muted)
+        return Web::HTML::MuteState::Muted;
+    return Web::HTML::MuteState::Unmuted;
+}
+
+void ViewImplementation::update_audio_mute_state_for_hosted_pages()
+{
+    auto mute_state = effective_audio_mute_state();
     traversable().for_each_hosting_page([&](WebContentPage& page) {
-        page.client().set_audio_playback_mute_state(page.id(), m_mute_state);
+        page.client().set_audio_playback_mute_state(page.id(), mute_state);
     });
+}
+
+void ViewImplementation::set_audio_policy_suppressed(bool suppressed)
+{
+    if (m_audio_policy_suppressed == suppressed)
+        return;
+    m_audio_policy_suppressed = suppressed;
+    update_audio_mute_state_for_hosted_pages();
 }
 
 void ViewImplementation::update_audibility()
 {
+    auto was_audible = is_playing_audio();
     auto audible = false;
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         if (page.audibility() == Audio::Audibility::Audible)
             audible = true;
     });
     m_tab_indicators.set_active(TabIndicator::PlayingAudio, audible, MonotonicTime::now());
+    if (was_audible != audible && on_audio_activity_change)
+        on_audio_activity_change();
 }
 
 void ViewImplementation::update_microphone_capture()
@@ -3508,7 +3532,7 @@ void ViewImplementation::prepare_page_for_navigable(WebContentPage& page)
     if (m_debugger_is_attached)
         page.async_attach_debugger();
     // The page's sound plays while it hosts the tab's documents, unless the tab is muted.
-    page.client().set_audio_playback_mute_state(page.id(), m_mute_state);
+    page.client().set_audio_playback_mute_state(page.id(), effective_audio_mute_state());
     page.client().authorize_audio_playback(page.id());
     if (Application::browser_options().webdriver_browser_endpoint.has_value())
         Application::the().push_webdriver_session_config(page);

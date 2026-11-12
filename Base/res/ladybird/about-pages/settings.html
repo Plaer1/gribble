@@ -1329,6 +1329,14 @@
                                 <option value="compact">Compact, one tab per stack</option>
                             </select>
                         </div>
+                        <div class="card-group inline-container">
+                            <label for="tab-audio-policy">Audio across tabs<p class="description">Applies independently in each window. Manual mute remains in effect.</p></label>
+                            <select id="tab-audio-policy">
+                                <option value="play-all">Play all tabs</option>
+                                <option value="only-active">Play only the active tab in each window</option>
+                                <option value="prioritize-active">Prioritize the active tab while it is playing</option>
+                            </select>
+                        </div>
                         <div class="card-group inline-container" id="automatic-hibernation-group"><label for="automatic-hibernation-policy">Automatically hibernate inactive tabs<p class="description">Pages that cannot be saved safely stay awake.</p></label><select id="automatic-hibernation-policy"><option value="never">Never</option><option value="480">After 8 hours (Minimum)</option><option value="240">After 4 hours (Balanced)</option><option value="60">After 1 hour (Maximum)</option><option value="custom">Custom interval</option></select></div>
                         <div class="card-group inline-container"><label for="automatic-hibernation-timeout">Custom interval in minutes</label><input id="automatic-hibernation-timeout" type="number" min="1" max="10080" step="1" /></div>
                         <div class="card-group inline-container">

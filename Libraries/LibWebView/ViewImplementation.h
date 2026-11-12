@@ -526,6 +526,8 @@ public:
 
     Web::HTML::MuteState page_mute_state() const { return m_mute_state; }
     void toggle_page_mute_state();
+    bool audio_policy_suppressed() const { return m_audio_policy_suppressed; }
+    void set_audio_policy_suppressed(bool);
     // Shows the content blocker's element picker, or with `zapper` its temporary element remover, on the page.
     void start_content_blocker_element_picker(bool zapper);
 
@@ -693,6 +695,7 @@ public:
     Function<void(PermissionPromptRequest const&, PermissionPromptCallback)> on_request_permission;
     Function<void(PermissionPromptRequest const&)> on_cancel_permission_prompt;
     Function<void(TabIndicator, bool visible)> on_tab_indicator_change;
+    Function<void()> on_audio_activity_change;
     Function<void(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles)> on_request_file_picker;
     Function<void(Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)> on_request_select_dropdown;
     Function<void(Web::KeyEvent const&)> on_finish_handling_key_event;
@@ -876,6 +879,8 @@ protected:
     WebContentPage& focused_navigable_host() const;
     void reset_page_media_state();
     void update_audibility();
+    Web::HTML::MuteState effective_audio_mute_state() const;
+    void update_audio_mute_state_for_hosted_pages();
     void update_microphone_capture();
 
     // A navigation to make again on reload: one the user stopped before its document was activated, or one a crash cut
@@ -1140,6 +1145,7 @@ protected:
     Web::ScreenWakeLockState m_screen_wake_lock_state { Web::ScreenWakeLockState::Released };
 
     Web::HTML::MuteState m_mute_state { Web::HTML::MuteState::Unmuted };
+    bool m_audio_policy_suppressed { false };
 
     CanonicalTraversable* m_top_level_traversable { nullptr };
     Optional<SessionTabId> m_session_tab_id;

@@ -112,6 +112,27 @@ static constexpr auto TAB_STACK_PRESENTATION_KEY = "tabStackPresentation"sv;
 static constexpr auto AUTOMATIC_HIBERNATION_ENABLED_KEY = "automaticHibernationEnabled"sv;
 static constexpr auto AUTOMATIC_HIBERNATION_TIMEOUT_MINUTES_KEY = "automaticHibernationTimeoutMinutes"sv;
 static constexpr auto HIBERNATION_SITE_EXCLUSIONS_KEY = "hibernationSiteExclusions"sv;
+static constexpr auto REMOVE_TAB_SPACING_MAXIMIZED_KEY = "removeTabSpacingMaximized"sv;
+static constexpr auto ALIGN_NEXT_CLOSE_BUTTON_KEY = "alignNextCloseButton"sv;
+static constexpr auto AUTO_OPEN_STACK_EDITOR_KEY = "autoOpenStackEditor"sv;
+static constexpr auto SHOW_TAB_PREVIEW_POPUP_KEY = "showTabPreviewPopup"sv;
+static constexpr auto SHOW_TAB_THUMBNAILS_KEY = "showTabThumbnails"sv;
+static constexpr auto SHOW_TAB_MEMORY_USAGE_KEY = "showTabMemoryUsage"sv;
+static constexpr auto DIM_HIBERNATED_TABS_KEY = "dimHibernatedTabs"sv;
+static constexpr auto DETECT_PAGE_TITLE_NOTIFICATIONS_KEY = "detectPageTitleNotifications"sv;
+static constexpr auto SHOW_UNREAD_INDICATORS_KEY = "showUnreadIndicators"sv;
+static constexpr auto INACTIVE_TAB_DAYS_KEY = "inactiveTabDays"sv;
+static constexpr auto LOAD_PROGRESS_MODE_KEY = "loadProgressMode"sv;
+static constexpr auto CYCLE_ORDER_KEY = "cycleOrder"sv;
+static constexpr auto SHOW_TAB_CYCLER_KEY = "showTabCycler"sv;
+static constexpr auto CYCLER_PRESENTATION_KEY = "cyclerPresentation"sv;
+static constexpr auto SWITCH_TABS_BY_SCROLLING_KEY = "switchTabsByScrolling"sv;
+static constexpr auto MINIMIZE_ACTIVE_TAB_KEY = "minimizeActiveTab"sv;
+static constexpr auto TAB_SELECTION_ENABLED_KEY = "tabSelectionEnabled"sv;
+static constexpr auto INCLUDE_ACTIVE_TAB_IN_INITIAL_SELECTION_KEY = "includeActiveTabInInitialSelection"sv;
+static constexpr auto AUDIO_POLICY_KEY = "audioPolicy"sv;
+static constexpr auto TILING_ENABLED_KEY = "tilingEnabled"sv;
+static constexpr auto SHOW_TITLE_BAR_ON_EACH_TILE_KEY = "showTitleBarOnEachTile"sv;
 static constexpr size_t MAX_HIBERNATION_SITE_EXCLUSIONS = 256;
 static constexpr size_t MAX_HIBERNATION_SITE_BYTES = 512;
 
@@ -466,6 +487,68 @@ static constexpr Optional<TabCloseButtonSide> tab_close_button_side_from_string(
     return {};
 }
 
+static constexpr Optional<TabAudioPolicy> tab_audio_policy_from_string(StringView value)
+{
+    if (value == "play-all"sv) return TabAudioPolicy::PlayAll;
+    if (value == "only-active"sv) return TabAudioPolicy::OnlyActive;
+    if (value == "prioritize-active"sv) return TabAudioPolicy::PrioritizeActive;
+    return {};
+}
+
+static constexpr StringView tab_audio_policy_to_string(TabAudioPolicy value)
+{
+    switch (value) {
+    case TabAudioPolicy::PlayAll: return "play-all"sv;
+    case TabAudioPolicy::OnlyActive: return "only-active"sv;
+    case TabAudioPolicy::PrioritizeActive: return "prioritize-active"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static constexpr Optional<TabCycleOrder> tab_cycle_order_from_string(StringView value)
+{
+    if (value == "tab-order"sv) return TabCycleOrder::TabOrder;
+    if (value == "recently-used"sv) return TabCycleOrder::RecentlyUsed;
+    return {};
+}
+
+static constexpr StringView tab_cycle_order_to_string(TabCycleOrder value)
+{
+    return value == TabCycleOrder::TabOrder ? "tab-order"sv : "recently-used"sv;
+}
+
+static constexpr Optional<TabCyclerPresentation> tab_cycler_presentation_from_string(StringView value)
+{
+    if (value == "list"sv) return TabCyclerPresentation::List;
+    if (value == "thumbnails"sv) return TabCyclerPresentation::Thumbnails;
+    return {};
+}
+
+static constexpr StringView tab_cycler_presentation_to_string(TabCyclerPresentation value)
+{
+    return value == TabCyclerPresentation::List ? "list"sv : "thumbnails"sv;
+}
+
+static constexpr Optional<TabLoadProgressMode> tab_load_progress_mode_from_string(StringView value)
+{
+    if (value == "favicon-spinner"sv) return TabLoadProgressMode::FaviconSpinner;
+    if (value == "progress-bar"sv) return TabLoadProgressMode::ProgressBar;
+    if (value == "favicon-progress"sv) return TabLoadProgressMode::FaviconProgress;
+    if (value == "none"sv) return TabLoadProgressMode::None;
+    return {};
+}
+
+static constexpr StringView tab_load_progress_mode_to_string(TabLoadProgressMode value)
+{
+    switch (value) {
+    case TabLoadProgressMode::FaviconSpinner: return "favicon-spinner"sv;
+    case TabLoadProgressMode::ProgressBar: return "progress-bar"sv;
+    case TabLoadProgressMode::FaviconProgress: return "favicon-progress"sv;
+    case TabLoadProgressMode::None: return "none"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 static constexpr StringView tab_close_button_side_to_string(TabCloseButtonSide value)
 {
     return value == TabCloseButtonSide::Left ? "left"sv : "right"sv;
@@ -599,7 +682,12 @@ static bool is_known_tab_settings_key(StringView key)
         VERTICAL_TABS_ENABLED_KEY, VERTICAL_TABS_EXPANDED_KEY, VERTICAL_TABS_EXPAND_ON_HOVER_KEY,
         VERTICAL_TABS_POSITION_KEY, VERTICAL_TABS_EXPANDED_WIDTH_KEY, EVERYTHING_IN_SIDEBAR_KEY,
         TAB_STACK_PRESENTATION_KEY, AUTOMATIC_HIBERNATION_ENABLED_KEY, AUTOMATIC_HIBERNATION_TIMEOUT_MINUTES_KEY,
-        HIBERNATION_SITE_EXCLUSIONS_KEY);
+        HIBERNATION_SITE_EXCLUSIONS_KEY, REMOVE_TAB_SPACING_MAXIMIZED_KEY, ALIGN_NEXT_CLOSE_BUTTON_KEY,
+        AUTO_OPEN_STACK_EDITOR_KEY, SHOW_TAB_PREVIEW_POPUP_KEY, SHOW_TAB_THUMBNAILS_KEY, SHOW_TAB_MEMORY_USAGE_KEY,
+        DIM_HIBERNATED_TABS_KEY, DETECT_PAGE_TITLE_NOTIFICATIONS_KEY, SHOW_UNREAD_INDICATORS_KEY, INACTIVE_TAB_DAYS_KEY,
+        LOAD_PROGRESS_MODE_KEY, CYCLE_ORDER_KEY, SHOW_TAB_CYCLER_KEY, CYCLER_PRESENTATION_KEY,
+        SWITCH_TABS_BY_SCROLLING_KEY, MINIMIZE_ACTIVE_TAB_KEY, TAB_SELECTION_ENABLED_KEY,
+        INCLUDE_ACTIVE_TAB_IN_INITIAL_SELECTION_KEY, AUDIO_POLICY_KEY, TILING_ENABLED_KEY, SHOW_TITLE_BAR_ON_EACH_TILE_KEY);
 }
 
 static Optional<NewTabPageMode> new_tab_page_mode_from_string(StringView value)
@@ -1404,6 +1492,27 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(CONFIRM_CLOSE_TABS_KEY, m_tab_settings.confirm_close_tabs);
     tab_settings.set(CONFIRM_CLOSE_TAB_THRESHOLD_KEY, m_tab_settings.confirm_close_tab_threshold);
     tab_settings.set(LEAF_DOUBLE_CLICK_ACTION_KEY, leaf_double_click_action_to_string(m_tab_settings.leaf_double_click_action));
+    tab_settings.set(REMOVE_TAB_SPACING_MAXIMIZED_KEY, m_tab_settings.remove_tab_spacing_maximized);
+    tab_settings.set(ALIGN_NEXT_CLOSE_BUTTON_KEY, m_tab_settings.align_next_close_button);
+    tab_settings.set(AUTO_OPEN_STACK_EDITOR_KEY, m_tab_settings.auto_open_stack_editor);
+    tab_settings.set(SHOW_TAB_PREVIEW_POPUP_KEY, m_tab_settings.show_tab_preview_popup);
+    tab_settings.set(SHOW_TAB_THUMBNAILS_KEY, m_tab_settings.show_tab_thumbnails);
+    tab_settings.set(SHOW_TAB_MEMORY_USAGE_KEY, m_tab_settings.show_tab_memory_usage);
+    tab_settings.set(DIM_HIBERNATED_TABS_KEY, m_tab_settings.dim_hibernated_tabs);
+    tab_settings.set(DETECT_PAGE_TITLE_NOTIFICATIONS_KEY, m_tab_settings.detect_page_title_notifications);
+    tab_settings.set(SHOW_UNREAD_INDICATORS_KEY, m_tab_settings.show_unread_indicators);
+    tab_settings.set(INACTIVE_TAB_DAYS_KEY, m_tab_settings.inactive_tab_days);
+    tab_settings.set(LOAD_PROGRESS_MODE_KEY, tab_load_progress_mode_to_string(m_tab_settings.load_progress_mode));
+    tab_settings.set(CYCLE_ORDER_KEY, tab_cycle_order_to_string(m_tab_settings.cycle_order));
+    tab_settings.set(SHOW_TAB_CYCLER_KEY, m_tab_settings.show_tab_cycler);
+    tab_settings.set(CYCLER_PRESENTATION_KEY, tab_cycler_presentation_to_string(m_tab_settings.cycler_presentation));
+    tab_settings.set(SWITCH_TABS_BY_SCROLLING_KEY, m_tab_settings.switch_tabs_by_scrolling);
+    tab_settings.set(MINIMIZE_ACTIVE_TAB_KEY, m_tab_settings.minimize_active_tab);
+    tab_settings.set(TAB_SELECTION_ENABLED_KEY, m_tab_settings.tab_selection_enabled);
+    tab_settings.set(INCLUDE_ACTIVE_TAB_IN_INITIAL_SELECTION_KEY, m_tab_settings.include_active_tab_in_initial_selection);
+    tab_settings.set(AUDIO_POLICY_KEY, tab_audio_policy_to_string(m_tab_settings.audio_policy));
+    tab_settings.set(TILING_ENABLED_KEY, m_tab_settings.tiling_enabled);
+    tab_settings.set(SHOW_TITLE_BAR_ON_EACH_TILE_KEY, m_tab_settings.show_title_bar_on_each_tile);
     tab_settings.set(VERTICAL_TABS_ENABLED_KEY, m_tab_settings.vertical_tabs_enabled);
     tab_settings.set(VERTICAL_TABS_EXPANDED_KEY, m_tab_settings.vertical_tabs_expanded);
     tab_settings.set(VERTICAL_TABS_EXPAND_ON_HOVER_KEY, m_tab_settings.vertical_tabs_expand_on_hover);
@@ -2028,6 +2137,35 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
         if (auto parsed = leaf_double_click_action_from_string(*action); parsed.has_value())
             tab_settings.leaf_double_click_action = *parsed;
     }
+    if (auto value = settings.as_object().get_bool(REMOVE_TAB_SPACING_MAXIMIZED_KEY); value.has_value()) tab_settings.remove_tab_spacing_maximized = *value;
+    if (auto value = settings.as_object().get_bool(ALIGN_NEXT_CLOSE_BUTTON_KEY); value.has_value()) tab_settings.align_next_close_button = *value;
+    if (auto value = settings.as_object().get_bool(AUTO_OPEN_STACK_EDITOR_KEY); value.has_value()) tab_settings.auto_open_stack_editor = *value;
+    if (auto value = settings.as_object().get_bool(SHOW_TAB_PREVIEW_POPUP_KEY); value.has_value()) tab_settings.show_tab_preview_popup = *value;
+    if (auto value = settings.as_object().get_bool(SHOW_TAB_THUMBNAILS_KEY); value.has_value()) tab_settings.show_tab_thumbnails = *value;
+    if (auto value = settings.as_object().get_bool(SHOW_TAB_MEMORY_USAGE_KEY); value.has_value()) tab_settings.show_tab_memory_usage = *value;
+    if (auto value = settings.as_object().get_bool(DIM_HIBERNATED_TABS_KEY); value.has_value()) tab_settings.dim_hibernated_tabs = *value;
+    if (auto value = settings.as_object().get_bool(DETECT_PAGE_TITLE_NOTIFICATIONS_KEY); value.has_value()) tab_settings.detect_page_title_notifications = *value;
+    if (auto value = settings.as_object().get_bool(SHOW_UNREAD_INDICATORS_KEY); value.has_value()) tab_settings.show_unread_indicators = *value;
+    if (auto value = settings.as_object().get_integer<u16>(INACTIVE_TAB_DAYS_KEY); value.has_value()) tab_settings.inactive_tab_days = clamp(*value, static_cast<u16>(1), static_cast<u16>(3650));
+    if (auto value = settings.as_object().get_string(LOAD_PROGRESS_MODE_KEY); value.has_value()) {
+        if (auto parsed = tab_load_progress_mode_from_string(*value); parsed.has_value()) tab_settings.load_progress_mode = *parsed;
+    }
+    if (auto value = settings.as_object().get_string(CYCLE_ORDER_KEY); value.has_value()) {
+        if (auto parsed = tab_cycle_order_from_string(*value); parsed.has_value()) tab_settings.cycle_order = *parsed;
+    }
+    if (auto value = settings.as_object().get_bool(SHOW_TAB_CYCLER_KEY); value.has_value()) tab_settings.show_tab_cycler = *value;
+    if (auto value = settings.as_object().get_string(CYCLER_PRESENTATION_KEY); value.has_value()) {
+        if (auto parsed = tab_cycler_presentation_from_string(*value); parsed.has_value()) tab_settings.cycler_presentation = *parsed;
+    }
+    if (auto value = settings.as_object().get_bool(SWITCH_TABS_BY_SCROLLING_KEY); value.has_value()) tab_settings.switch_tabs_by_scrolling = *value;
+    if (auto value = settings.as_object().get_bool(MINIMIZE_ACTIVE_TAB_KEY); value.has_value()) tab_settings.minimize_active_tab = *value;
+    if (auto value = settings.as_object().get_bool(TAB_SELECTION_ENABLED_KEY); value.has_value()) tab_settings.tab_selection_enabled = *value;
+    if (auto value = settings.as_object().get_bool(INCLUDE_ACTIVE_TAB_IN_INITIAL_SELECTION_KEY); value.has_value()) tab_settings.include_active_tab_in_initial_selection = *value;
+    if (auto value = settings.as_object().get_string(AUDIO_POLICY_KEY); value.has_value()) {
+        if (auto parsed = tab_audio_policy_from_string(*value); parsed.has_value()) tab_settings.audio_policy = *parsed;
+    }
+    if (auto value = settings.as_object().get_bool(TILING_ENABLED_KEY); value.has_value()) tab_settings.tiling_enabled = *value;
+    if (auto value = settings.as_object().get_bool(SHOW_TITLE_BAR_ON_EACH_TILE_KEY); value.has_value()) tab_settings.show_title_bar_on_each_tile = *value;
     normalize_tab_settings(tab_settings, previous);
     return tab_settings;
 }

@@ -886,6 +886,9 @@ void Tab::initialize(Optional<u64> hub_view_id)
         m_window->update_tab_lifecycle_from_view(*this);
         if (previous_state.page_mute_state != view().page_mute_state())
             emit audio_state_changed(tab_index());
+        if (previous_state.plays_audio_indicator_active != view().is_playing_audio()
+            || previous_state.audio_policy_suppressed != view().audio_policy_suppressed())
+            emit audio_state_changed(tab_index());
         if (!previous_state.candidate_wake_retry_ready && view().candidate_wake_retry_ready())
             m_window->statusBar()->showMessage("The saved page could not be restored. Choose Retry Restore to try again.", 0);
         if (previous_state.hibernation_status != view().hibernation_status()

@@ -151,6 +151,29 @@ enum class TabStackPresentation : u8 {
     Compact,
 };
 
+enum class TabAudioPolicy : u8 {
+    PlayAll,
+    OnlyActive,
+    PrioritizeActive,
+};
+
+enum class TabCycleOrder : u8 {
+    TabOrder,
+    RecentlyUsed,
+};
+
+enum class TabCyclerPresentation : u8 {
+    List,
+    Thumbnails,
+};
+
+enum class TabLoadProgressMode : u8 {
+    FaviconSpinner,
+    ProgressBar,
+    FaviconProgress,
+    None,
+};
+
 struct TabSettings {
     // Canonical placement. The legacy vertical fields below are maintained as aliases for existing consumers.
     TabBarPosition tab_bar_position { TabBarPosition::Top };
@@ -181,6 +204,44 @@ struct TabSettings {
     // buttons, and there is no toolbar row. The sidebar is then always on the left.
     bool everything_in_sidebar { false };
     Optional<u16> vertical_tabs_expanded_width;
+
+    // Display and interaction preferences for the stack-aware tab strip.
+    bool remove_tab_spacing_maximized { false };
+    bool align_next_close_button { true };
+    bool auto_open_stack_editor { false };
+    bool show_tab_preview_popup { true };
+    bool show_tab_thumbnails { false };
+    bool show_tab_memory_usage { false };
+    bool dim_hibernated_tabs { true };
+    bool detect_page_title_notifications { false };
+    bool show_unread_indicators { false };
+    u16 inactive_tab_days { 30 };
+    TabLoadProgressMode load_progress_mode { TabLoadProgressMode::FaviconSpinner };
+    TabCycleOrder cycle_order { TabCycleOrder::TabOrder };
+    bool show_tab_cycler { true };
+    TabCyclerPresentation cycler_presentation { TabCyclerPresentation::List };
+    bool switch_tabs_by_scrolling { false };
+    bool minimize_active_tab { false };
+    bool tab_selection_enabled { true };
+    bool include_active_tab_in_initial_selection { true };
+    TabAudioPolicy audio_policy { TabAudioPolicy::PlayAll };
+
+    bool suppresses_background_audio(bool active_tab_is_audible, bool active_tab_is_manually_muted) const
+    {
+        switch (audio_policy) {
+        case TabAudioPolicy::PlayAll:
+            return false;
+        case TabAudioPolicy::OnlyActive:
+            return true;
+        case TabAudioPolicy::PrioritizeActive:
+            return active_tab_is_audible && !active_tab_is_manually_muted;
+        }
+        VERIFY_NOT_REACHED();
+    }
+
+    // B05 consumes these fields; keeping them here makes the settings schema coherent across the split pane work.
+    bool tiling_enabled { false };
+    bool show_title_bar_on_each_tile { true };
 
     // Automatic hibernation of background tabs stays off until the user enables it. Balanced is 4 hours.
     static constexpr u32 default_automatic_hibernation_timeout_minutes = 240;

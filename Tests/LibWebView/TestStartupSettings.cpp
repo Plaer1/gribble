@@ -394,3 +394,109 @@ TEST_CASE(unknown_settings_members_roundtrip)
     EXPECT_EQ(startup.get_string("futureStartup"sv).value_or(String {}), "keep-startup"sv);
     remove_settings_file();
 }
+
+TEST_CASE(tab_state_settings_preserve_legacy_defaults_and_roundtrip_new_modes)
+{
+    WebView::TabSettings legacy;
+    auto parsed = WebView::Settings::parse_tab_settings(JsonValue { JsonObject {} }, legacy);
+    EXPECT_EQ(parsed.audio_policy, WebView::TabAudioPolicy::PlayAll);
+    EXPECT_EQ(parsed.cycle_order, WebView::TabCycleOrder::TabOrder);
+    EXPECT_EQ(parsed.cycler_presentation, WebView::TabCyclerPresentation::List);
+    EXPECT(parsed.align_next_close_button);
+    EXPECT(!parsed.auto_open_stack_editor);
+    EXPECT(!parsed.tiling_enabled);
+    EXPECT(parsed.show_title_bar_on_each_tile);
+
+    JsonObject input;
+    input.set("audioPolicy"sv, "prioritize-active"sv);
+    input.set("cycleOrder"sv, "recently-used"sv);
+    input.set("cyclerPresentation"sv, "thumbnails"sv);
+    input.set("loadProgressMode"sv, "progress-bar"sv);
+    input.set("showTabPreviewPopup"sv, false);
+    input.set("showTabThumbnails"sv, true);
+    input.set("showTabMemoryUsage"sv, true);
+    input.set("dimHibernatedTabs"sv, false);
+    input.set("detectPageTitleNotifications"sv, true);
+    input.set("showUnreadIndicators"sv, true);
+    input.set("inactiveTabDays"sv, 12);
+    input.set("removeTabSpacingMaximized"sv, true);
+    input.set("alignNextCloseButton"sv, false);
+    input.set("autoOpenStackEditor"sv, true);
+    input.set("switchTabsByScrolling"sv, true);
+    input.set("minimizeActiveTab"sv, true);
+    input.set("tabSelectionEnabled"sv, false);
+    input.set("includeActiveTabInInitialSelection"sv, false);
+    input.set("tilingEnabled"sv, true);
+    input.set("showTitleBarOnEachTile"sv, false);
+    parsed = WebView::Settings::parse_tab_settings(JsonValue { input }, legacy);
+    EXPECT_EQ(parsed.audio_policy, WebView::TabAudioPolicy::PrioritizeActive);
+    EXPECT_EQ(parsed.cycle_order, WebView::TabCycleOrder::RecentlyUsed);
+    EXPECT_EQ(parsed.cycler_presentation, WebView::TabCyclerPresentation::Thumbnails);
+    EXPECT_EQ(parsed.load_progress_mode, WebView::TabLoadProgressMode::ProgressBar);
+    EXPECT(!parsed.show_tab_preview_popup);
+    EXPECT(parsed.show_tab_thumbnails);
+    EXPECT(parsed.show_tab_memory_usage);
+    EXPECT(!parsed.dim_hibernated_tabs);
+    EXPECT(parsed.detect_page_title_notifications);
+    EXPECT(parsed.show_unread_indicators);
+    EXPECT_EQ(parsed.inactive_tab_days, 12);
+    EXPECT(parsed.remove_tab_spacing_maximized);
+    EXPECT(!parsed.align_next_close_button);
+    EXPECT(parsed.auto_open_stack_editor);
+    EXPECT(parsed.switch_tabs_by_scrolling);
+    EXPECT(parsed.minimize_active_tab);
+    EXPECT(!parsed.tab_selection_enabled);
+    EXPECT(!parsed.include_active_tab_in_initial_selection);
+    EXPECT(parsed.tiling_enabled);
+    EXPECT(!parsed.show_title_bar_on_each_tile);
+
+    remove_settings_file();
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        settings.set_tab_settings(parsed);
+    }
+    auto reloaded = WebView::Settings::create(settings_path());
+    EXPECT_EQ(reloaded.tab_settings().audio_policy, WebView::TabAudioPolicy::PrioritizeActive);
+    EXPECT_EQ(reloaded.tab_settings().cycle_order, WebView::TabCycleOrder::RecentlyUsed);
+    EXPECT_EQ(reloaded.tab_settings().cycler_presentation, WebView::TabCyclerPresentation::Thumbnails);
+    EXPECT_EQ(reloaded.tab_settings().load_progress_mode, WebView::TabLoadProgressMode::ProgressBar);
+    EXPECT_EQ(reloaded.tab_settings().inactive_tab_days, 12);
+    remove_settings_file();
+}
+
+TEST_CASE(tab_state_settings_reject_unknown_enums_and_bound_inactive_age)
+{
+    JsonObject input;
+    input.set("audioPolicy"sv, "mute-everything"sv);
+    input.set("cycleOrder"sv, "random"sv);
+    input.set("cyclerPresentation"sv, "all-pages"sv);
+    input.set("loadProgressMode"sv, "blink"sv);
+    input.set("inactiveTabDays"sv, 0);
+
+    auto parsed = WebView::Settings::parse_tab_settings(JsonValue { input }, WebView::TabSettings {});
+    EXPECT_EQ(parsed.audio_policy, WebView::TabAudioPolicy::PlayAll);
+    EXPECT_EQ(parsed.cycle_order, WebView::TabCycleOrder::TabOrder);
+    EXPECT_EQ(parsed.cycler_presentation, WebView::TabCyclerPresentation::List);
+    EXPECT_EQ(parsed.load_progress_mode, WebView::TabLoadProgressMode::FaviconSpinner);
+    EXPECT_EQ(parsed.inactive_tab_days, 1);
+
+    input.set("inactiveTabDays"sv, 50000);
+    parsed = WebView::Settings::parse_tab_settings(JsonValue { input }, WebView::TabSettings {});
+    EXPECT_EQ(parsed.inactive_tab_days, 3650);
+}
+
+TEST_CASE(tab_audio_policy_suppression_respects_manual_mute_and_audibility)
+{
+    WebView::TabSettings settings;
+    EXPECT(!settings.suppresses_background_audio(false, false));
+    EXPECT(!settings.suppresses_background_audio(true, false));
+
+    settings.audio_policy = WebView::TabAudioPolicy::OnlyActive;
+    EXPECT(settings.suppresses_background_audio(false, false));
+    EXPECT(settings.suppresses_background_audio(true, true));
+
+    settings.audio_policy = WebView::TabAudioPolicy::PrioritizeActive;
+    EXPECT(!settings.suppresses_background_audio(false, false));
+    EXPECT(settings.suppresses_background_audio(true, false));
+    EXPECT(!settings.suppresses_background_audio(true, true));
+}

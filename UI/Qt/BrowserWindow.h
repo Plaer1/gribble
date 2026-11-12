@@ -376,6 +376,7 @@ private:
     void add_hibernate_submenu(QMenu&, Optional<WebView::SessionTabId>, Optional<WebView::StackId>);
     void add_stack_presentation_submenu(QMenu&);
     void apply_stack_presentation_setting();
+    void update_audio_policy();
     virtual void tab_settings_changed() override;
     void show_model_item_context_menu(WebView::ModelItemId, QPoint);
     bool show_tab_context_menu(Tab&, QPoint);

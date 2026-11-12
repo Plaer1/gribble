@@ -1802,6 +1802,7 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, Optional
         if (activate_tab == Web::HTML::ActivateTab::No && location.kind() == TabLocation::Kind::RelatedTab)
             m_background_tabs_from_related_tab.ensure(placement.source_tab.value()).append(*logical_id);
     }
+    update_audio_policy();
     sync_session_tab_order();
     return *tab;
 }
@@ -1851,6 +1852,7 @@ Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocat
             tab->view().setFocus(Qt::OtherFocusReason);
     } else if (location.kind() == TabLocation::Kind::AfterCurrentTab)
         m_background_tabs_from_current_tab.append(tab);
+    update_audio_policy();
     sync_session_tab_order();
     return *tab;
 }
@@ -4224,6 +4226,7 @@ void BrowserWindow::set_current_tab(Tab* tab)
     }
 
     Application::the().report_active_view();
+    update_audio_policy();
 }
 
 int BrowserWindow::current_tab_index() const
@@ -4885,6 +4888,24 @@ void BrowserWindow::tab_audio_state_changed(int index)
         return;
     if (auto* tab = tab_at(index))
         update_tab_audio_button(*tab);
+    update_audio_policy();
+}
+
+void BrowserWindow::update_audio_policy()
+{
+    bool active_is_audible = m_current_tab && m_current_tab->is_loaded() && m_current_tab->view().is_playing_audio();
+    bool active_is_manually_muted = m_current_tab && m_current_tab->is_loaded()
+        && m_current_tab->view().page_mute_state() == Web::HTML::MuteState::Muted;
+    auto const& settings = Application::settings().tab_settings();
+
+    for (int index = 0; index < tab_count(); ++index) {
+        auto* tab = tab_at(index);
+        if (!tab || !tab->is_loaded())
+            continue;
+        bool suppress = tab != m_current_tab && settings.suppresses_background_audio(active_is_audible, active_is_manually_muted);
+        tab->view().set_audio_policy_suppressed(suppress);
+        update_tab_audio_button(*tab);
+    }
 }
 
 // The tab is shown playing audio, muted or not, while the view shows it playing audio. A muted tab keeps its button, as
@@ -4895,7 +4916,7 @@ void BrowserWindow::update_tab_audio_button(Tab& tab)
     auto* tab_bar = m_tabs_container->tab_bar();
     auto shows_playing_audio = tab.is_loaded() && tab.view().tab_indicator_visible(WebView::TabIndicator::PlayingAudio);
 
-    if (!tab.is_loaded() || (!shows_playing_audio && tab.view().page_mute_state() == Web::HTML::MuteState::Unmuted)) {
+    if (!tab.is_loaded() || (!shows_playing_audio && !tab.view().audio_policy_suppressed() && tab.view().page_mute_state() == Web::HTML::MuteState::Unmuted)) {
         // The tab bar only hides the button it lets go of.
         if (auto* button = tab_bar->tabButton(index, AUDIO_STATE_BUTTON_POSITION)) {
             button->deleteLater();
@@ -4921,7 +4942,8 @@ void BrowserWindow::update_tab_audio_button(Tab& tab)
 
 QIcon BrowserWindow::icon_for_page_mute_state(Tab& tab) const
 {
-    switch (tab.view().page_mute_state()) {
+    auto state = tab.view().audio_policy_suppressed() ? Web::HTML::MuteState::Muted : tab.view().page_mute_state();
+    switch (state) {
     case Web::HTML::MuteState::Muted:
         return create_chrome_icon(ChromeIcon::VolumeMuted, Theme::chrome_palette(*this));
     case Web::HTML::MuteState::Unmuted:
@@ -4933,6 +4955,16 @@ QIcon BrowserWindow::icon_for_page_mute_state(Tab& tab) const
 
 QString BrowserWindow::tool_tip_for_page_mute_state(Tab& tab) const
 {
+    if (tab.view().audio_policy_suppressed() && tab.view().page_mute_state() != Web::HTML::MuteState::Muted) {
+        switch (Application::settings().tab_settings().audio_policy) {
+        case WebView::TabAudioPolicy::OnlyActive:
+            return "Audio paused by the Only Active tab setting. Click to mute this tab manually.";
+        case WebView::TabAudioPolicy::PrioritizeActive:
+            return "Audio paused while the active tab is playing. Click to mute this tab manually.";
+        case WebView::TabAudioPolicy::PlayAll:
+            break;
+        }
+    }
     switch (tab.view().page_mute_state()) {
     case Web::HTML::MuteState::Muted:
         return "Unmute tab";
@@ -6452,6 +6484,7 @@ void BrowserWindow::tab_settings_changed()
     apply_stack_presentation_setting();
     apply_tab_presentation_settings();
     update_automatic_hibernation_timer();
+    update_audio_policy();
 }
 
 void BrowserWindow::apply_tab_presentation_settings()
@@ -6482,8 +6515,9 @@ void BrowserWindow::apply_tab_presentation_settings()
 
 void BrowserWindow::apply_stack_presentation_setting()
 {
+    auto const& settings = Application::settings().tab_settings();
     auto presentation = TabStackStrip::StackPresentation::TwoLevel;
-    switch (Application::settings().tab_settings().stack_presentation) {
+    switch (settings.stack_presentation) {
     case WebView::TabStackPresentation::TwoLevel:
         break;
     case WebView::TabStackPresentation::Accordion:

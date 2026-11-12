@@ -1401,6 +1401,14 @@ void ConnectionFromUI::view_toggle_page_mute_state(u64 view_id)
     }
 }
 
+void ConnectionFromUI::view_set_audio_policy_suppressed(u64 view_id, bool suppressed)
+{
+    if (auto* view = find_view(view_id)) {
+        view->set_audio_policy_suppressed(suppressed);
+        view->push_state_to_ui();
+    }
+}
+
 void ConnectionFromUI::view_take_and_save_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type)
 {
     if (auto* view = find_view(view_id)) {

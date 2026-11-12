@@ -5,6 +5,7 @@ const verticalTabsPosition = document.querySelector("#vertical-tabs-position");
 const tabStackPresentation = document.querySelector("#tab-stack-presentation");
 const automaticHibernationPolicy = document.querySelector("#automatic-hibernation-policy");
 const automaticHibernationTimeout = document.querySelector("#automatic-hibernation-timeout");
+const tabAudioPolicy = document.querySelector("#tab-audio-policy");
 const tabBehaviorControls = [
     ["show-tab-close-button", "showTabCloseButton", "checked"],
     ["tab-close-button-policy", "tabCloseButtonPolicy", "value"],
@@ -66,6 +67,7 @@ const loadSettings = settings => {
     verticalTabsExpandOnHover.checked = !!TAB_SETTINGS.verticalTabsExpandOnHover;
     verticalTabsPosition.value = TAB_SETTINGS.verticalTabsPosition || "left";
     tabStackPresentation.value = TAB_SETTINGS.tabStackPresentation || "two-level";
+    tabAudioPolicy.value = TAB_SETTINGS.audioPolicy || "play-all";
     const timeout = String(TAB_SETTINGS.automaticHibernationTimeoutMinutes || 240);
     const enabled = !!TAB_SETTINGS.automaticHibernationEnabled;
     const preset = ["480", "240", "60"].includes(timeout);
@@ -148,6 +150,11 @@ verticalTabsPosition.addEventListener("change", () => {
 
 tabStackPresentation.addEventListener("change", () => {
     TAB_SETTINGS.tabStackPresentation = tabStackPresentation.value;
+    saveTabSettings();
+});
+
+tabAudioPolicy.addEventListener("change", () => {
+    TAB_SETTINGS.audioPolicy = tabAudioPolicy.value;
     saveTabSettings();
 });
 

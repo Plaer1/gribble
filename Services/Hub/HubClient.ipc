@@ -246,6 +246,8 @@ struct Hub::ViewState {
     Optional<WebView::LogicalTabIdentity> logical_tab_identity;
     Optional<WebView::SessionWindowId> logical_window_id;
     Web::HTML::MuteState page_mute_state;
+    bool audio_policy_suppressed;
+    bool plays_audio_indicator_active;
     WebView::TabRestoreDisposition tab_restore_disposition;
     String restore_failure_message;
     Optional<u64> hibernation_operation_nonce;
