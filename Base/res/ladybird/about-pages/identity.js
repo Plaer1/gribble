@@ -1510,6 +1510,7 @@ document.addEventListener("WebUIMessage", event => {
                 : "Applied the reviewed remote identity policy.";
         }
         if (pendingStatus) setStatus(pendingStatus);
+        else if ($("status").textContent === "Loading identity policy…") setStatus("");
         pendingStatus = null;
     } else if (name === "identityError") {
         if (!pendingRequest || data.requestId !== pendingRequest.requestId) return;
