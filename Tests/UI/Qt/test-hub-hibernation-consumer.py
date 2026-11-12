@@ -440,11 +440,27 @@ def main():
             live_wakes = []
             output = []
             cleanup_observations = {}
+            phase_request_receipts = []
+            def record_phase_request_count(phase):
+                with server.request_lock:
+                    phase_request_receipts.append({
+                        "phase": phase,
+                        "candidate_gets": sum(path == "/hibernation-live" for path in server.requests),
+                        "candidate_responses": sum(path == "/hibernation-live" for path, _ in server.responses),
+                    })
             try:
                 assert process.stdout
                 for line in process.stdout:
                     print(line, end="", flush=True)
                     output.append(line)
+                    if "HIBERNATION_PROCESS_ISOLATION" in line:
+                        record_phase_request_count("initial_document")
+                    elif "HIBERNATION_UI_RELOAD_DONE" in line:
+                        record_phase_request_count("browser_reload")
+                    elif "HIBERNATION_WAKE_1_TITLE" in line:
+                        record_phase_request_count("wake_one")
+                    elif "HIBERNATION_WAKE_2_TITLE" in line:
+                        record_phase_request_count("wake_two")
                     if "HIBERNATION_CYCLE_1_DURABLE" in line or "HIBERNATION_CYCLE_2_DURABLE" in line:
                         expected_url = f"http://127.0.0.1:{server.server_port}/hibernation-live"
                         source = verify_durable_terminal(profile, line, expected_url)
@@ -480,6 +496,7 @@ def main():
                     "requests": request_counts,
                     "cache_control_responses": [entry for entry in server.cache_control_responses if entry[0] == "/hibernation-live"],
                     "navigation_headers": server.hibernation_request_headers,
+                    "phase_request_receipts": phase_request_receipts,
                     "durable_sources": durable_sources,
                     "live_wakes": live_wakes,
                     "cleanup_observations": cleanup_observations,
@@ -500,16 +517,31 @@ def main():
                 cache_control_responses = list(server.cache_control_responses)
                 hibernation_statuses = [status for path, status in server.responses if path == "/hibernation-live"]
                 navigation_headers = list(server.hibernation_request_headers)
-            expected_candidate_gets = 4 if mode in ("reload-capture", "reload-capture-bypass") else 3
-            assert requests["/hibernation-live"] == expected_candidate_gets, f"expected initial, reload-if-enabled, and two wake GETs, got {requests}"
-            assert hibernation_statuses == [200] * expected_candidate_gets, f"not every source/reload/wake returned its document: {hibernation_statuses}"
+            if mode in ("reload-capture", "reload-capture-bypass"):
+                phase_counts = {receipt["phase"]: receipt["candidate_gets"] for receipt in phase_request_receipts}
+                phase_responses = {receipt["phase"]: receipt["candidate_responses"] for receipt in phase_request_receipts}
+                assert phase_counts.get("initial_document") == 1, phase_request_receipts
+                assert phase_counts.get("browser_reload") == 2, f"native NoCache/Reload operation did not reach the HTTP server: {phase_request_receipts}"
+                assert phase_responses.get("browser_reload") == 2, f"browser reload did not receive its network response before script completion: {phase_request_receipts}"
+                previous_count = 2
+                for phase in ("wake_one", "wake_two"):
+                    current_count = phase_counts.get(phase)
+                    assert current_count in (previous_count, previous_count + 1), f"{phase} produced an unexpected number of network requests: {phase_request_receipts}"
+                    assert phase_responses.get(phase) == current_count, f"{phase} network response count did not settle before author script: {phase_request_receipts}"
+                    previous_count = current_count
+                expected_candidate_gets = previous_count
+                assert requests["/hibernation-live"] == expected_candidate_gets, f"phase receipts disagree with request count: {phase_request_receipts}, {requests}"
+            else:
+                expected_candidate_gets = 3
+                assert requests["/hibernation-live"] == expected_candidate_gets, f"expected initial and two wake GETs, got {requests}"
+            assert hibernation_statuses == [200] * expected_candidate_gets, f"not every recorded network response returned its document: {hibernation_statuses}"
             assert requests["/a"] == 1 and set(requests) == {"/a", "/hibernation-live", "/favicon.ico"}, requests
             assert requests["/favicon.ico"] >= 1 and server.favicon_error_body_bytes > 0
             if mode in ("reload-capture", "reload-capture-bypass"):
                 cacheable_responses = [header for path, header in cache_control_responses if path == "/hibernation-live"]
                 assert len(cacheable_responses) == expected_candidate_gets and all(header == "public, max-age=3600" for header in cacheable_responses), cacheable_responses
                 assert len(navigation_headers) == expected_candidate_gets and navigation_headers[1].get("sec-fetch-site") == "none" and "referer" not in navigation_headers[1], navigation_headers
-                print(f"PASS: native UI reload ({mode}) issued a fresh GET for a cacheable response with native Sec-Fetch/referrer metadata before release and storage-restoring wakes.")
+                print(f"PASS: native UI reload ({mode}) issued a fresh cache-revalidating GET with native Sec-Fetch/referrer metadata; subsequent storage-restoring wakes may use their fresh HTTP cache entries.")
             else:
                 print("PASS: two native Hub releases reached exact terminal process births; each activation restored storage before the first script.")
     finally:
