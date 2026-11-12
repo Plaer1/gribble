@@ -44,12 +44,13 @@ static void write_settings_file(StringView contents)
     MUST(file->write_until_depleted(contents.bytes()));
 }
 
-TEST_CASE(restoring_the_previous_session_is_on_for_a_new_profile)
+TEST_CASE(new_profiles_start_at_the_start_page_by_default)
 {
     remove_settings_file();
 
     auto settings = WebView::Settings::create(settings_path());
-    EXPECT(settings.restore_previous_session());
+    EXPECT(!settings.restore_previous_session());
+    EXPECT_EQ(settings.startup_settings().mode, WebView::StartupMode::StartPage);
 }
 
 TEST_CASE(new_profiles_default_to_the_dashboard_but_persisted_new_tab_urls_are_preserved)
@@ -89,13 +90,25 @@ TEST_CASE(restoring_the_previous_session_is_persistent)
     remove_settings_file();
 }
 
-TEST_CASE(a_non_boolean_saved_value_uses_the_new_profile_default)
+TEST_CASE(a_non_boolean_legacy_startup_value_uses_the_start_page_default)
 {
     remove_settings_file();
     write_settings_file(R"({"restorePreviousSession":"yes"})"sv);
 
     auto settings = WebView::Settings::create(settings_path());
+    EXPECT(!settings.restore_previous_session());
+    EXPECT_EQ(settings.startup_settings().mode, WebView::StartupMode::StartPage);
+    remove_settings_file();
+}
+
+TEST_CASE(legacy_restore_true_migrates_to_last_session)
+{
+    remove_settings_file();
+    write_settings_file(R"({"restorePreviousSession":true})"sv);
+
+    auto settings = WebView::Settings::create(settings_path());
     EXPECT(settings.restore_previous_session());
+    EXPECT_EQ(settings.startup_settings().mode, WebView::StartupMode::LastSession);
     remove_settings_file();
 }
 
