@@ -697,8 +697,8 @@ TEST_CASE(local_fallback_drag_shows_same_title_ghost_and_clears_on_ungrab)
 {
     TabModel model;
     MUST(model.insert_tabs({
-        { .id = 1, .window_id = 1, .url = stack_strip_url(), .title = "Source tab"_string },
-        { .id = 2, .window_id = 1, .url = stack_strip_url(), .title = "Target tab"_string },
+        { .id = 1, .window_id = 1, .title = "Source tab"_string, .url = stack_strip_url() },
+        { .id = 2, .window_id = 1, .title = "Target tab"_string, .url = stack_strip_url() },
     }));
     QPointer<QLabel> ghost_guard;
     {
