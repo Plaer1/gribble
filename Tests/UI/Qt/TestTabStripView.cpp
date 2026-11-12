@@ -413,7 +413,7 @@ TEST_CASE(hidden_or_modified_close_glyph_hit_regions_remain_tab_selection)
     QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local), QPointF(local), QPointF(global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
     QApplication::sendEvent(view.viewport(), &release);
     EXPECT_EQ(closes, 0u);
-    EXPECT_EQ(view.selected(), Optional<ModelItemId> { ModelItemId::tab(2) });
+    EXPECT(view.selected() == Optional<ModelItemId> { ModelItemId::tab(2) });
 
     auto selected = view.item_rect_global(ModelItemId::tab(2));
     ASSERT(selected.has_value());
@@ -425,7 +425,7 @@ TEST_CASE(hidden_or_modified_close_glyph_hit_regions_remain_tab_selection)
     QMouseEvent modified_release(QEvent::MouseButtonRelease, QPointF(local), QPointF(local), QPointF(global), Qt::LeftButton, Qt::NoButton, Qt::ControlModifier);
     QApplication::sendEvent(view.viewport(), &modified_release);
     EXPECT_EQ(closes, 0u);
-    EXPECT(view.selected_tab_ids().contains(2));
+    EXPECT(view.selected_tab_ids().contains_slow(SessionTabId { 2 }));
 }
 
 TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_keeps_viewport)
