@@ -534,6 +534,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
             m_site_settings_popover->set_content_blocking(view().content_blocking_snapshot());
     });
     view().on_content_blocking_change = [this](auto const&) {
+        emit content_blocking_changed();
         if (m_site_settings_popover && m_site_settings_popover->isVisible() && !m_content_blocking_update_timer->isActive())
             m_content_blocking_update_timer->start();
     };

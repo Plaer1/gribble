@@ -150,6 +150,9 @@ enum class ActionID {
     NavigatorCompatibilityMode,
     EnableScripting,
     BlockPopUps,
+
+    BlockElement,
+    TemporarilyHideElement,
 };
 
 using ActionText = Variant<StringView, String>;

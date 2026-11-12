@@ -183,6 +183,21 @@ static void add_spelling_actions(Menu& menu, u64 view_id, ContextMenuRequest con
     }));
 }
 
+static void add_content_blocking_actions(Menu& menu, RemoteView& view)
+{
+    auto snapshot = view.content_blocking_snapshot();
+    if (!snapshot.site.has_value() || !snapshot.enabled())
+        return;
+    auto view_id = view.view_id();
+    menu.add_separator();
+    menu.add_action(Action::create("Block element on this site…"sv, ActionID::BlockElement, on_view(view_id, [](RemoteView& current_view) {
+        current_view.start_content_blocker_element_picker(false);
+    })));
+    menu.add_action(Action::create("Temporarily hide element…"sv, ActionID::TemporarilyHideElement, on_view(view_id, [](RemoteView& current_view) {
+        current_view.start_content_blocker_element_picker(true);
+    })));
+}
+
 static void add_copy_link_to_highlight_action(Menu& menu, RemoteView& view, ContextMenuRequest const& request)
 {
     if (request.makes_link_to_highlight)
@@ -222,6 +237,7 @@ static NonnullRefPtr<Menu> create_page_context_menu(RemoteView& view, ContextMen
     menu->add_separator();
     add_search_action(*menu, view_id, request.selected_text);
     add_copy_link_to_highlight_action(*menu, view, request);
+    add_content_blocking_actions(*menu, view);
     menu->add_separator();
     if (is_about_page) {
         auto view_source_action = Action::create("View Page Source"sv, ActionID::ViewSource, [view_id] {
@@ -267,6 +283,7 @@ static NonnullRefPtr<Menu> create_link_context_menu(RemoteView& view, ContextMen
     auto menu = Menu::create("Link Context Menu"sv);
     add_link_actions(*menu, view, *request.link_navigation);
     add_copy_link_to_highlight_action(*menu, view, request);
+    add_content_blocking_actions(*menu, view);
     add_inspect_element_action(*menu, view.view_id(), request);
     return menu;
 }

@@ -32,10 +32,193 @@ const loadMoreRequestLog = document.querySelector("#load-more-content-blocking-l
 
 const maximumCustomFilterSize = 4 * 1024 * 1024;
 const maximumDynamicRulesSize = 1024 * 1024;
+let requestLogPageSize = 100;
+
+// Group the existing native-backed controls into focused views without duplicating any settings state.
+function buildBlockingSettingsViews() {
+    const root = document.querySelector("#tab-blocking");
+    if (!root || root.dataset.viewsBuilt === "true") return;
+    root.dataset.viewsBuilt = "true";
+
+    const specs = [
+        ["overview", "Overview", "Global protection and compatibility choices."],
+        ["exceptions", "Site exceptions", "Sites where blocking is turned off."],
+        ["lists", "Filter lists", "Choose and update trusted filter lists."],
+        ["filters", "My filters", "Your saved Adblock-compatible rules."],
+        ["advanced", "Dynamic rules", "Advanced rules and session-only exceptions."],
+        ["log", "Request log", "Optional, session-only decision history."],
+    ];
+    const nav = document.createElement("nav");
+    nav.className = "blocking-settings-nav";
+    nav.setAttribute("aria-label", "Content blocking sections");
+    nav.setAttribute("role", "tablist");
+    const panels = new Map();
+    const buttons = new Map();
+    for (const [id, title, description] of specs) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.id = `blocking-tab-${id}`;
+        button.setAttribute("role", "tab");
+        button.setAttribute("aria-controls", `blocking-panel-${id}`);
+        button.setAttribute("aria-selected", "false");
+        button.tabIndex = -1;
+        button.textContent = title;
+        nav.append(button);
+        const panel = document.createElement("section");
+        panel.id = `blocking-panel-${id}`;
+        panel.className = "blocking-panel";
+        panel.setAttribute("role", "tabpanel");
+        panel.setAttribute("aria-labelledby", button.id);
+        panel.hidden = true;
+        const heading = document.createElement("h2");
+        heading.textContent = title;
+        const intro = document.createElement("p");
+        intro.className = "blocking-panel-intro description";
+        intro.textContent = description;
+        panel.append(heading, intro);
+        panels.set(id, panel);
+        buttons.set(id, button);
+        button.addEventListener("click", () => activateBlockingPanel(id));
+        button.addEventListener("keydown", event => {
+            const index = specs.findIndex(spec => spec[0] === id);
+            let next = null;
+            if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (index + 1) % specs.length;
+            if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (index + specs.length - 1) % specs.length;
+            if (event.key === "Home") next = 0;
+            if (event.key === "End") next = specs.length - 1;
+            if (next !== null) { event.preventDefault(); const nextId = specs[next][0]; activateBlockingPanel(nextId); buttons.get(nextId).focus(); }
+        });
+    }
+
+    const directCards = [...root.querySelectorAll(":scope > .card")];
+    if (directCards[0]) panels.get("overview").append(directCards[0]);
+    if (directCards[1]) panels.get("overview").append(directCards[1]);
+
+    const exceptions = root.querySelector("#content-blocker-disabled-sites-section");
+    const emptyExceptions = document.createElement("p");
+    emptyExceptions.className = "blocking-empty-state";
+    emptyExceptions.id = "content-blocker-no-disabled-sites";
+    emptyExceptions.textContent = "No site exceptions. Blocking follows the global setting on every site.";
+    panels.get("exceptions").append(emptyExceptions);
+    if (exceptions) panels.get("exceptions").append(exceptions);
+
+    const lists = root.querySelector(":scope > .list-section");
+    const languageLists = [...root.querySelectorAll(":scope > details")].find(node => node.querySelector("summary")?.textContent.includes("language-specific"));
+    const template = root.querySelector(":scope > template#filter-list-row");
+    if (template) panels.get("lists").append(template);
+    if (lists) panels.get("lists").append(lists);
+    if (languageLists) panels.get("lists").append(languageLists);
+
+    const customHeading = [...root.querySelectorAll(":scope > h3")].find(node => node.textContent.trim() === "Custom filters");
+    if (customHeading) {
+        const customCard = customHeading.nextElementSibling;
+        panels.get("filters").append(customHeading);
+        if (customCard) panels.get("filters").append(customCard);
+    }
+    const dynamicRules = [...root.querySelectorAll(":scope > details")].find(node => node.querySelector("summary")?.textContent.includes("Advanced dynamic rules"));
+    if (dynamicRules) panels.get("advanced").append(dynamicRules);
+    const requestLog = root.querySelector(":scope > #content-blocking-log-panel");
+    if (requestLog) panels.get("log").append(requestLog);
+
+    const logTools = document.createElement("div");
+    logTools.className = "blocking-list-tools";
+    const logSearchLabel = document.createElement("label");
+    logSearchLabel.textContent = "Search loaded entries";
+    const logSearch = document.createElement("input");
+    logSearch.id = "blocking-log-search";
+    logSearch.type = "search";
+    logSearch.autocomplete = "off";
+    logSearchLabel.append(logSearch);
+    const pageSizeLabel = document.createElement("label");
+    pageSizeLabel.textContent = "Rows per page";
+    const pageSize = document.createElement("select");
+    pageSize.id = "blocking-log-page-size";
+    for (const size of [25, 50, 100]) {
+        const option = document.createElement("option");
+        option.value = String(size);
+        option.textContent = String(size);
+        if (size === requestLogPageSize) option.selected = true;
+        pageSize.append(option);
+    }
+    pageSizeLabel.append(pageSize);
+    logTools.append(logSearchLabel, pageSizeLabel);
+    requestLogSummary.before(logTools);
+    const filterLogEntries = () => {
+        const query = logSearch.value.trim().toLocaleLowerCase();
+        for (const row of requestLogEntries.children)
+            row.hidden = !row.dataset.logSearch?.includes(query);
+    };
+    logSearch.addEventListener("input", filterLogEntries);
+    pageSize.addEventListener("change", () => {
+        requestLogPageSize = Number(pageSize.value);
+        loadRequestLog(true);
+    });
+    window.filterContentBlockingLogEntries = filterLogEntries;
+
+    const content = document.createElement("div");
+    content.className = "blocking-settings-content";
+    for (const [id] of specs) content.append(panels.get(id));
+    root.prepend(nav);
+    root.append(content);
+    activateBlockingPanel("overview");
+}
+
+function activateBlockingPanel(id) {
+    for (const button of document.querySelectorAll("#tab-blocking .blocking-settings-nav [role=tab]")) {
+        const active = button.id === `blocking-tab-${id}`;
+        button.setAttribute("aria-selected", String(active));
+        button.tabIndex = active ? 0 : -1;
+        document.getElementById(button.getAttribute("aria-controls")).hidden = !active;
+    }
+    if (id === "log") document.querySelector("#content-blocking-log-panel").open = true;
+    if (id === "advanced") [...document.querySelectorAll("#tab-blocking details")].find(node => node.querySelector("summary")?.textContent.includes("Advanced dynamic rules")).open = true;
+}
+
+function addBlockingListTools() {
+    const listHeading = document.querySelector("#tab-blocking .list-heading");
+    const listRoot = document.querySelector("#content-blocker-lists");
+    if (!listHeading || !listRoot || document.querySelector("#blocking-list-search")) return;
+    const tools = document.createElement("div");
+    tools.className = "blocking-list-tools";
+    const searchLabel = document.createElement("label");
+    searchLabel.textContent = "Find a filter list";
+    const search = document.createElement("input");
+    search.id = "blocking-list-search";
+    search.type = "search";
+    search.autocomplete = "off";
+    searchLabel.append(search);
+    const categoryLabel = document.createElement("label");
+    categoryLabel.textContent = "Show";
+    const category = document.createElement("select");
+    category.id = "blocking-list-category";
+    for (const [value, label] of [["all", "All lists"], ["enabled", "Enabled"], ["added", "Added by you"]]) {
+        const option = document.createElement("option"); option.value = value; option.textContent = label; category.append(option);
+    }
+    categoryLabel.append(category);
+    tools.append(searchLabel, categoryLabel);
+    listHeading.after(tools);
+    const apply = () => {
+        const query = search.value.trim().toLocaleLowerCase();
+        for (const row of [...listRoot.children, ...document.querySelector("#language-content-blocker-lists").children]) {
+            const matchText = row.dataset.filterSearch?.includes(query) ?? true;
+            const matchCategory = category.value === "all" || (category.value === "enabled" && row.dataset.enabled === "true") || (category.value === "added" && row.dataset.added === "true");
+            row.hidden = !matchText || !matchCategory;
+        }
+    };
+    search.addEventListener("input", apply);
+    category.addEventListener("change", apply);
+    window.filterBlockingListRows = apply;
+}
+
+buildBlockingSettingsViews();
+addBlockingListTools();
+
 
 let updateTimer;
 let savedCustomFilters = "";
 let savedDynamicRules = "";
+let nextCustomFiltersRequestId = 1;
+let pendingCustomFiltersRequest = null;
 let nextDynamicRulesRequestId = 1;
 let nextRequestLogRequestId = 1;
 let nextLogRuleRequestId = 1;
@@ -49,12 +232,13 @@ function loadRequestLog(reset = true) {
     const requestId = nextRequestLogRequestId++;
     const cursor = reset ? null : requestLogCursor;
     activeRequestLogRequest = { requestId, reset };
-    ladybird.sendMessage("loadContentBlockingLog", { requestId, cursor, limit: 100 });
+    ladybird.sendMessage("loadContentBlockingLog", { requestId, cursor, limit: requestLogPageSize });
 }
 
 function createRequestLogRow(entry) {
     const row = document.createElement("div");
     row.className = "description content-blocking-log-entry";
+    row.dataset.logSearch = [entry.action, entry.type, entry.source ?? "", entry.destination, entry.filter ?? ""].join(" ").toLocaleLowerCase();
     if (typeof entry.actionHandle === "string")
         row.dataset.actionHandle = entry.actionHandle;
     const summary = document.createElement("div");
@@ -171,6 +355,11 @@ function createListRow(list, removable = false) {
     }
     if (list.lastUpdateError) {
         details.textContent += ` · Update failed: ${list.lastUpdateError}`;
+        if (list.lastUpdatedAt) details.textContent += " · The last good copy remains active.";
+    }
+    if (Number.isFinite(list.lastUpdatedAt) && list.lastUpdatedAt > 0) {
+        const updated = new Date(list.lastUpdatedAt);
+        details.textContent += ` · Last successful update: ${new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(updated)}`;
     }
     if (list.enabled && list.url && !list.lastUpdatedAt) {
         details.textContent += " · Selected; filtering starts after the first successful download.";
@@ -179,6 +368,9 @@ function createListRow(list, removable = false) {
         details.textContent += ` · Compatibility: ${list.compatibilityWarning}`;
     }
 
+    row.dataset.added = String(removable);
+    row.dataset.enabled = String(list.enabled);
+    row.dataset.filterSearch = `${name} ${list.url ?? ""}`.toLocaleLowerCase();
     toggle.checked = list.enabled;
     toggle.addEventListener("change", () => {
         ladybird.sendMessage("setContentBlockerListEnabled", { identifier: list.identifier, enabled: toggle.checked });
@@ -242,6 +434,7 @@ function loadSettings(settings) {
         const sites = [...(contentBlockers.disabledSites ?? [])].sort();
         disabledSites.replaceChildren(...sites.map(createDisabledSiteRow));
         disabledSitesSection.hidden = sites.length === 0;
+        document.querySelector("#content-blocker-no-disabled-sites").hidden = sites.length !== 0;
     }
 
     if (Object.hasOwn(settings, "contentBlockerLists")) {
@@ -252,6 +445,7 @@ function loadSettings(settings) {
             const container = list.builtIn && list.languageSpecific ? languageLists : contentBlockerLists;
             container.append(createListRow(list, !list.builtIn));
         }
+        window.filterBlockingListRows?.();
     }
 
     if (Object.hasOwn(settings, "contentBlockerListUpdateInProgress")) {
@@ -311,8 +505,8 @@ addSubscription.addEventListener("click", () => {
         subscriptionStatus.innerText = "Enter an HTTP or HTTPS URL.";
         return;
     }
+    subscriptionStatus.textContent = "Adding list…";
     ladybird.sendMessage("addCustomContentBlockerSubscription", subscriptionUrl.value);
-    subscriptionUrl.value = "";
 });
 
 updateLists.addEventListener("click", () => {
@@ -358,8 +552,18 @@ saveCustomFilters.addEventListener("click", () => {
         customFilters.focus();
         return;
     }
-    ladybird.sendMessage("setCustomContentBlockerFilters", customFilters.value);
-    customFiltersStatus.innerText = "Saved";
+    if (nextCustomFiltersRequestId > Number.MAX_SAFE_INTEGER) {
+        customFiltersStatus.textContent = "Unable to issue an update request. Reload this settings page and try again.";
+        return;
+    }
+    const requestId = nextCustomFiltersRequestId++;
+    pendingCustomFiltersRequest = { requestId, filters: customFilters.value };
+    saveCustomFilters.disabled = true;
+    customFiltersStatus.textContent = "Updating filters…";
+    ladybird.sendMessage("setCustomContentBlockerFilters", {
+        requestId,
+        filters: pendingCustomFiltersRequest.filters,
+    });
 });
 
 saveDynamicRules.addEventListener("click", () => {
@@ -393,6 +597,19 @@ document.addEventListener("WebUIMessage", event => {
         const result = event.detail.data;
         const status = result.operation === "subscription" ? subscriptionStatus : localListStatus;
         status.innerText = result.message;
+        if (result.operation === "subscription" && result.message === "Subscription added.") subscriptionUrl.value = "";
+    } else if (event.detail.name === "customContentBlockerFiltersResult") {
+        const result = event.detail.data;
+        if (!pendingCustomFiltersRequest || result.requestId !== pendingCustomFiltersRequest.requestId) return;
+        const pending = pendingCustomFiltersRequest;
+        pendingCustomFiltersRequest = null;
+        saveCustomFilters.disabled = false;
+        if (result.success) {
+            savedCustomFilters = pending.filters;
+            customFiltersStatus.textContent = result.message || "Filters updated; reload pages to apply.";
+        } else {
+            customFiltersStatus.textContent = result.message || "Unable to update custom filters.";
+        }
     } else if (event.detail.name === "contentBlockerSocialEmbedTagResult") {
         const result = event.detail.data;
         socialEmbedStatus.textContent = result.message;
@@ -418,6 +635,7 @@ document.addEventListener("WebUIMessage", event => {
         if (activeRequestLogRequest.reset) requestLogEntries.replaceChildren();
         for (const entry of result.entries ?? []) requestLogEntries.append(createRequestLogRow(entry));
         while (requestLogEntries.children.length > 300) requestLogEntries.firstElementChild.remove();
+        window.filterContentBlockingLogEntries?.();
         requestLogCursor = result.nextCursor ?? null;
         loadMoreRequestLog.hidden = !result.hasMore;
         requestLogSummary.textContent = `${result.entryCount ?? requestLogEntries.children.length} retained entries · ${result.dropped ?? 0} events omitted by transport limits${result.hasGap ? " · older entries were evicted" : ""}`;

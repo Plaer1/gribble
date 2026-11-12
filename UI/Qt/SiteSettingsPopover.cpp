@@ -167,6 +167,82 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
 
     add_separator(*m_site_page, *layout, 12, 6);
 
+    // Whether content blocking is on for the site, and what it blocked on the page.
+    auto* blocking_row = new QHBoxLayout;
+    blocking_row->setContentsMargins(10, 0, 10, 0);
+    blocking_row->setSpacing(10);
+    m_content_blocking_icon = create_icon(*m_site_page);
+    blocking_row->addWidget(m_content_blocking_icon);
+    auto* blocking_label = new QLabel("Content blocking", m_site_page);
+    blocking_label->setFixedHeight(ROW_HEIGHT);
+    blocking_row->addWidget(blocking_label, 1);
+    m_content_blocking_switch = new PopoverSwitch(m_site_page);
+    m_content_blocking_switch->setAccessibleName("Content blocking on this site");
+    QObject::connect(m_content_blocking_switch, &QCheckBox::toggled, this, [this](bool enabled) {
+        if (on_content_blocking_toggle)
+            on_content_blocking_toggle(enabled);
+    });
+    blocking_row->addWidget(m_content_blocking_switch);
+    layout->addLayout(blocking_row);
+    m_content_blocking_status = new QLabel(m_site_page);
+    m_content_blocking_status->setObjectName("LadybirdSiteSettingsDetail");
+    m_content_blocking_status->setWordWrap(true);
+    m_content_blocking_status->setContentsMargins(36, 0, 10, 4);
+    layout->addWidget(m_content_blocking_status);
+
+    m_blocked_row = new QPushButton(m_site_page);
+    m_blocked_row->setObjectName("LadybirdPopoverRow");
+    m_blocked_row->setAccessibleName("Blocked on this page");
+    m_blocked_row->setFixedHeight(ROW_HEIGHT);
+    m_blocked_row->setAttribute(Qt::WA_LayoutUsesWidgetRect);
+    auto* blocked_row_layout = new QHBoxLayout(m_blocked_row);
+    blocked_row_layout->setContentsMargins(10, 0, 10, 0);
+    blocked_row_layout->setSpacing(10);
+    // NB: A box layout puts no spacing after a spacer, so this spacer covers the icon and its spacing in the rows above.
+    blocked_row_layout->addSpacing(26);
+    auto* blocked_label = new QLabel("Blocked on this page", m_blocked_row);
+    blocked_label->setAttribute(Qt::WA_TransparentForMouseEvents);
+    blocked_row_layout->addWidget(blocked_label, 1);
+    m_blocked_count = new QLabel(m_blocked_row);
+    m_blocked_count->setObjectName("LadybirdSiteSettingsDetail");
+    m_blocked_count->setAttribute(Qt::WA_TransparentForMouseEvents);
+    blocked_row_layout->addWidget(m_blocked_count);
+    m_blocked_row_chevron = new QLabel(m_blocked_row);
+    m_blocked_row_chevron->setFixedSize(12, 12);
+    m_blocked_row_chevron->setAttribute(Qt::WA_TransparentForMouseEvents);
+    blocked_row_layout->addWidget(m_blocked_row_chevron);
+    QObject::connect(m_blocked_row, &QPushButton::clicked, this, [this] { show_blocked_resources(true); });
+    layout->addWidget(m_blocked_row);
+
+    // Element picker (saves a rule to the personal filters) and zapper (removes elements until the page reloads).
+    auto* element_links = new QHBoxLayout;
+    element_links->setContentsMargins(30, 0, 4, 0);
+    m_block_element_link = create_link(*m_site_page, "Block element…");
+    m_block_element_link->setAccessibleName("Block an element on this page");
+    QObject::connect(m_block_element_link, &QPushButton::clicked, this, [this] {
+        close();
+        if (on_pick_element)
+            on_pick_element();
+    });
+    element_links->addWidget(m_block_element_link);
+    m_zap_element_link = create_link(*m_site_page, "Temporarily hide…");
+    m_zap_element_link->setAccessibleName("Temporarily hide elements until this page reloads");
+    QObject::connect(m_zap_element_link, &QPushButton::clicked, this, [this] {
+        close();
+        if (on_zap_element)
+            on_zap_element();
+    });
+    element_links->addWidget(m_zap_element_link);
+    auto* blocking_settings_link = create_link(*m_site_page, "Filter settings…");
+    QObject::connect(blocking_settings_link, &QPushButton::clicked, this, [this] {
+        close();
+        if (on_open_filter_lists)
+            on_open_filter_lists();
+    });
+    element_links->addWidget(blocking_settings_link);
+    element_links->addStretch(1);
+    layout->addLayout(element_links);
+
     // The permissions the user decided for the site, or the page asked for. The rows are made for each site shown.
     m_permission_rows = new QWidget(m_site_page);
     auto* permission_rows_layout = new QVBoxLayout(m_permission_rows);
@@ -230,70 +306,6 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     });
     force_dark_row->addWidget(m_force_dark_switch);
     layout->addLayout(force_dark_row);
-
-    // Whether content blocking is on for the site, and what it blocked on the page.
-    auto* blocking_row = new QHBoxLayout;
-    blocking_row->setContentsMargins(10, 0, 10, 0);
-    blocking_row->setSpacing(10);
-    m_content_blocking_icon = create_icon(*m_site_page);
-    blocking_row->addWidget(m_content_blocking_icon);
-    auto* blocking_label = new QLabel("Content blocking", m_site_page);
-    blocking_label->setFixedHeight(ROW_HEIGHT);
-    blocking_row->addWidget(blocking_label, 1);
-    m_content_blocking_switch = new PopoverSwitch(m_site_page);
-    m_content_blocking_switch->setAccessibleName("Content blocking on this site");
-    QObject::connect(m_content_blocking_switch, &QCheckBox::toggled, this, [this](bool enabled) {
-        if (on_content_blocking_toggle)
-            on_content_blocking_toggle(enabled);
-    });
-    blocking_row->addWidget(m_content_blocking_switch);
-    layout->addLayout(blocking_row);
-
-    m_blocked_row = new QPushButton(m_site_page);
-    m_blocked_row->setObjectName("LadybirdPopoverRow");
-    m_blocked_row->setAccessibleName("Blocked on this page");
-    m_blocked_row->setFixedHeight(ROW_HEIGHT);
-    m_blocked_row->setAttribute(Qt::WA_LayoutUsesWidgetRect);
-    auto* blocked_row_layout = new QHBoxLayout(m_blocked_row);
-    blocked_row_layout->setContentsMargins(10, 0, 10, 0);
-    blocked_row_layout->setSpacing(10);
-    // NB: A box layout puts no spacing after a spacer, so this spacer covers the icon and its spacing in the rows above.
-    blocked_row_layout->addSpacing(26);
-    auto* blocked_label = new QLabel("Blocked on this page", m_blocked_row);
-    blocked_label->setAttribute(Qt::WA_TransparentForMouseEvents);
-    blocked_row_layout->addWidget(blocked_label, 1);
-    m_blocked_count = new QLabel(m_blocked_row);
-    m_blocked_count->setObjectName("LadybirdSiteSettingsDetail");
-    m_blocked_count->setAttribute(Qt::WA_TransparentForMouseEvents);
-    blocked_row_layout->addWidget(m_blocked_count);
-    m_blocked_row_chevron = new QLabel(m_blocked_row);
-    m_blocked_row_chevron->setFixedSize(12, 12);
-    m_blocked_row_chevron->setAttribute(Qt::WA_TransparentForMouseEvents);
-    blocked_row_layout->addWidget(m_blocked_row_chevron);
-    QObject::connect(m_blocked_row, &QPushButton::clicked, this, [this] { show_blocked_resources(true); });
-    layout->addWidget(m_blocked_row);
-
-    // Element picker (saves a rule to the personal filters) and zapper (removes elements until the page reloads).
-    auto* element_links = new QHBoxLayout;
-    element_links->setContentsMargins(30, 0, 4, 0);
-    m_block_element_link = create_link(*m_site_page, "Block element…");
-    m_block_element_link->setAccessibleName("Block an element on this page");
-    QObject::connect(m_block_element_link, &QPushButton::clicked, this, [this] {
-        close();
-        if (on_pick_element)
-            on_pick_element();
-    });
-    element_links->addWidget(m_block_element_link);
-    m_zap_element_link = create_link(*m_site_page, "Zap elements");
-    m_zap_element_link->setAccessibleName("Temporarily remove elements from this page");
-    QObject::connect(m_zap_element_link, &QPushButton::clicked, this, [this] {
-        close();
-        if (on_zap_element)
-            on_zap_element();
-    });
-    element_links->addWidget(m_zap_element_link);
-    element_links->addStretch(1);
-    layout->addLayout(element_links);
 
     add_separator(*m_site_page, *layout, 6, 2);
 
@@ -468,6 +480,23 @@ void SiteSettingsPopover::set_content_blocking(WebView::ContentBlockingSnapshot 
     QSignalBlocker blocker(m_content_blocking_switch);
     m_content_blocking_switch->setChecked(blocking.enabled());
     m_content_blocking_switch->setEnabled(blocking.can_toggle());
+    switch (blocking.state) {
+    case WebView::ContentBlockingState::Unavailable:
+        m_content_blocking_status->setText("Blocking controls are unavailable for this page.");
+        break;
+    case WebView::ContentBlockingState::Disabled:
+        m_content_blocking_status->setText("Blocking is off globally. Turn it on in Settings to use element filters.");
+        break;
+    case WebView::ContentBlockingState::SiteDisabled:
+        m_content_blocking_status->setText("Blocking is turned off for this site. Turn it on above to use element filters.");
+        break;
+    case WebView::ContentBlockingState::Enabled:
+        m_content_blocking_status->setText("Saved filters apply to this site. Temporary hides last until this page reloads.");
+        break;
+    case WebView::ContentBlockingState::NoRules:
+        m_content_blocking_status->setText("Blocking is on, but no filter rules are active yet.");
+        break;
+    }
 
     // What was blocked is only listed while content blocking is on.
     auto count = qformatted("{}", blocking.blocked_resources.size());

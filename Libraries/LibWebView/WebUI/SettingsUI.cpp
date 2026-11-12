@@ -1018,10 +1018,40 @@ void SettingsUI::import_local_content_blocker_list(JsonValue const& value)
 
 void SettingsUI::set_custom_content_blocker_filters(JsonValue const& value)
 {
-    if (!value.is_string() || value.as_string().bytes().size() > 4 * MiB)
+    // Keep accepting the original string payload for older settings pages.
+    if (value.is_string()) {
+        if (value.as_string().bytes().size() <= 4 * MiB)
+            Application::settings().set_custom_content_blocker_filters(value.as_string());
+        return;
+    }
+
+    if (!value.is_object())
         return;
 
-    Application::settings().set_custom_content_blocker_filters(value.as_string());
+    auto request_id = value.as_object().get_u64("requestId"sv);
+    if (!request_id.has_value() || *request_id == 0 || *request_id > 9007199254740991ull)
+        return;
+
+    auto send_result = [&](bool success, String message) {
+        JsonObject result;
+        result.set("requestId"sv, *request_id);
+        result.set("success"sv, success);
+        result.set("message"sv, move(message));
+        async_send_message("customContentBlockerFiltersResult"sv, move(result));
+    };
+
+    auto filters = value.as_object().get_string("filters"sv);
+    if (!filters.has_value()) {
+        send_result(false, "Invalid custom filter update."_string);
+        return;
+    }
+    if (filters->bytes().size() > 4 * MiB) {
+        send_result(false, "Custom filters must be 4 MiB or smaller."_string);
+        return;
+    }
+
+    Application::settings().set_custom_content_blocker_filters(*filters);
+    send_result(true, "Filters updated; reload pages to apply."_string);
 }
 
 void SettingsUI::set_dynamic_content_blocking_rules(JsonValue const& value)

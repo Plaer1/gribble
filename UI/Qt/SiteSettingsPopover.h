@@ -94,6 +94,7 @@ private:
     QPushButton* m_blocked_row { nullptr };
     QLabel* m_blocked_row_chevron { nullptr };
     QToolButton* m_back_button { nullptr };
+    QLabel* m_content_blocking_status { nullptr };
     QLabel* m_blocked_count { nullptr };
     QLabel* m_blocked_page_count { nullptr };
     QVBoxLayout* m_blocked_list { nullptr };

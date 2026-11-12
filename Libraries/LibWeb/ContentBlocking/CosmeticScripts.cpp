@@ -750,28 +750,35 @@ host.style.cssText = "all: initial !important; position: fixed !important; inset
 const shadow = host.attachShadow({ mode: "closed" });
 shadow.innerHTML = `
 <style>
-:host { all: initial; }
+:host { all: initial; color-scheme: light dark; }
 .box { position: fixed; box-sizing: border-box; border: 2px solid #1a73e8; background: rgba(26, 115, 232, 0.18); pointer-events: none; }
 .box.preview { border-color: #d93025; background: rgba(217, 48, 37, 0.18); }
-.panel { position: fixed; right: 16px; bottom: 16px; width: 360px; max-width: calc(100vw - 32px); box-sizing: border-box; padding: 12px;
-    background: #ffffff; color: #202124; border: 1px solid #dadce0; border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
-    font: 13px/1.4 system-ui, sans-serif; pointer-events: auto; }
+.panel { position: fixed; right: 16px; bottom: 16px; width: min(410px, calc(100vw - 24px)); max-height: calc(100vh - 32px); overflow: auto; box-sizing: border-box; padding: 16px;
+    background: Canvas; color: CanvasText; border: 1px solid color-mix(in srgb, CanvasText 24%, transparent); border-radius: 12px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.28);
+    font: 14px/1.45 system-ui, sans-serif; pointer-events: auto; }
 .panel[hidden] { display: none; }
-.title { font-weight: 600; margin-bottom: 6px; }
-textarea { width: 100%; box-sizing: border-box; height: 64px; font: 12px/1.4 monospace; resize: vertical; }
-.row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
-.count { flex: 1; color: #5f6368; }
-button { font: inherit; padding: 4px 10px; }
-.hint { position: fixed; left: 50%; top: 8px; transform: translateX(-50%); padding: 4px 10px; border-radius: 4px; background: #202124; color: #ffffff;
-    font: 12px/1.4 system-ui, sans-serif; pointer-events: none; }
+.title { font-size: 1.05rem; font-weight: 650; margin-bottom: 4px; }
+.scope { margin: 0 0 10px; opacity: .78; }
+textarea { width: 100%; min-height: 68px; box-sizing: border-box; padding: 8px; border: 1px solid color-mix(in srgb, CanvasText 32%, transparent); border-radius: 6px; background: Canvas; color: CanvasText; font: 13px/1.45 monospace; resize: vertical; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.count { flex: 1 1 9rem; }
+.status { min-height: 1.4em; }
+.preview-toggle { display: inline-flex; align-items: center; gap: 5px; }
+button { min-height: 34px; border: 1px solid color-mix(in srgb, CanvasText 24%, transparent); border-radius: 6px; padding: 5px 11px; background: color-mix(in srgb, CanvasText 8%, Canvas); color: inherit; font: inherit; cursor: pointer; }
+button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px solid #1a73e8; outline-offset: 2px; }
+button.primary { background: #1a73e8; border-color: #1a73e8; color: white; }
+.hint { position: fixed; left: 50%; top: 12px; transform: translateX(-50%); max-width: calc(100vw - 24px); padding: 7px 12px; border-radius: 8px; background: CanvasText; color: Canvas;
+    font: 14px/1.4 system-ui, sans-serif; pointer-events: none; box-shadow: 0 3px 14px rgba(0, 0, 0, .24); }
+@media (max-width: 480px) { .panel { right: 8px; bottom: 8px; width: calc(100vw - 16px); max-height: calc(100vh - 16px); } .row > button { flex: 1 1 auto; } }
 </style>
 <div class="hint"></div>
 <div class="boxes"></div>
 <div class="panel" hidden>
-  <div class="title">Block element</div>
-  <textarea spellcheck="false" aria-label="Selector"></textarea>
-  <div class="row"><span class="count"></span><button class="broader" type="button">Broader</button></div>
-  <div class="row"><span class="count status"></span><button class="cancel" type="button">Cancel</button><button class="create" type="button">Create</button></div>
+  <div class="title">Block an element on this site</div>
+  <p class="scope">Save filter stores a site-scoped rule. Cancel or Escape leaves the page unchanged.</p>
+  <textarea spellcheck="false" aria-label="CSS selector"></textarea>
+  <div class="row"><span class="count" aria-live="polite"></span><label class="preview-toggle"><input class="preview" type="checkbox" checked /> Preview matches</label><button class="broader" type="button">Broader</button><button class="narrower" type="button">Narrower</button></div>
+  <div class="row"><span class="status" role="status" aria-live="polite"></span><button class="cancel" type="button">Cancel</button><button class="create primary" type="button">Save filter</button></div>
 </div>`;
 const hint = shadow.querySelector(".hint");
 const boxes = shadow.querySelector(".boxes");
@@ -779,7 +786,9 @@ const panel = shadow.querySelector(".panel");
 const textarea = shadow.querySelector("textarea");
 const count = shadow.querySelector(".count");
 const status = shadow.querySelector(".status");
-hint.textContent = mode === "zap" ? "Click an element to remove it. Press Escape when done." : "Click an element to block. Press Escape to cancel.";
+const previewToggle = shadow.querySelector(".preview");
+let previewEnabled = true;
+hint.textContent = mode === "zap" ? "Click an element to hide it until this page reloads. Press Escape to stop." : "Hover to highlight an element, then click to review a site filter. Press Escape to cancel.";
 root.appendChild(host);
 
 let target = null;
@@ -789,6 +798,8 @@ let closed = false;
 const isOverlay = element => element === host || host.contains(element);
 const drawBoxes = (elements, preview) => {
     boxes.replaceChildren();
+    if (preview && !previewEnabled)
+        return;
     for (const element of elements.slice(0, 200)) {
         const rect = element.getBoundingClientRect();
         if (rect.width === 0 && rect.height === 0)
@@ -848,6 +859,7 @@ const select = element => {
     panel.hidden = false;
     status.textContent = "";
     updatePreview();
+    textarea.focus();
 };
 
 const close = () => {
@@ -916,6 +928,14 @@ function onKey(event) {
 shadow.querySelector(".broader").addEventListener("click", () => {
     if (selected !== null && selected.parentElement !== null && selected.parentElement !== document.body && selected.parentElement !== root)
         select(selected.parentElement);
+});
+shadow.querySelector(".narrower").addEventListener("click", () => {
+    if (selected !== null && selected.firstElementChild !== null)
+        select(selected.firstElementChild);
+});
+previewToggle.addEventListener("change", () => {
+    previewEnabled = previewToggle.checked;
+    if (selected !== null) updatePreview();
 });
 shadow.querySelector(".cancel").addEventListener("click", close);
 function create() {

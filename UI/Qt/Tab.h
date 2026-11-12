@@ -195,6 +195,7 @@ signals:
     void microphone_in_use_changed();
     void loading_changed();
     void performance_stats_changed();
+    void content_blocking_changed();
     void loaded();
 
 private:

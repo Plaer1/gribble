@@ -79,6 +79,7 @@ set(ABOUT_SETTINGS_RESOURCES
     advanced.js
     appearance.js
     blocking.js
+    blocking.css
     browsing-behavior.js
     content.js
     dialog-deep-link.js
