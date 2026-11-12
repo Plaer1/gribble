@@ -342,6 +342,12 @@ private:
     void finish_hibernation_ui_state(WebView::SessionTabId, u64 operation_epoch, Hub::HibernationOutcome, String message);
     void report_hibernation_batch(HibernationBatchResult const&, HibernationRequest);
     void update_automatic_hibernation_timer();
+    void materialize_next_background_restore_batch();
+    void schedule_background_restore_batch();
+    void evaluate_background_restore_slot(WebView::SessionTabId);
+    void finish_background_restore_slot(WebView::SessionTabId);
+    void poll_background_restore_slots();
+    void schedule_background_restore_slot_poll();
     void run_automatic_hibernation();
     void note_tab_entered_background(WebView::SessionTabId);
     Vector<WebView::SessionTabId> live_tab_ids_in(Optional<WebView::StackId>) const;
@@ -483,6 +489,13 @@ private:
 
     // One timer per window drives automatic hibernation over its materialized tabs only; dormant records have no timer.
     QTimer* m_automatic_hibernation_timer { nullptr };
+    Vector<WebView::SessionTabId> m_background_restore_queue;
+    size_t m_background_restore_queue_cursor { 0 };
+    HashMap<WebView::SessionTabId, QPointer<Tab>> m_background_restore_in_flight;
+    HashMap<WebView::SessionTabId, bool> m_background_restore_phase_ready;
+    HashMap<WebView::SessionTabId, bool> m_background_restore_load_started;
+    bool m_background_restore_batch_callback_pending { false };
+    bool m_background_restore_poll_pending { false };
     HashMap<WebView::SessionTabId, MonotonicTime> m_background_since;
 
     Optional<WebView::SessionTabId> m_hibernation_operation_tab_id;

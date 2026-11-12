@@ -4,6 +4,10 @@ const showBookmarksBar = document.querySelector("#show-bookmarks-bar");
 const interfaceTheme = document.querySelector("#interface-theme");
 const websiteColorScheme = document.querySelector("#website-color-scheme");
 const colorTheme = document.querySelector("#color-theme");
+const browserUIFontFamily = document.querySelector("#browser-ui-font-family");
+const browserUIFontSize = document.querySelector("#browser-ui-font-size");
+const browserUIDensity = document.querySelector("#browser-ui-density");
+const compactTabTitles = document.querySelector("#compact-tab-titles");
 
 function segmentedValue(control) {
     return control.querySelector("input:checked")?.value;
@@ -31,6 +35,15 @@ const loadSettings = settings => {
     setSegmentedValue(interfaceTheme, APPEARANCE.interfaceTheme || "system");
     setSegmentedValue(websiteColorScheme, APPEARANCE.websiteColorScheme || "system");
     setSegmentedValue(colorTheme, APPEARANCE.colorTheme || "neutral");
+    const families = settings.availableBrowserFontFamilies || [];
+    const selectedFamily = APPEARANCE.browserFontFamily || "";
+    browserUIFontFamily.replaceChildren(new Option("System default", ""));
+    for (const family of families) browserUIFontFamily.add(new Option(family, family));
+    if (selectedFamily && !families.includes(selectedFamily)) browserUIFontFamily.add(new Option(`${selectedFamily} (unavailable; using fallback)`, selectedFamily));
+    browserUIFontFamily.value = selectedFamily;
+    browserUIFontSize.value = APPEARANCE.browserFontSize ? String(APPEARANCE.browserFontSize) : "";
+    browserUIDensity.value = APPEARANCE.density || "regular";
+    compactTabTitles.checked = !!APPEARANCE.compactTabTitles;
 };
 
 function saveAppearance() {
@@ -59,6 +72,26 @@ colorTheme.addEventListener("change", () => {
 
 websiteColorScheme.addEventListener("change", () => {
     APPEARANCE.websiteColorScheme = segmentedValue(websiteColorScheme);
+    saveAppearance();
+});
+
+browserUIFontFamily.addEventListener("change", () => {
+    APPEARANCE.browserFontFamily = browserUIFontFamily.value;
+    saveAppearance();
+});
+
+browserUIFontSize.addEventListener("change", () => {
+    APPEARANCE.browserFontSize = browserUIFontSize.value ? Number(browserUIFontSize.value) : "";
+    saveAppearance();
+});
+
+browserUIDensity.addEventListener("change", () => {
+    APPEARANCE.density = browserUIDensity.value;
+    saveAppearance();
+});
+
+compactTabTitles.addEventListener("change", () => {
+    APPEARANCE.compactTabTitles = compactTabTitles.checked;
     saveAppearance();
 });
 

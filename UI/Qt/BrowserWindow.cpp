@@ -1319,14 +1319,146 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
     }
 
     create_restored_tab(tabs[active_index], 0, false);
+    auto lazy_restore = Application::settings().startup_settings().lazy_restore_tabs;
     {
         auto insertion_batch = m_tabs_container->defer_expensive_tab_insert_updates();
         for (size_t i = 0; i < tabs.size(); ++i) {
-            if (i != active_index)
-                create_restored_tab(tabs[i], static_cast<int>(i), !tabs[i].pinned);
+            if (i == active_index)
+                continue;
+            // Lazy restore keeps every background page, including pinned pages, as a native DeferredTab.
+            // With lazy restore off, build the same safe placeholder topology first and then dispatch actual loads
+            // through the four-slot queue so a large saved session does not monopolize startup.
+            create_restored_tab(tabs[i], static_cast<int>(i), true);
+            if (!lazy_restore)
+                m_background_restore_queue.append(tabs[i].tab_id);
         }
         sync_session_tab_order();
     }
+    if (!m_background_restore_queue.is_empty())
+        schedule_background_restore_batch();
+}
+
+void BrowserWindow::schedule_background_restore_batch()
+{
+    if (m_background_restore_batch_callback_pending)
+        return;
+    m_background_restore_batch_callback_pending = true;
+    QTimer::singleShot(0, this, [this] {
+        m_background_restore_batch_callback_pending = false;
+        materialize_next_background_restore_batch();
+    });
+}
+
+void BrowserWindow::materialize_next_background_restore_batch()
+{
+    constexpr size_t maximum_in_flight_restores = 4;
+    while (m_background_restore_in_flight.size() < maximum_in_flight_restores
+        && m_background_restore_queue_cursor < m_background_restore_queue.size()) {
+        auto tab_id = m_background_restore_queue[m_background_restore_queue_cursor++];
+        auto* tab = tab_host_for_id(tab_id);
+        if (!tab)
+            continue;
+
+        m_background_restore_in_flight.set(tab_id, QPointer<Tab>(tab));
+        QObject::connect(tab, &Tab::loaded, this, [this, tab_id] {
+            // Tab::loaded is emitted just before ensure_loaded() dispatches native history restore.
+            // Defer evaluation until that synchronous call stack has returned.
+            QTimer::singleShot(0, this, [this, tab_id] {
+                m_background_restore_phase_ready.set(tab_id, true);
+                evaluate_background_restore_slot(tab_id);
+            });
+        }, Qt::SingleShotConnection);
+        QObject::connect(tab, &Tab::loading_changed, this, [this, tab_id] {
+            evaluate_background_restore_slot(tab_id);
+        });
+        QObject::connect(tab, &QObject::destroyed, this, [this, tab_id] {
+            finish_background_restore_slot(tab_id);
+        });
+
+        auto* materialized_tab = try_materialize_tab(tab_id);
+        if (!materialized_tab) {
+            finish_background_restore_slot(tab_id);
+            continue;
+        }
+        if (materialized_tab->is_loaded())
+            m_background_restore_phase_ready.set(tab_id, true);
+        evaluate_background_restore_slot(tab_id);
+    }
+
+    if (m_background_restore_queue_cursor >= m_background_restore_queue.size()) {
+        m_background_restore_queue.clear();
+        m_background_restore_queue_cursor = 0;
+    } else if (!m_background_restore_in_flight.is_empty()) {
+        schedule_background_restore_slot_poll();
+    }
+}
+
+void BrowserWindow::evaluate_background_restore_slot(WebView::SessionTabId tab_id)
+{
+    auto it = m_background_restore_in_flight.find(tab_id);
+    if (it == m_background_restore_in_flight.end())
+        return;
+    auto* tab = it->value.data();
+    if (!tab) {
+        finish_background_restore_slot(tab_id);
+        return;
+    }
+    if (!m_background_restore_phase_ready.contains(tab_id))
+        return;
+    if (!tab->is_loaded())
+        return;
+
+    auto const* record = session().tab_model().tab(tab_id);
+    if ((record && record->lifecycle == WebView::TabLifecycle::Failed)
+        || tab->view().tab_restore_disposition() == WebView::TabRestoreDisposition::FailedClosed) {
+        finish_background_restore_slot(tab_id);
+        return;
+    }
+
+    bool page_left_initial_blank = tab->url() != URL::about_blank();
+    if (tab->is_loading()) {
+        if (page_left_initial_blank)
+            m_background_restore_load_started.set(tab_id, true);
+        return;
+    }
+
+    // Do not count the initial about:blank host as completion while a nonblank saved URL is still pending.
+    bool restored_blank_target = record && record->url == URL::about_blank();
+    if (m_background_restore_load_started.contains(tab_id) || page_left_initial_blank || restored_blank_target)
+        finish_background_restore_slot(tab_id);
+}
+
+void BrowserWindow::finish_background_restore_slot(WebView::SessionTabId tab_id)
+{
+    m_background_restore_in_flight.remove(tab_id);
+    m_background_restore_phase_ready.remove(tab_id);
+    m_background_restore_load_started.remove(tab_id);
+    if (m_background_restore_queue_cursor < m_background_restore_queue.size())
+        schedule_background_restore_batch();
+}
+
+void BrowserWindow::schedule_background_restore_slot_poll()
+{
+    if (m_background_restore_poll_pending)
+        return;
+    m_background_restore_poll_pending = true;
+    QTimer::singleShot(500, this, [this] { poll_background_restore_slots(); });
+}
+
+void BrowserWindow::poll_background_restore_slots()
+{
+    m_background_restore_poll_pending = false;
+    Vector<WebView::SessionTabId> tracked_tab_ids;
+    tracked_tab_ids.ensure_capacity(m_background_restore_in_flight.size());
+    for (auto const& entry : m_background_restore_in_flight)
+        tracked_tab_ids.append(entry.key);
+    for (auto tab_id : tracked_tab_ids)
+        evaluate_background_restore_slot(tab_id);
+    if (m_background_restore_queue_cursor < m_background_restore_queue.size()
+        && !m_background_restore_in_flight.is_empty())
+        schedule_background_restore_slot_poll();
+    if (m_background_restore_queue_cursor < m_background_restore_queue.size())
+        schedule_background_restore_batch();
 }
 
 void BrowserWindow::open_bookmark_folder_as_stack(String const& folder_id, BookmarkStackPlan::OpenMode mode)

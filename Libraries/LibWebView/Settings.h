@@ -205,12 +205,21 @@ enum class StartupMode : u8 {
     SpecificPages,
 };
 
+enum class NewTabPageMode : u8 {
+    Dashboard,
+    Homepage,
+    Blank,
+    Specific,
+};
+
 struct StartupSettings {
     StartupMode mode { StartupMode::StartPage };
     URL::URL homepage_url;
     URL::URL start_page_url;
     Vector<URL::URL> startup_urls;
     bool lazy_restore_tabs { true };
+    NewTabPageMode new_tab_page_mode { NewTabPageMode::Dashboard };
+    URL::URL specific_new_tab_page_url;
 };
 
 struct SearchEngineSettings {
@@ -402,7 +411,9 @@ public:
     WindowSettings const& window_settings() const { return m_window_settings; }
     void set_window_settings(WindowSettings);
 
+    // Compatibility accessor: returns the effective URL selected by StartupSettings::new_tab_page_mode.
     URL::URL const& new_tab_page_url() const { return m_new_tab_page_url; }
+    NewTabPageMode new_tab_page_mode() const { return m_startup_settings.new_tab_page_mode; }
     void set_new_tab_page_url(URL::URL);
 
     // Read only at launch, so a change applies at the next launch.

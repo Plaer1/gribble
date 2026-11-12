@@ -95,6 +95,8 @@ static constexpr auto HOMEPAGE_URL_KEY = "homepageURL"sv;
 static constexpr auto START_PAGE_URL_KEY = "startPageURL"sv;
 static constexpr auto STARTUP_URLS_KEY = "startupURLs"sv;
 static constexpr auto LAZY_RESTORE_TABS_KEY = "lazyRestoreTabs"sv;
+static constexpr auto NEW_TAB_PAGE_MODE_KEY = "newTabPageMode"sv;
+static constexpr auto SPECIFIC_NEW_TAB_PAGE_URL_KEY = "specificNewTabPageURL"sv;
 static constexpr auto SETTINGS_SCHEMA_VERSION_KEY = "settingsSchemaVersion"sv;
 static constexpr size_t MAX_STARTUP_URLS = 32;
 static constexpr size_t MAX_STARTUP_URL_BYTES = 4096;
@@ -600,14 +602,50 @@ static bool is_known_tab_settings_key(StringView key)
         HIBERNATION_SITE_EXCLUSIONS_KEY);
 }
 
+static Optional<NewTabPageMode> new_tab_page_mode_from_string(StringView value)
+{
+    if (value == "dashboard"sv) return NewTabPageMode::Dashboard;
+    if (value == "homepage"sv) return NewTabPageMode::Homepage;
+    if (value == "blank"sv) return NewTabPageMode::Blank;
+    if (value == "specific"sv) return NewTabPageMode::Specific;
+    return {};
+}
+
+static StringView new_tab_page_mode_to_string(NewTabPageMode value)
+{
+    switch (value) {
+    case NewTabPageMode::Dashboard: return "dashboard"sv;
+    case NewTabPageMode::Homepage: return "homepage"sv;
+    case NewTabPageMode::Blank: return "blank"sv;
+    case NewTabPageMode::Specific: return "specific"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 static bool is_known_startup_key(StringView key)
 {
-    return key.is_one_of(STARTUP_MODE_KEY, HOMEPAGE_URL_KEY, START_PAGE_URL_KEY, STARTUP_URLS_KEY, LAZY_RESTORE_TABS_KEY);
+    return key.is_one_of(STARTUP_MODE_KEY, HOMEPAGE_URL_KEY, START_PAGE_URL_KEY,
+        STARTUP_URLS_KEY, LAZY_RESTORE_TABS_KEY, NEW_TAB_PAGE_MODE_KEY, SPECIFIC_NEW_TAB_PAGE_URL_KEY);
 }
 
 static URL::URL default_startup_url()
 {
     return URL::Parser::basic_parse("about:newtab"sv).release_value();
+}
+
+static URL::URL effective_new_tab_page_url(StartupSettings const& startup)
+{
+    switch (startup.new_tab_page_mode) {
+    case NewTabPageMode::Dashboard:
+        return default_startup_url();
+    case NewTabPageMode::Homepage:
+        return startup.homepage_url;
+    case NewTabPageMode::Blank:
+        return URL::about_blank();
+    case NewTabPageMode::Specific:
+        return startup.specific_new_tab_page_url;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 static bool startup_url_is_acceptable(URL::URL const& url)
@@ -730,6 +768,14 @@ void Settings::load_from_json(JsonValue const& json_value)
         auto fallback = m_startup_settings;
         fallback.homepage_url = m_new_tab_page_url;
         fallback.start_page_url = m_new_tab_page_url;
+        if (m_new_tab_page_url == URL::about_blank()) {
+            fallback.new_tab_page_mode = NewTabPageMode::Blank;
+        } else if (m_new_tab_page_url == default_startup_url()) {
+            fallback.new_tab_page_mode = NewTabPageMode::Dashboard;
+        } else {
+            fallback.new_tab_page_mode = NewTabPageMode::Specific;
+            fallback.specific_new_tab_page_url = m_new_tab_page_url;
+        }
         m_startup_settings = parse_startup_settings(*startup, move(fallback));
         bool has_valid_mode = false;
         if (startup->is_object()) {
@@ -742,7 +788,16 @@ void Settings::load_from_json(JsonValue const& json_value)
         m_startup_settings.mode = legacy_restore_previous_session ? StartupMode::LastSession : StartupMode::StartPage;
         m_startup_settings.homepage_url = m_new_tab_page_url;
         m_startup_settings.start_page_url = m_new_tab_page_url;
+        if (m_new_tab_page_url == URL::about_blank()) {
+            m_startup_settings.new_tab_page_mode = NewTabPageMode::Blank;
+        } else if (m_new_tab_page_url == default_startup_url()) {
+            m_startup_settings.new_tab_page_mode = NewTabPageMode::Dashboard;
+        } else {
+            m_startup_settings.new_tab_page_mode = NewTabPageMode::Specific;
+            m_startup_settings.specific_new_tab_page_url = m_new_tab_page_url;
+        }
     }
+    m_new_tab_page_url = effective_new_tab_page_url(m_startup_settings);
     m_restore_previous_session = m_startup_settings.mode == StartupMode::LastSession;
 
     if (auto languages = json.get(LANGUAGES_KEY); languages.has_value())
@@ -1274,6 +1329,8 @@ JsonValue Settings::serialize_json() const
         startup_urls.must_append(url.serialize());
     startup.set(STARTUP_URLS_KEY, move(startup_urls));
     startup.set(LAZY_RESTORE_TABS_KEY, m_startup_settings.lazy_restore_tabs);
+    startup.set(NEW_TAB_PAGE_MODE_KEY, new_tab_page_mode_to_string(m_startup_settings.new_tab_page_mode));
+    startup.set(SPECIFIC_NEW_TAB_PAGE_URL_KEY, m_startup_settings.specific_new_tab_page_url.serialize());
     settings.set(STARTUP_SETTINGS_KEY, move(startup));
 
     JsonObject window_settings;
@@ -1584,11 +1641,10 @@ void Settings::set_window_settings(WindowSettings window_settings)
 
 void Settings::set_new_tab_page_url(URL::URL new_tab_page_url)
 {
-    m_new_tab_page_url = move(new_tab_page_url);
-    persist_settings();
-
-    for (auto& observer : m_observers)
-        observer.new_tab_page_url_changed();
+    auto startup = m_startup_settings;
+    startup.new_tab_page_mode = NewTabPageMode::Specific;
+    startup.specific_new_tab_page_url = move(new_tab_page_url);
+    set_startup_settings(move(startup));
 }
 
 void Settings::set_restore_previous_session(bool restore_previous_session)
@@ -1615,12 +1671,19 @@ void Settings::set_startup_settings(StartupSettings startup)
     startup.startup_urls = move(valid_urls);
     if (startup.mode == StartupMode::SpecificPages && startup.startup_urls.is_empty())
         startup.mode = StartupMode::StartPage;
+    if (!startup_url_is_acceptable(startup.specific_new_tab_page_url))
+        startup.specific_new_tab_page_url = default_startup_url();
+    auto previous_new_tab_page_url = m_new_tab_page_url;
     m_startup_settings = move(startup);
+    m_new_tab_page_url = effective_new_tab_page_url(m_startup_settings);
     m_restore_previous_session = m_startup_settings.mode == StartupMode::LastSession;
     persist_settings();
 
-    for (auto& observer : m_observers)
+    for (auto& observer : m_observers) {
         observer.restore_previous_session_changed();
+        if (previous_new_tab_page_url != m_new_tab_page_url)
+            observer.new_tab_page_url_changed();
+    }
 }
 
 Vector<String> Settings::parse_json_languages(JsonValue const& languages)
@@ -1688,6 +1751,11 @@ StartupSettings Settings::parse_startup_settings(JsonValue const& settings, Star
     }
     if (auto lazy = object.get_bool(LAZY_RESTORE_TABS_KEY); lazy.has_value())
         startup.lazy_restore_tabs = *lazy;
+    if (auto mode = object.get_string(NEW_TAB_PAGE_MODE_KEY); mode.has_value()) {
+        if (auto parsed = new_tab_page_mode_from_string(*mode); parsed.has_value())
+            startup.new_tab_page_mode = *parsed;
+    }
+    parse_url(object.get_string(SPECIFIC_NEW_TAB_PAGE_URL_KEY), startup.specific_new_tab_page_url);
     if (startup.mode == StartupMode::SpecificPages && startup.startup_urls.is_empty())
         startup.mode = StartupMode::StartPage;
     return startup;

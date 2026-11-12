@@ -44,6 +44,8 @@ static void write_settings_file(StringView contents)
     MUST(file->write_until_depleted(contents.bytes()));
 }
 
+static URL::URL parse_settings_url(StringView input);
+
 TEST_CASE(new_profiles_start_at_the_start_page_by_default)
 {
     remove_settings_file();
@@ -58,6 +60,7 @@ TEST_CASE(new_profiles_default_to_the_dashboard_but_persisted_new_tab_urls_are_p
     remove_settings_file();
 
     auto fresh_settings = WebView::Settings::create(settings_path());
+    EXPECT_EQ(fresh_settings.new_tab_page_mode(), WebView::NewTabPageMode::Dashboard);
     EXPECT_EQ(fresh_settings.new_tab_page_url().serialize(), "about:newtab"sv);
 
     write_settings_file(R"({"newTabPageURL":"about:blank"})"sv);
@@ -67,6 +70,78 @@ TEST_CASE(new_profiles_default_to_the_dashboard_but_persisted_new_tab_urls_are_p
     write_settings_file(R"({"newTabPageURL":"https://example.test/custom"})"sv);
     auto saved_custom = WebView::Settings::create(settings_path());
     EXPECT_EQ(saved_custom.new_tab_page_url().serialize(), "https://example.test/custom"sv);
+    remove_settings_file();
+}
+
+TEST_CASE(new_tab_page_modes_keep_legacy_url_callers_and_follow_homepage_changes)
+{
+    remove_settings_file();
+    auto homepage = parse_settings_url("https://home.example.test/"sv);
+    auto custom = parse_settings_url("https://newtab.example.test/"sv);
+
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        EXPECT_EQ(settings.new_tab_page_mode(), WebView::NewTabPageMode::Dashboard);
+        EXPECT_EQ(settings.new_tab_page_url().serialize(), "about:newtab"sv);
+
+        auto startup = settings.startup_settings();
+        startup.new_tab_page_mode = WebView::NewTabPageMode::Homepage;
+        startup.homepage_url = homepage;
+        settings.set_startup_settings(move(startup));
+        EXPECT_EQ(settings.new_tab_page_url().serialize(), homepage.serialize());
+        auto homepage_reload = WebView::Settings::create(settings_path());
+        EXPECT_EQ(homepage_reload.new_tab_page_mode(), WebView::NewTabPageMode::Homepage);
+        EXPECT_EQ(homepage_reload.new_tab_page_url().serialize(), homepage.serialize());
+        auto homepage_update = settings.startup_settings();
+        homepage_update.homepage_url = custom;
+        settings.set_startup_settings(move(homepage_update));
+        EXPECT_EQ(settings.new_tab_page_url().serialize(), custom.serialize());
+
+        startup = settings.startup_settings();
+        startup.new_tab_page_mode = WebView::NewTabPageMode::Specific;
+        startup.specific_new_tab_page_url = custom;
+        settings.set_startup_settings(move(startup));
+        EXPECT_EQ(settings.new_tab_page_url().serialize(), custom.serialize());
+
+        // Existing consumers still select an explicit new-tab URL through the legacy setter.
+        settings.set_new_tab_page_url(homepage);
+        EXPECT_EQ(settings.new_tab_page_mode(), WebView::NewTabPageMode::Specific);
+        EXPECT_EQ(settings.new_tab_page_url().serialize(), homepage.serialize());
+    }
+
+    auto reloaded = WebView::Settings::create(settings_path());
+    EXPECT_EQ(reloaded.new_tab_page_mode(), WebView::NewTabPageMode::Specific);
+    EXPECT_EQ(reloaded.new_tab_page_url().serialize(), homepage.serialize());
+    remove_settings_file();
+}
+
+TEST_CASE(legacy_blank_and_custom_new_tab_urls_migrate_to_named_modes)
+{
+    remove_settings_file();
+    write_settings_file(R"({"newTabPageURL":"about:blank"})"sv);
+    auto blank = WebView::Settings::create(settings_path());
+    EXPECT_EQ(blank.new_tab_page_mode(), WebView::NewTabPageMode::Blank);
+    EXPECT_EQ(blank.new_tab_page_url().serialize(), "about:blank"sv);
+
+    write_settings_file(R"({"newTabPageURL":"https://example.test/custom"})"sv);
+    auto custom = WebView::Settings::create(settings_path());
+    EXPECT_EQ(custom.new_tab_page_mode(), WebView::NewTabPageMode::Specific);
+    EXPECT_EQ(custom.new_tab_page_url().serialize(), "https://example.test/custom"sv);
+    remove_settings_file();
+}
+
+TEST_CASE(lazy_background_restore_preference_persists)
+{
+    remove_settings_file();
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        EXPECT(settings.startup_settings().lazy_restore_tabs);
+        auto startup = settings.startup_settings();
+        startup.lazy_restore_tabs = false;
+        settings.set_startup_settings(move(startup));
+    }
+    auto reloaded = WebView::Settings::create(settings_path());
+    EXPECT(!reloaded.startup_settings().lazy_restore_tabs);
     remove_settings_file();
 }
 

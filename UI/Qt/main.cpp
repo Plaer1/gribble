@@ -125,15 +125,47 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         };
 
         auto configuration = app->configuration_for_new_window();
-        if (auto* restored_window = app->restore_previous_session(configuration)) {
-            // A whole restored session replaces the usual startup tab, so only the URLs the user passed open with it.
-            // With only pinned tabs restored, the usual startup tabs open after them.
+        auto const& settings = Ladybird::Application::settings();
+        auto const& startup = settings.startup_settings();
+        bool has_explicit_urls = !browser_options.raw_urls.is_empty() || !browser_options.urls.is_empty();
+        bool is_automation = browser_options.webdriver_browser_endpoint.has_value();
+        Vector<URL::URL> launch_urls;
+        if (has_explicit_urls) {
+            for (auto const& url : browser_options.urls)
+                launch_urls.append(url);
+        } else if (!is_automation) {
+            switch (startup.mode) {
+            case WebView::StartupMode::LastSession:
+                break;
+            case WebView::StartupMode::Homepage:
+                launch_urls.append(startup.homepage_url);
+                break;
+            case WebView::StartupMode::StartPage:
+                launch_urls.append(startup.start_page_url);
+                break;
+            case WebView::StartupMode::SpecificPages:
+                for (auto const& url : startup.startup_urls)
+                    launch_urls.append(url);
+                break;
+            }
+        }
+
+        auto* restored_window = is_automation ? nullptr : app->restore_previous_session(configuration);
+        if (restored_window) {
+            // A complete restored session is the startup surface. Explicit command-line URLs are still opened once;
+            // configured startup pages only supplement pinned-only restore plans.
             auto restored_everything = app->launch_restore_policy() == Ladybird::SessionLaunchPolicy::Everything;
-            if (!restored_everything || !browser_options.raw_urls.is_empty())
-                app->open_startup_tabs(*restored_window, browser_options.urls);
+            if (!restored_everything || has_explicit_urls)
+                app->open_startup_tabs(*restored_window, launch_urls);
             app->offer_to_restore_unexpectedly_closed_tabs(*restored_window);
         } else {
-            auto& window = app->new_window(browser_options.urls, configuration);
+            if (launch_urls.is_empty()) {
+                if (!is_automation && startup.mode == WebView::StartupMode::LastSession)
+                    launch_urls.append(startup.start_page_url);
+                else
+                    launch_urls.append(settings.new_tab_page_url());
+            }
+            auto& window = app->new_window(launch_urls, configuration);
             window.setWindowTitle(BROWSER_PRODUCT_NAME);
             app->offer_to_restore_unexpectedly_closed_tabs(window);
         }
