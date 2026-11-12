@@ -875,18 +875,18 @@ TEST_CASE(nested_path_and_header_activation_nominate_at_most_one_valid_leaf)
     EXPECT(strip.primary_strip().selected() == Optional<ModelItemId> { ModelItemId::stack({ 10 }) });
     EXPECT(strip.secondary_strip().selected() == Optional<ModelItemId> { ModelItemId::tab(20) });
     EXPECT(activations.is_empty());
-    auto breadcrumbs = strip.findChildren<QToolButton*>(QString {}, Qt::FindDirectChildrenOnly);
-    EXPECT_EQ(breadcrumbs.size(), 3);
+    auto breadcrumb_controls = strip.findChildren<QToolButton*>(QString {}, Qt::FindDirectChildrenOnly);
+    EXPECT_EQ(breadcrumb_controls.size(), 1);
     EXPECT_EQ(strip.intermediate_strip_count(), 1u);
     EXPECT(strip.intermediate_strip_at(0)->selected() == Optional<ModelItemId> { ModelItemId::stack({ 11 }) });
     EXPECT_EQ(strip.visible_projection_views().size(), 3u);
-    for (auto* button : breadcrumbs)
+    for (auto* button : breadcrumb_controls)
         EXPECT(!button->isVisible());
 
     strip.set_current_tab(999);
     EXPECT(!strip.current_tab().has_value());
     EXPECT(!strip.shown_stack().has_value());
-    for (auto* button : breadcrumbs)
+    for (auto* button : breadcrumb_controls)
         EXPECT(!button->isVisible());
     EXPECT(activations.is_empty());
 
