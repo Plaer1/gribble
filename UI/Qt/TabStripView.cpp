@@ -1675,6 +1675,7 @@ void TabStripView::scrollContentsBy(int, int)
 
 void TabStripView::mousePressEvent(QMouseEvent* event)
 {
+    hide_hover_preview();
     // A lost release can leave a previous drag active. Cancel it before this
     // press replaces the source so the shared two-row controller is cleared.
     cancel_pointer_drag();
@@ -1809,6 +1810,7 @@ void TabStripView::mouseMoveEvent(QMouseEvent* event)
         auto current_position = event->position().toPoint();
         if (!m_is_dragging && (current_position - m_left_press_position).manhattanLength() >= 8) {
             m_is_dragging = true;
+            hide_hover_preview();
             if (m_on_drag_event)
                 m_on_drag_event({ .kind = DragEvent::Kind::Started, .source = m_left_pressed_item.value(), .global_position = event->globalPosition().toPoint() });
             if (start_native_drag(m_left_pressed_item.value())) {
@@ -2135,6 +2137,7 @@ bool TabStripView::dispatch_native_drag_payload(QObject const* source, QMimeData
 
 void TabStripView::dragEnterEvent(QDragEnterEvent* event)
 {
+    hide_hover_preview();
     auto local = event->position().toPoint();
     auto global = viewport()->mapToGlobal(local);
     auto target = item_at(local);
@@ -2146,6 +2149,7 @@ void TabStripView::dragEnterEvent(QDragEnterEvent* event)
 
 void TabStripView::dragMoveEvent(QDragMoveEvent* event)
 {
+    hide_hover_preview();
     auto local = event->position().toPoint();
     auto global = viewport()->mapToGlobal(local);
     auto target = item_at(local);
@@ -2225,6 +2229,15 @@ void TabStripView::leaveEvent(QEvent* event)
 
 void TabStripView::schedule_hover_preview()
 {
+    if (m_is_dragging || m_native_drag_active || m_left_pressed_item.has_value() || QApplication::mouseButtons() != Qt::NoButton) {
+        hide_hover_preview();
+        return;
+    }
+    auto* active_popup = QApplication::activePopupWidget();
+    if (active_popup && active_popup != m_hover_preview_popup) {
+        hide_hover_preview();
+        return;
+    }
     if (m_hover_preview_timer)
         m_hover_preview_timer->stop();
     if (!m_hovered.has_value() || m_hovered->kind != WebView::ModelItemId::Kind::Tab)
@@ -2235,6 +2248,12 @@ void TabStripView::schedule_hover_preview()
 
 void TabStripView::refresh_hover_preview()
 {
+    auto* active_popup = QApplication::activePopupWidget();
+    if (m_is_dragging || m_native_drag_active || m_left_pressed_item.has_value() || QApplication::mouseButtons() != Qt::NoButton
+        || (active_popup && active_popup != m_hover_preview_popup)) {
+        hide_hover_preview();
+        return;
+    }
     if (!m_presentation_options.show_tab_preview_popup || !m_hovered.has_value() || m_hovered->kind != WebView::ModelItemId::Kind::Tab)
         return;
     auto tab_id = m_hovered->value;
@@ -2318,6 +2337,8 @@ void TabStripView::keyPressEvent(QKeyEvent* event)
 {
     auto is_keyboard_context_menu = (event->key() == Qt::Key_F10 && event->modifiers() == Qt::ShiftModifier)
         || (event->key() == Qt::Key_Menu && event->modifiers() == Qt::NoModifier);
+    if (is_keyboard_context_menu)
+        hide_hover_preview();
     if (is_keyboard_context_menu) {
         auto* focused_widget = QApplication::focusWidget();
         if (qobject_cast<QLineEdit*>(focused_widget)
