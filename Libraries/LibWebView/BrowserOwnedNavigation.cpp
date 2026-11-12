@@ -86,7 +86,6 @@ ErrorOr<NonnullRefPtr<BrowserOwnedNavigation>> BrowserOwnedNavigation::create(Br
     if (session.is_private() != IsPrivate::No)
         return Error::from_string_literal("Browser-owned navigation is unavailable in private sessions");
 
-    if (request.reload_navigation)
     auto fingerprint = TRY(Web::Loader::browser_navigation_request_fingerprint(request));
     return adopt_ref(*new BrowserOwnedNavigation(session, move(request), move(fingerprint)));
 }
@@ -101,16 +100,13 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
 {
     NonnullRefPtr protector { *this };
     if (m_state == State::Declined) {
-        if (m_request_data.reload_navigation)
         return { NetworkDisposition::Declined };
     }
     if (m_state != State::Pending && m_state != State::Issued) {
-        if (m_request_data.reload_navigation)
         return { NetworkDisposition::Failed };
     }
 
     if (native_process_id <= 0 || native_page_id == 0) {
-        if (m_request_data.reload_navigation)
         if (m_state == State::Pending)
             m_state = State::Declined;
         else
@@ -118,7 +114,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
         return { m_state == State::Declined ? NetworkDisposition::Declined : NetworkDisposition::Failed };
     }
     if (m_state == State::Pending && fingerprint != m_request_fingerprint) {
-        if (m_request_data.reload_navigation)
         m_state = State::Declined;
         return { NetworkDisposition::Declined };
     }
@@ -127,7 +122,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
     if (!source_session || source_session->is_private() != IsPrivate::No
         || &server.session() != source_session || server.is_retired()
         || !server.has_client(permitted_consumer_client_id)) {
-        if (m_request_data.reload_navigation)
         if (m_state == State::Pending)
             m_state = State::Declined;
         else
@@ -137,7 +131,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
 
     auto target_site = URL::Site::serialize_for_partitioning(m_request_data.url.origin());
     if (!target_site.has_value() || (server.site().has_value() && *server.site() != *target_site)) {
-        if (m_request_data.reload_navigation)
         if (m_state == State::Pending)
             m_state = State::Declined;
         else
@@ -163,13 +156,11 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
             m_request_data.reload_navigation,
             m_request_data.reloaded_document_same_site_status);
         if (m_state != State::Admitting) {
-            if (m_request_data.reload_navigation)
             if (!request.is_error() && request.value())
                 (void)server.ui_client().cancel_browser_navigation(request.value()->id());
             return { NetworkDisposition::Failed };
         }
         if (request.is_error() || !request.value()) {
-            if (m_request_data.reload_navigation)
             m_state = rejected_before_start ? State::Declined : State::Failed;
             return { rejected_before_start ? NetworkDisposition::Declined : NetworkDisposition::Failed };
         }
@@ -189,7 +180,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
     // normal Fetch continuation is permitted for a redirect or Misdirected Request response.
     if (m_request_server.ptr() != &server || m_permitted_consumer_client_id != permitted_consumer_client_id
         || m_native_process_id != native_process_id || m_native_page_id != native_page_id || !m_original_request_id.has_value()) {
-        if (m_request_data.reload_navigation)
         fail_capture();
         return { NetworkDisposition::Failed };
     }
@@ -198,7 +188,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
     if (m_state != State::Classifying)
         return { NetworkDisposition::Failed };
     if (metadata.is_error() || !metadata.value().has_value()) {
-        if (m_request_data.reload_navigation)
         fail_capture();
         return { NetworkDisposition::Failed };
     }
@@ -209,7 +198,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
         cancel_original_request();
         return { NetworkDisposition::Declined };
     }
-    if (m_request_data.reload_navigation)
     fail_capture();
     return { NetworkDisposition::Failed };
 }

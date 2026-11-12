@@ -1036,8 +1036,6 @@ void Request::process()
 
 void Request::handle_initial_state()
 {
-    if (m_browser_navigation_admission_started)
-
     // Check for resource substitution before anything else.
     if (g_resource_substitution_map) {
         if (g_resource_substitution_map->lookup(m_url).has_value()) {
@@ -1077,12 +1075,6 @@ void Request::handle_initial_state()
                     transition_to_state(State::WaitForCache);
                 });
 
-        if (m_browser_navigation_admission_started) {
-            auto revalidation_type = m_cache_entry_reader.has_value()
-                ? to_underlying(m_cache_entry_reader->revalidation_type())
-                : NumericLimits<u8>::max();
-        }
-
         if (m_state != State::Init)
             return;
 
@@ -1110,7 +1102,6 @@ void Request::handle_initial_state()
             return;
     }
 
-    if (m_browser_navigation_admission_started)
     transition_to_state(State::DNSLookup);
 }
 
