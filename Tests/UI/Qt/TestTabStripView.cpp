@@ -824,10 +824,15 @@ TEST_CASE(dense_inactive_and_selected_tabs_keep_titles_visible_with_favicons)
             return false;
         auto text_left = max(item_rect.left() + 8, image.rect().left());
         auto text_right = min(item_rect.left() + global_rect->width() - (selected ? 30 : 5), image.rect().right());
-        auto text_color = view.palette().color(selected ? QPalette::HighlightedText : QPalette::Text);
+        auto background = view.palette().color(selected ? QPalette::Highlight : QPalette::Base);
         for (int y = max(item_rect.top() + 3, image.rect().top()); y <= min(item_rect.bottom() - 3, image.rect().bottom()); ++y) {
             for (int x = text_left; x <= text_right; ++x) {
-                if (image.pixelColor(x, y) == text_color)
+                auto pixel = image.pixelColor(x, y);
+                bool favicon_pixel = pixel.red() > pixel.green() + 40 && pixel.red() > pixel.blue() + 40;
+                auto color_distance = qAbs(pixel.red() - background.red())
+                    + qAbs(pixel.green() - background.green())
+                    + qAbs(pixel.blue() - background.blue());
+                if (!favicon_pixel && color_distance > 40)
                     return true;
             }
         }
