@@ -50,6 +50,7 @@
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Geolocation/GeolocationCoordinates.h>
 #include <LibWeb/Geolocation/GeolocationPositionError.h>
 #include <LibWeb/HTML/AttributeNames.h>
@@ -3142,25 +3143,36 @@ PageClient::HibernationCapture PageClient::capture_hibernation_state(i64 session
 
     HibernationCapture result;
     if (session_window_id <= 0 || session_tab_id <= 0 || host_generation == 0 || operation_nonce == 0
-        || traversable_id.namespace_id == 0 || traversable_id.local_id == 0 || document_id.namespace_id == 0 || document_id.local_id == 0)
+        || traversable_id.namespace_id == 0 || traversable_id.local_id == 0 || document_id.namespace_id == 0 || document_id.local_id == 0) {
+        dbgln("HIB_CAPTURE reject=invalid_request_identity");
         return result;
+    }
 
     // This initial capture format supports only one root page with no child navigables. Refuse without exposing any control values.
     auto local_navigables = page().hosted_navigables();
-    if (local_navigables.size() != 1 || local_navigables[0]->id() != traversable_id)
+    bool exact_navigable_match = local_navigables.size() == 1 && local_navigables[0]->id() == traversable_id;
+    if (!exact_navigable_match) {
+        dbgln("HIB_CAPTURE reject=navigable_match count={} exact={}", local_navigables.size(), exact_navigable_match);
         return result;
+    }
     auto* local_navigable = local_navigables[0].ptr();
     auto document = local_navigable->active_document();
     auto entry = local_navigable->active_session_history_entry();
-    if (!document || !entry || document->id() != document_id || Web::HTML::session_history_entry_identity(*entry) != entry_identity)
+    bool exact_document_match = document && document->id() == document_id;
+    bool exact_entry_match = entry && Web::HTML::session_history_entry_identity(*entry) == entry_identity;
+    if (!document || !entry || !exact_document_match || !exact_entry_match) {
+        dbgln("HIB_CAPTURE reject=document_entry_match document={} entry={} exact_document={} exact_entry={}", !!document, !!entry, exact_document_match, exact_entry_match);
         return result;
+    }
 
     auto& environment = document->relevant_settings_object();
     using SensitiveActivity = Web::HTML::WindowEnvironmentSettingsObject::SensitiveActivity;
     for (auto activity : { SensitiveActivity::WebSocket, SensitiveActivity::AudioContext, SensitiveActivity::WebLock,
              SensitiveActivity::MediaCapture, SensitiveActivity::IndexedDB, SensitiveActivity::UnsafeRequest }) {
-        if (Web::HTML::WindowEnvironmentSettingsObject::has_sensitive_activity(environment, activity))
+        if (Web::HTML::WindowEnvironmentSettingsObject::has_sensitive_activity(environment, activity)) {
+            dbgln("HIB_CAPTURE reject=sensitive_activity kind={}", to_underlying(activity));
             return result;
+        }
     }
     auto sensitive_activity_mask = static_cast<u8>(SensitiveActivity::WebSocket)
         | static_cast<u8>(SensitiveActivity::AudioContext)
@@ -3168,40 +3180,62 @@ PageClient::HibernationCapture PageClient::capture_hibernation_state(i64 session
         | static_cast<u8>(SensitiveActivity::MediaCapture)
         | static_cast<u8>(SensitiveActivity::IndexedDB)
         | static_cast<u8>(SensitiveActivity::UnsafeRequest);
-    if ((page().hibernation_sensitive_activity_flags() & sensitive_activity_mask) != 0)
+    auto page_sensitive_activity_flags = page().hibernation_sensitive_activity_flags();
+    if ((page_sensitive_activity_flags & sensitive_activity_mask) != 0) {
+        dbgln("HIB_CAPTURE reject=page_sensitive_activity flags={}", page_sensitive_activity_flags & sensitive_activity_mask);
         return result;
+    }
 
     // The exact document's fetch group must be quiescent. This is observation only; it does not cancel requests.
     size_t fetch_records_seen = 0;
     for (auto& fetch_record : environment.fetch_group()) {
-        if (++fetch_records_seen > observer_limits.max_nodes || !fetch_record.request().done())
+        ++fetch_records_seen;
+        if (fetch_records_seen > observer_limits.max_nodes) {
+            dbgln("HIB_CAPTURE reject=fetch_record_limit count={}", fetch_records_seen);
             return result;
+        }
+        if (!fetch_record.request().done()) {
+            auto const& request = fetch_record.request();
+            auto destination = request.destination().has_value()
+                ? Web::Fetch::Infrastructure::request_destination_to_string(*request.destination())
+                : "none"sv;
+            dbgln("HIB_CAPTURE reject=fetch_not_done ordinal={} method={} destination={} navigation={}", fetch_records_seen, request.method(), destination, request.is_navigation_request());
+            return result;
+        }
     }
 
     // Local roots do not include remote child navigables, so inspect the shadow-including document tree too.
     size_t visited_nodes = 0;
     bool has_child_navigable_or_exceeded_limit = false;
+    StringView unsupported_tree_reason = {};
     document->for_each_shadow_including_descendant([&](Web::DOM::Node& node) {
         if (++visited_nodes > observer_limits.max_nodes) {
+            unsupported_tree_reason = "tree_node_limit";
             has_child_navigable_or_exceeded_limit = true;
             return Web::TraversalDecision::Break;
         }
         if (is<Web::HTML::HTMLMediaElement>(node) || is<Web::HTML::HTMLCanvasElement>(node)) {
+            unsupported_tree_reason = "media_or_canvas";
             has_child_navigable_or_exceeded_limit = true;
             return Web::TraversalDecision::Break;
         }
         if (auto* container = as_if<Web::HTML::NavigableContainer>(node); container && container->content_navigable()) {
+            unsupported_tree_reason = "child_navigable";
             has_child_navigable_or_exceeded_limit = true;
             return Web::TraversalDecision::Break;
         }
         return Web::TraversalDecision::Continue;
     });
-    if (has_child_navigable_or_exceeded_limit)
+    if (has_child_navigable_or_exceeded_limit) {
+        dbgln("HIB_CAPTURE reject={} visited_nodes={}", unsupported_tree_reason, visited_nodes);
         return result;
+    }
 
     auto document_url = local_navigable->active_document_url();
-    if (!document_url.has_value())
+    if (!document_url.has_value()) {
+        dbgln("HIB_CAPTURE reject=missing_document_url");
         return result;
+    }
 
     auto identity = Wire::FrameIdentity {
         .page_id = m_id,
@@ -3216,8 +3250,11 @@ PageClient::HibernationCapture PageClient::capture_hibernation_state(i64 session
     // Adopt compositor scroll state before observing it, then persist the identity-bound viewport snapshot.
     local_navigable->adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness::Pushed);
     auto viewport_state = Web::HTML::create_session_history_entry_persisted_state(*entry);
-    if (!viewport_state.has_value() || viewport_state->entry_identity != entry_identity)
+    bool exact_viewport_entry_match = viewport_state.has_value() && viewport_state->entry_identity == entry_identity;
+    if (!exact_viewport_entry_match) {
+        dbgln("HIB_CAPTURE reject=viewport_state entry_present={} exact_entry={}", viewport_state.has_value(), exact_viewport_entry_match);
         return result;
+    }
     viewport_state->scroll_position_data.viewport_scroll_position = local_navigable->viewport_scroll_offset();
 
     result.activity = {
@@ -3236,15 +3273,22 @@ PageClient::HibernationCapture PageClient::capture_hibernation_state(i64 session
         .unsupported_reason = static_cast<Wire::UnsupportedReason>(to_underlying(activity.unsupported_reason)),
         .has_dirty_fields = activity.status == Observer::Status::Complete && activity.has_dirty_fields,
     });
-    if (Wire::validate_activity_page_reply(result.activity, {}).is_error()
-        || activity.status != Observer::Status::Complete || activity.has_dirty_fields)
+    bool activity_reply_valid = !Wire::validate_activity_page_reply(result.activity, {}).is_error();
+    if (!activity_reply_valid || activity.status != Observer::Status::Complete || activity.has_dirty_fields) {
+        dbgln("HIB_CAPTURE reject=activity valid={} status={} unsupported={} dirty={}", activity_reply_valid, to_underlying(activity.status), to_underlying(activity.unsupported_reason), activity.has_dirty_fields);
         return result;
+    }
 
     auto captured_form_state = Observer::capture_state(*document, { .id = document_id, .url = identity.document_url, .origin = identity.document_origin }, observer_limits);
-    if (captured_form_state.status != Observer::Status::Complete || captured_form_state.document_url != identity.document_url
-        || !captured_form_state.document_origin.has_value() || *captured_form_state.document_origin != identity.document_origin
-        || !Wire::all_controls_are_default_state(captured_form_state.controls))
+    bool form_url_matches = captured_form_state.document_url == identity.document_url;
+    bool form_origin_matches = captured_form_state.document_origin.has_value() && *captured_form_state.document_origin == identity.document_origin;
+    bool form_controls_default = false;
+    if (captured_form_state.status == Observer::Status::Complete && form_url_matches && form_origin_matches)
+        form_controls_default = Wire::all_controls_are_default_state(captured_form_state.controls);
+    if (captured_form_state.status != Observer::Status::Complete || !form_url_matches || !form_origin_matches || !form_controls_default) {
+        dbgln("HIB_CAPTURE reject=form_state status={} unsupported={} url_match={} origin_match={} controls_default={}", to_underlying(captured_form_state.status), to_underlying(captured_form_state.unsupported_reason), form_url_matches, form_origin_matches, form_controls_default);
         return result;
+    }
 
     result.form_state = {
         .session_window_id = session_window_id,
@@ -3262,11 +3306,14 @@ PageClient::HibernationCapture PageClient::capture_hibernation_state(i64 session
         .visited_node_count = captured_form_state.visited_node_count,
         .controls = move(captured_form_state.controls),
     });
-    if (Wire::validate_form_state_page_reply(result.form_state, {}).is_error())
+    if (Wire::validate_form_state_page_reply(result.form_state, {}).is_error()) {
+        dbgln("HIB_CAPTURE reject=form_reply_validation status={} unsupported={}", to_underlying(captured_form_state.status), to_underlying(captured_form_state.unsupported_reason));
         return result;
+    }
 
     result.viewport_state = viewport_state.release_value();
     result.captured = true;
+    dbgln("HIB_CAPTURE accepted");
     return result;
 }
 
