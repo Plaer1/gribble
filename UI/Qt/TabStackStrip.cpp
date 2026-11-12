@@ -57,6 +57,13 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
 
     m_primary_strip->set_projection(TabStripView::Axis::Horizontal);
     m_secondary_strip->set_projection(TabStripView::Axis::Horizontal, WebView::StackId { 0 }, false);
+    QObject::connect(m_primary_strip->horizontalScrollBar(), &QScrollBar::rangeChanged, this, [this](int, int) {
+        update_horizontal_row_heights();
+    });
+    QObject::connect(m_secondary_strip->horizontalScrollBar(), &QScrollBar::rangeChanged, this, [this](int, int) {
+        update_horizontal_row_heights();
+    });
+    update_horizontal_row_heights();
     m_secondary_strip->hide();
     m_breadcrumb_path.clear();
     m_up_button->hide();
@@ -497,6 +504,21 @@ void TabStackStrip::set_primary_width(Optional<int> width)
         primary->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
 }
 
+void TabStackStrip::update_horizontal_row_heights()
+{
+    auto update_height = [](TabStripView* view) {
+        auto height = horizontal_strip_row_height;
+        auto* scrollbar = view->horizontalScrollBar();
+        if (scrollbar->maximum() > scrollbar->minimum())
+            height += scrollbar->sizeHint().height();
+        view->setFixedHeight(height);
+    };
+
+    if (m_mode == Mode::Horizontal && m_primary_strip)
+        update_height(m_primary_strip);
+    update_height(m_secondary_strip);
+}
+
 void TabStackStrip::set_mode(Mode mode)
 {
     if (m_mode == mode)
@@ -514,6 +536,7 @@ void TabStackStrip::set_mode(Mode mode)
         m_primary_strip->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     }
     update_projections_and_selection();
+    update_horizontal_row_heights();
 }
 
 void TabStackStrip::set_current_tab(WebView::SessionTabId id)

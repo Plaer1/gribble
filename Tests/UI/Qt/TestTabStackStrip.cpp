@@ -477,6 +477,54 @@ TEST_CASE(primary_strip_hosting_preserves_visibility_and_survives_host_first_tea
     // Destroying the composite afterwards must not double-delete the hosted view.
 }
 
+TEST_CASE(horizontal_overflow_preserves_tab_target_height_in_both_rows_and_mode_changes)
+{
+    TabModel baseline_model;
+    MUST(baseline_model.insert_tab({ .id = 1000, .window_id = 1, .url = stack_strip_url() }));
+    Ladybird::TabStackStrip baseline(baseline_model, 1);
+    baseline.resize(400, 80);
+    baseline.show();
+    QApplication::processEvents();
+    auto normal_viewport_height = baseline.primary_strip().viewport()->height();
+    ASSERT(normal_viewport_height > 0);
+    EXPECT_EQ(baseline.primary_strip().horizontalScrollBar()->maximum(), 0);
+
+    TabModel model;
+    MUST(model.create_stack({ .id = { 10 }, .window_id = 1, .name = "Density group"_string }));
+    Vector<TabModelRecord> records;
+    records.ensure_capacity(83);
+    for (i64 id = 1; id <= 41; ++id)
+        records.append({ .id = id, .window_id = 1, .url = stack_strip_url() });
+    for (i64 id = 42; id <= 83; ++id)
+        records.append({ .id = id, .window_id = 1, .parent_stack = StackId { 10 }, .url = stack_strip_url() });
+    MUST(model.insert_tabs(move(records)));
+
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(400, 140);
+    strip.show();
+    QApplication::processEvents();
+    strip.set_current_tab(42);
+    QApplication::processEvents();
+
+    auto& primary = strip.primary_strip();
+    auto& secondary = strip.secondary_strip();
+    EXPECT_EQ(primary.projection_count(), 42u);
+    EXPECT_EQ(secondary.projection_count(), 42u);
+    EXPECT(primary.horizontalScrollBar()->maximum() > 0);
+    EXPECT(secondary.horizontalScrollBar()->maximum() > 0);
+    EXPECT_EQ(primary.viewport()->height(), normal_viewport_height);
+    EXPECT_EQ(secondary.viewport()->height(), normal_viewport_height);
+
+    strip.set_mode(Ladybird::TabStackStrip::Mode::Vertical);
+    QApplication::processEvents();
+    EXPECT_EQ(secondary.isVisible(), false);
+    EXPECT(primary.viewport()->height() > normal_viewport_height);
+    strip.set_mode(Ladybird::TabStackStrip::Mode::Horizontal);
+    QApplication::processEvents();
+    EXPECT_EQ(primary.viewport()->height(), normal_viewport_height);
+    EXPECT_EQ(secondary.viewport()->height(), normal_viewport_height);
+}
+
 TEST_CASE(horizontal_stack_strip_virtualizes_large_secondary_row)
 {
     TabModel model;
@@ -495,8 +543,8 @@ TEST_CASE(horizontal_stack_strip_virtualizes_large_secondary_row)
     QApplication::processEvents();
 
     EXPECT_EQ(strip.mode(), Ladybird::TabStackStrip::Mode::Horizontal);
-    EXPECT_EQ(strip.primary_strip().maximumHeight(), 36);
-    EXPECT_EQ(strip.secondary_strip().maximumHeight(), 36);
+    EXPECT(strip.primary_strip().maximumHeight() >= 36);
+    EXPECT(strip.secondary_strip().maximumHeight() > 36);
     EXPECT_EQ(strip.primary_strip().projection_count(), 1u);
     EXPECT_EQ(strip.secondary_strip().projection_count(), 3000u);
     EXPECT(&strip.primary_strip() != &strip.secondary_strip());

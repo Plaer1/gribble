@@ -99,6 +99,7 @@ private:
     void repair_navigation_after_change();
     void update_projections_and_selection();
     void update_breadcrumb_controls();
+    void update_horizontal_row_heights();
     void forward_requested_actions();
     void handle_drag_event(TabStripView::DragEvent const&);
     void update_drag_target(QPoint global_position, u64 now_ms);
