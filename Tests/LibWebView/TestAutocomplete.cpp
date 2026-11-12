@@ -66,6 +66,7 @@ public:
 
     virtual Function<void()> fetch_remote_suggestions(WebView::SearchEngine const& engine, String const& query, WebView::IsPrivate is_private, Function<void(RemoteResponse)> on_response) override
     {
+        ++m_remote_suggestion_request_count;
         auto url = engine.suggestions_url_for_query(query);
         auto client = WebView::Application::request_server_client(is_private);
         if (!url.has_value() || client.is_error()) {
@@ -103,6 +104,7 @@ public:
     }
 
     size_t pending_external_url_handler_query_count() const { return m_pending_external_url_handler_queries.size(); }
+    size_t remote_suggestion_request_count() const { return m_remote_suggestion_request_count; }
 
     StringView pending_external_url_handler_query_scheme(size_t index) const
     {
@@ -128,6 +130,7 @@ private:
     OwnPtr<WebView::AutocompleteService> m_autocomplete_service;
     HashMap<u64, NonnullRefPtr<Requests::Request>> m_requests;
     u64 m_next_request_id { 1 };
+    size_t m_remote_suggestion_request_count { 0 };
 };
 
 }
@@ -143,6 +146,23 @@ TEST_CASE(autocomplete)
 
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
+    WebView::Application::settings().set_search_engine_settings({});
+    auto bookmark_scope = WebView::Application::settings().resolve_local_search_query("@bookmarks cats"sv);
+    VERIFY(bookmark_scope.has_value());
+    VERIFY(bookmark_scope->scope == WebView::LocalSearchScope::Bookmarks);
+    VERIFY(bookmark_scope->query == "cats"sv);
+    auto history_scope = WebView::Application::settings().resolve_local_search_query("@HISTORY example"sv);
+    VERIFY(history_scope.has_value());
+    VERIFY(history_scope->scope == WebView::LocalSearchScope::History);
+    VERIFY(history_scope->query == "example"sv);
+    auto tabs_scope = WebView::Application::settings().resolve_local_search_query("@tabs work"sv);
+    VERIFY(tabs_scope.has_value());
+    VERIFY(tabs_scope->scope == WebView::LocalSearchScope::Tabs);
+    VERIFY(tabs_scope->query == "work"sv);
+    auto disabled_scope_settings = WebView::Application::settings().search_engine_settings();
+    disabled_scope_settings.bookmarks_shortcut.enabled = false;
+    WebView::Application::settings().set_search_engine_settings(disabled_scope_settings);
+    VERIFY(!WebView::Application::settings().resolve_local_search_query("@bookmarks cats"sv).has_value());
     WebView::Application::settings().set_search_engine_settings({});
     auto saw_bookmark = false;
     auto bookmark_query_completed = false;
@@ -452,7 +472,7 @@ TEST_CASE(autocomplete)
     });
     WebView::Application::settings().set_search_engine_settings({
         .engine = WebView::Application::settings().find_search_engine_by_name("Test"sv),
-        .suggestions = true,
+        .address_suggestions_enabled = true,
     });
 
     WebView::Autocomplete autocomplete { *app, WebView::IsPrivate::No };
@@ -470,5 +490,97 @@ TEST_CASE(autocomplete)
     query_returned = true;
     Core::EventLoop::current().spin_until([&]() { return request_completed; });
 
+    auto search_engine = WebView::Application::settings().find_search_engine_by_name("Test"sv);
+    VERIFY(search_engine.has_value());
+    auto resolved_query = WebView::Application::settings().resolve_search_query(WebView::IsPrivate::No, "@test field query"sv);
+    VERIFY(resolved_query.has_value());
+    VERIFY(resolved_query->engine.id == search_engine->id);
+    VERIFY(resolved_query->query == "field query"sv);
+    VERIFY(resolved_query->used_nickname);
+
+    auto current_settings = WebView::Application::settings().search_engine_settings();
+    current_settings.engine = WebView::find_builtin_search_engine_by_id("builtin:google"sv);
+    current_settings.last_selected_engine_id.clear();
+    current_settings.keep_last_selected_engine = true;
+    WebView::Application::settings().set_search_engine_settings(current_settings);
+    WebView::Application::settings().remember_search_engine_use(*search_engine);
+    VERIFY(WebView::Application::settings().search_engine_for(WebView::IsPrivate::No)->id == search_engine->id);
+    current_settings = WebView::Application::settings().search_engine_settings();
+    current_settings.keep_last_selected_engine = false;
+    WebView::Application::settings().set_search_engine_settings(current_settings);
+    VERIFY(!WebView::Application::settings().search_engine_settings().last_selected_engine_id.has_value());
+    VERIFY(WebView::Application::settings().search_engine_for(WebView::IsPrivate::No)->id == "builtin:google"sv);
+
+    auto remote_request_count = app->remote_suggestion_request_count();
+    WebView::Application::settings().set_search_engine_settings({
+        .engine = search_engine,
+        .address_suggestions_enabled = true,
+        .search_field_suggestions_enabled = false,
+    });
+    auto address_setting_did_not_enable_search_field_suggestions = false;
+    {
+        WebView::Autocomplete search_field_autocomplete { *app, WebView::IsPrivate::No, true };
+        search_field_autocomplete.on_autocomplete_query_complete = [&](auto, auto const&, WebView::AutocompleteResultKind kind) {
+            if (kind == WebView::AutocompleteResultKind::Final)
+                address_setting_did_not_enable_search_field_suggestions = true;
+        };
+        search_field_autocomplete.query_autocomplete_engine(8, "field query"_string);
+        Core::EventLoop::current().spin_until([&] { return address_setting_did_not_enable_search_field_suggestions; });
+        VERIFY(app->remote_suggestion_request_count() == remote_request_count);
+    }
+
+    WebView::Application::settings().set_search_engine_settings({
+        .engine = search_engine,
+        .address_suggestions_enabled = false,
+        .search_field_suggestions_enabled = true,
+    });
+    auto search_field_suggestions_were_requested = false;
+    {
+        WebView::Autocomplete search_field_autocomplete { *app, WebView::IsPrivate::No, true };
+        search_field_autocomplete.on_autocomplete_query_complete = [&](auto query_id, auto const&, WebView::AutocompleteResultKind kind) {
+            if (kind == WebView::AutocompleteResultKind::Final && query_id == 9)
+                search_field_suggestions_were_requested = true;
+        };
+        search_field_autocomplete.query_autocomplete_engine(9, "field query"_string);
+        Core::EventLoop::current().spin_until([&] { return search_field_suggestions_were_requested; });
+        VERIFY(app->remote_suggestion_request_count() == remote_request_count + 1);
+    }
+
+    auto nickname_settings = WebView::Application::settings().search_engine_settings();
+    nickname_settings.search_suggestions_require_nickname = true;
+    nickname_settings.search_field_suggestions_enabled = true;
+    WebView::Application::settings().set_search_engine_settings(nickname_settings);
+
+    auto unqualified_suggestion_query_completed = false;
+    auto requests_before_unqualified_query = app->remote_suggestion_request_count();
+    {
+        WebView::Autocomplete search_field_autocomplete { *app, WebView::IsPrivate::No, true };
+        search_field_autocomplete.on_autocomplete_query_complete = [&](auto, auto const&, WebView::AutocompleteResultKind kind) {
+            if (kind != WebView::AutocompleteResultKind::Final)
+                return;
+            unqualified_suggestion_query_completed = true;
+            search_field_autocomplete.cancel_pending_query();
+        };
+        search_field_autocomplete.query_autocomplete_engine(10, "private query"_string);
+        Core::EventLoop::current().spin_until([&] { return unqualified_suggestion_query_completed; });
+    }
+    VERIFY(app->remote_suggestion_request_count() == requests_before_unqualified_query);
+
+    auto nickname_suggestion_query_completed = false;
+    {
+        WebView::Autocomplete search_field_autocomplete { *app, WebView::IsPrivate::No, true };
+        search_field_autocomplete.on_autocomplete_query_complete = [&](auto, auto const&, WebView::AutocompleteResultKind kind) {
+            if (kind != WebView::AutocompleteResultKind::Final)
+                return;
+            nickname_suggestion_query_completed = true;
+            search_field_autocomplete.cancel_pending_query();
+        };
+        search_field_autocomplete.query_autocomplete_engine(11, "@test permitted query"_string);
+        Core::EventLoop::current().spin_until([&] { return nickname_suggestion_query_completed; });
+    }
+    VERIFY(app->remote_suggestion_request_count() == requests_before_unqualified_query + 1);
+
+    outln("PASS: address and separate search field suggestions use independent settings");
+    outln("PASS: search field suggestions require the selected engine nickname when configured");
     outln("PASS: cancel_pending_query during query completion did not crash");
 }

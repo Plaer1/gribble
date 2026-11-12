@@ -29,6 +29,7 @@ public:
     virtual void query(AutocompleteQueryID, String, size_t max_suggestions) = 0;
     virtual void cancel() = 0;
     virtual void record_engagement(OmniboxEngagement) { }
+    virtual void set_local_tab_context(Optional<SessionWindowId>, Optional<SessionTabId>) { }
 };
 
 // The state machine behind a browser location bar editing session.
@@ -88,6 +89,7 @@ public:
     bool select_previous_suggestion();
     void suggestion_clicked(size_t suggestion_index);
     void navigate_directly_to_query(String text);
+    void set_local_tab_context(Optional<SessionWindowId>, Optional<SessionTabId>);
 
     static String text_for_paste_and_go_action(String const& clipboard_text, bool has_search_engine_enabled);
 
@@ -111,6 +113,7 @@ public:
     Function<void()> on_suggestions_change;
     Function<void()> on_selection_change;
     Function<void(String)> on_commit;
+    Function<void(LocalTabSuggestionTarget const&)> on_local_tab_suggestion_activated;
 
 private:
     enum class TextProvenance {

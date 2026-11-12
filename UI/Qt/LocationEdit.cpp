@@ -303,10 +303,11 @@ private:
     bool m_words_fit { true };
 };
 
-LocationEdit::LocationEdit(QWidget* parent, WebView::IsPrivate is_private)
+LocationEdit::LocationEdit(QWidget* parent, WebView::IsPrivate is_private, Optional<WebView::SessionWindowId> session_window_id, Optional<WebView::SessionTabId> current_tab_id)
     : NativeTextEditingLineEdit(parent)
     , WebView::SettingsObserver(Application::settings())
-    , m_omnibox(make<SuggestionProvider>(is_private))
+    , m_is_private(is_private)
+    , m_omnibox(make<SuggestionProvider>(is_private, false, session_window_id, current_tab_id))
     , m_autocomplete(new Autocomplete(this))
 {
     setObjectName("LadybirdLocationEdit");
@@ -463,7 +464,17 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::IsPrivate is_private)
         m_autocomplete->set_selected_suggestion(m_omnibox.selected_suggestion());
     };
 
+    m_omnibox.on_local_tab_suggestion_activated = [this](auto const& target) {
+        if (on_local_tab_suggestion_activated)
+            on_local_tab_suggestion_activated(target);
+    };
     m_omnibox.on_commit = [this](String const& input) {
+        if (Application::settings().resolve_local_search_query(input).has_value()) {
+            clearFocus();
+            if (on_local_scope_submitted_without_result)
+                on_local_scope_submitted_without_result();
+            return;
+        }
         auto destination_kind = m_omnibox.destination_kind_for_last_commit();
         auto input_text = qstring_from_ak_string(input);
         if (text() != input_text)
@@ -474,14 +485,30 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::IsPrivate is_private)
         auto ctrl_held = QApplication::keyboardModifiers() & Qt::ControlModifier;
         auto append_tld = ctrl_held ? WebView::AppendTLD::Yes : WebView::AppendTLD::No;
 
-        auto url = WebView::sanitize_url(input, Application::settings().search_engine_settings().engine, append_tld);
+        auto search_engine = Application::settings().search_engine_settings().address_search_enabled
+            ? Application::settings().search_engine_for(m_is_private)
+            : Optional<WebView::SearchEngine> {};
+        auto url = WebView::sanitize_url(input, search_engine, append_tld);
         auto classified_input = WebView::classify_user_input(input, append_tld);
         if (destination_kind == WebView::OmniboxDestinationKind::Search
             || classified_input.classification != WebView::UserInputClassification::ExternalURL)
             set_url(url);
 
+        Optional<Web::HTML::PreparedNavigationDescriptor> prepared_navigation;
+        if (destination_kind == WebView::OmniboxDestinationKind::Search) {
+            auto resolved = Application::settings().search_engine_settings().address_search_enabled
+                ? Application::settings().resolve_search_query(m_is_private, input.bytes_as_string_view())
+                : Optional<WebView::ResolvedSearchQuery> {};
+            if (resolved.has_value()) {
+                if (resolved->used_nickname)
+                    Application::settings().remember_search_engine_use(resolved->engine);
+                if (auto prepared = WebView::prepare_search_navigation(resolved->engine, resolved->query); !prepared.is_error())
+                    prepared_navigation = prepared.release_value();
+            }
+        }
+
         if (on_navigation)
-            on_navigation(input, AK::move(url), destination_kind);
+            on_navigation(input, AK::move(url), destination_kind, AK::move(prepared_navigation));
     };
 
     connect(m_autocomplete, &Autocomplete::suggestion_clicked, this, [this](int suggestion_index) {
@@ -527,6 +554,11 @@ QWidget& LocationEdit::trailing_action_button() const
 QWidget& LocationEdit::site_settings_button() const
 {
     return *m_leading_icon_button;
+}
+
+void LocationEdit::set_local_suggestion_context(Optional<WebView::SessionWindowId> window_id, Optional<WebView::SessionTabId> tab_id)
+{
+    m_omnibox.set_local_tab_context(window_id, tab_id);
 }
 
 void LocationEdit::set_trailing_action(QAction* action)
@@ -768,7 +800,7 @@ void LocationEdit::contextMenuEvent(QContextMenuEvent* event)
     auto qt_clipboard_text = QGuiApplication::clipboard()->text();
     auto clipboard_text = ak_string_from_qstring(qt_clipboard_text);
 
-    bool has_search_engine = Application::settings().search_engine_settings().engine.has_value();
+    bool has_search_engine = Application::settings().search_engine_settings().address_search_enabled && Application::settings().search_engine_for(m_is_private).has_value();
     auto paste_and_go_text = WebView::Omnibox::text_for_paste_and_go_action(clipboard_text, has_search_engine);
     // Escape any &s so Qt doesn't treat them as mnemonics.
     paste_and_go_text = MUST(paste_and_go_text.replace("&"sv, "&&"sv, ReplaceMode::All));

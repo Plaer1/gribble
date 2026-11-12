@@ -45,6 +45,7 @@ enum class ActionID {
 
     LookUpSelectedText,
     SearchSelectedText,
+    SearchImage,
     CopyLinkToHighlight,
     SpellingGuess,
     NoSpellingGuesses,

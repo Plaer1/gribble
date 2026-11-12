@@ -6,11 +6,15 @@
 
 #pragma once
 
+#include <AK/ByteBuffer.h>
+#include <AK/ErrorOr.h>
 #include <AK/Optional.h>
 #include <AK/Span.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
+#include <AK/Vector.h>
 #include <LibURL/Forward.h>
+#include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebView/Forward.h>
 
 namespace WebView {
@@ -26,6 +30,24 @@ struct SearchSuggestions {
     SearchSuggestionsFormat response_format { SearchSuggestionsFormat::OpenSearch };
 };
 
+enum class SearchRequestMethod : u8 {
+    Get,
+    PostForm,
+};
+
+struct SearchParameter {
+    String name;
+    String value_template;
+};
+
+// {{imageUrl}} is encoded as one URL component in GET action URLs. In POST fields it is
+// substituted as the serialized image URL before application/x-www-form-urlencoded encoding.
+struct ImageSearchTemplate {
+    String action_url;
+    SearchRequestMethod method { SearchRequestMethod::Get };
+    Vector<SearchParameter> parameters;
+};
+
 struct SearchEngine {
     WEBVIEW_API String format_search_query_for_display(StringView query) const;
     WEBVIEW_API String format_search_query_for_navigation(StringView query) const;
@@ -34,8 +56,27 @@ struct SearchEngine {
     String name;
     String query_url;
     Optional<SearchSuggestions> suggestions {};
+
+    // Stable persistent identity. Built-in IDs are fixed; custom IDs are generated once and survive edits/renames.
+    String id;
+    String nickname;
+    u32 order { 0 };
+
+    SearchRequestMethod query_method { SearchRequestMethod::Get };
+    Vector<SearchParameter> query_parameters;
+    Optional<ImageSearchTemplate> image_search;
+};
+
+struct ResolvedSearchQuery {
+    SearchEngine engine;
+    String query;
+    bool used_nickname { false };
 };
 
 WEBVIEW_API ReadonlySpan<SearchEngine> builtin_search_engines();
+WEBVIEW_API bool is_valid_search_engine_nickname(StringView);
+WEBVIEW_API Optional<SearchEngine> find_builtin_search_engine_by_id(StringView id);
+WEBVIEW_API ErrorOr<Web::HTML::PreparedNavigationDescriptor> prepare_search_navigation(SearchEngine const&, StringView query);
+WEBVIEW_API ErrorOr<Web::HTML::PreparedNavigationDescriptor> prepare_image_search_navigation(SearchEngine const&, URL::URL const& image_url, Optional<ByteBuffer> const& png_image);
 
 }

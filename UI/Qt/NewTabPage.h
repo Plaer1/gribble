@@ -8,6 +8,8 @@
 
 #include <AK/JsonObject.h>
 #include <AK/Optional.h>
+#include <AK/Vector.h>
+#include <LibWebView/Autocomplete.h>
 #include <LibWebView/DashboardStore.h>
 #include <LibWebView/SessionIds.h>
 #include <UI/Qt/BookmarkStore.h>
@@ -39,6 +41,8 @@ private:
     ErrorOr<WebView::DashboardStore*> ensure_dashboard_store() const;
 
     void load_dashboard();
+    void search_dashboard(JsonValue const&);
+    void activate_local_search_result(JsonValue const&);
     void save_dashboard(JsonValue const&);
     void reset_dashboard(JsonValue const&);
     void get_dashboard_stats(bool include_stack_summaries);
@@ -50,6 +54,10 @@ private:
     Optional<u64> m_owner_view_id;
     u64 m_last_dashboard_request_revision { 0 };
     u64 m_last_bookmark_stack_request_id { 0 };
+    u64 m_local_search_request_id { 0 };
+    Vector<WebView::AutocompleteSuggestion> m_local_search_suggestions;
+    Optional<WebView::LogicalTabIdentity> m_local_search_owner_identity;
+    Optional<WebView::SessionWindowId> m_local_search_owner_window_id;
 };
 
 }

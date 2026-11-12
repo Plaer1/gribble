@@ -46,6 +46,113 @@ static void write_settings_file(StringView contents)
 
 static URL::URL parse_settings_url(StringView input);
 
+TEST_CASE(custom_search_engine_nicknames_migrate_safely_and_preserve_selection_identity)
+{
+    remove_settings_file();
+    write_settings_file(R"({"searchEngine":{"custom":[{"id":"custom:legacy-one","name":"My Search","url":"https://one.example.test/?q=%s"},{"id":"custom:legacy-two","name":"My-Search","url":"https://two.example.test/?q=%s"},{"id":"custom:legacy-invalid","name":"Legacy@Provider","url":"https://legacy.example.test/?q=%s","nickname":"legacy@provider"}],"defaultEngineId":"custom:legacy-invalid"}})"sv);
+
+    auto settings = WebView::Settings::create(settings_path());
+    auto first = settings.find_search_engine_by_id("custom:legacy-one"sv);
+    auto second = settings.find_search_engine_by_id("custom:legacy-two"sv);
+    auto legacy_invalid = settings.find_search_engine_by_id("custom:legacy-invalid"sv);
+    VERIFY(first.has_value());
+    VERIFY(second.has_value());
+    VERIFY(legacy_invalid.has_value());
+    EXPECT_EQ(first->nickname, "my-search"sv);
+    EXPECT_EQ(second->nickname, "my-search-2"sv);
+    EXPECT_EQ(legacy_invalid->nickname, "legacy-provider"sv);
+    VERIFY(settings.search_engine_settings().engine.has_value());
+    EXPECT_EQ(settings.search_engine_settings().engine->id, "custom:legacy-invalid"sv);
+    EXPECT_EQ(settings.search_engine_settings().engine->nickname, "legacy-provider"sv);
+
+    auto edited = *legacy_invalid;
+    edited.query_url = "https://updated.example.test/?q=%s"_string;
+    EXPECT(!settings.update_custom_search_engine(move(edited)).is_error());
+    auto selected_query = settings.resolve_search_query(WebView::IsPrivate::No, "term"sv);
+    VERIFY(selected_query.has_value());
+    EXPECT_EQ(selected_query->engine.query_url, "https://updated.example.test/?q=%s"sv);
+    EXPECT_EQ(settings.search_engine_settings().engine->id, "custom:legacy-invalid"sv);
+    remove_settings_file();
+}
+
+TEST_CASE(custom_search_engine_reset_writes_profile_backup_before_removing_custom_engine)
+{
+    remove_settings_file();
+    write_settings_file(R"({"searchEngine":{"custom":[{"id":"custom:backup","name":"Backup Search","url":"https://backup.example.test/?q=%s","nickname":"backup"}],"defaultEngineId":"custom:backup"}})"sv);
+    auto settings = WebView::Settings::create(settings_path());
+    VERIFY(settings.find_search_engine_by_id("custom:backup"sv).has_value());
+
+    auto backup_path = settings.reset_search_engines_with_profile_backup();
+    VERIFY(!backup_path.is_error());
+    EXPECT(FileSystem::exists(backup_path.value()));
+    EXPECT(!settings.find_search_engine_by_id("custom:backup"sv).has_value());
+    auto backup = MUST(Core::File::open(backup_path.value(), Core::File::OpenMode::Read));
+    auto contents = ByteString::copy(MUST(backup->read_until_eof()));
+    EXPECT(contents.contains("custom:backup"sv));
+    backup->close();
+    MUST(FileSystem::remove(backup_path.value(), FileSystem::RecursionMode::Disallowed));
+    remove_settings_file();
+}
+
+TEST_CASE(custom_search_engine_nicknames_reject_invalid_tokens_and_generate_unique_fallbacks)
+{
+    remove_settings_file();
+    auto settings = WebView::Settings::create(settings_path());
+    EXPECT(!WebView::is_valid_search_engine_nickname("search name"sv));
+    EXPECT(!WebView::is_valid_search_engine_nickname("search@"sv));
+    EXPECT(!WebView::is_valid_search_engine_nickname("abcdefghijklmnopqrstuvwxyzabcdefg"sv));
+    EXPECT(WebView::is_valid_search_engine_nickname("search_2.test"sv));
+
+    WebView::SearchEngine invalid {
+        .name = "Invalid nickname provider"_string,
+        .query_url = "https://invalid.example.test/?q=%s"_string,
+        .id = "custom:invalid-nickname"_string,
+        .nickname = "invalid@nickname"_string,
+    };
+    EXPECT(settings.add_custom_search_engine(move(invalid)).is_error());
+
+    WebView::SearchEngine legacy_one {
+        .name = "Legacy Search"_string,
+        .query_url = "https://legacy-one.example.test/?q=%s"_string,
+        .id = "custom:legacy-fallback-one"_string,
+    };
+    WebView::SearchEngine legacy_two {
+        .name = "Legacy-Search"_string,
+        .query_url = "https://legacy-two.example.test/?q=%s"_string,
+        .id = "custom:legacy-fallback-two"_string,
+    };
+    EXPECT(!settings.add_custom_search_engine(move(legacy_one)).is_error());
+    EXPECT(!settings.add_custom_search_engine(move(legacy_two)).is_error());
+    WebView::SearchEngine legacy_local_collision {
+        .name = "Bookmarks"_string,
+        .query_url = "https://local-collision.example.test/?q=%s"_string,
+        .id = "custom:legacy-local-collision"_string,
+    };
+    EXPECT(!settings.add_custom_search_engine(move(legacy_local_collision)).is_error());
+    auto migrated_one = settings.find_search_engine_by_id("custom:legacy-fallback-one"sv);
+    auto migrated_two = settings.find_search_engine_by_id("custom:legacy-fallback-two"sv);
+    auto migrated_local = settings.find_search_engine_by_id("custom:legacy-local-collision"sv);
+    VERIFY(migrated_one.has_value());
+    VERIFY(migrated_two.has_value());
+    VERIFY(migrated_local.has_value());
+    EXPECT_EQ(migrated_one->nickname, "legacy-search"sv);
+    EXPECT_EQ(migrated_two->nickname, "legacy-search-2"sv);
+    EXPECT_EQ(migrated_local->nickname, "bookmarks-2"sv);
+    remove_settings_file();
+}
+
+TEST_CASE(local_search_scopes_resolve_independently_of_remote_search_field_suggestions)
+{
+    remove_settings_file();
+    auto settings = WebView::Settings::create(settings_path());
+    EXPECT(!settings.search_engine_settings().search_field_suggestions_enabled);
+    auto local_query = settings.resolve_local_search_query("@tabs documentation"sv);
+    VERIFY(local_query.has_value());
+    EXPECT_EQ(local_query->scope, WebView::LocalSearchScope::Tabs);
+    EXPECT_EQ(local_query->query, "documentation"sv);
+    remove_settings_file();
+}
+
 TEST_CASE(new_profiles_start_at_the_start_page_by_default)
 {
     remove_settings_file();

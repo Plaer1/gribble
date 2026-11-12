@@ -4545,6 +4545,31 @@ void BrowserWindow::set_current_tab(Tab* tab)
     update_audio_policy();
 }
 
+bool BrowserWindow::activate_local_tab_suggestion(WebView::LocalTabSuggestionTarget const& target)
+{
+    if (!m_session_window_id.has_value() || *m_session_window_id != target.window_id)
+        return false;
+    auto identity = session().logical_tab_identity(target.tab_id);
+    if (identity.is_error() || !identity.value().has_value() || *identity.value() != target.tab_identity)
+        return false;
+    auto const* record = session().tab_model().tab(target.tab_id);
+    if (!record || record->window_id != target.window_id || record->lifecycle == WebView::TabLifecycle::Failed || record->lifecycle == WebView::TabLifecycle::Hibernating)
+        return false;
+    for (int index = 0; index < tab_count(); ++index) {
+        if (tab_id_at_index(index) == target.tab_id) {
+            activate_tab(index);
+            return m_current_tab && m_current_tab->session_tab_id() == target.tab_id;
+        }
+    }
+    // A deferred tab is not required to have a QWidget host yet. Selection is exact and the ordinary native
+    // materialization/wake path owns the resulting load.
+    (void)session().tab_model().select_tab(target.tab_id);
+    auto* tab = try_materialize_tab(target.tab_id);
+    if (tab)
+        set_current_tab(tab);
+    return tab != nullptr;
+}
+
 int BrowserWindow::current_tab_index() const
 {
     return m_tabs_container->current_index();

@@ -170,3 +170,29 @@ html[data-browser-ui-density="compact"] main { margin-top: 1rem; }
 html[data-browser-ui-density="compact"] .page-heading { margin-bottom: 1rem; }
 html[data-browser-ui-density="compact"] .widget-grid { gap: 0.6rem; }
 html[data-browser-ui-density="compact"] .widget { padding: 0.6rem; }
+.dashboard-search {
+    width: min(42rem, 100%);
+    margin: 0 auto 1.5rem;
+}
+.dashboard-search[hidden] { display: none; }
+.dashboard-search label { display: block; margin-bottom: .45rem; color: var(--muted); font-size: .9rem; }
+.dashboard-search-row { display: flex; gap: .5rem; }
+.dashboard-search-row input { flex: 1; min-width: 0; }
+.dashboard-search-status { min-height: 1.25em; }
+
+.dashboard-local-search-results {
+    display: grid;
+    gap: 0.35rem;
+    margin-block: 0.5rem 1rem;
+}
+.dashboard-local-search-results button {
+    display: grid;
+    gap: 0.15rem;
+    text-align: left;
+}
+.dashboard-local-search-results button small {
+    overflow: hidden;
+    color: var(--muted);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}

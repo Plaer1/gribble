@@ -14,10 +14,13 @@
 #include <LibWebView/DashboardStore.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/SearchEngine.h>
+#include <LibURL/Parser.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/NewTabPage.h>
 #include <UI/Qt/RemoteView.h>
+#include <UI/Qt/SuggestionProvider.h>
 #include <UI/Qt/Tab.h>
 #include <cmath>
 
@@ -267,6 +270,10 @@ void NewTabPage::received_message(String const& name, JsonValue const& data)
 {
     if (name == "loadDashboard"sv)
         return load_dashboard();
+    if (name == "searchDashboard"sv)
+        return search_dashboard(data);
+    if (name == "activateDashboardLocalSearchResult"sv)
+        return activate_local_search_result(data);
     if (name == "saveDashboard"sv)
         return save_dashboard(data);
     if (name == "resetDashboard"sv)
@@ -345,6 +352,10 @@ void NewTabPage::load_dashboard()
     JsonObject result;
     result.set("settings"sv, state.value().settings);
     result.set("private"sv, m_is_private == WebView::IsPrivate::Yes);
+    auto const& search_settings = Application::settings().search_engine_settings();
+    result.set("searchFieldEnabled"sv, search_settings.search_field_enabled);
+    result.set("searchFieldOnDashboard"sv, search_settings.search_field_on_dashboard);
+    result.set("hasSearchEngine"sv, Application::settings().search_engine_for(m_is_private).has_value());
     result.set("storeRevision"sv, MUST(String::formatted("{}", state.value().revision)));
     append_favorite_data(result, state.value().settings);
     if (!message_within_limit(result)) {
@@ -352,6 +363,134 @@ void NewTabPage::load_dashboard()
         return;
     }
     send_message("dashboardLoaded"_string, move(result));
+}
+
+
+void NewTabPage::search_dashboard(JsonValue const& data)
+{
+    auto fail = [&](String message) {
+        JsonObject result;
+        result.set("success"sv, false);
+        result.set("message"sv, move(message));
+        send_message("dashboardSearchResult"_string, move(result));
+    };
+    if (!data.is_object() || data.as_object().size() != 1) {
+        fail("Search request is invalid"_string);
+        return;
+    }
+    auto query = data.as_object().get_string("query"sv);
+    if (!query.has_value() || query->is_empty() || query->bytes().size() > 4096) {
+        fail("Enter a search query under 4 KiB"_string);
+        return;
+    }
+    auto owner = resolve_owner();
+    if (!owner.has_value()) {
+        fail("This dashboard is no longer attached to its browser tab"_string);
+        return;
+    }
+    auto const& search_settings = Application::settings().search_engine_settings();
+    if (!search_settings.search_field_enabled || !search_settings.search_field_on_dashboard) {
+        fail("Dashboard search is disabled in Settings"_string);
+        return;
+    }
+    ++m_local_search_request_id;
+    VERIFY(m_local_search_request_id != 0);
+    m_local_search_suggestions.clear();
+    m_local_search_owner_identity.clear();
+    m_local_search_owner_window_id.clear();
+    if (auto local_query = Application::settings().resolve_local_search_query(query->bytes_as_string_view()); local_query.has_value()) {
+        auto suggestions = local_search_scope_suggestions(*local_query, m_is_private, owner->window_id, owner->tab->session_tab_id(), 8);
+        if (suggestions.is_empty()) {
+            fail("No matching local results"_string);
+            return;
+        }
+        m_local_search_suggestions = move(suggestions);
+        m_local_search_owner_identity = owner->identity;
+        m_local_search_owner_window_id = owner->window_id;
+        JsonArray rows;
+        rows.ensure_capacity(m_local_search_suggestions.size());
+        for (size_t suggestion_index = 0; suggestion_index < m_local_search_suggestions.size(); ++suggestion_index) {
+            auto const& suggestion = m_local_search_suggestions[suggestion_index];
+            if (!suggestion.local_tab_target.has_value()) {
+                auto url = URL::Parser::basic_parse(suggestion.text);
+                if (!url.has_value() || !url->scheme().is_one_of("http"sv, "https"sv))
+                    continue;
+            }
+            JsonObject row;
+            row.set("title"sv, suggestion.title.value_or(suggestion.text));
+            row.set("url"sv, suggestion.text);
+            row.set("source"sv, suggestion.source == WebView::AutocompleteSuggestionSource::Tab ? "tab"sv : suggestion.source == WebView::AutocompleteSuggestionSource::History ? "history"sv : "bookmark"sv);
+            row.set("index"sv, static_cast<u32>(suggestion_index));
+            rows.must_append(move(row));
+        }
+        JsonObject result;
+        result.set("requestId"sv, MUST(String::formatted("{}", m_local_search_request_id)));
+        result.set("results"sv, move(rows));
+        send_message("dashboardLocalSearchResults"_string, move(result));
+        return;
+    }
+    auto resolved = Application::settings().resolve_search_query(m_is_private, query->bytes_as_string_view());
+    if (!resolved.has_value()) {
+        fail("Choose a search engine in Settings first"_string);
+        return;
+    }
+    if (resolved->used_nickname)
+        Application::settings().remember_search_engine_use(resolved->engine);
+    auto navigation = WebView::prepare_search_navigation(resolved->engine, resolved->query);
+    if (navigation.is_error()) {
+        fail(MUST(String::from_utf8(navigation.error().string_literal())));
+        return;
+    }
+    if (Application::settings().search_engine_settings().always_search_in_new_tab)
+        owner->tab->view().open_navigation_in_new_tab(navigation.release_value(), Web::HTML::ActivateTab::Yes);
+    else
+        owner->tab->view().load(navigation.release_value());
+    JsonObject result;
+    result.set("success"sv, true);
+    send_message("dashboardSearchResult"_string, move(result));
+}
+
+void NewTabPage::activate_local_search_result(JsonValue const& data)
+{
+    auto fail = [&](String message) {
+        JsonObject result;
+        result.set("success"sv, false);
+        result.set("message"sv, move(message));
+        send_message("dashboardSearchResult"_string, move(result));
+    };
+    if (!data.is_object() || data.as_object().size() != 2) {
+        fail("Local result request is invalid"_string);
+        return;
+    }
+    auto request_id = parse_decimal_u64(data.as_object(), "requestId"sv);
+    auto index = data.as_object().get_u32("index"sv);
+    if (!request_id.has_value() || *request_id != m_local_search_request_id || !index.has_value() || *index >= m_local_search_suggestions.size()
+        || !m_local_search_owner_identity.has_value() || !m_local_search_owner_window_id.has_value()) {
+        fail("These local results are no longer current"_string);
+        return;
+    }
+    auto owner = resolve_owner();
+    if (!owner.has_value() || owner->identity != *m_local_search_owner_identity || owner->window_id != *m_local_search_owner_window_id) {
+        fail("The dashboard's tab changed before the local result was opened"_string);
+        return;
+    }
+    auto const& suggestion = m_local_search_suggestions[*index];
+    if (suggestion.local_tab_target.has_value()) {
+        if (suggestion.local_tab_target->window_id != owner->window_id || !owner->window->activate_local_tab_suggestion(*suggestion.local_tab_target)) {
+            fail("That tab is no longer available in this window"_string);
+            return;
+        }
+    } else {
+        auto url = URL::Parser::basic_parse(suggestion.text);
+        if (!url.has_value() || !url->scheme().is_one_of("http"sv, "https"sv)) {
+            fail("Only saved web addresses can be opened from local search"_string);
+            return;
+        }
+        owner->tab->view().load(url.release_value());
+    }
+    JsonObject result;
+    result.set("success"sv, true);
+    send_message("dashboardSearchResult"_string, move(result));
 }
 
 void NewTabPage::save_dashboard(JsonValue const& data)

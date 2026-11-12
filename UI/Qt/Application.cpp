@@ -1491,7 +1491,7 @@ void Application::create_history_store(ByteString const& data_directory, bool us
 
 Function<void()> Application::fetch_remote_suggestions(WebView::SearchEngine const& engine, String const& query, WebView::IsPrivate is_private, Function<void(RemoteResponse)> on_response)
 {
-    auto request_id = HubConnection::the().fetch_search_suggestions(engine.name, query, is_private,
+    auto request_id = HubConnection::the().fetch_search_suggestions(engine.id, query, is_private,
         [on_response = move(on_response)](HubConnection::RequestResponse response) {
             auto content_type = HTTP::HeaderList::create(move(response.headers))->get("Content-Type"sv);
             on_response({

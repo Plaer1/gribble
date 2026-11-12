@@ -9,6 +9,8 @@
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/SearchEngine.h>
 #include <LibWebView/URL.h>
+#include <LibURL/Parser.h>
+#include <LibWebCommon/HTML/POSTResource.h>
 
 static WebView::SearchEngine s_test_engine {
     .name = "Test"_string,
@@ -487,4 +489,130 @@ TEST_CASE(search_query_display_truncation)
 
     // The 32nd byte falls in the middle of the first "é".
     EXPECT_EQ(s_test_engine.format_search_query_for_display("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaéé"sv), "Search Test for “aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé…”"sv);
+}
+
+
+TEST_CASE(search_engine_identifiers_and_query_template_encoding)
+{
+    auto google = WebView::find_builtin_search_engine_by_id("builtin:google"sv);
+    EXPECT(google.has_value());
+    EXPECT_EQ(google->name, "Google"sv);
+    EXPECT_EQ(google->nickname, "google"sv);
+
+    WebView::SearchEngine engine {
+        .name = "Test"_string,
+        .query_url = "https://example.test/search?q=%s&raw=%S"_string,
+    };
+    EXPECT_EQ(engine.format_search_query_for_navigation("a b&c"sv), "https://example.test/search?q=a%20b%26c&raw=a b&c"sv);
+
+    auto navigation = WebView::prepare_search_navigation(engine, "https://user:secret@evil.example/?x=1&y=2"sv);
+    EXPECT(!navigation.is_error());
+    if (!navigation.is_error()) {
+        EXPECT(navigation.value().url.scheme().is_one_of("http"sv, "https"sv));
+        EXPECT(navigation.value().url.username().is_empty());
+        EXPECT(navigation.value().url.password().is_empty());
+    }
+}
+
+TEST_CASE(search_engine_post_template_produces_native_form_navigation)
+{
+    WebView::SearchEngine engine {
+        .name = "Test POST"_string,
+        .query_url = "https://search.example.test/"_string,
+        .query_method = WebView::SearchRequestMethod::PostForm,
+        .query_parameters = { { "q"_string, "{{searchTerms}}"_string }, { "source"_string, "browser ui"_string } },
+    };
+    auto navigation = WebView::prepare_search_navigation(engine, "hello world"sv);
+    EXPECT(!navigation.is_error());
+    if (navigation.is_error())
+        return;
+    EXPECT(navigation.value().document_resource.has<Web::HTML::POSTResource>());
+    auto const& post = navigation.value().document_resource.get<Web::HTML::POSTResource>();
+    EXPECT_EQ(post.request_content_type, Web::HTML::POSTResource::RequestContentType::ApplicationXWWWFormUrlencoded);
+    EXPECT_EQ(ByteString { post.request_body->bytes() }, "q=hello+world&source=browser+ui"sv);
+}
+
+TEST_CASE(image_search_get_and_post_encode_reserved_url_as_single_value)
+{
+    auto image_url = URL::Parser::basic_parse("https://images.example.test/photo.png?x=1&y=2#café"sv);
+    VERIFY(image_url.has_value());
+    auto image_url_text = image_url->serialize();
+
+    WebView::SearchEngine get_engine {
+        .name = "Image GET test"_string,
+        .query_url = "https://search.example.test/?q=%s"_string,
+        .image_search = WebView::ImageSearchTemplate {
+            .action_url = "https://search.example.test/image?source=browser&image={{imageUrl}}"_string,
+            .method = WebView::SearchRequestMethod::Get,
+        },
+    };
+    auto get_navigation = WebView::prepare_image_search_navigation(get_engine, *image_url, {});
+    EXPECT(!get_navigation.is_error());
+    if (get_navigation.is_error())
+        return;
+    // Query delimiters, fragment markers and Unicode remain inside one encoded imageUrl value.
+    auto expected_get_url = MUST(String::formatted("https://search.example.test/image?source=browser&image={}"sv, URL::percent_encode(image_url_text, URL::PercentEncodeSet::Component)));
+    EXPECT_EQ(get_navigation.value().url.serialize(), expected_get_url);
+
+    WebView::SearchEngine post_engine {
+        .name = "Image POST test"_string,
+        .query_url = "https://search.example.test/?q=%s"_string,
+        .image_search = WebView::ImageSearchTemplate {
+            .action_url = "https://search.example.test/image"_string,
+            .method = WebView::SearchRequestMethod::PostForm,
+            .parameters = { { "image_url"_string, "{{imageUrl}}"_string } },
+        },
+    };
+    auto post_navigation = WebView::prepare_image_search_navigation(post_engine, *image_url, {});
+    EXPECT(!post_navigation.is_error());
+    if (post_navigation.is_error())
+        return;
+    EXPECT(post_navigation.value().document_resource.has<Web::HTML::POSTResource>());
+    if (!post_navigation.value().document_resource.has<Web::HTML::POSTResource>())
+        return;
+    auto const& post = post_navigation.value().document_resource.get<Web::HTML::POSTResource>();
+    auto expected_post_body = MUST(String::formatted("image_url={}"sv, URL::percent_encode(image_url_text, URL::PercentEncodeSet::ApplicationXWWWFormUrlencoded, URL::SpaceAsPlus::Yes)));
+    EXPECT_EQ(ByteString { post.request_body->bytes() }, expected_post_body);
+}
+
+TEST_CASE(image_search_url_only_does_not_require_png_data)
+{
+    auto image_url = URL::Parser::basic_parse("https://images.example.test/large.png?x=1&y=2"sv);
+    VERIFY(image_url.has_value());
+    WebView::SearchEngine engine {
+        .name = "URL-only image search"_string,
+        .query_url = "https://search.example.test/?q=%s"_string,
+        .image_search = WebView::ImageSearchTemplate {
+            .action_url = "https://search.example.test/image?url={{imageUrl}}"_string,
+            .method = WebView::SearchRequestMethod::Get,
+        },
+    };
+    EXPECT(!WebView::prepare_image_search_navigation(engine, *image_url, {}).is_error());
+}
+
+TEST_CASE(image_search_uses_explicit_url_and_png_data_placeholders)
+{
+    WebView::SearchEngine engine {
+        .name = "Image test"_string,
+        .query_url = "https://search.example.test/?q=%s"_string,
+        .image_search = WebView::ImageSearchTemplate {
+            .action_url = "https://search.example.test/image"_string,
+            .method = WebView::SearchRequestMethod::PostForm,
+            .parameters = { { "image_url"_string, "{{imageUrl}}"_string }, { "image_data"_string, "{{imageDataBase64}}"_string } },
+        },
+    };
+    auto image_bytes = MUST(ByteBuffer::copy("png"sv.bytes()));
+    auto image_url = URL::Parser::basic_parse("https://images.example.test/photo.png"sv);
+    VERIFY(image_url.has_value());
+    auto navigation = WebView::prepare_image_search_navigation(engine, *image_url, image_bytes);
+    EXPECT(!navigation.is_error());
+    if (navigation.is_error())
+        return;
+    EXPECT(navigation.value().document_resource.has<Web::HTML::POSTResource>());
+    auto const& post = navigation.value().document_resource.get<Web::HTML::POSTResource>();
+    EXPECT_EQ(ByteString { post.request_body->bytes() }, "image_url=https%3A%2F%2Fimages.example.test%2Fphoto.png&image_data=cG5n"sv);
+
+    auto credentialed = URL::Parser::basic_parse("https://user:secret@images.example.test/photo.png"sv);
+    VERIFY(credentialed.has_value());
+    EXPECT(WebView::prepare_image_search_navigation(engine, *credentialed, image_bytes).is_error());
 }

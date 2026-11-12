@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Array.h>
+#include <AK/ByteString.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
@@ -287,9 +288,46 @@ struct StartupSettings {
     URL::URL specific_new_tab_page_url;
 };
 
+enum class LocalSearchScope : u8 {
+    Bookmarks,
+    History,
+    Tabs,
+};
+
+struct ResolvedLocalSearchQuery {
+    LocalSearchScope scope { LocalSearchScope::Bookmarks };
+    String query;
+};
+
+struct LocalSearchShortcutSettings {
+    bool enabled { true };
+    String nickname;
+};
+
 struct SearchEngineSettings {
+    // `engine` remains as a resolved compatibility value for existing URL parsing and autocomplete callers.
     Optional<SearchEngine> engine;
     bool suggestions { false };
+    Optional<String> private_engine_id;
+    Optional<String> last_selected_engine_id;
+    Optional<String> image_engine_id;
+    bool address_search_enabled { true };
+    bool address_suggestions_enabled { false };
+    bool direct_site_suggestions_enabled { true };
+    bool search_field_suggestions_enabled { false };
+    bool search_suggestions_require_nickname { false };
+    bool search_field_enabled { false };
+    bool search_field_is_button { false };
+    bool show_engine_nickname { true };
+    bool always_search_in_new_tab { false };
+    bool show_engine_icon { true };
+    bool search_field_on_dashboard { true };
+    bool keep_last_selected_engine { true };
+    bool retain_typed_search_text { false };
+    bool search_selection_in_background { false };
+    LocalSearchShortcutSettings bookmarks_shortcut { .enabled = true };
+    LocalSearchShortcutSettings history_shortcut { .enabled = true };
+    LocalSearchShortcutSettings tabs_shortcut { .enabled = true };
 };
 
 template<typename Policy, Policy default_policy>
@@ -530,10 +568,21 @@ public:
     SearchEngineSettings const& search_engine_settings() const { return m_search_engine_settings; }
     void set_search_engine_settings(SearchEngineSettings);
     Optional<SearchEngine> find_search_engine_by_name(StringView name) const;
+    Optional<SearchEngine> find_search_engine_by_id(StringView id) const;
+    Optional<SearchEngine> search_engine_for(IsPrivate) const;
+    Optional<ResolvedSearchQuery> resolve_search_query(IsPrivate, StringView query) const;
+    Optional<ResolvedLocalSearchQuery> resolve_local_search_query(StringView query) const;
+    void remember_search_engine_use(SearchEngine const&);
+    Optional<SearchEngine> image_search_engine() const;
 
     static Optional<SearchEngine> parse_custom_search_engine(JsonValue const&);
-    void add_custom_search_engine(SearchEngine);
-    void remove_custom_search_engine(SearchEngine const&);
+    ReadonlySpan<SearchEngine> custom_search_engines() const { return m_custom_search_engines; }
+    ErrorOr<void> add_custom_search_engine(SearchEngine);
+    ErrorOr<void> update_custom_search_engine(SearchEngine);
+    ErrorOr<void> move_custom_search_engine(StringView id, i32 offset);
+    ErrorOr<void> remove_custom_search_engine(StringView id);
+    void reset_search_engines();
+    ErrorOr<ByteString> reset_search_engines_with_profile_backup();
 
     AutoplaySiteSetting const& autoplay_settings() const { return m_autoplay; }
     void set_autoplay_policy(Web::HTML::AutoplayPolicy);

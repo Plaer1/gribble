@@ -38,6 +38,7 @@ let stackActivationRequestId = 0;
 let pendingStackActivationRequestId = null;
 let bookmarkFolderRequestId = 0;
 let pendingBookmarkFolderRequestId = null;
+let dashboardLocalSearchRequestId = null;
 
 const MAX_NOTES_UTF8_BYTES = 16 * 1024;
 const MAX_DASHBOARD_REVISION = "18446744073709551615";
@@ -49,6 +50,10 @@ const folderStackButton = document.querySelector("#open-favorites-folder-stack")
 const folderBackgroundButton = document.querySelector("#open-favorites-folder-background");
 const folderActionStatus = document.querySelector("#favorite-folder-action-status");
 const status = document.querySelector("#dashboard-status");
+const dashboardSearch = document.querySelector("#dashboard-search");
+const dashboardSearchInput = document.querySelector("#dashboard-search-query");
+const dashboardSearchStatus = document.querySelector("#dashboard-search-status");
+const dashboardLocalSearchResults = document.querySelector("#dashboard-local-search-results");
 
 function setStatus(message) {
     status.textContent = message;
@@ -795,6 +800,20 @@ window.addEventListener("pagehide", () => {
     refreshResourceWidget();
 });
 window.addEventListener("pageshow", startTimers);
+dashboardSearch.addEventListener("submit", event => {
+    event.preventDefault();
+    const query = dashboardSearchInput.value.trim();
+    if (!query) {
+        dashboardSearchStatus.textContent = "Enter a search query.";
+        return;
+    }
+    dashboardSearchStatus.textContent = "Searching…";
+    dashboardLocalSearchRequestId = null;
+    dashboardLocalSearchResults.replaceChildren();
+    dashboardLocalSearchResults.hidden = true;
+    ladybird.sendMessage("searchDashboard", { query });
+});
+
 document.addEventListener("WebUILoaded", () => ladybird.sendMessage("loadDashboard"));
 document.addEventListener("WebUIMessage", event => {
     const { name, data } = event.detail;
@@ -809,10 +828,40 @@ document.addEventListener("WebUIMessage", event => {
         favoritesTruncated = Boolean(data.favoritesTruncated);
         folders = Array.isArray(data.folders) ? data.folders : [];
         isPrivate = Boolean(data.private);
+        dashboardSearch.hidden = !Boolean(data.searchFieldEnabled && data.searchFieldOnDashboard);
         storeRevision = isCanonicalUnsignedDecimalIdentifier(data.storeRevision) ? data.storeRevision : "0";
         render();
         if (data.favoritesError)
             setStatus(data.favoritesError);
+    } else if (name === "dashboardLocalSearchResults") {
+        if (!isCanonicalUnsignedDecimalIdentifier(data?.requestId)) return;
+        dashboardLocalSearchRequestId = data.requestId;
+        dashboardLocalSearchResults.replaceChildren();
+        const rows = Array.isArray(data.results) ? data.results.slice(0, 8) : [];
+        for (const row of rows) {
+            if (typeof row?.title !== "string" || typeof row?.url !== "string" || !Number.isInteger(row.index) || row.index < 0 || row.index >= 8) continue;
+            const button = document.createElement("button");
+            button.type = "button";
+            button.setAttribute("role", "listitem");
+            const title = document.createElement("span");
+            title.textContent = row.title;
+            const address = document.createElement("small");
+            address.textContent = row.url;
+            button.append(title, address);
+            button.addEventListener("click", () => {
+                if (dashboardLocalSearchRequestId !== data.requestId) return;
+                ladybird.sendMessage("activateDashboardLocalSearchResult", { requestId: data.requestId, index: row.index });
+            });
+            dashboardLocalSearchResults.appendChild(button);
+        }
+        const hasVisibleResults = dashboardLocalSearchResults.childElementCount > 0;
+        dashboardLocalSearchResults.hidden = !hasVisibleResults;
+        dashboardSearchStatus.textContent = hasVisibleResults ? "Local results — nothing was sent to a search service." : "No matching local results.";
+    } else if (name === "dashboardSearchResult") {
+        dashboardLocalSearchRequestId = null;
+        dashboardLocalSearchResults.replaceChildren();
+        dashboardLocalSearchResults.hidden = true;
+        dashboardSearchStatus.textContent = data?.success ? "" : (data?.message || "Unable to start the search.");
     } else if (name === "dashboardStats") {
         stats = data;
         recordResourceSample(data);

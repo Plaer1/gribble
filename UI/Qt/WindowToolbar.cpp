@@ -10,6 +10,7 @@
 #include <AK/GenericShorthands.h>
 #include <AK/kmalloc.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/SearchEngine.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/WebCompatReport.h>
 #include <UI/Qt/Application.h>
@@ -30,6 +31,7 @@
 #include <UI/Qt/PerformanceMonitorWidget.h>
 #include <UI/Qt/Popover.h>
 #include <UI/Qt/RemoteDownloads.h>
+#include <UI/Qt/SuggestionProvider.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
@@ -37,13 +39,16 @@
 #include <UI/Qt/WindowControlButton.h>
 #include <UI/Qt/WindowToolbar.h>
 
+#include <QAction>
 #include <QApplication>
+#include <QCompleter>
 #include <QDynamicPropertyChangeEvent>
 #include <QFont>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QGraphicsOpacityEffect>
 #include <QHBoxLayout>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
@@ -51,6 +56,8 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QStringList>
+#include <QStringListModel>
 #include <QStyleOptionToolButton>
 #include <QStylePainter>
 #include <QTimer>
@@ -1156,6 +1163,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     : QWidget(parent)
     , WebView::SettingsObserver(Application::settings())
     , m_is_private(is_private)
+    , m_search_field_suggestion_provider(make<SuggestionProvider>(is_private, true))
 {
     auto& application = ApplicationActions::the();
 
@@ -1273,6 +1281,98 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_location_edit_layout = new QHBoxLayout(m_location_edit_container);
     m_location_edit_layout->setSpacing(0);
 
+    m_search_field_container = new QWidget(m_toolbar);
+    m_search_field_container->setObjectName("LadybirdSearchFieldContainer");
+    auto* search_field_layout = new QHBoxLayout(m_search_field_container);
+    search_field_layout->setContentsMargins(0, 0, 0, 0);
+    search_field_layout->setSpacing(TOOLBAR_SPACING);
+    m_search_field = new QLineEdit(m_search_field_container);
+    m_search_field->setObjectName("LadybirdSearchField");
+    m_search_field->setPlaceholderText(QStringLiteral("Search the web"));
+    m_search_field->setMinimumWidth(120);
+    m_search_field_button = new QToolButton(m_search_field_container);
+    m_search_field_button->setObjectName("LadybirdSearchFieldButton");
+    m_search_field_button->setText("Search");
+    m_search_field_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_search_field_button->setIconSize({ 16, 16 });
+    m_search_field_button->setAutoRaise(true);
+    m_search_field_suggestion_model = new QStringListModel(this);
+    m_search_field_completer = new QCompleter(m_search_field_suggestion_model, this);
+    m_search_field_completer->setCaseSensitivity(Qt::CaseInsensitive);
+    m_search_field_completer->setCompletionMode(QCompleter::UnfilteredPopupCompletion);
+    m_search_field_completer->setMaxVisibleItems(8);
+    m_search_field->setCompleter(m_search_field_completer);
+    m_search_field_suggestion_provider->on_suggestions = [this](auto query_id, auto suggestions) {
+        if (query_id != m_search_field_suggestion_query_id)
+            return;
+        auto query = ak_string_from_qstring(m_search_field->text());
+        bool local_scope_query = Application::settings().resolve_local_search_query(query).has_value();
+        auto resolved_search = Application::settings().resolve_search_query(m_is_private, query.bytes_as_string_view());
+        auto const& search_settings = Application::settings().search_engine_settings();
+        if (!local_scope_query && !search_settings.search_field_suggestions_enabled)
+            return;
+        QStringList completions;
+        m_search_field_suggestions.clear();
+        for (auto& suggestion : suggestions) {
+            if (suggestion.source != WebView::AutocompleteSuggestionSource::Search && !local_scope_query)
+                continue;
+            if (suggestion.source == WebView::AutocompleteSuggestionSource::Tab && suggestion.local_tab_target.has_value()) {
+                auto title = suggestion.title.value_or(String {});
+                completions.append(qstring_from_ak_string(title) + QStringLiteral(" — ") + qstring_from_ak_string(suggestion.text));
+            } else if (suggestion.source == WebView::AutocompleteSuggestionSource::Search
+                && resolved_search.has_value() && !resolved_search->engine.nickname.is_empty()
+                && (resolved_search->used_nickname || search_settings.show_engine_nickname)) {
+                auto labeled_query = MUST(String::formatted("@{} {}", resolved_search->engine.nickname, suggestion.text));
+                completions.append(qstring_from_ak_string(labeled_query));
+            } else {
+                completions.append(qstring_from_ak_string(suggestion.text));
+            }
+            m_search_field_suggestions.append(move(suggestion));
+        }
+        m_search_field_suggestion_model->setStringList(completions);
+        if (!completions.isEmpty() && m_search_field->hasFocus())
+            m_search_field_completer->complete();
+    };
+    search_field_layout->addWidget(m_search_field);
+    search_field_layout->addWidget(m_search_field_button);
+    QObject::connect(m_search_field, &QLineEdit::textEdited, this, [this](QString const& text) { query_search_field_suggestions(text); });
+    QObject::connect(m_search_field_completer, qOverload<QModelIndex const&>(&QCompleter::activated), this, [this](QModelIndex const& index) {
+        auto row = index.row();
+        if (row < 0 || static_cast<size_t>(row) >= m_search_field_suggestions.size())
+            return;
+
+        auto text = m_search_field_suggestion_model->data(index, Qt::DisplayRole).toString();
+        VERIFY(++m_search_field_suggestion_query_id != 0);
+        m_search_field_suggestion_provider->cancel();
+        m_search_field_suggestion_model->setStringList({});
+        auto const& suggestion = m_search_field_suggestions[static_cast<size_t>(row)];
+        if (suggestion.local_tab_target.has_value()) {
+            (void)browser_window().activate_local_tab_suggestion(*suggestion.local_tab_target);
+            return;
+        }
+        if (suggestion.source == WebView::AutocompleteSuggestionSource::Bookmark || suggestion.source == WebView::AutocompleteSuggestionSource::History) {
+            auto url = URL::Parser::basic_parse(suggestion.text);
+            if (url.has_value() && m_tab) {
+                m_tab->view().load(url.release_value());
+            }
+            return;
+        }
+        m_search_field->setText(text);
+        submit_search_field();
+    });
+    QObject::connect(m_search_field, &QLineEdit::returnPressed, this, [this] { submit_search_field(); });
+    QObject::connect(m_search_field_button, &QToolButton::clicked, this, [this] {
+        if (Application::settings().search_engine_settings().search_field_is_button) {
+            m_search_field_is_expanded = true;
+            update_search_field();
+            m_search_field->setFocus(Qt::ShortcutFocusReason);
+        } else {
+            submit_search_field();
+        }
+    });
+    m_search_field->hide();
+    m_search_field_button->hide();
+
     m_performance_monitor_row = new QWidget(this);
     m_performance_monitor_row->setAutoFillBackground(true);
     // NB: The monitor is wider than a narrow window, which it shouldn't hold open.
@@ -1320,6 +1420,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     update_chrome_style();
     set_window_controls_visible(false);
     update_feedback_button();
+    update_search_field();
     config_variable_changed(WebView::ConfigVariableID::ShowFeedbackButton);
 }
 
@@ -1373,6 +1474,7 @@ void WindowToolbar::lay_out_as_row()
     toolbar_layout->addWidget(m_navigation_buttons, 0, Qt::AlignVCenter);
     m_navigation_buttons->show();
     toolbar_layout->addWidget(&field_slot(), 1);
+    toolbar_layout->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_content_blocking_button, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
     if (m_feedback_button)
@@ -1401,6 +1503,7 @@ void WindowToolbar::lay_out_in_sidebar()
     auto ring_room = TOOLBAR_LOCATION_FOCUS_RING_ROOM;
     field_row->setContentsMargins(m_sidebar_inset - ring_room, SIDEBAR_FIELD_TOP_MARGIN - ring_room, m_sidebar_inset - ring_room, SIDEBAR_FIELD_BOTTOM_MARGIN - ring_room);
     field_row->addWidget(&field_slot(), 1);
+    field_row->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
     toolbar_layout->addLayout(field_row);
     host_field_in_panel();
 
@@ -1682,9 +1785,18 @@ BrowserWindow& WindowToolbar::browser_window() const
 
 void WindowToolbar::bind(Tab* tab)
 {
+    VERIFY(++m_search_field_suggestion_query_id != 0);
     if (m_tab)
         QObject::disconnect(m_tab, nullptr, this, nullptr);
     m_tab = tab;
+    if (auto* provider = static_cast<SuggestionProvider*>(m_search_field_suggestion_provider.ptr()))
+        provider->set_local_tab_context(browser_window().session_window_id(), tab ? tab->session_tab_id() : Optional<WebView::SessionTabId> {});
+    m_search_field_suggestion_provider->cancel();
+    m_search_field_suggestions.clear();
+    if (m_search_field_suggestion_model)
+        m_search_field_suggestion_model->setStringList({});
+    if (m_search_field && m_search_field->hasFocus())
+        query_search_field_suggestions(m_search_field->text());
     update_content_blocking_button();
 
     // A tab that hasn't loaded has no page yet, so it is shown once it has one.
@@ -1904,6 +2016,117 @@ bool WindowToolbar::event(QEvent* event)
 void WindowToolbar::tab_settings_changed()
 {
     recreate_icons();
+}
+
+void WindowToolbar::search_engine_settings_changed()
+{
+    update_search_field();
+    if (m_search_field && m_search_field->hasFocus())
+        query_search_field_suggestions(m_search_field->text());
+}
+
+void WindowToolbar::update_search_field()
+{
+    VERIFY(++m_search_field_suggestion_query_id != 0);
+    m_search_field_suggestion_provider->cancel();
+    m_search_field_suggestions.clear();
+    m_search_field_suggestion_model->setStringList({});
+    auto const& settings = Application::settings().search_engine_settings();
+    bool enabled = settings.search_field_enabled;
+    bool button_mode = settings.search_field_is_button;
+    m_search_field_container->setVisible(enabled);
+    if (!enabled) {
+        m_search_field_is_expanded = false;
+        return;
+    }
+    bool show_button = button_mode;
+    bool show_text_field = !button_mode || m_search_field_is_expanded;
+    m_search_field->setVisible(show_text_field);
+    m_search_field_button->setVisible(show_button);
+    if (auto engine = Application::settings().search_engine_for(m_is_private); engine.has_value()) {
+        if (settings.show_engine_nickname && !engine->nickname.is_empty())
+            m_search_field->setPlaceholderText(qstring_from_ak_string(MUST(String::formatted("Search with @{}", engine->nickname))));
+        else
+            m_search_field->setPlaceholderText(qstring_from_ak_string(MUST(String::formatted("Search with {}", engine->name))));
+        auto accessible_search_name = qstring_from_ak_string(MUST(String::formatted("Search with {}", engine->name)));
+        m_search_field->setAccessibleName(accessible_search_name);
+        m_search_field_button->setAccessibleName(accessible_search_name);
+        auto search_icon = settings.show_engine_icon ? create_chrome_icon(ChromeIcon::Search, Theme::chrome(*m_search_field_button).text) : QIcon {};
+        m_search_field_button->setIcon(search_icon);
+        if (m_search_field_engine_icon_action) {
+            m_search_field->removeAction(m_search_field_engine_icon_action);
+            delete m_search_field_engine_icon_action;
+            m_search_field_engine_icon_action = nullptr;
+        }
+        if (settings.show_engine_icon)
+            m_search_field_engine_icon_action = m_search_field->addAction(search_icon, QLineEdit::LeadingPosition);
+        m_search_field_button->setToolTip(accessible_search_name);
+    } else {
+        m_search_field->setPlaceholderText(QStringLiteral("Choose a search engine in Settings"));
+        m_search_field->setAccessibleName(QStringLiteral("Search the web"));
+        m_search_field_button->setAccessibleName(QStringLiteral("Choose a search engine in Settings"));
+        m_search_field_button->setIcon(settings.show_engine_icon ? create_chrome_icon(ChromeIcon::Search, Theme::chrome(*m_search_field_button).text) : QIcon {});
+        m_search_field_button->setToolTip(QStringLiteral("Choose a search engine in Settings"));
+        if (m_search_field_engine_icon_action) {
+            m_search_field->removeAction(m_search_field_engine_icon_action);
+            delete m_search_field_engine_icon_action;
+            m_search_field_engine_icon_action = nullptr;
+        }
+    }
+}
+
+void WindowToolbar::query_search_field_suggestions(QString const& text)
+{
+    m_search_field_suggestion_provider->cancel();
+    VERIFY(++m_search_field_suggestion_query_id != 0);
+    m_search_field_suggestion_model->setStringList({});
+    if (text.trimmed().isEmpty())
+        return;
+    auto query = ak_string_from_qstring(text);
+    bool local_scope_query = Application::settings().resolve_local_search_query(query).has_value();
+    if (!local_scope_query && !Application::settings().search_engine_settings().search_field_suggestions_enabled)
+        return;
+    m_search_field_suggestion_provider->query(m_search_field_suggestion_query_id, move(query), WebView::default_autocomplete_suggestion_limit);
+}
+
+void WindowToolbar::submit_search_field()
+{
+    VERIFY(++m_search_field_suggestion_query_id != 0);
+    m_search_field_suggestion_provider->cancel();
+    m_search_field_suggestion_model->setStringList({});
+    auto query = m_search_field->text().trimmed();
+    if (query.isEmpty())
+        return;
+    if (Application::settings().resolve_local_search_query(ak_string_from_qstring(query)).has_value()) {
+        Application::the().display_error_dialog("Choose a local result to open; this query is not sent to a search service"sv);
+        return;
+    }
+    auto resolved = Application::settings().resolve_search_query(m_is_private, ak_string_from_qstring(query).bytes_as_string_view());
+    if (!resolved.has_value()) {
+        Application::the().display_error_dialog("Choose a search engine in Settings before searching"sv);
+        return;
+    }
+    if (resolved->used_nickname)
+        Application::settings().remember_search_engine_use(resolved->engine);
+    auto prepared = WebView::prepare_search_navigation(resolved->engine, resolved->query);
+    if (prepared.is_error()) {
+        Application::the().display_error_dialog(MUST(String::from_utf8(prepared.error().string_literal())));
+        return;
+    }
+    if (!m_tab) {
+        Application::the().display_error_dialog("Select a tab before searching"sv);
+        return;
+    }
+    if (Application::settings().search_engine_settings().always_search_in_new_tab)
+        m_tab->view().open_navigation_in_new_tab(prepared.release_value(), Web::HTML::ActivateTab::Yes);
+    else
+        m_tab->view().load(prepared.release_value());
+    if (!Application::settings().search_engine_settings().retain_typed_search_text)
+        m_search_field->clear();
+    if (Application::settings().search_engine_settings().search_field_is_button) {
+        m_search_field_is_expanded = false;
+        update_search_field();
+    }
 }
 
 void WindowToolbar::config_variable_changed(WebView::ConfigVariableID variable)

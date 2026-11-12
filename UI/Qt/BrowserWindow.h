@@ -180,6 +180,7 @@ public:
     Tab* try_create_new_tab(Web::HTML::ActivateTab, TabLocation);
     Tab* try_new_tab_from_url(URL::URL const&, Web::HTML::ActivateTab, TabLocation);
     Optional<WebView::HistoryEntry> history_entry_for_url(URL::URL const&) const;
+    bool activate_local_tab_suggestion(WebView::LocalTabSuggestionTarget const&);
 
     int tab_count() const { return static_cast<int>(m_tabs_container->count()); }
     int tab_index(Tab*);

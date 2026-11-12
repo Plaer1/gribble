@@ -689,10 +689,10 @@ void ConnectionFromUI::ui_did_start()
 
 // NB: The UI makes no requests of its own choosing. It names a search engine and a query, and the Hub makes the request
 //     for that engine's suggestions, as the UI's own settings say.
-void ConnectionFromUI::fetch_search_suggestions(u64 request_id, String engine_name, String query, WebView::IsPrivate is_private)
+void ConnectionFromUI::fetch_search_suggestions(u64 request_id, String engine_id, String query, WebView::IsPrivate is_private)
 {
     Optional<URL::URL> url;
-    if (auto engine = Application::settings().find_search_engine_by_name(engine_name); engine.has_value())
+    if (auto engine = Application::settings().find_search_engine_by_id(engine_id); engine.has_value())
         url = engine->suggestions_url_for_query(query);
     if (!url.has_value()) {
         async_request_finished(request_id, true, {}, {}, {});

@@ -620,6 +620,13 @@ void Omnibox::activate_selected_suggestion()
 void Omnibox::commit_suggestion(size_t suggestion_index, bool should_record_engagement, bool was_explicit)
 {
     auto suggestion = m_suggestions[suggestion_index];
+    if (suggestion.local_tab_target.has_value()) {
+        auto target = *suggestion.local_tab_target;
+        end_editing();
+        if (on_local_tab_suggestion_activated)
+            on_local_tab_suggestion_activated(target);
+        return;
+    }
     auto destination_kind = suggestion.source == AutocompleteSuggestionSource::Search
         ? OmniboxDestinationKind::Search
         : OmniboxDestinationKind::URL;
@@ -757,6 +764,11 @@ void Omnibox::commit(String text, OmniboxDestinationKind destination_kind)
     m_destination_kind_for_last_commit = destination_kind;
     if (on_commit)
         on_commit(move(text));
+}
+
+void Omnibox::set_local_tab_context(Optional<SessionWindowId> window_id, Optional<SessionTabId> tab_id)
+{
+    m_provider->set_local_tab_context(window_id, tab_id);
 }
 
 void Omnibox::navigate_directly_to_query(String text)

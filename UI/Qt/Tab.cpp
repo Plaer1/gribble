@@ -419,7 +419,13 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_find_in_page->setVisible(false);
 
     // The window's toolbar holds the address field while it shows this tab.
-    m_location_edit = new LocationEdit(this, m_window->is_private());
+    m_location_edit = new LocationEdit(this, m_window->is_private(), m_window->session_window_id(), m_session_tab_id);
+    m_location_edit->on_local_tab_suggestion_activated = [this](auto const& target) {
+        (void)m_window->activate_local_tab_suggestion(target);
+    };
+    m_location_edit->on_local_scope_submitted_without_result = [this] {
+        m_window->statusBar()->showMessage(QStringLiteral("No matching local results"), 5000);
+    };
     m_location_edit->hide();
     m_location_edit->installEventFilter(this);
 
@@ -657,8 +663,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
         m_location_edit->set_url(url);
     };
 
-    m_location_edit->on_navigation = [this](auto input, auto fallback_url, auto destination_kind) {
-        location_edit_return_pressed(AK::move(input), AK::move(fallback_url), destination_kind);
+    m_location_edit->on_navigation = [this](auto input, auto fallback_url, auto destination_kind, auto prepared_navigation) {
+        location_edit_return_pressed(AK::move(input), AK::move(fallback_url), destination_kind, AK::move(prepared_navigation));
     };
     QObject::connect(m_location_edit, &LocationEdit::focus_return_requested, this, [this] {
         view().setFocus();
@@ -1382,6 +1388,8 @@ Optional<SessionTabId> Tab::session_tab_id() const
 void Tab::set_session_tab_id(SessionTabId session_tab_id)
 {
     m_session_tab_id = session_tab_id;
+    if (m_location_edit)
+        m_location_edit->set_local_suggestion_context(m_window->session_window_id(), m_session_tab_id);
     if (is_loaded())
         view().set_session_tab_id(session_tab_id);
 }
@@ -1389,6 +1397,8 @@ void Tab::set_session_tab_id(SessionTabId session_tab_id)
 void Tab::clear_session_tab_id()
 {
     m_session_tab_id.clear();
+    if (m_location_edit)
+        m_location_edit->set_local_suggestion_context(m_window->session_window_id(), {});
     if (is_loaded())
         view().clear_session_tab_id();
 }
@@ -1424,6 +1434,8 @@ void Tab::set_window(BrowserWindow& window)
     // The tab's pages hold the geometry of the window that hosted them until now.
     m_view->set_window_position({ window.x(), window.y() });
     m_view->set_window_size({ window.width(), window.height() });
+    if (m_location_edit)
+        m_location_edit->set_local_suggestion_context(window.session_window_id(), m_session_tab_id);
 }
 
 void Tab::set_pinned(bool pinned)
@@ -1442,7 +1454,7 @@ void Tab::load_html(StringView html)
     view().load_html(html);
 }
 
-void Tab::location_edit_return_pressed(String input, Optional<URL::URL> fallback_url, WebView::OmniboxDestinationKind destination_kind)
+void Tab::location_edit_return_pressed(String input, Optional<URL::URL> fallback_url, WebView::OmniboxDestinationKind destination_kind, Optional<Web::HTML::PreparedNavigationDescriptor> prepared_navigation)
 {
     if (input.is_empty())
         return;
@@ -1450,10 +1462,15 @@ void Tab::location_edit_return_pressed(String input, Optional<URL::URL> fallback
     view().set_next_history_visit_transition(WebView::HistoryVisitTransition::Omnibox);
     if (destination_kind == WebView::OmniboxDestinationKind::Search) {
         m_window->on_tab_navigated_by_user(*this);
-        if (fallback_url.has_value())
-            view().load(*fallback_url);
-        else
+        if (prepared_navigation.has_value()) {
+            if (Application::settings().search_engine_settings().always_search_in_new_tab) {
+                view().open_navigation_in_new_tab(prepared_navigation.release_value(), Web::HTML::ActivateTab::Yes);
+                return;
+            }
+            view().load(prepared_navigation.release_value());
+        } else {
             view().load_navigation_error_page(input);
+        }
     } else {
         view().load_from_user_input(input, AK::move(fallback_url));
     }

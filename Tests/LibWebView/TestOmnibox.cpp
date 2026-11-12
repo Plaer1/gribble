@@ -1150,3 +1150,30 @@ TEST_CASE(committing_may_reentrantly_end_editing)
     EXPECT(!harness.omnibox.is_editing());
     EXPECT(!harness.omnibox.is_popup_visible());
 }
+
+TEST_CASE(local_tab_suggestion_activates_exact_native_target)
+{
+    Harness harness;
+    harness.begin_editing("@tabs docs"sv);
+    WebView::LocalTabSuggestionTarget activated_target;
+    bool did_activate = false;
+    harness.omnibox.on_local_tab_suggestion_activated = [&](auto const& target) {
+        activated_target = target;
+        did_activate = true;
+    };
+    auto suggestion = row(AutocompleteSuggestionSource::Tab, "https://docs.example/"sv);
+    suggestion.local_tab_target = WebView::LocalTabSuggestionTarget {
+        .window_id = 7,
+        .tab_id = 12,
+        .tab_identity = { .tab_id = 12, .incarnation = "0123456789abcdef0123456789abcdef"_string },
+    };
+    suggestion.can_be_inline_completed = false;
+    harness.provider->deliver({ move(suggestion) });
+    harness.omnibox.return_pressed();
+    EXPECT(did_activate);
+    EXPECT_EQ(activated_target.window_id, 7);
+    EXPECT_EQ(activated_target.tab_id, 12);
+    EXPECT_EQ(activated_target.tab_identity.incarnation, "0123456789abcdef0123456789abcdef"sv);
+    EXPECT(harness.commits.is_empty());
+    EXPECT(!harness.omnibox.is_editing());
+}

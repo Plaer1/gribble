@@ -145,17 +145,26 @@ static void add_look_up_action(Menu& menu, u64 view_id, ContextMenuRequest const
     })));
 }
 
-static void add_search_action(Menu& menu, u64 view_id, Optional<String> const& selected_text)
+static void add_search_action(Menu& menu, RemoteView& source_view, Optional<String> const& selected_text)
 {
-    auto const& search_engine = Application::settings().search_engine_settings().engine;
-    if (!search_engine.has_value() || !selected_text.has_value())
+    if (!selected_text.has_value())
+        return;
+    auto resolved = Application::settings().resolve_search_query(source_view.is_private(), selected_text->bytes_as_string_view());
+    if (!resolved.has_value())
+        return;
+    auto navigation = WebView::prepare_search_navigation(resolved->engine, resolved->query);
+    if (navigation.is_error())
         return;
 
-    auto url = URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(*selected_text));
-    VERIFY(url.has_value());
-
-    menu.add_action(Action::create(search_engine->format_search_query_for_display(*selected_text), ActionID::SearchSelectedText, on_view(view_id, [url = url.release_value()](RemoteView& view) {
-        view.open_url_in_new_tab(url, Web::HTML::ActivateTab::Yes);
+    auto view_id = source_view.view_id();
+    auto label = resolved->engine.format_search_query_for_display(resolved->query);
+    auto engine = resolved->engine;
+    auto remember_engine = resolved->used_nickname;
+    auto activate = Application::settings().search_engine_settings().search_selection_in_background ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes;
+    menu.add_action(Action::create(label, ActionID::SearchSelectedText, on_view(view_id, [navigation = navigation.release_value(), engine = move(engine), remember_engine, activate](RemoteView& view) {
+        if (remember_engine)
+            Application::settings().remember_search_engine_use(engine);
+        view.open_navigation_in_new_tab(navigation, activate);
     })));
 }
 
@@ -321,6 +330,46 @@ static NonnullRefPtr<Menu> create_image_context_menu(RemoteView& view, ContextMe
     menu->add_action(Action::create("Save Image As…"sv, ActionID::SaveImage, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& view) {
         view.download_url(url, RemoteView::PromptForPath::Yes, image_mime_type);
     })));
+    auto image_engine = Application::settings().image_search_engine();
+    if (image_engine.has_value()) {
+        auto requires_image_data = image_engine->image_search.has_value()
+            && (image_engine->image_search->action_url.contains("{{imageDataBase64}}"sv)
+                || any_of(image_engine->image_search->parameters, [](auto const& parameter) { return parameter.value_template.contains("{{imageDataBase64}}"sv); }));
+        auto image_search = Action::create(MUST(String::formatted("Search {} for Image", image_engine->name)), ActionID::SearchImage, on_view(view_id, [navigation, bitmap = request.image_bitmap, requires_image_data, engine = image_engine.release_value()](RemoteView& view) mutable {
+            Optional<ByteBuffer> png;
+            if (requires_image_data) {
+                if (!bitmap.has_value() || !bitmap->is_valid()) {
+                    Application::the().display_error_dialog("This image search engine requires image data, but the selected image is unavailable"sv);
+                    return;
+                }
+                auto const& image = *bitmap->bitmap();
+                constexpr size_t max_image_pixels = 2 * 1024 * 1024;
+                auto dimensions = image.size();
+                if (dimensions.width() <= 0 || dimensions.height() <= 0 || static_cast<size_t>(dimensions.width()) > max_image_pixels / static_cast<size_t>(dimensions.height())) {
+                    Application::the().display_error_dialog("Image is too large for this search engine"sv);
+                    return;
+                }
+                auto encoded = Gfx::PNGWriter::encode(image);
+                if (encoded.is_error()) {
+                    Application::the().display_error_dialog("Unable to encode the selected image"sv);
+                    return;
+                }
+                if (encoded.value().size() > 2 * 1024 * 1024) {
+                    Application::the().display_error_dialog("Image is too large for this search engine"sv);
+                    return;
+                }
+                png = encoded.release_value();
+            }
+            auto prepared = WebView::prepare_image_search_navigation(engine, navigation.url, png);
+            if (prepared.is_error()) {
+                Application::the().display_error_dialog(MUST(String::from_utf8(prepared.error().string_literal())));
+                return;
+            }
+            view.open_navigation_in_new_tab(prepared.release_value(), Web::HTML::ActivateTab::Yes);
+        }));
+        image_search->set_enabled(url.scheme().is_one_of("http"sv, "https"sv) && url.username().is_empty() && url.password().is_empty());
+        menu->add_action(move(image_search));
+    }
     add_inspect_element_action(*menu, view_id, request);
     return menu;
 }

@@ -8,6 +8,8 @@
 
 #include <AK/Optional.h>
 #include <AK/kmalloc.h>
+#include <AK/NonnullOwnPtr.h>
+#include <LibWebView/Omnibox.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/Settings.h>
@@ -20,7 +22,10 @@
 
 class QAction;
 class QHBoxLayout;
+class QLineEdit;
 class QToolButton;
+class QCompleter;
+class QStringListModel;
 
 namespace Ladybird {
 
@@ -103,6 +108,7 @@ private:
     virtual bool eventFilter(QObject*, QEvent*) override;
 
     virtual void tab_settings_changed() override;
+    virtual void search_engine_settings_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
     virtual void download_added(WebView::FileDownloader::Download const&) override;
@@ -132,6 +138,9 @@ private:
     void raise_field_panel();
     void apply_contents_opacity();
     void update_performance_monitor_row();
+    void update_search_field();
+    void submit_search_field();
+    void query_search_field_suggestions(QString const&);
 
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
     QPointer<Tab> m_tab;
@@ -142,6 +151,16 @@ private:
     QWidget* m_toolbar { nullptr };
     QWidget* m_navigation_buttons { nullptr };
     QWidget* m_location_edit_container { nullptr };
+    QWidget* m_search_field_container { nullptr };
+    QLineEdit* m_search_field { nullptr };
+    QCompleter* m_search_field_completer { nullptr };
+    QAction* m_search_field_engine_icon_action { nullptr };
+    QStringListModel* m_search_field_suggestion_model { nullptr };
+    Vector<WebView::AutocompleteSuggestion> m_search_field_suggestions;
+    NonnullOwnPtr<WebView::OmniboxSuggestionProvider> m_search_field_suggestion_provider;
+    WebView::AutocompleteQueryID m_search_field_suggestion_query_id { 0 };
+    QToolButton* m_search_field_button { nullptr };
+    bool m_search_field_is_expanded { false };
     QWidget* m_sidebar_footer { nullptr };
     // The field's container floats in this panel over the field's slot, and grows while it lists suggestions.
     QPointer<FieldPanel> m_field_panel;

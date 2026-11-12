@@ -76,7 +76,7 @@ def run_test(webdriver_binary, graphical):
                 change_settings(
                     """
                     [...document.querySelectorAll('#search-engine input')]
-                        .find(radio => radio.value === parameters[0]).click();
+                        .find(radio => radio.dataset.engineName === parameters[0]).click();
                 """,
                     "(settings.searchEngine.engine || '') === parameters[0]",
                     name,
@@ -84,16 +84,16 @@ def run_test(webdriver_binary, graphical):
 
             def toggle_suggestions(enabled):
                 change_settings(
-                    "document.querySelector('#search-suggestions-enabled').click();",
+                    "document.querySelector('#search-address-suggestions').click();",
                     "settings.searchEngine.suggestions === parameters[0]",
                     enabled,
                 )
 
             def state():
                 return script("""
-                    const checkbox = document.querySelector('#search-suggestions-enabled');
+                    const checkbox = document.querySelector('#search-address-suggestions');
                     return [checkbox.checked, checkbox.disabled,
-                            document.querySelector('#search-suggestions-description').textContent];
+                            document.querySelector('#search-address-suggestions-description').textContent];
                 """)
 
             def load_settings(expected_engine):
@@ -107,7 +107,7 @@ def run_test(webdriver_binary, graphical):
                         const list = document.querySelector('#search-engine');
                         function ready() {
                             const radios = list.querySelectorAll('input');
-                            return list.querySelector('input:checked')?.value === expectedEngine && radios.length > 10;
+                            return list.querySelector('input:checked')?.dataset.engineName === expectedEngine && radios.length > 10;
                         }
                         if (ready()) return done();
                         const observer = new MutationObserver(() => {
@@ -123,6 +123,13 @@ def run_test(webdriver_binary, graphical):
 
             load_settings("Google")
             assert state() == [True, False, "Sends what you type to Google."]
+            assert script("return document.querySelector('#search-direct-site-suggestions').checked") is True
+            change_settings(
+                "document.querySelector('#search-direct-site-suggestions').click();",
+                "settings.searchEngine.directSiteSuggestionsEnabled === false",
+            )
+            saved = json.loads(settings_file.read_text())
+            assert saved["searchEngine"]["directSiteSuggestionsEnabled"] is False
             for engine in ("Bing", "Ecosia", "Yandex"):
                 select_engine(engine)
                 assert state() == [True, False, f"Sends what you type to {engine}."]
@@ -158,6 +165,7 @@ def run_test(webdriver_binary, graphical):
             )
             script("""
                 document.querySelector('#search-custom-name').value = 'Custom suggestions';
+                document.querySelector('#search-custom-nickname').value = 'custom';
                 document.querySelector('#search-custom-url').value = 'https://example.com/search?q=%s';
             """)
             for url in ("https://example.com/suggest", "file:///tmp/%s", "data:text/plain,%s"):
@@ -168,9 +176,7 @@ def run_test(webdriver_binary, graphical):
                 """,
                     url,
                 )
-                assert script(
-                    "return document.querySelector('#search-custom-suggestions-url').classList.contains('error')"
-                )
+                assert script("return Boolean(document.querySelector('#search-edit-status').textContent)")
 
             change_settings(
                 """
@@ -187,6 +193,8 @@ def run_test(webdriver_binary, graphical):
             assert "autocompleteEngine" not in saved
             assert saved["searchEngine"]["engine"] == "Custom suggestions"
             assert saved["searchEngine"]["suggestions"]
+            assert saved["searchEngine"]["defaultEngineId"] == next(engine["id"] for engine in saved["searchEngine"]["custom"] if engine["name"] == "Custom suggestions")
+            assert saved["searchEngine"]["custom"][1]["nickname"] == "custom"
             assert "name" not in saved["searchEngine"]
             assert saved["searchEngine"]["custom"][1]["suggestionsUrl"] == "https://example.com/suggest?q=%s"
 
@@ -194,11 +202,11 @@ def run_test(webdriver_binary, graphical):
             session = helpers["create_session"](port)
             load_settings("Custom suggestions")
             assert state()[:2] == [True, False], "Combined search preference did not survive a new browser process"
+            assert script("return document.querySelector('#search-direct-site-suggestions').checked") is False
             change_settings(
                 """
-                ladybird.sendMessage('removeCustomSearchEngine', {
-                    name: 'Custom suggestions', url: 'https://example.com/search?q=%s'
-                });
+                const engine = settings.searchEngine.custom.find(engine => engine.name === 'Custom suggestions');
+                ladybird.sendMessage('removeCustomSearchEngine', { id: engine.id });
             """,
                 "!settings.searchEngine.engine",
             )

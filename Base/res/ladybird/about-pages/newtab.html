@@ -23,6 +23,16 @@ SPDX-License-Identifier: BSD-2-Clause
                 <button id="reset-dashboard" type="button">Restore defaults</button>
             </header>
 
+            <form id="dashboard-search" class="dashboard-search" hidden>
+                <label for="dashboard-search-query">Search the web</label>
+                <div class="dashboard-search-row">
+                    <input id="dashboard-search-query" type="search" autocomplete="off" maxlength="4096" />
+                    <button type="submit">Search</button>
+                </div>
+                <p id="dashboard-search-status" class="status" role="status" aria-live="polite"></p>
+                <div id="dashboard-local-search-results" class="dashboard-local-search-results" role="list" aria-label="Local search results" hidden></div>
+            </form>
+
             <section class="favorites-section" aria-labelledby="favorites-title">
                 <div class="section-heading">
                     <div>

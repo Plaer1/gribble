@@ -15,6 +15,8 @@ namespace WebView {
 
 bool autocomplete_suggestions_have_same_destination(AutocompleteSuggestion const& left, AutocompleteSuggestion const& right)
 {
+    if (left.local_tab_target.has_value() || right.local_tab_target.has_value())
+        return left.local_tab_target == right.local_tab_target;
     if (left.source == AutocompleteSuggestionSource::Search || right.source == AutocompleteSuggestionSource::Search) {
         return left.source == right.source
             && normalize_omnibox_destination(left.text, OmniboxDestinationKind::Search) == normalize_omnibox_destination(right.text, OmniboxDestinationKind::Search);

@@ -23,6 +23,7 @@
 #include <LibWebView/Forward.h>
 #include <LibWebView/OmniboxEngagement.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/SessionIds.h>
 
 namespace WebView {
 
@@ -42,6 +43,7 @@ enum class AutocompleteSuggestionSource {
     Bookmark,
     Adaptive,
     Search,
+    Tab,
     // Without a search engine, a query that would be searched for offers to choose one instead.
     ChooseSearchEngine,
 };
@@ -58,12 +60,20 @@ enum class AutocompleteMatchClass {
     AdaptivePrefix,
 };
 
+struct LocalTabSuggestionTarget {
+    SessionWindowId window_id { 0 };
+    SessionTabId tab_id { 0 };
+    LogicalTabIdentity tab_identity;
+    bool operator==(LocalTabSuggestionTarget const&) const = default;
+};
+
 struct WEBVIEW_API AutocompleteSuggestion {
     AutocompleteSuggestionSource source { AutocompleteSuggestionSource::Search };
     String text;
     Optional<String> title;
     Optional<String> subtitle;
     Optional<ByteBuffer> favicon_png;
+    Optional<LocalTabSuggestionTarget> local_tab_target;
     String highlight_input;
     AutocompleteMatchClass match_class { AutocompleteMatchClass::None };
     i32 relevance { 0 };
@@ -122,7 +132,7 @@ class WEBVIEW_API Autocomplete : public Weakable<Autocomplete>
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    Autocomplete(AutocompleteHost&, IsPrivate);
+    Autocomplete(AutocompleteHost&, IsPrivate, bool is_search_field = false);
     virtual ~Autocomplete() override;
 
     Function<void(AutocompleteQueryID, Vector<AutocompleteSuggestion>, AutocompleteResultKind)> on_autocomplete_query_complete;
@@ -144,10 +154,14 @@ private:
 
     AutocompleteHost& m_host;
     IsPrivate m_is_private { IsPrivate::No };
+    bool m_is_search_field { false };
     u64 m_service_client_id { 0 };
     Optional<AutocompleteQueryID> m_query_id;
     String m_query;
     String m_trimmed_query;
+    String m_search_query;
+    Optional<SearchEngine> m_search_engine_for_query;
+    bool m_search_query_used_nickname { false };
     size_t m_max_suggestions { default_autocomplete_suggestion_limit };
     bool m_local_query_complete { false };
     bool m_remote_query_complete { false };

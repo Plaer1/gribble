@@ -1387,30 +1387,33 @@
                 <div class="card">
                     <div class="card-body">
                         <div class="list-section">
-                            <div class="list-heading">
-                                <span id="search-engine-title">Search engine</span>
-                            </div>
-                            <div
-                                id="search-engine"
-                                class="boxed-list"
-                                role="radiogroup"
-                                aria-labelledby="search-engine-title"
-                            ></div>
-                            <div class="list-footer">
-                                <button id="search-settings" class="link-button">Custom search engines…</button>
-                            </div>
+                            <div class="list-heading"><span id="search-engine-title">Search engine</span></div>
+                            <div id="search-engine" class="boxed-list" role="radiogroup" aria-labelledby="search-engine-title"></div>
+                            <div class="list-footer"><button id="search-settings" class="link-button" type="button">Custom search engines…</button></div>
                         </div>
-                        <div class="card-group inline-container search-suggestions-row">
-                            <label for="search-suggestions-enabled">
-                                Show search suggestions
-                                <p id="search-suggestions-description" class="description"></p>
-                            </label>
-                            <input
-                                id="search-suggestions-enabled"
-                                type="checkbox"
-                                switch
-                                aria-describedby="search-suggestions-description"
-                            />
+                        <div class="card-group inline-container"><label for="search-private-engine">Private window search engine</label><select id="search-private-engine"></select></div>
+                        <div class="card-group inline-container"><label for="search-image-engine">Image search engine</label><select id="search-image-engine"></select></div>
+                        <div class="card-group inline-container"><label for="search-address-enabled">Search in the address field</label><input id="search-address-enabled" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-address-suggestions">Search suggestions in the address field<p id="search-address-suggestions-description" class="description"></p></label><input id="search-address-suggestions" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-direct-site-suggestions">Direct site suggestions<p class="description">Match saved bookmark titles and addresses on this device. Remote suggestions follow the separate setting above.</p></label><input id="search-direct-site-suggestions" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-field-enabled">Show a separate search field</label><input id="search-field-enabled" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-field-button">Show the search field as a button</label><input id="search-field-button" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-field-suggestions">Suggestions in the search field<p id="search-field-suggestions-description" class="description"></p></label><input id="search-field-suggestions" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-suggestions-nickname">Only fetch suggestions after an engine nickname<p class="description">Type @nickname followed by a space and your query. This limits what is sent to the suggestion service.</p></label><input id="search-suggestions-nickname" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-show-nickname">Show engine nicknames in suggestions</label><input id="search-show-nickname" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-always-new-tab">Always search in a new tab</label><input id="search-always-new-tab" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-show-icon">Show a local search icon beside the search button</label><input id="search-show-icon" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-dashboard-field">Show search on the dashboard</label><input id="search-dashboard-field" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-keep-last-engine">Keep the last selected search engine</label><input id="search-keep-last-engine" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-retain-text">Keep typed text after searching</label><input id="search-retain-text" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-selection-background">Search selected text in the background</label><input id="search-selection-background" type="checkbox" switch /></div>
+                        <div class="list-section">
+                            <div class="list-heading"><span>Local search shortcuts</span></div>
+                            <p class="description">Type a shortcut and a query to search bookmarks, history, or tabs without sending the query to a search service.</p>
+                            <div class="card-group inline-container"><label for="search-bookmarks-shortcut-enabled">Search bookmarks</label><label for="search-bookmarks-shortcut-nickname">Nickname</label><input id="search-bookmarks-shortcut-nickname" type="text" maxlength="32" aria-label="Bookmarks shortcut nickname" /><input id="search-bookmarks-shortcut-enabled" type="checkbox" switch /></div>
+                            <div class="card-group inline-container"><label for="search-history-shortcut-enabled">Search history</label><label for="search-history-shortcut-nickname">Nickname</label><input id="search-history-shortcut-nickname" type="text" maxlength="32" aria-label="History shortcut nickname" /><input id="search-history-shortcut-enabled" type="checkbox" switch /></div>
+                            <div class="card-group inline-container"><label for="search-tabs-shortcut-enabled">Search this window’s tabs</label><label for="search-tabs-shortcut-nickname">Nickname</label><input id="search-tabs-shortcut-nickname" type="text" maxlength="32" aria-label="Tabs shortcut nickname" /><input id="search-tabs-shortcut-enabled" type="checkbox" switch /></div>
+                            <p id="search-shortcut-status" class="description" role="status" hidden></p>
                         </div>
                     </div>
                 </div>
@@ -1576,7 +1579,7 @@
                         <div class="card-group inline-container">
                             <label for="lazy-restore-tabs">
                                 Load background tabs only when selected
-                                <p class="description">Pinned tabs are included. The selected tab in each restored window loads immediately. When off, background tabs start in small batches.</p>
+                                <p class="description">Visible tiled panes load immediately. Other restored tabs, including pinned tabs, stay deferred until selected. When off, background tabs start in small batches.</p>
                             </label>
                             <input id="lazy-restore-tabs" type="checkbox" switch />
                         </div>
@@ -2043,40 +2046,28 @@
         <dialog id="search-dialog" closedby="any">
             <div class="dialog-header">
                 <h3 class="dialog-title">Search settings</h3>
-                <button id="search-close" class="close-button dialog-button">&times;</button>
+                <button id="search-close" class="close-button dialog-button" type="button" aria-label="Close">&times;</button>
             </div>
             <div class="dialog-body" style="height: 300px">
-                <p class="description">Manage custom search engines</p>
+                <p class="description">Manage custom search engines. Export a recovery copy before resetting.</p>
+                <div class="dialog-controls">
+                    <button id="search-export" class="secondary-button" type="button">Export custom engines</button>
+                    <button id="search-reset" class="secondary-button" type="button">Reset built-in defaults…</button>
+                </div>
                 <div id="search-list" class="dialog-list"></div>
             </div>
             <div class="dialog-form">
-                <div class="form-group">
-                    <label for="search-custom-name">Search engine name</label>
-                    <input id="search-custom-name" type="text" placeholder="Example" />
-                </div>
-                <div class="form-group">
-                    <label for="search-custom-url">
-                        Search URL
-                        <p class="description">Use %s as a placeholder for the search query</p>
-                    </label>
-                    <input id="search-custom-url" type="url" placeholder="https://example.com/search?q=%s" />
-                </div>
-                <div class="form-group">
-                    <label for="search-custom-suggestions-url">
-                        Suggestions URL (optional)
-                        <p class="description">
-                            Use %s for the query. The response must use the OpenSearch JSON format.
-                        </p>
-                    </label>
-                    <input
-                        id="search-custom-suggestions-url"
-                        type="url"
-                        placeholder="https://example.com/suggest?q=%s"
-                    />
-                </div>
-                <div class="dialog-controls">
-                    <button id="search-custom-add" class="primary-button">Add&nbsp;engine</button>
-                </div>
+                <div class="form-group"><label for="search-custom-name">Search engine name</label><input id="search-custom-name" type="text" placeholder="Example" /></div>
+                <div class="form-group"><label for="search-custom-nickname">Unique nickname</label><input id="search-custom-nickname" type="text" placeholder="example" /></div>
+                <div class="form-group"><label for="search-custom-method">Search request method</label><select id="search-custom-method"><option value="get">GET URL</option><option value="post-form">POST form</option></select></div>
+                <div class="form-group"><label for="search-custom-url">Search URL or POST action<p class="description">GET: use %s (encoded) or %S (raw). POST: use an HTTP(S) action URL.</p></label><input id="search-custom-url" type="url" placeholder="https://example.com/search?q=%s" /></div>
+                <div class="form-group" id="search-custom-post-group" hidden><label for="search-custom-post-parameters">POST form fields<p class="description">One name=value pair per line. Use {{searchTerms}} in values.</p></label><textarea id="search-custom-post-parameters" rows="4" spellcheck="false"></textarea></div>
+                <div class="form-group"><label for="search-custom-suggestions-url">Suggestions URL (optional)<p class="description">Use %s for the query. Supported responses: OpenSearch JSON, DuckDuckGo, or Yahoo.</p></label><input id="search-custom-suggestions-url" type="url" placeholder="https://example.com/suggest?q=%s" /></div>
+                <div class="form-group"><label for="search-custom-image-url">Image search action URL (optional)<p class="description">Use {{imageUrl}} or {{imageDataBase64}}. GET encodes {{imageUrl}} as one URL component; POST encodes it as a form value. Image data is PNG encoded from the displayed bitmap.</p></label><input id="search-custom-image-url" type="url" placeholder="https://example.com/image?q={{imageUrl}}" /></div>
+                <div class="form-group"><label for="search-custom-image-method">Image request method</label><select id="search-custom-image-method"><option value="get">GET URL</option><option value="post-form">POST form</option></select></div>
+                <div class="form-group" id="search-custom-image-post-group" hidden><label for="search-custom-image-parameters">Image POST fields<p class="description">One name=value pair per line. Use {{imageUrl}} or {{imageDataBase64}}; the serialized image URL is form-encoded as one value.</p></label><textarea id="search-custom-image-parameters" rows="4" spellcheck="false"></textarea></div>
+                <p id="search-edit-status" class="description" role="status" aria-live="polite" hidden></p>
+                <div class="dialog-controls"><button id="search-custom-cancel" class="secondary-button" type="button">Cancel</button><button id="search-custom-add" class="primary-button" type="button">Add&nbsp;engine</button></div>
             </div>
         </dialog>
 

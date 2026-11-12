@@ -50,7 +50,7 @@ private:
     virtual void tab_settings_changed() override { broadcast_settings_change(); }
     virtual void gesture_settings_changed() override { broadcast_settings_change(); }
     virtual void browsing_behavior_changed() override { broadcast_settings_change(); }
-    virtual void search_engine_settings_changed() override { broadcast_settings_change(); }
+    virtual void search_engine_settings_changed() override { load_available_engines(); broadcast_settings_change(); }
     virtual void autoplay_settings_changed() override { broadcast_settings_change(); }
     virtual void browsing_data_settings_changed() override { broadcast_settings_change(); }
     virtual void global_privacy_control_changed() override { broadcast_settings_change(); }
@@ -85,6 +85,9 @@ private:
     void set_search_engine_settings(JsonValue const&);
     void add_custom_search_engine(JsonValue const&);
     void remove_custom_search_engine(JsonValue const&);
+    void move_custom_search_engine(JsonValue const&);
+    void update_custom_search_engine(JsonValue const&);
+    void reset_search_engines(JsonValue const&);
 
     void load_forcibly_enabled_site_settings();
     void set_site_setting_policy(JsonValue const&);

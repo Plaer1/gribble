@@ -10,8 +10,10 @@
 #include <AK/Function.h>
 #include <AK/kmalloc.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebView/Omnibox.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/SessionIds.h>
 
 #include <QPointer>
 #include <QString>
@@ -40,8 +42,9 @@ class LocationEdit final
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    LocationEdit(QWidget*, WebView::IsPrivate);
+    LocationEdit(QWidget*, WebView::IsPrivate, Optional<WebView::SessionWindowId> = {}, Optional<WebView::SessionTabId> = {});
 
+    void set_local_suggestion_context(Optional<WebView::SessionWindowId>, Optional<WebView::SessionTabId>);
     void set_trailing_action(QAction*);
     // The content blocker's button stands in the field, before the bookmark star.
     QAction* trailing_action() const;
@@ -86,7 +89,7 @@ public:
     Function<void()> on_translate_requested;
     QWidget& trailing_action_button() const;
     QWidget& site_settings_button() const;
-    Function<void(String, Optional<URL::URL>, WebView::OmniboxDestinationKind)> on_navigation;
+    Function<void(String, Optional<URL::URL>, WebView::OmniboxDestinationKind, Optional<Web::HTML::PreparedNavigationDescriptor>)> on_navigation;
 
 signals:
     void focus_return_requested();
@@ -137,6 +140,7 @@ private:
     QString current_query() const;
     void set_text_and_restart_editing(QString const& text);
 
+    WebView::IsPrivate m_is_private;
     WebView::Omnibox m_omnibox;
     Autocomplete* m_autocomplete { nullptr };
     QToolButton* m_leading_icon_button { nullptr };

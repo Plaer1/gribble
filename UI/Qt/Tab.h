@@ -14,6 +14,7 @@
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibWakeLock/DisplaySleepInhibitor.h>
+#include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
 #include <LibWebView/FileDownloader.h>
@@ -207,7 +208,7 @@ private:
     void create_tab_context_menu();
     void initialize(Optional<u64> hub_view_id);
 
-    void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind);
+    void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind, Optional<Web::HTML::PreparedNavigationDescriptor>);
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void hideEvent(QHideEvent*) override;
     virtual void showEvent(QShowEvent*) override;
