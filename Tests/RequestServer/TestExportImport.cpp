@@ -475,60 +475,106 @@ TEST_CASE(exported_response_is_delivered_and_cached_by_the_importing_request_ser
     DrippingServer http_server { patterned_body(300 * KiB), 16 * KiB, AK::Duration::from_milliseconds(2) };
     auto url = http_server.url();
     auto key = navigation_key_for(url);
+    auto const stage_timeout = AK::Duration::from_seconds(5);
 
     // Mirror navigation: the document's process fetches the response, then the UI process adopts it.
     TestConnection navigator { source_server, ReadsBodies::No };
     TestConnection source_ui { source_server, ReadsBodies::No };
     navigator.start_request(1, url, key, true);
-    (void)navigator.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 1);
+    auto navigator_headers = navigator.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 1, stage_timeout);
+    EXPECT(navigator_headers);
+    if (!navigator_headers)
+        return;
     source_ui.adopt_request(navigator.client_id(), 1, 10, true);
-    (void)source_ui.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 10);
+    auto source_ui_headers = source_ui.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 10, stage_timeout);
+    EXPECT(source_ui_headers);
+    if (!source_ui_headers)
+        return;
 
     // Transfer through the target site's UI client before the target document adopts the response.
     auto exported = source_ui.export_request(10);
     EXPECT(exported.has_value());
-    (void)source_ui.wait_for<Messages::RequestClient::RequestTransferred>(event_loop, 10);
+    if (!exported.has_value())
+        return;
+    auto transfer_notice = source_ui.wait_for_bounded<Messages::RequestClient::RequestTransferred>(event_loop, 10, stage_timeout);
+    EXPECT(transfer_notice);
+    if (!transfer_notice)
+        return;
 
     TestConnection target_ui { target_server, ReadsBodies::No };
     TestConnection target { target_server };
     target_ui.import_request(20, exported.release_value(), true);
-    (void)target_ui.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 20);
+    auto target_ui_headers = target_ui.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 20, stage_timeout);
+    EXPECT(target_ui_headers);
+    if (!target_ui_headers)
+        return;
     target.adopt_request(target_ui.client_id(), 20, 30, false);
 
-    auto headers = target.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 30);
+    auto headers = target.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 30, stage_timeout);
+    EXPECT(headers);
+    if (!headers)
+        return;
     EXPECT_EQ(headers->server_request_url(), url);
     EXPECT_EQ(headers->status_code(), 200u);
     EXPECT(headers->response_headers().first_matching([](auto const& header) { return header.name == "Cache-Control"sv; }).has_value());
 
-    auto finished = target.wait_for<Messages::RequestClient::RequestFinished>(event_loop, 30);
+    auto finished = target.wait_for_bounded<Messages::RequestClient::RequestFinished>(event_loop, 30, stage_timeout);
+    EXPECT(finished);
+    if (!finished)
+        return;
     EXPECT(!finished->network_error().has_value());
     EXPECT_EQ(finished->total_size(), 300 * KiB);
 
-    auto body = target.read_whole_body(event_loop, 30);
-    EXPECT_EQ(body.size(), 300 * KiB);
-    EXPECT(body == patterned_body(300 * KiB));
+    auto body = target.read_whole_body_bounded(event_loop, 30, stage_timeout);
+    EXPECT(body.has_value());
+    if (!body.has_value())
+        return;
+    EXPECT_EQ(body->size(), 300 * KiB);
+    EXPECT(*body == patterned_body(300 * KiB));
 
     target.start_request(31, url, key, false);
-    auto cached_headers = target.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 31);
+    auto cached_headers = target.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 31, stage_timeout);
+    EXPECT(cached_headers);
+    if (!cached_headers)
+        return;
     EXPECT_EQ(cached_headers->server_request_url(), url);
     EXPECT_EQ(cached_headers->status_code(), 200u);
     auto cache_status = cached_headers->response_headers().first_matching([](auto const& header) { return header.name == HTTP::TEST_CACHE_STATUS_HEADER; });
     EXPECT(cache_status.has_value());
+    if (!cache_status.has_value())
+        return;
     EXPECT_EQ(cache_status->value, "read-from-cache"sv);
-    (void)target.wait_for<Messages::RequestClient::RequestFinished>(event_loop, 31);
-    auto imported_cache_body = target.read_whole_body(event_loop, 31);
-    EXPECT(imported_cache_body == patterned_body(300 * KiB));
+    auto cached_finished = target.wait_for_bounded<Messages::RequestClient::RequestFinished>(event_loop, 31, stage_timeout);
+    EXPECT(cached_finished);
+    if (!cached_finished)
+        return;
+    auto imported_cache_body = target.read_whole_body_bounded(event_loop, 31, stage_timeout);
+    EXPECT(imported_cache_body.has_value());
+    if (!imported_cache_body.has_value())
+        return;
+    EXPECT(*imported_cache_body == patterned_body(300 * KiB));
 
     // The exporter also cached the original chunked network response; verify that cache is byte-for-byte exact.
     TestConnection network_cache_reader { source_server };
     network_cache_reader.start_request(32, url, key, false);
-    auto network_cached_headers = network_cache_reader.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 32);
+    auto network_cached_headers = network_cache_reader.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 32, stage_timeout);
+    EXPECT(network_cached_headers);
+    if (!network_cached_headers)
+        return;
     auto network_cache_status = network_cached_headers->response_headers().first_matching([](auto const& header) { return header.name == HTTP::TEST_CACHE_STATUS_HEADER; });
     EXPECT(network_cache_status.has_value());
+    if (!network_cache_status.has_value())
+        return;
     EXPECT_EQ(network_cache_status->value, "read-from-cache"sv);
-    (void)network_cache_reader.wait_for<Messages::RequestClient::RequestFinished>(event_loop, 32);
-    auto network_cache_body = network_cache_reader.read_whole_body(event_loop, 32);
-    EXPECT(network_cache_body == patterned_body(300 * KiB));
+    auto network_cache_finished = network_cache_reader.wait_for_bounded<Messages::RequestClient::RequestFinished>(event_loop, 32, stage_timeout);
+    EXPECT(network_cache_finished);
+    if (!network_cache_finished)
+        return;
+    auto network_cache_body = network_cache_reader.read_whole_body_bounded(event_loop, 32, stage_timeout);
+    EXPECT(network_cache_body.has_value());
+    if (!network_cache_body.has_value())
+        return;
+    EXPECT(*network_cache_body == patterned_body(300 * KiB));
     EXPECT_EQ(http_server.request_count(), 1u);
 }
 
