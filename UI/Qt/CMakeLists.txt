@@ -270,6 +270,13 @@ endif()
 qt_add_executable(ladybird main.cpp ladybird.qrc)
 target_link_libraries(ladybird PRIVATE ladybird_impl)
 
+if (BUILD_TESTING OR BUILD_BROWSER_TESTS_ONLY)
+    ladybird_utility(SeedQtTabSession
+        SOURCES "${LADYBIRD_SOURCE_DIR}/Tests/LibWebView/SeedQtTabSession.cpp"
+        LIBS LibDatabase LibMain LibURL LibWebCommon LibWebView ladybird_impl
+    )
+endif()
+
 create_ladybird_bundle(ladybird)
 
 if (BUILD_TESTING AND LINUX AND NOT BUILD_BROWSER_TESTS_ONLY)
