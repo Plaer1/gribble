@@ -43,6 +43,7 @@
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/MutationType.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/NodeList.h>
@@ -1343,8 +1344,8 @@ GC::Ptr<WebContentConsoleClient> PageClient::attach_js_console(Web::DOM::Documen
 
 void PageClient::page_did_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id)
 {
-    if (m_is_browser_ui_document && m_browser_ui_document_id.has_value() && *m_browser_ui_document_id == document_id) {
-        auto document = page().top_level_traversable()->active_document();
+    if (m_is_browser_ui_document && m_browser_ui_document_id.has_value() && *m_browser_ui_document_id == document_id && page().has_local_traversable()) {
+        auto document = page().local_traversable()->active_document();
         if (document && document->id() == document_id)
             update_browser_ui_document_presentation(*document);
     }
@@ -2915,7 +2916,9 @@ void PageClient::set_browser_ui_presentation(
     m_browser_ui_presentation = move(presentation);
     if (!m_is_browser_ui_document || !m_browser_ui_document_id.has_value())
         return;
-    auto document = page().top_level_traversable()->active_document();
+    if (!page().has_local_traversable())
+        return;
+    auto document = page().local_traversable()->active_document();
     if (document && document->id() == *m_browser_ui_document_id)
         update_browser_ui_document_presentation(*document);
 }
@@ -2925,7 +2928,9 @@ void PageClient::set_browser_ui_document_presentation(
 {
     m_browser_ui_document_id = document_id;
     m_is_browser_ui_document = is_browser_ui_document;
-    auto document = page().top_level_traversable()->active_document();
+    if (!page().has_local_traversable())
+        return;
+    auto document = page().local_traversable()->active_document();
     if (document && document->id() == document_id)
         update_browser_ui_document_presentation(*document);
 }
@@ -2952,8 +2957,8 @@ void PageClient::update_browser_ui_document_presentation(
     css.append(":root {"sv);
     if (m_browser_ui_presentation.font_family.has_value()) {
         css.append("--browser-ui-font-family: "sv);
-        Web::CSS::serialize_a_string(
-            css, Utf16String::from_utf8(*m_browser_ui_presentation.font_family).utf16_view());
+        auto font_family = Utf16String::from_utf8(*m_browser_ui_presentation.font_family);
+        Web::CSS::serialize_a_string(css, font_family.utf16_view());
         css.append(";"sv);
     }
     if (m_browser_ui_presentation.font_size.has_value())
@@ -2964,7 +2969,8 @@ void PageClient::update_browser_ui_document_presentation(
         css.append("body { font-family: var(--browser-ui-font-family), system-ui, sans-serif !important; }"sv);
     if (m_browser_ui_presentation.font_size.has_value())
         css.append("body { font-size: var(--browser-ui-font-size) !important; }"sv);
-    MUST(style_element->set_text_content(Utf16String::from_utf8(css.to_string())));
+    auto css_text = MUST(css.to_string());
+    MUST(style_element->set_text_content(Utf16String::from_utf8(css_text)));
     auto attribute = Utf16FlyString::from_utf8("data-browser-ui-density"sv);
     auto value = m_browser_ui_presentation.density == WebView::BrowserUIDensity::Compact
         ? "compact"_utf16
@@ -3210,17 +3216,17 @@ PageClient::HibernationCapture PageClient::capture_hibernation_state(i64 session
     StringView unsupported_tree_reason = {};
     document->for_each_shadow_including_descendant([&](Web::DOM::Node& node) {
         if (++visited_nodes > observer_limits.max_nodes) {
-            unsupported_tree_reason = "tree_node_limit";
+            unsupported_tree_reason = "tree_node_limit"sv;
             has_child_navigable_or_exceeded_limit = true;
             return Web::TraversalDecision::Break;
         }
         if (is<Web::HTML::HTMLMediaElement>(node) || is<Web::HTML::HTMLCanvasElement>(node)) {
-            unsupported_tree_reason = "media_or_canvas";
+            unsupported_tree_reason = "media_or_canvas"sv;
             has_child_navigable_or_exceeded_limit = true;
             return Web::TraversalDecision::Break;
         }
         if (auto* container = as_if<Web::HTML::NavigableContainer>(node); container && container->content_navigable()) {
-            unsupported_tree_reason = "child_navigable";
+            unsupported_tree_reason = "child_navigable"sv;
             has_child_navigable_or_exceeded_limit = true;
             return Web::TraversalDecision::Break;
         }
