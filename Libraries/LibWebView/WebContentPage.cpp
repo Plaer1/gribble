@@ -2922,11 +2922,19 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     constexpr u8 failed = 2;
     auto failure = [failed] { return Response { failed, -1, 0 }; };
 
-    if (!is_open() || client().is_private() != IsPrivate::No)
+    if (!is_open()) {
+        dbgln("TEMP_RELOAD_HANDOFF stage=webcontent reason=page_closed private=not_checked");
         return failure();
+    }
+    if (client().is_private() != IsPrivate::No) {
+        dbgln("TEMP_RELOAD_HANDOFF stage=webcontent reason=private_session");
+        return failure();
+    }
     auto navigable = population_worker_navigable(navigable_id);
-    if (!navigable.has_value())
+    if (!navigable.has_value()) {
+        dbgln("TEMP_RELOAD_HANDOFF stage=webcontent reason=navigable_missing");
         return failure();
+    }
     auto navigation = navigable->navigation_with_id(navigation_id);
     auto* creating = navigation ? navigation->state.get_pointer<CanonicalNavigation::CreatingNavigationParams>() : nullptr;
     RefPtr<NavigationLoader> loader;
@@ -2943,6 +2951,7 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     }
     if (!owner) {
         bool pending_history_owner = navigable->is_top_level_traversable() && traversable().has_pending_browser_owned_history_navigation();
+        dbgln("TEMP_RELOAD_HANDOFF stage=webcontent reason=owner_missing pending_history_owner={} top_level={}", pending_history_owner, navigable->is_top_level_traversable());
         if (pending_history_owner)
             return failure();
         return { declined, -1, 0 };
@@ -2951,6 +2960,7 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     auto target_site = Optional<Utf16String> { owner->request_data().network_isolation_key.top_level_site };
     auto permitted_client_id = client().request_server_site_bindings().client_id_for(target_site);
     if (!permitted_client_id.has_value()) {
+        dbgln("TEMP_RELOAD_HANDOFF stage=webcontent reason=site_binding_missing history_owner={} reload_owner={}", is_history_owner, is_reload_history_owner);
         if (is_history_owner && !is_reload_history_owner) {
             owner->cancel();
             return failure();
@@ -2965,6 +2975,7 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     }
     auto request_server = RequestServerManager::the().instance_for_client(*permitted_client_id);
     if (!request_server) {
+        dbgln("TEMP_RELOAD_HANDOFF stage=webcontent reason=request_server_missing history_owner={} reload_owner={}", is_history_owner, is_reload_history_owner);
         if (is_history_owner && !is_reload_history_owner) {
             owner->cancel();
             return failure();
@@ -2979,6 +2990,7 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     }
 
     auto result = owner->request_network(*request_server, *permitted_client_id, client().pid(), id().value(), fingerprint);
+    dbgln("TEMP_RELOAD_HANDOFF stage=webcontent request_network_disposition={} history_owner={} reload_owner={}", to_underlying(result.disposition), is_history_owner, is_reload_history_owner);
     // RequestServer sync replies may pump UI/renderer events. Revalidate the exact ongoing transaction before the
     // disposition is returned to its caller; a completed or replaced navigation cannot keep an issued lease.
     auto current_navigable = population_worker_navigable(navigable_id);
@@ -2989,6 +3001,7 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
         : current_creating && current_navigation->worker() == this && current_creating->loader.ptr() == loader.ptr()
             && current_creating->loader->browser_owned_navigation().ptr() == owner.ptr();
     if (!is_open() || !still_owned) {
+        dbgln("TEMP_RELOAD_HANDOFF stage=webcontent reason=owner_lost_after_request open={} still_owned={}", is_open(), still_owned);
         owner->cancel();
         return failure();
     }

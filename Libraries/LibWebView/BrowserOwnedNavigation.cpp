@@ -5,6 +5,7 @@
  */
 
 #include <AK/Checked.h>
+#include <AK/Debug.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
 #include <LibHTTP/HeaderList.h>
@@ -100,13 +101,19 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
 {
     NonnullRefPtr protector { *this };
     if (m_state == State::Declined) {
+        if (m_request_data.reload_navigation)
+            dbgln("TEMP_RELOAD_HANDOFF stage=network reason=already_declined");
         return { NetworkDisposition::Declined };
     }
     if (m_state != State::Pending && m_state != State::Issued) {
+        if (m_request_data.reload_navigation)
+            dbgln("TEMP_RELOAD_HANDOFF stage=network reason=invalid_state state={}", static_cast<u8>(m_state));
         return { NetworkDisposition::Failed };
     }
 
     if (native_process_id <= 0 || native_page_id == 0) {
+        if (m_request_data.reload_navigation)
+            dbgln("TEMP_RELOAD_HANDOFF stage=network reason=invalid_native_owner pid_valid={} page_valid={}", native_process_id > 0, native_page_id != 0);
         if (m_state == State::Pending)
             m_state = State::Declined;
         else
@@ -114,6 +121,8 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
         return { m_state == State::Declined ? NetworkDisposition::Declined : NetworkDisposition::Failed };
     }
     if (m_state == State::Pending && fingerprint != m_request_fingerprint) {
+        if (m_request_data.reload_navigation)
+            dbgln("TEMP_RELOAD_HANDOFF stage=network reason=fingerprint_mismatch expected_hash={} renderer_hash={}", m_request_fingerprint, fingerprint);
         m_state = State::Declined;
         return { NetworkDisposition::Declined };
     }
@@ -122,6 +131,8 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
     if (!source_session || source_session->is_private() != IsPrivate::No
         || &server.session() != source_session || server.is_retired()
         || !server.has_client(permitted_consumer_client_id)) {
+        if (m_request_data.reload_navigation)
+            dbgln("TEMP_RELOAD_HANDOFF stage=network reason=server_binding session_present={} session_public={} same_session={} server_active={} client_present={}", !!source_session, source_session && source_session->is_private() == IsPrivate::No, source_session && &server.session() == source_session, !server.is_retired(), server.has_client(permitted_consumer_client_id));
         if (m_state == State::Pending)
             m_state = State::Declined;
         else
@@ -131,6 +142,8 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
 
     auto target_site = URL::Site::serialize_for_partitioning(m_request_data.url.origin());
     if (!target_site.has_value() || (server.site().has_value() && *server.site() != *target_site)) {
+        if (m_request_data.reload_navigation)
+            dbgln("TEMP_RELOAD_HANDOFF stage=network reason=server_site_matchable={} server_site_present={} server_site_matches={}", target_site.has_value(), server.site().has_value(), !server.site().has_value() || (target_site.has_value() && *server.site() == *target_site));
         if (m_state == State::Pending)
             m_state = State::Declined;
         else
@@ -156,11 +169,15 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
             m_request_data.reload_navigation,
             m_request_data.reloaded_document_same_site_status);
         if (m_state != State::Admitting) {
+            if (m_request_data.reload_navigation)
+                dbgln("TEMP_RELOAD_HANDOFF stage=network reason=state_changed_during_admission state={}", static_cast<u8>(m_state));
             if (!request.is_error() && request.value())
                 (void)server.ui_client().cancel_browser_navigation(request.value()->id());
             return { NetworkDisposition::Failed };
         }
         if (request.is_error() || !request.value()) {
+            if (m_request_data.reload_navigation)
+                dbgln("TEMP_RELOAD_HANDOFF stage=network reason=request_start_failed error={} has_request={} rejected_before_start={}", request.is_error(), !request.is_error() && !!request.value(), rejected_before_start);
             m_state = rejected_before_start ? State::Declined : State::Failed;
             return { rejected_before_start ? NetworkDisposition::Declined : NetworkDisposition::Failed };
         }
@@ -180,6 +197,8 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
     // normal Fetch continuation is permitted for a redirect or Misdirected Request response.
     if (m_request_server.ptr() != &server || m_permitted_consumer_client_id != permitted_consumer_client_id
         || m_native_process_id != native_process_id || m_native_page_id != native_page_id || !m_original_request_id.has_value()) {
+        if (m_request_data.reload_navigation)
+            dbgln("TEMP_RELOAD_HANDOFF stage=network reason=original_owner_binding server_match={} client_match={} pid_match={} page_match={} request_present={}", m_request_server.ptr() == &server, m_permitted_consumer_client_id == permitted_consumer_client_id, m_native_process_id == native_process_id, m_native_page_id == native_page_id, m_original_request_id.has_value());
         fail_capture();
         return { NetworkDisposition::Failed };
     }
@@ -188,6 +207,8 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
     if (m_state != State::Classifying)
         return { NetworkDisposition::Failed };
     if (metadata.is_error() || !metadata.value().has_value()) {
+        if (m_request_data.reload_navigation)
+            dbgln("TEMP_RELOAD_HANDOFF stage=network reason=response_metadata_missing error={} present={}", metadata.is_error(), !metadata.is_error() && metadata.value().has_value());
         fail_capture();
         return { NetworkDisposition::Failed };
     }
@@ -198,6 +219,8 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
         cancel_original_request();
         return { NetworkDisposition::Declined };
     }
+    if (m_request_data.reload_navigation)
+        dbgln("TEMP_RELOAD_HANDOFF stage=network reason=unexpected_response_classification headers_ready={} method_get={} url_match={} status_present={}", response.headers_ready, response.method == "GET"sv, response.url == m_request_data.url, response.status_code.has_value());
     fail_capture();
     return { NetworkDisposition::Failed };
 }
