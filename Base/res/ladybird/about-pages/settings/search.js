@@ -38,7 +38,7 @@ const SEARCH_CONTROLS = {
     searchFieldEnabled: "#search-field-enabled",
     searchFieldIsButton: "#search-field-button",
     searchFieldSuggestionsEnabled: "#search-field-suggestions",
-    searchSuggestionsRequireNickname: "#search-suggestions-nickname",
+    suggestionsRequireNickname: "#search-suggestions-nickname",
     showEngineNickname: "#search-show-nickname",
     alwaysSearchInNewTab: "#search-always-new-tab",
     showEngineIcon: "#search-show-icon",
