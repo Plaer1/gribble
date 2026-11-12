@@ -128,10 +128,16 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         auto configuration = app->configuration_for_new_window();
         auto const& settings = Ladybird::Application::settings();
         auto const& startup = settings.startup_settings();
-        bool has_explicit_urls = !browser_options.raw_urls.is_empty() || !browser_options.urls.is_empty();
+        // `browser_options.urls` is sanitized by LibWebView::Application::create(); when no raw
+        // command-line URL is supplied, that vector contains the native new-tab fallback. It is
+        // not an explicit URL and must not supplement a complete session restore.
+        bool has_explicit_urls = !browser_options.raw_urls.is_empty();
         bool is_automation = browser_options.webdriver_browser_endpoint.has_value();
+        bool should_show_first_run_welcome = !settings.first_run_complete()
+            && !browser_options.headless_mode.has_value()
+            && !is_automation;
         Vector<URL::URL> launch_urls;
-        if (has_explicit_urls) {
+        if (has_explicit_urls || should_show_first_run_welcome) {
             for (auto const& url : browser_options.urls)
                 launch_urls.append(url);
         } else if (!is_automation) {
@@ -156,7 +162,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             // A complete restored session is the startup surface. Explicit command-line URLs are still opened once;
             // configured startup pages only supplement pinned-only restore plans.
             auto restored_everything = app->launch_restore_policy() == Ladybird::SessionLaunchPolicy::Everything;
-            if (!restored_everything || has_explicit_urls)
+            if (!restored_everything || has_explicit_urls || should_show_first_run_welcome)
                 app->open_startup_tabs(*restored_window, launch_urls);
             app->offer_to_restore_unexpectedly_closed_tabs(*restored_window);
         } else {
