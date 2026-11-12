@@ -4699,7 +4699,7 @@ int TabWidget::vertical_tabs_layout_width() const
 
 bool TabWidget::should_show_window_controls_in_tab_toolbar() const
 {
-    return m_window_controls_visible && (m_horizontal_tabs_at_bottom || (m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar()));
+    return m_window_controls_visible && ((m_horizontal_tabs_at_bottom && m_tab_bar->tab_layout() == TabLayout::Horizontal) || (m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar()));
 }
 
 // The native window controls sit in the window's top left corner, so the open sidebar on the left holds them.
