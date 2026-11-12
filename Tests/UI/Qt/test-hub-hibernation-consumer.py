@@ -35,7 +35,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.server.failure_response_timed_out = True
         status = 200
         if self.path == "/a":
-            title, body = "Active hibernation fixture tab", '<link rel="icon" href="data:,"><p>Keep this tab current while the candidate sleeps.</p>'
+            title, body = "Active hibernation fixture tab", "<p>Keep this tab current while the candidate sleeps.</p>"
         elif self.path == "/favicon.ico":
             payload = b"not found"
             with self.server.request_lock:
@@ -55,7 +55,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 body = "<script>document.title='hibernation-error-body-executed'</script>"
             else:
                 title = "Hibernation storage consumer"
-                body = """<script>
+                body = """<link rel="icon" href="data:,"><script>
                     const value = sessionStorage.getItem('hibernation-live-state');
                     document.title = 'hibernation-seen:' + (value ?? 'MISSING');
                     const nextValue = value === null ? 'v1' : value === 'v1' ? 'v2' : value === 'v2' ? 'v3' : 'unexpected';
