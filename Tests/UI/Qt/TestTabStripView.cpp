@@ -734,17 +734,27 @@ TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_
     EXPECT(view.horizontalScrollBar()->value() > 0);
     EXPECT(view.item_rect_global(ModelItemId::tab(8)).has_value());
     auto before_edge_scroll = view.horizontalScrollBar()->value();
+    auto before_edge_scroll_maximum = view.horizontalScrollBar()->maximum();
     QPoint edge_point(2, view.viewport()->height() / 2);
     auto edge_global = view.viewport()->mapToGlobal(edge_point);
     QMouseEvent edge_hover(QEvent::MouseMove, QPointF(edge_point), QPointF(edge_point), QPointF(edge_global), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
     QApplication::sendEvent(view.viewport(), &edge_hover);
-    EXPECT_EQ(view.horizontalScrollBar()->value(), before_edge_scroll);
+    auto item_under_edge = view.item_at(edge_point);
+    EXPECT(item_under_edge.has_value() && item_under_edge.value() == ModelItemId::tab(1));
+    // The hover moves from the second active-width item to the selected first tab. If that
+    // shrinks the content range, QScrollBar clamps the old value to the new legal maximum.
+    auto expected_scroll_after_hover = before_edge_scroll < view.horizontalScrollBar()->maximum()
+        ? before_edge_scroll
+        : view.horizontalScrollBar()->maximum();
+    EXPECT_EQ(view.horizontalScrollBar()->value(), expected_scroll_after_hover);
+    EXPECT(view.horizontalScrollBar()->maximum() <= before_edge_scroll_maximum);
+    auto scroll_before_edge_click = view.horizontalScrollBar()->value();
     EXPECT_EQ(view.toolTip(), QStringLiteral("Scroll to earlier tabs"));
     QMouseEvent edge_press(QEvent::MouseButtonPress, QPointF(edge_point), QPointF(edge_point), QPointF(edge_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(view.viewport(), &edge_press);
     QMouseEvent edge_release(QEvent::MouseButtonRelease, QPointF(edge_point), QPointF(edge_point), QPointF(edge_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
     QApplication::sendEvent(view.viewport(), &edge_release);
-    EXPECT(view.horizontalScrollBar()->value() < before_edge_scroll);
+    EXPECT(view.horizontalScrollBar()->value() < scroll_before_edge_click);
 
     Ladybird::TabStripView::PresentationOptions options;
     options.close_button_side = Ladybird::TabStripView::CloseButtonSide::Left;
