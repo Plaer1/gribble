@@ -6195,6 +6195,8 @@ void TabWidget::update_chrome_style()
     m_tab_bar_row->setStyleSheet(style_sheet);
     if (m_tab_stack_strip)
         m_tab_stack_strip->apply_chrome_palette(tab_stack_strip_palette(Theme::chrome_palette(*this)));
+    if (m_tile_host)
+        m_tile_host->update_chrome_palette(Theme::chrome_palette(*this));
     m_vertical_tab_bar_column->setStyleSheet(style_sheet);
     m_vertical_tabs_content_separator->setStyleSheet(style_sheet);
     m_vertical_tabs_resize_handle->setStyleSheet(style_sheet);

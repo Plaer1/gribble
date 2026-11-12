@@ -10,6 +10,7 @@
 #include <AK/Vector.h>
 #include <LibWebView/TabModelSnapshot.h>
 #include <QMetaObject>
+#include <QPalette>
 #include <QPoint>
 #include <QPointer>
 #include <QRect>
@@ -48,6 +49,7 @@ public:
     void clear();
     void focus_tab(Tab&);
     void set_title_bars_visible(bool);
+    void update_chrome_palette(QPalette const&);
     WebView::TabModelStackSnapshotTiling tiling_snapshot() const;
     bool restore_layout(WebView::TabModelStackSnapshotTiling const&, Function<Tab*(SessionTabId)> const&);
 

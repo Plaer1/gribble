@@ -75,6 +75,7 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPalette>
 #include <QPlatformSurfaceEvent>
 #include <QPointer>
 #include <QPropertyAnimation>
@@ -5084,6 +5085,13 @@ void BrowserWindow::tab_favicon_changed(int index, QIcon const& icon)
 
 void BrowserWindow::update_chrome_style()
 {
+    auto const& chrome = Theme::chrome(Theme::chrome_palette(*this));
+    auto status_palette = statusBar()->palette();
+    status_palette.setColor(QPalette::Window, chrome.toolbar);
+    status_palette.setColor(QPalette::WindowText, chrome.text);
+    status_palette.setColor(QPalette::Text, chrome.text);
+    statusBar()->setPalette(status_palette);
+    statusBar()->setAutoFillBackground(true);
     menuBar()->setStyleSheet(ChromeStyle::menu_bar_style_sheet(Theme::chrome_palette(*this)));
     if (m_ladybird_menu_zoom_row)
         m_ladybird_menu_zoom_row->setStyleSheet(ChromeStyle::menu_zoom_row_style_sheet());

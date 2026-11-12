@@ -12,6 +12,7 @@
 #include <QStyle>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <UI/Qt/Theme.h>
 #include <UI/Qt/TileHost.h>
 
 namespace Ladybird {
@@ -21,6 +22,7 @@ TileHost::TileHost(TabWidget&, QWidget* parent)
 {
     setObjectName("LadybirdTileHost");
     setStyleSheet(QStringLiteral("QWidget#LadybirdTilePane { border: 1px solid palette(mid); } QWidget#LadybirdTilePane[focused=\"true\"] { border: 2px solid palette(highlight); }"));
+    update_chrome_palette(Theme::chrome_palette(*this));
     m_root_layout = new QVBoxLayout(this);
     m_root_layout->setContentsMargins(0, 0, 0, 0);
     m_root_layout->setSpacing(0);
@@ -141,6 +143,8 @@ bool TileHost::add_tab(Tab& tab, Qt::Orientation orientation, Tab* split_target)
     pane_layout->setSpacing(0);
     auto* title_bar = new QWidget(pane_container);
     title_bar->setObjectName("LadybirdTileTitleBar");
+    title_bar->setPalette(palette());
+    title_bar->setAutoFillBackground(true);
     title_bar->setVisible(m_title_bars_visible);
     auto* title_layout = new QHBoxLayout(title_bar);
     title_layout->setContentsMargins(8, 3, 4, 3);
@@ -151,10 +155,12 @@ bool TileHost::add_tab(Tab& tab, Qt::Orientation orientation, Tab* split_target)
     title_layout->addWidget(favicon);
     auto* title = new QLabel(tab.title(), title_bar);
     title->setObjectName("LadybirdTileTitle");
+    title->setPalette(palette());
     title->setTextInteractionFlags(Qt::NoTextInteraction);
     title_layout->addWidget(title, 1);
     auto* close = new QToolButton(title_bar);
     close->setObjectName("LadybirdUntileButton");
+    close->setPalette(palette());
     close->setText(QStringLiteral("×"));
     close->setToolTip(QStringLiteral("Remove this pane"));
     close->setAutoRaise(true);
@@ -360,6 +366,32 @@ void TileHost::focus_tab(Tab& tab)
     update_focus_decoration();
     if (on_focus)
         on_focus(tab);
+}
+
+void TileHost::update_chrome_palette(QPalette const& source_palette)
+{
+    auto palette = source_palette;
+    auto const& colors = Theme::chrome(palette);
+    palette.setColor(QPalette::Window, colors.toolbar);
+    palette.setColor(QPalette::WindowText, colors.text);
+    palette.setColor(QPalette::Text, colors.text);
+    palette.setColor(QPalette::Button, colors.toolbar);
+    palette.setColor(QPalette::ButtonText, colors.icon);
+    setPalette(palette);
+
+    for (auto& pane : m_panes) {
+        if (pane.container)
+            pane.container->setPalette(palette);
+        if (pane.title_bar) {
+            pane.title_bar->setPalette(palette);
+            pane.title_bar->setAutoFillBackground(true);
+        }
+        if (pane.title)
+            pane.title->setPalette(palette);
+        if (pane.close_button)
+            pane.close_button->setPalette(palette);
+    }
+    update();
 }
 
 void TileHost::set_title_bars_visible(bool visible)
@@ -597,10 +629,19 @@ void TileHost::update_pane(Pane& pane)
 {
     if (!pane.tab)
         return;
-    if (pane.title)
-        pane.title->setText(pane.tab->title());
-    if (pane.title_bar)
+    if (pane.container)
+        pane.container->setPalette(palette());
+    if (pane.title_bar) {
+        pane.title_bar->setPalette(palette());
+        pane.title_bar->setAutoFillBackground(true);
         pane.title_bar->setVisible(m_title_bars_visible);
+    }
+    if (pane.title) {
+        pane.title->setPalette(palette());
+        pane.title->setText(pane.tab->title());
+    }
+    if (pane.close_button)
+        pane.close_button->setPalette(palette());
     if (pane.favicon)
         pane.favicon->setPixmap(pane.tab->tab_icon().pixmap(QSize(16, 16)));
     if (pane.container) {
