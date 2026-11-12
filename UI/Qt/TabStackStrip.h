@@ -21,6 +21,7 @@
 #include <QWidget>
 
 class QHBoxLayout;
+class QLayout;
 class QPalette;
 class QTimer;
 class QToolButton;
@@ -73,6 +74,7 @@ public:
     void clear_multi_selection();
     void refresh(WebView::TabModelDelta const&);
     void set_primary_width(Optional<int>);
+    void set_primary_host(QWidget*);
 
     TabStripView& primary_strip() { return *m_primary_strip; }
     TabStripView& secondary_strip() { return *m_secondary_strip; }
@@ -115,7 +117,7 @@ private:
     TabStripView* m_compact_popup_strip { nullptr };
     Mode m_configured_mode { Mode::Horizontal };
     Optional<WebView::StackId> m_configured_secondary_root { WebView::StackId { 0 } };
-    TabStripView* m_primary_strip { nullptr };
+    QPointer<TabStripView> m_primary_strip;
     TabStripView* m_secondary_strip { nullptr };
     QVBoxLayout* m_layout { nullptr };
     QHBoxLayout* m_breadcrumb_layout { nullptr };

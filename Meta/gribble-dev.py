@@ -252,6 +252,7 @@ def start(args: argparse.Namespace) -> dict[str, Any]:
             "XDG_RUNTIME_DIR": str(temporary_root / "runtime"),
         })
         environment.pop("WAYLAND_DISPLAY", None)
+        environment["GRIBBLE_DEV_MODE"] = "1"
         for inherited_path in ("LADYBIRD_SOURCE_DIR", "SERENITY_SOURCE_DIR", "LD_LIBRARY_PATH"):
             environment.pop(inherited_path, None)
         if xvfb_authority is not None:

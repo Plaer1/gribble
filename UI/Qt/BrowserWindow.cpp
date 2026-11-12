@@ -69,6 +69,7 @@
 #include <QLabel>
 #include <QMenuBar>
 #include <QMouseEvent>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPlatformSurfaceEvent>
 #include <QPropertyAnimation>
@@ -802,6 +803,7 @@ void BrowserWindow::initialize_ladybird_menu()
 #if !defined(AK_OS_MACOS)
     m_ladybird_menu->addAction(application.quit_action());
 #endif
+    m_tabs_container->ladybird_button().setMenu(m_ladybird_menu);
 }
 
 void BrowserWindow::update_user_script_commands_menu()
@@ -2453,7 +2455,13 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
                 report_error("create a tab in the stack"sv, result.error());
         } else if (selected == nested) {
             bool accepted = false;
-            auto name = QInputDialog::getText(this, "Create Nested Stack", "Stack name:", QLineEdit::Normal, {}, &accepted);
+            auto initial_nested_stack_title = QStringLiteral("Stack");
+            if (auto* active_tab = current_tab(); active_tab && active_tab->session_tab_id().has_value()) {
+                auto const* active_record = model.tab(active_tab->session_tab_id().value());
+                if (active_record && !active_record->title.is_empty())
+                    initial_nested_stack_title = qstring_from_ak_string(active_record->title);
+            }
+            auto name = QInputDialog::getText(this, "Create Nested Stack", "Stack name:", QLineEdit::Normal, initial_nested_stack_title, &accepted);
             if (accepted && !name.trimmed().isEmpty()) {
                 auto result = create_nested_stack(stack_id, ak_string_from_qstring(name.trimmed()));
                 if (result.is_error())
@@ -2532,17 +2540,16 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
     if (item.kind != WebView::ModelItemId::Kind::Tab)
         return;
     auto tab_id = WebView::SessionTabId { item.value };
-    bool pinned;
-    bool has_parent_stack;
-    {
-        auto const* record = model.tab(tab_id);
-        if (!record || record->window_id != m_logical_window_id)
-            return;
-        pinned = record->pinned;
-        has_parent_stack = record->parent_stack.has_value();
-    }
+    auto const* context_tab_record = model.tab(tab_id);
+    if (!context_tab_record || context_tab_record->window_id != m_logical_window_id)
+        return;
+    bool pinned = context_tab_record->pinned;
+    bool has_parent_stack = context_tab_record->parent_stack.has_value();
+    auto initial_tab_title = context_tab_record->title.is_empty() ? QStringLiteral("Stack") : qstring_from_ak_string(context_tab_record->title);
     auto selected_tab_ids = m_tabs_container->tab_strip().selected_tab_ids();
     bool selection_can_form_stack = selected_tab_ids.size() >= 2;
+    auto initial_selection_stack_title = initial_tab_title;
+    bool found_selection_title = false;
     Optional<WebView::StackId> selection_parent;
     if (selection_can_form_stack) {
         for (auto selected_id : selected_tab_ids) {
@@ -2556,6 +2563,10 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
             else if (selection_parent != selected_record->parent_stack) {
                 selection_can_form_stack = false;
                 break;
+            }
+            if (!found_selection_title && !selected_record->title.is_empty()) {
+                initial_selection_stack_title = qstring_from_ak_string(selected_record->title);
+                found_selection_title = true;
             }
         }
     }
@@ -2905,7 +2916,7 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
             persist_stack_mutation();
     } else if (selected == create_stack) {
         bool accepted = false;
-        auto name = QInputDialog::getText(this, "Create Stack", "Stack name:", QLineEdit::Normal, {}, &accepted);
+        auto name = QInputDialog::getText(this, "Create Stack", "Stack name:", QLineEdit::Normal, initial_tab_title, &accepted);
         if (accepted && !name.trimmed().isEmpty()) {
             auto result = create_stack_for_tab(tab_id, ak_string_from_qstring(name.trimmed()));
             if (result.is_error())
@@ -2913,7 +2924,7 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         }
     } else if (selected == create_stack_from_selection) {
         bool accepted = false;
-        auto name = QInputDialog::getText(this, "Create Stack", "Stack name:", QLineEdit::Normal, {}, &accepted);
+        auto name = QInputDialog::getText(this, "Create Stack", "Stack name:", QLineEdit::Normal, initial_selection_stack_title, &accepted);
         if (accepted && !name.trimmed().isEmpty()) {
             auto result = create_stack_from_tabs(AK::move(selected_tab_ids), ak_string_from_qstring(name.trimmed()));
             if (result.is_error())
@@ -5587,7 +5598,7 @@ bool BrowserWindow::hibernation_tab_is_blocked(WebView::SessionTabId id) const
     return tab && tab->is_loaded() && tab->view().hibernation_status() != Hub::HibernationStatus::Idle;
 }
 
-bool BrowserWindow::begin_hibernation_operation(WebView::SessionTabId id, HibernationRequest request, Function<void(bool)> on_complete)
+bool BrowserWindow::begin_hibernation_operation(WebView::SessionTabId id, HibernationRequest request, Function<void(Hub::HibernationOutcome, String)> on_complete, String* start_error)
 {
     if (m_hibernation_operation_pending)
         return false;
@@ -5634,17 +5645,34 @@ bool BrowserWindow::begin_hibernation_operation(WebView::SessionTabId id, Hibern
 
         if (outcome != Hub::HibernationOutcome::Hibernated)
             dbgln("HIBERNATION_COMPLETION_FAILURE outcome={} message={}", static_cast<unsigned>(outcome), message);
-        window->finish_hibernation_ui_state(id, operation_epoch, outcome, message);
-        auto const hibernated = outcome == Hub::HibernationOutcome::Hibernated;
+        auto completion_message = message;
+        window->finish_hibernation_ui_state(id, operation_epoch, outcome, AK::move(message));
+        auto effective_outcome = outcome;
+        if (outcome == Hub::HibernationOutcome::Hibernated) {
+            auto const* record = window->m_session->tab_model().tab(id);
+            if (!record || record->lifecycle != WebView::TabLifecycle::Hibernated) {
+                effective_outcome = Hub::HibernationOutcome::RecoveryRequired;
+                completion_message = "The Hub released the page, but the native tab could not be safely replaced; it is marked Failed for recovery."_string;
+            }
+        }
+        auto const hibernated = effective_outcome == Hub::HibernationOutcome::Hibernated;
         if (on_complete)
-            on_complete(hibernated);
+            on_complete(effective_outcome, AK::move(completion_message));
         else if (hibernated)
             window->statusBar()->showMessage("Hibernated tab", 5000);
-        else if (outcome == Hub::HibernationOutcome::Refused || outcome == Hub::HibernationOutcome::Aborted)
-            window->statusBar()->showMessage("The page has activity or state that cannot yet be saved safely. The tab stayed open.", 8000);
+        else if (!completion_message.is_empty()) {
+            bool recovery_pending = effective_outcome == Hub::HibernationOutcome::CommittedPendingRecovery
+                || effective_outcome == Hub::HibernationOutcome::RecoveryRequired;
+            auto visible_message = recovery_pending
+                ? MUST(String::formatted("The page release needs recovery. This tab remains disabled: {}", completion_message))
+                : completion_message;
+            window->statusBar()->showMessage(qstring_from_ak_string(visible_message), recovery_pending ? 0 : 8000);
+        }
     });
 
     if (begun.is_error()) {
+        if (start_error)
+            *start_error = MUST(String::formatted("{}", begun.error()));
         if (m_hibernation_operation_epoch == operation_epoch && m_hibernation_operation_pending && m_hibernation_operation_tab_id == id) {
             auto const* current = m_session->tab_model().tab(id);
             if (current && current->lifecycle == WebView::TabLifecycle::Hibernating)
@@ -5672,9 +5700,20 @@ void BrowserWindow::finish_hibernation_ui_state(WebView::SessionTabId id, u64 op
     if (outcome == Hub::HibernationOutcome::Hibernated) {
         auto* tab = tab_host_for_id(id);
         auto const* record = m_session->tab_model().tab(id);
+        auto fail_native_replacement = [&](String message) {
+            if (tab && tab->is_loaded())
+                tab->set_hibernation_fenced(true);
+            if (record && record->lifecycle == WebView::TabLifecycle::Hibernating)
+                (void)m_session->tab_model().update_lifecycle(id, WebView::TabLifecycle::Failed, record->generation, record->generation);
+            statusBar()->showMessage(qstring_from_ak_string(message), 0);
+            m_hibernation_operation_pending = false;
+            m_hibernation_operation_tab_id = {};
+            m_hibernation_operation_nonce = {};
+            update_automatic_hibernation_timer();
+        };
         if (!tab || !tab->is_loaded() || !record || record->window_id != m_logical_window_id
             || record->lifecycle != WebView::TabLifecycle::Hibernating) {
-            statusBar()->showMessage("The page was released, but its tab could not be safely replaced. Keep this window open for recovery.", 0);
+            fail_native_replacement("The page was released, but its native tab could not be safely replaced. The tab is marked Failed; keep this window open for recovery."_string);
             return;
         }
         auto url = tab->view().url();
@@ -5689,16 +5728,16 @@ void BrowserWindow::finish_hibernation_ui_state(WebView::SessionTabId id, u64 op
         };
         auto index = m_tabs_container->index_of(id);
         if (!index.has_value()) {
-            statusBar()->showMessage("The page was released, but its native tab is missing. Keep this window open for recovery.", 0);
+            fail_native_replacement("The page was released, but its native tab is missing. The saved page remains available for recovery."_string);
             return;
         }
         if (!tab->view().retire_hub_view_preserving_identity()) {
-            statusBar()->showMessage("The page was released, but its Hub view could not be retired safely. Keep this window open for recovery.", 0);
+            fail_native_replacement("The page was released, but its Hub view could not be retired safely. The tab is marked Failed for recovery."_string);
             return;
         }
 
         if (m_session->tab_model().update_lifecycle(id, WebView::TabLifecycle::Hibernated, record->generation, record->generation).is_error()) {
-            statusBar()->showMessage("The page was released, but its tab state needs recovery. Keep this window open.", 0);
+            fail_native_replacement("The page was released, but its tab state could not be committed. The tab is marked Failed for recovery."_string);
             return;
         }
         auto* replacement = new Tab(this, AK::move(deferred));
@@ -5713,13 +5752,29 @@ void BrowserWindow::finish_hibernation_ui_state(WebView::SessionTabId id, u64 op
         old_tab->deleteLater();
         m_background_since.remove(id);
     } else {
-        if (auto* tab = tab_host_for_id(id); tab && tab->is_loaded())
-            tab->set_hibernation_fenced(false);
+        bool recovery_required = outcome == Hub::HibernationOutcome::CommittedPendingRecovery
+            || outcome == Hub::HibernationOutcome::RecoveryRequired;
+        auto* tab = tab_host_for_id(id);
         auto const* record = m_session->tab_model().tab(id);
-        if (record && record->lifecycle == WebView::TabLifecycle::Hibernating)
-            (void)m_session->tab_model().update_lifecycle(id, WebView::TabLifecycle::Live, record->generation, record->generation);
-        if (!message.is_empty())
-            statusBar()->showMessage(qstring_from_ak_string(message), 8000);
+        if (recovery_required) {
+            // The Hub has not proved a safe rollback. Keep this host fenced and make the native
+            // tab Failed; never publish it as an ordinary live page after an uncertain commit.
+            if (tab && tab->is_loaded())
+                tab->set_hibernation_fenced(true);
+            if (record && record->lifecycle == WebView::TabLifecycle::Hibernating)
+                (void)m_session->tab_model().update_lifecycle(id, WebView::TabLifecycle::Failed, record->generation, record->generation);
+            auto visible_message = message.is_empty()
+                ? "The page release needs recovery. This tab remains disabled until its saved state is reconciled."_string
+                : MUST(String::formatted("The page release needs recovery. This tab remains disabled: {}", message));
+            statusBar()->showMessage(qstring_from_ak_string(visible_message), 0);
+        } else {
+            if (tab && tab->is_loaded())
+                tab->set_hibernation_fenced(false);
+            if (record && record->lifecycle == WebView::TabLifecycle::Hibernating)
+                (void)m_session->tab_model().update_lifecycle(id, WebView::TabLifecycle::Live, record->generation, record->generation);
+            if (!message.is_empty())
+                statusBar()->showMessage(qstring_from_ak_string(message), 8000);
+        }
     }
 
     m_hibernation_operation_pending = false;
@@ -5730,8 +5785,16 @@ void BrowserWindow::finish_hibernation_ui_state(WebView::SessionTabId id, u64 op
 
 void BrowserWindow::hibernate_tabs(Vector<WebView::SessionTabId> const& ids, HibernationRequest request)
 {
-    if (m_pending_hibernation_batch.has_value())
+    if (m_pending_hibernation_batch.has_value()) {
+        if (request == HibernationRequest::Manual) {
+            auto* dialog = new QMessageBox(QMessageBox::Icon::Information, "Hibernation in progress", "A tab hibernation batch is already in progress; this request was not started.", QMessageBox::StandardButton::Ok, this);
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            dialog->setTextFormat(Qt::PlainText);
+            dialog->setModal(false);
+            dialog->show();
+        }
         return;
+    }
     PendingHibernationBatch batch;
     batch.tab_ids = ids;
     batch.request = request;
@@ -5748,8 +5811,13 @@ void BrowserWindow::continue_hibernation_batch()
     while (batch.next_index < batch.tab_ids.size()) {
         auto id = batch.tab_ids[batch.next_index++];
         auto const* record = model.tab(id);
+        auto add_issue = [&](String details) {
+            auto const* current = model.tab(id);
+            auto title = current && !current->title.is_empty() ? qstring_from_ak_string(current->title) : qformatted("Tab {}", id);
+            batch.result.issues.append({ id, AK::move(title), AK::move(details) });
+        };
         if (!record || record->window_id != m_logical_window_id) {
-            batch.result.protected_reasons.append(WebView::TabHibernationPolicy::Reason::TransitionPending);
+            add_issue("tab is no longer in this window"_string);
             continue;
         }
         auto reason = evaluate_hibernation(id, batch.request, nullptr);
@@ -5758,20 +5826,33 @@ void BrowserWindow::continue_hibernation_batch()
             continue;
         }
         if (reason != WebView::TabHibernationPolicy::Reason::Eligible) {
-            batch.result.protected_reasons.append(reason);
+            add_issue(MUST(String::formatted("not hibernated: {}", hibernation_reason_for_user(reason))));
             if (batch.request == HibernationRequest::Automatic)
                 m_background_since.set(id, MonotonicTime::now());
             continue;
         }
         auto request = batch.request;
-        if (begin_hibernation_operation(id, request, [weak_window = QPointer<BrowserWindow>(this), request, id](bool hibernated) {
+        String start_error;
+        if (begin_hibernation_operation(id, request, [weak_window = QPointer<BrowserWindow>(this), request, id](Hub::HibernationOutcome outcome, String message) {
                 auto* window = weak_window.data();
                 if (!window || !window->m_pending_hibernation_batch.has_value())
                     return;
-                if (hibernated)
+                if (outcome == Hub::HibernationOutcome::Hibernated) {
                     ++window->m_pending_hibernation_batch->result.hibernated;
-                else {
-                    window->m_pending_hibernation_batch->result.protected_reasons.append(WebView::TabHibernationPolicy::Reason::TransitionPending);
+                } else {
+                    auto const* record = window->m_session->tab_model().tab(id);
+                    auto title = record && !record->title.is_empty() ? qstring_from_ak_string(record->title) : qformatted("Tab {}", id);
+                    if (message.is_empty()) {
+                        if (outcome == Hub::HibernationOutcome::Refused)
+                            message = "The Hub refused the safe release request"_string;
+                        else if (outcome == Hub::HibernationOutcome::Aborted)
+                            message = "The page resumed because its state could not be saved safely"_string;
+                        else
+                            message = "The page release needs recovery; the tab remains disabled"_string;
+                    }
+                    bool requires_persistent_status = outcome == Hub::HibernationOutcome::CommittedPendingRecovery
+                        || outcome == Hub::HibernationOutcome::RecoveryRequired;
+                    window->m_pending_hibernation_batch->result.issues.append({ id, AK::move(title), AK::move(message), requires_persistent_status });
                     if (request == HibernationRequest::Automatic)
                         window->m_background_since.set(id, MonotonicTime::now());
                 }
@@ -5779,9 +5860,15 @@ void BrowserWindow::continue_hibernation_batch()
                     if (auto* window = weak_window.data())
                         window->continue_hibernation_batch();
                 });
-            }))
+            }, &start_error))
             return;
-        batch.result.protected_reasons.append(WebView::TabHibernationPolicy::Reason::TransitionPending);
+        if (start_error.is_empty()) {
+            auto retry_reason = evaluate_hibernation(id, batch.request, nullptr);
+            start_error = retry_reason == WebView::TabHibernationPolicy::Reason::Eligible
+                ? "the safe release operation could not be started"_string
+                : MUST(String::formatted("not hibernated: {}", hibernation_reason_for_user(retry_reason)));
+        }
+        add_issue(AK::move(start_error));
         if (batch.request == HibernationRequest::Automatic)
             m_background_since.set(id, MonotonicTime::now());
     }
@@ -5795,7 +5882,7 @@ void BrowserWindow::finish_hibernation_batch()
     auto result = AK::move(m_pending_hibernation_batch->result);
     auto request = m_pending_hibernation_batch->request;
     m_pending_hibernation_batch = {};
-    report_hibernation_batch(result);
+    report_hibernation_batch(result, request);
     if (request == HibernationRequest::Automatic && m_automatic_hibernation_backlog) {
         m_automatic_hibernation_backlog = false;
         QTimer::singleShot(1000, this, [this] { run_automatic_hibernation(); });
@@ -5810,32 +5897,35 @@ void BrowserWindow::hibernate_background_tabs()
     hibernate_tabs(ids, HibernationRequest::Manual);
 }
 
-void BrowserWindow::report_hibernation_batch(HibernationBatchResult const& result)
+void BrowserWindow::report_hibernation_batch(HibernationBatchResult const& result, HibernationRequest request)
 {
-    if (result.protected_reasons.is_empty()) {
-        statusBar()->showMessage(qformatted("Hibernated {} tab{}", result.hibernated, result.hibernated == 1 ? "" : "s"), 6000);
-        return;
-    }
+    auto status = qformatted("Hibernated {}; already asleep {}; need attention {}", result.hibernated, result.already_asleep, result.issues.size());
+    bool recovery_pending = any_of(result.issues, [](auto const& issue) { return issue.requires_persistent_status; });
+    statusBar()->showMessage(status, recovery_pending ? 0 : 15000);
 
-    // Summarize the reasons once each, most frequent first.
-    Vector<WebView::TabHibernationPolicy::Reason> distinct;
-    Vector<size_t> counts;
-    for (auto reason : result.protected_reasons) {
-        auto index = distinct.find_first_index(reason);
-        if (index.has_value()) {
-            ++counts[index.value()];
-            continue;
-        }
-        distinct.append(reason);
-        counts.append(1);
+    // Manual batches can show the per-tab explanation without clipping it into the single-line status bar.
+    // Automatic background policy never interrupts the user with a dialog.
+    if (request != HibernationRequest::Manual || result.issues.is_empty())
+        return;
+
+    StringBuilder details;
+    auto visible_count = min(result.issues.size(), 20);
+    for (size_t index = 0; index < visible_count; ++index) {
+        auto const& issue = result.issues[index];
+        if (index > 0)
+            details.append('\n');
+        auto title = ak_string_from_qstring(issue.title);
+        details.appendff("{}: {}", title.bytes_as_string_view(), issue.details.bytes_as_string_view());
     }
-    StringBuilder reasons;
-    for (size_t i = 0; i < distinct.size(); ++i) {
-        if (i > 0)
-            reasons.append(", "sv);
-        reasons.appendff("{} {}", counts[i], hibernation_reason_for_user(distinct[i]));
-    }
-    statusBar()->showMessage(qformatted("Hibernated {} tab{}; kept {} awake ({})", result.hibernated, result.hibernated == 1 ? "" : "s", result.protected_reasons.size(), reasons.string_view()), 10000);
+    if (result.issues.size() > visible_count)
+        details.appendff("\n... and {} more tabs.", result.issues.size() - visible_count);
+
+    auto* dialog = new QMessageBox(QMessageBox::Icon::Information, "Hibernation results", status, QMessageBox::StandardButton::Ok, this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setTextFormat(Qt::PlainText);
+    dialog->setDetailedText(qstring_from_ak_string(MUST(details.to_string())));
+    dialog->setModal(false);
+    dialog->show();
 }
 
 void BrowserWindow::tab_settings_changed()

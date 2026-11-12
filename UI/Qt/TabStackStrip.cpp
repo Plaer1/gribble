@@ -76,13 +76,37 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
     });
 }
 
-TabStackStrip::~TabStackStrip() = default;
+TabStackStrip::~TabStackStrip()
+{
+    set_primary_host(nullptr);
+}
+
+void TabStackStrip::set_primary_host(QWidget* host)
+{
+    auto* primary = m_primary_strip.data();
+    if (!primary)
+        return;
+
+    auto was_explicitly_hidden = primary->isHidden();
+    auto* destination = host ? host : this;
+    if (primary->parentWidget() != destination) {
+        if (auto* old_layout = primary->parentWidget() ? primary->parentWidget()->layout() : nullptr)
+            old_layout->removeWidget(primary);
+        primary->setParent(destination);
+    }
+    if (!host && m_layout->indexOf(primary) < 0)
+        m_layout->insertWidget(0, primary);
+    if (was_explicitly_hidden)
+        primary->hide();
+    else
+        primary->show();
+}
 
 void TabStackStrip::apply_chrome_palette(QPalette const& palette)
 {
     setPalette(palette);
     setAutoFillBackground(true);
-    for (auto* strip : { m_primary_strip, m_secondary_strip }) {
+    for (auto* strip : { m_primary_strip.data(), m_secondary_strip }) {
         strip->setPalette(palette);
         strip->viewport()->setPalette(palette);
     }
@@ -113,7 +137,7 @@ void TabStackStrip::forward_requested_actions()
                 m_on_stack_toggle_requested(item);
         });
         view.set_on_drag_event([this](auto const& event) { handle_drag_event(event); });
-        auto is_primary = &view == m_primary_strip;
+        auto is_primary = &view == m_primary_strip.data();
         view.set_native_drag_callbacks(
             [this](auto item) -> Optional<String> {
                 if (!m_native_drag_ticket_callback || !model_item_exists_in_window(item))
@@ -216,7 +240,7 @@ void TabStackStrip::update_drag_feedback(QPoint global_position, Optional<QRect>
         return;
 
     auto target = m_drag_target.value();
-    auto* target_view = m_primary_strip->item_rect_global(target).has_value() ? m_primary_strip : m_secondary_strip;
+    auto* target_view = m_primary_strip->item_rect_global(target).has_value() ? m_primary_strip.data() : m_secondary_strip;
     auto feedback = TabStripView::DragFeedback::ReorderBefore;
     // NB: A dwell over a stack groups into it; a dwell over a tab stacks the two tabs together.
     if (m_drag_group_ready) {
@@ -234,7 +258,7 @@ void TabStackStrip::update_drag_target(QPoint global_position, u64 now_ms)
     m_drag_pointer_global = global_position;
     Optional<WebView::ModelItemId> target;
     Optional<QRect> target_rect;
-    for (auto* view : { m_primary_strip, m_secondary_strip }) {
+    for (auto* view : { m_primary_strip.data(), m_secondary_strip }) {
         auto candidate = view->item_at_global(global_position);
         if (!candidate.has_value() || (m_drag_source.has_value() && candidate.value() == m_drag_source.value()))
             continue;
@@ -276,7 +300,7 @@ void TabStackStrip::update_drag_timer()
     }
 
     auto visible_view_at_pointer = [&]() -> TabStripView* {
-        TabStripView* views[] { m_primary_strip, m_secondary_strip };
+        TabStripView* views[] { m_primary_strip.data(), m_secondary_strip };
         auto view_count = m_mode == Mode::Horizontal ? 2u : 1u;
         for (size_t index = 0; index < view_count; ++index) {
             auto* view = views[index];
@@ -347,7 +371,7 @@ void TabStackStrip::advance_drag_timer()
         return;
 
     TabStripView* view = nullptr;
-    TabStripView* views[] { m_primary_strip, m_secondary_strip };
+    TabStripView* views[] { m_primary_strip.data(), m_secondary_strip };
     auto view_count = m_mode == Mode::Horizontal ? 2u : 1u;
     for (size_t index = 0; index < view_count; ++index) {
         auto* candidate = views[index];
@@ -450,20 +474,27 @@ void TabStackStrip::cancel_drag()
 
 void TabStackStrip::set_primary_width(Optional<int> width)
 {
+    auto* primary = m_primary_strip.data();
+    if (!primary)
+        return;
+    auto* parent_layout = primary->parentWidget() ? primary->parentWidget()->layout() : nullptr;
+    if (!parent_layout)
+        parent_layout = m_layout;
+
     if (width.has_value()) {
-        m_primary_strip->setFixedWidth(width.value());
-        m_layout->setAlignment(m_primary_strip, Qt::AlignLeft);
-        m_primary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        primary->setFixedWidth(width.value());
+        parent_layout->setAlignment(primary, Qt::AlignLeft | Qt::AlignTop);
+        primary->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         return;
     }
 
-    m_primary_strip->setMinimumWidth(0);
-    m_primary_strip->setMaximumWidth(QWIDGETSIZE_MAX);
-    m_layout->setAlignment(m_primary_strip, Qt::Alignment {});
+    primary->setMinimumWidth(0);
+    primary->setMaximumWidth(QWIDGETSIZE_MAX);
+    parent_layout->setAlignment(primary, Qt::Alignment {});
     if (m_mode == Mode::Horizontal)
-        m_primary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        primary->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     else
-        m_primary_strip->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+        primary->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
 }
 
 void TabStackStrip::set_mode(Mode mode)

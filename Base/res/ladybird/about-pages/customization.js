@@ -364,6 +364,8 @@ async function loadPage(statusSelectionGeneration = null) {
         if (generation !== pageGeneration || requestedOffset !== pageOffset || requestedQuery !== searchQuery || requestedKind !== currentFilter || result.query !== requestedQuery || result.kind !== requestedKind)
             return;
         hasMore = result.hasMore;
+        if (status.textContent === "Loading saved customizations…")
+            setStatus("");
         document.querySelector("#previous-page").disabled = pageOffset === 0;
         document.querySelector("#next-page").disabled = !hasMore;
         list.replaceChildren();

@@ -12,6 +12,7 @@
 #include <UI/Qt/TabWindowDragRegistry.h>
 
 #include <QApplication>
+#include <QHBoxLayout>
 #include <QEventLoop>
 #include <QImage>
 #include <QMouseEvent>
@@ -438,6 +439,42 @@ static void wait_for_qt_timers(int duration_ms)
     QEventLoop loop;
     QTimer::singleShot(duration_ms, &loop, &QEventLoop::quit);
     loop.exec();
+}
+
+
+TEST_CASE(primary_strip_hosting_preserves_visibility_and_survives_host_first_teardown)
+{
+    TabModel model;
+    Ladybird::TabStackStrip strip(model, 1);
+    QWidget header;
+    QHBoxLayout header_layout(&header);
+    auto& primary = strip.primary_strip();
+    primary.show();
+
+    EXPECT(primary.parentWidget() == &strip);
+    strip.set_primary_host(&header);
+    EXPECT(primary.parentWidget() == &header);
+    EXPECT(!primary.isHidden());
+    header_layout.addWidget(&primary);
+
+    primary.hide();
+    strip.set_primary_host(nullptr);
+    EXPECT(primary.parentWidget() == &strip);
+    EXPECT(primary.isHidden());
+
+    primary.show();
+    strip.set_primary_host(&header);
+    EXPECT(primary.parentWidget() == &header);
+    EXPECT(!primary.isHidden());
+    header_layout.addWidget(&primary);
+
+    auto* short_lived_header = new QWidget;
+    auto* short_lived_layout = new QHBoxLayout(short_lived_header);
+    strip.set_primary_host(short_lived_header);
+    short_lived_layout->addWidget(&primary);
+    delete short_lived_header;
+    // The primary is guarded; destroying its external host first nulls the handle.
+    // Destroying the composite afterwards must not double-delete the hosted view.
 }
 
 TEST_CASE(horizontal_stack_strip_virtualizes_large_secondary_row)

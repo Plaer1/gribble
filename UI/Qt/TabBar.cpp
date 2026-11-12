@@ -3594,14 +3594,15 @@ ErrorOr<void> TabWidget::bind_stack_model(WebView::TabModel& model, WebView::Ses
 
     if (m_stack_model && m_stack_model_observer_id.has_value())
         m_stack_model->remove_change_observer(*m_stack_model_observer_id);
-    if (m_tab_stack_strip)
+    if (m_tab_stack_strip) {
+        m_tab_stack_strip->set_primary_host(nullptr);
         m_tab_stack_strip->deleteLater();
+    }
 
     m_stack_model = &model;
     m_stack_model_observer_id = observer_id;
     m_stack_window_id = window_id;
     m_tab_stack_strip = new TabStackStrip(model, window_id, this);
-    m_tab_stack_strip->installEventFilter(this);
     m_tab_stack_strip->apply_chrome_palette(tab_stack_strip_palette(Theme::chrome_palette(*this)));
 
     // This model-backed window displays TabStackStrip instead of QTabBar. Keep native close controls on the
@@ -3934,8 +3935,10 @@ void TabWidget::set_tab_bar_visible(bool visible)
 
     m_tab_bar_visible = visible;
 
-    if (m_tab_stack_strip)
+    if (m_tab_stack_strip) {
         m_tab_stack_strip->setVisible(visible);
+        m_tab_stack_strip->primary_strip().setVisible(visible);
+    }
 
     if (!m_tab_bar_visible)
         set_vertical_tabs_hover_expanded(false);
@@ -4482,17 +4485,11 @@ bool TabWidget::eventFilter(QObject* watched, QEvent* event)
         }
     }
 
-    auto is_horizontal_model_strip = watched == m_tab_stack_strip && m_tab_bar->tab_layout() == TabLayout::Horizontal;
-    if ((watched == m_tab_bar_row || watched == m_vertical_tab_bar_column || is_horizontal_model_strip) && window_has_chrome_in_titlebar(*this)) {
-        auto is_empty_chrome_area = [this, watched, is_horizontal_model_strip](QPoint position) {
+    if ((watched == m_tab_bar_row || watched == m_vertical_tab_bar_column) && window_has_chrome_in_titlebar(*this)) {
+        auto is_empty_chrome_area = [this, watched](QPoint position) {
             if (watched == m_vertical_tab_bar_column) {
                 auto* child = m_vertical_tab_bar_column->childAt(position);
                 return child == nullptr;
-            }
-            if (is_horizontal_model_strip) {
-                auto primary_rect = m_tab_stack_strip->primary_strip().geometry();
-                return position.y() >= primary_rect.top() && position.y() <= primary_rect.bottom()
-                    && m_tab_stack_strip->childAt(position) == nullptr;
             }
 
             return m_tab_bar_row->childAt(position) == nullptr;
@@ -4730,6 +4727,9 @@ void TabWidget::rebuild_layout()
             QTimer::singleShot(0, focus_widget.data(), restore);
     };
 
+    if (m_tab_stack_strip && m_vertical_tabs_enabled)
+        m_tab_stack_strip->set_primary_host(nullptr);
+
     clear_layout(*m_main_layout);
     clear_layout(*m_tab_bar_row_layout);
     clear_layout(*m_page_column_layout);
@@ -4789,6 +4789,8 @@ void TabWidget::rebuild_layout()
         rebuild_page_column();
 
         m_main_layout->addWidget(m_tab_bar_row);
+        if (m_tab_stack_strip)
+            m_main_layout->addWidget(m_tab_stack_strip);
         m_main_layout->addWidget(m_page_column, 1);
         m_page_column->show();
         m_vertical_tabs_content->hide();
@@ -4823,7 +4825,11 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
     m_new_tab_button->setParent(m_tab_bar_row);
     m_new_tab_button->show();
     auto new_tab_button_room = HORIZONTAL_NEW_TAB_BUTTON_GAP - HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_SIZE + horizontal_tab_strip_drag_space();
-    auto* horizontal_tabs_widget = m_tab_stack_strip ? static_cast<QWidget*>(m_tab_stack_strip) : static_cast<QWidget*>(m_tab_bar);
+    if (m_tab_stack_strip) {
+        m_tab_stack_strip->set_primary_host(m_tab_bar_row);
+        m_tab_stack_strip->primary_strip().setVisible(m_tab_bar_visible);
+    }
+    auto* horizontal_tabs_widget = m_tab_stack_strip ? static_cast<QWidget*>(&m_tab_stack_strip->primary_strip()) : static_cast<QWidget*>(m_tab_bar);
     auto tab_contents_alignment = m_tab_stack_strip ? Qt::AlignTop : Qt::AlignBottom;
     auto window_controls_alignment = m_tab_stack_strip ? Qt::AlignTop : Qt::AlignVCenter;
     auto ladybird_buttons_alignment = m_tab_stack_strip ? Qt::AlignTop : Qt::AlignBottom;
@@ -5504,7 +5510,9 @@ void TabWidget::update_tab_layout()
         : (pinned_count * HORIZONTAL_PINNED_TAB_WIDTH) + ((m_tab_bar->count() - pinned_count) * HORIZONTAL_TAB_MAX_WIDTH) + (2 * HORIZONTAL_TAB_END_ROOM);
     auto tab_bar_width = min(max(0, available_for_tabs - (m_tab_stack_strip ? new_tab_button_room : 0)), tabs_width + max(0, m_tab_stack_strip ? 0 : m_tab_bar->horizontal_tabs_end_offset()));
     if (m_tab_stack_strip) {
-        m_tab_stack_strip->setFixedWidth(max(0, available_for_tabs));
+        m_tab_stack_strip->setMinimumWidth(0);
+        m_tab_stack_strip->setMaximumWidth(QWIDGETSIZE_MAX);
+        m_tab_stack_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         m_tab_stack_strip->set_primary_width(max(0, tab_bar_width));
     } else {
         m_tab_bar->setFixedWidth(max(0, tab_bar_width));

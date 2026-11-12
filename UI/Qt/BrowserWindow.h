@@ -265,9 +265,15 @@ public:
         Automatic,
     };
     struct HibernationBatchResult {
+        struct Issue {
+            WebView::SessionTabId tab_id { 0 };
+            QString title;
+            String details;
+            bool requires_persistent_status { false };
+        };
         size_t hibernated { 0 };
         size_t already_asleep { 0 };
-        Vector<WebView::TabHibernationPolicy::Reason> protected_reasons;
+        Vector<Issue> issues;
     };
     WebView::TabHibernationPolicy::Reason hibernate_tab(WebView::SessionTabId, HibernationRequest);
     void hibernate_tabs(Vector<WebView::SessionTabId> const&, HibernationRequest);
@@ -329,12 +335,12 @@ private:
     void flush_tab_model_snapshot();
     ErrorOr<void> flush_live_tab_model_snapshot();
     WebView::TabHibernationPolicy::Reason evaluate_hibernation(WebView::SessionTabId, HibernationRequest, Optional<WebView::SessionHistorySnapshot>* snapshot) const;
-    bool begin_hibernation_operation(WebView::SessionTabId, HibernationRequest, Function<void(bool hibernated)> on_complete = {});
+    bool begin_hibernation_operation(WebView::SessionTabId, HibernationRequest, Function<void(Hub::HibernationOutcome, String)> on_complete = {}, String* start_error = nullptr);
     bool hibernation_tab_is_blocked(WebView::SessionTabId) const;
     void continue_hibernation_batch();
     void finish_hibernation_batch();
     void finish_hibernation_ui_state(WebView::SessionTabId, u64 operation_epoch, Hub::HibernationOutcome, String message);
-    void report_hibernation_batch(HibernationBatchResult const&);
+    void report_hibernation_batch(HibernationBatchResult const&, HibernationRequest);
     void update_automatic_hibernation_timer();
     void run_automatic_hibernation();
     void note_tab_entered_background(WebView::SessionTabId);

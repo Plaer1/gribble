@@ -5,6 +5,7 @@
  */
 
 #include <LibCore/BrowserVersion.h>
+#include <LibCore/Environment.h>
 #include <LibCore/GeolocationProvider.h>
 #include <LibCore/System.h>
 #include <LibMain/Main.h>
@@ -48,6 +49,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     // gaining a native window would force every other widget in the browser window to become native
     // as well.
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
+    if (auto dev_mode = Core::Environment::get("GRIBBLE_DEV_MODE"sv); dev_mode.has_value() && *dev_mode == "1"sv)
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
 
 #ifdef AK_OS_MACOS
     auto surface_format = QSurfaceFormat::defaultFormat();
