@@ -579,7 +579,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                 if (source.owner.isNull())
                     return false;
                 auto* source_window = qobject_cast<BrowserWindow*>(source.owner.data());
-                if (!source_window || &source_window->session() != &session() || source_window->is_private() != is_private())
+                if (!source_window || &source_window->session() != &session() || source_window->is_private() != this->is_private())
                     return false;
                 if (source_window != this) {
                     if (is_drop)

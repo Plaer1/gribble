@@ -72,6 +72,7 @@
 #include <QPixmap>
 #include <QScreen>
 #include <QStaticText>
+#include <QStatusBar>
 #include <QStyle>
 #include <QStyleOptionButton>
 #include <QStyleOptionToolButton>
@@ -3531,11 +3532,10 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     m_tile_drop_hint->setObjectName("LadybirdTileDropHint");
     m_tile_drop_hint->setAlignment(Qt::AlignCenter);
     m_tile_drop_hint->setWordWrap(true);
-    m_tile_drop_hint->setStyleSheet(qformatted(
-        "QLabel#LadybirdTileDropHint { color: {}; background-color: {}; border: 1px solid {}; border-radius: 9px; padding: 7px 10px; }",
-        ChromeStyle::style_sheet_color(ChromeStyle::chrome_button_text(Theme::chrome_palette(*this))),
-        ChromeStyle::style_sheet_color(ChromeStyle::chrome_surface(Theme::chrome_palette(*this))),
-        ChromeStyle::style_sheet_color(ChromeStyle::chrome_border(Theme::chrome_palette(*this)))));
+    m_tile_drop_hint->setStyleSheet(QStringLiteral("QLabel#LadybirdTileDropHint { color: %1; background-color: %2; border: 1px solid %3; border-radius: 9px; padding: 7px 10px; }")
+                                        .arg(ChromeStyle::style_sheet_color(ChromeStyle::chrome_button_text(Theme::chrome_palette(*this))),
+                                            ChromeStyle::style_sheet_color(ChromeStyle::chrome_surface(Theme::chrome_palette(*this))),
+                                            ChromeStyle::style_sheet_color(ChromeStyle::chrome_border(Theme::chrome_palette(*this)))));
     m_tile_drop_hint->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_tile_drop_hint->hide();
     m_page_column->setAcceptDrops(true);
