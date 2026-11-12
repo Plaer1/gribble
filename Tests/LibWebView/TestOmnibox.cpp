@@ -200,11 +200,13 @@ struct Harness {
 
 TEST_CASE(all_web_ui_pages_are_suggested)
 {
+    // This is the core WebUI registry. The native Qt dashboard owns about:newtab separately.
     static constexpr Array expected_urls {
         "about:about"sv,
         "about:blocking"sv,
+        "about:customization"sv,
+        "about:identity"sv,
         "about:crashes"sv,
-        "about:newtab"sv,
         "about:settings"sv,
         "about:services"sv,
         "about:welcome"sv,
