@@ -20,6 +20,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         with self.server.request_lock:
             self.server.requests.append(self.path)
+            if self.path == "/hibernation-live":
+                self.server.hibernation_request_headers.append({
+                    name.lower(): value
+                    for name, value in self.headers.items()
+                    if name.lower() in ("sec-fetch-site", "sec-fetch-user", "referer")
+                })
             fail_hibernation_request = self.path == "/hibernation-live" and self.server.fail_next_hibernation
             if fail_hibernation_request:
                 self.server.fail_next_hibernation = False
@@ -59,12 +65,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
+        cache_control = "public, max-age=3600" if self.path == "/hibernation-live" and self.server.cacheable_hibernation_response else "no-store"
         with self.server.request_lock:
             self.server.responses.append((self.path, status))
+            self.server.cache_control_responses.append((self.path, cache_control))
         payload = f"<!doctype html><meta charset=utf-8><title>{title}</title>{body}".encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -374,9 +382,9 @@ def terminate_owned_process_group(process):
 
 def main():
     if len(sys.argv) not in (2, 3):
-        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestHubHibernationConsumer [restart|http-failure]")
+        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestHubHibernationConsumer [restart|http-failure|reload-capture|reload-capture-bypass]")
     mode = sys.argv[2] if len(sys.argv) == 3 else "cycles"
-    if mode not in ("cycles", "restart", "http-failure"):
+    if mode not in ("cycles", "restart", "http-failure", "reload-capture", "reload-capture-bypass"):
         raise SystemExit(f"Unknown hibernation fixture mode: {mode}")
     if not Path("/proc/self/stat").is_file():
         raise SystemExit("The exact Linux process-birth proof requires /proc")
@@ -385,6 +393,7 @@ def main():
     server.daemon_threads = True
     server.request_lock = threading.Lock()
     server.requests = []
+    server.hibernation_request_headers = []
     server.responses = []
     server.fail_next_hibernation = False
     server.error_body_responses = 0
@@ -392,6 +401,8 @@ def main():
     server.failure_response_release.set()
     server.failure_response_timed_out = False
     server.favicon_error_body_bytes = 0
+    server.cacheable_hibernation_response = mode in ("reload-capture", "reload-capture-bypass")
+    server.cache_control_responses = []
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
 
@@ -406,6 +417,8 @@ def main():
             environment["XDG_CONFIG_HOME"] = str(config)
             environment["QT_QPA_PLATFORM"] = environment.get("HUB_HIBERNATION_QPA_PLATFORM", "offscreen")
             environment["HUB_HIBERNATION_CONSUMER_BASE"] = f"http://127.0.0.1:{server.server_port}"
+            if mode in ("reload-capture", "reload-capture-bypass"):
+                environment["HUB_HIBERNATION_MODE"] = mode
             if mode == "restart":
                 run_restart_mode(sys.argv[1], profile, config, server)
                 return
@@ -465,6 +478,8 @@ def main():
                     "pid": process.pid,
                     "exit": process.returncode,
                     "requests": request_counts,
+                    "cache_control_responses": [entry for entry in server.cache_control_responses if entry[0] == "/hibernation-live"],
+                    "navigation_headers": server.hibernation_request_headers,
                     "durable_sources": durable_sources,
                     "live_wakes": live_wakes,
                     "cleanup_observations": cleanup_observations,
@@ -475,13 +490,28 @@ def main():
             isolation = re.search(r"HIBERNATION_PROCESS_ISOLATION active_pid=(\d+) candidate_pid=(\d+)", text)
             assert isolation and isolation.group(1) != isolation.group(2), "positive fixture did not isolate its same-origin pages"
             assert len(durable_sources) == 2 and len(live_wakes) == 2, (durable_sources, live_wakes)
-            assert "hibernation-seen:v1" in text and "hibernation-seen:v2" in text
+            if mode in ("reload-capture", "reload-capture-bypass"):
+                assert "HIBERNATION_UI_RELOAD_DONE" in text, "browser-initiated reload did not complete before capture"
+                assert "hibernation-seen:v2" in text and "hibernation-seen:v3" in text
+            else:
+                assert "hibernation-seen:v1" in text and "hibernation-seen:v2" in text
             with server.request_lock:
                 requests = Counter(server.requests)
-            assert requests["/hibernation-live"] == 3, f"expected initial GET plus two wake GETs, got {requests}"
+                cache_control_responses = list(server.cache_control_responses)
+                hibernation_statuses = [status for path, status in server.responses if path == "/hibernation-live"]
+                navigation_headers = list(server.hibernation_request_headers)
+            expected_candidate_gets = 4 if mode in ("reload-capture", "reload-capture-bypass") else 3
+            assert requests["/hibernation-live"] == expected_candidate_gets, f"expected initial, reload-if-enabled, and two wake GETs, got {requests}"
+            assert hibernation_statuses == [200] * expected_candidate_gets, f"not every source/reload/wake returned its document: {hibernation_statuses}"
             assert requests["/a"] == 1 and set(requests) == {"/a", "/hibernation-live", "/favicon.ico"}, requests
             assert requests["/favicon.ico"] >= 1 and server.favicon_error_body_bytes > 0
-            print("PASS: two native Hub releases reached exact terminal process births; each activation restored storage before the first script.")
+            if mode in ("reload-capture", "reload-capture-bypass"):
+                cacheable_responses = [header for path, header in cache_control_responses if path == "/hibernation-live"]
+                assert len(cacheable_responses) == expected_candidate_gets and all(header == "public, max-age=3600" for header in cacheable_responses), cacheable_responses
+                assert len(navigation_headers) == expected_candidate_gets and navigation_headers[1].get("sec-fetch-site") == "none" and "referer" not in navigation_headers[1], navigation_headers
+                print(f"PASS: native UI reload ({mode}) issued a fresh GET for a cacheable response with native Sec-Fetch/referrer metadata before release and storage-restoring wakes.")
+            else:
+                print("PASS: two native Hub releases reached exact terminal process births; each activation restored storage before the first script.")
     finally:
         server.shutdown()
         server.server_close()

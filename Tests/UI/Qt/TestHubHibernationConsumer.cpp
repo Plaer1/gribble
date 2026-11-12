@@ -172,6 +172,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     if (base.is_empty())
         return Error::from_string_literal("HUB_HIBERNATION_CONSUMER_BASE is required");
     auto fixture_mode = ak_string_from_qstring(qEnvironmentVariable("HUB_HIBERNATION_MODE"));
+    bool reload_capture_fixture = fixture_mode == "reload-capture"sv || fixture_mode == "reload-capture-bypass"sv;
 
     ChromeStyle::install_application_style();
     SystemAppearance::the().apply_interface_theme(Application::settings().appearance().interface_theme);
@@ -263,8 +264,30 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       outln("HIBERNATION_PROCESS_ISOLATION active_pid={} candidate_pid={}", active_pid, candidate_pid);
                       std::fflush(stdout);
                   } });
+    if (reload_capture_fixture) {
+        steps.append({ "issue a native browser UI reload for the candidate", [&] {
+                          return harness->title_is(id, "hibernation-seen:MISSING"sv);
+                      }, [&] {
+                          auto* candidate = harness->tab(id);
+                          VERIFY(candidate);
+                          window.activate_tab(window.tab_index(candidate));
+                          auto bypass_cache = fixture_mode == "reload-capture-bypass"sv ? WebView::BypassCache::Yes : WebView::BypassCache::No;
+                          candidate->view().reload(bypass_cache);
+                      } });
+        steps.append({ "reload response ran author script before capture", [&] {
+                          return harness->title_is(id, "hibernation-seen:v1"sv);
+                      }, [&] {
+                          auto* active = window.tab_at(0);
+                          VERIFY(active);
+                          auto* candidate = harness->tab(id);
+                          VERIFY(candidate);
+                          outln("HIBERNATION_UI_RELOAD_DONE bypass_cache={} pid={}", fixture_mode == "reload-capture-bypass"sv, candidate->view().web_content_pid());
+                          std::fflush(stdout);
+                          window.activate_tab(window.tab_index(active));
+                      } });
+    }
     steps.append({ "request cycle one hibernation through BrowserWindow", [&] {
-                      return harness->title_is(id, "hibernation-seen:MISSING"sv);
+                      return harness->title_is(id, reload_capture_fixture ? "hibernation-seen:v1"sv : "hibernation-seen:MISSING"sv);
                   }, [&] {
                       auto* candidate = harness->tab(id);
                       VERIFY(candidate && candidate->is_loaded());
@@ -360,15 +383,15 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         return application->execute();
     }
     if (fixture_mode != "restart-source"sv)
-        steps.append({ "wake one first script sees v1 and stores v2", [&] {
+        steps.append({ "wake one first script sees preserved storage", [&] {
                       if (harness->fail_if_wake_failed_closed(id))
                           return false;
                       auto* candidate = harness->tab(id);
                       return candidate && candidate->is_loaded() && !candidate->is_loading()
-                          && harness->title_is(id, "hibernation-seen:v1"sv);
+                          && harness->title_is(id, reload_capture_fixture ? "hibernation-seen:v2"sv : "hibernation-seen:v1"sv);
                   }, [&] {
                       // This success callback runs only after the predicate observed the exact title.
-                      outln("HIBERNATION_WAKE_1_TITLE hibernation-seen:v1");
+                      outln("HIBERNATION_WAKE_1_TITLE hibernation-seen:{}", reload_capture_fixture ? "v2"sv : "v1"sv);
                       auto const* record = window.session().tab_model().tab(id);
                       auto* candidate = harness->tab(id);
                       harness->expect(record && record->lifecycle == WebView::TabLifecycle::Live && record->generation == cycle_one_source_ui_epoch + 2,
@@ -425,13 +448,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                           window.activate_tab(window.tab_index(candidate));
                       });
                   } });
-    steps.append({ "wake two first script sees v2 and stores v3", [&] {
+    steps.append({ "wake two first script sees preserved storage", [&] {
                       if (harness->fail_if_wake_failed_closed(id))
                           return false;
-                      return harness->title_is(id, "hibernation-seen:v2"sv);
+                      return harness->title_is(id, reload_capture_fixture ? "hibernation-seen:v3"sv : "hibernation-seen:v2"sv);
                   }, [&] {
                       // This success callback runs only after the predicate observed the exact title.
-                      outln("HIBERNATION_WAKE_2_TITLE hibernation-seen:v2");
+                      outln("HIBERNATION_WAKE_2_TITLE hibernation-seen:{}", reload_capture_fixture ? "v3"sv : "v2"sv);
                       auto const* record = window.session().tab_model().tab(id);
                       auto* candidate = harness->tab(id);
                       harness->expect(record && record->lifecycle == WebView::TabLifecycle::Live && record->generation == cycle_two_source_ui_epoch + 2,

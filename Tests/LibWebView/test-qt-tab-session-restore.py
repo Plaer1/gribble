@@ -33,25 +33,86 @@ class BackgroundRequestServer(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), BackgroundRequestHandler)
         self._lock = threading.Lock()
         self.background_requests = []
+        self.delay_background_requests = False
+        self.delayed_response_gates = []
+        self.delayed_background_requests = []
+        self.delayed_background_in_flight = 0
+        self.maximum_delayed_background_in_flight = 0
+        self.completed_delayed_background_requests = 0
+
+    def begin_restore_probe(self, delay_background_requests):
+        with self._lock:
+            self.background_requests.clear()
+            self.delayed_background_requests.clear()
+            self.delayed_background_in_flight = 0
+            self.maximum_delayed_background_in_flight = 0
+            self.completed_delayed_background_requests = 0
+            self.delay_background_requests = delay_background_requests
+            self.delayed_response_gates.clear()
 
     def record_background_request(self, path):
         with self._lock:
             self.background_requests.append(path)
+            is_slow_background = self.delay_background_requests and path.startswith("/tabs/") and path.rsplit("/", 1)[-1].isdigit()
+            if is_slow_background:
+                self.delayed_background_requests.append(path)
+                self.delayed_background_in_flight += 1
+                self.maximum_delayed_background_in_flight = max(
+                    self.maximum_delayed_background_in_flight, self.delayed_background_in_flight
+                )
+                response_gate = threading.Event()
+                self.delayed_response_gates.append(response_gate)
+                return response_gate
+            return None
+
+    def finish_delayed_background_request(self):
+        with self._lock:
+            self.delayed_background_in_flight -= 1
+            self.completed_delayed_background_requests += 1
+
+    def release_next_delayed_background_response(self):
+        with self._lock:
+            gate = next((gate for gate in self.delayed_response_gates if not gate.is_set()), None)
+            if gate is None:
+                return False
+            gate.set()
+            return True
+
+    def release_delayed_background_responses(self):
+        with self._lock:
+            for gate in self.delayed_response_gates:
+                gate.set()
 
     def request_snapshot(self):
         with self._lock:
             return list(self.background_requests)
 
+    def delayed_background_snapshot(self):
+        with self._lock:
+            return (
+                list(self.delayed_background_requests),
+                self.delayed_background_in_flight,
+                self.maximum_delayed_background_in_flight,
+                self.completed_delayed_background_requests,
+            )
+
 
 class BackgroundRequestHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        response_gate = None
         if self.path.startswith("/tabs/"):
-            self.server.record_background_request(self.path)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(b"<!doctype html><title>restore fixture</title>")
+            response_gate = self.server.record_background_request(self.path)
+        try:
+            if response_gate:
+                response_gate.wait()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(b"<!doctype html><title>restore fixture</title>")
+        finally:
+            if response_gate:
+                self.server.finish_delayed_background_request()
 
     def log_message(self, format, *args):
         pass
@@ -92,7 +153,7 @@ def process_tree_rss_kib(pid):
     return total_kib
 
 
-def start_browser(browser_binary, profile, environment):
+def start_browser(browser_binary, profile, environment, extra_arguments=()):
     deadline = time.monotonic() + TIMEOUT_SECONDS
     stderr_lines = []
     for _ in range(5):
@@ -106,6 +167,7 @@ def start_browser(browser_binary, profile, environment):
                 f"--profile-path={profile}",
                 f"--devtools={devtools_port}",
                 "--expose-internals-object",
+                *extra_arguments,
             ],
             env=environment,
             stdout=subprocess.DEVNULL,
@@ -509,16 +571,129 @@ def run_multi_window_case(browser_binary, seed_binary, server):
             devtools_helpers["stop"](process)
 
 
+
+def prepare_bounded_restore_profile(profile, seed_binary, server, lazy_restore, startup_mode="last-session"):
+    url_prefix = f"http://127.0.0.1:{server.server_port}/tabs/"
+    prepare_profile(profile, seed_binary, 10, url_prefix, "flat")
+
+    # Reuse the normal SessionStore seed, then make its selected dashboard row an HTTP page and
+    # mark one actual background row pinned. This keeps selection, pinning and order in the real DB.
+    database_path = profile / "data" / "Sessions.db"
+    connection = sqlite3.connect(database_path)
+    try:
+        rows = connection.execute("SELECT id, tab_ordinal FROM SessionTabs ORDER BY tab_ordinal").fetchall()
+        assert len(rows) == 10, rows
+        connection.execute("UPDATE SessionTabs SET active_url = ? WHERE id = ?", (url_prefix + "selected", rows[0][0]))
+        connection.execute("UPDATE SessionTabs SET pinned = 1 WHERE id = ?", (rows[1][0],))
+        connection.commit()
+        pinned = connection.execute("SELECT active_url FROM SessionTabs WHERE pinned != 0").fetchall()
+        assert pinned == [(url_prefix + "1",)], pinned
+    finally:
+        connection.close()
+
+    startup = {"mode": startup_mode, "lazyRestoreTabs": lazy_restore}
+    if startup_mode == "specific-pages":
+        startup["startupURLs"] = [url_prefix + "configured"]
+    settings = {"restorePreviousSession": startup_mode == "last-session", "startup": startup}
+    (profile / "config" / "Settings.json").write_text(json.dumps(settings))
+
+
+def run_bounded_lazy_restore_probe(browser_binary, seed_binary, server):
+    background_paths = {f"/tabs/{index}" for index in range(1, 10)}
+    selected_path = "/tabs/selected"
+
+    for lazy_restore in (True, False):
+        label = "lazy-on" if lazy_restore else "lazy-off"
+        server.begin_restore_probe(delay_background_requests=not lazy_restore)
+        with tempfile.TemporaryDirectory(prefix=f"ladybird-qt-restore-{label}-") as temporary_directory:
+            profile = Path(temporary_directory) / "profile"
+            prepare_bounded_restore_profile(profile, seed_binary, server, lazy_restore)
+            # This acceptance mode runs the ordinary Qt browser on the caller-owned display,
+            # not the offscreen or WebDriver session path.
+            environment = os.environ.copy()
+            environment.pop("QT_QPA_PLATFORM", None)
+            process, client, _, _ = start_browser(browser_binary, profile, environment)
+            try:
+                wait_until(f"{label} selected session request", lambda: selected_path in server.request_snapshot())
+                if lazy_restore:
+                    # The pinned page and all eight other background pages remain deferred.
+                    time.sleep(1.0)
+                    requests = server.request_snapshot()
+                    assert requests == [selected_path], f"lazy restore fetched a pinned/background page: {requests}"
+                    assert server.delayed_background_snapshot()[0] == [], server.delayed_background_snapshot()
+                    print("PASS: lazy restore loaded only the selected session page; pinned and eight background tabs stayed deferred")
+                else:
+                    wait_until(
+                        "four slow background restores to occupy the queue",
+                        lambda: len(server.delayed_background_snapshot()[0]) >= 4,
+                    )
+                    started, in_flight, maximum, _ = server.delayed_background_snapshot()
+                    assert in_flight == maximum == 4, server.delayed_background_snapshot()
+                    assert set(started) <= background_paths, started
+                    # Keep all four network responses open. A slot released by the initial about:blank
+                    # host would start a fifth URL before any restored response can finish.
+                    time.sleep(1.0)
+                    started, in_flight, maximum, _ = server.delayed_background_snapshot()
+                    assert len(started) == in_flight == maximum == 4, server.delayed_background_snapshot()
+                    assert len(server.request_snapshot()) == 5, server.request_snapshot()
+                    for completed_count in range(1, 10):
+                        assert server.release_next_delayed_background_response(), server.delayed_background_snapshot()
+                        expected_started = min(4 + completed_count, 9)
+                        wait_until(
+                            f"background response {completed_count} to complete and queue to refill",
+                            lambda completed_count=completed_count, expected_started=expected_started: (
+                                (snapshot := server.delayed_background_snapshot())[3] >= completed_count
+                                and len(snapshot[0]) == expected_started
+                            ),
+                        )
+                        started, in_flight, maximum, completed = server.delayed_background_snapshot()
+                        assert in_flight <= 4 and maximum <= 4, server.delayed_background_snapshot()
+                    requests = server.request_snapshot()
+                    assert len(requests) == 10 and requests.count(selected_path) == 1, requests
+                    assert set(requests) == background_paths | {selected_path}, requests
+                    assert server.delayed_background_snapshot()[1:] == (0, 4, 9), server.delayed_background_snapshot()
+                    print("PASS: lazy-off restored the pinned page and eight background pages through at most four concurrent loads")
+            finally:
+                server.release_delayed_background_responses()
+                client.close()
+                devtools_helpers["stop"](process)
+
+    # Verify explicit positional startup URLs suppress configured Specific Pages URLs. This separate
+    # profile uses the same normal session seed but selects Specific Pages, so session restore is not requested.
+    server.begin_restore_probe(delay_background_requests=False)
+    with tempfile.TemporaryDirectory(prefix="ladybird-qt-restore-cli-precedence-") as temporary_directory:
+        profile = Path(temporary_directory) / "profile"
+        prepare_bounded_restore_profile(profile, seed_binary, server, True, startup_mode="specific-pages")
+        environment = os.environ.copy()
+        environment.pop("QT_QPA_PLATFORM", None)
+        cli_url = f"http://127.0.0.1:{server.server_port}/tabs/cli"
+        process, client, _, _ = start_browser(browser_binary, profile, environment, [cli_url])
+        try:
+            wait_until("explicit CLI startup URL", lambda: "/tabs/cli" in server.request_snapshot())
+            time.sleep(0.5)
+            requests = server.request_snapshot()
+            assert "/tabs/configured" not in requests, f"configured startup URL was opened alongside explicit CLI URL: {requests}"
+            assert requests.count("/tabs/cli") == 1, requests
+            print("PASS: explicit CLI startup URL took precedence over configured Specific Pages URL")
+        finally:
+            client.close()
+            devtools_helpers["stop"](process)
+
+
 def main():
-    if len(sys.argv) != 3:
-        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} LADYBIRD_BINARY SEED_QT_TAB_SESSION_BINARY")
-    browser_binary, seed_binary = sys.argv[1:]
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--bounded-lazy-restore-probe"):
+        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} LADYBIRD_BINARY SEED_QT_TAB_SESSION_BINARY [--bounded-lazy-restore-probe]")
+    browser_binary, seed_binary = sys.argv[1:3]
+    bounded_probe = len(sys.argv) == 4
     server = BackgroundRequestServer()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        run_restore_case(browser_binary, seed_binary, server, "flat", TAB_COUNT)
-        run_restore_case(browser_binary, seed_binary, server, "stack", TAB_COUNT)
-        run_multi_window_case(browser_binary, seed_binary, server)
+        if bounded_probe:
+            run_bounded_lazy_restore_probe(browser_binary, seed_binary, server)
+        else:
+            run_restore_case(browser_binary, seed_binary, server, "flat", TAB_COUNT)
+            run_restore_case(browser_binary, seed_binary, server, "stack", TAB_COUNT)
+            run_multi_window_case(browser_binary, seed_binary, server)
     finally:
         server.shutdown()
         server.server_close()
