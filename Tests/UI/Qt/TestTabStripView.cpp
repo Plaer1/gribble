@@ -470,6 +470,7 @@ TEST_CASE(close_alignment_keeps_next_close_target_under_pointer_without_overflow
 
     auto first_rect = view.item_rect_global(ModelItemId::tab(1));
     ASSERT(first_rect.has_value());
+    auto original_width = first_rect->width();
     auto pointer_global = QPoint(first_rect->right() - 17, first_rect->center().y());
     auto original_cursor_position = QCursor::pos();
     QCursor::setPos(pointer_global);
@@ -489,8 +490,65 @@ TEST_CASE(close_alignment_keeps_next_close_target_under_pointer_without_overflow
     auto next_rect = view.item_rect_global(ModelItemId::tab(2));
     ASSERT(next_rect.has_value());
     EXPECT_EQ(view.horizontalScrollBar()->maximum(), 0);
+    EXPECT_EQ(next_rect->width(), original_width);
     EXPECT(view.item_at_global(pointer_global).has_value() && view.item_at_global(pointer_global).value() == ModelItemId::tab(2));
-    EXPECT_EQ(next_rect->right() - 18, pointer_global.x());
+    EXPECT(pointer_global.x() >= next_rect->right() - 26 && pointer_global.x() <= next_rect->right() - 9);
+    EXPECT_EQ(next_rect->left(), view.viewport()->mapToGlobal(QPoint(0, 0)).x());
+    QCursor::setPos(original_cursor_position);
+}
+
+TEST_CASE(close_alignment_freezes_selected_successor_width_once)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "One"_string, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .title = "Two"_string, .url = strip_test_url() },
+        { .id = 3, .window_id = 1, .title = "Three"_string, .url = strip_test_url() },
+    }));
+    Ladybird::TabStripView view(model, 1);
+    auto options = view.presentation_options();
+    options.active_tab_minimum_width = 400;
+    view.set_presentation_options(options);
+    view.resize(1200, 36);
+    view.show();
+    view.set_selected(ModelItemId::tab(2));
+    Optional<ModelItemId> close_request;
+    view.set_on_close_requested([&](auto item) { close_request = item; });
+    QApplication::processEvents();
+
+    auto first_rect = view.item_rect_global(ModelItemId::tab(1));
+    ASSERT(first_rect.has_value());
+    auto original_cursor_position = QCursor::pos();
+    QCursor::setPos(first_rect->center());
+    QApplication::processEvents();
+    first_rect = view.item_rect_global(ModelItemId::tab(1));
+    ASSERT(first_rect.has_value());
+    auto original_width = first_rect->width();
+    auto pointer_global = QPoint(first_rect->right() - 17, first_rect->center().y());
+    QCursor::setPos(pointer_global);
+    QApplication::processEvents();
+    auto pointer_local = view.viewport()->mapFromGlobal(pointer_global);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(pointer_local), QPointF(pointer_local), QPointF(pointer_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(pointer_local), QPointF(pointer_local), QPointF(pointer_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &release);
+    EXPECT(close_request.has_value() && close_request.value() == ModelItemId::tab(1));
+
+    MUST(model.close_snapshot({ 1 }));
+    TabModelDelta removed;
+    removed.removed.append(ModelItemId::tab(1));
+    view.refresh(removed);
+    QApplication::processEvents();
+
+    auto next_rect = view.item_rect_global(ModelItemId::tab(2));
+    auto following_rect = view.item_rect_global(ModelItemId::tab(3));
+    ASSERT(next_rect.has_value() && following_rect.has_value());
+    EXPECT_EQ(next_rect->left(), view.viewport()->mapToGlobal(QPoint(0, 0)).x());
+    EXPECT_EQ(next_rect->width(), original_width);
+    EXPECT_EQ(following_rect->left(), next_rect->left() + next_rect->width());
+    EXPECT_EQ(view.projection_content_extent(), static_cast<size_t>(next_rect->width() + following_rect->width()));
+    EXPECT_EQ(view.horizontalScrollBar()->maximum(), 0);
+    EXPECT(view.item_at_global(pointer_global).has_value() && view.item_at_global(pointer_global).value() == ModelItemId::tab(2));
     QCursor::setPos(original_cursor_position);
 }
 

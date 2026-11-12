@@ -811,11 +811,25 @@ void TabStripView::rebuild_projection()
         m_close_button_hovered.clear();
     if (m_hovered.has_value() && !index_of(m_hovered.value()).has_value())
         m_hovered.clear();
+    bool close_target_was_removed = m_close_alignment_waiting_for_removal.has_value() && !index_of(m_close_alignment_waiting_for_removal.value()).has_value();
+    if (close_target_was_removed && m_close_alignment_frozen_base_extent.has_value() && m_close_alignment_removed_index.has_value()
+        && m_close_alignment_preclose_next_item.has_value()) {
+        auto next_index = index_of(m_close_alignment_preclose_next_item.value());
+        if (next_index.has_value() && next_index.value() == m_close_alignment_removed_index.value()
+            && m_projection[next_index.value()].id.kind == WebView::ModelItemId::Kind::Tab) {
+            m_close_alignment_following_item = m_close_alignment_preclose_next_item.value();
+            m_close_alignment_geometry_frozen = true;
+        }
+    }
+    if (close_target_was_removed && m_close_alignment_frozen_base_extent.has_value() && !m_close_alignment_geometry_frozen) {
+        // There is no next leaf in this projection, so there is no close target to hold beneath the pointer.
+        restore_close_alignment();
+    }
     repair_selection();
     update_scrollbars();
     invalidate_removed_accessible_items();
     viewport()->update();
-    if (m_close_alignment_waiting_for_removal.has_value() && !index_of(m_close_alignment_waiting_for_removal.value()).has_value()) {
+    if (close_target_was_removed) {
         auto global_position = m_close_alignment_global_position.value_or(QPoint {});
         m_close_alignment_waiting_for_removal.clear();
         QTimer::singleShot(0, this, [this, global_position] {
@@ -827,6 +841,15 @@ void TabStripView::rebuild_projection()
 void TabStripView::restore_close_alignment()
 {
     m_close_alignment_transient_offset = 0;
+    m_close_alignment_frozen_base_extent.clear();
+    m_close_alignment_frozen_target_extent.clear();
+    m_close_alignment_removed_index.clear();
+    m_close_alignment_target_start.clear();
+    m_close_alignment_following_item.clear();
+    m_close_alignment_preclose_next_item.clear();
+    m_close_alignment_preclose_selected.clear();
+    m_close_alignment_preclose_hovered.clear();
+    m_close_alignment_geometry_frozen = false;
     if (m_close_alignment_original_scroll_value.has_value()) {
         auto* bar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
         bar->setValue(m_close_alignment_original_scroll_value.value());
@@ -845,7 +868,7 @@ void TabStripView::align_next_close_target(QPoint global_position)
         return;
     }
     auto point = viewport()->mapFromGlobal(global_position);
-    auto item = item_at(point);
+    auto item = m_close_alignment_geometry_frozen ? m_close_alignment_following_item : item_at(point);
     if (!item.has_value() || item->kind != WebView::ModelItemId::Kind::Tab) {
         restore_close_alignment();
         return;
@@ -860,10 +883,12 @@ void TabStripView::align_next_close_target(QPoint global_position)
     auto close_rect = close_button_rect(index.value());
     auto delta = m_axis == Axis::Horizontal ? close_rect.center().x() - point.x() : close_rect.center().y() - point.y();
     auto* bar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
-    auto desired_scroll = bar->value() + (m_axis == Axis::Horizontal ? m_close_alignment_transient_offset : 0) + delta;
-    bar->setValue(desired_scroll);
-    if (m_axis == Axis::Horizontal)
-        m_close_alignment_transient_offset = desired_scroll - bar->value();
+    if (!m_close_alignment_geometry_frozen) {
+        auto desired_scroll = bar->value() + (m_axis == Axis::Horizontal ? m_close_alignment_transient_offset : 0) + delta;
+        bar->setValue(desired_scroll);
+        if (m_axis == Axis::Horizontal)
+            m_close_alignment_transient_offset = desired_scroll - bar->value();
+    }
     viewport()->update();
 }
 
@@ -1051,6 +1076,8 @@ QRect TabStripView::item_rect(size_t index) const
 
 size_t TabStripView::horizontal_item_extent() const
 {
+    if (m_close_alignment_geometry_frozen && m_close_alignment_frozen_base_extent.has_value())
+        return m_close_alignment_frozen_base_extent.value();
     auto preferred = static_cast<size_t>(max(36, m_presentation_options.preferred_horizontal_item_width));
     if (m_presentation_options.overflow_mode == OverflowMode::FixedWidthScroll || m_projection.is_empty())
         return preferred;
@@ -1099,6 +1126,14 @@ bool TabStripView::horizontal_item_is_active(size_t index) const
 size_t TabStripView::horizontal_item_extent_at(size_t index) const
 {
     auto base = horizontal_item_extent();
+    if (m_close_alignment_geometry_frozen && m_close_alignment_following_item == m_projection[index].id && m_close_alignment_frozen_target_extent.has_value())
+        return m_close_alignment_frozen_target_extent.value();
+    if (m_close_alignment_geometry_frozen) {
+        auto item = m_projection[index].id;
+        if (m_close_alignment_preclose_selected == item || m_close_alignment_preclose_hovered == item)
+            return max(base, static_cast<size_t>(m_presentation_options.active_tab_minimum_width));
+        return base;
+    }
     if (!horizontal_item_is_active(index))
         return base;
     return max(base, static_cast<size_t>(m_presentation_options.active_tab_minimum_width));
@@ -1108,14 +1143,27 @@ size_t TabStripView::horizontal_item_start(size_t index) const
 {
     auto base = horizontal_item_extent();
     auto start = index * base;
+    auto const& selected_for_geometry = m_close_alignment_geometry_frozen ? m_close_alignment_preclose_selected : m_selected;
+    auto const& hovered_for_geometry = m_close_alignment_geometry_frozen ? m_close_alignment_preclose_hovered : m_hovered;
     auto add_active_width = [&](Optional<WebView::ModelItemId> const& item) {
+        if (m_close_alignment_geometry_frozen && item == m_close_alignment_following_item)
+            return;
         auto active_index = projected_horizontal_index(item);
         if (active_index.has_value() && active_index.value() < index)
             start += max(base, static_cast<size_t>(m_presentation_options.active_tab_minimum_width)) - base;
     };
-    add_active_width(m_selected);
-    if (projected_horizontal_index(m_hovered) != projected_horizontal_index(m_selected))
-        add_active_width(m_hovered);
+    add_active_width(selected_for_geometry);
+    if (projected_horizontal_index(hovered_for_geometry) != projected_horizontal_index(selected_for_geometry))
+        add_active_width(hovered_for_geometry);
+    if (m_close_alignment_geometry_frozen && m_close_alignment_following_item.has_value() && m_close_alignment_frozen_target_extent.has_value()) {
+        auto target_index = index_of(m_close_alignment_following_item.value());
+        if (target_index.has_value()) {
+            if (target_index.value() < index)
+                start += m_close_alignment_frozen_target_extent.value() - base;
+            else if (target_index.value() == index && m_close_alignment_target_start.has_value())
+                return m_close_alignment_target_start.value();
+        }
+    }
     return start;
 }
 
@@ -1634,6 +1682,20 @@ void TabStripView::mouseReleaseEvent(QMouseEvent* event)
                 if (!m_close_alignment_original_scroll_value.has_value()) {
                     auto* bar = m_axis == Axis::Horizontal ? horizontalScrollBar() : verticalScrollBar();
                     m_close_alignment_original_scroll_value = bar->value();
+                }
+                if (m_axis == Axis::Horizontal && (m_close_alignment_geometry_frozen || horizontalScrollBar()->maximum() == 0)) {
+                    if (!m_close_alignment_frozen_base_extent.has_value())
+                        m_close_alignment_frozen_base_extent = horizontal_item_extent();
+                    m_close_alignment_frozen_target_extent = horizontal_item_extent_at(index.value());
+                    m_close_alignment_removed_index = index.value();
+                    m_close_alignment_target_start = horizontal_item_start(index.value());
+                    if (!m_close_alignment_geometry_frozen) {
+                        m_close_alignment_preclose_selected = m_selected;
+                        m_close_alignment_preclose_hovered = m_hovered;
+                    }
+                    m_close_alignment_preclose_next_item = index.value() + 1 < m_projection.size()
+                        ? Optional<WebView::ModelItemId> { m_projection[index.value() + 1].id }
+                        : Optional<WebView::ModelItemId> {};
                 }
                 m_close_alignment_waiting_for_removal = target;
                 m_close_alignment_global_position = viewport()->mapToGlobal(event->position().toPoint());

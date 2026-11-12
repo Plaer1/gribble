@@ -257,6 +257,15 @@ private:
     Optional<QPoint> m_close_alignment_global_position;
     Optional<int> m_close_alignment_original_scroll_value;
     int m_close_alignment_transient_offset { 0 };
+    Optional<size_t> m_close_alignment_frozen_base_extent;
+    Optional<size_t> m_close_alignment_frozen_target_extent;
+    Optional<size_t> m_close_alignment_removed_index;
+    Optional<size_t> m_close_alignment_target_start;
+    Optional<WebView::ModelItemId> m_close_alignment_following_item;
+    Optional<WebView::ModelItemId> m_close_alignment_preclose_next_item;
+    Optional<WebView::ModelItemId> m_close_alignment_preclose_selected;
+    Optional<WebView::ModelItemId> m_close_alignment_preclose_hovered;
+    bool m_close_alignment_geometry_frozen { false };
     Optional<WebView::ModelItemId> m_left_pressed_item;
     QPoint m_left_press_position;
     QPoint m_last_drag_global_position;
