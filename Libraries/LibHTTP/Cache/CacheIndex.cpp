@@ -23,6 +23,7 @@ static constexpr u32 INDEX_SCHEMA_BASELINE_VERSION = 1u;
 static constexpr u32 INDEX_SCHEMA_PARTITIONED_CACHE_KEYS_VERSION = 2u;
 static constexpr u32 INDEX_SCHEMA_VARY_KEY_VERSION = 3u;
 static constexpr u32 INDEX_SCHEMA_RESPONSES_ONLY_VERSION = 4u;
+static constexpr u32 INDEX_SCHEMA_CACHE_BODY_SINGLE_WRITER_VERSION = 5u;
 
 // Persist full-range hashes as signed bit patterns; keys are only compared for equality.
 static i64 encode_cache_key_for_database(u64 key)
@@ -181,6 +182,18 @@ ErrorOr<Database::MigrationOutcome> CacheIndex::migrate_schema(Database::Databas
                 for_each_cache_entry_file(database, [](LexicalPath const& cache_entry) {
                     if (cache_entry.basename().contains('.'))
                         (void)FileSystem::remove(cache_entry.string(), FileSystem::RecursionMode::Disallowed);
+                });
+                return {};
+            },
+        },
+        {
+            // RequestServer previously wrote response chunks both at ingress and again while draining them to the
+            // consumer. Existing indexed cache bodies can contain repeated chunks, so invalidate them and their files.
+            .version = INDEX_SCHEMA_CACHE_BODY_SINGLE_WRITER_VERSION,
+            .sql = "DELETE FROM CacheIndex;"sv,
+            .backfill = [](Database::Database& database) -> ErrorOr<void> {
+                for_each_cache_entry_file(database, [](LexicalPath const& cache_entry) {
+                    (void)FileSystem::remove(cache_entry.string(), FileSystem::RecursionMode::Disallowed);
                 });
                 return {};
             },

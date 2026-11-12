@@ -516,6 +516,19 @@ TEST_CASE(exported_response_is_delivered_and_cached_by_the_importing_request_ser
     EXPECT(cache_status.has_value());
     EXPECT_EQ(cache_status->value, "read-from-cache"sv);
     (void)target.wait_for<Messages::RequestClient::RequestFinished>(event_loop, 31);
+    auto imported_cache_body = target.read_whole_body(event_loop, 31);
+    EXPECT(imported_cache_body == patterned_body(300 * KiB));
+
+    // The exporter also cached the original chunked network response; verify that cache is byte-for-byte exact.
+    TestConnection network_cache_reader { source_server };
+    network_cache_reader.start_request(32, url, key, false);
+    auto network_cached_headers = network_cache_reader.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 32);
+    auto network_cache_status = network_cached_headers->response_headers().first_matching([](auto const& header) { return header.name == HTTP::TEST_CACHE_STATUS_HEADER; });
+    EXPECT(network_cache_status.has_value());
+    EXPECT_EQ(network_cache_status->value, "read-from-cache"sv);
+    (void)network_cache_reader.wait_for<Messages::RequestClient::RequestFinished>(event_loop, 32);
+    auto network_cache_body = network_cache_reader.read_whole_body(event_loop, 32);
+    EXPECT(network_cache_body == patterned_body(300 * KiB));
     EXPECT_EQ(http_server.request_count(), 1u);
 }
 

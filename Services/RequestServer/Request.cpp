@@ -2359,7 +2359,6 @@ ErrorOr<void> Request::write_queued_bytes_without_blocking()
     if (m_type == RequestType::BackgroundRevalidation) {
         while (!m_response_buffer.is_eof()) {
             auto bytes = m_response_buffer.peek_some_contiguous();
-            write_to_disk_cache(bytes);
             MUST(m_response_buffer.discard(bytes.size()));
         }
         if (m_curl_result_code.has_value())
@@ -2416,7 +2415,6 @@ ErrorOr<void> Request::write_queued_bytes_without_blocking()
         }
 
         auto written = result.value();
-        write_to_disk_cache(bytes.slice(0, written));
         MUST(m_response_buffer.discard(written));
 
         m_bytes_transferred_to_client += written;

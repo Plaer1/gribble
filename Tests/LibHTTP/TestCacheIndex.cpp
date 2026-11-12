@@ -146,7 +146,29 @@ TEST_CASE(entries_with_previous_vary_keys_are_dropped_on_migration)
     EXPECT_EQ(index.estimate_cache_size_accessed_since(UnixDateTime::earliest()).total, 0u);
 }
 
-TEST_CASE(stored_responses_outlive_the_files_beside_them_on_migration)
+TEST_CASE(entries_with_duplicated_response_chunks_are_invalidated_on_migration)
+{
+    Test::TemporaryDirectory const directory { "TestCacheIndex"sv };
+    auto database = TRY_OR_FAIL(Database::Database::create(directory.path().string(), "INDEX"sv));
+
+    TRY_OR_FAIL(database->execute_raw("CREATE TABLE SchemaVersions (store TEXT PRIMARY KEY, version INTEGER NOT NULL);"sv));
+    TRY_OR_FAIL(database->execute_raw("INSERT INTO SchemaVersions (store, version) VALUES ('CacheIndex', 4);"sv));
+    TRY_OR_FAIL(database->execute_raw("CREATE TABLE CacheIndex (cache_key INTEGER, vary_key INTEGER, url TEXT, request_headers BLOB, response_headers BLOB, data_size INTEGER, request_time INTEGER, response_time INTEGER, last_access_time INTEGER, PRIMARY KEY(cache_key, vary_key));"sv));
+    TRY_OR_FAIL(database->execute_raw("INSERT INTO CacheIndex VALUES (1, 0, 'https://example.com', x'', x'', 384, 0, 0, 0);"sv));
+
+    auto entry_file = HTTP::path_for_cache_entry(directory.path(), 1, 0);
+    auto file = TRY_OR_FAIL(Core::File::open(entry_file.string(), Core::File::OpenMode::Write));
+    TRY_OR_FAIL(file->write_until_depleted("stale doubled body"sv.bytes()));
+
+    EXPECT_EQ(TRY_OR_FAIL(HTTP::CacheIndex::migrate_schema(*database)), Database::MigrationOutcome::Success);
+    EXPECT(!FileSystem::exists(entry_file.string()));
+
+    auto index = MUST(HTTP::CacheIndex::create(*database, directory.path()));
+    EXPECT(!index.find_entry(1, *HTTP::HeaderList::create()).has_value());
+    EXPECT_EQ(index.estimate_cache_size_accessed_since(UnixDateTime::earliest()).total, 0u);
+}
+
+TEST_CASE(cache_entries_and_associated_files_are_invalidated_on_migration)
 {
     Test::TemporaryDirectory const directory { "TestCacheIndex"sv };
     auto database = TRY_OR_FAIL(Database::Database::create(directory.path().string(), "INDEX"sv));
@@ -164,13 +186,13 @@ TEST_CASE(stored_responses_outlive_the_files_beside_them_on_migration)
 
     EXPECT_EQ(TRY_OR_FAIL(HTTP::CacheIndex::migrate_schema(*database)), Database::MigrationOutcome::Success);
 
-    EXPECT(FileSystem::exists(entry_file.string()));
+    EXPECT(!FileSystem::exists(entry_file.string()));
     EXPECT(!FileSystem::exists(bytecode_file.string()));
     EXPECT(!FileSystem::exists(partial_bytecode_file.string()));
 
     auto index = MUST(HTTP::CacheIndex::create(*database, directory.path()));
-    EXPECT(index.has_entry(1, 0));
-    EXPECT_EQ(index.estimate_cache_size_accessed_since(UnixDateTime::earliest()).total, 10u);
+    EXPECT(!index.has_entry(1, 0));
+    EXPECT_EQ(index.estimate_cache_size_accessed_since(UnixDateTime::earliest()).total, 0u);
 }
 
 TEST_CASE(full_range_cache_keys_round_trip)
