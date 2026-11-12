@@ -287,3 +287,32 @@ TEST_CASE(snapshot_value_emission_matches_generic_json_string_serializer)
         EXPECT_EQ(MUST(TabModelSnapshot::decode(encoded)).tabs[0].record.title, value);
     }
 }
+
+TEST_CASE(display_title_override_is_stack_metadata_and_round_trips_without_changing_document_title)
+{
+    constexpr SessionWindowId window = 9;
+    constexpr SessionTabId tab_id = 12;
+    TabModel model;
+    MUST(model.insert_tab({ .id = tab_id, .window_id = window, .title = "Page title"_string, .url = parse_url("https://example.test/"sv) }));
+    MUST(model.set_display_title_override(tab_id, "User label"_string));
+
+    auto native_snapshot = MUST(TabModelSnapshot::capture(model, window));
+    Vector<LogicalTabIdentity> identities;
+    identities.append({ .tab_id = tab_id, .incarnation = "0123456789abcdef0123456789abcdef"_string });
+    auto stack_snapshot = MUST(TabModelStackSnapshot::from_snapshot(native_snapshot, identities));
+    auto encoded = MUST(stack_snapshot.encode());
+    EXPECT(encoded.bytes_as_string_view().contains("\"displayTitle\":\"User label\""sv));
+
+    auto decoded = MUST(TabModelStackSnapshot::decode(encoded));
+    auto restored = MUST(decoded.apply_to(native_snapshot, identities));
+    EXPECT_EQ(restored.tabs[0].record.title, "Page title"_string);
+    EXPECT_EQ(restored.tabs[0].record.display_title_override, Optional<String> { "User label"_string });
+
+    MUST(model.set_display_title_override(tab_id, {}));
+    EXPECT(!model.tab(tab_id)->display_title_override.has_value());
+
+    StringBuilder oversized_label;
+    for (size_t index = 0; index < 1025; ++index)
+        MUST(oversized_label.try_append('x'));
+    EXPECT(model.set_display_title_override(tab_id, MUST(oversized_label.to_string())).is_error());
+}

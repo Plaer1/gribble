@@ -507,7 +507,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         auto activate_tab = command == "COMMAND_NEW_TAB"sv || command == "COMMAND_NEW_TAB_LINK"sv
             ? Web::HTML::ActivateTab::Yes
             : Web::HTML::ActivateTab::No;
-        (void)tab->m_window->try_new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::after_tab(*tab));
+        (void)tab->m_window->try_new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::related_to(tab->logical_tab_id()));
     };
     gesture_callbacks.hovered_link = [weak_tab] {
         if (!weak_tab)
@@ -581,7 +581,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
                 m_window->activate_tab(index_to_activate);
         }
         if (!m_window_is_closing)
-            m_window->definitely_close_tab(index);
+            m_window->definitely_close_tab(index, BrowserWindow::TabCloseKind::Page);
     };
 
     view().on_request_web_compat_report_review = [this](WebCompatReportCapture capture) {
@@ -1241,27 +1241,24 @@ void Tab::create_tab_context_menu()
 
     auto* close_tabs_to_right_action = new QAction("Close Tabs to the R&ight", this);
     QObject::connect(close_tabs_to_right_action, &QAction::triggered, this, [this]() {
-        // Closing the current tab selects a neighbor, which may be a tab about to close too, and selecting a tab that
-        // hasn't loaded loads it. So, this tab, which stays open, becomes the current tab first.
-        if (auto* current = m_window->current_tab(); current && m_window->tab_index(current) > tab_index() && !current->is_pinned())
-            m_window->activate_tab(tab_index());
-        for (auto i = m_window->tab_count() - 1; i > tab_index(); i--) {
-            if (!m_window->logical_tab_is_pinned_at(i))
-                m_window->request_to_close_tab(i);
+        Vector<WebView::SessionTabId> targets;
+        for (auto i = tab_index() + 1; i < m_window->tab_count(); ++i) {
+            if (auto id = m_window->tab_id_at_index(i); id.has_value())
+                targets.append(id.value());
         }
+        m_window->request_close_tabs(AK::move(targets), logical_tab_id());
     });
 
     auto* close_other_tabs_action = new QAction("Cl&ose Other Tabs", this);
     QObject::connect(close_other_tabs_action, &QAction::triggered, this, [this]() {
-        // As in Close Tabs to Right, this tab becomes the current tab first if the current tab is among those closing.
-        if (auto* current = m_window->current_tab(); current && current != this && !current->is_pinned())
-            m_window->activate_tab(tab_index());
-        for (auto i = m_window->tab_count() - 1; i >= 0; i--) {
-            if (i == tab_index() || m_window->logical_tab_is_pinned_at(i))
+        Vector<WebView::SessionTabId> targets;
+        for (auto i = 0; i < m_window->tab_count(); ++i) {
+            if (i == tab_index())
                 continue;
-
-            m_window->request_to_close_tab(i);
+            if (auto id = m_window->tab_id_at_index(i); id.has_value())
+                targets.append(id.value());
         }
+        m_window->request_close_tabs(AK::move(targets), logical_tab_id());
     });
 
     m_context_menu = new QMenu("Context menu", this);
@@ -1454,7 +1451,8 @@ QIcon Tab::tab_icon() const
 
 QString Tab::title() const
 {
-    auto title = m_fixed_title.value_or(m_title);
+    auto display_title = m_display_title_override.has_value() ? qstring_from_ak_string(m_display_title_override.value()) : m_title;
+    auto title = m_fixed_title.value_or(display_title);
     // A blank page is what a new tab shows, so it is called a new tab.
     if (!m_fixed_title.has_value() && is_loaded() && view().url() == URL::about_blank() && (title.isEmpty() || title == QStringLiteral("about:blank")))
         title = "New Tab";
@@ -1462,6 +1460,14 @@ QString Tab::title() const
         return title;
 
     return QString("%1 [%2]").arg(title).arg(view().web_content_pid());
+}
+
+void Tab::set_display_title_override(Optional<String> title)
+{
+    if (m_display_title_override == title)
+        return;
+    m_display_title_override = AK::move(title);
+    update_tab_title();
 }
 
 // A tab opened only for a review shows it over a blank page, under the review's own title if it has one, and closing it

@@ -46,6 +46,7 @@ public:
     };
 
     using ActivateCallback = Function<void(WebView::SessionTabId)>;
+    using DoubleClickCallback = Function<void(WebView::SessionTabId)>;
     using ItemCallback = Function<void(WebView::ModelItemId)>;
     using ContextCallback = Function<void(WebView::ModelItemId, QPoint)>;
     using ReorderCallback = Function<void(WebView::ModelItemId, int direction)>;
@@ -84,6 +85,7 @@ public:
     size_t breadcrumb_control_count() const;
 
     void set_on_activate(ActivateCallback callback) { m_on_activate = AK::move(callback); }
+    void set_on_leaf_double_clicked(DoubleClickCallback callback) { m_on_leaf_double_clicked = AK::move(callback); }
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
     void set_on_reorder_requested(ReorderCallback callback) { m_on_reorder_requested = AK::move(callback); }
     void set_on_close_requested(ItemCallback callback) { m_on_close_requested = AK::move(callback); }
@@ -141,6 +143,7 @@ private:
     Optional<WebView::SessionTabId> m_current_tab;
     Optional<WebView::StackId> m_shown_stack;
     ActivateCallback m_on_activate;
+    DoubleClickCallback m_on_leaf_double_clicked;
     ContextCallback m_on_context_requested;
     ReorderCallback m_on_reorder_requested;
     ItemCallback m_on_close_requested;

@@ -590,7 +590,7 @@ static ErrorOr<void> validate_snapshot(TabModelSnapshot const& snapshot)
 
 static ErrorOr<void> validate_stack_snapshot(TabModelStackSnapshot const& snapshot)
 {
-    if (snapshot.version != TabModelStackSnapshot::current_version || snapshot.window_id <= 0
+    if ((snapshot.version != 1 && snapshot.version != TabModelStackSnapshot::current_version) || snapshot.window_id <= 0
         || snapshot.tabs.size() + snapshot.stacks.size() > TabModelSnapshot::maximum_nodes
         || snapshot.root_children.size() > TabModelSnapshot::maximum_nodes)
         return invalid_snapshot();
@@ -599,7 +599,8 @@ static ErrorOr<void> validate_stack_snapshot(TabModelStackSnapshot const& snapsh
     HashMap<String, bool> incarnations;
     HashMap<i64, TabModelStackSnapshotStack const*> stacks;
     for (auto const& tab : snapshot.tabs) {
-        if (!tab.identity.is_valid() || tab.identity.tab_id <= 0 || tabs.contains(tab.identity.tab_id) || incarnations.contains(tab.identity.incarnation))
+        if (!tab.identity.is_valid() || tab.identity.tab_id <= 0 || tabs.contains(tab.identity.tab_id) || incarnations.contains(tab.identity.incarnation)
+            || (tab.display_title_override.has_value() && (tab.display_title_override->is_empty() || tab.display_title_override->byte_count() > 1024)))
             return invalid_snapshot();
         tabs.set(tab.identity.tab_id, &tab);
         incarnations.set(tab.identity.incarnation, true);
@@ -704,7 +705,7 @@ ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::from_snapshot(TabModelSnap
         auto identity = identity_by_id.find(row.record.id);
         if (identity == identity_by_id.end())
             return invalid_snapshot();
-        result.tabs.append({ .identity = identity->value, .parent_stack = row.record.parent_stack, .keep_awake = row.record.keep_awake });
+        result.tabs.append({ .identity = identity->value, .parent_stack = row.record.parent_stack, .keep_awake = row.record.keep_awake, .display_title_override = row.record.display_title_override });
     }
     result.stacks.ensure_capacity(snapshot.stacks.size());
     for (auto const& row : snapshot.stacks) {
@@ -748,6 +749,8 @@ ErrorOr<String> TabModelStackSnapshot::encode() const
         if (tab.parent_stack.has_value())
             TRY(append_json_signed_decimal_field(builder, "parent"sv, tab.parent_stack->value, first_field));
         TRY(append_json_boolean_field(builder, "keepAwake"sv, tab.keep_awake, first_field));
+        if (tab.display_title_override.has_value())
+            TRY(append_json_string_field(builder, "displayTitle"sv, tab.display_title_override->bytes_as_string_view(), first_field));
         TRY(builder.try_append('}'));
     }
     TRY(builder.try_append(']'));
@@ -812,11 +815,12 @@ ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::decode(StringView serializ
         return invalid_snapshot();
     auto const& root = json.as_object();
     auto version = root.get_integer<u32>("version"sv);
-    if (!version.has_value() || version.value() != current_version)
+    if (!version.has_value() || (version.value() != 1 && version.value() != current_version))
         return invalid_snapshot();
 
     TabModelStackSnapshot snapshot;
-    snapshot.version = version.value();
+    // Decode older stack metadata without display-title overrides, then upgrade on the next write.
+    snapshot.version = current_version;
     snapshot.window_id = TRY(parse_decimal(root, "window"sv, true));
     snapshot.root_children = TRY(decode_items(root, "children"sv));
     auto tabs = root.get_array("tabs"sv);
@@ -836,6 +840,8 @@ ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::decode(StringView serializ
             return invalid_snapshot();
         tab.identity.incarnation = incarnation.value();
         tab.keep_awake = keep_awake.value();
+        if (auto display_title = object.get_string("displayTitle"sv); display_title.has_value())
+            tab.display_title_override = display_title.value();
         if (auto parent = TRY(parse_optional_decimal(object, "parent"sv, true)); parent.has_value())
             tab.parent_stack = StackId { parent.value() };
         snapshot.tabs.append(move(tab));
@@ -933,6 +939,7 @@ ErrorOr<TabModelSnapshot> TabModelStackSnapshot::apply_to(TabModelSnapshot nativ
             return invalid_snapshot();
         tab.record.parent_stack = metadata->value->parent_stack;
         tab.record.keep_awake = metadata->value->keep_awake;
+        tab.record.display_title_override = metadata->value->display_title_override;
     }
 
     native_snapshot.root_children = root_children;

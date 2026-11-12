@@ -56,6 +56,8 @@ struct TabModelRecord {
     TabLifecycle lifecycle { TabLifecycle::Dormant };
     u64 generation { 0 };
     UnixDateTime last_active {};
+    // A user-facing tab label, distinct from the document title. Empty means use title.
+    Optional<String> display_title_override {};
 };
 
 struct TabModelStack {
@@ -115,6 +117,7 @@ public:
     ErrorOr<void> create_stack_with_tabs(TabModelStack, Vector<SessionTabId> ordered_tab_ids);
     ErrorOr<void> create_stack_with_dragged_tab(TabModelStack, SessionTabId target_tab_id, SessionTabId dragged_tab_id);
     ErrorOr<void> set_tab_metadata(SessionTabId, String title, URL::URL);
+    ErrorOr<void> set_display_title_override(SessionTabId, Optional<String>);
     ErrorOr<void> set_pinned(SessionTabId, bool);
     ErrorOr<void> set_keep_awake(ModelItemId, bool);
     ErrorOr<void> restore_window_state(SessionWindowId, Optional<SessionTabId> selected, Optional<SessionTabId> active);

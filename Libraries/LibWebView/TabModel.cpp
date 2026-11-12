@@ -591,6 +591,24 @@ ErrorOr<void> TabModel::set_tab_metadata(SessionTabId id, String title, URL::URL
     return {};
 }
 
+ErrorOr<void> TabModel::set_display_title_override(SessionTabId id, Optional<String> display_title)
+{
+    if (display_title.has_value() && display_title->is_empty())
+        display_title.clear();
+    if (display_title.has_value() && display_title->byte_count() > 1024)
+        return invalid_input();
+    auto it = m_tabs.find(id);
+    if (it == m_tabs.end())
+        return invalid_input();
+    if (it->value.display_title_override == display_title)
+        return {};
+    it->value.display_title_override = move(display_title);
+    TabModelDelta delta;
+    delta.updated.append(ModelItemId::tab(id));
+    notify_change(move(delta));
+    return {};
+}
+
 ErrorOr<void> TabModel::set_pinned(SessionTabId id, bool pinned)
 {
     auto it = m_tabs.find(id);

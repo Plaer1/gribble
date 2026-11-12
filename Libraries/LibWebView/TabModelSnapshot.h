@@ -59,6 +59,7 @@ struct WEBVIEW_API TabModelStackSnapshotTab {
     LogicalTabIdentity identity;
     Optional<StackId> parent_stack;
     bool keep_awake { false };
+    Optional<String> display_title_override;
 };
 
 struct WEBVIEW_API TabModelStackSnapshotStack {
@@ -73,7 +74,7 @@ struct WEBVIEW_API TabModelStackSnapshotStack {
 };
 
 struct WEBVIEW_API TabModelStackSnapshot {
-    static constexpr u32 current_version = 1;
+    static constexpr u32 current_version = 2;
     static constexpr size_t maximum_serialized_bytes = 16 * 1024 * 1024;
 
     u32 version { current_version };

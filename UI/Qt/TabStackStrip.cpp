@@ -151,6 +151,10 @@ void TabStackStrip::forward_requested_actions()
 {
     auto install = [this](TabStripView& view) {
         view.set_on_activate([this](auto item) { handle_user_activation(item); });
+        view.set_on_leaf_double_clicked([this](auto item) {
+            if (item.kind == WebView::ModelItemId::Kind::Tab && m_on_leaf_double_clicked)
+                m_on_leaf_double_clicked(item.value);
+        });
         view.set_on_context_requested([this](auto item, auto position) {
             if (m_on_context_requested)
                 m_on_context_requested(item, position);
@@ -289,8 +293,9 @@ void TabStackStrip::update_drag_feedback(QPoint global_position, Optional<QRect>
             } else {
                 hint = QStringLiteral("Add to stack");
             }
-        } else if (auto* tab = m_model.tab(target.value); tab && !tab->title.is_empty()) {
-            auto bytes = tab->title.bytes_as_string_view();
+        } else if (auto* tab = m_model.tab(target.value); tab && (!tab->display_title_override.has_value() ? !tab->title.is_empty() : !tab->display_title_override->is_empty())) {
+            auto const& display_title = tab->display_title_override.has_value() ? tab->display_title_override.value() : tab->title;
+            auto bytes = display_title.bytes_as_string_view();
             hint = QStringLiteral("Stack with %1").arg(QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length())));
         } else {
             hint = QStringLiteral("Stack with tab");

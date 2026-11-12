@@ -133,30 +133,37 @@ public:
             End,
             AfterCurrentTab,
             AfterTab,
+            AfterRelatedTab,
             AtIndex,
+            RelatedTab,
         };
 
     public:
         static TabLocation end() { return { Kind::End, nullptr }; }
         static TabLocation after_current_tab() { return { Kind::AfterCurrentTab, nullptr }; }
         static TabLocation after_tab(Tab& tab) { return { Kind::AfterTab, &tab }; }
+        static TabLocation after_related_tab(WebView::SessionTabId id) { return { Kind::AfterRelatedTab, nullptr, 0, id }; }
         static TabLocation at_index(int index) { return { Kind::AtIndex, nullptr, index }; }
+        static TabLocation related_to(WebView::SessionTabId id) { return { Kind::RelatedTab, nullptr, 0, id }; }
 
     private:
         Kind kind() const { return m_kind; }
         Tab* tab() const { return m_tab; }
         int index() const { return m_index; }
+        Optional<WebView::SessionTabId> related_tab_id() const { return m_related_tab_id; }
 
-        TabLocation(Kind kind, Tab* tab, int index = 0)
+        TabLocation(Kind kind, Tab* tab, int index = 0, Optional<WebView::SessionTabId> related_tab_id = {})
             : m_kind(kind)
             , m_tab(tab)
             , m_index(index)
+            , m_related_tab_id(related_tab_id)
         {
         }
 
         Kind m_kind;
         Tab* m_tab { nullptr };
         int m_index { 0 };
+        Optional<WebView::SessionTabId> m_related_tab_id;
     };
 
     BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow is_popup_window = IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, Optional<SessionWindowId> restored_session_window_id = {});
@@ -210,7 +217,7 @@ public:
     void bring_to_front();
     // The tab showing this view, if it's one of this window's.
     Tab* tab_for_view(RemoteView const&) const;
-    Tab& create_new_tab(Web::HTML::ActivateTab, Optional<u64> hub_view_id);
+    Tab& create_new_tab(Web::HTML::ActivateTab, Optional<u64> hub_view_id, TabLocation = TabLocation::end());
     bool is_window_close_approved() const { return m_window_close_approved; }
     void report_activation_to_session_store();
     void cancel_window_close_preflight();
@@ -264,6 +271,11 @@ public:
         Manual,
         Automatic,
     };
+    enum class TabCloseKind : u8 {
+        User,
+        Page,
+        Internal,
+    };
     struct HibernationBatchResult {
         struct Issue {
             WebView::SessionTabId tab_id { 0 };
@@ -289,7 +301,7 @@ public slots:
     void open_new_tab();
     QAction* open_customizations_action() const { return m_open_customizations_action; }
     void activate_tab(int index);
-    bool definitely_close_tab(int index);
+    bool definitely_close_tab(int index, TabCloseKind = TabCloseKind::User);
     void move_tab(int old_index, int new_index);
     void request_to_close_tab(int index);
     void request_to_close_current_tab();
@@ -308,7 +320,7 @@ private:
     friend class TabBar;
     friend class BrowserWindowTabTestHarness;
 
-    bool close_tab(int index, SessionStore::KeepForReopening);
+    bool close_tab(int index, SessionStore::KeepForReopening, TabCloseKind);
     virtual bool event(QEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;
     virtual void resizeEvent(QResizeEvent*) override;
@@ -321,7 +333,17 @@ private:
     virtual void appearance_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
-    Optional<WebView::SessionTabId> create_logical_tab_record(URL::URL const&, String title, bool pinned, bool active, Optional<WebView::SessionTabId> existing_id = {}, Optional<WebView::SessionTabId>* persisted_id = nullptr);
+    Optional<WebView::SessionTabId> create_logical_tab_record(URL::URL const&, String title, bool pinned, bool active, Optional<WebView::SessionTabId> existing_id = {}, Optional<WebView::SessionTabId>* persisted_id = nullptr, Optional<WebView::StackId> parent_stack = {});
+    struct TabInsertionPlacement {
+        Optional<WebView::StackId> parent_stack;
+        size_t sibling_index { 0 };
+        Optional<WebView::SessionTabId> source_tab;
+    };
+    TabInsertionPlacement resolve_tab_insertion_placement(TabLocation, Web::HTML::ActivateTab);
+    Optional<size_t> flat_model_index(WebView::SessionTabId) const;
+    void apply_tab_presentation_settings();
+    void handle_leaf_double_click(WebView::SessionTabId);
+    void request_close_tabs(Vector<WebView::SessionTabId>, Optional<WebView::SessionTabId> retained_tab = {});
     bool begin_tab_host_materialization(WebView::SessionTabId, bool allow_failed_retry = false);
     void update_tab_lifecycle_from_view(Tab&);
     Tab& materialize_tab(WebView::SessionTabId);
@@ -430,6 +452,9 @@ private:
     LadybirdButton* m_ladybird_button { nullptr };
     Tab* m_current_tab { nullptr };
     Vector<QPointer<Tab>> m_background_tabs_from_current_tab;
+    HashMap<WebView::SessionTabId, Vector<WebView::SessionTabId>> m_background_tabs_from_related_tab;
+    Vector<WebView::SessionTabId> m_recently_used_tab_ids;
+    HashMap<WebView::SessionTabId, WebView::SessionTabId> m_opener_by_tab;
     DevToolsBanner* m_devtools_banner { nullptr };
 
     QWidget* m_menu_bar_window_controls { nullptr };
@@ -475,6 +500,8 @@ private:
     WindowCloseCoordinator m_window_close_coordinator;
     Function<void(bool approved)> m_window_close_preflight_on_complete;
     bool m_window_close_approved { false };
+    bool m_close_many_tabs_confirmation_in_progress { false };
+    bool m_close_many_tabs_confirmed { false };
 
     ExitFullscreenButton* m_exit_button { nullptr };
     FullscreenMode* m_fullscreen_mode { nullptr };

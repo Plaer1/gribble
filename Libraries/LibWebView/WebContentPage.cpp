@@ -1126,7 +1126,10 @@ void WebContentPage::did_click_link(Web::HTML::PreparedNavigationDescriptor navi
         //     click handler opened.
         if (!view().take_input_to_open_link_in_new_tab({}))
             return;
-        view().open_navigation_in_new_tab(verified_navigation.release_value(), open_in_background ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes);
+        auto activate_tab = open_in_background ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes;
+        if (modifiers == 0 && target == "_blank"sv && Application::settings().tab_settings().open_links_in_background)
+            activate_tab = Web::HTML::ActivateTab::No;
+        view().open_navigation_in_new_tab(verified_navigation.release_value(), activate_tab);
     } else {
         view().load(verified_navigation.release_value());
     }

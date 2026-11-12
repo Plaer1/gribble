@@ -2298,10 +2298,26 @@ BrowserWindow* Application::window_for_new_tab(Optional<u64> source_view_id, Web
     return nullptr;
 }
 
+static BrowserWindow::TabLocation tab_location_for_opening_source(BrowserWindow& window, Optional<u64> source_view_id)
+{
+    if (source_view_id.has_value()) {
+        if (auto* source_view = RemoteView::find(source_view_id.value())) {
+            if (auto* source_tab = window.tab_for_view(*source_view); source_tab && source_tab->session_tab_id().has_value())
+                return BrowserWindow::TabLocation::related_to(source_tab->logical_tab_id());
+        }
+        // Keep the privacy-compatible fallback window, but never infer a related tab from its current selection.
+        return BrowserWindow::TabLocation::end();
+    }
+    if (auto* current = window.current_tab())
+        return BrowserWindow::TabLocation::related_to(current->logical_tab_id());
+    return BrowserWindow::TabLocation::end();
+}
+
 void Application::open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab)
 {
-    if (auto* window = window_for_new_tab(source_view_id, is_private))
-        window->create_new_tab(activate_tab, view_id);
+    if (auto* window = window_for_new_tab(source_view_id, is_private)) {
+        window->create_new_tab(activate_tab, view_id, tab_location_for_opening_source(*window, source_view_id));
+    }
     else
         new_window({}, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, view_id);
 }
@@ -2314,7 +2330,7 @@ void Application::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTa
         return;
     }
 
-    if (!window->try_new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::after_current_tab()))
+    if (!window->try_new_tab_from_url(url, activate_tab, tab_location_for_opening_source(*window, source_view_id)))
         const_cast<Application&>(*this).new_window({ url }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private);
 }
 
@@ -2367,7 +2383,7 @@ void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescri
         return;
     }
 
-    auto* tab = window->try_create_new_tab(activate_tab, BrowserWindow::TabLocation::after_current_tab());
+    auto* tab = window->try_create_new_tab(activate_tab, tab_location_for_opening_source(*window, source_view_id));
     if (!tab) {
         auto url = navigation.url;
         const_cast<Application&>(*this).new_window({ move(url) }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, {}, ShowWindow::Yes, move(navigation));

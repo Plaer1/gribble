@@ -90,6 +90,7 @@ public:
     };
 
     using ItemCallback = Function<void(WebView::ModelItemId)>;
+    using DoubleClickCallback = Function<void(WebView::ModelItemId)>;
     using ContextCallback = Function<void(WebView::ModelItemId, QPoint)>;
     // direction is -1 for the previous direct sibling and +1 for the next.
     using ReorderCallback = Function<void(WebView::ModelItemId, int direction)>;
@@ -139,6 +140,7 @@ public:
     QPixmap drag_preview(WebView::ModelItemId, QPoint& hot_spot) const;
 
     void set_on_activate(ItemCallback callback) { m_on_activate = AK::move(callback); }
+    void set_on_leaf_double_clicked(DoubleClickCallback callback) { m_on_leaf_double_clicked = AK::move(callback); }
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
     void set_on_reorder_requested(ReorderCallback callback) { m_on_reorder_requested = AK::move(callback); }
     void set_on_close_requested(ItemCallback callback) { m_on_close_requested = AK::move(callback); }
@@ -163,6 +165,7 @@ protected:
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
+    void mouseDoubleClickEvent(QMouseEvent*) override;
     void dragEnterEvent(QDragEnterEvent*) override;
     void dragMoveEvent(QDragMoveEvent*) override;
     void dragLeaveEvent(QDragLeaveEvent*) override;
@@ -252,6 +255,7 @@ private:
     size_t m_last_painted_count { 0 };
     size_t m_projection_rebuild_count { 0 };
     ItemCallback m_on_activate;
+    DoubleClickCallback m_on_leaf_double_clicked;
     ContextCallback m_on_context_requested;
     ReorderCallback m_on_reorder_requested;
     ItemCallback m_on_close_requested;

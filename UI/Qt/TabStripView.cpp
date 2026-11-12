@@ -147,8 +147,9 @@ public:
         auto* tab = m_view.m_model.tab(m_item.value);
         if (!tab)
             return {};
-        if (!tab->title.is_empty())
-            return qstring_from_string(tab->title);
+        auto const& display_title = tab->display_title_override.has_value() ? tab->display_title_override.value() : tab->title;
+        if (!display_title.is_empty())
+            return qstring_from_string(display_title);
         auto url = tab->url.serialize();
         return qstring_from_string(url);
     }
@@ -1145,7 +1146,8 @@ void TabStripView::paintEvent(QPaintEvent* event)
             label = QStringLiteral("%1 %2 (%3)").arg(disclosure, QString::fromUtf8(name.characters_without_null_termination(), static_cast<qsizetype>(name.length())), QString::number(item.leaf_count));
             if (m_stack_headers_show_active_tab && stack->last_active_tab.has_value()) {
                 if (auto const* active = m_model.tab(stack->last_active_tab.value()); active && active->window_id == m_window_id) {
-                    auto active_title = active->title.bytes_as_string_view();
+                    auto const& active_display_title = active->display_title_override.value_or(active->title);
+                    auto active_title = active_display_title.bytes_as_string_view();
                     label.append(QStringLiteral(": "));
                     label.append(QString::fromUtf8(active_title.characters_without_null_termination(), static_cast<qsizetype>(active_title.length())));
                     if (m_icon_provider)
@@ -1156,7 +1158,8 @@ void TabStripView::paintEvent(QPaintEvent* event)
             auto* tab = m_model.tab(item.id.value);
             if (!tab)
                 continue;
-            auto title = tab->title.bytes_as_string_view();
+            auto const& display_title = tab->display_title_override.value_or(tab->title);
+            auto title = display_title.bytes_as_string_view();
             label = QString::fromUtf8(title.characters_without_null_termination(), static_cast<qsizetype>(title.length()));
             if (label.isEmpty()) {
                 auto serialized_url = tab->url.serialize();
@@ -1547,6 +1550,26 @@ void TabStripView::mouseReleaseEvent(QMouseEvent* event)
     QAbstractScrollArea::mouseReleaseEvent(event);
 }
 
+void TabStripView::mouseDoubleClickEvent(QMouseEvent* event)
+{
+    auto item = item_at(event->position().toPoint());
+    bool unmodified = event->modifiers() == Qt::NoModifier;
+    bool is_leaf = item.has_value() && item->kind == WebView::ModelItemId::Kind::Tab;
+    bool close_glyph = false;
+    if (is_leaf && m_presentation_options.show_close_button) {
+        auto index = index_of(item.value());
+        close_glyph = index.has_value() && close_button_rect(index.value()).contains(event->position().toPoint());
+    }
+    if (unmodified && is_leaf && !close_glyph && m_on_leaf_double_clicked) {
+        m_on_leaf_double_clicked(item.value());
+        event->accept();
+        return;
+    }
+    // A stack header's double-click still has its existing disclosure behavior, and close glyphs are
+    // never reinterpreted as a tab action.
+    QAbstractScrollArea::mouseDoubleClickEvent(event);
+}
+
 void TabStripView::cancel_pointer_drag()
 {
     // QDrag itself releases the source viewport's implicit grab. That transition is
@@ -1647,8 +1670,9 @@ QPixmap TabStripView::drag_preview(WebView::ModelItemId source, QPoint& hot_spot
         if (auto index = index_of(source); index.has_value())
             count = m_projection[index.value()].leaf_count;
     } else if (auto* tab = m_model.tab(source.value)) {
-        auto bytes = tab->title.bytes_as_string_view();
-        if (tab->title.is_empty()) {
+        auto const& display_title = tab->display_title_override.has_value() ? tab->display_title_override.value() : tab->title;
+        auto bytes = display_title.bytes_as_string_view();
+        if (display_title.is_empty()) {
             auto serialized = tab->url.serialize();
             auto url_bytes = serialized.bytes_as_string_view();
             title = QString::fromUtf8(url_bytes.characters_without_null_termination(), static_cast<qsizetype>(url_bytes.length()));

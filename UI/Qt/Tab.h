@@ -142,6 +142,8 @@ public:
     bool needs_attention() const { return m_needs_attention; }
     void clear_attention() { m_needs_attention = false; }
     QString title() const;
+    QString document_title() const { return m_title; }
+    void set_display_title_override(Optional<String>);
 
     QMenu* context_menu() const { return m_context_menu; }
 
@@ -248,6 +250,7 @@ private:
     BrowserWindow* m_window { nullptr };
     QString m_title;
     Optional<QString> m_fixed_title;
+    Optional<String> m_display_title_override;
     Optional<u64> m_report_review_navigation_listener;
     bool m_has_loaded_report_review_page { false };
     HyperlinkLabel* m_hover_label { nullptr };
