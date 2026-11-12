@@ -224,3 +224,32 @@ TEST_CASE(wrong_catalog_root_types_fail_instead_of_returning_partial_results)
     EXPECT(ContentBlockingCatalog::from_upstream_json("{}"sv, "{}"sv).is_error());
     EXPECT(ContentBlockingCatalog::from_upstream_json("[]"sv, "[]"sv).is_error());
 }
+
+TEST_CASE(urlhaus_neutral_mirrors_are_one_subscription)
+{
+    auto catalog = parse_catalog(
+        "[]"sv,
+        R"JSON({
+            "urlhaus-1": {
+                "content": "filters",
+                "group": "malware",
+                "title": "Online Malicious URL Blocklist",
+                "contentURL": [
+                    "https://malware-filter.gitlab.io/urlhaus-filter/urlhaus-filter-ag-online.txt",
+                    "assets/thirdparties/urlhaus-filter/urlhaus-filter-online.txt"
+                ],
+                "cdnURLs": [
+                    "https://curbengh.github.io/malware-filter/urlhaus-filter-ag-online.txt",
+                    "https://malware-filter.gitlab.io/urlhaus-filter/urlhaus-filter-ag-online.txt"
+                ]
+            }
+        })JSON"sv);
+
+    EXPECT_EQ(catalog.entries().size(), 1u);
+    auto const& entry = find_entry(catalog, "Online Malicious URL Blocklist"sv);
+    EXPECT_EQ(entry.url.serialize(), "https://malware-filter.gitlab.io/urlhaus-filter/urlhaus-filter-ag-online.txt"sv);
+    EXPECT_EQ(entry.mirrors.size(), 1u);
+    EXPECT_EQ(entry.mirrors[0].serialize(), "https://curbengh.github.io/malware-filter/urlhaus-filter-ag-online.txt"sv);
+    EXPECT_EQ(entry.provenance.size(), 1u);
+    EXPECT_EQ(entry.provenance[0].source_id, "urlhaus-1"sv);
+}

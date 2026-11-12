@@ -1,12 +1,12 @@
-name: Report a bug
-description: Create a report to help us reproduce and fix a bug.
+name: Report a Gribble bug
+description: Create a report to help us reproduce and fix a Gribble bug.
 body:
   - type: textarea
     id: summary
     attributes:
       label: Summary
       description: Describe the problem in 1 or 2 short sentences.
-      placeholder: When I … in Ladybird, …
+      placeholder: When I … in Gribble, …
     validations:
       required: true
   - type: dropdown
@@ -24,13 +24,13 @@ body:
     id: distro-package
     attributes:
       label: Distro/package (if Linux)
-      description: Say which distro and version you’re on — and, unless you built Ladybird from source yourself, which package you installed it from.
+      description: Say which distro and version you’re on — and, unless you built Gribble from source yourself, which Gribble package you installed.
       placeholder: Ubuntu 24.04, built from source
   - type: dropdown
     id: architecture
     attributes:
       label: Architecture
-      description: Pick what the Architecture field shows on the About Ladybird page (see below).
+      description: Pick what the Architecture field shows on the About Gribble page (see below).
       options:
         - x86_64
         - AArch64
@@ -41,9 +41,23 @@ body:
     id: commit
     attributes:
       label: Commit hash
-      description: Go to Ladybird > About Ladybird (on Linux and Windows, Help > About Ladybird in the ≡ menu), and copy the hash from the Commit field there.
+      description: Copy the hash from the Commit field on the Gribble About page.
     validations:
       required: true
+  - type: input
+    id: browser-version
+    attributes:
+      label: Gribble version
+      description: Prefilled by Gribble.
+    validations:
+      required: false
+  - type: input
+    id: upstream-base
+    attributes:
+      label: Upstream base
+      description: Prefilled by Gribble to identify the upstream integration base.
+    validations:
+      required: false
   - type: textarea
     id: reproduction-steps
     attributes:
@@ -105,7 +119,7 @@ body:
       label: |
         Log output and (if possible) backtrace
       description: |
-        Copy and paste the full log output from Ladybird — including error messages — as well as any backtrace that Ladybird reported.
+        Copy and paste the full log output from Gribble — including error messages — as well as any backtrace that Gribble reported.
         What you paste in will be formatted as a code block — so, no need to put code fence backticks around it.
       value:
       render: shell
@@ -121,12 +135,3 @@ body:
     attributes:
       label: Build flags or config settings
       description: If you’re building with any non-default build flags or other non-default config settings in your environment, list them out below.
-  - type: markdown
-    attributes:
-      value: |
-        &nbsp; <!-- add some vertical whitespace -->
-        ## :heart: Become a Ladybird supporter
-
-        Ladybird is funded entirely by sponsorships and donations from people and companies who care about the open web.\
-        We accept one-time and recurring monthly donations via [**Donorbox**](https://donorbox.org/ladybird).
-        &nbsp; <!-- add some vertical whitespace -->

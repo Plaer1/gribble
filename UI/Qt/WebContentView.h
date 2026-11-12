@@ -195,7 +195,6 @@ public:
 
     Function<void(WebCompatReportCapture)> on_request_web_compat_report_review;
     Function<void(Function<void(QImage)> on_selected)> on_request_web_compat_report_screenshot;
-    Function<void()> on_close_web_compat_report_tab;
 
     enum class PaletteMode {
         Default,

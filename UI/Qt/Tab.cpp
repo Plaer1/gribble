@@ -587,10 +587,6 @@ void Tab::initialize(Optional<u64> hub_view_id)
         auto* tab = m_window->try_new_tab_from_url(URL::about_blank(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
         if (!tab)
             return;
-        tab->view().on_close_web_compat_report_tab = [tab] {
-            tab->m_tab_to_activate_on_close = nullptr;
-            tab->view().on_close();
-        };
         tab->view().review_web_compat_report(AK::move(capture));
         tab->enter_report_review(this, tr("Report Website Issue"));
     };
@@ -1486,7 +1482,7 @@ void Tab::enter_report_review(Tab* tab_to_activate_on_close, Optional<QString> t
     m_report_review_navigation_listener = view().add_navigation_listener(AK::move(listener));
 }
 
-// A report on its way keeps being sent, as it does when the tab closes.
+// Navigating away ends the local report review.
 void Tab::leave_report_review()
 {
     if (!m_report_review_navigation_listener.has_value())
@@ -1755,7 +1751,7 @@ bool Tab::event(QEvent* event)
 
 void Tab::rewind_to_first_page_of_site()
 {
-    // Like Vivaldi's Rewind: go back to the earliest entry of the uninterrupted run of this site's pages.
+    // Go back to the earliest entry of the uninterrupted run of this site's pages.
     auto snapshot = view().session_history_snapshot();
     if (snapshot.current_used_step_index >= snapshot.used_steps.size())
         return;
@@ -1776,7 +1772,7 @@ void Tab::rewind_to_first_page_of_site()
 
 void Tab::fast_forward_to_next_page()
 {
-    // Like Vivaldi's Fast Forward: follow the page's own "next" link, or go forward when there is none.
+    // Follow the page's own "next" link, or go forward when there is none.
     // AD-HOC: The page is asked for its rel=next link in its own context; it can only navigate where it already links.
     view().fast_forward_to_next_page();
 }

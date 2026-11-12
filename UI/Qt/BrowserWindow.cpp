@@ -1923,7 +1923,7 @@ void BrowserWindow::handle_tab_stack_drop_intent(TabStackDragIntent::DropIntent 
     }
 
     if (intent.kind == TabStackDragIntent::DropKind::Group && intent.target.kind == WebView::ModelItemId::Kind::Tab) {
-        // Holding a tab over another tab stacks them together, as in Vivaldi: the target's place becomes a new stack
+        // Holding a tab over another tab stacks them together: the target's place becomes a new stack
         // holding the target and then the dragged item.
         if (intent.source.kind != WebView::ModelItemId::Kind::Tab) {
             report_rejected("Only a tab can be grouped onto another tab"sv);

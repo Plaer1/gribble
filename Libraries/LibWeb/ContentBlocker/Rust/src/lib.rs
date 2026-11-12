@@ -1790,6 +1790,8 @@ pub unsafe extern "C" fn rust_content_blocker_free_string(data: *mut u8, length:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adblock::request::Request;
+    use adblock::{Engine, FilterSet};
 
     fn policy_source_bundle(sources: &[PolicySource<'_>]) -> Vec<u8> {
         let mut bundle = Vec::new();
@@ -6791,6 +6793,27 @@ mod tests {
         for candidate in candidates {
             assert!(validated_resource_storage(&serde_json::to_vec(&candidate).unwrap()).is_none());
         }
+    }
+
+    #[test]
+    fn urlhaus_all_type_fixture_covers_documents_and_script_subresources() {
+        let make_engine = |suffix: &str| {
+            let mut filters = FilterSet::new(false);
+            filters.add_filter_list(format!("||192.0.2.23^{suffix}\n"), Default::default());
+            Engine::new_with_filter_set(filters)
+        };
+        let blocked = |engine: &Engine, url: &str, request_type: &str| {
+            let request = Request::new(url, "https://example.test/page", request_type, "GET").unwrap();
+            engine.check_network_request(&request).should_block()
+        };
+
+        let all_types = make_engine("$all");
+        assert!(blocked(&all_types, "https://192.0.2.23/malware", "document"));
+        assert!(blocked(&all_types, "https://192.0.2.23/payload.js", "script"));
+
+        let previous_document_only = make_engine("$document");
+        assert!(blocked(&previous_document_only, "https://192.0.2.23/malware", "document"));
+        assert!(!blocked(&previous_document_only, "https://192.0.2.23/payload.js", "script"));
     }
 
     #[test]

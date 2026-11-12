@@ -1590,6 +1590,9 @@ void WebContentView::review_web_compat_report(WebCompatReportCapture capture)
     auto* column = &m_web_compat_report_overlay->column();
 
     auto* review = new WebCompatReportReview(AK::move(capture.page), AK::move(capture.screenshot), column);
+    review->on_open_issue_draft = [](URL::URL const& url) {
+        Application::the().activate_or_open_tab_with_url(url);
+    };
     auto* column_layout = new QVBoxLayout(column);
     column_layout->setContentsMargins(0, 0, 0, 0);
     column_layout->addWidget(review);
@@ -1618,10 +1621,6 @@ void WebContentView::review_web_compat_report(WebCompatReportCapture capture)
     review->on_exit = [this] {
         if (on_close)
             on_close();
-    };
-    review->on_close_tab = [this] {
-        if (on_close_web_compat_report_tab)
-            on_close_web_compat_report_tab();
     };
     // The review is part of the overlay and cannot outlive it, even once leaving the review has let go of the overlay.
     review->on_report_text_visibility_change = [overlay = m_web_compat_report_overlay](bool visible) {

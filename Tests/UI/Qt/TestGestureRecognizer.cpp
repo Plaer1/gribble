@@ -72,7 +72,7 @@ TEST_CASE(jitter_threshold_collapse_and_direction_hysteresis)
     EXPECT(!after_cancel.command.has_value());
 }
 
-TEST_CASE(verified_vivaldi_default_direction_map_and_link_priority)
+TEST_CASE(verified_default_direction_map_and_link_priority)
 {
     struct Expected {
         StringView sequence;

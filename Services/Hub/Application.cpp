@@ -125,7 +125,7 @@ void Application::fast_forward_view(u64 view_id)
         || (m_hibernation_coordinator && m_hibernation_coordinator->has_active_operation_for_view(view_id)))
         return;
 
-    // Like Vivaldi's Fast Forward: follow the page's own rel=next link, or go forward when there is none.
+    // Follow the page's own rel=next link, or go forward when there is none.
     // The fixed script runs only in this exact view's page and accepts only its own HTTP(S) link.
     view->run_javascript(R"~~~(
 (() => {

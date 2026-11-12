@@ -1,0 +1,39 @@
+name: Report a website issue
+description: Help improve website compatibility in Gribble.
+title: "Website compatibility issue"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Review the prefilled information before submitting. Gribble does not send this report automatically.
+        Page dumps and screenshots are not included; export them locally and attach them only if you choose.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What went wrong?
+      description: Describe what you expected and what happened.
+    validations:
+      required: true
+  - type: input
+    id: site-url
+    attributes:
+      label: Website address
+      description: Review this value and remove private query parameters if needed.
+    validations:
+      required: true
+  - type: textarea
+    id: user-agent
+    attributes:
+      label: User agent
+      description: Prefilled from Gribble. Review before submitting.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: browser-setup
+    attributes:
+      label: Browser setup
+      description: Prefilled with Gribble build, platform, and upstream base.
+      render: text
+    validations:
+      required: false
