@@ -2014,6 +2014,12 @@ bool WindowToolbar::event(QEvent* event)
     return QWidget::event(event);
 }
 
+void WindowToolbar::appearance_changed()
+{
+    update_chrome_style();
+    updateGeometry();
+}
+
 void WindowToolbar::tab_settings_changed()
 {
     recreate_icons();

@@ -1178,6 +1178,12 @@ void LocationEdit::update_trailing_item_positions()
     m_trailing_action_button->raise();
 }
 
+void LocationEdit::appearance_changed()
+{
+    update_chrome_style();
+    updateGeometry();
+}
+
 void LocationEdit::search_engine_settings_changed()
 {
     update_location_icon();

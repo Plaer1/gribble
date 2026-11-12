@@ -1131,6 +1131,11 @@ int TabBar::pinned_tab_count() const
     return pinned_count;
 }
 
+int TabBar::vertical_tab_height() const
+{
+    return max(VERTICAL_TAB_HEIGHT, QFontMetrics(font()).height() + 8);
+}
+
 void TabBar::recreate_icons()
 {
     m_fallback_tab_icon = create_chrome_icon(ChromeIcon::Globe, Theme::chrome_palette(*this));
@@ -1148,7 +1153,7 @@ QSize TabBar::minimumSizeHint() const
 {
     // However many tabs are pinned, one row is enough: Pinned tabs that don't fit in half the bar scroll with the rest.
     if (tab_layout() != TabLayout::Horizontal)
-        return { vertical_tab_width(m_available_width, tab_layout()), count() > 0 ? (2 * VERTICAL_TAB_BAR_END_ROOM) + VERTICAL_TAB_HEIGHT : 0 };
+        return { vertical_tab_width(m_available_width, tab_layout()), count() > 0 ? (2 * VERTICAL_TAB_BAR_END_ROOM) + vertical_tab_height() : 0 };
     return QTabBar::minimumSizeHint();
 }
 
@@ -1158,7 +1163,7 @@ QSize TabBar::tabSizeHint(int index) const
 
     if (tab_layout() != TabLayout::Horizontal) {
         hint.setWidth(vertical_tab_width(m_available_width, tab_layout()));
-        hint.setHeight(VERTICAL_TAB_HEIGHT);
+        hint.setHeight(vertical_tab_height());
         return hint;
     }
 
@@ -1978,7 +1983,7 @@ void TabBar::wheelEvent(QWheelEvent* event)
     if (pixel_delta != 0) {
         set_scroll_offset(m_scroll_offset - pixel_delta);
     } else if (angle_delta != 0) {
-        auto scroll_delta = angle_delta * (is_horizontal ? HORIZONTAL_TAB_STRIP_WHEEL_SCROLL_STEP : VERTICAL_TAB_HEIGHT) / 120;
+        auto scroll_delta = angle_delta * (is_horizontal ? HORIZONTAL_TAB_STRIP_WHEEL_SCROLL_STEP : vertical_tab_height()) / 120;
         if (scroll_delta == 0)
             scroll_delta = angle_delta > 0 ? 1 : -1;
         set_scroll_offset(m_scroll_offset - scroll_delta);
@@ -2160,7 +2165,7 @@ TabBar::DropPreview TabBar::drop_preview_for_slot(Optional<int> slot) const
         auto region = pinned_region();
         auto incoming_region = pinned_region_for(region.count + (dragging_pinned_tab() ? 1 : 0));
         preview.pinned_region_growth = incoming_region.height - region.height;
-        preview.strip_growth = preview.pinned_region_growth + (dragging_pinned_tab() ? 0 : VERTICAL_TAB_HEIGHT);
+        preview.strip_growth = preview.pinned_region_growth + (dragging_pinned_tab() ? 0 : vertical_tab_height());
     } else if (count() > 0) {
         preview.strip_growth = max(0, incoming_drop_layout_rect(count()).right() - visual_tab_rect(count() - 1).right());
     }
@@ -3026,9 +3031,9 @@ TabBar::PinnedRegion TabBar::pinned_region_for(int pinned_count) const
         region.collapsedness = m_tab_widget->vertical_tabs_toggle_collapsedness();
         region.tile_width = m_tab_widget->vertical_tabs_toggle_open_tab_width() / region.columns;
         region.collapsed_row_width = m_tab_widget->vertical_tabs_toggle_collapsed_tab_width();
-        region.height = qRound(((rows + ((region.count - rows) * region.collapsedness)) * VERTICAL_TAB_HEIGHT)) + PINNED_TABS_SEPARATOR_HEIGHT;
+        region.height = qRound(((rows + ((region.count - rows) * region.collapsedness)) * vertical_tab_height())) + PINNED_TABS_SEPARATOR_HEIGHT;
     } else {
-        region.height = (rows * VERTICAL_TAB_HEIGHT) + PINNED_TABS_SEPARATOR_HEIGHT;
+        region.height = (rows * vertical_tab_height()) + PINNED_TABS_SEPARATOR_HEIGHT;
     }
     region.scrolls = region.height > height() / 2;
     return region;
@@ -3056,16 +3061,16 @@ QRect TabBar::vertical_tab_rect(int index, PinnedRegion const& region) const
         auto row = index / region.columns;
         auto column = index % region.columns;
         auto scroll_offset = region.scrolls ? m_scroll_offset : 0;
-        QRect tile { vertical_tabs_left() + (column * region.tile_width), VERTICAL_TAB_BAR_END_ROOM + (row * VERTICAL_TAB_HEIGHT) - scroll_offset, region.tile_width, VERTICAL_TAB_HEIGHT };
+        QRect tile { vertical_tabs_left() + (column * region.tile_width), VERTICAL_TAB_BAR_END_ROOM + (row * vertical_tab_height()) - scroll_offset, region.tile_width, vertical_tab_height() };
         if (region.collapsedness <= 0)
             return tile;
-        QRect row_in_column { vertical_tabs_left(), VERTICAL_TAB_BAR_END_ROOM + (index * VERTICAL_TAB_HEIGHT) - scroll_offset, region.collapsed_row_width, VERTICAL_TAB_HEIGHT };
+        QRect row_in_column { vertical_tabs_left(), VERTICAL_TAB_BAR_END_ROOM + (index * vertical_tab_height()) - scroll_offset, region.collapsed_row_width, vertical_tab_height() };
         auto mix = [&](int a, int b) { return qRound(a + ((b - a) * region.collapsedness)); };
-        return { mix(tile.left(), row_in_column.left()), mix(tile.top(), row_in_column.top()), mix(tile.width(), row_in_column.width()), VERTICAL_TAB_HEIGHT };
+        return { mix(tile.left(), row_in_column.left()), mix(tile.top(), row_in_column.top()), mix(tile.width(), row_in_column.width()), vertical_tab_height() };
     }
 
     auto unpinned_index = index - region.count;
-    return { vertical_tabs_left(), VERTICAL_TAB_BAR_END_ROOM + region.height + (unpinned_index * VERTICAL_TAB_HEIGHT) - m_scroll_offset, vertical_bar_width(), VERTICAL_TAB_HEIGHT };
+    return { vertical_tabs_left(), VERTICAL_TAB_BAR_END_ROOM + region.height + (unpinned_index * vertical_tab_height()) - m_scroll_offset, vertical_bar_width(), vertical_tab_height() };
 }
 
 int TabBar::tab_index_at(QPoint const& position) const
@@ -3107,13 +3112,13 @@ int TabBar::tab_index_at(QPoint const& position) const
         auto x = position.x() - vertical_tabs_left();
         if (x < 0 || x >= region.columns * region.tile_width)
             return -1;
-        auto row = pinned_y / VERTICAL_TAB_HEIGHT;
+        auto row = pinned_y / vertical_tab_height();
         auto column = min(x / region.tile_width, region.columns - 1);
         auto index = (row * region.columns) + column;
         return index < region.count ? index : -1;
     }
 
-    auto index = region.count + ((y - region.height + m_scroll_offset) / VERTICAL_TAB_HEIGHT);
+    auto index = region.count + ((y - region.height + m_scroll_offset) / vertical_tab_height());
     if (index >= count())
         return -1;
 
@@ -3126,7 +3131,7 @@ int TabBar::tab_index_at(QPoint const& position) const
 QSize TabBar::vertical_size_hint(int tab_count) const
 {
     auto region = pinned_region();
-    return { vertical_tab_width(m_available_width, tab_layout()), (2 * VERTICAL_TAB_BAR_END_ROOM) + region.height + (max(0, tab_count - region.count) * VERTICAL_TAB_HEIGHT) };
+    return { vertical_tab_width(m_available_width, tab_layout()), (2 * VERTICAL_TAB_BAR_END_ROOM) + region.height + (max(0, tab_count - region.count) * vertical_tab_height()) };
 }
 
 bool TabBar::vertical_tabs_are_on_right() const
@@ -3139,7 +3144,7 @@ int TabBar::max_scroll_offset() const
     if (tab_layout() == TabLayout::Horizontal)
         return count() > 0 ? max(0, tabRect(count() - 1).right() + 1 - width()) : 0;
     auto region = pinned_region();
-    return max(0, (2 * VERTICAL_TAB_BAR_END_ROOM) + region.height + ((count() - region.count) * VERTICAL_TAB_HEIGHT) - height());
+    return max(0, (2 * VERTICAL_TAB_BAR_END_ROOM) + region.height + ((count() - region.count) * vertical_tab_height()) - height());
 }
 
 void TabBar::set_scroll_offset(int offset)
@@ -3178,9 +3183,9 @@ void TabBar::ensure_tab_visible(int index)
 
     // Where the tab sits in the part of the bar that scrolls.
     auto tab_top = index < region.count
-        ? (index / region.columns) * VERTICAL_TAB_HEIGHT
-        : region.height + ((index - region.count) * VERTICAL_TAB_HEIGHT) - region.fixed_height();
-    auto tab_bottom = tab_top + VERTICAL_TAB_HEIGHT;
+        ? (index / region.columns) * vertical_tab_height()
+        : region.height + ((index - region.count) * vertical_tab_height()) - region.fixed_height();
+    auto tab_bottom = tab_top + vertical_tab_height();
     auto visible_height = height() - (2 * VERTICAL_TAB_BAR_END_ROOM) - region.fixed_height();
 
     if (tab_top < m_scroll_offset)
@@ -6046,7 +6051,7 @@ void TabWidget::update_vertical_tabs_button_layout()
     set_dynamic_property_if_needed(*m_new_tab_button, VERTICAL_TABS_BUTTON_PROPERTY, true);
     set_dynamic_property_if_needed(*m_new_tab_button, VERTICAL_TABS_EXPANDED_PROPERTY, expanded);
     auto tab_width = vertical_tabs_tab_width();
-    auto button_size = QSize { tab_width, VERTICAL_TAB_HEIGHT };
+    auto button_size = QSize { tab_width, m_tab_bar->vertical_tab_height() };
     if (m_new_tab_button->minimumSize() != button_size || m_new_tab_button->maximumSize() != button_size)
         m_new_tab_button->setFixedSize(button_size);
     m_new_tab_button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);

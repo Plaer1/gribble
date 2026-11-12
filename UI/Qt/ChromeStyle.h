@@ -40,6 +40,7 @@ enum class LoadingPhase : u8 {
 
 bool is_dark(QPalette const&);
 int density_metric(int regular, int compact);
+int font_size_metric(int default_pixel_size);
 bool compact_density();
 bool compact_tab_titles_enabled();
 

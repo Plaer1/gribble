@@ -107,6 +107,7 @@ private:
     virtual bool event(QEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;
 
+    virtual void appearance_changed() override;
     virtual void tab_settings_changed() override;
     virtual void search_engine_settings_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;

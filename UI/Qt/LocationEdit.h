@@ -112,6 +112,7 @@ private:
     virtual QSize sizeHint() const override;
     virtual QSize minimumSizeHint() const override;
 
+    virtual void appearance_changed() override;
     virtual void search_engine_settings_changed() override;
 
     void show_full_url_preserving_display_selection();

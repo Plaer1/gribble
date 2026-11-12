@@ -109,6 +109,7 @@ public:
     void lock_tab_widths();
     void recreate_icons();
     int pinned_tab_count() const;
+    int vertical_tab_height() const;
 
     void update_loading_ring_animation();
     void set_load_progress_mode(WebView::TabLoadProgressMode);

@@ -6192,6 +6192,7 @@ void BrowserWindow::appearance_changed()
     SystemAppearance::the().apply_interface_theme(Application::settings().appearance().interface_theme);
     SystemAppearance::the().apply_color_theme(Application::settings().appearance().color_theme);
     update_menu_bar_visibility();
+    update_chrome_style();
 
     m_tabs_container->update_bookmarks_bar_visibility();
     apply_tab_presentation_settings();
