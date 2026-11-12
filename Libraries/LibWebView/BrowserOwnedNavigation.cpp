@@ -87,6 +87,8 @@ ErrorOr<NonnullRefPtr<BrowserOwnedNavigation>> BrowserOwnedNavigation::create(Br
     if (session.is_private() != IsPrivate::No)
         return Error::from_string_literal("Browser-owned navigation is unavailable in private sessions");
 
+    if (request.reload_navigation)
+        dbgln("TEMP_RELOAD_TUPLE role=browser_expected");
     auto fingerprint = TRY(Web::Loader::browser_navigation_request_fingerprint(request));
     return adopt_ref(*new BrowserOwnedNavigation(session, move(request), move(fingerprint)));
 }

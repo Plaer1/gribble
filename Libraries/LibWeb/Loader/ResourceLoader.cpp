@@ -833,6 +833,8 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(LoadRequest cons
                     .same_site_context = request.same_site_context(),
                     .network_isolation_key = network_isolation_key,
                 };
+                if (fingerprint_request.reload_navigation)
+                    dbgln("TEMP_RELOAD_TUPLE role=renderer_normalized");
                 auto computed_fingerprint = Loader::browser_navigation_request_fingerprint(fingerprint_request);
                 if (!computed_fingerprint.is_error())
                     fingerprint = computed_fingerprint.release_value();
