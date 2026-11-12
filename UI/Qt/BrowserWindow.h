@@ -391,6 +391,8 @@ private:
     void refresh_tab_cycler_filter(bool only_inactive);
     void rebuild_tab_cycler_list();
     void update_tab_cycler();
+    void update_tab_cycler_chrome();
+    void position_tab_cycler_popup();
     void cycle_tab(int direction);
     void activate_previous_usable_tab();
     void finish_tab_cycler(bool commit);

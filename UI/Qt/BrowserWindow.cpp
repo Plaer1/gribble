@@ -5093,6 +5093,7 @@ void BrowserWindow::update_chrome_style()
     statusBar()->setPalette(status_palette);
     statusBar()->setAutoFillBackground(true);
     menuBar()->setStyleSheet(ChromeStyle::menu_bar_style_sheet(Theme::chrome_palette(*this)));
+    update_tab_cycler_chrome();
     if (m_ladybird_menu_zoom_row)
         m_ladybird_menu_zoom_row->setStyleSheet(ChromeStyle::menu_zoom_row_style_sheet());
     update_ladybird_menu_zoom_icons();
@@ -5565,10 +5566,15 @@ void BrowserWindow::begin_tab_cycler(int direction)
     }
 
     if (!m_tab_cycler_popup) {
-        auto* popup = new QFrame(this, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
+        auto* popup = new QFrame(this);
         popup->setObjectName("TabCyclerPopup");
+        // Keep the cycler in browser-local coordinates instead of asking the desktop window manager to place a Tool
+        // window. A native child surface also lets it stack above the page compositor without activating itself.
+        popup->setAttribute(Qt::WA_DontCreateNativeAncestors);
+        popup->setAttribute(Qt::WA_NativeWindow);
         popup->setAttribute(Qt::WA_ShowWithoutActivating);
         popup->setFrameShape(QFrame::StyledPanel);
+        popup->setFocusPolicy(Qt::NoFocus);
         auto* layout = new QVBoxLayout(popup);
         layout->setContentsMargins(10, 10, 10, 10);
         layout->setSpacing(8);
@@ -5633,13 +5639,93 @@ void BrowserWindow::begin_tab_cycler(int direction)
         advance_tab_cycler(direction);
     }
     if (m_tab_cycler_popup) {
-        m_tab_cycler_popup->setMaximumSize(640, max(260, height() * 2 / 3));
-        m_tab_cycler_popup->adjustSize();
-        auto center = mapToGlobal(rect().center());
-        m_tab_cycler_popup->move(center - QPoint { m_tab_cycler_popup->width() / 2, m_tab_cycler_popup->height() / 2 });
+        update_tab_cycler_chrome();
+        position_tab_cycler_popup();
         m_tab_cycler_popup->show();
         m_tab_cycler_popup->raise();
     }
+}
+
+void BrowserWindow::update_tab_cycler_chrome()
+{
+    if (!m_tab_cycler_popup)
+        return;
+
+    auto palette = Theme::chrome_palette(*this);
+    auto const& chrome = Theme::chrome(palette);
+    auto surface = chrome.toolbar;
+    auto alternate_surface = chrome.strip;
+    auto text = chrome.text;
+    auto disabled_text = chrome.disabled;
+    auto border = chrome.divider;
+    auto selected = Theme::accent_fill();
+
+    for (auto group : { QPalette::Active, QPalette::Inactive, QPalette::Disabled }) {
+        palette.setColor(group, QPalette::Window, surface);
+        palette.setColor(group, QPalette::WindowText, group == QPalette::Disabled ? disabled_text : text);
+        palette.setColor(group, QPalette::Base, alternate_surface);
+        palette.setColor(group, QPalette::AlternateBase, surface);
+        palette.setColor(group, QPalette::Text, group == QPalette::Disabled ? disabled_text : text);
+        palette.setColor(group, QPalette::Button, surface);
+        palette.setColor(group, QPalette::ButtonText, group == QPalette::Disabled ? disabled_text : text);
+        palette.setColor(group, QPalette::Highlight, selected);
+        palette.setColor(group, QPalette::HighlightedText, Qt::white);
+    }
+
+    m_tab_cycler_popup->setPalette(palette);
+    m_tab_cycler_popup->setFont(QApplication::font());
+    m_tab_cycler_popup->setAutoFillBackground(true);
+    if (m_tab_cycler_list) {
+        m_tab_cycler_list->setPalette(palette);
+        m_tab_cycler_list->setFont(QApplication::font());
+        m_tab_cycler_list->viewport()->setPalette(palette);
+        m_tab_cycler_list->viewport()->setAutoFillBackground(true);
+        m_tab_cycler_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    }
+
+    auto css = QStringLiteral(
+        "QFrame#TabCyclerPopup { background-color: %1; color: %2; border: 1px solid %3; }"
+        "QListWidget#TabCyclerList { background-color: %4; color: %2; border: 1px solid %3; outline: none; }"
+        "QListWidget#TabCyclerList::item { padding: 6px 8px; border-radius: 4px; }"
+        "QListWidget#TabCyclerList::item:selected { background-color: %5; color: #ffffff; }"
+        "QListWidget#TabCyclerList::item:selected:focus { border: 1px solid %6; }"
+        "QCheckBox#TabCyclerOnlyInactive, QLabel#TabCyclerStatus, QLabel#TabCyclerPreview { color: %2; }"
+        "QCheckBox#TabCyclerOnlyInactive:disabled { color: %7; }"
+        "QLabel#TabCyclerPreview { background-color: %4; border: 1px solid %3; }")
+                   .arg(ChromeStyle::style_sheet_color(surface),
+                       ChromeStyle::style_sheet_color(text),
+                       ChromeStyle::style_sheet_color(border),
+                       ChromeStyle::style_sheet_color(alternate_surface),
+                       ChromeStyle::style_sheet_color(selected),
+                       ChromeStyle::style_sheet_color(Theme::focus_edge()),
+                       ChromeStyle::style_sheet_color(disabled_text));
+    m_tab_cycler_popup->setStyleSheet(css);
+    if (m_tab_cycler_popup->isVisible())
+        position_tab_cycler_popup();
+}
+
+void BrowserWindow::position_tab_cycler_popup()
+{
+    if (!m_tab_cycler_popup)
+        return;
+
+    auto horizontal_inset = min(16, width() / 4);
+    auto vertical_inset = min(16, height() / 4);
+    auto bounds = rect().adjusted(horizontal_inset, vertical_inset, -horizontal_inset, -vertical_inset);
+    if (bounds.isEmpty())
+        bounds = rect();
+    if (bounds.isEmpty())
+        return;
+
+    auto max_width = min(640, bounds.width());
+    auto max_height = min(max(260, height() * 2 / 3), bounds.height());
+    m_tab_cycler_popup->setMinimumSize(min(360, max_width), min(200, max_height));
+    m_tab_cycler_popup->setMaximumSize(max_width, max_height);
+    m_tab_cycler_popup->adjustSize();
+    auto popup_size = m_tab_cycler_popup->size().boundedTo(bounds.size());
+    popup_size = popup_size.expandedTo(QSize(min(360, bounds.width()), min(200, bounds.height())));
+    m_tab_cycler_popup->resize(popup_size);
+    m_tab_cycler_popup->move(bounds.center() - QPoint { popup_size.width() / 2, popup_size.height() / 2 });
 }
 
 void BrowserWindow::refresh_tab_cycler_filter(bool only_inactive)
@@ -5765,10 +5851,13 @@ void BrowserWindow::update_tab_cycler()
         if (auto row = m_tab_cycler_row_by_id.get(m_tab_cycler_current.value()); row.has_value())
             selected_row = row.value();
     }
-    if (selected_row.has_value() && selected_row.value() < m_tab_cycler_list->count())
+    if (selected_row.has_value() && selected_row.value() < m_tab_cycler_list->count()) {
         m_tab_cycler_list->setCurrentRow(selected_row.value());
-    else
+        if (auto* item = m_tab_cycler_list->item(selected_row.value()))
+            m_tab_cycler_list->scrollToItem(item, QAbstractItemView::EnsureVisible);
+    } else {
         m_tab_cycler_list->setCurrentRow(-1);
+    }
 
     if (!m_tab_cycler_preview)
         return;
@@ -6156,6 +6245,8 @@ void BrowserWindow::clear_resize_cursor()
 void BrowserWindow::resizeEvent(QResizeEvent* event)
 {
     QWidget::resizeEvent(event);
+    if (m_tab_cycler_popup && m_tab_cycler_popup->isVisible())
+        position_tab_cycler_popup();
 
     for_each_tab([&](auto& tab) {
         tab.view().set_window_size({ width(), height() });
