@@ -135,33 +135,164 @@
                 margin: 12px 0;
             }
 
-            .gesture-binding-row {
+            .gesture-settings-grid {
                 display: grid;
-                grid-template-columns: repeat(3, minmax(0, 1fr));
-                align-items: end;
-                gap: 10px;
-                padding: 12px;
-                border: 1px solid var(--border-color);
-                border-radius: 8px;
+                grid-template-columns: minmax(220px, 0.85fr) minmax(0, 1.15fr);
+                gap: 18px;
+                align-items: start;
             }
 
-            .gesture-binding-row label {
+            .gesture-card {
                 min-width: 0;
+                padding: 16px;
+                border: 1px solid var(--separator-soft);
+                border-radius: 10px;
+                background: var(--surface);
             }
 
-            .gesture-binding-row input[type="text"],
-            .gesture-binding-row select {
+            .gesture-card h3,
+            .gesture-card h4 {
+                margin-top: 0;
+            }
+
+            .gesture-range-row {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) 90px;
+                align-items: center;
+                gap: 12px;
+            }
+
+            .gesture-range-row input[type="range"] {
+                min-width: 0;
+                width: 100%;
+                accent-color: var(--accent);
+            }
+
+            #gesture-binding-list {
+                display: grid;
+                gap: 6px;
+                max-height: 420px;
+                overflow: auto;
+            }
+
+            .gesture-map-option {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+                min-width: 0;
+                width: 100%;
+                min-height: 42px;
+                padding: 8px 10px;
+                border: 1px solid transparent;
+                border-radius: 7px;
+                background: transparent;
+                color: var(--text);
+                text-align: left;
+                cursor: pointer;
+            }
+
+            .gesture-map-option:hover {
+                background: var(--control);
+            }
+
+            .gesture-map-option[aria-pressed="true"] {
+                border-color: var(--focus-edge);
+                background: var(--choice-fill);
+            }
+
+            .gesture-map-option:focus-visible {
+                outline: 2px solid var(--focus-ring);
+                outline-offset: 2px;
+            }
+
+            .gesture-card select {
                 box-sizing: border-box;
                 width: 100%;
+                margin-bottom: 10px;
             }
 
-            .gesture-inactive-command {
-                grid-column: span 2;
+            .gesture-card figure {
+                margin: 12px 0;
             }
 
-            @media (max-width: 600px) {
-                .gesture-binding-row {
-                    grid-template-columns: repeat(2, minmax(0, 1fr));
+            .gesture-map-option strong,
+            .gesture-map-sequence {
+                min-width: 0;
+                overflow-wrap: anywhere;
+            }
+
+            .gesture-map-sequence {
+                flex: none;
+                color: var(--muted);
+                font-size: 12px;
+                text-align: right;
+            }
+
+            .gesture-path-preview {
+                display: flex;
+                align-items: center;
+                flex-wrap: wrap;
+                gap: 8px;
+                min-height: 54px;
+                margin: 10px 0;
+                padding: 8px;
+                border-radius: 8px;
+                background: var(--control);
+                list-style: none;
+            }
+
+            .gesture-preview-token {
+                display: grid;
+                place-items: center;
+                width: 34px;
+                height: 34px;
+                border: 1px solid var(--separator);
+                border-radius: 7px;
+                background: var(--surface);
+                font-size: 21px;
+                line-height: 1;
+            }
+
+            .gesture-preview-token-label {
+                width: auto;
+                padding: 0 10px;
+                font-size: 13px;
+            }
+
+            #gesture-record-dialog,
+            #gesture-reset-dialog {
+                max-width: 560px;
+            }
+
+            #gesture-record-dialog .dialog-body {
+                height: auto;
+                min-height: 300px;
+            }
+
+            #gesture-record-pad {
+                display: grid;
+                place-items: center;
+                flex: 1;
+                min-height: 180px;
+                margin: 12px 0;
+                border: 1px dashed var(--focus-edge);
+                border-radius: 12px;
+                background: var(--control);
+                color: var(--muted);
+                text-align: center;
+                touch-action: none;
+                user-select: none;
+            }
+
+            #gesture-record-pad:focus-visible {
+                outline: 2px solid var(--focus-ring);
+                outline-offset: 2px;
+            }
+
+            @media (max-width: 760px) {
+                .gesture-settings-grid {
+                    grid-template-columns: minmax(0, 1fr);
                 }
             }
 
@@ -945,6 +1076,7 @@
                 </button>
                 <button id="tab-button-search" class="tab-button" data-tab="search" role="tab">Search</button>
                 <button id="tab-button-tabs" class="tab-button" data-tab="tabs" role="tab">Tabs and startup</button>
+                <button id="tab-button-gestures" class="tab-button" data-tab="gestures" role="tab">Mouse gestures</button>
                 <button id="tab-button-privacy" class="tab-button" data-tab="privacy" role="tab">
                     Privacy and security
                 </button>
@@ -1136,63 +1268,142 @@
                                 <button id="zoom-settings" class="secondary-button" hidden>Overrides…</button>
                             </div>
                         </div>
-                        <h3>Mouse gestures</h3>
-                        <p class="description">
-                            Configure right-button strokes, optional Alt-left strokes, rocker gestures, and wheel bindings.
-                            Defaults follow Vivaldi's Linux gestures, including rewind and fast forward.
-                        </p>
-                        <div class="card" id="gesture-settings">
-                            <div class="card-body">
-                                <div class="card-group inline-container">
-                                    <label for="gesture-enabled">Enable gestures</label>
-                                    <input id="gesture-enabled" type="checkbox" switch />
-                                </div>
-                                <div class="card-group inline-container">
-                                    <label for="gesture-right-enabled">Right-button strokes</label>
-                                    <input id="gesture-right-enabled" type="checkbox" switch />
-                                </div>
-                                <div class="card-group inline-container">
-                                    <label for="gesture-alt-left-enabled">Alt-left strokes</label>
-                                    <input id="gesture-alt-left-enabled" type="checkbox" switch />
-                                </div>
-                                <div class="card-group inline-container">
-                                    <label for="gesture-rocker-enabled">Left/right rocker gestures</label>
-                                    <input id="gesture-rocker-enabled" type="checkbox" switch />
-                                </div>
-                                <div class="card-group inline-container">
-                                    <label for="gesture-threshold">Movement threshold (logical pixels)</label>
-                                    <input id="gesture-threshold" type="number" min="1" max="256" step="1" />
-                                </div>
-                                <div class="card-group inline-container">
-                                    <label for="gesture-timeout">Gesture timeout (milliseconds)</label>
-                                    <input id="gesture-timeout" type="number" min="1" max="10000" step="1" />
-                                </div>
-
-                                <h4>Bindings</h4>
-                                <div id="gesture-binding-list" aria-label="Gesture bindings"></div>
-                                <button id="gesture-add-binding" class="secondary-button" type="button">Add binding</button>
-
-                                <div class="card-group">
-                                    <label for="gesture-json">Import or export gesture settings JSON</label>
-                                    <textarea id="gesture-json" rows="8" spellcheck="false" aria-describedby="gesture-json-help"></textarea>
-                                    <p id="gesture-json-help" class="description">
-                                        Paste JSON to import. Export fills this field; copy it to save a file. Imports are limited to 64 KiB.
-                                    </p>
-                                    <div class="button-container">
-                                        <input id="gesture-import-file" type="file" accept="application/json,.json" class="visually-hidden" aria-label="Choose gesture settings JSON file" />
-                                        <button id="gesture-select-file" class="secondary-button" type="button">Choose JSON file</button>
-                                        <button id="gesture-import" class="secondary-button" type="button">Import JSON</button>
-                                        <button id="gesture-export" class="secondary-button" type="button">Export JSON</button>
-                                        <button id="gesture-reset" class="secondary-button" type="button">Reset defaults</button>
-                                        <button id="gesture-apply" class="primary-button" type="button">Apply</button>
-                                    </div>
-                                </div>
-                                <p id="gesture-status" role="status" aria-live="polite"></p>
-                            </div>
-                        </div>
                     </div>
                 </div>
             </div>
+
+            <div class="tab-panel" id="tab-gestures" data-title="Mouse gestures">
+                <p class="description">Draw a short path with the right mouse button, or hold Alt and drag with the left button. Gesture mappings save through Apply and take effect without restarting.</p>
+                <div class="gesture-settings-grid">
+                    <section class="gesture-card" aria-labelledby="gesture-main-title">
+                        <h3 id="gesture-main-title">Mouse controls</h3>
+                        <div class="card-group inline-container">
+                            <label for="gesture-enabled">Enable gestures</label>
+                            <input id="gesture-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="gesture-right-enabled">Right-button strokes</label>
+                            <input id="gesture-right-enabled" type="checkbox" switch />
+                        </div>
+                        <p class="description">Hold the right button, draw one or more directions, then release to run the selected command.</p>
+                        <div class="card-group inline-container">
+                            <label for="gesture-alt-left-enabled">Allow Alt + left-button strokes</label>
+                            <input id="gesture-alt-left-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="gesture-rocker-enabled">Allow rocker gestures</label>
+                            <input id="gesture-rocker-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="card-group">
+                            <h4>Rocker commands</h4>
+                            <label for="gesture-rocker-left-command">Right button, then left button</label>
+                            <select id="gesture-rocker-left-command"></select>
+                            <label for="gesture-rocker-right-command">Left button, then right button</label>
+                            <select id="gesture-rocker-right-command"></select>
+                        </div>
+                        <div class="card-group">
+                            <label for="gesture-threshold-slider">Gesture sensitivity <span id="gesture-threshold-value">20</span> logical pixels</label>
+                            <div class="gesture-range-row">
+                                <input id="gesture-threshold-slider" type="range" min="1" max="256" step="1" aria-label="Gesture movement sensitivity" />
+                                <input id="gesture-threshold" type="number" min="1" max="256" step="1" aria-label="Gesture sensitivity in logical pixels" />
+                            </div>
+                            <p class="description">A direction is recorded after the pointer travels this far. Lower values react sooner.</p>
+                        </div>
+                        <details class="gesture-advanced" id="gesture-advanced">
+                            <summary>Advanced settings, wheel mappings and JSON</summary>
+                            <div class="card-group">
+                                <h4>Wheel mappings</h4>
+                                <div id="gesture-wheel-list" role="group" aria-label="Advanced wheel mappings"></div>
+                                <button id="gesture-add-wheel-binding" class="secondary-button" type="button">Add wheel mapping</button>
+                            </div>
+                            <div class="card-group">
+                                <label for="gesture-timeout">Maximum gesture duration (milliseconds)</label>
+                                <input id="gesture-timeout" type="number" min="1" max="10000" step="1" />
+                            </div>
+                            <div class="card-group">
+                                <label for="gesture-json">Import or export gesture settings JSON</label>
+                                <textarea id="gesture-json" rows="8" spellcheck="false" aria-describedby="gesture-json-help"></textarea>
+                                <p id="gesture-json-help" class="description">Paste JSON to import. Export fills this field; copy it to save a file. Imports are limited to 64 KiB.</p>
+                                <div class="button-container">
+                                    <input id="gesture-import-file" type="file" accept="application/json,.json" class="visually-hidden" aria-label="Choose gesture settings JSON file" />
+                                    <button id="gesture-select-file" class="secondary-button" type="button">Choose JSON file</button>
+                                    <button id="gesture-import" class="secondary-button" type="button">Import JSON</button>
+                                    <button id="gesture-export" class="secondary-button" type="button">Export JSON</button>
+                                </div>
+                            </div>
+                        </details>
+                    </section>
+                    <section class="gesture-card" aria-labelledby="gesture-mappings-title">
+                        <div class="list-heading">
+                            <h3 id="gesture-mappings-title">Gesture mappings</h3>
+                            <button id="gesture-add-binding" class="secondary-button" type="button">Add mapping</button>
+                        </div>
+                        <div id="gesture-binding-list" role="group" aria-label="Gesture mappings"></div>
+                        <div class="card-group" id="gesture-selected-mapping">
+                            <h4>Selected command</h4>
+                            <label for="gesture-binding-command">Command</label>
+                            <select id="gesture-binding-command"></select>
+                            <label for="gesture-binding-trigger">Gesture type</label>
+                            <select id="gesture-binding-trigger">
+                                <option value="stroke">Direction path</option>
+                                <option value="rocker">Rocker</option>
+                                <option value="wheel">Wheel</option>
+                            </select>
+                            <label for="gesture-binding-sequence">Direction</label>
+                            <select id="gesture-binding-sequence"></select>
+                            <label class="inline-container" for="gesture-binding-over-link">
+                                <span>Apply when starting over a link</span>
+                                <input id="gesture-binding-over-link" type="checkbox" />
+                            </label>
+                            <figure>
+                                <figcaption>Path preview</figcaption>
+                                <ol id="gesture-preview-path" class="gesture-path-preview" aria-label="Gesture path"></ol>
+                                <p id="gesture-preview-description" class="description"></p>
+                            </figure>
+                            <div class="button-container">
+                                <button id="gesture-record-open" class="secondary-button" type="button">Record path…</button>
+                                <button id="gesture-mapping-remove" class="secondary-button" type="button">Remove mapping</button>
+                            </div>
+                        </div>
+                        <div class="button-container">
+                            <button id="gesture-restore-mappings" class="secondary-button" type="button">Restore default mappings</button>
+                            <button id="gesture-reset-all" class="secondary-button" type="button">Reset all Mouse settings</button>
+                        </div>
+                    </section>
+                </div>
+                <div class="button-container">
+                    <button id="gesture-apply" class="primary-button" type="button" disabled>Apply</button>
+                </div>
+                <p id="gesture-status" role="status" aria-live="polite"></p>
+            </div>
+
+            <dialog id="gesture-record-dialog" aria-labelledby="gesture-record-title">
+                <div class="dialog-header">
+                    <h2 id="gesture-record-title">Record a gesture path</h2>
+                    <button id="gesture-record-cancel" class="secondary-button" type="button">Cancel</button>
+                </div>
+                <div class="dialog-body">
+                    <p>Draw with the left mouse button without Alt or other modifier keys. The pad records a draft path without running a browser command.</p>
+                    <div id="gesture-record-pad" tabindex="0" role="group" aria-label="Gesture recording pad. Drag with the left mouse button. Press Escape to cancel.">Unmodified left-button drag only</div>
+                    <p id="gesture-record-preview" role="status" aria-live="polite">No path recorded yet</p>
+                    <div class="dialog-controls">
+                        <button id="gesture-record-save" class="primary-button" type="button" disabled>Use this path</button>
+                    </div>
+                </div>
+            </dialog>
+
+            <dialog id="gesture-reset-dialog" aria-labelledby="gesture-reset-title">
+                <div class="dialog-header">
+                    <h2 id="gesture-reset-title">Reset all Mouse settings?</h2>
+                    <button id="gesture-reset-cancel" class="secondary-button" type="button">Cancel</button>
+                </div>
+                <div class="dialog-body">
+                    <p>This restores the built-in mappings, sensitivity, rocker and button options. Your current values remain until you select Apply.</p>
+                    <div class="dialog-controls">
+                        <button id="gesture-reset-confirm" class="primary-button" type="button">Restore defaults</button>
+                    </div>
+                </div>
+            </dialog>
 
             <div class="tab-panel" id="tab-search" data-title="Search">
                 <div class="card">

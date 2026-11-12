@@ -3,12 +3,29 @@ const rightButtonInput = document.querySelector("#gesture-right-enabled");
 const altLeftInput = document.querySelector("#gesture-alt-left-enabled");
 const rockerInput = document.querySelector("#gesture-rocker-enabled");
 const thresholdInput = document.querySelector("#gesture-threshold");
+const thresholdSlider = document.querySelector("#gesture-threshold-slider");
+const thresholdValue = document.querySelector("#gesture-threshold-value");
 const timeoutInput = document.querySelector("#gesture-timeout");
 const bindingList = document.querySelector("#gesture-binding-list");
+const wheelBindingList = document.querySelector("#gesture-wheel-list");
+const advancedDetails = document.querySelector("#gesture-advanced");
+const bindingCommand = document.querySelector("#gesture-binding-command");
+const bindingTrigger = document.querySelector("#gesture-binding-trigger");
+const bindingSequence = document.querySelector("#gesture-binding-sequence");
+const bindingOverLink = document.querySelector("#gesture-binding-over-link");
+const previewPath = document.querySelector("#gesture-preview-path");
+const previewDescription = document.querySelector("#gesture-preview-description");
+const rockerLeft = document.querySelector("#gesture-rocker-left-command");
+const rockerRight = document.querySelector("#gesture-rocker-right-command");
 const jsonInput = document.querySelector("#gesture-json");
 const importFileInput = document.querySelector("#gesture-import-file");
 const status = document.querySelector("#gesture-status");
 const applyButton = document.querySelector("#gesture-apply");
+const recordDialog = document.querySelector("#gesture-record-dialog");
+const recordPad = document.querySelector("#gesture-record-pad");
+const recordPreview = document.querySelector("#gesture-record-preview");
+const recordSave = document.querySelector("#gesture-record-save");
+const resetDialog = document.querySelector("#gesture-reset-dialog");
 
 const MAX_CONFIG_BYTES = 64 * 1024;
 const MAX_BINDINGS = 256;
@@ -51,14 +68,19 @@ const DEFAULT_GESTURES = {
 };
 
 const cloneConfig = config => ({ ...config, bindings: config.bindings.map(binding => ({ ...binding })) });
-
 let savedConfig = cloneConfig(DEFAULT_GESTURES);
 let draft = cloneConfig(DEFAULT_GESTURES);
+let selectedIndex = 0;
 let revision = 0;
 let pendingRevision = null;
 let pendingConfig = null;
 let dirty = false;
 let hasLoadedSettings = false;
+let recordPointerId = null;
+let recordAnchor = null;
+let recordedSequence = "";
+let recordingIndex = null;
+let pendingNewMapping = null;
 
 function showStatus(message, isError = false)
 {
@@ -77,7 +99,7 @@ function validateConfig(config)
             return `The ${key} setting must be a boolean.`;
     }
     if (!Number.isFinite(config.threshold) || config.threshold < 1 || config.threshold > 256)
-        return "Movement threshold must be between 1 and 256.";
+        return "Movement threshold must be between 1 and 256 logical pixels.";
     if (!Number.isInteger(config.timeoutMs) || config.timeoutMs < 1 || config.timeoutMs > 10000)
         return "Gesture timeout must be between 1 and 10000 milliseconds.";
     if (!Array.isArray(config.bindings) || config.bindings.length > MAX_BINDINGS)
@@ -87,35 +109,35 @@ function validateConfig(config)
     for (let index = 0; index < config.bindings.length; ++index) {
         const binding = config.bindings[index];
         if (!binding || typeof binding !== "object")
-            return `Binding ${index + 1} is malformed.`;
+            return `Mapping ${index + 1} is malformed.`;
         if (!["stroke", "rocker", "wheel"].includes(binding.trigger))
-            return `Binding ${index + 1} has an unknown trigger.`;
+            return `Mapping ${index + 1} has an unknown trigger.`;
         if (typeof binding.sequence !== "string" || !binding.sequence || binding.sequence.length > MAX_SEQUENCE_LENGTH)
-            return `Binding ${index + 1} has an invalid sequence.`;
+            return `Mapping ${index + 1} has an invalid sequence.`;
         if (typeof binding.overLink !== "boolean")
-            return `Binding ${index + 1} must specify whether it applies over links.`;
+            return `Mapping ${index + 1} must specify whether it applies over links.`;
         if (typeof binding.command !== "string" || !/^[A-Z0-9_]{1,128}$/.test(binding.command))
-            return `Binding ${index + 1} has an invalid command name.`;
-
+            return `Mapping ${index + 1} has an invalid command name.`;
         if (binding.trigger === "stroke" && !/^[RDLU]+$/.test(binding.sequence))
-            return `Stroke binding ${index + 1} must use only R, D, L, and U.`;
+            return `Stroke mapping ${index + 1} must use only R, D, L, and U.`;
         if (binding.trigger === "rocker" && (!["RL", "LR"].includes(binding.sequence) || binding.overLink))
-            return `Rocker binding ${index + 1} must be RL or LR and cannot be link-specific.`;
+            return `Rocker mapping ${index + 1} must use a button order and cannot be link-specific.`;
         if (binding.trigger === "wheel" && !["wheel_up", "wheel_down", "wheel_left", "wheel_right"].includes(binding.sequence))
-            return `Wheel binding ${index + 1} has an invalid direction.`;
+            return `Wheel mapping ${index + 1} has an invalid direction.`;
 
         const key = `${binding.trigger}\u0000${binding.sequence}\u0000${binding.overLink}`;
         if (seen.has(key))
-            return `Binding ${index + 1} conflicts with an earlier binding.`;
+            return `Mapping ${index + 1} conflicts with an earlier mapping.`;
         seen.add(key);
     }
     return null;
 }
 
-function markDirty()
+function markDirty(message = "Unsaved gesture changes.")
 {
     dirty = true;
     updateApplyButton();
+    showStatus(validateConfig(draft) ?? message, validateConfig(draft) !== null);
 }
 
 function updateApplyButton()
@@ -123,185 +145,177 @@ function updateApplyButton()
     applyButton.disabled = pendingRevision !== null || !dirty || validateConfig(draft) !== null;
 }
 
-function updateDraftFromInputs()
+function commandLabel(command)
 {
-    draft.enabled = enabledInput.checked;
-    draft.rightButtonEnabled = rightButtonInput.checked;
-    draft.altLeftEnabled = altLeftInput.checked;
-    draft.rockerEnabled = rockerInput.checked;
-    draft.threshold = Number(thresholdInput.value);
-    draft.timeoutMs = Number(timeoutInput.value);
+    return IMPLEMENTED_COMMANDS.get(command) ?? `Unsupported command (${command})`;
+}
+
+function triggerLabel(binding)
+{
+    if (binding.trigger === "rocker")
+        return binding.sequence === "RL" ? "Right then left" : "Left then right";
+    if (binding.trigger === "wheel")
+        return binding.sequence.replace("wheel_", "Wheel ");
+    return [...binding.sequence].map(direction => ({ R: "Right", L: "Left", U: "Up", D: "Down" })[direction]).join(" then ");
+}
+
+function renderPath(target, binding)
+{
+    target.replaceChildren();
+    const description = `${triggerLabel(binding)}${binding.overLink ? ", over links" : ""}`;
+    target.setAttribute("aria-label", description);
+    if (binding.trigger !== "stroke") {
+        const item = document.createElement("li");
+        item.className = "gesture-preview-token gesture-preview-token-label";
+        item.textContent = description;
+        target.appendChild(item);
+        return;
+    }
+    for (const direction of binding.sequence) {
+        const item = document.createElement("li");
+        item.className = "gesture-preview-token";
+        item.textContent = ({ R: "→", L: "←", U: "↑", D: "↓" })[direction];
+        item.setAttribute("aria-label", ({ R: "Right", L: "Left", U: "Up", D: "Down" })[direction]);
+        target.appendChild(item);
+    }
+}
+
+function makeCommandOptions(select, selected)
+{
+    select.replaceChildren();
+    for (const [value, label] of IMPLEMENTED_COMMANDS) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = label;
+        select.appendChild(option);
+    }
+    if (!IMPLEMENTED_COMMANDS.has(selected)) {
+        const option = document.createElement("option");
+        option.value = selected;
+        option.textContent = `Unsupported; retained: ${selected}`;
+        option.disabled = true;
+        select.appendChild(option);
+    }
+    select.value = selected;
+}
+
+function bindingSummary(binding)
+{
+    return `${commandLabel(binding.command)} — ${triggerLabel(binding)}${binding.overLink ? " (over links)" : ""}`;
+}
+
+function updateRockerBindings()
+{
+    for (const [sequence, command] of [["RL", rockerLeft.value], ["LR", rockerRight.value]]) {
+        let binding = draft.bindings.find(item => item.trigger === "rocker" && item.sequence === sequence);
+        if (!binding) {
+            binding = { trigger: "rocker", sequence, overLink: false, command };
+            draft.bindings.push(binding);
+        } else {
+            binding.command = command;
+        }
+    }
     markDirty();
-    showStatus(validateConfig(draft) ?? "Unsaved gesture changes.", validateConfig(draft) !== null);
+    renderBindings();
+}
+
+function syncRockerControls()
+{
+    const left = draft.bindings.find(binding => binding.trigger === "rocker" && binding.sequence === "RL");
+    const right = draft.bindings.find(binding => binding.trigger === "rocker" && binding.sequence === "LR");
+    makeCommandOptions(rockerLeft, left?.command ?? "COMMAND_PAGE_BACK");
+    makeCommandOptions(rockerRight, right?.command ?? "COMMAND_PAGE_FORWARD");
+    rockerLeft.disabled = !rockerInput.checked;
+    rockerRight.disabled = !rockerInput.checked;
 }
 
 function renderBindings()
 {
     bindingList.replaceChildren();
+    wheelBindingList.replaceChildren();
+    if (draft.bindings.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "description";
+        empty.textContent = "No gesture mappings. Add one to begin.";
+        bindingList.appendChild(empty);
+        selectedIndex = -1;
+        renderSelectedBinding();
+        return;
+    }
+    selectedIndex = Math.max(0, Math.min(selectedIndex, draft.bindings.length - 1));
+    if (!draft.bindings.some(binding => binding.trigger !== "wheel")) {
+        const empty = document.createElement("p");
+        empty.className = "description";
+        empty.textContent = "No stroke or rocker mappings. Add one to begin.";
+        bindingList.appendChild(empty);
+    }
+    if (!draft.bindings.some(binding => binding.trigger === "wheel")) {
+        const empty = document.createElement("p");
+        empty.className = "description";
+        empty.textContent = "No wheel mappings. Add one here to configure a wheel command.";
+        wheelBindingList.appendChild(empty);
+    }
     draft.bindings.forEach((binding, index) => {
-        const row = document.createElement("div");
-        row.className = "gesture-binding-row";
-
-        const triggerLabel = document.createElement("label");
-        triggerLabel.textContent = `Binding ${index + 1} trigger`;
-        const trigger = document.createElement("select");
-        trigger.setAttribute("aria-label", `Binding ${index + 1} trigger`);
-        for (const [value, label] of [["stroke", "Stroke"], ["rocker", "Rocker"], ["wheel", "Wheel"]]) {
-            const option = document.createElement("option");
-            option.value = value;
-            option.textContent = label;
-            trigger.appendChild(option);
-        }
-        trigger.value = binding.trigger;
-        trigger.addEventListener("change", () => {
-            binding.trigger = trigger.value;
-            binding.sequence = binding.trigger === "wheel" ? "wheel_up" : binding.trigger === "rocker" ? "RL" : "R";
-            markDirty();
-            showStatus(validateConfig(draft) ?? "Unsaved gesture changes.", validateConfig(draft) !== null);
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "gesture-map-option";
+        button.setAttribute("aria-pressed", String(index === selectedIndex));
+        button.setAttribute("aria-label", bindingSummary(binding));
+        const command = document.createElement("strong");
+        command.textContent = commandLabel(binding.command);
+        const sequence = document.createElement("span");
+        sequence.className = "gesture-map-sequence";
+        sequence.textContent = triggerLabel(binding) + (binding.overLink ? " · links" : "");
+        button.append(command, sequence);
+        button.addEventListener("click", () => {
+            selectedIndex = index;
+            if (binding.trigger === "wheel")
+                advancedDetails.open = true;
             renderBindings();
+            showStatus("Mapping selected. Changes remain a draft until Apply.");
         });
-        triggerLabel.appendChild(trigger);
-        row.appendChild(triggerLabel);
-
-        const sequenceLabel = document.createElement("label");
-        sequenceLabel.textContent = `Binding ${index + 1} sequence`;
-        const sequence = document.createElement("select");
-        sequence.setAttribute("aria-label", `Binding ${index + 1} sequence`);
-        const choices = binding.trigger === "wheel" ? [["wheel_up", "Wheel up"], ["wheel_down", "Wheel down"], ["wheel_left", "Wheel left"], ["wheel_right", "Wheel right"]]
-            : binding.trigger === "rocker" ? [["RL", "Right then left"], ["LR", "Left then right"]]
-                : [["R", "Right"], ["L", "Left"], ["U", "Up"], ["D", "Down"], ["RU", "Right, up"], ["RD", "Right, down"], ["LU", "Left, up"], ["LD", "Left, down"], ["UR", "Up, right"], ["UD", "Up, down"], ["DR", "Down, right"], ["DU", "Down, up"]];
-        for (const [value, label] of choices) {
-            const option = document.createElement("option");
-            option.value = value;
-            option.textContent = label;
-            sequence.appendChild(option);
-        }
-        sequence.value = binding.sequence;
-        sequence.setAttribute("aria-label", `Binding ${index + 1} sequence`);
-        sequence.addEventListener("change", () => {
-            binding.sequence = sequence.value;
-            markDirty();
-            showStatus(validateConfig(draft) ?? "Unsaved gesture changes.", validateConfig(draft) !== null);
-        });
-        sequenceLabel.appendChild(sequence);
-        row.appendChild(sequenceLabel);
-
-        const record = document.createElement("button");
-        record.type = "button";
-        record.className = "secondary-button";
-        record.textContent = "Record with left-button drag";
-        record.setAttribute("aria-label", `Record a stroke for binding ${index + 1} using a left-button drag`);
-        record.title = "Use only this pad; right-button browser gestures are not recorded here.";
-        record.disabled = binding.trigger !== "stroke";
-        let pointerStart = null;
-        let pointerAnchor = null;
-        let recorded = "";
-        const finishRecording = (event, apply = true) => {
-            if (pointerStart === null || event.pointerId !== pointerStart.pointerId)
-                return;
-            event.preventDefault();
-            try {
-                record.releasePointerCapture(event.pointerId);
-            } catch { }
-            pointerStart = null;
-            pointerAnchor = null;
-            if (apply && recorded) {
-                binding.sequence = recorded;
-                sequence.value = recorded;
-                markDirty();
-                showStatus(`Recorded ${recorded} for binding ${index + 1}.`);
-            } else {
-                showStatus("Move farther than the threshold to record a direction.", true);
-            }
-        };
-        record.addEventListener("pointerdown", event => {
-            if (event.button !== 0 || binding.trigger !== "stroke")
-                return;
-            event.preventDefault();
-            pointerStart = { pointerId: event.pointerId };
-            pointerAnchor = { x: event.clientX, y: event.clientY };
-            recorded = "";
-            record.setPointerCapture(event.pointerId);
-            showStatus("Recording. Drag with the left mouse button, then release.");
-        });
-        record.addEventListener("pointermove", event => {
-            if (pointerStart === null || event.pointerId !== pointerStart.pointerId || !(event.buttons & 1))
-                return;
-            const dx = event.clientX - pointerAnchor.x;
-            const dy = event.clientY - pointerAnchor.y;
-            if (Math.hypot(dx, dy) < draft.threshold)
-                return;
-            const direction = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? "R" : "L") : (dy >= 0 ? "D" : "U");
-            if (!recorded.endsWith(direction) && recorded.length < MAX_SEQUENCE_LENGTH)
-                recorded += direction;
-            pointerAnchor = { x: event.clientX, y: event.clientY };
-        });
-        record.addEventListener("pointerup", event => finishRecording(event));
-        record.addEventListener("pointercancel", event => finishRecording(event, false));
-        record.addEventListener("keydown", event => {
-            if (event.key === "Escape" && pointerStart !== null) {
-                event.preventDefault();
-                finishRecording({ pointerId: pointerStart.pointerId, preventDefault() {} }, false);
-                showStatus("Recording discarded.");
-            }
-        });
-        row.appendChild(record);
-
-        const overLinkLabel = document.createElement("label");
-        overLinkLabel.textContent = "Over links";
-        const overLink = document.createElement("input");
-        overLink.type = "checkbox";
-        overLink.checked = binding.overLink;
-        overLink.setAttribute("aria-label", `Binding ${index + 1} applies over links`);
-        overLink.addEventListener("change", () => {
-            binding.overLink = overLink.checked;
-            markDirty();
-            showStatus(validateConfig(draft) ?? "Unsaved gesture changes.", validateConfig(draft) !== null);
-        });
-        overLinkLabel.appendChild(overLink);
-        row.appendChild(overLinkLabel);
-
-        const commandLabel = document.createElement("label");
-        commandLabel.textContent = `Binding ${index + 1} command`;
-        const command = document.createElement("select");
-        command.setAttribute("aria-label", `Binding ${index + 1} command`);
-        for (const [value, label] of IMPLEMENTED_COMMANDS) {
-            const option = document.createElement("option");
-            option.value = value;
-            option.textContent = label;
-            command.appendChild(option);
-        }
-        const isImplemented = IMPLEMENTED_COMMANDS.has(binding.command);
-        if (!isImplemented) {
-            const option = document.createElement("option");
-            option.value = binding.command;
-            option.textContent = `Unsupported; retained: ${binding.command}`;
-            option.disabled = true;
-            command.appendChild(option);
-        }
-        command.value = binding.command;
-        command.addEventListener("change", () => {
-            binding.command = command.value;
-            markDirty();
-            showStatus(validateConfig(draft) ?? "Unsaved gesture changes.", validateConfig(draft) !== null);
-        });
-        commandLabel.appendChild(command);
-        row.appendChild(commandLabel);
-
-        const remove = document.createElement("button");
-        remove.type = "button";
-        remove.className = "secondary-button";
-        remove.textContent = "Remove";
-        remove.setAttribute("aria-label", `Remove binding ${index + 1}`);
-        remove.addEventListener("click", () => {
-            draft.bindings.splice(index, 1);
-            markDirty();
-            renderBindings();
-            showStatus("Unsaved gesture changes.");
-        });
-        row.appendChild(remove);
-        bindingList.appendChild(row);
+        (binding.trigger === "wheel" ? wheelBindingList : bindingList).appendChild(button);
     });
+    renderSelectedBinding();
+}
+
+function renderSelectedBinding()
+{
+    const binding = draft.bindings[selectedIndex];
+    if (binding?.trigger === "wheel")
+        advancedDetails.open = true;
+    const empty = !binding;
+    for (const control of [bindingCommand, bindingTrigger, bindingSequence, bindingOverLink, document.querySelector("#gesture-record-open"), document.querySelector("#gesture-mapping-remove")])
+        control.disabled = empty;
+    if (empty) {
+        bindingCommand.replaceChildren();
+        bindingSequence.replaceChildren();
+        previewPath.replaceChildren();
+        previewDescription.textContent = "Select a mapping to see its path.";
+        return;
+    }
+    makeCommandOptions(bindingCommand, binding.command);
+    bindingTrigger.value = binding.trigger;
+    bindingOverLink.checked = binding.overLink;
+    bindingSequence.replaceChildren();
+    if (binding.trigger === "stroke") {
+        bindingSequence.hidden = true;
+    } else {
+        bindingSequence.hidden = false;
+        const values = binding.trigger === "rocker" ? [["RL", "Right then left"], ["LR", "Left then right"]]
+            : [["wheel_up", "Wheel up"], ["wheel_down", "Wheel down"], ["wheel_left", "Wheel left"], ["wheel_right", "Wheel right"]];
+        for (const [value, label] of values) {
+            const option = document.createElement("option");
+            option.value = value;
+            option.textContent = label;
+            bindingSequence.appendChild(option);
+        }
+        bindingSequence.value = binding.sequence;
+    }
+    renderPath(previewPath, binding);
+    previewDescription.textContent = bindingSummary(binding);
+    document.querySelector("#gesture-record-open").disabled = binding.trigger !== "stroke";
+    syncRockerControls();
 }
 
 function renderConfig()
@@ -310,9 +324,12 @@ function renderConfig()
     rightButtonInput.checked = draft.rightButtonEnabled;
     altLeftInput.checked = draft.altLeftEnabled;
     rockerInput.checked = draft.rockerEnabled;
-    thresholdInput.value = draft.threshold;
-    timeoutInput.value = draft.timeoutMs;
+    thresholdInput.value = String(draft.threshold);
+    thresholdSlider.value = String(draft.threshold);
+    thresholdValue.textContent = String(draft.threshold);
+    timeoutInput.value = String(draft.timeoutMs);
     renderBindings();
+    syncRockerControls();
     updateApplyButton();
 }
 
@@ -327,8 +344,6 @@ function loadGestureSettings(config)
     const changed = JSON.stringify(savedConfig) !== JSON.stringify(config);
     savedConfig = cloneConfig(config);
     hasLoadedSettings = true;
-    // Settings broadcasts can follow the save acknowledgement. An identical
-    // snapshot must not replace its status or rebuild focused editor controls.
     if (!dirty && pendingRevision === null && (firstLoad || changed)) {
         draft = cloneConfig(config);
         renderConfig();
@@ -355,26 +370,314 @@ function importConfig(text)
         return;
     }
     draft = cloneConfig(config);
+    selectedIndex = 0;
     dirty = true;
     renderConfig();
     showStatus("Imported to the draft. Select Apply to save.");
 }
 
-for (const input of [enabledInput, rightButtonInput, altLeftInput, rockerInput, thresholdInput, timeoutInput])
-    input.addEventListener("change", updateDraftFromInputs);
+function updateBasicInputs()
+{
+    draft.enabled = enabledInput.checked;
+    draft.rightButtonEnabled = rightButtonInput.checked;
+    draft.altLeftEnabled = altLeftInput.checked;
+    draft.rockerEnabled = rockerInput.checked;
+    markDirty();
+    syncRockerControls();
+}
 
-document.querySelector("#gesture-add-binding").addEventListener("click", () => {
-    draft.bindings.push({ trigger: "stroke", sequence: "R", overLink: false, command: "COMMAND_PAGE_BACK" });
+function updateThreshold(value)
+{
+    const number = Number(value);
+    thresholdSlider.value = String(Math.max(1, Math.min(256, Number.isFinite(number) ? number : 20)));
+    thresholdInput.value = value;
+    thresholdValue.textContent = Number.isFinite(number) ? String(number) : "—";
+    draft.threshold = number;
+    markDirty();
+}
+
+function freeStrokeSequence()
+{
+    for (let length = 1; length <= 3; ++length) {
+        const limit = 4 ** length;
+        for (let index = 0; index < limit; ++index) {
+            let value = index;
+            let sequence = "";
+            for (let digit = 0; digit < length; ++digit) {
+                sequence = "RDLU"[value % 4] + sequence;
+                value = Math.floor(value / 4);
+            }
+            if (!draft.bindings.some(binding => binding.trigger === "stroke" && binding.sequence === sequence && !binding.overLink))
+                return sequence;
+        }
+    }
+    return null;
+}
+
+function directionName(sequence)
+{
+    if (!sequence)
+        return "No path recorded yet";
+    return [...sequence].map(direction => ({ R: "Right", L: "Left", U: "Up", D: "Down" })[direction]).join(" then ");
+}
+
+function endRecording(event, apply = true)
+{
+    if (recordPointerId === null || event.pointerId !== recordPointerId)
+        return;
+    event.preventDefault();
+    try {
+        recordPad.releasePointerCapture(event.pointerId);
+    } catch { }
+    recordPointerId = null;
+    recordAnchor = null;
+    if (apply && recordedSequence) {
+        recordPreview.textContent = `${recordedSequence} · ${directionName(recordedSequence)}`;
+        recordSave.disabled = false;
+        showStatus("Path recorded in the draft surface. Save it or cancel without changing the mapping.");
+    } else if (apply) {
+        showStatus("Move at least the sensitivity distance to record a direction.", true);
+    }
+}
+
+function openRecorder(newMapping = null)
+{
+    if (selectedIndex < 0 || draft.bindings[selectedIndex]?.trigger !== "stroke")
+        return;
+    // Only Add passes a rollback snapshot. Ignore DOM event arguments so a button callback
+    // can never be mistaken for a provisional mapping record.
+    if (!newMapping || !Array.isArray(newMapping.previousDraft?.bindings)
+        || typeof newMapping.previousDirty !== "boolean" || !Number.isInteger(newMapping.previousSelection))
+        newMapping = null;
+    recordingIndex = selectedIndex;
+    pendingNewMapping = newMapping;
+    recordedSequence = "";
+    recordAnchor = null;
+    recordPointerId = null;
+    recordPreview.textContent = "No path recorded yet";
+    recordSave.disabled = true;
+    recordDialog.showModal();
+    recordPad.focus();
+}
+
+function closeRecorder(cancelled = false)
+{
+    if (recordPointerId !== null) {
+        try {
+            recordPad.releasePointerCapture(recordPointerId);
+        } catch { }
+    }
+    recordPointerId = null;
+    recordAnchor = null;
+    recordedSequence = "";
+    recordingIndex = null;
+    if (cancelled && pendingNewMapping) {
+        draft = pendingNewMapping.previousDraft;
+        dirty = pendingNewMapping.previousDirty;
+        selectedIndex = pendingNewMapping.previousSelection;
+        renderConfig();
+    }
+    pendingNewMapping = null;
+    if (recordDialog.open)
+        recordDialog.close();
+}
+
+for (const input of [enabledInput, rightButtonInput, altLeftInput, rockerInput])
+    input.addEventListener("change", updateBasicInputs);
+
+thresholdSlider.addEventListener("input", () => updateThreshold(thresholdSlider.value));
+thresholdInput.addEventListener("change", () => updateThreshold(thresholdInput.value));
+timeoutInput.addEventListener("change", () => {
+    draft.timeoutMs = Number(timeoutInput.value);
+    markDirty();
+});
+bindingCommand.addEventListener("change", () => {
+    draft.bindings[selectedIndex].command = bindingCommand.value;
     markDirty();
     renderBindings();
-    showStatus("Unsaved gesture changes.");
 });
+function firstUnusedSequence(trigger, overLink, excludingIndex)
+{
+    const sequences = trigger === "rocker" ? ["RL", "LR"]
+        : trigger === "wheel" ? ["wheel_up", "wheel_down", "wheel_left", "wheel_right"]
+            : ["R", "L", "U", "D", "RR", "LL", "UU", "DD", "RL", "RD", "LD", "LU"];
+    return sequences.find(sequence => !draft.bindings.some((binding, index) => index !== excludingIndex
+        && binding.trigger === trigger && binding.sequence === sequence && binding.overLink === overLink)) ?? null;
+}
 
-document.querySelector("#gesture-reset").addEventListener("click", () => {
-    draft = cloneConfig(DEFAULT_GESTURES);
+bindingTrigger.addEventListener("change", () => {
+    const binding = draft.bindings[selectedIndex];
+    const nextTrigger = bindingTrigger.value;
+    const nextOverLink = nextTrigger === "rocker" ? false : binding.overLink;
+    const nextSequence = firstUnusedSequence(nextTrigger, nextOverLink, selectedIndex);
+    if (!nextSequence) {
+        bindingTrigger.value = binding.trigger;
+        showStatus("Every mapping for that gesture type is already in use. Remove or edit one first.", true);
+        return;
+    }
+    binding.trigger = nextTrigger;
+    binding.sequence = nextSequence;
+    binding.overLink = nextOverLink;
+    markDirty();
+    renderBindings();
+});
+bindingSequence.addEventListener("change", () => {
+    const binding = draft.bindings[selectedIndex];
+    if (draft.bindings.some((other, index) => index !== selectedIndex && other.trigger === binding.trigger && other.sequence === bindingSequence.value && other.overLink === binding.overLink)) {
+        bindingSequence.value = binding.sequence;
+        showStatus("That direction is already assigned to another mapping.", true);
+        return;
+    }
+    binding.sequence = bindingSequence.value;
+    markDirty();
+    renderBindings();
+});
+bindingOverLink.addEventListener("change", () => {
+    const binding = draft.bindings[selectedIndex];
+    if (draft.bindings.some((other, index) => index !== selectedIndex && other.trigger === binding.trigger && other.sequence === binding.sequence && other.overLink === bindingOverLink.checked)) {
+        bindingOverLink.checked = binding.overLink;
+        showStatus("That link-specific mapping conflicts with another mapping.", true);
+        return;
+    }
+    binding.overLink = bindingOverLink.checked;
+    markDirty();
+    renderBindings();
+});
+rockerLeft.addEventListener("change", updateRockerBindings);
+rockerRight.addEventListener("change", updateRockerBindings);
+
+document.querySelector("#gesture-add-binding").addEventListener("click", () => {
+    if (draft.bindings.length >= MAX_BINDINGS) {
+        showStatus("The gesture mapping limit has been reached.", true);
+        return;
+    }
+    const sequence = freeStrokeSequence();
+    if (!sequence) {
+        showStatus("No unused short stroke is available. Edit or remove a mapping first.", true);
+        return;
+    }
+    const previousDraft = cloneConfig(draft);
+    const previousDirty = dirty;
+    const previousSelection = selectedIndex;
+    draft.bindings.push({ trigger: "stroke", sequence, overLink: false, command: "COMMAND_PAGE_BACK" });
+    selectedIndex = draft.bindings.length - 1;
     dirty = true;
     renderConfig();
-    showStatus("Default settings are in the draft. Select Apply to save.");
+    openRecorder({ previousDraft, previousDirty, previousSelection });
+});
+
+document.querySelector("#gesture-add-wheel-binding").addEventListener("click", () => {
+    if (draft.bindings.length >= MAX_BINDINGS) {
+        showStatus("The gesture mapping limit has been reached.", true);
+        return;
+    }
+    const sequence = firstUnusedSequence("wheel", false, -1);
+    if (!sequence) {
+        showStatus("All wheel directions already have mappings.", true);
+        return;
+    }
+    draft.bindings.push({ trigger: "wheel", sequence, overLink: false, command: "COMMAND_PAGE_BACK" });
+    selectedIndex = draft.bindings.length - 1;
+    dirty = true;
+    advancedDetails.open = true;
+    renderConfig();
+    showStatus("Wheel mapping added to the draft. Select a command and Apply to save.");
+});
+
+document.querySelector("#gesture-mapping-remove").addEventListener("click", () => {
+    if (selectedIndex < 0)
+        return;
+    draft.bindings.splice(selectedIndex, 1);
+    selectedIndex = Math.max(0, selectedIndex - 1);
+    dirty = true;
+    renderConfig();
+    showStatus("Mapping removed from the draft. Select Apply to save.");
+});
+
+document.querySelector("#gesture-record-open").addEventListener("click", () => openRecorder());
+recordPad.addEventListener("contextmenu", event => event.preventDefault());
+recordPad.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !recordDialog.open)
+        return;
+    event.preventDefault();
+    recordPointerId = event.pointerId;
+    recordAnchor = { x: event.clientX, y: event.clientY };
+    recordedSequence = "";
+    recordSave.disabled = true;
+    recordPreview.textContent = "Recording…";
+    recordPad.setPointerCapture(event.pointerId);
+});
+recordPad.addEventListener("pointermove", event => {
+    if (recordPointerId !== event.pointerId || !(event.buttons & 1) || !recordAnchor)
+        return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+        endRecording(event, false);
+        recordPreview.textContent = "Modified drags are not recorded. Start again with an unmodified left drag.";
+        return;
+    }
+    const dx = event.clientX - recordAnchor.x;
+    const dy = event.clientY - recordAnchor.y;
+    if (Math.hypot(dx, dy) < draft.threshold)
+        return;
+    const direction = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? "R" : "L") : (dy >= 0 ? "D" : "U");
+    if (recordedSequence.length < MAX_SEQUENCE_LENGTH && !recordedSequence.endsWith(direction))
+        recordedSequence += direction;
+    recordAnchor = { x: event.clientX, y: event.clientY };
+    recordPreview.textContent = recordedSequence ? `${recordedSequence} · ${directionName(recordedSequence)}` : "Recording…";
+});
+recordPad.addEventListener("pointerup", event => endRecording(event));
+recordPad.addEventListener("pointercancel", event => endRecording(event, false));
+recordPad.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+        event.preventDefault();
+        closeRecorder(true);
+        showStatus("Recording cancelled. The selected mapping is unchanged.");
+    }
+});
+recordDialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    closeRecorder(true);
+    showStatus("Recording cancelled. The selected mapping is unchanged.");
+});
+document.querySelector("#gesture-record-cancel").addEventListener("click", () => {
+    closeRecorder(true);
+    showStatus("Recording cancelled. The selected mapping is unchanged.");
+});
+recordSave.addEventListener("click", () => {
+    if (recordingIndex === null || !recordedSequence)
+        return;
+    const next = cloneConfig(draft);
+    next.bindings[recordingIndex].sequence = recordedSequence;
+    const error = validateConfig(next);
+    if (error) {
+        showStatus(`Recording conflicts with another mapping: ${error}`, true);
+        return;
+    }
+    draft = next;
+    selectedIndex = recordingIndex;
+    closeRecorder(false);
+    dirty = true;
+    renderConfig();
+    showStatus("Recorded path added to the draft. Select Apply to save.");
+});
+
+document.querySelector("#gesture-restore-mappings").addEventListener("click", () => {
+    const defaultBindings = cloneConfig(DEFAULT_GESTURES).bindings;
+    draft.bindings = defaultBindings;
+    selectedIndex = 0;
+    dirty = true;
+    renderConfig();
+    showStatus("Default mappings are in the draft. Other mouse settings were preserved; select Apply to save.");
+});
+document.querySelector("#gesture-reset-all").addEventListener("click", () => resetDialog.showModal());
+document.querySelector("#gesture-reset-cancel").addEventListener("click", () => resetDialog.close());
+document.querySelector("#gesture-reset-confirm").addEventListener("click", () => {
+    draft = cloneConfig(DEFAULT_GESTURES);
+    selectedIndex = 0;
+    dirty = true;
+    renderConfig();
+    resetDialog.close();
+    showStatus("All Mouse gesture defaults are in the draft. Select Apply to save.");
 });
 
 document.querySelector("#gesture-export").addEventListener("click", () => {
@@ -386,9 +689,8 @@ document.querySelector("#gesture-export").addEventListener("click", () => {
     jsonInput.value = JSON.stringify(draft, null, 2);
     jsonInput.focus();
     jsonInput.select();
-    showStatus("Exported JSON to the text field. Copy it to save a file.");
+    showStatus("JSON copied into the Advanced field. Copy it to save a file.");
 });
-
 document.querySelector("#gesture-import").addEventListener("click", () => importConfig(jsonInput.value));
 document.querySelector("#gesture-select-file").addEventListener("click", () => importFileInput.click());
 importFileInput.addEventListener("change", async () => {
