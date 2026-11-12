@@ -5,12 +5,18 @@
  */
 #include <AK/HashMap.h>
 #include <AK/StdLibExtras.h>
+#include <QCoreApplication>
+#include <QDebug>
+#include <QDir>
 #include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QPixmap>
 #include <QSplitter>
 #include <QStyle>
 #include <QToolButton>
+#include <QTimer>
+#include <QWindow>
 #include <QVBoxLayout>
 #include <UI/Qt/TileHost.h>
 
@@ -591,6 +597,60 @@ void TileHost::rebuild_widgets()
     m_root_widget = build_widget(m_root_node.value());
     m_root_layout->addWidget(m_root_widget);
     show();
+
+    if (!qEnvironmentVariableIsSet("GRIBBLE_TILE_NATIVE_GEOMETRY_DIAG") || m_native_geometry_diagnostic_queued_or_emitted)
+        return;
+    m_native_geometry_diagnostic_queued_or_emitted = true;
+    QTimer::singleShot(0, this, [this] {
+        auto log_widget = [](QString const& label, QWidget const* widget) {
+            if (!widget) {
+                qWarning().noquote() << "[tile-native-geometry]" << label << "<null>";
+                return;
+            }
+            auto global_rect = QRect(widget->mapToGlobal(QPoint {}), widget->size());
+            auto* handle = widget->windowHandle();
+            qWarning().noquote() << "[tile-native-geometry]" << label
+                                 << "widget=" << static_cast<void const*>(widget)
+                                 << "parent=" << static_cast<void const*>(widget->parentWidget())
+                                 << "parent-type=" << (widget->parentWidget() ? widget->parentWidget()->metaObject()->className() : "<none>")
+                                 << "geom=" << widget->geometry()
+                                 << "global=" << global_rect
+                                 << "visible=" << widget->isVisible()
+                                 << "hidden=" << widget->isHidden()
+                                 << "native-attr=" << widget->testAttribute(Qt::WA_NativeWindow)
+                                 << "internal-win-id=" << widget->internalWinId()
+                                 << "window-handle=" << static_cast<void const*>(handle)
+                                 << "window-geom=" << (handle ? handle->geometry() : QRect {})
+                                 << "window-visible=" << (handle && handle->isVisible());
+        };
+
+        auto* top_level = window();
+        log_widget(QStringLiteral("tile-host"), this);
+        log_widget(QStringLiteral("window-toolbar-container"), top_level->findChild<QWidget*>(QStringLiteral("LadybirdToolbarContainer")));
+        log_widget(QStringLiteral("navigation-toolbar"), top_level->findChild<QWidget*>(QStringLiteral("LadybirdNavigationToolbar")));
+        for (size_t i = 0; i < m_panes.size(); ++i) {
+            auto const& pane = m_panes[i];
+            auto pane_label = QStringLiteral("pane-%1").arg(i);
+            log_widget(pane_label + QStringLiteral("-container"), pane.container);
+            log_widget(pane_label + QStringLiteral("-tab-shell"), pane.tab);
+            log_widget(pane_label + QStringLiteral("-view"), pane.view);
+            log_widget(pane_label + QStringLiteral("-location-edit"), pane.tab ? &pane.tab->location_edit() : nullptr);
+            log_widget(pane_label + QStringLiteral("-title-bar"), pane.title_bar);
+        }
+
+        if (qEnvironmentVariableIsSet("GRIBBLE_TILE_NATIVE_GEOMETRY_GRAB")) {
+            auto prefix = QDir::temp().filePath(QStringLiteral("gribble-tile-geometry-%1").arg(QCoreApplication::applicationPid()));
+            auto host_path = prefix + QStringLiteral("-tile-host.png");
+            auto window_path = prefix + QStringLiteral("-window.png");
+            auto host_image = grab();
+            auto window_image = top_level->grab();
+            auto host_saved = host_image.save(host_path, "PNG");
+            auto window_saved = window_image.save(window_path, "PNG");
+            qWarning().noquote() << "[tile-native-geometry] widget-grabs"
+                                 << "tile-host=" << host_path << host_image.size() << "saved=" << host_saved
+                                 << "window=" << window_path << window_image.size() << "saved=" << window_saved;
+        }
+    });
 }
 
 void TileHost::update_pane(Pane& pane)
