@@ -787,6 +787,57 @@ TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_
     EXPECT(inactive_width->width() < 132);
 }
 
+TEST_CASE(dense_inactive_and_selected_tabs_keep_titles_visible_with_favicons)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "Dormant page"_string, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .title = "Other dormant page"_string, .url = strip_test_url() },
+        { .id = 3, .window_id = 1, .title = "Active page"_string, .url = strip_test_url() },
+    }));
+
+    Ladybird::TabStripView view(model, 1);
+    Ladybird::TabStripView::PresentationOptions options;
+    options.preferred_horizontal_item_width = 184;
+    options.active_tab_minimum_width = 60;
+    options.close_button_policy = Ladybird::TabStripView::CloseButtonPolicy::SelectedOrHover;
+    options.compact_tab_titles = false;
+    view.set_presentation_options(options);
+    view.resize(120, 38);
+    QPixmap favicon(16, 16);
+    favicon.fill(Qt::red);
+    view.set_icon_provider([&](auto) { return QIcon(favicon); });
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    view.set_selected(ModelItemId::tab(3));
+    view.show();
+    QApplication::processEvents();
+
+    auto image = QImage(view.viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    view.viewport()->render(&image);
+    auto has_title_pixels = [&](ModelItemId item, bool selected) {
+        auto global_rect = view.item_rect_global(item);
+        if (!global_rect.has_value())
+            return false;
+        QRect item_rect { view.viewport()->mapFromGlobal(global_rect->topLeft()), global_rect->size() };
+        item_rect = item_rect.intersected(image.rect());
+        if (item_rect.isEmpty())
+            return false;
+        auto text_left = max(item_rect.left() + 8, image.rect().left());
+        auto text_right = min(item_rect.left() + global_rect->width() - (selected ? 30 : 5), image.rect().right());
+        auto text_color = view.palette().color(selected ? QPalette::HighlightedText : QPalette::Text);
+        for (int y = max(item_rect.top() + 3, image.rect().top()); y <= min(item_rect.bottom() - 3, image.rect().bottom()); ++y) {
+            for (int x = text_left; x <= text_right; ++x) {
+                if (image.pixelColor(x, y) == text_color)
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    EXPECT(has_title_pixels(ModelItemId::tab(2), false));
+    EXPECT(has_title_pixels(ModelItemId::tab(3), true));
+}
+
 TEST_CASE(drag_preview_uses_leaf_favicon_and_stack_count)
 {
     TabModel model;

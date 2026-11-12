@@ -1426,19 +1426,28 @@ void TabStripView::paintEvent(QPaintEvent* event)
         auto text_rect = inset.adjusted(8, 0, -6, 0);
         if (item.id.kind == WebView::ModelItemId::Kind::Stack && item.depth > 0)
             text_rect.adjust(10, 0, 0, 0);
-        if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_close_button) {
+        bool close_control_is_visible = item.id.kind == WebView::ModelItemId::Kind::Tab
+            && close_button_visible(item.id);
+        if (close_control_is_visible) {
             if (m_presentation_options.close_button_side == CloseButtonSide::Right)
                 text_rect.setRight(close_button_rect(index).left() - 4);
             else
                 text_rect.setLeft(close_button_rect(index).right() + 4);
         }
+        constexpr int icon_size = 16;
+        auto minimum_title_width = painter.fontMetrics().horizontalAdvance(QStringLiteral("M"));
+        bool compact_icon_only = m_axis == Axis::Horizontal && m_presentation_options.compact_tab_titles
+            && !horizontal_item_is_active(index) && !icon.isNull();
+        bool prefer_dense_title = m_axis == Axis::Horizontal && !compact_icon_only && !loading
+            && !label.isEmpty() && !icon.isNull()
+            && text_rect.width() < icon_size + 6 + minimum_title_width;
+        bool draw_favicon = !icon.isNull() && !prefer_dense_title;
         painter.save();
         painter.setClipRect(rect);
-        if (!icon.isNull() || (loading && (m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress
-                                              || m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner))) {
-            constexpr int icon_size = 16;
+        if (draw_favicon || (loading && (m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress
+                                             || m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner))) {
             QRect icon_rect { text_rect.left(), text_rect.center().y() - icon_size / 2, icon_size, icon_size };
-            if (!icon.isNull())
+            if (draw_favicon)
                 icon.paint(&painter, icon_rect, Qt::AlignCenter, hibernated && m_presentation_options.dim_hibernated_tabs && !selected ? QIcon::Disabled : QIcon::Normal);
             if (loading && (m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress
                                || m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner)) {
