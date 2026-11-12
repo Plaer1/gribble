@@ -7,7 +7,7 @@
 #include <AK/CharacterTypes.h>
 #include <AK/Utf8View.h>
 #include <AK/Random.h>
-#include <AK/Algorithm.h>
+#include <AK/AllOf.h>
 #include <AK/Base64.h>
 #include <LibWebCommon/HTML/POSTResource.h>
 #include <AK/StringBuilder.h>
