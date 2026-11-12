@@ -386,7 +386,10 @@ ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL con
         : loader_config.user_agent_for_url(url);
     TRY(append_raw_header("User-Agent"sv, wire_user_agent));
 
-    if (request.cache_mode == HTTP::CacheMode::NoStore) {
+    // Match Fetch's cache-control header generation for each cache mode.
+    if (request.cache_mode == HTTP::CacheMode::NoCache) {
+        TRY(append_raw_header("Cache-Control"sv, "max-age=0"sv));
+    } else if (request.cache_mode == HTTP::CacheMode::NoStore || request.cache_mode == HTTP::CacheMode::Reload) {
         TRY(append_raw_header("Pragma"sv, "no-cache"sv));
         TRY(append_raw_header("Cache-Control"sv, "no-cache"sv));
     }

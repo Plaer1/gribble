@@ -267,6 +267,29 @@ TEST_CASE(browser_navigation_reload_request_fingerprints_reload_controls_without
     EXPECT(fingerprint(reload) != fingerprint(ordinary));
     EXPECT(fingerprint(bypass_reload) != fingerprint(reload));
 
+    auto reload_cache_control = reload.headers.find_if([](auto const& header) { return header.name.view() == "Cache-Control"sv; });
+    EXPECT(reload_cache_control != reload.headers.end());
+    if (reload_cache_control == reload.headers.end())
+        return;
+    EXPECT_EQ(reload_cache_control->value.view(), "max-age=0"sv);
+
+    auto bypass_pragma = bypass_reload.headers.find_if([](auto const& header) { return header.name.view() == "Pragma"sv; });
+    auto bypass_cache_control = bypass_reload.headers.find_if([](auto const& header) { return header.name.view() == "Cache-Control"sv; });
+    EXPECT(bypass_pragma != bypass_reload.headers.end());
+    EXPECT(bypass_cache_control != bypass_reload.headers.end());
+    if (bypass_pragma == bypass_reload.headers.end() || bypass_cache_control == bypass_reload.headers.end())
+        return;
+    EXPECT_EQ(bypass_pragma->value.view(), "no-cache"sv);
+    EXPECT_EQ(bypass_cache_control->value.view(), "no-cache"sv);
+
+    auto changed_reload_header = reload;
+    auto changed_cache_control = changed_reload_header.headers.find_if([](auto const& header) { return header.name.view() == "Cache-Control"sv; });
+    EXPECT(changed_cache_control != changed_reload_header.headers.end());
+    if (changed_cache_control == changed_reload_header.headers.end())
+        return;
+    changed_cache_control->value = ByteString::copy("max-age=1"sv.bytes());
+    EXPECT(fingerprint(changed_reload_header) != fingerprint(reload));
+
     auto malformed = reload;
     malformed.reload_navigation = false;
     EXPECT(browser_navigation_request_fingerprint(malformed).is_error());
