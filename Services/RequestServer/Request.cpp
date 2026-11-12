@@ -1036,6 +1036,9 @@ void Request::process()
 
 void Request::handle_initial_state()
 {
+    if (m_browser_navigation_admission_started)
+        dbgln("TEMP_RELOAD_CACHE stage=begin mode={} disk_cache={} cache_control_present={}", to_underlying(m_cache_mode), m_disk_cache.has_value(), m_request_headers->contains("Cache-Control"sv));
+
     // Check for resource substitution before anything else.
     if (g_resource_substitution_map) {
         if (g_resource_substitution_map->lookup(m_url).has_value()) {
@@ -1075,6 +1078,13 @@ void Request::handle_initial_state()
                     transition_to_state(State::WaitForCache);
                 });
 
+        if (m_browser_navigation_admission_started) {
+            auto revalidation_type = m_cache_entry_reader.has_value()
+                ? to_underlying(m_cache_entry_reader->revalidation_type())
+                : NumericLimits<u8>::max();
+            dbgln("TEMP_RELOAD_CACHE stage=lookup reader={} revalidation_type={} next_state={}", m_cache_entry_reader.has_value(), revalidation_type, to_underlying(m_state));
+        }
+
         if (m_state != State::Init)
             return;
 
@@ -1102,6 +1112,8 @@ void Request::handle_initial_state()
             return;
     }
 
+    if (m_browser_navigation_admission_started)
+        dbgln("TEMP_RELOAD_CACHE stage=network cache_mode={} disk_cache={} cache_entry_writer={} next_state={}", to_underlying(m_cache_mode), m_disk_cache.has_value(), m_cache_entry_writer.has_value(), to_underlying(State::DNSLookup));
     transition_to_state(State::DNSLookup);
 }
 
