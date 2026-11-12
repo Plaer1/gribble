@@ -253,9 +253,9 @@ TEST_CASE(browser_navigation_reload_request_fingerprints_reload_controls_without
     auto url = parse_url("https://example.com/path"sv);
     auto ordinary = MUST(create_browser_navigation_request(url, loader, same_site_top_level_get(), false));
     auto reload = MUST(create_browser_navigation_request(url, loader, same_site_top_level_get(), false, nullptr,
-        HTTP::CacheMode::NoCache, true, HTTP::Cookie::SameSiteStatus::SameSite));
+        HTTP::CacheMode::NoCache, true, HTTP::Cookie::SameSiteStatus::SameSite, false, url.origin()));
     auto bypass_reload = MUST(create_browser_navigation_request(url, loader, same_site_top_level_get(), false, nullptr,
-        HTTP::CacheMode::Reload, true, HTTP::Cookie::SameSiteStatus::SameSite));
+        HTTP::CacheMode::Reload, true, HTTP::Cookie::SameSiteStatus::SameSite, false, url.origin()));
 
     EXPECT_EQ(ordinary.cache_mode, HTTP::CacheMode::Default);
     EXPECT(!ordinary.reload_navigation);
@@ -284,7 +284,7 @@ TEST_CASE(browser_navigation_reload_preserves_resolved_identity_no_store_policy)
 
     for (auto reload_cache_intent : { HTTP::CacheMode::NoCache, HTTP::CacheMode::Reload }) {
         auto request = MUST(create_browser_navigation_request(url, loader, same_site_top_level_get(), false, shared_identity.ptr(),
-            reload_cache_intent, true, HTTP::Cookie::SameSiteStatus::SameSite));
+            reload_cache_intent, true, HTTP::Cookie::SameSiteStatus::SameSite, false, url.origin()));
         EXPECT(request.reload_navigation);
         EXPECT_EQ(request.cache_mode, HTTP::CacheMode::NoStore);
         EXPECT(!browser_navigation_request_fingerprint(request).is_error());
