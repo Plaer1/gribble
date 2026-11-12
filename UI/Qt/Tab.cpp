@@ -1930,7 +1930,7 @@ void Tab::close_popovers()
     }
 }
 
-void Tab::show_site_settings_popover()
+void Tab::show_site_settings_popover(QWidget* anchor)
 {
     auto origin = view().permission_origin();
     if (origin.is_opaque())
@@ -1975,6 +1975,7 @@ void Tab::show_site_settings_popover()
     }
 
     m_site_settings_popover_origin = origin;
+    m_site_settings_popover_anchor = anchor ? anchor : &site_settings_anchor();
     m_site_settings_popover->update_chrome_style(palette());
     m_site_settings_popover->set_site({
         .origin = AK::move(origin),
@@ -1984,9 +1985,10 @@ void Tab::show_site_settings_popover()
         .content_blocking = view().content_blocking_snapshot(),
         .permissions = view().site_permission_rows(),
     });
-    move_popover_below(*m_site_settings_popover, site_settings_anchor(), PopoverAlignment::Leading);
+    auto* popover_anchor = m_site_settings_popover_anchor ? m_site_settings_popover_anchor.data() : &site_settings_anchor();
+    move_popover_below(*m_site_settings_popover, *popover_anchor, PopoverAlignment::Leading);
     m_site_settings_popover->show();
-    move_popover_below(*m_site_settings_popover, site_settings_anchor(), PopoverAlignment::Leading);
+    move_popover_below(*m_site_settings_popover, *popover_anchor, PopoverAlignment::Leading);
     m_site_settings_popover->raise();
 }
 

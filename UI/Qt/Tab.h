@@ -178,7 +178,7 @@ public:
         Immediate,
     };
     void show_private_session_popover();
-    void show_site_settings_popover();
+    void show_site_settings_popover(QWidget* anchor = nullptr);
     void refresh_site_settings_popover();
     void show_zoom_popover();
     void show_translation_menu();
@@ -234,6 +234,7 @@ private:
 
     QPointer<MessagePopover> m_private_session_popover;
     QPointer<SiteSettingsPopover> m_site_settings_popover;
+    QPointer<QWidget> m_site_settings_popover_anchor;
     // The site the open popover shows, which its changes apply to whatever the tab shows by then.
     Optional<URL::Origin> m_site_settings_popover_origin;
     QTimer* m_content_blocking_update_timer { nullptr };

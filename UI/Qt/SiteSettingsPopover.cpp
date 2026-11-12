@@ -215,10 +215,13 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     layout->addWidget(m_blocked_row);
 
     // Element picker (saves a rule to the personal filters) and zapper (removes elements until the page reloads).
-    auto* element_links = new QHBoxLayout;
-    element_links->setContentsMargins(30, 0, 4, 0);
+    auto* element_links = new QVBoxLayout;
+    element_links->setContentsMargins(30, 0, 10, 4);
+    element_links->setSpacing(4);
     m_block_element_link = create_link(*m_site_page, "Block element…");
     m_block_element_link->setAccessibleName("Block an element on this page");
+    m_block_element_link->setMinimumHeight(36);
+    m_block_element_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(m_block_element_link, &QPushButton::clicked, this, [this] {
         close();
         if (on_pick_element)
@@ -227,6 +230,8 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     element_links->addWidget(m_block_element_link);
     m_zap_element_link = create_link(*m_site_page, "Temporarily hide…");
     m_zap_element_link->setAccessibleName("Temporarily hide elements until this page reloads");
+    m_zap_element_link->setMinimumHeight(36);
+    m_zap_element_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(m_zap_element_link, &QPushButton::clicked, this, [this] {
         close();
         if (on_zap_element)
@@ -234,13 +239,15 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     });
     element_links->addWidget(m_zap_element_link);
     auto* blocking_settings_link = create_link(*m_site_page, "Filter settings…");
+    blocking_settings_link->setAccessibleName("Open filter settings");
+    blocking_settings_link->setMinimumHeight(36);
+    blocking_settings_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(blocking_settings_link, &QPushButton::clicked, this, [this] {
         close();
         if (on_open_filter_lists)
             on_open_filter_lists();
     });
     element_links->addWidget(blocking_settings_link);
-    element_links->addStretch(1);
     layout->addLayout(element_links);
 
     // The permissions the user decided for the site, or the page asked for. The rows are made for each site shown.

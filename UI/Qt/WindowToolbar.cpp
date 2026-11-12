@@ -1186,7 +1186,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_content_blocking_button->setToolTip("Content blocking controls for this site");
     QObject::connect(m_content_blocking_button, &QToolButton::clicked, this, [this] {
         if (m_tab && m_tab->is_loaded())
-            m_tab->show_site_settings_popover();
+            m_tab->show_site_settings_popover(m_content_blocking_button);
     });
 
     m_downloads_button = new DownloadsButton(m_toolbar);
