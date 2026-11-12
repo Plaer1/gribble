@@ -1590,8 +1590,8 @@ void WebContentView::review_web_compat_report(WebCompatReportCapture capture)
     auto* column = &m_web_compat_report_overlay->column();
 
     auto* review = new WebCompatReportReview(AK::move(capture.page), AK::move(capture.screenshot), column);
-    review->on_open_issue_draft = [](URL::URL const& url) {
-        Application::the().activate_or_open_tab_with_url(url);
+    review->on_open_issue_draft = [this](URL::URL const& url) {
+        open_url_in_new_tab(url, Web::HTML::ActivateTab::Yes);
     };
     auto* column_layout = new QVBoxLayout(column);
     column_layout->setContentsMargins(0, 0, 0, 0);

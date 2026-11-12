@@ -334,7 +334,7 @@ void WebCompatReportReview::export_diagnostics()
     if (path.isEmpty())
         return;
 
-    auto bytes = m_report.diagnostics(include_page_dumps()).to_byte_string();
+    auto bytes = m_report.diagnostics(include_page_dumps());
     QSaveFile file(path);
     auto length = static_cast<qint64>(bytes.length());
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes.characters(), length) != length || !file.commit()) {
