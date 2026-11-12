@@ -1916,6 +1916,8 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
         return entry;
     }();
     client->async_initialize(initial_page_id, move(remote_navigables), root_navigable_id, cross_process_id_allocator, initial_history_entry, initial_document_id, system_visibility_state);
+    auto browser_ui_presentation = Application::the().browser_ui_presentation();
+    client->async_set_browser_ui_presentation(browser_ui_presentation.font_family, browser_ui_presentation.font_size, to_underlying(browser_ui_presentation.density), browser_ui_presentation.compact_tab_titles);
 
     if (!navigable_to_adopt.has_value())
         client->set_initial_top_level_history_entry({}, move(initial_history_entry), initial_document_id);
@@ -3691,9 +3693,24 @@ void Application::update_website_color_scheme()
     });
 }
 
+BrowserUIPresentation Application::browser_ui_presentation() const
+{
+    auto const& appearance = m_settings->appearance();
+    return {
+        .font_family = appearance.browser_font_family,
+        .font_size = appearance.browser_font_size,
+        .density = appearance.density,
+        .compact_tab_titles = appearance.compact_tab_titles,
+    };
+}
+
 void Application::appearance_changed(Badge<ApplicationSettingsObserver>)
 {
     update_website_color_scheme();
+    auto presentation = browser_ui_presentation();
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        client.async_set_browser_ui_presentation(presentation.font_family, presentation.font_size, to_underlying(presentation.density), presentation.compact_tab_titles);
+    });
 }
 
 void Application::tab_settings_changed(Badge<ApplicationSettingsObserver>)

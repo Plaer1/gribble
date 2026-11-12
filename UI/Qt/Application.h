@@ -26,6 +26,7 @@
 #include <UI/Qt/HubConnection.h>
 
 #include <QApplication>
+#include <QFont>
 #include <QPointer>
 
 class QAction;
@@ -76,6 +77,7 @@ public:
 
     static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&);
     static Application& the() { return *s_the; }
+    static bool is_initialized() { return s_the != nullptr; }
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     static ErrorOr<ByteString> hub_executable_path();
     static WebView::BrowserOptions const& browser_options() { return s_the->m_browser_options; }
@@ -120,6 +122,7 @@ public:
     // A page's initial navigation, when there is one, starts in place of the first initial URL.
     BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {});
     WindowConfiguration configuration_for_new_window() const;
+    void apply_browser_ui_appearance();
 
     // Opens the windows startup recovery kept open, and returns the frontmost one, if any.
     BrowserWindow* restore_previous_session(WindowConfiguration const& frontmost_window_configuration);
@@ -224,6 +227,7 @@ private:
     virtual void create_platform_actions() override;
 
     virtual Optional<String> ui_font_family() const override;
+    virtual Vector<String> available_ui_font_families() const override;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const override;
     void show_bookmark_popover();
     virtual Optional<String> system_font_family() const override;
@@ -357,6 +361,7 @@ private:
     OwnPtr<ApplicationActions> m_application_actions;
     RefPtr<HubConnection> m_hub_connection;
     OwnPtr<QApplication> m_application;
+    Optional<QFont> m_platform_ui_font;
     HashMap<u64, NonnullOwnPtr<WebView::PictureInPictureWindow>> m_picture_in_picture_windows;
     OwnPtr<WebView::NotificationBackend> m_notification_backend;
     HashMap<u64, NonnullRefPtr<WebView::ExternalURLHandler>> m_external_url_handlers;

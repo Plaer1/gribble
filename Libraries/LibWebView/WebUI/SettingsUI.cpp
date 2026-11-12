@@ -320,6 +320,12 @@ JsonObject SettingsUI::serialize_settings() const
 
     settings.as_object().set("siteSettings"sv, move(site_settings));
 
+    // This is UI capability data for the font picker, not a persisted browser preference.
+    JsonArray available_browser_font_families;
+    for (auto const& family : Application::the().available_ui_font_families())
+        available_browser_font_families.must_append(family);
+    settings.as_object().set("availableBrowserFontFamilies"sv, move(available_browser_font_families));
+
     JsonArray config_variables;
     for (auto const& variable : config_variable_definitions()) {
         if (!should_show_config_variable(variable.id))

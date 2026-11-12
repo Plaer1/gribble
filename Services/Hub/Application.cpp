@@ -868,6 +868,15 @@ Optional<String> Application::ui_font_family() const
     return WebView::Application::ui_font_family();
 }
 
+Vector<String> Application::available_ui_font_families() const
+{
+    if (m_host)
+        return m_host->available_ui_font_families();
+    if (auto const* info = ui_info())
+        return info->available_ui_font_families;
+    return WebView::Application::available_ui_font_families();
+}
+
 Web::CSS::PreferredColorScheme Application::interface_color_scheme() const
 {
     if (m_host)

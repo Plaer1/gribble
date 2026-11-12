@@ -394,6 +394,7 @@ void ApplicationActions::appearance_changed()
 {
     m_toggle_menu_bar_action->set_checked(Application::settings().appearance().show_menu_bar);
     update_website_color_scheme_actions();
+    Application::the().apply_browser_ui_appearance();
 }
 
 void ApplicationActions::content_settings_changed()

@@ -132,6 +132,7 @@ struct Hub::DownloadState {
 // What only the UI can tell, which the Hub needs from the start.
 struct Hub::UIInfo {
     Optional<String> ui_font_family;
+    Vector<String> available_ui_font_families;
     Optional<String> system_font_family;
     Web::CSS::PreferredColorScheme interface_color_scheme;
     bool supports_picture_in_picture;

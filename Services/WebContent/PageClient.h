@@ -44,6 +44,7 @@
 #include <LibWebCommon/WebDriver/Response.h>
 #include <LibWebCommon/WebDriver/UserPrompt.h>
 #include <LibWebCommon/WebView/ConsoleOutputBuffer.h>
+#include <LibWebCommon/WebView/BrowserUIPresentation.h>
 #include <LibWebCommon/WebView/Geolocation.h>
 #include <LibWebCommon/WebView/Mutation.h>
 #include <LibWebCommon/WebView/StorageSetResult.h>
@@ -81,6 +82,10 @@ public:
     ErrorOr<void> hold_content_blocker_validation_for_testing();
     ErrorOr<bool> content_blocker_validation_was_held_for_testing() const;
     ErrorOr<void> connect_to_web_ui(IPC::TransportHandle);
+    WebView::BrowserUIPresentation const& browser_ui_presentation() const { return m_browser_ui_presentation; }
+    void set_browser_ui_document_presentation(Web::HTML::CrossProcessId, bool);
+    void update_browser_ui_document_presentation(Web::DOM::Document&);
+    void set_browser_ui_presentation(WebView::BrowserUIPresentation presentation);
 
     virtual Queue<Web::QueuedInputEvent>& input_event_queue() override;
     virtual void did_handle_input_event(Web::PageId page_id, Web::InputEvent const&) override;
@@ -493,6 +498,9 @@ private:
 
     PageHost& m_owner;
     GC::Ref<Web::Page> m_page;
+    WebView::BrowserUIPresentation m_browser_ui_presentation;
+    Optional<Web::HTML::CrossProcessId> m_browser_ui_document_id;
+    bool m_is_browser_ui_document { false };
     RefPtr<Core::Timer> m_content_blocking_log_flush_timer;
     RefPtr<Core::Timer> m_reported_content_blocking_count_timer;
     Vector<JsonValue> m_content_blocking_log_pending_events;

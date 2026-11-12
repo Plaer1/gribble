@@ -133,6 +133,9 @@ public:
 
     virtual Optional<String> system_font_family() const { return {}; }
     virtual Optional<String> ui_font_family() const { return {}; }
+    // Installed families that may be selected for browser-owned UI. Empty means the platform provides no picker.
+    virtual Vector<String> available_ui_font_families() const { return {}; }
+    BrowserUIPresentation browser_ui_presentation() const;
     // The browser's own pages, such as about:settings, are part of its interface, so they follow the interface theme
     // rather than the website color scheme.
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const;

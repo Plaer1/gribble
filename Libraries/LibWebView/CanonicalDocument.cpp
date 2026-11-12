@@ -17,9 +17,9 @@
 
 namespace WebView {
 
-NonnullRefPtr<CanonicalDocument> CanonicalDocument::create(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin origin, NonnullRefPtr<CanonicalBrowsingContext> browsing_context, NonnullRefPtr<CanonicalWindow> relevant_global_object, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank is_initial_about_blank, Optional<String> document_identity)
+NonnullRefPtr<CanonicalDocument> CanonicalDocument::create(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin origin, NonnullRefPtr<CanonicalBrowsingContext> browsing_context, NonnullRefPtr<CanonicalWindow> relevant_global_object, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank is_initial_about_blank, Optional<String> document_identity, bool is_browser_error_document)
 {
-    auto document = adopt_ref(*new CanonicalDocument(id, move(creation_url), move(origin), move(browsing_context), move(relevant_global_object), active_sandboxing_flag_set, is_initial_about_blank, move(document_identity)));
+    auto document = adopt_ref(*new CanonicalDocument(id, move(creation_url), move(origin), move(browsing_context), move(relevant_global_object), active_sandboxing_flag_set, is_initial_about_blank, move(document_identity), is_browser_error_document));
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
     // 10. Set window's associated Document to document.
@@ -35,7 +35,7 @@ NonnullRefPtr<CanonicalDocument> CanonicalDocument::create(Web::HTML::CrossProce
     return document;
 }
 
-CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin origin, NonnullRefPtr<CanonicalBrowsingContext> browsing_context, NonnullRefPtr<CanonicalWindow> relevant_global_object, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank is_initial_about_blank, Optional<String> document_identity)
+CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin origin, NonnullRefPtr<CanonicalBrowsingContext> browsing_context, NonnullRefPtr<CanonicalWindow> relevant_global_object, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank is_initial_about_blank, Optional<String> document_identity, bool is_browser_error_document)
     : m_id(id)
     , m_creation_url(move(creation_url))
     , m_document_identity(move(document_identity))
@@ -44,10 +44,14 @@ CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL crea
     , m_relevant_global_object(move(relevant_global_object))
     , m_active_sandboxing_flag_set(active_sandboxing_flag_set)
     , m_is_initial_about_blank(is_initial_about_blank)
+    , m_is_browser_ui_document(is_browser_error_document)
 {
     if (m_creation_url.scheme() == "about"sv && m_creation_url.path_segment_count() == 1) {
-        if (auto page = WebUI::page_for_host(m_creation_url.path_segments().first()); page.has_value() && page->type != WebUI::PageType::Static)
-            m_web_ui_host = MUST(String::from_utf8(page->host));
+        if (auto page = WebUI::page_for_host(m_creation_url.path_segments().first()); page.has_value()) {
+            m_is_browser_ui_document = true;
+            if (page->type != WebUI::PageType::Static)
+                m_web_ui_host = MUST(String::from_utf8(page->host));
+        }
     }
 }
 
@@ -56,6 +60,14 @@ CanonicalDocument::~CanonicalDocument() = default;
 void CanonicalDocument::set_browser_owned_navigation(RefPtr<BrowserOwnedNavigation> owner)
 {
     m_browser_owned_navigation = move(owner);
+}
+
+void CanonicalDocument::send_browser_ui_presentation() const
+{
+    if (!is_top_level() || !m_host)
+        return;
+    m_host->client().async_set_browser_ui_document_presentation(
+        m_host->id(), m_id, m_is_browser_ui_document);
 }
 
 bool CanonicalDocument::is_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature feature) const
@@ -109,6 +121,7 @@ void CanonicalDocument::set_host(RefPtr<WebContentPage> host)
         if (auto site = URL::Site::serialize_for_partitioning(m_origin); site.has_value() && !is_pdf_viewer)
             m_host->client().did_host_document_of_site(site.release_value());
         m_host->client().note_hosted_document(*this);
+        send_browser_ui_presentation();
     }
 }
 
@@ -141,6 +154,7 @@ void CanonicalDocument::make_active()
     // AD-HOC: Make a window reused from an initial about:blank take this document as its associated Document only now
     //         that this document is made active. See create().
     window.set_associated_document({}, *this);
+    send_browser_ui_presentation();
 }
 
 }

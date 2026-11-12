@@ -23,6 +23,7 @@
 #include <LibWebCommon/Interaction/GestureConfiguration.h>
 #include <LibWebCommon/Permissions/Permissions.h>
 #include <LibWebCommon/WebView/BrowsingBehavior.h>
+#include <LibWebCommon/WebView/BrowserUIPresentation.h>
 #include <LibWebCommon/WebView/ContentBlockerSocialEmbedTags.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/Options.h>
@@ -66,11 +67,6 @@ enum class ColorTheme : u8 {
 #define __ENUMERATE_COLOR_THEME(name, string) name,
     ENUMERATE_COLOR_THEMES(__ENUMERATE_COLOR_THEME)
 #undef __ENUMERATE_COLOR_THEME
-};
-
-enum class BrowserUIDensity : u8 {
-    Regular,
-    Compact,
 };
 
 struct Appearance {

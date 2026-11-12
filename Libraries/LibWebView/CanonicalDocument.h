@@ -34,7 +34,7 @@ public:
         Yes,
     };
 
-    static NonnullRefPtr<CanonicalDocument> create(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin, NonnullRefPtr<CanonicalBrowsingContext>, NonnullRefPtr<CanonicalWindow>, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank, Optional<String> document_identity = {});
+    static NonnullRefPtr<CanonicalDocument> create(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin, NonnullRefPtr<CanonicalBrowsingContext>, NonnullRefPtr<CanonicalWindow>, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank, Optional<String> document_identity = {}, bool is_browser_error_document = false);
 
     ~CanonicalDocument();
 
@@ -49,6 +49,7 @@ public:
     // Retains the exact native navigation response while this document may still consume its RequestServer lease.
     RefPtr<BrowserOwnedNavigation> const& browser_owned_navigation() const { return m_browser_owned_navigation; }
     void set_browser_owned_navigation(RefPtr<BrowserOwnedNavigation> owner);
+    void send_browser_ui_presentation() const;
 
     // https://dom.spec.whatwg.org/#concept-document-origin
     URL::Origin const& origin() const { return m_origin; }
@@ -116,11 +117,12 @@ public:
     // The host of the WebUI the document displays, if it was created from the about: URL of a page with a channel to
     // the UI process.
     Optional<String> const& web_ui_host() const { return m_web_ui_host; }
+    bool is_browser_ui_document() const { return m_is_browser_ui_document; }
 
     void make_active();
 
 private:
-    CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin, NonnullRefPtr<CanonicalBrowsingContext>, NonnullRefPtr<CanonicalWindow>, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank, Optional<String> document_identity);
+    CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL creation_url, URL::Origin, NonnullRefPtr<CanonicalBrowsingContext>, NonnullRefPtr<CanonicalWindow>, Web::HTML::SandboxingFlagSet active_sandboxing_flag_set, IsInitialAboutBlank, Optional<String> document_identity, bool is_browser_error_document);
 
     Web::HTML::CrossProcessId m_id;
     URL::URL m_creation_url;
@@ -138,6 +140,7 @@ private:
     u32 m_unload_counter { 0 };
     bool m_is_local_file_content { false };
     Optional<String> m_web_ui_host;
+    bool m_is_browser_ui_document { false };
     RefPtr<WebContentPage> m_host;
 };
 

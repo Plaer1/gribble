@@ -30,6 +30,7 @@ public:
 
     virtual void create_platform_actions() = 0;
     virtual Optional<String> ui_font_family() const = 0;
+    virtual Vector<String> available_ui_font_families() const = 0;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const = 0;
     virtual Optional<String> system_font_family() const = 0;
     virtual bool supports_picture_in_picture() const = 0;
@@ -135,6 +136,7 @@ private:
     virtual void on_devtools_disabled() const override;
     virtual void create_platform_actions() override;
     virtual Optional<String> ui_font_family() const override;
+    virtual Vector<String> available_ui_font_families() const override;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const override;
     virtual Optional<String> system_font_family() const override;
     virtual void focus_page_from_notification(WebView::WebContentPage& page) override;

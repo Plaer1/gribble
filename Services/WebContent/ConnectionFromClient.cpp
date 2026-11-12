@@ -260,17 +260,21 @@ void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::Fi
 void ConnectionFromClient::initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state)
 {
     m_page_host->initialize(initial_page_id, move(remote_navigables), root_navigable_id, cross_process_id_allocator, move(initial_history_entry), initial_document_id, system_visibility_state);
+    if (auto page = m_page_host->page(initial_page_id); page.has_value())
+        page->set_browser_ui_presentation(m_browser_ui_presentation);
 }
 
 void ConnectionFromClient::create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables)
 {
     auto& page = m_page_host->create_page(page_id);
+    page.set_browser_ui_presentation(m_browser_ui_presentation);
     page.page().create_remote_navigable_graph(move(remote_navigables));
 }
 
 void ConnectionFromClient::create_embedded_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state)
 {
     auto& page = m_page_host->create_page(page_id);
+    page.set_browser_ui_presentation(m_browser_ui_presentation);
     page.page().set_system_visibility_state(system_visibility_state);
     page.page().create_remote_navigable_graph(move(remote_navigables));
     page.page().begin_hosting(root_navigable_id, initial_history_entry);
@@ -3936,6 +3940,34 @@ void ConnectionFromClient::system_time_zone_changed()
 void ConnectionFromClient::set_system_font_family(String family)
 {
     Web::Platform::FontPlugin::the().set_system_font_family(FlyString { family });
+}
+
+void ConnectionFromClient::set_browser_ui_document_presentation(
+    Web::PageId page_id, Web::HTML::CrossProcessId document_id,
+    bool is_browser_ui_document)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->set_browser_ui_document_presentation(document_id,
+            is_browser_ui_document);
+}
+
+void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles)
+{
+    VERIFY(density <= to_underlying(WebView::BrowserUIDensity::Compact));
+    if (font_size.has_value() && (*font_size < 10 || *font_size > 24))
+        font_size.clear();
+    if (font_family.has_value() && (font_family->is_empty() || font_family->bytes().size() > 128))
+        font_family.clear();
+
+    m_browser_ui_presentation = {
+        .font_family = move(font_family),
+        .font_size = font_size,
+        .density = static_cast<WebView::BrowserUIDensity>(density),
+        .compact_tab_titles = compact_tab_titles,
+    };
+    m_page_host->for_each_page([&](PageClient& page) {
+        page.set_browser_ui_presentation(m_browser_ui_presentation);
+    });
 }
 
 void ConnectionFromClient::set_gamepad_state_buffer(Web::Gamepad::GamepadStateBuffer gamepad_state_buffer)

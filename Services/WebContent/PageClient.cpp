@@ -31,14 +31,15 @@
 #include <LibJS/Runtime/ConsoleObject.h>
 #include <LibMedia/Sinks/AudioOutputFactory.h>
 #include <LibMediaClient/RemotePlaybackManager.h>
+#include <LibWeb/CSS/Serialize.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
 #include <LibWeb/CSS/StyleSheetImport.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/ContentBlocking/DocumentCosmeticRuntime.h>
-#include <LibWeb/Customization/ScriptWorld.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
+#include <LibWeb/Customization/ScriptWorld.h>
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -51,6 +52,7 @@
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Geolocation/GeolocationCoordinates.h>
 #include <LibWeb/Geolocation/GeolocationPositionError.h>
+#include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/FormStateObservation.h>
@@ -66,12 +68,14 @@
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
+#include <LibWeb/HTML/TagNames.h>
 #include <LibWeb/HTML/TextDirectiveGenerator.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Namespace.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
@@ -1338,6 +1342,11 @@ GC::Ptr<WebContentConsoleClient> PageClient::attach_js_console(Web::DOM::Documen
 
 void PageClient::page_did_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id)
 {
+    if (m_is_browser_ui_document && m_browser_ui_document_id.has_value() && *m_browser_ui_document_id == document_id) {
+        auto document = page().top_level_traversable()->active_document();
+        if (document && document->id() == document_id)
+            update_browser_ui_document_presentation(*document);
+    }
     remove_pending_document_script_snapshot(document_id);
     client().async_did_finish_loading(m_id, navigable_id, document_id);
 }
@@ -2897,6 +2906,69 @@ void PageClient::set_content_blocking_statistics_epoch(u64 epoch)
     m_content_blocking_statistics_epoch = epoch;
     m_reported_blocked_decision_count = 0;
     m_last_sent_reported_blocked_decision_count = 0;
+}
+
+void PageClient::set_browser_ui_presentation(
+    WebView::BrowserUIPresentation presentation)
+{
+    m_browser_ui_presentation = move(presentation);
+    if (!m_is_browser_ui_document || !m_browser_ui_document_id.has_value())
+        return;
+    auto document = page().top_level_traversable()->active_document();
+    if (document && document->id() == *m_browser_ui_document_id)
+        update_browser_ui_document_presentation(*document);
+}
+
+void PageClient::set_browser_ui_document_presentation(
+    Web::HTML::CrossProcessId document_id, bool is_browser_ui_document)
+{
+    m_browser_ui_document_id = document_id;
+    m_is_browser_ui_document = is_browser_ui_document;
+    auto document = page().top_level_traversable()->active_document();
+    if (document && document->id() == document_id)
+        update_browser_ui_document_presentation(*document);
+}
+
+void PageClient::update_browser_ui_document_presentation(
+    Web::DOM::Document& document)
+{
+    if (!m_is_browser_ui_document || !document.document_element())
+        return;
+
+    auto style_id = MUST(String::formatted("__ladybird_browser_ui_{}_{}",
+        document.id().namespace_id, document.id().local_id));
+    auto style_id_utf16 = Utf16String::from_utf8(style_id);
+    auto style_element = document.get_element_by_id(style_id_utf16.utf16_view());
+    if (!style_element || style_element->namespace_uri() != Web::Namespace::HTML || style_element->local_name() != Web::HTML::TagNames::style) {
+        style_element = MUST(Web::DOM::create_element(
+            document, Web::HTML::TagNames::style, Web::Namespace::HTML));
+        style_element->set_attribute_value(Web::HTML::AttributeNames::id,
+            style_id_utf16);
+        MUST(document.document_element()->append_child(*style_element));
+    }
+
+    StringBuilder css;
+    css.append(":root {"sv);
+    if (m_browser_ui_presentation.font_family.has_value()) {
+        css.append("--browser-ui-font-family: "sv);
+        Web::CSS::serialize_a_string(
+            css, Utf16String::from_utf8(*m_browser_ui_presentation.font_family).utf16_view());
+        css.append(";"sv);
+    }
+    if (m_browser_ui_presentation.font_size.has_value())
+        css.appendff("--browser-ui-font-size: {}px;",
+            *m_browser_ui_presentation.font_size);
+    css.append("}"sv);
+    if (m_browser_ui_presentation.font_family.has_value())
+        css.append("body { font-family: var(--browser-ui-font-family), system-ui, sans-serif !important; }"sv);
+    if (m_browser_ui_presentation.font_size.has_value())
+        css.append("body { font-size: var(--browser-ui-font-size) !important; }"sv);
+    MUST(style_element->set_text_content(Utf16String::from_utf8(css.to_string())));
+    auto attribute = Utf16FlyString::from_utf8("data-browser-ui-density"sv);
+    auto value = m_browser_ui_presentation.density == WebView::BrowserUIDensity::Compact
+        ? "compact"_utf16
+        : "regular"_utf16;
+    document.document_element()->set_attribute_value(attribute, value);
 }
 
 ErrorOr<void> PageClient::start_content_blocker_element_picker(bool zapper)

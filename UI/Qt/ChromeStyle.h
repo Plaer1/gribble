@@ -39,6 +39,9 @@ enum class LoadingPhase : u8 {
 };
 
 bool is_dark(QPalette const&);
+int density_metric(int regular, int compact);
+bool compact_density();
+bool compact_tab_titles_enabled();
 
 // A QGraphicsDropShadowEffect spreads its blur far less than a CSS shadow with the same blur radius does. Measured against
 // the design, a blur radius 2.5 times the CSS one matches its shadows.

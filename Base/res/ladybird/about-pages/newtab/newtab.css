@@ -5,7 +5,7 @@
 
 :root {
     color-scheme: light dark;
-    font: 16px/1.5 system-ui, sans-serif;
+    font: var(--browser-ui-font-size, 16px)/1.5 var(--browser-ui-font-family, system-ui), sans-serif;
     --surface: Canvas;
     --surface-raised: color-mix(in srgb, Canvas 92%, CanvasText 8%);
     --border: color-mix(in srgb, CanvasText 20%, transparent);
@@ -165,3 +165,8 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0s !important; }
 }
+
+html[data-browser-ui-density="compact"] main { margin-top: 1rem; }
+html[data-browser-ui-density="compact"] .page-heading { margin-bottom: 1rem; }
+html[data-browser-ui-density="compact"] .widget-grid { gap: 0.6rem; }
+html[data-browser-ui-density="compact"] .widget { padding: 0.6rem; }

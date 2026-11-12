@@ -5,6 +5,7 @@
  */
 
 #include <AK/Platform.h>
+#include <UI/Qt/Application.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
@@ -31,6 +32,21 @@
 #endif
 
 namespace Ladybird::ChromeStyle {
+
+bool compact_density()
+{
+    return Application::is_initialized() && Application::settings().appearance().density == WebView::BrowserUIDensity::Compact;
+}
+
+int density_metric(int regular, int compact)
+{
+    return compact_density() ? compact : regular;
+}
+
+bool compact_tab_titles_enabled()
+{
+    return Application::is_initialized() && Application::settings().appearance().compact_tab_titles;
+}
 
 bool is_dark(QPalette const& palette)
 {
@@ -1944,11 +1960,16 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
     auto text_color = !enabled ? Theme::chrome().disabled : (selected ? QColor(Qt::white) : panel.text);
     auto secondary_color = !enabled ? Theme::chrome().disabled : (selected ? QColor(Qt::white) : panel.shortcut);
 
-    auto content = rect.adjusted(MENU_ROW_INSET, 0, -MENU_ROW_INSET, 0);
+    auto const row_inset = density_metric(MENU_ROW_INSET, 7);
+    auto const icon_size = density_metric(MENU_ICON_SIZE, 14);
+    auto const icon_gap = density_metric(MENU_ICON_GAP, 4);
+    auto const chevron_size = density_metric(MENU_CHEVRON_SIZE, 10);
+    auto const shortcut_gap = density_metric(MENU_SHORTCUT_GAP, 18);
+    auto content = rect.adjusted(row_inset, 0, -row_inset, 0);
 
     // A check mark or an icon leads the row, in a column the rows of the menu share.
     if (menu_item_has_leading_column(item)) {
-        QRect leading { content.left(), content.top() + ((content.height() - MENU_ICON_SIZE) / 2), MENU_ICON_SIZE, MENU_ICON_SIZE };
+        QRect leading { content.left(), content.top() + ((content.height() - icon_size) / 2), icon_size, icon_size };
         if (item.checkType != QStyleOptionMenuItem::NotCheckable && item.checked) {
             QPainterPath check;
             check.moveTo(3.5, 8.5);
@@ -1963,23 +1984,23 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
         } else if (!item.icon.isNull()) {
             item.icon.paint(&painter, leading, Qt::AlignCenter, enabled ? (selected ? QIcon::Selected : QIcon::Normal) : QIcon::Disabled);
         }
-        content.setLeft(leading.right() + 1 + MENU_ICON_GAP);
+        content.setLeft(leading.right() + 1 + icon_gap);
     }
 
     if (item.menuItemType == QStyleOptionMenuItem::SubMenu) {
-        QRect chevron { content.right() + 1 - MENU_CHEVRON_SIZE, content.top() + ((content.height() - MENU_CHEVRON_SIZE) / 2), MENU_CHEVRON_SIZE, MENU_CHEVRON_SIZE };
+        QRect chevron { content.right() + 1 - chevron_size, content.top() + ((content.height() - chevron_size) / 2), chevron_size, chevron_size };
         QPainterPath path;
         path.moveTo(6, 3.5);
         path.lineTo(10.5, 8);
         path.lineTo(6, 12.5);
         painter.save();
         painter.translate(chevron.topLeft());
-        painter.scale(MENU_CHEVRON_SIZE / 16.0, MENU_CHEVRON_SIZE / 16.0);
+        painter.scale(chevron_size / 16.0, chevron_size / 16.0);
         painter.setPen(QPen(secondary_color, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         painter.setBrush(Qt::NoBrush);
         painter.drawPath(path);
         painter.restore();
-        content.setRight(chevron.left() - MENU_SHORTCUT_GAP);
+        content.setRight(chevron.left() - shortcut_gap);
     }
 
     auto text_flags = Qt::AlignVCenter | Qt::TextSingleLine | (underlines_mnemonics ? Qt::TextShowMnemonic : Qt::TextHideMnemonic);
@@ -2030,7 +2051,7 @@ public:
         if (metric == PM_MenuPanelWidth)
             return 1;
         if (metric == PM_MenuHMargin || metric == PM_MenuVMargin)
-            return MENU_PADDING - 1;
+            return density_metric(MENU_PADDING - 1, 2);
         return QProxyStyle::pixelMetric(metric, option, widget);
     }
 
@@ -2052,16 +2073,25 @@ public:
         if (type == CT_MenuItem) {
             if (auto const* item = qstyleoption_cast<QStyleOptionMenuItem const*>(option)) {
                 if (item->menuItemType == QStyleOptionMenuItem::Separator)
-                    return { contents_size.width(), MENU_SEPARATOR_HEIGHT };
+                    return { contents_size.width(), density_metric(MENU_SEPARATOR_HEIGHT, 8) };
                 // A select's options have no shortcuts, and sit in compact rows like the options of a list box.
                 bool const is_select_dropdown = widget && widget->objectName() == QLatin1StringView("LadybirdSelectDropdown");
                 // NB: Qt measures the label and the shortcut column into the contents' width.
-                auto width = contents_size.width() + (2 * MENU_ROW_INSET) + (is_select_dropdown ? 0 : MENU_SHORTCUT_GAP);
+                auto const row_inset = density_metric(MENU_ROW_INSET, 7);
+                auto const icon_size = density_metric(MENU_ICON_SIZE, 14);
+                auto const icon_gap = density_metric(MENU_ICON_GAP, 4);
+                auto const chevron_size = density_metric(MENU_CHEVRON_SIZE, 10);
+                auto const shortcut_gap = density_metric(MENU_SHORTCUT_GAP, 18);
+                auto width = contents_size.width() + (2 * row_inset) + (is_select_dropdown ? 0 : shortcut_gap);
                 if (menu_item_has_leading_column(*item))
-                    width += MENU_ICON_SIZE + MENU_ICON_GAP;
+                    width += icon_size + icon_gap;
                 if (item->menuItemType == QStyleOptionMenuItem::SubMenu)
-                    width += MENU_CHEVRON_SIZE + MENU_SHORTCUT_GAP;
-                return { width, is_select_dropdown ? SELECT_DROPDOWN_ROW_HEIGHT : MENU_ROW_HEIGHT };
+                    width += chevron_size + shortcut_gap;
+                auto const base_height = is_select_dropdown ? density_metric(SELECT_DROPDOWN_ROW_HEIGHT, 19) : density_metric(MENU_ROW_HEIGHT, 22);
+                auto const text_height = qMax(contents_size.height(), item->fontMetrics.height());
+                auto const vertical_padding = density_metric(5, 3);
+                auto const height = qMax(base_height, text_height + (2 * vertical_padding));
+                return { width, height };
             }
         }
         return QProxyStyle::sizeFromContents(type, option, contents_size, widget);

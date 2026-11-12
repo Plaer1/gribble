@@ -46,6 +46,7 @@
 #include <LibWebCommon/WebView/Debugger.h>
 #include <LibWebCommon/WebView/Geolocation.h>
 #include <LibWebCommon/WebView/PageInfo.h>
+#include <LibWebCommon/WebView/BrowserUIPresentation.h>
 #include <WebContent/Forward.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentConsoleClient.h>
@@ -356,6 +357,8 @@ private:
 
     virtual void system_time_zone_changed() override;
     virtual void set_system_font_family(String family) override;
+    virtual void set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles) override;
+    virtual void set_browser_ui_document_presentation(Web::PageId page_id, Web::HTML::CrossProcessId document_id, bool is_browser_ui_document) override;
 
     virtual void set_gamepad_state_buffer(Web::Gamepad::GamepadStateBuffer gamepad_state_buffer) override;
     virtual void gamepad_connected(Web::Gamepad::GamepadDescription description) override;
@@ -389,6 +392,7 @@ private:
     RefPtr<TestConnection> m_test_connection;
     RefPtr<Web::Compositor::CompositorConnection> m_compositor_connection;
     NonnullOwnPtr<PageHost> m_page_host;
+    WebView::BrowserUIPresentation m_browser_ui_presentation;
     OwnPtr<DevToolsDebugger> m_devtools_debugger;
 
     bool m_did_notify_started_using_gamepads { false };

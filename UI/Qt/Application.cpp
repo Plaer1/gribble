@@ -101,6 +101,7 @@
 #include <QFileDialog>
 #include <QFileOpenEvent>
 #include <QFont>
+#include <QFontDatabase>
 #include <QKeySequence>
 #include <QLocale>
 #include <QLoggingCategory>
@@ -757,6 +758,7 @@ Hub::UIInfo Application::current_ui_info() const
 {
     Hub::UIInfo info;
     info.ui_font_family = ui_font_family();
+    info.available_ui_font_families = available_ui_font_families();
     info.system_font_family = system_font_family();
     info.interface_color_scheme = interface_color_scheme();
     info.supports_picture_in_picture = supports_picture_in_picture();
@@ -1188,6 +1190,8 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
     qputenv("NO_AT_BRIDGE", "1");
 #endif
     m_application = make<LadybirdQApplication>(arguments);
+    // Keep the platform font used by ordinary WebContent system-ui independent of browser UI preferences.
+    m_platform_ui_font = QGuiApplication::font();
 #if defined(AK_OS_MACOS)
     // NB: Qt owns its converters, and deletes them along with the QApplication.
     new PNGMimeConverter;
@@ -1220,6 +1224,38 @@ Optional<String> Application::ui_font_family() const
     if (!m_application)
         return {};
     return ak_string_from_qstring(QGuiApplication::font().family());
+}
+
+Vector<String> Application::available_ui_font_families() const
+{
+    Vector<String> families;
+    auto qt_families = QFontDatabase::families();
+    qt_families.removeDuplicates();
+    qt_families.sort(Qt::CaseInsensitive);
+    families.ensure_capacity(qt_families.size());
+    for (auto const& family : qt_families)
+        families.append(ak_string_from_qstring(family));
+    return families;
+}
+
+void Application::apply_browser_ui_appearance()
+{
+    if (!m_application || !m_platform_ui_font.has_value())
+        return;
+
+    auto font = *m_platform_ui_font;
+    auto const& appearance = settings().appearance();
+    if (appearance.browser_font_family.has_value()) {
+        auto family = qstring_from_ak_string(*appearance.browser_font_family);
+        if (QFontDatabase::families().contains(family, Qt::CaseInsensitive))
+            font.setFamily(family);
+    }
+    if (appearance.browser_font_size.has_value())
+        font.setPixelSize(*appearance.browser_font_size);
+    QGuiApplication::setFont(font);
+
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_ui_info_changed(current_ui_info());
 }
 
 // The widgets' palette follows the interface theme, and the system's appearance when the theme follows the system.
@@ -1295,7 +1331,9 @@ Optional<String> Application::system_font_family() const
 #if defined(AK_OS_MACOS)
     return {};
 #else
-    return ui_font_family();
+    if (!m_platform_ui_font.has_value())
+        return {};
+    return ak_string_from_qstring(m_platform_ui_font->family());
 #endif
 }
 

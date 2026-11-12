@@ -7,6 +7,8 @@
 }
 
 body {
+    font-family: var(--browser-ui-font-family, system-ui), sans-serif;
+    font-size: var(--browser-ui-font-size, 14px);
     max-width: 800px;
 
     margin: 0 auto;
@@ -187,3 +189,9 @@ header h1 {
 .menu-item:hover {
     background-color: var(--menu-item-hover-color, var(--menu-toggle-hover-color, var(--item-hover-color)));
 }
+
+html[data-browser-ui-density="compact"] body { padding: 12px; }
+html[data-browser-ui-density="compact"] header { gap: 8px; margin-bottom: 10px; }
+html[data-browser-ui-density="compact"] .card-body { padding: 12px; }
+html[data-browser-ui-density="compact"] .card { margin-bottom: 10px; }
+html[data-browser-ui-density="compact"] .card-group:not(.hidden) ~ .card-group:not(.hidden) { margin-top: 10px; padding-top: 10px; }
