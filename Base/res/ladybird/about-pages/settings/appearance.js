@@ -18,6 +18,7 @@ function setSegmentedValue(control, value) {
 }
 
 let APPEARANCE = {};
+let AVAILABLE_BROWSER_FONT_FAMILIES = [];
 
 const loadFeatures = features => {
     showMenuBarGroup.classList.toggle("hidden", !features?.menuBar);
@@ -35,11 +36,16 @@ const loadSettings = settings => {
     setSegmentedValue(interfaceTheme, APPEARANCE.interfaceTheme || "system");
     setSegmentedValue(websiteColorScheme, APPEARANCE.websiteColorScheme || "system");
     setSegmentedValue(colorTheme, APPEARANCE.colorTheme || "neutral");
-    const families = settings.availableBrowserFontFamilies || [];
+    if (Object.hasOwn(settings, "availableBrowserFontFamilies")) {
+        const families = settings.availableBrowserFontFamilies;
+        AVAILABLE_BROWSER_FONT_FAMILIES = Array.isArray(families) ? families.filter(family => typeof family === "string") : [];
+    }
     const selectedFamily = APPEARANCE.browserFontFamily || "";
-    browserUIFontFamily.replaceChildren(new Option("System default", ""));
-    for (const family of families) browserUIFontFamily.add(new Option(family, family));
-    if (selectedFamily && !families.includes(selectedFamily)) browserUIFontFamily.add(new Option(`${selectedFamily} (unavailable; using fallback)`, selectedFamily));
+    if (Object.hasOwn(settings, "availableBrowserFontFamilies") || browserUIFontFamily.options.length === 0) {
+        browserUIFontFamily.replaceChildren(new Option("System default", ""));
+        for (const family of AVAILABLE_BROWSER_FONT_FAMILIES) browserUIFontFamily.add(new Option(family, family));
+        if (selectedFamily && !AVAILABLE_BROWSER_FONT_FAMILIES.includes(selectedFamily)) browserUIFontFamily.add(new Option(`${selectedFamily} (unavailable; using fallback)`, selectedFamily));
+    }
     browserUIFontFamily.value = selectedFamily;
     browserUIFontSize.value = APPEARANCE.browserFontSize ? String(APPEARANCE.browserFontSize) : "";
     browserUIDensity.value = APPEARANCE.density || "regular";
