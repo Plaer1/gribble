@@ -452,6 +452,8 @@ private:
             .url = url,
             .headers = { { "User-Agent"sv, ""sv } },
             .cache_mode = HTTP::CacheMode::NoStore,
+            .reload_navigation = false,
+            .reloaded_document_same_site_status = {},
             .include_credentials = HTTP::Cookie::IncludeCredentials::No,
             .same_site_context = browser_owned_get_context(),
             .network_isolation_key = key,
