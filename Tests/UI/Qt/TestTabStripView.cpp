@@ -385,6 +385,49 @@ TEST_CASE(horizontal_accessibility_uses_tab_roles)
     EXPECT_EQ(tab->text(QAccessible::Name), QStringLiteral("Horizontal tab"));
 }
 
+
+TEST_CASE(hidden_or_modified_close_glyph_hit_regions_remain_tab_selection)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "Selected"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+        { .id = 2, .window_id = 1, .title = "Target"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+    }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.resize(480, 40);
+    view.show();
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    view.set_selected(ModelItemId::tab(1));
+    size_t closes = 0;
+    view.set_on_close_requested([&](auto) { ++closes; });
+    QApplication::processEvents();
+
+    auto target = view.item_rect_global(ModelItemId::tab(2));
+    ASSERT(target.has_value());
+    auto hidden_close_point = QPoint(target->right() - 17, target->center().y());
+    auto local = view.viewport()->mapFromGlobal(hidden_close_point);
+    auto global = view.viewport()->mapToGlobal(local);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(local), QPointF(local), QPointF(global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local), QPointF(local), QPointF(global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &release);
+    EXPECT_EQ(closes, 0u);
+    EXPECT_EQ(view.selected(), Optional<ModelItemId> { ModelItemId::tab(2) });
+
+    auto selected = view.item_rect_global(ModelItemId::tab(2));
+    ASSERT(selected.has_value());
+    auto modified_close_point = QPoint(selected->right() - 17, selected->center().y());
+    local = view.viewport()->mapFromGlobal(modified_close_point);
+    global = view.viewport()->mapToGlobal(local);
+    QMouseEvent modified_press(QEvent::MouseButtonPress, QPointF(local), QPointF(local), QPointF(global), Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
+    QApplication::sendEvent(view.viewport(), &modified_press);
+    QMouseEvent modified_release(QEvent::MouseButtonRelease, QPointF(local), QPointF(local), QPointF(global), Qt::LeftButton, Qt::NoButton, Qt::ControlModifier);
+    QApplication::sendEvent(view.viewport(), &modified_release);
+    EXPECT_EQ(closes, 0u);
+    EXPECT(view.selected_tab_ids().contains(2));
+}
+
 TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_keeps_viewport)
 {
     TabModel model;

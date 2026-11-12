@@ -1369,9 +1369,9 @@ void TabStripView::mousePressEvent(QMouseEvent* event)
         return;
     }
     setFocus(Qt::MouseFocusReason);
-    if (event->button() == Qt::LeftButton && item->kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_close_button) {
+    if (event->button() == Qt::LeftButton && event->modifiers() == Qt::NoModifier && item->kind == WebView::ModelItemId::Kind::Tab) {
         auto index = index_of(item.value());
-        if (index.has_value() && close_button_rect(index.value()).contains(event->position().toPoint())) {
+        if (index.has_value() && close_button_visible(item.value()) && close_button_rect(index.value()).contains(event->position().toPoint())) {
             m_close_button_pressed = item.value();
             m_close_button_hovered = item.value();
             viewport()->update(item_rect(index.value()));
