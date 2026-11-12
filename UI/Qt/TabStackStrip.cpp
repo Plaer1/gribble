@@ -60,8 +60,10 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
     m_up_button->setToolButtonStyle(Qt::ToolButtonTextOnly);
     m_breadcrumb_layout->addWidget(m_up_button);
     m_layout->addWidget(m_primary_strip);
-    m_layout->addLayout(m_breadcrumb_layout);
+    // Keep the deepest child row in its historical slot. Intermediate rows are inserted
+    // immediately before it as the selected stack path grows.
     m_layout->addWidget(m_secondary_strip);
+    m_layout->addLayout(m_breadcrumb_layout);
 
     m_primary_strip->set_projection(TabStripView::Axis::Horizontal);
     m_secondary_strip->set_projection(TabStripView::Axis::Horizontal, WebView::StackId { 0 }, false);
@@ -124,7 +126,7 @@ void TabStackStrip::apply_chrome_palette(QPalette const& palette)
 {
     setPalette(palette);
     setAutoFillBackground(true);
-    for (auto* strip : { m_primary_strip.data(), m_secondary_strip }) {
+    for (auto* strip : all_projection_views()) {
         strip->setPalette(palette);
         strip->viewport()->setPalette(palette);
     }
@@ -142,10 +144,10 @@ void TabStackStrip::set_presentation_options(TabStripView::PresentationOptions o
         cancel_drag();
     m_presentation_options = options;
     auto application_font = QApplication::font();
-    m_primary_strip->setFont(application_font);
-    m_secondary_strip->setFont(application_font);
-    m_primary_strip->set_presentation_options(options);
-    m_secondary_strip->set_presentation_options(options);
+    for (auto* strip : all_projection_views()) {
+        strip->setFont(application_font);
+        strip->set_presentation_options(options);
+    }
     if (auto* popup_strip = compact_stack_popup_strip()) {
         popup_strip->setFont(application_font);
         popup_strip->set_presentation_options(options);
@@ -155,51 +157,132 @@ void TabStackStrip::set_presentation_options(TabStripView::PresentationOptions o
 
 void TabStackStrip::forward_requested_actions()
 {
-    auto install = [this](TabStripView& view) {
-        view.set_on_activate([this](auto item) { handle_user_activation(item); });
-        view.set_cycle_callback([this](int direction) {
-            if (m_cycle_callback)
-                m_cycle_callback(direction);
+    for (auto* view : all_projection_views())
+        configure_projection_view(*view, view == m_primary_strip.data());
+}
+
+void TabStackStrip::configure_projection_view(TabStripView& view, bool is_primary)
+{
+    view.set_on_activate([this](auto item) { handle_user_activation(item); });
+    view.set_cycle_callback([this](int direction) {
+        if (m_cycle_callback)
+            m_cycle_callback(direction);
+    });
+    view.set_on_leaf_double_clicked([this](auto item) {
+        if (item.kind == WebView::ModelItemId::Kind::Tab && m_on_leaf_double_clicked)
+            m_on_leaf_double_clicked(item.value);
+    });
+    view.set_on_context_requested([this](auto item, auto position) {
+        if (m_on_context_requested)
+            m_on_context_requested(item, position);
+    });
+    view.set_on_reorder_requested([this](auto item, int direction) {
+        if (m_on_reorder_requested)
+            m_on_reorder_requested(item, direction);
+    });
+    view.set_on_close_requested([this](auto item) {
+        if (m_on_close_requested)
+            m_on_close_requested(item);
+    });
+    view.set_on_stack_toggle_requested([this](auto item) {
+        if (m_on_stack_toggle_requested)
+            m_on_stack_toggle_requested(item);
+    });
+    view.set_on_drag_event([this](auto const& event) { handle_drag_event(event); });
+    view.set_native_drag_callbacks(
+        [this](auto item) -> Optional<String> {
+            if (!m_native_drag_ticket_callback || !model_item_exists_in_window(item))
+                return {};
+            return m_native_drag_ticket_callback(item);
+        },
+        [this, is_primary](auto ticket, auto position, auto target, bool is_drop) {
+            return handle_native_drag_event(ticket, position, target, is_drop, is_primary);
+        },
+        [this](auto ticket, bool accepted) {
+            if (m_native_drag_finish_callback)
+                m_native_drag_finish_callback(ticket, accepted);
+            cancel_drag();
         });
-        view.set_on_leaf_double_clicked([this](auto item) {
-            if (item.kind == WebView::ModelItemId::Kind::Tab && m_on_leaf_double_clicked)
-                m_on_leaf_double_clicked(item.value);
+}
+
+void TabStackStrip::apply_providers_to_projection_view(TabStripView& view)
+{
+    view.set_icon_provider([this](WebView::SessionTabId id) { return m_icon_provider ? m_icon_provider(id) : QIcon {}; });
+    view.set_loading_provider([this](WebView::SessionTabId id) { return m_loading_provider && m_loading_provider(id); });
+    view.set_attention_provider([this](WebView::SessionTabId id) { return m_attention_provider && m_attention_provider(id); });
+    view.set_thumbnail_provider([this](WebView::SessionTabId id, QSize size) { return m_thumbnail_provider ? m_thumbnail_provider(id, size) : Optional<QPixmap> {}; });
+    view.set_memory_details_provider([this](WebView::SessionTabId id) { return m_memory_details_provider ? m_memory_details_provider(id) : QString {}; });
+}
+
+void TabStackStrip::ensure_intermediate_strip_count(size_t count)
+{
+    while (m_intermediate_strips.size() < count) {
+        auto* strip = new TabStripView(m_model, m_window_id, this);
+        strip->set_drag_autoscroll_enabled(false);
+        strip->set_projection(TabStripView::Axis::Horizontal, WebView::StackId { 0 }, false);
+        strip->setFont(QApplication::font());
+        strip->setPalette(palette());
+        strip->viewport()->setPalette(palette());
+        strip->set_presentation_options(m_presentation_options);
+        strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        auto row_height = m_presentation_options.show_tab_thumbnails
+            ? max(m_presentation_options.horizontal_row_height, m_presentation_options.tab_thumbnail_height + 8)
+            : m_presentation_options.horizontal_row_height;
+        strip->setFixedHeight(row_height);
+        auto index = m_layout->indexOf(m_secondary_strip);
+        m_layout->insertWidget(index < 0 ? m_layout->count() - 1 : index, strip);
+        m_intermediate_strips.append(strip);
+        m_configured_intermediate_roots.append(WebView::StackId { 0 });
+        configure_projection_view(*strip, false);
+        apply_providers_to_projection_view(*strip);
+        QObject::connect(strip->horizontalScrollBar(), &QScrollBar::rangeChanged, this, [this](int, int) {
+            update_horizontal_row_heights();
         });
-        view.set_on_context_requested([this](auto item, auto position) {
-            if (m_on_context_requested)
-                m_on_context_requested(item, position);
-        });
-        view.set_on_reorder_requested([this](auto item, int direction) {
-            if (m_on_reorder_requested)
-                m_on_reorder_requested(item, direction);
-        });
-        view.set_on_close_requested([this](auto item) {
-            if (m_on_close_requested)
-                m_on_close_requested(item);
-        });
-        view.set_on_stack_toggle_requested([this](auto item) {
-            if (m_on_stack_toggle_requested)
-                m_on_stack_toggle_requested(item);
-        });
-        view.set_on_drag_event([this](auto const& event) { handle_drag_event(event); });
-        auto is_primary = &view == m_primary_strip.data();
-        view.set_native_drag_callbacks(
-            [this](auto item) -> Optional<String> {
-                if (!m_native_drag_ticket_callback || !model_item_exists_in_window(item))
-                    return {};
-                return m_native_drag_ticket_callback(item);
-            },
-            [this, is_primary](auto ticket, auto position, auto target, bool is_drop) {
-                return handle_native_drag_event(ticket, position, target, is_drop, is_primary);
-            },
-            [this](auto ticket, bool accepted) {
-                if (m_native_drag_finish_callback)
-                    m_native_drag_finish_callback(ticket, accepted);
-                cancel_drag();
-            });
-    };
-    install(*m_primary_strip);
-    install(*m_secondary_strip);
+    }
+    for (size_t index = 0; index < m_intermediate_strips.size(); ++index)
+        m_intermediate_strips[index]->setVisible(index < count && m_mode == Mode::Horizontal && m_stack_presentation == StackPresentation::TwoLevel);
+}
+
+Vector<TabStripView*> TabStackStrip::all_projection_views() const
+{
+    Vector<TabStripView*> views;
+    views.ensure_capacity(m_intermediate_strips.size() + 2);
+    if (m_primary_strip)
+        views.append(m_primary_strip.data());
+    for (auto* strip : m_intermediate_strips)
+        views.append(strip);
+    if (m_secondary_strip)
+        views.append(m_secondary_strip);
+    return views;
+}
+
+Vector<TabStripView*> TabStackStrip::visible_projection_views() const
+{
+    Vector<TabStripView*> views;
+    if (m_primary_strip)
+        views.append(m_primary_strip.data());
+    if (m_mode == Mode::Horizontal && m_stack_presentation == StackPresentation::TwoLevel) {
+        auto intermediate_count = intermediate_strip_count();
+        for (size_t index = 0; index < intermediate_count; ++index)
+            views.append(m_intermediate_strips[index]);
+        if (m_shown_stack.has_value())
+            views.append(m_secondary_strip);
+    }
+    return views;
+}
+
+size_t TabStackStrip::intermediate_strip_count() const
+{
+    if (m_mode != Mode::Horizontal || m_stack_presentation != StackPresentation::TwoLevel || m_breadcrumb_path.is_empty())
+        return 0;
+    return m_breadcrumb_path.size() - 1;
+}
+
+TabStripView* TabStackStrip::intermediate_strip_at(size_t index) const
+{
+    if (index >= intermediate_strip_count() || index >= m_intermediate_strips.size())
+        return nullptr;
+    return m_intermediate_strips[index];
 }
 
 void TabStackStrip::set_native_drag_callbacks(NativeDragTicketCallback ticket, NativeDragResolveCallback resolve, NativeCrossWindowDropCallback cross_drop, NativeDragFinishCallback finish, NativeContentDropCallback content_drop)
@@ -305,13 +388,21 @@ bool TabStackStrip::model_item_exists_in_window(WebView::ModelItemId item) const
 
 void TabStackStrip::update_drag_feedback(QPoint global_position, Optional<QRect> const& target_rect)
 {
-    m_primary_strip->set_drag_feedback({}, {}, 0.0, {});
-    m_secondary_strip->set_drag_feedback({}, {}, 0.0, {});
+    for (auto* view : all_projection_views())
+        view->set_drag_feedback({}, {}, 0.0, {});
     if (!m_drag_target.has_value() || !target_rect.has_value())
         return;
 
     auto target = m_drag_target.value();
-    auto* target_view = m_primary_strip->item_rect_global(target).has_value() ? m_primary_strip.data() : m_secondary_strip;
+    TabStripView* target_view = nullptr;
+    for (auto* view : visible_projection_views()) {
+        if (view->item_rect_global(target).has_value()) {
+            target_view = view;
+            break;
+        }
+    }
+    if (!target_view)
+        return;
     auto feedback = TabStripView::DragFeedback::ReorderBefore;
     auto progress = m_drag_intent.group_progress(static_cast<u64>(max<qint64>(0, m_drag_clock.elapsed())));
     QString hint;
@@ -351,7 +442,7 @@ void TabStackStrip::update_drag_target(QPoint global_position, u64 now_ms)
     m_drag_pointer_global = global_position;
     Optional<WebView::ModelItemId> target;
     Optional<QRect> target_rect;
-    for (auto* view : { m_primary_strip.data(), m_secondary_strip }) {
+    for (auto* view : visible_projection_views()) {
         auto candidate = view->item_at_global(global_position);
         if (!candidate.has_value() || (m_drag_source.has_value() && candidate.value() == m_drag_source.value()))
             continue;
@@ -393,10 +484,7 @@ void TabStackStrip::update_drag_timer()
     }
 
     auto visible_view_at_pointer = [&]() -> TabStripView* {
-        TabStripView* views[] { m_primary_strip.data(), m_secondary_strip };
-        auto view_count = m_mode == Mode::Horizontal ? 2u : 1u;
-        for (size_t index = 0; index < view_count; ++index) {
-            auto* view = views[index];
+        for (auto* view : visible_projection_views()) {
             auto* viewport = view->viewport();
             if (!view->isVisible() || !viewport->isVisible())
                 continue;
@@ -464,10 +552,7 @@ void TabStackStrip::advance_drag_timer()
         return;
 
     TabStripView* view = nullptr;
-    TabStripView* views[] { m_primary_strip.data(), m_secondary_strip };
-    auto view_count = m_mode == Mode::Horizontal ? 2u : 1u;
-    for (size_t index = 0; index < view_count; ++index) {
-        auto* candidate = views[index];
+    for (auto* candidate : visible_projection_views()) {
         auto* viewport = candidate->viewport();
         if (!candidate->isVisible() || !viewport->isVisible())
             continue;
@@ -533,9 +618,15 @@ void TabStackStrip::handle_drag_event(TabStripView::DragEvent const& event)
     }
 
     if (event.kind == TabStripView::DragEvent::Kind::FallbackStarted) {
-        TabStripView* source_view = m_primary_strip.data();
-        if (!source_view->projects(event.source))
-            source_view = m_secondary_strip;
+        TabStripView* source_view = nullptr;
+        for (auto* view : visible_projection_views()) {
+            if (view->projects(event.source)) {
+                source_view = view;
+                break;
+            }
+        }
+        if (!source_view)
+            return;
         m_drag_ghost_hot_spot = {};
         auto preview = source_view->drag_preview(event.source, m_drag_ghost_hot_spot);
         m_drag_ghost->setPixmap(preview);
@@ -580,10 +671,8 @@ void TabStackStrip::cancel_drag()
     m_drag_pointer_global = {};
     if (m_drag_ghost)
         m_drag_ghost->hide();
-    if (m_primary_strip)
-        m_primary_strip->set_drag_feedback({}, {});
-    if (m_secondary_strip)
-        m_secondary_strip->set_drag_feedback({}, {});
+    for (auto* view : all_projection_views())
+        view->set_drag_feedback({}, {});
 }
 
 void TabStackStrip::set_primary_width(Optional<int> width)
@@ -622,6 +711,8 @@ void TabStackStrip::update_horizontal_row_heights()
 
     if (m_mode == Mode::Horizontal && m_primary_strip)
         update_height(m_primary_strip);
+    for (auto* strip : m_intermediate_strips)
+        update_height(strip);
     update_height(m_secondary_strip);
 }
 
@@ -639,6 +730,10 @@ void TabStackStrip::set_mode(Mode mode)
         m_primary_strip->setFixedHeight(row_height);
         m_secondary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         m_secondary_strip->setFixedHeight(row_height);
+        for (auto* strip : m_intermediate_strips) {
+            strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            strip->setFixedHeight(row_height);
+        }
     } else {
         m_primary_strip->setMinimumHeight(0);
         m_primary_strip->setMaximumHeight(QWIDGETSIZE_MAX);
@@ -679,6 +774,22 @@ void TabStackStrip::refresh(WebView::TabModelDelta const& delta)
         m_configured_secondary_root = configured_secondary_root;
     }
 
+    auto nested_path = m_mode == Mode::Horizontal && m_stack_presentation == StackPresentation::TwoLevel
+        ? path_to_stack(m_shown_stack.value_or(WebView::StackId { 0 }))
+        : Vector<WebView::StackId> {};
+    if (!m_shown_stack.has_value())
+        nested_path.clear();
+    ensure_intermediate_strip_count(nested_path.is_empty() ? 0 : nested_path.size() - 1);
+    for (size_t index = 0; index < (nested_path.is_empty() ? 0 : nested_path.size() - 1); ++index) {
+        auto root = nested_path[index];
+        if (m_configured_intermediate_roots[index] != root) {
+            m_intermediate_strips[index]->set_projection(TabStripView::Axis::Horizontal, root, false);
+            m_configured_intermediate_roots[index] = root;
+        } else {
+            m_intermediate_strips[index]->refresh(delta);
+        }
+    }
+
     if (!primary_projection_changed)
         m_primary_strip->refresh(delta);
     if (!secondary_projection_changed)
@@ -690,7 +801,9 @@ void TabStackStrip::refresh(WebView::TabModelDelta const& delta)
 
 size_t TabStackStrip::breadcrumb_control_count() const
 {
-    if (m_mode != Mode::Horizontal || !m_shown_stack.has_value())
+    // In horizontal TwoLevel mode each ancestor's children are a real row, so the old
+    // breadcrumb row would duplicate navigation already represented by the projections.
+    if (m_mode != Mode::Horizontal || !m_shown_stack.has_value() || m_stack_presentation == StackPresentation::TwoLevel)
         return 0;
     return m_breadcrumb_path.size() + (m_breadcrumb_path.size() > 1 ? 1 : 0);
 }
@@ -698,23 +811,23 @@ size_t TabStackStrip::breadcrumb_control_count() const
 Vector<WebView::SessionTabId> TabStackStrip::selected_tab_ids() const
 {
     Vector<WebView::SessionTabId> result;
-    auto append = [&](TabStripView const& view) {
+    auto append_selected = [&](TabStripView& view) {
         for (auto id : view.selected_tab_ids()) {
             if (!result.contains_slow(id))
                 result.append(id);
         }
     };
-    append(*m_primary_strip);
-    append(*m_secondary_strip);
+    for (auto* view : visible_projection_views())
+        append_selected(*view);
     if (m_compact_popup_strip)
-        append(*m_compact_popup_strip);
+        append_selected(*m_compact_popup_strip);
     return result;
 }
 
 void TabStackStrip::clear_multi_selection()
 {
-    m_primary_strip->clear_multi_selection();
-    m_secondary_strip->clear_multi_selection();
+    for (auto* view : all_projection_views())
+        view->clear_multi_selection();
     if (m_compact_popup_strip)
         m_compact_popup_strip->clear_multi_selection();
 }
@@ -1005,6 +1118,19 @@ void TabStackStrip::update_projections_and_selection()
     auto path = m_shown_stack.has_value() ? path_to_stack(m_shown_stack.value()) : Vector<WebView::StackId> {};
     m_breadcrumb_path = AK::move(path);
     bool horizontal = m_mode == Mode::Horizontal;
+    auto intermediate_count = horizontal && m_stack_presentation == StackPresentation::TwoLevel && !m_breadcrumb_path.is_empty()
+        ? m_breadcrumb_path.size() - 1
+        : 0;
+    ensure_intermediate_strip_count(intermediate_count);
+    for (size_t index = 0; index < m_intermediate_strips.size(); ++index) {
+        if (index >= intermediate_count)
+            continue;
+        auto root = m_breadcrumb_path[index];
+        if (m_configured_intermediate_roots[index] != root) {
+            m_intermediate_strips[index]->set_projection(TabStripView::Axis::Horizontal, root, false);
+            m_configured_intermediate_roots[index] = root;
+        }
+    }
     m_primary_strip->set_horizontal_nesting(horizontal && m_stack_presentation == StackPresentation::Accordion);
     m_primary_strip->set_stack_headers_show_active_tab(horizontal && m_stack_presentation == StackPresentation::Compact);
     if (horizontal && m_stack_presentation != StackPresentation::TwoLevel) {
@@ -1048,73 +1174,38 @@ void TabStackStrip::update_projections_and_selection()
         secondary_selection = direct_child_containing(m_current_tab.value(), m_shown_stack.value());
     m_secondary_strip->set_selected(secondary_selection);
     m_secondary_strip->setVisible(m_shown_stack.has_value());
-    m_breadcrumb_layout->setEnabled(m_shown_stack.has_value());
+    for (size_t index = 0; index < intermediate_count; ++index) {
+        Optional<WebView::ModelItemId> selection;
+        if (m_current_tab.has_value())
+            selection = direct_child_containing(m_current_tab.value(), m_breadcrumb_path[index]);
+        m_intermediate_strips[index]->set_selected(selection);
+    }
+    m_breadcrumb_layout->setEnabled(false);
     update_breadcrumb_controls();
 }
 
 void TabStackStrip::update_breadcrumb_controls()
 {
-    auto const& path = m_breadcrumb_path;
-    if (m_mode != Mode::Horizontal || !m_shown_stack.has_value() || path.size() <= 1) {
-        m_up_button->hide();
-        for (auto* button : m_breadcrumb_buttons)
-            button->hide();
-        return;
-    }
-
-    while (m_breadcrumb_buttons.size() < path.size()) {
-        auto* button = new QToolButton(this);
-        button->setToolButtonStyle(Qt::ToolButtonTextOnly);
-        m_breadcrumb_buttons.append(button);
-        m_breadcrumb_layout->addWidget(button);
-        QObject::connect(button, &QToolButton::clicked, this, [this, button] {
-            auto index = m_breadcrumb_buttons.find_first_index(button);
-            if (!index.has_value() || index.value() >= m_breadcrumb_path.size())
-                return;
-            navigate_to_stack(m_breadcrumb_path[index.value()], true);
-        });
-    }
-    for (size_t index = 0; index < path.size(); ++index) {
-        auto* stack = m_model.stack(path[index]);
-        auto* button = m_breadcrumb_buttons[index];
-        if (stack && !stack->name.is_empty()) {
-            auto name = stack->name.bytes_as_string_view();
-            button->setText(QString::fromUtf8(name.characters_without_null_termination(), static_cast<qsizetype>(name.length())));
-        } else {
-            button->setText(QStringLiteral("Stack"));
-        }
-        button->setVisible(true);
-        button->setEnabled(index + 1 < path.size());
-    }
-    for (size_t index = path.size(); index < m_breadcrumb_buttons.size(); ++index) {
-        m_breadcrumb_buttons[index]->setEnabled(false);
-        m_breadcrumb_buttons[index]->hide();
-    }
-    m_up_button->setVisible(path.size() > 1);
-    m_up_button->setEnabled(path.size() > 1);
+    // Every ancestor is now represented by its own virtual child projection. Keep the
+    // navigation path API intact, but do not add a redundant breadcrumb row.
+    m_up_button->hide();
+    for (auto* button : m_breadcrumb_buttons)
+        button->hide();
 }
 
 void TabStackStrip::set_icon_provider(Function<QIcon(WebView::SessionTabId)> provider)
 {
     // Both rows paint the same tabs, so they share this strip's provider.
     m_icon_provider = AK::move(provider);
-    m_primary_strip->set_icon_provider([this](WebView::SessionTabId id) -> QIcon {
-        return m_icon_provider ? m_icon_provider(id) : QIcon {};
-    });
-    m_secondary_strip->set_icon_provider([this](WebView::SessionTabId id) -> QIcon {
-        return m_icon_provider ? m_icon_provider(id) : QIcon {};
-    });
+    for (auto* strip : all_projection_views())
+        apply_providers_to_projection_view(*strip);
 }
 
 void TabStackStrip::set_loading_provider(Function<bool(WebView::SessionTabId)> provider)
 {
     m_loading_provider = AK::move(provider);
-    m_primary_strip->set_loading_provider([this](WebView::SessionTabId id) {
-        return m_loading_provider && m_loading_provider(id);
-    });
-    m_secondary_strip->set_loading_provider([this](WebView::SessionTabId id) {
-        return m_loading_provider && m_loading_provider(id);
-    });
+    for (auto* strip : all_projection_views())
+        apply_providers_to_projection_view(*strip);
     if (auto* popup_strip = compact_stack_popup_strip()) {
         popup_strip->set_loading_provider([this](WebView::SessionTabId id) {
             return m_loading_provider && m_loading_provider(id);
@@ -1125,43 +1216,28 @@ void TabStackStrip::set_loading_provider(Function<bool(WebView::SessionTabId)> p
 void TabStackStrip::set_attention_provider(Function<bool(WebView::SessionTabId)> provider)
 {
     m_attention_provider = AK::move(provider);
-    auto install = [this](TabStripView& strip) {
-        strip.set_attention_provider([this](WebView::SessionTabId id) {
-            return m_attention_provider && m_attention_provider(id);
-        });
-    };
-    install(*m_primary_strip);
-    install(*m_secondary_strip);
+    for (auto* strip : all_projection_views())
+        apply_providers_to_projection_view(*strip);
     if (auto* popup = compact_stack_popup_strip())
-        install(*popup);
+        apply_providers_to_projection_view(*popup);
 }
 
 void TabStackStrip::set_thumbnail_provider(Function<Optional<QPixmap>(WebView::SessionTabId, QSize)> provider)
 {
     m_thumbnail_provider = AK::move(provider);
-    auto install = [this](TabStripView& strip) {
-        strip.set_thumbnail_provider([this](WebView::SessionTabId id, QSize size) {
-            return m_thumbnail_provider ? m_thumbnail_provider(id, size) : Optional<QPixmap> {};
-        });
-    };
-    install(*m_primary_strip);
-    install(*m_secondary_strip);
+    for (auto* strip : all_projection_views())
+        apply_providers_to_projection_view(*strip);
     if (auto* popup = compact_stack_popup_strip())
-        install(*popup);
+        apply_providers_to_projection_view(*popup);
 }
 
 void TabStackStrip::set_memory_details_provider(Function<QString(WebView::SessionTabId)> provider)
 {
     m_memory_details_provider = AK::move(provider);
-    auto install = [this](TabStripView& strip) {
-        strip.set_memory_details_provider([this](WebView::SessionTabId id) {
-            return m_memory_details_provider ? m_memory_details_provider(id) : QString {};
-        });
-    };
-    install(*m_primary_strip);
-    install(*m_secondary_strip);
+    for (auto* strip : all_projection_views())
+        apply_providers_to_projection_view(*strip);
     if (auto* popup = compact_stack_popup_strip())
-        install(*popup);
+        apply_providers_to_projection_view(*popup);
 }
 
 }

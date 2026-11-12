@@ -599,18 +599,19 @@ TEST_CASE(dwell_groups_a_tab_into_a_nested_stack_across_strip_rows)
     TabModel model;
     MUST(model.create_stack({ .id = { 10 }, .window_id = 1, .name = "Outer"_string }));
     MUST(model.create_stack({ .id = { 11 }, .window_id = 1, .parent_stack = StackId { 10 }, .name = "Nested target"_string }));
+    MUST(model.create_stack({ .id = { 12 }, .window_id = 1, .parent_stack = StackId { 11 }, .name = "Deep target"_string }));
     MUST(model.insert_tabs({
-        { .id = 2, .window_id = 1, .parent_stack = StackId { 11 }, .url = stack_strip_url() },
+        { .id = 2, .window_id = 1, .parent_stack = StackId { 12 }, .url = stack_strip_url() },
         { .id = 20, .window_id = 1, .parent_stack = StackId { 10 }, .url = stack_strip_url() },
     }));
     Ladybird::TabStackStrip strip(model, 1);
     strip.resize(600, 180);
     strip.show();
     QApplication::processEvents();
-    strip.set_current_tab(20);
-    auto& secondary = strip.secondary_strip();
-    auto source_position = position_of_item(secondary, ModelItemId::tab(20));
-    auto target_position = position_of_item(secondary, ModelItemId::stack({ 11 }));
+    strip.set_current_tab(2);
+    auto& intermediate = *strip.intermediate_strip_at(0);
+    auto source_position = position_of_item(intermediate, ModelItemId::tab(20));
+    auto target_position = position_of_item(intermediate, ModelItemId::stack({ 11 }));
     ASSERT(source_position.has_value());
     ASSERT(target_position.has_value());
 
@@ -621,20 +622,20 @@ TEST_CASE(dwell_groups_a_tab_into_a_nested_stack_across_strip_rows)
         MUST(model.move_items({ intent.source }, 1, StackId { 11 }, children.size()));
     });
 
-    auto source_global = secondary.viewport()->mapToGlobal(source_position.value());
+    auto source_global = intermediate.viewport()->mapToGlobal(source_position.value());
     QMouseEvent press(QEvent::MouseButtonPress, QPointF(source_position.value()), QPointF(source_position.value()), QPointF(source_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(secondary.viewport(), &press);
-    auto target_global = secondary.viewport()->mapToGlobal(target_position.value() + QPoint { 40, 0 });
-    auto target_local = secondary.viewport()->mapFromGlobal(target_global);
+    QApplication::sendEvent(intermediate.viewport(), &press);
+    auto target_global = intermediate.viewport()->mapToGlobal(target_position.value() + QPoint { 40, 0 });
+    auto target_local = intermediate.viewport()->mapFromGlobal(target_global);
     QMouseEvent move(QEvent::MouseMove, QPointF(target_local), QPointF(target_local), QPointF(target_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(secondary.viewport(), &move);
+    QApplication::sendEvent(intermediate.viewport(), &move);
     // No new mouse event is sent after hover: the strip-owned timer must promote the visible
     // feedback after the dwell while the pointer stays stationary.
     wait_for_qt_timers(500);
-    EXPECT(secondary.drag_feedback_item() == Optional<ModelItemId> { ModelItemId::stack({ 11 }) });
-    EXPECT(secondary.drag_feedback() == Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
+    EXPECT(intermediate.drag_feedback_item() == Optional<ModelItemId> { ModelItemId::stack({ 11 }) });
+    EXPECT(intermediate.drag_feedback() == Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
     QMouseEvent release(QEvent::MouseButtonRelease, QPointF(target_local), QPointF(target_local), QPointF(target_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-    QApplication::sendEvent(secondary.viewport(), &release);
+    QApplication::sendEvent(intermediate.viewport(), &release);
 
     ASSERT(received_intent.has_value());
     EXPECT_EQ(received_intent->kind, Ladybird::TabStackDragIntent::DropKind::Group);
@@ -876,6 +877,11 @@ TEST_CASE(nested_path_and_header_activation_nominate_at_most_one_valid_leaf)
     EXPECT(activations.is_empty());
     auto breadcrumbs = strip.findChildren<QToolButton*>(QString {}, Qt::FindDirectChildrenOnly);
     EXPECT_EQ(breadcrumbs.size(), 3);
+    EXPECT_EQ(strip.intermediate_strip_count(), 1u);
+    EXPECT(strip.intermediate_strip_at(0)->selected() == Optional<ModelItemId> { ModelItemId::stack({ 11 }) });
+    EXPECT_EQ(strip.visible_projection_views().size(), 3u);
+    for (auto* button : breadcrumbs)
+        EXPECT(!button->isVisible());
 
     strip.set_current_tab(999);
     EXPECT(!strip.current_tab().has_value());
@@ -899,8 +905,13 @@ TEST_CASE(nested_path_and_header_activation_nominate_at_most_one_valid_leaf)
     EXPECT_EQ(activations[1], 21);
 
     strip.set_mode(Ladybird::TabStackStrip::Mode::Vertical);
+    EXPECT_EQ(strip.intermediate_strip_count(), 0u);
+    EXPECT_EQ(strip.visible_projection_views().size(), 1u);
     strip.refresh({});
     EXPECT_EQ(activations.size(), 2u);
+    strip.set_mode(Ladybird::TabStackStrip::Mode::Horizontal);
+    EXPECT_EQ(strip.intermediate_strip_count(), 1u);
+    EXPECT(strip.intermediate_strip_at(0)->selected() == Optional<ModelItemId> { ModelItemId::stack({ 11 }) });
 }
 
 TEST_CASE(empty_stack_navigation_and_refresh_repair_do_not_activate)
@@ -964,7 +975,7 @@ TEST_CASE(stack_context_menu_reaches_empty_header_without_activation)
     EXPECT_EQ(model.stack({ 71 })->descendant_count, 0u);
 }
 
-TEST_CASE(breadcrumb_controls_cover_maximum_model_stack_depth)
+TEST_CASE(nested_projection_rows_cover_maximum_model_stack_depth)
 {
     TabModel model;
     Vector<Variant<TabModelStack, TabModelRecord>> tree;
@@ -988,8 +999,70 @@ TEST_CASE(breadcrumb_controls_cover_maximum_model_stack_depth)
         EXPECT(strip.shown_stack() == Optional<StackId> { StackId { id } });
     }
     EXPECT_EQ(strip.breadcrumb_path().size(), 65u);
-    EXPECT_EQ(strip.breadcrumb_control_count(), 66u);
+    EXPECT_EQ(strip.breadcrumb_control_count(), 0u);
+    EXPECT_EQ(strip.intermediate_strip_count(), 64u);
+    EXPECT_EQ(strip.visible_projection_views().size(), 66u);
     EXPECT_EQ(strip.secondary_strip().projection_count(), 0u);
+}
+
+TEST_CASE(nested_two_level_rows_follow_path_repair_actions_and_large_leaf_projection)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 30 }, .window_id = 1, .name = "Root"_string }));
+    MUST(model.create_stack({ .id = { 31 }, .window_id = 1, .parent_stack = StackId { 30 }, .name = "Middle"_string }));
+    MUST(model.create_stack({ .id = { 32 }, .window_id = 1, .parent_stack = StackId { 31 }, .name = "Deep"_string }));
+    MUST(model.insert_tab({ .id = 99, .window_id = 1, .parent_stack = StackId { 30 }, .url = stack_strip_url() }));
+    Vector<TabModelRecord> leaves;
+    for (SessionTabId id = 100; id < 3100; ++id)
+        leaves.append({ .id = id, .window_id = 1, .parent_stack = StackId { 32 }, .url = stack_strip_url() });
+    MUST(model.insert_tabs(move(leaves)));
+
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(900, 180);
+    strip.show();
+    QApplication::processEvents();
+    strip.set_current_tab(100);
+
+    EXPECT(strip.breadcrumb_path() == (Vector<StackId> { StackId { 30 }, StackId { 31 }, StackId { 32 } }));
+    EXPECT_EQ(strip.intermediate_strip_count(), 2u);
+    EXPECT_EQ(strip.visible_projection_views().size(), 4u);
+    EXPECT(strip.primary_strip().selected() == Optional<ModelItemId> { ModelItemId::stack({ 30 }) });
+    EXPECT(strip.intermediate_strip_at(0)->selected() == Optional<ModelItemId> { ModelItemId::stack({ 31 }) });
+    EXPECT(strip.intermediate_strip_at(1)->selected() == Optional<ModelItemId> { ModelItemId::stack({ 32 }) });
+    EXPECT(strip.secondary_strip().selected() == Optional<ModelItemId> { ModelItemId::tab(100) });
+    EXPECT_EQ(strip.secondary_strip().projection_count(), 3000u);
+    EXPECT_EQ(strip.findChildren<Ladybird::TabStripView*>(QString {}, Qt::FindDirectChildrenOnly).size(), 4);
+
+    Optional<ModelItemId> context_item;
+    strip.set_on_context_requested([&](auto item, auto) { context_item = item; });
+    auto middle_stack_position = position_of_item(*strip.intermediate_strip_at(0), ModelItemId::stack({ 31 }));
+    ASSERT(middle_stack_position.has_value());
+    right_click_item(*strip.intermediate_strip_at(0), middle_stack_position.value());
+    EXPECT(context_item == Optional<ModelItemId> { ModelItemId::stack({ 31 }) });
+
+    Optional<ModelItemId> close_item;
+    strip.set_on_close_requested([&](auto item) { close_item = item; });
+    auto& root_children = *strip.intermediate_strip_at(0);
+    auto close_index = root_children.index_of(ModelItemId::tab(99));
+    ASSERT(close_index.has_value());
+    auto close_position = root_children.close_button_rect(close_index.value()).center();
+    QMouseEvent hover(QEvent::MouseMove, QPointF(close_position), QPointF(close_position), QPointF(root_children.viewport()->mapToGlobal(close_position)), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(root_children.viewport(), &hover);
+    QMouseEvent close_press(QEvent::MouseButtonPress, QPointF(close_position), QPointF(close_position), QPointF(root_children.viewport()->mapToGlobal(close_position)), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(root_children.viewport(), &close_press);
+    QMouseEvent close_release(QEvent::MouseButtonRelease, QPointF(close_position), QPointF(close_position), QPointF(root_children.viewport()->mapToGlobal(close_position)), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(root_children.viewport(), &close_release);
+    EXPECT(close_item == Optional<ModelItemId> { ModelItemId::tab(99) });
+
+    Optional<TabModelDelta> latest_delta;
+    model.set_change_callback([&](auto const& delta) { latest_delta = delta; });
+    MUST(model.move_items({ ModelItemId::tab(100) }, 1, {}, 0));
+    ASSERT(latest_delta.has_value());
+    strip.refresh(latest_delta.value());
+    EXPECT(strip.breadcrumb_path().is_empty());
+    EXPECT_EQ(strip.intermediate_strip_count(), 0u);
+    EXPECT_EQ(strip.visible_projection_views().size(), 1u);
+    EXPECT(!strip.secondary_strip().isVisible());
 }
 
 TEST_CASE(drag_autoscroll_rehits_virtualized_targets_across_rows_and_axes)

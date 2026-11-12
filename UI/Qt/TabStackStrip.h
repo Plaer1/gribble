@@ -79,6 +79,11 @@ public:
     Optional<WebView::StackId> shown_stack() const { return m_shown_stack; }
     Vector<WebView::StackId> const& breadcrumb_path() const { return m_breadcrumb_path; }
     Vector<WebView::SessionTabId> selected_tab_ids() const;
+    // The active logical rows for the current presentation. Compact popup views remain
+    // separate; tabs themselves stay owned by TabWidget.
+    Vector<TabStripView*> visible_projection_views() const;
+    size_t intermediate_strip_count() const;
+    TabStripView* intermediate_strip_at(size_t index) const;
     void clear_multi_selection();
     void refresh(WebView::TabModelDelta const&);
     void set_primary_width(Optional<int>);
@@ -125,6 +130,10 @@ private:
     void update_projections_and_selection();
     void update_breadcrumb_controls();
     void update_horizontal_row_heights();
+    Vector<TabStripView*> all_projection_views() const;
+    void configure_projection_view(TabStripView&, bool is_primary);
+    void apply_providers_to_projection_view(TabStripView&);
+    void ensure_intermediate_strip_count(size_t);
     void forward_requested_actions();
     void handle_drag_event(TabStripView::DragEvent const&);
     void update_drag_target(QPoint global_position, u64 now_ms);
@@ -147,6 +156,8 @@ private:
     Optional<WebView::StackId> m_configured_secondary_root { WebView::StackId { 0 } };
     QPointer<TabStripView> m_primary_strip;
     TabStripView* m_secondary_strip { nullptr };
+    Vector<TabStripView*> m_intermediate_strips;
+    Vector<WebView::StackId> m_configured_intermediate_roots;
     QVBoxLayout* m_layout { nullptr };
     QHBoxLayout* m_breadcrumb_layout { nullptr };
     QToolButton* m_up_button { nullptr };

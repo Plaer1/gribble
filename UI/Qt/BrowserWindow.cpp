@@ -2136,8 +2136,8 @@ void BrowserWindow::initialize_tab(Tab* tab)
     QObject::connect(tab, &Tab::loading_changed, this, [this] {
         m_tabs_container->update();
         m_tabs_container->tab_bar()->update_loading_ring_animation();
-        m_tabs_container->tab_strip().primary_strip().refresh_loading_activity();
-        m_tabs_container->tab_strip().secondary_strip().refresh_loading_activity();
+        for (auto* strip : m_tabs_container->tab_strip().visible_projection_views())
+            strip->refresh_loading_activity();
         if (auto* popup = m_tabs_container->tab_strip().compact_stack_popup_strip())
             popup->refresh_loading_activity();
     });
@@ -5079,8 +5079,8 @@ void BrowserWindow::tab_favicon_changed(int index, QIcon const& icon)
     else
         m_tab_favicons.set(tab->logical_tab_id(), icon);
     m_tabs_container->tab_strip().update();
-    m_tabs_container->tab_strip().primary_strip().viewport()->update();
-    m_tabs_container->tab_strip().secondary_strip().viewport()->update();
+    for (auto* strip : m_tabs_container->tab_strip().visible_projection_views())
+        strip->viewport()->update();
 }
 
 void BrowserWindow::update_chrome_style()
