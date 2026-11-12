@@ -73,7 +73,7 @@ struct WEBVIEW_API AutocompleteSuggestion {
     Optional<String> title;
     Optional<String> subtitle;
     Optional<ByteBuffer> favicon_png;
-    Optional<LocalTabSuggestionTarget> local_tab_target;
+    Optional<LocalTabSuggestionTarget> local_tab_target {};
     String highlight_input;
     AutocompleteMatchClass match_class { AutocompleteMatchClass::None };
     i32 relevance { 0 };

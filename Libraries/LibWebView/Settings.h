@@ -301,7 +301,7 @@ struct ResolvedLocalSearchQuery {
 
 struct LocalSearchShortcutSettings {
     bool enabled { true };
-    String nickname;
+    String nickname {};
 };
 
 struct SearchEngineSettings {
