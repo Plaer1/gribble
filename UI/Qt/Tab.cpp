@@ -2004,9 +2004,13 @@ void Tab::show_site_settings_popover(QWidget* anchor)
             ApplicationActions::the().report_website_issue_action().activate();
         };
         m_site_settings_popover->on_pick_element = [this] {
+            // The popover closes before this callback. Return keyboard focus to the page so Escape
+            // reaches the isolated picker rather than the toolbar that opened this panel.
+            view().setFocus(Qt::OtherFocusReason);
             view().start_content_blocker_element_picker(false);
         };
         m_site_settings_popover->on_zap_element = [this] {
+            view().setFocus(Qt::OtherFocusReason);
             view().start_content_blocker_element_picker(true);
         };
         m_site_settings_popover->on_open_filter_lists = [this] {
