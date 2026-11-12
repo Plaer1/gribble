@@ -305,15 +305,15 @@ def prepare_profile(profile, seed_binary, tab_count, url_prefix, mode):
     (config / "Settings.json").write_text(json.dumps({"restorePreviousSession": True}))
 
 
-def run_restore_case(browser_binary, seed_binary, server, mode, tab_count):
+def run_restore_case(browser_binary, seed_binary, server, mode, tab_count, qpa_platform="offscreen", extra_browser_arguments=()):
     with tempfile.TemporaryDirectory(prefix=f"ladybird-qt-restore-{mode}-") as temporary_directory:
         profile = Path(temporary_directory) / "profile"
         url_prefix = f"http://127.0.0.1:{server.server_port}/tabs/"
         prepare_profile(profile, seed_binary, tab_count, url_prefix, mode)
 
         environment = os.environ.copy()
-        environment["QT_QPA_PLATFORM"] = "offscreen"
-        process, client, devtools_port, started = start_browser(browser_binary, profile, environment)
+        environment["QT_QPA_PLATFORM"] = qpa_platform
+        process, client, devtools_port, started = start_browser(browser_binary, profile, environment, extra_browser_arguments)
         try:
             wait_until(
                 "the restored about:newtab page",
