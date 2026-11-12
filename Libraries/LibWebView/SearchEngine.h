@@ -45,7 +45,7 @@ struct SearchParameter {
 struct ImageSearchTemplate {
     String action_url;
     SearchRequestMethod method { SearchRequestMethod::Get };
-    Vector<SearchParameter> parameters;
+    Vector<SearchParameter> parameters {};
 };
 
 struct SearchEngine {
@@ -58,13 +58,13 @@ struct SearchEngine {
     Optional<SearchSuggestions> suggestions {};
 
     // Stable persistent identity. Built-in IDs are fixed; custom IDs are generated once and survive edits/renames.
-    String id;
-    String nickname;
+    String id {};
+    String nickname {};
     u32 order { 0 };
 
     SearchRequestMethod query_method { SearchRequestMethod::Get };
-    Vector<SearchParameter> query_parameters;
-    Optional<ImageSearchTemplate> image_search;
+    Vector<SearchParameter> query_parameters {};
+    Optional<ImageSearchTemplate> image_search {};
 };
 
 struct ResolvedSearchQuery {
