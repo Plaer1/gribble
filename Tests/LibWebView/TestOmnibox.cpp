@@ -1154,7 +1154,8 @@ TEST_CASE(committing_may_reentrantly_end_editing)
 TEST_CASE(local_tab_suggestion_activates_exact_native_target)
 {
     Harness harness;
-    harness.begin_editing("@tabs docs"sv);
+    harness.begin_editing();
+    harness.omnibox.text_edited("@tabs docs"_string, true);
     WebView::LocalTabSuggestionTarget activated_target;
     bool did_activate = false;
     harness.omnibox.on_local_tab_suggestion_activated = [&](auto const& target) {

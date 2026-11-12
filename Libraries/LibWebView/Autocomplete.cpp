@@ -459,19 +459,20 @@ void Autocomplete::deliver_current_result()
         return;
 
     auto additional_suggestions = web_ui_autocomplete_suggestions(m_trimmed_query);
+    auto const& verbatim_search_query = m_search_query_used_nickname ? m_search_query : m_query;
     Optional<AutocompleteSuggestion> verbatim_suggestion;
     if (additional_suggestions.is_empty() && m_external_url_handler_query_complete) {
         if (m_external_url_has_handler) {
             verbatim_suggestion = make_literal_url_suggestion(m_query);
             if (m_host.autocomplete_settings().search_engine_settings().address_search_enabled) {
-                if (auto search_suggestion = search_for_query_suggestion(m_search_engine_for_query, m_search_query); search_suggestion.has_value())
+                if (auto search_suggestion = search_for_query_suggestion(m_search_engine_for_query, verbatim_search_query); search_suggestion.has_value())
                     additional_suggestions.append(search_suggestion.release_value());
             }
         } else if (auto url_suggestion = literal_url_suggestion(m_query); url_suggestion.has_value()) {
             verbatim_suggestion = url_suggestion.release_value();
         } else {
             if (m_host.autocomplete_settings().search_engine_settings().address_search_enabled)
-                verbatim_suggestion = search_for_query_suggestion(m_search_engine_for_query, m_search_query);
+                verbatim_suggestion = search_for_query_suggestion(m_search_engine_for_query, verbatim_search_query);
         }
     }
     additional_suggestions.extend(m_local_suggestions);
