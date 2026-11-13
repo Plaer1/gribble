@@ -105,6 +105,81 @@ static StringView hibernation_reason_for_user(WebView::TabHibernationPolicy::Rea
         return "page has activity or state that cannot yet be saved safely"sv;
     return WebView::TabHibernationPolicy::reason_description(reason);
 }
+
+static bool normalize_root_pinned_tab_order(WebView::TabModelStackSnapshot& snapshot, Vector<RestoredSessionTab> const& native_tabs)
+{
+    Vector<WebView::ModelItemId> native_pinned_roots;
+    HashTable<SessionTabId> native_pinned_ids;
+    for (auto const& tab : native_tabs) {
+        if (!tab.pinned)
+            continue;
+        if (native_pinned_ids.contains(tab.tab_id))
+            return false;
+        native_pinned_ids.set(tab.tab_id);
+        native_pinned_roots.append(WebView::ModelItemId::tab(tab.tab_id));
+    }
+    if (native_pinned_roots.is_empty())
+        return false;
+
+    HashTable<SessionTabId> found_root_pinned_ids;
+    Vector<WebView::ModelItemId> non_pinned_roots;
+    for (auto item : snapshot.root_children) {
+        if (item.kind == WebView::ModelItemId::Kind::Tab && native_pinned_ids.contains(item.value)) {
+            if (found_root_pinned_ids.contains(item.value))
+                return false;
+            found_root_pinned_ids.set(item.value);
+        } else {
+            non_pinned_roots.append(item);
+        }
+    }
+    if (found_root_pinned_ids.size() != native_pinned_ids.size())
+        return false;
+    for (auto const& tab : snapshot.tabs) {
+        if (native_pinned_ids.contains(tab.identity.tab_id) && tab.parent_stack.has_value())
+            return false;
+    }
+
+    Vector<WebView::ModelItemId> normalized_roots;
+    normalized_roots.ensure_capacity(snapshot.root_children.size());
+    for (auto item : native_pinned_roots)
+        normalized_roots.append(item);
+    for (auto item : non_pinned_roots)
+        normalized_roots.append(item);
+    snapshot.root_children = AK::move(normalized_roots);
+    return true;
+}
+
+static ErrorOr<void> set_tab_pin_and_root_order(WebView::TabModel& model, WebView::SessionWindowId window_id, WebView::SessionTabId tab_id, bool pinned, Optional<int> requested_pinned_index = {})
+{
+    auto const* record = model.tab(tab_id);
+    if (!record || record->window_id != window_id)
+        return Error::from_string_literal("Pinned tab is not in this window");
+    auto was_pinned = record->pinned;
+    if (was_pinned == pinned)
+        return {};
+
+    if (auto result = model.set_pinned(tab_id, pinned); result.is_error())
+        return result.release_error();
+
+    size_t pinned_root_count = 0;
+    for (auto item : model.children(window_id)) {
+        if (item.kind != WebView::ModelItemId::Kind::Tab || item.value == tab_id)
+            continue;
+        auto const* root_tab = model.tab(item.value);
+        if (root_tab && root_tab->pinned)
+            ++pinned_root_count;
+    }
+    auto destination = pinned && requested_pinned_index.has_value()
+        ? static_cast<size_t>(clamp(requested_pinned_index.value(), 0, static_cast<int>(pinned_root_count)))
+        : pinned_root_count;
+    Vector<WebView::ModelItemId> moving_items;
+    moving_items.append(WebView::ModelItemId::tab(tab_id));
+    if (auto result = model.move_items(moving_items, window_id, {}, destination, true); result.is_error()) {
+        (void)model.set_pinned(tab_id, was_pinned);
+        return result.release_error();
+    }
+    return {};
+}
 static constexpr auto AUDIO_STATE_BUTTON_POSITION = QTabBar::LeftSide;
 static constexpr auto TAB_CLOSE_BUTTON_POSITION = QTabBar::RightSide;
 static constexpr int MENU_BAR_LEADING_ROOM = 8;
@@ -1558,10 +1633,21 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
                 dbgln("Saved stack metadata is malformed or belongs to another native window");
             } else {
                 auto stack_snapshot = decoded.release_value();
-                auto saved_order = stack_snapshot.ordered_tab_ids();
-                bool exact_native_order = !saved_order.is_error() && saved_order.value().size() == tabs.size();
-                for (size_t i = 0; exact_native_order && i < tabs.size(); ++i)
-                    exact_native_order = saved_order.value()[i] == tabs[i].tab_id;
+                auto matches_native_order = [&](WebView::TabModelStackSnapshot const& candidate) {
+                    auto saved_order = candidate.ordered_tab_ids();
+                    if (saved_order.is_error() || saved_order.value().size() != tabs.size())
+                        return false;
+                    for (size_t i = 0; i < tabs.size(); ++i) {
+                        if (saved_order.value()[i] != tabs[i].tab_id)
+                            return false;
+                    }
+                    return true;
+                };
+                auto original_saved_order = stack_snapshot.ordered_tab_ids();
+                bool original_snapshot_is_structurally_complete = !original_saved_order.is_error() && original_saved_order.value().size() == tabs.size();
+                bool exact_native_order = original_snapshot_is_structurally_complete && matches_native_order(stack_snapshot);
+                if (!exact_native_order && original_snapshot_is_structurally_complete && normalize_root_pinned_tab_order(stack_snapshot, tabs))
+                    exact_native_order = matches_native_order(stack_snapshot);
                 if (!exact_native_order) {
                     protection_metadata_available = false;
                     dbgln("Saved stack order does not match the native session tab order");
@@ -3325,12 +3411,13 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
             else
                 unpin_tab(*current_live_tab);
         } else {
-            auto result = model.set_pinned(tab_id, new_pin_state);
+            auto result = set_tab_pin_and_root_order(model, m_logical_window_id, tab_id, new_pin_state);
             if (result.is_error())
-                report_error("change the tab's pinned state"sv, result.error());
+                report_error("change the tab's pinned state and position"sv, result.error());
             else {
                 if (!m_untracked_tab_ids.contains(tab_id))
                     (void)m_session->tab_pinned_changed(tab_id, new_pin_state);
+                sync_session_tab_order();
                 persist_stack_mutation();
             }
         }
@@ -4822,9 +4909,13 @@ void BrowserWindow::pin_tab(Tab& tab, Optional<int> pinned_index)
     if (index < 0 || tab.is_pinned())
         return;
     tab.set_pinned(true);
+    auto result = set_tab_pin_and_root_order(m_session->tab_model(), m_logical_window_id, tab.logical_tab_id(), true, pinned_index);
+    if (result.is_error()) {
+        tab.set_pinned(false);
+        statusBar()->showMessage(qformatted("Unable to pin tab in the native tab order: {}", result.error()), 8000);
+        return;
+    }
     pinned_state_changed(tab);
-    auto destination = clamp(pinned_index.value_or(pinned_tab_count() - 1), 0, pinned_tab_count() - 1);
-    (void)m_session->tab_model().reorder(WebView::ModelItemId::tab(tab.logical_tab_id()), static_cast<size_t>(destination));
     sync_session_tab_order();
     persist_tab_model_snapshot();
 }
@@ -4838,8 +4929,13 @@ void BrowserWindow::unpin_tab(Tab& tab)
         return;
 
     tab.set_pinned(false);
+    auto result = set_tab_pin_and_root_order(m_session->tab_model(), m_logical_window_id, tab.logical_tab_id(), false);
+    if (result.is_error()) {
+        tab.set_pinned(true);
+        statusBar()->showMessage(qformatted("Unable to unpin tab in the native tab order: {}", result.error()), 8000);
+        return;
+    }
     pinned_state_changed(tab);
-    (void)m_session->tab_model().reorder(WebView::ModelItemId::tab(tab.logical_tab_id()), static_cast<size_t>(pinned_tab_count()));
     sync_session_tab_order();
     persist_tab_model_snapshot();
 }
