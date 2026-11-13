@@ -1115,13 +1115,59 @@ void Settings::load_from_json(JsonValue const& json_value)
         if (auto custom_engines = search_engine->get_array(SEARCH_ENGINE_CUSTOM_KEY); custom_engines.has_value()) {
             custom_engines->for_each([&](JsonValue const& engine) {
                 auto custom_engine = parse_custom_search_engine(engine);
-                auto builtin_engines = effective_builtin_search_engines();
-                if (!custom_engine.has_value() || custom_engine->id.starts_with_bytes("builtin:"sv) || search_engine_name_is_in_use(custom_engine->name, builtin_engines, m_custom_search_engines) || find_search_engine_by_id(custom_engine->id).has_value())
+                if (!custom_engine.has_value() || custom_engine->id.starts_with_bytes("builtin:"sv) || find_search_engine_by_id(custom_engine->id).has_value())
+                    return;
+                if (any_of(m_custom_search_engines, [&](auto const& existing) { return existing.name.equals_ignoring_ascii_case(custom_engine->name); }))
                     return;
                 if (custom_engine->order == 0)
                     custom_engine->order = static_cast<u32>(m_custom_search_engines.size());
                 m_custom_search_engines.append(custom_engine.release_value());
             });
+        }
+
+        // The five newer builtins may overlap names or nicknames that older profiles
+        // already assigned to custom engines. Preserve the custom rows and move only
+        // those builtin profile views out of the way; the static catalog stays fixed.
+        auto builtin_engines = effective_builtin_search_engines();
+        for (auto& builtin : builtin_engines) {
+            if (!builtin.id.is_one_of("builtin:youtube"sv, "builtin:chatgpt"sv, "builtin:gemini"sv, "builtin:steam"sv, "builtin:wikipedia"sv))
+                continue;
+
+            auto custom_collision = [&](StringView value) {
+                return any_of(m_custom_search_engines, [&](auto const& custom) {
+                    return custom.name.equals_ignoring_ascii_case(value) || custom.nickname.equals_ignoring_ascii_case(value);
+                });
+            };
+            auto ignored_id = Optional<StringView> { StringView { builtin.id } };
+            if (!custom_collision(builtin.name) && !custom_collision(builtin.nickname))
+                continue;
+
+            auto base_name = MUST(String::formatted("{} (built-in)"sv, builtin.name));
+            auto candidate_name = base_name;
+            for (size_t suffix = 2; custom_collision(candidate_name) || search_engine_name_is_in_use(candidate_name, builtin_engines, m_custom_search_engines, ignored_id) || search_engine_nickname_is_in_use(candidate_name, builtin_engines, m_custom_search_engines, m_search_engine_settings, ignored_id); ++suffix)
+                candidate_name = MUST(String::formatted("{} {}"sv, base_name, suffix));
+            builtin.name = move(candidate_name);
+
+            auto nickname_base = generated_search_engine_nickname(builtin.name);
+            auto candidate_nickname = nickname_base;
+            for (size_t suffix = 2; custom_collision(candidate_nickname) || search_engine_name_is_in_use(candidate_nickname, builtin_engines, m_custom_search_engines, ignored_id) || search_engine_nickname_is_in_use(candidate_nickname, builtin_engines, m_custom_search_engines, m_search_engine_settings, ignored_id); ++suffix) {
+                auto suffix_text = MUST(String::formatted("-{}"sv, suffix));
+                auto max_base_length = 32 - suffix_text.bytes().size();
+                auto nickname_base_view = nickname_base.bytes_as_string_view().substring_view(0, min(nickname_base.bytes().size(), max_base_length));
+                candidate_nickname = MUST(String::formatted("{}{}"sv, nickname_base_view, suffix_text));
+            }
+            builtin.nickname = move(candidate_nickname);
+
+            bool replaced_existing_override = false;
+            for (auto& override_engine : m_builtin_search_engine_overrides) {
+                if (override_engine.id != builtin.id)
+                    continue;
+                override_engine = builtin;
+                replaced_existing_override = true;
+                break;
+            }
+            if (!replaced_existing_override)
+                m_builtin_search_engine_overrides.append(builtin);
         }
 
         auto saved_default_id = search_engine->get("defaultEngineId"sv);

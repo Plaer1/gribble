@@ -1107,6 +1107,8 @@ void LocationEdit::resizeEvent(QResizeEvent* event)
 {
     QLineEdit::resizeEvent(event);
 
+    if (m_url.has_value() && m_url->scheme() == "http"sv)
+        update_location_icon();
     update_text_margins();
     update_trailing_item_positions();
 }
@@ -1352,24 +1354,45 @@ void LocationEdit::update_location_icon()
         m_shows_site_settings_button = true;
         m_leading_icon_button->setIconSize({ 16, 16 });
         m_leading_icon_button->setFixedSize(LOCATION_SITE_SETTINGS_BUTTON_WIDTH, LOCATION_PILL_HEIGHT);
+        m_leading_icon_button->setAccessibleName("Site settings");
         m_leading_icon_button->setToolTip("Site settings");
         show_indicator(LOCATION_SITE_SETTINGS_BUTTON_WIDTH);
     };
 
     auto show_not_secure_indicator = [&] {
         update_indicator_style(true);
-        m_leading_icon_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        m_leading_icon_button->setIcon(create_chrome_icon(ChromeIcon::Warning, Theme::chrome(*this).warning_ink));
-        m_leading_icon_button->setIconSize({ 14, 14 });
-        m_leading_icon_button->setText("Not secure");
-
+        auto warning_icon = create_chrome_icon(ChromeIcon::Warning, Theme::chrome(*this).warning_ink);
         auto font = m_leading_icon_button->font();
         font.setPixelSize(12);
         font.setWeight(QFont::Medium);
-        auto width = QFontMetrics(font).horizontalAdvance("Not secure") + 14 + 5 + LOCATION_PILL_HORIZONTAL_PADDING;
-        m_leading_icon_button->setFixedSize(width, LOCATION_PILL_HEIGHT);
+        auto pill_width = QFontMetrics(font).horizontalAdvance("Not secure") + 14 + 5 + LOCATION_PILL_HORIZONTAL_PADDING;
+
+        auto feedback_width = m_embedded_leading_control && m_embedded_leading_control_enabled && !m_is_editing_location
+            ? m_embedded_leading_control->width()
+            : 0;
+        auto feedback_gap = feedback_width > 0 ? LOCATION_LEADING_ITEM_GAP : 0;
+        auto leading_inset = leading_indicator_inset(*this, *m_leading_icon_button);
+        auto leading_text_start = leading_inset + pill_width + LOCATION_LEADING_ITEM_GAP + feedback_width + feedback_gap;
+        auto available_text_width = width() - leading_text_start - trailing_text_margin() - LOCATION_TEXT_PADDING;
+        auto use_icon_only_warning = available_text_width < 24;
+
+        m_leading_icon_button->setAccessibleName("Connection is not secure");
         m_leading_icon_button->setToolTip("The connection to this site is not secure");
-        show_indicator(width);
+        m_leading_icon_button->setIcon(warning_icon);
+        m_leading_icon_button->setIconSize({ 14, 14 });
+        if (use_icon_only_warning) {
+            m_leading_icon_button->setToolButtonStyle(Qt::ToolButtonIconOnly);
+            m_leading_icon_button->setText({});
+            m_leading_icon_button->setFixedSize(LOCATION_SITE_SETTINGS_BUTTON_WIDTH, LOCATION_PILL_HEIGHT);
+            show_indicator(LOCATION_SITE_SETTINGS_BUTTON_WIDTH);
+            return;
+        }
+
+        m_leading_icon_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        m_leading_icon_button->setText("Not secure");
+        m_leading_icon_button->setFont(font);
+        m_leading_icon_button->setFixedSize(pill_width, LOCATION_PILL_HEIGHT);
+        show_indicator(pill_width);
     };
 
     if (!m_url.has_value()) {

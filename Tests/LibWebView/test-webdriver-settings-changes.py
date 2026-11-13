@@ -56,6 +56,7 @@ def run_test(webdriver_binary):
                             "catalog-6cea20bac90fcd1450bcb95bded49abef5a0ff9604ecbd617e3064c84f548a6a": False,
                             "catalog-ce9afebc584a36fdfcc4f44c7dde269df50f0c8a12f42d9b8667aa2df3755b41": False,
                             "catalog-5f92a245aa576e5619d9ae437eadbafd2860fab2da1a77a31cba0bdd8545aa6e": False,
+                            "catalog-8fdb4d3e66e2438edd87c7b2de1241d562660305dfba4a232bf7946036880342": False,
                         },
                     },
                     "backgroundNetworking": {
@@ -129,18 +130,24 @@ def run_test(webdriver_binary):
             """), "An unrelated update replaced an unfinished edit"
 
             # No enabled lists means no download starts, and no loadSettings message is needed.
-            assert command(
+            no_list_update_state = command(
                 "execute/async",
                 {
                     "script": """
                     const done = arguments[0];
                     const button = document.querySelector('#update-content-blocker-lists');
                     button.click();
-                    setTimeout(() => done(!button.disabled && button.textContent === 'Update enabled lists'), 100);
+                    setTimeout(() => done({
+                        disabled: button.disabled,
+                        textContent: button.textContent,
+                        innerText: button.innerText,
+                        enabledListCount: document.querySelectorAll('#content-blocker-lists input[type=checkbox]:checked, #language-content-blocker-lists input[type=checkbox]:checked').length,
+                    }), 100);
                 """,
                     "args": [],
                 },
-            ), "An update with no eligible lists left the button waiting for a notification"
+            )
+            assert not no_list_update_state["disabled"] and no_list_update_state["textContent"] == "Update enabled lists", f"An update with no eligible lists left the button waiting for a notification: {no_list_update_state}"
 
             variable = script("""
                 const input = document.querySelector('#config-list input[type=checkbox]');

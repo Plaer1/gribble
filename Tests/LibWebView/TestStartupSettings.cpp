@@ -182,6 +182,43 @@ TEST_CASE(disabled_builtin_cannot_remain_the_image_search_engine)
     remove_settings_file();
 }
 
+TEST_CASE(custom_search_engine_builtin_name_collision_migrates_builtin_without_losing_custom_selection)
+{
+    remove_settings_file();
+    write_settings_file(R"({"searchEngine":{"custom":[{"id":"custom:legacy-youtube","name":"YouTube","url":"https://legacy.example.test/?q=%s","nickname":"yt"}],"engine":"YouTube"}})"sv);
+
+    auto settings = WebView::Settings::create(settings_path());
+    auto custom = settings.find_search_engine_by_id("custom:legacy-youtube"sv);
+    VERIFY(custom.has_value());
+    EXPECT_EQ(custom->name, "YouTube"sv);
+    EXPECT_EQ(custom->nickname, "yt"sv);
+    EXPECT_EQ(custom->query_url, "https://legacy.example.test/?q=%s"sv);
+    VERIFY(settings.search_engine_settings().engine.has_value());
+    EXPECT_EQ(settings.search_engine_settings().engine->id, "custom:legacy-youtube"sv);
+
+    auto resolved = settings.resolve_search_query(WebView::IsPrivate::No, "@yt cats"sv);
+    VERIFY(resolved.has_value());
+    EXPECT_EQ(resolved->engine.id, "custom:legacy-youtube"sv);
+    EXPECT_EQ(resolved->engine.format_search_query_for_navigation(resolved->query), "https://legacy.example.test/?q=cats"sv);
+
+    // Persist and reload to prove migration changes only the per-profile builtin view.
+    EXPECT(!settings.update_custom_search_engine(*custom).is_error());
+    auto reloaded = WebView::Settings::create(settings_path());
+    auto persisted_custom = reloaded.find_search_engine_by_id("custom:legacy-youtube"sv);
+    auto migrated_builtin = reloaded.find_search_engine_by_id("builtin:youtube"sv);
+    VERIFY(persisted_custom.has_value());
+    VERIFY(migrated_builtin.has_value());
+    EXPECT_EQ(persisted_custom->name, "YouTube"sv);
+    EXPECT_EQ(persisted_custom->nickname, "yt"sv);
+    EXPECT_EQ(persisted_custom->query_url, "https://legacy.example.test/?q=%s"sv);
+    EXPECT_EQ(migrated_builtin->name, "YouTube (built-in)"sv);
+    auto static_youtube = WebView::find_builtin_search_engine_by_id("builtin:youtube"sv);
+    VERIFY(static_youtube.has_value());
+    EXPECT_EQ(static_youtube->name, "YouTube"sv);
+    EXPECT_EQ(reloaded.search_engine_settings().engine->id, "custom:legacy-youtube"sv);
+    remove_settings_file();
+}
+
 TEST_CASE(custom_search_engine_nicknames_migrate_safely_and_preserve_selection_identity)
 {
     remove_settings_file();
