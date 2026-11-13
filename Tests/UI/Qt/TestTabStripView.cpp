@@ -779,6 +779,90 @@ TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_
     EXPECT(inactive_width->width() < 132);
 }
 
+TEST_CASE(selected_stack_headers_use_subtle_surface_and_representative_favicon)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 85 }, .window_id = 1, .name = "Research"_string }));
+    MUST(model.insert_tab({ .id = 1, .window_id = 1, .parent_stack = StackId { 85 }, .title = "Cached page"_string, .url = strip_test_url() }));
+    MUST(model.create_stack({ .id = { 86 }, .window_id = 1, .name = "No favicon"_string }));
+    MUST(model.insert_tab({ .id = 2, .window_id = 1, .parent_stack = StackId { 86 }, .title = "No icon"_string, .url = strip_test_url() }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    size_t icon_requests = 0;
+    QPixmap favicon(16, 16);
+    favicon.fill(Qt::red);
+    view.set_icon_provider([&](SessionTabId id) {
+        ++icon_requests;
+        return id == 1 ? QIcon(favicon) : QIcon {};
+    });
+    view.set_selected(ModelItemId::stack({ 85 }));
+    view.resize(320, 40);
+    view.show();
+    QApplication::processEvents();
+
+    auto image = QImage(view.viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    view.viewport()->render(&image);
+    EXPECT(icon_requests > 0);
+
+    auto rect = view.item_rect_global(ModelItemId::stack({ 85 }));
+    EXPECT(rect.has_value());
+    if (rect.has_value()) {
+        auto local = QRect(view.viewport()->mapFromGlobal(rect->topLeft()), rect->size());
+        auto surface = image.pixelColor(local.left() + 4, local.center().y());
+        EXPECT(surface != view.palette().color(QPalette::Highlight));
+    }
+
+    auto no_icon_rect = view.item_rect_global(ModelItemId::stack({ 86 }));
+    EXPECT(no_icon_rect.has_value());
+    if (no_icon_rect.has_value()) {
+        auto local = QRect(view.viewport()->mapFromGlobal(no_icon_rect->topLeft()), no_icon_rect->size());
+        auto icon_region = QRect(local.left() + 10, local.center().y() - 8, 16, 16).intersected(image.rect());
+        auto base = view.palette().color(QPalette::Base);
+        bool fallback_has_pixels = false;
+        for (int y = icon_region.top(); y <= icon_region.bottom(); ++y) {
+            for (int x = icon_region.left(); x <= icon_region.right(); ++x) {
+                if (image.pixelColor(x, y) != base)
+                    fallback_has_pixels = true;
+            }
+        }
+        EXPECT(fallback_has_pixels);
+    }
+}
+
+TEST_CASE(selected_tab_edge_faces_address_row_when_tabs_are_below_it)
+{
+    TabModel model;
+    MUST(model.insert_tab({ .id = 1, .window_id = 1, .title = "Active"_string, .url = strip_test_url() }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    view.resize(240, 40);
+    view.set_selected(ModelItemId::tab(1));
+    view.show();
+    QApplication::processEvents();
+
+    auto rect = view.item_rect_global(ModelItemId::tab(1));
+    EXPECT(rect.has_value());
+    if (!rect.has_value())
+        return;
+    QImage image(view.viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    view.viewport()->render(&image);
+    auto local = QRect(view.viewport()->mapFromGlobal(rect->topLeft()), rect->size());
+    auto edge_x = local.center().x();
+    auto highlight = view.palette().color(QPalette::Highlight);
+    auto tabs_below = view.presentation_options();
+    tabs_below.tabs_on_top = false;
+    view.set_presentation_options(tabs_below);
+    view.viewport()->render(&image);
+    EXPECT_EQ(image.pixelColor(edge_x, local.top() + 1), highlight);
+
+    tabs_below.tabs_on_top = true;
+    view.set_presentation_options(tabs_below);
+    view.viewport()->render(&image);
+    EXPECT_EQ(image.pixelColor(edge_x, local.bottom() - 1), highlight);
+}
+
 TEST_CASE(dense_inactive_and_selected_tabs_keep_titles_visible_with_favicons)
 {
     TabModel model;

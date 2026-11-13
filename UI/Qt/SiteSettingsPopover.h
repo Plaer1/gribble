@@ -53,6 +53,8 @@ public:
     Function<void()> on_open_all_site_settings;
     Function<void()> on_report_broken_site;
     Function<void()> on_open_filter_lists;
+    Function<void()> on_open_user_scripts;
+    Function<void()> on_open_user_styles;
     Function<void()> on_pick_element;
     Function<void()> on_zap_element;
 

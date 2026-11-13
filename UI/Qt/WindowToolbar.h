@@ -101,7 +101,6 @@ public:
 
     void show_downloads_popover();
     void update_downloads_button();
-    void update_content_blocking_button();
     void update_feedback_button();
 
 private:
@@ -198,7 +197,6 @@ private:
     ReloadButton* m_reload_button { nullptr };
 
     DownloadsButton* m_downloads_button { nullptr };
-    QToolButton* m_content_blocking_button { nullptr };
     QPointer<DownloadsPopover> m_downloads_popover;
     size_t m_completed_download_count { 0 };
 

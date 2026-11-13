@@ -2153,8 +2153,14 @@ document.querySelector("#source-file").addEventListener("change", async event =>
 });
 
 document.addEventListener("WebUILoaded", () => {
-    loadPage();
-    const install = new URLSearchParams(location.search).get("install");
+    const parameters = new URLSearchParams(location.search);
+    const requestedKind = parameters.get("kind");
+    if (requestedKind === "script" || requestedKind === "style")
+        selectTab(requestedKind);
+    else
+        loadPage();
+
+    const install = parameters.get("install");
     if (install)
         installFromUrl(install);
 }, { once: true });

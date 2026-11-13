@@ -82,6 +82,7 @@ public:
         int horizontal_row_height { 36 };
         bool align_next_close_button { true };
         bool remove_tab_spacing_when_maximized { false };
+        bool tabs_on_top { false };
         bool stacking_enabled { true };
         u64 stacking_drop_delay_ms { 450 };
         bool dim_hibernated_tabs { true };

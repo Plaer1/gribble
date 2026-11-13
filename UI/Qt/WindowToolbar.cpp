@@ -1183,22 +1183,6 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     toolbar_container_layout->setSpacing(0);
     toolbar_container_layout->setContentsMargins(0, 0, 0, TOOLBAR_BOTTOM_LINE_HEIGHT);
 
-    m_content_blocking_button = new QToolButton(m_toolbar);
-    m_content_blocking_button->setObjectName("LadybirdContentBlockingButton");
-    m_content_blocking_button->setAutoRaise(true);
-    m_content_blocking_button->setFocusPolicy(Qt::StrongFocus);
-    m_content_blocking_button->setIconSize({ TOOLBAR_ICON_SIZE, TOOLBAR_ICON_SIZE });
-    m_content_blocking_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    m_content_blocking_button->setMinimumWidth(TOOLBAR_BUTTON_SIZE.width() + 12);
-    m_content_blocking_button->setFixedHeight(TOOLBAR_BUTTON_SIZE.height());
-    m_content_blocking_button->setAccessibleName("Content blocking controls");
-    m_content_blocking_button->setEnabled(false);
-    m_content_blocking_button->setToolTip("Content blocking controls for this site");
-    QObject::connect(m_content_blocking_button, &QToolButton::clicked, this, [this] {
-        if (m_tab && m_tab->is_loaded())
-            m_tab->show_site_settings_popover(m_content_blocking_button);
-    });
-
     m_downloads_button = new DownloadsButton(m_toolbar);
     QObject::connect(m_downloads_button, &QToolButton::clicked, this, [this] {
         // NB: The button only stays checked while the list is open, which showing it sees to.
@@ -1482,7 +1466,6 @@ void WindowToolbar::lay_out_as_row()
     m_navigation_buttons->show();
     toolbar_layout->addWidget(&field_slot(), 1);
     toolbar_layout->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
-    toolbar_layout->addWidget(m_content_blocking_button, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
     if constexpr (!use_native_macos_window_controls()) {
         toolbar_layout->addWidget(m_window_controls_separator, 0, Qt::AlignVCenter);
@@ -1521,7 +1504,6 @@ void WindowToolbar::lay_out_in_sidebar()
     m_window_controls_separator->hide();
 
     auto* footer_layout = static_cast<QBoxLayout*>(m_sidebar_footer->layout());
-    footer_layout->addWidget(m_content_blocking_button, 0, Qt::AlignVCenter);
     footer_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
     footer_layout->setContentsMargins(m_sidebar_footer_leading_room, 0, m_sidebar_inset, 0);
 
@@ -1810,8 +1792,6 @@ void WindowToolbar::bind(Tab* tab)
         m_search_field_suggestion_model->setStringList({});
     if (m_search_field && m_search_field->hasFocus())
         query_search_field_suggestions(m_search_field->text());
-    update_content_blocking_button();
-
     // A tab that hasn't loaded has no page yet, so it is shown once it has one.
     if (!tab || !tab->is_loaded()) {
         show_location_edit(nullptr);
@@ -1833,9 +1813,6 @@ void WindowToolbar::show_tab(Tab& tab)
     m_navigate_forward_action.bind(tab.view().navigate_forward_action());
     m_reload_button->show_loading_at_once(tab.is_loading());
     m_performance_monitor->set_stats(tab.performance_stats());
-    update_content_blocking_button();
-
-    QObject::connect(&tab, &Tab::content_blocking_changed, this, [this] { update_content_blocking_button(); });
     QObject::connect(&tab, &Tab::loading_changed, this, [this] {
         m_reload_button->set_loading(m_tab->is_loading());
     });
@@ -2302,47 +2279,6 @@ void WindowToolbar::recreate_icons()
     if (m_feedback_button)
         m_feedback_button->setIcon(create_chrome_icon(ChromeIcon::Feedback, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
     update_window_control_icons();
-}
-
-void WindowToolbar::update_content_blocking_button()
-{
-    if (!m_content_blocking_button)
-        return;
-    if (!m_tab || !m_tab->is_loaded()) {
-        m_content_blocking_button->setEnabled(false);
-        m_content_blocking_button->setIcon({});
-        m_content_blocking_button->setText("Unavailable");
-        m_content_blocking_button->setToolTip("Content blocking is unavailable on this page");
-        m_content_blocking_button->setAccessibleName("Content blocking unavailable");
-        return;
-    }
-
-    auto const snapshot = m_tab->view().content_blocking_snapshot();
-    m_content_blocking_button->setIcon(create_chrome_icon(ChromeIcon::ContentBlocking, Theme::chrome_palette(*this), ChromeStyle::window_activity(*this), TOOLBAR_ICON_SIZE));
-    m_content_blocking_button->setEnabled(snapshot.site.has_value());
-    auto blocked_count = snapshot.blocked_resources.size();
-    m_content_blocking_button->setText(blocked_count == 0 ? QString {} : blocked_count > 99 ? QStringLiteral("99+") : QString::number(static_cast<qulonglong>(blocked_count)));
-    QString status;
-    switch (snapshot.state) {
-    case WebView::ContentBlockingState::Unavailable:
-        status = "status unavailable";
-        break;
-    case WebView::ContentBlockingState::Disabled:
-        status = "off globally";
-        break;
-    case WebView::ContentBlockingState::SiteDisabled:
-        status = "off for this site";
-        break;
-    case WebView::ContentBlockingState::Enabled:
-        status = qformatted("{} blocked on this page", snapshot.blocked_resources.size());
-        break;
-    case WebView::ContentBlockingState::NoRules:
-        status = "on; no active rules yet";
-        break;
-    }
-    auto text = qformatted("Content blocking: {}. Open site controls.", status);
-    m_content_blocking_button->setToolTip(text);
-    m_content_blocking_button->setAccessibleName(text);
 }
 
 void WindowToolbar::update_downloads_button()

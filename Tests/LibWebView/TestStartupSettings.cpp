@@ -473,6 +473,25 @@ TEST_CASE(legacy_vertical_tab_setters_and_stale_webui_payloads_preserve_layout_i
     remove_settings_file();
 }
 
+TEST_CASE(tab_rows_default_below_address_and_persist_the_top_preference)
+{
+    remove_settings_file();
+    write_settings_file(R"({"tabs":{"tabBarPosition":"top"}})"sv);
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        EXPECT(!settings.tab_settings().tabs_on_top);
+        auto tabs = settings.tab_settings();
+        tabs.tabs_on_top = true;
+        settings.set_tab_settings(tabs);
+        EXPECT(settings.tab_settings().tabs_on_top);
+    }
+    {
+        auto reloaded = WebView::Settings::create(settings_path());
+        EXPECT(reloaded.tab_settings().tabs_on_top);
+    }
+    remove_settings_file();
+}
+
 TEST_CASE(legacy_startup_custom_url_migrates_to_start_page)
 {
     remove_settings_file();

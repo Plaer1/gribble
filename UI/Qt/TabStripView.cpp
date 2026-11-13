@@ -446,6 +446,7 @@ void TabStripView::set_presentation_options(PresentationOptions options)
         && m_presentation_options.horizontal_row_height == options.horizontal_row_height
         && m_presentation_options.align_next_close_button == options.align_next_close_button
         && m_presentation_options.remove_tab_spacing_when_maximized == options.remove_tab_spacing_when_maximized
+        && m_presentation_options.tabs_on_top == options.tabs_on_top
         && m_presentation_options.stacking_enabled == options.stacking_enabled
         && m_presentation_options.stacking_drop_delay_ms == options.stacking_drop_delay_ms
         && m_presentation_options.dim_hibernated_tabs == options.dim_hibernated_tabs
@@ -1323,15 +1324,25 @@ void TabStripView::paintEvent(QPaintEvent* event)
         ++m_last_painted_count;
         auto const& item = m_projection[index];
         bool selected = m_selected == item.id || (item.id.kind == WebView::ModelItemId::Kind::Tab && m_multi_selection.contains(item.id.value));
+        bool is_stack_header = item.id.kind == WebView::ModelItemId::Kind::Stack;
+        bool selected_stack_header = selected && is_stack_header;
         bool hovered = m_hovered == item.id;
-        auto background = selected ? palette().brush(QPalette::Highlight) : hovered ? palette().brush(QPalette::AlternateBase)
-                                                                                    : palette().brush(QPalette::Base);
-        auto foreground = selected ? palette().color(QPalette::HighlightedText) : palette().color(QPalette::Text);
+        auto background = selected && !selected_stack_header ? palette().brush(QPalette::Highlight) : hovered || selected_stack_header ? palette().brush(QPalette::AlternateBase)
+                                                                                                                                         : palette().brush(QPalette::Base);
+        auto foreground = selected && !selected_stack_header ? palette().color(QPalette::HighlightedText) : palette().color(QPalette::Text);
         auto horizontal_spacing = m_axis == Axis::Horizontal && m_presentation_options.remove_tab_spacing_when_maximized ? 0 : 2;
         auto inset = rect.adjusted(horizontal_spacing, 2, -horizontal_spacing, -2);
         painter.setPen(Qt::NoPen);
         painter.setBrush(background);
         painter.drawRoundedRect(inset, 4, 4);
+        if (selected_stack_header) {
+            auto outline = palette().color(QPalette::Highlight);
+            outline.setAlpha(110);
+            painter.setPen(QPen(outline, 1));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRoundedRect(inset.adjusted(1, 1, -1, -1), 4, 4);
+            painter.setPen(Qt::NoPen);
+        }
         if (m_is_dragging && m_left_pressed_item == item.id) {
             auto placeholder = palette().color(QPalette::Highlight);
             placeholder.setAlpha(34);
@@ -1374,9 +1385,13 @@ void TabStripView::paintEvent(QPaintEvent* event)
                     auto active_title = active_display_title.bytes_as_string_view();
                     label.append(QStringLiteral(": "));
                     label.append(QString::fromUtf8(active_title.characters_without_null_termination(), static_cast<qsizetype>(active_title.length())));
-                    if (m_icon_provider)
-                        icon = m_icon_provider(active->id);
                 }
+            }
+            // This bounded model lookup validates the cached last-active ID as a descendant and never materializes a tab.
+            if (m_icon_provider) {
+                auto representative = m_model.preferred_descendant(stack->id, 64);
+                if (!representative.is_error() && representative.value().has_value())
+                    icon = m_icon_provider(representative.value().value());
             }
         } else {
             auto* tab = m_model.tab(item.id.value);
@@ -1414,17 +1429,26 @@ void TabStripView::paintEvent(QPaintEvent* event)
         auto minimum_title_width = painter.fontMetrics().horizontalAdvance(QStringLiteral("M"));
         bool compact_icon_only = m_axis == Axis::Horizontal && m_presentation_options.compact_tab_titles
             && !horizontal_item_is_active(index) && !icon.isNull();
-        bool prefer_dense_title = m_axis == Axis::Horizontal && !compact_icon_only && !loading
+        bool prefer_dense_title = item.id.kind == WebView::ModelItemId::Kind::Tab && m_axis == Axis::Horizontal && !compact_icon_only && !loading
             && !label.isEmpty() && !icon.isNull()
             && text_rect.width() < icon_size + 6 + minimum_title_width;
         bool draw_favicon = !icon.isNull() && !prefer_dense_title;
+        bool draw_stack_fallback = is_stack_header && icon.isNull();
         painter.save();
         painter.setClipRect(rect);
-        if (draw_favicon || (loading && (m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress
+        if (draw_favicon || draw_stack_fallback || (loading && (m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress
                                              || m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner))) {
             QRect icon_rect { text_rect.left(), text_rect.center().y() - icon_size / 2, icon_size, icon_size };
-            if (draw_favicon)
+            if (draw_favicon) {
                 icon.paint(&painter, icon_rect, Qt::AlignCenter, hibernated && m_presentation_options.dim_hibernated_tabs && !selected ? QIcon::Disabled : QIcon::Normal);
+            } else if (draw_stack_fallback) {
+                painter.save();
+                painter.setPen(QPen(palette().color(QPalette::Mid), 1.3));
+                painter.setBrush(palette().color(QPalette::Base));
+                painter.drawRoundedRect(icon_rect.adjusted(2, 3, -2, -2), 2, 2);
+                painter.drawRoundedRect(icon_rect.adjusted(5, 1, -1, -4), 2, 2);
+                painter.restore();
+            }
             if (loading && (m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress
                                || m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner)) {
                 auto ring_color = selected ? palette().color(QPalette::HighlightedText) : palette().color(QPalette::Highlight);
@@ -1434,7 +1458,8 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 auto span = m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner ? 245 : 110;
                 painter.drawArc(icon_rect.adjusted(1, 1, -1, -1), start_angle * 16, span * 16);
             }
-            text_rect.adjust(icon_size + 6, 0, 0, 0);
+            if (draw_favicon || draw_stack_fallback)
+                text_rect.adjust(icon_size + 6, 0, 0, 0);
         }
         if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_tab_thumbnails) {
             auto desired_thumbnail_size = QSize(m_presentation_options.tab_thumbnail_height * 16 / 9, m_presentation_options.tab_thumbnail_height);
@@ -1477,7 +1502,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
             dimmed.setAlphaF(0.6f);
             painter.setPen(dimmed);
         }
-        if (m_axis == Axis::Horizontal && m_presentation_options.compact_tab_titles && !horizontal_item_is_active(index) && !icon.isNull())
+        if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_axis == Axis::Horizontal && m_presentation_options.compact_tab_titles && !horizontal_item_is_active(index) && !icon.isNull())
             label.clear();
         painter.drawText(text_rect, Qt::AlignVCenter | Qt::AlignLeft, painter.fontMetrics().elidedText(label, Qt::ElideRight, text_rect.width()));
         if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_unread_indicators
@@ -1516,7 +1541,8 @@ void TabStripView::paintEvent(QPaintEvent* event)
         }
         painter.restore();
         painter.setPen(palette().color(QPalette::Mid));
-        if (m_axis == Axis::Horizontal && m_horizontal_tabs_at_bottom)
+        auto selected_edge_at_top = m_horizontal_tabs_at_bottom || (m_axis == Axis::Horizontal && !m_presentation_options.tabs_on_top);
+        if (m_axis == Axis::Horizontal && selected_edge_at_top)
             painter.drawLine(rect.topLeft(), rect.topRight());
         else
             painter.drawLine(rect.bottomLeft(), rect.bottomRight());
@@ -1524,9 +1550,12 @@ void TabStripView::paintEvent(QPaintEvent* event)
             painter.setPen(Qt::NoPen);
             painter.setBrush(stack_accent);
             if (m_axis == Axis::Horizontal)
-                painter.drawRect(QRect { rect.left() + 5, m_horizontal_tabs_at_bottom ? rect.top() : rect.bottom() - 3, max(0, rect.width() - 10), 3 });
+                painter.drawRect(QRect { rect.left() + 5, selected_edge_at_top ? rect.top() : rect.bottom() - 3, max(0, rect.width() - 10), 3 });
             else
                 painter.drawRect(QRect { rect.left() + 3, rect.top() + 5, 3, max(0, rect.height() - 10) });
+        } else if (m_axis == Axis::Horizontal && m_selected == item.id && item.id.kind == WebView::ModelItemId::Kind::Tab) {
+            // Keep the active leaf visually attached to the toolbar/address row on either side of the strip.
+            painter.fillRect(QRect { rect.left() + 5, selected_edge_at_top ? rect.top() : rect.bottom() - 3, max(0, rect.width() - 10), 3 }, palette().color(QPalette::Highlight));
         }
         if (m_drag_feedback_item == item.id && m_drag_feedback.has_value()) {
             auto feedback = m_drag_feedback.value();

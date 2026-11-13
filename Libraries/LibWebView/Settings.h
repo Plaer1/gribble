@@ -186,6 +186,8 @@ enum class TabUnreadIndicatorStyle : u8 {
 struct TabSettings {
     // Canonical placement. The legacy vertical fields below are maintained as aliases for existing consumers.
     TabBarPosition tab_bar_position { TabBarPosition::Top };
+    // Keep the navigation/address row above tabs by default; this option restores the older tabs-first layout.
+    bool tabs_on_top { false };
     bool show_tab_close_button { true };
     TabCloseButtonPolicy tab_close_button_policy { TabCloseButtonPolicy::SelectedOrHover };
     TabCloseButtonSide tab_close_button_side { TabCloseButtonSide::Right };

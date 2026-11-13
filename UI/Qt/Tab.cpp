@@ -2016,6 +2016,12 @@ void Tab::show_site_settings_popover(QWidget* anchor)
         m_site_settings_popover->on_open_filter_lists = [this] {
             (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:settings#blocking"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
         };
+        m_site_settings_popover->on_open_user_scripts = [this] {
+            (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:customization?kind=script"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        };
+        m_site_settings_popover->on_open_user_styles = [this] {
+            (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:customization?kind=style"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        };
         // A change reaches every page of the site at once, and the panel shows it right away. It applies to the site
         // the panel was opened for: its menu runs a nested event loop, during which the tab may move on to another.
         m_site_settings_popover->on_permission_change = [this](Web::Permissions::PermissionName name, Optional<WebView::PermissionDecision> decision) {

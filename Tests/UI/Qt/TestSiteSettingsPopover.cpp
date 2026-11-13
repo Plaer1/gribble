@@ -168,3 +168,38 @@ TEST_CASE(canceling_autoplay_does_not_reset_force_dark)
     EXPECT_EQ(settings.content_settings().force_dark_per_host.get("example.com"sv), true);
     EXPECT(force_dark_switch(popover).isChecked());
 }
+
+TEST_CASE(customization_links_open_the_matching_manager_section)
+{
+    remove_settings();
+    ScopeGuard cleanup { remove_settings };
+    auto settings = WebView::Settings::create(settings_path());
+    Ladybird::SiteSettingsPopover popover(nullptr, settings);
+    popover.set_site(site_for());
+    popover.show();
+
+    size_t scripts_opened = 0;
+    size_t styles_opened = 0;
+    popover.on_open_user_scripts = [&] { ++scripts_opened; };
+    popover.on_open_user_styles = [&] { ++styles_opened; };
+
+    QPushButton* scripts = nullptr;
+    QPushButton* styles = nullptr;
+    for (auto* button : popover.findChildren<QPushButton*>()) {
+        if (button->text() == "User scripts…")
+            scripts = button;
+        if (button->text() == "User styles / CSS…")
+            styles = button;
+    }
+    VERIFY(scripts);
+    VERIFY(styles);
+    scripts->click();
+    EXPECT_EQ(scripts_opened, 1u);
+    EXPECT_EQ(styles_opened, 0u);
+
+    popover.set_site(site_for());
+    popover.show();
+    styles->click();
+    EXPECT_EQ(scripts_opened, 1u);
+    EXPECT_EQ(styles_opened, 1u);
+}

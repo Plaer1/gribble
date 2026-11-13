@@ -4363,6 +4363,14 @@ void TabWidget::set_vertical_tabs_enabled(bool enabled)
     rebuild_layout();
 }
 
+void TabWidget::set_tabs_on_top(bool value)
+{
+    if (m_tabs_on_top == value)
+        return;
+    m_tabs_on_top = value;
+    rebuild_layout();
+}
+
 void TabWidget::set_horizontal_tabs_at_bottom(bool value)
 {
     if (m_horizontal_tabs_at_bottom == value)
@@ -5157,7 +5165,7 @@ int TabWidget::vertical_tabs_layout_width() const
 
 bool TabWidget::should_show_window_controls_in_tab_toolbar() const
 {
-    return m_window_controls_visible && ((m_horizontal_tabs_at_bottom && m_tab_bar->tab_layout() == TabLayout::Horizontal) || (m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar()));
+    return m_window_controls_visible && ((m_tab_bar->tab_layout() == TabLayout::Horizontal && (m_horizontal_tabs_at_bottom || !m_tabs_on_top)) || (m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar()));
 }
 
 // The native window controls sit in the window's top left corner, so the open sidebar on the left holds them.
@@ -5294,10 +5302,12 @@ void TabWidget::rebuild_layout()
             if (m_tab_stack_strip)
                 m_main_layout->addWidget(m_tab_stack_strip);
             m_main_layout->addWidget(m_tab_bar_row);
-        } else {
+        } else if (m_tabs_on_top) {
             m_main_layout->addWidget(m_tab_bar_row);
             if (m_tab_stack_strip)
                 m_main_layout->addWidget(m_tab_stack_strip);
+            m_main_layout->addWidget(m_page_column, 1);
+        } else {
             m_main_layout->addWidget(m_page_column, 1);
         }
         m_page_column->show();
@@ -5318,9 +5328,8 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
     auto row_height = max(ChromeStyle::density_metric(HORIZONTAL_TAB_STRIP_HEIGHT, 32), tab_height + 1);
     m_tab_bar_row->setMinimumHeight(row_height);
     m_tab_bar_row_layout->setSpacing(0);
-    // NB: Without the traffic lights, the Ladybird button starts the strip, and its room for its focus ring takes part of
-    //     the strip's margin.
-    auto leading_margin = use_native_macos_window_controls() ? HORIZONTAL_TAB_STRIP_LEADING_MARGIN : 0;
+    // Reserve the traffic-light gap only when native window controls share the tab row.
+    auto leading_margin = use_native_macos_window_controls() && (m_horizontal_tabs_at_bottom || m_tabs_on_top) ? HORIZONTAL_TAB_STRIP_LEADING_MARGIN : 0;
     m_tab_bar_row_layout->setContentsMargins(leading_margin,
         m_horizontal_tabs_at_bottom ? 0 : row_height - tab_height,
         HORIZONTAL_TAB_STRIP_TRAILING_MARGIN,
@@ -5351,12 +5360,15 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
         // at the bottom of the window.
         m_window_controls->setParent(this);
         m_window_controls->hide();
-    } else {
+    } else if (m_tabs_on_top) {
         m_window_controls->setParent(m_tab_bar_row);
         m_window_controls->show();
+    } else {
+        m_window_controls->setParent(this);
+        m_window_controls->hide();
     }
     if constexpr (use_native_macos_window_controls()) {
-        if (!m_horizontal_tabs_at_bottom)
+        if (!m_horizontal_tabs_at_bottom && m_tabs_on_top)
             m_tab_bar_row_layout->addWidget(m_window_controls, 0, window_controls_alignment);
         m_tab_bar_row_layout->addWidget(horizontal_tabs_widget, 0, tab_contents_alignment);
         if (!m_tab_stack_strip)
@@ -5367,7 +5379,7 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
         if (!m_tab_stack_strip)
             m_tab_bar_row_layout->addSpacing(new_tab_button_room);
         m_tab_bar_row_layout->addStretch(1);
-        if (!m_horizontal_tabs_at_bottom)
+        if (!m_horizontal_tabs_at_bottom && m_tabs_on_top)
             m_tab_bar_row_layout->addWidget(m_window_controls, 0, Qt::AlignTop);
     }
     place_horizontal_new_tab_button();
@@ -5729,6 +5741,11 @@ void TabWidget::rebuild_page_column()
     m_toolbar_follows_page_column = true;
     m_toolbar_placeholder->setVisible(m_tab_bar_visible);
     m_page_column_layout->addWidget(m_toolbar_placeholder);
+    if (m_tab_bar->tab_layout() == TabLayout::Horizontal && !m_horizontal_tabs_at_bottom && !m_tabs_on_top) {
+        m_page_column_layout->addWidget(m_tab_bar_row);
+        if (m_tab_stack_strip)
+            m_page_column_layout->addWidget(m_tab_stack_strip);
+    }
     add_page_to_page_column();
 }
 
@@ -6049,7 +6066,7 @@ void TabWidget::update_tab_chrome_visibility()
 
     auto show_window_controls = m_window_controls_visible
         && m_tab_bar_visible
-        && ((is_horizontal && !m_horizontal_tabs_at_bottom) || (!use_native_macos_window_controls() && toolbar_is_in_sidebar()));
+        && ((is_horizontal && !m_horizontal_tabs_at_bottom && m_tabs_on_top) || (!use_native_macos_window_controls() && toolbar_is_in_sidebar()));
     if (m_window_controls_reveal) {
         // NB: Without a toolbar row or a tab strip, nothing holds the window controls, so they stay out of sight.
         if (show_window_controls && !is_horizontal) {
@@ -6071,7 +6088,7 @@ void TabWidget::update_all_tabs_button_host()
 
     auto is_horizontal = m_tab_bar->tab_layout() == TabLayout::Horizontal;
     auto tab_controls_visible = m_window_controls_visible && m_tab_bar_visible
-        && ((is_horizontal && !m_horizontal_tabs_at_bottom) || (!is_horizontal && toolbar_is_in_sidebar()));
+        && ((is_horizontal && !m_horizontal_tabs_at_bottom && m_tabs_on_top) || (!is_horizontal && toolbar_is_in_sidebar()));
     auto toolbar_controls_visible = m_tab_bar_visible && should_show_window_controls_in_tab_toolbar() && !toolbar_is_in_sidebar();
 
     if (toolbar_controls_visible) {

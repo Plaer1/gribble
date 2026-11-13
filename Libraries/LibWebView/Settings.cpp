@@ -70,6 +70,7 @@ static constexpr auto ENABLE_FORCE_DARK_KEY = "enableForceDark"sv;
 
 static constexpr auto TAB_SETTINGS_KEY = "tabs"sv;
 static constexpr auto TAB_BAR_POSITION_KEY = "tabBarPosition"sv;
+static constexpr auto TABS_ON_TOP_KEY = "tabsOnTop"sv;
 static constexpr auto SHOW_TAB_CLOSE_BUTTON_KEY = "showTabCloseButton"sv;
 static constexpr auto TAB_CLOSE_BUTTON_POLICY_KEY = "tabCloseButtonPolicy"sv;
 static constexpr auto TAB_CLOSE_BUTTON_SIDE_KEY = "tabCloseButtonSide"sv;
@@ -776,7 +777,7 @@ static bool is_known_appearance_key(StringView key)
 
 static bool is_known_tab_settings_key(StringView key)
 {
-    return key.is_one_of(TAB_BAR_POSITION_KEY, SHOW_TAB_CLOSE_BUTTON_KEY, TAB_CLOSE_BUTTON_POLICY_KEY,
+    return key.is_one_of(TAB_BAR_POSITION_KEY, TABS_ON_TOP_KEY, SHOW_TAB_CLOSE_BUTTON_KEY, TAB_CLOSE_BUTTON_POLICY_KEY,
         TAB_CLOSE_BUTTON_SIDE_KEY, TAB_OVERFLOW_MODE_KEY, ACTIVE_TAB_MINIMUM_WIDTH_KEY, COMPACT_TAB_STYLE_KEY,
         STACKING_ENABLED_KEY, STACKING_DROP_DELAY_MS_KEY, OPEN_NEW_TABS_IN_CURRENT_STACK_KEY,
         ACTIVATE_RELATED_TAB_ON_CLOSE_KEY, CLOSE_TAB_ACTIVATION_POLICY_KEY, FOCUS_PAGE_ON_NEW_TAB_KEY,
@@ -1640,6 +1641,7 @@ JsonValue Settings::serialize_json() const
 
     JsonObject tab_settings = m_tab_settings_extension_fields;
     tab_settings.set(TAB_BAR_POSITION_KEY, tab_bar_position_to_string(m_tab_settings.tab_bar_position));
+    tab_settings.set(TABS_ON_TOP_KEY, m_tab_settings.tabs_on_top);
     tab_settings.set(SHOW_TAB_CLOSE_BUTTON_KEY, m_tab_settings.show_tab_close_button);
     tab_settings.set(TAB_CLOSE_BUTTON_POLICY_KEY, tab_close_button_policy_to_string(m_tab_settings.tab_close_button_policy));
     tab_settings.set(TAB_CLOSE_BUTTON_SIDE_KEY, tab_close_button_side_to_string(m_tab_settings.tab_close_button_side));
@@ -2297,6 +2299,8 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
     if (auto everything_in_sidebar = settings.as_object().get_bool(EVERYTHING_IN_SIDEBAR_KEY); everything_in_sidebar.has_value())
         tab_settings.everything_in_sidebar = *everything_in_sidebar;
 
+    if (auto tabs_on_top = settings.as_object().get_bool(TABS_ON_TOP_KEY); tabs_on_top.has_value())
+        tab_settings.tabs_on_top = *tabs_on_top;
     if (auto position = settings.as_object().get_string(TAB_BAR_POSITION_KEY); position.has_value()) {
         if (auto parsed = tab_bar_position_from_string(*position); parsed.has_value())
             tab_settings.tab_bar_position = *parsed;

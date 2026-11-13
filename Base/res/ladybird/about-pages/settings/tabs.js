@@ -1,5 +1,6 @@
 const tabLayoutGroup = document.querySelector("#tab-layout-group");
 const tabBarPosition = document.querySelector("#tab-bar-position");
+const tabsOnTop = document.querySelector("#tabs-on-top");
 const verticalTabsExpandOnHover = document.querySelector("#vertical-tabs-expand-on-hover");
 const verticalTabsExpandRow = document.querySelector("#vertical-tabs-expand-row");
 const tabStackPresentation = document.querySelector("#tab-stack-presentation");
@@ -84,6 +85,7 @@ const loadSettings = settings => {
     TAB_SETTINGS = settings.tabs || {};
 
     tabBarPosition.value = configuredTabBarPosition();
+    tabsOnTop.checked = !!TAB_SETTINGS.tabsOnTop;
     verticalTabsExpandOnHover.checked = !!TAB_SETTINGS.verticalTabsExpandOnHover;
     tabStackPresentation.value = TAB_SETTINGS.tabStackPresentation || "two-level";
     tabAudioPolicy.value = TAB_SETTINGS.audioPolicy || "play-all";
@@ -174,6 +176,11 @@ showUnreadIndicators.addEventListener("change", updateUnreadIndicatorPreview);
 
 tabThumbnails.addEventListener("change", () => {
     tabThumbnailHeight.disabled = !tabThumbnails.checked;
+});
+
+tabsOnTop.addEventListener("change", () => {
+    TAB_SETTINGS.tabsOnTop = tabsOnTop.checked;
+    saveTabSettings();
 });
 
 tabBarPosition.addEventListener("change", () => {

@@ -1213,6 +1213,7 @@ void BrowserWindow::update_tabs_display()
     auto const& settings = Application::settings().tab_settings();
     m_tabs_container->set_vertical_tabs_enabled(settings.vertical_tabs_enabled);
     m_tabs_container->set_horizontal_tabs_at_bottom(settings.tab_bar_position == WebView::TabBarPosition::Bottom);
+    m_tabs_container->set_tabs_on_top(settings.tabs_on_top);
     m_tabs_container->set_vertical_tabs_expanded(settings.vertical_tabs_expanded);
     m_tabs_container->set_vertical_tabs_expand_on_hover(settings.vertical_tabs_expand_on_hover);
     // NB: With everything in the sidebar, the sidebar is on the left, beside the traffic lights.
@@ -7996,6 +7997,7 @@ void BrowserWindow::tab_settings_changed()
 void BrowserWindow::apply_tab_presentation_settings()
 {
     auto const& settings = Application::settings().tab_settings();
+    m_tabs_container->set_tabs_on_top(settings.tabs_on_top);
     m_tabs_container->setFont(QApplication::font());
     m_tabs_container->set_tile_title_bars_visible(settings.show_title_bar_on_each_tile);
     auto options = m_tabs_container->tab_strip().presentation_options();
@@ -8018,6 +8020,7 @@ void BrowserWindow::apply_tab_presentation_settings()
     options.vertical_item_height = max(ChromeStyle::density_metric(32, 28), strip_font_height + 8);
     options.align_next_close_button = settings.align_next_close_button;
     options.remove_tab_spacing_when_maximized = settings.remove_tab_spacing_maximized && isMaximized();
+    options.tabs_on_top = settings.tabs_on_top;
     options.stacking_enabled = settings.stacking_enabled;
     options.stacking_drop_delay_ms = settings.stacking_drop_delay_ms;
     m_tabs_container->set_tab_presentation_options(options);

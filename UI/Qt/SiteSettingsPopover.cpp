@@ -248,6 +248,28 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
             on_open_filter_lists();
     });
     element_links->addWidget(blocking_settings_link);
+
+    auto* user_scripts_link = create_link(*m_site_page, "User scripts…");
+    user_scripts_link->setAccessibleName("Manage user scripts");
+    user_scripts_link->setMinimumHeight(36);
+    user_scripts_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    QObject::connect(user_scripts_link, &QPushButton::clicked, this, [this] {
+        close();
+        if (on_open_user_scripts)
+            on_open_user_scripts();
+    });
+    element_links->addWidget(user_scripts_link);
+
+    auto* user_styles_link = create_link(*m_site_page, "User styles / CSS…");
+    user_styles_link->setAccessibleName("Manage user styles and CSS");
+    user_styles_link->setMinimumHeight(36);
+    user_styles_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    QObject::connect(user_styles_link, &QPushButton::clicked, this, [this] {
+        close();
+        if (on_open_user_styles)
+            on_open_user_styles();
+    });
+    element_links->addWidget(user_styles_link);
     layout->addLayout(element_links);
 
     // The permissions the user decided for the site, or the page asked for. The rows are made for each site shown.
