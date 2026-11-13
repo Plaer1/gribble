@@ -20,7 +20,8 @@ let folders = [];
 let isPrivate = false;
 let stats = null;
 const MAX_RESOURCE_SAMPLES = 120;
-const MAX_RESOURCE_GAP_MS = 2500;
+const MAX_RESOURCE_GAP_MS = 12500;
+const STATS_POLL_INTERVAL_MS = 5000;
 const resourceSamples = [];
 let statsTimer = null;
 let clockTimer = null;
@@ -420,7 +421,8 @@ function appendResourceTrend(content) {
 function appendStats(content) {
     const note = document.createElement("p");
     note.className = "muted";
-    note.textContent = stats?.label || "Waiting for browser statistics…";
+    const cadence = enabledWidget("resources") ? " Resource usage refreshes every 5 seconds while this dashboard is visible." : "";
+    note.textContent = `${stats?.label || "Waiting for browser statistics…"}${cadence}`;
     content.append(note);
     if (!stats) {
         appendResourceTrend(content);
@@ -719,7 +721,7 @@ function stopTimers() {
 
 function requestStats() {
     if (document.visibilityState === "visible" && (enabledWidget("resources") || enabledWidget("blocking") || enabledWidget("stacks")))
-        ladybird.sendMessage("getDashboardStats", { includeStackSummaries: enabledWidget("stacks") });
+        ladybird.sendMessage("getDashboardStats", { includeResourceStats: enabledWidget("resources"), includeStackSummaries: enabledWidget("stacks") });
 }
 
 function startTimers() {
@@ -733,7 +735,7 @@ function startTimers() {
         resourceSamples.length = 0;
     if (enabledWidget("resources") || enabledWidget("blocking") || enabledWidget("stacks")) {
         requestStats();
-        statsTimer = setInterval(requestStats, 1000);
+        statsTimer = setInterval(requestStats, STATS_POLL_INTERVAL_MS);
     }
     if (enabledWidget("clock")) {
         updateClock();
@@ -878,8 +880,8 @@ document.addEventListener("WebUIMessage", event => {
         folderActionStatus.textContent = data.success
             ? "Bookmark folder opened as a stack."
             : (data.message || "Unable to open this bookmark folder as a stack.");
-        if (data.success && document.visibilityState === "visible")
-            ladybird.sendMessage("getDashboardStats", { includeStackSummaries: enabledWidget("stacks") });
+        if (data.success)
+            requestStats();
     } else if (name === "dashboardSaved") {
         acknowledgeSave(data?.revision, data?.storeRevision);
     } else if (name === "dashboardFavorites") {

@@ -179,7 +179,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     m_content_blocking_switch = new PopoverSwitch(m_site_page);
     m_content_blocking_switch->setAccessibleName("Content blocking on this site");
     QObject::connect(m_content_blocking_switch, &QCheckBox::toggled, this, [this](bool enabled) {
-        if (on_content_blocking_toggle)
+        if (m_site_specific_settings_available && on_content_blocking_toggle)
             on_content_blocking_toggle(enabled);
     });
     blocking_row->addWidget(m_content_blocking_switch);
@@ -224,7 +224,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     m_block_element_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(m_block_element_link, &QPushButton::clicked, this, [this] {
         close();
-        if (on_pick_element)
+        if (m_site_specific_settings_available && on_pick_element)
             on_pick_element();
     });
     element_links->addWidget(m_block_element_link);
@@ -234,7 +234,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     m_zap_element_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(m_zap_element_link, &QPushButton::clicked, this, [this] {
         close();
-        if (on_zap_element)
+        if (m_site_specific_settings_available && on_zap_element)
             on_zap_element();
     });
     element_links->addWidget(m_zap_element_link);
@@ -290,6 +290,8 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     autoplay_row->addWidget(autoplay_label, 1);
     m_autoplay_button = create_value_button(*m_site_page);
     QObject::connect(m_autoplay_button, &QPushButton::clicked, this, [this] {
+        if (!m_site_specific_settings_available)
+            return;
         auto const& autoplay = m_settings.autoplay_settings();
         auto site_policy = autoplay.site_filters.get(m_origin);
         QMenu menu(this);
@@ -330,7 +332,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     m_force_dark_switch = new PopoverSwitch(m_site_page);
     m_force_dark_switch->setAccessibleName("Force dark mode on this site");
     QObject::connect(m_force_dark_switch, &QCheckBox::toggled, this, [this](bool enabled) {
-        if (!m_is_private && !m_host.is_empty())
+        if (m_site_specific_settings_available && !m_is_private && !m_host.is_empty())
             m_settings.set_force_dark_for_host(m_host, enabled);
     });
     force_dark_row->addWidget(m_force_dark_switch);
@@ -343,6 +345,8 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     // What can be set for the site is reset to the defaults.
     m_reset_permissions_link = create_link(*m_site_page, "Reset permissions");
     QObject::connect(m_reset_permissions_link, &QPushButton::clicked, this, [this] {
+        if (!m_site_specific_settings_available)
+            return;
         m_settings.remove_autoplay_site_filter(m_origin);
         if (!m_is_private)
             m_settings.reset_host_setting(WebView::HostSetting::ForceDark, m_host);
@@ -426,15 +430,20 @@ void SiteSettingsPopover::set_site(Site site)
     m_origin = site.origin.serialize();
     m_host = AK::move(site.host_for_settings);
     m_is_private = site.is_private;
+    m_site_specific_settings_available = site.site_specific_settings_available;
+    m_is_browser_page = site.is_browser_page;
     content_settings_changed();
-    m_host_label->setText(qstring_from_ak_string(site.origin.host().serialize()));
-    // A secure connection is the norm, so only an insecure one is mentioned.
-    m_security_label->setText("Connection is not secure");
-    m_security_label->setVisible(site.origin.scheme() != "https"sv);
+    m_host_label->setText(m_site_specific_settings_available ? qstring_from_ak_string(site.origin.host().serialize()) : (m_is_browser_page ? QStringLiteral("Browser page") : QStringLiteral("Page settings")));
+    // Only HTTP pages receive a security warning; pages without a site origin have no connection to label.
+    m_security_label->setText(m_site_specific_settings_available ? "Connection is not secure" : (m_is_browser_page ? "Site-specific controls are unavailable on browser pages." : "Site-specific controls are unavailable for this page."));
+    m_security_label->setVisible(!m_site_specific_settings_available || site.origin.scheme() != "https"sv);
 
     m_favicon->setPixmap(site.favicon.isNull() ? create_chrome_icon(ChromeIcon::Globe, Theme::panel().muted).pixmap(QSize(16, 16), devicePixelRatioF()) : site.favicon.pixmap(QSize(16, 16), devicePixelRatioF()));
 
-    set_permissions(site.permissions);
+    if (m_site_specific_settings_available)
+        set_permissions(site.permissions);
+    else
+        set_permissions({});
     update_autoplay();
     show_blocked_resources(false);
     set_content_blocking(site.content_blocking);
@@ -507,34 +516,41 @@ void SiteSettingsPopover::set_permissions(Vector<WebView::SitePermissionRow> con
 void SiteSettingsPopover::set_content_blocking(WebView::ContentBlockingSnapshot const& blocking)
 {
     QSignalBlocker blocker(m_content_blocking_switch);
-    m_content_blocking_switch->setChecked(blocking.enabled());
-    m_content_blocking_switch->setEnabled(blocking.can_toggle());
-    switch (blocking.state) {
-    case WebView::ContentBlockingState::Unavailable:
-        m_content_blocking_status->setText("Blocking controls are unavailable for this page.");
-        break;
-    case WebView::ContentBlockingState::Disabled:
-        m_content_blocking_status->setText("Blocking is off globally. Turn it on in Settings to use element filters.");
-        break;
-    case WebView::ContentBlockingState::SiteDisabled:
-        m_content_blocking_status->setText("Blocking is turned off for this site. Turn it on above to use element filters.");
-        break;
-    case WebView::ContentBlockingState::Enabled:
-        m_content_blocking_status->setText("Saved filters apply to this site. Temporary hides last until this page reloads.");
-        break;
-    case WebView::ContentBlockingState::NoRules:
-        m_content_blocking_status->setText("Blocking is on, but no filter rules are active yet.");
-        break;
+    m_content_blocking_switch->setChecked(m_site_specific_settings_available && blocking.enabled());
+    m_content_blocking_switch->setEnabled(m_site_specific_settings_available && blocking.can_toggle());
+    if (!m_site_specific_settings_available) {
+        m_content_blocking_status->setText(m_is_browser_page ? "Site-specific controls are unavailable on browser pages." : "This page has no site-specific controls.");
+    } else {
+        switch (blocking.state) {
+        case WebView::ContentBlockingState::Unavailable:
+            m_content_blocking_status->setText("Blocking controls are unavailable for this page.");
+            break;
+        case WebView::ContentBlockingState::Disabled:
+            m_content_blocking_status->setText("Blocking is off globally. Turn it on in Settings to use element filters.");
+            break;
+        case WebView::ContentBlockingState::SiteDisabled:
+            m_content_blocking_status->setText("Blocking is turned off for this site. Turn it on above to use element filters.");
+            break;
+        case WebView::ContentBlockingState::Enabled:
+            m_content_blocking_status->setText("Saved filters apply to this site. Temporary hides last until this page reloads.");
+            break;
+        case WebView::ContentBlockingState::NoRules:
+            m_content_blocking_status->setText("Blocking is on, but no filter rules are active yet.");
+            break;
+        }
     }
 
     // What was blocked is only listed while content blocking is on.
     auto count = qformatted("{}", blocking.blocked_resources.size());
     m_blocked_count->setText(count);
     m_blocked_page_count->setText(count);
-    m_blocked_row->setVisible(blocking.enabled());
-    m_block_element_link->setVisible(blocking.enabled());
-    m_zap_element_link->setVisible(blocking.enabled());
-    if (!blocking.enabled())
+    m_blocked_row->setVisible(m_site_specific_settings_available && blocking.enabled());
+    auto show_element_controls = blocking.enabled() || !m_site_specific_settings_available;
+    m_block_element_link->setVisible(show_element_controls);
+    m_zap_element_link->setVisible(show_element_controls);
+    m_block_element_link->setEnabled(m_site_specific_settings_available && blocking.enabled());
+    m_zap_element_link->setEnabled(m_site_specific_settings_available && blocking.enabled());
+    if (!blocking.enabled() || !m_site_specific_settings_available)
         show_blocked_resources(false);
 
     while (auto* item = m_blocked_list->takeAt(0)) {
@@ -589,8 +605,8 @@ void SiteSettingsPopover::fit_to_page()
 void SiteSettingsPopover::content_settings_changed()
 {
     QSignalBlocker blocker(m_force_dark_switch);
-    m_force_dark_switch->setChecked(m_settings.force_dark_for_host(m_host));
-    m_force_dark_switch->setEnabled(!m_is_private && !m_host.is_empty());
+    m_force_dark_switch->setChecked(m_site_specific_settings_available && m_settings.force_dark_for_host(m_host));
+    m_force_dark_switch->setEnabled(m_site_specific_settings_available && !m_is_private && !m_host.is_empty());
     update_reset_link();
 }
 
@@ -598,7 +614,8 @@ void SiteSettingsPopover::update_autoplay()
 {
     auto const& autoplay = m_settings.autoplay_settings();
     auto name = autoplay_policy_name(autoplay.site_filters.get(m_origin).value_or(autoplay.policy));
-    m_autoplay_button->setText(name);
+    m_autoplay_button->setText(m_site_specific_settings_available ? name : QStringLiteral("Unavailable"));
+    m_autoplay_button->setEnabled(m_site_specific_settings_available);
     m_autoplay_button->setIcon(create_chrome_icon(ChromeIcon::ChevronDown, Theme::panel().muted));
     update_reset_link();
 }
@@ -609,8 +626,8 @@ void SiteSettingsPopover::update_reset_link()
     if (!m_reset_permissions_link)
         return;
     auto const& autoplay = m_settings.autoplay_settings();
-    auto has_force_dark_choice = !m_is_private && m_settings.content_settings().force_dark_per_host.contains(m_host);
-    m_reset_permissions_link->setEnabled(m_has_decided_permissions || autoplay.site_filters.contains(m_origin) || has_force_dark_choice);
+    auto has_force_dark_choice = m_site_specific_settings_available && !m_is_private && m_settings.content_settings().force_dark_per_host.contains(m_host);
+    m_reset_permissions_link->setEnabled(m_site_specific_settings_available && (m_has_decided_permissions || autoplay.site_filters.contains(m_origin) || has_force_dark_choice));
 }
 
 void SiteSettingsPopover::update_chrome_style(QPalette const& palette)

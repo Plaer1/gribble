@@ -1201,6 +1201,10 @@
                                 <label class="color-swatch" title="Lavender" style="--swatch: #7563d4">
                                     <input type="radio" name="color-theme" value="lavender" aria-label="Lavender" />
                                 </label>
+                                <label class="color-swatch open-clank-swatch" title="Open Clank" style="--swatch: #c99500; position: relative; background: #191A1E">
+                                    <input type="radio" name="color-theme" value="open-clank" aria-label="Open Clank" />
+                                    <img src="resource://ladybird/icons/clanker-eye-gold.svg" alt="" aria-hidden="true" style="position: absolute; left: 15%; top: 15%; width: 70%; height: 70%; object-fit: contain" />
+                                </label>
                             </div>
                         </div>
                         <div class="card-group inline-container">
@@ -1240,7 +1244,7 @@
                         <div class="card-group inline-container"><label for="browser-ui-font-family">Browser interface font</label><select id="browser-ui-font-family"><option value="">System default</option></select></div>
                         <div class="card-group inline-container"><label for="browser-ui-font-size">Browser interface text size</label><select id="browser-ui-font-size"><option value="">System default</option><option value="10">10 px</option><option value="11">11 px</option><option value="12">12 px</option><option value="13">13 px</option><option value="14">14 px</option><option value="15">15 px</option><option value="16">16 px</option><option value="17">17 px</option><option value="18">18 px</option><option value="19">19 px</option><option value="20">20 px</option><option value="21">21 px</option><option value="22">22 px</option><option value="23">23 px</option><option value="24">24 px</option></select></div>
                         <div class="card-group inline-container"><label for="browser-ui-density">Interface density</label><select id="browser-ui-density"><option value="regular">Regular</option><option value="compact">Compact</option></select></div>
-                        <div class="card-group inline-container"><label for="compact-tab-titles">Use compact tab titles</label><input id="compact-tab-titles" type="checkbox" switch /></div>
+                        <div class="card-group inline-container hidden" hidden><label for="compact-tab-titles">Use compact tab titles</label><input id="compact-tab-titles" type="checkbox" switch /></div>
                         <div class="card-group inline-container">
                             <label for="show-bookmarks-bar">Show bookmarks bar</label>
                             <select id="show-bookmarks-bar">
@@ -1248,6 +1252,13 @@
                                 <option value="never">Never</option>
                                 <option value="onHover">Only when hovering the navigation toolbar</option>
                             </select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="bookmarks-bar-only-on-new-tab">
+                                Show bookmarks bar only on the new tab page
+                                <p class="description">When enabled, the bar is hidden on other pages. “Never” keeps it hidden everywhere.</p>
+                            </label>
+                            <input id="bookmarks-bar-only-on-new-tab" type="checkbox" switch />
                         </div>
                         <div class="card-group inline-container">
                             <label for="default-zoom-level">Default page zoom</label>
@@ -1399,7 +1410,7 @@
                         <div class="list-section">
                             <div class="list-heading"><span id="search-engine-title">Search engine</span></div>
                             <div id="search-engine" class="boxed-list" role="radiogroup" aria-labelledby="search-engine-title"></div>
-                            <div class="list-footer"><button id="search-settings" class="link-button" type="button">Custom search engines…</button></div>
+                            <div class="list-footer"><button id="search-settings" class="link-button" type="button">Search engines…</button></div>
                         </div>
                         <div class="card-group inline-container"><label for="search-private-engine">Private window search engine</label><select id="search-private-engine"></select></div>
                         <div class="card-group inline-container"><label for="search-image-engine">Image search engine</label><select id="search-image-engine"></select></div>
@@ -2063,10 +2074,10 @@
                 <button id="search-close" class="close-button dialog-button" type="button" aria-label="Close">&times;</button>
             </div>
             <div class="dialog-body" style="height: 300px">
-                <p class="description">Manage custom search engines. Export a recovery copy before resetting.</p>
+                <p class="description">Enable or edit built-in search engines, and add or manage custom engines. Export custom engines for a manual copy. Reset first saves a recovery copy, restores built-in definitions, and removes custom engines.</p>
                 <div class="dialog-controls">
                     <button id="search-export" class="secondary-button" type="button">Export custom engines</button>
-                    <button id="search-reset" class="secondary-button" type="button">Reset built-in defaults…</button>
+                    <button id="search-reset" class="secondary-button" type="button">Reset search engines…</button>
                 </div>
                 <div id="search-list" class="dialog-list"></div>
             </div>

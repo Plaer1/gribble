@@ -202,6 +202,12 @@ void SettingsUI::register_interfaces()
     register_interface("updateCustomSearchEngine"sv, [this](auto const& data) {
         update_custom_search_engine(data);
     });
+    register_interface("updateBuiltinSearchEngine"sv, [this](auto const& data) {
+        update_builtin_search_engine(data);
+    });
+    register_interface("setBuiltinSearchEngineEnabled"sv, [this](auto const& data) {
+        set_builtin_search_engine_enabled(data);
+    });
     register_interface("resetSearchEngines"sv, [this](auto const& data) {
         reset_search_engines(data);
     });
@@ -638,12 +644,20 @@ void SettingsUI::load_available_engines()
         object.set("supportsSuggestions"sv, engine.suggestions.has_value());
         object.set("supportsImageSearch"sv, engine.image_search.has_value());
         object.set("builtin"sv, builtin);
+        object.set("enabled"sv, engine.enabled);
         object.set("order"sv, engine.order);
         object.set("url"sv, engine.query_url);
         object.set("method"sv, engine.query_method == WebView::SearchRequestMethod::Get ? "get"sv : "post-form"sv);
         object.set("parameters"sv, serialize_parameters(engine.query_parameters));
-        if (engine.suggestions.has_value())
+        if (engine.suggestions.has_value()) {
             object.set("suggestionsUrl"sv, engine.suggestions->query_url);
+            StringView format = "open-search"sv;
+            if (engine.suggestions->response_format == WebView::SearchSuggestionsFormat::DuckDuckGo)
+                format = "duckduckgo"sv;
+            else if (engine.suggestions->response_format == WebView::SearchSuggestionsFormat::Yahoo)
+                format = "yahoo"sv;
+            object.set("suggestionsFormat"sv, format);
+        }
         if (engine.image_search.has_value()) {
             JsonObject image;
             image.set("url"sv, engine.image_search->action_url);
@@ -653,10 +667,8 @@ void SettingsUI::load_available_engines()
         }
         search_engines.must_append(move(object));
     };
-    for (auto const& engine : WebView::builtin_search_engines())
-        append_engine(engine, true);
-    for (auto const& engine : Application::settings().custom_search_engines())
-        append_engine(engine, false);
+    for (auto const& engine : Application::settings().available_search_engines())
+        append_engine(engine, WebView::find_builtin_search_engine_by_id(engine.id).has_value());
 
     JsonObject engines;
     engines.set("search"sv, move(search_engines));
@@ -675,7 +687,7 @@ void SettingsUI::set_search_engine_settings(JsonValue const& data)
         if (id->is_null())
             search.engine.clear();
         else if (id->is_string()) {
-            auto selected = settings.find_search_engine_by_id(id->as_string());
+            auto selected = settings.find_enabled_search_engine_by_id(id->as_string());
             if (!selected.has_value())
                 return;
             search.engine = selected.release_value();
@@ -698,7 +710,7 @@ void SettingsUI::set_search_engine_settings(JsonValue const& data)
             target.clear();
             return true;
         }
-        if (!value->is_string() || !settings.find_search_engine_by_id(value->as_string()).has_value())
+        if (!value->is_string() || !settings.find_enabled_search_engine_by_id(value->as_string()).has_value())
             return false;
         target = value->as_string();
         return true;
@@ -711,7 +723,7 @@ void SettingsUI::set_search_engine_settings(JsonValue const& data)
         else if (!image_id->is_string())
             return;
         else {
-            auto image_engine = settings.find_search_engine_by_id(image_id->as_string());
+            auto image_engine = settings.find_enabled_search_engine_by_id(image_id->as_string());
             if (!image_engine.has_value() || !image_engine->image_search.has_value())
                 return;
             search.image_engine_id = image_engine->id;
@@ -772,7 +784,8 @@ void SettingsUI::set_search_engine_settings(JsonValue const& data)
         auto collides = [&](SearchEngine const& engine) {
             return engine.nickname.equals_ignoring_ascii_case(nickname) || engine.name.equals_ignoring_ascii_case(nickname);
         };
-        return any_of(builtin_search_engines(), collides) || any_of(settings.custom_search_engines(), collides);
+        auto engines = settings.available_search_engines();
+        return any_of(engines, collides);
     };
     if (conflicts_with_engine(bookmarks_nickname) || conflicts_with_engine(history_nickname) || conflicts_with_engine(tabs_nickname))
         return;
@@ -824,6 +837,38 @@ void SettingsUI::update_custom_search_engine(JsonValue const& engine)
     JsonObject response;
     response.set("success"sv, !result.is_error());
     response.set("message"sv, result.is_error() ? MUST(String::from_utf8(result.error().string_literal())) : "Search engine updated"_string);
+    async_send_message("searchEngineEditResult"sv, move(response));
+}
+
+void SettingsUI::update_builtin_search_engine(JsonValue const& value)
+{
+    auto engine = Settings::parse_custom_search_engine(value);
+    if (!engine.has_value() || !engine->id.starts_with("builtin:"sv)) {
+        JsonObject response;
+        response.set("success"sv, false);
+        response.set("message"sv, "Invalid built-in search engine settings"sv);
+        async_send_message("searchEngineEditResult"sv, move(response));
+        return;
+    }
+    auto result = Application::settings().update_builtin_search_engine(engine.release_value());
+    JsonObject response;
+    response.set("success"sv, !result.is_error());
+    response.set("message"sv, result.is_error() ? MUST(String::from_utf8(result.error().string_literal())) : "Built-in search engine updated"_string);
+    async_send_message("searchEngineEditResult"sv, move(response));
+}
+
+void SettingsUI::set_builtin_search_engine_enabled(JsonValue const& value)
+{
+    if (!value.is_object())
+        return;
+    auto id = value.as_object().get_string("id"sv);
+    auto enabled = value.as_object().get_bool("enabled"sv);
+    if (!id.has_value() || !enabled.has_value())
+        return;
+    auto result = Application::settings().set_builtin_search_engine_enabled(*id, *enabled);
+    JsonObject response;
+    response.set("success"sv, !result.is_error());
+    response.set("message"sv, result.is_error() ? MUST(String::from_utf8(result.error().string_literal())) : "Built-in search engine updated"_string);
     async_send_message("searchEngineEditResult"sv, move(response));
 }
 

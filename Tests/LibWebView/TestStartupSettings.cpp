@@ -47,6 +47,141 @@ static void write_settings_file(StringView contents)
 
 static URL::URL parse_settings_url(StringView input);
 
+
+TEST_CASE(open_clank_theme_and_bookmarks_bar_new_tab_preference_roundtrip)
+{
+    remove_settings_file();
+
+    auto settings = WebView::Settings::create(settings_path());
+    EXPECT(!settings.appearance().bookmarks_bar_only_on_new_tab);
+    auto appearance = settings.appearance();
+    appearance.color_theme = WebView::ColorTheme::OpenClank;
+    appearance.bookmarks_bar_only_on_new_tab = true;
+    settings.set_appearance(move(appearance));
+
+    auto reloaded = WebView::Settings::create(settings_path());
+    EXPECT_EQ(reloaded.appearance().color_theme, WebView::ColorTheme::OpenClank);
+    EXPECT(reloaded.appearance().bookmarks_bar_only_on_new_tab);
+    EXPECT_EQ(reloaded.appearance().show_bookmarks_bar, WebView::ShowBookmarksBar::Never);
+    remove_settings_file();
+}
+
+TEST_CASE(new_builtin_search_engine_catalog_has_stable_profile_independent_routes)
+{
+    auto expect_route = [](StringView id, StringView name, StringView url, StringView nickname) {
+        auto engine = WebView::find_builtin_search_engine_by_id(id);
+        VERIFY(engine.has_value());
+        EXPECT_EQ(engine->name, name);
+        EXPECT_EQ(engine->query_url, url);
+        EXPECT_EQ(engine->nickname, nickname);
+    };
+    expect_route("builtin:youtube"sv, "YouTube"sv, "https://www.youtube.com/results?search_query=%s"sv, "yt"sv);
+    expect_route("builtin:chatgpt"sv, "ChatGPT"sv, "https://chatgpt.com/?q=%s&hints=search"sv, "gpt"sv);
+    expect_route("builtin:gemini"sv, "Gemini"sv, "https://gemini.google.com/app?q=%s"sv, "gemini"sv);
+    expect_route("builtin:steam"sv, "Steam Store"sv, "https://store.steampowered.com/search/?term=%s"sv, "steam"sv);
+    expect_route("builtin:wikipedia"sv, "Wikipedia"sv, "https://en.wikipedia.org/w/index.php?search=%s"sv, "wiki"sv);
+}
+
+TEST_CASE(builtin_search_engines_are_editable_by_stable_id_and_resolve_fresh_urls)
+{
+    remove_settings_file();
+    auto settings = WebView::Settings::create(settings_path());
+    auto youtube = settings.find_search_engine_by_id("builtin:youtube"sv);
+    VERIFY(youtube.has_value());
+    youtube->name = "Video Search"_string;
+    youtube->nickname = "video"_string;
+    youtube->query_url = "https://www.youtube.com/results?search_query=%s&source=profile"_string;
+    EXPECT(!settings.update_builtin_search_engine(youtube.release_value()).is_error());
+
+    auto resolved = settings.resolve_search_query(WebView::IsPrivate::No, "@video cats and dogs"sv);
+    VERIFY(resolved.has_value());
+    EXPECT_EQ(resolved->engine.id, "builtin:youtube"sv);
+    EXPECT_EQ(resolved->engine.format_search_query_for_navigation(resolved->query), "https://www.youtube.com/results?search_query=cats%20and%20dogs&source=profile"sv);
+    auto immutable_default = WebView::find_builtin_search_engine_by_id("builtin:youtube"sv);
+    VERIFY(immutable_default.has_value());
+    EXPECT_EQ(immutable_default->name, "YouTube"sv);
+
+    auto reloaded = WebView::Settings::create(settings_path());
+    auto persisted = reloaded.find_search_engine_by_id("builtin:youtube"sv);
+    VERIFY(persisted.has_value());
+    EXPECT_EQ(persisted->name, "Video Search"sv);
+    EXPECT_EQ(persisted->query_url, "https://www.youtube.com/results?search_query=%s&source=profile"sv);
+    remove_settings_file();
+}
+
+TEST_CASE(disabled_builtins_are_not_resolved_and_default_falls_back_without_implicit_none)
+{
+    remove_settings_file();
+    auto settings = WebView::Settings::create(settings_path());
+    auto google = settings.find_search_engine_by_id("builtin:google"sv);
+    VERIFY(google.has_value());
+    auto selection = settings.search_engine_settings();
+    selection.engine = google;
+    selection.keep_last_selected_engine = false;
+    settings.set_search_engine_settings(move(selection));
+    google->nickname = "offline-google"_string;
+    google->enabled = false;
+    EXPECT(!settings.update_builtin_search_engine(google.release_value()).is_error());
+
+    auto disabled_nickname = settings.resolve_search_query(WebView::IsPrivate::No, "@offline-google cats"sv);
+    EXPECT(!disabled_nickname.has_value());
+    auto unknown_nickname = settings.resolve_search_query(WebView::IsPrivate::No, "@not-a-provider cats"sv);
+    VERIFY(unknown_nickname.has_value());
+    EXPECT_EQ(unknown_nickname->engine.id, "builtin:bing"sv);
+    auto fallback = settings.search_engine_for(WebView::IsPrivate::No);
+    VERIFY(fallback.has_value());
+    EXPECT_EQ(fallback->id, "builtin:bing"sv);
+
+    WebView::SearchEngineSettings no_engine;
+    no_engine.engine.clear();
+    no_engine.keep_last_selected_engine = false;
+    settings.set_search_engine_settings(move(no_engine));
+    EXPECT(!settings.resolve_search_query(WebView::IsPrivate::No, "plain words"sv).has_value());
+
+    remove_settings_file();
+}
+
+TEST_CASE(all_disabled_builtins_and_explicit_none_never_issue_a_search)
+{
+    remove_settings_file();
+    auto settings = WebView::Settings::create(settings_path());
+    auto engines = settings.available_search_engines();
+    for (auto const& engine : engines) {
+        if (!engine.id.starts_with("builtin:"sv))
+            continue;
+        EXPECT(!settings.set_builtin_search_engine_enabled(engine.id, false).is_error());
+    }
+    WebView::SearchEngineSettings no_engine;
+    no_engine.engine.clear();
+    no_engine.keep_last_selected_engine = false;
+    settings.set_search_engine_settings(move(no_engine));
+    EXPECT(!settings.search_engine_for(WebView::IsPrivate::No).has_value());
+    EXPECT(!settings.resolve_search_query(WebView::IsPrivate::No, "no remote search"sv).has_value());
+    auto reloaded = WebView::Settings::create(settings_path());
+    EXPECT(!reloaded.search_engine_for(WebView::IsPrivate::No).has_value());
+    EXPECT(!reloaded.resolve_search_query(WebView::IsPrivate::No, "no remote search"sv).has_value());
+    remove_settings_file();
+}
+
+TEST_CASE(disabled_builtin_cannot_remain_the_image_search_engine)
+{
+    remove_settings_file();
+    auto settings = WebView::Settings::create(settings_path());
+    auto google = settings.find_search_engine_by_id("builtin:google"sv);
+    VERIFY(google.has_value());
+    google->image_search = WebView::ImageSearchTemplate {
+        .action_url = "https://images.example.test/search?image={{imageUrl}}"_string,
+    };
+    EXPECT(!settings.update_builtin_search_engine(google.release_value()).is_error());
+    auto selection = settings.search_engine_settings();
+    selection.image_engine_id = "builtin:google"_string;
+    settings.set_search_engine_settings(move(selection));
+    EXPECT(settings.image_search_engine().has_value());
+    EXPECT(!settings.set_builtin_search_engine_enabled("builtin:google"sv, false).is_error());
+    EXPECT(!settings.image_search_engine().has_value());
+    remove_settings_file();
+}
+
 TEST_CASE(custom_search_engine_nicknames_migrate_safely_and_preserve_selection_identity)
 {
     remove_settings_file();
@@ -79,17 +214,21 @@ TEST_CASE(custom_search_engine_nicknames_migrate_safely_and_preserve_selection_i
 TEST_CASE(custom_search_engine_reset_writes_profile_backup_before_removing_custom_engine)
 {
     remove_settings_file();
-    write_settings_file(R"({"searchEngine":{"custom":[{"id":"custom:backup","name":"Backup Search","url":"https://backup.example.test/?q=%s","nickname":"backup"}],"defaultEngineId":"custom:backup"}})"sv);
+    write_settings_file(R"({"searchEngine":{"custom":[{"id":"custom:backup","name":"Backup Search","url":"https://backup.example.test/?q=%s","nickname":"backup"}],"builtinOverrides":[{"id":"builtin:google","name":"Google Profile Edit","url":"https://google.example.test/?q=%s","nickname":"gprofile","enabled":false}],"defaultEngineId":"custom:backup"}})"sv);
     auto settings = WebView::Settings::create(settings_path());
     VERIFY(settings.find_search_engine_by_id("custom:backup"sv).has_value());
+    EXPECT_EQ(settings.find_search_engine_by_id("builtin:google")->name, "Google Profile Edit"sv);
 
     auto backup_path = settings.reset_search_engines_with_profile_backup();
     VERIFY(!backup_path.is_error());
     EXPECT(FileSystem::exists(backup_path.value()));
     EXPECT(!settings.find_search_engine_by_id("custom:backup"sv).has_value());
+    EXPECT_EQ(settings.find_search_engine_by_id("builtin:google")->name, "Google"sv);
     auto backup = MUST(Core::File::open(backup_path.value(), Core::File::OpenMode::Read));
     auto contents = ByteString::copy(MUST(backup->read_until_eof()));
     EXPECT(contents.contains("custom:backup"sv));
+    EXPECT(contents.contains("builtin:google"sv));
+    EXPECT(contents.contains("Google Profile Edit"sv));
     backup->close();
     MUST(FileSystem::remove(backup_path.value(), FileSystem::RecursionMode::Disallowed));
     remove_settings_file();

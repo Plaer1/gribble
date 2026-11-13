@@ -203,3 +203,64 @@ TEST_CASE(customization_links_open_the_matching_manager_section)
     EXPECT_EQ(scripts_opened, 1u);
     EXPECT_EQ(styles_opened, 1u);
 }
+
+TEST_CASE(browser_pages_disable_site_mutations_and_keep_global_settings_links)
+{
+    remove_settings();
+    ScopeGuard cleanup { remove_settings };
+    auto settings = WebView::Settings::create(settings_path());
+    Ladybird::SiteSettingsPopover popover(nullptr, settings);
+    auto site = site_for();
+    site.site_specific_settings_available = false;
+    site.is_browser_page = true;
+    popover.set_site(move(site));
+    popover.show();
+
+    EXPECT(!force_dark_switch(popover).isEnabled());
+    EXPECT(!reset_button(popover).isEnabled());
+
+    QCheckBox* content_blocking = nullptr;
+    QPushButton* autoplay = nullptr;
+    QPushButton* block_element = nullptr;
+    QPushButton* zap_element = nullptr;
+    bool all_site_settings_enabled = false;
+    bool filter_settings_enabled = false;
+    bool user_scripts_enabled = false;
+    bool user_styles_enabled = false;
+    for (auto* checkbox : popover.findChildren<QCheckBox*>()) {
+        if (checkbox->accessibleName() == "Content blocking on this site")
+            content_blocking = checkbox;
+    }
+    for (auto* button : popover.findChildren<QPushButton*>()) {
+        if (button->text() == "Unavailable")
+            autoplay = button;
+        else if (button->text() == "Block element…")
+            block_element = button;
+        else if (button->text() == "Temporarily hide…")
+            zap_element = button;
+        else if (button->text() == "All site settings") {
+            all_site_settings_enabled = button->isEnabled();
+        } else if (button->text() == "Filter settings…") {
+            filter_settings_enabled = button->isEnabled();
+        } else if (button->text() == "User scripts…") {
+            user_scripts_enabled = button->isEnabled();
+        } else if (button->text() == "User styles / CSS…") {
+            user_styles_enabled = button->isEnabled();
+        }
+    }
+
+    VERIFY(content_blocking);
+    VERIFY(autoplay);
+    VERIFY(block_element);
+    VERIFY(zap_element);
+    EXPECT(!content_blocking->isEnabled());
+    EXPECT(!autoplay->isEnabled());
+    EXPECT(block_element->isVisible());
+    EXPECT(!block_element->isEnabled());
+    EXPECT(zap_element->isVisible());
+    EXPECT(!zap_element->isEnabled());
+    EXPECT(all_site_settings_enabled);
+    EXPECT(filter_settings_enabled);
+    EXPECT(user_scripts_enabled);
+    EXPECT(user_styles_enabled);
+}

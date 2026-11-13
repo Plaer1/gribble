@@ -157,6 +157,7 @@ private:
     QPointer<QWidget> m_menu_button;
     QPointer<QWidget> m_all_tabs_button;
     QWidget* m_search_field_container { nullptr };
+    QWidget* m_menu_drag_region { nullptr };
     QLineEdit* m_search_field { nullptr };
     QCompleter* m_search_field_completer { nullptr };
     QAction* m_search_field_engine_icon_action { nullptr };

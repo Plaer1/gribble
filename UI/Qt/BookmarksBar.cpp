@@ -631,6 +631,16 @@ WebContentView* BookmarksBar::current_view() const
 
 static constexpr int BOOKMARKS_BAR_HOVER_COLLAPSE_POLL_INTERVAL_MS = 250;
 
+static bool is_trusted_new_tab_page(Tab* tab)
+{
+    if (!tab || !tab->is_loaded())
+        return false;
+    auto const& url = tab->view().url();
+    return url.scheme() == "about"sv
+        && url.path_segment_count() == 1
+        && url.path_segments().first() == "newtab"sv;
+}
+
 BookmarksBarContainer::BookmarksBarContainer(WindowToolbar& toolbar, QWidget& page_stack, QWidget* parent)
     : QWidget(parent)
     , m_toolbar(toolbar)
@@ -690,6 +700,7 @@ void BookmarksBarContainer::bind(Tab* tab)
     // A tab that hasn't loaded has no page yet for the bar to lie over.
     if (tab && !tab->is_loaded()) {
         QObject::connect(tab, &Tab::loaded, this, [this, tab] { bind(tab); }, Qt::SingleShotConnection);
+        update_geometry();
         return;
     }
     if (tab)
@@ -710,7 +721,9 @@ bool BookmarksBarContainer::shows_over_page() const
 
 bool BookmarksBarContainer::can_expand_on_hover() const
 {
-    return shows_over_page() && m_page_stack.isVisible() && m_toolbar.isVisible() && !window()->isFullScreen()
+    auto const& appearance = Application::settings().appearance();
+    return shows_over_page() && (!appearance.bookmarks_bar_only_on_new_tab || is_trusted_new_tab_page(m_tab))
+        && m_page_stack.isVisible() && m_toolbar.isVisible() && !window()->isFullScreen()
         && !(m_tab && m_tab->is_loaded() && m_tab->location_edit().property("autocompleteOpen").toBool());
 }
 
@@ -779,9 +792,18 @@ void BookmarksBarContainer::set_hover_expanded(bool expanded)
 
 void BookmarksBarContainer::update_geometry()
 {
-    auto show_bookmarks_bar = Application::settings().appearance().show_bookmarks_bar;
+    auto const& appearance = Application::settings().appearance();
+    auto show_bookmarks_bar = appearance.show_bookmarks_bar;
     auto on_hover = show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover;
-    auto visible = !window()->isFullScreen()
+    auto is_allowed_page = !appearance.bookmarks_bar_only_on_new_tab || is_trusted_new_tab_page(m_tab);
+    if (!is_allowed_page && on_hover && m_hover_expanded) {
+        m_hover_expand_timer->stop();
+        m_hover_collapse_timer->stop();
+        m_hover_expand_animation->stop();
+        m_hover_expanded = false;
+        m_hover_expand_progress = 0;
+    }
+    auto visible = !window()->isFullScreen() && is_allowed_page
         && (show_bookmarks_bar == WebView::ShowBookmarksBar::Always
             || (show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover && m_hover_expanded));
 

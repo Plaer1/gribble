@@ -3951,9 +3951,11 @@ void ConnectionFromClient::set_browser_ui_document_presentation(
             is_browser_ui_document);
 }
 
-void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles)
+void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles, u8 theme)
 {
     VERIFY(density <= to_underlying(WebView::BrowserUIDensity::Compact));
+    if (theme > to_underlying(WebView::BrowserUITheme::OpenClank))
+        theme = to_underlying(WebView::BrowserUITheme::Default);
     if (font_size.has_value() && (*font_size < 10 || *font_size > 24))
         font_size.clear();
     if (font_family.has_value() && (font_family->is_empty() || font_family->bytes().size() > 128))
@@ -3964,6 +3966,7 @@ void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_fam
         .font_size = font_size,
         .density = static_cast<WebView::BrowserUIDensity>(density),
         .compact_tab_titles = compact_tab_titles,
+        .theme = static_cast<WebView::BrowserUITheme>(theme),
     };
     m_page_host->for_each_page([&](PageClient& page) {
         page.set_browser_ui_presentation(m_browser_ui_presentation);

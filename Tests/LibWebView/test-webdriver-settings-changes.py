@@ -22,10 +22,17 @@ def run_test(webdriver_binary):
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            release_download.wait(30)
+            if self.path == "/list":
+                release_download.wait(30)
+                body = b"! Test filter list\n"
+                content_type = "text/plain"
+            else:
+                body = b"<!doctype html><title>ordinary document</title><p>ordinary document</p>"
+                content_type = "text/html; charset=utf-8"
             self.send_response(200)
+            self.send_header("Content-Type", content_type)
             self.end_headers()
-            self.wfile.write(b"! Test filter list\n")
+            self.wfile.write(body)
 
         def log_message(self, format, *args):
             pass
@@ -190,6 +197,43 @@ def run_test(webdriver_binary):
             changes = change("setContentBlockerEnabled", False)
             assert set(changes) == {"contentBlockers"}, changes
             assert script("return !document.querySelector('#enable-content-blocking').checked;")
+
+            # The Open Clank family follows the interface scheme on browser-owned pages,
+            # independently of the website color-scheme preference.
+            command("url", {"url": "about:settings#appearance"})
+            command(
+                "execute/async",
+                {
+                    "script": "const done = arguments[0]; const ready = () => document.querySelector('#color-theme'); if (ready()) return done(); const observer = new MutationObserver(() => { if (!ready()) return; observer.disconnect(); done(); }); observer.observe(document.documentElement, {childList: true, subtree: true});",
+                    "args": [],
+                },
+            )
+            changes = change("setAppearance", {"colorTheme": "open-clank", "interfaceTheme": "light", "websiteColorScheme": "dark"})
+            assert changes.get("appearance", {}).get("colorTheme") == "open-clank", changes
+            command("url", {"url": "about:newtab"})
+
+            def wait_for_browser_theme(expected_page, expected_dark):
+                return command(
+                    "execute/async",
+                    {
+                        "script": "const [expectedPage, expectedDark, done] = arguments; const start = Date.now(); function check() { const actual = getComputedStyle(document.documentElement).getPropertyValue('--page').trim(); const dark = matchMedia('(prefers-color-scheme: dark)').matches; if (actual === expectedPage && dark === expectedDark) return done({page: actual, dark}); if (Date.now() - start > 5000) return done({page: actual, dark}); setTimeout(check, 25); } check();",
+                        "args": [expected_page, expected_dark],
+                    },
+                )
+
+            light_theme = wait_for_browser_theme("#F3EEDB", False)
+            assert light_theme == {"page": "#F3EEDB", "dark": False}, light_theme
+
+            command("url", {"url": "about:settings#appearance"})
+            changes = change("setAppearance", {"colorTheme": "open-clank", "interfaceTheme": "dark", "websiteColorScheme": "light"})
+            assert changes.get("appearance", {}).get("colorTheme") == "open-clank", changes
+            command("url", {"url": "about:newtab"})
+            dark_theme = wait_for_browser_theme("#191A1E", True)
+            assert dark_theme == {"page": "#191A1E", "dark": True}, dark_theme
+
+            command("url", {"url": f"http://127.0.0.1:{server.server_port}/theme.html"})
+            ordinary_document = script('return {themeStyleCount: document.querySelectorAll(\'style[id^="__ladybird_browser_ui_"]\').length, pageVariable: getComputedStyle(document.documentElement).getPropertyValue("--page").trim()};')
+            assert ordinary_document == {"themeStyleCount": 0, "pageVariable": ""}, ordinary_document
             print("PASS: settings changes contain only changed fields, preserve edits, and track downloads")
         finally:
             release_download.set()

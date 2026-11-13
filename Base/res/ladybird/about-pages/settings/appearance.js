@@ -1,6 +1,7 @@
 const showMenuBar = document.querySelector("#show-menu-bar");
 const showMenuBarGroup = document.querySelector("#show-menu-bar-group");
 const showBookmarksBar = document.querySelector("#show-bookmarks-bar");
+const bookmarksBarOnlyOnNewTab = document.querySelector("#bookmarks-bar-only-on-new-tab");
 const interfaceTheme = document.querySelector("#interface-theme");
 const websiteColorScheme = document.querySelector("#website-color-scheme");
 const colorTheme = document.querySelector("#color-theme");
@@ -33,6 +34,8 @@ const loadSettings = settings => {
 
     showMenuBar.checked = !!APPEARANCE.showMenuBar;
     showBookmarksBar.value = APPEARANCE.showBookmarksBar || "never";
+    bookmarksBarOnlyOnNewTab.checked = !!APPEARANCE.bookmarksBarOnlyOnNewTab;
+    bookmarksBarOnlyOnNewTab.disabled = showBookmarksBar.value === "never";
     setSegmentedValue(interfaceTheme, APPEARANCE.interfaceTheme || "system");
     setSegmentedValue(websiteColorScheme, APPEARANCE.websiteColorScheme || "system");
     setSegmentedValue(colorTheme, APPEARANCE.colorTheme || "neutral");
@@ -63,6 +66,12 @@ showMenuBar.addEventListener("change", () => {
 
 showBookmarksBar.addEventListener("change", () => {
     APPEARANCE.showBookmarksBar = showBookmarksBar.value;
+    bookmarksBarOnlyOnNewTab.disabled = showBookmarksBar.value === "never";
+    saveAppearance();
+});
+
+bookmarksBarOnlyOnNewTab.addEventListener("change", () => {
+    APPEARANCE.bookmarksBarOnlyOnNewTab = bookmarksBarOnlyOnNewTab.checked;
     saveAppearance();
 });
 

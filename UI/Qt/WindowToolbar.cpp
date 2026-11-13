@@ -1467,6 +1467,13 @@ void WindowToolbar::lay_out_as_row()
     toolbar_layout->addWidget(&field_slot(), 1);
     toolbar_layout->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
+    if (!m_menu_drag_region) {
+        m_menu_drag_region = new QWidget(m_toolbar);
+        m_menu_drag_region->setObjectName("LadybirdMenuDragRegion");
+        m_menu_drag_region->setFixedWidth(18);
+        m_menu_drag_region->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
+    }
+    toolbar_layout->addWidget(m_menu_drag_region, 0);
     if constexpr (!use_native_macos_window_controls()) {
         toolbar_layout->addWidget(m_window_controls_separator, 0, Qt::AlignVCenter);
         toolbar_layout->addWidget(m_window_controls, 0, Qt::AlignVCenter);
@@ -1494,6 +1501,13 @@ void WindowToolbar::lay_out_in_sidebar()
     field_row->setContentsMargins(m_sidebar_inset - ring_room, SIDEBAR_FIELD_TOP_MARGIN - ring_room, m_sidebar_inset - ring_room, SIDEBAR_FIELD_BOTTOM_MARGIN - ring_room);
     field_row->addWidget(&field_slot(), 1);
     field_row->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
+    if (!m_menu_drag_region) {
+        m_menu_drag_region = new QWidget(m_toolbar);
+        m_menu_drag_region->setObjectName("LadybirdMenuDragRegion");
+        m_menu_drag_region->setFixedWidth(18);
+        m_menu_drag_region->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
+    }
+    field_row->addWidget(m_menu_drag_region, 0);
     toolbar_layout->addLayout(field_row);
     place_menu_button();
     host_field_in_panel();
@@ -1895,11 +1909,11 @@ void WindowToolbar::place_menu_button()
     if (m_arrangement == ToolbarArrangement::Row) {
         auto* toolbar_layout = qobject_cast<QBoxLayout*>(m_toolbar->layout());
         VERIFY(toolbar_layout);
-        auto after_downloads = toolbar_layout->indexOf(m_downloads_button) + 1;
-        toolbar_layout->insertWidget(after_downloads, m_menu_button, 0, Qt::AlignVCenter);
+        auto after_drag_region = toolbar_layout->indexOf(m_menu_drag_region) + 1;
+        toolbar_layout->insertWidget(after_drag_region, m_menu_button, 0, Qt::AlignVCenter);
     } else if (m_field_row_layout) {
-        auto after_search = m_field_row_layout->indexOf(m_search_field_container) + 1;
-        m_field_row_layout->insertWidget(after_search, m_menu_button, 0, Qt::AlignVCenter);
+        auto after_drag_region = m_field_row_layout->indexOf(m_menu_drag_region) + 1;
+        m_field_row_layout->insertWidget(after_drag_region, m_menu_button, 0, Qt::AlignVCenter);
     }
     m_menu_button->show();
 }

@@ -2955,6 +2955,13 @@ void PageClient::update_browser_ui_document_presentation(
 
     StringBuilder css;
     css.append(":root {"sv);
+    switch (m_browser_ui_presentation.theme) {
+    case WebView::BrowserUITheme::Default:
+        break;
+    case WebView::BrowserUITheme::OpenClank:
+        css.append("color-scheme: light dark; --page: #F3EEDB; --surface: #FFF9E7; --surface-raised: #F8F1DC; --text: #17202A; --text-color: #17202A; --body: #34404A; --secondary-text-color: #34404A; --muted: #59626C; --border-color: #B7AA8C; --separator: #D7CBAE; --separator-color: #E8DEC5; --control: rgba(23, 32, 42, 0.06); --control-hover: rgba(23, 32, 42, 0.10); --control-pressed: rgba(23, 32, 42, 0.14); --segment: #FFF9E7; --link: #805800; --accent: #F4B827; --focus-edge: #805800; --focus-ring: rgba(128, 88, 0, 0.24); --brand: #EC635C; --switch-off: #A6A096; --card-background-color: #FFF9E7; --item-hover-color: rgba(23, 32, 42, 0.06); --menu-background-color: #FFF9E7; --secondary-button-color: rgba(23, 32, 42, 0.06); --secondary-button-hover: rgba(23, 32, 42, 0.10); --secondary-button-active: rgba(23, 32, 42, 0.14);"sv);
+        break;
+    }
     if (m_browser_ui_presentation.font_family.has_value()) {
         css.append("--browser-ui-font-family: "sv);
         auto font_family = Utf16String::from_utf8(*m_browser_ui_presentation.font_family);
@@ -2965,6 +2972,9 @@ void PageClient::update_browser_ui_document_presentation(
         css.appendff("--browser-ui-font-size: {}px;",
             *m_browser_ui_presentation.font_size);
     css.append("}"sv);
+    if (m_browser_ui_presentation.theme == WebView::BrowserUITheme::OpenClank) {
+        css.append(":root, :root * { color-scheme: light dark; } @media (prefers-color-scheme: dark) { :root { --page: #191A1E; --surface: #25272C; --surface-raised: #30333A; --text: #FFF4D6; --text-color: #FFF4D6; --body: #D8D3C5; --secondary-text-color: #D8D3C5; --muted: #C1C5CB; --border-color: #555A62; --separator: #555A62; --separator-color: #3A3D43; --control: rgba(255, 255, 255, 0.08); --control-hover: rgba(255, 255, 255, 0.12); --control-pressed: rgba(255, 255, 255, 0.16); --segment: #25272C; --link: #F6BE48; --accent: #F6BE48; --focus-edge: #FFD97A; --focus-ring: rgba(246, 190, 72, 0.28); --brand: #F6BE48; --switch-off: #959BA4; --card-background-color: #25272C; --item-hover-color: rgba(255, 255, 255, 0.08); --menu-background-color: #25272C; --secondary-button-color: rgba(255, 255, 255, 0.08); --secondary-button-hover: rgba(255, 255, 255, 0.12); --secondary-button-active: rgba(255, 255, 255, 0.16); } }"sv);
+    }
     if (m_browser_ui_presentation.font_family.has_value())
         css.append("body { font-family: var(--browser-ui-font-family), system-ui, sans-serif !important; }"sv);
     if (m_browser_ui_presentation.font_size.has_value())

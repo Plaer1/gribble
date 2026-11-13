@@ -35,6 +35,11 @@ static auto const& s_builtin_search_engines = *new auto([] {
         { .name = "Startpage"_string, .query_url = "https://startpage.com/search?q=%s"_string, .suggestions = SearchSuggestions { "https://www.startpage.com/osuggestions?q=%s"_string }, .id = "builtin:startpage"_string, .nickname = "startpage"_string },
         { .name = "Yahoo"_string, .query_url = "https://search.yahoo.com/search?p=%s"_string, .suggestions = SearchSuggestions { "https://search.yahoo.com/sugg/gossip/gossip-us-ura/?output=sd1&command=%s"_string, SearchSuggestionsFormat::Yahoo }, .id = "builtin:yahoo"_string, .nickname = "yahoo"_string },
         { .name = "Yandex"_string, .query_url = "https://yandex.com/search/?text=%s"_string, .suggestions = SearchSuggestions { "https://suggest.yandex.com/suggest-ff.cgi?part=%s&uil=en&v=3"_string }, .id = "builtin:yandex"_string, .nickname = "yandex"_string },
+        { .name = "YouTube"_string, .query_url = "https://www.youtube.com/results?search_query=%s"_string, .id = "builtin:youtube"_string, .nickname = "yt"_string },
+        { .name = "ChatGPT"_string, .query_url = "https://chatgpt.com/?q=%s&hints=search"_string, .id = "builtin:chatgpt"_string, .nickname = "gpt"_string },
+        { .name = "Gemini"_string, .query_url = "https://gemini.google.com/app?q=%s"_string, .id = "builtin:gemini"_string, .nickname = "gemini"_string },
+        { .name = "Steam Store"_string, .query_url = "https://store.steampowered.com/search/?term=%s"_string, .id = "builtin:steam"_string, .nickname = "steam"_string },
+        { .name = "Wikipedia"_string, .query_url = "https://en.wikipedia.org/w/index.php?search=%s"_string, .id = "builtin:wikipedia"_string, .nickname = "wiki"_string },
     });
     for (size_t i = 0; i < engines.size(); ++i)
         engines[i].order = static_cast<u32>(i);

@@ -17,6 +17,11 @@ enum class BrowserUIDensity : u8 {
     Compact,
 };
 
+enum class BrowserUITheme : u8 {
+    Default,
+    OpenClank,
+};
+
 // A validated browser presentation value. It is data only; renderer callers must still verify native page ownership
 // before applying it to document styling.
 struct BrowserUIPresentation {
@@ -24,6 +29,7 @@ struct BrowserUIPresentation {
     Optional<u8> font_size;
     BrowserUIDensity density { BrowserUIDensity::Regular };
     bool compact_tab_titles { false };
+    BrowserUITheme theme { BrowserUITheme::Default };
 
     bool operator==(BrowserUIPresentation const&) const = default;
 };

@@ -661,6 +661,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
     view().on_url_change = [this](auto const& url) {
         m_gesture_hovered_link.clear();
         m_location_edit->set_url(url);
+        m_window->tab_widget().update_bookmarks_bar_visibility();
     };
 
     m_location_edit->on_navigation = [this](auto input, auto fallback_url, auto destination_kind, auto prepared_navigation) {
@@ -1983,8 +1984,8 @@ void Tab::close_popovers()
 void Tab::show_site_settings_popover(QWidget* anchor)
 {
     auto origin = view().permission_origin();
-    if (origin.is_opaque())
-        return;
+    auto site_specific_settings_available = !origin.is_opaque()
+        && (origin.scheme() == "http"sv || origin.scheme() == "https"sv);
 
     if (!m_site_settings_popover) {
         m_site_settings_popover = new SiteSettingsPopover(this, Application::settings());
@@ -2025,10 +2026,14 @@ void Tab::show_site_settings_popover(QWidget* anchor)
         // A change reaches every page of the site at once, and the panel shows it right away. It applies to the site
         // the panel was opened for: its menu runs a nested event loop, during which the tab may move on to another.
         m_site_settings_popover->on_permission_change = [this](Web::Permissions::PermissionName name, Optional<WebView::PermissionDecision> decision) {
+            if (!m_site_settings_popover || !m_site_settings_popover->site_specific_settings_available() || !m_site_settings_popover_origin.has_value() || m_site_settings_popover_origin->is_opaque())
+                return;
             view().set_site_permission(*m_site_settings_popover_origin, name, decision);
             refresh_site_settings_popover();
         };
         m_site_settings_popover->on_reset_permissions = [this] {
+            if (!m_site_settings_popover || !m_site_settings_popover->site_specific_settings_available() || !m_site_settings_popover_origin.has_value() || m_site_settings_popover_origin->is_opaque())
+                return;
             view().reset_site_permissions(*m_site_settings_popover_origin);
             refresh_site_settings_popover();
         };
@@ -2041,6 +2046,8 @@ void Tab::show_site_settings_popover(QWidget* anchor)
         .origin = AK::move(origin),
         .host_for_settings = view().current_host_for_settings(),
         .is_private = view().is_private() == WebView::IsPrivate::Yes,
+        .site_specific_settings_available = site_specific_settings_available,
+        .is_browser_page = view().url().scheme() == "about"sv,
         .favicon = m_favicon,
         .content_blocking = view().content_blocking_snapshot(),
         .permissions = view().site_permission_rows(),

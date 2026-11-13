@@ -215,6 +215,92 @@ static PanelColors const dark_panel {
     .information = rgba(10, 122, 255, 0.22),
 };
 
+static ChromeColors const open_clank_light_chrome {
+    .strip = rgb(0xf3eedb),
+    .toolbar = rgb(0xfff9e7),
+    .sidebar = rgb(0xf4b827),
+    .field = rgba(23, 32, 42, 0.06),
+    .field_focused = rgb(0xfff9e7),
+    .text = rgb(0x17202a),
+    .muted = rgb(0x59626c),
+    .tab_title = rgb(0x34404a),
+    .icon = rgb(0x17202a),
+    .disabled = rgb(0x938a76),
+    .hover = rgba(23, 32, 42, 0.06),
+    .strip_hover = rgba(23, 32, 42, 0.10),
+    .row_title = rgb(0x34404a),
+    .separator = rgb(0xd7cbae),
+    .divider = rgb(0xd7cbae),
+    .warning = rgb(0x8a4700),
+    .warning_fill = rgb(0xfde0b8),
+    .warning_ink = rgb(0x6e3300),
+    .frame = rgba(23, 32, 42, 0.18),
+    .field_edge = Qt::transparent,
+    .active_tab_edge = Qt::transparent,
+};
+
+static ChromeColors const open_clank_dark_chrome {
+    .strip = rgb(0x191a1e),
+    .toolbar = rgb(0x25272c),
+    .sidebar = rgb(0x202227),
+    .field = rgba(255, 255, 255, 0.08),
+    .field_focused = rgb(0x30333a),
+    .text = rgb(0xfff4d6),
+    .muted = rgb(0xc1c5cb),
+    .tab_title = rgb(0xd8d3c5),
+    .icon = rgb(0xfff4d6),
+    .disabled = rgb(0x959ba4),
+    .hover = rgba(255, 255, 255, 0.08),
+    .strip_hover = rgba(255, 255, 255, 0.12),
+    .row_title = rgb(0xe9e0c9),
+    .separator = rgb(0x555a62),
+    .divider = rgb(0x101114),
+    .warning = rgb(0xf6be48),
+    .warning_fill = rgb(0x4f3416),
+    .warning_ink = rgb(0xffc46e),
+    .frame = rgba(255, 255, 255, 0.12),
+    .field_edge = Qt::transparent,
+    .active_tab_edge = Qt::transparent,
+};
+
+static PanelColors const open_clank_light_panel {
+    .surface = rgb(0xfff9e7),
+    .text = rgb(0x17202a),
+    .body = rgb(0x34404a),
+    .muted = rgb(0x59626c),
+    .shortcut = rgb(0x68737d),
+    .separator = rgb(0xd7cbae),
+    .separator_soft = rgb(0xe8dec5),
+    .control = rgba(23, 32, 42, 0.06),
+    .pressed = rgba(23, 32, 42, 0.14),
+    .page = rgb(0xf3eedb),
+    .edge = rgba(38, 50, 61, 0.18),
+    .link = rgb(0x805800),
+    .warning = rgb(0x8a4700),
+    .badge_background = rgba(236, 99, 92, 0.14),
+    .badge_text = rgb(0x713a35),
+    .information = rgba(244, 184, 39, 0.22),
+};
+
+static PanelColors const open_clank_dark_panel {
+    .surface = rgb(0x25272c),
+    .text = rgb(0xfff4d6),
+    .body = rgb(0xd8d3c5),
+    .muted = rgb(0xc1c5cb),
+    .shortcut = rgb(0xaeb5bd),
+    .separator = rgb(0x555a62),
+    .separator_soft = rgb(0x3a3d43),
+    .control = rgba(255, 255, 255, 0.08),
+    .pressed = rgba(255, 255, 255, 0.16),
+    .page = rgb(0x191a1e),
+    .edge = rgba(255, 255, 255, 0.12),
+    .link = rgb(0xf6be48),
+    .warning = rgb(0xffc46e),
+    .badge_background = rgba(246, 190, 72, 0.18),
+    .badge_text = rgb(0xf6be48),
+    .information = rgba(246, 190, 72, 0.18),
+};
+
 // How saturated the surfaces are in the tint's hue, and the text and icons on them, which take on only a trace of it.
 static constexpr float SURFACE_TINT_SATURATION = 0.22f;
 static constexpr float INK_TINT_SATURATION = 0.12f;
@@ -230,6 +316,7 @@ struct ColorThemeDefinition {
     Optional<QColor> accent;
     // How saturated the surfaces of the dark appearance are in the tint's hue.
     float dark_surface_saturation { SURFACE_TINT_SATURATION };
+    bool is_open_clank { false };
 };
 
 // Each tinted theme is made from a single base color, which is both its tint and its accent.
@@ -261,6 +348,11 @@ static ColorThemeDefinition color_theme_definition(WebView::ColorTheme theme)
     case WebView::ColorTheme::Lavender: {
         auto definition = from_base_color(0x7563d4);
         definition.dark_surface_saturation = 0.14f;
+        return definition;
+    }
+    case WebView::ColorTheme::OpenClank: {
+        auto definition = from_base_color(0xf6be48);
+        definition.is_open_clank = true;
         return definition;
     }
     }
@@ -354,6 +446,8 @@ ChromeColors const& chrome()
 {
     if (has_increased_contrast())
         return is_dark() ? dark_increased_contrast_chrome : light_increased_contrast_chrome;
+    if (s_color_theme.is_open_clank)
+        return is_dark() ? open_clank_dark_chrome : open_clank_light_chrome;
     return is_dark() ? s_dark_chrome : s_light_chrome;
 }
 
@@ -402,6 +496,8 @@ bool is_dark(QWidget const& widget)
 
 PanelColors const& panel()
 {
+    if (s_color_theme.is_open_clank)
+        return is_dark() ? open_clank_dark_panel : open_clank_light_panel;
     return is_dark() ? s_dark_panel : s_light_panel;
 }
 

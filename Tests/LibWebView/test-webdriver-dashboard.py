@@ -115,6 +115,7 @@ def run_test(webdriver_binary, screenshot_path=None):
                 const blocking = document.querySelector('[data-widget="blocking"] .widget-content')?.textContent || '';
                 return stacks.includes('No stacks in this window.')
                     && resources.includes('Whole-browser process usage')
+                    && resources.includes('every 5 seconds while this dashboard is visible')
                     && resources.includes('Logical tabs')
                     && blocking.includes('Enabled subscriptions');
                 })()
@@ -357,6 +358,74 @@ def run_test(webdriver_binary, screenshot_path=None):
             """)
             assert native_trend["count"] > 0 and native_trend["plottedPoints"] > 0, native_trend
             assert "Latest:" in native_trend["cpu"] and "Latest: Unavailable" not in native_trend["memory"], native_trend
+
+            # Turning off only the resource widget must leave stack/blocking updates usable
+            # without requesting process snapshots; turning it back on opts into sampling.
+            script("""
+                window.__dashboardStatsPollCount = 0;
+                window.__dashboardStatsRequestPayloads = [];
+                window.__dashboardLatestStats = null;
+                window.__dashboardSaveAckCount = 0;
+                const nativeSendMessage = ladybird.sendMessage.bind(ladybird);
+                ladybird.sendMessage = function(name, data) {
+                    if (name === 'getDashboardStats') {
+                        window.__dashboardStatsPollCount++;
+                        window.__dashboardStatsRequestPayloads.push({
+                            includeResourceStats: data?.includeResourceStats,
+                            includeStackSummaries: data?.includeStackSummaries,
+                        });
+                    }
+                    return nativeSendMessage(name, data);
+                };
+                document.addEventListener('WebUIMessage', event => {
+                    if (event.detail?.name === 'dashboardStats') window.__dashboardLatestStats = event.detail.data;
+                });
+                document.addEventListener('WebUIMessage', event => {
+                    if (event.detail?.name === 'dashboardSaved') window.__dashboardSaveAckCount++;
+                });
+            """)
+            save_acks_before_resource_toggle = script("return window.__dashboardSaveAckCount")
+            resource_mode = script("""
+                const checkboxFor = name => [...document.querySelectorAll('#widget-visibility label')]
+                    .find(label => label.textContent.includes(name))?.querySelector('input');
+                for (const name of ['Content blocking', 'Open stacks']) {
+                    const checkbox = checkboxFor(name);
+                    if (checkbox && !checkbox.checked) checkbox.click();
+                }
+                const resources = checkboxFor('Browser resources');
+                if (!resources?.checked) throw new Error('Resource widget was not enabled for the opt-out check');
+                resources.click();
+                return true;
+            """)
+            assert resource_mode, "Could not turn off the resource widget through its visible control"
+            no_resource_request = wait_for("window.__dashboardStatsRequestPayloads.some(request => request.includeResourceStats === false)")
+            assert no_resource_request.get("result"), f"Stats request did not omit process snapshots while resources were off: {no_resource_request}"
+            unavailable_without_resources = wait_for("window.__dashboardLatestStats?.processStatsAvailable === false && window.__dashboardLatestStats.cpuPercent === null && window.__dashboardLatestStats.memoryBytes === null")
+            assert unavailable_without_resources.get("result"), f"Stats response did not report omitted process metrics as unavailable: {unavailable_without_resources}"
+            resource_reenabled = script("""
+                const checkbox = [...document.querySelectorAll('#widget-visibility label')]
+                    .find(label => label.textContent.includes('Browser resources'))?.querySelector('input');
+                if (!checkbox || checkbox.checked) throw new Error('Resource widget did not remain off after the opt-out check');
+                checkbox.click();
+                return true;
+            """)
+            assert resource_reenabled, "Could not restore the resource widget through its visible control"
+            resource_request = wait_for("window.__dashboardStatsRequestPayloads.some(request => request.includeResourceStats === true)")
+            assert resource_request.get("result"), f"Stats request did not opt into process snapshots when resources were enabled: {resource_request}"
+            save_ack = wait_for("window.__dashboardSaveAckCount > arguments[0]", save_acks_before_resource_toggle)
+            assert save_ack.get("result"), f"Resource visibility change was not persisted: {save_ack}"
+            interval_check = script("""
+                const delays = [];
+                const originalSetInterval = window.setInterval;
+                window.setInterval = function(callback, delay, ...args) {
+                    delays.push(Number(delay));
+                    return originalSetInterval.call(window, callback, delay, ...args);
+                };
+                try { document.dispatchEvent(new Event("visibilitychange")); } finally { window.setInterval = originalSetInterval; }
+                return delays;
+            """)
+            assert 5000 in interval_check, f"Resource/stat polling did not use the visible five-second cadence: {interval_check}"
+
             if screenshot_path is not None:
                 # Make the optional visual receipt show a short real trend. This runs before
                 # synthetic WebUIMessage injection below, so these retained samples came from
@@ -372,16 +441,6 @@ def run_test(webdriver_binary, screenshot_path=None):
                 assert png.startswith(b"\x89PNG\r\n\x1a\n"), "Dashboard screenshot is not a PNG"
                 destination.write_bytes(png)
             script("""
-                window.__dashboardStatsPollCount = 0;
-                window.__dashboardSaveAckCount = 0;
-                const nativeSendMessage = ladybird.sendMessage.bind(ladybird);
-                ladybird.sendMessage = function(name, data) {
-                    if (name === 'getDashboardStats') window.__dashboardStatsPollCount++;
-                    return nativeSendMessage(name, data);
-                };
-                document.addEventListener('WebUIMessage', event => {
-                    if (event.detail?.name === 'dashboardSaved') window.__dashboardSaveAckCount++;
-                });
                 for (let index = 0; index < 130; ++index) {
                     document.dispatchEvent(new CustomEvent('WebUIMessage', {detail: {name: 'dashboardStats', data: {
                         label: 'Whole-browser process usage (shared estimate), not per-tab memory',
@@ -444,7 +503,7 @@ def run_test(webdriver_binary, screenshot_path=None):
                 try {
                     Object.defineProperty(performance, 'now', {configurable: true, value: () => simulatedElapsed});
                     deliver(30, 140 * 1024 * 1024);
-                    simulatedElapsed += 3000;
+                    simulatedElapsed += 13000;
                     deliver(31, 141 * 1024 * 1024);
                 } finally {
                     if (oldOwnDescriptor) Object.defineProperty(performance, 'now', oldOwnDescriptor);
@@ -470,7 +529,7 @@ def run_test(webdriver_binary, screenshot_path=None):
                 };
             """)
             assert visibility["count"] == 0, visibility
-            hidden_check = command("execute/async", {"script": "const done = arguments[arguments.length - 1]; setTimeout(() => done(window.__dashboardStatsPollCount), 1250);", "args": []})
+            hidden_check = command("execute/async", {"script": "const done = arguments[arguments.length - 1]; setTimeout(() => done(window.__dashboardStatsPollCount), 5250);", "args": []})
             assert hidden_check == visibility["polls"], {"hiddenBefore": visibility, "hiddenAfter": hidden_check}
             script("Object.defineProperty(document, 'visibilityState', {configurable: true, value: 'visible'}); document.dispatchEvent(new Event('visibilitychange'));")
             resumed = wait_for("window.__dashboardStatsPollCount > arguments[0]", visibility["polls"])
@@ -488,7 +547,7 @@ def run_test(webdriver_binary, screenshot_path=None):
             settings_saved = wait_for("window.__dashboardSaveAckCount > arguments[0]", saved_acks)
             assert settings_saved.get("result"), f"Hidden stats widgets were not acknowledged: {settings_saved}"
             widget_hidden_polls = script("return window.__dashboardStatsPollCount")
-            widget_hidden_check = command("execute/async", {"script": "const done = arguments[arguments.length - 1]; setTimeout(() => done(window.__dashboardStatsPollCount), 1250);", "args": []})
+            widget_hidden_check = command("execute/async", {"script": "const done = arguments[arguments.length - 1]; setTimeout(() => done(window.__dashboardStatsPollCount), 5250);", "args": []})
             assert widget_hidden_check == widget_hidden_polls, {"widgetsHidden": widget_hidden_polls, "after": widget_hidden_check}
 
             saved_acks = script("return window.__dashboardSaveAckCount")

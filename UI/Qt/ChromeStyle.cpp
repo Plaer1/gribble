@@ -46,7 +46,8 @@ int density_metric(int regular, int compact)
 
 bool compact_tab_titles_enabled()
 {
-    return Application::is_initialized() && Application::settings().appearance().compact_tab_titles;
+    // The setting remains persisted for compatibility, but its UI control is hidden until this style is ready.
+    return false;
 }
 
 int font_size_metric(int default_pixel_size)

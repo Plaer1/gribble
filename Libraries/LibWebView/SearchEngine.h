@@ -65,6 +65,8 @@ struct SearchEngine {
     SearchRequestMethod query_method { SearchRequestMethod::Get };
     Vector<SearchParameter> query_parameters {};
     Optional<ImageSearchTemplate> image_search {};
+    // Effective profile setting. The immutable builtin catalog defaults to enabled; overrides live in Settings.
+    bool enabled { true };
 };
 
 struct ResolvedSearchQuery {

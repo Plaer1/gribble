@@ -37,11 +37,14 @@ public:
         URL::Origin origin;
         String host_for_settings;
         bool is_private { false };
+        bool site_specific_settings_available { true };
+        bool is_browser_page { false };
         QIcon favicon;
         WebView::ContentBlockingSnapshot content_blocking;
         Vector<WebView::SitePermissionRow> permissions;
     };
     void set_site(Site);
+    bool site_specific_settings_available() const { return m_site_specific_settings_available; }
     void set_content_blocking(WebView::ContentBlockingSnapshot const&);
     void set_permissions(Vector<WebView::SitePermissionRow> const&);
     void update_chrome_style(QPalette const&);
@@ -78,6 +81,8 @@ private:
     String m_origin;
     String m_host;
     bool m_is_private { false };
+    bool m_site_specific_settings_available { true };
+    bool m_is_browser_page { false };
     QLabel* m_force_dark_icon { nullptr };
     PopoverSwitch* m_force_dark_switch { nullptr };
     QWidget* m_site_page { nullptr };

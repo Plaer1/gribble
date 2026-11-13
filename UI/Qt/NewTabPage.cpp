@@ -278,8 +278,11 @@ void NewTabPage::received_message(String const& name, JsonValue const& data)
         return save_dashboard(data);
     if (name == "resetDashboard"sv)
         return reset_dashboard(data);
-    if (name == "getDashboardStats"sv)
-        return get_dashboard_stats(data.is_object() && data.as_object().get_bool("includeStackSummaries"sv).value_or(false));
+    if (name == "getDashboardStats"sv) {
+        auto const include_resource_stats = data.is_object() && data.as_object().get_bool("includeResourceStats"sv).value_or(false);
+        auto const include_stack_summaries = data.is_object() && data.as_object().get_bool("includeStackSummaries"sv).value_or(false);
+        return get_dashboard_stats(include_resource_stats, include_stack_summaries);
+    }
     if (name == "activateDashboardStack"sv)
         return activate_stack(data);
     if (name == "openDashboardBookmarkFolderAsStack"sv)
@@ -594,12 +597,13 @@ void NewTabPage::reset_dashboard(JsonValue const& data)
     send_message("dashboardReset"_string, move(acknowledgement));
 }
 
-void NewTabPage::get_dashboard_stats(bool include_stack_summaries)
+void NewTabPage::get_dashboard_stats(bool include_resource_stats, bool include_stack_summaries)
 {
     auto owner = resolve_owner();
     if (!owner.has_value()) {
         JsonObject unavailable;
         unavailable.set("label"sv, "Browser-wide process usage; owner view unavailable"sv);
+        unavailable.set("processStatsAvailable"sv, false);
         unavailable.set("cpuPercent"sv, JsonValue {});
         unavailable.set("memoryBytes"sv, JsonValue {});
         unavailable.set("liveViewCount"sv, JsonValue {});
@@ -635,18 +639,20 @@ void NewTabPage::get_dashboard_stats(bool include_stack_summaries)
     double cpu_percent = 0;
     u64 memory_bytes = 0;
     bool process_stats_available = false;
-    HashTable<u64> seen_processes;
-    auto process_snapshots = Application::the().process_snapshots_for_dashboard();
-    process_stats_available = !process_snapshots.is_empty();
-    for (auto const& process : process_snapshots) {
-        if (seen_processes.set(static_cast<u64>(process.child_id)) != HashSetResult::InsertedNewEntry)
-            continue;
-        if (std::isfinite(process.cpu_percent) && process.cpu_percent >= 0) {
-            auto sum = cpu_percent + process.cpu_percent;
-            if (std::isfinite(sum))
-                cpu_percent = sum;
+    if (include_resource_stats) {
+        HashTable<u64> seen_processes;
+        auto process_snapshots = Application::the().process_snapshots_for_dashboard();
+        process_stats_available = !process_snapshots.is_empty();
+        for (auto const& process : process_snapshots) {
+            if (seen_processes.set(static_cast<u64>(process.child_id)) != HashSetResult::InsertedNewEntry)
+                continue;
+            if (std::isfinite(process.cpu_percent) && process.cpu_percent >= 0) {
+                auto sum = cpu_percent + process.cpu_percent;
+                if (std::isfinite(sum))
+                    cpu_percent = sum;
+            }
+            memory_bytes = process.memory_usage_bytes > NumericLimits<u64>::max() - memory_bytes ? NumericLimits<u64>::max() : memory_bytes + process.memory_usage_bytes;
         }
-        memory_bytes = process.memory_usage_bytes > NumericLimits<u64>::max() - memory_bytes ? NumericLimits<u64>::max() : memory_bytes + process.memory_usage_bytes;
     }
     auto counts = model.lifecycle_counts();
     size_t enabled_lists = 0;

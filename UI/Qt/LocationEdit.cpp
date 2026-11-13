@@ -1308,8 +1308,8 @@ void LocationEdit::schedule_chrome_style_update()
     });
 }
 
-// Before the address, the field shows a button for the site's information, or a warning when the connection is not
-// secure. While the address is being edited, nothing comes before the text.
+// Before the address, the field keeps a site-settings control visible for the current page, or a warning for HTTP.
+// Editing changes the text, not which page the control describes.
 void LocationEdit::update_location_icon()
 {
     if (!m_leading_icon_button)
@@ -1372,22 +1372,15 @@ void LocationEdit::update_location_icon()
         show_indicator(width);
     };
 
-    auto is_showing_current_url_for_display = !hasFocus()
-        && m_url.has_value()
-        && text() == display_url();
-
-    if (is_showing_current_url_for_display) {
-        auto scheme = m_url->scheme();
-        if (scheme == "http"sv)
-            show_not_secure_indicator();
-        else if (scheme == "https"sv)
-            show_site_settings_button();
-        else
-            hide_indicator();
+    if (!m_url.has_value()) {
+        hide_indicator();
         return;
     }
 
-    hide_indicator();
+    if (m_url->scheme() == "http"sv)
+        show_not_secure_indicator();
+    else
+        show_site_settings_button();
 }
 
 void LocationEdit::update_zoom_indicator()

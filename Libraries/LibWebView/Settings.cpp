@@ -45,6 +45,7 @@ static constexpr auto TRANSLATION_PREFERS_HIGHER_QUALITY_KEY = "translationPrefe
 static constexpr auto APPEARANCE_KEY = "appearance"sv;
 static constexpr auto SHOW_MENU_BAR_KEY = "showMenuBar"sv;
 static constexpr auto SHOW_BOOKMARKS_BAR_KEY = "showBookmarksBar"sv;
+static constexpr auto BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY = "bookmarksBarOnlyOnNewTab"sv;
 static constexpr auto INTERFACE_THEME_KEY = "interfaceTheme"sv;
 static constexpr auto WEBSITE_COLOR_SCHEME_KEY = "websiteColorScheme"sv;
 static constexpr auto COLOR_THEME_KEY = "colorTheme"sv;
@@ -187,10 +188,60 @@ static constexpr auto ENABLE_PRIMARY_PASTE_KEY = "enablePrimaryPaste"sv;
 
 static constexpr auto SEARCH_ENGINE_KEY = "searchEngine"sv;
 static constexpr auto SEARCH_ENGINE_CUSTOM_KEY = "custom"sv;
+static constexpr auto SEARCH_ENGINE_BUILTIN_OVERRIDES_KEY = "builtinOverrides"sv;
 static constexpr auto SEARCH_ENGINE_NAME_KEY = "name"sv;
 static constexpr auto SEARCH_ENGINE_URL_KEY = "url"sv;
 static constexpr auto SEARCH_ENGINE_ID_KEY = "id"sv;
 static constexpr auto SEARCH_ENGINE_NICKNAME_KEY = "nickname"sv;
+static constexpr auto SEARCH_ENGINE_ORDER_KEY = "order"sv;
+static constexpr auto SEARCH_ENGINE_METHOD_KEY = "method"sv;
+static constexpr auto SEARCH_ENGINE_PARAMETERS_KEY = "parameters"sv;
+static constexpr auto SEARCH_ENGINE_IMAGE_KEY = "imageSearch"sv;
+static constexpr auto SEARCH_SUGGESTIONS_URL_KEY = "suggestionsUrl"sv;
+static constexpr auto SEARCH_ENGINE_ENABLED_KEY = "enabled"sv;
+static constexpr auto SEARCH_ENGINE_SUGGESTIONS_FORMAT_KEY = "suggestionsFormat"sv;
+
+static JsonObject serialize_search_engine_record(SearchEngine const& engine, bool include_enabled)
+{
+    JsonObject record;
+    record.set(SEARCH_ENGINE_NAME_KEY, engine.name);
+    record.set(SEARCH_ENGINE_URL_KEY, engine.query_url);
+    record.set(SEARCH_ENGINE_ID_KEY, engine.id);
+    record.set(SEARCH_ENGINE_NICKNAME_KEY, engine.nickname);
+    record.set(SEARCH_ENGINE_ORDER_KEY, engine.order);
+    record.set(SEARCH_ENGINE_METHOD_KEY, engine.query_method == SearchRequestMethod::Get ? "get"sv : "post-form"sv);
+    auto serialize_parameters = [](ReadonlySpan<SearchParameter> source) {
+        JsonArray output;
+        for (auto const& parameter : source) {
+            JsonObject field;
+            field.set("name"sv, parameter.name);
+            field.set("value"sv, parameter.value_template);
+            output.must_append(move(field));
+        }
+        return output;
+    };
+    if (!engine.query_parameters.is_empty())
+        record.set(SEARCH_ENGINE_PARAMETERS_KEY, serialize_parameters(engine.query_parameters));
+    if (engine.image_search.has_value()) {
+        JsonObject image;
+        image.set("url"sv, engine.image_search->action_url);
+        image.set("method"sv, engine.image_search->method == SearchRequestMethod::Get ? "get"sv : "post-form"sv);
+        image.set("parameters"sv, serialize_parameters(engine.image_search->parameters));
+        record.set(SEARCH_ENGINE_IMAGE_KEY, move(image));
+    }
+    if (engine.suggestions.has_value()) {
+        record.set(SEARCH_SUGGESTIONS_URL_KEY, engine.suggestions->query_url);
+        StringView format = "open-search"sv;
+        if (engine.suggestions->response_format == SearchSuggestionsFormat::DuckDuckGo)
+            format = "duckduckgo"sv;
+        else if (engine.suggestions->response_format == SearchSuggestionsFormat::Yahoo)
+            format = "yahoo"sv;
+        record.set(SEARCH_ENGINE_SUGGESTIONS_FORMAT_KEY, format);
+    }
+    if (include_enabled)
+        record.set(SEARCH_ENGINE_ENABLED_KEY, engine.enabled);
+    return record;
+}
 
 static String generated_search_engine_nickname(StringView name)
 {
@@ -214,9 +265,17 @@ static String generated_search_engine_nickname(StringView name)
     return result;
 }
 
-static bool search_engine_nickname_is_in_use(StringView nickname, Vector<SearchEngine> const& custom_engines, SearchEngineSettings const& settings, Optional<StringView> ignored_engine_id = {})
+static bool search_engine_name_is_in_use(StringView name, Vector<SearchEngine> const& builtin_engines, Vector<SearchEngine> const& custom_engines, Optional<StringView> ignored_engine_id = {})
 {
-    if (any_of(builtin_search_engines(), [&](auto const& engine) { return engine.nickname.equals_ignoring_ascii_case(nickname); }))
+    auto matches = [&](SearchEngine const& engine) {
+        return (!ignored_engine_id.has_value() || engine.id != *ignored_engine_id) && engine.name.equals_ignoring_ascii_case(name);
+    };
+    return any_of(builtin_engines, matches) || any_of(custom_engines, matches);
+}
+
+static bool search_engine_nickname_is_in_use(StringView nickname, Vector<SearchEngine> const& builtin_engines, Vector<SearchEngine> const& custom_engines, SearchEngineSettings const& settings, Optional<StringView> ignored_engine_id = {})
+{
+    if (any_of(builtin_engines, [&](auto const& engine) { return (!ignored_engine_id.has_value() || engine.id != *ignored_engine_id) && engine.nickname.equals_ignoring_ascii_case(nickname); }))
         return true;
     if (any_of(custom_engines, [&](auto const& engine) { return (!ignored_engine_id.has_value() || engine.id != *ignored_engine_id) && engine.nickname.equals_ignoring_ascii_case(nickname); }))
         return true;
@@ -228,27 +287,23 @@ static bool search_engine_nickname_is_in_use(StringView nickname, Vector<SearchE
         || local_nickname(settings.tabs_shortcut, "tabs"sv).equals_ignoring_ascii_case(nickname);
 }
 
-static String unique_search_engine_nickname(StringView name, Vector<SearchEngine> const& custom_engines, SearchEngineSettings const& settings, Optional<StringView> ignored_engine_id = {})
+static String unique_search_engine_nickname(StringView name, Vector<SearchEngine> const& builtin_engines, Vector<SearchEngine> const& custom_engines, SearchEngineSettings const& settings, Optional<StringView> ignored_engine_id = {})
 {
     auto base = generated_search_engine_nickname(name);
-    if (!search_engine_nickname_is_in_use(base, custom_engines, settings, ignored_engine_id))
+    if (!search_engine_nickname_is_in_use(base, builtin_engines, custom_engines, settings, ignored_engine_id))
         return base;
 
-    auto maximum_suffix = custom_engines.size() + builtin_search_engines().size() + 4;
+    auto maximum_suffix = custom_engines.size() + builtin_engines.size() + 4;
     for (size_t suffix = 2; suffix <= maximum_suffix; ++suffix) {
         auto suffix_text = MUST(String::formatted("-{}", suffix));
         auto max_base_length = 32 - suffix_text.bytes().size();
         auto base_view = base.bytes_as_string_view().substring_view(0, min(base.bytes().size(), max_base_length));
         auto candidate = MUST(String::formatted("{}{}", base_view, suffix_text));
-        if (!search_engine_nickname_is_in_use(candidate, custom_engines, settings, ignored_engine_id))
+        if (!search_engine_nickname_is_in_use(candidate, builtin_engines, custom_engines, settings, ignored_engine_id))
             return candidate;
     }
     VERIFY_NOT_REACHED();
 }
-static constexpr auto SEARCH_ENGINE_ORDER_KEY = "order"sv;
-static constexpr auto SEARCH_ENGINE_METHOD_KEY = "method"sv;
-static constexpr auto SEARCH_ENGINE_PARAMETERS_KEY = "parameters"sv;
-static constexpr auto SEARCH_ENGINE_IMAGE_KEY = "imageSearch"sv;
 static constexpr auto SEARCH_ENGINE_PRIVATE_ID_KEY = "privateEngineId"sv;
 static constexpr auto SEARCH_ENGINE_LAST_SELECTED_ID_KEY = "lastSelectedEngineId"sv;
 static constexpr auto SEARCH_ENGINE_IMAGE_ID_KEY = "imageEngineId"sv;
@@ -275,7 +330,6 @@ static constexpr auto SEARCH_LOCAL_TABS_NICKNAME_KEY = "tabsShortcutNickname"sv;
 
 static constexpr auto SEARCH_ENGINE_SELECTION_KEY = "engine"sv;
 static constexpr auto SEARCH_SUGGESTIONS_ENABLED_KEY = "suggestions"sv;
-static constexpr auto SEARCH_SUGGESTIONS_URL_KEY = "suggestionsUrl"sv;
 
 static constexpr auto SITE_SETTING_FILTER_KEY = "filter"sv;
 static constexpr auto SITE_SETTING_POLICY_KEY = "policy"sv;
@@ -772,7 +826,7 @@ static JsonObject copy_unknown_settings_members(JsonObject const& object, IsKnow
 static bool is_known_appearance_key(StringView key)
 {
     return key.is_one_of(SHOW_MENU_BAR_KEY, SHOW_BOOKMARKS_BAR_KEY, INTERFACE_THEME_KEY, WEBSITE_COLOR_SCHEME_KEY,
-        COLOR_THEME_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY);
+        COLOR_THEME_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY);
 }
 
 static bool is_known_tab_settings_key(StringView key)
@@ -1023,10 +1077,46 @@ void Settings::load_from_json(JsonValue const& json_value)
         m_browsing_behavior = parse_browsing_behavior(*browsing_behavior);
 
     if (auto search_engine = json.get_object(SEARCH_ENGINE_KEY); search_engine.has_value()) {
+        if (auto overrides = search_engine->get_array(SEARCH_ENGINE_BUILTIN_OVERRIDES_KEY); overrides.has_value()) {
+            HashTable<String> seen_ids;
+            HashTable<String> duplicate_ids;
+            overrides->for_each([&](JsonValue const& value) {
+                if (!value.is_object())
+                    return;
+                auto id = value.as_object().get_string(SEARCH_ENGINE_ID_KEY);
+                if (!id.has_value() || !find_builtin_search_engine_by_id(*id).has_value())
+                    return;
+                if (seen_ids.contains(*id))
+                    duplicate_ids.set(*id);
+                else
+                    seen_ids.set(*id);
+            });
+            overrides->for_each([&](JsonValue const& value) {
+                auto override_engine = parse_custom_search_engine(value);
+                if (!override_engine.has_value())
+                    return;
+                auto builtin = find_builtin_search_engine_by_id(override_engine->id);
+                if (!builtin.has_value() || duplicate_ids.contains(override_engine->id))
+                    return;
+
+                override_engine->order = builtin->order;
+                override_engine->enabled = value.as_object().get_bool(SEARCH_ENGINE_ENABLED_KEY).value_or(true);
+                override_engine->nickname = override_engine->nickname.to_ascii_lowercase();
+                if (!is_valid_search_engine_nickname(override_engine->nickname))
+                    return;
+                auto builtin_engines = effective_builtin_search_engines();
+                auto ignored_id = Optional<StringView> { StringView { override_engine->id } };
+                if (search_engine_name_is_in_use(override_engine->name, builtin_engines, m_custom_search_engines, ignored_id)
+                    || search_engine_nickname_is_in_use(override_engine->nickname, builtin_engines, m_custom_search_engines, m_search_engine_settings, ignored_id))
+                    return;
+                m_builtin_search_engine_overrides.append(override_engine.release_value());
+            });
+        }
         if (auto custom_engines = search_engine->get_array(SEARCH_ENGINE_CUSTOM_KEY); custom_engines.has_value()) {
             custom_engines->for_each([&](JsonValue const& engine) {
                 auto custom_engine = parse_custom_search_engine(engine);
-                if (!custom_engine.has_value() || find_search_engine_by_name(custom_engine->name).has_value() || find_search_engine_by_id(custom_engine->id).has_value())
+                auto builtin_engines = effective_builtin_search_engines();
+                if (!custom_engine.has_value() || custom_engine->id.starts_with("builtin:"sv) || search_engine_name_is_in_use(custom_engine->name, builtin_engines, m_custom_search_engines) || find_search_engine_by_id(custom_engine->id).has_value())
                     return;
                 if (custom_engine->order == 0)
                     custom_engine->order = static_cast<u32>(m_custom_search_engines.size());
@@ -1034,22 +1124,34 @@ void Settings::load_from_json(JsonValue const& json_value)
             });
         }
 
-        if (auto id = search_engine->get_string("defaultEngineId"sv); id.has_value())
-            m_search_engine_settings.engine = find_search_engine_by_id(*id);
-        if (!m_search_engine_settings.engine.has_value()) {
+        auto saved_default_id = search_engine->get("defaultEngineId"sv);
+        if (saved_default_id.has_value() && saved_default_id->is_null()) {
+            m_search_engine_settings.engine.clear();
+        } else if (saved_default_id.has_value() && saved_default_id->is_string()) {
+            auto selected = find_search_engine_by_id(saved_default_id->as_string());
+            if (selected.has_value() && selected->enabled)
+                m_search_engine_settings.engine = selected;
+            else
+                m_search_engine_settings.engine = first_enabled_builtin_search_engine();
+        } else {
             auto selected_engine = search_engine->get(SEARCH_ENGINE_SELECTION_KEY);
             auto search_engine_name = selected_engine.has_value()
                 ? search_engine->get_string(SEARCH_ENGINE_SELECTION_KEY)
                 : search_engine->get_string(SEARCH_ENGINE_NAME_KEY);
-            if (search_engine_name.has_value())
-                m_search_engine_settings.engine = find_search_engine_by_name(*search_engine_name);
+            if (search_engine_name.has_value()) {
+                auto selected = find_search_engine_by_name(*search_engine_name);
+                m_search_engine_settings.engine = selected.has_value() && selected->enabled ? selected : first_enabled_builtin_search_engine();
+            }
         }
-        if (auto id = search_engine->get_string(SEARCH_ENGINE_PRIVATE_ID_KEY); id.has_value() && find_search_engine_by_id(*id).has_value())
+        if (auto id = search_engine->get_string(SEARCH_ENGINE_PRIVATE_ID_KEY); id.has_value() && find_enabled_search_engine_by_id(*id).has_value())
             m_search_engine_settings.private_engine_id = *id;
-        if (auto id = search_engine->get_string(SEARCH_ENGINE_LAST_SELECTED_ID_KEY); id.has_value() && find_search_engine_by_id(*id).has_value())
+        if (auto id = search_engine->get_string(SEARCH_ENGINE_LAST_SELECTED_ID_KEY); id.has_value() && find_enabled_search_engine_by_id(*id).has_value())
             m_search_engine_settings.last_selected_engine_id = *id;
-        if (auto id = search_engine->get_string(SEARCH_ENGINE_IMAGE_ID_KEY); id.has_value() && find_search_engine_by_id(*id).has_value())
-            m_search_engine_settings.image_engine_id = *id;
+        if (auto id = search_engine->get_string(SEARCH_ENGINE_IMAGE_ID_KEY); id.has_value()) {
+            auto image_engine = find_enabled_search_engine_by_id(*id);
+            if (image_engine.has_value() && image_engine->image_search.has_value())
+                m_search_engine_settings.image_engine_id = *id;
+        }
         m_search_engine_settings.address_search_enabled = search_engine->get_bool(SEARCH_ADDRESS_ENABLED_KEY).value_or(true);
         m_search_engine_settings.address_suggestions_enabled = search_engine->get_bool(SEARCH_ADDRESS_SUGGESTIONS_KEY).value_or(search_engine->get_bool(SEARCH_SUGGESTIONS_ENABLED_KEY).value_or(false));
         m_search_engine_settings.direct_site_suggestions_enabled = search_engine->get_bool(SEARCH_DIRECT_SITE_SUGGESTIONS_KEY).value_or(true);
@@ -1087,15 +1189,18 @@ void Settings::load_from_json(JsonValue const& json_value)
             m_search_engine_settings.address_suggestions_enabled = m_search_engine_settings.suggestions;
     }
 
+    auto builtin_engines = effective_builtin_search_engines();
     for (auto& engine : m_custom_search_engines) {
         engine.nickname = engine.nickname.to_ascii_lowercase();
         if (engine.nickname.is_empty() || !is_valid_search_engine_nickname(engine.nickname)
-            || search_engine_nickname_is_in_use(engine.nickname, m_custom_search_engines, m_search_engine_settings, Optional<StringView> { StringView { engine.id } }))
-            engine.nickname = unique_search_engine_nickname(engine.name, m_custom_search_engines, m_search_engine_settings, Optional<StringView> { StringView { engine.id } });
+            || search_engine_nickname_is_in_use(engine.nickname, builtin_engines, m_custom_search_engines, m_search_engine_settings, Optional<StringView> { StringView { engine.id } }))
+            engine.nickname = unique_search_engine_nickname(engine.name, builtin_engines, m_custom_search_engines, m_search_engine_settings, Optional<StringView> { StringView { engine.id } });
     }
     if (m_search_engine_settings.engine.has_value()) {
-        if (auto refreshed_engine = find_search_engine_by_id(m_search_engine_settings.engine->id); refreshed_engine.has_value())
+        if (auto refreshed_engine = find_enabled_search_engine_by_id(m_search_engine_settings.engine->id); refreshed_engine.has_value())
             m_search_engine_settings.engine = refreshed_engine.release_value();
+        else
+            m_search_engine_settings.engine = first_enabled_builtin_search_engine();
     }
 
     auto load_site_setting = [&](AutoplaySiteSetting& site_setting, StringView key) {
@@ -1407,7 +1512,7 @@ Settings Settings::create(ByteString settings_path, Vector<String> platform_lang
 
     bool search_settings_need_migration = false;
     if (auto search = settings_json.value().get_object(SEARCH_ENGINE_KEY); search.has_value()) {
-        search_settings_need_migration = !search->get_string("defaultEngineId"sv).has_value()
+        search_settings_need_migration = !search->get("defaultEngineId"sv).has_value()
             || !search->get(SEARCH_ADDRESS_SUGGESTIONS_KEY).has_value()
             || !search->get("privateEngineId"sv).has_value()
             || !search->get("imageEngineId"sv).has_value();
@@ -1614,6 +1719,7 @@ JsonValue Settings::serialize_json() const
     JsonObject appearance = m_appearance_extension_fields;
     appearance.set(SHOW_MENU_BAR_KEY, m_appearance.show_menu_bar);
     appearance.set(SHOW_BOOKMARKS_BAR_KEY, show_bookmarks_bar_to_string(m_appearance.show_bookmarks_bar));
+    appearance.set(BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, m_appearance.bookmarks_bar_only_on_new_tab);
     appearance.set(INTERFACE_THEME_KEY, theme_preference_to_string(m_appearance.interface_theme));
     appearance.set(WEBSITE_COLOR_SCHEME_KEY, theme_preference_to_string(m_appearance.website_color_scheme));
     appearance.set(COLOR_THEME_KEY, color_theme_to_string(m_appearance.color_theme));
@@ -1721,43 +1827,19 @@ JsonValue Settings::serialize_json() const
 
     JsonArray custom_search_engines;
     custom_search_engines.ensure_capacity(m_custom_search_engines.size());
+    for (auto const& engine : m_custom_search_engines)
+        custom_search_engines.must_append(serialize_search_engine_record(engine, true));
 
-    for (auto const& engine : m_custom_search_engines) {
-        JsonObject search_engine;
-        search_engine.set(SEARCH_ENGINE_NAME_KEY, engine.name);
-        search_engine.set(SEARCH_ENGINE_URL_KEY, engine.query_url);
-        search_engine.set(SEARCH_ENGINE_ID_KEY, engine.id);
-        search_engine.set(SEARCH_ENGINE_NICKNAME_KEY, engine.nickname);
-        search_engine.set(SEARCH_ENGINE_ORDER_KEY, engine.order);
-        search_engine.set(SEARCH_ENGINE_METHOD_KEY, engine.query_method == SearchRequestMethod::Get ? "get"sv : "post-form"sv);
-        auto serialize_parameters = [](ReadonlySpan<SearchParameter> source) {
-            JsonArray output;
-            for (auto const& parameter : source) {
-                JsonObject field;
-                field.set("name"sv, parameter.name);
-                field.set("value"sv, parameter.value_template);
-                output.must_append(move(field));
-            }
-            return output;
-        };
-        if (!engine.query_parameters.is_empty())
-            search_engine.set(SEARCH_ENGINE_PARAMETERS_KEY, serialize_parameters(engine.query_parameters));
-        if (engine.image_search.has_value()) {
-            JsonObject image;
-            image.set("url"sv, engine.image_search->action_url);
-            image.set("method"sv, engine.image_search->method == SearchRequestMethod::Get ? "get"sv : "post-form"sv);
-            image.set("parameters"sv, serialize_parameters(engine.image_search->parameters));
-            search_engine.set(SEARCH_ENGINE_IMAGE_KEY, move(image));
-        }
-        if (engine.suggestions.has_value())
-            search_engine.set(SEARCH_SUGGESTIONS_URL_KEY, engine.suggestions->query_url);
-
-        custom_search_engines.must_append(move(search_engine));
-    }
+    JsonArray builtin_overrides;
+    builtin_overrides.ensure_capacity(m_builtin_search_engine_overrides.size());
+    for (auto const& engine : m_builtin_search_engine_overrides)
+        builtin_overrides.must_append(serialize_search_engine_record(engine, true));
 
     JsonObject search_engine;
     if (!custom_search_engines.is_empty())
         search_engine.set(SEARCH_ENGINE_CUSTOM_KEY, move(custom_search_engines));
+    if (!builtin_overrides.is_empty())
+        search_engine.set(SEARCH_ENGINE_BUILTIN_OVERRIDES_KEY, move(builtin_overrides));
     search_engine.set(SEARCH_ENGINE_SELECTION_KEY, m_search_engine_settings.engine.has_value() ? JsonValue(m_search_engine_settings.engine->name) : JsonValue {});
     search_engine.set("defaultEngineId"sv, m_search_engine_settings.engine.has_value() ? JsonValue(m_search_engine_settings.engine->id) : JsonValue {});
     search_engine.set(SEARCH_ENGINE_PRIVATE_ID_KEY, m_search_engine_settings.private_engine_id.has_value() ? JsonValue(*m_search_engine_settings.private_engine_id) : JsonValue {});
@@ -2101,6 +2183,8 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
         if (auto parsed = bookmarks_bar_position_from_string(*show_bookmarks_bar); parsed.has_value())
             appearance.show_bookmarks_bar = *parsed;
     }
+    if (auto only_on_new_tab = settings.as_object().get_bool(BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY); only_on_new_tab.has_value())
+        appearance.bookmarks_bar_only_on_new_tab = *only_on_new_tab;
     if (auto interface_theme = settings.as_object().get_string(INTERFACE_THEME_KEY); interface_theme.has_value()) {
         if (auto parsed = theme_preference_from_string(*interface_theme); parsed.has_value())
             appearance.interface_theme = *parsed;
@@ -2534,13 +2618,30 @@ void Settings::set_search_engine_settings(SearchEngineSettings search_engine_set
     bool default_engine_changed = m_search_engine_settings.engine.has_value() != search_engine_settings.engine.has_value()
         || (m_search_engine_settings.engine.has_value() && search_engine_settings.engine.has_value()
             && m_search_engine_settings.engine->id != search_engine_settings.engine->id);
-    if (default_engine_changed || !search_engine_settings.keep_last_selected_engine
-        || (search_engine_settings.last_selected_engine_id.has_value() && !find_search_engine_by_id(*search_engine_settings.last_selected_engine_id).has_value()))
+
+    if (search_engine_settings.engine.has_value()) {
+        auto selected = find_enabled_search_engine_by_id(search_engine_settings.engine->id);
+        if (selected.has_value())
+            search_engine_settings.engine = selected.release_value();
+        else
+            search_engine_settings.engine = first_enabled_builtin_search_engine();
+    }
+    auto sanitize_id = [&](Optional<String>& id) {
+        if (id.has_value() && !find_enabled_search_engine_by_id(*id).has_value())
+            id.clear();
+    };
+    sanitize_id(search_engine_settings.private_engine_id);
+    sanitize_id(search_engine_settings.last_selected_engine_id);
+    if (search_engine_settings.image_engine_id.has_value()) {
+        auto image = find_enabled_search_engine_by_id(*search_engine_settings.image_engine_id);
+        if (!image.has_value() || !image->image_search.has_value())
+            search_engine_settings.image_engine_id.clear();
+    }
+    if (default_engine_changed || !search_engine_settings.keep_last_selected_engine)
         search_engine_settings.last_selected_engine_id.clear();
+
     m_search_engine_settings = move(search_engine_settings);
-
     persist_settings();
-
     for (auto& observer : m_observers)
         observer.search_engine_settings_changed();
 }
@@ -2568,6 +2669,7 @@ Optional<SearchEngine> Settings::parse_custom_search_engine(JsonValue const& val
         .id = value.as_object().get_string(SEARCH_ENGINE_ID_KEY).value_or(MUST(String::formatted("custom:{}", generate_random_uuid()))),
         .nickname = value.as_object().get_string(SEARCH_ENGINE_NICKNAME_KEY).value_or(String {}),
         .order = value.as_object().get_u32(SEARCH_ENGINE_ORDER_KEY).value_or(0),
+        .enabled = value.as_object().get_bool(SEARCH_ENGINE_ENABLED_KEY).value_or(true),
     };
     if (engine.id.is_empty())
         engine.id = MUST(String::formatted("custom:{}", generate_random_uuid()));
@@ -2629,25 +2731,93 @@ Optional<SearchEngine> Settings::parse_custom_search_engine(JsonValue const& val
             || !parsed_suggestions_url->username().is_empty() || !parsed_suggestions_url->password().is_empty()
             || !suggestions_url->contains("%s"sv))
             return {};
-        engine.suggestions = SearchSuggestions { *suggestions_url };
+        auto format = SearchSuggestionsFormat::OpenSearch;
+        if (auto saved_format = value.as_object().get_string(SEARCH_ENGINE_SUGGESTIONS_FORMAT_KEY); saved_format.has_value()) {
+            if (*saved_format == "duckduckgo"sv)
+                format = SearchSuggestionsFormat::DuckDuckGo;
+            else if (*saved_format == "yahoo"sv)
+                format = SearchSuggestionsFormat::Yahoo;
+            else if (*saved_format != "open-search"sv)
+                return {};
+        }
+        engine.suggestions = SearchSuggestions { *suggestions_url, format };
     }
     return engine;
 }
 
+ErrorOr<void> Settings::update_builtin_search_engine(SearchEngine engine)
+{
+    auto builtin = find_builtin_search_engine_by_id(engine.id);
+    if (!builtin.has_value())
+        return Error::from_string_literal("The built-in search engine no longer exists");
+    engine.order = builtin->order;
+    auto serialized = serialize_search_engine_record(engine, true);
+    auto parsed = parse_custom_search_engine(JsonValue { move(serialized) });
+    if (!parsed.has_value())
+        return Error::from_string_literal("Invalid search engine settings");
+    engine = parsed.release_value();
+    engine.order = builtin->order;
+
+    auto other_builtins = effective_builtin_search_engines();
+    if (search_engine_name_is_in_use(engine.name, other_builtins, m_custom_search_engines, Optional<StringView> { StringView { engine.id } }))
+        return Error::from_string_literal("A search engine with this name already exists");
+    if (engine.nickname.is_empty() || !is_valid_search_engine_nickname(engine.nickname))
+        return Error::from_string_literal("Search engine nickname must contain 1 to 32 ASCII letters, numbers, dots, underscores, or hyphens");
+    engine.nickname = engine.nickname.to_ascii_lowercase();
+    if (search_engine_nickname_is_in_use(engine.nickname, other_builtins, m_custom_search_engines, m_search_engine_settings, Optional<StringView> { StringView { engine.id } }))
+        return Error::from_string_literal("A search engine with this nickname already exists");
+
+    auto override = find_value(m_builtin_search_engine_overrides, [&](auto const& current) { return current.id == engine.id; });
+    if (override.has_value())
+        *override = engine;
+    else
+        m_builtin_search_engine_overrides.append(engine);
+
+    if (m_search_engine_settings.engine.has_value() && m_search_engine_settings.engine->id == engine.id) {
+        if (engine.enabled)
+            m_search_engine_settings.engine = engine;
+        else
+            m_search_engine_settings.engine = first_enabled_builtin_search_engine();
+    }
+    if (m_search_engine_settings.private_engine_id == engine.id && !engine.enabled)
+        m_search_engine_settings.private_engine_id.clear();
+    if (m_search_engine_settings.last_selected_engine_id == engine.id && !engine.enabled)
+        m_search_engine_settings.last_selected_engine_id.clear();
+    if (m_search_engine_settings.image_engine_id == engine.id && (!engine.enabled || !engine.image_search.has_value()))
+        m_search_engine_settings.image_engine_id.clear();
+
+    persist_settings();
+    for (auto& observer : m_observers)
+        observer.search_engine_settings_changed();
+    return {};
+}
+
+ErrorOr<void> Settings::set_builtin_search_engine_enabled(StringView id, bool enabled)
+{
+    auto engine = find_search_engine_by_id(id);
+    if (!engine.has_value() || !find_builtin_search_engine_by_id(id).has_value())
+        return Error::from_string_literal("The built-in search engine no longer exists");
+    engine->enabled = enabled;
+    return update_builtin_search_engine(engine.release_value());
+}
+
 ErrorOr<void> Settings::add_custom_search_engine(SearchEngine search_engine)
 {
-    if (find_search_engine_by_name(search_engine.name).has_value())
+    if (search_engine.id.starts_with("builtin:"sv))
+        return Error::from_string_literal("Custom search engine IDs must not use the built-in namespace");
+    search_engine.enabled = true;
+    if (search_engine_name_is_in_use(search_engine.name, effective_builtin_search_engines(), m_custom_search_engines))
         return Error::from_string_literal("A search engine with this name already exists");
     if (search_engine.id.is_empty())
         search_engine.id = MUST(String::formatted("custom:{}", generate_random_uuid()));
     if (find_search_engine_by_id(search_engine.id).has_value())
         return Error::from_string_literal("A search engine with this ID already exists");
     if (search_engine.nickname.is_empty())
-        search_engine.nickname = unique_search_engine_nickname(search_engine.name, m_custom_search_engines, m_search_engine_settings);
+        search_engine.nickname = unique_search_engine_nickname(search_engine.name, effective_builtin_search_engines(), m_custom_search_engines, m_search_engine_settings);
     else if (!is_valid_search_engine_nickname(search_engine.nickname))
         return Error::from_string_literal("Search engine nickname must contain 1 to 32 ASCII letters, numbers, dots, underscores, or hyphens");
     search_engine.nickname = search_engine.nickname.to_ascii_lowercase();
-    if (search_engine_nickname_is_in_use(search_engine.nickname, m_custom_search_engines, m_search_engine_settings))
+    if (search_engine_nickname_is_in_use(search_engine.nickname, effective_builtin_search_engines(), m_custom_search_engines, m_search_engine_settings))
         return Error::from_string_literal("A search engine with this nickname already exists");
     search_engine.order = static_cast<u32>(m_custom_search_engines.size());
 
@@ -2661,17 +2831,20 @@ ErrorOr<void> Settings::add_custom_search_engine(SearchEngine search_engine)
 
 ErrorOr<void> Settings::update_custom_search_engine(SearchEngine search_engine)
 {
+    if (search_engine.id.starts_with("builtin:"sv))
+        return Error::from_string_literal("The custom search engine no longer exists");
+    search_engine.enabled = true;
     for (auto& existing : m_custom_search_engines) {
         if (existing.id != search_engine.id)
             continue;
-        if (any_of(m_custom_search_engines, [&](auto const& other) { return other.id != existing.id && other.name.equals_ignoring_ascii_case(search_engine.name); }))
+        if (search_engine_name_is_in_use(search_engine.name, effective_builtin_search_engines(), m_custom_search_engines, Optional<StringView> { StringView { existing.id } }))
             return Error::from_string_literal("A search engine with this name already exists");
         if (search_engine.nickname.is_empty())
-            search_engine.nickname = unique_search_engine_nickname(search_engine.name, m_custom_search_engines, m_search_engine_settings, Optional<StringView> { StringView { existing.id } });
+            search_engine.nickname = unique_search_engine_nickname(search_engine.name, effective_builtin_search_engines(), m_custom_search_engines, m_search_engine_settings, Optional<StringView> { StringView { existing.id } });
         else if (!is_valid_search_engine_nickname(search_engine.nickname))
             return Error::from_string_literal("Search engine nickname must contain 1 to 32 ASCII letters, numbers, dots, underscores, or hyphens");
         search_engine.nickname = search_engine.nickname.to_ascii_lowercase();
-        if (search_engine_nickname_is_in_use(search_engine.nickname, m_custom_search_engines, m_search_engine_settings, Optional<StringView> { StringView { existing.id } }))
+        if (search_engine_nickname_is_in_use(search_engine.nickname, effective_builtin_search_engines(), m_custom_search_engines, m_search_engine_settings, Optional<StringView> { StringView { existing.id } }))
             return Error::from_string_literal("A search engine with this nickname already exists");
         search_engine.order = existing.order;
         existing = move(search_engine);
@@ -2757,7 +2930,8 @@ ErrorOr<ByteString> Settings::reset_search_engines_with_profile_backup()
 void Settings::reset_search_engines()
 {
     m_custom_search_engines.clear();
-    m_search_engine_settings.engine = find_builtin_search_engine_by_id("builtin:google"sv);
+    m_builtin_search_engine_overrides.clear();
+    m_search_engine_settings.engine = find_enabled_search_engine_by_id("builtin:google"sv);
     m_search_engine_settings.private_engine_id.clear();
     m_search_engine_settings.image_engine_id.clear();
     m_search_engine_settings.last_selected_engine_id.clear();
@@ -2766,36 +2940,79 @@ void Settings::reset_search_engines()
         observer.search_engine_settings_changed();
 }
 
+Vector<SearchEngine> Settings::effective_builtin_search_engines() const
+{
+    Vector<SearchEngine> engines;
+    engines.ensure_capacity(builtin_search_engines().size());
+    for (auto const& builtin : builtin_search_engines()) {
+        auto override = find_value(m_builtin_search_engine_overrides, [&](auto const& candidate) { return candidate.id == builtin.id; });
+        engines.append(override.has_value() ? *override : builtin);
+    }
+    return engines;
+}
+
+Optional<SearchEngine> Settings::first_enabled_builtin_search_engine() const
+{
+    auto engines = effective_builtin_search_engines();
+    if (auto google = find_value(engines, [&](auto const& engine) { return engine.id == "builtin:google"sv && engine.enabled; }); google.has_value())
+        return *google;
+    if (auto first = find_value(engines, [](auto const& engine) { return engine.enabled; }); first.has_value())
+        return *first;
+    if (auto first_custom = find_value(m_custom_search_engines, [](auto const& engine) { return engine.enabled; }); first_custom.has_value())
+        return *first_custom;
+    return {};
+}
+
+Vector<SearchEngine> Settings::available_search_engines() const
+{
+    auto engines = effective_builtin_search_engines();
+    for (auto const& custom : m_custom_search_engines)
+        engines.append(custom);
+    return engines;
+}
+
 Optional<SearchEngine> Settings::find_search_engine_by_name(StringView name) const
 {
-    auto comparator = [&](auto const& engine) { return engine.name == name; };
-
-    if (auto result = find_value(builtin_search_engines(), comparator); result.has_value())
-        return result.copy();
-    if (auto result = find_value(m_custom_search_engines, comparator); result.has_value())
-        return result.copy();
-
+    auto engines = available_search_engines();
+    if (auto result = find_value(engines, [&](auto const& engine) { return engine.name.equals_ignoring_ascii_case(name); }); result.has_value())
+        return *result;
     return {};
 }
 
 Optional<SearchEngine> Settings::find_search_engine_by_id(StringView id) const
 {
-    if (auto builtin = find_builtin_search_engine_by_id(id); builtin.has_value())
-        return builtin;
+    auto builtin_engines = effective_builtin_search_engines();
+    if (auto result = find_value(builtin_engines, [&](auto const& engine) { return engine.id == id; }); result.has_value())
+        return *result;
     if (auto result = find_value(m_custom_search_engines, [&](auto const& engine) { return engine.id == id; }); result.has_value())
-        return result.copy();
+        return *result;
     return {};
+}
+
+Optional<SearchEngine> Settings::find_enabled_search_engine_by_id(StringView id) const
+{
+    auto engine = find_search_engine_by_id(id);
+    if (!engine.has_value() || !engine->enabled)
+        return {};
+    return engine;
 }
 
 Optional<SearchEngine> Settings::search_engine_for(IsPrivate is_private) const
 {
-    if (is_private == IsPrivate::Yes && m_search_engine_settings.private_engine_id.has_value())
-        return find_search_engine_by_id(*m_search_engine_settings.private_engine_id);
+    if (is_private == IsPrivate::Yes && m_search_engine_settings.private_engine_id.has_value()) {
+        if (auto private_engine = find_enabled_search_engine_by_id(*m_search_engine_settings.private_engine_id); private_engine.has_value())
+            return private_engine;
+    }
     if (m_search_engine_settings.keep_last_selected_engine && m_search_engine_settings.last_selected_engine_id.has_value()) {
-        if (auto last_selected = find_search_engine_by_id(*m_search_engine_settings.last_selected_engine_id); last_selected.has_value())
+        if (auto last_selected = find_enabled_search_engine_by_id(*m_search_engine_settings.last_selected_engine_id); last_selected.has_value())
             return last_selected;
     }
-    return m_search_engine_settings.engine;
+    if (m_search_engine_settings.engine.has_value()) {
+        if (auto selected = find_enabled_search_engine_by_id(m_search_engine_settings.engine->id); selected.has_value())
+            return selected;
+        return {};
+    }
+    return {};
 }
 
 Optional<ResolvedSearchQuery> Settings::resolve_search_query(IsPrivate is_private, StringView query) const
@@ -2804,11 +3021,13 @@ Optional<ResolvedSearchQuery> Settings::resolve_search_query(IsPrivate is_privat
         auto separator = query.find(' ');
         if (separator.has_value() && *separator > 1) {
             auto nickname = query.substring_view(1, *separator - 1);
-            auto search_engine = find_value(builtin_search_engines(), [&](auto const& candidate) { return candidate.nickname.equals_ignoring_ascii_case(nickname); });
-            if (!search_engine.has_value())
-                search_engine = find_value(m_custom_search_engines, [&](auto const& candidate) { return candidate.nickname.equals_ignoring_ascii_case(nickname); });
-            if (search_engine.has_value())
+            auto all_engines = available_search_engines();
+            auto search_engine = find_value(all_engines, [&](auto const& candidate) { return candidate.nickname.equals_ignoring_ascii_case(nickname); });
+            if (search_engine.has_value()) {
+                if (!search_engine->enabled)
+                    return {};
                 return ResolvedSearchQuery { *search_engine, MUST(String::from_utf8(query.substring_view(*separator + 1))), true };
+            }
         }
     }
 
@@ -2835,7 +3054,8 @@ Optional<ResolvedLocalSearchQuery> Settings::resolve_local_search_query(StringVi
         auto collides = [&](SearchEngine const& engine) {
             return engine.nickname.equals_ignoring_ascii_case(candidate) || engine.name.equals_ignoring_ascii_case(candidate);
         };
-        return any_of(builtin_search_engines(), collides) || any_of(m_custom_search_engines, collides);
+        auto builtin_engines = effective_builtin_search_engines();
+        return any_of(builtin_engines, collides) || any_of(m_custom_search_engines, collides);
     };
     if (matches(m_search_engine_settings.bookmarks_shortcut, "bookmarks"sv)
         && !conflicts_with_engine(m_search_engine_settings.bookmarks_shortcut.nickname.is_empty() ? "bookmarks"sv : m_search_engine_settings.bookmarks_shortcut.nickname.bytes_as_string_view()))
@@ -2864,7 +3084,7 @@ Optional<SearchEngine> Settings::image_search_engine() const
 {
     if (!m_search_engine_settings.image_engine_id.has_value())
         return {};
-    auto engine = find_search_engine_by_id(*m_search_engine_settings.image_engine_id);
+    auto engine = find_enabled_search_engine_by_id(*m_search_engine_settings.image_engine_id);
     if (!engine.has_value() || !engine->image_search.has_value())
         return {};
     return engine;

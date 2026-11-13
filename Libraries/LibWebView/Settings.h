@@ -64,7 +64,8 @@ enum class ThemePreference : u8 {
     X(Copper, "copper")           \
     X(Cherry, "cherry")           \
     X(Blossom, "blossom")         \
-    X(Lavender, "lavender")
+    X(Lavender, "lavender")       \
+    X(OpenClank, "open-clank")
 
 enum class ColorTheme : u8 {
 #define __ENUMERATE_COLOR_THEME(name, string) name,
@@ -75,6 +76,7 @@ enum class ColorTheme : u8 {
 struct Appearance {
     bool show_menu_bar { false };
     ShowBookmarksBar show_bookmarks_bar { ShowBookmarksBar::Never };
+    bool bookmarks_bar_only_on_new_tab { false };
     ThemePreference interface_theme { ThemePreference::System };
     ThemePreference website_color_scheme { ThemePreference::System };
     ColorTheme color_theme { ColorTheme::Neutral };
@@ -462,6 +464,7 @@ struct WEBVIEW_API SettingsData {
     BrowsingBehavior m_browsing_behavior;
 
     SearchEngineSettings m_search_engine_settings;
+    Vector<SearchEngine> m_builtin_search_engine_overrides;
     Vector<SearchEngine> m_custom_search_engines;
 
     AutoplaySiteSetting m_autoplay;
@@ -573,6 +576,10 @@ public:
     void set_search_engine_settings(SearchEngineSettings);
     Optional<SearchEngine> find_search_engine_by_name(StringView name) const;
     Optional<SearchEngine> find_search_engine_by_id(StringView id) const;
+    Optional<SearchEngine> find_enabled_search_engine_by_id(StringView id) const;
+    Vector<SearchEngine> available_search_engines() const;
+    ErrorOr<void> update_builtin_search_engine(SearchEngine);
+    ErrorOr<void> set_builtin_search_engine_enabled(StringView id, bool enabled);
     Optional<SearchEngine> search_engine_for(IsPrivate) const;
     Optional<ResolvedSearchQuery> resolve_search_query(IsPrivate, StringView query) const;
     Optional<ResolvedLocalSearchQuery> resolve_local_search_query(StringView query) const;
@@ -668,6 +675,8 @@ private:
     void load_from_json(JsonValue const&);
 
     void persist_settings();
+    Vector<SearchEngine> effective_builtin_search_engines() const;
+    Optional<SearchEngine> first_enabled_builtin_search_engine() const;
     ErrorOr<void> set_hibernation_site_excluded_impl(URL::URL const&, bool excluded, Function<ErrorOr<void>()> before_replace);
 
     ByteString m_settings_path;

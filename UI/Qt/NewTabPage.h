@@ -45,7 +45,7 @@ private:
     void activate_local_search_result(JsonValue const&);
     void save_dashboard(JsonValue const&);
     void reset_dashboard(JsonValue const&);
-    void get_dashboard_stats(bool include_stack_summaries);
+    void get_dashboard_stats(bool include_resource_stats, bool include_stack_summaries);
     void activate_stack(JsonValue const&);
     void open_bookmark_folder_as_stack(JsonValue const&);
     void append_favorite_data(JsonObject&, JsonObject const&) const;

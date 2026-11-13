@@ -51,6 +51,7 @@ const SEARCH_CONTROLS = {
 let SEARCH_ENGINE = {};
 let ENGINES = [];
 let editingEngineId = null;
+let editingEngineBuiltin = false;
 let customEngineEditPending = false;
 let customEngineResetPending = false;
 
@@ -98,6 +99,7 @@ function fillEngineSelect(select, selectedID, includeNone = true) {
     const options = [];
     if (includeNone) options.push(new Option(select.id === "search-image-engine" ? "No image search engine" : "Use default search engine", ""));
     for (const engine of ENGINES) {
+        if (!engine.enabled) continue;
         if (select.id === "search-image-engine" && !engine.supportsImageSearch) continue;
         const label = engine.nickname ? `${engine.name} · ${engine.nickname}` : engine.name;
         options.push(new Option(label, engine.id));
@@ -108,7 +110,8 @@ function fillEngineSelect(select, selectedID, includeNone = true) {
 
 function renderEngineSettings() {
     const engines = ENGINES;
-    searchEngine.replaceChildren(createEngineChoice(null), ...engines.map(createEngineChoice));
+    const usableEngines = engines.filter(engine => engine.enabled);
+    searchEngine.replaceChildren(createEngineChoice(null), ...usableEngines.map(createEngineChoice));
     const chosen = [...searchEngine.querySelectorAll("input")].find(radio => radio.value === (SEARCH_ENGINE.defaultEngineId || ""));
     if (chosen) chosen.checked = true;
     for (const [key, selector] of Object.entries(SEARCH_CONTROLS)) {
@@ -157,6 +160,7 @@ function serializeParameters(parameters = []) {
 
 function beginEdit(engine = null) {
     editingEngineId = engine?.id || null;
+    editingEngineBuiltin = Boolean(engine?.builtin);
     searchCustomName.value = engine?.name || "";
     searchCustomNickname.value = engine?.nickname || "";
     searchCustomURL.value = engine?.url || "";
@@ -175,15 +179,16 @@ function beginEdit(engine = null) {
 
 function renderEngineList() {
     searchList.replaceChildren();
+    const builtin = ENGINES.filter(engine => engine.builtin).sort((a, b) => a.order - b.order);
     const custom = ENGINES.filter(engine => !engine.builtin).sort((a, b) => a.order - b.order);
-    if (custom.length === 0) {
+    if (!builtin.length && !custom.length) {
         const placeholder = document.createElement("div");
         placeholder.className = "dialog-list-item-placeholder";
-        placeholder.textContent = "No custom search engines added";
+        placeholder.textContent = "No search engines are available";
         searchList.appendChild(placeholder);
         return;
     }
-    custom.forEach((engine, index) => {
+    const appendRow = (engine, customIndex = -1) => {
         const summary = document.createElement("span");
         summary.className = "dialog-list-item-label";
         const badges = [];
@@ -191,32 +196,50 @@ function renderEngineList() {
         if (SEARCH_ENGINE.privateEngineId === engine.id) badges.push("private");
         if (SEARCH_ENGINE.imageEngineId === engine.id) badges.push("image");
         if (SEARCH_ENGINE.lastSelectedEngineId === engine.id) badges.push("last used");
-        summary.textContent = `${engine.name} · ${engine.nickname} · ${engine.method === "post-form" ? "POST" : "GET"}${badges.length ? ` · ${badges.join(" · ")}` : ""}`;
+        summary.textContent = `${engine.name} · ${engine.nickname} · ${engine.method === "post-form" ? "POST" : "GET"}${engine.enabled ? "" : " · disabled"}${badges.length ? ` · ${badges.join(" · ")}` : ""}`;
         const row = document.createElement("div");
         row.className = "dialog-list-item";
+        if (engine.builtin) {
+            const enabled = document.createElement("input");
+            enabled.type = "checkbox";
+            enabled.checked = engine.enabled;
+            enabled.setAttribute("aria-label", `Enable ${engine.name}`);
+            enabled.addEventListener("change", () => {
+                enabled.disabled = true;
+                ladybird.sendMessage("setBuiltinSearchEngineEnabled", { id: engine.id, enabled: enabled.checked });
+            });
+            row.append(summary, enabled);
+        } else {
+            row.appendChild(summary);
+        }
         const edit = document.createElement("button");
         edit.className = "dialog-button";
         edit.textContent = "Edit";
         edit.addEventListener("click", () => beginEdit(engine));
-        const up = document.createElement("button");
-        up.className = "dialog-button";
-        up.textContent = "↑";
-        up.title = `Move ${engine.name} up`;
-        up.disabled = index === 0;
-        up.addEventListener("click", () => ladybird.sendMessage("moveCustomSearchEngine", { id: engine.id, offset: -1 }));
-        const down = document.createElement("button");
-        down.className = "dialog-button";
-        down.textContent = "↓";
-        down.title = `Move ${engine.name} down`;
-        down.disabled = index === custom.length - 1;
-        down.addEventListener("click", () => ladybird.sendMessage("moveCustomSearchEngine", { id: engine.id, offset: 1 }));
-        const remove = document.createElement("button");
-        remove.className = "dialog-button";
-        remove.textContent = "Remove";
-        remove.addEventListener("click", () => ladybird.sendMessage("removeCustomSearchEngine", { id: engine.id }));
-        row.append(summary, edit, up, down, remove);
+        row.appendChild(edit);
+        if (!engine.builtin) {
+            const up = document.createElement("button");
+            up.className = "dialog-button";
+            up.textContent = "↑";
+            up.title = `Move ${engine.name} up`;
+            up.disabled = customIndex === 0;
+            up.addEventListener("click", () => ladybird.sendMessage("moveCustomSearchEngine", { id: engine.id, offset: -1 }));
+            const down = document.createElement("button");
+            down.className = "dialog-button";
+            down.textContent = "↓";
+            down.title = `Move ${engine.name} down`;
+            down.disabled = customIndex === custom.length - 1;
+            down.addEventListener("click", () => ladybird.sendMessage("moveCustomSearchEngine", { id: engine.id, offset: 1 }));
+            const remove = document.createElement("button");
+            remove.className = "dialog-button";
+            remove.textContent = "Remove";
+            remove.addEventListener("click", () => ladybird.sendMessage("removeCustomSearchEngine", { id: engine.id }));
+            row.append(up, down, remove);
+        }
         searchList.appendChild(row);
-    });
+    };
+    for (const engine of builtin) appendRow(engine);
+    for (const [index, engine] of custom.entries()) appendRow(engine, index);
 }
 
 function validateTemplateURL(raw) {
@@ -280,11 +303,13 @@ function saveCustomSearchEngine() {
         method,
         parameters,
         suggestionsUrl,
+        suggestionsFormat: ENGINES.find(engine => engine.id === editingEngineId)?.suggestionsFormat || "open-search",
         imageSearch,
+        enabled: editingEngineBuiltin ? (ENGINES.find(engine => engine.id === editingEngineId)?.enabled !== false) : true,
     };
     customEngineEditPending = true;
     searchCustomAdd.disabled = true;
-    ladybird.sendMessage(editingEngineId ? "updateCustomSearchEngine" : "addCustomSearchEngine", payload);
+    ladybird.sendMessage(editingEngineBuiltin ? "updateBuiltinSearchEngine" : (editingEngineId ? "updateCustomSearchEngine" : "addCustomSearchEngine"), payload);
 }
 
 searchEngine.addEventListener("change", () => {
@@ -346,8 +371,8 @@ searchReset.addEventListener("click", () => {
     if (customEngineEditPending || customEngineResetPending) return;
     const hasCustomEngines = ENGINES.some(engine => !engine.builtin);
     const prompt = hasCustomEngines
-        ? "Reset search engines? Gribble will first save the current search-engine settings to a separate file in the profile directory."
-        : "Restore the built-in search engine defaults?";
+        ? "Reset search engines? Gribble will first save the current search-engine settings to a separate file in the profile directory, then restore the built-in definitions and remove custom search engines."
+        : "Reset search engines? Gribble will save the current search-engine settings to a separate file in the profile directory before restoring the built-in definitions.";
     if (!confirm(prompt)) return;
     customEngineResetPending = true;
     searchReset.disabled = true;
@@ -393,6 +418,7 @@ document.addEventListener("WebUIMessage", event => {
                 customEngineEditPending = false;
                 searchCustomAdd.disabled = false;
             }
+            renderEngineList();
             setStatus(result?.message || result || "Search engine was not saved.");
         }
     }

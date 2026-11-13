@@ -24,6 +24,13 @@ set(INTERNAL_RESOURCES
 )
 list(TRANSFORM INTERNAL_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/")
 
+set(LADYBIRD_BRAND_RESOURCES
+    clanker-eye-gold.svg
+    LICENSE.open-clank.txt
+    OPEN-CLANK-ASSET-PROVENANCE.txt
+)
+list(TRANSFORM LADYBIRD_BRAND_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/icons/")
+
 set(CONTENT_BLOCKING_RESOURCES
     brave-catalog.json
     ublock-assets.json
@@ -201,6 +208,10 @@ function(copy_resources_to_build base_directory bundle_target)
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
 
+    copy_resource_set(ladybird/icons RESOURCES ${LADYBIRD_BRAND_RESOURCES}
+        DESTINATION ${base_directory} TARGET ${bundle_target}
+    )
+
     copy_resource_set(ladybird/site-compatibility RESOURCES ${SITE_COMPATIBILITY_RESOURCES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
@@ -259,6 +270,7 @@ function(install_ladybird_resources destination component)
         install(FILES ${LADYBIRD_ICU_DATA_FILE} DESTINATION "${destination}/icu" COMPONENT ${component})
     endif()
     install(FILES ${INTERNAL_RESOURCES} DESTINATION "${destination}/ladybird" COMPONENT ${component})
+    install(FILES ${LADYBIRD_BRAND_RESOURCES} DESTINATION "${destination}/ladybird/icons" COMPONENT ${component})
     install(FILES ${SITE_COMPATIBILITY_RESOURCES} DESTINATION "${destination}/ladybird/site-compatibility" COMPONENT ${component})
     install(FILES ${CONTENT_BLOCKING_RESOURCES} DESTINATION "${destination}/ladybird/content-blocking" COMPONENT ${component})
     install(FILES ${ABOUT_PAGES} DESTINATION "${destination}/ladybird/about-pages" COMPONENT ${component})
