@@ -537,7 +537,7 @@ TEST_CASE(hibernation_site_exclusion_persists_through_an_in_memory_settings_mirr
         auto sites = tabs->get_array("hibernationSiteExclusions"sv);
         VERIFY(sites.has_value());
         persisted_site = false;
-        for (auto const& item : sites.value()) {
+        for (auto const& item : sites->values()) {
             auto value = item.as_string();
             if (value.has_value() && value->bytes_as_string_view() == "mirror.example.test"sv)
                 persisted_site = true;
