@@ -46,7 +46,18 @@ def run_test(webdriver_binary):
         (config / "Settings.json").write_text(
             json.dumps(
                 {
-                    "contentBlockers": {"enabled": True},
+                    "contentBlockers": {
+                        "enabled": True,
+                        "builtInLists": {
+                            "easyList": False,
+                            "easyPrivacy": False,
+                            "catalog-a9a1f5b98879fae5e132ba7cb90ce3ae2321a933afc687ab8c23bd12ee7eaf5b": False,
+                            "catalog-f7db0625aeb94f0e80ab90922c1bdc9286b2a68ceccd0174ebdf8be119d43a83": False,
+                            "catalog-6cea20bac90fcd1450bcb95bded49abef5a0ff9604ecbd617e3064c84f548a6a": False,
+                            "catalog-ce9afebc584a36fdfcc4f44c7dde269df50f0c8a12f42d9b8667aa2df3755b41": False,
+                            "catalog-5f92a245aa576e5619d9ae437eadbafd2860fab2da1a77a31cba0bdd8545aa6e": False,
+                        },
+                    },
                     "backgroundNetworking": {
                         "features": {"contentBlockerSubscriptionUpdates": False},
                     },

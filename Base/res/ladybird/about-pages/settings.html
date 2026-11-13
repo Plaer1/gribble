@@ -2326,9 +2326,13 @@
 
             // Links to sections that were merged into others still open where their settings went.
             const MOVED_SECTIONS = { general: "appearance", services: "privacy", network: "advanced" };
-            const hash = location.hash.slice(1);
-            const section = hash ? tabForDeepLink(hash) : "appearance";
-            switchTab(MOVED_SECTIONS[section] ?? section);
+            function switchTabForHash() {
+                const hash = location.hash.slice(1);
+                const section = hash ? tabForDeepLink(hash) : "appearance";
+                switchTab(MOVED_SECTIONS[section] ?? section);
+            }
+            switchTabForHash();
+            window.addEventListener("hashchange", switchTabForHash);
 
             // FIXME: Remove this once closedby="any" triggers for Esc key.
             document.querySelectorAll("dialog").forEach(dialog => {
