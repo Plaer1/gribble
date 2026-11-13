@@ -508,7 +508,12 @@ void TabStackStrip::update_drag_target(QPoint global_position, u64 now_ms)
     Optional<QRect> target_rect;
     TabStripView* row_view = nullptr;
     bool pointer_over_source = false;
+    bool pointer_over_trailing_action = false;
     for (auto* view : visible_projection_views()) {
+        if (view->trailing_action_button_contains_global(global_position)) {
+            pointer_over_trailing_action = true;
+            break;
+        }
         auto candidate = view->item_at_global(global_position);
         if (candidate.has_value() && m_drag_source.has_value() && candidate.value() == m_drag_source.value()) {
             pointer_over_source = true;
@@ -531,6 +536,8 @@ void TabStackStrip::update_drag_target(QPoint global_position, u64 now_ms)
 
     m_drag_append_target = false;
     m_drag_append_view.clear();
+    if (pointer_over_trailing_action)
+        row_view = nullptr;
     if (!target.has_value() && row_view && !pointer_over_source) {
         Optional<WebView::StackId> destination_parent;
         if (row_view == m_secondary_strip) {
@@ -608,7 +615,8 @@ void TabStackStrip::update_drag_timer()
     auto visible_view_at_pointer = [&]() -> TabStripView* {
         for (auto* view : visible_projection_views()) {
             auto* viewport = view->viewport();
-            if (!view->isVisible() || !viewport->isVisible())
+            if (!view->isVisible() || !viewport->isVisible()
+                || view->trailing_action_button_contains_global(m_drag_pointer_global))
                 continue;
             QRect viewport_global(viewport->mapToGlobal(QPoint {}), viewport->size());
             if (viewport_global.contains(m_drag_pointer_global))

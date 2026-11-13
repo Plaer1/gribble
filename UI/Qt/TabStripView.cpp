@@ -1009,6 +1009,7 @@ void TabStripView::update_scrollbars()
         verticalScrollBar()->setRange(0, max(0, static_cast<int>(content) - viewport()->height()));
         horizontalScrollBar()->setRange(0, 0);
     }
+    update_trailing_action_button_geometry();
 }
 
 void TabStripView::repair_selection()
@@ -1714,17 +1715,37 @@ void TabStripView::update_trailing_action_button_geometry()
     if (!m_trailing_action_button)
         return;
     auto* button = m_trailing_action_button.data();
-    auto viewport_right = viewport()->geometry().right();
-    auto x = min(width() - frameWidth() - button->width(), viewport_right + 1);
+
+    constexpr int gap_after_last_item = 7;
+    auto viewport_geometry = viewport()->geometry();
+    auto reserved_edge = viewport_geometry.right() + 1;
+    int content_end = 0;
+    if (m_axis == Axis::Horizontal && !m_projection.is_empty()) {
+        auto last_index = m_projection.size() - 1;
+        auto logical_end = horizontal_item_start(last_index) + horizontal_item_extent_at(last_index);
+        auto bounded_end = static_cast<int>(min(logical_end, static_cast<size_t>(NumericLimits<int>::max())));
+        content_end = max(0, bounded_end - horizontalScrollBar()->value());
+    }
+    auto visible_content_end = min(content_end, viewport_geometry.width());
+    auto x_after_content = viewport_geometry.left() + visible_content_end + gap_after_last_item;
+    auto x = min(x_after_content, reserved_edge);
+    x = min(x, width() - frameWidth() - button->width());
     auto y = max(frameWidth(), (height() - button->height()) / 2);
     button->move(x, y);
     button->raise();
 }
 
+bool TabStripView::trailing_action_button_contains_global(QPoint global_position) const
+{
+    if (!m_trailing_action_button || !m_trailing_action_button->isVisible())
+        return false;
+    auto* button = m_trailing_action_button.data();
+    return QRect(button->mapToGlobal(QPoint {}), button->size()).contains(global_position);
+}
+
 void TabStripView::resizeEvent(QResizeEvent* event)
 {
     QAbstractScrollArea::resizeEvent(event);
-    update_trailing_action_button_geometry();
     m_inline_thumbnail_cache.clear();
     update_scrollbars();
     refresh_loading_activity();
@@ -1736,6 +1757,7 @@ void TabStripView::scrollContentsBy(int, int)
 {
     hide_hover_preview();
     m_hovered.clear();
+    update_trailing_action_button_geometry();
     m_inline_thumbnail_cache.clear();
     refresh_loading_activity();
     viewport()->update();

@@ -141,8 +141,9 @@ public:
     void set_stack_headers_show_active_tab(bool);
     void set_presentation_options(PresentationOptions);
     PresentationOptions const& presentation_options() const { return m_presentation_options; }
-    // A child-row action lives outside the scroll viewport so it stays reachable during overflow.
+    // A child-row action uses trailing blank space when available and stays reachable during overflow.
     void set_trailing_action_button(QToolButton*);
+    bool trailing_action_button_contains_global(QPoint) const;
     // Standalone strips retain immediate edge scrolling. Composite owners can disable it and
     // provide one coordinated timer for multiple managed rows.
     void set_drag_autoscroll_enabled(bool enabled) { m_drag_autoscroll_enabled = enabled; }

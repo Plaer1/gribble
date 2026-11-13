@@ -1486,20 +1486,30 @@ TEST_CASE(ancestor_stack_activation_keeps_its_row_open_across_active_tab_echo_an
     EXPECT(strip.secondary_strip().projection_count() == 1u);
 }
 
-TEST_CASE(child_row_new_tab_buttons_target_the_visible_row_stack_and_stay_outside_overflow_viewports)
+TEST_CASE(child_row_new_tab_buttons_follow_content_and_remain_reachable_during_overflow)
 {
     TabModel model;
     MUST(model.create_stack({ .id = { 60 }, .window_id = 1, .name = "Outer"_string }));
     MUST(model.create_stack({ .id = { 61 }, .window_id = 1, .parent_stack = StackId { 60 }, .name = "Middle"_string }));
     MUST(model.create_stack({ .id = { 62 }, .window_id = 1, .parent_stack = StackId { 61 }, .name = "Deep"_string }));
-    MUST(model.insert_tab({ .id = 80, .window_id = 1, .parent_stack = StackId { 62 }, .url = stack_strip_url() }));
+    MUST(model.insert_tabs({
+        { .id = 80, .window_id = 1, .parent_stack = StackId { 62 }, .url = stack_strip_url() },
+        { .id = 83, .window_id = 1, .parent_stack = StackId { 62 }, .url = stack_strip_url() },
+        { .id = 82, .window_id = 1, .parent_stack = StackId { 61 }, .url = stack_strip_url() },
+        { .id = 81, .window_id = 1, .parent_stack = StackId { 60 }, .url = stack_strip_url() },
+    }));
     MUST(model.create_stack({ .id = { 63 }, .window_id = 1, .name = "Empty"_string }));
 
     Ladybird::TabStackStrip strip(model, 1);
-    strip.resize(520, 180);
+    auto presentation = strip.presentation_options();
+    presentation.overflow_mode = Ladybird::TabStripView::OverflowMode::FixedWidthScroll;
+    presentation.preferred_horizontal_item_width = 184;
+    strip.set_presentation_options(presentation);
+    strip.resize(900, 180);
     strip.show();
     QApplication::processEvents();
     strip.set_current_tab(80);
+    QApplication::processEvents();
 
     Vector<StackId> requested_stacks;
     strip.set_on_new_tab_in_stack([&](auto stack_id) { requested_stacks.append(stack_id); });
@@ -1514,21 +1524,56 @@ TEST_CASE(child_row_new_tab_buttons_target_the_visible_row_stack_and_stay_outsid
         &strip.secondary_strip(),
     };
     Vector<StackId> expected_stacks { StackId { 60 }, StackId { 61 }, StackId { 62 } };
+    Vector<SessionTabId> expected_last_tabs { 81, 82, 83 };
     for (size_t index = 0; index < rows.size(); ++index) {
-        auto* button = button_for(*rows[index]);
+        auto* row = rows[index];
+        auto* button = button_for(*row);
         ASSERT(button);
         EXPECT(button->isVisible());
         EXPECT_EQ(button->accessibleName(), QStringLiteral("New tab in this stack"));
-        EXPECT(!button->geometry().intersects(rows[index]->viewport()->geometry()));
-        EXPECT(button->geometry().right() < rows[index]->width());
+        EXPECT_EQ(row->horizontalScrollBar()->maximum(), 0);
+        auto last_item = ModelItemId::tab(expected_last_tabs[index]);
+        auto last_rect = row->item_rect_global(last_item);
+        ASSERT(last_rect.has_value());
+        auto button_global = QRect(button->mapToGlobal(QPoint {}), button->size());
+        EXPECT_EQ(button_global.left(), last_rect->right() + 8);
+        EXPECT(button_global.left() < row->mapToGlobal(row->rect().topRight()).x());
+        EXPECT(button_global.intersects(QRect(row->viewport()->mapToGlobal(QPoint {}), row->viewport()->size())));
+        EXPECT(row->trailing_action_button_contains_global(button_global.center()));
+        EXPECT(!row->trailing_action_button_contains_global(last_rect->center()));
+
         button->click();
         ASSERT(requested_stacks.size() == index + 1);
         EXPECT_EQ(requested_stacks[index], expected_stacks[index]);
     }
 
-    auto presentation = strip.presentation_options();
-    presentation.overflow_mode = Ladybird::TabStripView::OverflowMode::FixedWidthScroll;
-    presentation.preferred_horizontal_item_width = 184;
+    // A drag over the floating action is not an append-drop target, even though it is
+    // positioned in otherwise-empty viewport space on these fitting rows.
+    size_t drops = 0;
+    strip.set_on_drop_requested([&](auto const&) { ++drops; });
+    auto source_position = position_of_item(strip.secondary_strip(), ModelItemId::tab(80));
+    ASSERT(source_position.has_value());
+    auto* secondary_button = button_for(strip.secondary_strip());
+    ASSERT(secondary_button);
+    auto before_children = model.children(1, StackId { 62 });
+    auto button_global = QRect(secondary_button->mapToGlobal(QPoint {}), secondary_button->size());
+    drag_item_to(strip.secondary_strip(), source_position.value(), button_global.center());
+    EXPECT_EQ(drops, 0u);
+    EXPECT(model.children(1, StackId { 62 }) == before_children);
+
+    // Structural changes recompute the button anchor from the row's new last item.
+    MUST(model.insert_tab({ .id = 84, .window_id = 1, .parent_stack = StackId { 62 }, .url = stack_strip_url() }));
+    TabModelDelta inserted;
+    inserted.inserted.append(ModelItemId::tab(84));
+    strip.refresh(inserted);
+    QApplication::processEvents();
+    auto inserted_last_rect = strip.secondary_strip().item_rect_global(ModelItemId::tab(84));
+    ASSERT(inserted_last_rect.has_value());
+    auto moved_button_global = QRect(secondary_button->mapToGlobal(QPoint {}), secondary_button->size());
+    EXPECT(moved_button_global.left() > inserted_last_rect->right());
+
+    // At narrow widths, the fixed-width row scrolls and the button remains in its
+    // reserved right slot rather than covering a visible tab or close target.
     presentation.horizontal_row_height = 28;
     strip.set_presentation_options(presentation);
     strip.resize(88, 180);
@@ -1543,11 +1588,15 @@ TEST_CASE(child_row_new_tab_buttons_target_the_visible_row_stack_and_stay_outsid
         EXPECT_EQ(row->height(), 28);
         EXPECT(button->geometry().right() < row->width());
         EXPECT(!button->geometry().intersects(row->viewport()->geometry()));
+        EXPECT_EQ(button->geometry().left(), row->viewport()->geometry().right() + 1);
         EXPECT(row->viewport()->width() < 88);
         EXPECT(row->horizontalScrollBar()->maximum() > 0);
         button->click();
         ASSERT(requested_stacks.size() == rows.size() + index + 1);
         EXPECT_EQ(requested_stacks.last(), expected_stacks[index]);
+        row->horizontalScrollBar()->setValue(row->horizontalScrollBar()->maximum());
+        QApplication::processEvents();
+        EXPECT_EQ(button->geometry().left(), row->viewport()->geometry().right() + 1);
     }
     strip.set_horizontal_tabs_at_bottom(false);
 
@@ -1574,8 +1623,8 @@ TEST_CASE(child_row_new_tab_buttons_target_the_visible_row_stack_and_stay_outsid
     auto* empty_row_button = button_for(strip.secondary_strip());
     ASSERT(empty_row_button);
     EXPECT(empty_row_button->isVisible());
+    EXPECT_EQ(empty_row_button->mapToGlobal(QPoint {}).x(), strip.secondary_strip().viewport()->mapToGlobal(QPoint {}).x() + 7);
     empty_row_button->click();
     ASSERT(requested_stacks.size() == 7u);
     EXPECT_EQ(requested_stacks[6], StackId { 63 });
-
 }
