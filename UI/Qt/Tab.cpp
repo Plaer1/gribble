@@ -454,7 +454,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         auto* tab = weak_tab.data();
         if (!tab)
             return;
-        (void)BrowserCommandDispatcher::dispatch(*tab, command, { .hovered_link = move(captured_link) });
+        (void)BrowserCommandDispatcher::dispatch(*tab, command, { .hovered_link = AK::move(captured_link) });
     };
     gesture_callbacks.hovered_link = [weak_tab] {
         if (!weak_tab)
