@@ -1282,6 +1282,12 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_location_edit_container->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
     m_location_edit_layout = new QHBoxLayout(m_location_edit_container);
     m_location_edit_layout->setSpacing(0);
+    if (m_feedback_button) {
+        m_feedback_button->setParent(m_location_edit_container);
+        m_feedback_button->set_size({ 28, 22 });
+        m_feedback_button->setIconSize({ 16, 16 });
+        m_feedback_button->hide();
+    }
 
     m_search_field_container = new QWidget(m_toolbar);
     m_search_field_container->setObjectName("LadybirdSearchFieldContainer");
@@ -1478,13 +1484,12 @@ void WindowToolbar::lay_out_as_row()
     toolbar_layout->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_content_blocking_button, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
-    if (m_feedback_button)
-        toolbar_layout->addWidget(m_feedback_button, 0, Qt::AlignVCenter);
     if constexpr (!use_native_macos_window_controls()) {
         toolbar_layout->addWidget(m_window_controls_separator, 0, Qt::AlignVCenter);
         toolbar_layout->addWidget(m_window_controls, 0, Qt::AlignVCenter);
     }
 
+    place_menu_button();
     host_field_in_panel();
     layout()->setContentsMargins(0, 0, 0, TOOLBAR_BOTTOM_LINE_HEIGHT);
 }
@@ -1500,12 +1505,14 @@ void WindowToolbar::lay_out_in_sidebar()
     toolbar_layout->setContentsMargins(0, 0, 0, 0);
 
     auto* field_row = new QHBoxLayout;
+    m_field_row_layout = field_row;
     // NB: The field's container leaves room for its focus ring all around, which the row's margins make up for.
     auto ring_room = TOOLBAR_LOCATION_FOCUS_RING_ROOM;
     field_row->setContentsMargins(m_sidebar_inset - ring_room, SIDEBAR_FIELD_TOP_MARGIN - ring_room, m_sidebar_inset - ring_room, SIDEBAR_FIELD_BOTTOM_MARGIN - ring_room);
     field_row->addWidget(&field_slot(), 1);
     field_row->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
     toolbar_layout->addLayout(field_row);
+    place_menu_button();
     host_field_in_panel();
 
     // NB: What the sidebar has no room for stays hidden, as widgets left out of a layout would show where they last were.
@@ -1516,8 +1523,6 @@ void WindowToolbar::lay_out_in_sidebar()
     auto* footer_layout = static_cast<QBoxLayout*>(m_sidebar_footer->layout());
     footer_layout->addWidget(m_content_blocking_button, 0, Qt::AlignVCenter);
     footer_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
-    if (m_feedback_button)
-        footer_layout->addWidget(m_feedback_button, 0, Qt::AlignVCenter);
     footer_layout->setContentsMargins(m_sidebar_footer_leading_room, 0, m_sidebar_inset, 0);
 
     layout()->setContentsMargins(0, 0, 0, 0);
@@ -1694,6 +1699,7 @@ void WindowToolbar::set_arrangement(ToolbarArrangement arrangement, int sidebar_
     m_sidebar_inset = sidebar_inset;
 
     // NB: Deleting the layout leaves the widgets it held in place, ready for the next one.
+    m_field_row_layout = nullptr;
     delete m_toolbar->layout();
     if (arrangement == ToolbarArrangement::Row) {
         lay_out_as_row();
@@ -1838,9 +1844,93 @@ void WindowToolbar::show_tab(Tab& tab)
     });
 }
 
+void WindowToolbar::set_menu_button(QWidget* button)
+{
+    if (m_menu_button == button)
+        return;
+    m_menu_button = button;
+    if (!button)
+        return;
+    place_menu_button();
+}
+
+void WindowToolbar::set_all_tabs_button(QWidget* button, bool visible)
+{
+    if constexpr (use_native_macos_window_controls()) {
+        m_all_tabs_button = button;
+        if (!button)
+            return;
+        if (!visible) {
+            if (button->parentWidget() && button->parentWidget()->layout())
+                button->parentWidget()->layout()->removeWidget(button);
+            button->hide();
+            return;
+        }
+        button->setParent(m_toolbar);
+        if (m_arrangement == ToolbarArrangement::Row) {
+            auto* layout = qobject_cast<QBoxLayout*>(m_toolbar->layout());
+            VERIFY(layout);
+            auto index = m_menu_button ? layout->indexOf(m_menu_button) : layout->indexOf(m_downloads_button) + 1;
+            layout->insertWidget(max(0, index), button, 0, Qt::AlignVCenter);
+        } else if (m_field_row_layout) {
+            auto index = m_menu_button ? m_field_row_layout->indexOf(m_menu_button) : m_field_row_layout->indexOf(m_search_field_container) + 1;
+            m_field_row_layout->insertWidget(max(0, index), button, 0, Qt::AlignVCenter);
+        }
+        button->show();
+        return;
+    }
+
+    if (m_all_tabs_button && m_all_tabs_button != button) {
+        if (m_all_tabs_button->parentWidget() && m_all_tabs_button->parentWidget()->layout())
+            m_all_tabs_button->parentWidget()->layout()->removeWidget(m_all_tabs_button);
+        m_all_tabs_button->hide();
+    }
+    m_all_tabs_button = button;
+    if (!button)
+        return;
+    if (!visible) {
+        if (button->parentWidget() == m_window_controls) {
+            if (auto* controls_layout = m_window_controls->layout())
+                controls_layout->removeWidget(button);
+            button->setParent(m_toolbar);
+        }
+        button->hide();
+        return;
+    }
+
+    if (button->parentWidget() == m_window_controls) {
+        button->show();
+        return;
+    }
+    button->setParent(m_window_controls);
+    auto* controls_layout = qobject_cast<QBoxLayout*>(m_window_controls->layout());
+    VERIFY(controls_layout);
+    auto index = m_minimize_window_button ? controls_layout->indexOf(m_minimize_window_button) : 0;
+    controls_layout->insertWidget(max(0, index), button);
+    button->show();
+}
+
+void WindowToolbar::place_menu_button()
+{
+    if (!m_menu_button)
+        return;
+    m_menu_button->setParent(m_toolbar);
+    if (m_arrangement == ToolbarArrangement::Row) {
+        auto* toolbar_layout = qobject_cast<QBoxLayout*>(m_toolbar->layout());
+        VERIFY(toolbar_layout);
+        auto after_downloads = toolbar_layout->indexOf(m_downloads_button) + 1;
+        toolbar_layout->insertWidget(after_downloads, m_menu_button, 0, Qt::AlignVCenter);
+    } else if (m_field_row_layout) {
+        auto after_search = m_field_row_layout->indexOf(m_search_field_container) + 1;
+        m_field_row_layout->insertWidget(after_search, m_menu_button, 0, Qt::AlignVCenter);
+    }
+    m_menu_button->show();
+}
+
 void WindowToolbar::show_location_edit(LocationEdit* location_edit)
 {
     if (m_location_edit && m_location_edit != location_edit) {
+        m_location_edit->set_embedded_leading_control(nullptr, false);
         m_location_edit->hide();
         m_location_edit->set_suggestions_host(nullptr);
         m_location_edit->removeEventFilter(this);
@@ -1848,6 +1938,7 @@ void WindowToolbar::show_location_edit(LocationEdit* location_edit)
     }
     m_location_edit = location_edit;
     if (location_edit) {
+        location_edit->set_embedded_leading_control(m_feedback_button, m_feedback_button_enabled);
         location_edit->set_shows_host_only(m_arrangement == ToolbarArrangement::Sidebar);
         location_edit->set_suggestions_host(m_suggestions_area);
         QObject::connect(location_edit, &LocationEdit::editing_location_changed, this, &WindowToolbar::update_field_panel, Qt::UniqueConnection);
@@ -1867,6 +1958,7 @@ void WindowToolbar::release_location_edit(Tab& tab)
     if (m_location_edit_layout->indexOf(&location_edit) == -1)
         return;
     if (m_location_edit == &location_edit) {
+        m_location_edit->set_embedded_leading_control(nullptr, false);
         QObject::disconnect(m_location_edit, &LocationEdit::editing_location_changed, this, nullptr);
         m_location_edit->removeEventFilter(this);
         m_location_edit = nullptr;
@@ -1937,7 +2029,7 @@ void WindowToolbar::set_window_controls_visible(bool visible)
 
 // How far the navigation buttons sit past the toolbar's leading margin beside the collapsed sidebar, where the Ladybird
 // button and the sidebar's toggle come before them.
-int WindowToolbar::lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons, QSize sidebar_toggle_size) const
+int WindowToolbar::lead_beside_collapsed_sidebar(QSize sidebar_toggle_size) const
 {
     auto toolbar_spacing = m_toolbar->layout()->spacing();
     auto lead = 0;
@@ -1946,9 +2038,7 @@ int WindowToolbar::lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons
 
     auto slot_width = m_sidebar_slot->layout()->sizeHint().width();
     auto slot_spacing = m_sidebar_slot->layout()->spacing();
-    if (ladybird_buttons.parentWidget() != m_sidebar_slot)
-        slot_width += ladybird_buttons.sizeHint().width() + slot_spacing;
-    if (!sidebar_toggle_size.isEmpty() && ladybird_buttons.parentWidget() != m_sidebar_slot)
+    if (!sidebar_toggle_size.isEmpty())
         slot_width += sidebar_toggle_size.width() + slot_spacing;
     return lead + slot_width + toolbar_spacing;
 }
@@ -2157,7 +2247,11 @@ void WindowToolbar::config_variable_changed(WebView::ConfigVariableID variable)
         auto show_button = Application::settings().config_variable_as_bool(variable);
         if (!show_button && m_feedback_popover)
             m_feedback_popover->close();
-        m_feedback_button->setVisible(show_button);
+        m_feedback_button_enabled = show_button;
+        if (m_location_edit)
+            m_location_edit->set_embedded_leading_control(m_feedback_button, show_button);
+        else
+            m_feedback_button->hide();
     }
     if (variable == WebView::ConfigVariableID::ShowTabPerformanceMonitor)
         update_performance_monitor_row();

@@ -68,11 +68,12 @@ public:
     void bind(Tab*);
     void release_location_edit(Tab&);
 
-    // While the sidebar is collapsed, the toolbar holds the Ladybird button and the sidebar's toggle, after the window
-    // controls, here.
+    // While the sidebar is collapsed, the toolbar holds its toggle here; All Tabs follows the window controls.
     QWidget& sidebar_slot() { return *m_sidebar_slot; }
     void set_window_controls_visible(bool);
-    int lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons, QSize sidebar_toggle_size) const;
+    void set_menu_button(QWidget*);
+    void set_all_tabs_button(QWidget*, bool visible);
+    int lead_beside_collapsed_sidebar(QSize sidebar_toggle_size) const;
     void set_leading_room(int);
     void update_window_control_icons();
     void set_vertical_tabs_enabled(bool);
@@ -119,6 +120,7 @@ private:
     BrowserWindow& browser_window() const;
     void show_tab(Tab&);
     void show_location_edit(LocationEdit*);
+    void place_menu_button();
     QToolButton* create_navigation_history_toolbar_button(QWidget& parent, QAction&, int direction);
     void recreate_icons();
     void update_chrome_style();
@@ -152,6 +154,9 @@ private:
     QWidget* m_toolbar { nullptr };
     QWidget* m_navigation_buttons { nullptr };
     QWidget* m_location_edit_container { nullptr };
+    QHBoxLayout* m_field_row_layout { nullptr };
+    QPointer<QWidget> m_menu_button;
+    QPointer<QWidget> m_all_tabs_button;
     QWidget* m_search_field_container { nullptr };
     QLineEdit* m_search_field { nullptr };
     QCompleter* m_search_field_completer { nullptr };
@@ -198,6 +203,7 @@ private:
     size_t m_completed_download_count { 0 };
 
     FeedbackButton* m_feedback_button { nullptr };
+    bool m_feedback_button_enabled { false };
     QPointer<FeedbackPopover> m_feedback_popover;
 
     bool m_is_updating_chrome_style { false };

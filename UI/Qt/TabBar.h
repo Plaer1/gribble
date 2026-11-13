@@ -478,6 +478,7 @@ private:
     void rebuild_layout_for_horizontal_tabs();
     bool sidebar_toggle_stays_in_corner() const;
     void place_all_tabs_and_sidebar_toggle();
+    void update_all_tabs_button_host();
     void place_sidebar_toggle_in_corner();
     void place_collapsed_sidebar_buttons();
     void float_sidebar_buttons_while_toggling();
@@ -488,8 +489,6 @@ private:
     int toolbar_row_height_while_toggling() const;
     void move_toolbar_with_toggling_sidebar();
     QWidget* m_floating_buttons_strip { nullptr };
-    QLabel* m_floating_ladybird_button { nullptr };
-    QLabel* m_floating_all_tabs_button { nullptr };
     QLabel* m_floating_sidebar_toggle { nullptr };
     // Where the toolbar's slot for the buttons ends when the sidebar starts to open, in the window. The slot keeps
     // ending there until the sidebar is open, so the toolbar's other buttons stay in place under the sidebar.
@@ -547,7 +546,6 @@ private:
     Vector<SessionWindowId> m_recently_closed_unit_ids;
     LadybirdButton* m_ladybird_button { nullptr };
     // The Ladybird button and the all-tabs button after it, which move together.
-    QWidget* m_ladybird_buttons { nullptr };
     QToolButton* m_vertical_tabs_toggle_button { nullptr };
     QToolButton* m_minimize_window_button { nullptr };
     QToolButton* m_maximize_window_button { nullptr };

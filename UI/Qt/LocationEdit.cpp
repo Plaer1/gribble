@@ -974,6 +974,7 @@ void LocationEdit::show_focus_ring()
         emit editing_location_changed();
     }
     update_trailing_action_visibility();
+    update_text_margins();
     animate_focus_ring();
 }
 
@@ -1010,6 +1011,7 @@ void LocationEdit::hide_focus_ring()
         emit editing_location_changed();
     }
     update_trailing_action_visibility();
+    update_text_margins();
     update_completion_title();
 
     if (m_focus_ring_animation)
@@ -1160,6 +1162,7 @@ void LocationEdit::update_trailing_item_positions()
 {
     auto button_size = m_leading_icon_button->size();
     m_leading_icon_button->move(leading_indicator_inset(*this, *m_leading_icon_button), (height() - button_size.height()) / 2);
+    update_embedded_leading_control();
 
     auto trailing_button_size = m_trailing_action_button->size();
     auto trailing_x = width() - trailing_button_size.width() - LOCATION_TRAILING_EDGE_MARGIN;
@@ -1214,7 +1217,46 @@ void LocationEdit::update_text_margins()
 {
     if (m_location_in_use_chip && m_microphone_in_use_chip)
         fit_in_use_chips();
-    setTextMargins(m_text_leading_margin, 0, trailing_text_margin(), 0);
+
+    auto leading_margin = m_text_leading_margin;
+    if (m_embedded_leading_control && m_embedded_leading_control_enabled && !m_is_editing_location) {
+        auto control_start = m_leading_icon_button->isHidden()
+            ? LOCATION_LEADING_EDGE_MARGIN
+            : m_leading_icon_button->x() + m_leading_icon_button->width() + LOCATION_LEADING_ITEM_GAP;
+        leading_margin = control_start + m_embedded_leading_control->width() + LOCATION_LEADING_ITEM_GAP - LOCATION_TEXT_PADDING;
+    }
+    setTextMargins(leading_margin, 0, trailing_text_margin(), 0);
+    update_embedded_leading_control();
+}
+
+void LocationEdit::set_embedded_leading_control(QWidget* control, bool enabled)
+{
+    if (m_embedded_leading_control && m_embedded_leading_control != control)
+        m_embedded_leading_control->hide();
+    m_embedded_leading_control = control;
+    m_embedded_leading_control_enabled = enabled;
+    update_text_margins();
+}
+
+void LocationEdit::update_embedded_leading_control()
+{
+    if (!m_embedded_leading_control)
+        return;
+
+    auto should_show = m_embedded_leading_control_enabled && !m_is_editing_location;
+    m_embedded_leading_control->setVisible(should_show);
+    if (!should_show)
+        return;
+
+    auto control_start = m_leading_icon_button->isHidden()
+        ? LOCATION_LEADING_EDGE_MARGIN
+        : m_leading_icon_button->x() + m_leading_icon_button->width() + LOCATION_LEADING_ITEM_GAP;
+    auto* control_host = m_embedded_leading_control->parentWidget();
+    if (!control_host)
+        return;
+    auto position = mapTo(control_host, { control_start, (height() - m_embedded_leading_control->height()) / 2 });
+    m_embedded_leading_control->move(position);
+    m_embedded_leading_control->raise();
 }
 
 int LocationEdit::trailing_text_margin() const

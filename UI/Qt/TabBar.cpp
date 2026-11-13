@@ -220,11 +220,7 @@ static constexpr int HORIZONTAL_TAB_STRIP_DRAG_SPACE = 44;
 static constexpr int HORIZONTAL_NEW_TAB_BUTTON_GAP = 7;
 // The all-tabs button follows the Ladybird button, a little apart from it, and is as tall as the Ladybird button's
 // tile.
-static constexpr int ALL_TABS_BUTTON_LEADING_GAP = 6;
 static constexpr QSize ALL_TABS_BUTTON_SIZE { 28, 26 };
-// The all-tabs button keeps 24 px clear to the first tab's straight side after it. That tab's foot reaches into the
-// gap.
-static constexpr int LADYBIRD_BUTTONS_TRAILING_GAP = 24;
 // The open sidebar's toggle sits at the edge of its top row toward the page, a little further from the page than the
 // tabs below it. At the sidebar's narrowest, it keeps this much clear of the all-tabs button.
 // NB: The gap matches the toolbar's spacing, so the buttons keep their distance as they move between the sidebar's
@@ -342,12 +338,6 @@ static constexpr int vertical_tabs_side_margin(bool expanded)
 
 // The Ladybird button stays where it is as the sidebar on the left toggles: where the toolbar beside the collapsed
 // sidebar starts, or past the traffic lights while the open sidebar holds them.
-static constexpr int sidebar_ladybird_button_inset(bool after_traffic_lights)
-{
-    if (after_traffic_lights)
-        return NATIVE_MACOS_WINDOW_CONTROLS_INSET + NATIVE_MACOS_WINDOW_CONTROLS_WIDTH + LADYBIRD_BUTTON_TRAFFIC_LIGHTS_GAP;
-    return TOOLBAR_HORIZONTAL_MARGIN;
-}
 
 static constexpr int vertical_tabs_horizontal_margin_width(TabLayout tab_layout)
 {
@@ -3553,6 +3543,8 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
         m_sandbox_off_bar = new SandboxOffBar(m_page_column);
 
     m_ladybird_button = new LadybirdButton(is_private, this);
+    m_ladybird_button->set_tile_vertical_offset(0);
+    m_toolbar->set_menu_button(m_ladybird_button);
 
     m_new_tab_button = new NewTabButton(*m_tab_bar, this);
     m_new_tab_button->setObjectName("LadybirdNewTabButton");
@@ -3572,6 +3564,7 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     m_all_tabs_button->setToolTip(qformatted("All Tabs  {}", Application::the().search_tabs_action()->shortcut().toString(QKeySequence::NativeText)));
     // The button stays pressed while the list is open.
     m_all_tabs_button->setCheckable(true);
+    m_all_tabs_button->hide();
     QObject::connect(m_all_tabs_button, &QToolButton::clicked, this, [this] {
         // NB: The button only stays checked while the list is open, which showing it sees to.
         m_all_tabs_button->setChecked(m_all_tabs_popover && m_all_tabs_popover->isVisible());
@@ -3580,22 +3573,9 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
 
     // NB: The Ladybird button and the all-tabs button move together, between the strip, the open sidebar's top row and
     //     the toolbar beside the collapsed sidebar, so they keep their distance wherever they are.
-    m_ladybird_buttons = new QWidget(this);
-    auto* ladybird_buttons_layout = new QHBoxLayout(m_ladybird_buttons);
-    ladybird_buttons_layout->setContentsMargins(0, 0, 0, 0);
-    // NB: The Ladybird button's room for its focus ring takes part of the gap after it.
-    ladybird_buttons_layout->setSpacing(ALL_TABS_BUTTON_LEADING_GAP - LADYBIRD_BUTTON_FOCUS_RING_ROOM);
-    ladybird_buttons_layout->addWidget(m_ladybird_button, 0, Qt::AlignVCenter);
-    ladybird_buttons_layout->addWidget(m_all_tabs_button, 0, Qt::AlignVCenter);
-    m_ladybird_buttons->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    // NB: While pictures stand in for the buttons, they still take up their room, which the toolbar keeps clear of.
-    for (QWidget* button : { static_cast<QWidget*>(m_ladybird_button), static_cast<QWidget*>(m_all_tabs_button) }) {
-        auto size_policy = button->sizePolicy();
-        size_policy.setRetainSizeWhenHidden(true);
-        button->setSizePolicy(size_policy);
-    }
-    // NB: The room around and between the buttons is empty chrome, which moves the window like the rest of it.
-    m_ladybird_buttons->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
+    auto all_tabs_size_policy = m_all_tabs_button->sizePolicy();
+    all_tabs_size_policy.setRetainSizeWhenHidden(true);
+    m_all_tabs_button->setSizePolicy(all_tabs_size_policy);
     m_vertical_tabs_expanded_width = clamp(m_vertical_tabs_expanded_width, minimum_vertical_tabs_expanded_width(), VERTICAL_TABS_MAX_EXPANDED_WIDTH);
 
     if constexpr (use_native_macos_window_controls()) {
@@ -4510,11 +4490,9 @@ void TabWidget::float_sidebar_buttons_while_toggling()
 {
     auto floats = m_vertical_tabs_toggling && !vertical_tabs_are_on_right();
     if (!floats) {
-        if (!m_floating_buttons_strip)
-            return;
-        m_floating_buttons_strip->hide();
-        m_ladybird_button->show();
-        m_all_tabs_button->show();
+        if (m_floating_buttons_strip)
+            m_floating_buttons_strip->hide();
+        m_vertical_tabs_toggle_button->show();
         return;
     }
 
@@ -4527,7 +4505,6 @@ void TabWidget::float_sidebar_buttons_while_toggling()
         m_floating_buttons_strip->setAttribute(Qt::WA_NativeWindow);
 #endif
     }
-    // The strip goes from the color of the open sidebar's top row to that of the toolbar beside the collapsed sidebar.
     auto open_color = ChromeStyle::chrome_sidebar_background(Theme::chrome_palette(*this));
     auto collapsed_color = Theme::chrome(*this).toolbar;
     auto collapsedness = vertical_tabs_toggle_collapsedness();
@@ -4535,60 +4512,27 @@ void TabWidget::float_sidebar_buttons_while_toggling()
     auto strip_palette = m_floating_buttons_strip->palette();
     strip_palette.setColor(QPalette::Window, QColor::fromRgbF(mix(open_color.redF(), collapsed_color.redF()), mix(open_color.greenF(), collapsed_color.greenF()), mix(open_color.blueF(), collapsed_color.blueF())));
     m_floating_buttons_strip->setPalette(strip_palette);
-
-    // NB: The pictures are taken once, where the buttons were in place. A toggle that is reversed midway keeps them.
-    auto take_pictures = !m_floating_buttons_strip->isVisible();
-    auto make_image = [&](QLabel*& image, QWidget& button) {
-        if (!image) {
-            image = new QLabel(m_floating_buttons_strip);
-            image->setAttribute(Qt::WA_TransparentForMouseEvents);
-            image->setGraphicsEffect(new QGraphicsOpacityEffect(image));
-        }
-        if (!take_pictures)
-            return;
-        auto device_pixel_ratio = button.devicePixelRatioF();
-        QPixmap picture(button.size() * device_pixel_ratio);
-        picture.setDevicePixelRatio(device_pixel_ratio);
+    if (!m_floating_sidebar_toggle) {
+        m_floating_sidebar_toggle = new QLabel(m_floating_buttons_strip);
+        m_floating_sidebar_toggle->setAttribute(Qt::WA_TransparentForMouseEvents);
+    }
+    if (!m_floating_buttons_strip->isVisible()) {
+        auto ratio = m_vertical_tabs_toggle_button->devicePixelRatioF();
+        QPixmap picture(m_vertical_tabs_toggle_button->size() * ratio);
+        picture.setDevicePixelRatio(ratio);
         picture.fill(Qt::transparent);
-        button.render(&picture, QPoint(), QRegion(), QWidget::DrawChildren);
-        image->setPixmap(picture);
-        image->setFixedSize(button.size());
-    };
-    make_image(m_floating_ladybird_button, *m_ladybird_button);
-    make_image(m_floating_all_tabs_button, *m_all_tabs_button);
-    make_image(m_floating_sidebar_toggle, *m_vertical_tabs_toggle_button);
-
-    // NB: Once the toolbar is in the sidebar, the footer shows the real all-tabs button, which fades with it.
-    auto moves_toolbar = toggle_moves_toolbar();
-    auto button_is_in_footer = moves_toolbar && m_toggling_toolbar_in_sidebar;
+        m_vertical_tabs_toggle_button->render(&picture, QPoint(), QRegion(), QWidget::DrawChildren);
+        m_floating_sidebar_toggle->setPixmap(picture);
+        m_floating_sidebar_toggle->setFixedSize(m_vertical_tabs_toggle_button->size());
+    }
     auto toggle_floats = !sidebar_toggle_stays_in_corner();
-    m_ladybird_button->hide();
-    m_all_tabs_button->setVisible(button_is_in_footer);
     m_vertical_tabs_toggle_button->setVisible(!toggle_floats);
-    m_floating_ladybird_button->show();
-    m_floating_all_tabs_button->setVisible(!button_is_in_footer);
     m_floating_sidebar_toggle->setVisible(toggle_floats);
-
-    auto opacity = moves_toolbar ? clamp(1 - (static_cast<qreal>(sidebar_opening_time()) / TOOLBAR_ROW_FADE_DURATION), 0.0, 1.0) : 1.0;
-    static_cast<QGraphicsOpacityEffect*>(m_floating_all_tabs_button->graphicsEffect())->setOpacity(opacity);
-
     auto column_origin = m_vertical_tab_bar_column->mapTo(this, QPoint());
     auto toolbar_height = WindowToolbar::toolbar_height(should_show_window_controls_in_tab_toolbar());
-    auto center_y = [&](QWidget const& image) { return (toolbar_height - image.height()) / 2; };
-
-    auto& ladybird = *m_floating_ladybird_button;
-    auto& all_tabs = *m_floating_all_tabs_button;
-    auto& toggle = *m_floating_sidebar_toggle;
-    auto ladybird_x = sidebar_ladybird_button_inset(vertical_tabs_hold_window_controls()) - LADYBIRD_BUTTON_FOCUS_RING_ROOM;
-    auto all_tabs_x = ladybird_x + ladybird.width() + m_ladybird_buttons->layout()->spacing();
-    auto after_all_tabs_x = all_tabs_x + all_tabs.width();
-    auto toggle_x = max(after_all_tabs_x + m_toolbar->sidebar_slot().layout()->spacing(), current_vertical_tabs_width() - vertical_tabs_side_margin(true) - SIDEBAR_TOGGLE_PAGE_SIDE_MARGIN - toggle.width());
-    ladybird.move(ladybird_x, center_y(ladybird));
-    all_tabs.move(all_tabs_x, center_y(all_tabs));
-    toggle.move(toggle_x, center_y(toggle));
-    auto strip_width = toggle_floats ? toggle_x + toggle.width() : button_is_in_footer ? ladybird_x + ladybird.width()
-                                                                                       : after_all_tabs_x;
-    m_floating_buttons_strip->setGeometry(column_origin.x(), column_origin.y(), strip_width, toolbar_height);
+    auto toggle_x = max(0, current_vertical_tabs_width() - vertical_tabs_side_margin(true) - SIDEBAR_TOGGLE_PAGE_SIDE_MARGIN - m_floating_sidebar_toggle->width());
+    m_floating_sidebar_toggle->move(toggle_x, (toolbar_height - m_floating_sidebar_toggle->height()) / 2);
+    m_floating_buttons_strip->setGeometry(column_origin.x(), column_origin.y(), toggle_floats ? toggle_x + m_floating_sidebar_toggle->width() : 0, toolbar_height);
     m_floating_buttons_strip->show();
     m_floating_buttons_strip->raise();
 }
@@ -4619,7 +4563,7 @@ void TabWidget::slide_page_with_toggling_sidebar()
         return;
     }
     // NB: The toolbar's contents start where they sit beside the collapsed sidebar, until the sidebar's edge reaches them.
-    m_toolbar->set_leading_room(max(0, m_toolbar->lead_beside_collapsed_sidebar(*m_ladybird_buttons, sidebar_toggle_stays_in_corner() ? QSize(0, 0) : COLLAPSED_VERTICAL_TABS_TOGGLE_BUTTON_SIZE) - current_vertical_tabs_width()));
+    m_toolbar->set_leading_room(max(0, m_toolbar->lead_beside_collapsed_sidebar(QSize {}) - current_vertical_tabs_width()));
     auto page_width = m_vertical_tabs_content->width() - min(m_vertical_tabs_toggle_from_width, m_vertical_tabs_toggle_to_width);
     m_page_column->setGeometry(current_vertical_tabs_width(), 0, page_width, m_vertical_tabs_content->height());
 }
@@ -4672,7 +4616,7 @@ void TabWidget::move_toolbar_with_toggling_sidebar()
         m_toolbar->setGeometry(0, 0, width(), m_toolbar->height_in_row());
         m_toolbar->stackUnder(m_vertical_tab_bar_column);
         // NB: The row's contents stay where they are beside the collapsed sidebar, whose buttons are in the sidebar now.
-        m_toolbar->set_leading_room(m_toolbar->lead_beside_collapsed_sidebar(*m_ladybird_buttons, sidebar_toggle_stays_in_corner() ? QSize(0, 0) : COLLAPSED_VERTICAL_TABS_TOGGLE_BUTTON_SIZE));
+        m_toolbar->set_leading_room(m_toolbar->lead_beside_collapsed_sidebar(QSize {}));
         m_toolbar->set_contents_opacity(clamp(1 - (static_cast<qreal>(opening_time) / TOOLBAR_ROW_FADE_DURATION), 0.0, 1.0));
         // NB: The field's panel is above the page, which slides up over the row.
         m_toolbar->set_field_clip(QRect(mapTo(window(), QPoint()), QSize(width(), row_height)));
@@ -5233,18 +5177,7 @@ int TabWidget::vertical_tabs_header_spacing() const
 // do beside the collapsed sidebar, so none of them moves as it toggles.
 int TabWidget::minimum_vertical_tabs_expanded_width() const
 {
-    if (!m_ladybird_buttons || (!use_native_macos_window_controls() && !m_everything_in_sidebar))
-        return VERTICAL_TABS_MIN_EXPANDED_WIDTH;
-    // NB: With everything in the sidebar, the navigation buttons sit after the Ladybird button instead.
-    auto after_ladybird_button = m_everything_in_sidebar
-        ? WindowToolbar::navigation_buttons_width_in_sidebar()
-        : m_ladybird_buttons->layout()->spacing() + m_all_tabs_button->sizeHint().width() + VERTICAL_TABS_TOGGLE_BUTTON_SIZE;
-    auto top_row_width = sidebar_ladybird_button_inset(use_native_macos_window_controls()) - LADYBIRD_BUTTON_FOCUS_RING_ROOM
-        + m_ladybird_button->sizeHint().width() + SIDEBAR_TOGGLE_MINIMUM_GAP + after_ladybird_button
-        + SIDEBAR_TOGGLE_PAGE_SIDE_MARGIN + vertical_tabs_side_margin(true);
-    if (use_native_macos_window_controls())
-        return top_row_width;
-    return max(VERTICAL_TABS_MIN_EXPANDED_WIDTH, top_row_width);
+    return VERTICAL_TABS_MIN_EXPANDED_WIDTH;
 }
 
 // How far the opening or closing sidebar is from open, from 0 when open to 1 when collapsed.
@@ -5377,7 +5310,7 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
     m_tab_bar_row_layout->setSpacing(0);
     // NB: Without the traffic lights, the Ladybird button starts the strip, and its room for its focus ring takes part of
     //     the strip's margin.
-    auto leading_margin = HORIZONTAL_TAB_STRIP_LEADING_MARGIN - (use_native_macos_window_controls() ? 0 : LADYBIRD_BUTTON_FOCUS_RING_ROOM);
+    auto leading_margin = use_native_macos_window_controls() ? HORIZONTAL_TAB_STRIP_LEADING_MARGIN : 0;
     m_tab_bar_row_layout->setContentsMargins(leading_margin,
         m_horizontal_tabs_at_bottom ? 0 : row_height - tab_height,
         HORIZONTAL_TAB_STRIP_TRAILING_MARGIN,
@@ -5402,18 +5335,6 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
     auto* horizontal_tabs_widget = m_tab_stack_strip ? static_cast<QWidget*>(&m_tab_stack_strip->primary_strip()) : static_cast<QWidget*>(m_tab_bar);
     auto tab_contents_alignment = m_tab_stack_strip ? (m_horizontal_tabs_at_bottom ? Qt::AlignBottom : Qt::AlignTop) : (m_horizontal_tabs_at_bottom ? Qt::AlignTop : Qt::AlignBottom);
     auto window_controls_alignment = m_tab_stack_strip ? (m_horizontal_tabs_at_bottom ? Qt::AlignBottom : Qt::AlignTop) : Qt::AlignVCenter;
-    auto ladybird_buttons_alignment = m_tab_stack_strip ? (m_horizontal_tabs_at_bottom ? Qt::AlignBottom : Qt::AlignTop) : (m_horizontal_tabs_at_bottom ? Qt::AlignTop : Qt::AlignBottom);
-    // The Ladybird button comes first after the traffic lights, and first on the strip where the window controls are
-    // on the other side. The all-tabs button follows it.
-    // NB: The first tab's room for its foot takes part of the gap after the all-tabs button.
-    m_ladybird_buttons->setParent(m_tab_bar_row);
-    // NB: The buttons sit at the bottom of the tab row, and the Ladybird button's tile is centered in the strip.
-    m_ladybird_button->set_tile_vertical_offset(HORIZONTAL_WINDOW_ITEM_CENTER - (HORIZONTAL_TAB_STRIP_HEIGHT - HORIZONTAL_TAB_HEIGHT) - (m_ladybird_button->sizeHint().height() / 2));
-    m_ladybird_buttons->show();
-    auto add_ladybird_buttons = [&] {
-        m_tab_bar_row_layout->addWidget(m_ladybird_buttons, 0, ladybird_buttons_alignment);
-        m_tab_bar_row_layout->addSpacing(LADYBIRD_BUTTONS_TRAILING_GAP - HORIZONTAL_TAB_END_ROOM);
-    };
     if (m_horizontal_tabs_at_bottom) {
         // The tab row is below the page in this mode. Keep the actual window
         // controls in the toolbar above the page instead of duplicating them
@@ -5427,13 +5348,11 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
     if constexpr (use_native_macos_window_controls()) {
         if (!m_horizontal_tabs_at_bottom)
             m_tab_bar_row_layout->addWidget(m_window_controls, 0, window_controls_alignment);
-        add_ladybird_buttons();
         m_tab_bar_row_layout->addWidget(horizontal_tabs_widget, 0, tab_contents_alignment);
         if (!m_tab_stack_strip)
             m_tab_bar_row_layout->addSpacing(new_tab_button_room);
         m_tab_bar_row_layout->addStretch(1);
     } else {
-        add_ladybird_buttons();
         m_tab_bar_row_layout->addWidget(horizontal_tabs_widget, 0, tab_contents_alignment);
         if (!m_tab_stack_strip)
             m_tab_bar_row_layout->addSpacing(new_tab_button_room);
@@ -5619,23 +5538,7 @@ void TabWidget::place_all_tabs_and_sidebar_toggle()
         m_toolbar->set_sidebar_footer_leading_room(toggle_right - vertical_tabs_side_margin(true));
     }
 
-    if (!toolbar_is_in_sidebar()) {
-        if (m_all_tabs_button->parentWidget() != m_ladybird_buttons) {
-            m_all_tabs_button->setParent(m_ladybird_buttons);
-            m_ladybird_buttons->layout()->addWidget(m_all_tabs_button);
-            static_cast<QBoxLayout*>(m_ladybird_buttons->layout())->setAlignment(m_all_tabs_button, Qt::AlignVCenter);
-            m_all_tabs_button->show();
-        }
-        return;
-    }
-
-    auto& footer = m_toolbar->sidebar_footer();
-    auto* footer_layout = static_cast<QBoxLayout*>(footer.layout());
-    if (m_all_tabs_button->parentWidget() != &footer) {
-        m_all_tabs_button->setParent(&footer);
-        footer_layout->insertWidget(0, m_all_tabs_button, 0, Qt::AlignVCenter);
-    }
-    m_all_tabs_button->show();
+    update_all_tabs_button_host();
 }
 
 void TabWidget::place_collapsed_sidebar_buttons()
@@ -5648,11 +5551,6 @@ void TabWidget::place_collapsed_sidebar_buttons()
     }
 
     auto* slot_layout = static_cast<QBoxLayout*>(slot.layout());
-    if (m_ladybird_buttons->parentWidget() != &slot) {
-        m_ladybird_buttons->setParent(&slot);
-        m_ladybird_button->set_tile_vertical_offset(0);
-        slot_layout->insertWidget(0, m_ladybird_buttons, 0, Qt::AlignVCenter);
-    }
     if (!sidebar_toggle_stays_in_corner()) {
         if (m_vertical_tabs_toggle_button->parentWidget() != &slot) {
             m_vertical_tabs_toggle_button->setParent(&slot);
@@ -5661,7 +5559,6 @@ void TabWidget::place_collapsed_sidebar_buttons()
         }
         m_vertical_tabs_toggle_button->show();
     }
-    m_ladybird_buttons->show();
     slot.show();
 }
 
@@ -5682,11 +5579,7 @@ void TabWidget::rebuild_layout_for_vertical_tabs()
     auto* top_row_layout = new QHBoxLayout;
     top_row_layout->setSpacing(0);
     if (m_vertical_tabs_expanded) {
-        // The open sidebar runs the full height of the window. Its top row sits beside the toolbar, and holds the
-        // window controls when they are on its side, then the Ladybird and all-tabs buttons where they are beside the
-        // collapsed sidebar, and the sidebar's toggle at the edge toward the page. With everything in the sidebar, the
-        // navigation buttons are at that edge, the all-tabs button is in the footer, and the toggle is in its corner.
-        // NB: On the right, the all-tabs button keeps as clear of the window's edge as the toggle is of the page.
+        // The open sidebar's top row holds its edge toggle and navigation controls; All Tabs follows the window controls.
         top_row_layout->setContentsMargins(vertical_tabs_are_on_right() ? SIDEBAR_TOGGLE_PAGE_SIDE_MARGIN : 0, 0, SIDEBAR_TOGGLE_PAGE_SIDE_MARGIN, 0);
         top_row_layout->addStrut(WindowToolbar::toolbar_height(should_show_window_controls_in_tab_toolbar()));
         if (!sidebar_toggle_stays_in_corner()) {
@@ -5700,10 +5593,7 @@ void TabWidget::rebuild_layout_for_vertical_tabs()
                 top_row_layout->addWidget(m_vertical_tabs_toggle_button, 0, Qt::AlignVCenter);
             top_row_layout->addSpacing(SIDEBAR_TOGGLE_MINIMUM_GAP);
             top_row_layout->addStretch(1);
-            top_row_layout->addWidget(m_ladybird_buttons, 0, Qt::AlignVCenter);
         } else {
-            top_row_layout->addSpacing(sidebar_ladybird_button_inset(vertical_tabs_hold_window_controls()) - vertical_tabs_side_margin(true) - LADYBIRD_BUTTON_FOCUS_RING_ROOM);
-            top_row_layout->addWidget(m_ladybird_buttons, 0, Qt::AlignVCenter);
             top_row_layout->addStretch(1);
             top_row_layout->addSpacing(SIDEBAR_TOGGLE_MINIMUM_GAP);
             if (toolbar_is_in_sidebar()) {
@@ -5719,15 +5609,11 @@ void TabWidget::rebuild_layout_for_vertical_tabs()
             }
         }
     } else {
-        // The collapsed rail holds only tabs. The Ladybird and all-tabs buttons and the sidebar's toggle move to the
-        // toolbar, after the window controls (see place_collapsed_sidebar_buttons()). Its tabs start as far below the
+        // The collapsed rail holds only tabs and starts as far below the
         // toolbar as the open sidebar's start below its top row.
         m_vertical_tab_bar_column_layout->addSpacing(VERTICAL_TABS_TOP_MARGIN - VERTICAL_TAB_BAR_END_ROOM);
     }
     if (m_vertical_tabs_expanded) {
-        m_ladybird_buttons->setParent(m_vertical_tab_bar_column);
-        m_ladybird_button->set_tile_vertical_offset(0);
-        m_ladybird_buttons->show();
         m_vertical_tab_bar_column_layout->addLayout(top_row_layout);
         if (toolbar_is_in_sidebar() && !toggle_moves_toolbar()) {
             // Below its top row, the sidebar holds the toolbar's navigation buttons and address field.
@@ -6086,7 +5972,6 @@ void TabWidget::update_tab_layout()
     auto margins = m_tab_bar_row_layout->contentsMargins();
     auto new_tab_button_room = HORIZONTAL_NEW_TAB_BUTTON_GAP - HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_SIZE + horizontal_tab_strip_drag_space();
     auto controls_width = margins.left() + margins.right() + (m_tab_stack_strip ? 0 : new_tab_button_room);
-    controls_width += m_ladybird_buttons->sizeHint().width() + LADYBIRD_BUTTONS_TRAILING_GAP - HORIZONTAL_TAB_END_ROOM;
     // NB: This is the room the window controls need, and not their width, which shrinks along with a strip that is too
     //     narrow for them. The minimum width below would then follow it down.
     if (!m_window_controls->isHidden())
@@ -6161,6 +6046,40 @@ void TabWidget::update_tab_chrome_visibility()
         m_window_controls_reveal->release();
     }
     m_window_controls->setVisible(show_window_controls);
+    update_all_tabs_button_host();
+}
+
+void TabWidget::update_all_tabs_button_host()
+{
+    if constexpr (use_native_macos_window_controls()) {
+        m_toolbar->set_all_tabs_button(m_all_tabs_button, m_tab_bar_visible);
+        return;
+    }
+
+    auto is_horizontal = m_tab_bar->tab_layout() == TabLayout::Horizontal;
+    auto tab_controls_visible = m_window_controls_visible && m_tab_bar_visible
+        && ((is_horizontal && !m_horizontal_tabs_at_bottom) || (!is_horizontal && toolbar_is_in_sidebar()));
+    auto toolbar_controls_visible = m_tab_bar_visible && should_show_window_controls_in_tab_toolbar() && !toolbar_is_in_sidebar();
+
+    if (toolbar_controls_visible) {
+        m_toolbar->set_all_tabs_button(m_all_tabs_button, true);
+        return;
+    }
+    m_toolbar->set_all_tabs_button(m_all_tabs_button, false);
+
+    if (m_all_tabs_button->parentWidget() && m_all_tabs_button->parentWidget()->layout())
+        m_all_tabs_button->parentWidget()->layout()->removeWidget(m_all_tabs_button);
+    if (tab_controls_visible) {
+        m_all_tabs_button->setParent(m_window_controls);
+        auto* controls_layout = qobject_cast<QBoxLayout*>(m_window_controls->layout());
+        VERIFY(controls_layout);
+        auto index = m_minimize_window_button ? controls_layout->indexOf(m_minimize_window_button) : 0;
+        controls_layout->insertWidget(max(0, index), m_all_tabs_button);
+        m_all_tabs_button->show();
+    } else {
+        m_all_tabs_button->setParent(this);
+        m_all_tabs_button->hide();
+    }
 }
 
 void TabWidget::recreate_icons()

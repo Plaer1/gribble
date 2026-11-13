@@ -72,6 +72,8 @@ public:
     void set_url_is_hidden(bool);
     // While idle, a website's address shows only up to its host, as where the field is narrow, in the sidebar.
     void set_shows_host_only(bool);
+    // A window-owned control can sit inside the address field without becoming a child of this per-tab widget.
+    void set_embedded_leading_control(QWidget*, bool enabled);
     // While a host is set, the suggestions are listed in it instead of in a popup below the field.
     void set_suggestions_host(QWidget*);
     bool is_editing_location() const { return m_is_editing_location; }
@@ -124,6 +126,7 @@ private:
     void update_trailing_item_positions();
     void update_chrome_style();
     void update_location_icon();
+    void update_embedded_leading_control();
     void update_zoom_indicator();
     void update_translate_button();
     void update_in_use_chip_icons();
@@ -148,6 +151,8 @@ private:
     WebView::Omnibox m_omnibox;
     Autocomplete* m_autocomplete { nullptr };
     QToolButton* m_leading_icon_button { nullptr };
+    QPointer<QWidget> m_embedded_leading_control;
+    bool m_embedded_leading_control_enabled { false };
     bool m_shows_site_settings_button { false };
     QPointer<QWidget> m_site_settings_popover;
     QVariantAnimation* m_site_settings_knob_animation { nullptr };
