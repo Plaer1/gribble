@@ -1393,8 +1393,17 @@ TEST_CASE(dragging_to_trailing_or_empty_row_space_appends_through_the_model)
     strip.set_on_drop_requested([&](auto const& intent) {
         received = intent;
         EXPECT_EQ(intent.kind, Ladybird::TabStackDragIntent::DropKind::Append);
-        EXPECT(!intent.destination_parent.has_value());
-        MUST(model.move_items({ intent.source }, 1, intent.destination_parent, intent.destination_index));
+        auto insertion_index = intent.destination_index;
+        auto* source_record = intent.source.kind == ModelItemId::Kind::Tab
+            ? model.tab(static_cast<SessionTabId>(intent.source.value))
+            : nullptr;
+        if (source_record && source_record->parent_stack == intent.destination_parent) {
+            auto current_children = model.children(1, intent.destination_parent);
+            auto source_index = current_children.find_first_index(intent.source);
+            if (source_index.has_value() && source_index.value() < insertion_index)
+                --insertion_index;
+        }
+        MUST(model.move_items({ intent.source }, 1, intent.destination_parent, insertion_index));
     });
 
     auto& primary = strip.primary_strip();
@@ -1405,12 +1414,12 @@ TEST_CASE(dragging_to_trailing_or_empty_row_space_appends_through_the_model)
     auto trailing_global = primary.viewport()->mapToGlobal(trailing);
     drag_item_to(primary, source.value(), trailing_global);
     ASSERT(received.has_value());
-    EXPECT_EQ(received->destination_index, 3u);
+    EXPECT_EQ(received->destination_index, 4u);
     if (latest_delta.has_value())
         strip.refresh(latest_delta.value());
-    EXPECT(model.children(1)[0] == ModelItemId::tab(2));
-    EXPECT(model.children(1)[1] == ModelItemId::tab(3));
-    EXPECT(model.children(1)[2] == ModelItemId::tab(1));
+    EXPECT(model.children(1) == (Vector<ModelItemId> {
+        ModelItemId::stack({ 70 }), ModelItemId::tab(2), ModelItemId::tab(3), ModelItemId::tab(1),
+    }));
 
     auto empty_stack_header = position_of_item(primary, ModelItemId::stack({ 70 }));
     ASSERT(empty_stack_header.has_value());

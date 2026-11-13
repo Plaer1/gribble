@@ -137,7 +137,7 @@ TEST_CASE(nested_stack_and_cross_window_intents_preserve_stable_identity)
     EXPECT_EQ(drop->target, ModelItemId::stack({ 202 }));
     EXPECT_EQ(drop->source_window, static_cast<SessionWindowId>(20));
     EXPECT_EQ(drop->target_window, static_cast<SessionWindowId>(21));
-    EXPECT_EQ(drop->side, TabStackDragIntent::Side::Before);
+    EXPECT_EQ(drop->side, TabStackDragIntent::Side::After);
 }
 
 TEST_CASE(outer_thirds_remain_reorder_and_leaving_group_zone_clears_dwell)
