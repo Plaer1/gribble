@@ -507,6 +507,21 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
         return nullptr;
     };
     if (stack_strip) {
+        stack_strip->set_on_new_tab_in_stack([this](WebView::StackId stack_id) {
+            auto const* stack = session().tab_model().stack(stack_id);
+            if (!stack || stack->window_id != m_logical_window_id) {
+                statusBar()->showMessage("That stack is no longer available in this window", 5000);
+                return;
+            }
+            auto created = create_tab_in_stack(stack_id, true);
+            if (created.is_error()) {
+                statusBar()->showMessage(qformatted("Unable to create a tab in this stack: {}", created.error()), 8000);
+                return;
+            }
+            auto const* tab = session().tab_model().tab(created.value());
+            if (!tab || tab->window_id != m_logical_window_id || tab->parent_stack != stack_id)
+                statusBar()->showMessage("The new tab could not be confirmed in its selected stack", 8000);
+        });
         stack_strip->set_cycle_callback([this](int direction) { cycle_tab(direction); });
     stack_strip->set_on_activate([this, find_tab_for_model_id](auto id) {
         auto* tab = find_tab_for_model_id(id);

@@ -50,6 +50,7 @@ public:
     using ActivateCallback = Function<void(WebView::SessionTabId)>;
     using DoubleClickCallback = Function<void(WebView::SessionTabId)>;
     using ItemCallback = Function<void(WebView::ModelItemId)>;
+    using NewTabInStackCallback = Function<void(WebView::StackId)>;
     using CycleCallback = Function<void(int direction)>;
     using ContextCallback = Function<void(WebView::ModelItemId, QPoint)>;
     using ReorderCallback = Function<void(WebView::ModelItemId, int direction)>;
@@ -107,6 +108,7 @@ public:
         }
     }
     void set_on_leaf_double_clicked(DoubleClickCallback callback) { m_on_leaf_double_clicked = AK::move(callback); }
+    void set_on_new_tab_in_stack(NewTabInStackCallback callback) { m_on_new_tab_in_stack = AK::move(callback); }
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
     void set_on_reorder_requested(ReorderCallback callback) { m_on_reorder_requested = AK::move(callback); }
     void set_on_close_requested(ItemCallback callback) { m_on_close_requested = AK::move(callback); }
@@ -121,6 +123,7 @@ public:
 
 private:
     void handle_user_activation(WebView::ModelItemId);
+    void handle_new_tab_button_clicked(TabStripView const&);
     void navigate_to_stack(WebView::StackId, bool preserve_current_tab);
     Optional<WebView::SessionTabId> preferred_descendant(WebView::StackId) const;
     bool is_descendant_of(WebView::SessionTabId, WebView::StackId) const;
@@ -157,7 +160,9 @@ private:
     Optional<WebView::StackId> m_configured_secondary_root { WebView::StackId { 0 } };
     QPointer<TabStripView> m_primary_strip;
     TabStripView* m_secondary_strip { nullptr };
+    QToolButton* m_secondary_new_tab_button { nullptr };
     Vector<TabStripView*> m_intermediate_strips;
+    Vector<QToolButton*> m_intermediate_new_tab_buttons;
     Vector<WebView::StackId> m_configured_intermediate_roots;
     QVBoxLayout* m_layout { nullptr };
     QHBoxLayout* m_breadcrumb_layout { nullptr };
@@ -181,6 +186,7 @@ private:
     ActivateCallback m_on_activate;
     CycleCallback m_cycle_callback;
     DoubleClickCallback m_on_leaf_double_clicked;
+    NewTabInStackCallback m_on_new_tab_in_stack;
     ContextCallback m_on_context_requested;
     ReorderCallback m_on_reorder_requested;
     ItemCallback m_on_close_requested;

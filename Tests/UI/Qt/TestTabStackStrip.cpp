@@ -1485,3 +1485,97 @@ TEST_CASE(ancestor_stack_activation_keeps_its_row_open_across_active_tab_echo_an
     EXPECT_EQ(strip.intermediate_strip_count(), 0u);
     EXPECT(strip.secondary_strip().projection_count() == 1u);
 }
+
+TEST_CASE(child_row_new_tab_buttons_target_the_visible_row_stack_and_stay_outside_overflow_viewports)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 60 }, .window_id = 1, .name = "Outer"_string }));
+    MUST(model.create_stack({ .id = { 61 }, .window_id = 1, .parent_stack = StackId { 60 }, .name = "Middle"_string }));
+    MUST(model.create_stack({ .id = { 62 }, .window_id = 1, .parent_stack = StackId { 61 }, .name = "Deep"_string }));
+    MUST(model.insert_tab({ .id = 80, .window_id = 1, .parent_stack = StackId { 62 }, .url = stack_strip_url() }));
+    MUST(model.create_stack({ .id = { 63 }, .window_id = 1, .name = "Empty"_string }));
+
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(520, 180);
+    strip.show();
+    QApplication::processEvents();
+    strip.set_current_tab(80);
+
+    Vector<StackId> requested_stacks;
+    strip.set_on_new_tab_in_stack([&](auto stack_id) { requested_stacks.append(stack_id); });
+    ASSERT(strip.intermediate_strip_count() == 2u);
+
+    auto button_for = [](Ladybird::TabStripView& row) {
+        return row.findChild<QToolButton*>(QStringLiteral("LadybirdStackNewTabButton"));
+    };
+    Vector<Ladybird::TabStripView*> rows {
+        strip.intermediate_strip_at(0),
+        strip.intermediate_strip_at(1),
+        &strip.secondary_strip(),
+    };
+    Vector<StackId> expected_stacks { StackId { 60 }, StackId { 61 }, StackId { 62 } };
+    for (size_t index = 0; index < rows.size(); ++index) {
+        auto* button = button_for(*rows[index]);
+        ASSERT(button);
+        EXPECT(button->isVisible());
+        EXPECT_EQ(button->accessibleName(), QStringLiteral("New tab in this stack"));
+        EXPECT(!button->geometry().intersects(rows[index]->viewport()->geometry()));
+        EXPECT(button->geometry().right() < rows[index]->width());
+        button->click();
+        ASSERT(requested_stacks.size() == index + 1);
+        EXPECT_EQ(requested_stacks[index], expected_stacks[index]);
+    }
+
+    auto presentation = strip.presentation_options();
+    presentation.overflow_mode = Ladybird::TabStripView::OverflowMode::FixedWidthScroll;
+    presentation.preferred_horizontal_item_width = 184;
+    presentation.horizontal_row_height = 28;
+    strip.set_presentation_options(presentation);
+    strip.resize(88, 180);
+    QApplication::processEvents();
+    strip.set_horizontal_tabs_at_bottom(true);
+    for (size_t index = 0; index < rows.size(); ++index) {
+        auto* row = rows[index];
+        auto* button = button_for(*row);
+        ASSERT(button);
+        EXPECT(button->isVisible());
+        EXPECT_EQ(button->width(), 24);
+        EXPECT_EQ(row->height(), 28);
+        EXPECT(button->geometry().right() < row->width());
+        EXPECT(!button->geometry().intersects(row->viewport()->geometry()));
+        EXPECT(row->viewport()->width() < 88);
+        EXPECT(row->horizontalScrollBar()->maximum() > 0);
+        button->click();
+        ASSERT(requested_stacks.size() == rows.size() + index + 1);
+        EXPECT_EQ(requested_stacks.last(), expected_stacks[index]);
+    }
+    strip.set_horizontal_tabs_at_bottom(false);
+
+    strip.set_mode(Ladybird::TabStackStrip::Mode::Vertical);
+    EXPECT(!button_for(strip.secondary_strip())->isVisible());
+    EXPECT_EQ(strip.intermediate_strip_count(), 0u);
+    strip.set_mode(Ladybird::TabStackStrip::Mode::Horizontal);
+    strip.set_stack_presentation(Ladybird::TabStackStrip::StackPresentation::Compact);
+    EXPECT(!button_for(strip.secondary_strip())->isVisible());
+    EXPECT_EQ(strip.intermediate_strip_count(), 0u);
+    strip.set_stack_presentation(Ladybird::TabStackStrip::StackPresentation::Accordion);
+    EXPECT(!button_for(strip.secondary_strip())->isVisible());
+    EXPECT_EQ(strip.intermediate_strip_count(), 0u);
+    strip.set_stack_presentation(Ladybird::TabStackStrip::StackPresentation::TwoLevel);
+    strip.set_current_tab(80);
+    strip.resize(520, 180);
+    QApplication::processEvents();
+
+    auto empty_stack_position = position_of_item(strip.primary_strip(), ModelItemId::stack({ 63 }));
+    ASSERT(empty_stack_position.has_value());
+    click_item(strip.primary_strip(), empty_stack_position.value());
+    ASSERT(strip.shown_stack() == Optional<StackId> { StackId { 63 } });
+    EXPECT_EQ(strip.secondary_strip().projection_count(), 0u);
+    auto* empty_row_button = button_for(strip.secondary_strip());
+    ASSERT(empty_row_button);
+    EXPECT(empty_row_button->isVisible());
+    empty_row_button->click();
+    ASSERT(requested_stacks.size() == 7u);
+    EXPECT_EQ(requested_stacks[6], StackId { 63 });
+
+}

@@ -17,6 +17,7 @@
 #include <QAbstractScrollArea>
 #include <QIcon>
 #include <QPixmap>
+#include <QPointer>
 #include <QPoint>
 #include <QString>
 
@@ -28,6 +29,7 @@ class QDropEvent;
 class QMimeData;
 class QObject;
 class QTimer;
+class QToolButton;
 
 namespace Ladybird {
 
@@ -138,6 +140,8 @@ public:
     void set_stack_headers_show_active_tab(bool);
     void set_presentation_options(PresentationOptions);
     PresentationOptions const& presentation_options() const { return m_presentation_options; }
+    // A child-row action lives outside the scroll viewport so it stays reachable during overflow.
+    void set_trailing_action_button(QToolButton*);
     // Standalone strips retain immediate edge scrolling. Composite owners can disable it and
     // provide one coordinated timer for multiple managed rows.
     void set_drag_autoscroll_enabled(bool enabled) { m_drag_autoscroll_enabled = enabled; }
@@ -237,6 +241,7 @@ private:
     };
 
     void rebuild_projection();
+    void update_trailing_action_button_geometry();
     void update_scrollbars();
     void repair_selection();
     void prune_multi_selection();
@@ -316,6 +321,8 @@ private:
     QString m_drag_feedback_hint;
     bool m_append_drop_feedback { false };
     PresentationOptions m_presentation_options;
+    QPointer<QToolButton> m_trailing_action_button;
+    int m_trailing_action_reserved_width { 0 };
     size_t m_last_painted_count { 0 };
     size_t m_projection_rebuild_count { 0 };
     ItemCallback m_on_activate;

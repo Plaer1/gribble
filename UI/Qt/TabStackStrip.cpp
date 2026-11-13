@@ -25,6 +25,8 @@ static constexpr size_t maximum_breadcrumb_depth = 65;
 static constexpr int horizontal_strip_row_height = 36;
 static constexpr int drag_timer_interval_ms = 30;
 static constexpr int drag_autoscroll_edge_size = 28;
+static constexpr int child_row_action_maximum_size = 32;
+static constexpr int child_row_action_minimum_size = 24;
 
 TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWindowId window_id, QWidget* parent)
     : QWidget(parent)
@@ -41,6 +43,19 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
 
     m_primary_strip = new TabStripView(m_model, m_window_id, this);
     m_secondary_strip = new TabStripView(m_model, m_window_id, this);
+    m_secondary_new_tab_button = new QToolButton(m_secondary_strip);
+    m_secondary_new_tab_button->setObjectName(QStringLiteral("LadybirdStackNewTabButton"));
+    m_secondary_new_tab_button->setText(QStringLiteral("+"));
+    m_secondary_new_tab_button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_secondary_new_tab_button->setAccessibleName(QStringLiteral("New tab in this stack"));
+    m_secondary_new_tab_button->setToolTip(QStringLiteral("New tab in this stack"));
+    m_secondary_new_tab_button->setAutoRaise(true);
+    m_secondary_new_tab_button->setFocusPolicy(Qt::StrongFocus);
+    m_secondary_new_tab_button->setFixedSize(child_row_action_maximum_size, child_row_action_maximum_size);
+    m_secondary_strip->set_trailing_action_button(m_secondary_new_tab_button);
+    QObject::connect(m_secondary_new_tab_button, &QToolButton::clicked, this, [this] {
+        handle_new_tab_button_clicked(*m_secondary_strip);
+    });
     m_drag_ghost = new QLabel(nullptr, Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
     m_drag_ghost->setObjectName(QStringLiteral("tabStackDragGhost"));
     m_drag_ghost->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -157,6 +172,32 @@ void TabStackStrip::set_presentation_options(TabStripView::PresentationOptions o
     update_horizontal_row_heights();
 }
 
+void TabStackStrip::handle_new_tab_button_clicked(TabStripView const& row)
+{
+    if (m_mode != Mode::Horizontal || m_stack_presentation != StackPresentation::TwoLevel)
+        return;
+
+    Optional<WebView::StackId> target_stack;
+    if (&row == m_secondary_strip) {
+        if (m_shown_stack.has_value())
+            target_stack = m_configured_secondary_root;
+    } else {
+        for (size_t index = 0; index < intermediate_strip_count(); ++index) {
+            if (&row == m_intermediate_strips[index]) {
+                target_stack = m_configured_intermediate_roots[index];
+                break;
+            }
+        }
+    }
+    if (!target_stack.has_value() || target_stack->value <= 0)
+        return;
+    auto const* record = m_model.stack(target_stack.value());
+    if (!record || record->window_id != m_window_id)
+        return;
+    if (m_on_new_tab_in_stack)
+        m_on_new_tab_in_stack(target_stack.value());
+}
+
 void TabStackStrip::forward_requested_actions()
 {
     for (auto* view : all_projection_views())
@@ -228,9 +269,25 @@ void TabStackStrip::ensure_intermediate_strip_count(size_t count)
             ? max(m_presentation_options.horizontal_row_height, m_presentation_options.tab_thumbnail_height + 8)
             : m_presentation_options.horizontal_row_height;
         strip->setFixedHeight(row_height);
+        auto* new_tab_button = new QToolButton(strip);
+        new_tab_button->setObjectName(QStringLiteral("LadybirdStackNewTabButton"));
+        new_tab_button->setText(QStringLiteral("+"));
+        new_tab_button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        new_tab_button->setAccessibleName(QStringLiteral("New tab in this stack"));
+        new_tab_button->setToolTip(QStringLiteral("New tab in this stack"));
+        new_tab_button->setAutoRaise(true);
+        new_tab_button->setFocusPolicy(Qt::StrongFocus);
+        new_tab_button->setFixedSize(child_row_action_maximum_size, child_row_action_maximum_size);
+        strip->set_trailing_action_button(new_tab_button);
+        QPointer<TabStripView> row(strip);
+        QObject::connect(new_tab_button, &QToolButton::clicked, this, [this, row] {
+            if (row)
+                handle_new_tab_button_clicked(*row);
+        });
         auto index = m_layout->indexOf(m_secondary_strip);
         m_layout->insertWidget(index < 0 ? m_layout->count() - 1 : index, strip);
         m_intermediate_strips.append(strip);
+        m_intermediate_new_tab_buttons.append(new_tab_button);
         m_configured_intermediate_roots.append(WebView::StackId { 0 });
         configure_projection_view(*strip, false);
         apply_providers_to_projection_view(*strip);
@@ -780,9 +837,15 @@ void TabStackStrip::update_horizontal_row_heights()
 
     if (m_mode == Mode::Horizontal && m_primary_strip)
         update_height(m_primary_strip);
-    for (auto* strip : m_intermediate_strips)
-        update_height(strip);
+    auto action_size = clamp(m_presentation_options.horizontal_row_height - 4, child_row_action_minimum_size, child_row_action_maximum_size);
+    for (size_t index = 0; index < m_intermediate_strips.size(); ++index) {
+        update_height(m_intermediate_strips[index]);
+        m_intermediate_new_tab_buttons[index]->setFixedSize(action_size, action_size);
+        m_intermediate_strips[index]->set_trailing_action_button(m_intermediate_new_tab_buttons[index]);
+    }
     update_height(m_secondary_strip);
+    m_secondary_new_tab_button->setFixedSize(action_size, action_size);
+    m_secondary_strip->set_trailing_action_button(m_secondary_new_tab_button);
 }
 
 void TabStackStrip::set_mode(Mode mode)

@@ -41,6 +41,7 @@
 #include <QScrollBar>
 #include <QScreen>
 #include <QTimer>
+#include <QToolButton>
 #include <QTextEdit>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -1652,9 +1653,49 @@ void TabStripView::paintEvent(QPaintEvent* event)
     }
 }
 
+void TabStripView::set_trailing_action_button(QToolButton* button)
+{
+    if (m_trailing_action_button != button) {
+        if (m_trailing_action_button)
+            m_trailing_action_button->hide();
+        m_trailing_action_button = button;
+    }
+    if (!button) {
+        if (m_trailing_action_reserved_width != 0) {
+            m_trailing_action_reserved_width = 0;
+            setViewportMargins(0, 0, 0, 0);
+            update_scrollbars();
+            viewport()->update();
+        }
+        return;
+    }
+    button->setParent(this);
+    if (m_trailing_action_reserved_width != button->width()) {
+        m_trailing_action_reserved_width = button->width();
+        setViewportMargins(0, 0, m_trailing_action_reserved_width, 0);
+        update_scrollbars();
+        viewport()->update();
+    }
+    button->show();
+    update_trailing_action_button_geometry();
+}
+
+void TabStripView::update_trailing_action_button_geometry()
+{
+    if (!m_trailing_action_button)
+        return;
+    auto* button = m_trailing_action_button.data();
+    auto viewport_right = viewport()->geometry().right();
+    auto x = min(width() - frameWidth() - button->width(), viewport_right + 1);
+    auto y = max(frameWidth(), (height() - button->height()) / 2);
+    button->move(x, y);
+    button->raise();
+}
+
 void TabStripView::resizeEvent(QResizeEvent* event)
 {
     QAbstractScrollArea::resizeEvent(event);
+    update_trailing_action_button_geometry();
     m_inline_thumbnail_cache.clear();
     update_scrollbars();
     refresh_loading_activity();
