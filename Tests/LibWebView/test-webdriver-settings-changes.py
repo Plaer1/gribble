@@ -43,7 +43,16 @@ def run_test(webdriver_binary):
     with tempfile.TemporaryDirectory() as directory:
         config = Path(directory) / "config"
         config.mkdir()
-        (config / "Settings.json").write_text(json.dumps({"contentBlockers": {"enabled": True}}))
+        (config / "Settings.json").write_text(
+            json.dumps(
+                {
+                    "contentBlockers": {"enabled": True},
+                    "backgroundNetworking": {
+                        "features": {"contentBlockerSubscriptionUpdates": False},
+                    },
+                }
+            )
+        )
         process, port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", directory)
         session = None
         try:
