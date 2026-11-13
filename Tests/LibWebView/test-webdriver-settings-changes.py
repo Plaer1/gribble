@@ -165,10 +165,14 @@ def run_test(webdriver_binary):
             engine = {"name": "Test custom engine", "url": "https://example.com/search?q=%s"}
             changes = change("addCustomSearchEngine", engine)
             assert set(changes) == {"searchEngine"}, changes
-            assert engine in changes["searchEngine"]["custom"]
-            changes = change("removeCustomSearchEngine", engine)
+            added_engine = next((row for row in changes["searchEngine"]["custom"] if row.get("name") == engine["name"]), None)
+            assert added_engine is not None, changes["searchEngine"].get("custom")
+            assert added_engine["name"] == engine["name"] and added_engine["url"] == engine["url"], added_engine
+            engine_id = added_engine.get("id")
+            assert isinstance(engine_id, str) and engine_id, added_engine
+            changes = change("removeCustomSearchEngine", {"id": engine_id})
             assert set(changes) == {"searchEngine"}, changes
-            assert not changes["searchEngine"].get("custom")
+            assert not any(row.get("id") == engine_id for row in changes["searchEngine"].get("custom", [])), changes["searchEngine"].get("custom")
 
             changes = change("addCustomContentBlockerSubscription", f"http://127.0.0.1:{server.server_port}/list")
             assert set(changes) == {
