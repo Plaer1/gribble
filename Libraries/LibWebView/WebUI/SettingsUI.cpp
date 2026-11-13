@@ -158,6 +158,9 @@ void SettingsUI::register_interfaces()
     register_interface("setGestureSettings"sv, [this](auto const& data) {
         set_gesture_settings(data);
     });
+    register_interface("setMouseSettings"sv, [this](auto const& data) {
+        set_mouse_settings(data);
+    });
     register_interface("setSearchEngineSettings"sv, [this](auto const& data) {
         set_search_engine_settings(data);
     });
@@ -633,6 +636,55 @@ void SettingsUI::set_gesture_settings(JsonValue const& payload)
         return;
     }
     send_result(true, "Gesture settings applied."sv);
+}
+
+void SettingsUI::set_mouse_settings(JsonValue const& payload)
+{
+    JsonValue revision;
+    if (!payload.is_object()) {
+        JsonObject result;
+        result.set("revision"sv, move(revision));
+        result.set("success"sv, false);
+        result.set("message"sv, "Invalid mouse settings request."sv);
+        async_send_message("mouseSettingsResult"sv, result);
+        return;
+    }
+
+    auto const& object = payload.as_object();
+    if (auto caller_revision = object.get("revision"sv); caller_revision.has_value())
+        revision = *caller_revision;
+    auto send_result = [&](bool success, StringView message) {
+        JsonObject result;
+        result.set("revision"sv, revision);
+        result.set("success"sv, success);
+        result.set("message"sv, message);
+        async_send_message("mouseSettingsResult"sv, result);
+    };
+
+    if (!object.get_integer<i64>("revision"sv).has_value()) {
+        send_result(false, "Invalid mouse settings revision."sv);
+        return;
+    }
+    auto settings_value = object.get("settings"sv);
+    if (!settings_value.has_value() || !settings_value->is_object()) {
+        send_result(false, "Invalid mouse settings format."sv);
+        return;
+    }
+    auto serialized_settings = settings_value->serialized();
+    if (serialized_settings.byte_count() > Web::Interaction::MAX_MOUSE_CONFIGURATION_BYTES) {
+        send_result(false, "Mouse settings exceed the 64 KiB limit."sv);
+        return;
+    }
+    auto decoded_settings = Web::Interaction::decode_mouse_configuration(serialized_settings);
+    if (decoded_settings.is_error()) {
+        send_result(false, "Mouse settings are invalid. Check modes, entries, URLs, and layout bounds."sv);
+        return;
+    }
+    if (auto result = Application::settings().set_mouse_settings(decoded_settings.release_value()); result.is_error()) {
+        send_result(false, "Could not save mouse settings."sv);
+        return;
+    }
+    send_result(true, "Mouse settings applied."sv);
 }
 
 void SettingsUI::set_browsing_behavior(JsonValue const& browsing_behavior)

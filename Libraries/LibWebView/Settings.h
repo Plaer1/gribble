@@ -22,6 +22,7 @@
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWebCommon/Interaction/GestureConfiguration.h>
+#include <LibWebCommon/Interaction/MouseConfiguration.h>
 #include <LibWebCommon/Permissions/Permissions.h>
 #include <LibWebCommon/WebView/BrowsingBehavior.h>
 #include <LibWebCommon/WebView/BrowserUIPresentation.h>
@@ -437,6 +438,7 @@ public:
     virtual void content_settings_changed() { }
     virtual void tab_settings_changed() { }
     virtual void gesture_settings_changed() { }
+    virtual void mouse_settings_changed() { }
     virtual void browsing_behavior_changed() { }
     virtual void search_engine_settings_changed() { }
     virtual void autoplay_settings_changed() { }
@@ -473,6 +475,7 @@ struct WEBVIEW_API SettingsData {
     TabSettings m_tab_settings;
     JsonObject m_tab_settings_extension_fields;
     Web::Interaction::GestureConfiguration m_gesture_settings { Web::Interaction::default_gesture_configuration() };
+    Web::Interaction::MouseConfiguration m_mouse_settings { Web::Interaction::default_mouse_configuration() };
     CustomizationSiteSettings m_customization_site_settings;
     JsonObject m_customization_site_extension_fields;
     BrowsingBehavior m_browsing_behavior;
@@ -581,6 +584,9 @@ public:
 
     Web::Interaction::GestureConfiguration const& gesture_settings() const { return m_gesture_settings; }
     ErrorOr<void> set_gesture_settings(Web::Interaction::GestureConfiguration);
+
+    Web::Interaction::MouseConfiguration const& mouse_settings() const { return m_mouse_settings; }
+    ErrorOr<void> set_mouse_settings(Web::Interaction::MouseConfiguration);
 
     static constexpr size_t maximum_customization_site_gates = 256;
     static constexpr size_t maximum_customization_site_host_bytes = 128;

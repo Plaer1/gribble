@@ -1,5 +1,6 @@
 set(SOURCES
     Interaction/GestureConfiguration.cpp
+    Interaction/MouseConfiguration.cpp
     Interaction/BrowserCommandCatalog.cpp
     Customization/DocumentScriptDescriptors.cpp
     Customization/PendingDocumentScriptSnapshotCache.cpp

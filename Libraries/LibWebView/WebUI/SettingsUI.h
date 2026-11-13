@@ -49,6 +49,7 @@ private:
     virtual void content_settings_changed() override { broadcast_settings_change(); }
     virtual void tab_settings_changed() override { broadcast_settings_change(); }
     virtual void gesture_settings_changed() override { broadcast_settings_change(); }
+    virtual void mouse_settings_changed() override { broadcast_settings_change(); }
     virtual void browsing_behavior_changed() override { broadcast_settings_change(); }
     virtual void search_engine_settings_changed() override { load_available_engines(); broadcast_settings_change(); }
     virtual void autoplay_settings_changed() override { broadcast_settings_change(); }
@@ -78,6 +79,7 @@ private:
     void reset_host_setting(JsonValue const&);
     void set_tab_settings(JsonValue const&);
     void set_gesture_settings(JsonValue const&);
+    void set_mouse_settings(JsonValue const&);
     void set_browsing_behavior(JsonValue const&);
     void set_config_variable(JsonValue const&);
 

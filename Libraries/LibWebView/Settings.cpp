@@ -105,6 +105,7 @@ static constexpr size_t MAX_STARTUP_URLS = 32;
 static constexpr size_t MAX_STARTUP_URL_BYTES = 4096;
 static constexpr size_t MAX_BROWSER_FONT_FAMILY_BYTES = 128;
 static constexpr auto GESTURE_SETTINGS_KEY = "gestures"sv;
+static constexpr auto MOUSE_SETTINGS_KEY = "mouse"sv;
 static constexpr auto VERTICAL_TABS_ENABLED_KEY = "verticalTabsEnabled"sv;
 static constexpr auto VERTICAL_TABS_EXPANDED_KEY = "verticalTabsExpanded"sv;
 static constexpr auto VERTICAL_TABS_EXPAND_ON_HOVER_KEY = "verticalTabsExpandOnHover"sv;
@@ -1083,6 +1084,15 @@ void Settings::load_from_json(JsonValue const& json_value)
             m_gesture_settings = parsed_gesture_settings.release_value();
     }
 
+    if (auto mouse_settings = json.get(MOUSE_SETTINGS_KEY); mouse_settings.has_value()) {
+        auto serialized_mouse_settings = mouse_settings->serialized();
+        auto parsed_mouse_settings = Web::Interaction::decode_mouse_configuration(serialized_mouse_settings);
+        if (parsed_mouse_settings.is_error())
+            warnln("Invalid stored mouse settings; using defaults: {}", parsed_mouse_settings.error());
+        else
+            m_mouse_settings = parsed_mouse_settings.release_value();
+    }
+
     if (auto browsing_behavior = json.get(BROWSING_BEHAVIOR_KEY); browsing_behavior.has_value())
         m_browsing_behavior = parse_browsing_behavior(*browsing_behavior);
 
@@ -1461,6 +1471,7 @@ void Settings::replace_with_json(JsonValue const& json, PersistChange persist_ch
     auto content_settings_changed = changed(CONTENT_SETTINGS_KEY);
     auto tab_settings_changed = changed(TAB_SETTINGS_KEY);
     auto gesture_settings_changed = changed(GESTURE_SETTINGS_KEY);
+    auto mouse_settings_changed = changed(MOUSE_SETTINGS_KEY);
     auto browsing_behavior_changed = changed(BROWSING_BEHAVIOR_KEY);
     auto search_engine_settings_changed = changed(SEARCH_ENGINE_KEY);
     auto autoplay_settings_changed = changed(AUTOPLAY_KEY);
@@ -1493,6 +1504,8 @@ void Settings::replace_with_json(JsonValue const& json, PersistChange persist_ch
             observer.tab_settings_changed();
         if (gesture_settings_changed)
             observer.gesture_settings_changed();
+        if (mouse_settings_changed)
+            observer.mouse_settings_changed();
         if (browsing_behavior_changed)
             observer.browsing_behavior_changed();
         if (search_engine_settings_changed)
@@ -1899,6 +1912,8 @@ JsonValue Settings::serialize_json() const
 
     auto gesture_settings = MUST(Web::Interaction::encode_gesture_configuration(m_gesture_settings));
     settings.set(GESTURE_SETTINGS_KEY, MUST(JsonValue::from_string(gesture_settings)));
+    auto mouse_settings = MUST(Web::Interaction::encode_mouse_configuration(m_mouse_settings));
+    settings.set(MOUSE_SETTINGS_KEY, MUST(JsonValue::from_string(mouse_settings)));
 
     JsonObject browsing_behavior;
     browsing_behavior.set(ENABLE_AUTOSCROLL_KEY, m_browsing_behavior.enable_autoscroll);
@@ -2677,6 +2692,27 @@ ErrorOr<void> Settings::set_gesture_settings(Web::Interaction::GestureConfigurat
 
     for (auto& observer : m_observers)
         observer.gesture_settings_changed();
+    return {};
+}
+
+ErrorOr<void> Settings::set_mouse_settings(Web::Interaction::MouseConfiguration mouse_settings)
+{
+    TRY(Web::Interaction::validate_mouse_configuration(mouse_settings));
+    auto serialized_mouse_settings = TRY(Web::Interaction::encode_mouse_configuration(mouse_settings));
+    auto mouse_settings_json = TRY(JsonValue::from_string(serialized_mouse_settings));
+    auto settings_json = serialize_json();
+    settings_json.as_object().set(MOUSE_SETTINGS_KEY, move(mouse_settings_json));
+
+    // The file-owning settings instance persists before publishing. The UI mirror has no path and forwards the
+    // complete candidate through on_persist to the Hub owner, like gesture settings.
+    if (!m_settings_path.is_empty())
+        TRY(write_json_file(m_settings_path, settings_json));
+
+    m_mouse_settings = move(mouse_settings);
+    if (on_persist)
+        on_persist(settings_json);
+    for (auto& observer : m_observers)
+        observer.mouse_settings_changed();
     return {};
 }
 
