@@ -73,6 +73,13 @@ TEST_CASE(stack_colors_render_as_theme_safe_header_accents)
     view.set_horizontal_nesting(true);
     QApplication::processEvents();
     view.viewport()->render(&image);
+    EXPECT_EQ(image.pixelColor(20, 1), QColor("#12AB34"));
+
+    auto options = view.presentation_options();
+    options.tabs_on_top = true;
+    view.set_presentation_options(options);
+    QApplication::processEvents();
+    view.viewport()->render(&image);
     EXPECT_EQ(image.pixelColor(20, image.height() - 2), QColor("#12AB34"));
 
     view.set_projection(Ladybird::TabStripView::Axis::Vertical);
