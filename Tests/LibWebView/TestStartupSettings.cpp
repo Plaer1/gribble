@@ -532,14 +532,13 @@ TEST_CASE(hibernation_site_exclusion_persists_through_an_in_memory_settings_mirr
     bool persisted_site = false;
     settings.on_persist = [&](JsonValue const& candidate) {
         ++persist_count;
-        auto tabs = candidate.as_object().get_object("tabSettings"sv);
+        auto tabs = candidate.as_object().get_object("tabs"sv);
         VERIFY(tabs.has_value());
         auto sites = tabs->get_array("hibernationSiteExclusions"sv);
         VERIFY(sites.has_value());
         persisted_site = false;
         for (auto const& item : sites->values()) {
-            auto value = item.as_string();
-            if (value.has_value() && value->bytes_as_string_view() == "mirror.example.test"sv)
+            if (item.as_string() == "mirror.example.test"sv)
                 persisted_site = true;
         }
     };
