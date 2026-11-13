@@ -202,12 +202,13 @@ export function createRadialPreview(svg, callbacks)
         svg.append(node("circle", { cx: center.x, cy: center.y, r: Math.max(8, radial.deadZone * scale), class: "radial-preview-dead-zone" }));
         const centerAction = submenu || radial.centerAction === "cancel";
         const centerNode = node("circle", { cx: center.x, cy: center.y, r: Math.max(17, radial.nodeSize * scale * 0.38), class: "radial-preview-center", role: centerAction ? "button" : "img", tabindex: centerAction ? 0 : -1, "aria-label": submenu ? (radial.centerAction === "cancel" ? "Cancel preview" : "Back to parent") : (radial.centerAction === "cancel" ? "Dismiss preview" : "Preview origin") });
-        centerNode.addEventListener("click", () => {
+        const activateCenter = () => {
             if (submenu && radial.centerAction !== "cancel") callbacks.back();
             else if (radial.centerAction === "cancel") callbacks.cancel?.();
-        });
+        };
+        centerNode.addEventListener("click", activateCenter);
         centerNode.addEventListener("keydown", event => {
-            if (event.key === "Enter" || event.key === " ") { event.preventDefault(); centerNode.click(); }
+            if (event.key === "Enter" || event.key === " ") { event.preventDefault(); activateCenter(); }
         });
         svg.append(centerNode);
         svg.append(node("text", { x: center.x, y: center.y + 4, class: "radial-preview-center-label", "text-anchor": "middle" }, submenu ? (radial.centerAction === "cancel" ? "Cancel" : "Back") : (radial.centerAction === "cancel" ? "Cancel" : "Origin")));

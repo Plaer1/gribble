@@ -345,13 +345,23 @@ void RadialMenuWidget::refresh_action_connections()
 void RadialMenuWidget::paintEvent(QPaintEvent*)
 {
     QPainter painter(this);
-    auto opaque_pixels_only = ChromeStyle::shows_opaque_pixels_only(*this);
-    painter.setRenderHint(QPainter::Antialiasing, !opaque_pixels_only);
-    painter.setRenderHint(QPainter::TextAntialiasing, !opaque_pixels_only);
-    painter.setOpacity(opaque_pixels_only ? 1.0 : m_options.menu_opacity);
+    auto opaque_card_fallback = ChromeStyle::shows_opaque_pixels_only(*this);
+
+    // The X11 clipper snapshots opaque pixels on show/resize, so the fallback must remain opaque over the whole
+    // window bounds while its animated nodes move. Clear each frame so old node positions cannot ghost.
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
+    auto clear_color = opaque_card_fallback ? palette().color(QPalette::Window) : QColor(Qt::transparent);
+    if (opaque_card_fallback)
+        clear_color.setAlpha(255);
+    painter.fillRect(rect(), clear_color);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+
+    painter.setRenderHint(QPainter::Antialiasing, !opaque_card_fallback);
+    painter.setRenderHint(QPainter::TextAntialiasing, !opaque_card_fallback);
+    painter.setOpacity(opaque_card_fallback ? 1.0 : m_options.menu_opacity);
 
     auto center = m_geometry.center - QPointF(geometry().topLeft());
-    if (!opaque_pixels_only) {
+    if (!opaque_card_fallback) {
         auto dim = QColor(0, 0, 0, qRound(std::clamp(m_options.dim_opacity, 0.0, 0.65) * 255));
         painter.fillRect(rect(), dim);
     }
@@ -385,7 +395,7 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
             }
             wedge.closeSubpath();
             auto shade = palette().color(index % 2 ? QPalette::Button : QPalette::AlternateBase);
-            shade.setAlpha(opaque_pixels_only ? 255 : 210);
+            shade.setAlpha(opaque_card_fallback ? 255 : 210);
             painter.setPen(QPen(palette().color(QPalette::Mid), 0.8));
             painter.setBrush(shade);
             painter.drawPath(wedge);

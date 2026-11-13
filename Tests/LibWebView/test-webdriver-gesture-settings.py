@@ -175,7 +175,8 @@ def run_test(webdriver_binary):
                 const invalidContextsRejected = tryInvalidContexts(['all', 'link']);
                 const emptyContextsRejected = tryInvalidContexts([]);
                 const previewEntry = document.querySelector('#mouse-radial-preview .radial-preview-hit-target[data-entry-id="default-back"]');
-                previewEntry?.click();
+                if (previewEntry)
+                    previewEntry.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window}));
                 const previewSelectsTree = document.querySelector('#mouse-entry-tree button.mouse-entry-row[data-entry-id="default-back"]')?.getAttribute('aria-current') === 'true';
                 config.radial.entries.push({id:'unknown-fixture-action', kind:'command', label:'Unavailable fixture command', command:'COMMAND_MOUSE_FIXTURE_UNAVAILABLE', url:'', background:false, contexts:['all'], children:[]});
                 document.querySelector('#mouse-json').value = JSON.stringify(config);
@@ -204,6 +205,7 @@ def run_test(webdriver_binary):
                     fieldGroupCount: fieldGroups.length,
                     fieldIdsUnique: new Set(fieldIds).size === fieldIds.length,
                     urlAdded,
+                    previewEntryFound: !!previewEntry,
                     previewSelectsTree,
                     previewLabel: document.querySelector('#mouse-radial-preview').getAttribute('aria-label'),
                     dirty: !document.querySelector('#mouse-apply').disabled,
@@ -218,7 +220,7 @@ def run_test(webdriver_binary):
             assert mouse_setup["modeApplyEnabled"] and mouse_setup["modeApplyEnabled"] == mouse_setup["mainApplyEnabled"] and mouse_setup["modeApplyIdCount"] == 1, mouse_setup
             assert mouse_setup["createdIdsUnique"], mouse_setup
             assert mouse_setup["invalidContextsRejected"] and mouse_setup["emptyContextsRejected"], mouse_setup
-            assert mouse_setup["previewSelectsTree"], mouse_setup
+            assert mouse_setup["previewEntryFound"] and mouse_setup["previewSelectsTree"], mouse_setup
             mouse_draft = script("""
                 const mode = document.querySelector('input[name="mouse-mode"][value="radial"]');
                 document.querySelector('#mouse-apply').focus();
