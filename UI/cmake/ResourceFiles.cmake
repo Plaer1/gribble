@@ -92,6 +92,9 @@ set(ABOUT_SETTINGS_RESOURCES
     dialog-deep-link.js
     feedback.js
     gestures.js
+    mouse.js
+    mouse.css
+    radial-preview.js
     languages.js
     network.js
     permissions.js

@@ -88,6 +88,194 @@ def run_test(webdriver_binary):
             assert "COMMAND_TAB_REOPEN_RECENTLY_CLOSED" in catalog_surface["filtered"] and "COMMAND_PAGE_BACK" not in catalog_surface["filtered"], catalog_surface
             assert "COMMAND_NEW_TAB" in catalog_surface["naturalMultiword"] and "COMMAND_NEW_TAB" in catalog_surface["stableId"], catalog_surface
             assert catalog_surface["hasMouseButtons"] and catalog_surface["safePad"] and catalog_surface["rightButton"] == "true", catalog_surface
+
+            mouse_loaded = wait_for("document.querySelector('#mouse-radial-status')?.textContent === 'Mouse settings loaded.'")
+            assert mouse_loaded.get("result"), f"Mouse settings did not load through the legacy route: {mouse_loaded}"
+            route = script("""
+                const legacyPanel = document.querySelector('#tab-mouse');
+                const legacyButton = document.querySelector('#tab-button-mouse');
+                const legacyVisible = getComputedStyle(legacyPanel).display !== 'none' && legacyButton.getAttribute('aria-selected') === 'true';
+                location.hash = '#mouse';
+                window.dispatchEvent(new Event('hashchange'));
+                return { legacyVisible, canonical: document.querySelector('#tab-mouse').dataset.title === 'Mouse' };
+            """)
+            assert route == {"legacyVisible": True, "canonical": True}, route
+
+            mouse_setup = script("""
+                const mode = document.querySelector('input[name="mouse-mode"][value="radial"]');
+                const fieldGroups = document.querySelectorAll('#mouse-radial-fields .mouse-field-group');
+                const fieldIds = [...document.querySelectorAll('#mouse-radial-fields [id]')].map(element => element.id);
+                const fieldsInitializedOnce = fieldGroups.length === 6
+                    && document.querySelectorAll('#mouse-field-layout').length === 1
+                    && new Set(fieldIds).size === fieldIds.length;
+                mode.checked = true;
+                mode.dispatchEvent(new Event('change', {bubbles: true}));
+                const layout = document.querySelector('#mouse-field-layout');
+                layout.value = 'spiral';
+                layout.dispatchEvent(new Event('change', {bubbles: true}));
+                const radius = document.querySelector('#mouse-field-radius');
+                radius.value = '145';
+                radius.dispatchEvent(new Event('change', {bubbles: true}));
+                document.querySelector('#mouse-add-folder').click();
+                const folderId = document.querySelector('#mouse-entry-tree [aria-current="true"]')?.dataset.entryId;
+                const addCommand = commandId => {
+                    const select = document.querySelector('#mouse-add-command-select');
+                    select.value = commandId;
+                    document.querySelector('#mouse-add-command').click();
+                };
+                addCommand('COMMAND_PAGE_REFRESH');
+                addCommand('COMMAND_PAGE_BACK');
+                document.querySelector('#mouse-entry-move-up').click();
+                const folderRow = document.querySelector('#mouse-entry-tree button.mouse-entry-row[data-entry-id="' + folderId + '"]');
+                folderRow.click();
+                const urlLabel = document.querySelector('#mouse-new-url-label');
+                const urlInput = document.querySelector('#mouse-new-url');
+                urlLabel.value = 'Unsafe draft';
+                urlInput.value = 'javascript:alert(1)';
+                document.querySelector('#mouse-add-url').click();
+                const invalidRejected = document.querySelector('#mouse-radial-status').getAttribute('role') === 'alert';
+                document.querySelector('#mouse-export').click();
+                const beforeSafeURL = JSON.parse(document.querySelector('#mouse-json').value);
+                urlLabel.value = 'Credential URL';
+                urlInput.value = 'https://user:secret@example.test/path';
+                document.querySelector('#mouse-add-url').click();
+                const credentialsRejected = document.querySelector('#mouse-radial-status').getAttribute('role') === 'alert';
+                document.querySelector('#mouse-export').click();
+                const afterCredentials = JSON.parse(document.querySelector('#mouse-json').value);
+                const credentialsDidNotAdd = afterCredentials.radial.entries.find(entry => entry.id === folderId)?.children.length
+                    === beforeSafeURL.radial.entries.find(entry => entry.id === folderId)?.children.length;
+                urlLabel.value = 'Project site';
+                urlInput.value = 'https://example.test/path';
+                document.querySelector('#mouse-new-url-background').checked = true;
+                document.querySelector('#mouse-add-url').click();
+                document.querySelector('#mouse-export').click();
+                const config = JSON.parse(document.querySelector('#mouse-json').value);
+                const folder = config.radial.entries.find(entry => entry.id === folderId);
+                const childOrder = folder?.children.filter(entry => entry.kind === 'command').map(entry => entry.command);
+                const safeURL = folder?.children.find(entry => entry.kind === 'url');
+                const urlAdded = !!safeURL && safeURL.background && safeURL.url === 'https://example.test/path';
+                const invalidDidNotAdd = folder?.children.length === beforeSafeURL.radial.entries.find(entry => entry.id === folderId)?.children.length + 1;
+                const validDraft = JSON.parse(JSON.stringify(config));
+                const tryInvalidContexts = contexts => {
+                    const invalid = JSON.parse(JSON.stringify(validDraft));
+                    const invalidURL = invalid.radial.entries.find(entry => entry.id === folderId).children.find(entry => entry.kind === 'url');
+                    invalidURL.contexts = contexts;
+                    document.querySelector('#mouse-json').value = JSON.stringify(invalid);
+                    document.querySelector('#mouse-import').click();
+                    const rejected = document.querySelector('#mouse-radial-status').getAttribute('role') === 'alert';
+                    document.querySelector('#mouse-export').click();
+                    return rejected && JSON.stringify(JSON.parse(document.querySelector('#mouse-json').value)) === JSON.stringify(validDraft);
+                };
+                const invalidContextsRejected = tryInvalidContexts(['all', 'link']);
+                const emptyContextsRejected = tryInvalidContexts([]);
+                const previewEntry = document.querySelector('#mouse-radial-preview .radial-preview-hit-target[data-entry-id="default-back"]');
+                previewEntry?.click();
+                const previewSelectsTree = document.querySelector('#mouse-entry-tree button.mouse-entry-row[data-entry-id="default-back"]')?.getAttribute('aria-current') === 'true';
+                config.radial.entries.push({id:'unknown-fixture-action', kind:'command', label:'Unavailable fixture command', command:'COMMAND_MOUSE_FIXTURE_UNAVAILABLE', url:'', background:false, contexts:['all'], children:[]});
+                document.querySelector('#mouse-json').value = JSON.stringify(config);
+                document.querySelector('#mouse-import').click();
+                const unavailableRow = [...document.querySelectorAll('#mouse-entry-tree button.mouse-entry-row[data-entry-id]')].find(row => row.dataset.entryId === 'unknown-fixture-action');
+                unavailableRow?.click();
+                return {
+                    mode: document.querySelector('input[name="mouse-mode"][value="radial"]').checked,
+                    layout: document.querySelector('#mouse-field-layout').value,
+                    radius: Number(document.querySelector('#mouse-field-radius').value),
+                    childOrder,
+                    folderHasChildren: !!folder?.children.length,
+                    unknownPreserved: !!unavailableRow && !document.querySelector('#mouse-entry-unavailable').hidden,
+                    invalidRejected,
+                    invalidDidNotAdd,
+                    credentialsRejected,
+                    credentialsDidNotAdd,
+                    fieldsInitializedOnce,
+                    invalidContextsRejected,
+                    emptyContextsRejected,
+                    fieldGroupCount: fieldGroups.length,
+                    fieldIdsUnique: new Set(fieldIds).size === fieldIds.length,
+                    urlAdded,
+                    previewSelectsTree,
+                    previewLabel: document.querySelector('#mouse-radial-preview').getAttribute('aria-label'),
+                    dirty: !document.querySelector('#mouse-apply').disabled,
+                };
+            """)
+            assert mouse_setup["mode"] and mouse_setup["layout"] == "spiral" and mouse_setup["radius"] == 145, mouse_setup
+            assert mouse_setup["folderHasChildren"] and mouse_setup["childOrder"] == ["COMMAND_PAGE_BACK", "COMMAND_PAGE_REFRESH"], mouse_setup
+            assert mouse_setup["unknownPreserved"] and mouse_setup["dirty"], mouse_setup
+            assert mouse_setup["invalidRejected"] and mouse_setup["invalidDidNotAdd"] and mouse_setup["urlAdded"], mouse_setup
+            assert mouse_setup["credentialsRejected"] and mouse_setup["credentialsDidNotAdd"], mouse_setup
+            assert mouse_setup["fieldsInitializedOnce"] and mouse_setup["fieldGroupCount"] == 6 and mouse_setup["fieldIdsUnique"], mouse_setup
+            assert mouse_setup["invalidContextsRejected"] and mouse_setup["emptyContextsRejected"], mouse_setup
+            assert mouse_setup["previewSelectsTree"], mouse_setup
+            mouse_draft = script("""
+                const mode = document.querySelector('input[name="mouse-mode"][value="radial"]');
+                document.querySelector('#mouse-apply').focus();
+                return {
+                    mode: mode.checked,
+                    layout: document.querySelector('#mouse-field-layout').value,
+                    radius: Number(document.querySelector('#mouse-field-radius').value),
+                    unavailable: document.querySelector('#mouse-entry-unavailable').hidden === false,
+                    dirty: !document.querySelector('#mouse-apply').disabled,
+                    preview: document.querySelector('#mouse-radial-preview').getAttribute('aria-label'),
+                };
+            """)
+            assert mouse_draft == {"mode": True, "layout": "spiral", "radius": 145, "unavailable": True, "dirty": True, "preview": "Non-executing radial menu preview"}, mouse_draft
+            mouse_applied = command(
+                "execute/async",
+                {
+                    "script": """
+                    const done = arguments[0];
+                    const listener = event => {
+                        if (event.detail.name !== 'mouseSettingsResult') return;
+                        document.removeEventListener('WebUIMessage', listener);
+                        done(event.detail.data);
+                    };
+                    document.addEventListener('WebUIMessage', listener);
+                    document.querySelector('#mouse-apply').click();
+                    """,
+                    "args": [],
+                },
+            )
+            assert mouse_applied["success"] is True and mouse_applied["revision"] == 1, mouse_applied
+            mouse_reload = command(
+                "execute/async",
+                {
+                    "script": """
+                    const done = arguments[0];
+                    const listener = event => {
+                        if (event.detail.name !== 'loadSettings' || !Object.hasOwn(event.detail.data, 'mouse')) return;
+                        document.removeEventListener('WebUIMessage', listener);
+                        done(event.detail.data.mouse);
+                    };
+                    document.addEventListener('WebUIMessage', listener);
+                    ladybird.sendMessage('loadCurrentSettings');
+                    """,
+                    "args": [],
+                },
+            )
+            assert mouse_reload["mode"] == "radial" and mouse_reload["radial"]["layout"] == "spiral", mouse_reload
+            assert any(entry.get("command") == "COMMAND_MOUSE_FIXTURE_UNAVAILABLE" for entry in mouse_reload["radial"]["entries"]), mouse_reload
+            saved_folder = next((entry for entry in mouse_reload["radial"]["entries"] if entry.get("kind") == "submenu"), None)
+            assert saved_folder is not None and [child.get("command") for child in saved_folder["children"] if child.get("kind") == "command"] == ["COMMAND_PAGE_BACK", "COMMAND_PAGE_REFRESH"], mouse_reload
+            saved_url = next((child for child in saved_folder["children"] if child.get("kind") == "url"), None) if saved_folder else None
+            assert saved_url and saved_url.get("label") == "Project site" and saved_url.get("url") == "https://example.test/path" and saved_url.get("background") is True and saved_url.get("contexts") == ["all"] and saved_url.get("command") == "" and saved_url.get("children") == [], mouse_reload
+            reset_draft = script("""
+                const exportConfig = () => { document.querySelector('#mouse-export').click(); return JSON.parse(document.querySelector('#mouse-json').value); };
+                const before = exportConfig();
+                document.querySelector('#mouse-reset-defaults').click();
+                document.querySelector('#mouse-reset-cancel').click();
+                const afterCancel = exportConfig();
+                document.querySelector('#mouse-reset-defaults').click();
+                document.querySelector('#mouse-reset-confirm').click();
+                const defaults = exportConfig();
+                return {
+                    cancelPreservedDraft: JSON.stringify(before) === JSON.stringify(afterCancel),
+                    confirmedDraftOnly: defaults.mode === 'gestures' && defaults.radial.entries.length === 5
+                        && !document.querySelector('#mouse-apply').disabled,
+                    modeResetToGestures: document.querySelector('input[name="mouse-mode"][value="gestures"]').checked,
+                };
+            """)
+            assert reset_draft == {"cancelPreservedDraft": True, "confirmedDraftOnly": True, "modeResetToGestures": True}, reset_draft
+
             initial = script("""
                 return {
                     enabled: document.querySelector('#gesture-enabled').checked,

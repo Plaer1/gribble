@@ -1332,7 +1332,8 @@
                 }
             }
         </style>
-    </head>
+        <link rel="stylesheet" href="resource://ladybird/about-pages/settings/mouse.css" />
+</head>
     <body>
         <nav class="settings-sidebar">
             <label class="search-field">
@@ -1355,7 +1356,7 @@
                 </button>
                 <button id="tab-button-search" class="tab-button" data-tab="search" role="tab">Search</button>
                 <button id="tab-button-tabs" class="tab-button" data-tab="tabs" role="tab">Tabs and startup</button>
-                <button id="tab-button-gestures" class="tab-button" data-tab="gestures" role="tab">Mouse gestures</button>
+                <button id="tab-button-mouse" class="tab-button" data-tab="mouse" role="tab">Mouse</button>
                 <button id="tab-button-privacy" class="tab-button" data-tab="privacy" role="tab">
                     Privacy and security
                 </button>
@@ -1495,8 +1496,69 @@
                 </div>
             </div>
 
-            <div class="tab-panel" id="tab-gestures" data-title="Mouse gestures">
-                <p class="description">Choose a browser command, assign a path or mouse action, then select Apply. Gesture mappings save together and take effect without restarting.</p>
+            <div class="tab-panel" id="tab-mouse" data-title="Mouse">
+                <p class="description">Choose how mouse input works. Gesture mappings are preserved when another mode is selected and only run in Gestures mode.</p>
+                <section class="mouse-mode-card" aria-labelledby="mouse-mode-heading">
+                    <div><h3 id="mouse-mode-heading">Mouse input mode</h3><p class="description">Right-click behavior is controlled by the selected mode. Hold Shift with right-click to open the native menu.</p></div>
+                    <fieldset class="mouse-mode-options"><legend>Choose a mode</legend>
+                        <label><input type="radio" name="mouse-mode" value="native"><span><strong>Native</strong><small>Use the browser and page context menus.</small></span></label>
+                        <label><input type="radio" name="mouse-mode" value="gestures"><span><strong>Gestures</strong><small>Use saved mouse paths and button gestures.</small></span></label>
+                        <label><input type="radio" name="mouse-mode" value="radial"><span><strong>Radial</strong><small>Open a customizable shortcut menu with right-click.</small></span></label>
+                    </fieldset>
+                    <p id="mouse-mode-status" class="description" role="status" aria-live="polite">Loading Mouse settings…</p>
+                    <p id="mouse-mode-note" class="description">Gesture mappings remain available below while another mode is selected.</p>
+                </section>
+                <section id="mouse-radial-editor" class="mouse-editor-card" aria-labelledby="mouse-radial-heading">
+                    <div class="mouse-section-heading"><div><h3 id="mouse-radial-heading">Radial menu designer</h3><p class="description">Edit a draft, inspect the preview, then Apply. Preview items never run browser commands.</p></div><span id="mouse-radial-status" class="mouse-status" role="status" aria-live="polite">Loading Mouse settings…</span></div>
+                    <div class="mouse-designer-layout">
+                        <section class="mouse-settings-pane" aria-label="Radial menu settings">
+                            <div id="mouse-radial-fields" class="mouse-fields"></div>
+                            <details class="mouse-json-panel"><summary>Import or export complete configuration</summary>
+                                <label for="mouse-json">Complete Mouse configuration JSON</label><textarea id="mouse-json" rows="8" spellcheck="false"></textarea>
+                                <div class="mouse-action-row"><button id="mouse-export" type="button" class="secondary-button">Show draft JSON</button><button id="mouse-import" type="button" class="secondary-button">Import JSON to draft</button></div>
+                            </details>
+                        </section>
+                        <section class="mouse-preview-pane" aria-label="Shortcut tree and preview">
+                            <div class="mouse-toolbar"><label for="mouse-preview-context">Example context</label><select id="mouse-preview-context"><option value="page">Page background</option><option value="link">Link</option><option value="image">Image</option><option value="media">Media</option><option value="editable">Editable field</option><option value="selection">Selected text</option></select></div>
+                            <p id="mouse-preview-breadcrumb" class="description">Shortcut preview · Top level</p>
+                            <div class="mouse-preview-frame"><svg id="mouse-radial-preview" viewBox="0 0 520 390" role="group" aria-label="Non-executing radial menu preview"></svg></div>
+                            <p class="description">The preview uses sample contexts and a scrollable artboard to keep every shortcut selectable. The native popup fits the screen and can show a different number of actions for each context.</p>
+                            <div class="mouse-entry-layout">
+                                <section class="mouse-entry-list-pane" aria-labelledby="mouse-entry-list-heading">
+                                    <div class="mouse-section-heading"><h4 id="mouse-entry-list-heading">Shortcut tree</h4><button id="mouse-preview-back" class="secondary-button" type="button" disabled>Back to parent</button></div>
+                                    <ol id="mouse-entry-tree" class="mouse-entry-tree" role="tree" aria-label="Radial shortcut tree"></ol>
+                                    <div class="mouse-add-entry">
+                                        <label for="mouse-add-command-select">Add browser command</label><select id="mouse-add-command-select"></select><button id="mouse-add-command" class="secondary-button" type="button">Add command</button>
+                                        <button id="mouse-add-folder" class="secondary-button" type="button">Add folder</button>
+                                        <label for="mouse-new-url-label">URL shortcut label</label><input id="mouse-new-url-label" maxlength="80" placeholder="Open project site" />
+                                        <label for="mouse-new-url">URL (http, https, or about)</label><input id="mouse-new-url" maxlength="2048" inputmode="url" placeholder="https://example.com" />
+                                        <label class="mouse-inline-control"><input id="mouse-new-url-background" type="checkbox" />Open in a background tab (off opens a foreground tab)</label><button id="mouse-add-url" class="secondary-button" type="button">Add URL shortcut</button>
+                                        <p id="mouse-command-catalog-status" class="description" role="status">Waiting for browser commands…</p>
+                                    </div>
+                                </section>
+                                <section id="mouse-entry-inspector" class="mouse-inspector-pane" aria-labelledby="mouse-inspector-heading">
+                                    <h4 id="mouse-inspector-heading">Selected item</h4><p id="mouse-entry-kind-label" class="description">No item selected</p>
+                                    <p id="mouse-entry-empty" class="description">Select an item in the tree or preview to edit it.</p>
+                                    <div id="mouse-entry-fields" hidden>
+                                        <label class="mouse-inspector-field" for="mouse-entry-label">Label</label><input class="mouse-inspector-field" id="mouse-entry-label" maxlength="80" />
+                                        <div class="mouse-inspector-field"><label for="mouse-entry-command">Browser command</label><select id="mouse-entry-command"></select></div>
+                                        <div class="mouse-inspector-field"><label for="mouse-entry-url">URL</label><input id="mouse-entry-url" maxlength="2048" inputmode="url" /></div>
+                                        <label class="mouse-inline-control mouse-inspector-field" for="mouse-entry-background"><input id="mouse-entry-background" type="checkbox" />Open in a background tab (off opens a foreground tab)</label>
+                                        <fieldset id="mouse-entry-contexts" class="mouse-contexts mouse-inspector-field"><legend>Sample contexts</legend></fieldset>
+                                        <div class="mouse-inspector-field"><label for="mouse-entry-target-folder">Move to folder</label><select id="mouse-entry-target-folder"></select><button id="mouse-entry-move-to-folder" type="button" class="secondary-button">Move item</button></div>
+                                        <p id="mouse-entry-unavailable" class="mouse-warning" hidden>This saved command is unavailable in the current browser command catalog. Its stable ID is preserved; it will not execute.</p>
+                                        <div class="mouse-action-row"><button id="mouse-entry-move-up" type="button" class="secondary-button">Move up</button><button id="mouse-entry-move-down" type="button" class="secondary-button">Move down</button><button id="mouse-entry-open-folder" type="button" class="secondary-button">Edit folder</button><button id="mouse-entry-delete" type="button" class="secondary-button">Remove</button></div>
+                                    </div>
+                                </section>
+                            </div>
+                            <details class="mouse-presets"><summary>Motion presets and reset</summary><p class="description">Presets change actual motion values and keep your shortcut tree. Reset tuning restores the built-in layout and motion values while keeping shortcuts and mode.</p><div class="mouse-action-row"><button id="mouse-preset-snappy" type="button" class="secondary-button">Snappy</button><button id="mouse-preset-bouncy" type="button" class="secondary-button">Bouncy</button><button id="mouse-preset-floaty" type="button" class="secondary-button">Floaty</button><button id="mouse-reset-tuning" type="button" class="secondary-button">Reset tuning</button><button id="mouse-reset-defaults" type="button" class="secondary-button">Restore all defaults…</button></div></details>
+                            <div class="mouse-apply-row"><button id="mouse-apply" type="button" class="primary-button" disabled>Apply Mouse settings</button><span class="description">Changes stay local until you Apply.</span></div>
+                        </section>
+                    </div>
+                </section>
+                <dialog id="mouse-delete-dialog" class="mouse-delete-dialog"><form method="dialog"><h3>Remove shortcut?</h3><p id="mouse-delete-entry-description"></p><div class="mouse-action-row"><button id="mouse-delete-cancel" type="button" class="secondary-button">Keep item</button><button id="mouse-delete-confirm" type="button" class="danger-button">Remove from draft</button></div></form></dialog>
+                <dialog id="mouse-reset-dialog" class="mouse-delete-dialog"><form method="dialog"><h3>Restore all Mouse defaults?</h3><p>This replaces the Mouse draft with the built-in Gestures mode, radial values, and shortcut tree. Nothing is saved until you select Apply.</p><div class="mouse-action-row"><button id="mouse-reset-cancel" type="button" class="secondary-button">Cancel</button><button id="mouse-reset-confirm" type="button" class="danger-button">Restore draft defaults</button></div></form></dialog>
+                <section class="gesture-settings-section"><h3>Gesture mappings</h3><p class="description">These saved mappings run only while Gestures mode is selected. You can edit them without changing the selected mouse mode.</p>
                 <div class="gesture-editor-layout">
                     <section class="gesture-card gesture-command-card" aria-labelledby="gesture-command-title">
                         <div class="gesture-section-heading">
@@ -1654,6 +1716,7 @@
                     <button id="gesture-apply" class="primary-button" type="button" disabled>Apply</button>
                 </div>
                 <p id="gesture-status" role="status" aria-live="polite"></p>
+                </section>
             </div>
 
             <dialog id="gesture-reset-dialog" aria-labelledby="gesture-reset-title">
@@ -2476,6 +2539,7 @@
         <script src="resource://ladybird/about-pages/settings/startup.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/tabs.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/gestures.js" type="module"></script>
+        <script src="resource://ladybird/about-pages/settings/mouse.js" type="module"></script>
 
         <script type="module">
             import { tabForDeepLink } from "resource://ladybird/about-pages/settings/dialog-deep-link.js";
@@ -2594,7 +2658,7 @@
             });
 
             // Links to sections that were merged into others still open where their settings went.
-            const MOVED_SECTIONS = { general: "appearance", services: "privacy", network: "advanced" };
+            const MOVED_SECTIONS = { general: "appearance", services: "privacy", network: "advanced", gestures: "mouse" };
             function switchTabForHash() {
                 const hash = location.hash.slice(1);
                 const section = hash ? tabForDeepLink(hash) : "appearance";
