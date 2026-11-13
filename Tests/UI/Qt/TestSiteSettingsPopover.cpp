@@ -17,6 +17,7 @@
 #include <UI/Qt/SiteSettingsPopover.h>
 
 #include <QCheckBox>
+#include <QEventLoop>
 #include <QMenu>
 #include <QPushButton>
 #include <QTimer>
@@ -253,6 +254,19 @@ TEST_CASE(browser_pages_disable_site_mutations_and_keep_global_settings_links)
     VERIFY(autoplay);
     VERIFY(block_element);
     VERIFY(zap_element);
+
+    QEventLoop visibility_event_loop;
+    QTimer visibility_poll;
+    visibility_poll.setInterval(5);
+    QObject::connect(&visibility_poll, &QTimer::timeout, &visibility_event_loop, [&] {
+        if (block_element->isVisible() && zap_element->isVisible())
+            visibility_event_loop.quit();
+    });
+    QTimer::singleShot(500, &visibility_event_loop, &QEventLoop::quit);
+    visibility_poll.start();
+    visibility_event_loop.exec();
+    visibility_poll.stop();
+
     EXPECT(!content_blocking->isEnabled());
     EXPECT(!autoplay->isEnabled());
     EXPECT(block_element->isVisible());
