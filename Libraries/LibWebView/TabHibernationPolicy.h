@@ -85,6 +85,10 @@ public:
     static Result evaluate_request(Input const&);
 
     static Result evaluate(Input const&);
+
+    // Validates a snapshot for the native history-only restore path. This does
+    // not claim that form state, sessionStorage, or page runtime state is saved.
+    static Result validate_snapshot_for_native_restore(SessionHistorySnapshot const&);
 };
 
 }

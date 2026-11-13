@@ -275,6 +275,11 @@ public:
         Manual,
         Automatic,
     };
+    enum class TabReleaseOutcome : u8 {
+        Released,
+        Refused,
+        Failed,
+    };
     enum class TabCloseKind : u8 {
         User,
         Page,
@@ -364,12 +369,12 @@ private:
     void persist_tab_model_snapshot();
     void flush_tab_model_snapshot();
     ErrorOr<void> flush_live_tab_model_snapshot();
-    WebView::TabHibernationPolicy::Reason evaluate_hibernation(WebView::SessionTabId, HibernationRequest, Optional<WebView::SessionHistorySnapshot>* snapshot) const;
-    bool begin_hibernation_operation(WebView::SessionTabId, HibernationRequest, Function<void(Hub::HibernationOutcome, String)> on_complete = {}, String* start_error = nullptr);
+    WebView::TabHibernationPolicy::Reason evaluate_hibernation(WebView::SessionTabId, HibernationRequest, bool revalidate_current_operation = false, Optional<WebView::SessionHistorySnapshot>* snapshot_out = nullptr) const;
+    bool begin_hibernation_operation(WebView::SessionTabId, HibernationRequest, Function<void(TabReleaseOutcome, String)> on_complete = {}, String* start_error = nullptr);
     bool hibernation_tab_is_blocked(WebView::SessionTabId) const;
     void continue_hibernation_batch();
     void finish_hibernation_batch();
-    void finish_hibernation_ui_state(WebView::SessionTabId, u64 operation_epoch, Hub::HibernationOutcome, String message);
+    void finish_hibernation_ui_state(WebView::SessionTabId, u64 operation_epoch, TabReleaseOutcome, String message);
     void report_hibernation_batch(HibernationBatchResult const&, HibernationRequest);
     void update_automatic_hibernation_timer();
     void materialize_next_background_restore_batch();
@@ -557,7 +562,6 @@ private:
     HashMap<WebView::SessionTabId, MonotonicTime> m_background_since;
 
     Optional<WebView::SessionTabId> m_hibernation_operation_tab_id;
-    Optional<u64> m_hibernation_operation_nonce;
     bool m_hibernation_operation_pending { false };
     u64 m_hibernation_operation_epoch { 0 };
     struct PendingHibernationBatch {

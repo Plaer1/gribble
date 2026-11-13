@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/TabHibernationPolicy.h>
 
@@ -12,7 +13,16 @@ namespace WebView {
 static constexpr size_t maximum_history_entries = 100'000;
 static constexpr size_t maximum_history_depth = 64;
 
-static TabHibernationPolicy::Reason inspect_snapshot(SessionHistorySnapshot const* snapshot)
+static bool is_recognized_internal_webui_url(URL::URL const& url)
+{
+    if (url.scheme() != "about"sv)
+        return false;
+    auto page_url = url;
+    page_url.set_fragment({});
+    return URL::is_webui_url(page_url);
+}
+
+static TabHibernationPolicy::Reason inspect_snapshot(SessionHistorySnapshot const* snapshot, bool allow_registered_webui_urls = false)
 {
     if (!snapshot)
         return TabHibernationPolicy::Reason::InvalidSnapshot;
@@ -38,7 +48,8 @@ static TabHibernationPolicy::Reason inspect_snapshot(SessionHistorySnapshot cons
                 return TabHibernationPolicy::Reason::InvalidSnapshot;
             auto scheme = entry.url.scheme();
             if (scheme != "http"sv && scheme != "https"sv && scheme != "file"sv
-                && serialized != "about:blank"sv)
+                && serialized != "about:blank"sv
+                && !(allow_registered_webui_urls && is_recognized_internal_webui_url(entry.url)))
                 return TabHibernationPolicy::Reason::UnsupportedURL;
             if (entry.document_state.resource.has<Web::HTML::POSTResource>())
                 return TabHibernationPolicy::Reason::PostResource;
@@ -113,6 +124,11 @@ TabHibernationPolicy::Result TabHibernationPolicy::evaluate(Input const& input)
     if (!input.activity_signals_complete || !input.activity_generation.has_value() || input.activity_generation.value() != input.host_generation)
         return { Reason::IncompleteSignals };
     return { inspect_snapshot(input.snapshot) };
+}
+
+TabHibernationPolicy::Result TabHibernationPolicy::validate_snapshot_for_native_restore(SessionHistorySnapshot const& snapshot)
+{
+    return { inspect_snapshot(&snapshot, true) };
 }
 
 StringView TabHibernationPolicy::reason_description(Reason reason)
