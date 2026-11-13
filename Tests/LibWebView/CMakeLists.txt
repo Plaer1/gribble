@@ -107,6 +107,7 @@ set(TEST_SOURCES
     TestUserCSSMetadata.cpp
     TestUserCSSSections.cpp
     TestGestureSettings.cpp
+    TestMouseSettings.cpp
     TestLingeringIndicator.cpp
     TestNavigationLoader.cpp
     TestNotificationAttribution.cpp
