@@ -394,6 +394,7 @@ public:
 
     Tab* tab(int index) const { return as<Tab>(m_stacked_widget->widget(index)); }
     void set_current_tab(Tab*);
+    void refresh_current_tab_bindings();
 
     // The native TabWidget remains the owner of page widgets. The optional stack strip is only a view over the
     // session's logical tab model and never owns or creates a page.
@@ -474,6 +475,7 @@ private:
     int minimum_vertical_tabs_expanded_width() const;
 
     void finish_deferred_tab_insert_batch();
+    void handle_current_tab_changed(int index);
     void rebuild_layout();
     void rebuild_layout_for_horizontal_tabs();
     bool sidebar_toggle_stays_in_corner() const;

@@ -3689,40 +3689,7 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     update_chrome_style();
 
     connect(m_tab_bar, &QTabBar::currentChanged, this, [this](int index) {
-        // The tab being left keeps its omnibox's editing session for when it is shown again.
-        if (auto* previous_tab = qobject_cast<Tab*>(m_stacked_widget->currentWidget()); previous_tab && m_stacked_widget->indexOf(previous_tab) != index)
-            previous_tab->park_location_editing();
-
-        // Showing a tab shows its waiting permission prompt, which is placed below the tab's location field, so the
-        // field moves into the toolbar first.
-        m_toolbar->bind(as_if<Tab>(m_stacked_widget->widget(index)));
-
-        if (index >= 0 && index < m_stacked_widget->count())
-            m_stacked_widget->setCurrentIndex(index);
-
-        if (m_tab_stack_strip) {
-            if (auto* tab = as_if<Tab>(m_stacked_widget->widget(index)); tab && tab->session_tab_id().has_value())
-                m_tab_stack_strip->set_current_tab(*tab->session_tab_id());
-        }
-
-        if (m_tile_host && m_tile_host->tile_count() >= 2) {
-            if (auto* tab = as_if<Tab>(m_stacked_widget->widget(index)); tab && m_tile_host->contains(*tab))
-                m_tile_host->focus_tab(*tab);
-            else
-                clear_tile_layout();
-        }
-
-        m_bookmarks_bar->bind(as_if<Tab>(m_stacked_widget->widget(index)));
-        emit current_tab_changed(index);
-
-        // The all-tabs list closes as another tab is selected, such as a new tab opened in front of it. Tabs opened or
-        // closed behind it only change its rows.
-        if (m_all_tabs_popover && m_all_tabs_popover->isVisible())
-            m_all_tabs_popover->close();
-        update_vertical_tabs_content_separator();
-        update_vertical_tabs_overlay_geometry();
-        update_vertical_tabs_resize_handle();
-        update_vertical_tabs_content_overlay();
+        handle_current_tab_changed(index);
     });
 
     connect(m_tab_bar, &QTabBar::tabCloseRequested, this, &TabWidget::tab_close_requested);
@@ -3748,6 +3715,49 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
             window()->close();
         });
     }
+}
+
+void TabWidget::handle_current_tab_changed(int index)
+{
+    // The tab being left keeps its omnibox's editing session for when it is shown again.
+    if (auto* previous_tab = qobject_cast<Tab*>(m_stacked_widget->currentWidget()); previous_tab && m_stacked_widget->indexOf(previous_tab) != index)
+        previous_tab->park_location_editing();
+
+    // Showing a tab shows its waiting permission prompt, which is placed below the tab's location field, so the
+    // field moves into the toolbar first.
+    m_toolbar->bind(as_if<Tab>(m_stacked_widget->widget(index)));
+
+    if (index >= 0 && index < m_stacked_widget->count())
+        m_stacked_widget->setCurrentIndex(index);
+
+    if (m_tab_stack_strip) {
+        if (auto* tab = as_if<Tab>(m_stacked_widget->widget(index)); tab && tab->session_tab_id().has_value())
+            m_tab_stack_strip->set_current_tab(*tab->session_tab_id());
+    }
+
+    if (m_tile_host && m_tile_host->tile_count() >= 2) {
+        if (auto* tab = as_if<Tab>(m_stacked_widget->widget(index)); tab && m_tile_host->contains(*tab))
+            m_tile_host->focus_tab(*tab);
+        else
+            clear_tile_layout();
+    }
+
+    m_bookmarks_bar->bind(as_if<Tab>(m_stacked_widget->widget(index)));
+    emit current_tab_changed(index);
+
+    // The all-tabs list closes as another tab is selected, such as a new tab opened in front of it. Tabs opened or
+    // closed behind it only change its rows.
+    if (m_all_tabs_popover && m_all_tabs_popover->isVisible())
+        m_all_tabs_popover->close();
+    update_vertical_tabs_content_separator();
+    update_vertical_tabs_overlay_geometry();
+    update_vertical_tabs_resize_handle();
+    update_vertical_tabs_content_overlay();
+}
+
+void TabWidget::refresh_current_tab_bindings()
+{
+    handle_current_tab_changed(m_tab_bar->currentIndex());
 }
 
 TabWidget::~TabWidget()

@@ -4758,13 +4758,18 @@ void BrowserWindow::move_root_stack_to_window(WebView::StackId stack_id, Browser
     }
     VERIFY(!m_tabs_container->sync_tab_order(source_tabs_after).is_error());
     VERIFY(!target_window.m_tabs_container->sync_tab_order(target_tabs_after).is_error());
-    source_signals.unblock();
-    target_signals.unblock();
 
     if (was_current && tab_count() > 0)
         activate_tab(0);
     if (!target_window.m_current_tab && target_window.tab_count() > 0)
         target_window.activate_tab(0);
+
+    // The blocked insertions may leave either QTabBar on the same numeric current index.
+    // Explicitly run the normal binding path once for each final window selection.
+    m_tabs_container->refresh_current_tab_bindings();
+    target_window.m_tabs_container->refresh_current_tab_bindings();
+    source_signals.unblock();
+    target_signals.unblock();
     if (tab_count() == 0)
         close();
 }
