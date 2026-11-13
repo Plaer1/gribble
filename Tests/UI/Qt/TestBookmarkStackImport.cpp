@@ -111,6 +111,40 @@ static String encode_stack_snapshot(TabModel const& model, SessionStore const& s
     return MUST(stack_snapshot.encode());
 }
 
+TEST_CASE(stack_snapshot_save_drains_pending_native_order_before_identity_validation)
+{
+    TemporarySessionStore fixture;
+    auto first = MUST(fixture.store().tab_opened({ .window_id = fixture.window_id(), .initial_url = parse_url("https://first.test/"sv), .insertion_index = 0 }));
+    auto second = MUST(fixture.store().tab_opened({ .window_id = fixture.window_id(), .initial_url = parse_url("https://second.test/"sv), .insertion_index = 1 }));
+    auto third = MUST(fixture.store().tab_opened({ .window_id = fixture.window_id(), .initial_url = parse_url("https://third.test/"sv), .insertion_index = 2 }));
+
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = first, .window_id = fixture.window_id(), .url = parse_url("https://first.test/"sv) },
+        { .id = second, .window_id = fixture.window_id(), .url = parse_url("https://second.test/"sv) },
+        { .id = third, .window_id = fixture.window_id(), .url = parse_url("https://third.test/"sv) },
+    }));
+    MUST(model.reorder(ModelItemId::tab(third), 0));
+    fixture.store().tab_order_changed({ .window_id = fixture.window_id(), .ordered_tabs = { third, first, second } });
+
+    // The native row order has not been flushed yet; snapshot save must provide the barrier.
+    EXPECT_EQ(select_i64(fixture.database(), MUST(String::formatted("SELECT tab_ordinal FROM SessionTabs WHERE id = {};", third))), 2);
+    auto snapshot = encode_stack_snapshot(model, fixture.store(), fixture.window_id());
+    MUST(fixture.store().save_tab_model_stack_snapshot(fixture.window_id(), snapshot));
+
+    EXPECT_EQ(select_i64(fixture.database(), MUST(String::formatted("SELECT tab_ordinal FROM SessionTabs WHERE id = {};", third))), 0);
+    EXPECT_EQ(select_i64(fixture.database(), MUST(String::formatted("SELECT tab_ordinal FROM SessionTabs WHERE id = {};", first))), 1);
+    EXPECT_EQ(select_i64(fixture.database(), MUST(String::formatted("SELECT tab_ordinal FROM SessionTabs WHERE id = {};", second))), 2);
+    auto persisted_snapshot = MUST(fixture.store().load_tab_model_stack_snapshot(fixture.window_id()));
+    ASSERT(persisted_snapshot.has_value());
+    auto decoded = MUST(TabModelStackSnapshot::decode(persisted_snapshot->bytes_as_string_view()));
+    auto persisted_order = MUST(decoded.ordered_tab_ids());
+    ASSERT(persisted_order.size() == 3uz);
+    EXPECT_EQ(persisted_order[0], third);
+    EXPECT_EQ(persisted_order[1], first);
+    EXPECT_EQ(persisted_order[2], second);
+}
+
 TEST_CASE(nested_import_preserves_existing_live_pinned_and_duplicate_metadata)
 {
     TemporarySessionStore fixture;

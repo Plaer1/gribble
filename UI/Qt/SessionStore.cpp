@@ -2029,6 +2029,8 @@ ErrorOr<Optional<String>> SessionStore::load_tab_model_stack_snapshot(SessionWin
 
 ErrorOr<void> SessionStore::save_tab_model_stack_snapshot(SessionWindowId window_id, String snapshot)
 {
+    // Persist pending native tab order before comparing snapshot order against the native rows.
+    TRY(drain_window_metadata());
     auto const* window = m_transient_storage.find_window(window_id);
     if (!window)
         return Error::from_string_literal("Cannot save stack metadata for an unknown session window");
