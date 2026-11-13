@@ -357,6 +357,7 @@ public:
 
     TabWidget(WebView::IsPrivate, QWidget* parent);
     ScopedDeferredTabInsertBatch defer_expensive_tab_insert_updates();
+    bool deferred_tab_insert_batch_is_active() const { return m_deferred_tab_insert_batch_is_active; }
     virtual ~TabWidget() override;
 
     LadybirdButton& ladybird_button() const { return *m_ladybird_button; }

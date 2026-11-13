@@ -7290,23 +7290,31 @@ bool BrowserWindow::begin_hibernation_operation(WebView::SessionTabId id, Hibern
         }
 
         auto finish_page_close = source_tab->prepare_for_window_close();
-        DeferredTab deferred {
-            .session_tab_id = id,
-            .url = url,
-            .title = title,
-            .favicon = favicon,
+        auto replace_host = [&] {
+            DeferredTab deferred {
+                .session_tab_id = id,
+                .url = url,
+                .title = title,
+                .favicon = favicon,
+            };
+            auto* replacement = new Tab(window, AK::move(deferred));
+            replacement->set_logical_tab_id(id);
+            replacement->set_session_tab_id(id);
+            replacement->set_pinned(was_pinned);
+            replacement->set_display_title_override(AK::move(display_title_override));
+            window->initialize_tab(replacement);
+            window->uninitialize_tab(source_tab);
+            auto* retired_tab = window->m_tabs_container->take_tab(*index);
+            VERIFY(retired_tab == source_tab);
+            window->m_tabs_container->insert_tab(*index, replacement, title);
+            retired_tab->deleteLater();
         };
-        auto* replacement = new Tab(window, AK::move(deferred));
-        replacement->set_logical_tab_id(id);
-        replacement->set_session_tab_id(id);
-        replacement->set_pinned(was_pinned);
-        replacement->set_display_title_override(AK::move(display_title_override));
-        window->initialize_tab(replacement);
-        window->uninitialize_tab(source_tab);
-        auto* retired_tab = window->m_tabs_container->take_tab(*index);
-        VERIFY(retired_tab == source_tab);
-        window->m_tabs_container->insert_tab(*index, replacement, title);
-        retired_tab->deleteLater();
+        if (window->m_tabs_container->deferred_tab_insert_batch_is_active()) {
+            replace_host();
+        } else {
+            auto insertion_batch = window->m_tabs_container->defer_expensive_tab_insert_updates();
+            replace_host();
+        }
         finish_page_close();
         window->note_tab_entered_background(id);
         complete(TabReleaseOutcome::Released, "This tab reloads from saved navigation history when selected; page form and session storage reset."_string);
