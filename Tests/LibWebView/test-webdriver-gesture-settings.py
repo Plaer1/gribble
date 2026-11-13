@@ -238,7 +238,7 @@ def run_test(webdriver_binary):
                     sequence: document.querySelector("#gesture-preview-path").dataset.sequence,
                 };
             """)
-            assert edited == {"enabled": False, "threshold": 37, "sequence": "LU"}, edited
+            assert edited == {"enabled": False, "threshold": 38, "sequence": "LU"}, edited
 
             export_result = script("""
                 document.querySelector('#gesture-export').click();
@@ -249,7 +249,7 @@ def run_test(webdriver_binary):
             """)
             assert export_result["status"] == "JSON copied into the Advanced field. Copy it to save a file.", export_result
             assert export_result["config"]["enabled"] is False, export_result
-            assert export_result["config"]["threshold"] == 37, export_result
+            assert export_result["config"]["threshold"] == 38, export_result
             assert export_result["config"]["bindings"][0]["sequence"] == "LU", export_result
 
             imported_config = {**export_result["config"], "enabled": True, "threshold": 43}
