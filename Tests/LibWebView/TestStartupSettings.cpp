@@ -147,7 +147,7 @@ TEST_CASE(all_disabled_builtins_and_explicit_none_never_issue_a_search)
     auto settings = WebView::Settings::create(settings_path());
     auto engines = settings.available_search_engines();
     for (auto const& engine : engines) {
-        if (!engine.id.starts_with("builtin:"sv))
+        if (!engine.id.starts_with_bytes("builtin:"sv))
             continue;
         EXPECT(!settings.set_builtin_search_engine_enabled(engine.id, false).is_error());
     }

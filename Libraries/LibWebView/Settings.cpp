@@ -1116,7 +1116,7 @@ void Settings::load_from_json(JsonValue const& json_value)
             custom_engines->for_each([&](JsonValue const& engine) {
                 auto custom_engine = parse_custom_search_engine(engine);
                 auto builtin_engines = effective_builtin_search_engines();
-                if (!custom_engine.has_value() || custom_engine->id.starts_with("builtin:"sv) || search_engine_name_is_in_use(custom_engine->name, builtin_engines, m_custom_search_engines) || find_search_engine_by_id(custom_engine->id).has_value())
+                if (!custom_engine.has_value() || custom_engine->id.starts_with_bytes("builtin:"sv) || search_engine_name_is_in_use(custom_engine->name, builtin_engines, m_custom_search_engines) || find_search_engine_by_id(custom_engine->id).has_value())
                     return;
                 if (custom_engine->order == 0)
                     custom_engine->order = static_cast<u32>(m_custom_search_engines.size());
@@ -2803,7 +2803,7 @@ ErrorOr<void> Settings::set_builtin_search_engine_enabled(StringView id, bool en
 
 ErrorOr<void> Settings::add_custom_search_engine(SearchEngine search_engine)
 {
-    if (search_engine.id.starts_with("builtin:"sv))
+    if (search_engine.id.starts_with_bytes("builtin:"sv))
         return Error::from_string_literal("Custom search engine IDs must not use the built-in namespace");
     search_engine.enabled = true;
     if (search_engine_name_is_in_use(search_engine.name, effective_builtin_search_engines(), m_custom_search_engines))
@@ -2831,7 +2831,7 @@ ErrorOr<void> Settings::add_custom_search_engine(SearchEngine search_engine)
 
 ErrorOr<void> Settings::update_custom_search_engine(SearchEngine search_engine)
 {
-    if (search_engine.id.starts_with("builtin:"sv))
+    if (search_engine.id.starts_with_bytes("builtin:"sv))
         return Error::from_string_literal("The custom search engine no longer exists");
     search_engine.enabled = true;
     for (auto& existing : m_custom_search_engines) {

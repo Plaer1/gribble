@@ -843,7 +843,7 @@ void SettingsUI::update_custom_search_engine(JsonValue const& engine)
 void SettingsUI::update_builtin_search_engine(JsonValue const& value)
 {
     auto engine = Settings::parse_custom_search_engine(value);
-    if (!engine.has_value() || !engine->id.starts_with("builtin:"sv)) {
+    if (!engine.has_value() || !engine->id.starts_with_bytes("builtin:"sv)) {
         JsonObject response;
         response.set("success"sv, false);
         response.set("message"sv, "Invalid built-in search engine settings"sv);
