@@ -1254,7 +1254,7 @@ void LocationEdit::update_embedded_leading_control()
     auto* control_host = m_embedded_leading_control->parentWidget();
     if (!control_host)
         return;
-    auto position = mapTo(control_host, { control_start, (height() - m_embedded_leading_control->height()) / 2 });
+    auto position = mapTo(control_host, QPoint(control_start, (height() - m_embedded_leading_control->height()) / 2));
     m_embedded_leading_control->move(position);
     m_embedded_leading_control->raise();
 }
