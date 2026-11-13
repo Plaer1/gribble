@@ -59,6 +59,7 @@ add_library(ladybird_impl STATIC
     Popover.cpp
     ProcessManagerWindow.cpp
     RemoteDownloads.cpp
+    RadialMenuGeometry.cpp
     RemoteView.cpp
     ReportReview.cpp
     RestoreSessionCard.cpp

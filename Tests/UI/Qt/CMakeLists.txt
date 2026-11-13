@@ -51,6 +51,9 @@ set(TEST_SOURCES
     TestWindowCloseCoordinator.cpp
 )
 
+ladybird_test("TestRadialMenuGeometry.cpp" UI/Qt LIBS LibWebCommon Qt::Core Qt::Gui)
+target_sources(TestRadialMenuGeometry PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/RadialMenuGeometry.cpp")
+
 ladybird_test("TestGestureRecognizer.cpp" UI/Qt LIBS LibWebCommon Qt::Core)
 target_sources(TestGestureRecognizer PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureRecognizer.cpp")
 
