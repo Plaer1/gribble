@@ -208,7 +208,7 @@ void RadialMenuWidget::enter_shortcut_menu(Vector<Shortcut> const& shortcuts, QP
 void RadialMenuWidget::rebuild_items()
 {
     m_items.clear();
-    if (m_current_native_menu) {
+    if (m_current_native_menu && m_options.include_chrome_menus) {
         if (m_levels.is_empty() && m_options.native_placement == Web::Interaction::RadialNativePlacement::Branch) {
             Item branch;
             branch.kind = ItemKind::NativeBranch;
@@ -832,12 +832,17 @@ void RadialMenuWidget::advance_spring()
         auto offset = m_offsets[i];
         auto velocity = m_velocities[i];
         auto pointer = m_last_pointer - m_geometry.nodes[i].target_center;
-        auto distance = std::max<qreal>(1, std::hypot(pointer.x(), pointer.y()));
-        QPointF interaction_force;
-        if (distance < m_options.node_size * 1.5)
-            interaction_force = pointer / distance * (m_options.attraction * 18.0 - m_options.repulsion * 12.0);
+        auto pointer_distance = std::hypot(pointer.x(), pointer.y());
+        auto distance = std::max<qreal>(1, pointer_distance);
         auto stiffness = std::max(1.0, m_options.stiffness);
-        auto equilibrium_offset = interaction_force / stiffness;
+        QPointF equilibrium_offset;
+        auto influence_radius = std::max<qreal>(1.0, m_options.node_size * 1.5);
+        if (pointer_distance < influence_radius) {
+            auto proximity = 1.0 - pointer_distance / influence_radius;
+            auto displacement = std::clamp(m_options.attraction * 40.0 - m_options.repulsion * 32.0, -48.0, 48.0) * proximity;
+            equilibrium_offset = pointer / distance * displacement;
+        }
+        auto interaction_force = equilibrium_offset * stiffness;
         for (int substep = 0; substep < substeps; ++substep) {
             auto acceleration = (-offset * stiffness - velocity * m_options.damping + interaction_force) / mass;
             if (!std::isfinite(acceleration.x()) || !std::isfinite(acceleration.y())) {
