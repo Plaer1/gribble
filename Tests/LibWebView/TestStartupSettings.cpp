@@ -217,13 +217,13 @@ TEST_CASE(custom_search_engine_reset_writes_profile_backup_before_removing_custo
     write_settings_file(R"({"searchEngine":{"custom":[{"id":"custom:backup","name":"Backup Search","url":"https://backup.example.test/?q=%s","nickname":"backup"}],"builtinOverrides":[{"id":"builtin:google","name":"Google Profile Edit","url":"https://google.example.test/?q=%s","nickname":"gprofile","enabled":false}],"defaultEngineId":"custom:backup"}})"sv);
     auto settings = WebView::Settings::create(settings_path());
     VERIFY(settings.find_search_engine_by_id("custom:backup"sv).has_value());
-    EXPECT_EQ(settings.find_search_engine_by_id("builtin:google")->name, "Google Profile Edit"sv);
+    EXPECT_EQ(settings.find_search_engine_by_id("builtin:google"sv)->name, "Google Profile Edit"sv);
 
     auto backup_path = settings.reset_search_engines_with_profile_backup();
     VERIFY(!backup_path.is_error());
     EXPECT(FileSystem::exists(backup_path.value()));
     EXPECT(!settings.find_search_engine_by_id("custom:backup"sv).has_value());
-    EXPECT_EQ(settings.find_search_engine_by_id("builtin:google")->name, "Google"sv);
+    EXPECT_EQ(settings.find_search_engine_by_id("builtin:google"sv)->name, "Google"sv);
     auto backup = MUST(Core::File::open(backup_path.value(), Core::File::OpenMode::Read));
     auto contents = ByteString::copy(MUST(backup->read_until_eof()));
     EXPECT(contents.contains("custom:backup"sv));
