@@ -24,6 +24,8 @@
 namespace Ladybird {
 
 class RadialMenuController::Impl final : public QObject {
+    AK_ALLOC_WITH_KMALLOC;
+
 public:
     explicit Impl(WebContentView& view)
         : m_view(&view)

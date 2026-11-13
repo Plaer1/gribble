@@ -78,13 +78,13 @@ RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Inte
     Function<void()> on_cancel)
     : QWidget(&owner, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint)
     , m_current_native_menu(&native_menu)
-    , m_options(move(options))
-    , m_shortcuts(move(shortcuts))
-    , m_request(move(request))
+    , m_options(AK::move(options))
+    , m_shortcuts(AK::move(shortcuts))
+    , m_request(AK::move(request))
     , m_custom_actions_allowed(custom_actions_allowed)
-    , m_on_native_action(move(on_native_action))
-    , m_on_shortcut(move(on_shortcut))
-    , m_on_cancel(move(on_cancel))
+    , m_on_native_action(AK::move(on_native_action))
+    , m_on_shortcut(AK::move(on_shortcut))
+    , m_on_cancel(AK::move(on_cancel))
 {
     setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_NoMouseReplay);
@@ -215,7 +215,7 @@ void RadialMenuWidget::rebuild_items()
             branch.label = m_current_native_menu->title();
             branch.tooltip = branch.label;
             branch.submenu = m_current_native_menu;
-            m_items.append(move(branch));
+            m_items.append(AK::move(branch));
         } else {
             for (auto* action : m_current_native_menu->actions()) {
                 if (!action || !action->isVisible() || action->isSeparator())
@@ -232,7 +232,7 @@ void RadialMenuWidget::rebuild_items()
                 item.checked = action->isChecked();
                 item.submenu = action->menu();
                 item.kind = item.submenu ? ItemKind::NativeSubmenu : ItemKind::NativeAction;
-                m_items.append(move(item));
+                m_items.append(AK::move(item));
             }
         }
     }
@@ -273,7 +273,7 @@ void RadialMenuWidget::rebuild_items()
             item.kind = ItemKind::ShortcutSubmenu;
             break;
         }
-        m_items.append(move(item));
+        m_items.append(AK::move(item));
     };
     if (m_current_shortcuts) {
         for (auto const& shortcut : *m_current_shortcuts)
@@ -306,7 +306,7 @@ void RadialMenuWidget::rebuild_geometry()
 
     m_offsets.clear();
     m_velocities.clear();
-    for (auto const& node : m_geometry.nodes) {
+    for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
         m_offsets.append(QPointF(0, 0));
         m_velocities.append(QPointF(0, 0));
     }
@@ -411,14 +411,17 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
     for (qsizetype i = 0; i < m_geometry.nodes.size(); ++i) {
         auto const& geometry = m_geometry.nodes[i];
         auto content_index = geometry.item_index;
-        if (content_index < 0 || content_index >= m_items.size())
+        if (content_index < 0 || static_cast<size_t>(content_index) >= m_items.size())
             continue;
         auto node_rect = geometry.rect.translated(-QPointF(this->geometry().topLeft()));
         if (i < m_offsets.size())
             node_rect.translate(m_offsets[i]);
         auto hovered = content_index == m_hovered_item;
-        if (hovered)
-            node_rect = QRectF(node_rect.center() - node_rect.size() * m_options.hover_scale / 2, node_rect.size() * m_options.hover_scale);
+        if (hovered) {
+            auto scaled_size = node_rect.size() * m_options.hover_scale;
+            auto center = node_rect.center();
+            node_rect = QRectF(center.x() - scaled_size.width() / 2, center.y() - scaled_size.height() / 2, scaled_size.width(), scaled_size.height());
+        }
 
         auto enabled = true;
         auto checked = false;
@@ -553,7 +556,7 @@ void RadialMenuWidget::keyPressEvent(QKeyEvent* event)
         return;
     }
     if (event->key() == Qt::Key_Right && m_hovered_item >= 0) {
-        if (m_hovered_item >= 0 && m_hovered_item < m_items.size()) {
+        if (m_hovered_item >= 0 && static_cast<size_t>(m_hovered_item) < m_items.size()) {
             auto const& item = m_items[m_hovered_item];
             if (item.submenu)
                 activate_item(m_hovered_item);
@@ -619,7 +622,7 @@ void RadialMenuWidget::set_hovered_item(int index)
     if (index == m_hovered_item)
         return;
     m_hovered_item = index;
-    if (index >= 0 && index < m_items.size()) {
+    if (index >= 0 && static_cast<size_t>(index) < m_items.size()) {
         setAccessibleDescription(m_items[index].label);
         setToolTip(m_items[index].tooltip.isEmpty() ? m_items[index].label : m_items[index].tooltip);
     } else if (index == -3) {
@@ -643,7 +646,7 @@ int RadialMenuWidget::hit_test(QPointF point) const
         if (!rect.contains(point))
             continue;
         auto item_index = m_geometry.nodes[index].item_index;
-        if (item_index < 0 || item_index >= m_items.size())
+        if (item_index < 0 || static_cast<size_t>(item_index) >= m_items.size())
             continue;
         if (!m_items[item_index].enabled)
             return -1;
@@ -680,7 +683,7 @@ void RadialMenuWidget::activate_item(int item_index)
             cancel();
         return;
     }
-    if (item_index < 0 || item_index >= m_items.size())
+    if (item_index < 0 || static_cast<size_t>(item_index) >= m_items.size())
         return;
 
     auto const& item = m_items[item_index];
@@ -776,7 +779,7 @@ void RadialMenuWidget::schedule_submenu_if_needed(int item_index)
 {
     m_submenu_timer.stop();
     m_submenu_candidate = item_index;
-    if (item_index >= 0 && item_index < m_items.size() && m_items[item_index].submenu)
+    if (item_index >= 0 && static_cast<size_t>(item_index) < m_items.size() && m_items[item_index].submenu)
         m_submenu_timer.start(static_cast<int>(m_options.submenu_delay_ms));
 }
 

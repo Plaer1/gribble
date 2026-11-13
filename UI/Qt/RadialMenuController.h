@@ -19,6 +19,8 @@ class WebContentView;
 
 // Owns the delayed right-press decision and the one transient radial presentation for a loaded view.
 class RadialMenuController {
+    AK_ALLOC_WITH_KMALLOC;
+
 public:
     explicit RadialMenuController(WebContentView&);
     ~RadialMenuController();
