@@ -2819,6 +2819,7 @@ ErrorOr<WebView::SessionTabId> BrowserWindow::create_tab_in_stack(WebView::Stack
         persist_tab_model_snapshot();
         return moved.release_error();
     }
+    (void)materialize_tab(id.value());
     persist_stack_mutation();
     auto* tab = try_materialize_tab(id.value());
     if (!tab)
