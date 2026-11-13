@@ -6156,6 +6156,11 @@ void TabWidget::update_chrome_style()
     m_is_updating_chrome_style = false;
 }
 
+void TabWidget::refresh_chrome_style()
+{
+    update_chrome_style();
+}
+
 void TabWidget::update_vertical_tabs_overlay_geometry()
 {
     if (!m_tab_bar_visible || m_tab_bar->tab_layout() == TabLayout::Horizontal) {

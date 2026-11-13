@@ -428,6 +428,7 @@ public:
     void set_horizontal_tabs_at_bottom(bool);
     void set_tabs_on_top(bool);
     void set_tab_presentation_options(TabStripView::PresentationOptions);
+    void refresh_chrome_style();
     void set_everything_in_sidebar(bool);
     void set_vertical_tabs_expanded(bool);
     void set_vertical_tabs_expand_on_hover(bool);

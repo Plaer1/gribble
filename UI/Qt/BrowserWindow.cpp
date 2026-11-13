@@ -7095,6 +7095,7 @@ void BrowserWindow::appearance_changed()
     for_each_tab([](Tab& tab) {
         tab.view().update_palette();
     });
+    m_tabs_container->refresh_chrome_style();
 }
 
 void BrowserWindow::config_variable_changed(WebView::ConfigVariableID variable)
