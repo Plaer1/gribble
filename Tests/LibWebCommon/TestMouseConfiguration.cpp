@@ -49,7 +49,7 @@ TEST_CASE(mouse_configuration_rejects_duplicate_ids_bad_contexts_and_unsafe_urls
     EXPECT(duplicate_ids.is_error());
 
     EXPECT(decode_mouse_configuration(R"({"radial":{"entries":[{"id":"bad","kind":"command","command":"COMMAND_PAGE_BACK","contexts":["page","all"]}]}})"sv).is_error());
-    EXPECT(decode_mouse_configuration(R"({"radial":{"entries":[{"id":"bad-url","kind":"url","url":"javascript:alert(1)","contexts":["all"]}]}})"sv).is_error());
+    EXPECT(decode_mouse_configuration(R"json({"radial":{"entries":[{"id":"bad-url","kind":"url","url":"javascript:alert(1)","contexts":["all"]}]}})json"sv).is_error());
     EXPECT(decode_mouse_configuration(R"({"radial":{"entries":[{"id":"credentials","kind":"url","url":"https://user:secret@example.test/","contexts":["all"]}]}})"sv).is_error());
 }
 
