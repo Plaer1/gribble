@@ -1,0 +1,460 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <UI/Qt/RadialMenuController.h>
+
+#include <AK/Assertions.h>
+#include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
+#include <UI/Qt/Application.h>
+#include <UI/Qt/Menu.h>
+#include <UI/Qt/RadialMenuWidget.h>
+#include <UI/Qt/WebContentView.h>
+
+#include <QApplication>
+#include <QEvent>
+#include <QMouseEvent>
+#include <QKeyEvent>
+#include <QPointer>
+#include <QTimer>
+#include <algorithm>
+
+namespace Ladybird {
+
+class RadialMenuController::Impl final : public QObject {
+public:
+    explicit Impl(WebContentView& view)
+        : m_view(&view)
+    {
+        m_hold_timer.setSingleShot(true);
+        m_discard_late_request_timer.setSingleShot(true);
+        m_discard_late_request_timer.setInterval(1000);
+        m_quick_context_timer.setSingleShot(true);
+        m_quick_context_timer.setInterval(1000);
+        QObject::connect(&m_quick_context_timer, &QTimer::timeout, this, [this] {
+            if (!m_press_active || !m_press_released || m_context_ready)
+                return;
+            if (m_configuration.radial.show_custom_when_page_suppresses_menu)
+                open_shortcuts_only_menu();
+            else
+                cancel(true);
+        });
+        QObject::connect(&m_discard_late_request_timer, &QTimer::timeout, this, [this] {
+            m_discard_late_request = false;
+            remove_event_filter_if_idle();
+        });
+        QObject::connect(&m_hold_timer, &QTimer::timeout, this, [this] {
+            m_hold_elapsed = true;
+            if (m_context_ready)
+                open_radial_menu();
+            else if (m_configuration.radial.show_custom_when_page_suppresses_menu)
+                open_shortcuts_only_menu();
+        });
+    }
+
+    ~Impl() override
+    {
+        cancel();
+        if (m_navigation_listener && m_view)
+            m_view->remove_navigation_listener(m_navigation_listener);
+        if (qApp)
+            qApp->removeEventFilter(this);
+    }
+
+    void reconfigure(Web::Interaction::MouseConfiguration const& configuration)
+    {
+        cancel(true);
+        m_configuration = configuration;
+    }
+
+    void handle_native_mouse_press(QMouseEvent const& event)
+    {
+        if (event.button() != Qt::MouseButton::RightButton
+            || event.modifiers().testFlag(Qt::ShiftModifier)
+            || m_configuration.mode != Web::Interaction::MouseInteractionMode::Radial) {
+            if (m_press_active)
+                cancel(true);
+            if (event.button() == Qt::MouseButton::RightButton)
+                clear_discard_late_request();
+            return;
+        }
+
+        cancel(true);
+        clear_discard_late_request();
+        ++m_press_generation;
+        m_press_active = true;
+        m_press_released = false;
+        m_hold_elapsed = false;
+        m_context_ready = false;
+        m_shortcuts_only = false;
+        m_press_global = event.globalPosition().toPoint();
+        m_press_local = event.position();
+        m_press_modifiers = event.modifiers();
+        m_view_id = m_view ? m_view->view_id() : 0;
+        m_logical_identity = m_view ? m_view->logical_tab_identity() : Optional<WebView::LogicalTabIdentity> {};
+        if (!m_view)
+            return;
+
+        if (!m_navigation_listener) {
+            WebContentView::NavigationListener listener;
+            QPointer<Impl> guard(this);
+            listener.on_load_start = [guard](auto const&) {
+                if (guard)
+                    guard->cancel(true);
+            };
+            m_navigation_listener = m_view->add_navigation_listener(AK::move(listener));
+        }
+        qApp->installEventFilter(this);
+        m_hold_timer.start(static_cast<int>(m_configuration.radial.hold_delay_ms));
+    }
+
+    void handle_native_mouse_move(QMouseEvent const& event)
+    {
+        if (!m_press_active || m_radial_widget)
+            return;
+        auto position = event.globalPosition().toPoint();
+        if ((position - m_press_global).manhattanLength() > QApplication::startDragDistance())
+            cancel(true);
+    }
+
+    void handle_native_mouse_release(QMouseEvent const& event)
+    {
+        if (!m_press_active || event.button() != Qt::MouseButton::RightButton)
+            return;
+        m_press_released = true;
+        m_hold_timer.stop();
+        if (m_radial_widget && m_radial_widget->is_open())
+            return;
+        if (m_context_ready) {
+            if (m_configuration.radial.quick_click == Web::Interaction::RadialQuickClick::Radial) {
+                open_radial_menu(true);
+                return; // Keep the captured transaction alive for the popup callbacks.
+            }
+            show_native_fallback();
+            return;
+        }
+        if (m_configuration.radial.quick_click == Web::Interaction::RadialQuickClick::Radial) {
+            m_quick_context_timer.start();
+            return; // The original context request is asynchronous; keep this press bound until it arrives or times out.
+        }
+        // Native quick-click mode deliberately leaves a late request on the conventional native path.
+        clear_pending_press();
+    }
+
+    bool take_context_menu(Menu& menu, WebView::ContextMenuRequest const& request)
+    {
+        if (!m_press_active) {
+            if (matches_discarded_request(request)) {
+                clear_discard_late_request();
+                return true;
+            }
+            return false;
+        }
+        if (m_configuration.mode != Web::Interaction::MouseInteractionMode::Radial)
+            return false;
+        if (m_press_modifiers.testFlag(Qt::ShiftModifier))
+            return false;
+        if (!m_view || m_view->view_id() != m_view_id || m_view_id == 0)
+            return false;
+        if (m_press_released && m_configuration.radial.quick_click != Web::Interaction::RadialQuickClick::Radial) {
+            clear_pending_press();
+            return false;
+        }
+        auto dpr = std::max(0.1, m_view->device_pixel_ratio());
+        auto request_position = QPointF(request.widget_position.x() / dpr, request.widget_position.y() / dpr);
+        if ((request_position - m_press_local).manhattanLength() > QApplication::startDragDistance())
+            return false;
+
+        m_quick_context_timer.stop();
+        m_context_ready = true;
+        m_shortcuts_only = false;
+        m_source_menu = RefPtr<Menu>(menu);
+        m_request = request;
+        if (m_radial_widget && m_radial_widget->is_open()) {
+            auto* native_menu = create_application_menu(*m_view, *m_source_menu);
+            m_native_menu = native_menu;
+            m_radial_widget->replace_native_menu(*native_menu);
+        } else if (m_press_released && m_configuration.radial.quick_click == Web::Interaction::RadialQuickClick::Radial) {
+            open_radial_menu(true);
+        } else if (m_hold_elapsed) {
+            open_radial_menu();
+        }
+        return true;
+    }
+
+    void cancel(bool discard_late_request = false)
+    {
+        if (discard_late_request && m_press_active && !m_context_ready && m_view) {
+            m_discard_late_request = true;
+            m_discarded_view_id = m_view_id;
+            m_discarded_identity = m_logical_identity;
+            m_discarded_local = m_press_local;
+            m_discard_late_request_timer.start();
+            if (qApp)
+                qApp->installEventFilter(this);
+        }
+        ++m_press_generation;
+        m_hold_timer.stop();
+        m_quick_context_timer.stop();
+        cancel_popup_only();
+        clear_pending_press();
+        remove_event_filter_if_idle();
+    }
+
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (!m_press_active && !m_radial_widget && !m_discard_late_request)
+            return false;
+        if (event->type() == QEvent::KeyPress) {
+            auto* key_event = static_cast<QKeyEvent*>(event);
+            if (key_event->key() == Qt::Key_Menu || (key_event->key() == Qt::Key_F10 && key_event->modifiers().testFlag(Qt::ShiftModifier)))
+                clear_discard_late_request();
+        }
+        if (m_view && watched == m_view) {
+            switch (event->type()) {
+            case QEvent::Hide:
+            case QEvent::Resize:
+            case QEvent::Move:
+                cancel(true);
+                return false;
+            case QEvent::UngrabMouse:
+                if (!m_radial_widget || !m_radial_widget->is_open())
+                    cancel(true);
+                return false;
+            default:
+                break;
+            }
+        }
+        if (m_view && watched == m_view->window()) {
+            if (event->type() == QEvent::WindowDeactivate) {
+                if (!m_radial_widget || !m_radial_widget->is_open())
+                    cancel(true);
+            } else if (event->type() == QEvent::Resize || event->type() == QEvent::Move) {
+                cancel(true);
+            }
+        }
+        if (event->type() == QEvent::ApplicationDeactivate) {
+            cancel(true);
+            return false;
+        }
+        if (m_radial_widget && m_radial_widget->is_open() && event->type() == QEvent::MouseButtonPress && watched != m_radial_widget) {
+            auto* mouse_event = static_cast<QMouseEvent*>(event);
+            if (!m_radial_widget->geometry().contains(mouse_event->globalPosition().toPoint())) {
+                cancel(!m_context_ready);
+                return true; // Do not let the outside click activate the page/chrome underneath.
+            }
+        }
+        return false;
+    }
+
+private:
+    bool matches_discarded_request(WebView::ContextMenuRequest const& request) const
+    {
+        if (!m_discard_late_request || !m_view || m_view->view_id() != m_discarded_view_id
+            || m_view->logical_tab_identity() != m_discarded_identity)
+            return false;
+        auto dpr = std::max(0.1, m_view->device_pixel_ratio());
+        auto request_position = QPointF(request.widget_position.x() / dpr, request.widget_position.y() / dpr);
+        return (request_position - m_discarded_local).manhattanLength() <= std::max(2, QApplication::startDragDistance() / 2);
+    }
+
+    void clear_discard_late_request()
+    {
+        m_discard_late_request_timer.stop();
+        m_discard_late_request = false;
+        m_discarded_view_id = 0;
+        m_discarded_identity.clear();
+        remove_event_filter_if_idle();
+    }
+
+    void remove_event_filter_if_idle()
+    {
+        if (!m_press_active && !m_radial_widget && !m_discard_late_request && qApp)
+            qApp->removeEventFilter(this);
+    }
+
+    bool can_dispatch() const
+    {
+        return m_view && m_view->view_id() == m_view_id && m_view_id != 0
+            && m_view->logical_tab_identity() == m_logical_identity
+            && m_view->on_can_open_radial_menu && m_view->on_can_open_radial_menu();
+    }
+
+    void open_radial_menu(bool allow_released = false)
+    {
+        if (!m_press_active || (m_press_released && !allow_released) || !m_context_ready || !m_view || !can_dispatch()) {
+            if (m_context_ready)
+                show_native_fallback();
+            return;
+        }
+        auto* native_menu = create_application_menu(*m_view, *m_source_menu);
+        m_native_menu = native_menu;
+        show_widget(*native_menu);
+    }
+
+    void open_shortcuts_only_menu()
+    {
+        if (!m_press_active || !m_view || !can_dispatch())
+            return;
+        m_source_menu = Menu::create("Shortcuts"sv);
+        auto* native_menu = create_application_menu(*m_view, *m_source_menu);
+        m_native_menu = native_menu;
+        m_request = {};
+        m_request.kind = WebView::ContextMenuKind::Page;
+        m_shortcuts_only = true;
+        show_widget(*native_menu);
+    }
+
+    void show_widget(QMenu& native_menu)
+    {
+        if (!m_view)
+            return;
+        auto generation = m_press_generation;
+        QPointer<Impl> guard(this);
+        auto on_native_action = [guard, generation](QAction* action) {
+            if (!guard || generation != guard->m_press_generation || !action || !action->isEnabled())
+                return;
+            if (!guard->can_dispatch()) {
+                guard->cancel();
+                return;
+            }
+            action->trigger();
+            if (guard)
+                guard->cancel();
+        };
+        auto on_shortcut = [guard, generation](Web::Interaction::RadialMenuEntry const& entry) {
+            if (!guard || generation != guard->m_press_generation || !guard->can_dispatch())
+                return;
+            Optional<URL::URL> captured_link;
+            if (guard->m_request.link_navigation.has_value())
+                captured_link = guard->m_request.link_navigation->url;
+            if (guard->m_view->on_radial_shortcut)
+                guard->m_view->on_radial_shortcut(entry, move(captured_link));
+            if (guard)
+                guard->cancel(guard->m_shortcuts_only);
+        };
+        auto on_cancel = [guard, generation] {
+            if (guard && generation == guard->m_press_generation)
+                guard->cancel(guard->m_shortcuts_only);
+        };
+        m_radial_widget = new RadialMenuWidget(*m_view, native_menu, m_configuration.radial,
+            m_configuration.radial.entries, m_request, can_dispatch(), move(on_native_action), move(on_shortcut), move(on_cancel));
+        QObject::connect(m_radial_widget, &QObject::destroyed, this, [this] {
+            m_radial_widget = nullptr;
+            m_native_menu = nullptr;
+        });
+        m_view->cancel_mouse_press();
+        m_radial_widget->open_at(m_press_global);
+        m_hold_timer.stop();
+    }
+
+    void show_native_fallback()
+    {
+        if (!m_view || !m_source_menu || !m_context_ready)
+            return;
+        auto* view = m_view.data();
+        auto source_menu = m_source_menu;
+        auto widget_position = m_request.widget_position;
+        cancel_popup_only();
+        clear_pending_press();
+        if (view)
+            view->show_conventional_context_menu(*source_menu, widget_position);
+    }
+
+    void cancel_popup_only()
+    {
+        if (m_radial_widget) {
+            auto* widget = m_radial_widget.data();
+            m_radial_widget = nullptr;
+            widget->hide();
+            widget->deleteLater();
+        }
+        if (m_native_menu) {
+            auto* menu = m_native_menu.data();
+            m_native_menu = nullptr;
+            menu->deleteLater();
+        }
+    }
+
+    void clear_pending_press()
+    {
+        m_hold_timer.stop();
+        m_quick_context_timer.stop();
+        ++m_press_generation;
+        m_press_active = false;
+        m_press_released = false;
+        m_hold_elapsed = false;
+        m_context_ready = false;
+        m_shortcuts_only = false;
+        m_source_menu = nullptr;
+        m_logical_identity.clear();
+        remove_event_filter_if_idle();
+    }
+
+    QPointer<WebContentView> m_view;
+    Web::Interaction::MouseConfiguration m_configuration;
+    RefPtr<Menu> m_source_menu;
+    WebView::ContextMenuRequest m_request;
+    QPointer<QMenu> m_native_menu;
+    QPointer<RadialMenuWidget> m_radial_widget;
+    QTimer m_hold_timer;
+    QTimer m_quick_context_timer;
+    QTimer m_discard_late_request_timer;
+    bool m_discard_late_request { false };
+    u64 m_discarded_view_id { 0 };
+    Optional<WebView::LogicalTabIdentity> m_discarded_identity;
+    QPointF m_discarded_local;
+    u64 m_navigation_listener { 0 };
+    u64 m_press_generation { 0 };
+    u64 m_view_id { 0 };
+    Optional<WebView::LogicalTabIdentity> m_logical_identity;
+    QPoint m_press_global;
+    QPointF m_press_local;
+    Qt::KeyboardModifiers m_press_modifiers;
+    bool m_press_active { false };
+    bool m_press_released { false };
+    bool m_hold_elapsed { false };
+    bool m_context_ready { false };
+    bool m_shortcuts_only { false };
+};
+
+RadialMenuController::RadialMenuController(WebContentView& view)
+    : m_impl(make<Impl>(view))
+{
+}
+
+RadialMenuController::~RadialMenuController() = default;
+
+void RadialMenuController::reconfigure(Web::Interaction::MouseConfiguration const& configuration)
+{
+    m_impl->reconfigure(configuration);
+}
+
+void RadialMenuController::handle_native_mouse_press(QMouseEvent const& event)
+{
+    m_impl->handle_native_mouse_press(event);
+}
+
+void RadialMenuController::handle_native_mouse_move(QMouseEvent const& event)
+{
+    m_impl->handle_native_mouse_move(event);
+}
+
+void RadialMenuController::handle_native_mouse_release(QMouseEvent const& event)
+{
+    m_impl->handle_native_mouse_release(event);
+}
+
+bool RadialMenuController::take_context_menu(Menu& menu, WebView::ContextMenuRequest const& request)
+{
+    return m_impl->take_context_menu(menu, request);
+}
+
+void RadialMenuController::cancel(bool discard_late_request)
+{
+    m_impl->cancel(discard_late_request);
+}
+
+}

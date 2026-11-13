@@ -1,0 +1,127 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Function.h>
+#include <LibWebCommon/Interaction/MouseConfiguration.h>
+#include <LibWebView/ContextMenuRequest.h>
+#include <UI/Qt/RadialMenuGeometry.h>
+
+#include <QElapsedTimer>
+#include <QIcon>
+#include <QMetaObject>
+#include <QString>
+#include <QPointer>
+#include <QTimer>
+#include <QWidget>
+
+class QAction;
+class QMenu;
+class QMouseEvent;
+class QPaintEvent;
+class QKeyEvent;
+class QHideEvent;
+class QWheelEvent;
+
+namespace Ladybird {
+
+class RadialMenuWidget final : public QWidget {
+public:
+    using Shortcut = Web::Interaction::RadialMenuEntry;
+
+    RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Interaction::RadialMenuConfiguration options,
+        Vector<Shortcut> shortcuts, WebView::ContextMenuRequest request, bool custom_actions_allowed,
+        Function<void(QAction*)> on_native_action, Function<void(Shortcut const&)> on_shortcut,
+        Function<void()> on_cancel);
+    virtual ~RadialMenuWidget() override;
+
+    void open_at(QPoint global_anchor);
+    void replace_native_menu(QMenu&);
+    void cancel();
+    bool is_open() const { return isVisible(); }
+
+protected:
+    virtual void paintEvent(QPaintEvent*) override;
+    virtual void mouseMoveEvent(QMouseEvent*) override;
+    virtual void mousePressEvent(QMouseEvent*) override;
+    virtual void mouseReleaseEvent(QMouseEvent*) override;
+    virtual void keyPressEvent(QKeyEvent*) override;
+    virtual void wheelEvent(QWheelEvent*) override;
+    virtual bool event(QEvent*) override;
+    virtual void hideEvent(QHideEvent*) override;
+
+private:
+    enum class ItemKind : u8 { NativeAction, NativeSubmenu, ShortcutCommand, ShortcutURL, ShortcutSubmenu, PreviousPage, NextPage, Back, Cancel, NativeBranch };
+    struct Item {
+        ItemKind kind { ItemKind::NativeAction };
+        QString label;
+        QString tooltip;
+        QIcon icon;
+        QPointer<QAction> action;
+        QPointer<QMenu> submenu;
+        Shortcut const* shortcut { nullptr };
+        bool enabled { true };
+        bool checked { false };
+        bool checkable { false };
+    };
+    struct Level {
+        QPointer<QMenu> native_menu;
+        Vector<Shortcut> const* shortcuts { nullptr };
+        int page { 0 };
+        QPointF parent_node_center;
+        QPointF parent_origin;
+    };
+
+    void enter_native_menu(QMenu&, QPointF parent_node_center, QPointF parent_origin);
+    void enter_shortcut_menu(Vector<Shortcut> const&, QPointF parent_node_center, QPointF parent_origin);
+    void rebuild_items();
+    void rebuild_geometry();
+    void refresh_action_connections();
+    void set_hovered_item(int);
+    int hit_test(QPointF) const;
+    void activate_item(int);
+    void return_to_parent();
+    void page_by(int);
+    void schedule_submenu_if_needed(int);
+    void submenu_dwell_timeout();
+    void seed_open_offsets(QPointF origin);
+    void start_spring();
+    void advance_spring();
+    bool should_use_motion() const;
+    QString center_label() const;
+
+    QPointer<QMenu> m_current_native_menu;
+    Web::Interaction::RadialMenuConfiguration m_options;
+    Vector<Shortcut> m_shortcuts;
+    WebView::ContextMenuRequest m_request;
+    bool m_custom_actions_allowed { false };
+    Vector<Shortcut> const* m_current_shortcuts { nullptr };
+    Vector<Level> m_levels;
+    Vector<Item> m_items;
+    Vector<QMetaObject::Connection> m_action_connections;
+    RadialLayoutGeometry m_geometry;
+    QPoint m_global_anchor;
+    QPointF m_last_pointer;
+    QPointF m_selection_anchor;
+    int m_hovered_item { -1 };
+    int m_pressed_item { -1 };
+    int m_page { 0 };
+    QPointF m_parent_node_center;
+    QPointF m_parent_origin;
+    int m_submenu_candidate { -1 };
+    QTimer m_submenu_timer;
+    QTimer m_motion_timer;
+    QElapsedTimer m_motion_clock;
+    QVector<QPointF> m_offsets;
+    QVector<QPointF> m_velocities;
+    bool m_pointer_moved_since_anchor { false };
+    Function<void(QAction*)> m_on_native_action;
+    Function<void(Shortcut const&)> m_on_shortcut;
+    Function<void()> m_on_cancel;
+};
+
+}

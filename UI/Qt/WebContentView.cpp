@@ -39,6 +39,7 @@
 #include <UI/Qt/CrashReportReviewWidget.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/ReportReview.h>
+#include <UI/Qt/RadialMenuController.h>
 #include <UI/Qt/ScreenshotViewer.h>
 #include <UI/Qt/WebCompatReportReview.h>
 #ifdef AK_OS_MACOS
@@ -905,6 +906,8 @@ void WebContentView::mouseMoveEvent(QMouseEvent* event)
         event->accept();
         return;
     }
+    if (m_radial_menu_controller)
+        m_radial_menu_controller->handle_native_mouse_move(*event);
 
     hide_tooltip();
     m_tooltip_hover_timer.start(600);
@@ -926,6 +929,9 @@ void WebContentView::mousePressEvent(QMouseEvent* event)
         event->accept();
         return;
     }
+
+    if (m_radial_menu_controller)
+        m_radial_menu_controller->handle_native_mouse_press(*event);
 
     auto elapsed = event->timestamp() - m_last_click_timestamp;
     auto distance = (event->position() - m_last_click_position).manhattanLength();
@@ -951,6 +957,8 @@ void WebContentView::mouseReleaseEvent(QMouseEvent* event)
     }
 
     enqueue_native_event(Web::MouseEvent::Type::MouseUp, *event);
+    if (m_radial_menu_controller)
+        m_radial_menu_controller->handle_native_mouse_release(*event);
 }
 
 void WebContentView::wheelEvent(QWheelEvent* event)
@@ -959,6 +967,9 @@ void WebContentView::wheelEvent(QWheelEvent* event)
         event->accept();
         return;
     }
+
+    if (m_radial_menu_controller)
+        m_radial_menu_controller->cancel(true);
 
     if (event->modifiers().testFlag(Qt::ControlModifier) && !wheel_event_scrolls_continuously(*event)) {
         event->ignore();
@@ -2340,9 +2351,36 @@ QPoint WebContentView::map_point_to_global_position(Gfx::IntPoint position) cons
     return mapToGlobal(QPoint { position.x(), position.y() } / device_pixel_ratio());
 }
 
+void WebContentView::reconfigure_mouse_interactions()
+{
+    auto const& configuration = Application::settings().mouse_settings();
+    if (!m_radial_menu_controller && configuration.mode != Web::Interaction::MouseInteractionMode::Radial)
+        return;
+    if (!m_radial_menu_controller)
+        m_radial_menu_controller = make<RadialMenuController>(*this);
+    m_radial_menu_controller->reconfigure(configuration);
+}
+
+void WebContentView::cancel_radial_menu()
+{
+    if (m_radial_menu_controller)
+        m_radial_menu_controller->cancel(true);
+}
+
+bool WebContentView::try_show_radial_context_menu(Menu& menu, WebView::ContextMenuRequest const& request)
+{
+    return m_radial_menu_controller && m_radial_menu_controller->take_context_menu(menu, request);
+}
+
+void WebContentView::show_conventional_context_menu(Menu& menu, Gfx::IntPoint widget_position)
+{
+    // This explicit path must stay conventional: keyboard and declined radial requests must not re-enter radial routing.
+    execute_context_menu_later(m_context_menu, *this, menu, map_point_to_global_position(widget_position));
+}
+
 void WebContentView::show_context_menu(Menu& menu, Gfx::IntPoint widget_position)
 {
-    execute_context_menu_later(m_context_menu, *this, menu, map_point_to_global_position(widget_position));
+    show_conventional_context_menu(menu, widget_position);
 }
 
 #if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER) || defined(LADYBIRD_HAS_WAYLAND_GPU_QUERY)

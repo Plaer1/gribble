@@ -1,0 +1,891 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <UI/Qt/RadialMenuWidget.h>
+
+#include <AK/Assertions.h>
+#include <AK/Format.h>
+#include <AK/Utf16String.h>
+#include <LibWebCommon/Interaction/BrowserCommandCatalog.h>
+#include <LibWebView/ContextMenuRequest.h>
+#include <UI/Qt/StringUtils.h>
+#include <UI/Qt/Theme.h>
+
+#include <QAction>
+#include <QApplication>
+#include <QGuiApplication>
+#include <QKeyEvent>
+#include <QHideEvent>
+#include <QLineF>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QScreen>
+#include <QWheelEvent>
+#include <QStyleHints>
+#include <algorithm>
+#include <cmath>
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+#    include <QAccessibilityHints>
+#endif
+
+namespace Ladybird {
+
+static constexpr qreal pi = 3.14159265358979323846;
+static constexpr int page_previous = -4;
+static constexpr int page_next = -5;
+
+static bool context_matches(RadialMenuWidget::Shortcut const& shortcut, WebView::ContextMenuRequest const& request)
+{
+    if (shortcut.contexts.is_empty())
+        return true;
+    for (auto const& context : shortcut.contexts) {
+        if (context == "all"_string)
+            return true;
+        if (context == "page"_string && request.kind == WebView::ContextMenuKind::Page)
+            return true;
+        if (context == "link"_string && request.kind == WebView::ContextMenuKind::Link)
+            return true;
+        if (context == "image"_string && request.kind == WebView::ContextMenuKind::Image)
+            return true;
+        if (context == "media"_string && request.kind == WebView::ContextMenuKind::Media)
+            return true;
+        if (context == "editable"_string && request.is_editable)
+            return true;
+        if (context == "selection"_string && request.selected_text.has_value())
+            return true;
+    }
+    return false;
+}
+
+static QString qstring_from_shortcut_label(RadialMenuWidget::Shortcut const& entry)
+{
+    if (!entry.label.is_empty())
+        return qstring_from_ak_string(entry.label);
+    if (!entry.command.is_empty())
+        return qstring_from_ak_string(entry.command);
+    return qstring_from_ak_string(entry.url);
+}
+
+RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Interaction::RadialMenuConfiguration options,
+    Vector<Shortcut> shortcuts, WebView::ContextMenuRequest request, bool custom_actions_allowed,
+    Function<void(QAction*)> on_native_action, Function<void(Shortcut const&)> on_shortcut,
+    Function<void()> on_cancel)
+    : QWidget(&owner, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint)
+    , m_current_native_menu(&native_menu)
+    , m_options(move(options))
+    , m_shortcuts(move(shortcuts))
+    , m_request(move(request))
+    , m_custom_actions_allowed(custom_actions_allowed)
+    , m_on_native_action(move(on_native_action))
+    , m_on_shortcut(move(on_shortcut))
+    , m_on_cancel(move(on_cancel))
+{
+    setAttribute(Qt::WA_TranslucentBackground);
+    setAttribute(Qt::WA_NoMouseReplay);
+    setAttribute(Qt::WA_ShowWithoutActivating, false);
+    setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
+    setWindowFlag(Qt::WindowDoesNotAcceptFocus, false);
+    setPalette(Theme::chrome_palette(owner));
+    setAccessibleName(tr("Radial context menu"));
+
+    m_submenu_timer.setSingleShot(true);
+    m_submenu_timer.setInterval(static_cast<int>(m_options.submenu_delay_ms));
+    QObject::connect(&m_submenu_timer, &QTimer::timeout, this, [this] { submenu_dwell_timeout(); });
+
+    m_motion_timer.setTimerType(Qt::PreciseTimer);
+    m_motion_timer.setInterval(4); // Bound animation to 240 updates per second.
+    QObject::connect(&m_motion_timer, &QTimer::timeout, this, [this] { advance_spring(); });
+    rebuild_items();
+}
+
+RadialMenuWidget::~RadialMenuWidget()
+{
+    m_submenu_timer.stop();
+    m_motion_timer.stop();
+    refresh_action_connections();
+}
+
+void RadialMenuWidget::open_at(QPoint global_anchor)
+{
+    m_global_anchor = global_anchor;
+    m_last_pointer = global_anchor;
+    m_selection_anchor = global_anchor;
+    m_parent_node_center = global_anchor;
+    m_parent_origin = global_anchor;
+    m_levels.clear();
+    m_page = 0;
+    m_hovered_item = -1;
+    m_pointer_moved_since_anchor = false;
+    rebuild_items();
+    rebuild_geometry();
+    seed_open_offsets(m_global_anchor);
+    if (m_geometry.bounds.isEmpty()) {
+        cancel();
+        return;
+    }
+    auto top_left = m_geometry.bounds.topLeft().toPoint();
+    auto size = m_geometry.bounds.size().toSize();
+    setGeometry(QRect(top_left, size));
+    show();
+    raise();
+    setFocus(Qt::PopupFocusReason);
+    start_spring();
+}
+
+void RadialMenuWidget::replace_native_menu(QMenu& native_menu)
+{
+    m_current_native_menu = &native_menu;
+    m_levels.clear();
+    m_page = 0;
+    m_hovered_item = -1;
+    m_submenu_timer.stop();
+    m_selection_anchor = m_last_pointer;
+    m_pointer_moved_since_anchor = false;
+    rebuild_items();
+    rebuild_geometry();
+    update();
+}
+
+void RadialMenuWidget::cancel()
+{
+    m_submenu_timer.stop();
+    m_motion_timer.stop();
+    auto on_cancel = AK::exchange(m_on_cancel, Function<void()> {});
+    hide();
+    if (on_cancel)
+        on_cancel();
+}
+
+void RadialMenuWidget::enter_native_menu(QMenu& menu, QPointF parent_node_center, QPointF parent_origin)
+{
+    QPointer<QMenu> guard(&menu);
+    QMetaObject::invokeMethod(&menu, "aboutToShow", Qt::DirectConnection);
+    if (!guard)
+        return;
+    m_levels.append({ m_current_native_menu, m_current_shortcuts, m_page, m_parent_node_center, m_parent_origin });
+    m_parent_node_center = parent_node_center;
+    m_parent_origin = parent_origin;
+    m_current_native_menu = guard;
+    m_current_shortcuts = nullptr;
+    m_page = 0;
+    m_hovered_item = -1;
+    m_submenu_timer.stop();
+    m_selection_anchor = m_last_pointer;
+    m_pointer_moved_since_anchor = false;
+    rebuild_items();
+    rebuild_geometry();
+    seed_open_offsets(parent_node_center);
+    start_spring();
+    update();
+}
+
+void RadialMenuWidget::enter_shortcut_menu(Vector<Shortcut> const& shortcuts, QPointF parent_node_center, QPointF parent_origin)
+{
+    m_levels.append({ m_current_native_menu, m_current_shortcuts, m_page, m_parent_node_center, m_parent_origin });
+    m_parent_node_center = parent_node_center;
+    m_parent_origin = parent_origin;
+    m_current_native_menu = nullptr;
+    m_current_shortcuts = &shortcuts;
+    m_page = 0;
+    m_hovered_item = -1;
+    m_submenu_timer.stop();
+    m_selection_anchor = m_last_pointer;
+    m_pointer_moved_since_anchor = false;
+    rebuild_items();
+    rebuild_geometry();
+    seed_open_offsets(parent_node_center);
+    start_spring();
+    update();
+}
+
+void RadialMenuWidget::rebuild_items()
+{
+    m_items.clear();
+    if (m_current_native_menu) {
+        if (m_levels.is_empty() && m_options.native_placement == Web::Interaction::RadialNativePlacement::Branch) {
+            Item branch;
+            branch.kind = ItemKind::NativeBranch;
+            branch.label = m_current_native_menu->title();
+            branch.tooltip = branch.label;
+            branch.submenu = m_current_native_menu;
+            m_items.append(move(branch));
+        } else {
+            for (auto* action : m_current_native_menu->actions()) {
+                if (!action || !action->isVisible() || action->isSeparator())
+                    continue;
+                if (!m_options.show_disabled && !action->isEnabled())
+                    continue;
+                Item item;
+                item.label = action->text();
+                item.tooltip = action->toolTip();
+                item.icon = action->icon();
+                item.action = action;
+                item.enabled = action->isEnabled();
+                item.checkable = action->isCheckable();
+                item.checked = action->isChecked();
+                item.submenu = action->menu();
+                item.kind = item.submenu ? ItemKind::NativeSubmenu : ItemKind::NativeAction;
+                m_items.append(move(item));
+            }
+        }
+    }
+
+    auto append_shortcut = [&](Shortcut const& shortcut) {
+        if (!context_matches(shortcut, m_request))
+            return;
+        Item item;
+        item.shortcut = &shortcut;
+        item.label = qstring_from_shortcut_label(shortcut);
+        item.enabled = true;
+        switch (shortcut.kind) {
+        case Web::Interaction::RadialEntryKind::Command: {
+            item.kind = ItemKind::ShortcutCommand;
+            auto command = Web::Interaction::browser_command_by_id(shortcut.command.bytes_as_string_view());
+            item.enabled = command.has_value();
+            if (command.has_value()) {
+                auto required = command->required_contexts;
+                if ((required & (Web::Interaction::BrowserCommandWindow | Web::Interaction::BrowserCommandActiveTab)) && !m_custom_actions_allowed)
+                    item.enabled = false;
+                if ((required & Web::Interaction::BrowserCommandHoveredLink) && !m_request.link_navigation.has_value())
+                    item.enabled = false;
+                if ((required & Web::Interaction::BrowserCommandSelectedText) && !m_request.selected_text.has_value())
+                    item.enabled = false;
+                if ((required & Web::Interaction::BrowserCommandImage) && m_request.kind != WebView::ContextMenuKind::Image)
+                    item.enabled = false;
+                if ((required & Web::Interaction::BrowserCommandMedia) && m_request.kind != WebView::ContextMenuKind::Media)
+                    item.enabled = false;
+            }
+            if (!m_options.show_disabled && !item.enabled)
+                return;
+            break;
+        }
+        case Web::Interaction::RadialEntryKind::URL:
+            item.kind = ItemKind::ShortcutURL;
+            break;
+        case Web::Interaction::RadialEntryKind::Submenu:
+            item.kind = ItemKind::ShortcutSubmenu;
+            break;
+        }
+        m_items.append(move(item));
+    };
+    if (m_current_shortcuts) {
+        for (auto const& shortcut : *m_current_shortcuts)
+            append_shortcut(shortcut);
+    } else if (m_levels.is_empty()) {
+        for (auto const& shortcut : m_shortcuts)
+            append_shortcut(shortcut);
+    }
+
+    refresh_action_connections();
+}
+
+void RadialMenuWidget::rebuild_geometry()
+{
+    auto* screen = QGuiApplication::screenAt(m_global_anchor);
+    if (!screen)
+        screen = QGuiApplication::primaryScreen();
+    if (!screen) {
+        m_geometry = {};
+        return;
+    }
+    auto safe = QRectF(screen->availableGeometry());
+    m_geometry = RadialMenuGeometry::calculate(safe, m_global_anchor, static_cast<int>(m_items.size()), m_options, m_page,
+        !m_levels.is_empty(), m_parent_node_center, m_parent_origin);
+    if (m_geometry.page_size > 0)
+        m_page = m_geometry.first_visible_index / m_geometry.page_size;
+    if (m_geometry.bounds.isEmpty())
+        m_geometry.bounds = safe;
+    setGeometry(QRect(m_geometry.bounds.topLeft().toPoint(), m_geometry.bounds.size().toSize()));
+
+    m_offsets.clear();
+    m_velocities.clear();
+    for (auto const& node : m_geometry.nodes) {
+        m_offsets.append(QPointF(0, 0));
+        m_velocities.append(QPointF(0, 0));
+    }
+}
+
+void RadialMenuWidget::refresh_action_connections()
+{
+    for (auto const& connection : m_action_connections)
+        QObject::disconnect(connection);
+    m_action_connections.clear();
+    for (auto const& item : m_items) {
+        if (!item.action)
+            continue;
+        m_action_connections.append(QObject::connect(item.action, &QAction::changed, this, [this] {
+            rebuild_items();
+            rebuild_geometry();
+            m_hovered_item = -1;
+            m_submenu_timer.stop();
+            m_selection_anchor = m_last_pointer;
+            m_pointer_moved_since_anchor = false;
+            update();
+        }));
+        m_action_connections.append(QObject::connect(item.action, &QObject::destroyed, this, [this] {
+            rebuild_items();
+            rebuild_geometry();
+            m_hovered_item = -1;
+            m_submenu_timer.stop();
+            m_selection_anchor = m_last_pointer;
+            m_pointer_moved_since_anchor = false;
+            update();
+        }));
+    }
+}
+
+void RadialMenuWidget::paintEvent(QPaintEvent*)
+{
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setRenderHint(QPainter::TextAntialiasing);
+    painter.setOpacity(m_options.menu_opacity);
+
+    auto center = m_geometry.center - QPointF(geometry().topLeft());
+    auto dim = QColor(0, 0, 0, qRound(std::clamp(m_options.dim_opacity, 0.0, 0.65) * 255));
+    painter.fillRect(rect(), dim);
+
+    QPainterPath tether;
+    tether.moveTo(center);
+    tether.lineTo(QPointF(m_global_anchor - geometry().topLeft()));
+    painter.setPen(QPen(palette().color(QPalette::Highlight), 1.4));
+    painter.drawPath(tether);
+
+    if (m_options.layout == Web::Interaction::RadialMenuLayout::Wheel && !m_geometry.nodes.isEmpty()) {
+        for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
+            auto const& node = m_geometry.nodes[index];
+            auto node_center = node.target_center - QPointF(geometry().topLeft());
+            auto node_radius = QLineF(center, node_center).length();
+            auto ring_count = 0;
+            for (auto const& candidate : m_geometry.nodes) {
+                auto candidate_center = candidate.target_center - QPointF(geometry().topLeft());
+                if (std::abs(QLineF(center, candidate_center).length() - node_radius) < 1.0)
+                    ++ring_count;
+            }
+            auto sector = 360.0 / std::max(1, ring_count);
+            auto first_angle = (node.angle_degrees - sector * 0.45) * pi / 180.0;
+            auto last_angle = (node.angle_degrees + sector * 0.45) * pi / 180.0;
+            auto outer_radius = node_radius + node.rect.width() * 0.72;
+            QPainterPath wedge;
+            wedge.moveTo(center);
+            for (int sample = 0; sample <= 10; ++sample) {
+                auto angle = first_angle + (last_angle - first_angle) * sample / 10.0;
+                wedge.lineTo(QPointF(center.x() + std::cos(angle) * outer_radius, center.y() + std::sin(angle) * outer_radius));
+            }
+            wedge.closeSubpath();
+            auto shade = palette().color(index % 2 ? QPalette::Button : QPalette::AlternateBase);
+            shade.setAlpha(210);
+            painter.setPen(QPen(palette().color(QPalette::Mid), 0.8));
+            painter.setBrush(shade);
+            painter.drawPath(wedge);
+        }
+    } else if (m_options.layout == Web::Interaction::RadialMenuLayout::Curved && !m_geometry.nodes.isEmpty()) {
+        painter.setPen(QPen(palette().color(QPalette::Mid), 1.2));
+        for (auto const& node : m_geometry.nodes) {
+            auto target = node.target_center - QPointF(geometry().topLeft());
+            auto midpoint = (center + target) / 2;
+            auto perpendicular = QPointF(-(target.y() - center.y()), target.x() - center.x());
+            auto length = std::max<qreal>(1, std::hypot(perpendicular.x(), perpendicular.y()));
+            midpoint += perpendicular / length * (m_options.submenu_curve * 14.0);
+            QPainterPath curve;
+            curve.moveTo(center);
+            curve.quadTo(midpoint, target);
+            painter.drawPath(curve);
+        }
+    } else if (m_options.layout == Web::Interaction::RadialMenuLayout::Spiral && m_geometry.nodes.size() > 1) {
+        QPainterPath spiral;
+        spiral.moveTo(center);
+        for (auto const& node : m_geometry.nodes)
+            spiral.lineTo(node.target_center - QPointF(geometry().topLeft()));
+        painter.setPen(QPen(palette().color(QPalette::Mid), 1.2));
+        painter.drawPath(spiral);
+    }
+
+    for (qsizetype i = 0; i < m_geometry.nodes.size(); ++i) {
+        auto const& geometry = m_geometry.nodes[i];
+        auto content_index = geometry.item_index;
+        if (content_index < 0 || content_index >= m_items.size())
+            continue;
+        auto node_rect = geometry.rect.translated(-QPointF(this->geometry().topLeft()));
+        if (i < m_offsets.size())
+            node_rect.translate(m_offsets[i]);
+        auto hovered = content_index == m_hovered_item;
+        if (hovered)
+            node_rect = QRectF(node_rect.center() - node_rect.size() * m_options.hover_scale / 2, node_rect.size() * m_options.hover_scale);
+
+        auto enabled = true;
+        auto checked = false;
+        auto checkable = false;
+        QString label;
+        QString tooltip;
+        QIcon icon;
+        auto const& item = m_items[content_index];
+        label = item.label;
+        tooltip = item.tooltip;
+        icon = item.icon;
+        enabled = item.enabled;
+        checked = item.checked;
+        checkable = item.checkable;
+
+        QColor background = palette().color(QPalette::Button);
+        if (!enabled)
+            background = palette().color(QPalette::Mid);
+        if (hovered)
+            background = palette().color(QPalette::Highlight);
+        painter.setPen(QPen(palette().color(QPalette::Mid), 1));
+        painter.setBrush(background);
+        if (m_options.layout == Web::Interaction::RadialMenuLayout::Petals)
+            painter.drawRoundedRect(node_rect, node_rect.width() * 0.32, node_rect.height() * 0.32);
+        else
+            painter.drawEllipse(node_rect);
+        if (checked) {
+            painter.setPen(QPen(palette().color(QPalette::Highlight), 2));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawEllipse(node_rect.adjusted(3, 3, -3, -3));
+        }
+        if (!icon.isNull()) {
+            auto icon_rect = node_rect.adjusted(node_rect.width() * 0.24, node_rect.height() * 0.24, -node_rect.width() * 0.24, -node_rect.height() * 0.24);
+            icon.paint(&painter, icon_rect.toAlignedRect());
+        } else if (checkable) {
+            painter.setPen(palette().color(QPalette::ButtonText));
+            painter.drawText(node_rect, Qt::AlignCenter, checked ? QStringLiteral("✓") : QStringLiteral("○"));
+        }
+        if (m_options.show_labels && !label.isEmpty()) {
+            auto label_width = std::max(node_rect.width(), m_options.label_width);
+            label_width = std::min(label_width, static_cast<qreal>(std::max(0, width() - 8)));
+            QRectF label_rect(node_rect.center().x() - label_width / 2, node_rect.bottom() + 3, label_width, 24);
+            auto text_color = enabled ? palette().color(QPalette::WindowText) : palette().color(QPalette::Mid);
+            painter.setPen(text_color);
+            painter.drawText(label_rect, Qt::AlignHCenter | Qt::AlignTop | Qt::TextSingleLine | Qt::TextHideMnemonic, label);
+        }
+    }
+
+    auto center_radius = std::max(16.0, m_options.dead_zone);
+    painter.setPen(QPen(palette().color(QPalette::Highlight), 1.4));
+    painter.setBrush(palette().color(QPalette::Window));
+    painter.drawEllipse(center, center_radius, center_radius);
+    painter.setPen(palette().color(QPalette::WindowText));
+    painter.drawText(QRectF(center.x() - center_radius + 11, center.y() - 18, center_radius * 2 - 22, 36), Qt::AlignCenter, center_label());
+    if (m_geometry.page_size > 0) {
+        auto page_count = (static_cast<int>(m_items.size()) + m_geometry.page_size - 1) / m_geometry.page_size;
+        if (page_count > 1) {
+            painter.drawText(QRectF(center.x() - center_radius, center.y() - 11, 14, 22), Qt::AlignCenter, QStringLiteral("‹"));
+            painter.drawText(QRectF(center.x() + center_radius - 14, center.y() - 11, 14, 22), Qt::AlignCenter, QStringLiteral("›"));
+        }
+    }
+}
+
+void RadialMenuWidget::mouseMoveEvent(QMouseEvent* event)
+{
+    m_last_pointer = event->globalPosition();
+    if ((event->globalPosition() - m_selection_anchor).manhattanLength() >= std::max(4, QApplication::startDragDistance() / 2))
+        m_pointer_moved_since_anchor = true;
+    auto next_hover = hit_test(event->position());
+    set_hovered_item(next_hover);
+    event->accept();
+}
+
+void RadialMenuWidget::mousePressEvent(QMouseEvent* event)
+{
+    m_pressed_item = hit_test(event->position());
+    if (event->button() == Qt::MouseButton::LeftButton)
+        event->accept();
+    else if (event->button() == Qt::MouseButton::RightButton)
+        event->accept();
+    else
+        event->ignore();
+}
+
+void RadialMenuWidget::mouseReleaseEvent(QMouseEvent* event)
+{
+    auto released_item = hit_test(event->position());
+    if (event->button() == Qt::MouseButton::RightButton) {
+        if (m_pointer_moved_since_anchor && (released_item == page_previous || released_item == page_next || released_item == -3)) {
+            activate_item(released_item);
+        } else if (m_options.selection_mode != Web::Interaction::RadialSelectionMode::Click) {
+            if (released_item >= 0 && m_pointer_moved_since_anchor)
+                activate_item(released_item);
+        }
+    } else if (event->button() == Qt::MouseButton::LeftButton && m_options.selection_mode != Web::Interaction::RadialSelectionMode::Release) {
+        if (released_item == page_previous || released_item == page_next || released_item == -3 || (released_item >= 0 && released_item == m_pressed_item))
+            activate_item(released_item);
+    }
+    m_pressed_item = -1;
+    event->accept();
+}
+
+void RadialMenuWidget::keyPressEvent(QKeyEvent* event)
+{
+    if (event->key() == Qt::Key_Escape) {
+        cancel();
+        event->accept();
+        return;
+    }
+    if (event->modifiers().testFlag(Qt::ControlModifier) && event->key() == Qt::Key_Left) {
+        page_by(-1);
+        event->accept();
+        return;
+    }
+    if (event->modifiers().testFlag(Qt::ControlModifier) && event->key() == Qt::Key_Right) {
+        page_by(1);
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Back || event->key() == Qt::Key_Left) {
+        if (!m_levels.is_empty())
+            return_to_parent();
+        else
+            cancel();
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter || event->key() == Qt::Key_Space) {
+        if (m_hovered_item == page_previous || m_hovered_item == page_next || m_hovered_item == -3 || m_hovered_item >= 0)
+            activate_item(m_hovered_item);
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Right && m_hovered_item >= 0) {
+        if (m_hovered_item >= 0 && m_hovered_item < m_items.size()) {
+            auto const& item = m_items[m_hovered_item];
+            if (item.submenu)
+                activate_item(m_hovered_item);
+        }
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_PageDown) {
+        page_by(1);
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_PageUp) {
+        page_by(-1);
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Tab || event->key() == Qt::Key_Down || event->key() == Qt::Key_Up) {
+        if (!m_geometry.nodes.isEmpty()) {
+            auto current = 0;
+            for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
+                if (m_geometry.nodes[index].item_index == m_hovered_item) {
+                    current = index;
+                    break;
+                }
+            }
+            set_hovered_item(m_geometry.nodes[(current + 1) % m_geometry.nodes.size()].item_index);
+        }
+        event->accept();
+        return;
+    }
+    QWidget::keyPressEvent(event);
+}
+
+void RadialMenuWidget::wheelEvent(QWheelEvent* event)
+{
+    auto delta = event->angleDelta().y();
+    if (delta != 0)
+        page_by(delta < 0 ? 1 : -1);
+    event->accept();
+}
+
+void RadialMenuWidget::hideEvent(QHideEvent* event)
+{
+    m_motion_timer.stop();
+    m_submenu_timer.stop();
+    m_pressed_item = -1;
+    QWidget::hideEvent(event);
+}
+
+bool RadialMenuWidget::event(QEvent* event)
+{
+    if (event->type() == QEvent::UngrabMouse && isVisible()) {
+        // A popup takes the grab from the originating view on purpose. The controller owns cancellation policy.
+        event->accept();
+        return true;
+    }
+    return QWidget::event(event);
+}
+
+void RadialMenuWidget::set_hovered_item(int index)
+{
+    if (index == m_hovered_item)
+        return;
+    m_hovered_item = index;
+    if (index >= 0 && index < m_items.size()) {
+        setAccessibleDescription(m_items[index].label);
+        setToolTip(m_items[index].tooltip.isEmpty() ? m_items[index].label : m_items[index].tooltip);
+    } else if (index == -3) {
+        setAccessibleDescription(center_label());
+    } else if (index == page_previous) {
+        setAccessibleDescription(tr("Previous page"));
+    } else if (index == page_next) {
+        setAccessibleDescription(tr("Next page"));
+    }
+    schedule_submenu_if_needed(index);
+    start_spring();
+    update();
+}
+
+int RadialMenuWidget::hit_test(QPointF point) const
+{
+    for (qsizetype index = m_geometry.nodes.size() - 1; index >= 0; --index) {
+        auto rect = m_geometry.nodes[index].rect.translated(-QPointF(geometry().topLeft()));
+        if (index < m_offsets.size() && m_options.animated_hit_targets)
+            rect.translate(m_offsets[index]);
+        if (!rect.contains(point))
+            continue;
+        auto item_index = m_geometry.nodes[index].item_index;
+        if (item_index < 0 || item_index >= m_items.size())
+            continue;
+        if (!m_items[item_index].enabled)
+            return -1;
+        return item_index;
+    }
+    auto center = m_geometry.center - QPointF(geometry().topLeft());
+    auto page_count = m_geometry.page_size > 0 ? (static_cast<int>(m_items.size()) + m_geometry.page_size - 1) / m_geometry.page_size : 1;
+    if (page_count > 1) {
+        auto radius = std::max(16.0, m_options.dead_zone);
+        if (QRectF(center.x() - radius, center.y() - 11, 14, 22).contains(point))
+            return page_previous;
+        if (QRectF(center.x() + radius - 14, center.y() - 11, 14, 22).contains(point))
+            return page_next;
+    }
+    if (QLineF(point, center).length() <= m_options.dead_zone)
+        return -3;
+    return -1;
+}
+
+void RadialMenuWidget::activate_item(int item_index)
+{
+    if (item_index == page_previous) {
+        page_by(-1);
+        return;
+    }
+    if (item_index == page_next) {
+        page_by(1);
+        return;
+    }
+    if (item_index == -3) {
+        if (m_options.center_action == Web::Interaction::RadialCenterAction::Back)
+            return_to_parent();
+        else
+            cancel();
+        return;
+    }
+    if (item_index < 0 || item_index >= m_items.size())
+        return;
+
+    auto const& item = m_items[item_index];
+    if (!item.enabled)
+        return;
+    QPointF selected_center = m_geometry.center;
+    for (auto const& node : m_geometry.nodes) {
+        if (node.item_index == item_index) {
+            selected_center = node.target_center;
+            break;
+        }
+    }
+    if (item.submenu) {
+        enter_native_menu(*item.submenu, selected_center, m_geometry.center);
+        return;
+    }
+    if (item.kind == ItemKind::ShortcutSubmenu && item.shortcut) {
+        enter_shortcut_menu(item.shortcut->children, selected_center, m_geometry.center);
+        return;
+    }
+    if (item.kind == ItemKind::Back) {
+        return_to_parent();
+        return;
+    }
+    if (item.kind == ItemKind::Cancel) {
+        cancel();
+        return;
+    }
+
+    auto action = item.action;
+    auto shortcut = item.shortcut;
+    QPointer<RadialMenuWidget> guard(this);
+    hide();
+    m_motion_timer.stop();
+    if (action) {
+        QTimer::singleShot(0, this, [guard, action] {
+            if (!guard || !action || !action->isEnabled() || !guard->m_on_native_action)
+                return;
+            guard->m_on_native_action(action.data());
+        });
+    } else if (shortcut) {
+        QTimer::singleShot(0, this, [guard, shortcut] {
+            if (!guard || !shortcut || !guard->m_on_shortcut)
+                return;
+            guard->m_on_shortcut(*shortcut);
+        });
+    }
+}
+
+void RadialMenuWidget::return_to_parent()
+{
+    if (m_levels.is_empty()) {
+        if (m_options.center_action == Web::Interaction::RadialCenterAction::Cancel)
+            cancel();
+        return;
+    }
+    auto level = m_levels.take_last();
+    m_selection_anchor = m_last_pointer;
+    m_pointer_moved_since_anchor = false;
+    m_hovered_item = -1;
+    m_submenu_timer.stop();
+    m_current_native_menu = level.native_menu;
+    m_current_shortcuts = level.shortcuts;
+    m_page = level.page;
+    m_parent_node_center = level.parent_node_center;
+    m_parent_origin = level.parent_origin;
+    rebuild_items();
+    rebuild_geometry();
+    seed_open_offsets(m_global_anchor);
+    start_spring();
+    update();
+}
+
+void RadialMenuWidget::page_by(int delta)
+{
+    auto page_capacity = std::max(1, m_geometry.page_size);
+    auto page_count = std::max(1, (static_cast<int>(m_items.size()) + page_capacity - 1) / page_capacity);
+    auto next = std::clamp(m_page + delta, 0, page_count - 1);
+    if (next == m_page)
+        return;
+    m_page = next;
+    m_selection_anchor = m_last_pointer;
+    m_pointer_moved_since_anchor = false;
+    m_hovered_item = -1;
+    m_submenu_timer.stop();
+    rebuild_geometry();
+    seed_open_offsets(m_global_anchor);
+    start_spring();
+    update();
+}
+
+void RadialMenuWidget::schedule_submenu_if_needed(int item_index)
+{
+    m_submenu_timer.stop();
+    m_submenu_candidate = item_index;
+    if (item_index >= 0 && item_index < m_items.size() && m_items[item_index].submenu)
+        m_submenu_timer.start(static_cast<int>(m_options.submenu_delay_ms));
+}
+
+void RadialMenuWidget::submenu_dwell_timeout()
+{
+    if (m_submenu_candidate != m_hovered_item)
+        return;
+    activate_item(m_submenu_candidate);
+}
+
+void RadialMenuWidget::seed_open_offsets(QPointF origin)
+{
+    for (qsizetype index = 0; index < m_geometry.nodes.size() && index < m_offsets.size(); ++index) {
+        auto delta = origin - m_geometry.nodes[index].target_center;
+        auto length = std::hypot(delta.x(), delta.y());
+        if (length < 0.001) {
+            auto angle = m_geometry.nodes[index].angle_degrees * pi / 180.0;
+            delta = { std::cos(angle), std::sin(angle) };
+            length = 1.0;
+        }
+        m_offsets[index] = delta / length * std::min<qreal>(36.0, length);
+        m_velocities[index] = {};
+    }
+}
+
+void RadialMenuWidget::start_spring()
+{
+    if (!should_use_motion()) {
+        std::fill(m_offsets.begin(), m_offsets.end(), QPointF(0, 0));
+        std::fill(m_velocities.begin(), m_velocities.end(), QPointF(0, 0));
+        m_motion_timer.stop();
+        update();
+        return;
+    }
+    if (m_motion_timer.isActive())
+        return;
+    m_motion_clock.start();
+    m_motion_timer.start();
+}
+
+void RadialMenuWidget::advance_spring()
+{
+    if (!isVisible() || m_offsets.isEmpty()) {
+        m_motion_timer.stop();
+        return;
+    }
+    auto dt = std::clamp(m_motion_clock.restart() / 1000.0, 0.001, 0.04);
+    auto mass = std::max(0.2, m_options.mass);
+    auto substeps = std::clamp(static_cast<int>(std::ceil(dt / 0.001)), 1, 40);
+    auto step = dt / substeps;
+    bool unsettled = false;
+    for (qsizetype i = 0; i < m_offsets.size(); ++i) {
+        auto offset = m_offsets[i];
+        auto velocity = m_velocities[i];
+        auto pointer = m_last_pointer - m_geometry.nodes[i].target_center;
+        auto distance = std::max<qreal>(1, std::hypot(pointer.x(), pointer.y()));
+        QPointF interaction_force;
+        if (distance < m_options.node_size * 1.5)
+            interaction_force = pointer / distance * (m_options.attraction * 18.0 - m_options.repulsion * 12.0);
+        auto stiffness = std::max(1.0, m_options.stiffness);
+        auto equilibrium_offset = interaction_force / stiffness;
+        for (int substep = 0; substep < substeps; ++substep) {
+            auto acceleration = (-offset * stiffness - velocity * m_options.damping + interaction_force) / mass;
+            if (!std::isfinite(acceleration.x()) || !std::isfinite(acceleration.y())) {
+                offset = {};
+                velocity = {};
+                break;
+            }
+            velocity += acceleration * step;
+            auto speed = std::hypot(velocity.x(), velocity.y());
+            if (speed > 1200)
+                velocity *= 1200 / speed;
+            offset += velocity * step;
+            auto displacement = std::hypot(offset.x(), offset.y());
+            if (displacement > 48)
+                offset *= 48 / displacement;
+        }
+        m_velocities[i] = velocity;
+        m_offsets[i] = offset;
+        auto equilibrium_error = offset - equilibrium_offset;
+        if (std::hypot(equilibrium_error.x(), equilibrium_error.y()) > 0.25 || std::hypot(velocity.x(), velocity.y()) > 0.25)
+            unsettled = true;
+    }
+    update();
+    if (!unsettled)
+        m_motion_timer.stop();
+}
+
+bool RadialMenuWidget::should_use_motion() const
+{
+    if (!m_options.motion_enabled)
+        return false;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    if (m_options.respect_reduced_motion && QGuiApplication::styleHints()->accessibility()->motionPreference() == Qt::MotionPreference::ReducedMotion)
+        return false;
+#endif
+    return true;
+}
+
+QString RadialMenuWidget::center_label() const
+{
+    if (m_geometry.page_size > 0) {
+        auto page_count = (static_cast<int>(m_items.size()) + m_geometry.page_size - 1) / m_geometry.page_size;
+        if (page_count > 1)
+            return QStringLiteral("%1/%2").arg(m_page + 1).arg(page_count);
+    }
+    if (!m_levels.is_empty())
+        return tr("Back");
+    return m_options.center_action == Web::Interaction::RadialCenterAction::Back ? tr("Back") : tr("Cancel");
+}
+
+}

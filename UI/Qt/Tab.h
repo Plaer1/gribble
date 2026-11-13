@@ -31,6 +31,7 @@
 #include <QElapsedTimer>
 #include <QLabel>
 #include <QMenu>
+#include <QMetaObject>
 #include <QPointer>
 #include <QPushButton>
 #include <QToolButton>
@@ -221,10 +222,12 @@ private:
 
     virtual void tab_settings_changed() override;
     virtual void gesture_settings_changed() override;
+    virtual void mouse_settings_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
     void recreate_location_edit_icons();
     void update_gesture_input_filter();
+    void connect_radial_tab_change();
     void update_chrome_style();
     void update_tab_title();
     void leave_report_review();
@@ -285,6 +288,7 @@ private:
     QAction* m_reload_bypassing_cache_action { nullptr };
     QAction* m_stop_action { nullptr };
     GestureInputFilter* m_gesture_input_filter { nullptr };
+    QMetaObject::Connection m_radial_tab_change_connection;
     Optional<URL::URL> m_gesture_hovered_link;
     QAction* m_pin_tab_action { nullptr };
     WebView::TabPerformanceStats m_performance_stats;

@@ -23,6 +23,7 @@
 #include <LibGfx/Rect.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Forward.h>
+#include <LibWebCommon/Interaction/MouseConfiguration.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/AccessibilityTreeManager.h>
 #include <LibWebView/BrowsingSession.h>
@@ -101,6 +102,7 @@ class CrashReportReviewWidget;
 class PageOverlay;
 class ScreenshotViewer;
 class SelectDropdown;
+class RadialMenuController;
 
 struct WebCompatReportCapture {
     WebView::WebCompatReport::Page page;
@@ -169,6 +171,13 @@ public:
     virtual void focusInEvent(QFocusEvent*) override;
     virtual void focusOutEvent(QFocusEvent*) override;
     void update_page_focus();
+
+    // A Tab binds these to its exact active view/window. The link URL is from the original context-menu request.
+    Function<bool()> on_can_open_radial_menu;
+    Function<bool(Web::Interaction::RadialMenuEntry const&, Optional<URL::URL>)> on_radial_shortcut;
+    void reconfigure_mouse_interactions();
+    void cancel_radial_menu();
+    void show_conventional_context_menu(Menu&, Gfx::IntPoint);
     virtual bool event(QEvent*) override;
 
     void set_viewport_rect(Gfx::IntRect);
@@ -223,6 +232,7 @@ signals:
 
 private:
     // ^RemoteView
+    virtual bool try_show_radial_context_menu(Menu&, WebView::ContextMenuRequest const&) override;
     virtual void show_context_menu(Menu&, Gfx::IntPoint widget_position) override;
     virtual Optional<ScreenRects> screen_rects() const override;
     virtual void update_zoom() override;
@@ -333,6 +343,7 @@ private:
 
     QPointer<SelectDropdown> m_select_dropdown;
     QPointer<QMenu> m_context_menu;
+    OwnPtr<RadialMenuController> m_radial_menu_controller;
 
     PageOverlay* m_crash_overlay { nullptr };
     CrashOverlayUrlLabel* m_crash_overlay_url { nullptr };

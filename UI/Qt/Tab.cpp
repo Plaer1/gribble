@@ -80,9 +80,20 @@ namespace Ladybird {
 static constexpr int HOVER_TEXT_CORNER_RADIUS = 4;
 static constexpr int HOVER_TEXT_VERTICAL_PADDING = 2 + 1;
 
+static bool radial_shortcut_url_is_allowed(URL::URL const& url)
+{
+    if (!url.scheme().is_one_of("http"sv, "https"sv, "about"sv) || !url.username().is_empty() || !url.password().is_empty())
+        return false;
+    if (url.scheme().is_one_of("http"sv, "https"sv))
+        return url.host().has_value() && !url.host()->is_empty_host();
+    return true;
+}
+
 static GestureRecognizer::Configuration runtime_gesture_configuration()
 {
     auto configuration = Application::settings().gesture_settings();
+    if (Application::settings().mouse_settings().mode != Web::Interaction::MouseInteractionMode::Gestures)
+        configuration.enabled = false;
     configuration.bindings.remove_all_matching([](auto const& binding) {
         return !Web::Interaction::browser_command_by_id(binding.command).has_value();
     });
@@ -470,6 +481,30 @@ void Tab::initialize(Optional<u64> hub_view_id)
             weak_tab->m_view->cancel_mouse_press();
     };
     m_gesture_input_filter = new GestureInputFilter(*m_view, AK::move(gesture_configuration), AK::move(gesture_callbacks));
+    m_view->on_can_open_radial_menu = [weak_tab] {
+        auto* tab = weak_tab.data();
+        return tab && tab->m_view && tab->m_window && tab->isVisible() && tab->m_window->isActiveWindow()
+            && tab->m_window->current_tab() == tab && Application::the().active_tab() == tab;
+    };
+    m_view->on_radial_shortcut = [weak_tab](Web::Interaction::RadialMenuEntry const& entry, Optional<URL::URL> captured_link) {
+        auto* tab = weak_tab.data();
+        if (!tab || !tab->m_view || !tab->m_window || !tab->isVisible() || !tab->m_window->isActiveWindow()
+            || tab->m_window->current_tab() != tab || Application::the().active_tab() != tab)
+            return false;
+
+        if (entry.kind == Web::Interaction::RadialEntryKind::Command)
+            return BrowserCommandDispatcher::dispatch(*tab, entry.command, { .hovered_link = AK::move(captured_link) });
+        if (entry.kind != Web::Interaction::RadialEntryKind::URL)
+            return false;
+
+        auto target = URL::Parser::basic_parse(entry.url.bytes_as_string_view());
+        if (!target.has_value() || !radial_shortcut_url_is_allowed(target.value()))
+            return false;
+        auto activation = entry.background ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes;
+        return tab->m_window->try_new_tab_from_url(target.value(), activation, BrowserWindow::TabLocation::after_tab(*tab)) != nullptr;
+    };
+    m_view->reconfigure_mouse_interactions();
+    connect_radial_tab_change();
 
     // NB: A page can block many requests in a burst while it loads, so the open popover catches up with them at most
     //     ten times a second rather than for each one.
@@ -571,6 +606,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
     view().on_load_start = [this] {
         if (m_gesture_input_filter)
             m_gesture_input_filter->cancel();
+        if (m_view)
+            m_view->cancel_radial_menu();
         m_gesture_hovered_link.clear();
         m_window->on_tab_load_start(*this);
     };
@@ -584,6 +621,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
 
     view().on_top_level_navigation_commit = [this] {
+        if (m_view)
+            m_view->cancel_radial_menu();
         m_has_unsaved_user_input = false;
         m_permission_granted_for_document = false;
         m_gesture_hovered_link.clear();
@@ -601,6 +640,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
 
     view().on_url_change = [this](auto const& url) {
         m_window->cancel_inline_tab_address_editor(m_session_tab_id);
+        if (m_view)
+            m_view->cancel_radial_menu();
         m_gesture_hovered_link.clear();
         m_location_edit->set_url(url);
         m_window->tab_widget().update_bookmarks_bar_visibility();
@@ -725,6 +766,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
 
     view().on_before_browser_initiated_navigation = [this] {
+        if (m_view)
+            m_view->cancel_radial_menu();
         m_suppress_javascript_dialogs_until_navigation = true;
         m_javascript_dialog->dismiss();
     };
@@ -1242,6 +1285,8 @@ void Tab::create_tab_context_menu()
 Tab::~Tab()
 {
     restore_view_from_tile();
+    if (m_view)
+        m_view->cancel_radial_menu();
     if (m_gesture_input_filter)
         m_gesture_input_filter->cancel();
     delete m_location_edit;
@@ -1250,6 +1295,7 @@ Tab::~Tab()
 WebContentView& Tab::detach_view_for_tile(QWidget* parent)
 {
     VERIFY(m_view);
+    m_view->cancel_radial_menu();
     VERIFY(parent);
     if (auto* tab_layout = qobject_cast<QBoxLayout*>(layout()))
         tab_layout->removeWidget(m_view);
@@ -1361,17 +1407,30 @@ void Tab::focus_location_editor(FocusRingTransition focus_ring_transition)
     m_location_edit->show_autocomplete();
 }
 
+void Tab::connect_radial_tab_change()
+{
+    if (!m_window)
+        return;
+    m_radial_tab_change_connection = QObject::connect(&m_window->tab_widget(), &TabWidget::current_tab_changed, this, [this](int) {
+        if (m_view && m_window && m_window->current_tab() != this)
+            m_view->cancel_radial_menu();
+    });
+}
+
 void Tab::set_window(BrowserWindow& window)
 {
     if (&window == m_window)
         return;
 
-    if (!is_loaded()) {
-        m_window = &window;
-        return;
-    }
-
+    if (m_view)
+        m_view->cancel_radial_menu();
+    QObject::disconnect(m_radial_tab_change_connection);
     m_window = &window;
+    connect_radial_tab_change();
+
+    if (!is_loaded())
+        return;
+
     recreate_location_edit_icons();
 
     // The tab's pages hold the geometry of the window that hosted them until now.
@@ -1517,10 +1576,21 @@ void Tab::gesture_settings_changed()
     update_gesture_input_filter();
 }
 
+void Tab::mouse_settings_changed()
+{
+    if (!m_view)
+        return;
+    m_view->cancel_radial_menu();
+    m_view->reconfigure_mouse_interactions();
+    update_gesture_input_filter();
+}
+
 void Tab::update_gesture_input_filter()
 {
-    if (m_gesture_input_filter)
+    if (m_gesture_input_filter) {
+        m_gesture_input_filter->cancel();
         m_gesture_input_filter->reconfigure(runtime_gesture_configuration());
+    }
 }
 
 void Tab::config_variable_changed(WebView::ConfigVariableID variable)
@@ -1614,6 +1684,8 @@ void Tab::resizeEvent(QResizeEvent* event)
 
 void Tab::hideEvent(QHideEvent* event)
 {
+    if (m_view)
+        m_view->cancel_radial_menu();
     if (m_gesture_input_filter)
         m_gesture_input_filter->cancel();
     QWidget::hideEvent(event);

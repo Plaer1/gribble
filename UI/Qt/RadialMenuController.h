@@ -1,0 +1,38 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/OwnPtr.h>
+#include <LibWebCommon/Interaction/MouseConfiguration.h>
+#include <LibWebView/ContextMenuRequest.h>
+
+class QMouseEvent;
+
+namespace Ladybird {
+
+class Menu;
+class WebContentView;
+
+// Owns the delayed right-press decision and the one transient radial presentation for a loaded view.
+class RadialMenuController {
+public:
+    explicit RadialMenuController(WebContentView&);
+    ~RadialMenuController();
+
+    void reconfigure(Web::Interaction::MouseConfiguration const&);
+    void handle_native_mouse_press(QMouseEvent const&);
+    void handle_native_mouse_move(QMouseEvent const&);
+    void handle_native_mouse_release(QMouseEvent const&);
+    bool take_context_menu(Menu&, WebView::ContextMenuRequest const&);
+    void cancel(bool discard_late_request = false);
+
+private:
+    class Impl;
+    OwnPtr<Impl> m_impl;
+};
+
+}
