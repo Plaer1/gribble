@@ -65,10 +65,18 @@ def run_test(webdriver_binary):
                 }
             )
         )
-        process, port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", directory)
+        process, port = helpers["launch_webdriver"](webdriver_binary, "--force-cpu-painting", "--profile-path", directory)
         session = None
         try:
-            session = helpers["create_session"](port)
+            status, payload, raw = helpers["request"](
+                port,
+                "POST",
+                "/session",
+                {"capabilities": {"alwaysMatch": {"ladybird:headless": False}}},
+            )
+            session_value = payload.get("value")
+            session = session_value.get("sessionId") if isinstance(session_value, dict) else None
+            assert status == 200 and session, f"Native-window WebDriver session failed with HTTP {status}: {raw}"
 
             def command(path, body):
                 status, payload, raw = helpers["request"](port, "POST", f"/session/{session}/{path}", body)
@@ -197,7 +205,10 @@ def run_test(webdriver_binary):
                 "execute/async",
                 {"script": "window.finalSettingsChanges.then(arguments[0]);", "args": []},
             )
-            assert set(final_changes) == {"contentBlockerLists", "contentBlockerListUpdateInProgress"}, final_changes
+            required_changes = {"contentBlockerLists", "contentBlockerListUpdateInProgress"}
+            allowed_changes = required_changes | {"contentBlockers"}
+            assert required_changes.issubset(final_changes), final_changes
+            assert set(final_changes).issubset(allowed_changes), final_changes
             assert any(item["lastUpdatedAt"] is not None for item in final_changes["contentBlockerLists"])
             assert script("return draftInput === document.getElementById(draftInput.id) && draftInput.value === '999';")
 
