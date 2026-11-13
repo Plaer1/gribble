@@ -13,6 +13,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/TabModel.h>
 #include <LibWebView/URL.h>
+#include <LibURL/Parser.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/ApplicationActions.h>
 #include <UI/Qt/Bookmarks.h>
@@ -193,7 +194,10 @@ bool BrowserCommandDispatcher::dispatch(Tab& tab, StringView command_id, Browser
     if (command_id == "COMMAND_TOGGLE_MENU_BAR"sv)
         return activate_if_enabled(actions.toggle_menu_bar_action());
     if (command_id == "COMMAND_OPEN_HISTORY"sv) {
-        Application::the().activate_or_open_tab_with_url(URL::about_history());
+        auto url = URL::Parser::basic_parse("about:history"sv);
+        if (!url.has_value())
+            return false;
+        Application::the().activate_or_open_tab_with_url(url.release_value());
         return true;
     }
     if (command_id == "COMMAND_TOGGLE_BOOKMARKS_BAR"sv)
