@@ -312,6 +312,7 @@ void ApplicationActions::create_debug_menu(PageOptions const& options)
     m_debug_menu->add_separator();
 
     auto spoof_user_agent_menu = Menu::create_group("Spoof User Agent"sv);
+    m_user_agent_menu = spoof_user_agent_menu;
     auto add_user_agent = [&](StringView name, StringView user_agent) {
         auto action = Action::create_checkable(name, ActionID::SpoofUserAgent, [user_agent] {
             HubConnection::the().async_set_user_agent_string(MUST(String::from_utf8(user_agent)));
@@ -324,6 +325,7 @@ void ApplicationActions::create_debug_menu(PageOptions const& options)
         add_user_agent(user_agent.key, user_agent.value);
 
     auto navigator_compatibility_mode_menu = Menu::create_group("Navigator Compatibility Mode"sv);
+    m_navigator_compatibility_mode_menu = navigator_compatibility_mode_menu;
     auto add_navigator_compatibility_mode = [&](StringView name, Web::NavigatorCompatibilityMode mode) {
         auto action = Action::create_checkable(name, ActionID::SpoofUserAgent, [mode] {
             HubConnection::the().async_set_navigator_compatibility_mode(mode);

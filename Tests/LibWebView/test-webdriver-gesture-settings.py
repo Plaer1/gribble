@@ -70,19 +70,27 @@ def run_test(webdriver_binary):
             catalog_surface = script("""
                 const search = document.querySelector('#gesture-command-search');
                 const pad = document.querySelector('#gesture-record-pad');
-                search.value = 'closed tab';
-                search.dispatchEvent(new Event('input', {bubbles: true}));
-                const filtered = [...document.querySelectorAll('#gesture-command-list [data-command-id]')].map(row => row.dataset.commandId);
+                const resultsFor = value => {
+                    search.value = value;
+                    search.dispatchEvent(new Event('input', {bubbles: true}));
+                    return [...document.querySelectorAll('#gesture-command-list [data-command-id]')].map(row => row.dataset.commandId);
+                };
+                const filtered = resultsFor('closed tab');
+                const naturalMultiword = resultsFor('new tab');
+                const stableId = resultsFor('COMMAND_NEW_TAB');
                 search.value = '';
                 search.dispatchEvent(new Event('input', {bubbles: true}));
                 return {
                     filtered,
+                    naturalMultiword,
+                    stableId,
                     hasMouseButtons: !!document.querySelector('#gesture-mouse-left') && !!document.querySelector('#gesture-mouse-right'),
                     safePad: pad.getAttribute('aria-label').includes('Press Escape to cancel') && document.querySelector('#gesture-recorder-title').textContent === 'Record a path',
                     rightButton: document.querySelector('#gesture-mouse-right').getAttribute('aria-pressed'),
                 };
             """)
             assert "COMMAND_TAB_REOPEN_RECENTLY_CLOSED" in catalog_surface["filtered"] and "COMMAND_PAGE_BACK" not in catalog_surface["filtered"], catalog_surface
+            assert "COMMAND_NEW_TAB" in catalog_surface["naturalMultiword"] and "COMMAND_NEW_TAB" in catalog_surface["stableId"], catalog_surface
             assert catalog_surface["hasMouseButtons"] and catalog_surface["safePad"] and catalog_surface["rightButton"] == "true", catalog_surface
             initial = script("""
                 return {

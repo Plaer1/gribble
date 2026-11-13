@@ -60,6 +60,12 @@ public:
     Action& toggle_menu_bar_action() { return *m_toggle_menu_bar_action; }
     Action& view_source_action() { return *m_view_source_action; }
     Action& report_website_issue_action() { return *m_report_website_issue_action; }
+    Action& toggle_devtools_action() { return *m_toggle_devtools_action; }
+    Action& show_tab_performance_monitor_action() { return *m_show_tab_performance_monitor_action; }
+    Action& show_line_box_borders_action() { return *m_show_line_box_borders_action; }
+    Action& show_caret_hit_test_debug_overlay_action() { return *m_show_caret_hit_test_debug_overlay_action; }
+    Action& enable_scripting_action() { return *m_enable_scripting_action; }
+    Action& block_pop_ups_action() { return *m_block_pop_ups_action; }
 
     Menu& zoom_menu() { return *m_zoom_menu; }
     Menu& color_scheme_menu() { return *m_color_scheme_menu; }
@@ -68,6 +74,8 @@ public:
     Menu& history_menu() { return *m_history_menu; }
     Menu& inspect_menu() { return *m_inspect_menu; }
     Menu& debug_menu() { return *m_debug_menu; }
+    Menu& user_agent_menu() { return *m_user_agent_menu; }
+    Menu& navigator_compatibility_mode_menu() { return *m_navigator_compatibility_mode_menu; }
 
 private:
     virtual void appearance_changed() override;
@@ -116,6 +124,8 @@ private:
     RefPtr<Menu> m_history_menu;
     RefPtr<Menu> m_inspect_menu;
     RefPtr<Menu> m_debug_menu;
+    RefPtr<Menu> m_user_agent_menu;
+    RefPtr<Menu> m_navigator_compatibility_mode_menu;
 };
 
 }

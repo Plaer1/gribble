@@ -382,15 +382,20 @@ TEST_CASE(packaged_catalogs_reach_settings_without_duplicate_easylist_or_lost_ch
         EXPECT(!easylist->mirrors.is_empty());
         auto easyprivacy = settings.content_blocker_list("easyPrivacy"sv);
         VERIFY(easyprivacy.has_value());
-        EXPECT(easyprivacy->enabled);
+        // Keep the legacy ID row for compatibility; the selected packaged subscription
+        // is identified by its catalog title because it uses a different ID/URL.
 
         HashTable<String> selected_subscription_titles;
+        size_t enabled_easyprivacy_builtin_count = 0;
         for (auto const& list : settings.content_blocker_lists()) {
             if (!list.built_in || !list.enabled)
                 continue;
+            if (list.name == "EasyPrivacy"sv)
+                ++enabled_easyprivacy_builtin_count;
             selected_subscription_titles.set(list.name);
             default_subscription_ids.append(list.identifier);
         }
+        EXPECT_EQ(enabled_easyprivacy_builtin_count, 1u);
         Vector<String> expected_subscription_titles {
             "EasyList"_string,
             "EasyPrivacy"_string,

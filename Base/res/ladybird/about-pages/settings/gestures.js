@@ -164,9 +164,12 @@ function commandContextSummary(contexts)
 function renderCommandCatalog()
 {
     commandList.replaceChildren();
-    const query = commandSearch.value.trim().toLocaleLowerCase();
-    const matches = commandCatalog.filter(command => [command.label, command.category, command.description, ...command.contexts]
-        .join(" ").toLocaleLowerCase().includes(query));
+    const terms = commandSearch.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    const matches = commandCatalog.filter(command => {
+        const searchable = [command.id, command.label, command.category, command.description, ...command.contexts]
+            .join(" ").toLocaleLowerCase();
+        return terms.every(term => searchable.includes(term));
+    });
     if (!matches.length) {
         const empty = document.createElement("p");
         empty.className = "description";

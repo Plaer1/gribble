@@ -2641,9 +2641,16 @@ ErrorOr<void> Settings::set_hibernation_site_excluded_impl(URL::URL const& url, 
         return values;
     }());
     serialized_settings.as_object().set(TAB_SETTINGS_KEY, move(updated_tabs));
-    TRY(write_settings_json_atomically(m_settings_path, serialized_settings, move(before_replace)));
+    if (!m_settings_path.is_empty()) {
+        TRY(write_settings_json_atomically(m_settings_path, serialized_settings, move(before_replace)));
+    } else if (before_replace) {
+        // Preserve the pre-replace failure seam for in-memory mirrors as well.
+        TRY(before_replace());
+    }
 
     m_tab_settings = move(settings);
+    if (on_persist)
+        on_persist(serialized_settings);
     for (auto& observer : m_observers)
         observer.tab_settings_changed();
     return {};

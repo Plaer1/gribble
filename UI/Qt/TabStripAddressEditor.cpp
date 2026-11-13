@@ -40,7 +40,6 @@ TabStripAddressEditor::TabStripAddressEditor(QWidget& parent, WebView::IsPrivate
     m_layout->setSpacing(0);
 
     m_location_edit = new LocationEdit(this, is_private, window_id);
-    m_location_edit->setObjectName(QStringLiteral("TabStripAddressEditorField"));
     m_location_edit->setMinimumWidth(0);
     m_location_edit->setFixedHeight(EDITOR_FIELD_HEIGHT);
     m_location_edit->installEventFilter(this);

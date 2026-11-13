@@ -514,6 +514,49 @@ TEST_CASE(hibernation_site_exclusion_uses_canonical_exact_http_host_and_persists
     remove_settings_file();
 }
 
+TEST_CASE(hibernation_site_exclusion_persists_through_an_in_memory_settings_mirror)
+{
+    struct Observer final : WebView::SettingsObserver {
+        explicit Observer(WebView::Settings& settings)
+            : SettingsObserver(settings)
+        {
+        }
+        void tab_settings_changed() override { ++change_count; }
+        size_t change_count { 0 };
+    };
+
+    auto settings = WebView::Settings::create(ByteString {});
+    Observer observer(settings);
+    auto site = parse_settings_url("https://mirror.example.test/path"sv);
+    size_t persist_count = 0;
+    bool persisted_site = false;
+    settings.on_persist = [&](JsonValue const& candidate) {
+        ++persist_count;
+        auto tabs = candidate.as_object().get_object("tabSettings"sv);
+        VERIFY(tabs.has_value());
+        auto sites = tabs->get_array("hibernationSiteExclusions"sv);
+        VERIFY(sites.has_value());
+        persisted_site = false;
+        for (auto const& item : sites.value()) {
+            auto value = item.as_string();
+            if (value.has_value() && value->bytes_as_string_view() == "mirror.example.test"sv)
+                persisted_site = true;
+        }
+    };
+
+    MUST(settings.set_hibernation_site_excluded(site, true));
+    EXPECT(settings.is_hibernation_site_excluded(site));
+    EXPECT_EQ(persist_count, 1u);
+    EXPECT_EQ(observer.change_count, 1u);
+    EXPECT(persisted_site);
+
+    MUST(settings.set_hibernation_site_excluded(site, false));
+    EXPECT(!settings.is_hibernation_site_excluded(site));
+    EXPECT_EQ(persist_count, 2u);
+    EXPECT_EQ(observer.change_count, 2u);
+    EXPECT(!persisted_site);
+}
+
 TEST_CASE(hibernation_site_exclusion_list_is_bounded_and_deduplicated)
 {
     remove_settings_file();
