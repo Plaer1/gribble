@@ -5427,15 +5427,12 @@ void TabWidget::show_all_tabs()
 
     update_all_tabs_entries();
 
-    // The list hangs from the button that opens it, toward the middle of the window. In the sidebar's footer, it rises
-    // from the button instead.
+    // The list hangs below its button, toward the middle of the window, in every layout. The button now follows the
+    // visible window-controls host rather than the sidebar footer.
     auto button_center = m_all_tabs_button->mapTo(window(), m_all_tabs_button->rect().center());
     auto is_in_right_half = button_center.x() > window()->width() / 2;
     auto alignment = is_in_right_half ? PopoverAlignment::Trailing : PopoverAlignment::Leading;
-    if (toolbar_is_in_sidebar())
-        move_popover_above(*m_all_tabs_popover, *m_all_tabs_button, alignment);
-    else
-        move_popover_below(*m_all_tabs_popover, *m_all_tabs_button, alignment);
+    move_popover_below(*m_all_tabs_popover, *m_all_tabs_button, alignment);
     m_all_tabs_popover->show();
 }
 
