@@ -537,6 +537,8 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                     return;
                 }
             }
+        } else if (item.kind == WebView::ModelItemId::Kind::Stack) {
+            request_close_stack({ item.value });
         }
     });
     stack_strip->set_on_context_requested([this](auto item, auto position) {
@@ -3075,12 +3077,14 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         auto* expected_session = m_session;
         String initial_name;
         String initial_color;
+        Optional<WebView::StackId> initial_stack_parent;
         {
             auto const* stack = model.stack(stack_id);
             if (!stack || stack->window_id != m_logical_window_id)
                 return;
             initial_name = stack->name;
             initial_color = stack->color;
+            initial_stack_parent = stack->parent_stack;
         }
         auto* foreground = menu.addAction("New Foreground Tab in Stack");
         auto* background = menu.addAction("New Background Tab in Stack");
@@ -3095,6 +3099,104 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         if (is_private_window)
             bookmark_stack->setToolTip("This explicit action saves to the profile bookmarks shared with regular windows.");
         auto* ungroup = menu.addAction("Ungroup Stack");
+        auto* close_menu = menu.addMenu("Close");
+        close_menu->setObjectName("StackCloseSubmenu");
+        auto* close_stack = close_menu->addAction("Close Stack");
+        close_stack->setObjectName("CloseStackAction");
+        auto* close_other_tabs = close_menu->addAction("Close Other Tabs");
+        close_other_tabs->setObjectName("CloseOtherTabsOutsideStackAction");
+        close_other_tabs->setEnabled(model.stack(stack_id)->descendant_count < static_cast<size_t>(tab_count()));
+        if (!close_other_tabs->isEnabled())
+            close_other_tabs->setToolTip("This stack already contains every tab in the window");
+
+        auto* move_menu = menu.addMenu("Move");
+        move_menu->setObjectName("StackMoveSubmenu");
+        auto* wrap_in_new_stack = move_menu->addAction("To New Stack…");
+        wrap_in_new_stack->setObjectName("WrapStackInNewStackAction");
+        auto* move_to_existing_stack = move_menu->addMenu("To Existing Stack");
+        move_to_existing_stack->setObjectName("MoveStackToExistingStackSubmenu");
+        auto* to_parent_level = move_menu->addAction("To Parent Level");
+        to_parent_level->setObjectName("MoveStackToParentLevelAction");
+        auto* to_top_level = move_menu->addAction("To Top Level");
+        to_top_level->setObjectName("MoveStackToTopLevelAction");
+        move_menu->addSeparator();
+        auto* move_to_new_window = move_menu->addAction("To New Window");
+        move_to_new_window->setObjectName("MoveStackToNewWindowAction");
+        auto* move_to_window_menu = move_menu->addMenu("To Window");
+        move_to_window_menu->setObjectName("MoveStackToWindowSubmenu");
+
+        struct StackWindowChoice {
+            WebView::SessionWindowId window_id;
+            QPointer<BrowserWindow> window;
+        };
+        Vector<StackWindowChoice> move_stack_window_choices;
+        Optional<WebView::SessionWindowId> requested_stack_window_id;
+        Optional<WebView::StackId> requested_destination_stack;
+        bool source_stack_is_protected = stack_has_protected_tabs(stack_id);
+        wrap_in_new_stack->setEnabled(!source_stack_is_protected);
+        to_parent_level->setEnabled(!source_stack_is_protected && initial_stack_parent.has_value());
+        to_top_level->setEnabled(!source_stack_is_protected && initial_stack_parent.has_value());
+        move_to_new_window->setEnabled(!source_stack_is_protected && model.stack(stack_id)->descendant_count > 0);
+        if (source_stack_is_protected) {
+            auto reason = QStringLiteral("Pinned tabs or tabs being safely changed cannot move with a stack");
+            wrap_in_new_stack->setToolTip(reason);
+            to_parent_level->setToolTip(reason);
+            to_top_level->setToolTip(reason);
+            move_to_new_window->setToolTip(reason);
+        } else if (model.stack(stack_id)->descendant_count == 0) {
+            move_to_new_window->setToolTip("An empty stack cannot be transferred between windows");
+        }
+        bool has_existing_stack_target = false;
+        for (auto candidate_id : window_stacks) {
+            if (candidate_id == stack_id || candidate_id == initial_stack_parent.value_or(WebView::StackId {}))
+                continue;
+            auto const* candidate = model.stack(candidate_id);
+            if (!candidate || candidate->window_id != m_logical_window_id || stack_has_protected_tabs(candidate_id))
+                continue;
+            bool is_descendant = false;
+            auto ancestor = candidate->parent_stack;
+            while (ancestor.has_value()) {
+                if (ancestor.value() == stack_id) {
+                    is_descendant = true;
+                    break;
+                }
+                auto const* parent = model.stack(ancestor.value());
+                ancestor = parent ? parent->parent_stack : Optional<WebView::StackId> {};
+            }
+            if (is_descendant)
+                continue;
+            has_existing_stack_target = true;
+            auto* action = move_to_existing_stack->addAction(qformatted("{} ({} tabs)", qstring_from_ak_string(candidate->name), candidate->descendant_count));
+            action->setData(QVariant::fromValue<qlonglong>(candidate_id.value));
+            QObject::connect(action, &QAction::triggered, &menu, [&requested_destination_stack, candidate_id] {
+                requested_destination_stack = candidate_id;
+            });
+        }
+        move_to_existing_stack->setEnabled(!source_stack_is_protected && has_existing_stack_target);
+        if (!has_existing_stack_target) {
+            auto* notice = move_to_existing_stack->addAction(source_stack_is_protected ? "Stack cannot move while pinned or safely changing tabs" : "No eligible destination stacks");
+            notice->setEnabled(false);
+        }
+        bool has_existing_window_target = false;
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            auto* target_window = as_if<BrowserWindow>(widget);
+            if (!target_window || target_window == this || !target_window->isVisible())
+                continue;
+            if (&target_window->session() != m_session || target_window->is_private() != is_private())
+                continue;
+            has_existing_window_target = true;
+            auto* action = move_to_window_menu->addAction(qformatted("Window {} ({} tabs)", target_window->m_logical_window_id, target_window->tab_count()));
+            auto target_id = target_window->m_logical_window_id;
+            move_stack_window_choices.append({ target_id, QPointer<BrowserWindow>(target_window) });
+            QObject::connect(action, &QAction::triggered, &menu, [&requested_stack_window_id, target_id] {
+                requested_stack_window_id = target_id;
+            });
+        }
+        move_to_window_menu->setEnabled(!source_stack_is_protected && model.stack(stack_id)->descendant_count > 0 && has_existing_window_target);
+        if (!has_existing_window_target) {
+            auto* notice = move_to_window_menu->addAction("No compatible windows are available");
+            notice->setEnabled(false);
+        }
         auto* stack_color_menu = menu.addMenu("Stack Color");
         stack_color_menu->setObjectName("StackColorSubmenu");
         auto* stack_color_group = new QActionGroup(stack_color_menu);
@@ -3138,6 +3240,8 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         menu.addSeparator();
         add_hibernate_submenu(menu, {}, stack_id);
         auto* selected = menu.exec(position);
+        // This menu is stack-allocated. Detach it before a move action can close its parent window.
+        menu.setParent(nullptr);
         if (any_of(live_tab_ids_in(stack_id), [&](auto id) { return hibernation_tab_is_blocked(id); }))
             return;
         if (selected_stack_color.has_value()) {
@@ -3214,6 +3318,116 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
                 report_error("ungroup the stack"sv, changed.error());
             else
                 persist_stack_mutation();
+        } else if (selected == close_stack) {
+            request_close_stack(stack_id);
+        } else if (selected == close_other_tabs) {
+            auto const* current_stack = model.stack(stack_id);
+            if (!current_stack || current_stack->window_id != m_logical_window_id)
+                return;
+            HashTable<WebView::SessionTabId> included_tabs;
+            Vector<WebView::ModelItemId> pending = model.children(m_logical_window_id, stack_id);
+            while (!pending.is_empty()) {
+                auto child = pending.take_last();
+                if (child.kind == WebView::ModelItemId::Kind::Tab) {
+                    included_tabs.set(child.value);
+                    continue;
+                }
+                for (auto nested_child : model.children(m_logical_window_id, WebView::StackId { child.value }))
+                    pending.append(nested_child);
+            }
+            Vector<WebView::SessionTabId> targets;
+            Optional<WebView::SessionTabId> retained_tab;
+            for (int index = 0; index < m_tabs_container->count(); ++index) {
+                auto id = m_tabs_container->id_at_index(static_cast<size_t>(index));
+                if (!id.has_value())
+                    continue;
+                if (included_tabs.contains(id.value())) {
+                    if (!retained_tab.has_value())
+                        retained_tab = id.value();
+                } else {
+                    targets.append(id.value());
+                }
+            }
+            request_close_tabs(AK::move(targets), retained_tab);
+        } else if (selected == wrap_in_new_stack) {
+            auto const* current_stack = model.stack(stack_id);
+            if (!current_stack || current_stack->window_id != m_logical_window_id || stack_has_protected_tabs(stack_id))
+                return;
+            auto default_name = current_stack->name.is_empty() ? QStringLiteral("Stack") : qstring_from_ak_string(current_stack->name);
+            bool accepted = false;
+            auto name = QInputDialog::getText(this, "Move Stack to New Stack", "New stack name:", QLineEdit::Normal, default_name, &accepted);
+            if (!accepted || name.trimmed().isEmpty())
+                return;
+            auto wrapped = wrap_stack_in_stack(stack_id, ak_string_from_qstring(name.trimmed()));
+            if (wrapped.is_error())
+                report_error("wrap the stack in a new stack"sv, wrapped.error());
+        } else if (requested_destination_stack.has_value()) {
+            auto const* current_stack = model.stack(stack_id);
+            auto destination_id = requested_destination_stack.value();
+            auto const* destination = model.stack(destination_id);
+            if (!current_stack || current_stack->window_id != m_logical_window_id || !destination || destination->window_id != m_logical_window_id
+                || destination_id == stack_id || destination_id == current_stack->parent_stack.value_or(WebView::StackId {})
+                || stack_has_protected_tabs(stack_id) || stack_has_protected_tabs(destination_id))
+                return;
+            bool is_descendant = false;
+            auto ancestor = destination->parent_stack;
+            while (ancestor.has_value()) {
+                if (ancestor.value() == stack_id) {
+                    is_descendant = true;
+                    break;
+                }
+                auto const* parent = model.stack(ancestor.value());
+                ancestor = parent ? parent->parent_stack : Optional<WebView::StackId> {};
+            }
+            if (is_descendant)
+                return;
+            auto result = model.move_items({ WebView::ModelItemId::stack(stack_id) }, m_logical_window_id, destination_id,
+                model.child_count(m_logical_window_id, destination_id));
+            if (result.is_error())
+                report_error("move the stack into another stack"sv, result.error());
+            else
+                persist_stack_mutation();
+        } else if (selected == to_parent_level || selected == to_top_level) {
+            auto const* current_stack = model.stack(stack_id);
+            if (!current_stack || current_stack->window_id != m_logical_window_id || !current_stack->parent_stack.has_value()
+                || stack_has_protected_tabs(stack_id))
+                return;
+            Optional<WebView::StackId> destination_parent;
+            size_t destination_index = 0;
+            if (selected == to_top_level) {
+                destination_index = model.child_count(m_logical_window_id);
+            } else {
+                auto const* old_parent = model.stack(current_stack->parent_stack.value());
+                if (!old_parent || old_parent->window_id != m_logical_window_id)
+                    return;
+                destination_parent = old_parent->parent_stack;
+                auto siblings = model.children(m_logical_window_id, destination_parent);
+                auto parent_position = siblings.find_first_index(WebView::ModelItemId::stack(old_parent->id));
+                if (!parent_position.has_value())
+                    return;
+                destination_index = parent_position.value();
+            }
+            auto result = model.move_items({ WebView::ModelItemId::stack(stack_id) }, m_logical_window_id, destination_parent, destination_index);
+            if (result.is_error())
+                report_error("move the stack to its parent level"sv, result.error());
+            else
+                persist_stack_mutation();
+        } else if (selected == move_to_new_window) {
+            auto& created_window = Application::the().new_window({}, Application::the().configuration_for_new_window(), IsPopupWindow::No, is_private(), {}, ShowWindow::No);
+            QPointer<BrowserWindow> target_guard(&created_window);
+            if (!move_stack_to_window_from_context(stack_id, created_window)) {
+                if (target_guard && target_guard->tab_count() == 0)
+                    target_guard->close();
+            }
+        } else if (requested_stack_window_id.has_value()) {
+            auto choice = move_stack_window_choices.find_if([&](auto const& candidate) { return candidate.window_id == requested_stack_window_id.value(); });
+            auto* target_window = choice == move_stack_window_choices.end() ? nullptr : choice->window.data();
+            if (!target_window || target_window->m_logical_window_id != requested_stack_window_id.value()
+                || &target_window->session() != m_session || target_window->is_private() != is_private()) {
+                statusBar()->showMessage("The destination window is no longer available in this session", 8000);
+                return;
+            }
+            (void)move_stack_to_window_from_context(stack_id, *target_window);
         }
         return;
     }
@@ -4799,6 +5013,7 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     auto closed = session().tab_model().close_snapshot({ *id });
     if (closed.is_error())
         dbgln("Unable to remove the logical tab record: {}", closed.error());
+    (void)prune_pending_stack_closes();
     persist_tab_model_snapshot();
     Application::the().update_reopen_recently_closed_actions();
 
@@ -5021,6 +5236,254 @@ void BrowserWindow::sync_session_tab_order()
 void BrowserWindow::open_file()
 {
     m_current_tab->open_file();
+}
+
+bool BrowserWindow::stack_has_protected_tabs(WebView::StackId stack_id) const
+{
+    auto const& model = session().tab_model();
+    Vector<WebView::ModelItemId> pending = model.children(m_logical_window_id, stack_id);
+    size_t visited = 0;
+    while (!pending.is_empty()) {
+        if (++visited > 100'000)
+            return true;
+        auto item = pending.take_last();
+        if (item.kind == WebView::ModelItemId::Kind::Tab) {
+            auto const* record = model.tab(item.value);
+            if (!record || record->window_id != m_logical_window_id || record->pinned || hibernation_tab_is_blocked(item.value))
+                return true;
+            continue;
+        }
+        auto const* nested = model.stack({ item.value });
+        if (!nested || nested->window_id != m_logical_window_id)
+            return true;
+        for (auto child : model.children(m_logical_window_id, nested->id))
+            pending.append(child);
+    }
+    return false;
+}
+
+bool BrowserWindow::prune_empty_stack_subtree(WebView::StackId stack_id)
+{
+    auto& model = session().tab_model();
+    auto const* stack = model.stack(stack_id);
+    if (!stack || stack->window_id != m_logical_window_id || stack->descendant_count != 0)
+        return false;
+
+    auto children = model.children(m_logical_window_id, stack_id);
+    for (auto child : children) {
+        if (child.kind == WebView::ModelItemId::Kind::Tab)
+            return false;
+        (void)prune_empty_stack_subtree({ child.value });
+    }
+    if (model.child_count(m_logical_window_id, stack_id) != 0)
+        return false;
+    if (auto removed = model.ungroup_stack(stack_id); removed.is_error()) {
+        dbgln("Unable to remove an empty stack after its tabs closed: {}", removed.error());
+        return false;
+    }
+    return true;
+}
+
+bool BrowserWindow::prune_pending_stack_closes()
+{
+    bool changed = false;
+    auto const& model = session().tab_model();
+    m_pending_stack_closes.remove_all_matching([&](auto const& pending) {
+        auto const* stack = model.stack(pending.stack_id);
+        if (!stack || stack->window_id != m_logical_window_id)
+            return true;
+        if (any_of(pending.tab_ids, [&](auto id) { return model.tab(id) != nullptr; }))
+            return false;
+        changed |= prune_empty_stack_subtree(pending.stack_id);
+        return true;
+    });
+    return changed;
+}
+
+void BrowserWindow::request_close_stack(WebView::StackId stack_id)
+{
+    constexpr size_t maximum_stack_close_tabs = 100'000;
+    QPointer<BrowserWindow> source_guard(this);
+    auto expected_window_id = m_logical_window_id;
+    auto& model = session().tab_model();
+    auto collect_tabs = [&](Vector<WebView::SessionTabId>& tab_ids) {
+        Vector<WebView::ModelItemId> pending = model.children(expected_window_id, stack_id);
+        size_t visited = 0;
+        while (!pending.is_empty()) {
+            if (++visited > maximum_stack_close_tabs)
+                return false;
+            auto item = pending.take_last();
+            if (item.kind == WebView::ModelItemId::Kind::Tab) {
+                auto const* record = model.tab(item.value);
+                if (!record || record->window_id != expected_window_id)
+                    return false;
+                tab_ids.append(item.value);
+            } else {
+                auto const* nested = model.stack({ item.value });
+                if (!nested || nested->window_id != expected_window_id)
+                    return false;
+                for (auto child : model.children(expected_window_id, nested->id))
+                    pending.append(child);
+            }
+        }
+        return true;
+    };
+
+    auto const* initial_stack = model.stack(stack_id);
+    if (!initial_stack || initial_stack->window_id != expected_window_id)
+        return;
+    Vector<WebView::SessionTabId> tab_ids;
+    if (!collect_tabs(tab_ids)) {
+        statusBar()->showMessage("The stack changed or exceeded the safe close limit", 8000);
+        return;
+    }
+    auto const& settings = Application::settings().tab_settings();
+    bool confirmation_shown = !tab_ids.is_empty() && settings.confirm_close_tabs && tab_ids.size() >= settings.confirm_close_tab_threshold;
+    HashMap<WebView::SessionTabId, WebView::LogicalTabIdentity> confirmed_identities;
+    for (auto id : tab_ids) {
+        auto identity = session().logical_tab_identity(id);
+        if (identity.is_error() || !identity.value().has_value()) {
+            statusBar()->showMessage("A tab identity could not be verified, so the stack was left unchanged", 8000);
+            return;
+        }
+        confirmed_identities.set(id, identity.value().value());
+    }
+    if (confirmation_shown) {
+        auto answer = QMessageBox::question(this, "Close Stack", qformatted("Close all {} tabs in this stack?", tab_ids.size()), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (!source_guard || answer != QMessageBox::Yes)
+            return;
+    }
+
+    // The confirmation is modal. Require the same stack members and exact incarnations the
+    // user confirmed; a newly added tab is never included in the old confirmation.
+    auto const* current_stack = model.stack(stack_id);
+    Vector<WebView::SessionTabId> current_tab_ids;
+    if (!source_guard || m_logical_window_id != expected_window_id || !current_stack || current_stack->window_id != expected_window_id || !collect_tabs(current_tab_ids))
+        return;
+    bool membership_changed = current_tab_ids.size() != tab_ids.size();
+    for (auto id : current_tab_ids) {
+        if (!confirmed_identities.contains(id)) {
+            membership_changed = true;
+            continue;
+        }
+        auto current_identity = session().logical_tab_identity(id);
+        if (current_identity.is_error() || !current_identity.value().has_value()
+            || current_identity.value().value() != confirmed_identities.get(id).value())
+            membership_changed = true;
+    }
+    if (membership_changed) {
+        statusBar()->showMessage("The stack changed while confirmation was open; no tabs were closed", 8000);
+        return;
+    }
+
+    m_pending_stack_closes.append({ .stack_id = stack_id, .tab_ids = tab_ids });
+    if (tab_ids.is_empty()) {
+        if (prune_pending_stack_closes())
+            persist_stack_mutation();
+        return;
+    }
+    for (auto it = tab_ids.rbegin(); it != tab_ids.rend(); ++it) {
+        if (auto index = m_tabs_container->index_of(*it); index.has_value())
+            request_to_close_tab(*index);
+    }
+}
+
+ErrorOr<WebView::StackId> BrowserWindow::wrap_stack_in_stack(WebView::StackId stack_id, String name)
+{
+    auto& model = session().tab_model();
+    auto const* source = model.stack(stack_id);
+    if (!source || source->window_id != m_logical_window_id)
+        return Error::from_string_literal("The stack is no longer available in this window");
+    if (stack_has_protected_tabs(stack_id))
+        return Error::from_string_literal("A pinned or safely changing tab prevents moving this stack");
+    auto siblings = model.children(m_logical_window_id, source->parent_stack);
+    auto original_index = siblings.find_first_index(WebView::ModelItemId::stack(stack_id));
+    if (!original_index.has_value())
+        return Error::from_string_literal("The stack's sibling position is unavailable");
+    auto id = unused_stack_id();
+    if (!id.has_value())
+        return Error::from_string_literal("No stack identifiers are available");
+    auto parent = source->parent_stack;
+    TRY(model.create_stack({ .id = id.value(), .window_id = m_logical_window_id, .parent_stack = parent, .name = AK::move(name) }));
+    auto moved_inside = model.move_items({ WebView::ModelItemId::stack(stack_id) }, m_logical_window_id, id.value(), 0);
+    if (moved_inside.is_error()) {
+        (void)model.ungroup_stack(id.value());
+        return moved_inside.release_error();
+    }
+    auto positioned = model.move_items({ WebView::ModelItemId::stack(id.value()) }, m_logical_window_id, parent, original_index.value());
+    if (positioned.is_error()) {
+        auto rollback = model.move_items({ WebView::ModelItemId::stack(stack_id) }, m_logical_window_id, parent, min(original_index.value(), model.child_count(m_logical_window_id, parent)));
+        if (rollback.is_error()) {
+            // Keep the wrapper intact rather than ungrouping it and risking a second move of the user's subtree.
+            persist_stack_mutation();
+            return Error::from_string_literal("The new stack could not be positioned; its original stack remains inside the wrapper");
+        }
+        auto removed = model.ungroup_stack(id.value());
+        if (removed.is_error()) {
+            persist_stack_mutation();
+            return removed.release_error();
+        }
+        return positioned.release_error();
+    }
+    persist_stack_mutation();
+    return id.value();
+}
+
+bool BrowserWindow::move_stack_to_window_from_context(WebView::StackId stack_id, BrowserWindow& target_window)
+{
+    QPointer<BrowserWindow> source_guard(this);
+    QPointer<BrowserWindow> target_guard(&target_window);
+    auto& model = session().tab_model();
+    auto const* stack = model.stack(stack_id);
+    if (!stack || stack->window_id != m_logical_window_id || &session() != &target_window.session()
+        || is_private() != target_window.is_private() || target_window.m_logical_window_id == m_logical_window_id)
+        return false;
+    if (stack->descendant_count == 0) {
+        statusBar()->showMessage("An empty stack cannot be moved between windows", 6000);
+        return false;
+    }
+    if (stack_has_protected_tabs(stack_id)) {
+        statusBar()->showMessage("A pinned or safely changing tab prevents moving this stack", 8000);
+        return false;
+    }
+    auto original_parent = stack->parent_stack;
+    size_t original_index = 0;
+    if (original_parent.has_value()) {
+        auto siblings = model.children(m_logical_window_id, original_parent);
+        auto index = siblings.find_first_index(WebView::ModelItemId::stack(stack_id));
+        if (!index.has_value())
+            return false;
+        original_index = index.value();
+        auto promoted = model.move_items({ WebView::ModelItemId::stack(stack_id) }, m_logical_window_id, {}, model.child_count(m_logical_window_id));
+        if (promoted.is_error()) {
+            statusBar()->showMessage(qformatted("Unable to prepare the nested stack for transfer: {}", promoted.error()), 8000);
+            return false;
+        }
+        persist_stack_mutation();
+    }
+    move_root_stack_to_window(stack_id, target_window);
+    // The transfer may close the now-empty source window. Do not touch either window unless
+    // its guarded QObject is still alive, and only roll back while the original owner remains.
+    if (!target_guard)
+        return false;
+    auto const* moved = target_guard->session().tab_model().stack(stack_id);
+    if (moved && moved->window_id == target_guard->m_logical_window_id) {
+        target_guard->show();
+        target_guard->raise();
+        target_guard->activateWindow();
+        return true;
+    }
+    if (!source_guard)
+        return false;
+    if (original_parent.has_value()) {
+        auto rollback = model.move_items({ WebView::ModelItemId::stack(stack_id) }, m_logical_window_id, original_parent,
+            min(original_index, model.child_count(m_logical_window_id, original_parent)));
+        if (rollback.is_error())
+            source_guard->statusBar()->showMessage(qformatted("The transfer failed and the nested stack could not be restored: {}", rollback.error()), 12000);
+        else
+            source_guard->persist_stack_mutation();
+    }
+    return false;
 }
 
 void BrowserWindow::request_close_tabs(Vector<WebView::SessionTabId> requested_ids, Optional<WebView::SessionTabId> retained_tab)

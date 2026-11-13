@@ -330,6 +330,12 @@ private:
     friend class BrowserWindowTabTestHarness;
 
     bool close_tab(int index, SessionStore::KeepForReopening, TabCloseKind);
+    void request_close_stack(WebView::StackId);
+    bool prune_pending_stack_closes();
+    bool prune_empty_stack_subtree(WebView::StackId);
+    bool stack_has_protected_tabs(WebView::StackId) const;
+    ErrorOr<WebView::StackId> wrap_stack_in_stack(WebView::StackId, String name);
+    bool move_stack_to_window_from_context(WebView::StackId, BrowserWindow& target_window);
     virtual bool event(QEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;
     virtual void resizeEvent(QResizeEvent*) override;
@@ -571,6 +577,11 @@ private:
         HibernationRequest request { HibernationRequest::Manual };
     };
     Optional<PendingHibernationBatch> m_pending_hibernation_batch;
+    struct PendingStackClose {
+        WebView::StackId stack_id;
+        Vector<WebView::SessionTabId> tab_ids;
+    };
+    Vector<PendingStackClose> m_pending_stack_closes;
     bool m_automatic_hibernation_backlog { false };
     static constexpr size_t AUTOMATIC_HIBERNATIONS_PER_TICK = 4;
     // Favicons outlive a tab's live host so a hibernated or dormant tab keeps its icon in the strip.
