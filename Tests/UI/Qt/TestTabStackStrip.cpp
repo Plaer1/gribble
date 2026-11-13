@@ -1450,7 +1450,7 @@ TEST_CASE(ancestor_stack_activation_keeps_its_row_open_across_active_tab_echo_an
     QApplication::processEvents();
     strip.set_on_activate([&](auto id) { strip.set_current_tab(id); });
     strip.set_current_tab(51);
-    ASSERT_EQ(strip.intermediate_strip_count(), 2u);
+    ASSERT(strip.intermediate_strip_count() == 2u);
 
     auto* middle_row = strip.intermediate_strip_at(0);
     ASSERT(middle_row);
