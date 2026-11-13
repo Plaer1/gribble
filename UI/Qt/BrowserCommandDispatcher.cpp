@@ -194,11 +194,12 @@ bool BrowserCommandDispatcher::dispatch(Tab& tab, StringView command_id, Browser
     if (command_id == "COMMAND_TOGGLE_MENU_BAR"sv)
         return activate_if_enabled(actions.toggle_menu_bar_action());
     if (command_id == "COMMAND_OPEN_HISTORY"sv) {
-        auto url = URL::Parser::basic_parse("about:history"sv);
-        if (!url.has_value())
-            return false;
-        Application::the().activate_or_open_tab_with_url(url.release_value());
-        return true;
+        Action* history_action = nullptr;
+        actions.history_menu().for_each_action([&](Action& action) {
+            if (!history_action && action.id() == ActionID::ViewHistory)
+                history_action = &action;
+        });
+        return history_action && activate_if_enabled(*history_action);
     }
     if (command_id == "COMMAND_TOGGLE_BOOKMARKS_BAR"sv)
         return activate_if_enabled(Application::bookmarks().toggle_bookmark_bar_action());

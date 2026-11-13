@@ -2034,9 +2034,10 @@ void TabStripView::mouseReleaseEvent(QMouseEvent* event)
             auto is_plain_leaf_click = plain_press && event->modifiers() == Qt::NoModifier
                 && release_item.has_value() && release_item.value() == source
                 && source.kind == WebView::ModelItemId::Kind::Tab;
+            QPointer<TabStripView> self(this);
             m_on_activate(source);
-            if (is_plain_leaf_click && m_on_plain_leaf_clicked)
-                m_on_plain_leaf_clicked(source.value);
+            if (self && is_plain_leaf_click && self->m_on_plain_leaf_clicked)
+                self->m_on_plain_leaf_clicked(source.value);
         }
         event->accept();
         return;
