@@ -111,6 +111,7 @@ export function createRadialPreview(svg, callbacks)
     let pointerId = null;
     let dragId = null;
     let dragTarget = null;
+    let centerWhenVisible = true;
     let lastRender = 0;
     const velocities = new Map();
     const observer = new IntersectionObserver(records => {
@@ -156,6 +157,21 @@ export function createRadialPreview(svg, callbacks)
         svg.style.width = size.width + "px";
         svg.style.height = size.height + "px";
     }
+
+    function centerArtboard()
+    {
+        const viewport = svg.parentElement;
+        if (!viewport?.clientWidth || !viewport?.clientHeight)
+            return;
+        viewport.scrollLeft = Math.max(0, (viewport.scrollWidth - viewport.clientWidth) / 2);
+        viewport.scrollTop = Math.max(0, (viewport.scrollHeight - viewport.clientHeight) / 2);
+        centerWhenVisible = false;
+    }
+
+    const artboardResizeObserver = typeof ResizeObserver === "function"
+        ? new ResizeObserver(() => { if (centerWhenVisible) centerArtboard(); })
+        : null;
+    artboardResizeObserver?.observe(svg.parentElement);
 
     function render(radial, items, chosenId, _context, isSubmenu)
     {
@@ -360,5 +376,11 @@ export function createRadialPreview(svg, callbacks)
     document.addEventListener("visibilitychange", () => document.hidden ? stop() : schedule());
     reducedMotion.addEventListener?.("change", () => motionAllowed() ? schedule() : stop());
     window.addEventListener("resize", () => { if (config) render(config, entries, selectedId, "page", submenu); });
-    return { render, stop };
+    function centerView()
+    {
+        centerWhenVisible = true;
+        requestAnimationFrame(centerArtboard);
+    }
+
+    return { render, stop, centerView };
 }

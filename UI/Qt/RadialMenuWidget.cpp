@@ -13,6 +13,7 @@
 #include <LibWebView/ContextMenuRequest.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Theme.h>
+#include <UI/Qt/ChromeStyle.h>
 
 #include <QAction>
 #include <QApplication>
@@ -344,13 +345,16 @@ void RadialMenuWidget::refresh_action_connections()
 void RadialMenuWidget::paintEvent(QPaintEvent*)
 {
     QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing);
-    painter.setRenderHint(QPainter::TextAntialiasing);
-    painter.setOpacity(m_options.menu_opacity);
+    auto opaque_pixels_only = ChromeStyle::shows_opaque_pixels_only(*this);
+    painter.setRenderHint(QPainter::Antialiasing, !opaque_pixels_only);
+    painter.setRenderHint(QPainter::TextAntialiasing, !opaque_pixels_only);
+    painter.setOpacity(opaque_pixels_only ? 1.0 : m_options.menu_opacity);
 
     auto center = m_geometry.center - QPointF(geometry().topLeft());
-    auto dim = QColor(0, 0, 0, qRound(std::clamp(m_options.dim_opacity, 0.0, 0.65) * 255));
-    painter.fillRect(rect(), dim);
+    if (!opaque_pixels_only) {
+        auto dim = QColor(0, 0, 0, qRound(std::clamp(m_options.dim_opacity, 0.0, 0.65) * 255));
+        painter.fillRect(rect(), dim);
+    }
 
     QPainterPath tether;
     tether.moveTo(center);
@@ -381,7 +385,7 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
             }
             wedge.closeSubpath();
             auto shade = palette().color(index % 2 ? QPalette::Button : QPalette::AlternateBase);
-            shade.setAlpha(210);
+            shade.setAlpha(opaque_pixels_only ? 255 : 210);
             painter.setPen(QPen(palette().color(QPalette::Mid), 0.8));
             painter.setBrush(shade);
             painter.drawPath(wedge);

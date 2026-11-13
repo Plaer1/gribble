@@ -122,6 +122,9 @@
 #tab-mouse #mouse-json { display: block; width: 100%; min-height: 8rem; font-family: monospace; }
 #tab-mouse .mouse-apply-row { margin-top: .9rem; }
 #tab-mouse .mouse-delete-dialog { max-width: min(32rem, calc(100vw - 2rem)); }
+@media (min-width: 1051px) {
+    #tab-mouse .mouse-preview-frame { position: sticky; top: 1rem; z-index: 1; }
+}
 @media (max-width: 1050px) {
     #tab-mouse .mouse-designer-layout { grid-template-columns: minmax(0, 1fr); }
     #tab-mouse .mouse-settings-pane { order: 2; }

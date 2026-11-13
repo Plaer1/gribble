@@ -82,6 +82,7 @@ const entryInspector = document.querySelector("#mouse-entry-inspector");
 const previewSvg = document.querySelector("#mouse-radial-preview");
 const jsonEditor = document.querySelector("#mouse-json");
 const applyButton = document.querySelector("#mouse-apply");
+const modeApplyButton = document.querySelector("#mouse-mode-apply");
 const commandSelect = document.querySelector("#mouse-add-command-select");
 const inspectorCommand = document.querySelector("#mouse-entry-command");
 const inspectorLabel = document.querySelector("#mouse-entry-label");
@@ -167,10 +168,26 @@ function parentEntries(parentId)
     return parent?.kind === "submenu" ? parent.children : null;
 }
 
+let generatedIdSequence = 0;
+
 function newId()
 {
+    let randomSuffix = null;
+    try {
+        const getRandomValues = globalThis.crypto?.getRandomValues;
+        if (typeof getRandomValues === "function") {
+            const words = getRandomValues.call(globalThis.crypto, new Uint32Array(2));
+            randomSuffix = [...words].map(word => word.toString(36)).join("-");
+        }
+    } catch {
+        // These IDs are local tree keys, not security tokens; use the collision-checked fallback below.
+    }
     let id;
-    do { id = `mouse-${crypto.randomUUID()}`; } while (findEntry(id));
+    do {
+        const suffix = randomSuffix ?? `${Date.now().toString(36)}-${(++generatedIdSequence).toString(36)}`;
+        id = `mouse-${suffix}`;
+        randomSuffix = null;
+    } while (findEntry(id));
     return id;
 }
 
@@ -271,7 +288,9 @@ function validateConfiguration(config)
 function updateApplyButton()
 {
     const error = validateConfiguration(draft);
-    applyButton.disabled = !hasLoaded || pendingRevision !== null || !dirty || error !== null;
+    const disabled = !hasLoaded || pendingRevision !== null || !dirty || error !== null;
+    applyButton.disabled = disabled;
+    modeApplyButton.disabled = disabled;
     if (error && dirty)
         setStatus(error, true);
 }
@@ -667,6 +686,7 @@ function enterFolder(id)
     previewParentId = id;
     selectedEntryId = id;
     renderEditor();
+    preview.centerView();
 }
 
 function leaveFolder()
@@ -675,6 +695,7 @@ function leaveFolder()
         return;
     previewParentId = findEntry(previewParentId)?.parent?.id ?? null;
     renderEditor();
+    preview.centerView();
 }
 
 function removeSelected()
@@ -733,6 +754,7 @@ function loadMouseSettings(configuration)
         selectedParentId = null;
         previewParentId = null;
         renderEditor();
+        preview.centerView();
         setStatus("Mouse settings loaded.");
     } else {
         setStatus("Saved Mouse settings changed elsewhere; your current draft is preserved. Review before Apply.", true);
@@ -910,6 +932,7 @@ document.querySelector("#mouse-export").addEventListener("click", () => {
 });
 document.querySelector("#mouse-import").addEventListener("click", () => importConfiguration(jsonEditor.value));
 document.querySelector("#mouse-apply").addEventListener("click", applyDraft);
+modeApplyButton.addEventListener("click", applyDraft);
 document.addEventListener("WebUILoaded", () => ladybird.sendMessage("loadBrowserCommands", {}));
 document.addEventListener("WebUIMessage", event => {
     if (event.detail.name === "browserCommands")

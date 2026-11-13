@@ -100,9 +100,13 @@ def run_test(webdriver_binary):
                 return { legacyVisible, canonical: document.querySelector('#tab-mouse').dataset.title === 'Mouse' };
             """)
             assert route == {"legacyVisible": True, "canonical": True}, route
+            initial_preview_centered = wait_for("""(() => { const frame = document.querySelector('.mouse-preview-frame'); return frame.clientWidth > 0 && Math.abs(frame.scrollLeft - Math.max(0, (frame.scrollWidth - frame.clientWidth) / 2)) <= 1; })()""")
+            assert initial_preview_centered.get("result"), initial_preview_centered
 
             mouse_setup = script("""
                 const mode = document.querySelector('input[name="mouse-mode"][value="radial"]');
+                const modeApply = document.querySelector('#mouse-mode-apply');
+                const modeApplyIdCount = document.querySelectorAll('#mouse-mode-apply').length;
                 const fieldGroups = document.querySelectorAll('#mouse-radial-fields .mouse-field-group');
                 const fieldIds = [...document.querySelectorAll('#mouse-radial-fields [id]')].map(element => element.id);
                 const fieldsInitializedOnce = fieldGroups.length === 6
@@ -154,6 +158,8 @@ def run_test(webdriver_binary):
                 const childOrder = folder?.children.filter(entry => entry.kind === 'command').map(entry => entry.command);
                 const safeURL = folder?.children.find(entry => entry.kind === 'url');
                 const urlAdded = !!safeURL && safeURL.background && safeURL.url === 'https://example.test/path';
+                const createdIds = [folderId, ...(folder?.children ?? []).map(entry => entry.id)];
+                const createdIdsUnique = createdIds.length === 4 && new Set(createdIds).size === createdIds.length;
                 const invalidDidNotAdd = folder?.children.length === beforeSafeURL.radial.entries.find(entry => entry.id === folderId)?.children.length + 1;
                 const validDraft = JSON.parse(JSON.stringify(config));
                 const tryInvalidContexts = contexts => {
@@ -178,6 +184,10 @@ def run_test(webdriver_binary):
                 unavailableRow?.click();
                 return {
                     mode: document.querySelector('input[name="mouse-mode"][value="radial"]').checked,
+                    modeApplyEnabled: !modeApply.disabled,
+                    mainApplyEnabled: !document.querySelector('#mouse-apply').disabled,
+                    modeApplyIdCount,
+                    folderId,
                     layout: document.querySelector('#mouse-field-layout').value,
                     radius: Number(document.querySelector('#mouse-field-radius').value),
                     childOrder,
@@ -188,6 +198,7 @@ def run_test(webdriver_binary):
                     credentialsRejected,
                     credentialsDidNotAdd,
                     fieldsInitializedOnce,
+                    createdIdsUnique,
                     invalidContextsRejected,
                     emptyContextsRejected,
                     fieldGroupCount: fieldGroups.length,
@@ -204,6 +215,8 @@ def run_test(webdriver_binary):
             assert mouse_setup["invalidRejected"] and mouse_setup["invalidDidNotAdd"] and mouse_setup["urlAdded"], mouse_setup
             assert mouse_setup["credentialsRejected"] and mouse_setup["credentialsDidNotAdd"], mouse_setup
             assert mouse_setup["fieldsInitializedOnce"] and mouse_setup["fieldGroupCount"] == 6 and mouse_setup["fieldIdsUnique"], mouse_setup
+            assert mouse_setup["modeApplyEnabled"] and mouse_setup["modeApplyEnabled"] == mouse_setup["mainApplyEnabled"] and mouse_setup["modeApplyIdCount"] == 1, mouse_setup
+            assert mouse_setup["createdIdsUnique"], mouse_setup
             assert mouse_setup["invalidContextsRejected"] and mouse_setup["emptyContextsRejected"], mouse_setup
             assert mouse_setup["previewSelectsTree"], mouse_setup
             mouse_draft = script("""
@@ -219,6 +232,10 @@ def run_test(webdriver_binary):
                 };
             """)
             assert mouse_draft == {"mode": True, "layout": "spiral", "radius": 145, "unavailable": True, "dirty": True, "preview": "Non-executing radial menu preview"}, mouse_draft
+            folder_preview = script("""const folder = [...document.querySelectorAll('#mouse-entry-tree button.mouse-entry-row[data-entry-id]')].find(row => row.dataset.entryId === arguments[0]); if (!folder) return { opened: false }; folder.click(); document.querySelector('#mouse-entry-open-folder').click(); return { opened: true };""", mouse_setup["folderId"])
+            assert folder_preview["opened"], folder_preview
+            folder_preview_centered = wait_for("""(() => { const frame = document.querySelector('.mouse-preview-frame'); return frame.clientWidth > 0 && Math.abs(frame.scrollLeft - Math.max(0, (frame.scrollWidth - frame.clientWidth) / 2)) <= 1; })()""")
+            assert folder_preview_centered.get("result"), folder_preview_centered
             mouse_applied = command(
                 "execute/async",
                 {
@@ -230,12 +247,14 @@ def run_test(webdriver_binary):
                         done(event.detail.data);
                     };
                     document.addEventListener('WebUIMessage', listener);
-                    document.querySelector('#mouse-apply').click();
+                    document.querySelector('#mouse-mode-apply').click();
                     """,
                     "args": [],
                 },
             )
             assert mouse_applied["success"] is True and mouse_applied["revision"] == 1, mouse_applied
+            apply_controls = script("""return { top: document.querySelector('#mouse-mode-apply').disabled, bottom: document.querySelector('#mouse-apply').disabled };""")
+            assert apply_controls == {"top": True, "bottom": True}, apply_controls
             mouse_reload = command(
                 "execute/async",
                 {
