@@ -110,7 +110,6 @@ public:
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
     void set_on_reorder_requested(ReorderCallback callback) { m_on_reorder_requested = AK::move(callback); }
     void set_on_close_requested(ItemCallback callback) { m_on_close_requested = AK::move(callback); }
-    void set_on_stack_toggle_requested(ItemCallback callback) { m_on_stack_toggle_requested = AK::move(callback); }
     void set_on_drop_requested(DropCallback callback) { m_on_drop_requested = AK::move(callback); }
     void set_native_drag_callbacks(NativeDragTicketCallback ticket, NativeDragResolveCallback resolve, NativeCrossWindowDropCallback cross_drop, NativeDragFinishCallback finish, NativeContentDropCallback content_drop = {});
     bool dispatch_native_content_drop(QObject const* source, QMimeData const&, QPoint global_position, bool is_drop);
@@ -171,18 +170,20 @@ private:
     QPoint m_drag_pointer_global;
     Optional<WebView::ModelItemId> m_drag_source;
     Optional<WebView::ModelItemId> m_drag_target;
+    QPointer<TabStripView> m_drag_append_view;
+    bool m_drag_append_target { false };
     bool m_drag_group_ready { false };
     TabStripView::PresentationOptions m_presentation_options;
     Optional<WebView::SessionTabId> m_current_tab;
     Optional<WebView::StackId> m_current_tab_parent_stack;
     Optional<WebView::StackId> m_shown_stack;
+    bool m_explicit_stack_navigation { false };
     ActivateCallback m_on_activate;
     CycleCallback m_cycle_callback;
     DoubleClickCallback m_on_leaf_double_clicked;
     ContextCallback m_on_context_requested;
     ReorderCallback m_on_reorder_requested;
     ItemCallback m_on_close_requested;
-    ItemCallback m_on_stack_toggle_requested;
     DropCallback m_on_drop_requested;
     NativeDragTicketCallback m_native_drag_ticket_callback;
     NativeDragResolveCallback m_native_drag_resolve_callback;

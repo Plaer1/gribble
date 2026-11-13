@@ -88,6 +88,7 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
         if (current && current->parent_stack.has_value())
             navigate_to_stack(current->parent_stack.value(), true);
         else {
+            m_explicit_stack_navigation = true;
             m_shown_stack.clear();
             update_projections_and_selection();
         }
@@ -184,10 +185,6 @@ void TabStackStrip::configure_projection_view(TabStripView& view, bool is_primar
     view.set_on_close_requested([this](auto item) {
         if (m_on_close_requested)
             m_on_close_requested(item);
-    });
-    view.set_on_stack_toggle_requested([this](auto item) {
-        if (m_on_stack_toggle_requested)
-            m_on_stack_toggle_requested(item);
     });
     view.set_on_drag_event([this](auto const& event) { handle_drag_event(event); });
     view.set_native_drag_callbacks(
@@ -338,7 +335,9 @@ bool TabStackStrip::handle_native_drag_event(StringView nonce, QPoint global_pos
             return false;
     } else if (source->item.kind == WebView::ModelItemId::Kind::Stack) {
         auto* source_item_record = m_model.stack({ source->item.value });
-        if (!source_item_record || source_item_record->window_id != source->window_id || source_item_record->parent_stack.has_value())
+        if (!source_item_record || source_item_record->window_id != source->window_id)
+            return false;
+        if (source->owner != window() && source_item_record->parent_stack.has_value())
             return false;
     } else {
         return false;
@@ -390,8 +389,14 @@ bool TabStackStrip::model_item_exists_in_window(WebView::ModelItemId item) const
 
 void TabStackStrip::update_drag_feedback(QPoint global_position, Optional<QRect> const& target_rect)
 {
-    for (auto* view : all_projection_views())
+    for (auto* view : all_projection_views()) {
         view->set_drag_feedback({}, {}, 0.0, {});
+        view->set_append_drop_feedback(false);
+    }
+    if (m_drag_append_target && m_drag_append_view) {
+        m_drag_append_view->set_append_drop_feedback(true);
+        return;
+    }
     if (!m_drag_target.has_value() || !target_rect.has_value())
         return;
 
@@ -444,33 +449,91 @@ void TabStackStrip::update_drag_target(QPoint global_position, u64 now_ms)
     m_drag_pointer_global = global_position;
     Optional<WebView::ModelItemId> target;
     Optional<QRect> target_rect;
+    TabStripView* row_view = nullptr;
+    bool pointer_over_source = false;
     for (auto* view : visible_projection_views()) {
         auto candidate = view->item_at_global(global_position);
-        if (!candidate.has_value() || (m_drag_source.has_value() && candidate.value() == m_drag_source.value()))
-            continue;
-        auto candidate_rect = view->item_rect_global(candidate.value());
-        if (!candidate_rect.has_value())
-            continue;
-        target = candidate.value();
-        target_rect = candidate_rect.value();
-        break;
+        if (candidate.has_value() && m_drag_source.has_value() && candidate.value() == m_drag_source.value()) {
+            pointer_over_source = true;
+            break;
+        }
+        if (candidate.has_value()) {
+            auto candidate_rect = view->item_rect_global(candidate.value());
+            if (candidate_rect.has_value()) {
+                target = candidate.value();
+                target_rect = candidate_rect.value();
+                row_view = view;
+                break;
+            }
+        }
+        auto* viewport = view->viewport();
+        if (view->isVisible() && viewport->isVisible()
+            && QRect(viewport->mapToGlobal(QPoint {}), viewport->size()).contains(global_position))
+            row_view = view;
     }
 
-    m_drag_target = target;
-    if (target.has_value()) {
-        auto result = m_drag_intent.update_hover(target, m_window_id,
-            { static_cast<double>(target_rect->x()), static_cast<double>(target_rect->y()), static_cast<double>(target_rect->width()), static_cast<double>(target_rect->height()) },
+    m_drag_append_target = false;
+    m_drag_append_view.clear();
+    if (!target.has_value() && row_view && !pointer_over_source) {
+        Optional<WebView::StackId> destination_parent;
+        if (row_view == m_secondary_strip) {
+            destination_parent = m_configured_secondary_root;
+        } else {
+            for (size_t index = 0; index < m_intermediate_strips.size(); ++index) {
+                if (row_view == m_intermediate_strips[index]) {
+                    destination_parent = m_configured_intermediate_roots[index];
+                    break;
+                }
+            }
+        }
+        auto children = m_model.children(m_window_id, destination_parent);
+        auto viewport = row_view->viewport();
+        auto row_rect = QRect(viewport->mapToGlobal(QPoint {}), viewport->size());
+        if (!children.is_empty()) {
+            auto local_position = viewport->mapFromGlobal(global_position);
+            auto content_end = static_cast<int>(row_view->projection_content_extent())
+                - (m_mode == Mode::Horizontal ? row_view->horizontalScrollBar()->value() : row_view->verticalScrollBar()->value());
+            auto pointer_coordinate = m_mode == Mode::Horizontal ? local_position.x() : local_position.y();
+            if (pointer_coordinate < content_end) {
+                m_drag_target.clear();
+                auto result = m_drag_intent.update_hover({}, 0, {}, { static_cast<double>(global_position.x()), static_cast<double>(global_position.y()) }, now_ms);
+                if (result.is_error()) {
+                    cancel_drag();
+                    return;
+                }
+                m_drag_group_ready = false;
+                update_drag_feedback(global_position, {});
+                update_drag_timer();
+                return;
+            }
+        }
+        m_drag_target = m_drag_source;
+        auto result = m_drag_intent.update_append_hover(destination_parent, children.size(), m_window_id,
+            { static_cast<double>(row_rect.x()), static_cast<double>(row_rect.y()), static_cast<double>(row_rect.width()), static_cast<double>(row_rect.height()) },
             { static_cast<double>(global_position.x()), static_cast<double>(global_position.y()) }, now_ms);
         if (result.is_error()) {
             cancel_drag();
             return;
         }
+        m_drag_append_target = true;
+        m_drag_append_view = row_view;
     } else {
-        auto result = m_drag_intent.update_hover({}, 0, {},
-            { static_cast<double>(global_position.x()), static_cast<double>(global_position.y()) }, now_ms);
-        if (result.is_error()) {
-            cancel_drag();
-            return;
+        m_drag_target = target;
+        if (target.has_value()) {
+            auto result = m_drag_intent.update_hover(target, m_window_id,
+                { static_cast<double>(target_rect->x()), static_cast<double>(target_rect->y()), static_cast<double>(target_rect->width()), static_cast<double>(target_rect->height()) },
+                { static_cast<double>(global_position.x()), static_cast<double>(global_position.y()) }, now_ms);
+            if (result.is_error()) {
+                cancel_drag();
+                return;
+            }
+        } else {
+            auto result = m_drag_intent.update_hover({}, 0, {},
+                { static_cast<double>(global_position.x()), static_cast<double>(global_position.y()) }, now_ms);
+            if (result.is_error()) {
+                cancel_drag();
+                return;
+            }
         }
     }
     m_drag_group_ready = m_drag_intent.is_group_ready();
@@ -498,7 +561,7 @@ void TabStackStrip::update_drag_timer()
     };
 
     auto* view = visible_view_at_pointer();
-    auto dwell_pending = m_drag_target.has_value() && !m_drag_group_ready;
+    auto dwell_pending = m_drag_target.has_value() && !m_drag_group_ready && !m_drag_append_target;
     if (!view) {
         if (dwell_pending) {
             if (!m_drag_timer->isActive())
@@ -669,12 +732,16 @@ void TabStackStrip::cancel_drag()
     m_drag_intent.cancel();
     m_drag_source.clear();
     m_drag_target.clear();
+    m_drag_append_view.clear();
+    m_drag_append_target = false;
     m_drag_group_ready = false;
     m_drag_pointer_global = {};
     if (m_drag_ghost)
         m_drag_ghost->hide();
-    for (auto* view : all_projection_views())
+    for (auto* view : all_projection_views()) {
         view->set_drag_feedback({}, {});
+        view->set_append_drop_feedback(false);
+    }
 }
 
 void TabStackStrip::set_primary_width(Optional<int> width)
@@ -762,10 +829,16 @@ void TabStackStrip::set_current_tab(WebView::SessionTabId id)
         m_current_tab.clear();
         m_current_tab_parent_stack.clear();
         m_shown_stack.clear();
+        m_explicit_stack_navigation = false;
     } else {
+        bool keep_explicit_navigation = m_explicit_stack_navigation && m_current_tab == id
+            && (!m_shown_stack.has_value() || is_descendant_of(id, m_shown_stack.value()));
         m_current_tab = id;
         m_current_tab_parent_stack = record->parent_stack;
-        m_shown_stack = record->parent_stack;
+        if (!keep_explicit_navigation) {
+            m_shown_stack = record->parent_stack;
+            m_explicit_stack_navigation = false;
+        }
     }
     update_projections_and_selection();
 }
@@ -853,6 +926,7 @@ void TabStackStrip::handle_user_activation(WebView::ModelItemId item)
         auto* record = m_model.tab(item.value);
         if (!record || record->window_id != m_window_id)
             return;
+        m_explicit_stack_navigation = false;
         set_current_tab(record->id);
         if (m_on_activate)
             m_on_activate(record->id);
@@ -871,9 +945,7 @@ void TabStackStrip::handle_user_activation(WebView::ModelItemId item)
             return;
         }
     }
-    if (m_mode == Mode::Horizontal && m_stack_presentation == StackPresentation::Accordion && stack->collapsed && m_on_stack_toggle_requested)
-        m_on_stack_toggle_requested(WebView::ModelItemId::stack(stack->id));
-
+    m_explicit_stack_navigation = true;
     m_shown_stack = stack->id;
     m_current_tab = preferred_descendant(stack->id);
     m_current_tab_parent_stack = m_current_tab.has_value() ? m_model.tab(m_current_tab.value())->parent_stack : Optional<WebView::StackId> {};
@@ -973,10 +1045,6 @@ void TabStackStrip::show_compact_stack_popup(WebView::StackId stack_id)
         if (m_on_close_requested)
             m_on_close_requested(item);
     });
-    list->set_on_stack_toggle_requested([this](auto item) {
-        if (m_on_stack_toggle_requested)
-            m_on_stack_toggle_requested(item);
-    });
 
     constexpr int row_height = 32;
     auto rows = static_cast<int>(min<size_t>(list->projection_count(), 14));
@@ -1002,6 +1070,7 @@ void TabStackStrip::navigate_to_stack(WebView::StackId id, bool preserve_current
     auto* stack = m_model.stack(id);
     if (!stack || stack->window_id != m_window_id)
         return;
+    m_explicit_stack_navigation = true;
     m_shown_stack = id;
     if (!preserve_current_tab) {
         m_current_tab = preferred_descendant(id);
@@ -1107,24 +1176,31 @@ void TabStackStrip::repair_navigation_after_change()
         if (!current || current->window_id != m_window_id) {
             m_current_tab.clear();
             m_current_tab_parent_stack.clear();
+            m_explicit_stack_navigation = false;
         } else if (m_current_tab_parent_stack != current->parent_stack) {
             // Follow a selected tab when grouping/reparenting changes its actual parent.
             // Ordinary refreshes leave intentional browsing at an ancestor untouched.
             m_current_tab_parent_stack = current->parent_stack;
             m_shown_stack = current->parent_stack;
+            m_explicit_stack_navigation = false;
         } else if (m_shown_stack.has_value() && !is_descendant_of(current->id, m_shown_stack.value())) {
             m_shown_stack = current->parent_stack;
-        } else if (!m_shown_stack.has_value()) {
+            m_explicit_stack_navigation = false;
+        } else if (!m_shown_stack.has_value() && !m_explicit_stack_navigation) {
             m_shown_stack = current->parent_stack;
         }
     }
     if (m_shown_stack.has_value()) {
         auto* stack = m_model.stack(m_shown_stack.value());
-        if (!stack || stack->window_id != m_window_id)
+        if (!stack || stack->window_id != m_window_id) {
             m_shown_stack = m_current_tab.has_value() ? m_model.tab(m_current_tab.value())->parent_stack : Optional<WebView::StackId> {};
+            m_explicit_stack_navigation = false;
+        }
     }
-    if (m_shown_stack.has_value() && path_to_stack(m_shown_stack.value()).is_empty())
+    if (m_shown_stack.has_value() && path_to_stack(m_shown_stack.value()).is_empty()) {
         m_shown_stack.clear();
+        m_explicit_stack_navigation = false;
+    }
 }
 
 void TabStackStrip::update_projections_and_selection()

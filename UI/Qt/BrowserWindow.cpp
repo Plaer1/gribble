@@ -545,20 +545,6 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     stack_strip->set_on_reorder_requested([this](auto item, int direction) {
         reorder_tab_by_keyboard(item, direction);
     });
-    stack_strip->set_on_stack_toggle_requested([this](auto item) {
-        if (item.kind == WebView::ModelItemId::Kind::Stack) {
-            auto* stack = session().tab_model().stack({ item.value });
-            if (!stack || stack->window_id != m_logical_window_id)
-                return;
-            auto changed = session().tab_model().set_collapsed(stack->id, !stack->collapsed);
-            if (changed.is_error()) {
-                dbgln("Unable to change stack visibility: {}", changed.error());
-                statusBar()->showMessage(qformatted("Unable to change stack visibility: {}", changed.error()), 8000);
-                return;
-            }
-            persist_tab_model_snapshot();
-        }
-    });
     stack_strip->set_on_drop_requested([this](auto const& intent) {
         handle_tab_stack_drop_intent(intent);
     });
@@ -572,7 +558,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                     return {};
             } else if (item.kind == WebView::ModelItemId::Kind::Stack) {
                 auto* record = session().tab_model().stack({ item.value });
-                if (!record || record->window_id != m_logical_window_id || record->parent_stack.has_value())
+                if (!record || record->window_id != m_logical_window_id)
                     return {};
             } else {
                 return {};
@@ -599,7 +585,8 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                 }
                 if (source_item.kind == WebView::ModelItemId::Kind::Stack) {
                     auto* record = source_window->session().tab_model().stack({ source_item.value });
-                    return record && record->window_id == source_window_id && !record->parent_stack.has_value();
+                    return record && record->window_id == source_window_id
+                        && (source_window == this || !record->parent_stack.has_value());
                 }
                 return false;
             };
@@ -2505,7 +2492,7 @@ void BrowserWindow::handle_tab_stack_drop_intent(TabStackDragIntent::DropIntent 
         report_rejected("The drag target is no longer in this window"sv);
         return;
     }
-    if (intent.source == intent.target) {
+    if (intent.kind != TabStackDragIntent::DropKind::Append && intent.source == intent.target) {
         report_rejected("A tab or stack cannot be moved onto itself"sv);
         return;
     }
@@ -2577,6 +2564,50 @@ void BrowserWindow::handle_tab_stack_drop_intent(TabStackDragIntent::DropIntent 
 
     auto source_parent = parent_of(intent.source);
     auto target_parent = parent_of(intent.target);
+    if (intent.kind == TabStackDragIntent::DropKind::Append) {
+        auto current_children = model.children(m_logical_window_id, intent.destination_parent);
+        if (current_children.size() != intent.destination_index) {
+            report_rejected("The destination row changed before the drop completed"sv);
+            return;
+        }
+        if (intent.destination_parent.has_value()) {
+            auto parent_item = WebView::ModelItemId::stack(intent.destination_parent.value());
+            auto* parent = model.stack(intent.destination_parent.value());
+            if (!parent || parent->window_id != m_logical_window_id) {
+                report_rejected("The destination stack is no longer available"sv);
+                return;
+            }
+            if (item_contains_fenced_tab(parent_item)) {
+                report_rejected("A tab being safely released cannot be used as a drop destination"sv);
+                return;
+            }
+            if (item_has_pinned_leaf(parent_item)) {
+                report_rejected("A row with pinned tabs cannot be used as a stack destination"sv);
+                return;
+            }
+        }
+        if (item_has_pinned_leaf(intent.source)) {
+            report_rejected("Pinned tabs cannot be moved by dragging"sv);
+            return;
+        }
+        auto insertion_index = intent.destination_index;
+        if (source_parent == intent.destination_parent) {
+            auto source_index = current_children.find_first_index(intent.source);
+            if (!source_index.has_value()) {
+                report_rejected("The dragged item is no longer in its destination row"sv);
+                return;
+            }
+            if (source_index.value() < insertion_index)
+                --insertion_index;
+        }
+        auto moved = model.move_items({ intent.source }, m_logical_window_id, intent.destination_parent, insertion_index);
+        if (moved.is_error()) {
+            statusBar()->showMessage(qformatted("Unable to append the item to the row: {}", moved.error()), 8000);
+            return;
+        }
+        persist_stack_mutation();
+        return;
+    }
     if (intent.kind == TabStackDragIntent::DropKind::Group && intent.target.kind == WebView::ModelItemId::Kind::Stack) {
         WebView::StackId destination { intent.target.value };
         if (item_has_pinned_leaf(intent.source) || item_has_pinned_leaf(intent.target)) {
@@ -3044,14 +3075,12 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         auto* expected_session = m_session;
         String initial_name;
         String initial_color;
-        bool initial_collapsed;
         {
             auto const* stack = model.stack(stack_id);
             if (!stack || stack->window_id != m_logical_window_id)
                 return;
             initial_name = stack->name;
             initial_color = stack->color;
-            initial_collapsed = stack->collapsed;
         }
         auto* foreground = menu.addAction("New Foreground Tab in Stack");
         auto* background = menu.addAction("New Background Tab in Stack");
@@ -3065,11 +3094,7 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         bookmark_stack->setObjectName("BookmarkStackAsFolderAction");
         if (is_private_window)
             bookmark_stack->setToolTip("This explicit action saves to the profile bookmarks shared with regular windows.");
-        auto* collapse = menu.addAction(initial_collapsed ? "Expand Stack" : "Collapse Stack");
         auto* ungroup = menu.addAction("Ungroup Stack");
-        menu.addSeparator();
-        auto* collapse_all_stacks = menu.addAction("Collapse All Stacks");
-        auto* expand_all_stacks = menu.addAction("Expand All Stacks");
         auto* stack_color_menu = menu.addMenu("Stack Color");
         stack_color_menu->setObjectName("StackColorSubmenu");
         auto* stack_color_group = new QActionGroup(stack_color_menu);
@@ -3180,27 +3205,6 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
                 return;
             }
             bookmark_stack_as_folder(stack_id);
-        } else if (selected == collapse) {
-            auto* current_stack = model.stack(stack_id);
-            if (!current_stack || current_stack->window_id != m_logical_window_id)
-                return;
-            auto changed = model.set_collapsed(stack_id, !current_stack->collapsed);
-            if (changed.is_error())
-                report_error("change stack visibility"sv, changed.error());
-            else
-                persist_tab_model_snapshot();
-        } else if (selected == collapse_all_stacks || selected == expand_all_stacks) {
-            auto const* current_stack = model.stack(stack_id);
-            if (m_session != expected_session || m_logical_window_id != expected_window_id
-                || !current_stack || current_stack->window_id != expected_window_id) {
-                statusBar()->showMessage("The stack is no longer available", 5000);
-                return;
-            }
-            auto changed = model.set_collapsed_for_window(expected_window_id, selected == collapse_all_stacks);
-            if (changed.is_error())
-                report_error("change stack visibility"sv, changed.error());
-            else if (changed.value())
-                persist_tab_model_snapshot();
         } else if (selected == ungroup) {
             auto const* current_stack = model.stack(stack_id);
             if (!current_stack || current_stack->window_id != m_logical_window_id)

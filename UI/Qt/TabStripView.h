@@ -130,8 +130,8 @@ public:
     virtual ~TabStripView() override;
 
     void set_projection(Axis, Optional<WebView::StackId> root = {}, bool expand_nested = true);
-    // Horizontal projections list direct children unless nesting is enabled, which shows expanded stacks inline
-    // (accordion). Collapsed stacks always hide their descendants.
+    // Horizontal projections list direct children unless nesting is enabled, which shows descendants inline
+    // (accordion). Persisted collapse bits do not control the open navigation path.
     void set_horizontal_nesting(bool);
     bool horizontal_nesting() const { return m_horizontal_nesting; }
     // A compact stack header names the tab it would activate, so the hidden children stay identifiable.
@@ -169,6 +169,7 @@ public:
     Optional<WebView::ModelItemId> drag_feedback_item() const { return m_drag_feedback_item; }
     Optional<DragFeedback> drag_feedback() const { return m_drag_feedback; }
     void set_drag_feedback(Optional<WebView::ModelItemId>, Optional<DragFeedback>, double group_progress = 0.0, QString hint = {});
+    void set_append_drop_feedback(bool enabled);
     QPixmap drag_preview(WebView::ModelItemId, QPoint& hot_spot) const;
     static Optional<String> ticket_from_drag_payload(QObject const* source, QMimeData const&);
 
@@ -177,7 +178,6 @@ public:
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
     void set_on_reorder_requested(ReorderCallback callback) { m_on_reorder_requested = AK::move(callback); }
     void set_on_close_requested(ItemCallback callback) { m_on_close_requested = AK::move(callback); }
-    void set_on_stack_toggle_requested(ItemCallback callback) { m_on_stack_toggle_requested = AK::move(callback); }
     void set_on_drag_event(DragCallback callback) { m_on_drag_event = AK::move(callback); }
     void set_native_drag_callbacks(NativeDragTicketCallback ticket, NativeDragEventCallback event, NativeDragFinishCallback finish)
     {
@@ -234,7 +234,6 @@ private:
         Optional<size_t> parent_projection_index {};
         Vector<size_t> child_projection_indexes {};
         size_t leaf_count { 0 };
-        bool collapsed { false };
     };
 
     void rebuild_projection();
@@ -250,7 +249,6 @@ private:
     void notify_accessible_structure_changed();
     void notify_accessible_selection_changed();
     void notify_accessible_item_name_changed(WebView::ModelItemId);
-    void notify_accessible_item_state_changed(WebView::ModelItemId);
     void cancel_pointer_drag();
     bool start_native_drag(WebView::ModelItemId);
     bool dispatch_native_drag_payload(QObject const* source, QMimeData const&, QPoint global_position, Optional<WebView::ModelItemId>, bool is_drop);
@@ -276,7 +274,6 @@ private:
     WebView::SessionWindowId m_window_id { 0 };
     Axis m_axis { Axis::Horizontal };
     Optional<WebView::StackId> m_root_stack;
-    Optional<bool> m_root_collapsed;
     bool m_expand_nested { true };
     bool m_horizontal_nesting { false };
     bool m_stack_headers_show_active_tab { false };
@@ -317,6 +314,7 @@ private:
     Optional<DragFeedback> m_drag_feedback;
     double m_drag_group_progress { 0.0 };
     QString m_drag_feedback_hint;
+    bool m_append_drop_feedback { false };
     PresentationOptions m_presentation_options;
     size_t m_last_painted_count { 0 };
     size_t m_projection_rebuild_count { 0 };
@@ -325,7 +323,6 @@ private:
     ContextCallback m_on_context_requested;
     ReorderCallback m_on_reorder_requested;
     ItemCallback m_on_close_requested;
-    ItemCallback m_on_stack_toggle_requested;
     DragCallback m_on_drag_event;
     NativeDragTicketCallback m_native_drag_ticket_callback;
     NativeDragEventCallback m_native_drag_event_callback;

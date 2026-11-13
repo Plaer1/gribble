@@ -305,7 +305,9 @@ TEST_CASE(native_same_window_adapter_preserves_dwell_group_and_ungrab_cancellati
     auto threshold_global = global_for(threshold_position);
     QMouseEvent threshold_move(QEvent::MouseMove, QPointF(threshold_position), QPointF(threshold_position), QPointF(threshold_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(view.viewport(), &threshold_move);
-    auto target_global = global_for(*target_position);
+    auto target_rect = view.item_rect_global(ModelItemId::stack({ 920 }));
+    ASSERT(target_rect.has_value());
+    auto target_global = target_rect->center();
     QMimeData mime;
     auto nonce_bytes = ticket->nonce.bytes();
     mime.setData("application/x-ladybird-tab-drag", QByteArray(reinterpret_cast<char const*>(nonce_bytes.data()), static_cast<qsizetype>(nonce_bytes.size())));
@@ -636,7 +638,9 @@ TEST_CASE(dwell_groups_a_tab_into_a_nested_stack_across_strip_rows)
     auto source_global = intermediate.viewport()->mapToGlobal(source_position.value());
     QMouseEvent press(QEvent::MouseButtonPress, QPointF(source_position.value()), QPointF(source_position.value()), QPointF(source_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(intermediate.viewport(), &press);
-    auto target_global = intermediate.viewport()->mapToGlobal(target_position.value() + QPoint { 40, 0 });
+    auto target_item_rect = intermediate.item_rect_global(ModelItemId::stack({ 11 }));
+    ASSERT(target_item_rect.has_value());
+    auto target_global = target_item_rect->center();
     auto target_local = intermediate.viewport()->mapFromGlobal(target_global);
     QMouseEvent move(QEvent::MouseMove, QPointF(target_local), QPointF(target_local), QPointF(target_global), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(intermediate.viewport(), &move);
@@ -683,13 +687,19 @@ TEST_CASE(stationary_dwell_feedback_restarts_on_target_change_and_cancels)
     };
 
     send_mouse(QEvent::MouseButtonPress, source_position.value(), Qt::LeftButton, Qt::LeftButton);
-    send_mouse(QEvent::MouseMove, first_target_position.value(), Qt::NoButton, Qt::LeftButton);
+    auto first_target_rect = view.item_rect_global(ModelItemId::tab(2));
+    auto second_target_rect = view.item_rect_global(ModelItemId::tab(3));
+    ASSERT(first_target_rect.has_value());
+    ASSERT(second_target_rect.has_value());
+    auto first_target_center = view.viewport()->mapFromGlobal(first_target_rect->center());
+    auto second_target_center = view.viewport()->mapFromGlobal(second_target_rect->center());
+    send_mouse(QEvent::MouseMove, first_target_center, Qt::NoButton, Qt::LeftButton);
     wait_for_qt_timers(240);
     EXPECT(view.drag_feedback() != Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
     EXPECT(view.drag_feedback() == Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::GroupPending });
 
     // Changing the target restarts the dwell, even though the original target's timer has elapsed.
-    send_mouse(QEvent::MouseMove, second_target_position.value(), Qt::NoButton, Qt::LeftButton);
+    send_mouse(QEvent::MouseMove, second_target_center, Qt::NoButton, Qt::LeftButton);
     wait_for_qt_timers(240);
     EXPECT(view.drag_feedback_item() == Optional<ModelItemId> { ModelItemId::tab(3) });
     EXPECT(view.drag_feedback() != Optional<Ladybird::TabStripView::DragFeedback> { Ladybird::TabStripView::DragFeedback::Group });
@@ -1088,6 +1098,7 @@ TEST_CASE(nested_current_tab_parent_change_opens_new_rows_without_overriding_anc
     strip.resize(600, 180);
     strip.show();
     QApplication::processEvents();
+    strip.set_on_activate([&](auto id) { strip.set_current_tab(id); });
     strip.set_current_tab(51);
     EXPECT(strip.shown_stack() == Optional<StackId> { StackId { 50 } });
     EXPECT_EQ(strip.intermediate_strip_count(), 0u);
@@ -1361,4 +1372,107 @@ TEST_CASE(drag_autoscroll_stops_at_scroll_boundary_and_after_cancellation_or_mod
     QEvent final_ungrab(QEvent::UngrabMouse);
     QApplication::sendEvent(vertical_view.viewport(), &final_ungrab);
     EXPECT_EQ(drops, 0u);
+}
+
+TEST_CASE(dragging_to_trailing_or_empty_row_space_appends_through_the_model)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 70 }, .window_id = 1, .name = "Empty destination"_string }));
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .url = stack_strip_url() },
+        { .id = 2, .window_id = 1, .url = stack_strip_url() },
+        { .id = 3, .window_id = 1, .url = stack_strip_url() },
+    }));
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(1100, 180);
+    strip.show();
+    QApplication::processEvents();
+    Optional<TabModelDelta> latest_delta;
+    model.set_change_callback([&](auto const& delta) { latest_delta = delta; });
+    Optional<Ladybird::TabStackDragIntent::DropIntent> received;
+    strip.set_on_drop_requested([&](auto const& intent) {
+        received = intent;
+        EXPECT_EQ(intent.kind, Ladybird::TabStackDragIntent::DropKind::Append);
+        EXPECT(!intent.destination_parent.has_value());
+        MUST(model.move_items({ intent.source }, 1, intent.destination_parent, intent.destination_index));
+    });
+
+    auto& primary = strip.primary_strip();
+    auto source = position_of_item(primary, ModelItemId::tab(1));
+    ASSERT(source.has_value());
+    auto trailing = QPoint { primary.viewport()->width() - 2, primary.viewport()->height() / 2 };
+    EXPECT(!primary.item_at(trailing).has_value());
+    auto trailing_global = primary.viewport()->mapToGlobal(trailing);
+    drag_item_to(primary, source.value(), trailing_global);
+    ASSERT(received.has_value());
+    EXPECT_EQ(received->destination_index, 3u);
+    if (latest_delta.has_value())
+        strip.refresh(latest_delta.value());
+    EXPECT(model.children(1)[0] == ModelItemId::tab(2));
+    EXPECT(model.children(1)[1] == ModelItemId::tab(3));
+    EXPECT(model.children(1)[2] == ModelItemId::tab(1));
+
+    auto empty_stack_header = position_of_item(primary, ModelItemId::stack({ 70 }));
+    ASSERT(empty_stack_header.has_value());
+    click_item(primary, empty_stack_header.value());
+    QApplication::processEvents();
+    auto& empty_children = strip.secondary_strip();
+    EXPECT_EQ(empty_children.projection_count(), 0u);
+    auto second_source = position_of_item(primary, ModelItemId::tab(2));
+    ASSERT(second_source.has_value());
+    auto empty_row_point = QPoint { empty_children.viewport()->width() - 2, empty_children.viewport()->height() / 2 };
+    auto empty_row_global = empty_children.viewport()->mapToGlobal(empty_row_point);
+    received.clear();
+    latest_delta.clear();
+    drag_item_to(primary, second_source.value(), empty_row_global);
+    ASSERT(received.has_value());
+    ASSERT(received->destination_parent.has_value());
+    EXPECT_EQ(received->destination_parent.value(), StackId { 70 });
+    EXPECT_EQ(received->destination_index, 0u);
+    if (latest_delta.has_value())
+        strip.refresh(latest_delta.value());
+    EXPECT(model.children(1, StackId { 70 }) == (Vector<ModelItemId> { ModelItemId::tab(2) }));
+}
+
+TEST_CASE(ancestor_stack_activation_keeps_its_row_open_across_active_tab_echo_and_refresh)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 30 }, .window_id = 1, .name = "Root"_string }));
+    MUST(model.create_stack({ .id = { 31 }, .window_id = 1, .parent_stack = StackId { 30 }, .name = "Middle"_string }));
+    MUST(model.create_stack({ .id = { 32 }, .window_id = 1, .parent_stack = StackId { 31 }, .name = "Deep"_string }));
+    MUST(model.insert_tabs({
+        { .id = 51, .window_id = 1, .parent_stack = StackId { 32 }, .url = stack_strip_url() },
+        { .id = 52, .window_id = 1, .parent_stack = StackId { 31 }, .url = stack_strip_url() },
+    }));
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(700, 220);
+    strip.show();
+    QApplication::processEvents();
+    strip.set_on_activate([&](auto id) { strip.set_current_tab(id); });
+    strip.set_current_tab(51);
+    ASSERT_EQ(strip.intermediate_strip_count(), 2u);
+
+    auto* middle_row = strip.intermediate_strip_at(0);
+    ASSERT(middle_row);
+    auto middle_header = position_of_item(*middle_row, ModelItemId::stack({ 31 }));
+    ASSERT(middle_header.has_value());
+    click_item(*middle_row, middle_header.value());
+    EXPECT(strip.shown_stack() == Optional<StackId> { StackId { 31 } });
+    EXPECT_EQ(strip.intermediate_strip_count(), 1u);
+    EXPECT(strip.secondary_strip().projection_count() == 2u);
+
+    auto root_header = position_of_item(strip.primary_strip(), ModelItemId::stack({ 30 }));
+    ASSERT(root_header.has_value());
+    click_item(strip.primary_strip(), root_header.value());
+    EXPECT(strip.shown_stack() == Optional<StackId> { StackId { 30 } });
+    EXPECT_EQ(strip.intermediate_strip_count(), 0u);
+    EXPECT(strip.secondary_strip().projection_count() == 1u);
+
+    MUST(model.set_tab_metadata(52, "Unrelated update"_string, stack_strip_url()));
+    TabModelDelta metadata;
+    metadata.updated.append(ModelItemId::tab(52));
+    strip.refresh(metadata);
+    EXPECT(strip.shown_stack() == Optional<StackId> { StackId { 30 } });
+    EXPECT_EQ(strip.intermediate_strip_count(), 0u);
+    EXPECT(strip.secondary_strip().projection_count() == 1u);
 }

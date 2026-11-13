@@ -61,6 +61,14 @@ bool TabStackDragIntent::contains(Rect rect, Point point) const
         && point.y >= rect.y && point.y < rect.y + rect.height;
 }
 
+bool TabStackDragIntent::is_in_group_zone(Rect rect, Point point) const
+{
+    auto coordinate = m_config.axis == Axis::Horizontal ? point.x : point.y;
+    auto start = m_config.axis == Axis::Horizontal ? rect.x : rect.y;
+    auto extent = m_config.axis == Axis::Horizontal ? rect.width : rect.height;
+    return coordinate >= start + extent / 3.0 && coordinate < start + (2.0 * extent) / 3.0;
+}
+
 bool TabStackDragIntent::timestamp_is_valid(u64 now_ms)
 {
     if (now_ms < m_last_timestamp_ms) {
@@ -78,6 +86,10 @@ void TabStackDragIntent::reset_hover()
     m_target_rect.clear();
     m_hover_started_at_ms = 0;
     m_group_ready_emitted = false;
+    m_group_hovering = false;
+    m_append_target = false;
+    m_append_parent.clear();
+    m_append_index = 0;
 }
 
 void TabStackDragIntent::restart_hover(WebView::ModelItemId target, WebView::SessionWindowId target_window, Rect rect, Point point, u64 now_ms)
@@ -88,13 +100,16 @@ void TabStackDragIntent::restart_hover(WebView::ModelItemId target, WebView::Ses
     m_hover_anchor = point;
     m_hover_started_at_ms = now_ms;
     m_group_ready_emitted = false;
+    m_group_hovering = is_in_group_zone(rect, point);
+    m_append_target = false;
+    m_append_parent.clear();
 }
 
 Optional<TabStackDragIntent::GroupReady> TabStackDragIntent::maybe_group_ready(u64 now_ms)
 {
     if (!m_config.grouping_enabled)
         return {};
-    if (!m_source.has_value() || !m_target.has_value() || m_group_ready_emitted)
+    if (!m_source.has_value() || !m_target.has_value() || m_append_target || !m_group_hovering || m_group_ready_emitted)
         return {};
     if (now_ms - m_hover_started_at_ms < m_config.group_dwell_ms)
         return {};
@@ -150,13 +165,48 @@ ErrorOr<Optional<TabStackDragIntent::GroupReady>> TabStackDragIntent::update_hov
         return Optional<GroupReady> {};
     }
 
+    auto in_group_zone = is_in_group_zone(target_rect, point);
+    if (!in_group_zone) {
+        // Keep the insertion target, but an edge hover is never a grouping dwell.
+        m_group_hovering = false;
+        m_group_ready_emitted = false;
+        m_append_target = false;
+        return Optional<GroupReady> {};
+    }
     auto dx = point.x - m_hover_anchor.x;
     auto dy = point.y - m_hover_anchor.y;
-    if (std::hypot(dx, dy) > m_config.hover_slop) {
-        restart_hover(target.value(), target_window, target_rect, point, now_ms);
+    if (!m_group_hovering || std::hypot(dx, dy) > m_config.hover_slop) {
+        m_hover_anchor = point;
+        m_hover_started_at_ms = now_ms;
+        m_group_hovering = true;
+        m_group_ready_emitted = false;
         return Optional<GroupReady> {};
     }
     return maybe_group_ready(now_ms);
+}
+
+ErrorOr<Optional<TabStackDragIntent::GroupReady>> TabStackDragIntent::update_append_hover(Optional<WebView::StackId> destination_parent, size_t destination_index, WebView::SessionWindowId target_window, Rect row_rect, Point point, u64 now_ms)
+{
+    if (!m_source.has_value())
+        return Error::from_string_literal("Cannot update a tab-stack drag without an active source");
+    if (!timestamp_is_valid(now_ms))
+        return Error::from_string_literal("Tab-stack drag timestamp moved backwards; drag was canceled");
+    if (target_window <= 0 || !valid_rect(row_rect) || !valid_point(point) || !contains(row_rect, point)) {
+        reset_hover();
+        return Optional<GroupReady> {};
+    }
+    if (!m_target.has_value() || !m_append_target || m_append_parent != destination_parent || m_append_index != destination_index
+        || m_target_window != target_window || !m_target_rect.has_value() || m_target_rect.value() != row_rect) {
+        m_target = m_source.value();
+        m_target_window = target_window;
+        m_target_rect = row_rect;
+        m_append_target = true;
+        m_append_parent = destination_parent;
+        m_append_index = destination_index;
+        m_group_hovering = false;
+        m_group_ready_emitted = false;
+    }
+    return Optional<GroupReady> {};
 }
 
 ErrorOr<Optional<TabStackDragIntent::GroupReady>> TabStackDragIntent::advance(Point point, u64 now_ms)
@@ -171,14 +221,28 @@ ErrorOr<Optional<TabStackDragIntent::GroupReady>> TabStackDragIntent::advance(Po
     }
     if (!m_target.has_value() || !m_target_rect.has_value())
         return Optional<GroupReady> {};
+    if (m_append_target) {
+        if (!contains(m_target_rect.value(), point))
+            reset_hover();
+        return Optional<GroupReady> {};
+    }
     if (!contains(m_target_rect.value(), point)) {
         reset_hover();
         return Optional<GroupReady> {};
     }
+    auto rect = m_target_rect.value();
+    if (!is_in_group_zone(rect, point)) {
+        m_group_hovering = false;
+        m_group_ready_emitted = false;
+        return Optional<GroupReady> {};
+    }
     auto dx = point.x - m_hover_anchor.x;
     auto dy = point.y - m_hover_anchor.y;
-    if (std::hypot(dx, dy) > m_config.hover_slop) {
-        restart_hover(m_target.value(), m_target_window, m_target_rect.value(), point, now_ms);
+    if (!m_group_hovering || std::hypot(dx, dy) > m_config.hover_slop) {
+        m_hover_anchor = point;
+        m_hover_started_at_ms = now_ms;
+        m_group_hovering = true;
+        m_group_ready_emitted = false;
         return Optional<GroupReady> {};
     }
     return maybe_group_ready(now_ms);
@@ -203,7 +267,9 @@ ErrorOr<Optional<TabStackDragIntent::DropIntent>> TabStackDragIntent::drop(Point
     auto target_window = m_target_window;
     auto coordinate = m_config.axis == Axis::Horizontal ? point.x : point.y;
     auto center = m_config.axis == Axis::Horizontal ? rect.x + rect.width / 2 : rect.y + rect.height / 2;
-    auto kind = m_config.grouping_enabled && now_ms - m_hover_started_at_ms >= m_config.group_dwell_ms ? DropKind::Group : DropKind::Reorder;
+    auto kind = m_append_target ? DropKind::Append : (m_config.grouping_enabled && m_group_ready_emitted ? DropKind::Group : DropKind::Reorder);
+    auto destination_parent = m_append_parent;
+    auto destination_index = m_append_index;
     cancel();
     return DropIntent {
         .kind = kind,
@@ -212,12 +278,14 @@ ErrorOr<Optional<TabStackDragIntent::DropIntent>> TabStackDragIntent::drop(Point
         .source_window = source_window,
         .target_window = target_window,
         .side = coordinate < center ? Side::Before : Side::After,
+        .destination_parent = destination_parent,
+        .destination_index = destination_index,
     };
 }
 
 double TabStackDragIntent::group_progress(u64 now_ms) const
 {
-    if (!m_config.grouping_enabled || !m_source.has_value() || !m_target.has_value())
+    if (!m_config.grouping_enabled || !m_source.has_value() || !m_target.has_value() || !m_group_hovering || m_append_target)
         return 0.0;
     if (m_group_ready_emitted)
         return 1.0;

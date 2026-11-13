@@ -193,13 +193,9 @@ public:
             auto row = m_view.item_rect(index.value());
             state.offscreen = !row.intersects(m_view.viewport()->rect());
         }
-        if (m_item.kind == WebView::ModelItemId::Kind::Stack) {
-            auto* stack = m_view.m_model.stack({ m_item.value });
-            if (stack) {
-                state.expandable = true;
-                state.collapsed = stack->collapsed || (m_view.m_axis == TabStripView::Axis::Vertical && !m_view.m_expand_nested);
-                state.expanded = !state.collapsed;
-            }
+        if (m_item.kind == WebView::ModelItemId::Kind::Stack && index.has_value()) {
+            state.expandable = !m_view.m_projection[index.value()].child_projection_indexes.is_empty();
+            state.expanded = state.expandable;
         }
         return state;
     }
@@ -214,7 +210,7 @@ public:
     QStringList actionNames() const override
     {
         if (m_item.kind == WebView::ModelItemId::Kind::Stack)
-            return { QAccessibleActionInterface::toggleAction(), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
+            return { QAccessibleActionInterface::pressAction(), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
         return { QAccessibleActionInterface::pressAction(), QStringLiteral("Close tab"), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
     }
 
@@ -229,15 +225,12 @@ public:
             m_view.ensure_visible(m_item);
             QAccessibleEvent event(this, QAccessible::LocationChanged);
             QAccessible::updateAccessibility(&event);
-        } else if (action_name == QAccessibleActionInterface::pressAction() && m_item.kind == WebView::ModelItemId::Kind::Tab) {
+        } else if (action_name == QAccessibleActionInterface::pressAction()) {
             if (m_view.m_on_activate)
                 m_view.m_on_activate(m_item);
         } else if (action_name == QStringLiteral("Close tab") && m_item.kind == WebView::ModelItemId::Kind::Tab) {
             if (m_view.m_on_close_requested)
                 m_view.m_on_close_requested(m_item);
-        } else if (action_name == QAccessibleActionInterface::toggleAction() && m_item.kind == WebView::ModelItemId::Kind::Stack) {
-            if (m_view.m_on_stack_toggle_requested)
-                m_view.m_on_stack_toggle_requested(m_item);
         }
     }
 
@@ -519,7 +512,6 @@ void TabStripView::refresh(WebView::TabModelDelta const& delta)
     auto old_selection = m_selected;
     auto old_focus = m_focus_id;
     bool has_structural_change = !delta.inserted.is_empty() || !delta.removed.is_empty() || !delta.moved.is_empty();
-    Vector<WebView::ModelItemId> expanded_or_collapsed;
     if (has_structural_change) {
         rebuild_projection();
         m_inline_thumbnail_cache.clear();
@@ -538,7 +530,7 @@ void TabStripView::refresh(WebView::TabModelDelta const& delta)
     for (auto item : delta.updated) {
         if (m_root_stack.has_value() && item.kind == WebView::ModelItemId::Kind::Stack && item.value == m_root_stack->value) {
             auto* root = m_model.stack(m_root_stack.value());
-            if (!root || root->window_id != m_window_id || !m_root_collapsed.has_value() || root->collapsed != m_root_collapsed.value()) {
+            if (!root || root->window_id != m_window_id) {
                 has_structural_change = true;
                 break;
             }
@@ -553,11 +545,6 @@ void TabStripView::refresh(WebView::TabModelDelta const& delta)
                 break;
             }
             auto& row = m_projection[stack_index->value];
-            if (row.collapsed != stack->collapsed) {
-                expanded_or_collapsed.append(item);
-                has_structural_change = true;
-                break;
-            }
             row.leaf_count = stack->descendant_count;
         } else if (item.kind != WebView::ModelItemId::Kind::Tab) {
             has_structural_change = true;
@@ -568,8 +555,6 @@ void TabStripView::refresh(WebView::TabModelDelta const& delta)
         rebuild_projection();
         prune_multi_selection();
         notify_accessible_structure_changed();
-        for (auto item : expanded_or_collapsed)
-            notify_accessible_item_state_changed(item);
         if (delta.updated.size() <= 8) {
             for (auto item : delta.updated)
                 notify_accessible_item_name_changed(item);
@@ -793,6 +778,14 @@ Optional<WebView::ModelItemId> TabStripView::item_at(QPoint position) const
     return m_projection[index].id;
 }
 
+void TabStripView::set_append_drop_feedback(bool enabled)
+{
+    if (m_append_drop_feedback == enabled)
+        return;
+    m_append_drop_feedback = enabled;
+    viewport()->update();
+}
+
 Optional<WebView::ModelItemId> TabStripView::item_at_global(QPoint global_position) const
 {
     if (!isVisible())
@@ -839,15 +832,11 @@ void TabStripView::rebuild_projection()
     m_tab_indexes.clear();
     m_stack_indexes.clear();
     auto roots = m_root_stack.has_value() ? m_model.children(m_window_id, m_root_stack) : m_model.children(m_window_id);
-    m_root_collapsed.clear();
     if (m_root_stack.has_value()) {
         auto* root = m_model.stack(m_root_stack.value());
         if (!root || root->window_id != m_window_id) {
             roots.clear();
         } else {
-            m_root_collapsed = root->collapsed;
-            if (root->collapsed)
-                roots.clear();
         }
     }
 
@@ -875,7 +864,6 @@ void TabStripView::rebuild_projection()
             if (!stack || stack->window_id != m_window_id)
                 continue;
             projected.leaf_count = stack->descendant_count;
-            projected.collapsed = stack->collapsed;
         } else {
             continue;
         }
@@ -892,7 +880,7 @@ void TabStripView::rebuild_projection()
             m_stack_indexes.set(current.id.value, index);
 
         bool expands_nested = m_axis == Axis::Vertical ? m_expand_nested : m_horizontal_nesting;
-        if (!expands_nested || current.id.kind != WebView::ModelItemId::Kind::Stack || projected.collapsed || current.depth >= MAX_TREE_DEPTH)
+        if (!expands_nested || current.id.kind != WebView::ModelItemId::Kind::Stack || current.depth >= MAX_TREE_DEPTH)
             continue;
         auto children = m_model.children(m_window_id, WebView::StackId { current.id.value });
         for (size_t child_index = children.size(); child_index > 0; --child_index)
@@ -1125,18 +1113,6 @@ void TabStripView::notify_accessible_item_name_changed(WebView::ModelItemId item
     if (it == m_accessible_items.end())
         return;
     QAccessibleEvent event(it->value, QAccessible::NameChanged);
-    QAccessible::updateAccessibility(&event);
-}
-
-void TabStripView::notify_accessible_item_state_changed(WebView::ModelItemId item)
-{
-    auto it = m_accessible_items.find(accessible_key(item));
-    if (it == m_accessible_items.end())
-        return;
-    QAccessible::State changed_state;
-    changed_state.expanded = true;
-    changed_state.collapsed = true;
-    QAccessibleStateChangeEvent event(it->value, changed_state);
     QAccessible::updateAccessibility(&event);
 }
 
@@ -1389,9 +1365,8 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 if (configured_accent.isValid())
                     stack_accent = configured_accent;
             }
-            auto disclosure = stack->collapsed ? QStringLiteral("›") : QStringLiteral("⌄");
             auto name = stack->name.bytes_as_string_view();
-            label = QStringLiteral("%1 %2 (%3)").arg(disclosure, QString::fromUtf8(name.characters_without_null_termination(), static_cast<qsizetype>(name.length())), QString::number(item.leaf_count));
+            label = QStringLiteral("%1 (%2)").arg(QString::fromUtf8(name.characters_without_null_termination(), static_cast<qsizetype>(name.length())), QString::number(item.leaf_count));
             if (m_stack_headers_show_active_tab && stack->last_active_tab.has_value()) {
                 if (auto const* active = m_model.tab(stack->last_active_tab.value()); active && active->window_id == m_window_id) {
                     auto const& active_display_title = active->display_title_override.value_or(active->title);
@@ -1661,6 +1636,20 @@ void TabStripView::paintEvent(QPaintEvent* event)
             painter.drawText(QRect(viewport()->width() - width, 0, width, viewport()->height()), Qt::AlignCenter, QStringLiteral("›"));
         }
     }
+    if (m_append_drop_feedback) {
+        painter.save();
+        painter.setPen(QPen(palette().color(QPalette::Highlight), 3));
+        if (m_axis == Axis::Horizontal) {
+            auto content_end = static_cast<int>(projection_content_extent()) - horizontalScrollBar()->value();
+            auto x = clamp(content_end, 1, max(1, viewport()->width() - 2));
+            painter.drawLine(x, 3, x, max(3, viewport()->height() - 3));
+        } else {
+            auto content_end = static_cast<int>(projection_content_extent()) - verticalScrollBar()->value();
+            auto y = clamp(content_end, 1, max(1, viewport()->height() - 2));
+            painter.drawLine(3, y, max(3, viewport()->width() - 3), y);
+        }
+        painter.restore();
+    }
 }
 
 void TabStripView::resizeEvent(QResizeEvent* event)
@@ -1739,16 +1728,6 @@ void TabStripView::mousePressEvent(QMouseEvent* event)
         if (m_on_close_requested)
             m_on_close_requested(item.value());
     } else if (event->button() == Qt::LeftButton) {
-        if (item->kind == WebView::ModelItemId::Kind::Stack) {
-            auto row = m_projection[index_of(item.value()).value()];
-            auto disclosure_left = item_rect(index_of(item.value()).value()).left() + 2 + (m_axis == Axis::Vertical ? static_cast<int>(row.depth * 16) : 0);
-            if (event->position().x() >= disclosure_left && event->position().x() < disclosure_left + 20) {
-                if (m_on_stack_toggle_requested)
-                    m_on_stack_toggle_requested(item.value());
-                event->accept();
-                return;
-            }
-        }
         m_left_pressed_item = item.value();
         m_left_press_position = event->position().toPoint();
         m_selection_gesture_only = m_presentation_options.selection_enabled && (event->modifiers().testFlag(Qt::ControlModifier) || event->modifiers().testFlag(Qt::ShiftModifier));
@@ -2494,7 +2473,7 @@ void TabStripView::keyPressEvent(QKeyEvent* event)
             }
         }
         // Ctrl+Space is reserved for leaf selection. It is intentionally a no-op
-        // for stack focus; plain Space retains its stack expand/collapse behavior.
+        // for stack focus; stack rows open through their normal activation action.
         event->accept();
         return;
     }
@@ -2538,14 +2517,6 @@ void TabStripView::keyPressEvent(QKeyEvent* event)
         event->accept();
         return;
     }
-    if (event->key() == Qt::Key_Space && event->modifiers() == Qt::NoModifier
-        && m_focus_id.has_value() && m_focus_id->kind == WebView::ModelItemId::Kind::Stack) {
-        if (m_on_stack_toggle_requested)
-            m_on_stack_toggle_requested(m_focus_id.value());
-        event->accept();
-        return;
-    }
-
     if (m_projection.is_empty()) {
         QAbstractScrollArea::keyPressEvent(event);
         return;

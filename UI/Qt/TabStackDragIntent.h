@@ -24,6 +24,7 @@ public:
     enum class DropKind : u8 {
         Reorder,
         Group,
+        Append,
     };
 
     enum class Side : u8 {
@@ -66,6 +67,8 @@ public:
         WebView::SessionWindowId source_window { 0 };
         WebView::SessionWindowId target_window { 0 };
         Side side { Side::Before };
+        Optional<WebView::StackId> destination_parent;
+        size_t destination_index { 0 };
     };
 
     TabStackDragIntent();
@@ -75,6 +78,7 @@ public:
     // A null target clears hover intent. A valid target whose rect does not
     // contain the pointer also clears it. Target/geometry changes restart dwell.
     ErrorOr<Optional<GroupReady>> update_hover(Optional<WebView::ModelItemId> target, WebView::SessionWindowId target_window, Rect target_rect, Point, u64 now_ms);
+    ErrorOr<Optional<GroupReady>> update_append_hover(Optional<WebView::StackId> destination_parent, size_t destination_index, WebView::SessionWindowId target_window, Rect row_rect, Point, u64 now_ms);
     ErrorOr<Optional<GroupReady>> advance(Point, u64 now_ms);
     ErrorOr<Optional<DropIntent>> drop(Point, u64 now_ms);
     void cancel();
@@ -88,6 +92,7 @@ private:
     static bool valid_point(Point);
     static bool valid_rect(Rect);
     bool contains(Rect, Point) const;
+    bool is_in_group_zone(Rect, Point) const;
     bool timestamp_is_valid(u64);
     void reset_hover();
     void restart_hover(WebView::ModelItemId, WebView::SessionWindowId, Rect, Point, u64);
@@ -103,6 +108,10 @@ private:
     u64 m_hover_started_at_ms { 0 };
     u64 m_last_timestamp_ms { 0 };
     bool m_group_ready_emitted { false };
+    bool m_group_hovering { false };
+    bool m_append_target { false };
+    Optional<WebView::StackId> m_append_parent;
+    size_t m_append_index { 0 };
     bool m_configuration_valid { false };
 };
 

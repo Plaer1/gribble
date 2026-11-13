@@ -180,7 +180,7 @@ TEST_CASE(virtualized_projection_scroll_and_metadata_refresh)
     host.show();
     QApplication::processEvents();
 
-    EXPECT_EQ(view.projection_count(), 1u);
+    EXPECT_EQ(view.projection_count(), 3001u);
     auto image = QImage(view.viewport()->size(), QImage::Format_ARGB32_Premultiplied);
     view.viewport()->render(&image);
     EXPECT(view.last_painted_count() <= 12u);
@@ -223,13 +223,12 @@ TEST_CASE(virtualized_projection_scroll_and_metadata_refresh)
     TabModelDelta collapsed;
     collapsed.updated.append(ModelItemId::stack({ 50 }));
     view.refresh(collapsed);
-    EXPECT_EQ(view.projection_count(), 1u);
-    EXPECT_EQ(view.projection_rebuild_count(), rebuilds + 1);
+    EXPECT_EQ(view.projection_count(), 3001u);
+    EXPECT_EQ(view.projection_rebuild_count(), rebuilds);
     EXPECT(view.selected().has_value() && *view.selected() == ModelItemId::tab(3000));
-    EXPECT(view.focus_id().has_value() && *view.focus_id() == ModelItemId::stack({ 50 }));
 }
 
-TEST_CASE(root_stack_collapse_and_horizontal_wheel)
+TEST_CASE(root_stack_legacy_collapsed_bit_does_not_hide_browsed_descendants_and_horizontal_wheel)
 {
     TabModel model;
     MUST(model.create_stack({ .id = { 90 }, .window_id = 1, .name = "root"_string, .collapsed = true }));
@@ -248,7 +247,7 @@ TEST_CASE(root_stack_collapse_and_horizontal_wheel)
     view.resize(host.size());
     host.show();
     QApplication::processEvents();
-    EXPECT_EQ(view.projection_count(), 0u);
+    EXPECT_EQ(view.projection_count(), 21u);
 
     MUST(model.set_collapsed({ 90 }, false));
     TabModelDelta root_expanded;
@@ -312,12 +311,9 @@ TEST_CASE(accessible_projection_has_stable_lazy_children_and_safe_invalidation)
     EXPECT(activated.size() == 1 && activated[0] == ModelItemId::tab(1));
     tab_actions->doAction(QAccessibleActionInterface::setFocusAction());
 
-    Optional<ModelItemId> toggled;
-    view->set_on_stack_toggle_requested([&](auto id) { toggled = id; });
     auto* stack_actions = stack_accessible->actionInterface();
     ASSERT(stack_actions);
-    stack_actions->doAction(QAccessibleActionInterface::toggleAction());
-    EXPECT(toggled.has_value() && *toggled == ModelItemId::stack({ 150 }));
+    EXPECT(!stack_actions->actionNames().contains(QAccessibleActionInterface::toggleAction()));
 
     view->set_selected(ModelItemId::tab(1));
     view->setFocus(Qt::OtherFocusReason);
@@ -345,14 +341,10 @@ TEST_CASE(accessible_projection_has_stable_lazy_children_and_safe_invalidation)
     collapsed.updated.append(ModelItemId::stack({ 150 }));
     view->refresh(collapsed);
     EXPECT_EQ(accessible->childCount(), 1);
-    EXPECT_EQ(stack_accessible->childCount(), 0);
-    EXPECT(stack_accessible->state().collapsed);
-    EXPECT(!QAccessible::accessibleInterface(first_id));
+    EXPECT_EQ(stack_accessible->childCount(), 3000);
+    EXPECT(stack_accessible->state().expanded);
+    EXPECT(QAccessible::accessibleInterface(first_id));
 
-    MUST(model.set_collapsed({ 150 }, false));
-    TabModelDelta expanded;
-    expanded.updated.append(ModelItemId::stack({ 150 }));
-    view->refresh(expanded);
     auto* recreated_tab = stack_accessible->child(10);
     ASSERT(recreated_tab);
     auto removed_id = QAccessible::uniqueId(recreated_tab);
@@ -886,11 +878,9 @@ TEST_CASE(selection_keyboard_and_close_callbacks_use_stable_ids)
     Vector<ModelItemId> activated;
     Optional<ModelItemId> closed;
     Optional<ModelItemId> context_requested;
-    Optional<ModelItemId> toggled;
     view.set_on_activate([&](auto id) { activated.append(id); });
     view.set_on_close_requested([&](auto id) { closed = id; });
     view.set_on_context_requested([&](auto id, auto) { context_requested = id; });
-    view.set_on_stack_toggle_requested([&](auto id) { toggled = id; });
     view.setFocus();
 
     view.set_selected(ModelItemId::tab(3));
@@ -925,9 +915,12 @@ TEST_CASE(selection_keyboard_and_close_callbacks_use_stable_ids)
     QMouseEvent close_middle(QEvent::MouseButtonPress, QPointF(12, 74), QPointF(12, 74), QPointF(12, 74), Qt::MiddleButton, Qt::MiddleButton, Qt::NoModifier);
     QApplication::sendEvent(view.viewport(), &close_middle);
     EXPECT(closed.has_value() && *closed == ModelItemId::tab(2));
-    QMouseEvent disclosure(QEvent::MouseButtonPress, QPointF(8, 10), QPointF(8, 10), QPointF(8, 10), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(view.viewport(), &disclosure);
-    EXPECT(toggled.has_value() && *toggled == ModelItemId::stack({ 80 }));
+    activated.clear();
+    QMouseEvent stack_header_click(QEvent::MouseButtonPress, QPointF(8, 10), QPointF(8, 10), QPointF(8, 10), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &stack_header_click);
+    QMouseEvent stack_header_release(QEvent::MouseButtonRelease, QPointF(8, 10), QPointF(8, 10), QPointF(8, 10), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &stack_header_release);
+    EXPECT(activated.size() == 1 && activated[0] == ModelItemId::stack({ 80 }));
 }
 
 TEST_CASE(keyboard_context_menu_uses_focused_visible_stable_item)
@@ -1100,9 +1093,7 @@ TEST_CASE(ctrl_space_toggles_focused_unpinned_leaf_selection_without_activation)
     view.show();
     QApplication::processEvents();
     size_t activations = 0;
-    size_t stack_toggles = 0;
     view.set_on_activate([&](auto) { ++activations; });
-    view.set_on_stack_toggle_requested([&](auto) { ++stack_toggles; });
     view.set_selected(ModelItemId::tab(1));
 
     auto send_key = [&](int key, Qt::KeyboardModifiers modifiers) {
@@ -1140,10 +1131,10 @@ TEST_CASE(ctrl_space_toggles_focused_unpinned_leaf_selection_without_activation)
     EXPECT_EQ(activations, 0u);
 
     view.set_selected(ModelItemId::stack({ 81 }));
+    auto revision_before_space = model.revision();
     send_key(Qt::Key_Space, Qt::ControlModifier);
-    EXPECT_EQ(stack_toggles, 0u);
     send_key(Qt::Key_Space, Qt::NoModifier);
-    EXPECT_EQ(stack_toggles, 1u);
+    EXPECT_EQ(model.revision(), revision_before_space);
     EXPECT_EQ(activations, 0u);
 }
 
