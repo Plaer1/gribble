@@ -29,6 +29,7 @@ add_library(ladybird_impl STATIC
     DownloadPresentation.cpp
     DownloadsPage.cpp
     BrowserWindow.cpp
+    BrowserCommandDispatcher.cpp
     ChromeStyle.cpp
     ContextMenus.cpp
     CrashReportReviewWidget.cpp
@@ -76,6 +77,7 @@ add_library(ladybird_impl STATIC
     TabStackDragIntent.cpp
     TabStackStrip.cpp
     TabStripView.cpp
+    TabStripAddressEditor.cpp
     TabWindowDragRegistry.cpp
     Theme.cpp
     VersionPage.cpp

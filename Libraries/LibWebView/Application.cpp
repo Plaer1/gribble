@@ -56,6 +56,8 @@
 #include <LibWebView/ContentBlocking/ResourcePack.h>
 #include <LibWebView/Customization/UserCSSCompilerDispatcher.h>
 #include <LibWebView/Customization/NetworkFetch.h>
+#include <LibWebView/Customization/Manager.h>
+#include <LibWebView/Customization/Runtime.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CompositorClient.h>
 #include <LibWebView/CompositorPresentationClient.h>
@@ -178,6 +180,11 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     virtual void content_blocker_settings_changed() override
     {
         Application::the().content_blocker_settings_changed({});
+    }
+
+    virtual void customization_site_settings_changed() override
+    {
+        Application::the().customization_site_settings_changed({});
     }
 
     virtual void permission_settings_changed(Web::Permissions::PermissionName) override
@@ -4013,6 +4020,17 @@ void Application::refresh_content_blocker_debug_attribution(BrowsingSession& ses
             refresh_content_blocker_debug_attribution(client);
         return IterationDecision::Continue;
     });
+}
+
+void Application::customization_site_settings_changed(Badge<ApplicationSettingsObserver>)
+{
+    for (auto& session : active_browsing_sessions()) {
+        auto* manager = session->customization_manager_if_initialized();
+        if (!manager)
+            continue;
+        if (auto* runtime = manager->runtime_if_exists())
+            runtime->customization_site_settings_changed();
+    }
 }
 
 void Application::content_blocker_settings_changed(Badge<ApplicationSettingsObserver>)

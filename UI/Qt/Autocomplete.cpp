@@ -408,6 +408,17 @@ void Autocomplete::schedule_chrome_style_update()
     });
 }
 
+void Autocomplete::set_maximum_list_height(int height)
+{
+    m_maximum_list_height = max(0, height);
+    if (m_maximum_list_height == 0) {
+        close();
+        return;
+    }
+    if (m_list_view && m_list_view->isVisible())
+        m_list_view->setFixedHeight(min(list_height(), m_maximum_list_height));
+}
+
 void Autocomplete::show_with_suggestions(Vector<WebView::AutocompleteSuggestion> suggestions, Optional<size_t> selected_suggestion_index)
 {
     m_model->set_suggestions(move(suggestions));
@@ -425,7 +436,14 @@ void Autocomplete::show_current_suggestions()
 
     update_chrome_style();
     // NB: The host may be hidden until it sees the list is open, so the list's own visibility isn't watched.
-    m_list_view->setFixedHeight(list_height());
+    auto height = list_height();
+    if (m_maximum_list_height >= 0)
+        height = min(height, m_maximum_list_height);
+    if (height <= 0) {
+        close();
+        return;
+    }
+    m_list_view->setFixedHeight(height);
     m_list_view->show();
     set_anchor_popup_open(true);
 }

@@ -15,6 +15,7 @@
 #include <LibCore/Promise.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
+#include <LibWebCommon/Interaction/BrowserCommandCatalog.h>
 #include <LibWebCommon/Loader/DynamicContentBlockingRules.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
@@ -110,6 +111,36 @@ void SettingsUI::register_interfaces()
     });
     register_interface("loadAvailableEngines"sv, [this](auto const&) {
         load_available_engines();
+    });
+    register_interface("loadBrowserCommands"sv, [this](auto const&) {
+        JsonArray commands;
+        for (auto const& command : Web::Interaction::browser_command_catalog()) {
+            JsonObject row;
+            row.set("id"sv, command.id);
+            row.set("label"sv, command.label);
+            row.set("category"sv, command.category);
+            row.set("description"sv, command.description);
+            JsonArray contexts;
+            auto add_context = [&](Web::Interaction::BrowserCommandContext bit, StringView name) {
+                if (command.required_contexts & bit)
+                    contexts.must_append(name);
+            };
+            add_context(Web::Interaction::BrowserCommandWindow, "window"sv);
+            add_context(Web::Interaction::BrowserCommandActiveTab, "active-tab"sv);
+            add_context(Web::Interaction::BrowserCommandHoveredLink, "hovered-link"sv);
+            add_context(Web::Interaction::BrowserCommandSelectedText, "selected-text"sv);
+            add_context(Web::Interaction::BrowserCommandSiteHost, "site-host"sv);
+            add_context(Web::Interaction::BrowserCommandBookmarkItem, "bookmark-item"sv);
+            add_context(Web::Interaction::BrowserCommandImage, "image"sv);
+            add_context(Web::Interaction::BrowserCommandMedia, "media"sv);
+            add_context(Web::Interaction::BrowserCommandDebugTools, "debug-tools"sv);
+            add_context(Web::Interaction::BrowserCommandStack, "stack"sv);
+            row.set("contexts"sv, move(contexts));
+            commands.must_append(move(row));
+        }
+        JsonObject response;
+        response.set("commands"sv, move(commands));
+        async_send_message("browserCommands"sv, move(response));
     });
 
     register_interface("setTabSettings"sv, [this](auto const& data) {

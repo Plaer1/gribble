@@ -91,6 +91,7 @@ static constexpr auto KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY = "keepWindowOpenOnLastTa
 static constexpr auto CONFIRM_CLOSE_TABS_KEY = "confirmCloseTabs"sv;
 static constexpr auto CONFIRM_CLOSE_TAB_THRESHOLD_KEY = "confirmCloseTabThreshold"sv;
 static constexpr auto LEAF_DOUBLE_CLICK_ACTION_KEY = "leafDoubleClickAction"sv;
+static constexpr auto INLINE_ADDRESS_EDITING_KEY = "inlineAddressEditing"sv;
 static constexpr auto STARTUP_SETTINGS_KEY = "startup"sv;
 static constexpr auto STARTUP_MODE_KEY = "mode"sv;
 static constexpr auto HOMEPAGE_URL_KEY = "homepageURL"sv;
@@ -347,6 +348,10 @@ static constexpr auto CRASH_REPORT_SENDING_KEY = "crashReportSending"sv;
 static constexpr auto BACKGROUND_NETWORKING_KEY = "backgroundNetworking"sv;
 static constexpr auto BACKGROUND_NETWORKING_ENABLED_KEY = "enabled"sv;
 static constexpr auto BACKGROUND_NETWORKING_FEATURES_KEY = "features"sv;
+
+static constexpr auto CUSTOMIZATION_SITES_KEY = "customizationSites"sv;
+static constexpr auto CUSTOMIZATION_DISABLED_SCRIPT_SITES_KEY = "disabledScriptSites"sv;
+static constexpr auto CUSTOMIZATION_DISABLED_STYLE_SITES_KEY = "disabledStyleSites"sv;
 
 static constexpr auto CONTENT_BLOCKERS_KEY = "contentBlockers"sv;
 static constexpr auto CONTENT_BLOCKER_SUBSCRIPTION_UPDATES_KEY = "contentBlockerSubscriptionUpdates"sv;
@@ -829,6 +834,11 @@ static bool is_known_appearance_key(StringView key)
         COLOR_THEME_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY);
 }
 
+static bool is_known_customization_site_key(StringView key)
+{
+    return key.is_one_of(CUSTOMIZATION_DISABLED_SCRIPT_SITES_KEY, CUSTOMIZATION_DISABLED_STYLE_SITES_KEY);
+}
+
 static bool is_known_tab_settings_key(StringView key)
 {
     return key.is_one_of(TAB_BAR_POSITION_KEY, TABS_ON_TOP_KEY, SHOW_TAB_CLOSE_BUTTON_KEY, TAB_CLOSE_BUTTON_POLICY_KEY,
@@ -836,7 +846,7 @@ static bool is_known_tab_settings_key(StringView key)
         STACKING_ENABLED_KEY, STACKING_DROP_DELAY_MS_KEY, OPEN_NEW_TABS_IN_CURRENT_STACK_KEY,
         ACTIVATE_RELATED_TAB_ON_CLOSE_KEY, CLOSE_TAB_ACTIVATION_POLICY_KEY, FOCUS_PAGE_ON_NEW_TAB_KEY,
         NEW_TAB_POSITION_KEY, DUPLICATE_TAB_POSITION_KEY, OPEN_LINKS_IN_BACKGROUND_KEY, KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY,
-        CONFIRM_CLOSE_TABS_KEY, CONFIRM_CLOSE_TAB_THRESHOLD_KEY, LEAF_DOUBLE_CLICK_ACTION_KEY,
+        CONFIRM_CLOSE_TABS_KEY, CONFIRM_CLOSE_TAB_THRESHOLD_KEY, LEAF_DOUBLE_CLICK_ACTION_KEY, INLINE_ADDRESS_EDITING_KEY,
         VERTICAL_TABS_ENABLED_KEY, VERTICAL_TABS_EXPANDED_KEY, VERTICAL_TABS_EXPAND_ON_HOVER_KEY,
         VERTICAL_TABS_POSITION_KEY, VERTICAL_TABS_EXPANDED_WIDTH_KEY, EVERYTHING_IN_SIDEBAR_KEY,
         TAB_STACK_PRESENTATION_KEY, AUTOMATIC_HIBERNATION_ENABLED_KEY, AUTOMATIC_HIBERNATION_TIMEOUT_MINUTES_KEY,
@@ -1383,6 +1393,26 @@ void Settings::load_from_json(JsonValue const& json_value)
         }
     }
 
+    if (auto customization_sites = json.get_object(CUSTOMIZATION_SITES_KEY); customization_sites.has_value()) {
+        m_customization_site_extension_fields = copy_unknown_settings_members(*customization_sites, is_known_customization_site_key);
+        auto load_sites = [&](StringView key, HashTable<String>& target) {
+            auto sites = customization_sites->get_array(key);
+            if (!sites.has_value())
+                return;
+            for (auto const& value : sites->values()) {
+                if (target.size() >= maximum_customization_site_gates)
+                    break;
+                if (!value.is_string() || value.as_string().bytes().size() > maximum_customization_site_host_bytes)
+                    continue;
+                auto canonical_host = Web::canonical_content_blocking_host(value.as_string());
+                if (canonical_host.has_value())
+                    target.set(canonical_host.release_value());
+            }
+        };
+        load_sites(CUSTOMIZATION_DISABLED_SCRIPT_SITES_KEY, m_customization_site_settings.disabled_script_sites);
+        load_sites(CUSTOMIZATION_DISABLED_STYLE_SITES_KEY, m_customization_site_settings.disabled_style_sites);
+    }
+
     if (auto dns_settings = json.get(DNS_SETTINGS_KEY); dns_settings.has_value())
         m_dns_settings = parse_dns_settings(*dns_settings);
 
@@ -1440,6 +1470,7 @@ void Settings::replace_with_json(JsonValue const& json, PersistChange persist_ch
     auto dns_settings_changed = changed(DNS_SETTINGS_KEY);
     auto background_networking_settings_changed = changed(BACKGROUND_NETWORKING_KEY);
     auto content_blocker_settings_changed = changed(CONTENT_BLOCKERS_KEY);
+    auto customization_site_settings_changed = changed(CUSTOMIZATION_SITES_KEY);
 
     Vector<Web::Permissions::PermissionName> changed_site_permissions;
     for (auto name : Web::Permissions::PERMISSION_NAMES) {
@@ -1482,6 +1513,8 @@ void Settings::replace_with_json(JsonValue const& json, PersistChange persist_ch
             observer.background_networking_settings_changed();
         if (content_blocker_settings_changed)
             observer.content_blocker_settings_changed();
+        if (customization_site_settings_changed)
+            observer.customization_site_settings_changed();
     }
 
     for (auto const& variable : config_variable_definitions()) {
@@ -1861,6 +1894,7 @@ JsonValue Settings::serialize_json() const
         hibernation_site_exclusions.must_append(site);
     tab_settings.set(HIBERNATION_SITE_EXCLUSIONS_KEY, move(hibernation_site_exclusions));
     tab_settings.set(EVERYTHING_IN_SIDEBAR_KEY, m_tab_settings.everything_in_sidebar);
+    tab_settings.set(INLINE_ADDRESS_EDITING_KEY, m_tab_settings.inline_address_editing);
     settings.set(TAB_SETTINGS_KEY, move(tab_settings));
 
     auto gesture_settings = MUST(Web::Interaction::encode_gesture_configuration(m_gesture_settings));
@@ -1999,6 +2033,19 @@ JsonValue Settings::serialize_json() const
     }
     content_blockers.set(CONTENT_BLOCKER_SOCIAL_EMBED_TAGS_KEY, move(social_embed_tags));
     settings.set(CONTENT_BLOCKERS_KEY, move(content_blockers));
+    JsonObject customization_sites = m_customization_site_extension_fields;
+    JsonArray disabled_script_sites;
+    disabled_script_sites.ensure_capacity(m_customization_site_settings.disabled_script_sites.size());
+    for (auto const& host : m_customization_site_settings.disabled_script_sites)
+        disabled_script_sites.must_append(host);
+    JsonArray disabled_style_sites;
+    disabled_style_sites.ensure_capacity(m_customization_site_settings.disabled_style_sites.size());
+    for (auto const& host : m_customization_site_settings.disabled_style_sites)
+        disabled_style_sites.must_append(host);
+    customization_sites.set(CUSTOMIZATION_DISABLED_SCRIPT_SITES_KEY, move(disabled_script_sites));
+    customization_sites.set(CUSTOMIZATION_DISABLED_STYLE_SITES_KEY, move(disabled_style_sites));
+    settings.set(CUSTOMIZATION_SITES_KEY, move(customization_sites));
+
 
     // dnsSettings :: ({ mode: "system" } | { mode: "custom", server: string, port: u16, type: "udp" | "tls", forciblyEnabled: bool, dnssec: bool })
     //                & { proxy?: { server: string, resolvesAllHostnames: bool } }
@@ -2428,6 +2475,8 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
     }
     if (auto everything_in_sidebar = settings.as_object().get_bool(EVERYTHING_IN_SIDEBAR_KEY); everything_in_sidebar.has_value())
         tab_settings.everything_in_sidebar = *everything_in_sidebar;
+    if (auto inline_address_editing = settings.as_object().get_bool(INLINE_ADDRESS_EDITING_KEY); inline_address_editing.has_value())
+        tab_settings.inline_address_editing = *inline_address_editing;
 
     if (auto tabs_on_top = settings.as_object().get_bool(TABS_ON_TOP_KEY); tabs_on_top.has_value())
         tab_settings.tabs_on_top = *tabs_on_top;
@@ -3295,6 +3344,76 @@ Optional<ContentBlockerList const&> Settings::content_blocker_list(StringView id
         if (list.identifier == identifier)
             return list;
     }
+    return {};
+}
+
+bool Settings::customization_site_enabled_for_host(CustomizationSiteKind kind, StringView canonical_host) const
+{
+    auto const& disabled_hosts = customization_site_disabled_hosts(kind);
+    auto host = Web::canonical_content_blocking_host(canonical_host);
+    // If there are active site gates, an unresolvable destination is not allowed to bypass them.
+    return host.has_value() ? !disabled_hosts.contains(*host) : disabled_hosts.is_empty();
+}
+
+bool Settings::customization_site_has_disabled_hosts(CustomizationSiteKind kind) const
+{
+    return !customization_site_disabled_hosts(kind).is_empty();
+}
+
+HashTable<String> const& Settings::customization_site_disabled_hosts(CustomizationSiteKind kind) const
+{
+    switch (kind) {
+    case CustomizationSiteKind::Userscripts:
+        return m_customization_site_settings.disabled_script_sites;
+    case CustomizationSiteKind::UserStyles:
+        return m_customization_site_settings.disabled_style_sites;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+ErrorOr<void> Settings::set_customization_site_enabled_for_site(IsPrivate is_private, CustomizationSiteKind kind, URL::URL const& url, bool enabled)
+{
+    if (is_private == IsPrivate::Yes)
+        return Error::from_string_literal("Site customization gates cannot be changed from a private window");
+    auto canonical_host = Web::content_blocking_site(url);
+    if (!canonical_host.has_value() || canonical_host->bytes().size() > maximum_customization_site_host_bytes)
+        return Error::from_string_literal("Site customization controls require an HTTP or HTTPS site with a bounded hostname");
+
+    auto updated = m_customization_site_settings;
+    auto& disabled_hosts = kind == CustomizationSiteKind::Userscripts ? updated.disabled_script_sites : updated.disabled_style_sites;
+    bool changed = false;
+    if (enabled) {
+        changed = disabled_hosts.remove(canonical_host.value());
+    } else if (!disabled_hosts.contains(canonical_host.value())) {
+        if (disabled_hosts.size() >= maximum_customization_site_gates)
+            return Error::from_string_literal("Too many site customization gates");
+        changed = disabled_hosts.set(canonical_host.release_value()) == HashSetResult::InsertedNewEntry;
+    }
+    if (!changed)
+        return {};
+
+    auto serialized_settings = serialize_json();
+    JsonObject customization_sites;
+    if (auto existing = serialized_settings.as_object().get_object(CUSTOMIZATION_SITES_KEY); existing.has_value())
+        customization_sites = existing.release_value();
+    auto write_hosts = [&](StringView key, HashTable<String> const& hosts) {
+        JsonArray values;
+        values.ensure_capacity(hosts.size());
+        for (auto const& host : hosts)
+            values.must_append(host);
+        customization_sites.set(key, move(values));
+    };
+    write_hosts(CUSTOMIZATION_DISABLED_SCRIPT_SITES_KEY, updated.disabled_script_sites);
+    write_hosts(CUSTOMIZATION_DISABLED_STYLE_SITES_KEY, updated.disabled_style_sites);
+    serialized_settings.as_object().set(CUSTOMIZATION_SITES_KEY, move(customization_sites));
+    if (!m_settings_path.is_empty())
+        TRY(write_settings_json_atomically(m_settings_path, serialized_settings, {}));
+
+    m_customization_site_settings = move(updated);
+    if (on_persist)
+        on_persist(serialized_settings);
+    for (auto& observer : m_observers)
+        observer.customization_site_settings_changed();
     return {};
 }
 

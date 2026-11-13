@@ -210,6 +210,7 @@ public:
     void content_blocker_snapshot_timed_out(WebContentClient&, u64 request_id);
     void retry_content_blocker_snapshot(WebContentClient&);
     void content_blocker_settings_changed(Badge<ApplicationSettingsObserver>);
+    void customization_site_settings_changed(Badge<ApplicationSettingsObserver>);
     u64 content_blocker_policy_revision() const { return m_content_blocker_policy_revision; }
     ErrorOr<void> set_dynamic_content_blocking_rules(String);
     ErrorOr<void> apply_temporary_dynamic_blocking_rule_change(BrowsingSession&, BrowsingSession::PreparedTemporaryDynamicBlockingRuleChange&&);

@@ -1720,4 +1720,9 @@ void LocationEdit::set_suggestions_host(QWidget* host)
     m_autocomplete->set_host(host);
 }
 
+void LocationEdit::set_suggestions_maximum_height(int height)
+{
+    m_autocomplete->set_maximum_list_height(height);
+}
+
 }

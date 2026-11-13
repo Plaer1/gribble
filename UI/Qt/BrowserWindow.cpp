@@ -40,6 +40,8 @@
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/LadybirdButton.h>
+#include <UI/Qt/LocationEdit.h>
+#include <UI/Qt/TabStripAddressEditor.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/Motion.h>
 #include <UI/Qt/Popover.h>
@@ -488,6 +490,17 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
             update_audio_policy();
         });
         auto observer = session().tab_model().add_change_observer([this](WebView::TabModelDelta const& delta) {
+            if (m_inline_tab_address_target.has_value()) {
+                auto target = m_inline_tab_address_target.value();
+                auto removed = delta.removed.contains_slow(WebView::ModelItemId::tab(target));
+                auto moved = delta.moved.contains_slow(WebView::ModelItemId::tab(target));
+                auto stack_path_changed = any_of(delta.moved, [](auto item) { return item.kind == WebView::ModelItemId::Kind::Stack; })
+                    || any_of(delta.removed, [](auto item) { return item.kind == WebView::ModelItemId::Kind::Stack; });
+                auto const* record = session().tab_model().tab(target);
+                if (removed || moved || stack_path_changed || !record || record->window_id != m_logical_window_id
+                    || record->parent_stack != m_inline_tab_address_parent_stack)
+                    cancel_inline_tab_address_editor(Optional<WebView::SessionTabId> { target });
+            }
             if (delta.inserted.is_empty() && delta.removed.is_empty() && delta.moved.is_empty())
                 return;
             sync_session_tab_order();
@@ -543,6 +556,11 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
         fullscreen_mode().exit(FullscreenMode::ExitInitiatedBy::UI);
     });
     stack_strip->set_on_leaf_double_clicked([this](auto id) { handle_leaf_double_click(id); });
+    stack_strip->set_on_plain_leaf_clicked([this](auto id) { handle_plain_leaf_click(id); });
+    stack_strip->set_on_geometry_changed([this] {
+        if (m_inline_tab_address_target.has_value())
+            cancel_inline_tab_address_editor(m_inline_tab_address_target);
+    });
     stack_strip->set_on_close_requested([this](auto item) {
         if (item.kind == WebView::ModelItemId::Kind::Tab) {
             for (int index = 0; index < m_tabs_container->count(); ++index) {
@@ -3503,6 +3521,8 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
     bool initially_loaded = false;
     if (auto* initial_live_tab = tab_host_for_id(tab_id))
         initially_loaded = initial_live_tab->is_loaded();
+    auto* rename_tab_action = menu.addAction("Rename Tab…");
+    rename_tab_action->setObjectName("RenameTabAction");
     auto* new_right = menu.addAction("New Tab to the Right");
     auto* duplicate = menu.addAction("Duplicate Tab");
     auto* pin = menu.addAction(pinned ? "Unpin Tab" : "Pin Tab");
@@ -3608,6 +3628,11 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
     auto* reopen_closed = menu.addAction("Reopen Closed Tab");
     reopen_closed->setEnabled(m_session->has_closed_units());
     auto* selected = menu.exec(position);
+    auto const* renamed_tab_record = model.tab(tab_id);
+    if (selected == rename_tab_action && renamed_tab_record && renamed_tab_record->window_id == m_logical_window_id) {
+        rename_tab(tab_id);
+        return;
+    }
     if (hibernation_tab_is_blocked(tab_id)) {
         if (selected == split_side_by_side || selected == split_above_below)
             statusBar()->showMessage("This tab is already being safely released or restored", 5000);
@@ -4833,6 +4858,8 @@ void BrowserWindow::acknowledge_failed_downloads()
 
 void BrowserWindow::set_current_tab(Tab* tab)
 {
+    if (m_inline_tab_address_target.has_value() && (!tab || tab->logical_tab_id() != m_inline_tab_address_target.value()))
+        cancel_inline_tab_address_editor(m_inline_tab_address_target);
     if (tab && hibernation_tab_is_blocked(tab->logical_tab_id()))
         return;
     if (tab == m_current_tab)
@@ -5561,6 +5588,8 @@ void BrowserWindow::request_close_tabs(Vector<WebView::SessionTabId> requested_i
 void BrowserWindow::request_to_close_tab(int index)
 {
     auto* tab = tab_at(index);
+    if (tab && m_inline_tab_address_target == tab->session_tab_id())
+        cancel_inline_tab_address_editor(tab->session_tab_id());
     if (tab && hibernation_tab_is_blocked(tab->logical_tab_id())) {
         statusBar()->showMessage("Tab closing is paused while a page is being safely released", 5000);
         return;
@@ -5603,6 +5632,136 @@ void BrowserWindow::tab_title_changed(int index, QString const& title)
         update_window_title(title);
 }
 
+void BrowserWindow::handle_plain_leaf_click(WebView::SessionTabId id)
+{
+    auto const& settings = Application::settings().tab_settings();
+    // Do not steal the first click when the user's double-click policy closes a tab.
+    if (!settings.inline_address_editing || settings.leaf_double_click_action == WebView::LeafDoubleClickAction::Close)
+        return;
+    auto identity_result = session().logical_tab_identity(id);
+    if (identity_result.is_error() || !identity_result.value().has_value())
+        return;
+    auto identity = identity_result.value().value();
+    QPointer<BrowserWindow> window(this);
+    // Activation may change the nested projection; read its final visible anchor on the next event-loop turn.
+    QTimer::singleShot(0, this, [window, id, identity] {
+        if (!window)
+            return;
+        auto const* current = window->session().tab_model().tab(id);
+        auto current_identity = window->session().logical_tab_identity(id);
+        if (!current || current->window_id != window->m_logical_window_id || current_identity.is_error()
+            || !current_identity.value().has_value() || current_identity.value().value() != identity)
+            return;
+        window->edit_tab_address(id);
+    });
+}
+
+bool BrowserWindow::inline_address_target_is_current(WebView::SessionTabId id, WebView::LogicalTabIdentity const& identity, u64 generation, LocationEdit const* original_field) const
+{
+    if (generation != m_inline_tab_address_generation || m_inline_tab_address_target != id
+        || !m_inline_tab_address_identity.has_value() || m_inline_tab_address_identity.value() != identity
+        || !m_current_tab || m_current_tab->logical_tab_id() != id || !m_current_tab->is_loaded()
+        || &m_current_tab->location_edit() != original_field)
+        return false;
+    auto const* record = session().tab_model().tab(id);
+    if (!record || record->window_id != m_logical_window_id || record->parent_stack != m_inline_tab_address_parent_stack)
+        return false;
+    auto current_identity = session().logical_tab_identity(id);
+    return !current_identity.is_error() && current_identity.value().has_value() && current_identity.value().value() == identity;
+}
+
+void BrowserWindow::edit_tab_address(WebView::SessionTabId id)
+{
+    if (!Application::settings().tab_settings().inline_address_editing || hibernation_tab_is_blocked(id))
+        return;
+    auto const* record = session().tab_model().tab(id);
+    if (!record || record->window_id != m_logical_window_id)
+        return;
+    auto index = m_tabs_container->index_of(id);
+    if (!index.has_value())
+        return;
+    auto* target = m_tabs_container->tab(static_cast<int>(index.value()));
+    if (!target || target != m_current_tab || !target->is_loaded() || target->logical_tab_id() != id)
+        return;
+    auto identity_result = session().logical_tab_identity(id);
+    if (identity_result.is_error() || !identity_result.value().has_value() || !identity_result.value().value().is_valid())
+        return;
+    auto identity = identity_result.value().value();
+
+    Optional<QRect> anchor;
+    if (auto* strip = m_tabs_container->tab_stack_strip()) {
+        for (auto* view : strip->visible_projection_views()) {
+            anchor = view->item_rect_global(WebView::ModelItemId::tab(id));
+            if (anchor.has_value())
+                break;
+        }
+    }
+    if (!anchor.has_value())
+        return;
+
+    auto client_rect = QRect(mapToGlobal(contentsRect().topLeft()), contentsRect().size());
+    auto* screen = QGuiApplication::screenAt(anchor->center());
+    if (!screen)
+        return;
+    auto bounds = client_rect.intersected(screen->availableGeometry());
+    if (bounds.isEmpty())
+        return;
+
+    if (m_inline_tab_address_target.has_value())
+        cancel_inline_tab_address_editor(m_inline_tab_address_target);
+    if (!m_inline_tab_address_editor)
+        m_inline_tab_address_editor = new TabStripAddressEditor(*this, is_private(), m_session_window_id);
+    auto* original_field = &target->location_edit();
+    auto generation = ++m_inline_tab_address_generation;
+    m_inline_tab_address_target = id;
+    m_inline_tab_address_identity = identity;
+    m_inline_tab_address_parent_stack = record->parent_stack;
+    QPointer<BrowserWindow> window(this);
+    QPointer<LocationEdit> original(original_field);
+    auto is_current = [window, original, id, identity, generation] {
+        return window && original && window->inline_address_target_is_current(id, identity, generation, original.data());
+    };
+    m_inline_tab_address_editor->on_focus_lost = [window, id, generation] {
+        if (window && window->m_inline_tab_address_generation == generation)
+            window->cancel_inline_tab_address_editor(Optional<WebView::SessionTabId> { id });
+    };
+    auto& editor_field = m_inline_tab_address_editor->location_edit();
+    editor_field.on_navigation = [is_current, window, original, id](String input, Optional<URL::URL> url, WebView::OmniboxDestinationKind destination, Optional<Web::HTML::PreparedNavigationDescriptor> prepared) mutable {
+        if (!is_current() || !original->on_navigation)
+            return;
+        window->cancel_inline_tab_address_editor(Optional<WebView::SessionTabId> { id });
+        if (original && original->on_navigation)
+            original->on_navigation(AK::move(input), AK::move(url), destination, AK::move(prepared));
+    };
+    editor_field.on_local_tab_suggestion_activated = [is_current, window, original, id](WebView::LocalTabSuggestionTarget const& suggestion) {
+        if (!is_current() || !original->on_local_tab_suggestion_activated)
+            return;
+        window->cancel_inline_tab_address_editor(Optional<WebView::SessionTabId> { id });
+        if (original && original->on_local_tab_suggestion_activated)
+            original->on_local_tab_suggestion_activated(suggestion);
+    };
+    editor_field.on_local_scope_submitted_without_result = [is_current, window, original, id] {
+        if (!is_current() || !original->on_local_scope_submitted_without_result)
+            return;
+        window->cancel_inline_tab_address_editor(Optional<WebView::SessionTabId> { id });
+        if (original && original->on_local_scope_submitted_without_result)
+            original->on_local_scope_submitted_without_result();
+    };
+    m_inline_tab_address_editor->begin_editing(target->url(), m_logical_window_id, id, anchor.value(), bounds);
+}
+
+void BrowserWindow::cancel_inline_tab_address_editor(Optional<WebView::SessionTabId> requested_id)
+{
+    if (!requested_id.has_value() || !m_inline_tab_address_target.has_value() || m_inline_tab_address_target.value() != requested_id.value())
+        return;
+    ++m_inline_tab_address_generation;
+    m_inline_tab_address_target.clear();
+    m_inline_tab_address_identity.clear();
+    m_inline_tab_address_parent_stack.clear();
+    if (m_inline_tab_address_editor)
+        m_inline_tab_address_editor->cancel();
+}
+
 void BrowserWindow::handle_leaf_double_click(WebView::SessionTabId id)
 {
     auto const& settings = Application::settings().tab_settings();
@@ -5612,12 +5771,25 @@ void BrowserWindow::handle_leaf_double_click(WebView::SessionTabId id)
 
     if (settings.leaf_double_click_action == WebView::LeafDoubleClickAction::Ignore)
         return;
+    if (settings.leaf_double_click_action == WebView::LeafDoubleClickAction::Rename && settings.inline_address_editing)
+        return;
     if (settings.leaf_double_click_action == WebView::LeafDoubleClickAction::Close) {
         if (auto index = m_tabs_container->index_of(id); index.has_value())
             request_to_close_tab(index.value());
         return;
     }
 
+    rename_tab(id);
+}
+
+void BrowserWindow::rename_tab(WebView::SessionTabId id)
+{
+    cancel_inline_tab_address_editor(Optional<WebView::SessionTabId> { id });
+    auto const* record = session().tab_model().tab(id);
+    if (!record || record->window_id != m_logical_window_id
+        || record->lifecycle == WebView::TabLifecycle::Hibernating
+        || (m_hibernation_operation_pending && m_hibernation_operation_tab_id == id))
+        return;
     auto identity = session().logical_tab_identity(id);
     if (identity.is_error() || !identity.value().has_value())
         return;
@@ -5637,7 +5809,8 @@ void BrowserWindow::handle_leaf_double_click(WebView::SessionTabId id)
 
     auto const* current = session().tab_model().tab(id);
     auto current_identity = session().logical_tab_identity(id);
-    if (!current || current->window_id != m_logical_window_id || current_identity.is_error()
+    if (!current || current->window_id != m_logical_window_id || current->lifecycle == WebView::TabLifecycle::Hibernating
+        || (m_hibernation_operation_pending && m_hibernation_operation_tab_id == id) || current_identity.is_error()
         || !current_identity.value().has_value() || current_identity.value().value() != identity.value().value())
         return;
     auto trimmed_name = dialog.textValue().trimmed();
@@ -6856,6 +7029,8 @@ void BrowserWindow::clear_resize_cursor()
 
 void BrowserWindow::resizeEvent(QResizeEvent* event)
 {
+    if (m_inline_tab_address_target.has_value())
+        cancel_inline_tab_address_editor(m_inline_tab_address_target);
     QWidget::resizeEvent(event);
     if (m_tab_cycler_popup && m_tab_cycler_popup->isVisible())
         position_tab_cycler_popup();
@@ -6876,6 +7051,8 @@ void BrowserWindow::changeEvent(QEvent* event)
         update_menu_bar_window_control_icons();
         update_tab_button_icons();
     } else if (event->type() == QEvent::WindowStateChange) {
+        if (m_inline_tab_address_target.has_value())
+            cancel_inline_tab_address_editor(m_inline_tab_address_target);
         apply_tab_presentation_settings();
         update_menu_bar_visibility();
         update_menu_bar_window_control_icons();
@@ -6963,6 +7140,8 @@ void BrowserWindow::paintEvent(QPaintEvent* event)
 
 void BrowserWindow::moveEvent(QMoveEvent* event)
 {
+    if (m_inline_tab_address_target.has_value())
+        cancel_inline_tab_address_editor(m_inline_tab_address_target);
     QWidget::moveEvent(event);
 
     for_each_tab([&](auto& tab) {
@@ -7988,6 +8167,8 @@ void BrowserWindow::report_hibernation_batch(HibernationBatchResult const& resul
 
 void BrowserWindow::tab_settings_changed()
 {
+    if (!Application::settings().tab_settings().inline_address_editing && m_inline_tab_address_target.has_value())
+        cancel_inline_tab_address_editor(m_inline_tab_address_target);
     apply_stack_presentation_setting();
     apply_tab_presentation_settings();
     update_automatic_hibernation_timer();

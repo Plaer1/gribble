@@ -1751,6 +1751,8 @@ void TabStripView::resizeEvent(QResizeEvent* event)
     refresh_loading_activity();
     if (!m_is_dragging && !m_native_drag_active && m_selected.has_value())
         ensure_visible(m_selected.value());
+    if (m_on_geometry_changed)
+        m_on_geometry_changed();
 }
 
 void TabStripView::scrollContentsBy(int, int)
@@ -1761,6 +1763,8 @@ void TabStripView::scrollContentsBy(int, int)
     m_inline_thumbnail_cache.clear();
     refresh_loading_activity();
     viewport()->update();
+    if (m_on_geometry_changed)
+        m_on_geometry_changed();
 }
 
 void TabStripView::mousePressEvent(QMouseEvent* event)
@@ -1822,6 +1826,7 @@ void TabStripView::mousePressEvent(QMouseEvent* event)
     } else if (event->button() == Qt::LeftButton) {
         m_left_pressed_item = item.value();
         m_left_press_position = event->position().toPoint();
+        m_left_press_was_unmodified = event->modifiers() == Qt::NoModifier;
         m_selection_gesture_only = m_presentation_options.selection_enabled && (event->modifiers().testFlag(Qt::ControlModifier) || event->modifiers().testFlag(Qt::ShiftModifier));
         if (item->kind == WebView::ModelItemId::Kind::Tab && m_selection_gesture_only) {
             auto old_focus = m_focus_id;
@@ -2017,13 +2022,22 @@ void TabStripView::mouseReleaseEvent(QMouseEvent* event)
         auto source = m_left_pressed_item.value();
         auto was_dragging = m_is_dragging;
         auto selection_only = m_selection_gesture_only;
+        auto plain_press = m_left_press_was_unmodified;
+        m_left_press_was_unmodified = false;
         m_left_pressed_item.clear();
         m_is_dragging = false;
         m_selection_gesture_only = false;
         if (was_dragging && m_on_drag_event)
             m_on_drag_event({ .kind = DragEvent::Kind::Dropped, .source = source, .global_position = event->globalPosition().toPoint() });
-        else if (!was_dragging && !selection_only && m_on_activate)
+        else if (!was_dragging && !selection_only && m_on_activate) {
+            auto release_item = item_at(event->position().toPoint());
+            auto is_plain_leaf_click = plain_press && event->modifiers() == Qt::NoModifier
+                && release_item.has_value() && release_item.value() == source
+                && source.kind == WebView::ModelItemId::Kind::Tab;
             m_on_activate(source);
+            if (is_plain_leaf_click && m_on_plain_leaf_clicked)
+                m_on_plain_leaf_clicked(source.value);
+        }
         event->accept();
         return;
     }

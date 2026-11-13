@@ -7,6 +7,9 @@
 #include <AK/Array.h>
 #include <AK/LexicalPath.h>
 #include <AK/NumericLimits.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/Directory.h>
 #include <LibCore/ResourceImplementationFile.h>
@@ -16,9 +19,11 @@
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/ContentBlockingCatalog.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ContentBlockingListDiagnostics.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/WebContentClient.h>
+#include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebCommon/Loader/ContentBlockingSourceBundle.h>
 
 TEST_CASE(content_blocker_source_bundle_codec_is_explicit_bounded_and_exact)
@@ -521,4 +526,121 @@ TEST_CASE(remerging_catalog_metadata_preserves_existing_identifier_and_enabled_s
     EXPECT_EQ(settings.content_blocker_list("easyList"sv)->name, "EasyList"sv);
     if (FileSystem::exists(settings_path()))
         MUST(FileSystem::remove(settings_path(), FileSystem::RecursionMode::Disallowed));
+}
+
+TEST_CASE(customization_site_gates_are_separate_and_persisted)
+{
+    auto path = settings_path();
+    if (FileSystem::exists(path))
+        MUST(FileSystem::remove(path, FileSystem::RecursionMode::Disallowed));
+    auto parsed_url = URL::Parser::basic_parse("https://Example.com/path"sv);
+    VERIFY(parsed_url.has_value());
+    auto url = parsed_url.release_value();
+    {
+        auto settings = WebView::Settings::create(path);
+        auto tabs = settings.tab_settings();
+        tabs.inline_address_editing = true;
+        settings.set_tab_settings(move(tabs));
+        MUST(settings.set_customization_site_enabled_for_site(WebView::IsPrivate::No, WebView::CustomizationSiteKind::Userscripts, url, false));
+        auto matching_host = Web::content_blocking_site(url);
+        VERIFY(matching_host.has_value());
+        EXPECT(!settings.customization_site_enabled_for_host(WebView::CustomizationSiteKind::Userscripts, *matching_host));
+        EXPECT(settings.customization_site_enabled_for_host(WebView::CustomizationSiteKind::UserStyles, *matching_host));
+        EXPECT(settings.customization_site_enabled_for_host(WebView::CustomizationSiteKind::Userscripts, "unrelated.example"sv));
+        MUST(settings.set_customization_site_enabled_for_site(WebView::IsPrivate::No, WebView::CustomizationSiteKind::UserStyles, url, false));
+        EXPECT(settings.set_customization_site_enabled_for_site(WebView::IsPrivate::Yes, WebView::CustomizationSiteKind::Userscripts, url, true).is_error());
+        EXPECT(!settings.customization_site_enabled_for_host(WebView::CustomizationSiteKind::Userscripts, "example.com"sv));
+    }
+    auto reopened = WebView::Settings::create(path);
+    EXPECT(reopened.tab_settings().inline_address_editing);
+    EXPECT(!reopened.customization_site_enabled_for_host(WebView::CustomizationSiteKind::Userscripts, "example.com"sv));
+    EXPECT(!reopened.customization_site_enabled_for_host(WebView::CustomizationSiteKind::UserStyles, "example.com"sv));
+    EXPECT(reopened.customization_site_enabled_for_host(WebView::CustomizationSiteKind::Userscripts, "other.example"sv));
+    MUST(FileSystem::remove(path, FileSystem::RecursionMode::Disallowed));
+}
+
+TEST_CASE(customization_site_gate_write_failure_does_not_publish_memory_state)
+{
+    auto parent_path = LexicalPath::join(Core::StandardPaths::tempfile_directory(), ByteString::formatted("test-customization-settings-parent-{}", Core::System::getpid())).string();
+    if (FileSystem::exists(parent_path))
+        MUST(FileSystem::remove(parent_path, FileSystem::RecursionMode::Disallowed));
+    auto parent_file = MUST(Core::File::open(parent_path, Core::File::OpenMode::Write));
+    MUST(parent_file->write_until_depleted("not a directory"sv.bytes()));
+    parent_file->close();
+
+    auto path = LexicalPath::join(parent_path, "settings.json"sv).string();
+    auto settings = WebView::Settings::create(path);
+    struct Observer final : WebView::SettingsObserver {
+        explicit Observer(WebView::Settings& settings)
+            : WebView::SettingsObserver(settings)
+        {
+        }
+        void customization_site_settings_changed() override { ++change_count; }
+        size_t change_count { 0 };
+    } observer { settings };
+    size_t persist_count = 0;
+    settings.on_persist = [&](JsonValue const&) { ++persist_count; };
+    auto parsed_url = URL::Parser::basic_parse("https://example.com/"sv);
+    VERIFY(parsed_url.has_value());
+    auto url = parsed_url.release_value();
+    EXPECT(settings.set_customization_site_enabled_for_site(WebView::IsPrivate::No, WebView::CustomizationSiteKind::Userscripts, url, false).is_error());
+    EXPECT_EQ(persist_count, 0u);
+    EXPECT_EQ(observer.change_count, 0u);
+    EXPECT(settings.customization_site_enabled_for_host(WebView::CustomizationSiteKind::Userscripts, "example.com"sv));
+    MUST(FileSystem::remove(parent_path, FileSystem::RecursionMode::Disallowed));
+}
+
+TEST_CASE(customization_site_settings_notify_ui_mirror_only_after_success)
+{
+    struct Observer final : WebView::SettingsObserver {
+        explicit Observer(WebView::Settings& settings)
+            : WebView::SettingsObserver(settings)
+        {
+        }
+        void customization_site_settings_changed() override { ++change_count; }
+        size_t change_count { 0 };
+    };
+
+    auto settings = WebView::Settings::create_from_json(JsonValue { JsonObject {} });
+    Observer observer { settings };
+    size_t persist_count = 0;
+    settings.on_persist = [&](JsonValue const&) { ++persist_count; };
+    auto url = URL::Parser::basic_parse("https://mirror.example/path"sv);
+    VERIFY(url.has_value());
+
+    auto private_change = settings.set_customization_site_enabled_for_site(WebView::IsPrivate::Yes, WebView::CustomizationSiteKind::Userscripts, url.value(), false);
+    EXPECT(private_change.is_error());
+    EXPECT_EQ(persist_count, 0u);
+    EXPECT_EQ(observer.change_count, 0u);
+
+    MUST(settings.set_customization_site_enabled_for_site(WebView::IsPrivate::No, WebView::CustomizationSiteKind::Userscripts, url.value(), false));
+    EXPECT_EQ(persist_count, 1u);
+    EXPECT_EQ(observer.change_count, 1u);
+
+    MUST(settings.set_customization_site_enabled_for_site(WebView::IsPrivate::No, WebView::CustomizationSiteKind::Userscripts, url.value(), false));
+    EXPECT_EQ(persist_count, 1u);
+    EXPECT_EQ(observer.change_count, 1u);
+}
+
+TEST_CASE(customization_site_settings_preserve_unknown_extension_fields)
+{
+    JsonArray disabled_sites;
+    disabled_sites.must_append("example.com"sv);
+    JsonObject customization_sites;
+    customization_sites.set("disabledScriptSites"sv, move(disabled_sites));
+    customization_sites.set("futurePolicy"sv, "preserve-me"sv);
+    JsonObject root;
+    root.set("customizationSites"sv, move(customization_sites));
+
+    auto settings = WebView::Settings::create_from_json(JsonValue { move(root) });
+    auto url = URL::Parser::basic_parse("https://other.example/"sv);
+    VERIFY(url.has_value());
+    MUST(settings.set_customization_site_enabled_for_site(WebView::IsPrivate::No, WebView::CustomizationSiteKind::UserStyles, url.value(), false));
+
+    auto serialized = settings.serialize_json();
+    auto sites = serialized.as_object().get_object("customizationSites"sv);
+    VERIFY(sites.has_value());
+    EXPECT_EQ(sites->get_string("futurePolicy"sv).value_or(String {}), "preserve-me"sv);
+    EXPECT(!settings.customization_site_enabled_for_host(WebView::CustomizationSiteKind::Userscripts, "example.com"sv));
+    EXPECT(!settings.customization_site_enabled_for_host(WebView::CustomizationSiteKind::UserStyles, "other.example"sv));
 }

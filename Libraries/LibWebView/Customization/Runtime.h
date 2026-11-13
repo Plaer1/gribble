@@ -176,6 +176,7 @@ public:
     // Called by Manager after promote/enable/disable/rollback/remove/variable changes.
     void installation_changed(StringView installation_id);
     void site_override_changed(StringView installation_id, URL::URL const& url, bool disabled);
+    void customization_site_settings_changed();
 
     Vector<MenuCommandInfo> menu_commands();
     Vector<MenuCommandInfo> menu_commands_for_page(WebContentPage const&, size_t* omitted_count = nullptr);

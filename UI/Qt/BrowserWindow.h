@@ -17,6 +17,7 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/SessionIds.h>
 #include <LibWebView/TabHibernationPolicy.h>
 #include <UI/Qt/FullscreenDebounce.h>
 #include <UI/Qt/MacWindow.h>
@@ -51,6 +52,9 @@ class WebContentView;
 class BrowserWindow;
 class DevToolsBanner;
 class AllTabsPopover;
+class LocationEdit;
+class TabStripAddressEditor;
+class BrowserCommandDispatcher;
 
 class ExitFullscreenButton : public QPushButton {
     Q_OBJECT
@@ -314,6 +318,9 @@ public slots:
     void move_tab(int old_index, int new_index);
     void request_to_close_tab(int index);
     void request_to_close_current_tab();
+    void edit_tab_address(WebView::SessionTabId);
+    void rename_tab(WebView::SessionTabId);
+    void cancel_inline_tab_address_editor(Optional<WebView::SessionTabId>);
     void open_next_tab();
     void open_previous_tab();
     void show_all_tabs();
@@ -328,9 +335,12 @@ private:
     friend class Tab;
     friend class TabBar;
     friend class BrowserWindowTabTestHarness;
+    friend class BrowserCommandDispatcher;
 
     bool close_tab(int index, SessionStore::KeepForReopening, TabCloseKind);
     void request_close_stack(WebView::StackId);
+    void handle_plain_leaf_click(WebView::SessionTabId);
+    bool inline_address_target_is_current(WebView::SessionTabId, WebView::LogicalTabIdentity const&, u64 generation, LocationEdit const*) const;
     bool prune_pending_stack_closes();
     bool prune_empty_stack_subtree(WebView::StackId);
     bool stack_has_protected_tabs(WebView::StackId) const;
@@ -481,6 +491,11 @@ private:
     QPushButton* m_new_tab_button { nullptr };
     LadybirdButton* m_ladybird_button { nullptr };
     Tab* m_current_tab { nullptr };
+    QPointer<TabStripAddressEditor> m_inline_tab_address_editor;
+    Optional<WebView::SessionTabId> m_inline_tab_address_target;
+    Optional<WebView::LogicalTabIdentity> m_inline_tab_address_identity;
+    Optional<WebView::StackId> m_inline_tab_address_parent_stack;
+    u64 m_inline_tab_address_generation { 0 };
     bool m_tab_cycler_active { false };
     Qt::KeyboardModifier m_tab_cycler_modifier { Qt::ControlModifier };
     Vector<WebView::SessionTabId> m_tab_cycler_snapshot;

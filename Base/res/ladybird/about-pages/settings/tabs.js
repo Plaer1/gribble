@@ -13,6 +13,7 @@ const showUnreadIndicators = document.querySelector("#show-unread-indicators");
 const unreadIndicatorStylePreview = document.querySelector("#unread-indicator-style-preview");
 const tabBehaviorControls = [
     ["show-tab-close-button", "showTabCloseButton", "checked"],
+    ["tab-inline-address-editing", "inlineAddressEditing", "checked"],
     ["tab-close-button-policy", "tabCloseButtonPolicy", "value"],
     ["tab-close-button-side", "tabCloseButtonSide", "value"],
     ["align-next-close-button", "alignNextCloseButton", "checked"],

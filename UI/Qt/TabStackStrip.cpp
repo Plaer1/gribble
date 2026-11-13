@@ -198,6 +198,32 @@ void TabStackStrip::handle_new_tab_button_clicked(TabStripView const& row)
         m_on_new_tab_in_stack(target_stack.value());
 }
 
+void TabStackStrip::set_on_plain_leaf_clicked(PlainLeafClickCallback callback)
+{
+    m_on_plain_leaf_clicked = AK::move(callback);
+    for (auto* view : all_projection_views()) {
+        view->set_on_plain_leaf_clicked([this](auto id) {
+            if (m_on_plain_leaf_clicked)
+                m_on_plain_leaf_clicked(id);
+        });
+    }
+    if (auto* popup = compact_stack_popup_strip())
+        popup->set_on_plain_leaf_clicked([this](auto id) { if (m_on_plain_leaf_clicked) m_on_plain_leaf_clicked(id); });
+}
+
+void TabStackStrip::set_on_geometry_changed(GeometryChangeCallback callback)
+{
+    m_on_geometry_changed = AK::move(callback);
+    for (auto* view : all_projection_views()) {
+        view->set_on_geometry_changed([this] {
+            if (m_on_geometry_changed)
+                m_on_geometry_changed();
+        });
+    }
+    if (auto* popup = compact_stack_popup_strip())
+        popup->set_on_geometry_changed([this] { if (m_on_geometry_changed) m_on_geometry_changed(); });
+}
+
 void TabStackStrip::forward_requested_actions()
 {
     for (auto* view : all_projection_views())
@@ -214,6 +240,14 @@ void TabStackStrip::configure_projection_view(TabStripView& view, bool is_primar
     view.set_on_leaf_double_clicked([this](auto item) {
         if (item.kind == WebView::ModelItemId::Kind::Tab && m_on_leaf_double_clicked)
             m_on_leaf_double_clicked(item.value);
+    });
+    view.set_on_plain_leaf_clicked([this](auto id) {
+        if (m_on_plain_leaf_clicked)
+            m_on_plain_leaf_clicked(id);
+    });
+    view.set_on_geometry_changed([this] {
+        if (m_on_geometry_changed)
+            m_on_geometry_changed();
     });
     view.set_on_context_requested([this](auto item, auto position) {
         if (m_on_context_requested)
@@ -881,6 +915,8 @@ void TabStackStrip::set_mode(Mode mode)
     }
     update_projections_and_selection();
     update_horizontal_row_heights();
+    if (m_on_geometry_changed)
+        m_on_geometry_changed();
 }
 
 void TabStackStrip::set_horizontal_tabs_at_bottom(bool value)
@@ -891,6 +927,8 @@ void TabStackStrip::set_horizontal_tabs_at_bottom(bool value)
     m_layout->setDirection(value ? QBoxLayout::BottomToTop : QBoxLayout::TopToBottom);
     for (auto* strip : all_projection_views())
         strip->set_horizontal_tabs_at_bottom(value);
+    if (m_on_geometry_changed)
+        m_on_geometry_changed();
 }
 
 void TabStackStrip::set_current_tab(WebView::SessionTabId id)
@@ -1100,6 +1138,14 @@ void TabStackStrip::show_compact_stack_popup(WebView::StackId stack_id)
         close_compact_stack_popup();
         handle_user_activation(item);
     });
+    list->set_on_plain_leaf_clicked([this](auto id) {
+        if (m_on_plain_leaf_clicked)
+            m_on_plain_leaf_clicked(id);
+    });
+    list->set_on_geometry_changed([this] {
+        if (m_on_geometry_changed)
+            m_on_geometry_changed();
+    });
     list->set_cycle_callback([this](int direction) {
         if (m_cycle_callback)
             m_cycle_callback(direction);
@@ -1148,6 +1194,8 @@ void TabStackStrip::navigate_to_stack(WebView::StackId id, bool preserve_current
         m_current_tab_parent_stack = m_current_tab.has_value() ? m_model.tab(m_current_tab.value())->parent_stack : Optional<WebView::StackId> {};
     }
     update_projections_and_selection();
+    if (m_on_geometry_changed)
+        m_on_geometry_changed();
 }
 
 Optional<WebView::SessionTabId> TabStackStrip::preferred_descendant(WebView::StackId stack_id) const

@@ -2,6 +2,7 @@ ladybird_test_suite(LibWebCommon)
 
 set(TEST_SOURCES
     TestDocumentIdentity.cpp
+    TestBrowserCommandCatalog.cpp
     TestBrowserNavigationRequestData.cpp
     TestDocumentScriptDescriptors.cpp
     TestPendingDocumentScriptSnapshotCache.cpp

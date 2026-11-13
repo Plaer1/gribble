@@ -86,6 +86,16 @@ struct Appearance {
     Optional<u8> browser_font_size;
 };
 
+enum class CustomizationSiteKind : u8 {
+    Userscripts,
+    UserStyles,
+};
+
+struct CustomizationSiteSettings {
+    HashTable<String> disabled_script_sites;
+    HashTable<String> disabled_style_sites;
+};
+
 enum class HostSetting : u8 {
     Zoom,
     ForceDark,
@@ -216,6 +226,7 @@ struct TabSettings {
     // With vertical tabs, the open sidebar also holds the navigation buttons, the address field and the toolbar's other
     // buttons, and there is no toolbar row. The sidebar is then always on the left.
     bool everything_in_sidebar { false };
+    bool inline_address_editing { false };
     Optional<u16> vertical_tabs_expanded_width;
 
     // Display and interaction preferences for the stack-aware tab strip.
@@ -437,6 +448,7 @@ public:
     virtual void config_variable_changed(ConfigVariableID) { }
     virtual void background_networking_settings_changed() { }
     virtual void content_blocker_settings_changed() { }
+    virtual void customization_site_settings_changed() { }
 
 private:
     WeakPtr<Settings> m_settings;
@@ -461,6 +473,8 @@ struct WEBVIEW_API SettingsData {
     TabSettings m_tab_settings;
     JsonObject m_tab_settings_extension_fields;
     Web::Interaction::GestureConfiguration m_gesture_settings { Web::Interaction::default_gesture_configuration() };
+    CustomizationSiteSettings m_customization_site_settings;
+    JsonObject m_customization_site_extension_fields;
     BrowsingBehavior m_browsing_behavior;
 
     SearchEngineSettings m_search_engine_settings;
@@ -567,6 +581,13 @@ public:
 
     Web::Interaction::GestureConfiguration const& gesture_settings() const { return m_gesture_settings; }
     ErrorOr<void> set_gesture_settings(Web::Interaction::GestureConfiguration);
+
+    static constexpr size_t maximum_customization_site_gates = 256;
+    static constexpr size_t maximum_customization_site_host_bytes = 128;
+    bool customization_site_enabled_for_host(CustomizationSiteKind, StringView canonical_host) const;
+    bool customization_site_has_disabled_hosts(CustomizationSiteKind) const;
+    HashTable<String> const& customization_site_disabled_hosts(CustomizationSiteKind) const;
+    ErrorOr<void> set_customization_site_enabled_for_site(IsPrivate, CustomizationSiteKind, URL::URL const&, bool enabled);
 
     static BrowsingBehavior parse_browsing_behavior(JsonValue const&);
     BrowsingBehavior browsing_behavior() const;

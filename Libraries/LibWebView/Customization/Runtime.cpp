@@ -823,6 +823,20 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
         return {};
     }
 
+    auto const& settings = Application::settings();
+    bool global_site_allowed = !settings.customization_site_has_disabled_hosts(CustomizationSiteKind::Userscripts);
+    if (destination_is_browser_owned && destination_url.has_value()) {
+        auto destination_host = Web::content_blocking_site(*destination_url);
+        global_site_allowed = destination_host.has_value()
+            ? settings.customization_site_enabled_for_host(CustomizationSiteKind::Userscripts, *destination_host)
+            : !settings.customization_site_has_disabled_hosts(CustomizationSiteKind::Userscripts);
+    }
+    if (!global_site_allowed) {
+        snapshot.issues.append({ {}, 0, "site-script-gate-unresolved-or-disabled"_string });
+        remember_status();
+        return {};
+    }
+
     for (size_t offset = 0; offset < maximum_installations_scanned;) {
         auto summaries = m_manager.list(offset, 100);
         if (summaries.is_error()) {
@@ -2494,6 +2508,36 @@ void Runtime::site_override_changed(StringView installation_id, URL::URL const& 
     broadcast_user_styles_if_changed();
 }
 
+void Runtime::customization_site_settings_changed()
+{
+    auto const& settings = Application::settings();
+    Vector<String> tokens_to_revoke;
+    for (auto const& entry : m_tokens) {
+        auto const& token = entry.value;
+        bool enabled = token.authenticated_document_host.has_value()
+            ? settings.customization_site_enabled_for_host(CustomizationSiteKind::Userscripts, *token.authenticated_document_host)
+            : !settings.customization_site_has_disabled_hosts(CustomizationSiteKind::Userscripts);
+        if (!enabled)
+            tokens_to_revoke.append(entry.key);
+    }
+
+    for (auto const& token_hex : tokens_to_revoke) {
+        auto token = m_tokens.get(token_hex);
+        if (!token.has_value())
+            continue;
+        auto page = token->page;
+        auto installation_id = token->installation_id;
+        JsonObject revoke;
+        revoke.set("type"sv, "revoke"sv);
+        revoke.set("installationIncarnation"sv, token->installation_incarnation);
+        page->async_customization_gm_dispatch(token_hex, move(installation_id), revoke.serialized());
+        revoke_token(token_hex);
+    }
+
+    // The browser-owned style set applies/removes the merged site policy in open documents.
+    broadcast_user_styles_if_changed();
+}
+
 void Runtime::broadcast_user_styles_if_changed()
 {
     auto set = user_style_set();
@@ -2950,9 +2994,19 @@ String Runtime::user_style_set()
                 issue(summary, "site override list exceeds its limit; style omitted"sv);
                 continue;
             }
+            auto const& globally_disabled_hosts = Application::settings().customization_site_disabled_hosts(CustomizationSiteKind::UserStyles);
+            HashTable<String> effective_disabled_host_set;
+            for (auto const& host : disabled_hosts.value())
+                effective_disabled_host_set.set(host);
+            for (auto const& host : globally_disabled_hosts)
+                effective_disabled_host_set.set(host);
+            if (effective_disabled_host_set.size() > 512) {
+                issue(summary, "combined site policy exceeds its host limit; style omitted"sv);
+                continue;
+            }
             size_t style_disabled_host_bytes = 0;
             bool host_limits_exceeded = false;
-            for (auto const& host : disabled_hosts.value()) {
+            for (auto const& host : effective_disabled_host_set) {
                 auto host_bytes = host.bytes().size();
                 if (host_bytes > 128 || host_bytes > (maximum_disabled_host_wire_bytes / 6)) {
                     host_limits_exceeded = true;
@@ -3056,7 +3110,7 @@ String Runtime::user_style_set()
             record.set("source"sv, body_text);
             record.set("variables"sv, move(variable_bindings));
             JsonArray disabled_host_values;
-            for (auto const& host : disabled_hosts.value())
+            for (auto const& host : effective_disabled_host_set)
                 disabled_host_values.must_append(host);
             record.set("disabledHosts"sv, move(disabled_host_values));
             styles.must_append(move(record));

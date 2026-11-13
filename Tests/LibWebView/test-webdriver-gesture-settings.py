@@ -51,7 +51,7 @@ def run_test(webdriver_binary):
                                 applyDisabled: document.querySelector('#gesture-apply')?.disabled,
                                 enabled: document.querySelector('#gesture-enabled')?.checked,
                                 threshold: document.querySelector('#gesture-threshold')?.value,
-                                sequence: document.querySelector('[aria-label="Binding 1 sequence"]')?.value,
+                                sequence: document.querySelector("#gesture-preview-path")?.dataset.sequence,
                             });
                             setTimeout(poll, 50);
                         };
@@ -65,15 +65,75 @@ def run_test(webdriver_binary):
             command("url", {"url": "about:settings#gestures"})
             loaded = wait_for("document.querySelector('#gesture-threshold') && document.querySelector('#gesture-status').textContent === 'Gesture settings loaded.'")
             assert loaded.get("result"), f"Gesture settings did not load: {loaded}"
+            catalog_loaded = wait_for("document.querySelector('#gesture-command-list [data-command-id=\"COMMAND_PAGE_BACK\"]')")
+            assert catalog_loaded.get("result"), f"Native browser command catalog did not load: {catalog_loaded}"
+            catalog_surface = script("""
+                const search = document.querySelector('#gesture-command-search');
+                const pad = document.querySelector('#gesture-record-pad');
+                search.value = 'closed tab';
+                search.dispatchEvent(new Event('input', {bubbles: true}));
+                const filtered = [...document.querySelectorAll('#gesture-command-list [data-command-id]')].map(row => row.dataset.commandId);
+                search.value = '';
+                search.dispatchEvent(new Event('input', {bubbles: true}));
+                return {
+                    filtered,
+                    hasMouseButtons: !!document.querySelector('#gesture-mouse-left') && !!document.querySelector('#gesture-mouse-right'),
+                    safePad: pad.getAttribute('aria-label').includes('Press Escape to cancel') && document.querySelector('#gesture-recorder-title').textContent === 'Record a path',
+                    rightButton: document.querySelector('#gesture-mouse-right').getAttribute('aria-pressed'),
+                };
+            """)
+            assert "COMMAND_TAB_REOPEN_RECENTLY_CLOSED" in catalog_surface["filtered"] and "COMMAND_PAGE_BACK" not in catalog_surface["filtered"], catalog_surface
+            assert catalog_surface["hasMouseButtons"] and catalog_surface["safePad"] and catalog_surface["rightButton"] == "true", catalog_surface
             initial = script("""
                 return {
                     enabled: document.querySelector('#gesture-enabled').checked,
                     threshold: Number(document.querySelector('#gesture-threshold').value),
-                    sequence: document.querySelector('[aria-label="Binding 1 sequence"]').value,
+                    sequence: document.querySelector("#gesture-preview-path").dataset.sequence,
                     applyDisabled: document.querySelector('#gesture-apply').disabled,
                 };
             """)
             assert initial == {"enabled": True, "threshold": 20, "sequence": "L", "applyDisabled": True}, initial
+
+            recorder_guards = script("""
+                const exportConfig = () => {
+                    document.querySelector('#gesture-export').click();
+                    return JSON.parse(document.querySelector('#gesture-json').value);
+                };
+                const before = exportConfig();
+                document.querySelector('#gesture-record-open').click();
+                document.querySelector('#gesture-mapping-remove').click();
+                const afterRemove = exportConfig();
+                const removeWasRolledBack = JSON.stringify(before) === JSON.stringify(afterRemove)
+                    && document.querySelector('#gesture-record-pad').dataset.armed === 'false';
+                document.querySelector('#gesture-record-open').click();
+                const imported = {...before, enabled: false};
+                document.querySelector('#gesture-json').value = JSON.stringify(imported);
+                document.querySelector('#gesture-import').click();
+                const afterImportAttempt = exportConfig();
+                const importWasCancelled = JSON.stringify(before) === JSON.stringify(afterImportAttempt)
+                    && document.querySelector('#gesture-record-pad').dataset.armed === 'false';
+                document.querySelector('#gesture-record-open').click();
+                document.querySelector('#gesture-reset-all').click();
+                const afterResetAttempt = exportConfig();
+                const resetWasCancelled = JSON.stringify(before) === JSON.stringify(afterResetAttempt)
+                    && document.querySelector('#gesture-record-pad').dataset.armed === 'false'
+                    && !document.querySelector('#gesture-reset-dialog').open;
+                document.querySelector('#gesture-add-binding').click();
+                const enabled = document.querySelector('#gesture-enabled');
+                enabled.checked = false;
+                enabled.dispatchEvent(new Event('change', {bubbles: true}));
+                const afterBasicEdit = exportConfig();
+                return {
+                    removeWasRolledBack,
+                    importWasCancelled,
+                    resetWasCancelled,
+                    basicEditWasCancelled: JSON.stringify(before) === JSON.stringify(afterBasicEdit)
+                        && enabled.checked === true
+                        && document.querySelector('#gesture-apply').disabled
+                        && document.querySelector('#gesture-record-pad').dataset.armed === 'false',
+                };
+            """)
+            assert recorder_guards == {"removeWasRolledBack": True, "importWasCancelled": True, "resetWasCancelled": True, "basicEditWasCancelled": True}, recorder_guards
 
             script("""
                 const enabled = document.querySelector('#gesture-enabled');
@@ -82,9 +142,13 @@ def run_test(webdriver_binary):
                 const threshold = document.querySelector('#gesture-threshold');
                 threshold.value = '37';
                 threshold.dispatchEvent(new Event('change', {bubbles: true}));
-                const sequence = document.querySelector('[aria-label="Binding 1 sequence"]');
-                sequence.value = 'LU';
-                sequence.dispatchEvent(new Event('change', {bubbles: true}));
+                document.querySelector('#gesture-export').click();
+                const json = document.querySelector('#gesture-json');
+                const config = JSON.parse(json.value);
+                config.bindings[0].sequence = 'LU';
+                config.bindings.push({trigger: 'stroke', sequence: 'UU', overLink: false, command: 'COMMAND_REMOVED_FIXTURE'});
+                json.value = JSON.stringify(config);
+                document.querySelector('#gesture-import').click();
             """)
             applied = command(
                 "execute/async",
@@ -106,12 +170,41 @@ def run_test(webdriver_binary):
             assert applied["revision"] == 1, f"Apply acknowledgement did not match this page's revision: {applied}"
             applied_status = script("return document.querySelector('#gesture-status').textContent")
             assert applied_status == "Gesture settings applied.", applied_status
+            apply_during_recording = command(
+                "execute/async",
+                {
+                    "script": """
+                    const done = arguments[0];
+                    const listener = event => {
+                        if (event.detail.name !== 'gestureSettingsResult') return;
+                        document.removeEventListener('WebUIMessage', listener);
+                        setTimeout(() => done({
+                            result: event.detail.data,
+                            threshold: Number(document.querySelector('#gesture-threshold').value),
+                            recordingClosed: document.querySelector('#gesture-record-pad').dataset.armed === 'false'
+                                && document.querySelector('#gesture-record-cancel').disabled,
+                            status: document.querySelector('#gesture-status').textContent,
+                        }), 0);
+                    };
+                    document.addEventListener('WebUIMessage', listener);
+                    const threshold = document.querySelector('#gesture-threshold');
+                    threshold.value = '38';
+                    threshold.dispatchEvent(new Event('change', {bubbles: true}));
+                    document.querySelector('#gesture-apply').click();
+                    document.querySelector('#gesture-record-open').click();
+                    """,
+                    "args": [],
+                },
+            )
+            assert apply_during_recording["result"]["success"] is True and apply_during_recording["result"]["revision"] == 2, apply_during_recording
+            assert apply_during_recording["threshold"] == 38 and apply_during_recording["recordingClosed"], apply_during_recording
+            assert "recording was cancelled" in apply_during_recording["status"], apply_during_recording
             refresh_result = command(
                 "execute/async",
                 {
                     "script": """
                     const done = arguments[0];
-                    const firstBindingSequence = document.querySelector('[aria-label="Binding 1 sequence"]');
+                    const firstBindingSequence = document.querySelector('#gesture-binding-command');
                     const statusBeforeRefresh = document.querySelector('#gesture-status').textContent;
                     const listener = event => {
                         if (event.detail.name !== 'loadSettings' || !Object.hasOwn(event.detail.data, 'gestures')) return;
@@ -120,7 +213,7 @@ def run_test(webdriver_binary):
                             hasGestures: Object.hasOwn(event.detail.data, 'gestures'),
                             status: document.querySelector('#gesture-status').textContent,
                             statusBeforeRefresh,
-                            sameControl: firstBindingSequence === document.querySelector('[aria-label="Binding 1 sequence"]'),
+                            sameControl: firstBindingSequence === document.querySelector('#gesture-binding-command'),
                         }), 0);
                     };
                     document.addEventListener('WebUIMessage', listener);
@@ -130,14 +223,15 @@ def run_test(webdriver_binary):
                 },
             )
             assert refresh_result["hasGestures"], refresh_result
-            assert refresh_result["statusBeforeRefresh"] == "Gesture settings applied.", refresh_result
-            assert refresh_result["status"] == "Gesture settings applied.", refresh_result
+            expected_status = "Settings response received; the active recording was cancelled. Start it again if needed."
+            assert refresh_result["statusBeforeRefresh"] == expected_status, refresh_result
+            assert refresh_result["status"] == expected_status, refresh_result
             assert refresh_result["sameControl"], "An identical settings broadcast rerendered the binding control"
             edited = script("""
                 return {
                     enabled: document.querySelector('#gesture-enabled').checked,
                     threshold: Number(document.querySelector('#gesture-threshold').value),
-                    sequence: document.querySelector('[aria-label="Binding 1 sequence"]').value,
+                    sequence: document.querySelector("#gesture-preview-path").dataset.sequence,
                 };
             """)
             assert edited == {"enabled": False, "threshold": 37, "sequence": "LU"}, edited
@@ -149,7 +243,7 @@ def run_test(webdriver_binary):
                     config: JSON.parse(document.querySelector('#gesture-json').value),
                 };
             """)
-            assert export_result["status"] == "Exported JSON to the text field. Copy it to save a file.", export_result
+            assert export_result["status"] == "JSON copied into the Advanced field. Copy it to save a file.", export_result
             assert export_result["config"]["enabled"] is False, export_result
             assert export_result["config"]["threshold"] == 37, export_result
             assert export_result["config"]["bindings"][0]["sequence"] == "LU", export_result
@@ -163,7 +257,7 @@ def run_test(webdriver_binary):
                 return {
                     enabled: document.querySelector('#gesture-enabled').checked,
                     threshold: Number(document.querySelector('#gesture-threshold').value),
-                    sequence: document.querySelector('[aria-label="Binding 1 sequence"]').value,
+                    sequence: document.querySelector("#gesture-preview-path").dataset.sequence,
                     status: document.querySelector('#gesture-status').textContent,
                     applyDisabled: document.querySelector('#gesture-apply').disabled,
                 };
@@ -175,6 +269,17 @@ def run_test(webdriver_binary):
                 "status": "Imported to the draft. Select Apply to save.",
                 "applyDisabled": False,
             }, imported_draft
+            unavailable_command = script("""
+                const row = [...document.querySelectorAll('#gesture-binding-list [role=option]')]
+                    .find(option => option.textContent.includes('COMMAND_REMOVED_FIXTURE'));
+                row?.click();
+                const unavailable = [...document.querySelector('#gesture-binding-command').options]
+                    .find(option => option.value === 'COMMAND_REMOVED_FIXTURE');
+                const result = {visible: !!row, label: row?.textContent, retainedDisabled: !!unavailable && unavailable.disabled};
+                document.querySelector('#gesture-binding-list [role=option]')?.click();
+                return result;
+            """)
+            assert unavailable_command["visible"] and "Unavailable command" in unavailable_command["label"] and unavailable_command["retainedDisabled"], unavailable_command
 
             saved_before_import_apply = command(
                 "execute/async",
@@ -193,7 +298,7 @@ def run_test(webdriver_binary):
                 },
             )
             assert saved_before_import_apply["enabled"] is False, saved_before_import_apply
-            assert saved_before_import_apply["threshold"] == 37, saved_before_import_apply
+            assert saved_before_import_apply["threshold"] == 38, saved_before_import_apply
             assert saved_before_import_apply["bindings"][0]["sequence"] == "LU", saved_before_import_apply
 
             malformed_import = script("""
@@ -203,7 +308,7 @@ def run_test(webdriver_binary):
                 return {
                     enabled: document.querySelector('#gesture-enabled').checked,
                     threshold: Number(document.querySelector('#gesture-threshold').value),
-                    sequence: document.querySelector('[aria-label="Binding 1 sequence"]').value,
+                    sequence: document.querySelector("#gesture-preview-path").dataset.sequence,
                     status: document.querySelector('#gesture-status').textContent,
                     applyDisabled: document.querySelector('#gesture-apply').disabled,
                 };
@@ -233,7 +338,7 @@ def run_test(webdriver_binary):
                 },
             )
             assert imported_apply["success"] is True, imported_apply
-            assert imported_apply["revision"] == 2, imported_apply
+            assert imported_apply["revision"] == 3, imported_apply
 
             invalid_result = command(
                 "execute/async",
@@ -269,7 +374,7 @@ def run_test(webdriver_binary):
                 return {
                     enabled: document.querySelector('#gesture-enabled').checked,
                     threshold: Number(document.querySelector('#gesture-threshold').value),
-                    sequence: document.querySelector('[aria-label="Binding 1 sequence"]').value,
+                    sequence: document.querySelector("#gesture-preview-path").dataset.sequence,
                 };
             """)
             imported_expected = {"enabled": True, "threshold": 43, "sequence": "LU"}
@@ -286,7 +391,8 @@ def run_test(webdriver_binary):
                         done(event.detail.data);
                     };
                     document.addEventListener('WebUIMessage', listener);
-                    document.querySelector('#gesture-reset').click();
+                    document.querySelector('#gesture-reset-all').click();
+                    document.querySelector('#gesture-reset-confirm').click();
                     document.querySelector('#gesture-apply').click();
                     """,
                     "args": [],
@@ -298,7 +404,7 @@ def run_test(webdriver_binary):
                 return {
                     enabled: document.querySelector('#gesture-enabled').checked,
                     threshold: Number(document.querySelector('#gesture-threshold').value),
-                    sequence: document.querySelector('[aria-label="Binding 1 sequence"]').value,
+                    sequence: document.querySelector("#gesture-preview-path").dataset.sequence,
                 };
             """)
             assert default_state == {"enabled": True, "threshold": 20, "sequence": "L"}, default_state

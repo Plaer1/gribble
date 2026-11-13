@@ -27,6 +27,26 @@
 
 using namespace WebView;
 
+namespace Ladybird {
+class TabStripViewTestAccess {
+public:
+    static Optional<size_t> index_of(TabStripView const& view, ModelItemId item)
+    {
+        return view.index_of(item);
+    }
+
+    static QRect close_button_rect(TabStripView const& view, size_t index)
+    {
+        return view.close_button_rect(index);
+    }
+
+    static bool dispatch(TabStripView& target, QObject const* source, QMimeData const& mime, QPoint global_position, Optional<ModelItemId> item, bool is_drop)
+    {
+        return target.dispatch_native_drag_payload(source, mime, global_position, item, is_drop);
+    }
+};
+}
+
 static URL::URL strip_test_url()
 {
     auto parsed = URL::Parser::basic_parse("https://example.test/"sv);
@@ -1505,4 +1525,68 @@ TEST_CASE(ctrl_a_selects_all_three_thousand_siblings_without_rebuilding_projecti
     EXPECT(view.last_painted_count() < 32);
     EXPECT_EQ(model.revision(), revision_before);
     EXPECT_EQ(activations, 0u);
+}
+
+
+TEST_CASE(plain_leaf_click_callback_excludes_modifiers_drags_and_close_glyph)
+{
+    TabModel model;
+    Vector<TabModelRecord> records;
+    for (SessionTabId id = 1; id <= 3; ++id)
+        records.append({ .id = id, .window_id = 1, .title = MUST(String::formatted("Tab {}", id)), .url = strip_test_url() });
+    MUST(model.insert_tabs(move(records)));
+
+    Ladybird::TabStripView view(model, 1);
+    view.resize(600, 44);
+    view.show();
+    QApplication::processEvents();
+
+    Vector<ModelItemId> activations;
+    Vector<SessionTabId> plain_clicks;
+    Optional<ModelItemId> close_requested;
+    view.set_on_activate([&](auto item) { activations.append(item); });
+    view.set_on_plain_leaf_clicked([&](auto id) { plain_clicks.append(id); });
+    view.set_on_close_requested([&](auto item) { close_requested = item; });
+
+    auto click = [&](QPoint point, Qt::KeyboardModifiers modifiers) {
+        auto global = view.viewport()->mapToGlobal(point);
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::LeftButton, modifiers);
+        QApplication::sendEvent(view.viewport(), &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::NoButton, modifiers);
+        QApplication::sendEvent(view.viewport(), &release);
+    };
+
+    click({ 20, 18 }, Qt::NoModifier);
+    EXPECT(activations.size() == 1 && activations[0] == ModelItemId::tab(1));
+    EXPECT(plain_clicks.size() == 1 && plain_clicks[0] == 1);
+
+    click({ 210, 18 }, Qt::ControlModifier);
+    EXPECT(plain_clicks.size() == 1);
+
+    auto cross_release_global = view.viewport()->mapToGlobal(QPoint(220, 18));
+    QMouseEvent cross_press(QEvent::MouseButtonPress, QPointF(20, 18), QPointF(20, 18), QPointF(view.viewport()->mapToGlobal(QPoint(20, 18))), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &cross_press);
+    QMouseEvent cross_release(QEvent::MouseButtonRelease, QPointF(220, 18), QPointF(220, 18), QPointF(cross_release_global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &cross_release);
+    EXPECT(plain_clicks.size() == 1);
+
+    auto drag_start = QPoint(210, 18);
+    auto drag_global = view.viewport()->mapToGlobal(drag_start);
+    QMouseEvent drag_press(QEvent::MouseButtonPress, QPointF(drag_start), QPointF(drag_start), QPointF(drag_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &drag_press);
+    auto drag_end = drag_start + QPoint(16, 0);
+    QMouseEvent drag_move(QEvent::MouseMove, QPointF(drag_end), QPointF(drag_end), QPointF(view.viewport()->mapToGlobal(drag_end)), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &drag_move);
+    QMouseEvent drag_release(QEvent::MouseButtonRelease, QPointF(drag_end), QPointF(drag_end), QPointF(view.viewport()->mapToGlobal(drag_end)), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &drag_release);
+    EXPECT(plain_clicks.size() == 1);
+
+    view.set_selected(ModelItemId::tab(3));
+    auto tab_three_index = Ladybird::TabStripViewTestAccess::index_of(view, ModelItemId::tab(3));
+    ASSERT(tab_three_index.has_value());
+    auto close_rect = Ladybird::TabStripViewTestAccess::close_button_rect(view, tab_three_index.value());
+    auto close_point = close_rect.center();
+    click(close_point, Qt::NoModifier);
+    EXPECT(close_requested.has_value() && close_requested.value() == ModelItemId::tab(3));
+    EXPECT(plain_clicks.size() == 1);
 }

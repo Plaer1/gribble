@@ -217,9 +217,9 @@ static PanelColors const dark_panel {
 
 static ChromeColors const open_clank_light_chrome {
     .strip = rgb(0xf3eedb),
-    .toolbar = rgb(0xfff9e7),
+    .toolbar = rgb(0xf4b827),
     .sidebar = rgb(0xf4b827),
-    .field = rgba(23, 32, 42, 0.06),
+    .field = rgb(0xfff4d6),
     .field_focused = rgb(0xfff9e7),
     .text = rgb(0x17202a),
     .muted = rgb(0x59626c),
@@ -241,10 +241,10 @@ static ChromeColors const open_clank_light_chrome {
 
 static ChromeColors const open_clank_dark_chrome {
     .strip = rgb(0x191a1e),
-    .toolbar = rgb(0x25272c),
+    .toolbar = rgb(0x80601d),
     .sidebar = rgb(0x202227),
-    .field = rgba(255, 255, 255, 0.08),
-    .field_focused = rgb(0x30333a),
+    .field = rgb(0x191a1e),
+    .field_focused = rgb(0x25272c),
     .text = rgb(0xfff4d6),
     .muted = rgb(0xc1c5cb),
     .tab_title = rgb(0xd8d3c5),

@@ -49,6 +49,8 @@ public:
 
     using ActivateCallback = Function<void(WebView::SessionTabId)>;
     using DoubleClickCallback = Function<void(WebView::SessionTabId)>;
+    using PlainLeafClickCallback = Function<void(WebView::SessionTabId)>;
+    using GeometryChangeCallback = Function<void()>;
     using ItemCallback = Function<void(WebView::ModelItemId)>;
     using NewTabInStackCallback = Function<void(WebView::StackId)>;
     using CycleCallback = Function<void(int direction)>;
@@ -108,6 +110,8 @@ public:
         }
     }
     void set_on_leaf_double_clicked(DoubleClickCallback callback) { m_on_leaf_double_clicked = AK::move(callback); }
+    void set_on_plain_leaf_clicked(PlainLeafClickCallback callback);
+    void set_on_geometry_changed(GeometryChangeCallback callback);
     void set_on_new_tab_in_stack(NewTabInStackCallback callback) { m_on_new_tab_in_stack = AK::move(callback); }
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
     void set_on_reorder_requested(ReorderCallback callback) { m_on_reorder_requested = AK::move(callback); }
@@ -186,6 +190,8 @@ private:
     ActivateCallback m_on_activate;
     CycleCallback m_cycle_callback;
     DoubleClickCallback m_on_leaf_double_clicked;
+    PlainLeafClickCallback m_on_plain_leaf_clicked;
+    GeometryChangeCallback m_on_geometry_changed;
     NewTabInStackCallback m_on_new_tab_in_stack;
     ContextCallback m_on_context_requested;
     ReorderCallback m_on_reorder_requested;

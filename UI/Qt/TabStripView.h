@@ -114,6 +114,8 @@ public:
 
     using ItemCallback = Function<void(WebView::ModelItemId)>;
     using DoubleClickCallback = Function<void(WebView::ModelItemId)>;
+    using PlainLeafClickCallback = Function<void(WebView::SessionTabId)>;
+    using GeometryChangeCallback = Function<void()>;
     using ContextCallback = Function<void(WebView::ModelItemId, QPoint)>;
     // direction is -1 for the previous direct sibling and +1 for the next.
     using ReorderCallback = Function<void(WebView::ModelItemId, int direction)>;
@@ -181,6 +183,8 @@ public:
 
     void set_on_activate(ItemCallback callback) { m_on_activate = AK::move(callback); }
     void set_on_leaf_double_clicked(DoubleClickCallback callback) { m_on_leaf_double_clicked = AK::move(callback); }
+    void set_on_plain_leaf_clicked(PlainLeafClickCallback callback) { m_on_plain_leaf_clicked = AK::move(callback); }
+    void set_on_geometry_changed(GeometryChangeCallback callback) { m_on_geometry_changed = AK::move(callback); }
     void set_on_context_requested(ContextCallback callback) { m_on_context_requested = AK::move(callback); }
     void set_on_reorder_requested(ReorderCallback callback) { m_on_reorder_requested = AK::move(callback); }
     void set_on_close_requested(ItemCallback callback) { m_on_close_requested = AK::move(callback); }
@@ -316,6 +320,7 @@ private:
     QPoint m_last_drag_global_position;
     bool m_is_dragging { false };
     bool m_selection_gesture_only { false };
+    bool m_left_press_was_unmodified { false };
     bool m_native_drag_active { false };
     Optional<WebView::ModelItemId> m_drag_feedback_item;
     Optional<DragFeedback> m_drag_feedback;
@@ -329,6 +334,8 @@ private:
     size_t m_projection_rebuild_count { 0 };
     ItemCallback m_on_activate;
     DoubleClickCallback m_on_leaf_double_clicked;
+    PlainLeafClickCallback m_on_plain_leaf_clicked;
+    GeometryChangeCallback m_on_geometry_changed;
     ContextCallback m_on_context_requested;
     ReorderCallback m_on_reorder_requested;
     ItemCallback m_on_close_requested;

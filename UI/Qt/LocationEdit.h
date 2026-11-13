@@ -76,6 +76,7 @@ public:
     void set_embedded_leading_control(QWidget*, bool enabled);
     // While a host is set, the suggestions are listed in it instead of in a popup below the field.
     void set_suggestions_host(QWidget*);
+    void set_suggestions_maximum_height(int);
     bool is_editing_location() const { return m_is_editing_location; }
     void show_autocomplete();
     void park_editing_session();

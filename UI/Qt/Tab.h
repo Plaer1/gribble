@@ -47,6 +47,7 @@ namespace Ladybird {
 
 class BookmarkPopover;
 class BrowserWindow;
+class BrowserCommandDispatcher;
 enum class ChromeIcon;
 class RestoreSessionCard;
 class JavaScriptDialog;
@@ -205,6 +206,8 @@ signals:
     void loaded();
 
 private:
+    friend class BrowserCommandDispatcher;
+
     void create_tab_shell();
     void create_tab_context_menu();
     void initialize(Optional<u64> hub_view_id);

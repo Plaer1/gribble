@@ -14,6 +14,7 @@
 #include <LibURL/URL.h>
 #include <LibWakeLock/DisplaySleepInhibitor.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
+#include <LibWebCommon/Interaction/BrowserCommandCatalog.h>
 #include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/URL.h>
@@ -22,6 +23,7 @@
 #include <UI/Qt/ApplicationActions.h>
 #include <UI/Qt/BookmarkPopover.h>
 #include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/BrowserCommandDispatcher.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
@@ -82,11 +84,7 @@ static GestureRecognizer::Configuration runtime_gesture_configuration()
 {
     auto configuration = Application::settings().gesture_settings();
     configuration.bindings.remove_all_matching([](auto const& binding) {
-        return !binding.command.is_one_of("COMMAND_PAGE_BACK"sv, "COMMAND_PAGE_FORWARD"sv, "COMMAND_PAGE_REFRESH"sv,
-            "COMMAND_STOP_PAGE"sv, "COMMAND_CLOSE_TAB"sv, "COMMAND_TAB_REOPEN_RECENTLY_CLOSED"sv,
-            "COMMAND_NEW_TAB"sv, "COMMAND_NEW_BACKGROUND_TAB"sv, "COMMAND_NEW_TAB_LINK"sv,
-            "COMMAND_NEW_BACKGROUND_TAB_LINK"sv, "COMMAND_PAGE_REWIND"sv, "COMMAND_PAGE_FAST_FORWARD"sv,
-            "COMMAND_TAB_NEXT"sv, "COMMAND_TAB_PREVIOUS"sv, "COMMAND_HIBERNATE_BACKGROUND_TABS"sv);
+        return !Web::Interaction::browser_command_by_id(binding.command).has_value();
     });
     return configuration;
 }
@@ -454,66 +452,9 @@ void Tab::initialize(Optional<u64> hub_view_id)
     auto weak_tab = QPointer<Tab>(this);
     gesture_callbacks.on_command = [weak_tab](String command, Optional<URL::URL> captured_link) {
         auto* tab = weak_tab.data();
-        if (!tab || !tab->m_window || !tab->m_view || !tab->isVisible() || tab->m_window->current_tab() != tab || !tab->m_window->isActiveWindow() || Application::the().active_tab() != tab)
+        if (!tab)
             return;
-
-        if (command == "COMMAND_PAGE_BACK"sv) {
-            tab->m_navigate_back_action->trigger();
-            return;
-        }
-        if (command == "COMMAND_PAGE_FORWARD"sv) {
-            tab->m_navigate_forward_action->trigger();
-            return;
-        }
-        if (command == "COMMAND_PAGE_REFRESH"sv) {
-            tab->m_reload_action->trigger();
-            return;
-        }
-        if (command == "COMMAND_STOP_PAGE"sv) {
-            tab->m_stop_action->trigger();
-            return;
-        }
-        if (command == "COMMAND_CLOSE_TAB"sv) {
-            tab->request_close();
-            return;
-        }
-        if (command == "COMMAND_TAB_REOPEN_RECENTLY_CLOSED"sv) {
-            Application::the().reopen_recently_closed_tab(tab->m_window);
-            return;
-        }
-        if (command == "COMMAND_PAGE_REWIND"sv) {
-            tab->rewind_to_first_page_of_site();
-            return;
-        }
-        if (command == "COMMAND_PAGE_FAST_FORWARD"sv) {
-            tab->fast_forward_to_next_page();
-            return;
-        }
-        if (command == "COMMAND_TAB_NEXT"sv) {
-            tab->m_window->open_next_tab();
-            return;
-        }
-        if (command == "COMMAND_TAB_PREVIOUS"sv) {
-            tab->m_window->open_previous_tab();
-            return;
-        }
-        if (command == "COMMAND_HIBERNATE_BACKGROUND_TABS"sv) {
-            tab->m_window->hibernate_background_tabs();
-            return;
-        }
-
-        auto is_link_command = command == "COMMAND_NEW_TAB_LINK"sv || command == "COMMAND_NEW_BACKGROUND_TAB_LINK"sv;
-        if (!command.is_one_of("COMMAND_NEW_TAB"sv, "COMMAND_NEW_BACKGROUND_TAB"sv, "COMMAND_NEW_TAB_LINK"sv, "COMMAND_NEW_BACKGROUND_TAB_LINK"sv))
-            return;
-        if (is_link_command) {
-            if (!captured_link.has_value() || !captured_link->scheme().is_one_of("http"sv, "https"sv, "file"sv, "ftp"sv))
-                return;
-        }
-        auto url = is_link_command ? captured_link.release_value() : Application::settings().new_tab_page_url();
-        auto activate_tab = command == "COMMAND_NEW_TAB"sv || command == "COMMAND_NEW_TAB_LINK"sv
-            ? Web::HTML::ActivateTab::Yes
-            : Web::HTML::ActivateTab::No;
-        (void)tab->m_window->try_new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::related_to(tab->logical_tab_id()));
+        (void)BrowserCommandDispatcher::dispatch(*tab, command, { .hovered_link = move(captured_link) });
     };
     gesture_callbacks.hovered_link = [weak_tab] {
         if (!weak_tab)
@@ -659,6 +600,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
 
     view().on_url_change = [this](auto const& url) {
+        m_window->cancel_inline_tab_address_editor(m_session_tab_id);
         m_gesture_hovered_link.clear();
         m_location_edit->set_url(url);
         m_window->tab_widget().update_bookmarks_bar_visibility();
