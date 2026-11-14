@@ -62,7 +62,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
 .muted { margin-bottom: 0; font-size: 0.9rem; }
 
 .favorites-section {
-    padding: clamp(1.25rem, 3vw, 2rem);
+    padding: 0.6rem 0.9rem;
     border: 1px solid var(--border);
     border-radius: calc(var(--radius) + 0.3rem);
     background: var(--surface-raised);
@@ -244,8 +244,11 @@ html[data-browser-ui-density="compact"] .widget { padding: 0.6rem; }
 #favorite-manage-list li > span { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
 @media (max-width: 38rem) { #favorite-editor-form { grid-template-columns: 1fr; } .favorite-editor-actions { grid-column: 1; } }
 
-.favorites-strip-compact { width: 100%; justify-content: center; flex-wrap: nowrap; }
+.favorites-strip-compact { width: max-content; max-width: 100%; justify-content: flex-start; flex-wrap: nowrap; margin-top: 0.45rem; }
 .favorites-strip-compact .favorite-card { flex: 0 0 auto; display: flex; min-width: 0; min-height: 2.65rem; max-width: min(16rem, 72vw); flex-direction: row; justify-content: flex-start; gap: 0.5rem; padding: 0.35rem 0.65rem; border-radius: 0.8rem; text-align: left; }
 .favorites-strip-compact .favorite-card img, .favorites-strip-compact .favorite-icon { flex: 0 0 1.75rem; width: 1.75rem; height: 1.75rem; border-radius: 0.5rem; }
 .favorites-strip-compact .favorite-card > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .favorite-quick-add { display: block; min-height: 2.15rem; margin: 0.25rem auto 0; padding: 0.3rem 0.7rem; font-size: 0.88rem; }
+
+.favorites-section h2 { font-size: 1rem; }
+.favorites-section .section-heading { gap: 0.5rem; }

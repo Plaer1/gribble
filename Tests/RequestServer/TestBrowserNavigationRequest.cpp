@@ -317,7 +317,7 @@ TEST_CASE(browser_navigation_uses_real_request_client_and_retains_body_until_ado
     EXPECT(mismatched_start.is_error());
     auto retry_refused_id = browser_client->send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(
         0, url, Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, key,
-        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer_client->request_server_client_id(), Core::System::getpid(), 1);
+        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), false, {}, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
     VERIFY(retry_refused_id);
     EXPECT(!retry_refused_id->accepted());
     auto refused_id_metadata = browser_client->browser_navigation_metadata(0);
@@ -395,7 +395,7 @@ TEST_CASE(browser_navigation_uses_real_request_client_and_retains_body_until_ado
     // a second network request. This deliberately bypasses RequestClient's monotonic local ID allocator.
     auto replay = browser_client->send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(
         browser_request->id(), url, Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, key,
-        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer_client->request_server_client_id(), Core::System::getpid(), 1);
+        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), false, {}, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
     VERIFY(replay);
     EXPECT(!replay->accepted());
     EXPECT_EQ(http_server.request_count(), 1u);
@@ -417,7 +417,7 @@ TEST_CASE(browser_navigation_uses_real_request_client_and_retains_body_until_ado
     Optional<Requests::NetworkError> consumer_error;
     auto adopted = consumer_client->adopt_request(browser_client->request_server_client_id(), browser_request->id(), Requests::RequestClient::TransferLease::Yes);
     adopted->set_unbuffered_request_callbacks(
-        [](auto, auto, auto const&, auto, auto, auto) { },
+        [](auto, auto, auto const&, auto) { },
         [&](Requests::ResponseData data) { MUST(received_body.try_append(data.bytes())); },
         [&](Core::ImmutableBytes data) { MUST(received_body.try_append(data.bytes())); },
         [&](u64, auto const&, auto const& error) {
@@ -488,7 +488,7 @@ TEST_CASE(browser_navigation_seals_one_final_consumer_and_releases_the_same_body
     population_request->set_body_delivery_paused(true);
     bool population_headers = false;
     population_request->set_unbuffered_request_callbacks(
-        [&](auto, auto, auto const&, auto, auto, auto) { population_headers = true; },
+        [&](auto, auto, auto const&, auto) { population_headers = true; },
         {}, {}, {});
     EXPECT(spin_until(event_loop, [&] { return population_headers; }, AK::Duration::from_seconds(3)));
     auto reclaimed_request = issuer->adopt_request(issuer->request_server_client_id(), browser_request->id(), Requests::RequestClient::TransferLease::Yes);
@@ -513,7 +513,7 @@ TEST_CASE(browser_navigation_seals_one_final_consumer_and_releases_the_same_body
     bool final_finished = false;
     Optional<Requests::NetworkError> final_error;
     final_request->set_unbuffered_request_callbacks(
-        [](auto, auto, auto const&, auto, auto, auto) { },
+        [](auto, auto, auto const&, auto) { },
         [&](Requests::ResponseData data) { MUST(received_body.try_append(data.bytes())); },
         [&](Core::ImmutableBytes data) { MUST(received_body.try_append(data.bytes())); },
         [&](u64, auto const&, auto const& error) { final_finished = true; final_error = error; });
@@ -546,7 +546,7 @@ TEST_CASE(browser_navigation_seals_one_final_consumer_and_releases_the_same_body
     bool download_finished = false;
     Optional<Requests::NetworkError> download_error;
     download_request->set_unbuffered_request_callbacks(
-        [](auto, auto, auto const&, auto, auto, auto) { },
+        [](auto, auto, auto const&, auto) { },
         [&](Requests::ResponseData data) { MUST(download_body.try_append(data.bytes())); },
         [&](Core::ImmutableBytes data) { MUST(download_body.try_append(data.bytes())); },
         [&](u64, auto const&, auto const& error) { download_finished = true; download_error = error; });
@@ -580,7 +580,7 @@ TEST_CASE(browser_navigation_retains_bounded_redirect_metadata_after_permitted_c
     VERIFY(wait_for_browser_navigation_headers(event_loop, *issuer, browser_request->id()));
     auto adopted = consumer->adopt_request(issuer->request_server_client_id(), browser_request->id(), Requests::RequestClient::TransferLease::Yes);
     bool headers_arrived = false;
-    adopted->set_unbuffered_request_callbacks([&](auto, auto, auto const&, auto, auto, auto) { headers_arrived = true; }, {}, {}, {});
+    adopted->set_unbuffered_request_callbacks([&](auto, auto, auto const&, auto) { headers_arrived = true; }, {}, {}, {});
     VERIFY(spin_until(event_loop, [&] { return headers_arrived; }, AK::Duration::from_seconds(3)));
     EXPECT(adopted->stop());
 
@@ -857,7 +857,7 @@ TEST_CASE(browser_navigation_enforces_per_issuer_record_cap_and_reuses_retired_c
     bool first_body_finished = false;
     auto first_adopted = consumer->adopt_request(issuer->request_server_client_id(), requests[0]->id(), Requests::RequestClient::TransferLease::Yes);
     first_adopted->set_unbuffered_request_callbacks(
-        [](auto, auto, auto const&, auto, auto, auto) { },
+        [](auto, auto, auto const&, auto) { },
         [&](Requests::ResponseData data) { MUST(first_body.try_append(data.bytes())); },
         [&](Core::ImmutableBytes data) { MUST(first_body.try_append(data.bytes())); },
         [&](u64, auto const&, auto const&) { first_body_finished = true; });
@@ -873,7 +873,7 @@ TEST_CASE(browser_navigation_enforces_per_issuer_record_cap_and_reuses_retired_c
 
     auto replay_rejected_cap_id = issuer->send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(
         64, url, Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, key,
-        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), consumer->request_server_client_id(), Core::System::getpid(), 65);
+        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), false, {}, consumer->request_server_client_id(), Core::System::getpid(), 65);
     VERIFY(replay_rejected_cap_id);
     EXPECT(!replay_rejected_cap_id->accepted());
     EXPECT_EQ(http_server.request_count(), 64u);

@@ -212,7 +212,7 @@ function safeFavoriteURL(value) {
 }
 
 function createFavorite(item) {
-    const url = safeFavoriteURL(item.url);
+    const url = settings?.favoritesSource === "bookmarks" ? safeFavoriteURL(item.url) : safeIndependentFavoriteURL(item.url);
     if (!url) return null;
     const link = document.createElement("a");
     link.className = "favorite-card";
@@ -252,7 +252,7 @@ function renderFavoriteManager() {
     const source = settings?.favoritesSource === "bookmarks" ? "bookmarks" : "favorites";
     const isBookmarkSource = source === "bookmarks";
     document.querySelector("#favorites-source").value = source;
-    document.querySelector("#favorites-source-label").textContent = isBookmarkSource ? "Favorites" : "Favorites";
+
     document.querySelector("#favorite-quick-add").hidden = isBookmarkSource;
     document.querySelector("#independent-favorites-editor").hidden = isBookmarkSource;
     document.querySelector("#bookmark-favorites-controls").hidden = !isBookmarkSource;

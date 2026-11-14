@@ -122,7 +122,7 @@ static ErrorOr<void> validate_dashboard(JsonValue const& value)
             || favorite_ids.set(*id) != HashSetResult::InsertedNewEntry)
             return invalid_dashboard();
         auto parsed_url = URL::Parser::basic_parse(*url);
-        if (!parsed_url || !parsed_url->scheme().is_one_of("http"sv, "https"sv, "about"sv)
+        if (!parsed_url.has_value() || !parsed_url->scheme().is_one_of("http"sv, "https"sv, "about"sv)
             || (parsed_url->scheme().is_one_of("http"sv, "https"sv) && !parsed_url->host().has_value()))
             return invalid_dashboard();
     }

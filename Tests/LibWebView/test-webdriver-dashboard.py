@@ -43,7 +43,7 @@ def run_test(webdriver_binary, screenshot_path=None):
                 }
             )
         )
-        bookmarks_before_independent_edit = (config / "Bookmarks.json").read_text()
+        bookmarks_before_independent_edit = (config / "Bookmarks.json").read_bytes()
         process, port = helpers["launch_webdriver"](webdriver_binary, "--profile-path", directory)
         session = None
         try:
@@ -161,11 +161,12 @@ def run_test(webdriver_binary, screenshot_path=None):
             assert edited.get("result"), f"Independent favorite edit did not apply: {edited}"
             script("""
                 document.querySelector('#favorite-title').value = 'Second independent';
-                document.querySelector('#favorite-url').value = 'https://second.example.test/';
+                document.querySelector('#favorite-url').value = 'about:blank';
                 document.querySelector('#favorite-editor-form').requestSubmit();
             """)
             second_added = wait_for("document.querySelectorAll('#favorite-manage-list li').length === 2")
             assert second_added.get("result"), f"Second independent favorite did not render: {second_added}"
+            assert script("return [...document.querySelectorAll('#favorites-strip a')].some(link => link.href === 'about:blank')"), "Allowed about: favorites did not render in the strip"
             reordered = script("""
                 const rows = [...document.querySelectorAll('#favorite-manage-list li')];
                 rows[1].querySelectorAll('button')[1].click();
