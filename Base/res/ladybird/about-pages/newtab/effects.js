@@ -1274,7 +1274,9 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
   const size = pref.size;
   const colors = palette;
   context.clearRect(0, 0, width, height);
-  if (scene.kind === 'clanker-routefield') {
+  if (scene.kind === 'clanker-kene-weave') {
+    drawKene(context, scene, time, pref, colors, reducedMotion);
+  } else if (scene.kind === 'clanker-routefield') {
     drawRoutefield(context, scene, time, pref, colors, reducedMotion);
   } else if (scene.kind === 'clanker-lcars') {
     drawLcars(context, scene, time, pref, colors, reducedMotion);
