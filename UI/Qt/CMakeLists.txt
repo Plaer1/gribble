@@ -62,6 +62,7 @@ add_library(ladybird_impl STATIC
     RemoteDownloads.cpp
     RadialMenuController.cpp
     RadialMenuGeometry.cpp
+    RadialMenuStructure.cpp
     RadialMenuWidget.cpp
     RemoteView.cpp
     ReportReview.cpp

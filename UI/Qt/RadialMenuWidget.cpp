@@ -152,7 +152,8 @@ RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Inte
     setWindowFlag(Qt::WindowDoesNotAcceptFocus, false);
     auto popup_palette = Theme::chrome_palette(owner);
     auto const& panel = Theme::panel();
-    auto set_panel_palette = [&](QColor const& surface, QColor const& page, QColor const& control, QColor const& text, QColor const& separator) {
+    auto set_panel_palette = [&](QColor const& surface, QColor const& page, QColor const& control, QColor const& text,
+                                 QColor const& separator) {
         popup_palette.setColor(QPalette::Window, surface);
         popup_palette.setColor(QPalette::Base, page);
         popup_palette.setColor(QPalette::AlternateBase, control);
@@ -168,7 +169,8 @@ RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Inte
     };
     if (Theme::is_private(popup_palette)) {
         auto const& private_chrome = Theme::chrome(popup_palette);
-        set_panel_palette(private_chrome.toolbar, private_chrome.strip, private_chrome.hover, private_chrome.text, private_chrome.separator);
+        set_panel_palette(private_chrome.toolbar, private_chrome.strip, private_chrome.hover, private_chrome.text,
+            private_chrome.separator);
     } else {
         set_panel_palette(panel.surface, panel.page, panel.control, panel.text, panel.separator);
     }
@@ -207,6 +209,9 @@ void RadialMenuWidget::open_at(QPoint global_anchor)
     m_parent_node_center = global_anchor;
     m_parent_origin = global_anchor;
     m_levels.clear();
+    m_current_shortcuts = nullptr;
+    m_current_home = {};
+    m_current_branch_title.clear();
     m_page = 0;
     m_hovered_item = -1;
     m_pointer_moved_since_anchor = false;
@@ -229,6 +234,9 @@ void RadialMenuWidget::open_at(QPoint global_anchor)
 void RadialMenuWidget::replace_native_menu(QMenu& native_menu)
 {
     m_current_native_menu = &native_menu;
+    m_current_shortcuts = nullptr;
+    m_current_home = {};
+    m_current_branch_title.clear();
     m_levels.clear();
     m_page = 0;
     m_hovered_item = -1;
@@ -250,17 +258,23 @@ void RadialMenuWidget::cancel()
         on_cancel();
 }
 
-void RadialMenuWidget::enter_native_menu(QMenu& menu, QPointF parent_node_center, QPointF parent_origin)
+void RadialMenuWidget::enter_native_menu(
+    QMenu& menu, QString branch_title, QPointF parent_node_center, QPointF parent_origin)
 {
     QPointer<QMenu> guard(&menu);
     QMetaObject::invokeMethod(&menu, "aboutToShow", Qt::DirectConnection);
     if (!guard)
         return;
-    m_levels.append({ m_current_native_menu, m_current_shortcuts, m_page, m_parent_node_center, m_parent_origin });
+    m_levels.append({ m_current_native_menu, m_current_shortcuts, m_current_home, m_current_branch_title, m_page,
+        m_parent_node_center, m_parent_origin });
     m_parent_node_center = parent_node_center;
     m_parent_origin = parent_origin;
     m_current_native_menu = guard;
     m_current_shortcuts = nullptr;
+    m_current_home = {};
+    if (branch_title.isEmpty())
+        branch_title = menu.title();
+    m_current_branch_title = branch_title.isEmpty() ? tr("Context") : AK::move(branch_title);
     m_page = 0;
     m_hovered_item = -1;
     m_submenu_timer.stop();
@@ -273,13 +287,17 @@ void RadialMenuWidget::enter_native_menu(QMenu& menu, QPointF parent_node_center
     update();
 }
 
-void RadialMenuWidget::enter_shortcut_menu(Vector<Shortcut> const& shortcuts, QPointF parent_node_center, QPointF parent_origin)
+void RadialMenuWidget::enter_shortcut_menu(
+    Vector<Shortcut> const& shortcuts, QString branch_title, QPointF parent_node_center, QPointF parent_origin)
 {
-    m_levels.append({ m_current_native_menu, m_current_shortcuts, m_page, m_parent_node_center, m_parent_origin });
+    m_levels.append({ m_current_native_menu, m_current_shortcuts, m_current_home, m_current_branch_title, m_page,
+        m_parent_node_center, m_parent_origin });
     m_parent_node_center = parent_node_center;
     m_parent_origin = parent_origin;
     m_current_native_menu = nullptr;
     m_current_shortcuts = &shortcuts;
+    m_current_home = {};
+    m_current_branch_title = AK::move(branch_title);
     m_page = 0;
     m_hovered_item = -1;
     m_submenu_timer.stop();
@@ -290,27 +308,235 @@ void RadialMenuWidget::enter_shortcut_menu(Vector<Shortcut> const& shortcuts, QP
     seed_open_offsets(parent_node_center);
     start_spring();
     update();
+}
+
+static Optional<ActionID> radial_action_id(QAction const& action)
+{
+    bool ok = false;
+    auto value = action.property(RADIAL_ACTION_ID_PROPERTY).toInt(&ok);
+    if (!ok)
+        return {};
+    return static_cast<ActionID>(value);
+}
+
+void RadialMenuWidget::append_shortcut_item(Vector<Item>& destination, Shortcut const& shortcut)
+{
+    if (!context_matches(shortcut, m_request)) {
+        Item hidden_slot;
+        hidden_slot.hidden_slot = true;
+        hidden_slot.enabled = false;
+        destination.append(AK::move(hidden_slot));
+        return;
+    }
+
+    Item item;
+    item.shortcut = &shortcut;
+    item.label = qstring_from_shortcut_label(shortcut);
+    item.enabled = true;
+    switch (shortcut.kind) {
+    case Web::Interaction::RadialEntryKind::Command: {
+        item.kind = ItemKind::ShortcutCommand;
+        auto command = Web::Interaction::browser_command_by_id(shortcut.command.bytes_as_string_view());
+        item.enabled = command.has_value();
+        item.icon = command.has_value() ? command_icon(shortcut.command.bytes_as_string_view())
+                                        : fallback_icon("browser-action.svg"sv);
+        if (command.has_value()) {
+            auto required = command->required_contexts;
+            if ((required & (Web::Interaction::BrowserCommandWindow | Web::Interaction::BrowserCommandActiveTab))
+                && !m_custom_actions_allowed)
+                item.enabled = false;
+            if ((required & Web::Interaction::BrowserCommandHoveredLink) && !m_request.link_navigation.has_value())
+                item.enabled = false;
+            if ((required & Web::Interaction::BrowserCommandSelectedText) && !m_request.selected_text.has_value())
+                item.enabled = false;
+            if ((required & Web::Interaction::BrowserCommandImage) && m_request.kind != WebView::ContextMenuKind::Image)
+                item.enabled = false;
+            if ((required & Web::Interaction::BrowserCommandMedia) && m_request.kind != WebView::ContextMenuKind::Media)
+                item.enabled = false;
+        }
+        break;
+    }
+    case Web::Interaction::RadialEntryKind::URL:
+        item.kind = ItemKind::ShortcutURL;
+        item.icon = fallback_icon("external-link.svg"sv);
+        break;
+    case Web::Interaction::RadialEntryKind::Submenu:
+        item.kind = ItemKind::ShortcutSubmenu;
+        item.icon = fallback_icon("folder.svg"sv);
+        break;
+    }
+
+    if (!m_options.show_disabled && !item.enabled) {
+        item.label.clear();
+        item.tooltip.clear();
+        item.icon = {};
+        item.hidden_slot = true;
+        item.enabled = false;
+        item.shortcut = nullptr;
+    }
+    destination.append(AK::move(item));
+}
+
+void RadialMenuWidget::rebuild_home_items(RadialHome home)
+{
+    auto home_iterator = m_homes.begin();
+    for (; home_iterator != m_homes.end(); ++home_iterator) {
+        if (home_iterator->id == home)
+            break;
+    }
+    if (home_iterator == m_homes.end())
+        return;
+
+    home_iterator->items.clear();
+
+    Vector<ActionID> native_action_ids;
+    if (m_current_native_menu && m_options.include_chrome_menus) {
+        for (auto* action : m_current_native_menu->actions()) {
+            if (!action || action->isSeparator())
+                continue;
+            if (auto id = radial_action_id(*action))
+                native_action_ids.append(*id);
+        }
+
+        if (m_options.native_placement == Web::Interaction::RadialNativePlacement::Branch) {
+            if (home == RadialHome::Context) {
+                Item branch;
+                branch.kind = ItemKind::NativeBranch;
+                branch.label = m_current_native_menu->title();
+                if (branch.label.isEmpty())
+                    branch.label = tr("Page context");
+                branch.tooltip = branch.label;
+                branch.icon = fallback_icon("folder.svg"sv);
+                branch.submenu = m_current_native_menu;
+                auto has_visible_action = false;
+                auto has_enabled_action = false;
+                for (auto* action : m_current_native_menu->actions()) {
+                    if (!action || action->isSeparator() || !action->isVisible())
+                        continue;
+                    has_visible_action = true;
+                    has_enabled_action |= action->isEnabled();
+                }
+                branch.enabled = has_visible_action && (has_enabled_action || m_options.show_disabled);
+                branch.hidden_slot = !branch.enabled;
+                home_iterator->items.append(AK::move(branch));
+            }
+        } else {
+            for (auto* action : m_current_native_menu->actions()) {
+                if (!action || action->isSeparator())
+                    continue;
+                auto action_id = radial_action_id(*action);
+                auto action_home
+                    = action_id.has_value() ? radial_home_for_native_action(*action_id) : RadialHome::Tools;
+                if (action_home != home)
+                    continue;
+
+                Item item;
+                item.action = action;
+                item.submenu = action->menu();
+                item.kind = item.submenu ? ItemKind::NativeSubmenu : ItemKind::NativeAction;
+                auto hidden = !action->isVisible() || (!m_options.show_disabled && !action->isEnabled());
+                item.enabled = !hidden && action->isEnabled();
+                item.hidden_slot = hidden;
+                item.checked = action->isChecked();
+                item.checkable = action->isCheckable();
+                if (!hidden) {
+                    item.label = action->text();
+                    item.tooltip = action->toolTip();
+                    item.icon = action->icon();
+                    item.tint_icon = item.icon.isNull();
+                    if (item.icon.isNull()) {
+                        auto semantic_icon = action->property(RADIAL_ICON_RESOURCE_PROPERTY).toString();
+                        if (!semantic_icon.isEmpty()) {
+                            auto icon_name = semantic_icon.toUtf8();
+                            item.icon = fallback_icon({ icon_name.constData(), static_cast<size_t>(icon_name.size()) });
+                        } else {
+                            item.icon
+                                = item.submenu ? fallback_icon("folder.svg"sv) : fallback_icon("browser-action.svg"sv);
+                        }
+                    }
+                }
+                home_iterator->items.append(AK::move(item));
+            }
+        }
+    }
+
+    for (auto const& shortcut : m_shortcuts) {
+        auto builtin_home = radial_home_for_builtin_entry(shortcut.id.bytes_as_string_view(),
+            shortcut.command.bytes_as_string_view(), shortcut.kind == Web::Interaction::RadialEntryKind::Command);
+        auto shortcut_home = builtin_home.value_or(RadialHome::Shortcuts);
+        if (shortcut_home != home)
+            continue;
+        auto native_equivalent_is_present = false;
+        for (auto native_id : native_action_ids) {
+            if (radial_builtin_alias_matches_native_action(shortcut.id.bytes_as_string_view(),
+                    shortcut.command.bytes_as_string_view(),
+                    shortcut.kind == Web::Interaction::RadialEntryKind::Command, native_id)) {
+                native_equivalent_is_present = true;
+                break;
+            }
+        }
+        if (native_equivalent_is_present)
+            continue;
+        append_shortcut_item(home_iterator->items, shortcut);
+    }
+}
+
+void RadialMenuWidget::rebuild_root_items()
+{
+    m_items.clear();
+    m_homes.clear();
+    for (size_t index = 0; index < radial_home_count(); ++index)
+        m_homes.append({ radial_home_descriptor(index).id, {} });
+
+    for (auto const& home : m_homes)
+        rebuild_home_items(home.id);
+
+    for (auto& home : m_homes) {
+        auto const& descriptor = radial_home_descriptor(home.id);
+        Item item;
+        item.kind = ItemKind::Category;
+        item.home = home.id;
+        item.label = qstring_from_ak_string(descriptor.title);
+        item.tooltip = item.label;
+        item.icon = fallback_icon(descriptor.icon);
+        item.enabled = false;
+        for (auto const& child : home.items) {
+            if (!child.hidden_slot) {
+                item.enabled = true;
+                break;
+            }
+        }
+        m_items.append(AK::move(item));
+    }
 }
 
 void RadialMenuWidget::rebuild_items()
 {
     m_items.clear();
-    if (m_current_native_menu && m_options.include_chrome_menus) {
-        if (m_levels.is_empty() && m_options.native_placement == Web::Interaction::RadialNativePlacement::Branch) {
-            Item branch;
-            branch.kind = ItemKind::NativeBranch;
-            branch.label = m_current_native_menu->title();
-            branch.tooltip = branch.label;
-            branch.icon = fallback_icon("folder.svg"sv);
-            branch.submenu = m_current_native_menu;
-            m_items.append(AK::move(branch));
-        } else {
-            for (auto* action : m_current_native_menu->actions()) {
-                if (!action || !action->isVisible() || action->isSeparator())
-                    continue;
-                if (!m_options.show_disabled && !action->isEnabled())
-                    continue;
-                Item item;
+    if (m_current_home.has_value()) {
+        rebuild_home_items(*m_current_home);
+        for (auto const& home : m_homes) {
+            if (home.id == *m_current_home) {
+                m_items = home.items;
+                break;
+            }
+        }
+    } else if (m_levels.is_empty()) {
+        rebuild_root_items();
+    } else if (m_current_native_menu && m_options.include_chrome_menus) {
+        for (auto* action : m_current_native_menu->actions()) {
+            if (!action || action->isSeparator())
+                continue;
+            Item item;
+            item.action = action;
+            item.submenu = action->menu();
+            item.kind = item.submenu ? ItemKind::NativeSubmenu : ItemKind::NativeAction;
+            auto hidden = !action->isVisible() || (!m_options.show_disabled && !action->isEnabled());
+            item.enabled = !hidden && action->isEnabled();
+            item.hidden_slot = hidden;
+            item.checked = action->isChecked();
+            item.checkable = action->isCheckable();
+            if (!hidden) {
                 item.label = action->text();
                 item.tooltip = action->toolTip();
                 item.icon = action->icon();
@@ -321,67 +547,16 @@ void RadialMenuWidget::rebuild_items()
                         auto icon_name = semantic_icon.toUtf8();
                         item.icon = fallback_icon({ icon_name.constData(), static_cast<size_t>(icon_name.size()) });
                     } else {
-                        item.icon = action->menu() ? fallback_icon("folder.svg"sv) : fallback_icon("browser-action.svg"sv);
+                        item.icon
+                            = item.submenu ? fallback_icon("folder.svg"sv) : fallback_icon("browser-action.svg"sv);
                     }
                 }
-                item.action = action;
-                item.enabled = action->isEnabled();
-                item.checkable = action->isCheckable();
-                item.checked = action->isChecked();
-                item.submenu = action->menu();
-                item.kind = item.submenu ? ItemKind::NativeSubmenu : ItemKind::NativeAction;
-                m_items.append(AK::move(item));
             }
+            m_items.append(AK::move(item));
         }
-    }
-
-    auto append_shortcut = [&](Shortcut const& shortcut) {
-        if (!context_matches(shortcut, m_request))
-            return;
-        Item item;
-        item.shortcut = &shortcut;
-        item.label = qstring_from_shortcut_label(shortcut);
-        item.enabled = true;
-        switch (shortcut.kind) {
-        case Web::Interaction::RadialEntryKind::Command: {
-            item.kind = ItemKind::ShortcutCommand;
-            auto command = Web::Interaction::browser_command_by_id(shortcut.command.bytes_as_string_view());
-            item.enabled = command.has_value();
-            item.icon = command.has_value() ? command_icon(shortcut.command.bytes_as_string_view()) : fallback_icon("browser-action.svg"sv);
-            if (command.has_value()) {
-                auto required = command->required_contexts;
-                if ((required & (Web::Interaction::BrowserCommandWindow | Web::Interaction::BrowserCommandActiveTab)) && !m_custom_actions_allowed)
-                    item.enabled = false;
-                if ((required & Web::Interaction::BrowserCommandHoveredLink) && !m_request.link_navigation.has_value())
-                    item.enabled = false;
-                if ((required & Web::Interaction::BrowserCommandSelectedText) && !m_request.selected_text.has_value())
-                    item.enabled = false;
-                if ((required & Web::Interaction::BrowserCommandImage) && m_request.kind != WebView::ContextMenuKind::Image)
-                    item.enabled = false;
-                if ((required & Web::Interaction::BrowserCommandMedia) && m_request.kind != WebView::ContextMenuKind::Media)
-                    item.enabled = false;
-            }
-            if (!m_options.show_disabled && !item.enabled)
-                return;
-            break;
-        }
-        case Web::Interaction::RadialEntryKind::URL:
-            item.kind = ItemKind::ShortcutURL;
-            item.icon = fallback_icon("external-link.svg"sv);
-            break;
-        case Web::Interaction::RadialEntryKind::Submenu:
-            item.kind = ItemKind::ShortcutSubmenu;
-            item.icon = fallback_icon("folder.svg"sv);
-            break;
-        }
-        m_items.append(AK::move(item));
-    };
-    if (m_current_shortcuts) {
+    } else if (m_current_shortcuts) {
         for (auto const& shortcut : *m_current_shortcuts)
-            append_shortcut(shortcut);
-    } else if (m_levels.is_empty()) {
-        for (auto const& shortcut : m_shortcuts)
-            append_shortcut(shortcut);
+            append_shortcut_item(m_items, shortcut);
     }
 
     refresh_action_connections();
@@ -399,10 +574,12 @@ void RadialMenuWidget::rebuild_geometry()
     auto safe = QRectF(screen->availableGeometry());
     auto geometry_options = m_options;
     geometry_options.show_labels = radial_shows_labels();
-    m_geometry = RadialMenuGeometry::calculate(safe, m_global_anchor, static_cast<int>(m_items.size()), geometry_options, m_page,
-        !m_levels.is_empty(), m_parent_node_center, m_parent_origin);
+    m_geometry = RadialMenuGeometry::calculate(safe, m_global_anchor, static_cast<int>(m_items.size()),
+        geometry_options, m_page, !m_levels.is_empty(), m_parent_node_center, m_parent_origin);
     if (m_geometry.page_size > 0)
         m_page = m_geometry.first_visible_index / m_geometry.page_size;
+    if (!m_levels.is_empty() && !m_current_branch_title.isEmpty())
+        m_geometry.bounds = m_geometry.bounds.united(branch_title_global_rect());
     if (m_geometry.bounds.isEmpty())
         m_geometry.bounds = safe;
     setGeometry(QRect(m_geometry.bounds.topLeft().toPoint(), m_geometry.bounds.size().toSize()));
@@ -421,9 +598,11 @@ void RadialMenuWidget::refresh_action_connections()
     for (auto const& connection : m_action_connections)
         QObject::disconnect(connection);
     m_action_connections.clear();
-    for (auto const& item : m_items) {
-        if (!item.action)
-            continue;
+    QVector<QAction*> observed_actions;
+    auto observe = [&](Item const& item) {
+        if (!item.action || observed_actions.contains(item.action))
+            return;
+        observed_actions.append(item.action);
         m_action_connections.append(QObject::connect(item.action, &QAction::changed, this, [this] {
             rebuild_items();
             rebuild_geometry();
@@ -442,7 +621,13 @@ void RadialMenuWidget::refresh_action_connections()
             m_pointer_moved_since_anchor = false;
             update();
         }));
+    };
+    for (auto const& home : m_homes) {
+        for (auto const& item : home.items)
+            observe(item);
     }
+    for (auto const& item : m_items)
+        observe(item);
 }
 
 void RadialMenuWidget::paintEvent(QPaintEvent*)
@@ -476,21 +661,29 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
     if (opaque_silhouette_fallback && m_options.show_connections && !m_geometry.nodes.isEmpty()) {
         painter.setPen(QPen(palette().color(QPalette::Mid), 5.0, Qt::SolidLine, Qt::RoundCap));
         for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
+            if (is_hidden_slot(m_geometry.nodes[index].item_index))
+                continue;
             auto target_rect = rendered_node_rect(index);
             QPainterPath connector;
             connector.moveTo(center);
             connector.lineTo(target_rect.center());
             painter.drawPath(connector);
         }
-    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Petals && !m_geometry.nodes.isEmpty()) {
+    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Petals
+        && !m_geometry.nodes.isEmpty()) {
         painter.setPen(QPen(palette().color(QPalette::Mid), 1.2));
         for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
+            if (is_hidden_slot(m_geometry.nodes[index].item_index))
+                continue;
             auto target_rect = rendered_node_rect(index);
             painter.drawLine(center, target_rect.center());
         }
-    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Wheel && !m_geometry.nodes.isEmpty()) {
+    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Wheel
+        && !m_geometry.nodes.isEmpty()) {
         for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
             auto const& node = m_geometry.nodes[index];
+            if (is_hidden_slot(node.item_index))
+                continue;
             auto node_center = node.target_center - QPointF(geometry().topLeft());
             auto node_radius = QLineF(center, node_center).length();
             auto ring_count = 0;
@@ -507,7 +700,8 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
             wedge.moveTo(center);
             for (int sample = 0; sample <= 10; ++sample) {
                 auto angle = first_angle + (last_angle - first_angle) * sample / 10.0;
-                wedge.lineTo(QPointF(center.x() + std::cos(angle) * outer_radius, center.y() + std::sin(angle) * outer_radius));
+                wedge.lineTo(
+                    QPointF(center.x() + std::cos(angle) * outer_radius, center.y() + std::sin(angle) * outer_radius));
             }
             wedge.closeSubpath();
             auto shade = palette().color(index % 2 ? QPalette::Button : QPalette::AlternateBase);
@@ -516,9 +710,12 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
             painter.setBrush(shade);
             painter.drawPath(wedge);
         }
-    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Curved && !m_geometry.nodes.isEmpty()) {
+    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Curved
+        && !m_geometry.nodes.isEmpty()) {
         painter.setPen(QPen(palette().color(QPalette::Mid), 1.2));
         for (auto const& node : m_geometry.nodes) {
+            if (is_hidden_slot(node.item_index))
+                continue;
             auto target = node.target_center - QPointF(geometry().topLeft());
             auto midpoint = (center + target) / 2;
             auto perpendicular = QPointF(-(target.y() - center.y()), target.x() - center.x());
@@ -529,11 +726,14 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
             curve.quadTo(midpoint, target);
             painter.drawPath(curve);
         }
-    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Spiral && m_geometry.nodes.size() > 1) {
+    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Spiral
+        && m_geometry.nodes.size() > 1) {
         QPainterPath spiral;
         spiral.moveTo(center);
-        for (auto const& node : m_geometry.nodes)
-            spiral.lineTo(node.target_center - QPointF(geometry().topLeft()));
+        for (auto const& node : m_geometry.nodes) {
+            if (!is_hidden_slot(node.item_index))
+                spiral.lineTo(node.target_center - QPointF(geometry().topLeft()));
+        }
         painter.setPen(QPen(palette().color(QPalette::Mid), 1.2));
         painter.drawPath(spiral);
     }
@@ -549,6 +749,8 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
     for (qsizetype i = 0; i < m_geometry.nodes.size(); ++i) {
         auto const& geometry = m_geometry.nodes[i];
         auto content_index = geometry.item_index;
+        if (is_hidden_slot(content_index))
+            continue;
         if (content_index < 0 || static_cast<size_t>(content_index) >= m_items.size())
             continue;
         auto node_rect = rendered_node_rect(i);
@@ -560,17 +762,27 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
         QString tooltip;
         QIcon icon;
         auto const& item = m_items[content_index];
+        if (item.hidden_slot)
+            continue;
         label = item.label;
         tooltip = item.tooltip;
         icon = item.icon;
         enabled = item.enabled;
         checked = item.checked;
 
-        QColor background = palette().color(QPalette::Button);
+        auto surface = palette().color(QPalette::Window);
+        auto composite_on_surface = [&](QColor color) {
+            auto alpha = color.alphaF();
+            auto base = surface;
+            return QColor::fromRgbF(color.redF() * alpha + base.redF() * (1 - alpha),
+                color.greenF() * alpha + base.greenF() * (1 - alpha),
+                color.blueF() * alpha + base.blueF() * (1 - alpha), 1.0);
+        };
+        QColor background = composite_on_surface(palette().color(QPalette::Button));
         if (!enabled)
-            background = palette().color(QPalette::Mid);
+            background = composite_on_surface(palette().color(QPalette::Mid));
         if (hovered)
-            background = palette().color(QPalette::Highlight);
+            background = composite_on_surface(palette().color(QPalette::Highlight));
         auto labels_only = m_options.view_mode == Web::Interaction::RadialMenuViewMode::Labels;
         if (!labels_only) {
             painter.setPen(QPen(palette().color(QPalette::Mid), 1));
@@ -586,25 +798,31 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
             }
         }
         if (!labels_only && radial_shows_icons() && !icon.isNull()) {
-            auto icon_rect = node_rect.adjusted(node_rect.width() * 0.24, node_rect.height() * 0.24, -node_rect.width() * 0.24, -node_rect.height() * 0.24);
+            auto icon_rect = node_rect.adjusted(node_rect.width() * 0.24, node_rect.height() * 0.24,
+                -node_rect.width() * 0.24, -node_rect.height() * 0.24);
             if (item.tint_icon)
-                paint_palette_icon(painter, icon, icon_rect.toAlignedRect(), palette().color(enabled ? QPalette::ButtonText : QPalette::Mid));
+                paint_palette_icon(painter, icon, icon_rect.toAlignedRect(),
+                    palette().color(enabled ? QPalette::ButtonText : QPalette::Mid));
             else
                 icon.paint(&painter, icon_rect.toAlignedRect());
         }
         if (radial_shows_labels() && !label.isEmpty()) {
             auto label_rect = rendered_caption_rect(node_rect);
-            auto elided_label = elide_at_word_boundary(painter.fontMetrics(), label, static_cast<int>(label_rect.width()));
-            auto text_color = enabled ? palette().color(QPalette::WindowText) : palette().color(QPalette::Mid);
-            auto caption_background = hovered ? palette().color(QPalette::Highlight) : palette().color(QPalette::Window);
+            auto elided_label
+                = elide_at_word_boundary(painter.fontMetrics(), label, static_cast<int>(label_rect.width()));
+            auto text_color = enabled ? palette().color(QPalette::WindowText)
+                                      : palette().color(QPalette::Disabled, QPalette::WindowText);
+            auto caption_background
+                = hovered ? palette().color(QPalette::Highlight) : palette().color(QPalette::Window);
             if (checked && !hovered)
                 caption_background = palette().color(QPalette::AlternateBase);
             captions.append(Caption { label_rect, AK::move(elided_label), text_color, caption_background });
         }
     }
 
-    // Caption pills are part of the menu surface on both composited and opaque-X11 paths.
-    // Paint every backing before any text so neighboring targets cannot cut through a caption.
+    // Caption pills are part of the menu surface on both composited and
+    // opaque-X11 paths. Paint every backing before any text so neighboring
+    // targets cannot cut through a caption.
     for (auto const& caption : captions) {
         painter.setPen(QPen(palette().color(QPalette::Mid), 0.8));
         painter.setBrush(caption.background);
@@ -612,7 +830,8 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
     }
     for (auto const& caption : captions) {
         painter.setPen(caption.color);
-        painter.drawText(caption.rect, Qt::AlignHCenter | Qt::AlignVCenter | Qt::TextSingleLine | Qt::TextHideMnemonic, caption.text);
+        painter.drawText(caption.rect, Qt::AlignHCenter | Qt::AlignVCenter | Qt::TextSingleLine | Qt::TextHideMnemonic,
+            caption.text);
     }
 
     auto center_radius = std::max(16.0, m_options.dead_zone);
@@ -620,12 +839,27 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
     painter.setBrush(palette().color(QPalette::Window));
     painter.drawEllipse(center, center_radius, center_radius);
     painter.setPen(palette().color(QPalette::WindowText));
-    painter.drawText(QRectF(center.x() - center_radius + 11, center.y() - 18, center_radius * 2 - 22, 36), Qt::AlignCenter, center_label());
+    painter.drawText(QRectF(center.x() - center_radius + 7, center.y() - 18, center_radius * 2 - 14, 36),
+        Qt::AlignCenter, center_label());
+    if (!m_levels.is_empty() && !m_current_branch_title.isEmpty()) {
+        auto title_rect = branch_title_global_rect().translated(-QPointF(geometry().topLeft()));
+        auto title_color = palette().color(QPalette::Window);
+        title_color.setAlpha(255);
+        painter.setPen(QPen(palette().color(QPalette::Mid), 0.8));
+        painter.setBrush(title_color);
+        painter.drawRoundedRect(title_rect, 6, 6);
+        painter.setPen(palette().color(QPalette::WindowText));
+        auto title = painter.fontMetrics().elidedText(
+            m_current_branch_title, Qt::ElideRight, static_cast<int>(title_rect.width() - 10), Qt::TextHideMnemonic);
+        painter.drawText(title_rect.adjusted(5, 0, -5, 0), Qt::AlignCenter, title);
+    }
     if (m_geometry.page_size > 0) {
         auto page_count = (static_cast<int>(m_items.size()) + m_geometry.page_size - 1) / m_geometry.page_size;
         if (page_count > 1) {
-            painter.drawText(QRectF(center.x() - center_radius, center.y() - 11, 14, 22), Qt::AlignCenter, QStringLiteral("‹"));
-            painter.drawText(QRectF(center.x() + center_radius - 14, center.y() - 11, 14, 22), Qt::AlignCenter, QStringLiteral("›"));
+            painter.drawText(
+                QRectF(center.x() - center_radius, center.y() - 11, 14, 22), Qt::AlignCenter, QStringLiteral("‹"));
+            painter.drawText(
+                QRectF(center.x() + center_radius - 14, center.y() - 11, 14, 22), Qt::AlignCenter, QStringLiteral("›"));
         }
     }
 }
@@ -633,7 +867,8 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
 void RadialMenuWidget::mouseMoveEvent(QMouseEvent* event)
 {
     m_last_pointer = event->globalPosition();
-    if ((event->globalPosition() - m_selection_anchor).manhattanLength() >= std::max(4, QApplication::startDragDistance() / 2))
+    if ((event->globalPosition() - m_selection_anchor).manhattanLength()
+        >= std::max(4, QApplication::startDragDistance() / 2))
         m_pointer_moved_since_anchor = true;
     auto next_hover = hit_test(event->position());
     set_hovered_item(next_hover);
@@ -655,14 +890,17 @@ void RadialMenuWidget::mouseReleaseEvent(QMouseEvent* event)
 {
     auto released_item = hit_test(event->position());
     if (event->button() == Qt::MouseButton::RightButton) {
-        if (m_pointer_moved_since_anchor && (released_item == page_previous || released_item == page_next || released_item == -3)) {
+        if (m_pointer_moved_since_anchor
+            && (released_item == page_previous || released_item == page_next || released_item == -3)) {
             activate_item(released_item);
         } else if (m_options.selection_mode != Web::Interaction::RadialSelectionMode::Click) {
             if (released_item >= 0 && m_pointer_moved_since_anchor)
                 activate_item(released_item);
         }
-    } else if (event->button() == Qt::MouseButton::LeftButton && m_options.selection_mode != Web::Interaction::RadialSelectionMode::Release) {
-        if (released_item == page_previous || released_item == page_next || released_item == -3 || (released_item >= 0 && released_item == m_pressed_item))
+    } else if (event->button() == Qt::MouseButton::LeftButton
+        && m_options.selection_mode != Web::Interaction::RadialSelectionMode::Release) {
+        if (released_item == page_previous || released_item == page_next || released_item == -3
+            || (released_item >= 0 && released_item == m_pressed_item))
             activate_item(released_item);
     }
     m_pressed_item = -1;
@@ -695,7 +933,8 @@ void RadialMenuWidget::keyPressEvent(QKeyEvent* event)
         return;
     }
     if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter || event->key() == Qt::Key_Space) {
-        if (m_hovered_item == page_previous || m_hovered_item == page_next || m_hovered_item == -3 || m_hovered_item >= 0)
+        if (m_hovered_item == page_previous || m_hovered_item == page_next || m_hovered_item == -3
+            || m_hovered_item >= 0)
             activate_item(m_hovered_item);
         event->accept();
         return;
@@ -719,9 +958,11 @@ void RadialMenuWidget::keyPressEvent(QKeyEvent* event)
         event->accept();
         return;
     }
-    if (event->key() == Qt::Key_Tab || event->key() == Qt::Key_Backtab || event->key() == Qt::Key_Down || event->key() == Qt::Key_Up) {
+    if (event->key() == Qt::Key_Tab || event->key() == Qt::Key_Backtab || event->key() == Qt::Key_Down
+        || event->key() == Qt::Key_Up) {
         if (!m_geometry.nodes.isEmpty()) {
-            auto backwards = event->key() == Qt::Key_Up || event->key() == Qt::Key_Backtab || (event->key() == Qt::Key_Tab && event->modifiers().testFlag(Qt::ShiftModifier));
+            auto backwards = event->key() == Qt::Key_Up || event->key() == Qt::Key_Backtab
+                || (event->key() == Qt::Key_Tab && event->modifiers().testFlag(Qt::ShiftModifier));
             qsizetype current = -1;
             for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
                 if (m_geometry.nodes[index].item_index == m_hovered_item) {
@@ -733,7 +974,8 @@ void RadialMenuWidget::keyPressEvent(QKeyEvent* event)
             auto next = current < 0 ? (backwards ? count - 1 : 0) : (current + (backwards ? count - 1 : 1)) % count;
             for (qsizetype visited = 0; visited < count; ++visited) {
                 auto item_index = m_geometry.nodes[next].item_index;
-                if (item_index >= 0 && static_cast<size_t>(item_index) < m_items.size() && m_items[item_index].enabled) {
+                if (item_index >= 0 && static_cast<size_t>(item_index) < m_items.size()
+                    && m_items[item_index].enabled) {
                     set_hovered_item(item_index);
                     break;
                 }
@@ -778,7 +1020,8 @@ bool RadialMenuWidget::event(QEvent* event)
         }
     }
     if (event->type() == QEvent::UngrabMouse && isVisible()) {
-        // A popup takes the grab from the originating view on purpose. The controller owns cancellation policy.
+        // A popup takes the grab from the originating view on purpose. The
+        // controller owns cancellation policy.
         event->accept();
         return true;
     }
@@ -816,6 +1059,11 @@ bool RadialMenuWidget::radial_shows_labels() const
     return m_options.view_mode != Web::Interaction::RadialMenuViewMode::Icons;
 }
 
+bool RadialMenuWidget::is_hidden_slot(qsizetype item_index) const
+{
+    return item_index < 0 || static_cast<size_t>(item_index) >= m_items.size() || m_items[item_index].hidden_slot;
+}
+
 int RadialMenuWidget::hit_test(QPointF point) const
 {
     for (qsizetype index = m_geometry.nodes.size() - 1; index >= 0; --index) {
@@ -836,7 +1084,9 @@ int RadialMenuWidget::hit_test(QPointF point) const
         return item_index;
     }
     auto center = m_geometry.center - QPointF(geometry().topLeft());
-    auto page_count = m_geometry.page_size > 0 ? (static_cast<int>(m_items.size()) + m_geometry.page_size - 1) / m_geometry.page_size : 1;
+    auto page_count = m_geometry.page_size > 0
+        ? (static_cast<int>(m_items.size()) + m_geometry.page_size - 1) / m_geometry.page_size
+        : 1;
     if (page_count > 1) {
         auto radius = std::max(16.0, m_options.dead_zone);
         if (QRectF(center.x() - radius, center.y() - 11, 14, 22).contains(point))
@@ -872,6 +1122,35 @@ void RadialMenuWidget::activate_item(int item_index)
     auto const& item = m_items[item_index];
     if (!item.enabled)
         return;
+    if (item.kind == ItemKind::Category && item.home.has_value()) {
+        auto selected_home = item.home;
+        auto selected_title = item.label;
+        QPointF selected_center = m_geometry.center;
+        for (auto const& node : m_geometry.nodes) {
+            if (node.item_index == item_index) {
+                selected_center = node.target_center;
+                break;
+            }
+        }
+        m_levels.append({ m_current_native_menu, m_current_shortcuts, m_current_home, m_current_branch_title, m_page,
+            m_parent_node_center, m_parent_origin });
+        m_current_home = selected_home;
+        m_parent_node_center = selected_center;
+        m_parent_origin = m_geometry.center;
+        m_current_shortcuts = nullptr;
+        m_current_branch_title = selected_title;
+        m_page = 0;
+        m_hovered_item = -1;
+        m_submenu_timer.stop();
+        m_selection_anchor = m_last_pointer;
+        m_pointer_moved_since_anchor = false;
+        rebuild_items();
+        rebuild_geometry();
+        seed_open_offsets(selected_center);
+        start_spring();
+        update();
+        return;
+    }
     QPointF selected_center = m_geometry.center;
     for (auto const& node : m_geometry.nodes) {
         if (node.item_index == item_index) {
@@ -880,11 +1159,11 @@ void RadialMenuWidget::activate_item(int item_index)
         }
     }
     if (item.submenu) {
-        enter_native_menu(*item.submenu, selected_center, m_geometry.center);
+        enter_native_menu(*item.submenu, item.label, selected_center, m_geometry.center);
         return;
     }
     if (item.kind == ItemKind::ShortcutSubmenu && item.shortcut) {
-        enter_shortcut_menu(item.shortcut->children, selected_center, m_geometry.center);
+        enter_shortcut_menu(item.shortcut->children, item.label, selected_center, m_geometry.center);
         return;
     }
     if (item.kind == ItemKind::Back) {
@@ -919,8 +1198,7 @@ void RadialMenuWidget::activate_item(int item_index)
 void RadialMenuWidget::return_to_parent()
 {
     if (m_levels.is_empty()) {
-        if (m_options.center_action == Web::Interaction::RadialCenterAction::Cancel)
-            cancel();
+        cancel();
         return;
     }
     auto level = m_levels.take_last();
@@ -930,12 +1208,14 @@ void RadialMenuWidget::return_to_parent()
     m_submenu_timer.stop();
     m_current_native_menu = level.native_menu;
     m_current_shortcuts = level.shortcuts;
+    m_current_home = level.home;
+    m_current_branch_title = level.branch_title;
     m_page = level.page;
     m_parent_node_center = level.parent_node_center;
     m_parent_origin = level.parent_origin;
     rebuild_items();
     rebuild_geometry();
-    seed_open_offsets(m_global_anchor);
+    seed_open_offsets(m_parent_node_center);
     start_spring();
     update();
 }
@@ -962,7 +1242,9 @@ void RadialMenuWidget::schedule_submenu_if_needed(int item_index)
 {
     m_submenu_timer.stop();
     m_submenu_candidate = item_index;
-    if (item_index >= 0 && static_cast<size_t>(item_index) < m_items.size() && m_items[item_index].submenu)
+    if (item_index >= 0 && static_cast<size_t>(item_index) < m_items.size()
+        && (m_items[item_index].submenu || m_items[item_index].kind == ItemKind::Category
+            || m_items[item_index].kind == ItemKind::ShortcutSubmenu))
         m_submenu_timer.start(static_cast<int>(m_options.submenu_delay_ms));
 }
 
@@ -1026,7 +1308,8 @@ void RadialMenuWidget::advance_spring()
         auto influence_radius = std::max<qreal>(1.0, m_options.node_size * 1.5);
         if (pointer_distance < influence_radius) {
             auto proximity = 1.0 - pointer_distance / influence_radius;
-            auto displacement = std::clamp(m_options.attraction * 40.0 - m_options.repulsion * 32.0, -48.0, 48.0) * proximity;
+            auto displacement
+                = std::clamp(m_options.attraction * 40.0 - m_options.repulsion * 32.0, -48.0, 48.0) * proximity;
             equilibrium_offset = pointer / distance * displacement;
         }
         auto interaction_force = equilibrium_offset * stiffness;
@@ -1049,7 +1332,8 @@ void RadialMenuWidget::advance_spring()
         m_velocities[i] = velocity;
         m_offsets[i] = offset;
         auto equilibrium_error = offset - equilibrium_offset;
-        if (std::hypot(equilibrium_error.x(), equilibrium_error.y()) > 0.25 || std::hypot(velocity.x(), velocity.y()) > 0.25)
+        if (std::hypot(equilibrium_error.x(), equilibrium_error.y()) > 0.25
+            || std::hypot(velocity.x(), velocity.y()) > 0.25)
             unsettled = true;
     }
     update_translucent_silhouette_mask();
@@ -1063,7 +1347,8 @@ bool RadialMenuWidget::should_use_motion() const
     if (!m_options.motion_enabled)
         return false;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
-    if (m_options.respect_reduced_motion && QGuiApplication::styleHints()->accessibility()->motionPreference() == Qt::MotionPreference::ReducedMotion)
+    if (m_options.respect_reduced_motion
+        && QGuiApplication::styleHints()->accessibility()->motionPreference() == Qt::MotionPreference::ReducedMotion)
         return false;
 #endif
     return true;
@@ -1079,15 +1364,18 @@ QRectF RadialMenuWidget::rendered_node_rect(qsizetype index) const
     if (m_geometry.nodes[index].item_index == m_hovered_item) {
         auto scaled_size = node_rect.size() * m_options.hover_scale;
         auto node_center = node_rect.center();
-        node_rect = QRectF(node_center.x() - scaled_size.width() / 2, node_center.y() - scaled_size.height() / 2, scaled_size.width(), scaled_size.height());
+        node_rect = QRectF(node_center.x() - scaled_size.width() / 2, node_center.y() - scaled_size.height() / 2,
+            scaled_size.width(), scaled_size.height());
     }
     auto local_bounds = QRectF(rect());
     auto clamp_center = [](qreal center, qreal minimum, qreal maximum) {
         return minimum <= maximum ? std::clamp(center, minimum, maximum) : (minimum + maximum) / 2.0;
     };
     auto center = node_rect.center();
-    center.setX(clamp_center(center.x(), local_bounds.left() + node_rect.width() / 2.0, local_bounds.right() - node_rect.width() / 2.0));
-    center.setY(clamp_center(center.y(), local_bounds.top() + node_rect.height() / 2.0, local_bounds.bottom() - node_rect.height() / 2.0));
+    center.setX(clamp_center(
+        center.x(), local_bounds.left() + node_rect.width() / 2.0, local_bounds.right() - node_rect.width() / 2.0));
+    center.setY(clamp_center(
+        center.y(), local_bounds.top() + node_rect.height() / 2.0, local_bounds.bottom() - node_rect.height() / 2.0));
     node_rect.moveCenter(center);
     return node_rect;
 }
@@ -1101,10 +1389,10 @@ QRectF RadialMenuWidget::rendered_caption_rect(QRectF const& node_rect) const
         return {};
     auto minimum_x = local_bounds.left() + label_width / 2.0;
     auto maximum_x = local_bounds.right() - label_width / 2.0;
-    auto center_x = minimum_x <= maximum_x ? std::clamp(node_rect.center().x(), minimum_x, maximum_x) : local_bounds.center().x();
-    auto top = m_options.view_mode == Web::Interaction::RadialMenuViewMode::Labels
-        ? node_rect.center().y() - 12.0
-        : node_rect.bottom() + 3.0;
+    auto center_x
+        = minimum_x <= maximum_x ? std::clamp(node_rect.center().x(), minimum_x, maximum_x) : local_bounds.center().x();
+    auto top = m_options.view_mode == Web::Interaction::RadialMenuViewMode::Labels ? node_rect.center().y() - 12.0
+                                                                                   : node_rect.bottom() + 3.0;
     top = std::clamp(top, local_bounds.top(), local_bounds.bottom() - 24.0);
     return QRectF(center_x - label_width / 2.0, top, label_width, 24.0);
 }
@@ -1118,6 +1406,8 @@ QRegion RadialMenuWidget::opaque_silhouette_region() const
     auto local_center = m_geometry.center - QPointF(geometry().topLeft());
     auto center_radius = std::max<qreal>(16.0, m_options.dead_zone);
     silhouette.addEllipse(local_center, center_radius, center_radius);
+    if (!m_levels.is_empty() && !m_current_branch_title.isEmpty())
+        silhouette.addRoundedRect(branch_title_global_rect().translated(-QPointF(geometry().topLeft())), 6, 6);
 
     QPainterPathStroker connector_stroker;
     connector_stroker.setCapStyle(Qt::RoundCap);
@@ -1131,6 +1421,8 @@ QRegion RadialMenuWidget::opaque_silhouette_region() const
 
     for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
         auto const& node = m_geometry.nodes[index];
+        if (is_hidden_slot(node.item_index))
+            continue;
         auto node_rect = rendered_node_rect(index);
         if (m_options.view_mode != Web::Interaction::RadialMenuViewMode::Labels) {
             if (m_options.layout == Web::Interaction::RadialMenuLayout::Petals)
@@ -1139,7 +1431,8 @@ QRegion RadialMenuWidget::opaque_silhouette_region() const
                 silhouette.addEllipse(node_rect);
         }
 
-        if (radial_shows_labels() && node.item_index >= 0 && static_cast<size_t>(node.item_index) < m_items.size() && !m_items[node.item_index].label.isEmpty()) {
+        if (radial_shows_labels() && node.item_index >= 0 && static_cast<size_t>(node.item_index) < m_items.size()
+            && !m_items[node.item_index].label.isEmpty()) {
             auto label_rect = rendered_caption_rect(node_rect);
             silhouette.addRoundedRect(label_rect.adjusted(-3, -1, 3, 1), 5, 5);
         }
@@ -1162,15 +1455,18 @@ void RadialMenuWidget::update_translucent_silhouette_mask()
 {
 #if defined(AK_OS_LINUX)
     constexpr int minimum_mask_update_interval_ms = 16;
-    if (!isVisible() || !m_silhouette_mask_clock.isValid() || m_silhouette_mask_clock.elapsed() >= minimum_mask_update_interval_ms) {
+    if (!isVisible() || !m_silhouette_mask_clock.isValid()
+        || m_silhouette_mask_clock.elapsed() >= minimum_mask_update_interval_ms) {
         m_silhouette_mask_timer.stop();
         refresh_translucent_silhouette_mask_now();
         return;
     }
 
-    // Physics can tick at 4ms, but native mask changes and compositor checks are coalesced to at most about 60Hz.
+    // Physics can tick at 4ms, but native mask changes and compositor checks are
+    // coalesced to at most about 60Hz.
     if (!m_silhouette_mask_timer.isActive())
-        m_silhouette_mask_timer.start(std::max(1, minimum_mask_update_interval_ms - static_cast<int>(m_silhouette_mask_clock.elapsed())));
+        m_silhouette_mask_timer.start(
+            std::max(1, minimum_mask_update_interval_ms - static_cast<int>(m_silhouette_mask_clock.elapsed())));
 #endif
 }
 
@@ -1182,7 +1478,8 @@ void RadialMenuWidget::refresh_translucent_silhouette_mask_now()
     if (!blends_with_background)
         shape = opaque_silhouette_region();
 
-    if (!m_has_silhouette_blend_state || blends_with_background != m_silhouette_blends_with_background || (!blends_with_background && shape != m_last_silhouette_mask)) {
+    if (!m_has_silhouette_blend_state || blends_with_background != m_silhouette_blends_with_background
+        || (!blends_with_background && shape != m_last_silhouette_mask)) {
         update_dynamic_translucent_window_shape(*this, shape, blends_with_background);
         m_silhouette_blends_with_background = blends_with_background;
         m_has_silhouette_blend_state = true;
@@ -1195,6 +1492,13 @@ void RadialMenuWidget::refresh_translucent_silhouette_mask_now()
 #endif
 }
 
+QRectF RadialMenuWidget::branch_title_global_rect() const
+{
+    auto width = std::clamp<qreal>(QFontMetrics(font()).horizontalAdvance(m_current_branch_title) + 18, 72.0, 220.0);
+    auto center_radius = std::max<qreal>(16.0, m_options.dead_zone);
+    return QRectF(m_geometry.center.x() - width / 2, m_geometry.center.y() + center_radius + 2, width, 19);
+}
+
 QString RadialMenuWidget::center_label() const
 {
     if (m_geometry.page_size > 0) {
@@ -1204,7 +1508,7 @@ QString RadialMenuWidget::center_label() const
     }
     if (!m_levels.is_empty())
         return tr("Back");
-    return m_options.center_action == Web::Interaction::RadialCenterAction::Back ? tr("Back") : tr("Cancel");
+    return m_options.center_action == Web::Interaction::RadialCenterAction::Back ? tr("Close") : tr("Cancel");
 }
 
-}
+} // namespace Ladybird

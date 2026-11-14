@@ -10,13 +10,14 @@
 #include <LibWebCommon/Interaction/MouseConfiguration.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <UI/Qt/RadialMenuGeometry.h>
+#include <UI/Qt/RadialMenuStructure.h>
 
 #include <QElapsedTimer>
 #include <QIcon>
 #include <QMetaObject>
+#include <QPointer>
 #include <QRegion>
 #include <QString>
-#include <QPointer>
 #include <QTimer>
 #include <QWidget>
 
@@ -56,7 +57,19 @@ protected:
     virtual void hideEvent(QHideEvent*) override;
 
 private:
-    enum class ItemKind : u8 { NativeAction, NativeSubmenu, ShortcutCommand, ShortcutURL, ShortcutSubmenu, PreviousPage, NextPage, Back, Cancel, NativeBranch };
+    enum class ItemKind : u8 {
+        Category,
+        NativeAction,
+        NativeSubmenu,
+        ShortcutCommand,
+        ShortcutURL,
+        ShortcutSubmenu,
+        PreviousPage,
+        NextPage,
+        Back,
+        Cancel,
+        NativeBranch
+    };
     struct Item {
         ItemKind kind { ItemKind::NativeAction };
         QString label;
@@ -69,24 +82,37 @@ private:
         bool enabled { true };
         bool checked { false };
         bool checkable { false };
+        Optional<RadialHome> home;
+        bool hidden_slot { false };
+    };
+    struct Home {
+        RadialHome id;
+        Vector<Item> items;
     };
     struct Level {
         QPointer<QMenu> native_menu;
         Vector<Shortcut> const* shortcuts { nullptr };
+        Optional<RadialHome> home;
+        QString branch_title;
         int page { 0 };
         QPointF parent_node_center;
         QPointF parent_origin;
     };
 
-    void enter_native_menu(QMenu&, QPointF parent_node_center, QPointF parent_origin);
-    void enter_shortcut_menu(Vector<Shortcut> const&, QPointF parent_node_center, QPointF parent_origin);
+    void enter_native_menu(QMenu&, QString branch_title, QPointF parent_node_center, QPointF parent_origin);
+    void enter_shortcut_menu(
+        Vector<Shortcut> const&, QString branch_title, QPointF parent_node_center, QPointF parent_origin);
     void rebuild_items();
+    void rebuild_root_items();
+    void rebuild_home_items(RadialHome);
+    void append_shortcut_item(Vector<Item>&, Shortcut const&);
     void rebuild_geometry();
     void refresh_action_connections();
     void set_hovered_item(int);
     int hit_test(QPointF) const;
     bool radial_shows_icons() const;
     bool radial_shows_labels() const;
+    bool is_hidden_slot(qsizetype item_index) const;
     void activate_item(int);
     void return_to_parent();
     void page_by(int);
@@ -97,6 +123,7 @@ private:
     void advance_spring();
     bool should_use_motion() const;
     QString center_label() const;
+    QRectF branch_title_global_rect() const;
     QRegion opaque_silhouette_region() const;
     QRectF rendered_node_rect(qsizetype index) const;
     QRectF rendered_caption_rect(QRectF const& node_rect) const;
@@ -111,6 +138,9 @@ private:
     Vector<Shortcut> const* m_current_shortcuts { nullptr };
     Vector<Level> m_levels;
     Vector<Item> m_items;
+    Vector<Home> m_homes;
+    Optional<RadialHome> m_current_home;
+    QString m_current_branch_title;
     Vector<QMetaObject::Connection> m_action_connections;
     RadialLayoutGeometry m_geometry;
     QPoint m_global_anchor;
@@ -138,4 +168,4 @@ private:
     Function<void()> m_on_cancel;
 };
 
-}
+} // namespace Ladybird

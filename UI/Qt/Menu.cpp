@@ -255,6 +255,7 @@ private:
         : m_action(&qaction)
         , m_include_action_icon(include_action_icon)
     {
+        m_action->setProperty(RADIAL_ACTION_ID_PROPERTY, static_cast<int>(action.id()));
         if (auto icon_resource = radial_icon_resource(action.id()); icon_resource[0] != '\0')
             m_action->setProperty(RADIAL_ICON_RESOURCE_PROPERTY, QString::fromLatin1(icon_resource));
         auto is_stack_action = action.id() == ActionID::OpenBookmarkFolderAsStackForeground || action.id() == ActionID::OpenBookmarkFolderAsStackBackground;
