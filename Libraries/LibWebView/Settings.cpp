@@ -55,6 +55,9 @@ static constexpr auto COMPACT_TAB_TITLES_KEY = "compactTabTitles"sv;
 static constexpr auto BROWSER_FONT_FAMILY_KEY = "browserFontFamily"sv;
 static constexpr auto BROWSER_FONT_SIZE_KEY = "browserFontSize"sv;
 static constexpr auto CHROME_ROUNDNESS_KEY = "chromeRoundness"sv;
+static constexpr auto LOW_MOTION_KEY = "lowMotion"sv;
+static constexpr auto BRAND_BAND_BELOW_TABS_KEY = "brandBandBelowTabs"sv;
+static constexpr auto SHOW_STATUS_BAR_KEY = "showStatusBar"sv;
 static constexpr auto NEW_TAB_BACKGROUND_KEY = "newTabBackground"sv;
 static constexpr auto SEARCH_ENGINE_REMOVED_BUILTINS_KEY = "removedBuiltinEngineIds"sv;
 
@@ -836,7 +839,7 @@ static JsonObject copy_unknown_settings_members(JsonObject const& object, IsKnow
 static bool is_known_appearance_key(StringView key)
 {
     return key.is_one_of(SHOW_MENU_BAR_KEY, SHOW_BOOKMARKS_BAR_KEY, INTERFACE_THEME_KEY, WEBSITE_COLOR_SCHEME_KEY,
-        COLOR_THEME_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY, CHROME_ROUNDNESS_KEY, NEW_TAB_BACKGROUND_KEY);
+        COLOR_THEME_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY, CHROME_ROUNDNESS_KEY, LOW_MOTION_KEY, BRAND_BAND_BELOW_TABS_KEY, SHOW_STATUS_BAR_KEY, NEW_TAB_BACKGROUND_KEY);
 }
 
 static bool is_known_customization_site_key(StringView key)
@@ -1835,6 +1838,9 @@ JsonValue Settings::serialize_json() const
     if (m_appearance.browser_font_size.has_value() && *m_appearance.browser_font_size >= 10 && *m_appearance.browser_font_size <= 24)
         appearance.set(BROWSER_FONT_SIZE_KEY, *m_appearance.browser_font_size);
     appearance.set(CHROME_ROUNDNESS_KEY, m_appearance.chrome_roundness);
+    appearance.set(LOW_MOTION_KEY, m_appearance.low_motion);
+    appearance.set(BRAND_BAND_BELOW_TABS_KEY, m_appearance.brand_band_below_tabs);
+    appearance.set(SHOW_STATUS_BAR_KEY, m_appearance.show_status_bar);
     if (m_appearance.new_tab_background.has_value()) {
         auto const& background = *m_appearance.new_tab_background;
         JsonObject serialized_background;
@@ -2351,6 +2357,12 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
         appearance.browser_font_size = *size;
     if (auto roundness = settings.as_object().get_integer<u8>(CHROME_ROUNDNESS_KEY); roundness.has_value() && *roundness <= 100)
         appearance.chrome_roundness = *roundness;
+    if (auto low_motion = settings.as_object().get_bool(LOW_MOTION_KEY); low_motion.has_value())
+        appearance.low_motion = *low_motion;
+    if (auto brand_band_below_tabs = settings.as_object().get_bool(BRAND_BAND_BELOW_TABS_KEY); brand_band_below_tabs.has_value())
+        appearance.brand_band_below_tabs = *brand_band_below_tabs;
+    if (auto show_status_bar = settings.as_object().get_bool(SHOW_STATUS_BAR_KEY); show_status_bar.has_value())
+        appearance.show_status_bar = *show_status_bar;
 
     if (auto background = settings.as_object().get_object(NEW_TAB_BACKGROUND_KEY); background.has_value()) {
         NewTabBackground parsed;

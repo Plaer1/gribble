@@ -307,9 +307,44 @@ TEST_CASE(appearance_roundness_is_bounded_and_roundtrips)
     auto reloaded = WebView::Settings::create(settings_path());
     EXPECT_EQ(reloaded.appearance().chrome_roundness, 36);
 
+    appearance = reloaded.appearance();
+    appearance.chrome_roundness = 0;
+    reloaded.set_appearance(appearance);
+    EXPECT_EQ(WebView::Settings::create(settings_path()).appearance().chrome_roundness, 0);
+    appearance.chrome_roundness = 100;
+    reloaded.set_appearance(appearance);
+    EXPECT_EQ(WebView::Settings::create(settings_path()).appearance().chrome_roundness, 100);
+
     write_settings_file(R"({"appearance":{"chromeRoundness":101}})"sv);
     auto invalid = WebView::Settings::create(settings_path());
     EXPECT_EQ(invalid.appearance().chrome_roundness, 50);
+    remove_settings_file();
+}
+
+TEST_CASE(appearance_chrome_motion_flags_default_false_validate_and_roundtrip)
+{
+    remove_settings_file();
+    auto defaults = WebView::Settings::create(settings_path());
+    EXPECT(!defaults.appearance().low_motion);
+    EXPECT(!defaults.appearance().brand_band_below_tabs);
+    EXPECT(!defaults.appearance().show_status_bar);
+
+    auto appearance = defaults.appearance();
+    appearance.low_motion = true;
+    appearance.brand_band_below_tabs = true;
+    appearance.show_status_bar = true;
+    defaults.set_appearance(appearance);
+    auto reloaded = WebView::Settings::create(settings_path());
+    EXPECT(reloaded.appearance().low_motion);
+    EXPECT(reloaded.appearance().brand_band_below_tabs);
+    EXPECT(reloaded.appearance().show_status_bar);
+
+    write_settings_file(R"({"appearance":{"lowMotion":"true","brandBandBelowTabs":1,"showStatusBar":"yes","chromeRoundness":101}})"sv);
+    auto malformed = WebView::Settings::create(settings_path());
+    EXPECT(!malformed.appearance().low_motion);
+    EXPECT(!malformed.appearance().brand_band_below_tabs);
+    EXPECT(!malformed.appearance().show_status_bar);
+    EXPECT_EQ(malformed.appearance().chrome_roundness, 50);
     remove_settings_file();
 }
 

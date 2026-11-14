@@ -3951,7 +3951,7 @@ void ConnectionFromClient::set_browser_ui_document_presentation(
             is_browser_ui_document);
 }
 
-void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles, u8 theme, Optional<String> browser_background_json)
+void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles, u8 theme, Optional<String> browser_background_json, u8 chrome_roundness, bool low_motion)
 {
     VERIFY(density <= to_underlying(WebView::BrowserUIDensity::Compact));
     if (theme > to_underlying(WebView::BrowserUITheme::OpenClank))
@@ -3962,6 +3962,8 @@ void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_fam
         font_family.clear();
     if (browser_background_json.has_value() && browser_background_json->bytes().size() > 4096)
         browser_background_json.clear();
+    if (chrome_roundness > 100)
+        chrome_roundness = 50;
 
     m_browser_ui_presentation = {
         .font_family = move(font_family),
@@ -3970,6 +3972,8 @@ void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_fam
         .compact_tab_titles = compact_tab_titles,
         .theme = static_cast<WebView::BrowserUITheme>(theme),
         .browser_background_json = move(browser_background_json),
+        .chrome_roundness = chrome_roundness,
+        .low_motion = low_motion,
     };
     m_page_host->for_each_page([&](PageClient& page) {
         page.set_browser_ui_presentation(m_browser_ui_presentation);

@@ -95,6 +95,9 @@ struct Appearance {
     Optional<String> browser_font_family;
     Optional<u8> browser_font_size;
     u8 chrome_roundness { 50 };
+    bool low_motion { false };
+    bool brand_band_below_tabs { false };
+    bool show_status_bar { false };
     Optional<NewTabBackground> new_tab_background;
 };
 

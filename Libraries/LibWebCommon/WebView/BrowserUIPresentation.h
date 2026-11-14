@@ -31,6 +31,8 @@ struct BrowserUIPresentation {
     bool compact_tab_titles { false };
     BrowserUITheme theme { BrowserUITheme::Default };
     Optional<String> browser_background_json;
+    u8 chrome_roundness { 50 };
+    bool low_motion { false };
 
     bool operator==(BrowserUIPresentation const&) const = default;
 };
