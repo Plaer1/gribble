@@ -2295,9 +2295,9 @@ void WindowToolbar::update_chrome_style()
     if (m_is_updating_chrome_style)
         return;
     m_is_updating_chrome_style = true;
-    auto palette = Theme::chrome_palette(*this);
-    auto const& colors = Theme::chrome(palette);
-    auto show_brand_band = colors.brand_edge.isValid();
+    auto chrome_palette = Theme::chrome_palette(*this);
+    auto const& brand_colors = Theme::chrome(chrome_palette);
+    auto show_brand_band = brand_colors.brand_edge.isValid();
     auto brand_band_height = show_brand_band ? OPEN_CLANK_BRAND_BAND_HEIGHT : 0;
     if (m_brand_band->height() != brand_band_height) {
         m_brand_band->setFixedHeight(brand_band_height);
@@ -2305,7 +2305,7 @@ void WindowToolbar::update_chrome_style()
     }
     m_brand_band->setVisible(show_brand_band);
 
-    auto style_sheet = ChromeStyle::toolbar_container_style_sheet(palette);
+    auto style_sheet = ChromeStyle::toolbar_container_style_sheet(chrome_palette);
     setStyleSheet(style_sheet);
     // NB: The sidebar's footer and top row lie outside the toolbar while the sidebar holds it, so what it shows there
     //     takes the style sheet itself.

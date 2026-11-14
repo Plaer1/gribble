@@ -1,15 +1,20 @@
-Clanker eye icon
+Open Clank eye icon provenance
 
-Source: Open Clank 1.0.3 light theme, clanker-eye-gold.svg
-Upstream source commit: f610108e0b9a6fce83866e140573de3ba797ae7b
-Installed package source: openclank/_internal/static/brand/open-clank/SVG/clanker-eye-gold.svg
-Upstream SHA-256: ae8d6b2002cf0315bd77cd9b6c5f5acbb25ef179f4de10390297252d6be6cd85
-Packaged SHA-256: 3e261deafb7da8df2e9787aa345ec5111d60a2197f862969e35de833ab5676a8
-License: GNU Affero General Public License v3.0; see LICENSE.open-clank.txt.
+## Retired upstream predecessor
 
-The upstream file has 840 bytes; this 838-byte package copy removes exactly two ASCII spaces from one otherwise blank line. No line endings or other bytes differ, and all visible artwork and path/color data are unchanged.
+Source: Open Clank 1.0.3 light theme, `clanker-eye-gold.svg`
+Upstream source commit: `f610108e0b9a6fce83866e140573de3ba797ae7b`
+Installed package source: `openclank/_internal/static/brand/open-clank/SVG/clanker-eye-gold.svg`
+Upstream SHA-256: `ae8d6b2002cf0315bd77cd9b6c5f5acbb25ef179f4de10390297252d6be6cd85`
+Former package-copy SHA-256: `3e261deafb7da8df2e9787aa345ec5111d60a2197f862969e35de833ab5676a8`
+License: GNU Affero General Public License v3.0; see `LICENSE.open-clank.txt`.
 
-This copy is the standalone gold eye swatch artwork. It does not include the
-Open Clank wordmark, theme JavaScript, fonts, animations, backgrounds, or site
-styles. The color-family option uses Ladybird's native chrome and browser-owned
-page palette rather than loading Open Clank page styles.
+The former upstream-derived package copy was 838 bytes versus 840 bytes upstream; it removed two ASCII spaces from one otherwise blank line and made no other byte changes. That human/all-seeing eye artwork is retired and is no longer the current content at the resource path below. This record remains to preserve historical source and license attribution.
+
+## Current resource
+
+Path: `Base/res/ladybird/icons/clanker-eye-gold.svg`
+Current SHA-256: `014cf7a1581a3c3c8e28ed7d8194628ae7f36ef742afe088e25cf9809a022fdc`
+Artwork: repository-native mechanical robot visor/lens/circuit icon, created as part of Open Clank appearance beta131. It is not copied or derived from the retired Open Clank asset. It is distributed under the repository's BSD-2-Clause license.
+
+The existing resource path is retained so settings references and resource registration remain unchanged. The swatch's accessible name is supplied by the Open Clank theme control. This replacement does not include the Open Clank wordmark, theme JavaScript, fonts, animations, backgrounds, or site styles.
