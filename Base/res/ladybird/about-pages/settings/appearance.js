@@ -37,7 +37,6 @@ const loadSettings = settings => {
     showMenuBar.checked = !!APPEARANCE.showMenuBar;
     showBookmarksBar.value = APPEARANCE.showBookmarksBar || "never";
     bookmarksBarOnlyOnNewTab.checked = !!APPEARANCE.bookmarksBarOnlyOnNewTab;
-    bookmarksBarOnlyOnNewTab.disabled = showBookmarksBar.value === "never";
     setSegmentedValue(interfaceTheme, APPEARANCE.interfaceTheme || "system");
     setSegmentedValue(websiteColorScheme, APPEARANCE.websiteColorScheme || "system");
     setSegmentedValue(colorTheme, APPEARANCE.colorTheme || "neutral");
@@ -70,12 +69,15 @@ showMenuBar.addEventListener("change", () => {
 
 showBookmarksBar.addEventListener("change", () => {
     APPEARANCE.showBookmarksBar = showBookmarksBar.value;
-    bookmarksBarOnlyOnNewTab.disabled = showBookmarksBar.value === "never";
     saveAppearance();
 });
 
 bookmarksBarOnlyOnNewTab.addEventListener("change", () => {
     APPEARANCE.bookmarksBarOnlyOnNewTab = bookmarksBarOnlyOnNewTab.checked;
+    if (bookmarksBarOnlyOnNewTab.checked && showBookmarksBar.value === "never") {
+        showBookmarksBar.value = "always";
+        APPEARANCE.showBookmarksBar = "always";
+    }
     saveAppearance();
 });
 

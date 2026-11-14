@@ -6,6 +6,7 @@
 
 #include <AK/LexicalPath.h>
 #include <AK/ScopeGuard.h>
+#include <AK/StringBuilder.h>
 #include <AK/Vector.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
@@ -153,9 +154,10 @@ private:
 
 class LoopbackResponseServer {
 public:
-    explicit LoopbackResponseServer(u32 status_code = 200, bool hold_response_body = false)
+    explicit LoopbackResponseServer(u32 status_code = 200, bool hold_response_body = false, StringView additional_response_headers = {})
         : m_status_code(status_code)
         , m_hold_response_body(hold_response_body)
+        , m_additional_response_headers(additional_response_headers)
     {
         m_server = MUST(Core::TCPServer::try_create());
         MUST(m_server->listen(IPv4Address { 127, 0, 0, 1 }, 0));
@@ -235,13 +237,13 @@ private:
                 auto response = m_status_code == 302
                     ? "HTTP/1.1 302 Found\r\nLocation: /redirect-target\r\nContent-Length: 1000\r\n"sv
                     : "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n"sv;
-                auto head = ByteString::formatted("{}X-Browser-Request: yes\r\nConnection: keep-alive\r\n\r\n", response);
+                auto head = ByteString::formatted("{}X-Browser-Request: yes\r\n{}Connection: keep-alive\r\n\r\n", response, m_additional_response_headers);
                 MUST(connection.socket->write_until_depleted(head.bytes()));
                 MUST(connection.socket->set_blocking(false));
             } else {
                 auto response = m_status_code == 302
-                    ? ByteString { "HTTP/1.1 302 Found\r\nLocation: /redirect-target\r\nContent-Length: 6\r\nX-Browser-Request: yes\r\nConnection: close\r\n\r\nactual" }
-                    : ByteString::formatted("HTTP/1.1 {} Test\r\nContent-Length: 6\r\nX-Browser-Request: yes\r\nConnection: close\r\n\r\nactual", m_status_code);
+                    ? ByteString::formatted("HTTP/1.1 302 Found\r\nLocation: /redirect-target\r\nContent-Length: 6\r\nX-Browser-Request: yes\r\n{}Connection: close\r\n\r\nactual", m_additional_response_headers)
+                    : ByteString::formatted("HTTP/1.1 {} Test\r\nContent-Length: 6\r\nX-Browser-Request: yes\r\n{}Connection: close\r\n\r\nactual", m_status_code, m_additional_response_headers);
                 MUST(connection.socket->write_until_depleted(response.bytes()));
                 connection.socket->close();
             }
@@ -255,6 +257,7 @@ private:
     ByteString m_request_line;
     u32 m_status_code { 200 };
     bool m_hold_response_body { false };
+    ByteString m_additional_response_headers;
 };
 
 static HTTP::NetworkIsolationKey top_level_key_for(URL::URL const& url)
@@ -699,6 +702,87 @@ TEST_CASE(browser_navigation_issuer_disconnect_after_transfer_retires_current_ow
     issuer->shutdown();
     EXPECT(spin_until(event_loop, [&] { return !adopted->has_transfer_lease(); }, AK::Duration::from_seconds(3)));
     EXPECT_EQ(http_server.request_count(), 1u);
+}
+
+TEST_CASE(browser_navigation_metadata_preserves_large_response_policy_headers_with_response_only_bounds)
+{
+    Core::EventLoop event_loop;
+    RequestServerProcess server;
+    auto issuer = MUST(connect_browser_client(server.control()));
+    auto consumer = MUST(connect_ordinary_client(server.control()));
+
+    for (auto header_value_size : { 12'401u, 32'768u }) {
+        auto header_value = ByteString::repeated('a', header_value_size);
+        auto additional_headers = ByteString::formatted("Content-Security-Policy: {}\r\n", header_value);
+        LoopbackResponseServer http_server { 200, false, additional_headers };
+        auto url = http_server.url();
+        auto key = top_level_key_for(url);
+        auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No,
+            same_site_top_level_get(), consumer->request_server_client_id(), Core::System::getpid(), header_value_size);
+        VERIFY(!started.is_error());
+        auto request = started.release_value();
+
+        Optional<Requests::RequestClient::BrowserNavigationMetadata> metadata;
+        EXPECT(spin_until(event_loop, [&] {
+            auto response = issuer->browser_navigation_metadata(request->id());
+            if (response.is_error() || !response.value().has_value() || !response.value()->headers_ready)
+                return false;
+            metadata = response.release_value();
+            return true;
+        }, AK::Duration::from_seconds(5)));
+        VERIFY(metadata.has_value());
+        auto csp = metadata->response_headers.first_matching([](auto const& header) {
+            return header.name.equals_ignoring_ascii_case("Content-Security-Policy"sv);
+        });
+        VERIFY(csp.has_value());
+        EXPECT_EQ(csp->value.length(), header_value_size);
+        EXPECT(csp->value == header_value);
+        EXPECT_EQ(http_server.request_count(), 1u);
+        EXPECT(issuer->cancel_browser_navigation(request->id()).value());
+    }
+
+    auto over_limit_headers = ByteString::formatted(
+        "X-One: {}\r\nX-Two: {}\r\nX-Three: {}\r\n",
+        ByteString::repeated('a', 24 * KiB),
+        ByteString::repeated('b', 24 * KiB),
+        ByteString::repeated('c', 17 * KiB));
+    LoopbackResponseServer http_server { 200, false, over_limit_headers };
+    auto url = http_server.url();
+    auto key = top_level_key_for(url);
+    auto started = issuer->start_browser_navigation(url, {}, HTTP::CacheMode::NoStore, key, HTTP::Cookie::IncludeCredentials::No,
+        same_site_top_level_get(), consumer->request_server_client_id(), Core::System::getpid(), 65);
+    VERIFY(!started.is_error());
+    auto request = started.release_value();
+    bool metadata_rejected = false;
+    EXPECT(spin_until(event_loop, [&] {
+        auto response = issuer->browser_navigation_metadata(request->id());
+        metadata_rejected = response.is_error();
+        return metadata_rejected;
+    }, AK::Duration::from_seconds(5)));
+    EXPECT(metadata_rejected);
+    EXPECT_EQ(http_server.request_count(), 1u);
+    EXPECT(issuer->cancel_browser_navigation(request->id()).value());
+
+    StringBuilder many_headers_builder;
+    for (size_t i = 0; i < 257; ++i)
+        many_headers_builder.append("X-Count: value\r\n"sv);
+    auto many_headers = MUST(many_headers_builder.to_string());
+    LoopbackResponseServer count_server { 200, false, many_headers };
+    auto count_url = count_server.url();
+    auto count_key = top_level_key_for(count_url);
+    auto count_started = issuer->start_browser_navigation(count_url, {}, HTTP::CacheMode::NoStore, count_key, HTTP::Cookie::IncludeCredentials::No,
+        same_site_top_level_get(), consumer->request_server_client_id(), Core::System::getpid(), 66);
+    VERIFY(!count_started.is_error());
+    auto count_request = count_started.release_value();
+    bool count_metadata_rejected = false;
+    EXPECT(spin_until(event_loop, [&] {
+        auto response = issuer->browser_navigation_metadata(count_request->id());
+        count_metadata_rejected = response.is_error();
+        return count_metadata_rejected;
+    }, AK::Duration::from_seconds(5)));
+    EXPECT(count_metadata_rejected);
+    EXPECT_EQ(count_server.request_count(), 1u);
+    EXPECT(issuer->cancel_browser_navigation(count_request->id()).value());
 }
 
 TEST_CASE(browser_navigation_enforces_per_issuer_record_cap_and_reuses_retired_capacity)

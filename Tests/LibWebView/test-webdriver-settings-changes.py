@@ -250,6 +250,33 @@ def run_test(webdriver_binary):
                     "args": [],
                 },
             )
+            # Enabling the new-tab-only restriction from Never must persist an effective bar mode in one save.
+            change("setAppearance", {"showBookmarksBar": "never", "bookmarksBarOnlyOnNewTab": False})
+            bookmark_bar_update = command(
+                "execute/async",
+                {
+                    "script": """
+                    const done = arguments[0];
+                    const listener = event => {
+                        if (event.detail.name !== 'loadSettings') return;
+                        const appearance = event.detail.data.appearance;
+                        if (!appearance || appearance.showBookmarksBar !== 'always' || !appearance.bookmarksBarOnlyOnNewTab) return;
+                        document.removeEventListener('WebUIMessage', listener);
+                        done(appearance);
+                    };
+                    document.addEventListener('WebUIMessage', listener);
+                    const toggle = document.querySelector('#bookmarks-bar-only-on-new-tab');
+                    toggle.checked = true;
+                    toggle.dispatchEvent(new Event('change', {bubbles: true}));
+                    """,
+                    "args": [],
+                },
+            )
+            assert bookmark_bar_update.get("showBookmarksBar") == "always" and bookmark_bar_update.get("bookmarksBarOnlyOnNewTab") is True, bookmark_bar_update
+            saved_bookmark_appearance = json.loads((Path(directory) / "config" / "Settings.json").read_text()).get("appearance", {})
+            assert saved_bookmark_appearance.get("showBookmarksBar") == "always" and saved_bookmark_appearance.get("bookmarksBarOnlyOnNewTab") is True, saved_bookmark_appearance
+            change("setAppearance", {"showBookmarksBar": "never", "bookmarksBarOnlyOnNewTab": False})
+
             changes = change("setAppearance", {"colorTheme": "open-clank", "interfaceTheme": "light", "websiteColorScheme": "dark"})
             assert changes.get("appearance", {}).get("colorTheme") == "open-clank", changes
             command("url", {"url": "about:newtab"})

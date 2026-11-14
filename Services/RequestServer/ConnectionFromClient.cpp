@@ -45,6 +45,7 @@ static constexpr size_t max_browser_navigation_url_bytes = 16 * KiB;
 static constexpr size_t max_browser_navigation_headers = 256;
 static constexpr size_t max_browser_navigation_header_bytes = 8 * KiB;
 static constexpr size_t max_browser_navigation_total_header_bytes = 64 * KiB;
+static constexpr size_t max_browser_navigation_response_header_bytes = max_browser_navigation_total_header_bytes;
 static constexpr auto browser_navigation_lifetime = AK::Duration::from_seconds(120);
 
 static constexpr i64 TICK_GAP_THRESHOLD_MS = 100;
@@ -319,7 +320,7 @@ static bool is_valid_include_credentials(HTTP::Cookie::IncludeCredentials mode)
     return mode == HTTP::Cookie::IncludeCredentials::No || mode == HTTP::Cookie::IncludeCredentials::Yes;
 }
 
-static Optional<size_t> bounded_header_bytes(Vector<HTTP::Header> const& headers)
+static Optional<size_t> bounded_header_bytes(Vector<HTTP::Header> const& headers, size_t per_header_limit = max_browser_navigation_header_bytes)
 {
     if (headers.size() > max_browser_navigation_headers)
         return {};
@@ -328,7 +329,7 @@ static Optional<size_t> bounded_header_bytes(Vector<HTTP::Header> const& headers
     for (auto const& header : headers) {
         auto name_size = header.name.length();
         auto value_size = header.value.length();
-        if (name_size > max_browser_navigation_header_bytes || value_size > max_browser_navigation_header_bytes - name_size)
+        if (name_size > per_header_limit || value_size > per_header_limit - name_size)
             return {};
         auto header_size = name_size + value_size;
         if (header_size > max_browser_navigation_total_header_bytes - total)
@@ -578,7 +579,7 @@ Messages::RequestServer::SealBrowserNavigationResponse ConnectionFromClient::sea
         return { false };
     auto response_url_size = (*request)->response_request_url().serialize().bytes().size();
     auto const& response_headers = (*request)->response_headers();
-    if (response_url_size > max_browser_navigation_url_bytes || !bounded_header_bytes(response_headers).has_value())
+    if (response_url_size > max_browser_navigation_url_bytes || !bounded_header_bytes(response_headers, max_browser_navigation_response_header_bytes).has_value())
         return { false };
 
     auto final_client = m_connections.get(final_client_id);
@@ -627,7 +628,7 @@ Messages::RequestServer::FinishBrowserNavigationAsDownloadResponse ConnectionFro
         || !(*request)->response_headers_are_ready() || !(*request)->response_status_code().has_value())
         return { false };
     auto response_url_size = (*request)->response_request_url().serialize().bytes().size();
-    if (response_url_size > max_browser_navigation_url_bytes || !bounded_header_bytes((*request)->response_headers()).has_value())
+    if (response_url_size > max_browser_navigation_url_bytes || !bounded_header_bytes((*request)->response_headers(), max_browser_navigation_response_header_bytes).has_value())
         return { false };
 
     auto current_request_id = lease->request_id;
@@ -682,7 +683,7 @@ Messages::RequestServer::BrowserNavigationMetadataResponse ConnectionFromClient:
     auto headers_ready = (*request)->response_headers_are_ready();
     auto serialized_url = (*request)->response_request_url().serialize();
     auto const& headers = (*request)->response_headers();
-    auto bounded_headers = headers_ready ? bounded_header_bytes(headers) : Optional<size_t> { 0 };
+    auto bounded_headers = headers_ready ? bounded_header_bytes(headers, max_browser_navigation_response_header_bytes) : Optional<size_t> { 0 };
     if (serialized_url.bytes().size() > max_browser_navigation_url_bytes || !bounded_headers.has_value())
         return { true, false, {}, {}, {}, {}, Requests::CacheState::NotCached, headers_ready, (*request)->is_complete() };
 
@@ -1256,7 +1257,7 @@ Messages::RequestServer::StopRequestResponse ConnectionFromClient::stop_request(
                 && same_site_contexts_match((*request)->same_site_context(), broker.same_site_context)
                 && (*request)->response_headers_are_ready() && is_stopped_redirect_status(status_code)
                 && serialized_response_url_size <= max_browser_navigation_url_bytes
-                && bounded_header_bytes(response_headers).has_value()) {
+                && bounded_header_bytes(response_headers, max_browser_navigation_response_header_bytes).has_value()) {
                 broker.stopped_redirect_metadata = RequestTransferLease::BrowserNavigationRecord::StoppedRedirectMetadata {
                     .url = move(response_url),
                     .method = (*request)->response_request_method(),

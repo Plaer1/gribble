@@ -231,3 +231,21 @@ html[data-browser-ui-density="compact"] .widget { padding: 0.6rem; }
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+
+.favorites-customize { margin-top: 1rem; border-top: 1px solid var(--border); padding-top: 0.8rem; }
+.favorites-customize > summary { cursor: pointer; font-weight: 650; }
+.favorites-customize > label { display: inline-block; margin: 0.7rem 0.35rem 0.7rem 0; }
+.favorites-customize select { min-width: 12rem; }
+#favorite-editor-form { display: grid; grid-template-columns: max-content minmax(12rem, 1fr); align-items: center; gap: 0.45rem 0.7rem; max-width: 42rem; margin-block: 0.5rem; }
+#favorite-editor-form input { min-width: 0; min-height: 2.4rem; border: 1px solid var(--border); border-radius: 0.55rem; padding: 0.4rem 0.6rem; background: var(--surface); color: CanvasText; font: inherit; }
+.favorite-editor-actions { grid-column: 2; display: flex; gap: 0.5rem; flex-wrap: wrap; }
+#favorite-manage-list { display: grid; gap: 0.45rem; padding-left: 1.5rem; }
+#favorite-manage-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; }
+#favorite-manage-list li > span { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 38rem) { #favorite-editor-form { grid-template-columns: 1fr; } .favorite-editor-actions { grid-column: 1; } }
+
+.favorites-strip-compact { width: 100%; justify-content: center; flex-wrap: nowrap; }
+.favorites-strip-compact .favorite-card { flex: 0 0 auto; display: flex; min-width: 0; min-height: 2.65rem; max-width: min(16rem, 72vw); flex-direction: row; justify-content: flex-start; gap: 0.5rem; padding: 0.35rem 0.65rem; border-radius: 0.8rem; text-align: left; }
+.favorites-strip-compact .favorite-card img, .favorites-strip-compact .favorite-icon { flex: 0 0 1.75rem; width: 1.75rem; height: 1.75rem; border-radius: 0.5rem; }
+.favorites-strip-compact .favorite-card > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.favorite-quick-add { display: block; min-height: 2.15rem; margin: 0.25rem auto 0; padding: 0.3rem 0.7rem; font-size: 0.88rem; }

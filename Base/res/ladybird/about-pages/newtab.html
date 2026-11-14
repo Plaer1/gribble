@@ -40,17 +40,41 @@ SPDX-License-Identifier: BSD-2-Clause
                         <h2 id="favorites-title">Favorites</h2>
                         <p id="favorites-summary" class="muted"></p>
                     </div>
-                    <label class="folder-picker">
-                        <span>Folder</span>
-                        <select id="favorites-folder" aria-label="Favorites folder"></select>
-                    </label>
+                    <p id="favorites-source-label" class="muted">Your independent favorites</p>
                 </div>
-                <div id="favorite-folder-actions" class="favorite-folder-actions">
-                    <button id="open-favorites-folder-stack" type="button">Open folder as stack</button>
-                    <button id="open-favorites-folder-background" type="button">Open in background</button>
-                    <p id="favorite-folder-action-status" class="status" role="status" aria-live="polite"></p>
-                </div>
-                <nav id="favorites-strip" class="favorites-strip" aria-label="Favorite sites"></nav>
+                <details id="favorites-customize" class="favorites-customize">
+                    <summary>Customize favorites</summary>
+                    <label for="favorites-source">Show</label>
+                    <select id="favorites-source">
+                        <option value="favorites">My favorites</option>
+                        <option value="bookmarks">Bookmarks</option>
+                    </select>
+                    <div id="independent-favorites-editor">
+                        <form id="favorite-editor-form">
+                            <label for="favorite-title">Name</label><input id="favorite-title" maxlength="256" required />
+                            <label for="favorite-url">Address</label><input id="favorite-url" type="url" maxlength="4096" placeholder="https://example.com" required />
+                            <div class="favorite-editor-actions">
+                                <button id="favorite-save" type="submit">Add favorite</button>
+                                <button id="favorite-cancel" type="button" hidden>Cancel edit</button>
+                            </div>
+                        </form>
+                        <ol id="favorite-manage-list" aria-label="Manage favorites"></ol>
+                        <p class="muted">These favorites are stored with this dashboard and do not change your bookmarks.</p>
+                    </div>
+                    <div id="bookmark-favorites-controls" hidden>
+                        <label class="folder-picker">
+                            <span>Folder</span>
+                            <select id="favorites-folder" aria-label="Bookmarks folder"></select>
+                        </label>
+                        <div id="favorite-folder-actions" class="favorite-folder-actions">
+                            <button id="open-favorites-folder-stack" type="button">Open folder as stack</button>
+                            <button id="open-favorites-folder-background" type="button">Open in background</button>
+                            <p id="favorite-folder-action-status" class="status" role="status" aria-live="polite"></p>
+                        </div>
+                    </div>
+                </details>
+                <nav id="favorites-strip" class="favorites-strip favorites-strip-compact" aria-label="Favorite sites"></nav>
+                <button id="favorite-quick-add" class="favorite-quick-add" type="button">Add favorite</button>
             </section>
 
             <section class="layout-tools" aria-label="Dashboard customization">

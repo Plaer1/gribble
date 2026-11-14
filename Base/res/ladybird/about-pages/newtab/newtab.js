@@ -43,6 +43,7 @@ let stackActivationRequestId = 0;
 let pendingStackActivationRequestId = null;
 let bookmarkFolderRequestId = 0;
 let pendingBookmarkFolderRequestId = null;
+let editingFavoriteId = null;
 let dashboardLocalSearchRequestId = null;
 let pointerDrag = null;
 let weatherWidget = null;
@@ -238,13 +239,87 @@ function createFavorite(item) {
     return link;
 }
 
+function safeIndependentFavoriteURL(value) {
+    try {
+        const url = new URL(value);
+        return ["http:", "https:", "about:"].includes(url.protocol) && !url.username && !url.password ? url.href : null;
+    } catch {
+        return null;
+    }
+}
+
+function renderFavoriteManager() {
+    const source = settings?.favoritesSource === "bookmarks" ? "bookmarks" : "favorites";
+    const isBookmarkSource = source === "bookmarks";
+    document.querySelector("#favorites-source").value = source;
+    document.querySelector("#favorites-source-label").textContent = isBookmarkSource ? "Favorites" : "Favorites";
+    document.querySelector("#favorite-quick-add").hidden = isBookmarkSource;
+    document.querySelector("#independent-favorites-editor").hidden = isBookmarkSource;
+    document.querySelector("#bookmark-favorites-controls").hidden = !isBookmarkSource;
+    if (isBookmarkSource) return;
+    const list = document.querySelector("#favorite-manage-list");
+    list.replaceChildren();
+    const entries = Array.isArray(settings.favorites) ? settings.favorites : [];
+    entries.forEach((item, index) => {
+        const row = document.createElement("li");
+        const summary = document.createElement("span");
+        summary.textContent = `${item.title} — ${item.url}`;
+        const edit = document.createElement("button");
+        edit.type = "button"; edit.textContent = "Edit";
+        edit.addEventListener("click", () => {
+            editingFavoriteId = item.id;
+            document.querySelector("#favorite-title").value = item.title;
+            document.querySelector("#favorite-url").value = item.url;
+            document.querySelector("#favorite-save").textContent = "Save changes";
+            document.querySelector("#favorite-cancel").hidden = false;
+            document.querySelector("#favorite-title").focus();
+        });
+        const move = (label, offset) => {
+            const button = document.createElement("button"); button.type = "button"; button.textContent = label;
+            button.disabled = (offset < 0 && index === 0) || (offset > 0 && index === entries.length - 1);
+            button.addEventListener("click", () => {
+                const target = index + offset; if (target < 0 || target >= entries.length) return;
+                [entries[index], entries[target]] = [entries[target], entries[index]];
+                settings.favorites = entries; render(); scheduleSave();
+            });
+            row.append(button);
+        };
+        const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "Remove";
+        remove.addEventListener("click", () => {
+            settings.favorites = entries.filter(entry => entry.id !== item.id);
+            if (editingFavoriteId === item.id) resetFavoriteEditor();
+            render(); scheduleSave();
+        });
+        row.append(summary, edit); move("Move up", -1); move("Move down", 1); row.append(remove); list.append(row);
+    });
+}
+
+function resetFavoriteEditor() {
+    editingFavoriteId = null;
+    document.querySelector("#favorite-editor-form").reset();
+    document.querySelector("#favorite-save").textContent = "Add favorite";
+    document.querySelector("#favorite-cancel").hidden = true;
+}
+
+function makeFavoriteId() {
+    const existing = new Set((settings?.favorites || []).map(item => item.id));
+    for (let attempt = 0; attempt < 8; ++attempt) {
+        const bytes = new Uint8Array(12);
+        if (globalThis.crypto?.getRandomValues) crypto.getRandomValues(bytes);
+        else for (let index = 0; index < bytes.length; ++index) bytes[index] = Math.floor(Math.random() * 256);
+        const id = `fav-${[...bytes].map(value => value.toString(16).padStart(2, "0")).join("")}`;
+        if (!existing.has(id)) return id;
+    }
+    return null;
+}
+
 function renderFavorites(container) {
     container.replaceChildren();
     const rendered = favorites.map(createFavorite).filter(Boolean);
     if (!rendered.length) {
         const empty = document.createElement("p");
         empty.className = "empty-state";
-        empty.textContent = "No favorites in this folder yet.";
+        empty.textContent = settings?.favoritesSource === "bookmarks" ? "No bookmarks in this folder yet." : "Add a favorite to keep a site close by.";
         container.append(empty);
         return;
     }
@@ -273,7 +348,6 @@ function renderFolderPicker() {
     }
     folderSelect.value = selectedID;
     folderSelect.disabled = false;
-    folderSelect.closest(".folder-picker").hidden = false;
     updateFolderStackActions();
 }
 
@@ -946,6 +1020,7 @@ function render() {
     weatherWidget?.dispose();
     weatherWidget = null;
     renderFolderPicker();
+    renderFavoriteManager();
     renderVisibilityControls();
     renderFavoriteViews();
     initializeEffectPicker();
@@ -972,6 +1047,39 @@ effectsIntensityInput.addEventListener("change", () => updateEffectPreference("i
 effectsSizeInput.addEventListener("input", () => { effectsSizeValue.value = `${Number(effectsSizeInput.value).toFixed(2)}×`; });
 effectsSizeInput.addEventListener("change", () => updateEffectPreference("size", Number(effectsSizeInput.value)));
 
+document.querySelector("#favorites-source").addEventListener("change", () => {
+    if (!settings || settingsConflict || resetPending) return;
+    settings.favoritesSource = document.querySelector("#favorites-source").value;
+    render();
+    scheduleSave();
+});
+document.querySelector("#favorite-editor-form").addEventListener("submit", event => {
+    event.preventDefault();
+    if (!settings || settingsConflict || resetPending || settings.favoritesSource === "bookmarks") return;
+    const title = document.querySelector("#favorite-title").value.trim();
+    const url = safeIndependentFavoriteURL(document.querySelector("#favorite-url").value.trim());
+    const encoder = new TextEncoder();
+    if (!title || encoder.encode(title).length > 256 || !url || encoder.encode(url).length > 4096) {
+        setStatus("Enter a name and a valid HTTP, HTTPS, or about address within the size limits."); return;
+    }
+    const entries = Array.isArray(settings.favorites) ? [...settings.favorites] : [];
+    if (editingFavoriteId) {
+        const index = entries.findIndex(item => item.id === editingFavoriteId);
+        if (index < 0) { resetFavoriteEditor(); setStatus("That favorite is no longer available."); return; }
+        entries[index] = { ...entries[index], title, url };
+    } else {
+        if (entries.length >= 512) { setStatus("The favorites list is full."); return; }
+        const id = makeFavoriteId();
+        if (!id) { setStatus("Unable to create a unique favorite. Try again."); return; }
+        entries.push({ id, title, url });
+    }
+    settings.favorites = entries; resetFavoriteEditor(); render(); scheduleSave();
+});
+document.querySelector("#favorite-cancel").addEventListener("click", resetFavoriteEditor);
+document.querySelector("#favorite-quick-add").addEventListener("click", () => {
+    document.querySelector("#favorites-customize").open = true;
+    document.querySelector("#favorite-title").focus();
+});
 folderSelect.addEventListener("change", () => {
     setFolder(folderSelect.value);
     updateFolderStackActions();

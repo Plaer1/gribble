@@ -46,8 +46,10 @@ static String repeated_string(char ch, size_t length)
 TEST_CASE(defaults_are_versioned_with_favorites_first_and_disabled_weather)
 {
     auto defaults = DashboardStore::defaults();
-    EXPECT_EQ(defaults.get_integer<u32>("version"sv).value_or(0), 2u);
+    EXPECT_EQ(defaults.get_integer<u32>("version"sv).value_or(0), 3u);
     EXPECT_EQ(defaults.get_string("notes"sv).value_or(String {}), ""_string);
+    EXPECT_EQ(defaults.get_string("favoritesSource"sv).value_or(String {}), "favorites"_string);
+    EXPECT_EQ(defaults.get_array("favorites"sv)->size(), 0u);
     auto widgets = defaults.get_array("widgets"sv);
     EXPECT(widgets.has_value());
     EXPECT_EQ(widgets->size(), 7u);
@@ -145,7 +147,8 @@ TEST_CASE(v1_migration_preserves_settings_and_initializes_revision)
     EXPECT_EQ(migrated.revision, 0u);
     EXPECT_EQ(migrated.settings.get_string("notes"sv).value(), "saved before revision migration"_string);
     EXPECT_EQ(migrated.settings.get_string("favoritesFolderId"sv).value(), "folder-before-migration"_string);
-    EXPECT_EQ(migrated.settings.get_integer<u32>("version"sv).value_or(0), 2u);
+    EXPECT_EQ(migrated.settings.get_string("favoritesSource"sv).value(), "bookmarks"_string);
+    EXPECT_EQ(migrated.settings.get_integer<u32>("version"sv).value_or(0), 3u);
     auto migrated_widgets = migrated.settings.get_array("widgets"sv);
     EXPECT_EQ(migrated_widgets->size(), 7u);
     EXPECT_EQ(migrated_widgets->at(0).as_object().get_string("kind"sv).value(), "favorites"_string);
@@ -177,7 +180,8 @@ TEST_CASE(dashboard_v1_settings_normalize_without_rewriting_nonzero_revision)
     auto store = create_store(database);
     auto loaded = MUST(store->load_state());
     EXPECT_EQ(loaded.revision, 9u);
-    EXPECT_EQ(loaded.settings.get_integer<u32>("version"sv).value_or(0), 2u);
+    EXPECT_EQ(loaded.settings.get_integer<u32>("version"sv).value_or(0), 3u);
+    EXPECT_EQ(loaded.settings.get_string("favoritesSource"sv).value(), "favorites"_string);
     auto raw = MUST(database->prepare_statement("SELECT settings_json FROM DashboardSettings WHERE id = 1;"sv));
     Optional<String> stored;
     MUST(database->try_execute_bound_statement(raw, [&](auto&) -> ErrorOr<void> { return {}; }, [&](Database::ResultRow& row) -> ErrorOr<void> { stored = TRY(row.read_text("settings_json"sv, 64 * 1024)); return {}; }));
@@ -228,6 +232,101 @@ TEST_CASE(enforces_note_folder_and_document_size_limits)
     auto too_long_folder = settings_value();
     too_long_folder.as_object().set("favoritesFolderId"sv, repeated_string('f', 129));
     EXPECT(store->save(too_long_folder, 1).is_error());
+}
+
+TEST_CASE(version_two_migration_keeps_bookmark_folder_and_revision_until_next_save)
+{
+    auto database = create_memory_database();
+    auto legacy = DashboardStore::defaults();
+    legacy.remove("favoritesSource"sv);
+    legacy.remove("favorites"sv);
+    legacy.set("version"sv, 2);
+    legacy.set("favoritesFolderId"sv, "folder-v2"sv);
+    auto statement = MUST(database->prepare_statement("INSERT INTO DashboardSettings (id, settings_json, revision) VALUES (1, :settings, '7');"sv));
+    auto serialized = legacy.serialized();
+    MUST(database->try_execute_bound_statement(statement, [&](auto& bind) -> ErrorOr<void> { return bind("settings"sv, serialized); }));
+
+    auto store = create_store(database);
+    auto loaded = MUST(store->load_state());
+    EXPECT_EQ(loaded.revision, 7u);
+    EXPECT_EQ(loaded.settings.get_integer<u32>("version"sv).value_or(0), 3u);
+    EXPECT_EQ(loaded.settings.get_string("favoritesSource"sv).value(), "bookmarks"_string);
+    EXPECT_EQ(loaded.settings.get_string("favoritesFolderId"sv).value(), "folder-v2"_string);
+    EXPECT_EQ(loaded.settings.get_array("favorites"sv)->size(), 0u);
+
+    auto raw = MUST(database->prepare_statement("SELECT settings_json FROM DashboardSettings WHERE id = 1;"sv));
+    Optional<String> stored;
+    MUST(database->try_execute_bound_statement(raw, [&](auto&) -> ErrorOr<void> { return {}; }, [&](Database::ResultRow& row) -> ErrorOr<void> { stored = TRY(row.read_text("settings_json"sv, 64 * 1024)); return {}; }));
+    VERIFY(stored.has_value());
+    EXPECT_EQ(MUST(JsonParser::parse(*stored)).as_object().get_integer<u32>("version"sv).value_or(0), 2u);
+
+    auto saved = MUST(store->save(JsonValue(loaded.settings), loaded.revision));
+    EXPECT(saved.updated);
+    EXPECT_EQ(saved.revision, 8u);
+    EXPECT_EQ(MUST(store->load()).get_integer<u32>("version"sv).value_or(0), 3u);
+}
+
+TEST_CASE(independent_favorites_round_trip_and_rejects_unsafe_or_duplicate_cards)
+{
+    auto store = create_store(create_memory_database());
+    auto independent = settings_value();
+    JsonArray favorites;
+    JsonObject first;
+    first.set("id"sv, "favorite-1"sv);
+    first.set("title"sv, "Example"sv);
+    first.set("url"sv, "https://example.com/path"sv);
+    favorites.must_append(move(first));
+    JsonObject second;
+    second.set("id"sv, "favorite-2"sv);
+    second.set("title"sv, "Local dashboard"sv);
+    second.set("url"sv, "about:blank"sv);
+    favorites.must_append(move(second));
+    independent.as_object().set("favorites"sv, move(favorites));
+    auto saved = MUST(store->save(independent, 0));
+    EXPECT(saved.updated);
+
+    auto loaded = MUST(store->load_state());
+    EXPECT_EQ(loaded.revision, 1u);
+    EXPECT_EQ(loaded.settings.get_string("favoritesSource"sv).value(), "favorites"_string);
+    auto stored_favorites = loaded.settings.get_array("favorites"sv);
+    EXPECT_EQ(stored_favorites->size(), 2u);
+    EXPECT_EQ(stored_favorites->at(0).as_object().get_string("url"sv).value(), "https://example.com/path"_string);
+    EXPECT_EQ(stored_favorites->at(1).as_object().get_string("url"sv).value(), "about:blank"_string);
+
+    auto duplicate_ids = settings_value();
+    JsonArray duplicate_favorites;
+    for (auto url : { "https://one.example/"sv, "https://two.example/"sv }) {
+        JsonObject favorite;
+        favorite.set("id"sv, "same-id"sv);
+        favorite.set("title"sv, "Example"sv);
+        favorite.set("url"sv, url);
+        duplicate_favorites.must_append(move(favorite));
+    }
+    duplicate_ids.as_object().set("favorites"sv, move(duplicate_favorites));
+    EXPECT(store->save(duplicate_ids, 1).is_error());
+
+    auto unsafe_url = settings_value();
+    JsonArray unsafe_favorites;
+    JsonObject unsafe;
+    unsafe.set("id"sv, "unsafe"sv);
+    unsafe.set("title"sv, "Unsafe"sv);
+    unsafe.set("url"sv, "file:///tmp/private"sv);
+    unsafe_favorites.must_append(move(unsafe));
+    unsafe_url.as_object().set("favorites"sv, move(unsafe_favorites));
+    EXPECT(store->save(unsafe_url, 1).is_error());
+
+    auto too_many = settings_value();
+    JsonArray overflow;
+    for (size_t i = 0; i < 513; ++i) {
+        JsonObject favorite;
+        favorite.set("id"sv, MUST(String::formatted("id-{}", i)));
+        favorite.set("title"sv, "Example"sv);
+        favorite.set("url"sv, "https://example.com/"sv);
+        overflow.must_append(move(favorite));
+    }
+    too_many.as_object().set("favorites"sv, move(overflow));
+    EXPECT(store->save(too_many, 1).is_error());
+    EXPECT_EQ(MUST(store->load_state()).revision, 1u);
 }
 
 TEST_CASE(failed_database_write_retains_previous_row)

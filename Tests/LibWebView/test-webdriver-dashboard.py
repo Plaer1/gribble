@@ -43,6 +43,7 @@ def run_test(webdriver_binary, screenshot_path=None):
                 }
             )
         )
+        bookmarks_before_independent_edit = (config / "Bookmarks.json").read_text()
         process, port = helpers["launch_webdriver"](webdriver_binary, "--profile-path", directory)
         session = None
         try:
@@ -135,11 +136,55 @@ def run_test(webdriver_binary, screenshot_path=None):
                 };
             """)
             assert initial["title"] == "New tab", initial
-            assert "5 saved sites" in initial["favoriteSummary"], initial
-            assert initial["favorites"] == [
-                {"title": f"Dashboard fixture site {index}", "href": f"https://example{index}.test/"}
-                for index in range(1, 6)
-            ], initial
+            assert initial["favoriteSummary"] == "0 saved sites", initial
+            assert initial["favorites"] == [], initial
+            independent = script("""
+                document.querySelector('#dashboard-customize').open = true;
+                document.querySelector('#favorites-customize').open = true;
+                document.querySelector('#favorite-title').value = 'Independent fixture';
+                document.querySelector('#favorite-url').value = 'https://independent.example.test/';
+                document.querySelector('#favorite-editor-form').requestSubmit();
+                return true;
+            """)
+            assert independent, "Could not add independent favorite"
+            independent_saved = wait_for("document.querySelector('#favorites-summary')?.textContent === '1 saved sites'")
+            assert independent_saved.get("result"), f"Independent favorite did not render: {independent_saved}"
+            independent_state = script("return JSON.parse(document.querySelector('#favorites-strip a')?.href ? JSON.stringify({href: document.querySelector('#favorites-strip a').href, source: document.querySelector('#favorites-source').value}) : '{}')")
+            assert independent_state == {"href": "https://independent.example.test/", "source": "favorites"}, independent_state
+            script("""
+                document.querySelector('#favorite-manage-list li button').click();
+                document.querySelector('#favorite-title').value = 'Edited independent fixture';
+                document.querySelector('#favorite-url').value = 'https://edited.example.test/';
+                document.querySelector('#favorite-editor-form').requestSubmit();
+            """)
+            edited = wait_for("document.querySelector('#favorites-strip a')?.href === 'https://edited.example.test/' && document.querySelector('#favorites-strip a')?.title === 'Edited independent fixture'")
+            assert edited.get("result"), f"Independent favorite edit did not apply: {edited}"
+            script("""
+                document.querySelector('#favorite-title').value = 'Second independent';
+                document.querySelector('#favorite-url').value = 'https://second.example.test/';
+                document.querySelector('#favorite-editor-form').requestSubmit();
+            """)
+            second_added = wait_for("document.querySelectorAll('#favorite-manage-list li').length === 2")
+            assert second_added.get("result"), f"Second independent favorite did not render: {second_added}"
+            reordered = script("""
+                const rows = [...document.querySelectorAll('#favorite-manage-list li')];
+                rows[1].querySelectorAll('button')[1].click();
+                return [...document.querySelectorAll('#favorite-manage-list li')].map(row => row.textContent.includes('Second independent'));
+            """)
+            assert reordered == [True, False], f"Independent favorites did not reorder: {reordered}"
+            script("""
+                const row = [...document.querySelectorAll('#favorite-manage-list li')].find(row => row.textContent.includes('Second independent'));
+                row.querySelectorAll('button').at(-1).click();
+            """)
+            one_left = wait_for("document.querySelectorAll('#favorite-manage-list li').length === 1")
+            assert one_left.get("result"), f"Independent favorite removal did not apply: {one_left}"
+            saved_independent = wait_for("document.querySelector('#dashboard-status')?.textContent === 'Saved'")
+            assert saved_independent.get("result"), f"Independent favorites were not saved: {saved_independent}"
+            assert (config / "Bookmarks.json").read_bytes() == bookmarks_before_independent_edit, "Independent favorites changed the shared bookmarks file"
+            source_switch = script("document.querySelector('#favorites-source').value = 'bookmarks'; document.querySelector('#favorites-source').dispatchEvent(new Event('change', {bubbles:true})); return true;")
+            assert source_switch, "Could not select bookmarks source"
+            bookmark_root = wait_for("document.querySelector('#favorites-summary')?.textContent === '5 saved sites'")
+            assert bookmark_root.get("result"), f"Bookmark source did not load: {bookmark_root}"
             assert {"resources", "clock", "notes", "blocking", "stacks"}.issubset(initial["visibleWidgets"]), initial
             assert initial["notes"] == "", initial
 

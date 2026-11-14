@@ -10,6 +10,7 @@
 #include <AK/NeverDestroyed.h>
 #include <LibAudio/AudioDevices.h>
 #include <LibAudio/SampleSpecification.h>
+#include <pulse/proplist.h>
 
 namespace Audio {
 
@@ -415,7 +416,15 @@ ErrorOr<NonnullRefPtr<PulseAudioStream>> PulseAudioContext::create_stream(Output
 
     // Create the stream object and set a callback to signal ourselves to wake when the stream changes states,
     // allowing us to wait synchronously for it to become Ready or Failed.
-    auto* stream = pa_stream_new_with_proplist(m_context, "Audio Stream", &sample_specification, &pa_channel_map, nullptr);
+    auto* properties = pa_proplist_new();
+    if (properties == nullptr)
+        return Error::from_string_literal("Failed to create PulseAudio stream properties");
+    if (pa_proplist_sets(properties, PA_PROP_APPLICATION_ID, "gribble") < 0) {
+        pa_proplist_free(properties);
+        return Error::from_string_literal("Failed to set PulseAudio application identity");
+    }
+    auto* stream = pa_stream_new_with_proplist(m_context, "Audio Stream", &sample_specification, &pa_channel_map, properties);
+    pa_proplist_free(properties);
     if (stream == nullptr) {
         warnln("Instantiating PulseAudio stream failed with error: {}", pulse_audio_error_to_string(get_last_error()));
         return Error::from_string_literal("Failed to create PulseAudio stream");

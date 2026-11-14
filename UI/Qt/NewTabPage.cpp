@@ -296,6 +296,20 @@ void NewTabPage::append_favorite_data(JsonObject& result, JsonObject const& sett
     size_t total = 0;
     size_t favicon_bytes = 0;
 
+    auto favorites_source = settings.get_string("favoritesSource"sv).value_or("favorites"_string);
+    result.set("favoritesSource"sv, favorites_source);
+    if (favorites_source == "favorites"sv) {
+        if (auto saved_favorites = settings.get_array("favorites"sv); saved_favorites.has_value()) {
+            total = saved_favorites->size();
+            favorites = move(*saved_favorites);
+        }
+        result.set("favorites"sv, move(favorites));
+        result.set("favoriteCount"sv, total);
+        result.set("favoritesTruncated"sv, false);
+        result.set("folders"sv, move(folders));
+        return;
+    }
+
     auto& bookmarks = Application::bookmark_store();
     ReadonlySpan<BookmarkItem> selected_items;
     auto selected_folder_id = settings.get_string("favoritesFolderId"sv);
@@ -518,11 +532,14 @@ void NewTabPage::save_dashboard(JsonValue const& data)
         send_message("dashboardError"_string, revisioned_error(revision.value_or(0), "Dashboard save request is invalid"_string));
         return;
     }
-    if (auto folder_id = settings->as_object().get_string("favoritesFolderId"sv); folder_id.has_value()) {
-        auto folder = Application::bookmark_store().find_item_by_id(*folder_id);
-        if (!folder.has_value() || !folder->is_folder()) {
-            send_message("dashboardError"_string, revisioned_error(*revision, "Choose an existing bookmarks folder"_string));
-            return;
+    auto favorites_source = settings->as_object().get_string("favoritesSource"sv).value_or("favorites"_string);
+    if (favorites_source == "bookmarks"sv) {
+        if (auto folder_id = settings->as_object().get_string("favoritesFolderId"sv); folder_id.has_value()) {
+            auto folder = Application::bookmark_store().find_item_by_id(*folder_id);
+            if (!folder.has_value() || !folder->is_folder()) {
+                send_message("dashboardError"_string, revisioned_error(*revision, "Choose an existing bookmarks folder"_string));
+                return;
+            }
         }
     }
     auto result = store.value()->save(*settings, *expected_revision);
