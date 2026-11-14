@@ -125,7 +125,12 @@ def run_test(webdriver_binary):
                 const viewMode = document.querySelector('#mouse-field-viewMode');
                 const connections = document.querySelector('#mouse-field-showConnections');
                 const initialViewMode = viewMode.value;
+                connections.checked = true;
+                connections.dispatchEvent(new Event('change', {bubbles: true}));
                 const initialConnectionsVisible = document.querySelectorAll('#mouse-radial-preview .radial-preview-connection').length > 0;
+                connections.checked = false;
+                connections.dispatchEvent(new Event('change', {bubbles: true}));
+                const connectionsHideWorks = document.querySelectorAll('#mouse-radial-preview .radial-preview-connection').length === 0;
                 document.querySelector('#mouse-export').click();
                 const legacyConfig = JSON.parse(document.querySelector('#mouse-json').value);
                 delete legacyConfig.radial.viewMode;
@@ -205,15 +210,17 @@ def run_test(webdriver_binary):
                         && !intersects(expand(current.caption), centerRect);
                     if (!centerClear) flowTargetsNonOverlapping = false;
                 }
+                const captionsVisible = document.querySelector('#mouse-field-viewMode').value !== 'icons';
                 const flowGeometryInBounds = centerX - centerRadius >= 0 && centerX + centerRadius <= viewBox.width
                     && centerY - centerRadius >= 0 && centerY + centerRadius <= viewBox.height
                     && flowTargets.length >= 5 && flowTargets.every(item => {
                         const x = Number(item.dataset.targetX);
                         const y = Number(item.dataset.targetY);
                         const radius = Math.max(24, Number(document.querySelector('#mouse-field-nodeSize').value)) / 2;
-                        return x - radius >= 0 && x + radius <= viewBox.width
-                            && Number(item.dataset.captionLeft) >= 0 && Number(item.dataset.captionRight) <= viewBox.width
-                            && Number(item.dataset.captionTop) >= 0 && Number(item.dataset.captionBottom) <= viewBox.height;
+                        const nodeFits = x - radius >= 0 && x + radius <= viewBox.width && y - radius >= 0 && y + radius <= viewBox.height;
+                        const captionFits = !captionsVisible || (Number(item.dataset.captionLeft) >= 0 && Number(item.dataset.captionRight) <= viewBox.width
+                            && Number(item.dataset.captionTop) >= 0 && Number(item.dataset.captionBottom) <= viewBox.height);
+                        return nodeFits && captionFits;
                     });
                 const flowCapacity = Number(flowPreview.dataset.flowPageCapacity);
                 const flowCapacityBounded = flowCapacity > 0 && flowCapacity <= Number(document.querySelector('#mouse-field-itemsPerRing').value) * 3;
@@ -290,10 +297,10 @@ def run_test(webdriver_binary):
                 };
                 const invalidContextsRejected = tryInvalidContexts(['all', 'link']);
                 const emptyContextsRejected = tryInvalidContexts([]);
-                const previewEntry = document.querySelector('#mouse-radial-preview .radial-preview-hit-target[data-entry-id="default-back"]');
+                const previewEntry = document.querySelector('#mouse-radial-preview .radial-preview-hit-target[data-entry-id="' + addedURL?.id + '"]');
                 if (previewEntry)
                     previewEntry.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window}));
-                const previewSelectsTree = document.querySelector('#mouse-entry-tree button.mouse-entry-row[data-entry-id="default-back"]')?.getAttribute('aria-current') === 'true';
+                const previewSelectsTree = document.querySelector('#mouse-entry-tree button.mouse-entry-row[data-entry-id="' + addedURL?.id + '"]')?.getAttribute('aria-current') === 'true';
                 config.radial.entries.push({id:'unknown-fixture-action', kind:'command', label:'Unavailable fixture command', command:'COMMAND_MOUSE_FIXTURE_UNAVAILABLE', url:'', background:false, contexts:['all'], children:[]});
                 document.querySelector('#mouse-json').value = JSON.stringify(config);
                 document.querySelector('#mouse-import').click();
@@ -309,6 +316,7 @@ def run_test(webdriver_binary):
                     initialViewMode,
                     legacyViewModeMigrated,
                     initialConnectionsVisible,
+                    connectionsHideWorks,
                     commandIconUsesStableId,
                     viewMode: viewMode.value,
                     showConnections: connections.checked,
@@ -356,7 +364,7 @@ def run_test(webdriver_binary):
             assert mouse_setup["quickClick"] == "radial" and mouse_setup["quickToggleChecked"] and mouse_setup["toggleSyncedDropdown"] and mouse_setup["dropdownSyncedToggle"], mouse_setup
             assert mouse_setup["edgePolicy"] == "flow" and mouse_setup["previewAnchor"] == "top-left", mouse_setup
             assert mouse_setup["initialViewMode"] == "icons-labels" and mouse_setup["legacyViewModeMigrated"] and mouse_setup["viewMode"] == "icons" and not mouse_setup["showConnections"] and mouse_setup["compatibilityLabelsDerived"], mouse_setup
-            assert mouse_setup["initialConnectionsVisible"] and mouse_setup["commandIconUsesStableId"], mouse_setup
+            assert mouse_setup["initialConnectionsVisible"] and mouse_setup["connectionsHideWorks"] and mouse_setup["commandIconUsesStableId"], mouse_setup
             assert mouse_setup["sampleContextUpdatesMenu"] and mouse_setup["previewContext"] == "link", mouse_setup
             assert mouse_setup["urlHiddenOnPage"] and mouse_setup["urlVisibleOnLink"], mouse_setup
             assert mouse_setup["flowCapacityBounded"] and mouse_setup["flowPreviewFinite"] and mouse_setup["flowGeometryInBounds"] and mouse_setup["flowTargetsNonOverlapping"] and mouse_setup["flowTotalEntries"] >= 5 and "later pages" in mouse_setup["flowNote"], mouse_setup

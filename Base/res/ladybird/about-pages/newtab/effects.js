@@ -45,6 +45,10 @@ const JUNCTION_KATAKANA = 'アイウエオカキクケコサシスセソタチ�
 const JUNCTION_MATRIX = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@#$%^&*()_+-=[]{}|;:,.<>?/~`';
 const JUNCTION_RARE_UPWARD_PROBABILITY = 1 / 10000;
 
+// Local glyph fallback keeps the original emoji drift/rain geometry usable
+// without the reference app's remote emoji catalogue.
+const LOCAL_EMOJI_GLYPHS = Object.freeze(['✨', '🌟', '💫', '🌸', '🍃', '🦋', '🌙', '☀️']);
+
 function clamp(value, low, high) {
   return Math.max(low, Math.min(high, Number(value)));
 }
@@ -915,7 +919,7 @@ function makeKeneScene(width,height,size,documentObject,colors,staticScale) {
   staticCanvas.width=Math.max(1,Math.floor(width*pixelRatio));staticCanvas.height=Math.max(1,Math.floor(height*pixelRatio));
   const ctx=staticCanvas.getContext('2d');
   if(ctx){ctx.setTransform(pixelRatio,0,0,pixelRatio,0,0);ctx.lineCap='round';ctx.lineJoin='round';for(const path of paths){ctx.beginPath();path.points.forEach((point,index)=>index?ctx.lineTo(point.x,point.y):ctx.moveTo(point.x,point.y));ctx.strokeStyle='#0E0F12';ctx.lineWidth=3.4*size;ctx.globalAlpha=path.layer?.2:.24;ctx.stroke();ctx.strokeStyle=colors[path.color];ctx.lineWidth=7*size;ctx.globalAlpha=.025;ctx.stroke();ctx.strokeStyle=colors[path.color];ctx.lineWidth=1.2*size;ctx.globalAlpha=path.layer?.3:.36;ctx.stroke();}for(const j of junctions){ctx.fillStyle=colors[j.color];ctx.globalAlpha=.06;ctx.beginPath();ctx.arc(j.x,j.y,7*size,0,Math.PI*2);ctx.fill();ctx.globalAlpha=.7;ctx.beginPath();ctx.arc(j.x,j.y,1.8*size,0,Math.PI*2);ctx.fill();}ctx.globalAlpha=1;}
-  return{kind:'clanker-kene-weave',width,height,paths,junctions,snakeRoutes,snakes,snakeSeed,staticCanvas,staticScale:pixelRatio};
+  return{kind:'clanker-kene-weave',width,height,paths,junctions,snakeRoutes,snakes,snakeSeed:sceneSeed,staticCanvas,staticScale:pixelRatio};
 }
 
 function drawKene(context,scene,time,pref,colors,reducedMotion) {
@@ -1255,7 +1259,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
     const rain = scene.rain;
     const deltaSeconds = rain.lastTime == null ? 0 : Math.min(50, Math.max(0, time - rain.lastTime)) / 1000;
     rain.lastTime = time;
-    const random = rainRandom(scene);
+    const random = () => rainRandom(scene);
     stepJunctionRain(rain, { controls: {}, deltaSeconds, reduced: reducedMotion, random });
     const drops = rain.drops;
     context.textBaseline = 'alphabetic'; context.textAlign = 'left';

@@ -308,3 +308,110 @@
 }
 
 #tab-mouse .mouse-sample-page a { align-self: flex-end; }
+
+/* Let the radial menu use the whole workbench; keep its controls available below it. */
+#tab-mouse .mouse-mode-card { margin: .55rem 0 .8rem; padding: .7rem .85rem; }
+#tab-mouse .mouse-mode-card > div h3 { margin: .2rem 0; }
+#tab-mouse .mouse-mode-card > div p { margin: .2rem 0 .5rem; }
+#tab-mouse .mouse-mode-options {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
+    gap: .4rem;
+    margin: .45rem 0;
+}
+#tab-mouse .mouse-mode-options label { padding: .45rem .55rem; gap: .45rem; }
+#tab-mouse .mouse-mode-options small { margin-top: .1rem; font-size: .84em; }
+#tab-mouse .mouse-mode-card > .description { margin: .35rem 0; }
+#tab-mouse .mouse-mode-card .mouse-apply-row { margin-top: .45rem; }
+#tab-mouse .mouse-designer-layout { grid-template-columns: minmax(0, 1fr); gap: .65rem; }
+#tab-mouse .mouse-preview-pane { order: 1; padding: .8rem; }
+#tab-mouse .mouse-settings-pane { order: 2; border: 0; padding: 0; background: transparent; }
+#tab-mouse .mouse-controls-details { border: 1px solid var(--mouse-line); border-radius: 9px; padding: .6rem .8rem; background: var(--mouse-panel); }
+#tab-mouse .mouse-controls-details > summary { cursor: pointer; font-weight: 650; }
+#tab-mouse .mouse-controls-details[open] > .mouse-fields { margin-top: .65rem; }
+#tab-mouse .mouse-playground { min-height: 34rem; height: 34rem; }
+#tab-mouse .mouse-sample-surface { position: absolute; inset: 0; display: block; pointer-events: auto; }
+#tab-mouse .mouse-sample-page {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: flex-start;
+    gap: .35rem;
+    padding: .9rem;
+    border: 0;
+    border-radius: 0;
+    background: var(--mouse-surface);
+    color: var(--mouse-muted);
+    text-align: start;
+    pointer-events: auto;
+}
+#tab-mouse .mouse-sample-page small { color: var(--mouse-muted); }
+#tab-mouse .mouse-sample-link,
+#tab-mouse .mouse-sample-image,
+#tab-mouse .mouse-sample-selection,
+#tab-mouse .mouse-sample-media,
+#tab-mouse .mouse-sample-editable {
+    position: absolute;
+    z-index: 1;
+    left: 38%;
+    top: 40%;
+    transform: translate(-50%, -50%);
+    width: min(10rem, 30%);
+    min-height: 2.8rem;
+    box-sizing: border-box;
+    border: 1px solid var(--mouse-line);
+    border-radius: 9px;
+    background: var(--mouse-panel);
+    color: var(--mouse-text);
+    text-align: center;
+    pointer-events: auto;
+}
+#tab-mouse .mouse-sample-link { display: grid; place-items: center; color: var(--mouse-accent); text-decoration: underline; }
+#tab-mouse .mouse-sample-image { left: 62%; width: min(10rem, 30%); height: 6.8rem; min-height: 0; overflow: hidden; padding: .25rem; }
+#tab-mouse .mouse-sample-image svg { display: block; width: 100%; height: calc(100% - 1.15rem); border-radius: 6px; }
+#tab-mouse .mouse-sample-image span { display: block; height: 1rem; color: var(--mouse-muted); font-size: .72rem; }
+#tab-mouse .mouse-sample-selection { top: 63%; display: grid; place-items: center; }
+#tab-mouse .mouse-sample-selection mark { padding: .1rem .2rem; background: color-mix(in srgb, var(--mouse-accent) 28%, transparent); color: inherit; }
+#tab-mouse .mouse-sample-media { left: 62%; top: 63%; font: inherit; cursor: default; }
+#tab-mouse .mouse-sample-editable { left: 50%; top: 82%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .2rem; width: min(13rem, 42%); padding: .4rem; }
+#tab-mouse .mouse-sample-editable input { max-width: 100%; }
+#tab-mouse .mouse-floating-menu {
+    width: min(34rem, 72%, calc(100% - 1rem));
+    height: min(25rem, 74%, calc(100% - 1rem));
+    min-width: 14rem;
+    min-height: 13rem;
+    display: block;
+    overflow: visible;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+}
+#tab-mouse .mouse-preview-frame { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; overflow: visible; border: 0; border-radius: 0; background: transparent; }
+#mouse-radial-preview { width: 100%; height: 100%; min-height: 0; overflow: visible; }
+#tab-mouse .mouse-preview-drag-handle {
+    position: absolute;
+    z-index: 5;
+    top: .25rem;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 1.9rem;
+    height: 1.45rem;
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--mouse-line);
+    border-radius: 1rem;
+    background: color-mix(in srgb, var(--mouse-panel) 90%, transparent);
+    color: var(--mouse-muted);
+    font-size: 0;
+    line-height: 1;
+    box-shadow: 0 1px 4px color-mix(in srgb, black 15%, transparent);
+}
+#tab-mouse .mouse-preview-drag-handle::before { content: "⠿"; font-size: .85rem; }
+#tab-mouse .mouse-preview-drag-handle.is-dragging { outline: 2px solid var(--mouse-accent); }
+@media (max-width: 700px) {
+    #tab-mouse .mouse-playground { min-height: 31rem; height: 31rem; }
+    #tab-mouse .mouse-floating-menu { width: min(34rem, 72%, calc(100% - .75rem)); height: min(25rem, 74%, calc(100% - .75rem)); }
+}

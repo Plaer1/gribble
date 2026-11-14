@@ -1599,21 +1599,27 @@
                     <div class="mouse-section-heading"><div><h3 id="mouse-radial-heading">Radial menu designer</h3><p class="description">Edit a draft, inspect the preview, then Apply. Preview items never run browser commands.</p></div><span id="mouse-radial-status" class="mouse-status" role="status" aria-live="polite">Loading Mouse settings…</span></div>
                     <div class="mouse-designer-layout">
                         <section class="mouse-settings-pane" aria-label="Radial menu settings">
-                            <div id="mouse-radial-fields" class="mouse-fields"></div>
-                            <details class="mouse-json-panel"><summary>Import or export complete configuration</summary>
-                                <label for="mouse-json">Complete Mouse configuration JSON</label><textarea id="mouse-json" rows="8" spellcheck="false"></textarea>
-                                <div class="mouse-action-row"><button id="mouse-export" type="button" class="secondary-button">Show draft JSON</button><button id="mouse-import" type="button" class="secondary-button">Import JSON to draft</button></div>
+                            <details id="mouse-controls-details" class="mouse-controls-details"><summary>View, motion, and advanced settings</summary>
+                                <div id="mouse-radial-fields" class="mouse-fields"></div>
+                                <details class="mouse-json-panel"><summary>Import or export complete configuration</summary>
+                                    <label for="mouse-json">Complete Mouse configuration JSON</label><textarea id="mouse-json" rows="8" spellcheck="false"></textarea>
+                                    <div class="mouse-action-row"><button id="mouse-export" type="button" class="secondary-button">Show draft JSON</button><button id="mouse-import" type="button" class="secondary-button">Import JSON to draft</button></div>
+                                </details>
                             </details>
                         </section>
                         <section class="mouse-preview-pane" aria-label="Floating menu playground and shortcut editor">
                             <div class="mouse-toolbar"><label for="mouse-preview-context">Sample context</label><select id="mouse-preview-context"><option value="page">Page background</option><option value="link">Link</option><option value="image">Image</option><option value="media">Media</option><option value="editable">Editable field</option><option value="selection">Selected text</option></select><label for="mouse-preview-anchor">Preview origin</label><select id="mouse-preview-anchor"><option value="center">Center</option><option value="left">Left edge</option><option value="right">Right edge</option><option value="top">Top edge</option><option value="bottom">Bottom edge</option><option value="top-left">Upper-left corner</option><option value="top-right">Upper-right corner</option><option value="bottom-left">Lower-left corner</option><option value="bottom-right">Lower-right corner</option></select></div>
                             <p id="mouse-preview-breadcrumb" class="description">Preview · Page background · Top level</p>
                             <div class="mouse-playground" id="mouse-playground" aria-label="Drag the radial menu over a sample to preview that context; no sample action is executed">
-                                <div class="mouse-sample-surface">
-                                    <div class="mouse-sample-page" data-mouse-sample-context="page">Page background sample <a href="#mouse-preview-link" data-mouse-sample-context="link">Sample link</a></div>
-                                    <div class="mouse-sample-image" data-mouse-sample-context="image" role="img" aria-label="Decorative sample image"><span>Photo sample</span></div>
-                                    <div class="mouse-sample-selection" data-mouse-sample-context="selection"><mark data-mouse-sample-context="selection">Selected text sample</mark></div>
-                                    <button type="button" class="mouse-sample-media" data-mouse-sample-context="media">Muted media sample — no network</button>
+                                <div class="mouse-sample-surface" aria-label="Offline context examples">
+                                    <div class="mouse-sample-page" data-mouse-sample-context="page"><span>Page background</span><small>Drag the menu here for page actions.</small></div>
+                                    <a class="mouse-sample-link" href="#mouse-preview-link" data-mouse-sample-context="link">Sample link</a>
+                                    <div class="mouse-sample-image" data-mouse-sample-context="image" role="img" aria-label="Offline illustrative image context sample">
+                                        <svg viewBox="0 0 280 150" aria-hidden="true"><rect width="280" height="150" fill="#c7e3ec"/><circle cx="218" cy="36" r="18" fill="#f3ce7a"/><path d="M0 108 65 48l58 59 40-42 78 73H0Z" fill="#6f9a79"/><path d="m118 106 45-41 78 73h-129Z" fill="#54788c"/><path d="M0 123c40-18 76 10 116-2s81-9 164 5v24H0Z" fill="#789c6b"/></svg>
+                                        <span>Offline image illustration</span>
+                                    </div>
+                                    <div class="mouse-sample-selection" data-mouse-sample-context="selection"><mark>Highlighted text</mark></div>
+                                    <button type="button" class="mouse-sample-media" data-mouse-sample-context="media">Muted media sample · no network</button>
                                     <label class="mouse-sample-editable" data-mouse-sample-context="editable">Editable field <input type="text" value="Type in this example field" aria-label="Example website field" /></label>
                                 </div>
                                 <div class="mouse-floating-menu" id="mouse-floating-menu" aria-label="Floating radial menu preview">

@@ -139,7 +139,7 @@ def run_test(webdriver_binary, graphical):
                 select_engine(engine)
                 assert state() == [True, False, f"Sends what you type to {engine}."]
             select_engine("Mojeek")
-            assert state() == [True, True, "Search suggestions aren't available for Mojeek."]
+            assert state() == [True, True, "Suggestions aren't available for Mojeek."]
             select_engine("DuckDuckGo")
             assert state() == [True, False, "Sends what you type to DuckDuckGo."]
             select_engine("Brave")
