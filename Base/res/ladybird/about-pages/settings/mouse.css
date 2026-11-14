@@ -420,3 +420,30 @@
 #mouse-radial-preview .radial-preview-item.is-preview-home { cursor: pointer; }
 #mouse-radial-preview .radial-preview-item.is-disabled-home { opacity: .38; cursor: not-allowed; }
 #mouse-radial-preview .radial-preview-item.is-native-sample { opacity: .72; cursor: default; }
+
+/* Flow previews page through every home/sample when the viewport cannot fit them all. */
+#tab-mouse .mouse-floating-menu { position: absolute; }
+#tab-mouse .mouse-preview-frame { inset: 0 0 2.35rem; width: auto; height: auto; }
+#tab-mouse .radial-preview-pager {
+    position: absolute;
+    z-index: 8;
+    left: 50%;
+    bottom: .15rem;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: .4rem;
+    width: max-content;
+    max-width: calc(100% - .5rem);
+    padding: .15rem .35rem;
+    border: 1px solid var(--mouse-line);
+    border-radius: 1rem;
+    background: var(--mouse-panel);
+    color: var(--mouse-text);
+    font-size: .75rem;
+    pointer-events: auto;
+}
+#tab-mouse .radial-preview-pager[hidden] { display: none; }
+#tab-mouse .radial-preview-pager button { min-width: 1.7rem; min-height: 1.55rem; padding: 0 .3rem; line-height: 1; }
+#tab-mouse #radial-preview-page-status { white-space: nowrap; }

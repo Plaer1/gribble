@@ -164,25 +164,33 @@ const fieldInputs = new Map();
 const preview = createRadialPreview(previewSvg, {
     select: id => { selectedEntryId = id; libraryDetails.open = true; renderEditor(); },
     reorder: reorderEntries,
+    pageChanged: updatePreviewFlowNote,
     enter: id => enterPreviewBranch(id),
     back: () => leaveFolder(),
     cancel: () => { previewParentId = null; previewHomeId = null; selectedEntryId = null; renderEditor(); setStatus("Preview closed. No browser command was run."); },
 });
 
-function renderPreview()
+function updatePreviewFlowNote()
 {
-    preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null || previewHomeId !== null, previewAnchor.value, true);
     const capacity = Number(previewSvg.dataset.flowPageCapacity) || 0;
     const total = Number(previewSvg.dataset.flowTotalEntries) || 0;
     const canvasCount = Number(previewSvg.dataset.flowCanvasEntries) || 0;
     const canvasSummary = canvasCount === total
         ? `The preview lays out all ${total} visible entries.`
-        : `The preview lays out ${canvasCount} entries; all ${total} remain available in the shortcut tree.`;
+        : `The preview lays out ${canvasCount} entries; all ${total} remain available through the preview pages and shortcut tree.`;
+    const pageIndex = Number(previewSvg.dataset.flowPageIndex) || 0;
+    const pageCount = Number(previewSvg.dataset.flowPageCount) || 1;
     previewFlowNote.textContent = draft.radial.edgePolicy === "flow"
         ? (capacity === 0
             ? `No full-size target fits in this preview viewport. ${canvasSummary}`
-            : `Native Flow preview: up to ${capacity} full-size targets fit on this page; ${Math.max(0, total - capacity)} continue on later pages. ${canvasSummary}`)
+            : `Native Flow preview · page ${pageIndex + 1} of ${pageCount}: up to ${capacity} full-size targets per page. Use the menu pager to reach every home and sample on later pages. ${canvasSummary}`)
         : `The canvas keeps all ${total} entries visible for editing. Native ${draft.radial.edgePolicy === "fit" ? "Fit" : "Clamp"} placement can show a different number of actions for each context.`;
+}
+
+function renderPreview()
+{
+    preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null || previewHomeId !== null, previewAnchor.value, true);
+    updatePreviewFlowNote();
 }
 
 function setStatus(message, isError = false)
@@ -686,6 +694,7 @@ function nativeSample(id, label, icon)
         label,
         icon,
         previewOnly: true,
+        available: true,
         previewDescription: "Representative native menu action; actual availability and state depend on the browser context.",
     };
 }
@@ -723,7 +732,9 @@ function nativeBranchMenuPreviewEntries(context)
 function availablePreviewEntry(entry)
 {
     const available = entry.kind !== "command" || catalogById.has(entry.command);
-    return { ...entry, available, previewNativeAlias: NATIVE_ALIAS_STOCK_IDS.has(entry.id) && BUILTIN_ALIAS_COMMANDS.get(entry.id) === entry.command };
+    const nativeAlias = entry.previewNativeAlias === true && draft.radial.includeChromeMenus
+        && NATIVE_ALIAS_STOCK_IDS.has(entry.id) && BUILTIN_ALIAS_COMMANDS.get(entry.id) === entry.command;
+    return { ...entry, available, previewNativeAlias: nativeAlias };
 }
 
 function isStockAlias(entry)

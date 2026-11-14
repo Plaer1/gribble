@@ -227,6 +227,62 @@ function flowSlots(radial, count, width, height, anchor, targetLimit = count, su
                 break;
         }
     }
+
+    // A narrow viewport can have enough room for vertically stacked targets even when
+    // the hex lattice's horizontal stride cannot place its first ring. Try the same
+    // full-size footprints on the center axis; never scale captions or nodes to force a fit.
+    if (packed.length === 0 && requestedLimit > 0) {
+        const fallbackCandidates = [];
+        const maximumRow = Math.ceil(diagonal / Math.max(1, verticalSpacing)) + 2;
+        for (let row = 0; row <= maximumRow; ++row) {
+            const distance = minimumCenterDistance + row * verticalSpacing;
+            for (const direction of [-1, 1]) {
+                const y = center.y + direction * distance;
+                fallbackCandidates.push({
+                    center: { x: center.x, y },
+                    distance,
+                    angle: direction < 0 ? -90 : 90,
+                });
+            }
+        }
+        fallbackCandidates.sort((a, b) => {
+            const aOrder = angularProgress(a.angle);
+            const bOrder = angularProgress(b.angle);
+            return aOrder !== bOrder ? aOrder - bOrder : a.distance - b.distance;
+        });
+        for (const candidate of fallbackCandidates) {
+            const { x, y } = candidate.center;
+            const nodeRect = { left: x - nodeRadius, top: y - nodeRadius, right: x + nodeRadius, bottom: y + nodeRadius };
+            const captionRect = captionWidth > 0
+                ? { left: x - captionWidth / 2, top: nodeRect.bottom + 3, right: x + captionWidth / 2, bottom: nodeRect.bottom + 27 }
+                : null;
+            if (nodeRect.left < 0 || nodeRect.top < 0 || nodeRect.right > width || nodeRect.bottom > height)
+                continue;
+            if (captionRect && (captionRect.left < 0 || captionRect.top < 0 || captionRect.right > width || captionRect.bottom > height))
+                continue;
+            if (Math.hypot(x - center.x, y - center.y) < minimumCenterDistance)
+                continue;
+            if (captionRect && rectangleIntersects(expandedRectangle(captionRect, 4), centerRect))
+                continue;
+            const overlaps = packed.some(existing => {
+                if (Math.hypot(x - existing.center.x, y - existing.center.y) + 0.01 < nodeSize + 12)
+                    return true;
+                if (!captionWidth)
+                    return false;
+                const captionFootprint = expandedRectangle(captionRect, 4);
+                const existingCaptionFootprint = expandedRectangle(existing.captionRect, 4);
+                return rectangleIntersects(captionFootprint, existingCaptionFootprint)
+                    || rectangleIntersects(captionFootprint, existing.nodeRect)
+                    || rectangleIntersects(existingCaptionFootprint, nodeRect);
+            });
+            if (overlaps)
+                continue;
+            packed.push({ ...candidate, nodeRect, captionRect });
+            if (packed.length >= requestedLimit)
+                break;
+        }
+    }
+
     return {
         center,
         rawAnchor,
@@ -286,7 +342,36 @@ export function createRadialPreview(svg, callbacks)
 {
     let config = null;
     let entries = [];
+    let allEntries = [];
     let selectedId = null;
+    let pageIndex = 0;
+    let entrySetKey = "";
+    let lastRenderArguments = null;
+    let lastViewportWidth = 0;
+    let lastViewportHeight = 0;
+    const pager = document.createElement("nav");
+    pager.className = "radial-preview-pager";
+    pager.id = "radial-preview-pager";
+    pager.setAttribute("aria-label", "Radial preview pages");
+    const previousPageButton = document.createElement("button");
+    previousPageButton.type = "button";
+    previousPageButton.id = "radial-preview-page-back";
+    previousPageButton.className = "secondary-button";
+    previousPageButton.setAttribute("aria-label", "Previous preview page");
+    previousPageButton.textContent = "‹";
+    const pageStatus = document.createElement("span");
+    pageStatus.id = "radial-preview-page-status";
+    pageStatus.setAttribute("aria-live", "polite");
+    const nextPageButton = document.createElement("button");
+    nextPageButton.type = "button";
+    nextPageButton.id = "radial-preview-page-next";
+    nextPageButton.className = "secondary-button";
+    nextPageButton.setAttribute("aria-label", "Next preview page");
+    nextPageButton.textContent = "›";
+    pager.append(previousPageButton, pageStatus, nextPageButton);
+    svg.parentElement?.parentElement?.append(pager);
+    previousPageButton.addEventListener("click", () => changePage(-1));
+    nextPageButton.addEventListener("click", () => changePage(1));
     let submenu = false;
     let animationFrame = 0;
     let visible = false;
@@ -301,12 +386,25 @@ export function createRadialPreview(svg, callbacks)
     let lastCompact = false;
     let lastRender = 0;
     const velocities = new Map();
+    function rerenderForViewportChange()
+    {
+        const width = svg.parentElement?.clientWidth ?? 0;
+        const height = svg.parentElement?.clientHeight ?? 0;
+        if (width <= 0 || height <= 0 || (Math.abs(width - lastViewportWidth) <= 1 && Math.abs(height - lastViewportHeight) <= 1))
+            return;
+        lastViewportWidth = width;
+        lastViewportHeight = height;
+        if (config && lastRenderArguments)
+            render(...lastRenderArguments);
+    }
     const observer = new IntersectionObserver(records => {
         visible = records.some(record => record.isIntersecting && record.intersectionRatio > 0);
-        if (visible)
+        if (visible) {
+            rerenderForViewportChange();
             schedule();
-        else
+        } else {
             stop();
+        }
     });
     observer.observe(svg);
 
@@ -367,22 +465,32 @@ export function createRadialPreview(svg, callbacks)
     }
 
     const artboardResizeObserver = typeof ResizeObserver === "function"
-        ? new ResizeObserver(() => { if (centerWhenVisible) centerArtboard(); })
+        ? new ResizeObserver(() => {
+            rerenderForViewportChange();
+            if (centerWhenVisible)
+                centerArtboard();
+        })
         : null;
     artboardResizeObserver?.observe(svg.parentElement);
 
     function render(radial, items, chosenId, _context, isSubmenu, previewAnchor = "center", compact = false)
     {
         config = radial;
+        lastRenderArguments = [radial, items, chosenId, _context, isSubmenu, previewAnchor, compact];
         lastCompact = compact;
-        entries = items;
+        allEntries = items;
+        const nextEntrySetKey = items.map(entry => entry.id).join("\u0000");
+        if (nextEntrySetKey !== entrySetKey) {
+            entrySetKey = nextEntrySetKey;
+            pageIndex = 0;
+        }
         selectedId = chosenId;
         submenu = isSubmenu;
         if (previewAnchor !== lastAnchor) {
             centerWhenVisible = true;
             lastAnchor = previewAnchor;
         }
-        resizeArtboard(config, entries, submenu, compact);
+        resizeArtboard(config, allEntries, submenu, compact);
         const { width, height } = dimensions();
         const viewport = svg.parentElement;
         let submenuOutwardAngle = null;
@@ -399,24 +507,34 @@ export function createRadialPreview(svg, callbacks)
         const viewportHeight = Math.max(1, viewport.clientHeight);
         const pageBudget = clamp(Math.max(1, config.itemsPerRing) * 3, 1, 72);
         // A settings preview has no live parent-origin/parent-node geometry, so only the root template can be proven unshifted.
-        const canKeepTemplate = config.edgePolicy === "flow" && !submenu && previewAnchor === "center" && entries.length <= pageBudget;
+        const canKeepTemplate = config.edgePolicy === "flow" && !submenu && previewAnchor === "center" && allEntries.length <= pageBudget;
         const viewportTemplate = canKeepTemplate
-            ? layoutPositions(config, entries, viewportWidth, viewportHeight, submenu)
+            ? layoutPositions(config, allEntries, viewportWidth, viewportHeight, submenu)
             : null;
-        const keepTemplate = canKeepTemplate && templateFits(config, viewportTemplate, viewportWidth, viewportHeight, entries.length);
+        const keepTemplate = canKeepTemplate && templateFits(config, viewportTemplate, viewportWidth, viewportHeight, allEntries.length);
         let positions;
+        let pageCapacity = allEntries.length;
+        let pageCount = 1;
+        let pageEntries = allEntries;
         let canvasGeometry = null;
         let viewportGeometry = null;
         if (config.edgePolicy === "flow") {
             if (compact) {
-                canvasGeometry = flowSlots(config, entries.length, width, height, previewAnchor, pageBudget, submenuOutwardAngle);
+                // Measure real viewport capacity first, then render a stable slice. Pager buttons
+                // keep every home and every native sample reachable at narrow/headless sizes.
+                canvasGeometry = flowSlots(config, pageBudget, width, height, previewAnchor, pageBudget, submenuOutwardAngle);
                 viewportGeometry = canvasGeometry;
-                positions = canvasGeometry.positions;
+                pageCapacity = Math.min(pageBudget, viewportGeometry.pageCapacity);
+                pageCount = pageCapacity > 0 ? Math.max(1, Math.ceil(allEntries.length / pageCapacity)) : 1;
+                pageIndex = Math.min(pageIndex, pageCount - 1);
+                pageEntries = pageCapacity > 0 ? allEntries.slice(pageIndex * pageCapacity, (pageIndex + 1) * pageCapacity) : [];
+                positions = canvasGeometry.positions.slice(0, pageEntries.length);
+                canvasGeometry.positions = positions;
             } else {
-                canvasGeometry = flowSlots(config, entries.length, width, height, previewAnchor, entries.length, submenuOutwardAngle);
+                canvasGeometry = flowSlots(config, allEntries.length, width, height, previewAnchor, allEntries.length, submenuOutwardAngle);
                 viewportGeometry = keepTemplate
-                    ? { center: { x: viewportWidth / 2, y: viewportHeight / 2 }, rawAnchor: { x: viewportWidth / 2, y: viewportHeight / 2 }, centerRadius: Math.max(config.deadZone, 16), positions: viewportTemplate, pageCapacity: entries.length, totalSlots: entries.length, captionWidth: flowLabelWidth(config, viewportWidth) }
-                    : flowSlots(config, entries.length, viewportWidth, viewportHeight, previewAnchor, pageBudget, submenuOutwardAngle);
+                    ? { center: { x: viewportWidth / 2, y: viewportHeight / 2 }, rawAnchor: { x: viewportWidth / 2, y: viewportHeight / 2 }, centerRadius: Math.max(config.deadZone, 16), positions: viewportTemplate, pageCapacity: allEntries.length, totalSlots: allEntries.length, captionWidth: flowLabelWidth(config, viewportWidth) }
+                    : flowSlots(config, allEntries.length, viewportWidth, viewportHeight, previewAnchor, pageBudget, submenuOutwardAngle);
                 if (keepTemplate) {
                     const dx = canvasGeometry.center.x - viewportWidth / 2;
                     const dy = canvasGeometry.center.y - viewportHeight / 2;
@@ -425,16 +543,30 @@ export function createRadialPreview(svg, callbacks)
                 } else {
                     positions = canvasGeometry.positions;
                 }
+                pageCapacity = allEntries.length;
+                pageEntries = allEntries;
             }
         } else {
-            positions = layoutPositions(config, entries, width, height, submenu);
+            positions = layoutPositions(config, allEntries, width, height, submenu);
+            pageEntries = allEntries;
+            pageCapacity = allEntries.length;
         }
+        entries = pageEntries;
+        pageCount = config.edgePolicy === "flow" && compact && pageCapacity > 0 ? Math.max(1, Math.ceil(allEntries.length / pageCapacity)) : 1;
+        pageIndex = Math.min(pageIndex, pageCount - 1);
         const origin = config.edgePolicy === "flow" ? canvasGeometry.center : { x: width / 2, y: height / 2 };
         targetPositions = positions;
-        svg.dataset.flowPageCapacity = String(viewportGeometry?.pageCapacity ?? entries.length);
-        svg.dataset.flowTotalEntries = String(entries.length);
+        svg.dataset.flowPageCapacity = String(pageCapacity);
+        svg.dataset.flowTotalEntries = String(allEntries.length);
+        svg.dataset.flowPageIndex = String(pageIndex);
+        svg.dataset.flowPageCount = String(pageCount);
         svg.dataset.flowAvailableSlots = String(viewportGeometry?.totalSlots ?? entries.length);
         svg.dataset.flowCanvasEntries = String(positions.length);
+        pager.hidden = !(config.edgePolicy === "flow" && compact && pageCount > 1);
+        pageStatus.textContent = `Page ${pageIndex + 1} of ${pageCount} · ${allEntries.length} entries`;
+        previousPageButton.disabled = pageIndex <= 0;
+        nextPageButton.disabled = pageIndex >= pageCount - 1;
+        callbacks.pageChanged?.(pageIndex, pageCount);
         const scale = Math.min(1, width / 520, height / 390);
         const center = origin;
         focusPoint = origin;
@@ -526,7 +658,7 @@ export function createRadialPreview(svg, callbacks)
                 "data-entry-id": entry.previewOnly ? undefined : entry.id,
                 "aria-pressed": !entry.previewOnly && entry.id === selectedId,
                 "aria-disabled": entry.previewDisabled ? "true" : undefined,
-                "aria-label": entry.kind === "command" && !entry.available ? `${entryName}, unavailable` : entryName,
+                "aria-label": entry.kind === "command" && entry.available === false ? `${entryName}, unavailable` : entryName,
                 "aria-description": previewDescription,
                 title: previewDescription,
             });
@@ -551,8 +683,9 @@ export function createRadialPreview(svg, callbacks)
                 group.append(node("text", { x: 0, y: 5, class: "radial-preview-glyph", "text-anchor": "middle" }, marker));
             }
             if (showLabels) {
-                const label = entry.label || entry.command || entry.url || (entry.kind === "submenu" ? "Folder" : "Untitled");
-                const max = Math.max(8, Math.min(entries.length > 10 ? 12 : 80, Math.floor(radial.labelWidth / 7)));
+                const fullLabel = entry.label || entry.command || entry.url || (entry.kind === "submenu" ? "Folder" : "Untitled");
+                const label = entry.previewOnly && fullLabel.startsWith("Native sample · ") ? fullLabel.slice("Native sample · ".length) : fullLabel;
+                const max = Math.max(8, Math.min(radial.edgePolicy === "flow" ? 80 : (entries.length > 10 ? 12 : 80), Math.floor(radial.labelWidth / 7)));
                 const display = label.length > max ? `${label.slice(0, max - 1)}…` : label;
                 const flowLabel = radial.edgePolicy === "flow";
                 group.append(node("text", { x: flowLabel ? 0 : radial.nodeSize * scale * 0.56, y: flowLabel ? Math.max(24, radial.nodeSize) * scale / 2 + 19 : 4, class: "radial-preview-label", "text-anchor": flowLabel ? "middle" : "start" }, display));
@@ -647,6 +780,18 @@ export function createRadialPreview(svg, callbacks)
         }
     }
 
+    function changePage(delta)
+    {
+        if (!config || !lastCompact || config.edgePolicy !== "flow")
+            return;
+        const count = Number(svg.dataset.flowPageCount) || 1;
+        const next = clamp(pageIndex + delta, 0, count - 1);
+        if (next === pageIndex)
+            return;
+        pageIndex = next;
+        render(...lastRenderArguments);
+    }
+
     function animate(now)
     {
         animationFrame = 0;
@@ -726,7 +871,7 @@ export function createRadialPreview(svg, callbacks)
 
     document.addEventListener("visibilitychange", () => document.hidden ? stop() : schedule());
     reducedMotion.addEventListener?.("change", () => motionAllowed() ? schedule() : stop());
-    window.addEventListener("resize", () => { if (config) render(config, entries, selectedId, "page", submenu, lastAnchor, lastCompact); });
+    window.addEventListener("resize", () => { if (config && lastRenderArguments) render(...lastRenderArguments); });
     function centerView()
     {
         centerWhenVisible = true;
