@@ -925,7 +925,7 @@ function makeKeneScene(width,height,size,documentObject,colors,staticScale) {
 function drawKene(context,scene,time,pref,colors,reducedMotion) {
   const{width,height,staticCanvas}=scene,size=pref.size,intensity=pref.intensity,renderTime=reducedMotion?0:time;
   context.lineCap='round';context.lineJoin='round';
-  if(staticCanvas)context.drawImage(staticCanvas,0,0,staticCanvas.width,staticCanvas.height,0,0,width,height);
+  if(staticCanvas){context.save();context.globalAlpha*=intensity;context.drawImage(staticCanvas,0,0,staticCanvas.width,staticCanvas.height,0,0,width,height);context.restore();}
   const snakeCount=7,baseTraverse=16000;
   for(let signalIndex=0;signalIndex<snakeCount;signalIndex++){
     if(!scene.snakeRoutes.length||!scene.snakes[signalIndex])break;

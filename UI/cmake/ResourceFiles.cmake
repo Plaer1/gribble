@@ -224,6 +224,7 @@ set(ABOUT_PAGES
     about.html
     blocking.html
     bookmarks.html
+    browser-background.js
     crashes.html
     downloads.html
     history.html

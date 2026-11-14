@@ -1,5 +1,4 @@
 import { createWeatherWidget } from "./weather.js";
-import { createDashboardEffect, OPEN_CLANK_EFFECT_PATTERNS } from "./effects.js";
 
 /*
  * Copyright (c) 2026-present, the Ladybird developers.
@@ -50,7 +49,6 @@ let weatherWidget = null;
 let weatherObserver = null;
 let weatherInViewport = false;
 let weatherPageVisible = document.visibilityState === "visible";
-let dashboardEffect = null;
 
 const MAX_NOTES_UTF8_BYTES = 16 * 1024;
 const MAX_DASHBOARD_REVISION = "18446744073709551615";
@@ -66,28 +64,14 @@ const dashboardSearch = document.querySelector("#dashboard-search");
 const dashboardSearchInput = document.querySelector("#dashboard-search-query");
 const dashboardSearchStatus = document.querySelector("#dashboard-search-status");
 const dashboardLocalSearchResults = document.querySelector("#dashboard-local-search-results");
-const dashboardEffectsHost = document.querySelector("#dashboard-effects-host");
-let backgroundPreferences = { enabled: false, pattern: "none", color: "", intensity: 0.65, size: 1 };
+const NEW_TAB_BACKGROUND_FALLBACK_ATTRIBUTE = "data-ladybird-newtab-background-fallback";
 
-function applyBackgroundPreferences(value) {
-    if (!value || typeof value !== "object") return;
-    const baseColor = typeof value.baseColor === "string" && /^#[0-9a-f]{6}$/i.test(value.baseColor) ? value.baseColor : "";
-    backgroundPreferences = {
-        enabled: value.enabled === true,
-        pattern: OPEN_CLANK_EFFECT_PATTERNS.includes(value.pattern) ? value.pattern : "none",
-        color: typeof value.color === "string" && /^#[0-9a-f]{6}$/i.test(value.color) ? value.color : "",
-        intensity: Number.isFinite(value.intensity) ? Math.max(0, Math.min(1, value.intensity)) : 0.65,
-        size: Number.isFinite(value.size) ? Math.max(0.25, Math.min(3, value.size)) : 1,
-    };
-    if (baseColor) document.documentElement.style.setProperty("--dashboard-base-color", baseColor);
-    else document.documentElement.style.removeProperty("--dashboard-base-color");
-    dashboardEffect?.updatePreferences(backgroundPreferences);
-}
-
-function initializeBackgroundEffect(value) {
-    applyBackgroundPreferences(value);
-    dashboardEffect ??= createDashboardEffect({ host: dashboardEffectsHost, preferences: backgroundPreferences, windowObject: window, documentObject: document, matchMedia: window.matchMedia.bind(window) });
-    dashboardEffect.setVisible(document.visibilityState === "visible");
+function updateNewTabBackgroundFallback(value) {
+    const root = document.documentElement;
+    if (value && typeof value === "object")
+        root.setAttribute(NEW_TAB_BACKGROUND_FALLBACK_ATTRIBUTE, JSON.stringify(value));
+    else
+        root.removeAttribute(NEW_TAB_BACKGROUND_FALLBACK_ATTRIBUTE);
 }
 
 function setStatus(message) {
@@ -1084,7 +1068,6 @@ document.addEventListener("visibilitychange", () => {
     startTimers();
     weatherPageVisible = document.visibilityState === "visible";
     updateWeatherActivity();
-    dashboardEffect?.setVisible(weatherPageVisible);
 });
 window.addEventListener("blur", cancelWidgetPointerDrag);
 document.addEventListener("keydown", event => {
@@ -1105,9 +1088,6 @@ window.addEventListener("pagehide", () => {
     weatherWidget?.setVisible(false);
     weatherWidget?.dispose();
     weatherWidget = null;
-    dashboardEffect?.setVisible(false);
-    dashboardEffect?.dispose();
-    dashboardEffect = null;
     resourceSamples.length = 0;
     refreshResourceWidget();
 });
@@ -1138,7 +1118,7 @@ document.addEventListener("WebUIMessage", event => {
             return;
         }
         settings = data.settings;
-        initializeBackgroundEffect(data.newTabBackground);
+        updateNewTabBackgroundFallback(data.newTabBackgroundFallback);
         favorites = Array.isArray(data.favorites) ? data.favorites : [];
         favoriteCount = Number.isInteger(data.favoriteCount) ? data.favoriteCount : favorites.length;
         favoritesTruncated = Boolean(data.favoritesTruncated);
@@ -1150,7 +1130,7 @@ document.addEventListener("WebUIMessage", event => {
         if (data.favoritesError)
             setStatus(data.favoritesError);
     } else if (name === "dashboardBackgroundChanged") {
-        applyBackgroundPreferences(data);
+        updateNewTabBackgroundFallback(data?.fallback);
     } else if (name === "dashboardLocalSearchResults") {
         if (!isCanonicalUnsignedDecimalIdentifier(data?.requestId)) return;
         dashboardLocalSearchRequestId = data.requestId;

@@ -395,7 +395,13 @@ WebView::NewTabBackground NewTabPage::legacy_new_tab_background(JsonObject const
 
 void NewTabPage::appearance_changed()
 {
-    send_message("dashboardBackgroundChanged"_string, current_new_tab_background());
+    JsonObject data;
+    auto const& appearance = Application::settings().appearance();
+    if (m_is_private == WebView::IsPrivate::Yes && !appearance.new_tab_background.has_value() && m_private_new_tab_background.has_value())
+        data.set("fallback"sv, current_new_tab_background());
+    else
+        data.set("fallback"sv, JsonValue {});
+    send_message("dashboardBackgroundChanged"_string, move(data));
 }
 
 void NewTabPage::load_dashboard()
@@ -428,7 +434,8 @@ void NewTabPage::load_dashboard()
     }
     JsonObject result;
     result.set("settings"sv, state.value().settings);
-    result.set("newTabBackground"sv, current_new_tab_background());
+    if (m_is_private == WebView::IsPrivate::Yes && !application_settings.appearance().new_tab_background.has_value() && m_private_new_tab_background.has_value())
+        result.set("newTabBackgroundFallback"sv, current_new_tab_background());
     result.set("private"sv, m_is_private == WebView::IsPrivate::Yes);
     auto const& search_settings = Application::settings().search_engine_settings();
     result.set("searchFieldEnabled"sv, search_settings.search_field_enabled);

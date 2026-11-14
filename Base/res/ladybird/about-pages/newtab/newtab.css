@@ -29,7 +29,6 @@ main {
     width: min(78rem, calc(100% - 2.5rem));
     margin: clamp(1.5rem, 5vh, 4rem) auto 4rem;
 }
-#dashboard-effects-host { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
 
 h1, h2, h3, p { margin-top: 0; }
 h1 { margin-bottom: 0; font-size: clamp(2rem, 5vw, 3.25rem); letter-spacing: -0.04em; }
