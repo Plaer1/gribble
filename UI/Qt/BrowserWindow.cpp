@@ -1235,7 +1235,8 @@ void BrowserWindow::show_magic_box()
     auto input = dialog_guard->query();
     dialog_guard->deleteLater();
     if (origin_window && origin_tab && origin_window->current_tab() == origin_tab.data()
-        && origin_window->isActiveWindow() && previous_focus && previous_focus->window() == origin_window.data())
+        && Application::the().active_window_if_any() == origin_window.data()
+        && previous_focus && previous_focus->window() == origin_window.data())
         previous_focus->setFocus(Qt::OtherFocusReason);
     if (dialog_result != QDialog::Accepted || !origin_window || !origin_tab)
         return;
@@ -1244,7 +1245,7 @@ void BrowserWindow::show_magic_box()
         auto origin_is_unchanged = [&] {
             if (!origin_window || !origin_tab || origin_window->current_tab() != origin_tab.data()
                 || origin_tab->logical_tab_id() != origin_tab_id
-                || origin_tab->view().view_id() != origin_view_id || !origin_window->isActiveWindow()
+                || origin_tab->view().view_id() != origin_view_id
                 || Application::the().active_window_if_any() != origin_window.data()
                 || origin_tab->view().url().serialize() != origin_url)
                 return false;
@@ -1263,8 +1264,8 @@ void BrowserWindow::show_magic_box()
 
         if (selected->kind == MagicBoxDialog::ItemKind::Command) {
             auto command_id = selected->id.toUtf8();
-            (void)BrowserCommandDispatcher::dispatch(*origin_tab,
-                { command_id.constData(), static_cast<size_t>(command_id.size()) }, {});
+            (void)BrowserCommandDispatcher::dispatch_from_active_modal_owner(*origin_tab,
+                { command_id.constData(), static_cast<size_t>(command_id.size()) });
             return;
         }
 

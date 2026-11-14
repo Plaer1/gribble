@@ -22,6 +22,10 @@ struct BrowserCommandInvocationContext {
 class BrowserCommandDispatcher {
 public:
     static bool dispatch(Tab&, StringView command_id, BrowserCommandInvocationContext const&);
+    static bool dispatch_from_active_modal_owner(Tab&, StringView command_id);
+
+private:
+    static bool dispatch_impl(Tab&, StringView command_id, BrowserCommandInvocationContext const&, bool allow_active_modal_owner);
 };
 
 }

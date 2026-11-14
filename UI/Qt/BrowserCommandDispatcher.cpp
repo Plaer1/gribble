@@ -36,9 +36,25 @@ namespace Ladybird {
 
 bool BrowserCommandDispatcher::dispatch(Tab& tab, StringView command_id, BrowserCommandInvocationContext const& context)
 {
+    return dispatch_impl(tab, command_id, context, false);
+}
+
+bool BrowserCommandDispatcher::dispatch_from_active_modal_owner(Tab& tab, StringView command_id)
+{
     auto* window = tab.m_window;
+    if (!window || Application::the().active_window_if_any() != window)
+        return false;
+    return dispatch_impl(tab, command_id, {}, true);
+}
+
+bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, BrowserCommandInvocationContext const& context, bool allow_active_modal_owner)
+{
+    auto* window = tab.m_window;
+    auto window_is_dispatch_owner = [&](BrowserWindow const& candidate) {
+        return candidate.isActiveWindow() || (allow_active_modal_owner && Application::the().active_window_if_any() == &candidate);
+    };
     if (!Web::Interaction::browser_command_by_id(command_id).has_value() || !window || !tab.m_view || !tab.isVisible()
-        || window->current_tab() != &tab || !window->isActiveWindow() || Application::the().active_tab() != &tab)
+        || window->current_tab() != &tab || !window_is_dispatch_owner(*window) || Application::the().active_tab() != &tab)
         return false;
 
     if (command_id == "COMMAND_PAGE_BACK"sv) {
@@ -142,7 +158,7 @@ bool BrowserCommandDispatcher::dispatch(Tab& tab, StringView command_id, Browser
         if (!selected_native_action || !origin_window || !origin_tab)
             return false;
         if (origin_tab->m_window != origin_window.data() || !origin_tab->isVisible() || origin_window->current_tab() != origin_tab.data()
-            || !origin_window->isActiveWindow() || Application::the().active_tab() != origin_tab.data()
+            || !window_is_dispatch_owner(*origin_window) || Application::the().active_tab() != origin_tab.data()
             || origin_tab->logical_tab_id() != origin_tab_id || !origin_tab->is_loaded())
             return false;
         auto current_identity = origin_tab->view().logical_tab_identity();

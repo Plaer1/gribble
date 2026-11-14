@@ -174,7 +174,10 @@ def run_test(webdriver_binary, screenshot_path=None):
             assert reordered == [True, False], f"Independent favorites did not reorder: {reordered}"
             script("""
                 const row = [...document.querySelectorAll('#favorite-manage-list li')].find(row => row.textContent.includes('Second independent'));
-                row.querySelectorAll('button').at(-1).click();
+                if (!row) throw new Error('Reordered favorite row was not found');
+                const remove = [...row.querySelectorAll('button')].find(button => button.textContent.trim() === 'Remove');
+                if (!remove) throw new Error('Remove action was not found on the selected favorite');
+                remove.click();
             """)
             one_left = wait_for("document.querySelectorAll('#favorite-manage-list li').length === 1")
             assert one_left.get("result"), f"Independent favorite removal did not apply: {one_left}"

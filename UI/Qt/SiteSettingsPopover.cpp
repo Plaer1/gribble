@@ -557,9 +557,9 @@ void SiteSettingsPopover::set_site_customizations(WebView::Customization::SiteHo
         auto nonmatching_items = page.rows.size() - matching_items - unavailable_previews;
         auto summary = qformatted("{} {} match this page", matching_items, matching_items == 1 ? "item" : "items");
         if (nonmatching_items > 0)
-            summary += qformatted(" · {} without a match", nonmatching_items);
+            summary += QStringLiteral(" · ") + qformatted("{} without a match", nonmatching_items);
         if (unavailable_previews > 0)
-            summary += qformatted(" · {} preview unavailable", unavailable_previews);
+            summary += QStringLiteral(" · ") + qformatted("{} preview unavailable", unavailable_previews);
         if (page.has_more)
             summary += QStringLiteral(" · more installed items");
         m_site_customization_status->setText(summary);
@@ -582,7 +582,7 @@ void SiteSettingsPopover::set_site_customizations(WebView::Customization::SiteHo
             applicability = qformatted("{} of {} style sections match", item.matching_style_sections, item.total_style_sections);
         else
             applicability = item.metadata_matches ? QStringLiteral("Metadata matches this page") : QStringLiteral("No metadata match for this page");
-        detail->setText(qformatted("{} · {}\n{}{}", kind, qstring_from_ak_string(item.name), applicability, item.enabled ? QString {} : QStringLiteral(" · disabled in manager")));
+        detail->setText(kind + QStringLiteral(" · ") + qstring_from_ak_string(item.name) + QStringLiteral("\n") + applicability + (item.enabled ? QString {} : QStringLiteral(" · disabled in manager")));
         row_layout->addWidget(detail, 1);
         auto* blocked = new QCheckBox("Block", row);
         blocked->setAccessibleName(qformatted("Block {} on this site", qstring_from_ak_string(item.name)));
