@@ -91,6 +91,8 @@ function layoutPositions(config, entries, width, height, submenu)
         positions.push({ x: center.x + Math.cos(angle) * distance, y: center.y + Math.sin(angle) * distance });
     }
     const margin = Math.max(12, radial.nodeSize * 0.7);
+    if (radial.edgePolicy === "flow")
+        return positions;
     if (radial.edgePolicy === "fit") {
         const extentX = Math.max(1, ...positions.map(position => Math.abs(position.x - center.x)));
         const extentY = Math.max(1, ...positions.map(position => Math.abs(position.y - center.y)));
@@ -98,6 +100,186 @@ function layoutPositions(config, entries, width, height, submenu)
         return positions.map(position => ({ x: center.x + (position.x - center.x) * scale, y: center.y + (position.y - center.y) * scale }));
     }
     return positions.map(position => ({ x: clamp(position.x, margin, width - margin), y: clamp(position.y, margin, height - margin) }));
+}
+
+function flowRawAnchor(width, height, anchor)
+{
+    if (anchor === "left") return { x: 0, y: height / 2 };
+    if (anchor === "right") return { x: width, y: height / 2 };
+    if (anchor === "top") return { x: width / 2, y: 0 };
+    if (anchor === "bottom") return { x: width / 2, y: height };
+    return {
+        x: anchor.includes("left") ? 0 : anchor.includes("right") ? width : width / 2,
+        y: anchor.includes("top") ? 0 : anchor.includes("bottom") ? height : height / 2,
+    };
+}
+
+function flowCenter(rawAnchor, width, height, radial)
+{
+    const insetX = Math.min(Math.max(0, Math.max(radial.deadZone, 16) + 4), width / 2);
+    const insetY = Math.min(Math.max(0, Math.max(radial.deadZone, 16) + 4), height / 2);
+    return {
+        x: clamp(rawAnchor.x, insetX, width - insetX),
+        y: clamp(rawAnchor.y, insetY, height - insetY),
+    };
+}
+
+function flowLabelWidth(radial, width)
+{
+    if (!radial.showLabels)
+        return 0;
+    return Math.min(Math.max(radial.nodeSize, radial.labelWidth), Math.max(0, width - 8));
+}
+
+function rectangleIntersects(a, b)
+{
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+function expandedRectangle(rectangle, amount)
+{
+    return { left: rectangle.left - amount, top: rectangle.top - amount, right: rectangle.right + amount, bottom: rectangle.bottom + amount };
+}
+
+function flowSlots(radial, count, width, height, anchor, targetLimit = count, submenuOutwardAngle = null)
+{
+    const nodeSize = Math.max(24, radial.nodeSize);
+    const nodeRadius = nodeSize / 2;
+    const rawAnchor = flowRawAnchor(width, height, anchor);
+    const center = flowCenter(rawAnchor, width, height, radial);
+    const centerRadius = Math.max(radial.deadZone, 16);
+    const centerRect = { left: center.x - centerRadius, top: center.y - centerRadius, right: center.x + centerRadius, bottom: center.y + centerRadius };
+    if (width <= 0 || height <= 0 || centerRect.left < 0 || centerRect.top < 0 || centerRect.right > width || centerRect.bottom > height)
+        return { center, rawAnchor, centerRadius, positions: [], pageCapacity: 0, totalSlots: 0, captionWidth: 0, horizontalSpacing: 0, verticalSpacing: 0 };
+
+    const captionWidth = flowLabelWidth(radial, width);
+    const spacing = Math.max(nodeSize + 12, radial.ringGap);
+    const horizontalSpacing = radial.showLabels ? Math.max(spacing, captionWidth + 12) : spacing;
+    const verticalSpacing = radial.showLabels ? Math.max(spacing, nodeSize + 3 + 24 + 8) : spacing;
+    const minimumCenterDistance = centerRadius + nodeRadius + 4;
+    const requestedLimit = Math.max(0, targetLimit);
+    const diagonal = Math.hypot(width, height);
+    const smallestStride = Math.max(1, Math.min(horizontalSpacing, verticalSpacing));
+    const maximumRing = clamp(Math.ceil(diagonal / smallestStride) + 3, 8, 128);
+    const packed = [];
+    const centerAction = centerRect;
+    const preferredAngle = submenuOutwardAngle !== null && radial.submenuLayout !== "replace"
+        ? submenuOutwardAngle
+        : radial.startAngle;
+    const normalizeAngle = angle => ((angle % 360) + 360) % 360;
+    const angularProgress = angle => radial.clockwise
+        ? normalizeAngle(angle - preferredAngle)
+        : normalizeAngle(preferredAngle - angle);
+
+    for (let ring = 1; ring <= maximumRing && packed.length < requestedLimit; ++ring) {
+        const candidates = [];
+        for (let q = -ring; q <= ring; ++q) {
+            for (let r = -ring; r <= ring; ++r) {
+                if (Math.max(Math.abs(q), Math.abs(r), Math.abs(q + r)) !== ring)
+                    continue;
+                let x = horizontalSpacing * (q + r / 2);
+                let y = verticalSpacing * r;
+                if (!radial.showLabels) {
+                    const rotation = (radial.clockwise ? 1 : -1) * radial.startAngle * Math.PI / 180;
+                    const rotatedX = x * Math.cos(rotation) - y * Math.sin(rotation);
+                    const rotatedY = x * Math.sin(rotation) + y * Math.cos(rotation);
+                    x = rotatedX;
+                    y = rotatedY;
+                }
+                const candidateCenter = { x: center.x + x, y: center.y + y };
+                const distance = Math.hypot(x, y);
+                if (distance < minimumCenterDistance)
+                    continue;
+                const nodeRect = { left: candidateCenter.x - nodeRadius, top: candidateCenter.y - nodeRadius, right: candidateCenter.x + nodeRadius, bottom: candidateCenter.y + nodeRadius };
+                const captionRect = captionWidth > 0
+                    ? { left: candidateCenter.x - captionWidth / 2, top: nodeRect.bottom + 3, right: candidateCenter.x + captionWidth / 2, bottom: nodeRect.bottom + 27 }
+                    : null;
+                if (nodeRect.left < 0 || nodeRect.top < 0 || nodeRect.right > width || nodeRect.bottom > height)
+                    continue;
+                if (captionRect && (captionRect.left < 0 || captionRect.top < 0 || captionRect.right > width || captionRect.bottom > height))
+                    continue;
+                if (captionRect && rectangleIntersects(expandedRectangle(captionRect, 4), centerAction))
+                    continue;
+                candidates.push({ center: candidateCenter, nodeRect, captionRect, distance, angle: Math.atan2(y, x) * 180 / Math.PI });
+            }
+        }
+        candidates.sort((a, b) => {
+            const aOrder = angularProgress(a.angle);
+            const bOrder = angularProgress(b.angle);
+            return aOrder !== bOrder ? aOrder - bOrder : a.distance - b.distance;
+        });
+        for (const candidate of candidates) {
+            const overlaps = packed.some(existing => {
+                if (Math.hypot(candidate.center.x - existing.center.x, candidate.center.y - existing.center.y) + 0.01 < nodeSize + 12)
+                    return true;
+                if (!captionWidth)
+                    return false;
+                const captionFootprint = expandedRectangle(candidate.captionRect, 4);
+                const existingCaptionFootprint = expandedRectangle(existing.captionRect, 4);
+                return rectangleIntersects(captionFootprint, existingCaptionFootprint)
+                    || rectangleIntersects(captionFootprint, existing.nodeRect)
+                    || rectangleIntersects(existingCaptionFootprint, candidate.nodeRect);
+            });
+            if (overlaps)
+                continue;
+            packed.push(candidate);
+            if (packed.length >= requestedLimit)
+                break;
+        }
+    }
+    return {
+        center,
+        rawAnchor,
+        centerRadius,
+        positions: packed.slice(0, count).map(candidate => ({ x: candidate.center.x, y: candidate.center.y })),
+        pageCapacity: packed.length,
+        totalSlots: packed.length,
+        captionWidth,
+        horizontalSpacing,
+        verticalSpacing,
+    };
+}
+
+function templateFits(radial, positions, width, height, count)
+{
+    const nodeSize = Math.max(24, radial.nodeSize);
+    const nodeRadius = nodeSize / 2;
+    const centerRadius = Math.max(radial.deadZone, 16);
+    const center = { x: width / 2, y: height / 2 };
+    const centerRect = { left: center.x - centerRadius, top: center.y - centerRadius, right: center.x + centerRadius, bottom: center.y + centerRadius };
+    if (centerRect.left < 0 || centerRect.top < 0 || centerRect.right > width || centerRect.bottom > height)
+        return false;
+    const captionWidth = flowLabelWidth(radial, width);
+    const footprints = [];
+    for (const { x, y } of positions) {
+        const nodeRect = { left: x - nodeRadius, top: y - nodeRadius, right: x + nodeRadius, bottom: y + nodeRadius };
+        const captionRect = captionWidth > 0
+            ? { left: x - captionWidth / 2, top: nodeRect.bottom + 3, right: x + captionWidth / 2, bottom: nodeRect.bottom + 27 }
+            : null;
+        if (nodeRect.left < 0 || nodeRect.top < 0 || nodeRect.right > width || nodeRect.bottom > height
+            || captionRect && (captionRect.left < 0 || captionRect.top < 0 || captionRect.right > width || captionRect.bottom > height))
+            return false;
+        if (Math.hypot(x - center.x, y - center.y) < centerRadius + nodeRadius + 4)
+            return false;
+        if (captionRect && rectangleIntersects(expandedRectangle(captionRect, 4), centerRect))
+            return false;
+        const footprint = { center: { x, y }, nodeRect, captionRect };
+        const overlaps = footprints.some(existing => {
+            if (Math.hypot(x - existing.center.x, y - existing.center.y) + 0.01 < nodeSize + 12)
+                return true;
+            if (!captionRect)
+                return false;
+            const captionFootprint = expandedRectangle(captionRect, 4);
+            const existingCaptionFootprint = expandedRectangle(existing.captionRect, 4);
+            return rectangleIntersects(captionFootprint, existingCaptionFootprint)
+                || rectangleIntersects(captionFootprint, existing.nodeRect)
+                || rectangleIntersects(existingCaptionFootprint, nodeRect);
+        });
+        if (overlaps)
+            return false;
+        footprints.push(footprint);
+    }
+    return true;
 }
 
 export function createRadialPreview(svg, callbacks)
@@ -112,6 +294,10 @@ export function createRadialPreview(svg, callbacks)
     let dragId = null;
     let dragTarget = null;
     let centerWhenVisible = true;
+    let focusPoint = null;
+    let lastCenterPoint = null;
+    let targetPositions = [];
+    let lastAnchor = "center";
     let lastRender = 0;
     const velocities = new Map();
     const observer = new IntersectionObserver(records => {
@@ -153,7 +339,17 @@ export function createRadialPreview(svg, callbacks)
         const viewport = svg.parentElement;
         const width = Math.max(1, viewport.clientWidth || 520);
         const height = Math.max(1, viewport.clientHeight || 390);
-        const size = canvasSize(radial, items.length, isSubmenu, width, height);
+        let size = canvasSize(radial, items.length, isSubmenu, width, height);
+        if (radial.edgePolicy === "flow") {
+            const nodeSize = Math.max(24, radial.nodeSize);
+            const captionWidth = radial.showLabels ? Math.max(nodeSize, radial.labelWidth) : 0;
+            const spacing = Math.max(nodeSize + 12, radial.ringGap);
+            const horizontalSpacing = radial.showLabels ? Math.max(spacing, captionWidth + 12) : spacing;
+            const verticalSpacing = radial.showLabels ? Math.max(spacing, nodeSize + 3 + 24 + 8) : spacing;
+            const requiredArea = Math.sqrt(Math.max(1, items.length) * horizontalSpacing * verticalSpacing * Math.sqrt(3) / 2);
+            const side = Math.ceil(Math.max(width, height) + 3 * requiredArea + 2 * Math.max(horizontalSpacing, verticalSpacing));
+            size = { width: Math.max(width, side), height: Math.max(height, side) };
+        }
         svg.style.width = size.width + "px";
         svg.style.height = size.height + "px";
     }
@@ -163,8 +359,9 @@ export function createRadialPreview(svg, callbacks)
         const viewport = svg.parentElement;
         if (!viewport?.clientWidth || !viewport?.clientHeight)
             return;
-        viewport.scrollLeft = Math.max(0, (viewport.scrollWidth - viewport.clientWidth) / 2);
-        viewport.scrollTop = Math.max(0, (viewport.scrollHeight - viewport.clientHeight) / 2);
+        const focus = focusPoint ?? { x: svg.clientWidth / 2, y: svg.clientHeight / 2 };
+        viewport.scrollLeft = clamp(focus.x - viewport.clientWidth / 2, 0, Math.max(0, viewport.scrollWidth - viewport.clientWidth));
+        viewport.scrollTop = clamp(focus.y - viewport.clientHeight / 2, 0, Math.max(0, viewport.scrollHeight - viewport.clientHeight));
         centerWhenVisible = false;
     }
 
@@ -173,17 +370,80 @@ export function createRadialPreview(svg, callbacks)
         : null;
     artboardResizeObserver?.observe(svg.parentElement);
 
-    function render(radial, items, chosenId, _context, isSubmenu)
+    function render(radial, items, chosenId, _context, isSubmenu, previewAnchor = "center")
     {
         config = radial;
         entries = items;
         selectedId = chosenId;
         submenu = isSubmenu;
+        if (previewAnchor !== lastAnchor) {
+            centerWhenVisible = true;
+            lastAnchor = previewAnchor;
+        }
         resizeArtboard(config, entries, submenu);
         const { width, height } = dimensions();
-        const positions = layoutPositions(config, entries, width, height, submenu);
+        const viewport = svg.parentElement;
+        let submenuOutwardAngle = null;
+        if (isSubmenu && radial.submenuLayout !== "replace" && lastCenterPoint) {
+            const selectedParent = [...svg.querySelectorAll(".radial-preview-item[data-entry-id]")].find(item => item.getAttribute("data-entry-id") === chosenId);
+            if (selectedParent) {
+                const parentX = Number(selectedParent.getAttribute("data-target-x"));
+                const parentY = Number(selectedParent.getAttribute("data-target-y"));
+                if (Number.isFinite(parentX) && Number.isFinite(parentY) && Math.hypot(parentX - lastCenterPoint.x, parentY - lastCenterPoint.y) > 0.001)
+                    submenuOutwardAngle = Math.atan2(parentY - lastCenterPoint.y, parentX - lastCenterPoint.x) * 180 / Math.PI;
+            }
+        }
+        const viewportWidth = Math.max(1, viewport.clientWidth);
+        const viewportHeight = Math.max(1, viewport.clientHeight);
+        const pageBudget = clamp(Math.max(1, config.itemsPerRing) * 3, 1, 72);
+        // A settings preview has no live parent-origin/parent-node geometry, so only the root template can be proven unshifted.
+        const canKeepTemplate = config.edgePolicy === "flow" && !submenu && previewAnchor === "center" && entries.length <= pageBudget;
+        const viewportTemplate = canKeepTemplate
+            ? layoutPositions(config, entries, viewportWidth, viewportHeight, submenu)
+            : null;
+        const keepTemplate = canKeepTemplate && templateFits(config, viewportTemplate, viewportWidth, viewportHeight, entries.length);
+        let positions;
+        let canvasGeometry = null;
+        let viewportGeometry = null;
+        if (config.edgePolicy === "flow") {
+            canvasGeometry = flowSlots(config, entries.length, width, height, previewAnchor, entries.length, submenuOutwardAngle);
+            viewportGeometry = keepTemplate
+                ? { center: { x: viewportWidth / 2, y: viewportHeight / 2 }, rawAnchor: { x: viewportWidth / 2, y: viewportHeight / 2 }, centerRadius: Math.max(config.deadZone, 16), positions: viewportTemplate, pageCapacity: entries.length, totalSlots: entries.length, captionWidth: flowLabelWidth(config, viewportWidth) }
+                : flowSlots(config, entries.length, viewportWidth, viewportHeight, previewAnchor, pageBudget, submenuOutwardAngle);
+            if (keepTemplate) {
+                const dx = canvasGeometry.center.x - viewportWidth / 2;
+                const dy = canvasGeometry.center.y - viewportHeight / 2;
+                positions = viewportTemplate.map(position => ({ x: position.x + dx, y: position.y + dy }));
+                canvasGeometry.positions = positions;
+            } else {
+                positions = canvasGeometry.positions;
+            }
+        } else {
+            positions = layoutPositions(config, entries, width, height, submenu);
+        }
+        const origin = config.edgePolicy === "flow" ? canvasGeometry.center : { x: width / 2, y: height / 2 };
+        targetPositions = positions;
+        svg.dataset.flowPageCapacity = String(viewportGeometry?.pageCapacity ?? entries.length);
+        svg.dataset.flowTotalEntries = String(entries.length);
+        svg.dataset.flowAvailableSlots = String(viewportGeometry?.totalSlots ?? entries.length);
+        svg.dataset.flowCanvasEntries = String(positions.length);
         const scale = Math.min(1, width / 520, height / 390);
-        const center = { x: width / 2, y: height / 2 };
+        const center = origin;
+        focusPoint = origin;
+        lastCenterPoint = center;
+        if (config.edgePolicy === "flow") {
+            svg.dataset.flowOriginX = String(center.x);
+            svg.dataset.flowOriginY = String(center.y);
+            svg.dataset.flowAnchorX = String(canvasGeometry.rawAnchor.x);
+            svg.dataset.flowAnchorY = String(canvasGeometry.rawAnchor.y);
+            svg.dataset.flowCenterRadius = String(canvasGeometry.centerRadius);
+        } else {
+            delete svg.dataset.flowOriginX;
+            delete svg.dataset.flowOriginY;
+            delete svg.dataset.flowCenterRadius;
+            delete svg.dataset.flowAnchorX;
+            delete svg.dataset.flowAnchorY;
+        }
         const previousPositions = new Map();
         for (const previous of svg.querySelectorAll(".radial-preview-item[data-entry-id]")) {
             const transform = previous.transform.baseVal.consolidate()?.matrix;
@@ -199,7 +459,12 @@ export function createRadialPreview(svg, callbacks)
         svg.style.setProperty("--preview-dim", String(radial.dimOpacity));
         const veil = node("rect", { x: 0, y: 0, width, height, class: "radial-preview-veil" });
         svg.append(veil);
-        svg.append(node("circle", { cx: center.x, cy: center.y, r: Math.max(8, radial.deadZone * scale), class: "radial-preview-dead-zone" }));
+        if (radial.edgePolicy === "flow" && (Math.abs(canvasGeometry.rawAnchor.x - center.x) > 0.5 || Math.abs(canvasGeometry.rawAnchor.y - center.y) > 0.5))
+            svg.append(node("line", { x1: canvasGeometry.rawAnchor.x, y1: canvasGeometry.rawAnchor.y, x2: center.x, y2: center.y, class: "radial-preview-anchor-tether" }));
+        const deadZoneRadius = radial.edgePolicy === "flow"
+            ? canvasGeometry.centerRadius
+            : Math.max(8, radial.deadZone * scale);
+        svg.append(node("circle", { cx: center.x, cy: center.y, r: deadZoneRadius, class: "radial-preview-dead-zone" }));
         const centerAction = submenu || radial.centerAction === "cancel";
         const centerNode = node("circle", { cx: center.x, cy: center.y, r: Math.max(17, radial.nodeSize * scale * 0.38), class: "radial-preview-center", role: centerAction ? "button" : "img", tabindex: centerAction ? 0 : -1, "aria-label": submenu ? (radial.centerAction === "cancel" ? "Cancel preview" : "Back to parent") : (radial.centerAction === "cancel" ? "Dismiss preview" : "Preview origin") });
         const activateCenter = () => {
@@ -213,9 +478,19 @@ export function createRadialPreview(svg, callbacks)
         svg.append(centerNode);
         svg.append(node("text", { x: center.x, y: center.y + 4, class: "radial-preview-center-label", "text-anchor": "middle" }, submenu ? (radial.centerAction === "cancel" ? "Cancel" : "Back") : (radial.centerAction === "cancel" ? "Cancel" : "Origin")));
         entries.forEach((entry, index) => {
-            const position = positions[index] ?? center;
+            const position = positions[index];
+            if (!position && radial.edgePolicy === "flow")
+                return;
+            const safePosition = position ?? center;
             const initial = previousPositions.get(entry.id) ?? center;
-            const group = node("g", { class: `radial-preview-item${entry.previewOnly ? " is-native-sample" : ""}`, transform: `translate(${initial.x} ${initial.y})`, "data-target-x": position.x, "data-target-y": position.y, "aria-hidden": entry.previewOnly || !radial.animatedHitTargets, tabindex: !entry.previewOnly && radial.animatedHitTargets ? 0 : -1, role: !entry.previewOnly && radial.animatedHitTargets ? "button" : "presentation", "data-entry-id": entry.previewOnly ? undefined : entry.id, "aria-pressed": !entry.previewOnly && entry.id === selectedId, "aria-label": entry.kind === "command" && !entry.available ? `${entry.label || entry.command}, unavailable` : (entry.label || entry.command || entry.url || "Untitled shortcut") });
+            const captionWidth = radial.edgePolicy === "flow" ? canvasGeometry.captionWidth : 0;
+            const captionBounds = captionWidth ? {
+                "data-caption-left": safePosition.x - captionWidth / 2,
+                "data-caption-right": safePosition.x + captionWidth / 2,
+                "data-caption-top": safePosition.y + Math.max(24, radial.nodeSize) / 2 + 3,
+                "data-caption-bottom": safePosition.y + Math.max(24, radial.nodeSize) / 2 + 27,
+            } : {};
+            const group = node("g", { class: `radial-preview-item${entry.previewOnly ? " is-native-sample" : ""}`, transform: `translate(${initial.x} ${initial.y})`, "data-target-x": safePosition.x, "data-target-y": safePosition.y, ...captionBounds, "aria-hidden": entry.previewOnly || !radial.animatedHitTargets, tabindex: !entry.previewOnly && radial.animatedHitTargets ? 0 : -1, role: !entry.previewOnly && radial.animatedHitTargets ? "button" : "presentation", "data-entry-id": entry.previewOnly ? undefined : entry.id, "aria-pressed": !entry.previewOnly && entry.id === selectedId, "aria-label": entry.kind === "command" && !entry.available ? `${entry.label || entry.command}, unavailable` : (entry.label || entry.command || entry.url || "Untitled shortcut") });
             group.style.setProperty("--hover-scale", String(radial.hoverScale));
             group.append(node("circle", { r: clamp(radial.nodeSize * scale / 2, 14, 54), class: "radial-preview-node" }));
             const marker = entry.kind === "submenu" ? "›" : entry.kind === "url" ? "↗" : entry.available === false ? "?" : "•";
@@ -224,7 +499,8 @@ export function createRadialPreview(svg, callbacks)
                 const label = entry.label || entry.command || entry.url || (entry.kind === "submenu" ? "Folder" : "Untitled");
                 const max = Math.max(8, Math.min(entries.length > 10 ? 12 : 80, Math.floor(radial.labelWidth / 7)));
                 const display = label.length > max ? `${label.slice(0, max - 1)}…` : label;
-                group.append(node("text", { x: radial.nodeSize * scale * 0.56, y: 4, class: "radial-preview-label" }, display));
+                const flowLabel = radial.edgePolicy === "flow";
+                group.append(node("text", { x: flowLabel ? 0 : radial.nodeSize * scale * 0.56, y: flowLabel ? Math.max(24, radial.nodeSize) * scale / 2 + 19 : 4, class: "radial-preview-label", "text-anchor": flowLabel ? "middle" : "start" }, display));
             }
             if (!entry.previewOnly && (entry.id === selectedId || entry.id === dragTarget))
                 group.classList.add("is-selected");
@@ -233,7 +509,7 @@ export function createRadialPreview(svg, callbacks)
             svg.append(group);
             if (entry.previewOnly)
                 return;
-            const interaction = radial.animatedHitTargets ? group : node("circle", { cx: position.x, cy: position.y, r: clamp(radial.nodeSize * scale * 0.72, 18, 66), class: "radial-preview-hit-target", tabindex: 0, role: "button", "data-entry-id": entry.id, "aria-pressed": entry.id === selectedId, "aria-label": entry.kind === "command" && !entry.available ? `${entry.label || entry.command}, unavailable` : (entry.label || entry.command || entry.url || "Untitled shortcut") });
+            const interaction = radial.animatedHitTargets ? group : node("circle", { cx: safePosition.x, cy: safePosition.y, r: clamp(radial.nodeSize * scale * 0.72, 18, 66), class: "radial-preview-hit-target", tabindex: 0, role: "button", "data-entry-id": entry.id, "aria-pressed": entry.id === selectedId, "aria-label": entry.kind === "command" && !entry.available ? `${entry.label || entry.command}, unavailable` : (entry.label || entry.command || entry.url || "Untitled shortcut") });
             interaction.addEventListener("pointerenter", () => group.classList.add("is-hovered"));
             interaction.addEventListener("pointerleave", () => group.classList.remove("is-hovered"));
             interaction.addEventListener("click", event => {
@@ -287,7 +563,7 @@ export function createRadialPreview(svg, callbacks)
         if (!motionAllowed()) {
             stop();
             const { width: reducedWidth, height: reducedHeight } = dimensions();
-            const reducedPositions = layoutPositions(config, entries, reducedWidth, reducedHeight, submenu);
+            const reducedPositions = targetPositions;
             svg.querySelectorAll(".radial-preview-item").forEach((group, index) => {
                 const target = reducedPositions[index];
                 if (target) group.setAttribute("transform", `translate(${target.x} ${target.y})`);
@@ -307,7 +583,7 @@ export function createRadialPreview(svg, callbacks)
         let unsettled = false;
         const items = [...svg.querySelectorAll(".radial-preview-item")];
         const { width, height } = dimensions();
-        const targets = layoutPositions(config, entries, width, height, submenu);
+        const targets = targetPositions;
         items.forEach((group, index) => {
             const target = { x: Number(group.getAttribute("data-target-x")) || targets[index]?.x || width / 2, y: Number(group.getAttribute("data-target-y")) || targets[index]?.y || height / 2 };
             const transform = group.transform.baseVal.consolidate()?.matrix;
@@ -376,7 +652,7 @@ export function createRadialPreview(svg, callbacks)
 
     document.addEventListener("visibilitychange", () => document.hidden ? stop() : schedule());
     reducedMotion.addEventListener?.("change", () => motionAllowed() ? schedule() : stop());
-    window.addEventListener("resize", () => { if (config) render(config, entries, selectedId, "page", submenu); });
+    window.addEventListener("resize", () => { if (config) render(config, entries, selectedId, "page", submenu, lastAnchor); });
     function centerView()
     {
         centerWhenVisible = true;

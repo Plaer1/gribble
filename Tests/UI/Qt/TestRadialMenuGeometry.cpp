@@ -135,3 +135,140 @@ TEST_CASE(fit_and_clamp_keep_targets_inside_all_root_layouts)
         }
     }
 }
+
+TEST_CASE(flow_packs_targets_from_the_press_anchor_at_edges_and_pages_all_items)
+{
+    auto safe = QRectF(0, 0, 450, 300);
+    auto options = RadialMenuConfiguration {};
+    options.edge_policy = Web::Interaction::RadialEdgePolicy::Flow;
+    options.items_per_ring = 6;
+    Vector<QPointF> anchors { QPointF(1, 1), QPointF(225, 1), QPointF(449, 1), QPointF(449, 150), QPointF(449, 299), QPointF(1, 299) };
+
+    for (auto anchor : anchors) {
+        Vector<u8> seen;
+        for (size_t index = 0; index < 37; ++index)
+            seen.append(0);
+        auto first = RadialMenuGeometry::calculate(safe, anchor, static_cast<int>(seen.size()), options);
+        EXPECT(std::abs(first.center.x() - anchor.x()) <= std::max(options.dead_zone, 16.0) + 4.0);
+        EXPECT(std::abs(first.center.y() - anchor.y()) <= std::max(options.dead_zone, 16.0) + 4.0);
+        ASSERT(first.page_size > 0);
+        ASSERT(!first.nodes.isEmpty());
+        EXPECT(first.page_size <= static_cast<int>(options.items_per_ring) * 3);
+        EXPECT(targets_are_separated(first, options.node_size + 12.0));
+        auto center_radius = std::max(options.dead_zone, 16.0);
+        QRectF center_rect(first.center.x() - center_radius, first.center.y() - center_radius, center_radius * 2.0, center_radius * 2.0);
+        EXPECT(safe.contains(center_rect));
+        EXPECT(first.bounds.contains(center_rect));
+        auto label_width = std::min(std::max(options.node_size, options.label_width), safe.width() - 8.0);
+        Vector<QRectF> captions;
+        for (auto const& node : first.nodes) {
+            EXPECT(safe.contains(node.rect));
+            EXPECT(first.bounds.contains(node.rect));
+            if (options.show_labels) {
+                QRectF caption(node.rect.center().x() - label_width / 2.0, node.rect.bottom() + 3.0, label_width, 24.0);
+                EXPECT(safe.contains(caption));
+                EXPECT(first.bounds.contains(caption));
+                captions.append(caption.adjusted(-4, -4, 4, 4));
+            }
+            seen[node.item_index] = 1;
+        }
+        for (qsizetype i = 0; i < first.nodes.size(); ++i) {
+            for (qsizetype j = i + 1; j < first.nodes.size(); ++j) {
+                if (!options.show_labels)
+                    continue;
+                EXPECT(!captions[i].intersects(captions[j]));
+                EXPECT(!captions[i].intersects(first.nodes[j].rect));
+                EXPECT(!captions[j].intersects(first.nodes[i].rect));
+            }
+        }
+        auto page_count = (static_cast<int>(seen.size()) + first.page_size - 1) / first.page_size;
+        for (int page = 1; page < page_count; ++page) {
+            auto geometry = RadialMenuGeometry::calculate(safe, anchor, static_cast<int>(seen.size()), options, page);
+            EXPECT(std::abs(geometry.center.x() - anchor.x()) <= std::max(options.dead_zone, 16.0) + 4.0);
+            EXPECT(std::abs(geometry.center.y() - anchor.y()) <= std::max(options.dead_zone, 16.0) + 4.0);
+            EXPECT(targets_are_separated(geometry, options.node_size + 12.0));
+            for (auto const& node : geometry.nodes) {
+                EXPECT(safe.contains(node.rect));
+                seen[node.item_index] = 1;
+            }
+        }
+        for (auto value : seen)
+            EXPECT(value);
+    }
+}
+
+TEST_CASE(flow_submenu_packing_favors_existing_outward_direction)
+{
+    auto safe = QRectF(0, 0, 450, 300);
+    auto parent_origin = QPointF(140, 150);
+    auto parent_node = QPointF(225, 150);
+    auto options = RadialMenuConfiguration {};
+    options.edge_policy = Web::Interaction::RadialEdgePolicy::Flow;
+    options.submenu_layout = RadialSubmenuLayout::Fan;
+    auto geometry = RadialMenuGeometry::calculate(safe, parent_node, 12, options, 0, true, parent_node, parent_origin);
+
+    ASSERT(!geometry.nodes.isEmpty());
+    EXPECT(geometry.center == parent_node);
+    EXPECT(geometry.nodes[0].target_center.x() > parent_node.x());
+    EXPECT(targets_are_separated(geometry, options.node_size + 12.0));
+    for (auto const& node : geometry.nodes)
+        EXPECT(safe.contains(node.rect));
+}
+
+TEST_CASE(flow_preserves_the_configured_radial_template_when_it_fits)
+{
+    auto safe = QRectF(0, 0, 1200, 800);
+    auto anchor = safe.center();
+    auto options = RadialMenuConfiguration {};
+    options.edge_policy = Web::Interaction::RadialEdgePolicy::Flow;
+    options.layout = RadialMenuLayout::Spiral;
+    auto flow = RadialMenuGeometry::calculate(safe, anchor, 4, options);
+    options.edge_policy = Web::Interaction::RadialEdgePolicy::Clamp;
+    auto legacy = RadialMenuGeometry::calculate(safe, anchor, 4, options);
+
+    ASSERT(flow.nodes.size() == legacy.nodes.size());
+    EXPECT(flow.center == anchor);
+    for (qsizetype index = 0; index < flow.nodes.size(); ++index)
+        EXPECT(flow.nodes[index].target_center == legacy.nodes[index].target_center);
+}
+
+TEST_CASE(flow_reflows_a_fitting_template_when_dense_captions_overlap)
+{
+    auto safe = QRectF(0, 0, 1200, 800);
+    auto anchor = safe.center();
+    auto options = RadialMenuConfiguration {};
+    options.edge_policy = Web::Interaction::RadialEdgePolicy::Flow;
+    options.layout = RadialMenuLayout::Wheel;
+    options.radius = 110; // The default-sized ring puts adjacent captions closer than their 148px label width.
+    options.items_per_ring = 8;
+    options.label_width = 148;
+    auto flow = RadialMenuGeometry::calculate(safe, anchor, 8, options);
+    options.edge_policy = Web::Interaction::RadialEdgePolicy::Clamp;
+    auto legacy = RadialMenuGeometry::calculate(safe, anchor, 8, options);
+
+    ASSERT(flow.nodes.size() == legacy.nodes.size());
+    bool template_was_reflowed = false;
+    for (qsizetype first = 0; first < flow.nodes.size(); ++first) {
+        if (flow.nodes[first].target_center != legacy.nodes[first].target_center)
+            template_was_reflowed = true;
+        auto first_caption = QRectF(flow.nodes[first].rect.center().x() - 74, flow.nodes[first].rect.bottom() + 3, 148, 24);
+        for (qsizetype second = first + 1; second < flow.nodes.size(); ++second) {
+            auto second_caption = QRectF(flow.nodes[second].rect.center().x() - 74, flow.nodes[second].rect.bottom() + 3, 148, 24);
+            EXPECT(!first_caption.adjusted(-4, -4, 4, 4).intersects(second_caption.adjusted(-4, -4, 4, 4)));
+            EXPECT(!first_caption.adjusted(-4, -4, 4, 4).intersects(flow.nodes[second].rect));
+            EXPECT(!second_caption.adjusted(-4, -4, 4, 4).intersects(flow.nodes[first].rect));
+        }
+    }
+    EXPECT(template_was_reflowed);
+}
+
+TEST_CASE(flow_reports_no_slots_for_a_viewport_smaller_than_its_center_control)
+{
+    auto safe = QRectF(0, 0, 40, 40);
+    auto options = RadialMenuConfiguration {};
+    options.edge_policy = Web::Interaction::RadialEdgePolicy::Flow;
+    auto geometry = RadialMenuGeometry::calculate(safe, safe.center(), 4, options);
+    EXPECT(geometry.nodes.isEmpty());
+    EXPECT(geometry.page_size == 0);
+    EXPECT(geometry.bounds.isEmpty());
+}

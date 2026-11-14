@@ -8,7 +8,7 @@ const DEFAULT_MOUSE = {
         layout: "petals", submenuLayout: "fan", radius: 110, nodeSize: 54, ringGap: 76,
         itemsPerRing: 8, startAngle: -90, clockwise: true, fanSweep: 150, submenuCurve: 0.55,
         submenuDistance: 150, submenuDelayMs: 160, deadZone: 26, hysteresis: 12,
-        centerAction: "back", edgePolicy: "fit", nativePlacement: "mixed", showLabels: true,
+        centerAction: "back", edgePolicy: "flow", nativePlacement: "mixed", showLabels: true,
         labelWidth: 148, showDisabled: true, dimOpacity: 0.12, menuOpacity: 0.98,
         motionEnabled: true, stiffness: 240, damping: 22, mass: 1, attraction: 0.22,
         repulsion: 0.15, hoverScale: 1.18, animatedHitTargets: false,
@@ -52,7 +52,7 @@ const FIELDS = {
     deadZone: { label: "Center dead zone", type: "range", min: 8, max: 100, step: 1, unit: "px", help: "Pointer radius around the origin that does not select an item." },
     hysteresis: { label: "Selection hysteresis", type: "range", min: 0, max: 48, step: 1, unit: "px", help: "Keeps a choice stable near item boundaries." },
     centerAction: { label: "Center action", type: "select", values: ["back", "cancel"], labels: ["Go back", "Cancel menu"], help: "The center node remains a safe way to leave the current level." },
-    edgePolicy: { label: "Near screen edges", type: "select", values: ["fit", "clamp"], labels: ["Fit menu on screen", "Clamp the origin"], help: "Controls menu placement when the press occurs near a screen edge." },
+    edgePolicy: { label: "Near screen edges", type: "select", values: ["flow", "fit", "clamp"], labels: ["Soft space-filling flow", "Fit menu on screen", "Clamp the origin"], help: "Flow packs full-size targets into available edge or corner space. Preview the origin at an edge or corner above." },
     nativePlacement: { label: "Native action placement", type: "select", values: ["mixed", "branch"], labels: ["Mix with shortcuts", "Keep native actions in a branch"], help: "All native actions remain available in either organization." },
     showLabels: { label: "Show item labels", type: "bool", help: "Display readable labels beside icons or fallback markers." },
     labelWidth: { label: "Maximum label width", type: "range", min: 72, max: 240, step: 1, unit: "px", help: "Wraps long names instead of clipping them." },
@@ -83,6 +83,9 @@ const previewSvg = document.querySelector("#mouse-radial-preview");
 const jsonEditor = document.querySelector("#mouse-json");
 const applyButton = document.querySelector("#mouse-apply");
 const modeApplyButton = document.querySelector("#mouse-mode-apply");
+const quickRadialToggle = document.querySelector("#mouse-quick-radial");
+const previewAnchor = document.querySelector("#mouse-preview-anchor");
+const previewFlowNote = document.querySelector("#mouse-preview-flow-note");
 const commandSelect = document.querySelector("#mouse-add-command-select");
 const inspectorCommand = document.querySelector("#mouse-entry-command");
 const inspectorLabel = document.querySelector("#mouse-entry-label");
@@ -114,6 +117,22 @@ const preview = createRadialPreview(previewSvg, {
     back: () => leaveFolder(),
     cancel: () => { previewParentId = null; selectedEntryId = null; renderEditor(); setStatus("Preview closed. No browser command was run."); },
 });
+
+function renderPreview()
+{
+    preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null, previewAnchor.value);
+    const capacity = Number(previewSvg.dataset.flowPageCapacity) || 0;
+    const total = Number(previewSvg.dataset.flowTotalEntries) || 0;
+    const canvasCount = Number(previewSvg.dataset.flowCanvasEntries) || 0;
+    const canvasSummary = canvasCount === total
+        ? `The scrollable canvas lays out all ${total} entries.`
+        : `The canvas safely lays out ${canvasCount} entries; all ${total} remain available in the shortcut tree.`;
+    previewFlowNote.textContent = draft.radial.edgePolicy === "flow"
+        ? (capacity === 0
+            ? `No full-size target fits in this preview viewport. ${canvasSummary}`
+            : `Native Flow preview: up to ${capacity} full-size targets fit on this page; ${Math.max(0, total - capacity)} continue on later pages. ${canvasSummary}`)
+        : `The canvas keeps all ${total} entries visible for editing. Native ${draft.radial.edgePolicy === "fit" ? "Fit" : "Clamp"} placement can show a different number of actions for each context.`;
+}
 
 function setStatus(message, isError = false)
 {
@@ -302,13 +321,15 @@ function markDirty(message = "Mouse changes are a draft until Apply.")
     if (!validateConfiguration(draft))
         setStatus(dirty ? message : "Draft matches saved Mouse settings.");
     renderModeStatus();
-    preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null);
+    renderPreview();
 }
 
 function renderModeStatus()
 {
     for (const input of modeInputs)
         input.checked = input.value === draft.mode;
+    quickRadialToggle.checked = draft.radial.quickClick === "radial";
+    previewAnchor.disabled = draft.radial.edgePolicy !== "flow";
     const label = draft.mode === "radial" ? "Radial menu" : draft.mode === "native" ? "Native context menus" : "Mouse gestures";
     modeStatus.textContent = `Active mode: ${label}. Gesture bindings stay saved and available when you switch modes.`;
     document.querySelector("#mouse-mode-note").textContent = draft.mode === "radial"
@@ -614,7 +635,7 @@ function renderEditor()
     renderEntryTree();
     renderInspector();
     updateBreadcrumb();
-    preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null);
+    renderPreview();
 }
 
 function markDirtyTree(message)
@@ -722,7 +743,7 @@ function updateEntryFromInspector()
         entry.url = inspectorUrl.value;
     if (entry.kind === "command")
         entry.command = inspectorCommand.value;
-    preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null);
+    renderPreview();
     markDirty("Shortcut details updated in the draft.");
 }
 
@@ -922,7 +943,7 @@ document.querySelector("#mouse-entry-inspector").addEventListener("change", even
         return;
     updateEntryFromInspector();
 });
-previewContext.addEventListener("change", () => preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null));
+previewContext.addEventListener("change", () => renderPreview());
 document.querySelector("#mouse-export").addEventListener("click", () => {
     const error = validateConfiguration(draft);
     if (error) { setStatus(error, true); return; }
@@ -933,6 +954,14 @@ document.querySelector("#mouse-export").addEventListener("click", () => {
 document.querySelector("#mouse-import").addEventListener("click", () => importConfiguration(jsonEditor.value));
 document.querySelector("#mouse-apply").addEventListener("click", applyDraft);
 modeApplyButton.addEventListener("click", applyDraft);
+quickRadialToggle.addEventListener("change", () => {
+    draft.radial.quickClick = quickRadialToggle.checked ? "radial" : "native";
+    syncFieldControls();
+    markDirty(quickRadialToggle.checked
+        ? "A regular right-click opens the radial menu immediately when Radial mode is active."
+        : "A regular right-click uses the native menu when Radial mode is active.");
+});
+previewAnchor.addEventListener("change", () => { preview.centerView(); renderPreview(); });
 document.addEventListener("WebUILoaded", () => ladybird.sendMessage("loadBrowserCommands", {}));
 document.addEventListener("WebUIMessage", event => {
     if (event.detail.name === "browserCommands")

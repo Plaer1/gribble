@@ -89,6 +89,7 @@
 #mouse-radial-preview .radial-preview-veil { fill: currentColor; opacity: var(--preview-dim); }
 #mouse-radial-preview .radial-preview-center { fill: var(--mouse-surface); stroke: var(--mouse-line); stroke-width: 2; }
 #mouse-radial-preview .radial-preview-dead-zone { fill: transparent; stroke: var(--mouse-line); stroke-dasharray: 4 4; }
+#mouse-radial-preview .radial-preview-anchor-tether { stroke: var(--mouse-accent); stroke-width: 2; stroke-dasharray: 5 4; opacity: .8; pointer-events: none; }
 #mouse-radial-preview .radial-preview-center-label { fill: var(--mouse-text); font: 600 12px sans-serif; pointer-events: none; }
 #mouse-radial-preview .radial-preview-item { cursor: grab; outline: none; }
 #mouse-radial-preview .radial-preview-item[aria-hidden="true"] { pointer-events: none; }

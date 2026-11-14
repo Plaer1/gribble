@@ -69,7 +69,8 @@ ENUM_CODEC(center_action, RadialCenterAction,
     case RadialCenterAction::Cancel: return "cancel"sv;)
 ENUM_CODEC(edge_policy, RadialEdgePolicy,
     case RadialEdgePolicy::Fit: return "fit"sv;
-    case RadialEdgePolicy::Clamp: return "clamp"sv;)
+    case RadialEdgePolicy::Clamp: return "clamp"sv;
+    case RadialEdgePolicy::Flow: return "flow"sv;)
 ENUM_CODEC(native_placement, RadialNativePlacement,
     case RadialNativePlacement::Mixed: return "mixed"sv;
     case RadialNativePlacement::Branch: return "branch"sv;)
@@ -103,7 +104,8 @@ ENUM_PARSER(center_action, RadialCenterAction,
     if (value == "cancel"sv) return RadialCenterAction::Cancel;)
 ENUM_PARSER(edge_policy, RadialEdgePolicy,
     if (value == "fit"sv) return RadialEdgePolicy::Fit;
-    if (value == "clamp"sv) return RadialEdgePolicy::Clamp;)
+    if (value == "clamp"sv) return RadialEdgePolicy::Clamp;
+    if (value == "flow"sv) return RadialEdgePolicy::Flow;)
 ENUM_PARSER(native_placement, RadialNativePlacement,
     if (value == "mixed"sv) return RadialNativePlacement::Mixed;
     if (value == "branch"sv) return RadialNativePlacement::Branch;)
@@ -315,6 +317,7 @@ ErrorOr<void> validate_mouse_configuration(MouseConfiguration const& configurati
     switch (radial.edge_policy) {
     case RadialEdgePolicy::Fit:
     case RadialEdgePolicy::Clamp:
+    case RadialEdgePolicy::Flow:
         break;
     default:
         return invalid_configuration();

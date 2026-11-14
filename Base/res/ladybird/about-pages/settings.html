@@ -1505,6 +1505,8 @@
                         <label><input type="radio" name="mouse-mode" value="gestures"><span><strong>Gestures</strong><small>Use saved mouse paths and button gestures.</small></span></label>
                         <label><input type="radio" name="mouse-mode" value="radial"><span><strong>Radial</strong><small>Open a customizable shortcut menu with right-click.</small></span></label>
                     </fieldset>
+                    <label class="mouse-inline-control"><input id="mouse-quick-radial" type="checkbox" />Replace regular right-click with the radial menu</label>
+                    <p class="description">When Radial mode is active, an ordinary right-click opens the menu immediately; holding right-click still opens it, and Shift keeps the native menu.</p>
                     <div class="mouse-apply-row"><button id="mouse-mode-apply" type="button" class="primary-button" disabled>Apply Mouse settings</button><span class="description">Saves the selected mode and radial settings.</span></div>
                     <p id="mouse-mode-status" class="description" role="status" aria-live="polite">Loading Mouse settings…</p>
                     <p id="mouse-mode-note" class="description">Gesture mappings remain available below while another mode is selected.</p>
@@ -1520,10 +1522,11 @@
                             </details>
                         </section>
                         <section class="mouse-preview-pane" aria-label="Shortcut tree and preview">
-                            <div class="mouse-toolbar"><label for="mouse-preview-context">Example context</label><select id="mouse-preview-context"><option value="page">Page background</option><option value="link">Link</option><option value="image">Image</option><option value="media">Media</option><option value="editable">Editable field</option><option value="selection">Selected text</option></select></div>
+                            <div class="mouse-toolbar"><label for="mouse-preview-context">Example context</label><select id="mouse-preview-context"><option value="page">Page background</option><option value="link">Link</option><option value="image">Image</option><option value="media">Media</option><option value="editable">Editable field</option><option value="selection">Selected text</option></select><label for="mouse-preview-anchor">Preview origin</label><select id="mouse-preview-anchor"><option value="center">Center</option><option value="left">Left edge</option><option value="right">Right edge</option><option value="top">Top edge</option><option value="bottom">Bottom edge</option><option value="top-left">Upper-left corner</option><option value="top-right">Upper-right corner</option><option value="bottom-left">Lower-left corner</option><option value="bottom-right">Lower-right corner</option></select></div>
                             <p id="mouse-preview-breadcrumb" class="description">Shortcut preview · Top level</p>
                             <div class="mouse-preview-frame"><svg id="mouse-radial-preview" viewBox="0 0 520 390" role="group" aria-label="Non-executing radial menu preview"></svg></div>
                             <p class="description">The preview uses sample contexts and a scrollable artboard to keep every shortcut selectable. The native popup fits the screen and can show a different number of actions for each context.</p>
+                            <p id="mouse-preview-flow-note" class="description" role="status">Flow preview keeps every entry on this canvas. Native menus fit full-size targets into available space and page remaining entries.</p>
                             <div class="mouse-entry-layout">
                                 <section class="mouse-entry-list-pane" aria-labelledby="mouse-entry-list-heading">
                                     <div class="mouse-section-heading"><h4 id="mouse-entry-list-heading">Shortcut tree</h4><button id="mouse-preview-back" class="secondary-button" type="button" disabled>Back to parent</button></div>

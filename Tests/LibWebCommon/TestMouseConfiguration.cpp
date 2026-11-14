@@ -19,6 +19,7 @@ TEST_CASE(mouse_configuration_defaults_and_roundtrips)
     EXPECT_EQ(configuration.version, 1u);
     EXPECT_EQ(configuration.mode, MouseInteractionMode::Gestures);
     EXPECT_EQ(configuration.radial.entries.size(), 5u);
+    EXPECT_EQ(configuration.radial.edge_policy, RadialEdgePolicy::Flow);
     EXPECT_EQ(configuration.radial.entries[0].command, "COMMAND_PAGE_BACK"sv);
     EXPECT_EQ(configuration.radial.entries[0].contexts.size(), 1u);
     EXPECT_EQ(configuration.radial.entries[0].contexts[0], "all"sv);
@@ -28,6 +29,7 @@ TEST_CASE(mouse_configuration_defaults_and_roundtrips)
     EXPECT_EQ(decoded.mode, configuration.mode);
     EXPECT_EQ(decoded.radial.entries.size(), configuration.radial.entries.size());
     EXPECT_EQ(decoded.radial.dead_zone, 26.0);
+    EXPECT_EQ(decoded.radial.edge_policy, RadialEdgePolicy::Flow);
 }
 
 TEST_CASE(mouse_configuration_partial_import_and_unknown_commands_are_preserved)
@@ -35,6 +37,7 @@ TEST_CASE(mouse_configuration_partial_import_and_unknown_commands_are_preserved)
     auto decoded = MUST(decode_mouse_configuration(R"({"mode":"native","radial":{"entries":[{"id":"new-folder","kind":"submenu","label":"New folder","contexts":["all"],"children":[]},{"id":"future-command","kind":"command","label":"Future","command":"COMMAND_FROM_FUTURE","contexts":["all"]}]}})"sv));
     EXPECT_EQ(decoded.mode, MouseInteractionMode::Native);
     EXPECT_EQ(decoded.radial.layout, RadialMenuLayout::Petals);
+    EXPECT_EQ(decoded.radial.edge_policy, RadialEdgePolicy::Flow);
     EXPECT_EQ(decoded.radial.entries.size(), 2u);
     EXPECT_EQ(decoded.radial.entries[1].command, "COMMAND_FROM_FUTURE"sv);
 
@@ -96,4 +99,17 @@ TEST_CASE(mouse_configuration_enforces_tree_count_depth_and_finite_values)
     auto non_finite = default_mouse_configuration();
     non_finite.radial.radius = std::numeric_limits<double>::infinity();
     EXPECT(validate_mouse_configuration(non_finite).is_error());
+}
+
+TEST_CASE(mouse_configuration_preserves_explicit_fit_and_clamp_edge_policies)
+{
+    auto fit = MUST(decode_mouse_configuration(R"({"radial":{"edgePolicy":"fit"}})"sv));
+    EXPECT_EQ(fit.radial.edge_policy, RadialEdgePolicy::Fit);
+    auto fit_roundtrip = MUST(decode_mouse_configuration(MUST(encode_mouse_configuration(fit))));
+    EXPECT_EQ(fit_roundtrip.radial.edge_policy, RadialEdgePolicy::Fit);
+
+    auto clamp = MUST(decode_mouse_configuration(R"({"radial":{"edgePolicy":"clamp"}})"sv));
+    EXPECT_EQ(clamp.radial.edge_policy, RadialEdgePolicy::Clamp);
+    auto clamp_roundtrip = MUST(decode_mouse_configuration(MUST(encode_mouse_configuration(clamp))));
+    EXPECT_EQ(clamp_roundtrip.radial.edge_policy, RadialEdgePolicy::Clamp);
 }

@@ -20,6 +20,7 @@
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QHideEvent>
+#include <QFontMetrics>
 #include <QLineF>
 #include <QMenu>
 #include <QMouseEvent>
@@ -73,6 +74,19 @@ static QString qstring_from_shortcut_label(RadialMenuWidget::Shortcut const& ent
     return qstring_from_ak_string(entry.url);
 }
 
+static QString elide_at_word_boundary(QFontMetrics const& metrics, QString const& text, int width)
+{
+    auto elided = metrics.elidedText(text, Qt::ElideRight, width, Qt::TextHideMnemonic);
+    if (!elided.endsWith(QChar(0x2026)))
+        return elided;
+
+    auto prefix = elided.chopped(1).trimmed();
+    auto last_space = prefix.lastIndexOf(QChar::Space);
+    if (last_space <= 0)
+        return elided;
+    return prefix.left(last_space).trimmed() + QChar(0x2026);
+}
+
 RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Interaction::RadialMenuConfiguration options,
     Vector<Shortcut> shortcuts, WebView::ContextMenuRequest request, bool custom_actions_allowed,
     Function<void(QAction*)> on_native_action, Function<void(Shortcut const&)> on_shortcut,
@@ -93,7 +107,19 @@ RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Inte
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setWindowFlag(Qt::WindowDoesNotAcceptFocus, false);
-    setPalette(Theme::chrome_palette(owner));
+    auto popup_palette = Theme::chrome_palette(owner);
+    auto const& chrome = Theme::chrome(owner);
+    popup_palette.setColor(QPalette::Window, chrome.toolbar);
+    popup_palette.setColor(QPalette::Base, chrome.strip);
+    popup_palette.setColor(QPalette::AlternateBase, chrome.strip);
+    popup_palette.setColor(QPalette::Button, chrome.toolbar);
+    popup_palette.setColor(QPalette::Text, chrome.text);
+    popup_palette.setColor(QPalette::WindowText, chrome.text);
+    popup_palette.setColor(QPalette::ButtonText, chrome.text);
+    popup_palette.setColor(QPalette::Mid, chrome.separator);
+    popup_palette.setColor(QPalette::Highlight, Theme::accent_fill());
+    popup_palette.setColor(QPalette::HighlightedText, Qt::white);
+    setPalette(popup_palette);
     setAccessibleName(tr("Radial context menu"));
 
     m_submenu_timer.setSingleShot(true);
@@ -422,6 +448,13 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
         painter.drawPath(spiral);
     }
 
+    struct Caption {
+        QRectF rect;
+        QString text;
+        QColor color;
+    };
+    Vector<Caption> captions;
+
     for (qsizetype i = 0; i < m_geometry.nodes.size(); ++i) {
         auto const& geometry = m_geometry.nodes[i];
         auto content_index = geometry.item_index;
@@ -473,15 +506,33 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
         } else if (checkable) {
             painter.setPen(palette().color(QPalette::ButtonText));
             painter.drawText(node_rect, Qt::AlignCenter, checked ? QStringLiteral("✓") : QStringLiteral("○"));
+        } else {
+            auto glyph = label;
+            glyph.remove(QLatin1Char('&'));
+            glyph = glyph.trimmed();
+            if (item.submenu)
+                glyph = QStringLiteral("›");
+            else if (item.kind == ItemKind::ShortcutURL)
+                glyph = QStringLiteral("↗");
+            else
+                glyph = glyph.isEmpty() ? QStringLiteral("•") : glyph.left(1).toUpper();
+            painter.setPen(palette().color(QPalette::ButtonText));
+            painter.drawText(node_rect, Qt::AlignCenter, glyph);
         }
         if (m_options.show_labels && !label.isEmpty()) {
             auto label_width = std::max(node_rect.width(), m_options.label_width);
             label_width = std::min(label_width, static_cast<qreal>(std::max(0, width() - 8)));
             QRectF label_rect(node_rect.center().x() - label_width / 2, node_rect.bottom() + 3, label_width, 24);
+            auto elided_label = elide_at_word_boundary(painter.fontMetrics(), label, static_cast<int>(label_width));
             auto text_color = enabled ? palette().color(QPalette::WindowText) : palette().color(QPalette::Mid);
-            painter.setPen(text_color);
-            painter.drawText(label_rect, Qt::AlignHCenter | Qt::AlignTop | Qt::TextSingleLine | Qt::TextHideMnemonic, label);
+            captions.append(Caption { label_rect, AK::move(elided_label), text_color });
         }
+    }
+
+    // Labels are a second pass so neighboring target fills cannot paint over captions.
+    for (auto const& caption : captions) {
+        painter.setPen(caption.color);
+        painter.drawText(caption.rect, Qt::AlignHCenter | Qt::AlignTop | Qt::TextSingleLine | Qt::TextHideMnemonic, caption.text);
     }
 
     auto center_radius = std::max(16.0, m_options.dead_zone);
@@ -570,9 +621,9 @@ void RadialMenuWidget::keyPressEvent(QKeyEvent* event)
         return;
     }
     if (event->key() == Qt::Key_Right && m_hovered_item >= 0) {
-        if (m_hovered_item >= 0 && static_cast<size_t>(m_hovered_item) < m_items.size()) {
+        if (static_cast<size_t>(m_hovered_item) < m_items.size()) {
             auto const& item = m_items[m_hovered_item];
-            if (item.submenu)
+            if (item.submenu || (item.kind == ItemKind::ShortcutSubmenu && item.shortcut))
                 activate_item(m_hovered_item);
         }
         event->accept();
@@ -590,14 +641,24 @@ void RadialMenuWidget::keyPressEvent(QKeyEvent* event)
     }
     if (event->key() == Qt::Key_Tab || event->key() == Qt::Key_Down || event->key() == Qt::Key_Up) {
         if (!m_geometry.nodes.isEmpty()) {
-            auto current = 0;
+            auto backwards = event->key() == Qt::Key_Up || (event->key() == Qt::Key_Tab && event->modifiers().testFlag(Qt::ShiftModifier));
+            qsizetype current = -1;
             for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
                 if (m_geometry.nodes[index].item_index == m_hovered_item) {
                     current = index;
                     break;
                 }
             }
-            set_hovered_item(m_geometry.nodes[(current + 1) % m_geometry.nodes.size()].item_index);
+            auto count = m_geometry.nodes.size();
+            auto next = current < 0 ? (backwards ? count - 1 : 0) : (current + (backwards ? count - 1 : 1)) % count;
+            for (qsizetype visited = 0; visited < count; ++visited) {
+                auto item_index = m_geometry.nodes[next].item_index;
+                if (item_index >= 0 && static_cast<size_t>(item_index) < m_items.size() && m_items[item_index].enabled) {
+                    set_hovered_item(item_index);
+                    break;
+                }
+                next = (next + (backwards ? count - 1 : 1)) % count;
+            }
         }
         event->accept();
         return;

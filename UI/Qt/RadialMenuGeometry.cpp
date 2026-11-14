@@ -6,6 +6,7 @@
 
 #include <UI/Qt/RadialMenuGeometry.h>
 
+#include <QLineF>
 #include <algorithm>
 #include <cmath>
 
@@ -31,6 +32,247 @@ static int max_separated_items_on_ring(qreal radius, qreal node_size)
     return std::max(1, static_cast<int>(std::floor((2.0 * pi) / minimum_angle)));
 }
 
+
+struct FlowCandidate {
+    QPointF center;
+    QRectF node_rect;
+    QRectF caption_rect;
+    qreal distance { 0 };
+    qreal angle { 0 };
+};
+
+static qreal angular_progress(qreal angle, qreal preferred_angle, bool clockwise)
+{
+    return clockwise ? normalized_angle(angle - preferred_angle) : normalized_angle(preferred_angle - angle);
+}
+
+static qreal flow_label_width(QRectF available_geometry, Web::Interaction::RadialMenuConfiguration const& options, qreal node_size)
+{
+    if (!options.show_labels)
+        return 0;
+    return std::min(std::max(node_size, options.label_width), std::max(0.0, available_geometry.width() - 8.0));
+}
+
+static QRectF center_action_rect(QPointF center, Web::Interaction::RadialMenuConfiguration const& options)
+{
+    auto radius = std::max(options.dead_zone, 16.0);
+    return QRectF(center.x() - radius, center.y() - radius, radius * 2.0, radius * 2.0);
+}
+
+static QRectF caption_rect(QRectF node_rect, qreal label_width, Web::Interaction::RadialMenuConfiguration const& options)
+{
+    if (!options.show_labels || label_width <= 0)
+        return {};
+    return QRectF(node_rect.center().x() - label_width / 2.0, node_rect.bottom() + 3.0, label_width, 24.0);
+}
+
+static bool candidate_footprints_overlap(FlowCandidate const& first, FlowCandidate const& second,
+    Web::Interaction::RadialMenuConfiguration const& options, qreal node_size, qreal label_width)
+{
+    if (QLineF(first.center, second.center).length() + 0.01 < node_size + target_gutter)
+        return true;
+    if (!options.show_labels || label_width <= 0)
+        return false;
+    auto first_caption = first.caption_rect.adjusted(-4, -4, 4, 4);
+    auto second_caption = second.caption_rect.adjusted(-4, -4, 4, 4);
+    return first_caption.intersects(second_caption)
+        || first_caption.intersects(second.node_rect)
+        || second_caption.intersects(first.node_rect);
+}
+
+static bool geometry_footprints_are_separated(RadialLayoutGeometry const& geometry,
+    Web::Interaction::RadialMenuConfiguration const& options, qreal node_size, qreal label_width)
+{
+    for (qsizetype first_index = 0; first_index < geometry.nodes.size(); ++first_index) {
+        auto const& first_node = geometry.nodes[first_index];
+        FlowCandidate first { first_node.target_center, first_node.rect, caption_rect(first_node.rect, label_width, options), 0, first_node.angle_degrees };
+        for (qsizetype second_index = first_index + 1; second_index < geometry.nodes.size(); ++second_index) {
+            auto const& second_node = geometry.nodes[second_index];
+            FlowCandidate second { second_node.target_center, second_node.rect, caption_rect(second_node.rect, label_width, options), 0, second_node.angle_degrees };
+            if (candidate_footprints_overlap(first, second, options, node_size, label_width))
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool template_content_is_fully_visible(RadialLayoutGeometry const& geometry, QRectF available_geometry,
+    Web::Interaction::RadialMenuConfiguration const& options, qreal node_size)
+{
+    if (!available_geometry.contains(center_action_rect(geometry.center, options)))
+        return false;
+    auto label_width = flow_label_width(available_geometry, options, node_size);
+    for (auto const& node : geometry.nodes) {
+        if (!available_geometry.contains(node.rect))
+            return false;
+        if (options.show_labels) {
+            auto caption = caption_rect(node.rect, label_width, options);
+            if (!available_geometry.contains(caption) || caption.adjusted(-4, -4, 4, 4).intersects(center_action_rect(geometry.center, options)))
+                return false;
+        }
+    }
+    return geometry_footprints_are_separated(geometry, options, node_size, label_width);
+}
+
+static QRectF geometry_bounds_including_controls(RadialLayoutGeometry const& geometry, QRectF available_geometry,
+    Web::Interaction::RadialMenuConfiguration const& options, qreal node_size)
+{
+    auto bounds = geometry.bounds.united(center_action_rect(geometry.center, options));
+    auto label_width = flow_label_width(available_geometry, options, node_size);
+    for (auto const& node : geometry.nodes) {
+        bounds = bounds.united(node.rect);
+        if (options.show_labels)
+            bounds = bounds.united(caption_rect(node.rect, label_width, options));
+    }
+    return bounds.intersected(available_geometry);
+}
+
+static QPointF legacy_template_center(QRectF available_geometry, QPointF anchor,
+    Web::Interaction::RadialMenuConfiguration const& options, bool is_submenu,
+    QPointF parent_node_center, QPointF parent_origin)
+{
+    if (!is_submenu || options.submenu_layout == Web::Interaction::RadialSubmenuLayout::Replace)
+        return anchor;
+    if (options.submenu_layout == Web::Interaction::RadialSubmenuLayout::Rings)
+        return parent_node_center;
+
+    auto node_size = std::max(24.0, options.node_size);
+    auto available_radius = std::max(node_size / 2.0, std::min(available_geometry.width(), available_geometry.height()) / 2.0 - node_size / 2.0 - 10.0);
+    auto curve_factor = 1.0 + std::abs(options.submenu_curve) * 0.25;
+    auto submenu_distance = std::min(options.submenu_distance, available_radius / curve_factor);
+    auto outward = parent_node_center - parent_origin;
+    auto length = std::hypot(outward.x(), outward.y());
+    if (length <= 0.001)
+        return parent_node_center;
+    return parent_node_center + outward / length * (submenu_distance * 0.55);
+}
+
+static RadialLayoutGeometry calculate_flow_layout(QRectF available_geometry, QPointF anchor, int item_count,
+    Web::Interaction::RadialMenuConfiguration const& options, int page, bool is_submenu,
+    QPointF parent_node_center, QPointF parent_origin)
+{
+    auto node_size = std::max(24.0, options.node_size);
+    auto fitted_options = options;
+    fitted_options.edge_policy = Web::Interaction::RadialEdgePolicy::Clamp;
+    auto fitted_template = RadialMenuGeometry::calculate(available_geometry, anchor, item_count, fitted_options, 0, is_submenu, parent_node_center, parent_origin);
+    auto intended_center = legacy_template_center(available_geometry, anchor, fitted_options, is_submenu, parent_node_center, parent_origin);
+    auto fitted_template_is_usable = !fitted_template.nodes.isEmpty()
+        && QLineF(fitted_template.center, intended_center).length() < 0.01
+        && template_content_is_fully_visible(fitted_template, available_geometry, options, node_size);
+    if (fitted_template_is_usable) {
+        auto fitted_page = RadialMenuGeometry::calculate(available_geometry, anchor, item_count, fitted_options, page, is_submenu, parent_node_center, parent_origin);
+        fitted_page.bounds = geometry_bounds_including_controls(fitted_page, available_geometry, options, node_size);
+        return fitted_page;
+    }
+
+    RadialLayoutGeometry result;
+    auto center = is_submenu && options.submenu_layout != Web::Interaction::RadialSubmenuLayout::Replace
+        ? parent_node_center
+        : anchor;
+    // A press at the very edge can put the center action partly outside the viewport. Move only that center control
+    // into reach; the original press anchor remains available to the widget for its tether.
+    auto center_limit_x = std::min(std::max(0.0, std::max(options.dead_zone, 16.0) + 4.0), available_geometry.width() / 2.0);
+    auto center_limit_y = std::min(std::max(0.0, std::max(options.dead_zone, 16.0) + 4.0), available_geometry.height() / 2.0);
+    center.setX(std::clamp(center.x(), available_geometry.left() + center_limit_x, available_geometry.right() - center_limit_x));
+    center.setY(std::clamp(center.y(), available_geometry.top() + center_limit_y, available_geometry.bottom() - center_limit_y));
+    auto center_rect = center_action_rect(center, options);
+    if (!available_geometry.contains(center_rect))
+        return result;
+    result.center = center;
+
+    auto minimum_center_distance = std::max(options.dead_zone, 16.0) + node_size / 2.0 + 4.0;
+    auto label_width = flow_label_width(available_geometry, options, node_size);
+    auto spacing = std::max(node_size + target_gutter, options.ring_gap);
+    auto horizontal_spacing = options.show_labels ? std::max(spacing, label_width + target_gutter) : spacing;
+    auto vertical_spacing = options.show_labels ? std::max(spacing, node_size + 3.0 + 24.0 + 8.0) : spacing;
+    auto requested_page_capacity = std::clamp(static_cast<int>(options.items_per_ring) * 3, 1, 72);
+
+    auto outward = is_submenu ? parent_node_center - parent_origin : QPointF {};
+    auto outward_length = std::hypot(outward.x(), outward.y());
+    auto preferred_angle = options.start_angle;
+    if (outward_length > 0.001 && options.submenu_layout != Web::Interaction::RadialSubmenuLayout::Replace)
+        preferred_angle = std::atan2(outward.y(), outward.x()) * 180.0 / pi;
+
+    QVector<FlowCandidate> packed_slots;
+    auto display_diagonal = std::hypot(available_geometry.width(), available_geometry.height());
+    auto smallest_stride = std::min(horizontal_spacing, vertical_spacing);
+    auto maximum_lattice_ring = std::clamp(static_cast<int>(std::ceil(display_diagonal / smallest_stride)) + 3, 8, 128);
+    for (int ring = 1; ring <= maximum_lattice_ring && packed_slots.size() < static_cast<qsizetype>(requested_page_capacity); ++ring) {
+        QVector<FlowCandidate> ring_candidates;
+        for (int q = -ring; q <= ring; ++q) {
+            for (int r = -ring; r <= ring; ++r) {
+                if (std::max({ std::abs(q), std::abs(r), std::abs(q + r) }) != ring)
+                    continue;
+
+                // Visible captions need unrotated horizontal rows with enough room for both text and node targets.
+                // With labels hidden, rotate the hex lattice itself to honor startAngle geometrically.
+                auto x = horizontal_spacing * (q + r / 2.0);
+                auto y = vertical_spacing * r;
+                if (!options.show_labels) {
+                    auto rotation = (options.clockwise ? 1.0 : -1.0) * options.start_angle * pi / 180.0;
+                    auto rotated_x = x * std::cos(rotation) - y * std::sin(rotation);
+                    auto rotated_y = x * std::sin(rotation) + y * std::cos(rotation);
+                    x = rotated_x;
+                    y = rotated_y;
+                }
+                auto candidate_center = center + QPointF(x, y);
+                auto offset = candidate_center - center;
+                auto distance = std::hypot(offset.x(), offset.y());
+                if (distance < minimum_center_distance)
+                    continue;
+
+                QRectF target_rect(candidate_center.x() - node_size / 2.0, candidate_center.y() - node_size / 2.0, node_size, node_size);
+                auto caption = caption_rect(target_rect, label_width, options);
+                if (!available_geometry.contains(target_rect) || (options.show_labels && !available_geometry.contains(caption)))
+                    continue;
+                if (options.show_labels && label_width > 0 && caption.adjusted(-4, -4, 4, 4).intersects(center_rect))
+                    continue;
+
+                auto angle = std::atan2(offset.y(), offset.x()) * 180.0 / pi;
+                ring_candidates.append({ candidate_center, target_rect, caption, distance, angle });
+            }
+        }
+
+        std::stable_sort(ring_candidates.begin(), ring_candidates.end(), [&](auto const& a, auto const& b) {
+            auto a_angle = angular_progress(a.angle, preferred_angle, options.clockwise);
+            auto b_angle = angular_progress(b.angle, preferred_angle, options.clockwise);
+            if (a_angle != b_angle)
+                return a_angle < b_angle;
+            return a.distance < b.distance;
+        });
+
+        for (auto const& candidate : ring_candidates) {
+            auto overlaps_existing = std::any_of(packed_slots.begin(), packed_slots.end(), [&](auto const& existing) {
+                return candidate_footprints_overlap(candidate, existing, options, node_size, label_width);
+            });
+            if (overlaps_existing)
+                continue;
+            packed_slots.append(candidate);
+            if (packed_slots.size() == static_cast<qsizetype>(requested_page_capacity))
+                break;
+        }
+    }
+
+    if (packed_slots.isEmpty())
+        return {};
+
+    // Page capacity counts only nodes and captions that fit the display; the entire center action is retained too.
+    result.page_size = static_cast<int>(packed_slots.size());
+    auto page_count = std::max(1, (item_count + result.page_size - 1) / result.page_size);
+    page = std::clamp(page, 0, page_count - 1);
+    result.first_visible_index = page * result.page_size;
+    auto visible_count = std::min(result.page_size, item_count - result.first_visible_index);
+
+    auto bounds = center_rect;
+    for (int index = 0; index < visible_count; ++index) {
+        auto const& slot = packed_slots[index];
+        auto angle = std::atan2(slot.center.y() - center.y(), slot.center.x() - center.x()) * 180.0 / pi;
+        bounds = bounds.united(slot.node_rect).united(slot.caption_rect);
+        result.nodes.append({ result.first_visible_index + index, slot.node_rect, slot.center, angle });
+    }
+    result.bounds = bounds.intersected(available_geometry);
+    return result;
+}
 RadialLayoutGeometry RadialMenuGeometry::calculate(QRectF available_geometry, QPointF anchor, int item_count,
     Web::Interaction::RadialMenuConfiguration const& options, int page, bool is_submenu,
     QPointF parent_node_center, QPointF parent_origin)
@@ -38,6 +280,9 @@ RadialLayoutGeometry RadialMenuGeometry::calculate(QRectF available_geometry, QP
     RadialLayoutGeometry result;
     if (available_geometry.isEmpty() || item_count <= 0)
         return result;
+
+    if (options.edge_policy == Web::Interaction::RadialEdgePolicy::Flow)
+        return calculate_flow_layout(available_geometry, anchor, item_count, options, page, is_submenu, parent_node_center, parent_origin);
 
     auto node_size = std::max(24.0, options.node_size);
     auto maximum_label_width = std::max(node_size, available_geometry.width() - 16.0);

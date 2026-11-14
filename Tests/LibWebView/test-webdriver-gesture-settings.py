@@ -114,6 +114,75 @@ def run_test(webdriver_binary):
                     && new Set(fieldIds).size === fieldIds.length;
                 mode.checked = true;
                 mode.dispatchEvent(new Event('change', {bubbles: true}));
+                const quickToggle = document.querySelector('#mouse-quick-radial');
+                quickToggle.checked = true;
+                quickToggle.dispatchEvent(new Event('change', {bubbles: true}));
+                const toggleSyncedDropdown = document.querySelector('#mouse-field-quickClick').value === 'radial';
+                const quickField = document.querySelector('#mouse-field-quickClick');
+                quickField.value = 'native';
+                quickField.dispatchEvent(new Event('change', {bubbles: true}));
+                const dropdownSyncedToggle = !quickToggle.checked;
+                quickToggle.checked = true;
+                quickToggle.dispatchEvent(new Event('change', {bubbles: true}));
+                const edgePolicy = document.querySelector('#mouse-field-edgePolicy');
+                edgePolicy.value = 'flow';
+                edgePolicy.dispatchEvent(new Event('change', {bubbles: true}));
+                const previewAnchor = document.querySelector('#mouse-preview-anchor');
+                previewAnchor.value = 'top-left';
+                previewAnchor.dispatchEvent(new Event('change', {bubbles: true}));
+                const flowPreview = document.querySelector('#mouse-radial-preview');
+                const flowTargets = [...flowPreview.querySelectorAll('.radial-preview-item')];
+                const viewBox = flowPreview.viewBox.baseVal;
+                const centerX = Number(flowPreview.dataset.flowOriginX);
+                const centerY = Number(flowPreview.dataset.flowOriginY);
+                const centerRadius = Number(flowPreview.dataset.flowCenterRadius);
+                const flowPreviewFinite = flowTargets.length >= 5 && flowTargets.every(item =>
+                    Number.isFinite(Number(item.dataset.targetX)) && Number.isFinite(Number(item.dataset.targetY))
+                    && Number(item.dataset.targetX) >= 0 && Number(item.dataset.targetY) >= 0);
+                const flowTargetRects = flowTargets.map(item => {
+                    const x = Number(item.dataset.targetX);
+                    const y = Number(item.dataset.targetY);
+                    const radius = Math.max(24, Number(document.querySelector('#mouse-field-nodeSize').value)) / 2;
+                    return {
+                        node: {left:x-radius, right:x+radius, top:y-radius, bottom:y+radius},
+                        caption: {left:Number(item.dataset.captionLeft), right:Number(item.dataset.captionRight), top:Number(item.dataset.captionTop), bottom:Number(item.dataset.captionBottom)},
+                    };
+                });
+                const intersects = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+                const expand = rect => ({left:rect.left-4, right:rect.right+4, top:rect.top-4, bottom:rect.bottom+4});
+                const nodeSize = Math.max(24, Number(document.querySelector('#mouse-field-nodeSize').value));
+                let flowTargetsNonOverlapping = true;
+                for (let i = 0; i < flowTargetRects.length; ++i) {
+                    const current = flowTargetRects[i];
+                    for (let j = i + 1; j < flowTargetRects.length; ++j) {
+                        const other = flowTargetRects[j];
+                        const a = flowTargets[i];
+                        const b = flowTargets[j];
+                        const separated = Math.hypot(Number(a.dataset.targetX)-Number(b.dataset.targetX), Number(a.dataset.targetY)-Number(b.dataset.targetY)) + 0.01 >= nodeSize + 12;
+                        const captionsClear = !intersects(expand(current.caption), expand(other.caption))
+                            && !intersects(expand(current.caption), other.node)
+                            && !intersects(expand(other.caption), current.node);
+                        if (!separated || !captionsClear) flowTargetsNonOverlapping = false;
+                    }
+                    const centerRect = {left:centerX-centerRadius, right:centerX+centerRadius, top:centerY-centerRadius, bottom:centerY+centerRadius};
+                    const minCenterDistance = centerRadius + nodeSize / 2 + 4;
+                    const centerClear = Math.hypot(Number(flowTargets[i].dataset.targetX)-centerX, Number(flowTargets[i].dataset.targetY)-centerY) >= minCenterDistance
+                        && !intersects(expand(current.caption), centerRect);
+                    if (!centerClear) flowTargetsNonOverlapping = false;
+                }
+                const flowGeometryInBounds = centerX - centerRadius >= 0 && centerX + centerRadius <= viewBox.width
+                    && centerY - centerRadius >= 0 && centerY + centerRadius <= viewBox.height
+                    && flowTargets.length >= 5 && flowTargets.every(item => {
+                        const x = Number(item.dataset.targetX);
+                        const y = Number(item.dataset.targetY);
+                        const radius = Math.max(24, Number(document.querySelector('#mouse-field-nodeSize').value)) / 2;
+                        return x - radius >= 0 && x + radius <= viewBox.width
+                            && Number(item.dataset.captionLeft) >= 0 && Number(item.dataset.captionRight) <= viewBox.width
+                            && Number(item.dataset.captionTop) >= 0 && Number(item.dataset.captionBottom) <= viewBox.height;
+                    });
+                const flowCapacity = Number(flowPreview.dataset.flowPageCapacity);
+                const flowCapacityBounded = flowCapacity > 0 && flowCapacity <= Number(document.querySelector('#mouse-field-itemsPerRing').value) * 3;
+                const flowAnchor = previewAnchor.value;
                 const layout = document.querySelector('#mouse-field-layout');
                 layout.value = 'spiral';
                 layout.dispatchEvent(new Event('change', {bubbles: true}));
@@ -185,6 +254,19 @@ def run_test(webdriver_binary):
                 unavailableRow?.click();
                 return {
                     mode: document.querySelector('input[name="mouse-mode"][value="radial"]').checked,
+                    quickClick: quickField.value,
+                    quickToggleChecked: quickToggle.checked,
+                    toggleSyncedDropdown,
+                    dropdownSyncedToggle,
+                    edgePolicy: edgePolicy.value,
+                    previewAnchor: flowAnchor,
+                    flowCapacity,
+                    flowCapacityBounded,
+                    flowPreviewFinite,
+                    flowGeometryInBounds,
+                    flowTargetsNonOverlapping,
+                    flowTotalEntries: Number(flowPreview.dataset.flowTotalEntries),
+                    flowNote: document.querySelector('#mouse-preview-flow-note').textContent,
                     modeApplyEnabled: !modeApply.disabled,
                     mainApplyEnabled: !document.querySelector('#mouse-apply').disabled,
                     modeApplyIdCount,
@@ -212,6 +294,9 @@ def run_test(webdriver_binary):
                 };
             """)
             assert mouse_setup["mode"] and mouse_setup["layout"] == "spiral" and mouse_setup["radius"] == 145, mouse_setup
+            assert mouse_setup["quickClick"] == "radial" and mouse_setup["quickToggleChecked"] and mouse_setup["toggleSyncedDropdown"] and mouse_setup["dropdownSyncedToggle"], mouse_setup
+            assert mouse_setup["edgePolicy"] == "flow" and mouse_setup["previewAnchor"] == "top-left", mouse_setup
+            assert mouse_setup["flowCapacityBounded"] and mouse_setup["flowPreviewFinite"] and mouse_setup["flowGeometryInBounds"] and mouse_setup["flowTargetsNonOverlapping"] and mouse_setup["flowTotalEntries"] >= 5 and "later pages" in mouse_setup["flowNote"], mouse_setup
             assert mouse_setup["folderHasChildren"] and mouse_setup["childOrder"] == ["COMMAND_PAGE_BACK", "COMMAND_PAGE_REFRESH"], mouse_setup
             assert mouse_setup["unknownPreserved"] and mouse_setup["dirty"], mouse_setup
             assert mouse_setup["invalidRejected"] and mouse_setup["invalidDidNotAdd"] and mouse_setup["urlAdded"], mouse_setup
@@ -274,6 +359,9 @@ def run_test(webdriver_binary):
                 },
             )
             assert mouse_reload["mode"] == "radial" and mouse_reload["radial"]["layout"] == "spiral", mouse_reload
+            assert mouse_reload["radial"]["quickClick"] == "radial" and mouse_reload["radial"]["edgePolicy"] == "flow", mouse_reload
+            mouse_reload_controls = script("""return { quickRightClick: document.querySelector('#mouse-quick-radial').checked, edgePolicy: document.querySelector('#mouse-field-edgePolicy').value, previewAnchor: document.querySelector('#mouse-preview-anchor').value };""")
+            assert mouse_reload_controls == {"quickRightClick": True, "edgePolicy": "flow", "previewAnchor": "top-left"}, mouse_reload_controls
             assert any(entry.get("command") == "COMMAND_MOUSE_FIXTURE_UNAVAILABLE" for entry in mouse_reload["radial"]["entries"]), mouse_reload
             saved_folder = next((entry for entry in mouse_reload["radial"]["entries"] if entry.get("kind") == "submenu"), None)
             assert saved_folder is not None and [child.get("command") for child in saved_folder["children"] if child.get("kind") == "command"] == ["COMMAND_PAGE_BACK", "COMMAND_PAGE_REFRESH"], mouse_reload
@@ -291,6 +379,8 @@ def run_test(webdriver_binary):
                 return {
                     cancelPreservedDraft: JSON.stringify(before) === JSON.stringify(afterCancel),
                     confirmedDraftOnly: defaults.mode === 'gestures' && defaults.radial.entries.length === 5
+                        && defaults.radial.edgePolicy === 'flow' && defaults.radial.quickClick === 'native'
+                        && !document.querySelector('#mouse-quick-radial').checked
                         && !document.querySelector('#mouse-apply').disabled,
                     modeResetToGestures: document.querySelector('input[name="mouse-mode"][value="gestures"]').checked,
                 };

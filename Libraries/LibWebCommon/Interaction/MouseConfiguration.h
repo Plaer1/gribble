@@ -56,6 +56,7 @@ enum class RadialCenterAction : u8 {
 enum class RadialEdgePolicy : u8 {
     Fit,
     Clamp,
+    Flow,
 };
 
 enum class RadialEntryKind : u8 {
@@ -95,7 +96,7 @@ struct WEBCOMMON_API RadialMenuConfiguration {
     double dead_zone { 26.0 };
     double hysteresis { 12.0 };
     RadialCenterAction center_action { RadialCenterAction::Back };
-    RadialEdgePolicy edge_policy { RadialEdgePolicy::Fit };
+    RadialEdgePolicy edge_policy { RadialEdgePolicy::Flow };
     RadialNativePlacement native_placement { RadialNativePlacement::Mixed };
     bool show_labels { true };
     double label_width { 148.0 };
