@@ -321,7 +321,21 @@ def run_test(webdriver_binary):
             assert mouse_draft == {"mode": True, "layout": "spiral", "radius": 145, "unavailable": True, "dirty": True, "preview": "Non-executing radial menu preview"}, mouse_draft
             folder_preview = script("""const folder = [...document.querySelectorAll('#mouse-entry-tree button.mouse-entry-row[data-entry-id]')].find(row => row.dataset.entryId === arguments[0]); if (!folder) return { opened: false }; folder.click(); document.querySelector('#mouse-entry-open-folder').click(); return { opened: true };""", mouse_setup["folderId"])
             assert folder_preview["opened"], folder_preview
-            folder_preview_centered = wait_for("""(() => { const frame = document.querySelector('.mouse-preview-frame'); return frame.clientWidth > 0 && Math.abs(frame.scrollLeft - Math.max(0, (frame.scrollWidth - frame.clientWidth) / 2)) <= 1; })()""")
+            folder_preview_centered = wait_for("""(() => {
+                const frame = document.querySelector('.mouse-preview-frame');
+                const svg = document.querySelector('#mouse-radial-preview');
+                if (!frame || !svg || !frame.clientWidth || !frame.clientHeight) return false;
+                const isFlow = document.querySelector('#mouse-field-edgePolicy')?.value === 'flow';
+                const originX = Number(svg.dataset.flowOriginX);
+                const originY = Number(svg.dataset.flowOriginY);
+                const expectedLeft = isFlow && Number.isFinite(originX)
+                    ? Math.max(0, Math.min(originX - frame.clientWidth / 2, frame.scrollWidth - frame.clientWidth))
+                    : Math.max(0, (frame.scrollWidth - frame.clientWidth) / 2);
+                const expectedTop = isFlow && Number.isFinite(originY)
+                    ? Math.max(0, Math.min(originY - frame.clientHeight / 2, frame.scrollHeight - frame.clientHeight))
+                    : Math.max(0, (frame.scrollHeight - frame.clientHeight) / 2);
+                return Math.abs(frame.scrollLeft - expectedLeft) <= 1 && Math.abs(frame.scrollTop - expectedTop) <= 1;
+            })()""")
             assert folder_preview_centered.get("result"), folder_preview_centered
             mouse_applied = command(
                 "execute/async",

@@ -108,17 +108,27 @@ RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Inte
     setFocusPolicy(Qt::StrongFocus);
     setWindowFlag(Qt::WindowDoesNotAcceptFocus, false);
     auto popup_palette = Theme::chrome_palette(owner);
-    auto const& chrome = Theme::chrome(owner);
-    popup_palette.setColor(QPalette::Window, chrome.toolbar);
-    popup_palette.setColor(QPalette::Base, chrome.strip);
-    popup_palette.setColor(QPalette::AlternateBase, chrome.strip);
-    popup_palette.setColor(QPalette::Button, chrome.toolbar);
-    popup_palette.setColor(QPalette::Text, chrome.text);
-    popup_palette.setColor(QPalette::WindowText, chrome.text);
-    popup_palette.setColor(QPalette::ButtonText, chrome.text);
-    popup_palette.setColor(QPalette::Mid, chrome.separator);
-    popup_palette.setColor(QPalette::Highlight, Theme::accent_fill());
-    popup_palette.setColor(QPalette::HighlightedText, Qt::white);
+    auto const& panel = Theme::panel();
+    auto set_panel_palette = [&](QColor const& surface, QColor const& page, QColor const& control, QColor const& text, QColor const& separator) {
+        popup_palette.setColor(QPalette::Window, surface);
+        popup_palette.setColor(QPalette::Base, page);
+        popup_palette.setColor(QPalette::AlternateBase, control);
+        popup_palette.setColor(QPalette::Button, control);
+        popup_palette.setColor(QPalette::Text, text);
+        popup_palette.setColor(QPalette::WindowText, text);
+        popup_palette.setColor(QPalette::ButtonText, text);
+        popup_palette.setColor(QPalette::Mid, separator);
+        popup_palette.setColor(QPalette::Highlight, Theme::accent_fill());
+        popup_palette.setColor(QPalette::HighlightedText, text);
+        popup_palette.setColor(QPalette::ToolTipBase, surface);
+        popup_palette.setColor(QPalette::ToolTipText, text);
+    };
+    if (Theme::is_private(popup_palette)) {
+        auto const& private_chrome = Theme::chrome(popup_palette);
+        set_panel_palette(private_chrome.toolbar, private_chrome.strip, private_chrome.hover, private_chrome.text, private_chrome.separator);
+    } else {
+        set_panel_palette(panel.surface, panel.page, panel.control, panel.text, panel.separator);
+    }
     setPalette(popup_palette);
     setAccessibleName(tr("Radial context menu"));
 
@@ -639,9 +649,9 @@ void RadialMenuWidget::keyPressEvent(QKeyEvent* event)
         event->accept();
         return;
     }
-    if (event->key() == Qt::Key_Tab || event->key() == Qt::Key_Down || event->key() == Qt::Key_Up) {
+    if (event->key() == Qt::Key_Tab || event->key() == Qt::Key_Backtab || event->key() == Qt::Key_Down || event->key() == Qt::Key_Up) {
         if (!m_geometry.nodes.isEmpty()) {
-            auto backwards = event->key() == Qt::Key_Up || (event->key() == Qt::Key_Tab && event->modifiers().testFlag(Qt::ShiftModifier));
+            auto backwards = event->key() == Qt::Key_Up || event->key() == Qt::Key_Backtab || (event->key() == Qt::Key_Tab && event->modifiers().testFlag(Qt::ShiftModifier));
             qsizetype current = -1;
             for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
                 if (m_geometry.nodes[index].item_index == m_hovered_item) {
@@ -684,6 +694,13 @@ void RadialMenuWidget::hideEvent(QHideEvent* event)
 
 bool RadialMenuWidget::event(QEvent* event)
 {
+    if (event->type() == QEvent::KeyPress) {
+        auto* key_event = static_cast<QKeyEvent*>(event);
+        if (key_event->key() == Qt::Key_Tab || key_event->key() == Qt::Key_Backtab) {
+            keyPressEvent(key_event);
+            return true;
+        }
+    }
     if (event->type() == QEvent::UngrabMouse && isVisible()) {
         // A popup takes the grab from the originating view on purpose. The controller owns cancellation policy.
         event->accept();
