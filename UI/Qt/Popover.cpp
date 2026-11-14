@@ -830,7 +830,7 @@ void PopoverCheckBox::paintEvent(QPaintEvent*)
     if (hasFocus() && m_has_keyboard_focus)
         ChromeStyle::paint_focus_ring(painter, box, 4);
 
-    painter.setPen(palette().color(foregroundRole()));
+    painter.setPen(isEnabled() ? panel.body : panel.muted);
     painter.drawText(QRectF(CHECK_BOX_SIZE + CHECK_BOX_TEXT_GAP, 0, width() - CHECK_BOX_SIZE - CHECK_BOX_TEXT_GAP, height()), Qt::AlignLeft | Qt::AlignVCenter, text());
 }
 
