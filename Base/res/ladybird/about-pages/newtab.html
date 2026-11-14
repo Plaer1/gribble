@@ -14,6 +14,7 @@ SPDX-License-Identifier: BSD-2-Clause
         <script type="module" src="resource://ladybird/about-pages/newtab/newtab.js"></script>
     </head>
     <body>
+        <div id="dashboard-effects-host" aria-hidden="true"></div>
         <main>
             <header class="page-heading">
                 <div>
@@ -52,10 +53,28 @@ SPDX-License-Identifier: BSD-2-Clause
                 <nav id="favorites-strip" class="favorites-strip" aria-label="Favorite sites"></nav>
             </section>
 
-            <section class="layout-tools" aria-labelledby="layout-title">
-                <h2 id="layout-title">Dashboard widgets</h2>
-                <p class="muted">The favorites strip stays at the top. Choose other widgets, then move or resize them with the keyboard-friendly controls.</p>
-                <div id="widget-visibility" class="widget-visibility"></div>
+            <section class="layout-tools" aria-label="Dashboard customization">
+                <details id="dashboard-customize" class="dashboard-customize">
+                    <summary><span>Customize dashboard</span><small>Widgets and appearance</small></summary>
+                    <div class="dashboard-customize-content">
+                        <p class="muted">Use each widget’s grip to drag it. Its More menu includes keyboard ordering, width, and visibility controls.</p>
+                        <details class="widget-visibility-settings">
+                            <summary>Choose visible widgets</summary>
+                            <div id="widget-visibility" class="widget-visibility"></div>
+                        </details>
+                        <details id="dashboard-effects-settings" class="dashboard-effects-settings">
+                            <summary>Background effects <span class="muted">Off by default</span></summary>
+                            <div class="dashboard-effects-controls">
+                                <label><input id="dashboard-effects-enabled" type="checkbox" /> Enable a new-tab background</label>
+                                <label for="dashboard-effects-pattern">Pattern<select id="dashboard-effects-pattern"></select></label>
+                                <label><input id="dashboard-effects-auto-color" type="checkbox" /> Use the current theme color</label>
+                                <label for="dashboard-effects-color">Color<input id="dashboard-effects-color" type="color" /></label>
+                                <label for="dashboard-effects-intensity">Intensity<input id="dashboard-effects-intensity" type="range" min="0" max="1" step="0.01" /><output id="dashboard-effects-intensity-value"></output></label>
+                                <label for="dashboard-effects-size">Scale<input id="dashboard-effects-size" type="range" min="0.25" max="3" step="0.05" /><output id="dashboard-effects-size-value"></output></label>
+                            </div>
+                        </details>
+                    </div>
+                </details>
                 <p id="dashboard-status" class="status" role="status" aria-live="polite"></p>
             </section>
 

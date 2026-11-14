@@ -14,6 +14,7 @@
 #include <QElapsedTimer>
 #include <QIcon>
 #include <QMetaObject>
+#include <QRegion>
 #include <QString>
 #include <QPointer>
 #include <QTimer>
@@ -61,6 +62,7 @@ private:
         QString label;
         QString tooltip;
         QIcon icon;
+        bool tint_icon { true };
         QPointer<QAction> action;
         QPointer<QMenu> submenu;
         Shortcut const* shortcut { nullptr };
@@ -83,6 +85,8 @@ private:
     void refresh_action_connections();
     void set_hovered_item(int);
     int hit_test(QPointF) const;
+    bool radial_shows_icons() const;
+    bool radial_shows_labels() const;
     void activate_item(int);
     void return_to_parent();
     void page_by(int);
@@ -93,6 +97,11 @@ private:
     void advance_spring();
     bool should_use_motion() const;
     QString center_label() const;
+    QRegion opaque_silhouette_region() const;
+    QRectF rendered_node_rect(qsizetype index) const;
+    QRectF rendered_caption_rect(QRectF const& node_rect) const;
+    void update_translucent_silhouette_mask();
+    void refresh_translucent_silhouette_mask_now();
 
     QPointer<QMenu> m_current_native_menu;
     Web::Interaction::RadialMenuConfiguration m_options;
@@ -116,6 +125,11 @@ private:
     QTimer m_submenu_timer;
     QTimer m_motion_timer;
     QElapsedTimer m_motion_clock;
+    QElapsedTimer m_silhouette_mask_clock;
+    QTimer m_silhouette_mask_timer;
+    QRegion m_last_silhouette_mask;
+    bool m_has_silhouette_blend_state { false };
+    bool m_silhouette_blends_with_background { true };
     QVector<QPointF> m_offsets;
     QVector<QPointF> m_velocities;
     bool m_pointer_moved_since_anchor { false };

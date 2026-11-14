@@ -28,6 +28,125 @@ namespace Ladybird {
 static constexpr auto DYNAMIC_HISTORY_MENU_ITEM_PROPERTY = "LadybirdDynamicHistoryMenuItem";
 static constexpr size_t RECENT_HISTORY_MENU_ITEM_LIMIT = 15;
 
+// The radial menu uses stable semantic identifiers instead of guessing an icon from localized QAction text.
+static char const* radial_icon_resource(ActionID id)
+{
+    switch (id) {
+    case ActionID::NavigateBack: return "page-back";
+    case ActionID::NavigateForward: return "page-forward";
+    case ActionID::Reload: return "page-refresh";
+    case ActionID::ReloadBypassingCache: return "page-reload-bypass-cache";
+    case ActionID::ViewDownloads: return "open-downloads";
+    case ActionID::ViewHistory: return "open-history";
+    case ActionID::ClearBrowsingData: return "open-clear-browsing-data";
+    case ActionID::Undo: return "edit-undo";
+    case ActionID::Redo: return "edit-redo";
+    case ActionID::CopySelection: return "edit-copy";
+    case ActionID::CutSelection: return "edit-cut";
+    case ActionID::Paste: return "edit-paste";
+    case ActionID::PasteAndMatchStyle: return "edit-paste-plain-text";
+    case ActionID::SelectAll: return "edit-select-all";
+    case ActionID::LookUpSelectedText:
+    case ActionID::SearchSelectedText: return "page-find";
+    case ActionID::SearchImage: return "image-search";
+    case ActionID::CopyLinkToHighlight: return "page-copy-link-to-highlight";
+    case ActionID::SpellingGuess: return "spelling-correct";
+    case ActionID::NoSpellingGuesses: return "spelling-disabled";
+    case ActionID::IgnoreSpelling: return "spelling-ignore";
+    case ActionID::LearnSpelling: return "spelling-learn";
+    case ActionID::TakeScreenshot: return "page-take-screenshot";
+    case ActionID::ReportWebsiteIssue: return "page-report-issue";
+    case ActionID::ToggleVerticalTabsExpanded: return "toggle-sidebar";
+    case ActionID::ToggleMenuBar: return "toggle-menu-bar";
+    case ActionID::ManageBookmarks:
+    case ActionID::BookmarkItem: return "open-bookmarks";
+    case ActionID::ToggleBookmark:
+    case ActionID::ToggleBookmarkViaToolbar: return "page-toggle-bookmark";
+    case ActionID::ToggleBookmarksBar: return "toggle-bookmarks-bar";
+    case ActionID::ShowBookmarksBar: return "show-bookmarks-bar";
+    case ActionID::OpenAllBookmarksInTabs: return "add-bookmark-all-tabs";
+    case ActionID::OpenBookmarkFolderAsStackForeground: return "stack-open-foreground-tab";
+    case ActionID::OpenBookmarkFolderAsStackBackground: return "stack-open-background-tab";
+    case ActionID::AddBookmark: return "add-bookmark";
+    case ActionID::AddBookmarkAllTabs: return "add-bookmark-all-tabs";
+    case ActionID::AddBookmarkFolder: return "add-bookmark-folder";
+    case ActionID::DeleteBookmark: return "bookmark-delete";
+    case ActionID::DeleteBookmarkFolder: return "bookmark-delete-folder";
+    case ActionID::EditBookmark: return "bookmark-edit";
+    case ActionID::EditBookmarkFolder: return "bookmark-edit-folder";
+    case ActionID::OpenAboutPage: return "open-about";
+    case ActionID::OpenTaskManager: return "open-task-manager";
+    case ActionID::OpenSettingsPage: return "open-settings";
+    case ActionID::ToggleDevTools: return "toggle-devtools";
+    case ActionID::ViewSource: return "page-view-source";
+    case ActionID::ShowOriginal: return "page-show-original";
+    case ActionID::InspectElement: return "page-zap-element";
+    case ActionID::OpenInNewTab: return "new-tab-link";
+    case ActionID::OpenInNewWindow: return "open-hovered-link-in-new-window";
+    case ActionID::OpenInNewPrivateWindow: return "open-hovered-link-in-private-window";
+    case ActionID::DownloadLinkedFile: return "download-hovered-link";
+    case ActionID::DownloadLinkedFileAs: return "save-hovered-link-as";
+    case ActionID::CopyURL: return "copy-hovered-link-url";
+    case ActionID::CopyPageURL: return "page-copy-url";
+    case ActionID::OpenImage: return "image-open";
+    case ActionID::SaveImage: return "image-save";
+    case ActionID::CopyImage: return "image-copy";
+    case ActionID::OpenAudio: return "media-open-audio";
+    case ActionID::OpenVideo: return "media-open-video";
+    case ActionID::PlayMedia: return "media-play";
+    case ActionID::PauseMedia: return "media-pause";
+    case ActionID::MuteMedia: return "media-mute";
+    case ActionID::UnmuteMedia: return "media-unmute";
+    case ActionID::ShowControls: return "media-show-controls";
+    case ActionID::HideControls: return "media-hide-controls";
+    case ActionID::ToggleMediaLoopState: return "media-loop";
+    case ActionID::EnterFullscreen: return "media-enter-fullscreen";
+    case ActionID::ExitFullscreen: return "media-exit-fullscreen";
+    case ActionID::EnterPictureInPicture: return "media-enter-picture-in-picture";
+    case ActionID::ExitPictureInPicture: return "media-exit-picture-in-picture";
+    case ActionID::TranslatePage:
+    case ActionID::TranslateTo: return "page-translate";
+    case ActionID::DownloadTranslationLanguages: return "language-download";
+    case ActionID::PreferHigherQualityTranslation: return "translate-quality";
+    case ActionID::EditPreferredLanguages: return "open-language-settings";
+    case ActionID::ZoomIn: return "page-zoom-in";
+    case ActionID::ZoomOut: return "page-zoom-out";
+    case ActionID::ResetZoom:
+    case ActionID::ResetZoomViaToolbar: return "page-zoom-reset";
+    case ActionID::PreferredColorScheme: return "open-color-scheme-chooser";
+    case ActionID::ForceDark: return "page-toggle-force-dark";
+    case ActionID::PreferredContrast: return "open-contrast-chooser";
+    case ActionID::PreferredMotion: return "open-motion-chooser";
+    case ActionID::DumpSessionHistoryTree: return "debug-dump-session-history";
+    case ActionID::DumpDOMTree: return "debug-dump-dom";
+    case ActionID::DumpLayoutTree: return "debug-dump-layout";
+    case ActionID::DumpStackingContextTree: return "debug-dump-stacking-context";
+    case ActionID::DumpSiteIsolationProcessTree: return "debug-dump-site-isolation";
+    case ActionID::DumpDisplayList: return "debug-dump-display-list";
+    case ActionID::DumpStyleSheets: return "debug-dump-stylesheets";
+    case ActionID::DumpStyles: return "debug-dump-styles";
+    case ActionID::DumpCSSErrors: return "debug-dump-css-errors";
+    case ActionID::DumpCookies: return "debug-dump-cookies";
+    case ActionID::DumpLocalStorage: return "debug-dump-local-storage";
+    case ActionID::DumpSessionStorage: return "debug-dump-session-storage";
+    case ActionID::DumpGCGraph: return "debug-dump-gc-graph";
+    case ActionID::ReportLeakedDocuments: return "debug-report-leaked-documents";
+    case ActionID::ShowLineBoxBorders: return "toggle-line-box-borders";
+    case ActionID::ShowCaretHitTestDebugOverlay: return "toggle-caret-hit-test-overlay";
+    case ActionID::ShowTabPerformanceMonitor: return "toggle-tab-performance-monitor";
+    case ActionID::CollectGarbage: return "debug-collect-garbage";
+    case ActionID::CrashCurrentPage: return "browser-action";
+    case ActionID::CrashCompositorProcess: return "browser-action";
+    case ActionID::SpoofUserAgent: return "open-user-agent-chooser";
+    case ActionID::NavigatorCompatibilityMode: return "open-navigator-mode-chooser";
+    case ActionID::EnableScripting: return "toggle-scripting";
+    case ActionID::BlockPopUps: return "toggle-popup-blocking";
+    case ActionID::BlockElement: return "page-block-element";
+    case ActionID::TemporarilyHideElement: return "page-zap-element";
+    }
+    return "";
+}
+
 static BrowserWindow* browser_window_for_widget(QWidget* widget)
 {
     for (auto* ancestor = widget; ancestor; ancestor = ancestor->parentWidget()) {
@@ -136,6 +255,8 @@ private:
         : m_action(&qaction)
         , m_include_action_icon(include_action_icon)
     {
+        if (auto icon_resource = radial_icon_resource(action.id()); icon_resource[0] != '\0')
+            m_action->setProperty(RADIAL_ICON_RESOURCE_PROPERTY, QString::fromLatin1(icon_resource));
         auto is_stack_action = action.id() == ActionID::OpenBookmarkFolderAsStackForeground || action.id() == ActionID::OpenBookmarkFolderAsStackBackground;
         QPointer<QWidget> action_origin_widget;
         if (is_stack_action) {

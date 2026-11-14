@@ -25,6 +25,8 @@ enum class IncludeActionIcon : u8 {
     Yes,
 };
 
+static constexpr auto RADIAL_ICON_RESOURCE_PROPERTY = "LadybirdRadialIconResource";
+
 QMenu* create_application_menu(QWidget& parent, Menu&);
 QMenu* create_lazy_bookmark_menu(QWidget& parent, Menu&);
 void repopulate_application_menu(QMenu& menu, Menu& source);

@@ -1340,6 +1340,43 @@
             .paired-setting-controls input[type="range"] { width: 100%; min-width: 0; }
             .paired-setting-controls input[type="number"] { width: 100%; min-width: 0; }
             @media (max-width: 760px) { .paired-setting-controls { width: min(100%, 32rem); } }
+
+            .search-engine-defaults { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
+            .search-engine-choice { display: grid; gap: 5px; padding: 10px 12px; border: 1px solid var(--separator-soft); border-radius: 10px; background: var(--surface); }
+            .search-engine-choice label { margin: 0; font-size: 12px; font-weight: 600; }
+            .search-engine-choice select { width: 100%; min-width: 0; }
+            .search-workbench { margin: 18px 0 22px; padding: 14px; border: 1px solid var(--separator-soft); border-radius: 12px; background: var(--surface); }
+            .search-workbench-heading, .search-workbench-toolbar, .search-editor-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+            .search-workbench-heading h3, .search-engine-detail-heading h4 { margin: 0; }
+            .search-workbench-heading .description, .search-engine-detail-heading .description { margin: 3px 0 0; }
+            .search-workbench-toolbar { margin: 12px 0; flex-wrap: wrap; }
+            .search-workbench-filter { display: grid; gap: 4px; flex: 1 1 15rem; max-width: 26rem; margin: 0; }
+            .search-workbench-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+            .search-workbench-grid { display: grid; grid-template-columns: minmax(12rem, 0.72fr) minmax(22rem, 1.8fr); gap: 14px; align-items: start; }
+            .search-engine-list-pane, .search-engine-detail-pane { min-width: 0; }
+            .search-engine-list { display: grid; gap: 5px; max-height: 36rem; overflow: auto; padding: 2px; }
+            .search-engine-row { min-width: 0; display: grid; align-items: center; padding: 6px 8px; border: 1px solid var(--separator-soft); border-radius: 9px; background: var(--surface); }
+            .search-engine-row.is-selected { border-color: var(--choice); background: var(--choice-fill); }
+            .search-engine-row-summary { min-width: 0; width: 100%; display: grid; grid-template-columns: 24px minmax(0, 1fr); align-items: center; gap: 8px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+            .search-engine-row-summary:focus-visible { outline: 2px solid var(--choice); outline-offset: 2px; border-radius: 5px; }
+            .search-engine-row-summary[aria-pressed="true"] { color: var(--text); }
+            .search-engine-row-summary span:last-child { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+            .search-engine-icon { width: 22px; height: 22px; color: var(--muted); }
+            .search-engine-row-summary small { display: block; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+            .search-engine-list-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+            .search-engine-list-actions button { min-height: 2rem; padding: 4px 8px; font-size: 0.82rem; }
+            #search-custom-new { margin-right: auto; }
+            #search-list-action-status { min-height: 1.2em; margin: 4px 0 0; }
+            .search-engine-enabled { display: flex; align-items: center; gap: 0.5rem; margin: 0.75rem 0 0; color: var(--text); }
+            .search-engine-detail-pane { padding: 12px; border: 1px solid var(--separator-soft); border-radius: 10px; }
+            .search-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 12px; margin-top: 12px; }
+            .search-field-grid .form-group { min-width: 0; margin: 0; }
+            .search-field-grid input, .search-field-grid select, .search-field-grid textarea { width: 100%; min-width: 0; }
+            .search-editor-actions { justify-content: flex-end; margin-top: 12px; }
+            .search-behavior-settings { margin-top: 18px; border-top: 1px solid var(--separator-soft); }
+            .search-behavior-settings > summary { padding: 12px 2px; cursor: pointer; font-weight: 600; }
+            @media (max-width: 900px) { .search-workbench-grid { grid-template-columns: minmax(0, 1fr); } .search-engine-list { max-height: 18rem; } }
+            @media (max-width: 620px) { .search-engine-defaults, .search-field-grid { grid-template-columns: minmax(0, 1fr); } .search-workbench { padding: 10px; } .search-workbench-actions { width: 100%; } }
         </style>
         <link rel="stylesheet" href="resource://ladybird/about-pages/settings/mouse.css" />
 </head>
@@ -1749,13 +1786,47 @@
             <div class="tab-panel" id="tab-search" data-title="Search">
                 <div class="card">
                     <div class="card-body">
-                        <div class="list-section">
-                            <div class="list-heading"><span id="search-engine-title">Search engine</span></div>
-                            <div id="search-engine" class="boxed-list" role="radiogroup" aria-labelledby="search-engine-title"></div>
-                            <div class="list-footer"><button id="search-settings" class="link-button" type="button">Search engines…</button></div>
-                        </div>
-                        <div class="card-group inline-container"><label for="search-private-engine">Private window search engine</label><select id="search-private-engine"></select></div>
-                        <div class="card-group inline-container"><label for="search-image-engine">Image search engine</label><select id="search-image-engine"></select></div>
+                        <section class="search-engine-defaults" aria-label="Search engine choices">
+                            <div class="search-engine-choice"><label for="search-engine">Default search engine</label><select id="search-engine" aria-label="Default search engine"></select></div>
+                            <div class="search-engine-choice"><label for="search-private-engine">Private window</label><select id="search-private-engine"></select></div>
+                            <div class="search-engine-choice"><label for="search-image-engine">Image search</label><select id="search-image-engine"></select></div>
+                        </section>
+                        <section id="search-dialog" class="search-workbench" aria-labelledby="search-workbench-title">
+                            <header class="search-workbench-heading"><div><h3 id="search-workbench-title">Search engines</h3><p class="description">Select an engine to inspect or edit it. Built-in engines can be switched off or removed; Remove can be undone with Restore defaults.</p></div><button id="search-settings" class="secondary-button" type="button">Focus engine filter</button></header>
+                            <div class="search-workbench-toolbar"><label class="search-workbench-filter" for="search-list-filter">Filter engines<input id="search-list-filter" type="search" placeholder="Name, nickname, or URL" autocomplete="off" /></label><div class="search-workbench-actions"><button id="search-export" class="secondary-button" type="button">Export</button><button id="search-reset" class="secondary-button" type="button">Restore defaults…</button></div></div>
+                            <div class="search-workbench-grid">
+                                <section class="search-engine-list-pane" aria-label="Search engine list">
+                                    <div id="search-list" class="search-engine-list" role="list" aria-label="Search engines"></div>
+                                    <div class="search-engine-list-actions" aria-label="Selected search engine actions">
+                                        <button id="search-custom-new" class="primary-button" type="button">Add engine</button>
+                                        <button id="search-engine-remove-selected" class="secondary-button" type="button" disabled>Remove</button>
+                                        <button id="search-engine-move-up" class="secondary-button" type="button" disabled aria-label="Move selected custom engine up">↑</button>
+                                        <button id="search-engine-move-down" class="secondary-button" type="button" disabled aria-label="Move selected custom engine down">↓</button>
+                                    </div>
+                                    <p id="search-list-action-status" class="description" role="status" aria-live="polite"></p>
+                                </section>
+                                <section class="search-engine-detail-pane" aria-label="Selected search engine details">
+                                    <div class="search-engine-detail-heading"><h4>Engine details</h4><p class="description">Select an engine to edit its saved definition. GET, POST form fields, suggestions, and image-search actions are supported.</p></div>
+                                    <form id="search-engine-edit-form" class="search-engine-edit-form" autocomplete="off">
+                                        <label class="search-engine-enabled"><input id="search-custom-enabled" type="checkbox" checked /> Use this engine</label>
+                                        <div class="search-field-grid">
+                                            <div class="form-group"><label for="search-custom-name">Name</label><input id="search-custom-name" type="text" placeholder="Example" /></div>
+                                            <div class="form-group"><label for="search-custom-nickname">Nickname</label><input id="search-custom-nickname" type="text" placeholder="example" /></div>
+                                            <div class="form-group"><label for="search-custom-method">Search method</label><select id="search-custom-method"><option value="get">GET URL</option><option value="post-form">POST form</option></select></div>
+                                            <div class="form-group"><label for="search-custom-url">Search URL or POST action<p class="description">GET: use %s (encoded) or %S (raw). POST: use an HTTP(S) action URL.</p></label><input id="search-custom-url" type="url" placeholder="https://example.com/search?q=%s" /></div>
+                                            <div class="form-group" id="search-custom-post-group" hidden><label for="search-custom-post-parameters">POST form fields<p class="description">One name=value pair per line. Use {{searchTerms}} in values.</p></label><textarea id="search-custom-post-parameters" rows="4" spellcheck="false"></textarea></div>
+                                            <div class="form-group"><label for="search-custom-suggestions-url">Suggestions URL (optional)<p class="description">Use %s for the query. Supported responses: OpenSearch JSON, DuckDuckGo, or Yahoo.</p></label><input id="search-custom-suggestions-url" type="url" placeholder="https://example.com/suggest?q=%s" /></div>
+                                            <div class="form-group"><label for="search-custom-image-url">Image search URL (optional)<p class="description">Use {{imageUrl}} or {{imageDataBase64}}. GET encodes {{imageUrl}} as one URL component; POST encodes it as a form value.</p></label><input id="search-custom-image-url" type="url" placeholder="https://example.com/image?q={{imageUrl}}" /></div>
+                                            <div class="form-group"><label for="search-custom-image-method">Image method</label><select id="search-custom-image-method"><option value="get">GET URL</option><option value="post-form">POST form</option></select></div>
+                                            <div class="form-group" id="search-custom-image-post-group" hidden><label for="search-custom-image-parameters">Image POST fields<p class="description">One name=value pair per line. Use {{imageUrl}} or {{imageDataBase64}}.</p></label><textarea id="search-custom-image-parameters" rows="4" spellcheck="false"></textarea></div>
+                                        </div>
+                                        <p id="search-edit-status" class="description" role="status" aria-live="polite" hidden></p>
+                                        <div class="search-editor-actions"><button id="search-custom-cancel" class="secondary-button" type="button">Discard edits</button><button id="search-custom-add" class="primary-button" type="button">Add engine</button></div>
+                                    </form>
+                                </section>
+                            </div>
+                        </section>
+                        <details class="search-behavior-settings"><summary>Search behavior and suggestions</summary>
                         <div class="card-group inline-container"><label for="search-address-enabled">Search in the address field</label><input id="search-address-enabled" type="checkbox" switch /></div>
                         <div class="card-group inline-container"><label for="search-address-suggestions">Search suggestions in the address field<p id="search-address-suggestions-description" class="description"></p></label><input id="search-address-suggestions" type="checkbox" switch /></div>
                         <div class="card-group inline-container"><label for="search-direct-site-suggestions">Direct site suggestions<p class="description">Match saved bookmark titles and addresses on this device. Remote suggestions follow the separate setting above.</p></label><input id="search-direct-site-suggestions" type="checkbox" switch /></div>
@@ -1778,6 +1849,7 @@
                             <div class="card-group inline-container"><label for="search-tabs-shortcut-enabled">Search this window’s tabs</label><label for="search-tabs-shortcut-nickname">Nickname</label><input id="search-tabs-shortcut-nickname" type="text" maxlength="32" aria-label="Tabs shortcut nickname" /><input id="search-tabs-shortcut-enabled" type="checkbox" switch /></div>
                             <p id="search-shortcut-status" class="description" role="status" hidden></p>
                         </div>
+                        </details>
                     </div>
                 </div>
             </div>
@@ -2414,34 +2486,6 @@
             </div>
         </dialog>
 
-        <dialog id="search-dialog" closedby="any">
-            <div class="dialog-header">
-                <h3 class="dialog-title">Search settings</h3>
-                <button id="search-close" class="close-button dialog-button" type="button" aria-label="Close">&times;</button>
-            </div>
-            <div class="dialog-body" style="height: 300px">
-                <p class="description">Enable or edit built-in search engines, and add or manage custom engines. Export custom engines for a manual copy. Reset first saves a recovery copy, restores built-in definitions, and removes custom engines.</p>
-                <div class="dialog-controls">
-                    <button id="search-export" class="secondary-button" type="button">Export custom engines</button>
-                    <button id="search-reset" class="secondary-button" type="button">Reset search engines…</button>
-                </div>
-                <div id="search-list" class="dialog-list"></div>
-            </div>
-            <div class="dialog-form">
-                <div class="form-group"><label for="search-custom-name">Search engine name</label><input id="search-custom-name" type="text" placeholder="Example" /></div>
-                <div class="form-group"><label for="search-custom-nickname">Unique nickname</label><input id="search-custom-nickname" type="text" placeholder="example" /></div>
-                <div class="form-group"><label for="search-custom-method">Search request method</label><select id="search-custom-method"><option value="get">GET URL</option><option value="post-form">POST form</option></select></div>
-                <div class="form-group"><label for="search-custom-url">Search URL or POST action<p class="description">GET: use %s (encoded) or %S (raw). POST: use an HTTP(S) action URL.</p></label><input id="search-custom-url" type="url" placeholder="https://example.com/search?q=%s" /></div>
-                <div class="form-group" id="search-custom-post-group" hidden><label for="search-custom-post-parameters">POST form fields<p class="description">One name=value pair per line. Use {{searchTerms}} in values.</p></label><textarea id="search-custom-post-parameters" rows="4" spellcheck="false"></textarea></div>
-                <div class="form-group"><label for="search-custom-suggestions-url">Suggestions URL (optional)<p class="description">Use %s for the query. Supported responses: OpenSearch JSON, DuckDuckGo, or Yahoo.</p></label><input id="search-custom-suggestions-url" type="url" placeholder="https://example.com/suggest?q=%s" /></div>
-                <div class="form-group"><label for="search-custom-image-url">Image search action URL (optional)<p class="description">Use {{imageUrl}} or {{imageDataBase64}}. GET encodes {{imageUrl}} as one URL component; POST encodes it as a form value. Image data is PNG encoded from the displayed bitmap.</p></label><input id="search-custom-image-url" type="url" placeholder="https://example.com/image?q={{imageUrl}}" /></div>
-                <div class="form-group"><label for="search-custom-image-method">Image request method</label><select id="search-custom-image-method"><option value="get">GET URL</option><option value="post-form">POST form</option></select></div>
-                <div class="form-group" id="search-custom-image-post-group" hidden><label for="search-custom-image-parameters">Image POST fields<p class="description">One name=value pair per line. Use {{imageUrl}} or {{imageDataBase64}}; the serialized image URL is form-encoded as one value.</p></label><textarea id="search-custom-image-parameters" rows="4" spellcheck="false"></textarea></div>
-                <p id="search-edit-status" class="description" role="status" aria-live="polite" hidden></p>
-                <div class="dialog-controls"><button id="search-custom-cancel" class="secondary-button" type="button">Cancel</button><button id="search-custom-add" class="primary-button" type="button">Add&nbsp;engine</button></div>
-            </div>
-        </dialog>
-
         <dialog id="site-settings" closedby="any">
             <div class="dialog-header">
                 <h3 id="site-settings-title" class="dialog-title"></h3>
@@ -2672,7 +2716,7 @@
             });
 
             // Links to sections that were merged into others still open where their settings went.
-            const MOVED_SECTIONS = { general: "appearance", services: "privacy", network: "advanced", gestures: "mouse" };
+            const MOVED_SECTIONS = { general: "appearance", services: "privacy", network: "advanced", gestures: "mouse", searchEngines: "search" };
             function switchTabForHash() {
                 const hash = location.hash.slice(1);
                 const section = hash ? tabForDeepLink(hash) : "appearance";

@@ -8,12 +8,18 @@
 
 #include <AK/Assertions.h>
 #include <AK/Format.h>
+#include <AK/Platform.h>
 #include <AK/Utf16String.h>
 #include <LibWebCommon/Interaction/BrowserCommandCatalog.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Theme.h>
+#if defined(AK_OS_LINUX)
+#    include <UI/Qt/X11Window.h>
+#endif
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/Icon.h>
+#include <UI/Qt/Menu.h>
 
 #include <QAction>
 #include <QApplication>
@@ -26,6 +32,9 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPixmap>
+#include <QPainterPathStroker>
+#include <QRegion>
 #include <QScreen>
 #include <QWheelEvent>
 #include <QStyleHints>
@@ -41,6 +50,37 @@ namespace Ladybird {
 static constexpr qreal pi = 3.14159265358979323846;
 static constexpr int page_previous = -4;
 static constexpr int page_next = -5;
+
+static QIcon command_icon(StringView command_id)
+{
+    auto filename = qstring_from_ak_string(command_id);
+    if (filename.startsWith(QStringLiteral("COMMAND_")))
+        filename.remove(0, 8);
+    filename = filename.toLower().replace(QLatin1Char('_'), QLatin1Char('-'));
+    auto uri = QStringLiteral("resource://ladybird/icons/commands/%1.svg").arg(filename).toUtf8();
+    return load_icon_from_uri({ uri.constData(), static_cast<size_t>(uri.size()) });
+}
+
+static QIcon fallback_icon(StringView name)
+{
+    auto filename = qstring_from_ak_string(name);
+    if (filename.endsWith(QStringLiteral(".svg")))
+        filename.chop(4);
+    auto uri = QStringLiteral("resource://ladybird/icons/commands/%1.svg").arg(filename).toUtf8();
+    return load_icon_from_uri({ uri.constData(), static_cast<size_t>(uri.size()) });
+}
+
+static void paint_palette_icon(QPainter& painter, QIcon const& icon, QRect icon_rect, QColor color)
+{
+    auto pixmap = icon.pixmap(icon_rect.size());
+    if (pixmap.isNull())
+        return;
+    QPainter tint(&pixmap);
+    tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    tint.fillRect(pixmap.rect(), color);
+    tint.end();
+    painter.drawPixmap(icon_rect, pixmap);
+}
 
 static bool context_matches(RadialMenuWidget::Shortcut const& shortcut, WebView::ContextMenuRequest const& request)
 {
@@ -102,6 +142,9 @@ RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Inte
     , m_on_cancel(AK::move(on_cancel))
 {
     setAttribute(Qt::WA_TranslucentBackground);
+#if defined(AK_OS_LINUX)
+    enable_dynamic_translucent_window_shape(*this);
+#endif
     setAttribute(Qt::WA_NoMouseReplay);
     setAttribute(Qt::WA_ShowWithoutActivating, false);
     setMouseTracking(true);
@@ -139,6 +182,13 @@ RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Inte
     m_motion_timer.setTimerType(Qt::PreciseTimer);
     m_motion_timer.setInterval(4); // Bound animation to 240 updates per second.
     QObject::connect(&m_motion_timer, &QTimer::timeout, this, [this] { advance_spring(); });
+#if defined(AK_OS_LINUX)
+    m_silhouette_mask_timer.setSingleShot(true);
+    QObject::connect(&m_silhouette_mask_timer, &QTimer::timeout, this, [this] {
+        if (isVisible())
+            refresh_translucent_silhouette_mask_now();
+    });
+#endif
     rebuild_items();
 }
 
@@ -251,6 +301,7 @@ void RadialMenuWidget::rebuild_items()
             branch.kind = ItemKind::NativeBranch;
             branch.label = m_current_native_menu->title();
             branch.tooltip = branch.label;
+            branch.icon = fallback_icon("folder.svg"sv);
             branch.submenu = m_current_native_menu;
             m_items.append(AK::move(branch));
         } else {
@@ -263,6 +314,16 @@ void RadialMenuWidget::rebuild_items()
                 item.label = action->text();
                 item.tooltip = action->toolTip();
                 item.icon = action->icon();
+                item.tint_icon = item.icon.isNull();
+                if (item.icon.isNull()) {
+                    auto semantic_icon = action->property(RADIAL_ICON_RESOURCE_PROPERTY).toString();
+                    if (!semantic_icon.isEmpty()) {
+                        auto icon_name = semantic_icon.toUtf8();
+                        item.icon = fallback_icon({ icon_name.constData(), static_cast<size_t>(icon_name.size()) });
+                    } else {
+                        item.icon = action->menu() ? fallback_icon("folder.svg"sv) : fallback_icon("browser-action.svg"sv);
+                    }
+                }
                 item.action = action;
                 item.enabled = action->isEnabled();
                 item.checkable = action->isCheckable();
@@ -286,6 +347,7 @@ void RadialMenuWidget::rebuild_items()
             item.kind = ItemKind::ShortcutCommand;
             auto command = Web::Interaction::browser_command_by_id(shortcut.command.bytes_as_string_view());
             item.enabled = command.has_value();
+            item.icon = command.has_value() ? command_icon(shortcut.command.bytes_as_string_view()) : fallback_icon("browser-action.svg"sv);
             if (command.has_value()) {
                 auto required = command->required_contexts;
                 if ((required & (Web::Interaction::BrowserCommandWindow | Web::Interaction::BrowserCommandActiveTab)) && !m_custom_actions_allowed)
@@ -305,9 +367,11 @@ void RadialMenuWidget::rebuild_items()
         }
         case Web::Interaction::RadialEntryKind::URL:
             item.kind = ItemKind::ShortcutURL;
+            item.icon = fallback_icon("external-link.svg"sv);
             break;
         case Web::Interaction::RadialEntryKind::Submenu:
             item.kind = ItemKind::ShortcutSubmenu;
+            item.icon = fallback_icon("folder.svg"sv);
             break;
         }
         m_items.append(AK::move(item));
@@ -333,7 +397,9 @@ void RadialMenuWidget::rebuild_geometry()
         return;
     }
     auto safe = QRectF(screen->availableGeometry());
-    m_geometry = RadialMenuGeometry::calculate(safe, m_global_anchor, static_cast<int>(m_items.size()), m_options, m_page,
+    auto geometry_options = m_options;
+    geometry_options.show_labels = radial_shows_labels();
+    m_geometry = RadialMenuGeometry::calculate(safe, m_global_anchor, static_cast<int>(m_items.size()), geometry_options, m_page,
         !m_levels.is_empty(), m_parent_node_center, m_parent_origin);
     if (m_geometry.page_size > 0)
         m_page = m_geometry.first_visible_index / m_geometry.page_size;
@@ -347,6 +413,7 @@ void RadialMenuWidget::rebuild_geometry()
         m_offsets.append(QPointF(0, 0));
         m_velocities.append(QPointF(0, 0));
     }
+    update_translucent_silhouette_mask();
 }
 
 void RadialMenuWidget::refresh_action_connections()
@@ -381,10 +448,11 @@ void RadialMenuWidget::refresh_action_connections()
 void RadialMenuWidget::paintEvent(QPaintEvent*)
 {
     QPainter painter(this);
-    auto opaque_card_fallback = ChromeStyle::shows_opaque_pixels_only(*this);
+    auto clipped_to_opaque = ChromeStyle::shows_opaque_pixels_only(*this);
+    auto dynamic_silhouette = property("ladybird_dynamic_translucent_window_shape").toBool();
+    auto opaque_card_fallback = clipped_to_opaque && !dynamic_silhouette;
+    auto opaque_silhouette_fallback = clipped_to_opaque && dynamic_silhouette;
 
-    // The X11 clipper snapshots opaque pixels on show/resize, so the fallback must remain opaque over the whole
-    // window bounds while its animated nodes move. Clear each frame so old node positions cannot ghost.
     painter.setCompositionMode(QPainter::CompositionMode_Source);
     auto clear_color = opaque_card_fallback ? palette().color(QPalette::Window) : QColor(Qt::transparent);
     if (opaque_card_fallback)
@@ -394,21 +462,33 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
 
     painter.setRenderHint(QPainter::Antialiasing, !opaque_card_fallback);
     painter.setRenderHint(QPainter::TextAntialiasing, !opaque_card_fallback);
-    painter.setOpacity(opaque_card_fallback ? 1.0 : m_options.menu_opacity);
+    painter.setOpacity((opaque_card_fallback || opaque_silhouette_fallback) ? 1.0 : m_options.menu_opacity);
 
     auto center = m_geometry.center - QPointF(geometry().topLeft());
-    if (!opaque_card_fallback) {
-        auto dim = QColor(0, 0, 0, qRound(std::clamp(m_options.dim_opacity, 0.0, 0.65) * 255));
-        painter.fillRect(rect(), dim);
+    if (m_options.show_connections) {
+        QPainterPath tether;
+        tether.moveTo(center);
+        tether.lineTo(QPointF(m_global_anchor - geometry().topLeft()));
+        painter.setPen(QPen(palette().color(QPalette::Highlight), 1.4));
+        painter.drawPath(tether);
     }
 
-    QPainterPath tether;
-    tether.moveTo(center);
-    tether.lineTo(QPointF(m_global_anchor - geometry().topLeft()));
-    painter.setPen(QPen(palette().color(QPalette::Highlight), 1.4));
-    painter.drawPath(tether);
-
-    if (m_options.layout == Web::Interaction::RadialMenuLayout::Wheel && !m_geometry.nodes.isEmpty()) {
+    if (opaque_silhouette_fallback && m_options.show_connections && !m_geometry.nodes.isEmpty()) {
+        painter.setPen(QPen(palette().color(QPalette::Mid), 5.0, Qt::SolidLine, Qt::RoundCap));
+        for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
+            auto target_rect = rendered_node_rect(index);
+            QPainterPath connector;
+            connector.moveTo(center);
+            connector.lineTo(target_rect.center());
+            painter.drawPath(connector);
+        }
+    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Petals && !m_geometry.nodes.isEmpty()) {
+        painter.setPen(QPen(palette().color(QPalette::Mid), 1.2));
+        for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
+            auto target_rect = rendered_node_rect(index);
+            painter.drawLine(center, target_rect.center());
+        }
+    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Wheel && !m_geometry.nodes.isEmpty()) {
         for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
             auto const& node = m_geometry.nodes[index];
             auto node_center = node.target_center - QPointF(geometry().topLeft());
@@ -436,7 +516,7 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
             painter.setBrush(shade);
             painter.drawPath(wedge);
         }
-    } else if (m_options.layout == Web::Interaction::RadialMenuLayout::Curved && !m_geometry.nodes.isEmpty()) {
+    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Curved && !m_geometry.nodes.isEmpty()) {
         painter.setPen(QPen(palette().color(QPalette::Mid), 1.2));
         for (auto const& node : m_geometry.nodes) {
             auto target = node.target_center - QPointF(geometry().topLeft());
@@ -449,7 +529,7 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
             curve.quadTo(midpoint, target);
             painter.drawPath(curve);
         }
-    } else if (m_options.layout == Web::Interaction::RadialMenuLayout::Spiral && m_geometry.nodes.size() > 1) {
+    } else if (m_options.show_connections && m_options.layout == Web::Interaction::RadialMenuLayout::Spiral && m_geometry.nodes.size() > 1) {
         QPainterPath spiral;
         spiral.moveTo(center);
         for (auto const& node : m_geometry.nodes)
@@ -462,6 +542,7 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
         QRectF rect;
         QString text;
         QColor color;
+        QColor background;
     };
     Vector<Caption> captions;
 
@@ -470,19 +551,11 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
         auto content_index = geometry.item_index;
         if (content_index < 0 || static_cast<size_t>(content_index) >= m_items.size())
             continue;
-        auto node_rect = geometry.rect.translated(-QPointF(this->geometry().topLeft()));
-        if (i < m_offsets.size())
-            node_rect.translate(m_offsets[i]);
+        auto node_rect = rendered_node_rect(i);
         auto hovered = content_index == m_hovered_item;
-        if (hovered) {
-            auto scaled_size = node_rect.size() * m_options.hover_scale;
-            auto center = node_rect.center();
-            node_rect = QRectF(center.x() - scaled_size.width() / 2, center.y() - scaled_size.height() / 2, scaled_size.width(), scaled_size.height());
-        }
 
         auto enabled = true;
         auto checked = false;
-        auto checkable = false;
         QString label;
         QString tooltip;
         QIcon icon;
@@ -492,57 +565,54 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
         icon = item.icon;
         enabled = item.enabled;
         checked = item.checked;
-        checkable = item.checkable;
 
         QColor background = palette().color(QPalette::Button);
         if (!enabled)
             background = palette().color(QPalette::Mid);
         if (hovered)
             background = palette().color(QPalette::Highlight);
-        painter.setPen(QPen(palette().color(QPalette::Mid), 1));
-        painter.setBrush(background);
-        if (m_options.layout == Web::Interaction::RadialMenuLayout::Petals)
-            painter.drawRoundedRect(node_rect, node_rect.width() * 0.32, node_rect.height() * 0.32);
-        else
-            painter.drawEllipse(node_rect);
-        if (checked) {
-            painter.setPen(QPen(palette().color(QPalette::Highlight), 2));
-            painter.setBrush(Qt::NoBrush);
-            painter.drawEllipse(node_rect.adjusted(3, 3, -3, -3));
-        }
-        if (!icon.isNull()) {
-            auto icon_rect = node_rect.adjusted(node_rect.width() * 0.24, node_rect.height() * 0.24, -node_rect.width() * 0.24, -node_rect.height() * 0.24);
-            icon.paint(&painter, icon_rect.toAlignedRect());
-        } else if (checkable) {
-            painter.setPen(palette().color(QPalette::ButtonText));
-            painter.drawText(node_rect, Qt::AlignCenter, checked ? QStringLiteral("✓") : QStringLiteral("○"));
-        } else {
-            auto glyph = label;
-            glyph.remove(QLatin1Char('&'));
-            glyph = glyph.trimmed();
-            if (item.submenu)
-                glyph = QStringLiteral("›");
-            else if (item.kind == ItemKind::ShortcutURL)
-                glyph = QStringLiteral("↗");
+        auto labels_only = m_options.view_mode == Web::Interaction::RadialMenuViewMode::Labels;
+        if (!labels_only) {
+            painter.setPen(QPen(palette().color(QPalette::Mid), 1));
+            painter.setBrush(background);
+            if (m_options.layout == Web::Interaction::RadialMenuLayout::Petals)
+                painter.drawRoundedRect(node_rect, node_rect.width() * 0.32, node_rect.height() * 0.32);
             else
-                glyph = glyph.isEmpty() ? QStringLiteral("•") : glyph.left(1).toUpper();
-            painter.setPen(palette().color(QPalette::ButtonText));
-            painter.drawText(node_rect, Qt::AlignCenter, glyph);
+                painter.drawEllipse(node_rect);
+            if (checked) {
+                painter.setPen(QPen(palette().color(QPalette::Highlight), 2));
+                painter.setBrush(Qt::NoBrush);
+                painter.drawEllipse(node_rect.adjusted(3, 3, -3, -3));
+            }
         }
-        if (m_options.show_labels && !label.isEmpty()) {
-            auto label_width = std::max(node_rect.width(), m_options.label_width);
-            label_width = std::min(label_width, static_cast<qreal>(std::max(0, width() - 8)));
-            QRectF label_rect(node_rect.center().x() - label_width / 2, node_rect.bottom() + 3, label_width, 24);
-            auto elided_label = elide_at_word_boundary(painter.fontMetrics(), label, static_cast<int>(label_width));
+        if (!labels_only && radial_shows_icons() && !icon.isNull()) {
+            auto icon_rect = node_rect.adjusted(node_rect.width() * 0.24, node_rect.height() * 0.24, -node_rect.width() * 0.24, -node_rect.height() * 0.24);
+            if (item.tint_icon)
+                paint_palette_icon(painter, icon, icon_rect.toAlignedRect(), palette().color(enabled ? QPalette::ButtonText : QPalette::Mid));
+            else
+                icon.paint(&painter, icon_rect.toAlignedRect());
+        }
+        if (radial_shows_labels() && !label.isEmpty()) {
+            auto label_rect = rendered_caption_rect(node_rect);
+            auto elided_label = elide_at_word_boundary(painter.fontMetrics(), label, static_cast<int>(label_rect.width()));
             auto text_color = enabled ? palette().color(QPalette::WindowText) : palette().color(QPalette::Mid);
-            captions.append(Caption { label_rect, AK::move(elided_label), text_color });
+            auto caption_background = hovered ? palette().color(QPalette::Highlight) : palette().color(QPalette::Window);
+            if (checked && !hovered)
+                caption_background = palette().color(QPalette::AlternateBase);
+            captions.append(Caption { label_rect, AK::move(elided_label), text_color, caption_background });
         }
     }
 
-    // Labels are a second pass so neighboring target fills cannot paint over captions.
+    // Caption pills are part of the menu surface on both composited and opaque-X11 paths.
+    // Paint every backing before any text so neighboring targets cannot cut through a caption.
+    for (auto const& caption : captions) {
+        painter.setPen(QPen(palette().color(QPalette::Mid), 0.8));
+        painter.setBrush(caption.background);
+        painter.drawRoundedRect(caption.rect.adjusted(-3, -1, 3, 1), 5, 5);
+    }
     for (auto const& caption : captions) {
         painter.setPen(caption.color);
-        painter.drawText(caption.rect, Qt::AlignHCenter | Qt::AlignTop | Qt::TextSingleLine | Qt::TextHideMnemonic, caption.text);
+        painter.drawText(caption.rect, Qt::AlignHCenter | Qt::AlignVCenter | Qt::TextSingleLine | Qt::TextHideMnemonic, caption.text);
     }
 
     auto center_radius = std::max(16.0, m_options.dead_zone);
@@ -689,6 +759,12 @@ void RadialMenuWidget::hideEvent(QHideEvent* event)
     m_motion_timer.stop();
     m_submenu_timer.stop();
     m_pressed_item = -1;
+    m_silhouette_mask_timer.stop();
+    m_last_silhouette_mask = {};
+    m_has_silhouette_blend_state = false;
+#if defined(AK_OS_LINUX)
+    clear_dynamic_translucent_window_shape(*this);
+#endif
     QWidget::hideEvent(event);
 }
 
@@ -726,7 +802,18 @@ void RadialMenuWidget::set_hovered_item(int index)
     }
     schedule_submenu_if_needed(index);
     start_spring();
+    update_translucent_silhouette_mask();
     update();
+}
+
+bool RadialMenuWidget::radial_shows_icons() const
+{
+    return m_options.view_mode != Web::Interaction::RadialMenuViewMode::Labels;
+}
+
+bool RadialMenuWidget::radial_shows_labels() const
+{
+    return m_options.view_mode != Web::Interaction::RadialMenuViewMode::Icons;
 }
 
 int RadialMenuWidget::hit_test(QPointF point) const
@@ -895,6 +982,7 @@ void RadialMenuWidget::seed_open_offsets(QPointF origin)
         m_offsets[index] = delta / length * std::min<qreal>(36.0, length);
         m_velocities[index] = {};
     }
+    update_translucent_silhouette_mask();
 }
 
 void RadialMenuWidget::start_spring()
@@ -960,6 +1048,7 @@ void RadialMenuWidget::advance_spring()
         if (std::hypot(equilibrium_error.x(), equilibrium_error.y()) > 0.25 || std::hypot(velocity.x(), velocity.y()) > 0.25)
             unsettled = true;
     }
+    update_translucent_silhouette_mask();
     update();
     if (!unsettled)
         m_motion_timer.stop();
@@ -974,6 +1063,132 @@ bool RadialMenuWidget::should_use_motion() const
         return false;
 #endif
     return true;
+}
+
+QRectF RadialMenuWidget::rendered_node_rect(qsizetype index) const
+{
+    if (index < 0 || index >= m_geometry.nodes.size())
+        return {};
+    auto node_rect = m_geometry.nodes[index].rect.translated(-QPointF(geometry().topLeft()));
+    if (index < m_offsets.size())
+        node_rect.translate(m_offsets[index]);
+    if (m_geometry.nodes[index].item_index == m_hovered_item) {
+        auto scaled_size = node_rect.size() * m_options.hover_scale;
+        auto node_center = node_rect.center();
+        node_rect = QRectF(node_center.x() - scaled_size.width() / 2, node_center.y() - scaled_size.height() / 2, scaled_size.width(), scaled_size.height());
+    }
+    auto local_bounds = QRectF(rect());
+    auto clamp_center = [](qreal center, qreal minimum, qreal maximum) {
+        return minimum <= maximum ? std::clamp(center, minimum, maximum) : (minimum + maximum) / 2.0;
+    };
+    auto center = node_rect.center();
+    center.setX(clamp_center(center.x(), local_bounds.left() + node_rect.width() / 2.0, local_bounds.right() - node_rect.width() / 2.0));
+    center.setY(clamp_center(center.y(), local_bounds.top() + node_rect.height() / 2.0, local_bounds.bottom() - node_rect.height() / 2.0));
+    node_rect.moveCenter(center);
+    return node_rect;
+}
+
+QRectF RadialMenuWidget::rendered_caption_rect(QRectF const& node_rect) const
+{
+    auto label_width = std::max(node_rect.width(), m_options.label_width);
+    label_width = std::min(label_width, static_cast<qreal>(std::max(0, width() - 8)));
+    auto local_bounds = QRectF(rect());
+    if (label_width <= 0 || local_bounds.height() < 24)
+        return {};
+    auto minimum_x = local_bounds.left() + label_width / 2.0;
+    auto maximum_x = local_bounds.right() - label_width / 2.0;
+    auto center_x = minimum_x <= maximum_x ? std::clamp(node_rect.center().x(), minimum_x, maximum_x) : local_bounds.center().x();
+    auto top = m_options.view_mode == Web::Interaction::RadialMenuViewMode::Labels
+        ? node_rect.center().y() - 12.0
+        : node_rect.bottom() + 3.0;
+    top = std::clamp(top, local_bounds.top(), local_bounds.bottom() - 24.0);
+    return QRectF(center_x - label_width / 2.0, top, label_width, 24.0);
+}
+
+QRegion RadialMenuWidget::opaque_silhouette_region() const
+{
+    QPainterPath silhouette;
+    // Every component is opaque in the fallback mask. Overlapping paths must
+    // therefore combine as a union rather than cancel under even-odd filling.
+    silhouette.setFillRule(Qt::WindingFill);
+    auto local_center = m_geometry.center - QPointF(geometry().topLeft());
+    auto center_radius = std::max<qreal>(16.0, m_options.dead_zone);
+    silhouette.addEllipse(local_center, center_radius, center_radius);
+
+    QPainterPathStroker connector_stroker;
+    connector_stroker.setCapStyle(Qt::RoundCap);
+    connector_stroker.setWidth(5.0);
+    if (m_options.show_connections) {
+        QPainterPath tether;
+        tether.moveTo(local_center);
+        tether.lineTo(QPointF(m_global_anchor - geometry().topLeft()));
+        silhouette.addPath(connector_stroker.createStroke(tether));
+    }
+
+    for (qsizetype index = 0; index < m_geometry.nodes.size(); ++index) {
+        auto const& node = m_geometry.nodes[index];
+        auto node_rect = rendered_node_rect(index);
+        if (m_options.view_mode != Web::Interaction::RadialMenuViewMode::Labels) {
+            if (m_options.layout == Web::Interaction::RadialMenuLayout::Petals)
+                silhouette.addRoundedRect(node_rect, node_rect.width() * 0.32, node_rect.height() * 0.32);
+            else
+                silhouette.addEllipse(node_rect);
+        }
+
+        if (radial_shows_labels() && node.item_index >= 0 && static_cast<size_t>(node.item_index) < m_items.size() && !m_items[node.item_index].label.isEmpty()) {
+            auto label_rect = rendered_caption_rect(node_rect);
+            silhouette.addRoundedRect(label_rect.adjusted(-3, -1, 3, 1), 5, 5);
+        }
+
+        if (m_options.show_connections) {
+            QPainterPath connector;
+            connector.moveTo(local_center);
+            connector.lineTo(node_rect.center());
+            silhouette.addPath(connector_stroker.createStroke(connector));
+        }
+    }
+
+    QRegion region;
+    for (auto const& polygon : silhouette.toFillPolygons())
+        region += QRegion(polygon.toPolygon(), Qt::WindingFill);
+    return region;
+}
+
+void RadialMenuWidget::update_translucent_silhouette_mask()
+{
+#if defined(AK_OS_LINUX)
+    constexpr int minimum_mask_update_interval_ms = 16;
+    if (!isVisible() || !m_silhouette_mask_clock.isValid() || m_silhouette_mask_clock.elapsed() >= minimum_mask_update_interval_ms) {
+        m_silhouette_mask_timer.stop();
+        refresh_translucent_silhouette_mask_now();
+        return;
+    }
+
+    // Physics can tick at 4ms, but native mask changes and compositor checks are coalesced to at most about 60Hz.
+    if (!m_silhouette_mask_timer.isActive())
+        m_silhouette_mask_timer.start(std::max(1, minimum_mask_update_interval_ms - static_cast<int>(m_silhouette_mask_clock.elapsed())));
+#endif
+}
+
+void RadialMenuWidget::refresh_translucent_silhouette_mask_now()
+{
+#if defined(AK_OS_LINUX)
+    auto blends_with_background = translucent_window_blends_with_background(*this);
+    QRegion shape;
+    if (!blends_with_background)
+        shape = opaque_silhouette_region();
+
+    if (!m_has_silhouette_blend_state || blends_with_background != m_silhouette_blends_with_background || (!blends_with_background && shape != m_last_silhouette_mask)) {
+        update_dynamic_translucent_window_shape(*this, shape, blends_with_background);
+        m_silhouette_blends_with_background = blends_with_background;
+        m_has_silhouette_blend_state = true;
+        m_last_silhouette_mask = shape;
+    }
+    if (m_silhouette_mask_clock.isValid())
+        m_silhouette_mask_clock.restart();
+    else
+        m_silhouette_mask_clock.start();
+#endif
 }
 
 QString RadialMenuWidget::center_label() const

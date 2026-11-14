@@ -262,6 +262,8 @@ def run_test(webdriver_binary, screenshot_path=None):
             command("window/rect", {"width": 1400, "height": 900})
 
             script("""
+                document.querySelector('#dashboard-customize').open = true;
+                document.querySelector('.widget-visibility-settings').open = true;
                 const notes = document.querySelector('#widget-grid textarea[aria-label="Dashboard notes"]');
                 notes.value = 'Dashboard persistence fixture';
                 notes.dispatchEvent(new Event('input', {bubbles: true}));
@@ -385,6 +387,7 @@ def run_test(webdriver_binary, screenshot_path=None):
                 });
             """)
             save_acks_before_resource_toggle = script("return window.__dashboardSaveAckCount")
+            script("document.querySelector('#dashboard-customize').open = true; document.querySelector('.widget-visibility-settings').open = true;")
             resource_mode = script("""
                 const checkboxFor = name => [...document.querySelectorAll('#widget-visibility label')]
                     .find(label => label.textContent.includes(name))?.querySelector('input');

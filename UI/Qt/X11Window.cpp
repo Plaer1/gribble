@@ -98,6 +98,7 @@ bool windows_blend_with_desktop()
 }
 
 static constexpr char const* CLIPPED_TO_ITS_OPAQUE_PIXELS = "ladybird_clipped_to_its_opaque_pixels";
+static constexpr char const* DYNAMIC_TRANSLUCENT_WINDOW_SHAPE = "ladybird_dynamic_translucent_window_shape";
 
 bool is_clipped_to_its_opaque_pixels(QWidget const& window)
 {
@@ -111,6 +112,43 @@ static bool window_blends_with_what_lies_beneath(QWidget& window)
     if (window.windowHandle() && window.windowHandle()->parent())
         return false;
     return windows_blend_with_desktop();
+}
+
+bool translucent_window_blends_with_background(QWidget& window)
+{
+    return window_blends_with_what_lies_beneath(window);
+}
+
+void enable_dynamic_translucent_window_shape(QWidget& window)
+{
+    window.setProperty(DYNAMIC_TRANSLUCENT_WINDOW_SHAPE, true);
+    update_dynamic_translucent_window_shape(window, {}, translucent_window_blends_with_background(window));
+}
+
+void update_dynamic_translucent_window_shape(QWidget& window, QRegion const& shape, bool blends_with_background)
+{
+    if (!window.property(DYNAMIC_TRANSLUCENT_WINDOW_SHAPE).toBool())
+        return;
+    if (blends_with_background) {
+        if (is_clipped_to_its_opaque_pixels(window)) {
+            window.clearMask();
+            window.setProperty(CLIPPED_TO_ITS_OPAQUE_PIXELS, false);
+            window.update();
+        }
+        return;
+    }
+
+    window.setProperty(CLIPPED_TO_ITS_OPAQUE_PIXELS, true);
+    // Qt interprets an empty QWidget mask as no mask (a full rectangle), so an empty dynamic silhouette must use an
+    // explicitly off-window region instead.
+    auto safe_shape = shape.isEmpty() ? QRegion(QRect(window.width(), window.height(), 1, 1)) : shape;
+    if (window.mask() != safe_shape)
+        window.setMask(safe_shape);
+}
+
+void clear_dynamic_translucent_window_shape(QWidget& window)
+{
+    update_dynamic_translucent_window_shape(window, {}, translucent_window_blends_with_background(window));
 }
 
 static void clip_translucent_window(QWidget& window)
@@ -199,7 +237,8 @@ private:
             return false;
 
         auto& widget = static_cast<QWidget&>(*object);
-        if (!widget.isWindow() || !widget.testAttribute(Qt::WA_TranslucentBackground))
+        if (!widget.isWindow() || !widget.testAttribute(Qt::WA_TranslucentBackground)
+            || widget.property(DYNAMIC_TRANSLUCENT_WINDOW_SHAPE).toBool())
             return false;
 
         // NB: A window is clipped as it shows, so that it never appears unclipped, and again once its contents have

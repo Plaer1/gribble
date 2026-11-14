@@ -7,6 +7,7 @@
 #pragma once
 
 #include <LibGfx/Forward.h>
+#include <QRegion>
 
 class QWidget;
 
@@ -28,5 +29,12 @@ void clip_translucent_windows_that_cannot_blend();
 // Whether a translucent window has been cut down to the pixels it paints opaque. Its partly clear pixels show darkened
 // or not at all, so it paints its edges opaque.
 bool is_clipped_to_its_opaque_pixels(QWidget const& window);
+
+// Marks one translucent popup as responsible for updating its own moving silhouette. This opt-in keeps the global
+// show/resize clipper unchanged for every other translucent window.
+bool translucent_window_blends_with_background(QWidget& window);
+void enable_dynamic_translucent_window_shape(QWidget& window);
+void update_dynamic_translucent_window_shape(QWidget& window, QRegion const& shape, bool blends_with_background);
+void clear_dynamic_translucent_window_shape(QWidget& window);
 
 }

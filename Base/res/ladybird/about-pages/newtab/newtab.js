@@ -1,3 +1,6 @@
+import { createWeatherWidget } from "./weather.js";
+import { createDashboardEffect, OPEN_CLANK_EFFECT_PATTERNS } from "./effects.js";
+
 /*
  * Copyright (c) 2026-present, the Ladybird developers.
  * SPDX-License-Identifier: BSD-2-Clause
@@ -10,6 +13,7 @@ const widgetNames = new Map([
     ["notes", "Notes"],
     ["blocking", "Content blocking"],
     ["stacks", "Open stacks"],
+    ["weather", "Weather"],
 ]);
 
 let settings;
@@ -40,6 +44,12 @@ let pendingStackActivationRequestId = null;
 let bookmarkFolderRequestId = 0;
 let pendingBookmarkFolderRequestId = null;
 let dashboardLocalSearchRequestId = null;
+let pointerDrag = null;
+let weatherWidget = null;
+let weatherObserver = null;
+let weatherInViewport = false;
+let weatherPageVisible = document.visibilityState === "visible";
+let dashboardEffect = null;
 
 const MAX_NOTES_UTF8_BYTES = 16 * 1024;
 const MAX_DASHBOARD_REVISION = "18446744073709551615";
@@ -55,6 +65,48 @@ const dashboardSearch = document.querySelector("#dashboard-search");
 const dashboardSearchInput = document.querySelector("#dashboard-search-query");
 const dashboardSearchStatus = document.querySelector("#dashboard-search-status");
 const dashboardLocalSearchResults = document.querySelector("#dashboard-local-search-results");
+const dashboardEffectsHost = document.querySelector("#dashboard-effects-host");
+const effectsEnabledInput = document.querySelector("#dashboard-effects-enabled");
+const effectsPatternSelect = document.querySelector("#dashboard-effects-pattern");
+const effectsColorInput = document.querySelector("#dashboard-effects-color");
+const effectsAutoColorInput = document.querySelector("#dashboard-effects-auto-color");
+const effectsIntensityInput = document.querySelector("#dashboard-effects-intensity");
+const effectsIntensityValue = document.querySelector("#dashboard-effects-intensity-value");
+const effectsSizeInput = document.querySelector("#dashboard-effects-size");
+const effectsSizeValue = document.querySelector("#dashboard-effects-size-value");
+
+function syncEffectControls() {
+    if (!settings?.effects) return;
+    const preferences = settings.effects;
+    effectsEnabledInput.checked = preferences.enabled === true;
+    effectsPatternSelect.value = preferences.pattern || "none";
+    effectsAutoColorInput.checked = !/^#[0-9a-f]{6}$/i.test(preferences.color || "");
+    effectsColorInput.disabled = effectsAutoColorInput.checked;
+    effectsColorInput.value = effectsAutoColorInput.checked ? "#ffffff" : preferences.color;
+    effectsIntensityInput.value = String(preferences.intensity ?? 0.65);
+    effectsSizeInput.value = String(preferences.size ?? 1);
+    effectsIntensityValue.value = Number(effectsIntensityInput.value).toFixed(2);
+    effectsSizeValue.value = `${Number(effectsSizeInput.value).toFixed(2)}×`;
+    dashboardEffect?.updatePreferences({ ...preferences });
+}
+
+function initializeEffectPicker() {
+    effectsPatternSelect.replaceChildren();
+    for (const pattern of OPEN_CLANK_EFFECT_PATTERNS) {
+        const option = new Option(pattern === "none" ? "None" : pattern.replaceAll("-", " ").replace(/\b\w/g, character => character.toUpperCase()), pattern);
+        effectsPatternSelect.append(option);
+    }
+    dashboardEffect ??= createDashboardEffect({ host: dashboardEffectsHost, preferences: settings.effects, windowObject: window, documentObject: document, matchMedia: window.matchMedia.bind(window) });
+    syncEffectControls();
+    dashboardEffect.setVisible(document.visibilityState === "visible");
+}
+
+function updateEffectPreference(key, value) {
+    if (!settings?.effects || settingsConflict || resetPending) return;
+    settings.effects = { ...settings.effects, [key]: value };
+    syncEffectControls();
+    scheduleSave();
+}
 
 function setStatus(message) {
     status.textContent = message;
@@ -632,6 +684,34 @@ function appendNotes(content) {
     content.append(textarea);
 }
 
+function appendWeather(content) {
+    const root = document.createElement("div");
+    root.className = "weather-widget-root";
+    content.append(root);
+    weatherWidget = createWeatherWidget({
+        root,
+        preferences: settings.weather,
+        enabled: true,
+        onPreferencesChange: preferences => {
+            if (!settings || settingsConflict || resetPending) return;
+            settings.weather = preferences;
+            scheduleSave();
+        },
+    });
+    weatherInViewport = false;
+    if (typeof IntersectionObserver === "function") {
+        weatherObserver = new IntersectionObserver(entries => {
+            weatherInViewport = entries.some(entry => entry.isIntersecting);
+            weatherWidget?.setVisible(weatherPageVisible && weatherInViewport);
+        }, { threshold: 0.01 });
+        weatherObserver.observe(root);
+    } else {
+        const bounds = root.getBoundingClientRect();
+        weatherInViewport = bounds.bottom > 0 && bounds.top < window.innerHeight;
+    }
+    weatherWidget.setVisible(weatherPageVisible && weatherInViewport);
+}
+
 function appendWidgetContent(kind, content) {
     if (kind === "favorites") {
         content.classList.add("favorites-strip");
@@ -646,6 +726,8 @@ function appendWidgetContent(kind, content) {
         appendNotes(content);
     } else if (kind === "stacks") {
         appendStacks(content);
+    } else if (kind === "weather") {
+        appendWeather(content);
     }
 }
 
@@ -672,37 +754,48 @@ function renderWidget(widget, index, movableIndex, movableCount) {
     const actions = document.createElement("div");
     actions.className = "widget-actions";
 
-    const up = document.createElement("button");
-    up.type = "button";
-    up.textContent = "↑";
-    up.setAttribute("aria-label", `Move ${widgetNames.get(widget.kind)} up`);
-    up.disabled = movableIndex === 0;
-    up.addEventListener("click", () => moveWidget(index, -1));
-    const down = document.createElement("button");
-    down.type = "button";
-    down.textContent = "↓";
-    down.setAttribute("aria-label", `Move ${widgetNames.get(widget.kind)} down`);
-    down.disabled = movableIndex === movableCount - 1;
-    down.addEventListener("click", () => moveWidget(index, 1));
-    const width = document.createElement("button");
-    width.type = "button";
-    width.textContent = widget.width === 2 ? "½" : "↔";
-    width.setAttribute("aria-label", `Change ${widgetNames.get(widget.kind)} width`);
-    width.addEventListener("click", () => {
+    const drag = document.createElement("button");
+    drag.type = "button";
+    drag.className = "widget-drag-handle";
+    drag.setAttribute("aria-label", `Drag ${widgetNames.get(widget.kind)} to reorder`);
+    drag.title = "Drag to reorder";
+    drag.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4h10M3 8h10M3 12h10" /></svg>';
+    bindWidgetPointerDrag(drag, card, widget.kind);
+
+    const menu = document.createElement("details");
+    menu.className = "widget-menu";
+    const menuSummary = document.createElement("summary");
+    menuSummary.setAttribute("aria-label", `More options for ${widgetNames.get(widget.kind)}`);
+    menuSummary.title = `More options for ${widgetNames.get(widget.kind)}`;
+    menuSummary.innerHTML = '<svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="3" cy="9" r="1.4"/><circle cx="9" cy="9" r="1.4"/><circle cx="15" cy="9" r="1.4"/></svg>';
+    const menuItems = document.createElement("div");
+    menuItems.className = "widget-menu-items";
+    menuItems.setAttribute("aria-label", `${widgetNames.get(widget.kind)} options`);
+    const addMenuAction = (label, disabled, callback) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.disabled = disabled;
+        button.addEventListener("click", () => {
+            menu.open = false;
+            callback();
+        });
+        menuItems.append(button);
+    };
+    addMenuAction("Move up", movableIndex === 0, () => moveWidget(index, -1));
+    addMenuAction("Move down", movableIndex === movableCount - 1, () => moveWidget(index, 1));
+    addMenuAction(widget.width === 2 ? "Make half width" : "Make full width", false, () => {
         widget.width = widget.width === 2 ? 1 : 2;
         render();
         scheduleSave();
     });
-    const hide = document.createElement("button");
-    hide.type = "button";
-    hide.textContent = "×";
-    hide.setAttribute("aria-label", `Hide ${widgetNames.get(widget.kind)}`);
-    hide.addEventListener("click", () => {
+    addMenuAction("Hide widget", false, () => {
         widget.enabled = false;
         render();
         scheduleSave();
     });
-    actions.append(up, down, width, hide);
+    menu.append(menuSummary, menuItems);
+    actions.append(drag, menu);
     heading.append(title, actions);
 
     const content = document.createElement("div");
@@ -710,6 +803,88 @@ function renderWidget(widget, index, movableIndex, movableCount) {
     appendWidgetContent(widget.kind, content);
     card.append(heading, content);
     return card;
+}
+
+function clearWidgetDropTargets() {
+    for (const card of widgetGrid.querySelectorAll("[data-drop-position]"))
+        card.removeAttribute("data-drop-position");
+}
+
+function moveWidgetTo(sourceKind, targetKind, after) {
+    if (!settings || sourceKind === "favorites" || sourceKind === targetKind) return;
+    const source = settings.widgets.findIndex(widget => widget.kind === sourceKind);
+    if (source < 0) return;
+    const [widget] = settings.widgets.splice(source, 1);
+    const target = settings.widgets.findIndex(item => item.kind === targetKind);
+    if (target < 0) { settings.widgets.splice(source, 0, widget); return; }
+    settings.widgets.splice(target + (after ? 1 : 0), 0, widget);
+    render();
+    scheduleSave();
+}
+
+function findDropTarget(clientX, clientY, sourceCard) {
+    for (const card of widgetGrid.querySelectorAll(".widget[data-widget]")) {
+        if (card === sourceCard) continue;
+        const bounds = card.getBoundingClientRect();
+        if (clientX < bounds.left || clientX > bounds.right || clientY < bounds.top || clientY > bounds.bottom) continue;
+        const after = Math.abs(clientY - (bounds.top + bounds.height / 2)) < bounds.height * 0.12
+            ? clientX >= bounds.left + bounds.width / 2
+            : clientY >= bounds.top + bounds.height / 2;
+        return { card, after };
+    }
+    return null;
+}
+
+function finishWidgetPointerDrag(event, commit) {    if (!pointerDrag || event.pointerId !== pointerDrag.pointerId) return;
+    const drag = pointerDrag;
+    pointerDrag = null;
+    drag.card.classList.remove("is-dragging");
+    const releaseTarget = commit ? findDropTarget(event.clientX, event.clientY, drag.card) : null;
+    const target = releaseTarget || (commit ? drag.target : null);
+    const targetKind = target?.card.dataset.widget;
+    const after = target?.after === true;
+    clearWidgetDropTargets();
+    if (drag.handle.hasPointerCapture(event.pointerId)) {
+        try { drag.handle.releasePointerCapture(event.pointerId); } catch { }
+    }
+    if (commit && targetKind)
+        moveWidgetTo(drag.sourceKind, targetKind, after);
+}
+
+function cancelWidgetPointerDrag() {
+    if (!pointerDrag) return;
+    const drag = pointerDrag;
+    pointerDrag = null;
+    drag.card.classList.remove("is-dragging");
+    clearWidgetDropTargets();
+    if (drag.handle.hasPointerCapture(drag.pointerId)) {
+        try { drag.handle.releasePointerCapture(drag.pointerId); } catch { }
+    }
+}
+
+function bindWidgetPointerDrag(handle, card, sourceKind) {
+    handle.addEventListener("pointerdown", event => {
+        if (event.button !== 0 || pointerDrag) return;
+        event.preventDefault();
+        pointerDrag = { pointerId: event.pointerId, handle, card, sourceKind, target: null };
+        try {
+            handle.setPointerCapture(event.pointerId);
+        } catch {
+            pointerDrag = null;
+            return;
+        }
+        card.classList.add("is-dragging");
+    });
+    handle.addEventListener("pointermove", event => {
+        if (!pointerDrag || event.pointerId !== pointerDrag.pointerId) return;
+        clearWidgetDropTargets();
+        pointerDrag.target = findDropTarget(event.clientX, event.clientY, card);
+        if (pointerDrag.target)
+            pointerDrag.target.card.dataset.dropPosition = pointerDrag.target.after ? "after" : "before";
+    });
+    handle.addEventListener("pointerup", event => finishWidgetPointerDrag(event, true));
+    handle.addEventListener("pointercancel", event => finishWidgetPointerDrag(event, false));
+    handle.addEventListener("lostpointercapture", event => finishWidgetPointerDrag(event, false));
 }
 
 function stopTimers() {
@@ -754,9 +929,15 @@ function renderFavoriteViews() {
 
 function render() {
     if (!settings) return;
+    weatherObserver?.disconnect();
+    weatherObserver = null;
+    weatherInViewport = false;
+    weatherWidget?.dispose();
+    weatherWidget = null;
     renderFolderPicker();
     renderVisibilityControls();
     renderFavoriteViews();
+    initializeEffectPicker();
 
     widgetGrid.replaceChildren();
     const movable = settings.widgets.filter(widget => widget.kind !== "favorites");
@@ -767,6 +948,18 @@ function render() {
     });
     startTimers();
 }
+
+effectsEnabledInput.addEventListener("change", () => updateEffectPreference("enabled", effectsEnabledInput.checked));
+effectsPatternSelect.addEventListener("change", () => updateEffectPreference("pattern", effectsPatternSelect.value));
+effectsAutoColorInput.addEventListener("change", () => {
+    effectsColorInput.disabled = effectsAutoColorInput.checked;
+    updateEffectPreference("color", effectsAutoColorInput.checked ? "" : effectsColorInput.value.toLowerCase());
+});
+effectsColorInput.addEventListener("change", () => updateEffectPreference("color", effectsColorInput.value.toLowerCase()));
+effectsIntensityInput.addEventListener("input", () => { effectsIntensityValue.value = Number(effectsIntensityInput.value).toFixed(2); });
+effectsIntensityInput.addEventListener("change", () => updateEffectPreference("intensity", Number(effectsIntensityInput.value)));
+effectsSizeInput.addEventListener("input", () => { effectsSizeValue.value = `${Number(effectsSizeInput.value).toFixed(2)}×`; });
+effectsSizeInput.addEventListener("change", () => updateEffectPreference("size", Number(effectsSizeInput.value)));
 
 folderSelect.addEventListener("change", () => {
     setFolder(folderSelect.value);
@@ -794,14 +987,33 @@ document.querySelector("#reset-dashboard").addEventListener("click", () => {
     setStatus("Restoring defaults…");
     ladybird.sendMessage("resetDashboard", { revision: resetRevision, expectedRevision: storeRevision });
 });
-document.addEventListener("visibilitychange", startTimers);
+document.addEventListener("visibilitychange", () => {
+    startTimers();
+    weatherPageVisible = document.visibilityState === "visible";
+    weatherWidget?.setVisible(weatherPageVisible && weatherInViewport);
+    dashboardEffect?.setVisible(weatherPageVisible);
+});
+window.addEventListener("blur", cancelWidgetPointerDrag);
 window.addEventListener("pagehide", () => {
+    cancelWidgetPointerDrag();
     flushPendingSave();
     stopTimers();
+    weatherPageVisible = false;
+    weatherObserver?.disconnect();
+    weatherObserver = null;
+    weatherWidget?.setVisible(false);
+    weatherWidget?.dispose();
+    weatherWidget = null;
+    dashboardEffect?.setVisible(false);
+    dashboardEffect?.dispose();
+    dashboardEffect = null;
     resourceSamples.length = 0;
     refreshResourceWidget();
 });
-window.addEventListener("pageshow", startTimers);
+window.addEventListener("pageshow", () => {
+    startTimers();
+    if (settings) render();
+});
 dashboardSearch.addEventListener("submit", event => {
     event.preventDefault();
     const query = dashboardSearchInput.value.trim();
@@ -825,6 +1037,7 @@ document.addEventListener("WebUIMessage", event => {
             return;
         }
         settings = data.settings;
+        initializeEffectPicker();
         favorites = Array.isArray(data.favorites) ? data.favorites : [];
         favoriteCount = Number.isInteger(data.favoriteCount) ? data.favoriteCount : favorites.length;
         favoritesTruncated = Boolean(data.favoritesTruncated);
@@ -898,6 +1111,7 @@ document.addEventListener("WebUIMessage", event => {
         resetPending = false;
         notesOverBudget = false;
         settings = data.settings;
+        initializeEffectPicker();
         favorites = Array.isArray(data.favorites) ? data.favorites : [];
         favoriteCount = Number.isInteger(data.favoriteCount) ? data.favoriteCount : favorites.length;
         favoritesTruncated = Boolean(data.favoritesTruncated);

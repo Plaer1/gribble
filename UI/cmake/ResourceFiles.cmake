@@ -31,6 +31,172 @@ set(LADYBIRD_BRAND_RESOURCES
 )
 list(TRANSFORM LADYBIRD_BRAND_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/icons/")
 
+set(RADIAL_COMMAND_ICONS
+    browser-action.svg
+    external-link.svg
+    folder.svg
+    page-back.svg
+    page-forward.svg
+    page-refresh.svg
+    stop-page.svg
+    close-tab.svg
+    tab-reopen-recently-closed.svg
+    new-tab.svg
+    new-background-tab.svg
+    new-tab-link.svg
+    new-background-tab-link.svg
+    copy-hovered-link-url.svg
+    download-hovered-link.svg
+    save-hovered-link-as.svg
+    open-hovered-link-in-new-window.svg
+    open-hovered-link-in-private-window.svg
+    page-rewind.svg
+    page-fast-forward.svg
+    tab-next.svg
+    tab-previous.svg
+    hibernate-background-tabs.svg
+    site-toggle-userscripts.svg
+    site-toggle-user-styles.svg
+    page-view-source.svg
+    page-find.svg
+    page-reload-bypass-cache.svg
+    page-report-issue.svg
+    page-find-next.svg
+    page-find-previous.svg
+    edit-undo.svg
+    edit-redo.svg
+    edit-cut.svg
+    edit-copy.svg
+    edit-paste.svg
+    edit-paste-plain-text.svg
+    edit-select-all.svg
+    page-zoom-in.svg
+    page-zoom-out.svg
+    page-zoom-reset.svg
+    page-toggle-force-dark.svg
+    site-toggle-content-blocker.svg
+    page-toggle-bookmark.svg
+    page-copy-url.svg
+    tab-focus-address.svg
+    tab-edit-address.svg
+    tab-rename.svg
+    tab-duplicate.svg
+    tab-toggle-pin.svg
+    tab-toggle-mute.svg
+    tab-create-stack.svg
+    stack-rename.svg
+    stack-close.svg
+    stack-open-foreground-tab.svg
+    stack-open-background-tab.svg
+    stack-copy-urls.svg
+    stack-ungroup.svg
+    stack-hibernate-background.svg
+    open-settings.svg
+    open-color-scheme-chooser.svg
+    open-contrast-chooser.svg
+    open-motion-chooser.svg
+    open-user-agent-chooser.svg
+    open-navigator-mode-chooser.svg
+    open-customizations.svg
+    open-downloads.svg
+    open-about.svg
+    toggle-menu-bar.svg
+    open-history.svg
+    toggle-bookmarks-bar.svg
+    toggle-sidebar.svg
+    toggle-vertical-tabs-expanded.svg
+    show-bookmarks-bar.svg
+    toggle-fullscreen.svg
+    page-block-element.svg
+    page-zap-element.svg
+    page-translate.svg
+    page-site-settings.svg
+    page-take-screenshot.svg
+    page-copy-link-to-highlight.svg
+    page-show-original.svg
+    open-blocking-settings.svg
+    open-permissions-settings.svg
+    open-language-settings.svg
+    open-clear-browsing-data.svg
+    open-bookmarks.svg
+    add-bookmark.svg
+    add-bookmark-all-tabs.svg
+    open-file.svg
+    open-task-manager.svg
+    toggle-devtools.svg
+    toggle-scripting.svg
+    toggle-popup-blocking.svg
+    toggle-line-box-borders.svg
+    toggle-caret-hit-test-overlay.svg
+    toggle-tab-performance-monitor.svg
+    open-new-window.svg
+    open-new-private-window.svg
+    close-window.svg
+    open-identity-settings.svg
+    tab-close-other-tabs.svg
+    tab-close-tabs-left.svg
+    tab-close-tabs-right.svg
+    tab-move-to-new-window.svg
+    tab-tile-side-by-side.svg
+    tab-tile-above-below.svg
+    tab-remove-from-split.svg
+    window-toggle-always-on-top.svg
+    tab-toggle-keep-awake.svg
+    tab-toggle-keep-site-awake.svg
+    tab-move-to-parent-level.svg
+    tab-move-to-top-level.svg
+    stack-create-nested.svg
+    stack-wrap-in-stack.svg
+    stack-move-to-parent-level.svg
+    stack-move-to-top-level.svg
+    stack-move-to-new-window.svg
+    stack-toggle-keep-awake.svg
+    debug-dump-session-history.svg
+    debug-dump-dom.svg
+    debug-dump-layout.svg
+    debug-dump-stacking-context.svg
+    debug-dump-site-isolation.svg
+    debug-dump-display-list.svg
+    debug-dump-stylesheets.svg
+    debug-dump-styles.svg
+    debug-dump-css-errors.svg
+    debug-dump-cookies.svg
+    debug-dump-local-storage.svg
+    debug-dump-session-storage.svg
+    debug-dump-gc-graph.svg
+    debug-report-leaked-documents.svg
+    debug-collect-garbage.svg
+)
+    add-bookmark-folder.svg
+    bookmark-delete.svg
+    bookmark-delete-folder.svg
+    bookmark-edit.svg
+    bookmark-edit-folder.svg
+    image-copy.svg
+    image-open.svg
+    image-save.svg
+    image-search.svg
+    language-download.svg
+    media-enter-fullscreen.svg
+    media-enter-picture-in-picture.svg
+    media-exit-fullscreen.svg
+    media-exit-picture-in-picture.svg
+    media-hide-controls.svg
+    media-loop.svg
+    media-mute.svg
+    media-open-audio.svg
+    media-open-video.svg
+    media-pause.svg
+    media-play.svg
+    media-show-controls.svg
+    media-unmute.svg
+    spelling-correct.svg
+    spelling-disabled.svg
+    spelling-ignore.svg
+    spelling-learn.svg
+    translate-quality.svg
+list(TRANSFORM RADIAL_COMMAND_ICONS PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/icons/commands/")
+
 set(CONTENT_BLOCKING_RESOURCES
     brave-catalog.json
     ublock-assets.json
@@ -214,6 +380,9 @@ function(copy_resources_to_build base_directory bundle_target)
     copy_resource_set(ladybird/icons RESOURCES ${LADYBIRD_BRAND_RESOURCES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
+    copy_resource_set(ladybird/icons/commands RESOURCES ${RADIAL_COMMAND_ICONS}
+        DESTINATION ${base_directory} TARGET ${bundle_target}
+    )
 
     copy_resource_set(ladybird/site-compatibility RESOURCES ${SITE_COMPATIBILITY_RESOURCES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
@@ -274,6 +443,7 @@ function(install_ladybird_resources destination component)
     endif()
     install(FILES ${INTERNAL_RESOURCES} DESTINATION "${destination}/ladybird" COMPONENT ${component})
     install(FILES ${LADYBIRD_BRAND_RESOURCES} DESTINATION "${destination}/ladybird/icons" COMPONENT ${component})
+    install(FILES ${RADIAL_COMMAND_ICONS} DESTINATION "${destination}/ladybird/icons/commands" COMPONENT ${component})
     install(FILES ${SITE_COMPATIBILITY_RESOURCES} DESTINATION "${destination}/ladybird/site-compatibility" COMPONENT ${component})
     install(FILES ${CONTENT_BLOCKING_RESOURCES} DESTINATION "${destination}/ladybird/content-blocking" COMPONENT ${component})
     install(FILES ${ABOUT_PAGES} DESTINATION "${destination}/ladybird/about-pages" COMPONENT ${component})

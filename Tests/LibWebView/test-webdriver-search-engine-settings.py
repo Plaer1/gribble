@@ -75,8 +75,12 @@ def run_test(webdriver_binary, graphical):
             def select_engine(name):
                 change_settings(
                     """
-                    [...document.querySelectorAll('#search-engine input')]
-                        .find(radio => radio.dataset.engineName === parameters[0]).click();
+                    const select = document.querySelector('#search-engine');
+                    const option = [...select.options].find(candidate =>
+                        candidate.textContent === parameters[0] || candidate.textContent.startsWith(parameters[0] + ' ·'));
+                    if (!option) throw new Error(`No search-engine option for ${parameters[0]}`);
+                    select.value = option.value;
+                    select.dispatchEvent(new Event('change', { bubbles: true }));
                 """,
                     "(settings.searchEngine.engine || '') === parameters[0]",
                     name,
@@ -106,8 +110,8 @@ def run_test(webdriver_binary, graphical):
                         const done = arguments[1];
                         const list = document.querySelector('#search-engine');
                         function ready() {
-                            const radios = list.querySelectorAll('input');
-                            return list.querySelector('input:checked')?.dataset.engineName === expectedEngine && radios.length > 10;
+                            const selected = list.selectedOptions[0]?.textContent || '';
+                            return (selected === expectedEngine || selected.startsWith(expectedEngine + ' ·')) && list.options.length > 10;
                         }
                         if (ready()) return done();
                         const observer = new MutationObserver(() => {
@@ -122,6 +126,7 @@ def run_test(webdriver_binary, graphical):
                 )
 
             load_settings("Google")
+            assert script("return document.querySelectorAll('#search-list .search-engine-row-summary[aria-pressed]').length > 0")
             assert state() == [True, False, "Sends what you type to Google."]
             assert script("return document.querySelector('#search-direct-site-suggestions').checked") is True
             change_settings(
@@ -146,23 +151,8 @@ def run_test(webdriver_binary, graphical):
             assert state()[:2] == [False, True]
 
             script("document.querySelector('#search-settings').click()")
-            command(
-                "execute/async",
-                {
-                    "script": """
-                    const done = arguments[0];
-                    const dialog = document.querySelector('#search-dialog');
-                    if (dialog.open) return done();
-                    const observer = new MutationObserver(() => {
-                        if (!dialog.open) return;
-                        observer.disconnect();
-                        done();
-                    });
-                    observer.observe(dialog, {attributes: true, attributeFilter: ['open']});
-                """,
-                    "args": [],
-                },
-            )
+            assert script("return location.hash === '#searchEngines' && document.activeElement === document.querySelector('#search-list-filter')")
+            assert script("return document.querySelector('#search-dialog').tagName === 'SECTION' && !document.querySelector('#search-dialog').hidden")
             script("""
                 document.querySelector('#search-custom-name').value = 'Custom suggestions';
                 document.querySelector('#search-custom-nickname').value = 'custom';
@@ -185,7 +175,33 @@ def run_test(webdriver_binary, graphical):
             """,
                 "settings.searchEngine.custom.some(engine => engine.name === 'Custom suggestions')",
             )
-            script("document.querySelector('#search-close').click()")
+            engine_row_loaded = wait_for("[...document.querySelectorAll('#search-list .search-engine-row-summary')].some(button => button.textContent.includes('Custom suggestions'))")
+            assert engine_row_loaded.get("result"), f"New search engine did not appear in the workbench: {engine_row_loaded}"
+            assert script("""
+                const row = [...document.querySelectorAll('#search-list .search-engine-row')]
+                    .find(item => item.textContent.includes('Custom suggestions'));
+                row?.querySelector('.search-engine-row-summary')?.click();
+                return Boolean(row) && document.querySelector('#search-custom-name').value === 'Custom suggestions'
+                    && document.querySelector('#search-custom-enabled').checked;
+            """)
+            script("""
+                const filter = document.querySelector('#search-list-filter');
+                filter.value = 'Custom suggestions';
+                filter.dispatchEvent(new Event('input', { bubbles: true }));
+            """)
+            assert script("""
+                const rows = [...document.querySelectorAll('#search-list .search-engine-row')];
+                const moveUp = document.querySelector('#search-engine-move-up');
+                const moveDown = document.querySelector('#search-engine-move-down');
+                return rows.length === 1 && moveUp.disabled && moveDown.disabled
+                    && moveUp.title.includes('Clear the filter') && moveDown.title.includes('Clear the filter');
+            """)
+            script("""
+                const filter = document.querySelector('#search-list-filter');
+                filter.value = '';
+                filter.dispatchEvent(new Event('input', { bubbles: true }));
+            """)
+            assert script("return !document.querySelector('#search-engine-move-up').disabled && document.querySelector('#search-engine-move-down').disabled")
             select_engine("Custom suggestions")
             assert state()[:2] == [False, False]
             toggle_suggestions(True)

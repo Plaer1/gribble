@@ -113,6 +113,7 @@ chromeRoundness.addEventListener("input", () => { chromeRoundnessRange.value = c
 chromeRoundnessRange.addEventListener("input", () => { chromeRoundness.value = chromeRoundnessRange.value; });
 chromeRoundnessRange.addEventListener("change", () => chromeRoundness.dispatchEvent(new Event("change", { bubbles: true })));
 chromeRoundness.addEventListener("change", () => {
+    if (chromeRoundness.value.trim() === "" || !chromeRoundness.checkValidity()) return;
     const value = Number(chromeRoundness.value);
     if (!Number.isInteger(value) || value < 0 || value > 100) return;
     APPEARANCE.chromeRoundness = value;
