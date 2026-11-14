@@ -1924,7 +1924,7 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
     }();
     client->async_initialize(initial_page_id, move(remote_navigables), root_navigable_id, cross_process_id_allocator, initial_history_entry, initial_document_id, system_visibility_state);
     auto browser_ui_presentation = Application::the().browser_ui_presentation();
-    client->async_set_browser_ui_presentation(browser_ui_presentation.font_family, browser_ui_presentation.font_size, to_underlying(browser_ui_presentation.density), browser_ui_presentation.compact_tab_titles, to_underlying(browser_ui_presentation.theme));
+    client->async_set_browser_ui_presentation(browser_ui_presentation.font_family, browser_ui_presentation.font_size, to_underlying(browser_ui_presentation.density), browser_ui_presentation.compact_tab_titles, to_underlying(browser_ui_presentation.theme), browser_ui_presentation.browser_background_json);
 
     if (!navigable_to_adopt.has_value())
         client->set_initial_top_level_history_entry({}, move(initial_history_entry), initial_document_id);
@@ -3706,12 +3706,27 @@ BrowserUIPresentation Application::browser_ui_presentation() const
     auto browser_ui_theme = WebView::BrowserUITheme::Default;
     if (appearance.color_theme == WebView::ColorTheme::OpenClank)
         browser_ui_theme = WebView::BrowserUITheme::OpenClank;
+    Optional<String> browser_background_json;
+    if (appearance.new_tab_background.has_value()) {
+        auto const& background = *appearance.new_tab_background;
+        JsonObject background_json;
+        background_json.set("baseColor"sv, background.base_color);
+        background_json.set("enabled"sv, background.enabled);
+        background_json.set("pattern"sv, background.pattern);
+        background_json.set("color"sv, background.color);
+        background_json.set("intensity"sv, background.intensity);
+        background_json.set("size"sv, background.size);
+        auto serialized = background_json.serialized();
+        if (serialized.bytes().size() <= 4096)
+            browser_background_json = move(serialized);
+    }
     return {
         .font_family = appearance.browser_font_family,
         .font_size = appearance.browser_font_size,
         .density = appearance.density,
         .compact_tab_titles = appearance.compact_tab_titles,
         .theme = browser_ui_theme,
+        .browser_background_json = move(browser_background_json),
     };
 }
 
@@ -3720,7 +3735,7 @@ void Application::appearance_changed(Badge<ApplicationSettingsObserver>)
     update_website_color_scheme();
     auto presentation = browser_ui_presentation();
     WebContentClient::for_each_client([&](WebContentClient& client) {
-        client.async_set_browser_ui_presentation(presentation.font_family, presentation.font_size, to_underlying(presentation.density), presentation.compact_tab_titles, to_underlying(presentation.theme));
+        client.async_set_browser_ui_presentation(presentation.font_family, presentation.font_size, to_underlying(presentation.density), presentation.compact_tab_titles, to_underlying(presentation.theme), presentation.browser_background_json);
         return IterationDecision::Continue;
     });
 }

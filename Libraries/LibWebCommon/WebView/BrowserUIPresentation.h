@@ -30,6 +30,7 @@ struct BrowserUIPresentation {
     BrowserUIDensity density { BrowserUIDensity::Regular };
     bool compact_tab_titles { false };
     BrowserUITheme theme { BrowserUITheme::Default };
+    Optional<String> browser_background_json;
 
     bool operator==(BrowserUIPresentation const&) const = default;
 };

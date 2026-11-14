@@ -343,7 +343,7 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     system_time_zone_changed() =|
     set_system_font_family(String family) =|
-    set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles, u8 theme) =|
+    set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles, u8 theme, Optional<String> browser_background_json) =|
     set_browser_ui_document_presentation(Web::PageId page_id, Web::HTML::CrossProcessId document_id, bool is_browser_ui_document) =|
 
     set_document_cookie_version_buffer(Web::PageId page_id, Core::AnonymousBuffer document_cookie_version_buffer) =|

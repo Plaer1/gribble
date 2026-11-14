@@ -2938,12 +2938,17 @@ void PageClient::set_browser_ui_document_presentation(
 void PageClient::update_browser_ui_document_presentation(
     Web::DOM::Document& document)
 {
-    if (!m_is_browser_ui_document || !document.document_element())
+    if (!m_is_browser_ui_document || !m_browser_ui_document_id.has_value() || document.id() != *m_browser_ui_document_id || !document.document_element())
         return;
 
     auto style_id = MUST(String::formatted("__ladybird_browser_ui_{}_{}",
         document.id().namespace_id, document.id().local_id));
     auto style_id_utf16 = Utf16String::from_utf8(style_id);
+    auto module_id = MUST(String::formatted("__ladybird_browser_background_{}_{}",
+        document.id().namespace_id, document.id().local_id));
+    auto module_id_utf16 = Utf16String::from_utf8(module_id);
+
+    auto root = document.document_element();
     auto style_element = document.get_element_by_id(style_id_utf16.utf16_view());
     if (!style_element || style_element->namespace_uri() != Web::Namespace::HTML || style_element->local_name() != Web::HTML::TagNames::style) {
         style_element = MUST(Web::DOM::create_element(
@@ -2977,12 +2982,29 @@ void PageClient::update_browser_ui_document_presentation(
     }
     if (m_browser_ui_presentation.theme == WebView::BrowserUITheme::OpenClank)
         css.append("button.primary-button { color: var(--primary-text, #FFFFFF) !important; } .primary { color: var(--primary-text, #FFFFFF) !important; background: var(--primary); border-color: var(--primary); } .primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); } .primary:active:not(:disabled) { background: var(--primary-pressed); border-color: var(--primary-pressed); } #tab-appearance .new-tab-background-control { border-inline-start: 3px solid var(--accent-cyan); padding-inline-start: 0.65rem; } #tab-appearance .new-tab-background-control[data-accent=\"lime\"] { border-inline-start-color: var(--accent-lime); } #tab-appearance .new-tab-background-control[data-accent=\"coral\"] { border-inline-start-color: var(--accent-coral); } #tab-appearance .new-tab-background-control[data-accent=\"pink\"] { border-inline-start-color: var(--accent-pink); } #tab-appearance .new-tab-background-control[data-accent=\"gold\"] { border-inline-start-color: var(--accent); }"sv);
+    css.append("#ladybird-browser-background-host { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; background-color: var(--dashboard-base-color, var(--page, Canvas)); } #ladybird-browser-background-host canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; } :root[data-ladybird-background-active], :root[data-ladybird-background-active] body { background-color: transparent !important; background-image: none !important; }"sv);
     if (m_browser_ui_presentation.font_family.has_value())
         css.append("body { font-family: var(--browser-ui-font-family), system-ui, sans-serif !important; }"sv);
     if (m_browser_ui_presentation.font_size.has_value())
         css.append("body { font-size: var(--browser-ui-font-size) !important; }"sv);
     auto css_text = MUST(css.to_string());
     MUST(style_element->set_text_content(Utf16String::from_utf8(css_text)));
+    root->set_attribute_value(Utf16FlyString::from_utf8("data-ladybird-browser-owned"sv), "true"_utf16);
+    if (m_browser_ui_presentation.browser_background_json.has_value())
+        root->set_attribute_value(Utf16FlyString::from_utf8("data-ladybird-browser-background"sv), Utf16String::from_utf8(*m_browser_ui_presentation.browser_background_json));
+    else
+        root->remove_attribute(Utf16FlyString::from_utf8("data-ladybird-browser-background"sv));
+    root->set_attribute_value(Utf16FlyString::from_utf8("data-ladybird-browser-theme"sv), m_browser_ui_presentation.theme == WebView::BrowserUITheme::OpenClank ? "open-clank"_utf16 : "default"_utf16);
+
+    auto background_module = document.get_element_by_id(module_id_utf16.utf16_view());
+    if (!background_module || background_module->namespace_uri() != Web::Namespace::HTML || background_module->local_name() != Web::HTML::TagNames::script) {
+        background_module = MUST(Web::DOM::create_element(document, Web::HTML::TagNames::script, Web::Namespace::HTML));
+        background_module->set_attribute_value(Web::HTML::AttributeNames::id, module_id_utf16);
+        background_module->set_attribute_value(Web::HTML::AttributeNames::type, "module"_utf16);
+        background_module->set_attribute_value(Web::HTML::AttributeNames::src, "resource://ladybird/about-pages/browser-background.js"_utf16);
+        MUST(root->append_child(*background_module));
+    }
+
     auto attribute = Utf16FlyString::from_utf8("data-browser-ui-density"sv);
     auto value = m_browser_ui_presentation.density == WebView::BrowserUIDensity::Compact
         ? "compact"_utf16
