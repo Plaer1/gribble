@@ -12,6 +12,7 @@
 #include <LibCore/Directory.h>
 #include <LibCore/StandardPaths.h>
 #include <LibDatabase/Database.h>
+#include <LibDatabase/ResultRow.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
 #include <LibWebView/DashboardStore.h>
