@@ -4,9 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/CharacterTypes.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonParser.h>
+#include <cmath>
 #include <AK/NumericLimits.h>
+#include <AK/StdLibExtras.h>
 #include <LibDatabase/ResultRow.h>
 #include <LibWebView/DashboardStore.h>
 
@@ -16,14 +19,16 @@ static constexpr size_t MAX_DASHBOARD_JSON_BYTES = 64 * 1024;
 static constexpr size_t MAX_DASHBOARD_NOTES_BYTES = 16 * 1024;
 static constexpr size_t MAX_FAVORITES_FOLDER_ID_BYTES = 128;
 static constexpr size_t MAX_DASHBOARD_REVISION_BYTES = 20;
-static constexpr u32 DASHBOARD_SCHEMA_VERSION = 1;
-static constexpr Array<StringView, 6> DASHBOARD_WIDGET_KINDS {
+static constexpr u32 DASHBOARD_SCHEMA_VERSION = 2;
+static constexpr u32 LEGACY_DASHBOARD_SCHEMA_VERSION = 1;
+static constexpr Array<StringView, 7> DASHBOARD_WIDGET_KINDS {
     "favorites"sv,
     "resources"sv,
     "clock"sv,
     "notes"sv,
     "blocking"sv,
     "stacks"sv,
+    "weather"sv,
 };
 
 static Error invalid_dashboard()
@@ -47,12 +52,25 @@ JsonObject DashboardStore::defaults()
     add_widget("notes"sv, true, 2);
     add_widget("blocking"sv, true, 1);
     add_widget("stacks"sv, true, 1);
+    add_widget("weather"sv, false, 1);
+
+    JsonObject weather;
+    weather.set("location"sv, JsonValue {});
+    weather.set("temperatureUnit"sv, "celsius"sv);
+    JsonObject effects;
+    effects.set("enabled"sv, false);
+    effects.set("pattern"sv, "none"sv);
+    effects.set("color"sv, ""sv);
+    effects.set("intensity"sv, 0.65);
+    effects.set("size"sv, 1.0);
 
     JsonObject settings;
     settings.set("version"sv, DASHBOARD_SCHEMA_VERSION);
     settings.set("notes"sv, ""sv);
     settings.set("favoritesFolderId"sv, JsonValue {});
     settings.set("widgets"sv, move(widgets));
+    settings.set("weather"sv, move(weather));
+    settings.set("effects"sv, move(effects));
     return settings;
 }
 
@@ -61,7 +79,7 @@ static ErrorOr<void> validate_dashboard(JsonValue const& value)
     if (!value.is_object())
         return invalid_dashboard();
     auto const& object = value.as_object();
-    if (object.size() != 4 || object.get_integer<u32>("version"sv).value_or(0) != DASHBOARD_SCHEMA_VERSION)
+    if (object.size() != 6 || object.get_integer<u32>("version"sv).value_or(0) != DASHBOARD_SCHEMA_VERSION)
         return invalid_dashboard();
 
     auto notes = object.get_string("notes"sv);
@@ -105,10 +123,111 @@ static ErrorOr<void> validate_dashboard(JsonValue const& value)
     if (kinds.size() != DASHBOARD_WIDGET_KINDS.size())
         return invalid_dashboard();
 
+    auto weather = object.get_object("weather"sv);
+    if (!weather.has_value() || weather->size() != 2)
+        return invalid_dashboard();
+    auto unit = weather->get_string("temperatureUnit"sv);
+    auto location = weather->get("location"sv);
+    if (!unit.has_value() || !unit->is_one_of("celsius"sv, "fahrenheit"sv) || !location.has_value())
+        return invalid_dashboard();
+    if (!location->is_null()) {
+        if (!location->is_object())
+            return invalid_dashboard();
+        auto const& place = location->as_object();
+        auto name = place.get_string("name"sv);
+        auto latitude = place.get_double_with_precision_loss("latitude"sv);
+        auto longitude = place.get_double_with_precision_loss("longitude"sv);
+        if (place.size() < 3 || place.size() > 7 || !name.has_value() || name->is_empty() || name->bytes().size() > 160
+            || !latitude.has_value() || !longitude.has_value() || !std::isfinite(*latitude) || !std::isfinite(*longitude)
+            || *latitude < -90 || *latitude > 90 || *longitude < -180 || *longitude > 180)
+            return invalid_dashboard();
+        for (auto key : { "id"sv, "admin1"sv, "country"sv, "countryCode"sv }) {
+            if (auto field = place.get(key); field.has_value()) {
+                auto maximum = key == "id"sv ? 128u : 96u;
+                if (!field->is_string() || field->as_string().is_empty() || field->as_string().bytes().size() > maximum)
+                    return invalid_dashboard();
+            }
+        }
+        auto id_field = place.get("id"sv);
+        auto admin_field = place.get("admin1"sv);
+        auto country_field = place.get("country"sv);
+        auto country_code_field = place.get("countryCode"sv);
+        if (static_cast<size_t>((id_field.has_value() ? 1 : 0) + (admin_field.has_value() ? 1 : 0) + (country_field.has_value() ? 1 : 0) + (country_code_field.has_value() ? 1 : 0) + 3) != place.size())
+            return invalid_dashboard();
+    }
+
+    auto effects = object.get_object("effects"sv);
+    if (!effects.has_value() || effects->size() != 5)
+        return invalid_dashboard();
+    auto enabled = effects->get_bool("enabled"sv);
+    auto pattern = effects->get_string("pattern"sv);
+    auto color = effects->get_string("color"sv);
+    auto intensity = effects->get_double_with_precision_loss("intensity"sv);
+    auto size = effects->get_double_with_precision_loss("size"sv);
+    static constexpr Array<StringView, 18> patterns {
+        "none"sv, "dots"sv, "clanker-routefield"sv, "clanker-kene-weave"sv, "clanker-lcars"sv,
+        "clanker-gem-drift"sv, "clanker-emoji-drift"sv, "clanker-matrix-rain"sv, "clanker-emoji-rain"sv,
+        "clanker-sweep"sv, "clanker-blueprint"sv, "synapse"sv, "rain"sv, "constellations"sv,
+        "perlin-flow"sv, "petals"sv, "sparkles"sv, "embers"sv,
+    };
+    if (!enabled.has_value() || !pattern.has_value() || !patterns.contains_slow(*pattern) || !color.has_value()
+        || (!color->is_empty() && (color->bytes().size() != 7 || color->bytes()[0] != '#' || !all_of(color->bytes().slice(1), [](u8 ch) { return is_ascii_hex_digit(ch); })))
+        || !intensity.has_value() || !std::isfinite(*intensity) || *intensity < 0 || *intensity > 1
+        || !size.has_value() || !std::isfinite(*size) || *size < 0.25 || *size > 3)
+        return invalid_dashboard();
+
     auto serialized = value.serialized();
     if (serialized.bytes().size() > MAX_DASHBOARD_JSON_BYTES)
         return invalid_dashboard();
     return {};
+}
+
+static ErrorOr<JsonObject> normalize_dashboard(JsonValue const& value)
+{
+    if (!value.is_object())
+        return invalid_dashboard();
+    auto const& object = value.as_object();
+    if (object.get_integer<u32>("version"sv).value_or(0) != LEGACY_DASHBOARD_SCHEMA_VERSION) {
+        TRY(validate_dashboard(value));
+        return object;
+    }
+    if (object.size() != 4)
+        return invalid_dashboard();
+
+    auto upgraded = object;
+    auto widgets = upgraded.get_array("widgets"sv);
+    if (!widgets.has_value())
+        return invalid_dashboard();
+    bool has_weather = false;
+    for (auto const& item : widgets->values()) {
+        if (item.is_object() && item.as_object().get_string("kind"sv) == "weather"sv) {
+            has_weather = true;
+            break;
+        }
+    }
+    if (!has_weather) {
+        JsonObject weather_widget;
+        weather_widget.set("kind"sv, "weather"sv);
+        weather_widget.set("enabled"sv, false);
+        weather_widget.set("width"sv, 1);
+        widgets->must_append(move(weather_widget));
+        upgraded.set("widgets"sv, move(*widgets));
+    }
+
+    JsonObject weather;
+    weather.set("location"sv, JsonValue {});
+    weather.set("temperatureUnit"sv, "celsius"sv);
+    JsonObject effects;
+    effects.set("enabled"sv, false);
+    effects.set("pattern"sv, "none"sv);
+    effects.set("color"sv, ""sv);
+    effects.set("intensity"sv, 0.65);
+    effects.set("size"sv, 1.0);
+    upgraded.set("version"sv, DASHBOARD_SCHEMA_VERSION);
+    upgraded.set("weather"sv, move(weather));
+    upgraded.set("effects"sv, move(effects));
+    TRY(validate_dashboard(upgraded));
+    return upgraded;
 }
 
 ErrorOr<Database::MigrationOutcome> DashboardStore::migrate_schema(Database::Database& database, Database::MigrationMode mode)
@@ -194,9 +313,9 @@ ErrorOr<DashboardStore::State> DashboardStore::load_state()
         return State { defaults(), 0 };
 
     auto value = TRY(JsonParser::parse(*serialized));
-    TRY(validate_dashboard(value));
+    auto normalized = TRY(normalize_dashboard(value));
     VERIFY(revision.has_value());
-    return State { value.as_object(), revision.value() };
+    return State { move(normalized), revision.value() };
 }
 
 ErrorOr<u64> DashboardStore::current_revision()

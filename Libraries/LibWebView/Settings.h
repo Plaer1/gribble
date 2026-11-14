@@ -85,6 +85,7 @@ struct Appearance {
     bool compact_tab_titles { false };
     Optional<String> browser_font_family;
     Optional<u8> browser_font_size;
+    u8 chrome_roundness { 50 };
 };
 
 enum class CustomizationSiteKind : u8 {
@@ -481,6 +482,7 @@ struct WEBVIEW_API SettingsData {
     BrowsingBehavior m_browsing_behavior;
 
     SearchEngineSettings m_search_engine_settings;
+    HashTable<String> m_removed_builtin_search_engine_ids;
     Vector<SearchEngine> m_builtin_search_engine_overrides;
     Vector<SearchEngine> m_custom_search_engines;
 
@@ -607,6 +609,7 @@ public:
     Vector<SearchEngine> available_search_engines() const;
     ErrorOr<void> update_builtin_search_engine(SearchEngine);
     ErrorOr<void> set_builtin_search_engine_enabled(StringView id, bool enabled);
+    ErrorOr<void> remove_builtin_search_engine(StringView id);
     Optional<SearchEngine> search_engine_for(IsPrivate) const;
     Optional<ResolvedSearchQuery> resolve_search_query(IsPrivate, StringView query) const;
     Optional<ResolvedLocalSearchQuery> resolve_local_search_query(StringView query) const;

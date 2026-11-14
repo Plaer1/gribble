@@ -41,6 +41,24 @@ static Optional<MouseInteractionMode> parse_mode(StringView value)
     return {};
 }
 
+static StringView view_mode_name(RadialMenuViewMode value)
+{
+    switch (value) {
+    case RadialMenuViewMode::IconsLabels: return "icons-labels"sv;
+    case RadialMenuViewMode::Icons: return "icons"sv;
+    case RadialMenuViewMode::Labels: return "labels"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static Optional<RadialMenuViewMode> parse_view_mode(StringView value)
+{
+    if (value == "icons-labels"sv) return RadialMenuViewMode::IconsLabels;
+    if (value == "icons"sv) return RadialMenuViewMode::Icons;
+    if (value == "labels"sv) return RadialMenuViewMode::Labels;
+    return {};
+}
+
 #define ENUM_CODEC(name, type, ...) \
     static StringView name##_name(type value) \
     { \
@@ -406,7 +424,9 @@ ErrorOr<String> encode_mouse_configuration(MouseConfiguration const& configurati
     radial_json.set("centerAction"sv, center_action_name(radial.center_action));
     radial_json.set("edgePolicy"sv, edge_policy_name(radial.edge_policy));
     radial_json.set("nativePlacement"sv, native_placement_name(radial.native_placement));
-    radial_json.set("showLabels"sv, radial.show_labels);
+    radial_json.set("viewMode"sv, view_mode_name(radial.view_mode));
+    radial_json.set("showConnections"sv, radial.show_connections);
+    radial_json.set("showLabels"sv, radial.view_mode != RadialMenuViewMode::Icons);
     radial_json.set("labelWidth"sv, radial.label_width);
     radial_json.set("showDisabled"sv, radial.show_disabled);
     radial_json.set("dimOpacity"sv, radial.dim_opacity);
@@ -477,7 +497,24 @@ ErrorOr<MouseConfiguration> decode_mouse_configuration(StringView serialized)
         READ_DOUBLE(fan_sweep, "fanSweep"sv); READ_DOUBLE(submenu_curve, "submenuCurve"sv); READ_DOUBLE(submenu_distance, "submenuDistance"sv);
         READ_U32(submenu_delay_ms, "submenuDelayMs"sv); READ_DOUBLE(dead_zone, "deadZone"sv); READ_DOUBLE(hysteresis, "hysteresis"sv);
         READ_ENUM(center_action, "centerAction"sv, parse_center_action); READ_ENUM(edge_policy, "edgePolicy"sv, parse_edge_policy);
-        READ_ENUM(native_placement, "nativePlacement"sv, parse_native_placement); READ_BOOL(show_labels, "showLabels"sv);
+        READ_ENUM(native_placement, "nativePlacement"sv, parse_native_placement);
+        auto legacy_show_labels = radial_object.get_bool("showLabels"sv);
+        if (radial_object.get("showLabels"sv).has_value() && !legacy_show_labels.has_value())
+            return invalid_configuration();
+        if (legacy_show_labels.has_value())
+            radial.show_labels = *legacy_show_labels;
+        READ_BOOL(show_connections, "showConnections"sv);
+        if (auto view_mode = radial_object.get_string("viewMode"sv); view_mode.has_value()) {
+            auto parsed_view_mode = parse_view_mode(*view_mode);
+            if (!parsed_view_mode.has_value())
+                return invalid_configuration();
+            radial.view_mode = *parsed_view_mode;
+        } else if (radial_object.get("viewMode"sv).has_value()) {
+            return invalid_configuration();
+        } else {
+            radial.view_mode = radial.show_labels ? RadialMenuViewMode::IconsLabels : RadialMenuViewMode::Icons;
+        }
+        radial.show_labels = radial.view_mode != RadialMenuViewMode::Icons;
         READ_DOUBLE(label_width, "labelWidth"sv); READ_BOOL(show_disabled, "showDisabled"sv); READ_DOUBLE(dim_opacity, "dimOpacity"sv);
         READ_DOUBLE(menu_opacity, "menuOpacity"sv); READ_BOOL(motion_enabled, "motionEnabled"sv); READ_DOUBLE(stiffness, "stiffness"sv);
         READ_DOUBLE(damping, "damping"sv); READ_DOUBLE(mass, "mass"sv); READ_DOUBLE(attraction, "attraction"sv); READ_DOUBLE(repulsion, "repulsion"sv);

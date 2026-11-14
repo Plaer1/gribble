@@ -19,6 +19,12 @@ enum class MouseInteractionMode : u8 {
     Radial,
 };
 
+enum class RadialMenuViewMode : u8 {
+    IconsLabels,
+    Icons,
+    Labels,
+};
+
 enum class RadialMenuLayout : u8 {
     Wheel,
     Petals,
@@ -98,6 +104,8 @@ struct WEBCOMMON_API RadialMenuConfiguration {
     RadialCenterAction center_action { RadialCenterAction::Back };
     RadialEdgePolicy edge_policy { RadialEdgePolicy::Flow };
     RadialNativePlacement native_placement { RadialNativePlacement::Mixed };
+    RadialMenuViewMode view_mode { RadialMenuViewMode::IconsLabels };
+    bool show_connections { true };
     bool show_labels { true };
     double label_width { 148.0 };
     bool show_disabled { true };

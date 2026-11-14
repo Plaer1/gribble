@@ -8,6 +8,8 @@ const colorTheme = document.querySelector("#color-theme");
 const browserUIFontFamily = document.querySelector("#browser-ui-font-family");
 const browserUIFontSize = document.querySelector("#browser-ui-font-size");
 const browserUIDensity = document.querySelector("#browser-ui-density");
+const chromeRoundness = document.querySelector("#chrome-roundness");
+const chromeRoundnessRange = document.querySelector("#chrome-roundness-range");
 const compactTabTitles = document.querySelector("#compact-tab-titles");
 
 function segmentedValue(control) {
@@ -52,6 +54,8 @@ const loadSettings = settings => {
     browserUIFontFamily.value = selectedFamily;
     browserUIFontSize.value = APPEARANCE.browserFontSize ? String(APPEARANCE.browserFontSize) : "";
     browserUIDensity.value = APPEARANCE.density || "regular";
+    chromeRoundness.value = String(Number.isInteger(APPEARANCE.chromeRoundness) ? APPEARANCE.chromeRoundness : 50);
+    chromeRoundnessRange.value = chromeRoundness.value;
     compactTabTitles.checked = !!APPEARANCE.compactTabTitles;
 };
 
@@ -102,6 +106,16 @@ browserUIFontSize.addEventListener("change", () => {
 
 browserUIDensity.addEventListener("change", () => {
     APPEARANCE.density = browserUIDensity.value;
+    saveAppearance();
+});
+
+chromeRoundness.addEventListener("input", () => { chromeRoundnessRange.value = chromeRoundness.value; });
+chromeRoundnessRange.addEventListener("input", () => { chromeRoundness.value = chromeRoundnessRange.value; });
+chromeRoundnessRange.addEventListener("change", () => chromeRoundness.dispatchEvent(new Event("change", { bubbles: true })));
+chromeRoundness.addEventListener("change", () => {
+    const value = Number(chromeRoundness.value);
+    if (!Number.isInteger(value) || value < 0 || value > 100) return;
+    APPEARANCE.chromeRoundness = value;
     saveAppearance();
 });
 

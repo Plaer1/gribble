@@ -91,6 +91,7 @@ private:
     void update_custom_search_engine(JsonValue const&);
     void update_builtin_search_engine(JsonValue const&);
     void set_builtin_search_engine_enabled(JsonValue const&);
+    void remove_builtin_search_engine(JsonValue const&);
     void reset_search_engines(JsonValue const&);
 
     void load_forcibly_enabled_site_settings();

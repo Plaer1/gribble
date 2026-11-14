@@ -182,6 +182,54 @@ TEST_CASE(disabled_builtin_cannot_remain_the_image_search_engine)
     remove_settings_file();
 }
 
+TEST_CASE(appearance_roundness_is_bounded_and_roundtrips)
+{
+    remove_settings_file();
+    write_settings_file(R"({"appearance":{"chromeRoundness":83}})"sv);
+    auto settings = WebView::Settings::create(settings_path());
+    EXPECT_EQ(settings.appearance().chrome_roundness, 83);
+
+    auto appearance = settings.appearance();
+    appearance.chrome_roundness = 36;
+    settings.set_appearance(appearance);
+    auto reloaded = WebView::Settings::create(settings_path());
+    EXPECT_EQ(reloaded.appearance().chrome_roundness, 36);
+
+    write_settings_file(R"({"appearance":{"chromeRoundness":101}})"sv);
+    auto invalid = WebView::Settings::create(settings_path());
+    EXPECT_EQ(invalid.appearance().chrome_roundness, 50);
+    remove_settings_file();
+}
+
+TEST_CASE(removed_builtin_search_engine_stays_removed_until_search_settings_reset)
+{
+    remove_settings_file();
+    auto settings = WebView::Settings::create(settings_path());
+    VERIFY(settings.search_engine_settings().engine.has_value());
+    auto default_id = settings.search_engine_settings().engine->id;
+    EXPECT(!settings.remove_builtin_search_engine(default_id).is_error());
+    EXPECT(!settings.find_search_engine_by_id(default_id).has_value());
+    auto available = settings.available_search_engines();
+    EXPECT(!any_of(available, [&](auto const& engine) { return engine.id == default_id; }));
+
+    auto disabled_id = "builtin:bing"sv;
+    EXPECT(!settings.set_builtin_search_engine_enabled(disabled_id, false).is_error());
+    auto disabled = settings.find_search_engine_by_id(disabled_id);
+    VERIFY(disabled.has_value());
+    EXPECT(!disabled->enabled);
+
+    auto reloaded = WebView::Settings::create(settings_path());
+    EXPECT(!reloaded.find_search_engine_by_id(default_id).has_value());
+    auto still_disabled = reloaded.find_search_engine_by_id(disabled_id);
+    VERIFY(still_disabled.has_value());
+    EXPECT(!still_disabled->enabled);
+
+    reloaded.reset_search_engines();
+    auto restored = WebView::Settings::create(settings_path());
+    EXPECT(restored.find_search_engine_by_id(default_id).has_value());
+    remove_settings_file();
+}
+
 TEST_CASE(custom_search_engine_builtin_name_collision_migrates_builtin_without_losing_custom_selection)
 {
     remove_settings_file();

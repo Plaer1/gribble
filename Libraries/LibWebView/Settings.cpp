@@ -53,6 +53,8 @@ static constexpr auto UI_DENSITY_KEY = "density"sv;
 static constexpr auto COMPACT_TAB_TITLES_KEY = "compactTabTitles"sv;
 static constexpr auto BROWSER_FONT_FAMILY_KEY = "browserFontFamily"sv;
 static constexpr auto BROWSER_FONT_SIZE_KEY = "browserFontSize"sv;
+static constexpr auto CHROME_ROUNDNESS_KEY = "chromeRoundness"sv;
+static constexpr auto SEARCH_ENGINE_REMOVED_BUILTINS_KEY = "removedBuiltinEngineIds"sv;
 
 static constexpr auto WINDOW_SETTINGS_KEY = "window"sv;
 static constexpr auto WINDOW_POSITION_KEY = "position"sv;
@@ -832,7 +834,7 @@ static JsonObject copy_unknown_settings_members(JsonObject const& object, IsKnow
 static bool is_known_appearance_key(StringView key)
 {
     return key.is_one_of(SHOW_MENU_BAR_KEY, SHOW_BOOKMARKS_BAR_KEY, INTERFACE_THEME_KEY, WEBSITE_COLOR_SCHEME_KEY,
-        COLOR_THEME_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY);
+        COLOR_THEME_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY, CHROME_ROUNDNESS_KEY);
 }
 
 static bool is_known_customization_site_key(StringView key)
@@ -1097,6 +1099,15 @@ void Settings::load_from_json(JsonValue const& json_value)
         m_browsing_behavior = parse_browsing_behavior(*browsing_behavior);
 
     if (auto search_engine = json.get_object(SEARCH_ENGINE_KEY); search_engine.has_value()) {
+        if (auto removed = search_engine->get_array(SEARCH_ENGINE_REMOVED_BUILTINS_KEY); removed.has_value()) {
+            for (auto const& value : removed->values()) {
+                if (!value.is_string())
+                    continue;
+                auto id = value.as_string();
+                if (find_builtin_search_engine_by_id(id).has_value())
+                    m_removed_builtin_search_engine_ids.set(id);
+            }
+        }
         if (auto overrides = search_engine->get_array(SEARCH_ENGINE_BUILTIN_OVERRIDES_KEY); overrides.has_value()) {
             HashTable<String> seen_ids;
             HashTable<String> duplicate_ids;
@@ -1821,6 +1832,7 @@ JsonValue Settings::serialize_json() const
         appearance.set(BROWSER_FONT_FAMILY_KEY, *m_appearance.browser_font_family);
     if (m_appearance.browser_font_size.has_value() && *m_appearance.browser_font_size >= 10 && *m_appearance.browser_font_size <= 24)
         appearance.set(BROWSER_FONT_SIZE_KEY, *m_appearance.browser_font_size);
+    appearance.set(CHROME_ROUNDNESS_KEY, m_appearance.chrome_roundness);
     settings.set(APPEARANCE_KEY, move(appearance));
 
     JsonObject zoom_per_host;
@@ -1935,6 +1947,12 @@ JsonValue Settings::serialize_json() const
         search_engine.set(SEARCH_ENGINE_CUSTOM_KEY, move(custom_search_engines));
     if (!builtin_overrides.is_empty())
         search_engine.set(SEARCH_ENGINE_BUILTIN_OVERRIDES_KEY, move(builtin_overrides));
+    if (!m_removed_builtin_search_engine_ids.is_empty()) {
+        JsonArray removed_builtins;
+        for (auto const& id : m_removed_builtin_search_engine_ids)
+            removed_builtins.must_append(id);
+        search_engine.set(SEARCH_ENGINE_REMOVED_BUILTINS_KEY, move(removed_builtins));
+    }
     search_engine.set(SEARCH_ENGINE_SELECTION_KEY, m_search_engine_settings.engine.has_value() ? JsonValue(m_search_engine_settings.engine->name) : JsonValue {});
     search_engine.set("defaultEngineId"sv, m_search_engine_settings.engine.has_value() ? JsonValue(m_search_engine_settings.engine->id) : JsonValue {});
     search_engine.set(SEARCH_ENGINE_PRIVATE_ID_KEY, m_search_engine_settings.private_engine_id.has_value() ? JsonValue(*m_search_engine_settings.private_engine_id) : JsonValue {});
@@ -2318,6 +2336,8 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
         appearance.browser_font_family = *family;
     if (auto size = settings.as_object().get_integer<u8>(BROWSER_FONT_SIZE_KEY); size.has_value() && *size >= 10 && *size <= 24)
         appearance.browser_font_size = *size;
+    if (auto roundness = settings.as_object().get_integer<u8>(CHROME_ROUNDNESS_KEY); roundness.has_value() && *roundness <= 100)
+        appearance.chrome_roundness = *roundness;
 
     return appearance;
 }
@@ -2996,6 +3016,28 @@ ErrorOr<void> Settings::update_custom_search_engine(SearchEngine search_engine)
     return Error::from_string_literal("The custom search engine no longer exists");
 }
 
+ErrorOr<void> Settings::remove_builtin_search_engine(StringView id)
+{
+    if (!find_builtin_search_engine_by_id(id).has_value())
+        return Error::from_string_literal("The built-in search engine no longer exists");
+    if (m_removed_builtin_search_engine_ids.contains(id))
+        return {};
+    auto owned_id = TRY(String::from_utf8(id));
+    m_removed_builtin_search_engine_ids.set(owned_id);
+    if (m_search_engine_settings.engine.has_value() && m_search_engine_settings.engine->id == id)
+        m_search_engine_settings.engine = first_enabled_builtin_search_engine();
+    if (m_search_engine_settings.private_engine_id == id)
+        m_search_engine_settings.private_engine_id.clear();
+    if (m_search_engine_settings.image_engine_id == id)
+        m_search_engine_settings.image_engine_id.clear();
+    if (m_search_engine_settings.last_selected_engine_id == id)
+        m_search_engine_settings.last_selected_engine_id.clear();
+    persist_settings();
+    for (auto& observer : m_observers)
+        observer.search_engine_settings_changed();
+    return {};
+}
+
 ErrorOr<void> Settings::move_custom_search_engine(StringView id, i32 offset)
 {
     if (offset != -1 && offset != 1)
@@ -3069,6 +3111,7 @@ void Settings::reset_search_engines()
 {
     m_custom_search_engines.clear();
     m_builtin_search_engine_overrides.clear();
+    m_removed_builtin_search_engine_ids.clear();
     m_search_engine_settings.engine = find_enabled_search_engine_by_id("builtin:google"sv);
     m_search_engine_settings.private_engine_id.clear();
     m_search_engine_settings.image_engine_id.clear();
@@ -3083,6 +3126,8 @@ Vector<SearchEngine> Settings::effective_builtin_search_engines() const
     Vector<SearchEngine> engines;
     engines.ensure_capacity(builtin_search_engines().size());
     for (auto const& builtin : builtin_search_engines()) {
+        if (m_removed_builtin_search_engine_ids.contains(builtin.id))
+            continue;
         auto override = find_value(m_builtin_search_engine_overrides, [&](auto const& candidate) { return candidate.id == builtin.id; });
         engines.append(override.has_value() ? *override : builtin);
     }

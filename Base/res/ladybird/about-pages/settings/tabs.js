@@ -113,6 +113,8 @@ const loadSettings = settings => {
         const control = document.querySelector(`#${id}`);
         if (control) control[property] = property === "checked" ? !!TAB_SETTINGS[key] : String(TAB_SETTINGS[key] ?? control.value);
     }
+    syncPairedSetting("active-tab-minimum-width", "active-tab-minimum-width-range");
+    syncPairedSetting("stacking-drop-delay", "stacking-drop-delay-range");
     tabThumbnailHeight.disabled = !tabThumbnails.checked;
     updateUnreadIndicatorPreview();
     updateVerticalTabsDependentSettings();
@@ -130,6 +132,21 @@ function updateUnreadIndicatorPreview() {
 
 function saveTabSettings() {
     ladybird.sendMessage("setTabSettings", TAB_SETTINGS);
+}
+
+function syncPairedSetting(numberId, rangeId) {
+    const number = document.querySelector(`#${numberId}`);
+    const range = document.querySelector(`#${rangeId}`);
+    if (number && range) range.value = number.value;
+}
+
+for (const [numberId, rangeId] of [["active-tab-minimum-width", "active-tab-minimum-width-range"], ["stacking-drop-delay", "stacking-drop-delay-range"]]) {
+    const number = document.querySelector(`#${numberId}`);
+    const range = document.querySelector(`#${rangeId}`);
+    if (!number || !range) continue;
+    number.addEventListener("input", () => { range.value = number.value; });
+    range.addEventListener("input", () => { number.value = range.value; number.setCustomValidity(""); });
+    range.addEventListener("change", () => number.dispatchEvent(new Event("change", { bubbles: true })));
 }
 
 for (const [id, key, property] of tabBehaviorControls) {

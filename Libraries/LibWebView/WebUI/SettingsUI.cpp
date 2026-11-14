@@ -242,6 +242,9 @@ void SettingsUI::register_interfaces()
     register_interface("setBuiltinSearchEngineEnabled"sv, [this](auto const& data) {
         set_builtin_search_engine_enabled(data);
     });
+    register_interface("removeBuiltinSearchEngine"sv, [this](auto const& data) {
+        remove_builtin_search_engine(data);
+    });
     register_interface("resetSearchEngines"sv, [this](auto const& data) {
         reset_search_engines(data);
     });
@@ -952,6 +955,22 @@ void SettingsUI::set_builtin_search_engine_enabled(JsonValue const& value)
     JsonObject response;
     response.set("success"sv, !result.is_error());
     response.set("message"sv, result.is_error() ? MUST(String::from_utf8(result.error().string_literal())) : "Built-in search engine updated"_string);
+    async_send_message("searchEngineEditResult"sv, move(response));
+}
+
+void SettingsUI::remove_builtin_search_engine(JsonValue const& value)
+{
+    auto result = [&]() -> ErrorOr<void> {
+        if (!value.is_object())
+            return Error::from_string_literal("Invalid built-in search engine ID");
+        auto id = value.as_object().get_string("id"sv);
+        if (!id.has_value())
+            return Error::from_string_literal("Invalid built-in search engine ID");
+        return Application::settings().remove_builtin_search_engine(*id);
+    }();
+    JsonObject response;
+    response.set("success"sv, !result.is_error());
+    response.set("message"sv, result.is_error() ? MUST(String::from_utf8(result.error().string_literal())) : "Built-in search engine removed"_string);
     async_send_message("searchEngineEditResult"sv, move(response));
 }
 

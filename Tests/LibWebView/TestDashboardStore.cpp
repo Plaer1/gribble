@@ -6,6 +6,7 @@
 
 #include <AK/NumericLimits.h>
 #include <AK/Random.h>
+#include <AK/JsonParser.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/Directory.h>
@@ -41,15 +42,38 @@ static String repeated_string(char ch, size_t length)
     return MUST(builder.to_string());
 }
 
-TEST_CASE(defaults_are_versioned_with_favorites_first)
+TEST_CASE(defaults_are_versioned_with_favorites_first_and_disabled_weather)
 {
     auto defaults = DashboardStore::defaults();
-    EXPECT_EQ(defaults.get_integer<u32>("version"sv).value_or(0), 1u);
+    EXPECT_EQ(defaults.get_integer<u32>("version"sv).value_or(0), 2u);
     EXPECT_EQ(defaults.get_string("notes"sv).value_or(String {}), ""_string);
     auto widgets = defaults.get_array("widgets"sv);
     EXPECT(widgets.has_value());
-    EXPECT_EQ(widgets->size(), 6u);
+    EXPECT_EQ(widgets->size(), 7u);
     EXPECT_EQ(widgets->at(0).as_object().get_string("kind"sv).value(), "favorites"_string);
+    EXPECT_EQ(widgets->at(6).as_object().get_string("kind"sv).value(), "weather"_string);
+    EXPECT_EQ(widgets->at(6).as_object().get_bool("enabled"sv).value_or(true), false);
+    EXPECT_EQ(defaults.get_object("effects"sv)->get_bool("enabled"sv).value_or(true), false);
+}
+
+TEST_CASE(weather_and_effect_settings_reject_out_of_range_values)
+{
+    auto invalid_location = settings_value();
+    JsonObject place;
+    place.set("name"sv, "Test"sv);
+    place.set("latitude"sv, 91.0);
+    place.set("longitude"sv, 0.0);
+    JsonObject weather;
+    weather.set("location"sv, move(place));
+    weather.set("temperatureUnit"sv, "celsius"sv);
+    invalid_location.as_object().set("weather"sv, move(weather));
+    EXPECT(create_store(create_memory_database())->save(invalid_location, 0).is_error());
+
+    auto invalid_effect = settings_value();
+    auto effect = invalid_effect.as_object().get_object("effects"sv).value();
+    effect.set("pattern"sv, "future-unbounded-pattern"sv);
+    invalid_effect.as_object().set("effects"sv, move(effect));
+    EXPECT(create_store(create_memory_database())->save(invalid_effect, 0).is_error());
 }
 
 TEST_CASE(persists_settings_across_file_backed_reopen)
@@ -95,8 +119,19 @@ TEST_CASE(v1_migration_preserves_settings_and_initializes_revision)
         },
     });
     MUST(database->migrate("Dashboard"sv, v1_migrations));
-    auto old_settings = DashboardStore::defaults();
+    auto old_settings = JsonObject {};
+    old_settings.set("version"sv, 1);
     old_settings.set("notes"sv, "saved before revision migration"sv);
+    old_settings.set("favoritesFolderId"sv, "folder-before-migration"sv);
+    auto old_widgets = JsonArray {};
+    for (auto kind : { "favorites"sv, "resources"sv, "clock"sv, "notes"sv, "blocking"sv, "stacks"sv }) {
+        JsonObject widget;
+        widget.set("kind"sv, kind);
+        widget.set("enabled"sv, true);
+        widget.set("width"sv, 1);
+        old_widgets.must_append(move(widget));
+    }
+    old_settings.set("widgets"sv, move(old_widgets));
     auto statement = MUST(database->prepare_statement("INSERT INTO DashboardSettings (id, settings_json) VALUES (1, :settings);"sv));
     auto serialized = old_settings.serialized();
     MUST(database->try_execute_bound_statement(statement, [&](auto& bind) -> ErrorOr<void> {
@@ -108,6 +143,47 @@ TEST_CASE(v1_migration_preserves_settings_and_initializes_revision)
     auto migrated = MUST(store->load_state());
     EXPECT_EQ(migrated.revision, 0u);
     EXPECT_EQ(migrated.settings.get_string("notes"sv).value(), "saved before revision migration"_string);
+    EXPECT_EQ(migrated.settings.get_string("favoritesFolderId"sv).value(), "folder-before-migration"_string);
+    EXPECT_EQ(migrated.settings.get_integer<u32>("version"sv).value_or(0), 2u);
+    auto migrated_widgets = migrated.settings.get_array("widgets"sv);
+    EXPECT_EQ(migrated_widgets->size(), 7u);
+    EXPECT_EQ(migrated_widgets->at(0).as_object().get_string("kind"sv).value(), "favorites"_string);
+    EXPECT_EQ(migrated_widgets->at(5).as_object().get_string("kind"sv).value(), "stacks"_string);
+    EXPECT_EQ(migrated_widgets->at(6).as_object().get_string("kind"sv).value(), "weather"_string);
+
+}
+
+TEST_CASE(dashboard_v1_settings_normalize_without_rewriting_nonzero_revision)
+{
+    auto database = create_memory_database();
+    JsonObject legacy;
+    legacy.set("version"sv, 1);
+    legacy.set("notes"sv, "nonzero revision"sv);
+    legacy.set("favoritesFolderId"sv, JsonValue {});
+    JsonArray widgets;
+    for (auto kind : { "favorites"sv, "resources"sv, "clock"sv, "notes"sv, "blocking"sv, "stacks"sv }) {
+        JsonObject widget;
+        widget.set("kind"sv, kind);
+        widget.set("enabled"sv, true);
+        widget.set("width"sv, 1);
+        widgets.must_append(move(widget));
+    }
+    legacy.set("widgets"sv, move(widgets));
+    auto statement = MUST(database->prepare_statement("INSERT INTO DashboardSettings (id, settings_json, revision) VALUES (1, :settings, '9');"sv));
+    auto serialized = legacy.serialized();
+    MUST(database->try_execute_bound_statement(statement, [&](auto& bind) -> ErrorOr<void> { return bind("settings"sv, serialized); }));
+
+    auto store = create_store(database);
+    auto loaded = MUST(store->load_state());
+    EXPECT_EQ(loaded.revision, 9u);
+    EXPECT_EQ(loaded.settings.get_integer<u32>("version"sv).value_or(0), 2u);
+    auto raw = MUST(database->prepare_statement("SELECT settings_json FROM DashboardSettings WHERE id = 1;"sv));
+    Optional<String> stored;
+    MUST(database->try_execute_bound_statement(raw, [&](auto&) -> ErrorOr<void> { return {}; }, [&](Database::ResultRow& row) -> ErrorOr<void> { stored = TRY(row.read_text("settings_json"sv, 64 * 1024)); return {}; }));
+    VERIFY(stored.has_value());
+    auto persisted = MUST(JsonParser::parse(*stored));
+    EXPECT_EQ(persisted.as_object().get_integer<u32>("version"sv).value_or(0), 1u);
+    EXPECT_EQ(MUST(store->current_revision()), 9u);
 }
 
 TEST_CASE(rejects_duplicate_unknown_and_invalid_widget_values_without_clobbering)
