@@ -415,3 +415,8 @@
     #tab-mouse .mouse-playground { min-height: 31rem; height: 31rem; }
     #tab-mouse .mouse-floating-menu { width: min(34rem, 72%, calc(100% - .75rem)); height: min(25rem, 74%, calc(100% - .75rem)); }
 }
+
+/* Semantic homes are stable preview navigation, not saved menu entries. Empty homes stay visible but disabled. */
+#mouse-radial-preview .radial-preview-item.is-preview-home { cursor: pointer; }
+#mouse-radial-preview .radial-preview-item.is-disabled-home { opacity: .38; cursor: not-allowed; }
+#mouse-radial-preview .radial-preview-item.is-native-sample { opacity: .72; cursor: default; }

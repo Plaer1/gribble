@@ -496,8 +496,10 @@ void RadialMenuWidget::rebuild_root_items()
         Item item;
         item.kind = ItemKind::Category;
         item.home = home.id;
-        item.label = qstring_from_ak_string(descriptor.title);
-        item.tooltip = item.label;
+        auto plain_title = qstring_from_ak_string(descriptor.title);
+        item.label = plain_title;
+        item.label.replace(QLatin1Char('&'), QStringLiteral("&&"));
+        item.tooltip = plain_title;
         item.icon = fallback_icon(descriptor.icon);
         item.enabled = false;
         for (auto const& child : home.items) {
@@ -574,6 +576,12 @@ void RadialMenuWidget::rebuild_geometry()
     auto safe = QRectF(screen->availableGeometry());
     auto geometry_options = m_options;
     geometry_options.show_labels = radial_shows_labels();
+    if (!m_levels.is_empty() && !m_current_branch_title.isEmpty()) {
+        auto title_width = std::clamp<qreal>(QFontMetrics(font()).horizontalAdvance(m_current_branch_title) + 18, 72.0, 220.0);
+        auto center_radius = std::max<qreal>(16.0, m_options.dead_zone);
+        auto title_bottom = center_radius + 2.0 + 19.0;
+        geometry_options.dead_zone = std::max(geometry_options.dead_zone, std::hypot(title_width / 2.0, title_bottom));
+    }
     m_geometry = RadialMenuGeometry::calculate(safe, m_global_anchor, static_cast<int>(m_items.size()),
         geometry_options, m_page, !m_levels.is_empty(), m_parent_node_center, m_parent_origin);
     if (m_geometry.page_size > 0)
@@ -797,25 +805,36 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
                 painter.drawEllipse(node_rect.adjusted(3, 3, -3, -3));
             }
         }
+        auto muted_text_color = [&](QColor const& background_color) {
+            auto color = palette().color(QPalette::Disabled, QPalette::WindowText);
+            if (std::abs(color.lightnessF() - background_color.lightnessF()) < 0.28)
+                color = palette().color(QPalette::WindowText);
+            color.setAlphaF(std::min<qreal>(color.alphaF(), 0.78));
+            return color;
+        };
         if (!labels_only && radial_shows_icons() && !icon.isNull()) {
             auto icon_rect = node_rect.adjusted(node_rect.width() * 0.24, node_rect.height() * 0.24,
                 -node_rect.width() * 0.24, -node_rect.height() * 0.24);
-            if (item.tint_icon)
+            if (item.tint_icon) {
                 paint_palette_icon(painter, icon, icon_rect.toAlignedRect(),
-                    palette().color(enabled ? QPalette::ButtonText : QPalette::Mid));
-            else
+                    enabled ? palette().color(QPalette::ButtonText) : muted_text_color(background));
+            } else {
+                painter.save();
+                if (!enabled)
+                    painter.setOpacity(painter.opacity() * 0.68);
                 icon.paint(&painter, icon_rect.toAlignedRect());
+                painter.restore();
+            }
         }
         if (radial_shows_labels() && !label.isEmpty()) {
             auto label_rect = rendered_caption_rect(node_rect);
             auto elided_label
                 = elide_at_word_boundary(painter.fontMetrics(), label, static_cast<int>(label_rect.width()));
-            auto text_color = enabled ? palette().color(QPalette::WindowText)
-                                      : palette().color(QPalette::Disabled, QPalette::WindowText);
             auto caption_background
                 = hovered ? palette().color(QPalette::Highlight) : palette().color(QPalette::Window);
             if (checked && !hovered)
                 caption_background = palette().color(QPalette::AlternateBase);
+            auto text_color = enabled ? palette().color(QPalette::WindowText) : muted_text_color(caption_background);
             captions.append(Caption { label_rect, AK::move(elided_label), text_color, caption_background });
         }
     }
@@ -851,7 +870,7 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
         painter.setPen(palette().color(QPalette::WindowText));
         auto title = painter.fontMetrics().elidedText(
             m_current_branch_title, Qt::ElideRight, static_cast<int>(title_rect.width() - 10), Qt::TextHideMnemonic);
-        painter.drawText(title_rect.adjusted(5, 0, -5, 0), Qt::AlignCenter, title);
+        painter.drawText(title_rect.adjusted(5, 0, -5, 0), Qt::AlignCenter | Qt::TextHideMnemonic, title);
     }
     if (m_geometry.page_size > 0) {
         auto page_count = (static_cast<int>(m_items.size()) + m_geometry.page_size - 1) / m_geometry.page_size;
@@ -1034,8 +1053,11 @@ void RadialMenuWidget::set_hovered_item(int index)
         return;
     m_hovered_item = index;
     if (index >= 0 && static_cast<size_t>(index) < m_items.size()) {
-        setAccessibleDescription(m_items[index].label);
-        setToolTip(m_items[index].tooltip.isEmpty() ? m_items[index].label : m_items[index].tooltip);
+        auto accessible_label = m_items[index].label;
+        if (m_items[index].kind == ItemKind::Category)
+            accessible_label.replace(QStringLiteral("&&"), QStringLiteral("&"));
+        setAccessibleDescription(accessible_label);
+        setToolTip(m_items[index].tooltip.isEmpty() ? accessible_label : m_items[index].tooltip);
     } else if (index == -3) {
         setAccessibleDescription(center_label());
     } else if (index == page_previous) {
@@ -1506,9 +1528,11 @@ QString RadialMenuWidget::center_label() const
         if (page_count > 1)
             return QStringLiteral("%1/%2").arg(m_page + 1).arg(page_count);
     }
+    if (m_options.center_action == Web::Interaction::RadialCenterAction::Cancel)
+        return tr("Cancel");
     if (!m_levels.is_empty())
         return tr("Back");
-    return m_options.center_action == Web::Interaction::RadialCenterAction::Back ? tr("Close") : tr("Cancel");
+    return tr("Close");
 }
 
 } // namespace Ladybird

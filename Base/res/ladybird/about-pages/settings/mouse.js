@@ -24,6 +24,47 @@ const DEFAULT_MOUSE = {
 };
 
 const CONTEXTS = ["all", "page", "link", "image", "media", "editable", "selection"];
+const PREVIEW_HOMES = [
+    { id: "preview-home-navigation", label: "Navigation", icon: "page-refresh.svg", entryIds: ["default-back", "default-reload"] },
+    { id: "preview-home-context", label: "Context", icon: "browser-action.svg" },
+    { id: "preview-home-page", label: "Page", icon: "page-view-source.svg" },
+    { id: "preview-home-tabs", label: "Tabs & stacks", icon: "new-tab.svg", entryIds: ["default-new-tab"] },
+    { id: "preview-home-site", label: "Site controls", icon: "page-toggle-force-dark.svg", entryIds: ["default-block-site"] },
+    { id: "preview-home-tools", label: "Tools", icon: "open-settings.svg", entryIds: ["default-settings"] },
+    { id: "preview-home-shortcuts", label: "Shortcuts", icon: "folder.svg" },
+];
+const PREVIEW_HOME_BY_ID = new Map(PREVIEW_HOMES.map(home => [home.id, home]));
+const SHORTCUTS_HOME_ID = "preview-home-shortcuts";
+const CONTEXT_MENU_BRANCH_ID = "preview-context-native-menu";
+const BUILTIN_ALIAS_COMMANDS = new Map([
+    ["default-back", "COMMAND_PAGE_BACK"],
+    ["default-reload", "COMMAND_PAGE_REFRESH"],
+    ["default-new-tab", "COMMAND_NEW_TAB"],
+    ["default-settings", "COMMAND_OPEN_SETTINGS"],
+    ["default-block-site", "COMMAND_SITE_TOGGLE_CONTENT_BLOCKER"],
+]);
+const NATIVE_ALIAS_STOCK_IDS = new Set(["default-back", "default-reload"]);
+const NATIVE_HOME_SAMPLES = new Map([
+    ["preview-home-navigation", [
+        { id: "native-nav-back", aliasId: "default-back", label: "Native sample · Back", icon: "page-back.svg" },
+        { id: "native-nav-forward", label: "Native sample · Forward", icon: "page-forward.svg" },
+        { id: "native-nav-reload", aliasId: "default-reload", label: "Native sample · Reload", icon: "page-refresh.svg" },
+    ]],
+    ["preview-home-page", [
+        { id: "native-page-copy-url", label: "Native sample · Copy page URL", icon: "page-copy-url.svg" },
+        { id: "native-page-screenshot", label: "Native sample · Take screenshot", icon: "page-take-screenshot.svg" },
+        { id: "native-page-report", label: "Native sample · Report website issue", icon: "page-report-issue.svg" },
+        { id: "native-page-source", label: "Native sample · View source", icon: "page-view-source.svg" },
+    ]],
+    ["preview-home-site", [
+        { id: "native-site-block-element", label: "Native sample · Block element", icon: "page-block-element.svg" },
+        { id: "native-site-temporary-hide", label: "Native sample · Temporarily hide element", icon: "page-zap-element.svg" },
+    ]],
+    ["preview-home-tools", [
+        { id: "native-tools-inspect", label: "Native sample · Inspect element", icon: "page-zap-element.svg" },
+    ]],
+]);
+const BRANCH_SUPPRESSED_ALIAS_IDS = new Set(["default-back", "default-reload"]);
 const FIELD_MENUS = [
     { id: "view", title: "View", open: true },
     { id: "motion", title: "Motion" },
@@ -116,20 +157,21 @@ let catalogById = new Map();
 let selectedEntryId = "default-back";
 let selectedParentId = null;
 let previewParentId = null;
+let previewHomeId = null;
 let pendingDeleteId = null;
 const fieldInputs = new Map();
 
 const preview = createRadialPreview(previewSvg, {
     select: id => { selectedEntryId = id; libraryDetails.open = true; renderEditor(); },
     reorder: reorderEntries,
-    enter: id => enterFolder(id),
+    enter: id => enterPreviewBranch(id),
     back: () => leaveFolder(),
-    cancel: () => { previewParentId = null; selectedEntryId = null; renderEditor(); setStatus("Preview closed. No browser command was run."); },
+    cancel: () => { previewParentId = null; previewHomeId = null; selectedEntryId = null; renderEditor(); setStatus("Preview closed. No browser command was run."); },
 });
 
 function renderPreview()
 {
-    preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null, previewAnchor.value, true);
+    preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null || previewHomeId !== null, previewAnchor.value, true);
     const capacity = Number(previewSvg.dataset.flowPageCapacity) || 0;
     const total = Number(previewSvg.dataset.flowTotalEntries) || 0;
     const canvasCount = Number(previewSvg.dataset.flowCanvasEntries) || 0;
@@ -636,43 +678,171 @@ function renderInspector()
     document.querySelector("#mouse-entry-unavailable").hidden = !(entry.kind === "command" && !catalogById.has(entry.command));
 }
 
+function nativeSample(id, label, icon)
+{
+    return {
+        id,
+        kind: "command",
+        label,
+        icon,
+        previewOnly: true,
+        previewDescription: "Representative native menu action; actual availability and state depend on the browser context.",
+    };
+}
+
+function nativeContextPreviewEntries(context)
+{
+    const labels = {
+        link: [["native-context-open-link", "Native sample · Open link in new tab", "new-tab-link.svg"], ["native-context-copy-link", "Native sample · Copy link URL", "copy-hovered-link-url.svg"]],
+        image: [["native-context-open-image", "Native sample · Open image", "image-open.svg"], ["native-context-save-image", "Native sample · Save image", "image-save.svg"], ["native-context-copy-image", "Native sample · Copy image", "image-copy.svg"]],
+        media: [["native-context-play-media", "Native sample · Play media", "media-play.svg"], ["native-context-pause-media", "Native sample · Pause media", "media-pause.svg"], ["native-context-mute-media", "Native sample · Mute media", "media-mute.svg"]],
+        editable: [["native-context-undo", "Native sample · Undo", "edit-undo.svg"], ["native-context-redo", "Native sample · Redo", "edit-redo.svg"], ["native-context-cut", "Native sample · Cut", "edit-cut.svg"], ["native-context-paste", "Native sample · Paste", "edit-paste.svg"]],
+        selection: [["native-context-copy-selection", "Native sample · Copy selection", "edit-copy.svg"], ["native-context-search-selection", "Native sample · Search selected text", "page-find.svg"]],
+    }[context] ?? [];
+    return labels.map(([id, label, icon]) => nativeSample(id, label, icon));
+}
+
+function nativeBranchMenuPreviewEntries(context)
+{
+    const entries = [
+        nativeSample("native-branch-back", "Native sample · Back", "page-back.svg"),
+        nativeSample("native-branch-forward", "Native sample · Forward", "page-forward.svg"),
+        nativeSample("native-branch-reload", "Native sample · Reload", "page-refresh.svg"),
+        nativeSample("native-branch-copy-page-url", "Native sample · Copy page URL", "page-copy-url.svg"),
+        nativeSample("native-branch-screenshot", "Native sample · Take screenshot", "page-take-screenshot.svg"),
+        nativeSample("native-branch-report", "Native sample · Report website issue", "page-report-issue.svg"),
+        nativeSample("native-branch-source", "Native sample · View source", "page-view-source.svg"),
+        nativeSample("native-branch-block-element", "Native sample · Block element", "page-block-element.svg"),
+        nativeSample("native-branch-temporary-hide", "Native sample · Temporarily hide element", "page-zap-element.svg"),
+        nativeSample("native-branch-inspect", "Native sample · Inspect element", "page-zap-element.svg"),
+        ...nativeContextPreviewEntries(context),
+    ];
+    return entries;
+}
+
+function availablePreviewEntry(entry)
+{
+    const available = entry.kind !== "command" || catalogById.has(entry.command);
+    return { ...entry, available, previewNativeAlias: NATIVE_ALIAS_STOCK_IDS.has(entry.id) && BUILTIN_ALIAS_COMMANDS.get(entry.id) === entry.command };
+}
+
+function isStockAlias(entry)
+{
+    return !!entry && entry.kind === "command" && BUILTIN_ALIAS_COMMANDS.has(entry.id) && BUILTIN_ALIAS_COMMANDS.get(entry.id) === entry.command;
+}
+
+function nativeHomeSample(sample)
+{
+    return nativeSample(sample.id, sample.label, sample.icon);
+}
+
+function previewHomeEntries(homeId)
+{
+    const includeNative = draft.radial.includeChromeMenus;
+    const placement = draft.radial.nativePlacement;
+    if (homeId === "preview-home-context") {
+        if (!includeNative)
+            return [];
+        if (placement === "branch") {
+            return [{
+                id: CONTEXT_MENU_BRANCH_ID,
+                kind: "submenu",
+                label: "Native context menu",
+                icon: "browser-action.svg",
+                previewOnly: true,
+                previewHome: true,
+                previewDescription: "Read-only representative of the original native context menu for the selected context.",
+            }];
+        }
+        return nativeContextPreviewEntries(previewContext.value);
+    }
+
+    if (homeId === SHORTCUTS_HOME_ID) {
+        return draft.radial.entries
+            .filter(entry => !isStockAlias(entry) && contextMatches(entry, previewContext.value))
+            .filter(entry => draft.radial.showDisabled || entry.kind !== "command" || catalogById.has(entry.command))
+            .map(availablePreviewEntry);
+    }
+
+    const home = PREVIEW_HOME_BY_ID.get(homeId);
+    if (!home)
+        return [];
+    const entries = [];
+    for (const id of home.entryIds ?? []) {
+        const entry = draft.radial.entries.find(candidate => candidate.id === id);
+        if (isStockAlias(entry) && contextMatches(entry, previewContext.value)) {
+            if (placement === "branch" && includeNative && BRANCH_SUPPRESSED_ALIAS_IDS.has(entry.id))
+                continue;
+            const available = entry.kind !== "command" || catalogById.has(entry.command);
+            if (draft.radial.showDisabled || available)
+                entries.push(availablePreviewEntry({ ...entry, previewNativeAlias: NATIVE_ALIAS_STOCK_IDS.has(entry.id) }));
+        }
+    }
+
+    if (!includeNative || placement !== "mixed")
+        return entries;
+    const samples = NATIVE_HOME_SAMPLES.get(homeId) ?? [];
+    for (const sample of samples) {
+        const alias = sample.aliasId ? draft.radial.entries.find(entry => entry.id === sample.aliasId) : null;
+        if (sample.aliasId && isStockAlias(alias) && contextMatches(alias, previewContext.value))
+            continue;
+        entries.push(nativeHomeSample(sample));
+    }
+    return entries;
+}
 function currentPreviewEntries()
 {
-    const nodes = parentEntries(previewParentId) ?? draft.radial.entries;
-    const context = previewContext?.value ?? "page";
-    const custom = nodes.filter(entry => contextMatches(entry, context)).map(entry => ({ ...entry, available: entry.kind !== "command" || catalogById.has(entry.command) })).filter(entry => draft.radial.showDisabled || entry.available);
-    if (!draft.radial.includeChromeMenus)
-        return custom;
-    const nativeLabels = {
-        page: [["Native sample · Back", "page-back.svg"], ["Native sample · Reload", "page-refresh.svg"]],
-        link: [["Native sample · Open link", "new-tab-link.svg"], ["Native sample · Copy link", "copy-hovered-link-url.svg"]],
-        image: [["Native sample · Open image", "image-open.svg"], ["Native sample · Copy image", "image-copy.svg"]],
-        media: [["Native sample · Play media", "media-play.svg"], ["Native sample · Save media", "browser-action.svg"]],
-        editable: [["Native sample · Undo", "edit-undo.svg"], ["Native sample · Paste", "edit-paste.svg"]],
-        selection: [["Native sample · Copy selection", "edit-copy.svg"], ["Native sample · Search selection", "browser-action.svg"]],
-    }[context] ?? [];
-    const samples = draft.radial.nativePlacement === "branch"
-        ? [{ id: "native-sample-branch", kind: "submenu", label: "Native actions (sample branch)", children: [], previewOnly: true }]
-        : nativeLabels.map(([label, icon], index) => ({ id: `native-sample-${index}`, kind: "command", label, icon, previewOnly: true }));
-    return [...custom, ...samples];
+    if (previewParentId === CONTEXT_MENU_BRANCH_ID)
+        return draft.radial.includeChromeMenus ? nativeBranchMenuPreviewEntries(previewContext.value) : [];
+    if (previewParentId !== null) {
+        const nodes = parentEntries(previewParentId) ?? [];
+        return nodes.filter(entry => contextMatches(entry, previewContext.value))
+            .filter(entry => draft.radial.showDisabled || entry.kind !== "command" || catalogById.has(entry.command))
+            .map(availablePreviewEntry);
+    }
+    if (previewHomeId !== null)
+        return previewHomeEntries(previewHomeId);
+
+    return PREVIEW_HOMES.map(home => {
+        const children = previewHomeEntries(home.id);
+        return {
+            id: home.id,
+            kind: "submenu",
+            label: home.label,
+            children,
+            icon: home.icon,
+            previewOnly: true,
+            previewHome: true,
+            previewDisabled: children.length === 0,
+            previewDescription: children.length === 0 ? `${home.label} is empty for this preview context.` : `Open ${home.label} preview home.`,
+        };
+    });
 }
 
 function updateBreadcrumb()
 {
     const names = [];
-    let parent = previewParentId;
-    while (parent) {
-        const found = findEntry(parent);
-        if (!found)
-            break;
-        names.unshift(found.entry.label || "Untitled folder");
-        parent = found.parent?.id ?? null;
+    if (previewHomeId)
+        names.push(PREVIEW_HOME_BY_ID.get(previewHomeId)?.label ?? "Preview home");
+    if (previewParentId === CONTEXT_MENU_BRANCH_ID) {
+        names.push("Native context menu");
+    } else if (previewParentId) {
+        let parent = previewParentId;
+        while (parent) {
+            const found = findEntry(parent);
+            if (!found)
+                break;
+            names.unshift(found.entry.label || "Untitled folder");
+            parent = found.parent?.id ?? null;
+        }
+        if (!findEntry(previewParentId)?.parent)
+            names.unshift("Shortcuts");
     }
     const contextLabel = previewContext.options[previewContext.selectedIndex]?.textContent ?? "Page background";
     document.querySelector("#mouse-preview-breadcrumb").textContent = names.length
         ? `Preview · ${contextLabel} · ${names.join(" / ")}`
-        : `Preview · ${contextLabel} · Top level`;
-    document.querySelector("#mouse-preview-back").disabled = previewParentId === null;
+        : `Preview · ${contextLabel} · Category homes`;
+    document.querySelector("#mouse-preview-back").disabled = previewParentId === null && previewHomeId === null;
 }
 
 function renderEditor()
@@ -749,8 +919,34 @@ function defaultEntryContexts()
 
 function destinationParent()
 {
-    const selected = findEntry(selectedEntryId)?.entry;
-    return selected?.kind === "submenu" ? selected.id : (findEntry(selectedEntryId)?.parent?.id ?? previewParentId);
+    const selected = findEntry(selectedEntryId);
+    if (selected)
+        return selected.entry.kind === "submenu" ? selected.entry.id : (selected.parent?.id ?? null);
+    const previewParent = findEntry(previewParentId);
+    return previewParent?.entry.kind === "submenu" ? previewParent.entry.id : null;
+}
+
+function enterPreviewBranch(id)
+{
+    if (PREVIEW_HOME_BY_ID.has(id)) {
+        if (previewHomeEntries(id).length === 0)
+            return;
+        previewHomeId = id;
+        previewParentId = null;
+        selectedEntryId = null;
+        renderEditor();
+        preview.centerView();
+        return;
+    }
+    if (id === CONTEXT_MENU_BRANCH_ID) {
+        previewHomeId = "preview-home-context";
+        previewParentId = CONTEXT_MENU_BRANCH_ID;
+        selectedEntryId = null;
+        renderEditor();
+        preview.centerView();
+        return;
+    }
+    enterFolder(id);
 }
 
 function enterFolder(id)
@@ -758,6 +954,7 @@ function enterFolder(id)
     const found = findEntry(id);
     if (!found || found.entry.kind !== "submenu")
         return;
+    previewHomeId = SHORTCUTS_HOME_ID;
     previewParentId = id;
     selectedEntryId = id;
     renderEditor();
@@ -766,9 +963,18 @@ function enterFolder(id)
 
 function leaveFolder()
 {
-    if (!previewParentId)
+    if (previewParentId === CONTEXT_MENU_BRANCH_ID) {
+        previewParentId = null;
+    } else if (previewParentId) {
+        const found = findEntry(previewParentId);
+        previewParentId = found?.parent?.id ?? null;
+        if (previewParentId === null)
+            previewHomeId = SHORTCUTS_HOME_ID;
+    } else if (previewHomeId) {
+        previewHomeId = null;
+    } else {
         return;
-    previewParentId = findEntry(previewParentId)?.parent?.id ?? null;
+    }
     renderEditor();
     preview.centerView();
 }
@@ -829,6 +1035,7 @@ function loadMouseSettings(configuration)
         selectedEntryId = draft.radial.entries[0]?.id ?? null;
         selectedParentId = null;
         previewParentId = null;
+        previewHomeId = null;
         renderEditor();
         preview.centerView();
         setStatus("Mouse settings loaded.");
@@ -859,6 +1066,7 @@ function importConfiguration(text)
     dirty = JSON.stringify(draft) !== JSON.stringify(saved);
     selectedEntryId = draft.radial.entries[0]?.id ?? null;
     previewParentId = null;
+    previewHomeId = null;
     renderEditor();
     updateApplyButton();
     setStatus("Imported to the Mouse draft. Select Apply to save.");
@@ -913,6 +1121,7 @@ document.querySelector("#mouse-reset-tuning").addEventListener("click", () => {
     draft.radial.entries = entries;
     selectedEntryId = entries[0]?.id ?? null;
     previewParentId = null;
+    previewHomeId = null;
     syncFieldControls();
     renderEditor();
     markDirty("Default layout and motion values restored; your shortcut tree and active mode were kept.");
@@ -924,6 +1133,7 @@ document.querySelector("#mouse-reset-confirm").addEventListener("click", () => {
     selectedEntryId = draft.radial.entries[0]?.id ?? null;
     selectedParentId = null;
     previewParentId = null;
+    previewHomeId = null;
     document.querySelector("#mouse-reset-dialog").close();
     renderEditor();
     markDirty("Built-in Mouse defaults restored to the draft. Select Apply to save.");

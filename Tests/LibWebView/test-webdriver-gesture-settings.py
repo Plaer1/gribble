@@ -121,6 +121,104 @@ def run_test(webdriver_binary):
                     && new Set(fieldIds).size === fieldIds.length;
                 mode.checked = true;
                 mode.dispatchEvent(new Event('change', {bubbles: true}));
+                const preview = document.querySelector('#mouse-radial-preview');
+                const expectedHomes = [
+                    'preview-home-navigation', 'preview-home-context', 'preview-home-page',
+                    'preview-home-tabs', 'preview-home-site', 'preview-home-tools', 'preview-home-shortcuts',
+                ];
+                const rootHomes = [...preview.querySelectorAll('.radial-preview-item[data-preview-home-id]')];
+                const homeIds = rootHomes.map(home => home.dataset.previewHomeId);
+                const homeOrderIsStable = JSON.stringify(homeIds) === JSON.stringify(expectedHomes);
+                const expectedHomeIcons = ['page-refresh.svg', 'browser-action.svg', 'page-view-source.svg', 'new-tab.svg', 'page-toggle-force-dark.svg', 'open-settings.svg', 'folder.svg'];
+                const homeIconsMatchNativeDescriptors = JSON.stringify(rootHomes.map(home => home.querySelector('image')?.getAttribute('href')?.split('/').pop())) === JSON.stringify(expectedHomeIcons);
+                const pageHomeIsEnabled = preview.querySelector('.radial-preview-item[data-preview-home-id="preview-home-page"]')?.getAttribute('aria-disabled') !== 'true';
+                const pageContextHomeIsEmpty = preview.querySelector('.radial-preview-item[data-preview-home-id="preview-home-context"]')?.getAttribute('aria-disabled') === 'true';
+                const emptyShortcutsHomeIsDisabled = preview.querySelector('.radial-preview-item[data-preview-home-id="preview-home-shortcuts"]')?.getAttribute('aria-disabled') === 'true';
+                const clickHome = id => {
+                    const target = preview.querySelector(`.radial-preview-hit-target[data-preview-home-id="${id}"]`)
+                        || preview.querySelector(`.radial-preview-item[data-preview-home-id="${id}"]`);
+                    target?.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));
+                };
+                clickHome('preview-home-navigation');
+                const navigationAliases = [...preview.querySelectorAll('.radial-preview-item[data-entry-id]')];
+                const navigationIds = navigationAliases.map(entry => entry.dataset.entryId);
+                const oneReloadInHome = navigationAliases.filter(entry => entry.getAttribute('aria-label') === 'Reload').length === 1
+                    && navigationIds.includes('default-reload') && navigationIds.includes('default-back');
+                const aliasesInHome = { navigation: navigationIds };
+                const checkHomeAlias = (homeId, key, expectedId) => {
+                    document.querySelector('#mouse-preview-back').click();
+                    clickHome(homeId);
+                    aliasesInHome[key] = [...preview.querySelectorAll('.radial-preview-item[data-entry-id]')].map(entry => entry.dataset.entryId);
+                    return aliasesInHome[key].includes(expectedId);
+                };
+                const tabAliasHome = checkHomeAlias('preview-home-tabs', 'tabs', 'default-new-tab');
+                const siteAliasHome = checkHomeAlias('preview-home-site', 'site', 'default-block-site');
+                const toolsAliasHome = checkHomeAlias('preview-home-tools', 'tools', 'default-settings');
+                document.querySelector('#mouse-preview-back').click();
+                clickHome('preview-home-page');
+                const pageLabels = [...preview.querySelectorAll('.radial-preview-item.is-native-sample .radial-preview-label')].map(label => label.textContent);
+                const pageHomeSamplesAreReadOnly = ['Copy page URL', 'Take screenshot', 'Report website issue', 'View source'].every(text => pageLabels.some(label => label.includes(text)))
+                    && preview.querySelectorAll('.radial-preview-hit-target[data-entry-id]').length === 0;
+                document.querySelector('#mouse-preview-back').click();
+                const includeNative = document.querySelector('#mouse-field-includeChromeMenus');
+                includeNative.checked = false;
+                includeNative.dispatchEvent(new Event('change', {bubbles: true}));
+                const samplesWhenNativeOff = [];
+                for (const homeId of expectedHomes) {
+                    const homeNode = preview.querySelector(`.radial-preview-item[data-preview-home-id="${homeId}"]`);
+                    if (homeNode?.getAttribute('aria-disabled') === 'true') {
+                        samplesWhenNativeOff.push(0);
+                        continue;
+                    }
+                    clickHome(homeId);
+                    samplesWhenNativeOff.push(preview.querySelectorAll('.radial-preview-item.is-native-sample').length);
+                    document.querySelector('#mouse-preview-back').click();
+                }
+                const noNativeSamplesWhenDisabled = samplesWhenNativeOff.every(count => count === 0)
+                    && preview.querySelector('.radial-preview-item[data-preview-home-id="preview-home-page"]')?.getAttribute('aria-disabled') === 'true'
+                    && preview.querySelector('.radial-preview-item[data-preview-home-id="preview-home-context"]')?.getAttribute('aria-disabled') === 'true';
+                includeNative.checked = true;
+                includeNative.dispatchEvent(new Event('change', {bubbles: true}));
+                document.querySelector('#mouse-export').click();
+                const originalConfiguration = JSON.parse(document.querySelector('#mouse-json').value);
+                const oneSavedReloadAlias = originalConfiguration.radial.entries.filter(entry => entry.command === 'COMMAND_PAGE_REFRESH').length;
+                const changedAliasConfiguration = JSON.parse(JSON.stringify(originalConfiguration));
+                const changedReloadAlias = changedAliasConfiguration.radial.entries.find(entry => entry.id === 'default-reload');
+                changedReloadAlias.kind = 'url';
+                changedReloadAlias.command = '';
+                changedReloadAlias.url = 'https://example.com/';
+                document.querySelector('#mouse-json').value = JSON.stringify(changedAliasConfiguration);
+                document.querySelector('#mouse-import').click();
+                clickHome('preview-home-navigation');
+                const changedAliasMovedToShortcuts = ![...preview.querySelectorAll('.radial-preview-item[data-entry-id]')].some(entry => entry.dataset.entryId === 'default-reload')
+                    && [...preview.querySelectorAll('.radial-preview-item.is-native-sample .radial-preview-label')].some(label => label.textContent.includes('Reload'));
+                document.querySelector('#mouse-preview-back').click();
+                clickHome('preview-home-shortcuts');
+                document.querySelector('#mouse-export').click();
+                const changedAliasExport = JSON.parse(document.querySelector('#mouse-json').value).radial.entries.find(entry => entry.id === 'default-reload');
+                const changedAliasPreservedInShortcuts = [...preview.querySelectorAll('.radial-preview-item[data-entry-id]')]
+                    .some(entry => entry.dataset.entryId === 'default-reload' && entry.querySelector('image')?.getAttribute('href') === 'resource://ladybird/icons/commands/external-link.svg')
+                    && changedAliasExport?.kind === 'url' && changedAliasExport.url === 'https://example.com/';
+                const withoutNativeFallbacks = JSON.parse(JSON.stringify(originalConfiguration));
+                withoutNativeFallbacks.radial.entries = withoutNativeFallbacks.radial.entries.filter(entry => !['default-new-tab', 'default-block-site', 'default-settings'].includes(entry.id));
+                document.querySelector('#mouse-json').value = JSON.stringify(withoutNativeFallbacks);
+                document.querySelector('#mouse-import').click();
+                clickHome('preview-home-tabs');
+                const removedNewTabHasNoFabricatedAction = preview.querySelector('.radial-preview-item[data-preview-home-id="preview-home-tabs"]')?.getAttribute('aria-disabled') === 'true'
+                    && preview.querySelectorAll('.radial-preview-item.is-native-sample').length === 0;
+                document.querySelector('#mouse-preview-back').click();
+                clickHome('preview-home-site');
+                const siteControlsAreDistinctSamples = [...preview.querySelectorAll('.radial-preview-item.is-native-sample .radial-preview-label')].some(label => label.textContent.includes('Block element'))
+                    && [...preview.querySelectorAll('.radial-preview-item.is-native-sample .radial-preview-label')].some(label => label.textContent.includes('Temporarily hide element'))
+                    && ![...preview.querySelectorAll('.radial-preview-item.is-native-sample .radial-preview-label')].some(label => label.textContent.includes('Site content blocking'));
+                document.querySelector('#mouse-preview-back').click();
+                clickHome('preview-home-tools');
+                const toolLabels = [...preview.querySelectorAll('.radial-preview-item.is-native-sample .radial-preview-label')].map(label => label.textContent);
+                const removedSettingsHasNoFakeFallback = toolLabels.some(label => label.includes('Inspect element'))
+                    && !toolLabels.some(label => label.includes('Native sample · Settings'));
+                document.querySelector('#mouse-json').value = JSON.stringify(originalConfiguration);
+                document.querySelector('#mouse-import').click();
+                clickHome('preview-home-navigation');
                 const quickToggle = document.querySelector('#mouse-quick-radial');
                 const viewMode = document.querySelector('#mouse-field-viewMode');
                 const connections = document.querySelector('#mouse-field-showConnections');
@@ -132,10 +230,10 @@ def run_test(webdriver_binary):
                     width: labeledPreview.clientWidth,
                     height: labeledPreview.clientHeight,
                     capacity: Number(labeledPreview.dataset.flowPageCapacity),
-                    targetCount: labeledPreview.querySelectorAll('.radial-preview-item[data-entry-id]').length,
+                    targetCount: labeledPreview.querySelectorAll('.radial-preview-item').length,
                     connectionCount: labeledPreview.querySelectorAll('.radial-preview-connection').length,
                 };
-                const labeledGeometryConsistent = labeledLayout.connectionCount === labeledLayout.targetCount && labeledLayout.targetCount <= labeledLayout.capacity;
+                const labeledGeometryConsistent = labeledLayout.targetCount === 3 && labeledLayout.connectionCount === labeledLayout.targetCount && labeledLayout.targetCount <= labeledLayout.capacity;
                 viewMode.value = 'icons';
                 viewMode.dispatchEvent(new Event('change', {bubbles: true}));
                 connections.checked = true;
@@ -151,6 +249,7 @@ def run_test(webdriver_binary):
                 document.querySelector('#mouse-json').value = JSON.stringify(legacyConfig);
                 document.querySelector('#mouse-import').click();
                 const legacyViewModeMigrated = viewMode.value === 'icons';
+                clickHome('preview-home-navigation');
                 viewMode.value = 'icons';
                 viewMode.dispatchEvent(new Event('change', {bubbles: true}));
                 connections.checked = false;
@@ -180,6 +279,55 @@ def run_test(webdriver_binary):
                 const sampleContextUpdatesMenu = previewContext.value === 'link'
                     && document.querySelector('[data-mouse-sample-context="link"]').getAttribute('aria-current') === 'true'
                     && location.hash === hashBeforeSample;
+                document.querySelector('#mouse-preview-back').click();
+                clickHome('preview-home-context');
+                const contextLabels = [...document.querySelectorAll('#mouse-radial-preview .radial-preview-item .radial-preview-label')].map(label => label.textContent);
+                const contextSamplesAreReadOnly = contextLabels.some(label => label.includes('Open link'))
+                    && contextLabels.some(label => label.includes('Copy link'))
+                    && document.querySelectorAll('#mouse-radial-preview .radial-preview-hit-target[data-entry-id]').length === 0;
+                const nativePlacement = document.querySelector('#mouse-field-nativePlacement');
+                nativePlacement.value = 'branch';
+                nativePlacement.dispatchEvent(new Event('change', {bubbles: true}));
+                document.querySelector('#mouse-preview-back').click();
+                clickHome('preview-home-context');
+                const nativeContextBranch = document.querySelector('#mouse-radial-preview .radial-preview-item[data-preview-home-id="preview-context-native-menu"]');
+                const branchModeHasOneMenu = !!nativeContextBranch
+                    && document.querySelectorAll('#mouse-radial-preview .radial-preview-item[data-preview-home-id="preview-context-native-menu"]').length === 1
+                    && document.querySelectorAll('#mouse-radial-preview .radial-preview-item.is-native-sample').length === 0;
+                document.querySelector('#mouse-radial-preview .radial-preview-hit-target[data-preview-home-id="preview-context-native-menu"]')?.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));
+                const branchSampleLabels = [...document.querySelectorAll('#mouse-radial-preview .radial-preview-item.is-native-sample .radial-preview-label')].map(label => label.textContent);
+                const branchSamplesReadOnly = ['Back', 'Copy page URL', 'Block element', 'Open link'].every(text => branchSampleLabels.some(label => label.includes(text)))
+                    && document.querySelectorAll('#mouse-radial-preview .radial-preview-hit-target[data-entry-id]').length === 0;
+                document.querySelector('#mouse-preview-back').click();
+                includeNative.checked = false;
+                includeNative.dispatchEvent(new Event('change', {bubbles: true}));
+                const branchSamplesSuppressedWhenDisabled = document.querySelectorAll('#mouse-radial-preview .radial-preview-item.is-native-sample').length === 0;
+                document.querySelector('#mouse-preview-back').click();
+                const branchDisabledContextIsEmpty = preview.querySelector('.radial-preview-item[data-preview-home-id="preview-home-context"]')?.getAttribute('aria-disabled') === 'true';
+                clickHome('preview-home-navigation');
+                const savedAliasesRemainWhenNativeMenuIsOff = ['default-back', 'default-reload'].every(id => [...preview.querySelectorAll('.radial-preview-item[data-entry-id]')].some(entry => entry.dataset.entryId === id))
+                    && preview.querySelectorAll('.radial-preview-item.is-native-sample').length === 0;
+                document.querySelector('#mouse-preview-back').click();
+                includeNative.checked = true;
+                includeNative.dispatchEvent(new Event('change', {bubbles: true}));
+                const branchAliasesRemainInLibraryWithoutRootDuplicates = preview.querySelector('.radial-preview-item[data-preview-home-id="preview-home-navigation"]')?.getAttribute('aria-disabled') === 'true'
+                    && ['default-back', 'default-reload'].every(id => !!document.querySelector(`#mouse-entry-tree [data-entry-id="${id}"]`));
+                clickHome('preview-home-context');
+                document.querySelector('#mouse-radial-preview .radial-preview-hit-target[data-preview-home-id="preview-context-native-menu"]')?.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));
+                document.querySelector('#mouse-add-command-select').value = 'COMMAND_PAGE_FORWARD';
+                document.querySelector('#mouse-add-command').click();
+                const branchAddedRow = document.querySelector('#mouse-entry-tree [aria-current="true"]');
+                const branchAddedId = branchAddedRow?.dataset.entryId;
+                document.querySelector('#mouse-export').click();
+                const branchAddExport = JSON.parse(document.querySelector('#mouse-json').value);
+                const branchAddedEntry = branchAddExport.radial.entries.find(entry => entry.id === branchAddedId);
+                const branchAddUsesRealRoot = !!branchAddedEntry && branchAddedEntry.command === 'COMMAND_PAGE_FORWARD';
+                const branchAddDoesNotSerializePreviewIds = !JSON.stringify(branchAddExport).includes('preview-home') && !JSON.stringify(branchAddExport).includes('native-branch-');
+                document.querySelector('#mouse-json').value = JSON.stringify(originalConfiguration);
+                document.querySelector('#mouse-import').click();
+                nativePlacement.value = 'mixed';
+                nativePlacement.dispatchEvent(new Event('change', {bubbles: true}));
+                clickHome('preview-home-navigation');
                 const previewAnchor = document.querySelector('#mouse-preview-anchor');
                 previewAnchor.value = 'top-left';
                 previewAnchor.dispatchEvent(new Event('change', {bubbles: true}));
@@ -189,7 +337,7 @@ def run_test(webdriver_binary):
                 const centerX = Number(flowPreview.dataset.flowOriginX);
                 const centerY = Number(flowPreview.dataset.flowOriginY);
                 const centerRadius = Number(flowPreview.dataset.flowCenterRadius);
-                const flowPreviewFinite = flowTargets.length >= 5 && flowTargets.every(item =>
+                const flowPreviewFinite = flowTargets.length === 3 && flowTargets.every(item =>
                     Number.isFinite(Number(item.dataset.targetX)) && Number.isFinite(Number(item.dataset.targetY))
                     && Number(item.dataset.targetX) >= 0 && Number(item.dataset.targetY) >= 0);
                 const flowTargetRects = flowTargets.map(item => {
@@ -226,7 +374,7 @@ def run_test(webdriver_binary):
                 const captionsVisible = document.querySelector('#mouse-field-viewMode').value !== 'icons';
                 const flowGeometryInBounds = centerX - centerRadius >= 0 && centerX + centerRadius <= viewBox.width
                     && centerY - centerRadius >= 0 && centerY + centerRadius <= viewBox.height
-                    && flowTargets.length >= 5 && flowTargets.every(item => {
+                    && flowTargets.length === 3 && flowTargets.every(item => {
                         const x = Number(item.dataset.targetX);
                         const y = Number(item.dataset.targetY);
                         const radius = Math.max(24, Number(document.querySelector('#mouse-field-nodeSize').value)) / 2;
@@ -327,6 +475,32 @@ def run_test(webdriver_binary):
                     dropdownSyncedToggle,
                     edgePolicy: edgePolicy.value,
                     initialViewMode,
+                    homeOrderIsStable,
+                    homeIconsMatchNativeDescriptors,
+                    pageHomeIsEnabled,
+                    pageContextHomeIsEmpty,
+                    emptyShortcutsHomeIsDisabled,
+                    pageHomeSamplesAreReadOnly,
+                    noNativeSamplesWhenDisabled,
+                    oneReloadInHome,
+                    oneSavedReloadAlias,
+                    changedAliasMovedToShortcuts,
+                    changedAliasPreservedInShortcuts,
+                    removedNewTabHasNoFabricatedAction,
+                    siteControlsAreDistinctSamples,
+                    removedSettingsHasNoFakeFallback,
+                    tabAliasHome,
+                    siteAliasHome,
+                    toolsAliasHome,
+                    contextSamplesAreReadOnly,
+                    branchModeHasOneMenu,
+                    branchSamplesReadOnly,
+                    branchSamplesSuppressedWhenDisabled,
+                    branchDisabledContextIsEmpty,
+                    savedAliasesRemainWhenNativeMenuIsOff,
+                    branchAliasesRemainInLibraryWithoutRootDuplicates,
+                    branchAddUsesRealRoot,
+                    branchAddDoesNotSerializePreviewIds,
                     legacyViewModeMigrated,
                     labeledLayout,
                     labeledGeometryConsistent,
@@ -376,6 +550,15 @@ def run_test(webdriver_binary):
                 };
             """)
             assert mouse_setup["mode"] and mouse_setup["layout"] == "spiral" and mouse_setup["radius"] == 145, mouse_setup
+            assert mouse_setup["homeOrderIsStable"] and mouse_setup["homeIconsMatchNativeDescriptors"] and mouse_setup["pageHomeIsEnabled"] and mouse_setup["pageContextHomeIsEmpty"] and mouse_setup["emptyShortcutsHomeIsDisabled"], mouse_setup
+            assert mouse_setup["pageHomeSamplesAreReadOnly"] and mouse_setup["noNativeSamplesWhenDisabled"], mouse_setup
+            assert mouse_setup["oneReloadInHome"] and mouse_setup["oneSavedReloadAlias"] == 1, mouse_setup
+            assert mouse_setup["changedAliasMovedToShortcuts"] and mouse_setup["changedAliasPreservedInShortcuts"], mouse_setup
+            assert mouse_setup["removedNewTabHasNoFabricatedAction"] and mouse_setup["siteControlsAreDistinctSamples"] and mouse_setup["removedSettingsHasNoFakeFallback"], mouse_setup
+            assert mouse_setup["tabAliasHome"] and mouse_setup["siteAliasHome"] and mouse_setup["toolsAliasHome"], mouse_setup
+            assert mouse_setup["contextSamplesAreReadOnly"] and mouse_setup["branchModeHasOneMenu"] and mouse_setup["branchSamplesReadOnly"], mouse_setup
+            assert mouse_setup["branchSamplesSuppressedWhenDisabled"] and mouse_setup["branchDisabledContextIsEmpty"] and mouse_setup["savedAliasesRemainWhenNativeMenuIsOff"], mouse_setup
+            assert mouse_setup["branchAliasesRemainInLibraryWithoutRootDuplicates"] and mouse_setup["branchAddUsesRealRoot"] and mouse_setup["branchAddDoesNotSerializePreviewIds"], mouse_setup
             assert mouse_setup["quickClick"] == "radial" and mouse_setup["quickToggleChecked"] and mouse_setup["toggleSyncedDropdown"] and mouse_setup["dropdownSyncedToggle"], mouse_setup
             assert mouse_setup["edgePolicy"] == "flow" and mouse_setup["previewAnchor"] == "top-left", mouse_setup
             assert mouse_setup["initialViewMode"] == "icons-labels" and mouse_setup["legacyViewModeMigrated"] and mouse_setup["viewMode"] == "icons" and not mouse_setup["showConnections"] and mouse_setup["compatibilityLabelsDerived"], mouse_setup

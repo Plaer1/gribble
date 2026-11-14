@@ -507,13 +507,35 @@ export function createRadialPreview(svg, callbacks)
                 "data-caption-top": safePosition.y + Math.max(24, radial.nodeSize) / 2 + 3,
                 "data-caption-bottom": safePosition.y + Math.max(24, radial.nodeSize) / 2 + 27,
             } : {};
-            const group = node("g", { class: `radial-preview-item${entry.previewOnly ? " is-native-sample" : ""}`, transform: `translate(${initial.x} ${initial.y})`, "data-target-x": safePosition.x, "data-target-y": safePosition.y, ...captionBounds, "aria-hidden": entry.previewOnly || !radial.animatedHitTargets, tabindex: !entry.previewOnly && radial.animatedHitTargets ? 0 : -1, role: !entry.previewOnly && radial.animatedHitTargets ? "button" : "presentation", "data-entry-id": entry.previewOnly ? undefined : entry.id, "aria-pressed": !entry.previewOnly && entry.id === selectedId, "aria-label": entry.kind === "command" && !entry.available ? `${entry.label || entry.command}, unavailable` : (entry.label || entry.command || entry.url || "Untitled shortcut") });
+            const isNavigablePreview = entry.previewHome && !entry.previewDisabled;
+            const isPassivePreview = entry.previewOnly && !entry.previewHome;
+            const groupClasses = ["radial-preview-item"];
+            if (entry.previewOnly && !entry.previewHome) groupClasses.push("is-native-sample");
+            if (entry.previewHome) groupClasses.push("is-preview-home");
+            if (entry.previewDisabled) groupClasses.push("is-disabled-home");
+            const entryName = entry.label || entry.command || entry.url || "Untitled shortcut";
+            const previewDescription = entry.previewDescription
+                || (entry.previewNativeAlias ? "Saved shortcut remains editable; a matching native action is shown only once." : undefined);
+            const group = node("g", {
+                class: groupClasses.join(" "), transform: `translate(${initial.x} ${initial.y})`,
+                "data-target-x": safePosition.x, "data-target-y": safePosition.y, ...captionBounds,
+                "data-preview-home-id": entry.previewHome ? entry.id : undefined,
+                "aria-hidden": !entry.previewOnly && !radial.animatedHitTargets,
+                tabindex: radial.animatedHitTargets && !entry.previewDisabled && (!entry.previewOnly || isNavigablePreview) ? 0 : -1,
+                role: isPassivePreview ? "img" : (radial.animatedHitTargets && !entry.previewDisabled && (!entry.previewOnly || isNavigablePreview) ? "button" : "presentation"),
+                "data-entry-id": entry.previewOnly ? undefined : entry.id,
+                "aria-pressed": !entry.previewOnly && entry.id === selectedId,
+                "aria-disabled": entry.previewDisabled ? "true" : undefined,
+                "aria-label": entry.kind === "command" && !entry.available ? `${entryName}, unavailable` : entryName,
+                "aria-description": previewDescription,
+                title: previewDescription,
+            });
             group.style.setProperty("--hover-scale", String(radial.hoverScale));
             group.append(node("circle", { r: clamp(radial.nodeSize * scale / 2, 14, 54), class: "radial-preview-node" }));
             const marker = entry.kind === "submenu" ? "›" : entry.kind === "url" ? "↗" : entry.available === false ? "?" : "•";
             let iconPath = null;
             if (entry.kind === "submenu")
-                iconPath = "folder.svg";
+                iconPath = entry.icon || "folder.svg";
             else if (entry.kind === "url")
                 iconPath = "external-link.svg";
             else if (entry.previewOnly)
@@ -540,25 +562,44 @@ export function createRadialPreview(svg, callbacks)
             if (entry.available === false)
                 group.classList.add("is-unavailable");
             svg.append(group);
-            if (entry.previewOnly)
+            if (entry.previewOnly && !isNavigablePreview)
                 return;
-            const interaction = radial.animatedHitTargets ? group : node("circle", { cx: safePosition.x, cy: safePosition.y, r: clamp(radial.nodeSize * scale * 0.72, 18, 66), class: "radial-preview-hit-target", tabindex: 0, role: "button", "data-entry-id": entry.id, "aria-pressed": entry.id === selectedId, "aria-label": entry.kind === "command" && !entry.available ? `${entry.label || entry.command}, unavailable` : (entry.label || entry.command || entry.url || "Untitled shortcut") });
+            if (entry.previewDisabled)
+                return;
+            const interaction = radial.animatedHitTargets ? group : node("circle", {
+                cx: safePosition.x, cy: safePosition.y, r: clamp(radial.nodeSize * scale * 0.72, 18, 66),
+                class: "radial-preview-hit-target", tabindex: 0, role: "button",
+                "data-entry-id": entry.previewOnly ? undefined : entry.id,
+                "data-preview-home-id": entry.previewHome ? entry.id : undefined,
+                "aria-pressed": !entry.previewOnly && entry.id === selectedId,
+                "aria-label": entryName,
+                "aria-description": previewDescription,
+            });
             interaction.addEventListener("pointerenter", () => group.classList.add("is-hovered"));
             interaction.addEventListener("pointerleave", () => group.classList.remove("is-hovered"));
             interaction.addEventListener("click", event => {
                 event.stopPropagation();
+                if (entry.previewHome) {
+                    callbacks.enter(entry.id);
+                    return;
+                }
                 if (event.detail > 1 && entry.kind === "submenu" && selectedId === entry.id)
                     callbacks.enter(entry.id);
                 else
                     callbacks.select(entry.id);
             });
             interaction.addEventListener("keydown", event => {
+                if (entry.previewHome) {
+                    if (event.key === "Enter" || event.key === " " || event.key === "ArrowRight") { event.preventDefault(); callbacks.enter(entry.id); }
+                    if (event.key === "ArrowLeft" && submenu) { event.preventDefault(); callbacks.back(); }
+                    return;
+                }
                 if (event.key === "Enter" || event.key === " ") { event.preventDefault(); callbacks.select(entry.id); }
                 if (event.key === "ArrowRight" && entry.kind === "submenu") { event.preventDefault(); callbacks.enter(entry.id); }
                 if (event.key === "ArrowLeft" && submenu) { event.preventDefault(); callbacks.back(); }
             });
             interaction.addEventListener("pointerdown", event => {
-                if (event.button !== 0) return;
+                if (entry.previewHome || event.button !== 0) return;
                 dragId = entry.id;
                 dragTarget = entry.id;
                 pointerId = event.pointerId;
