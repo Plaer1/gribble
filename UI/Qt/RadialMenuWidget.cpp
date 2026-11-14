@@ -819,13 +819,17 @@ bool RadialMenuWidget::radial_shows_labels() const
 int RadialMenuWidget::hit_test(QPointF point) const
 {
     for (qsizetype index = m_geometry.nodes.size() - 1; index >= 0; --index) {
-        auto rect = m_geometry.nodes[index].rect.translated(-QPointF(geometry().topLeft()));
-        if (index < m_offsets.size() && m_options.animated_hit_targets)
-            rect.translate(m_offsets[index]);
-        if (!rect.contains(point))
-            continue;
+        auto logical_rect = m_geometry.nodes[index].rect.translated(-QPointF(geometry().topLeft()));
+        auto target_rect = m_options.animated_hit_targets ? rendered_node_rect(index) : logical_rect;
         auto item_index = m_geometry.nodes[index].item_index;
         if (item_index < 0 || static_cast<size_t>(item_index) >= m_items.size())
+            continue;
+
+        auto labels_only = m_options.view_mode == Web::Interaction::RadialMenuViewMode::Labels;
+        auto hits_node = !labels_only && target_rect.contains(point);
+        auto hits_caption = radial_shows_labels() && !m_items[item_index].label.isEmpty()
+            && rendered_caption_rect(target_rect).adjusted(-3, -1, 3, 1).contains(point);
+        if (!hits_node && !hits_caption)
             continue;
         if (!m_items[item_index].enabled)
             return -1;
