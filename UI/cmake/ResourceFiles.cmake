@@ -166,7 +166,6 @@ set(RADIAL_COMMAND_ICONS
     debug-dump-gc-graph.svg
     debug-report-leaked-documents.svg
     debug-collect-garbage.svg
-)
     add-bookmark-folder.svg
     bookmark-delete.svg
     bookmark-delete-folder.svg
@@ -195,6 +194,7 @@ set(RADIAL_COMMAND_ICONS
     spelling-ignore.svg
     spelling-learn.svg
     translate-quality.svg
+)
 list(TRANSFORM RADIAL_COMMAND_ICONS PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/icons/commands/")
 
 set(CONTENT_BLOCKING_RESOURCES
@@ -245,6 +245,10 @@ list(TRANSFORM ABOUT_PAGES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/abo
 set(ABOUT_NEWTAB_RESOURCES
     newtab.js
     newtab.css
+    weather.js
+    effects.js
+    LICENSE.open-clank
+    PROVENANCE.md
 )
 list(TRANSFORM ABOUT_NEWTAB_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/newtab/")
 

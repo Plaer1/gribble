@@ -456,7 +456,7 @@ export function createRadialPreview(svg, callbacks)
         svg.setAttribute("role", "group");
         svg.setAttribute("aria-label", "Non-executing radial menu preview");
         svg.style.setProperty("--preview-opacity", String(radial.menuOpacity));
-        svg.style.setProperty("--preview-dim", String(radial.dimOpacity));
+        svg.style.setProperty("--preview-dim", "0");
         const veil = node("rect", { x: 0, y: 0, width, height, class: "radial-preview-veil" });
         svg.append(veil);
         if (radial.edgePolicy === "flow" && (Math.abs(canvasGeometry.rawAnchor.x - center.x) > 0.5 || Math.abs(canvasGeometry.rawAnchor.y - center.y) > 0.5))
@@ -465,6 +465,15 @@ export function createRadialPreview(svg, callbacks)
             ? canvasGeometry.centerRadius
             : Math.max(8, radial.deadZone * scale);
         svg.append(node("circle", { cx: center.x, cy: center.y, r: deadZoneRadius, class: "radial-preview-dead-zone" }));
+        if (radial.showConnections) {
+            for (const position of positions) {
+                if (position)
+                    svg.append(node("line", { x1: center.x, y1: center.y, x2: position.x, y2: position.y, class: "radial-preview-connection" }));
+            }
+        }
+        const viewMode = radial.viewMode ?? (radial.showLabels === false ? "icons" : "icons-labels");
+        const showLabels = viewMode !== "icons";
+        const showIcons = viewMode !== "labels";
         const centerAction = submenu || radial.centerAction === "cancel";
         const centerNode = node("circle", { cx: center.x, cy: center.y, r: Math.max(17, radial.nodeSize * scale * 0.38), class: "radial-preview-center", role: centerAction ? "button" : "img", tabindex: centerAction ? 0 : -1, "aria-label": submenu ? (radial.centerAction === "cancel" ? "Cancel preview" : "Back to parent") : (radial.centerAction === "cancel" ? "Dismiss preview" : "Preview origin") });
         const activateCenter = () => {
@@ -494,8 +503,22 @@ export function createRadialPreview(svg, callbacks)
             group.style.setProperty("--hover-scale", String(radial.hoverScale));
             group.append(node("circle", { r: clamp(radial.nodeSize * scale / 2, 14, 54), class: "radial-preview-node" }));
             const marker = entry.kind === "submenu" ? "›" : entry.kind === "url" ? "↗" : entry.available === false ? "?" : "•";
-            group.append(node("text", { x: 0, y: 5, class: "radial-preview-glyph", "text-anchor": "middle" }, marker));
-            if (radial.showLabels) {
+            let iconPath = null;
+            if (entry.kind === "submenu")
+                iconPath = "folder.svg";
+            else if (entry.kind === "url")
+                iconPath = "external-link.svg";
+            else if (entry.previewOnly || !entry.command)
+                iconPath = "browser-action.svg";
+            else if (entry.available !== false && /^COMMAND_[A-Z0-9_]+$/.test(entry.command))
+                iconPath = `${entry.command.slice("COMMAND_".length).toLowerCase().replaceAll("_", "-")}.svg`;
+            if (showIcons && iconPath) {
+                const iconSize = Math.min(28, Math.max(16, radial.nodeSize * scale * 0.48));
+                group.append(node("image", { href: `resource://ladybird/icons/commands/${iconPath}`, x: -iconSize / 2, y: -iconSize / 2, width: iconSize, height: iconSize, class: "radial-preview-icon", "aria-hidden": "true" }));
+            } else if (showIcons) {
+                group.append(node("text", { x: 0, y: 5, class: "radial-preview-glyph", "text-anchor": "middle" }, marker));
+            }
+            if (showLabels) {
                 const label = entry.label || entry.command || entry.url || (entry.kind === "submenu" ? "Folder" : "Untitled");
                 const max = Math.max(8, Math.min(entries.length > 10 ? 12 : 80, Math.floor(radial.labelWidth / 7)));
                 const display = label.length > max ? `${label.slice(0, max - 1)}…` : label;

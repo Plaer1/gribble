@@ -1303,6 +1303,41 @@
                 border-top: none;
             }
 
+            body.searching #tab-appearance .settings-group-heading { display: none; }
+            @media (min-width: 1024px) {
+                #tab-appearance > .card .card-body.settings-group-grid,
+                #tab-tabs > .card:first-of-type .card-body {
+                    display: grid;
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                    column-gap: 1.5rem;
+                    align-items: start;
+                }
+                #tab-appearance .settings-group-heading,
+                #tab-tabs > .card:first-of-type .card-body > h4,
+                #tab-tabs > .card:first-of-type .card-body > hr,
+                #tab-tabs > .card:first-of-type .card-body > .card-group:has(.paired-setting-controls) {
+                    grid-column: 1 / -1;
+                }
+                #tab-appearance .card-group:has(#color-theme),
+                #tab-appearance .card-group:has(#website-color-scheme),
+                #tab-appearance .card-group:has(#default-zoom-level) {
+                    grid-column: 1 / -1;
+                }
+                #tab-appearance .card-group,
+                #tab-tabs > .card:first-of-type .card-body > .card-group {
+                    min-width: 0;
+                    align-self: stretch;
+                }
+            }
+            @media (max-width: 1023px) {
+                #tab-appearance > .card .card-body.settings-group-grid,
+                #tab-tabs > .card:first-of-type .card-body {
+                    display: grid;
+                    grid-template-columns: minmax(0, 1fr);
+                }
+                #tab-appearance .settings-group-heading { grid-column: 1; }
+            }
+
             @media (max-width: 720px) {
                 body {
                     grid-template-columns: minmax(0, 1fr);
@@ -1422,7 +1457,8 @@
             <p id="search-empty" class="search-empty" hidden>No settings match this search.</p>
             <div class="tab-panel active" id="tab-appearance" data-title="Appearance">
                 <div class="card">
-                    <div class="card-body">
+                    <div class="card-body settings-group-grid">
+                        <h4 class="settings-group-heading">Theme and color</h4>
                         <div class="card-group inline-container">
                             <span>Theme</span>
                             <div id="interface-theme" class="segmented" role="radiogroup" aria-label="Theme">
@@ -1496,6 +1532,7 @@
                                 <label><input type="radio" name="website-color-scheme" value="dark" />Dark</label>
                             </div>
                         </div>
+                        <h4 class="settings-group-heading">Interface controls</h4>
                         <div class="card-group inline-container">
                             <label for="enable-force-dark">
                                 Force dark mode
@@ -1569,23 +1606,43 @@
                             </details>
                         </section>
                         <section class="mouse-preview-pane" aria-label="Shortcut tree and preview">
-                            <div class="mouse-toolbar"><label for="mouse-preview-context">Example context</label><select id="mouse-preview-context"><option value="page">Page background</option><option value="link">Link</option><option value="image">Image</option><option value="media">Media</option><option value="editable">Editable field</option><option value="selection">Selected text</option></select><label for="mouse-preview-anchor">Preview origin</label><select id="mouse-preview-anchor"><option value="center">Center</option><option value="left">Left edge</option><option value="right">Right edge</option><option value="top">Top edge</option><option value="bottom">Bottom edge</option><option value="top-left">Upper-left corner</option><option value="top-right">Upper-right corner</option><option value="bottom-left">Lower-left corner</option><option value="bottom-right">Lower-right corner</option></select></div>
-                            <p id="mouse-preview-breadcrumb" class="description">Shortcut preview · Top level</p>
-                            <div class="mouse-preview-frame"><svg id="mouse-radial-preview" viewBox="0 0 520 390" role="group" aria-label="Non-executing radial menu preview"></svg></div>
-                            <p class="description">The preview uses sample contexts and a scrollable artboard to keep every shortcut selectable. The native popup fits the screen and can show a different number of actions for each context.</p>
+                            <div class="mouse-toolbar"><label for="mouse-preview-context">Sample context</label><select id="mouse-preview-context"><option value="page">Page background</option><option value="link">Link</option><option value="image">Image</option><option value="media">Media</option><option value="editable">Editable field</option><option value="selection">Selected text</option></select><label for="mouse-preview-anchor">Preview origin</label><select id="mouse-preview-anchor"><option value="center">Center</option><option value="left">Left edge</option><option value="right">Right edge</option><option value="top">Top edge</option><option value="bottom">Bottom edge</option><option value="top-left">Upper-left corner</option><option value="top-right">Upper-right corner</option><option value="bottom-left">Lower-left corner</option><option value="bottom-right">Lower-right corner</option></select></div>
+                            <p id="mouse-preview-breadcrumb" class="description">Preview · Page background · Top level</p>
+                            <div class="mouse-playground" aria-label="Interactive context samples; no sample action is executed">
+                                <div class="mouse-preview-frame">
+                                    <div class="mouse-playground-targets" aria-label="Choose a sample context">
+                                        <button type="button" data-mouse-sample-context="page" aria-current="true">Page</button>
+                                        <a href="#mouse-preview-link" data-mouse-sample-context="link">Sample link</a>
+                                        <button type="button" data-mouse-sample-context="image"><span class="mouse-sample-picture" aria-hidden="true"></span>Image</button>
+                                        <button type="button" data-mouse-sample-context="media">Media</button>
+                                        <button type="button" data-mouse-sample-context="selection">Selected text</button>
+                                        <label data-mouse-sample-context="editable">Editable sample<input type="text" value="Try typing here" aria-label="Editable sample context" /></label>
+                                    </div>
+                                    <div class="mouse-sample-surface">
+                                        <p class="mouse-sample-page">A sample page with a <a href="#mouse-preview-link" data-mouse-sample-context="link">project link</a>.</p>
+                                        <div class="mouse-sample-image" data-mouse-sample-context="image" role="img" aria-label="Decorative sample image"><span>Image sample</span></div>
+                                        <div class="mouse-sample-selection" data-mouse-sample-context="selection">Select this example text to preview selection shortcuts.</div>
+                                        <button type="button" class="mouse-sample-media" data-mouse-sample-context="media">Muted media preview — no network</button>
+                                        <label class="mouse-sample-editable" data-mouse-sample-context="editable">Editable field <input type="text" value="Type in this example field" aria-label="Example website field" /></label>
+                                    </div>
+                                    <svg id="mouse-radial-preview" viewBox="0 0 520 390" role="group" aria-label="Non-executing radial menu preview"></svg>
+                                </div>
+                            </div>
+                            <p class="description">Choose a sample or hover it to change the visible actions. The preview never runs commands or opens links. New shortcuts start in the selected context; choose All contexts in the inspector to make one appear everywhere.</p>
                             <p id="mouse-preview-flow-note" class="description" role="status">Flow preview keeps every entry on this canvas. Native menus fit full-size targets into available space and page remaining entries.</p>
                             <div class="mouse-entry-layout">
                                 <section class="mouse-entry-list-pane" aria-labelledby="mouse-entry-list-heading">
                                     <div class="mouse-section-heading"><h4 id="mouse-entry-list-heading">Shortcut tree</h4><button id="mouse-preview-back" class="secondary-button" type="button" disabled>Back to parent</button></div>
                                     <ol id="mouse-entry-tree" class="mouse-entry-tree" role="tree" aria-label="Radial shortcut tree"></ol>
-                                    <div class="mouse-add-entry">
-                                        <label for="mouse-add-command-select">Add browser command</label><select id="mouse-add-command-select"></select><button id="mouse-add-command" class="secondary-button" type="button">Add command</button>
-                                        <button id="mouse-add-folder" class="secondary-button" type="button">Add folder</button>
+                                    <details class="mouse-add-entry">
+                                        <summary>Add shortcut</summary>
+                                        <label for="mouse-add-command-select">Browser command</label><select id="mouse-add-command-select"></select><button id="mouse-add-command" class="secondary-button" type="button">Add command to selected context</button>
+                                        <button id="mouse-add-folder" class="secondary-button" type="button">Add folder to selected context</button>
                                         <label for="mouse-new-url-label">URL shortcut label</label><input id="mouse-new-url-label" maxlength="80" placeholder="Open project site" />
                                         <label for="mouse-new-url">URL (http, https, or about)</label><input id="mouse-new-url" maxlength="2048" inputmode="url" placeholder="https://example.com" />
                                         <label class="mouse-inline-control"><input id="mouse-new-url-background" type="checkbox" />Open in a background tab (off opens a foreground tab)</label><button id="mouse-add-url" class="secondary-button" type="button">Add URL shortcut</button>
                                         <p id="mouse-command-catalog-status" class="description" role="status">Waiting for browser commands…</p>
-                                    </div>
+                                    </details>
                                 </section>
                                 <section id="mouse-entry-inspector" class="mouse-inspector-pane" aria-labelledby="mouse-inspector-heading">
                                     <h4 id="mouse-inspector-heading">Selected item</h4><p id="mouse-entry-kind-label" class="description">No item selected</p>
@@ -1602,7 +1659,7 @@
                                     </div>
                                 </section>
                             </div>
-                            <details class="mouse-presets"><summary>Motion presets and reset</summary><p class="description">Presets change actual motion values and keep your shortcut tree. Reset tuning restores the built-in layout and motion values while keeping shortcuts and mode.</p><div class="mouse-action-row"><button id="mouse-preset-snappy" type="button" class="secondary-button">Snappy</button><button id="mouse-preset-bouncy" type="button" class="secondary-button">Bouncy</button><button id="mouse-preset-floaty" type="button" class="secondary-button">Floaty</button><button id="mouse-reset-tuning" type="button" class="secondary-button">Reset tuning</button><button id="mouse-reset-defaults" type="button" class="secondary-button">Restore all defaults…</button></div></details>
+                            <details class="mouse-presets"><summary>More: presets, reset, import and export</summary><p class="description">Presets change actual motion values and keep your shortcut tree. Reset tuning restores the built-in layout and motion values while keeping shortcuts and mode.</p><div class="mouse-action-row"><button id="mouse-preset-snappy" type="button" class="secondary-button">Snappy</button><button id="mouse-preset-bouncy" type="button" class="secondary-button">Bouncy</button><button id="mouse-preset-floaty" type="button" class="secondary-button">Floaty</button><button id="mouse-reset-tuning" type="button" class="secondary-button">Reset tuning</button><button id="mouse-reset-defaults" type="button" class="secondary-button">Restore all defaults…</button></div></details>
                             <div class="mouse-apply-row"><button id="mouse-apply" type="button" class="primary-button" disabled>Apply Mouse settings</button><span class="description">Changes stay local until you Apply.</span></div>
                         </section>
                     </div>
@@ -1868,7 +1925,7 @@
                             <input id="tabs-on-top" type="checkbox" switch />
                         </div>
                         <div class="card-group inline-container">
-                            <label for="tab-inline-address-editing">Edit tab addresses in the tab strip (experimental)<p class="description">Single-click a tab to edit its address. Double-click-to-close takes priority when enabled. Rename Tab stays in the context menu.</p></label>
+                            <label for="tab-inline-address-editing">Edit tab addresses in the tab strip (experimental)<p class="description">Double-click a tab to edit its address. A normal single-click selects it. Rename Tab stays in the context menu.</p></label>
                             <input id="tab-inline-address-editing" type="checkbox" switch />
                         </div>
                         <div class="card-group inline-container hidden" id="vertical-tabs-expand-row">

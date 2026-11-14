@@ -115,6 +115,28 @@ def run_test(webdriver_binary):
                 mode.checked = true;
                 mode.dispatchEvent(new Event('change', {bubbles: true}));
                 const quickToggle = document.querySelector('#mouse-quick-radial');
+                const viewMode = document.querySelector('#mouse-field-viewMode');
+                const connections = document.querySelector('#mouse-field-showConnections');
+                const initialViewMode = viewMode.value;
+                const initialConnectionsVisible = document.querySelectorAll('#mouse-radial-preview .radial-preview-connection').length > 0;
+                document.querySelector('#mouse-export').click();
+                const legacyConfig = JSON.parse(document.querySelector('#mouse-json').value);
+                delete legacyConfig.radial.viewMode;
+                legacyConfig.radial.showLabels = false;
+                document.querySelector('#mouse-json').value = JSON.stringify(legacyConfig);
+                document.querySelector('#mouse-import').click();
+                const legacyViewModeMigrated = viewMode.value === 'icons';
+                viewMode.value = 'icons';
+                viewMode.dispatchEvent(new Event('change', {bubbles: true}));
+                connections.checked = false;
+                connections.dispatchEvent(new Event('change', {bubbles: true}));
+                const commandIconUsesStableId = [...document.querySelectorAll('#mouse-radial-preview image')]
+                    .some(image => image.getAttribute('href') === 'resource://ladybird/icons/commands/page-back.svg');
+                const compatibilityLabelsDerived = (() => {
+                    document.querySelector('#mouse-export').click();
+                    const exported = JSON.parse(document.querySelector('#mouse-json').value);
+                    return exported.radial.viewMode === 'icons' && exported.radial.showLabels === false && exported.radial.showConnections === false;
+                })();
                 quickToggle.checked = true;
                 quickToggle.dispatchEvent(new Event('change', {bubbles: true}));
                 const toggleSyncedDropdown = document.querySelector('#mouse-field-quickClick').value === 'radial';
@@ -127,6 +149,12 @@ def run_test(webdriver_binary):
                 const edgePolicy = document.querySelector('#mouse-field-edgePolicy');
                 edgePolicy.value = 'flow';
                 edgePolicy.dispatchEvent(new Event('change', {bubbles: true}));
+                const previewContext = document.querySelector('#mouse-preview-context');
+                const hashBeforeSample = location.hash;
+                document.querySelector('[data-mouse-sample-context="link"]').click();
+                const sampleContextUpdatesMenu = previewContext.value === 'link'
+                    && document.querySelector('[data-mouse-sample-context="link"]').getAttribute('aria-current') === 'true'
+                    && location.hash === hashBeforeSample;
                 const previewAnchor = document.querySelector('#mouse-preview-anchor');
                 previewAnchor.value = 'top-left';
                 previewAnchor.dispatchEvent(new Event('change', {bubbles: true}));
@@ -225,6 +253,18 @@ def run_test(webdriver_binary):
                 const config = JSON.parse(document.querySelector('#mouse-json').value);
                 const folder = config.radial.entries.find(entry => entry.id === folderId);
                 const childOrder = folder?.children.filter(entry => entry.kind === 'command').map(entry => entry.command);
+                const addedURL = folder?.children.find(entry => entry.kind === 'url');
+                const folderRowForPreview = [...document.querySelectorAll('#mouse-entry-tree button.mouse-entry-row')]
+                    .find(row => row.dataset.entryId === folderId);
+                folderRowForPreview?.click();
+                document.querySelector('#mouse-entry-open-folder').click();
+                const previewSvg = document.querySelector('#mouse-radial-preview');
+                previewContext.value = 'page';
+                previewContext.dispatchEvent(new Event('change', {bubbles: true}));
+                const urlHiddenOnPage = !previewSvg.querySelector(`[data-entry-id="${addedURL?.id}"]`);
+                previewContext.value = 'link';
+                previewContext.dispatchEvent(new Event('change', {bubbles: true}));
+                const urlVisibleOnLink = !!previewSvg.querySelector(`[data-entry-id="${addedURL?.id}"]`);
                 const safeURL = folder?.children.find(entry => entry.kind === 'url');
                 const urlAdded = !!safeURL && safeURL.background && safeURL.url === 'https://example.test/path';
                 const createdIds = [folderId, ...(folder?.children ?? []).map(entry => entry.id)];
@@ -259,6 +299,17 @@ def run_test(webdriver_binary):
                     toggleSyncedDropdown,
                     dropdownSyncedToggle,
                     edgePolicy: edgePolicy.value,
+                    initialViewMode,
+                    legacyViewModeMigrated,
+                    initialConnectionsVisible,
+                    commandIconUsesStableId,
+                    viewMode: viewMode.value,
+                    showConnections: connections.checked,
+                    compatibilityLabelsDerived,
+                    sampleContextUpdatesMenu,
+                    previewContext: previewContext.value,
+                    urlHiddenOnPage,
+                    urlVisibleOnLink,
                     previewAnchor: flowAnchor,
                     flowCapacity,
                     flowCapacityBounded,
@@ -296,6 +347,10 @@ def run_test(webdriver_binary):
             assert mouse_setup["mode"] and mouse_setup["layout"] == "spiral" and mouse_setup["radius"] == 145, mouse_setup
             assert mouse_setup["quickClick"] == "radial" and mouse_setup["quickToggleChecked"] and mouse_setup["toggleSyncedDropdown"] and mouse_setup["dropdownSyncedToggle"], mouse_setup
             assert mouse_setup["edgePolicy"] == "flow" and mouse_setup["previewAnchor"] == "top-left", mouse_setup
+            assert mouse_setup["initialViewMode"] == "icons-labels" and mouse_setup["legacyViewModeMigrated"] and mouse_setup["viewMode"] == "icons" and not mouse_setup["showConnections"] and mouse_setup["compatibilityLabelsDerived"], mouse_setup
+            assert mouse_setup["initialConnectionsVisible"] and mouse_setup["commandIconUsesStableId"], mouse_setup
+            assert mouse_setup["sampleContextUpdatesMenu"] and mouse_setup["previewContext"] == "link", mouse_setup
+            assert mouse_setup["urlHiddenOnPage"] and mouse_setup["urlVisibleOnLink"], mouse_setup
             assert mouse_setup["flowCapacityBounded"] and mouse_setup["flowPreviewFinite"] and mouse_setup["flowGeometryInBounds"] and mouse_setup["flowTargetsNonOverlapping"] and mouse_setup["flowTotalEntries"] >= 5 and "later pages" in mouse_setup["flowNote"], mouse_setup
             assert mouse_setup["folderHasChildren"] and mouse_setup["childOrder"] == ["COMMAND_PAGE_BACK", "COMMAND_PAGE_REFRESH"], mouse_setup
             assert mouse_setup["unknownPreserved"] and mouse_setup["dirty"], mouse_setup
@@ -374,13 +429,14 @@ def run_test(webdriver_binary):
             )
             assert mouse_reload["mode"] == "radial" and mouse_reload["radial"]["layout"] == "spiral", mouse_reload
             assert mouse_reload["radial"]["quickClick"] == "radial" and mouse_reload["radial"]["edgePolicy"] == "flow", mouse_reload
+            assert mouse_reload["radial"]["viewMode"] == "icons" and mouse_reload["radial"]["showLabels"] is False and mouse_reload["radial"]["showConnections"] is False, mouse_reload
             mouse_reload_controls = script("""return { quickRightClick: document.querySelector('#mouse-quick-radial').checked, edgePolicy: document.querySelector('#mouse-field-edgePolicy').value, previewAnchor: document.querySelector('#mouse-preview-anchor').value };""")
             assert mouse_reload_controls == {"quickRightClick": True, "edgePolicy": "flow", "previewAnchor": "top-left"}, mouse_reload_controls
             assert any(entry.get("command") == "COMMAND_MOUSE_FIXTURE_UNAVAILABLE" for entry in mouse_reload["radial"]["entries"]), mouse_reload
             saved_folder = next((entry for entry in mouse_reload["radial"]["entries"] if entry.get("kind") == "submenu"), None)
             assert saved_folder is not None and [child.get("command") for child in saved_folder["children"] if child.get("kind") == "command"] == ["COMMAND_PAGE_BACK", "COMMAND_PAGE_REFRESH"], mouse_reload
             saved_url = next((child for child in saved_folder["children"] if child.get("kind") == "url"), None) if saved_folder else None
-            assert saved_url and saved_url.get("label") == "Project site" and saved_url.get("url") == "https://example.test/path" and saved_url.get("background") is True and saved_url.get("contexts") == ["all"] and saved_url.get("command") == "" and saved_url.get("children") == [], mouse_reload
+            assert saved_url and saved_url.get("label") == "Project site" and saved_url.get("url") == "https://example.test/path" and saved_url.get("background") is True and saved_url.get("contexts") == ["link"] and saved_url.get("command") == "" and saved_url.get("children") == [], mouse_reload
             reset_draft = script("""
                 const exportConfig = () => { document.querySelector('#mouse-export').click(); return JSON.parse(document.querySelector('#mouse-json').value); };
                 const before = exportConfig();

@@ -141,6 +141,75 @@ TEST_CASE(disabled_builtins_are_not_resolved_and_default_falls_back_without_impl
     remove_settings_file();
 }
 
+TEST_CASE(custom_search_engine_enabled_state_survives_add_edit_reload_and_fallback)
+{
+    remove_settings_file();
+    auto settings = WebView::Settings::create(settings_path());
+    WebView::SearchEngine custom {
+        .name = "Manual Provider"_string,
+        .query_url = "https://manual.example.test/?q=%s"_string,
+        .id = "custom:manual-provider"_string,
+        .nickname = "manual"_string,
+        .image_search = WebView::ImageSearchTemplate {
+            .action_url = "https://manual.example.test/images?image={{imageUrl}}"_string,
+        },
+        .enabled = false,
+    };
+    EXPECT(!settings.add_custom_search_engine(custom).is_error());
+    auto disabled = settings.find_search_engine_by_id("custom:manual-provider"sv);
+    VERIFY(disabled.has_value());
+    EXPECT(!disabled->enabled);
+    EXPECT(!settings.resolve_search_query(WebView::IsPrivate::No, "@manual cats"sv).has_value());
+
+    auto reloaded_disabled = WebView::Settings::create(settings_path());
+    auto persisted_disabled = reloaded_disabled.find_search_engine_by_id("custom:manual-provider"sv);
+    VERIFY(persisted_disabled.has_value());
+    EXPECT(!persisted_disabled->enabled);
+    EXPECT(!reloaded_disabled.resolve_search_query(WebView::IsPrivate::No, "@manual cats"sv).has_value());
+
+    persisted_disabled->enabled = true;
+    EXPECT(!reloaded_disabled.update_custom_search_engine(*persisted_disabled).is_error());
+    auto enabled = reloaded_disabled.find_search_engine_by_id("custom:manual-provider"sv);
+    VERIFY(enabled.has_value());
+    EXPECT(enabled->enabled);
+    auto selection = reloaded_disabled.search_engine_settings();
+    selection.engine = enabled;
+    selection.keep_last_selected_engine = true;
+    reloaded_disabled.set_search_engine_settings(move(selection));
+    selection = reloaded_disabled.search_engine_settings();
+    selection.private_engine_id = "custom:manual-provider"_string;
+    selection.image_engine_id = "custom:manual-provider"_string;
+    selection.last_selected_engine_id = "custom:manual-provider"_string;
+    reloaded_disabled.set_search_engine_settings(move(selection));
+    EXPECT(reloaded_disabled.image_search_engine().has_value());
+
+    enabled = reloaded_disabled.find_search_engine_by_id("custom:manual-provider"sv);
+    VERIFY(enabled.has_value());
+    enabled->enabled = false;
+    EXPECT(!reloaded_disabled.update_custom_search_engine(*enabled).is_error());
+    auto fallback = reloaded_disabled.search_engine_settings().engine;
+    VERIFY(fallback.has_value());
+    EXPECT_EQ(fallback->id, "builtin:google"sv);
+    EXPECT(!reloaded_disabled.search_engine_settings().private_engine_id.has_value());
+    EXPECT(!reloaded_disabled.search_engine_settings().image_engine_id.has_value());
+    EXPECT(!reloaded_disabled.search_engine_settings().last_selected_engine_id.has_value());
+    EXPECT(!reloaded_disabled.image_search_engine().has_value());
+    EXPECT(!reloaded_disabled.resolve_search_query(WebView::IsPrivate::No, "@manual cats"sv).has_value());
+    auto reloaded_again = WebView::Settings::create(settings_path());
+    auto disabled_again = reloaded_again.find_search_engine_by_id("custom:manual-provider"sv);
+    VERIFY(disabled_again.has_value());
+    EXPECT(!disabled_again->enabled);
+    EXPECT_EQ(reloaded_again.search_engine_settings().engine->id, "builtin:google"sv);
+
+    disabled_again->enabled = true;
+    EXPECT(!reloaded_again.update_custom_search_engine(*disabled_again).is_error());
+    auto resolved = reloaded_again.resolve_search_query(WebView::IsPrivate::No, "@manual cats"sv);
+    VERIFY(resolved.has_value());
+    EXPECT_EQ(resolved->engine.id, "custom:manual-provider"sv);
+    EXPECT_EQ(resolved->engine.format_search_query_for_navigation(resolved->query), "https://manual.example.test/?q=cats"sv);
+    remove_settings_file();
+}
+
 TEST_CASE(all_disabled_builtins_and_explicit_none_never_issue_a_search)
 {
     remove_settings_file();

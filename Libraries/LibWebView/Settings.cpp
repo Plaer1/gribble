@@ -2963,7 +2963,6 @@ ErrorOr<void> Settings::add_custom_search_engine(SearchEngine search_engine)
 {
     if (search_engine.id.starts_with_bytes("builtin:"sv))
         return Error::from_string_literal("Custom search engine IDs must not use the built-in namespace");
-    search_engine.enabled = true;
     if (search_engine_name_is_in_use(search_engine.name, effective_builtin_search_engines(), m_custom_search_engines))
         return Error::from_string_literal("A search engine with this name already exists");
     if (search_engine.id.is_empty())
@@ -2991,7 +2990,6 @@ ErrorOr<void> Settings::update_custom_search_engine(SearchEngine search_engine)
 {
     if (search_engine.id.starts_with_bytes("builtin:"sv))
         return Error::from_string_literal("The custom search engine no longer exists");
-    search_engine.enabled = true;
     for (auto& existing : m_custom_search_engines) {
         if (existing.id != search_engine.id)
             continue;
@@ -3006,8 +3004,18 @@ ErrorOr<void> Settings::update_custom_search_engine(SearchEngine search_engine)
             return Error::from_string_literal("A search engine with this nickname already exists");
         search_engine.order = existing.order;
         existing = move(search_engine);
-        if (m_search_engine_settings.engine.has_value() && m_search_engine_settings.engine->id == existing.id)
-            m_search_engine_settings.engine = existing;
+        if (m_search_engine_settings.engine.has_value() && m_search_engine_settings.engine->id == existing.id) {
+            if (existing.enabled)
+                m_search_engine_settings.engine = existing;
+            else
+                m_search_engine_settings.engine = first_enabled_builtin_search_engine();
+        }
+        if (m_search_engine_settings.private_engine_id == existing.id && !existing.enabled)
+            m_search_engine_settings.private_engine_id.clear();
+        if (m_search_engine_settings.last_selected_engine_id == existing.id && !existing.enabled)
+            m_search_engine_settings.last_selected_engine_id.clear();
+        if (m_search_engine_settings.image_engine_id == existing.id && (!existing.enabled || !existing.image_search.has_value()))
+            m_search_engine_settings.image_engine_id.clear();
         persist_settings();
         for (auto& observer : m_observers)
             observer.search_engine_settings_changed();
