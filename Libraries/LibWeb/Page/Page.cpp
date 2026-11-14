@@ -324,42 +324,28 @@ void Page::process_screenshot_requests()
                 client.page_did_take_screenshot({});
                 continue;
             }
-            // Node fragment bounds are in document coordinates, while the compositor screenshot starts at
-            // the visible viewport origin. Translate into viewport coordinates and capture only the visible
-            // intersection; this avoids allocating a bitmap proportional to a long page when an element is
-            // partly scrolled offscreen.
-            auto viewport_rect = enclosing_device_rect(navigable->viewport_rect()).to_type<int>();
-            auto node_rect = enclosing_device_rect(Painting::border_box_rect_of_fragments(*layout_node)).to_type<int>();
-            node_rect.translate_by(-viewport_rect.x(), -viewport_rect.y());
-            auto visible_rect = node_rect.intersected(Gfx::IntRect { 0, 0, viewport_rect.width(), viewport_rect.height() });
-            if (visible_rect.is_empty()) {
+            // Node bounds are in document coordinates. Shift the screenshot's viewport transform to the node's
+            // border-box origin so the allocated image is exactly the selected box, even when the page is scrolled.
+            auto rect = enclosing_device_rect(Painting::border_box_rect_of_fragments(*layout_node)).to_type<int>();
+            if (rect.is_empty()) {
                 client.page_did_take_screenshot({});
                 continue;
             }
-
-            // render_screenshot returns the viewport image with its origin at (0, 0). The target only needs
-            // to extend through the visible element intersection's bottom-right corner; crop away the prefix
-            // after the compositor completes.
-            auto capture_size = Gfx::IntSize { visible_rect.right(), visible_rect.bottom() };
-            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, capture_size);
+            auto viewport_device_offset = Gfx::FloatPoint { -static_cast<float>(rect.x()), -static_cast<float>(rect.y()) };
+            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
                 continue;
             }
             auto bitmap = bitmap_or_error.release_value();
-            auto paint_config = HTML::PaintConfig {};
-            navigable->render_screenshot(bitmap, paint_config, [bitmap, visible_rect, &client](auto result) {
+            HTML::PaintConfig paint_config { .canvas_fill_rect = rect };
+            navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});
                     return;
                 }
-                auto cropped_bitmap = bitmap->cropped(visible_rect);
-                if (cropped_bitmap.is_error()) {
-                    client.page_did_take_screenshot({});
-                    return;
-                }
-                client.page_did_take_screenshot(cropped_bitmap.release_value()->to_shareable_bitmap());
-            });
+                client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
+            }, viewport_device_offset);
         } else {
             Layout::ForcedReadScope read { *navigable->active_document() };
             navigable->active_document()->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);

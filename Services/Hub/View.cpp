@@ -11,6 +11,8 @@
 #include <LibWebView/PageTranslation.h>
 #include <LibDevTools/DevToolsDelegate.h>
 
+#include <errno.h>
+
 namespace Hub {
 
 // The backing stores of a view, as far as the view needs to know. The UI holds the images and shows them, and hears of
@@ -252,8 +254,10 @@ void View::capture_native_node_screenshot(u64 generation, Web::UniqueNodeID node
             if (generation != view.m_native_node_capture_generation)
                 return;
             view.m_native_node_capture_generation = 0;
-            if (auto* ui = ConnectionFromUI::the())
-                ui->async_view_dom_node_screenshot_ready(view.view_id(), generation, {}, MUST(String::formatted("{}", error)));
+            if (auto* ui = ConnectionFromUI::the()) {
+                auto error_message = error.is_errno() && error.code() == ECANCELED ? String {} : MUST(String::formatted("{}", error));
+                ui->async_view_dom_node_screenshot_ready(view.view_id(), generation, {}, move(error_message));
+            }
         });
 }
 

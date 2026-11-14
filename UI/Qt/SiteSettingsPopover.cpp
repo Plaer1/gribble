@@ -302,6 +302,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     });
     m_site_customization_status = new QLabel("Open a web page to see installed customizations.", m_site_page);
     m_site_customization_status->setObjectName("LadybirdSiteSettingsDetail");
+    m_site_customization_status->setTextFormat(Qt::PlainText);
     m_site_customization_status->setWordWrap(true);
     m_site_customization_status->setContentsMargins(10, 0, 10, 4);
     layout->addWidget(m_site_customization_status);
@@ -489,7 +490,12 @@ void SiteSettingsPopover::set_site(Site site)
     }
     m_scripts_site_gate->setEnabled(false);
     m_styles_site_gate->setEnabled(false);
-    m_site_customization_status->setText(m_page_url.is_empty() ? "Open a web page to see installed customizations." : "Loading installed customizations…");
+    if (!m_site_specific_settings_available)
+        m_site_customization_status->setText("Installed customizations are available on HTTP and HTTPS pages.");
+    else if (m_page_url.is_empty())
+        m_site_customization_status->setText("Open a web page to see installed customizations.");
+    else
+        m_site_customization_status->setText("Loading installed customizations…");
     m_site_customization_more->setVisible(false);
     while (auto* item = m_site_customization_layout->takeAt(0)) {
         if (auto* widget = item->widget()) {

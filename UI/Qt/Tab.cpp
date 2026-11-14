@@ -2016,6 +2016,8 @@ void Tab::show_site_settings_popover(QWidget* anchor)
             if (view().url().serialize() != page.current_url)
                 return;
             m_site_settings_popover->set_site_customizations(page);
+            if (m_site_settings_popover_anchor)
+                move_popover_below(*m_site_settings_popover, *m_site_settings_popover_anchor, PopoverAlignment::Leading);
         };
         m_site_settings_popover->on_request_site_customizations = [this](u64 offset) {
             if (!m_site_settings_popover || m_site_settings_popover_url.is_empty() || view().url().serialize() != m_site_settings_popover_url)

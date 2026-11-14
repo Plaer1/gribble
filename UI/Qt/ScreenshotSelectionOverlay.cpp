@@ -83,7 +83,7 @@ ScreenshotSelectionOverlay::ScreenshotSelectionOverlay(QImage frame, QWidget* pa
     layout->setSpacing(INSTRUCTIONS_ROW_SPACING);
     auto* text_layout = new QHBoxLayout;
     text_layout->setSpacing(INSTRUCTIONS_BUTTON_SPACING);
-    auto text = purpose == Purpose::ReportIssue ? tr("Drag to select the part of the page that shows the problem.") : tr("Choose Selection, Element (visible part), or Full Page.");
+    auto text = purpose == Purpose::ReportIssue ? tr("Drag to select the part of the page that shows the problem.") : tr("Choose Selection, Element, or Full Page.");
     text_layout->addWidget(new InstructionsLabel(text, instructions), 1);
     layout->addLayout(text_layout);
 

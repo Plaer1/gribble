@@ -295,13 +295,15 @@ def run_test(webdriver_binary, screenshot_path=None):
                     count: links.length,
                 };
                 strip.scrollLeft = 0;
-                document.querySelector('#favorites-folder').focus();
+                links[0].focus();
+                result.focusedFirst = document.activeElement === links[0];
                 return result;
             """)
             assert end_positions["maxScrollLeft"] > 0 and end_positions["scrollLeftAtEnd"] > 0, end_positions
             assert end_positions["firstAtStartVisible"] and end_positions["lastAtEndVisible"], end_positions
             assert end_positions["count"] == 5, end_positions
-            for _ in range(5):
+            assert end_positions["focusedFirst"], end_positions
+            for _ in range(4):
                 command("actions", {"actions": [{"type": "key", "id": "favorites-keyboard", "actions": [
                     {"type": "keyDown", "value": "\ue004"}, {"type": "keyUp", "value": "\ue004"},
                 ]}]})
