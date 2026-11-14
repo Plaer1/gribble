@@ -66,6 +66,49 @@ TEST_CASE(open_clank_theme_and_bookmarks_bar_new_tab_preference_roundtrip)
     remove_settings_file();
 }
 
+TEST_CASE(new_tab_background_is_optional_until_initialized_and_validates_supported_patterns)
+{
+    remove_settings_file();
+    auto settings = WebView::Settings::create(settings_path());
+    auto initial = settings.serialize_json();
+    auto appearance_json = initial.as_object().get_object("appearance"sv);
+    VERIFY(appearance_json.has_value());
+    EXPECT(!appearance_json->has("newTabBackground"sv));
+
+    auto appearance = settings.appearance();
+    WebView::NewTabBackground background;
+    background.base_color = "#F3EEDB"_string;
+    background.enabled = true;
+    background.pattern = "clanker-gem-drift"_string;
+    background.color = "#23AFC4"_string;
+    background.intensity = 0.72;
+    background.size = 1.4;
+    appearance.new_tab_background = background;
+    settings.set_appearance(move(appearance));
+
+    auto reloaded = WebView::Settings::create(settings_path());
+    VERIFY(reloaded.appearance().new_tab_background.has_value());
+    auto const& persisted = *reloaded.appearance().new_tab_background;
+    EXPECT_EQ(persisted.base_color, "#f3eedb"sv);
+    EXPECT(persisted.enabled);
+    EXPECT_EQ(persisted.pattern, "clanker-gem-drift"sv);
+    EXPECT_EQ(persisted.color, "#23afc4"sv);
+    EXPECT_EQ(persisted.intensity, 0.72);
+    EXPECT_EQ(persisted.size, 1.4);
+
+    write_settings_file(R"({"appearance":{"newTabBackground":{"baseColor":"not-a-color","enabled":true,"pattern":"clanker-lcars","color":"#xyzxyz","intensity":4,"size":0.1}}})"sv);
+    auto retired = WebView::Settings::create(settings_path());
+    VERIFY(retired.appearance().new_tab_background.has_value());
+    auto const& safe = *retired.appearance().new_tab_background;
+    EXPECT_EQ(safe.base_color, ""sv);
+    EXPECT(!safe.enabled);
+    EXPECT_EQ(safe.pattern, "none"sv);
+    EXPECT_EQ(safe.color, ""sv);
+    EXPECT_EQ(safe.intensity, 0.65);
+    EXPECT_EQ(safe.size, 1.0);
+    remove_settings_file();
+}
+
 TEST_CASE(new_builtin_search_engine_catalog_has_stable_profile_independent_routes)
 {
     auto expect_route = [](StringView id, StringView name, StringView url, StringView nickname) {

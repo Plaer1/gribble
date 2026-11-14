@@ -67,46 +67,27 @@ const dashboardSearchInput = document.querySelector("#dashboard-search-query");
 const dashboardSearchStatus = document.querySelector("#dashboard-search-status");
 const dashboardLocalSearchResults = document.querySelector("#dashboard-local-search-results");
 const dashboardEffectsHost = document.querySelector("#dashboard-effects-host");
-const effectsEnabledInput = document.querySelector("#dashboard-effects-enabled");
-const effectsPatternSelect = document.querySelector("#dashboard-effects-pattern");
-const effectsColorInput = document.querySelector("#dashboard-effects-color");
-const effectsAutoColorInput = document.querySelector("#dashboard-effects-auto-color");
-const effectsIntensityInput = document.querySelector("#dashboard-effects-intensity");
-const effectsIntensityValue = document.querySelector("#dashboard-effects-intensity-value");
-const effectsSizeInput = document.querySelector("#dashboard-effects-size");
-const effectsSizeValue = document.querySelector("#dashboard-effects-size-value");
+let backgroundPreferences = { enabled: false, pattern: "none", color: "", intensity: 0.65, size: 1 };
 
-function syncEffectControls() {
-    if (!settings?.effects) return;
-    const preferences = settings.effects;
-    effectsEnabledInput.checked = preferences.enabled === true;
-    effectsPatternSelect.value = preferences.pattern || "none";
-    effectsAutoColorInput.checked = !/^#[0-9a-f]{6}$/i.test(preferences.color || "");
-    effectsColorInput.disabled = effectsAutoColorInput.checked;
-    effectsColorInput.value = effectsAutoColorInput.checked ? "#ffffff" : preferences.color;
-    effectsIntensityInput.value = String(preferences.intensity ?? 0.65);
-    effectsSizeInput.value = String(preferences.size ?? 1);
-    effectsIntensityValue.value = Number(effectsIntensityInput.value).toFixed(2);
-    effectsSizeValue.value = `${Number(effectsSizeInput.value).toFixed(2)}×`;
-    dashboardEffect?.updatePreferences({ ...preferences });
+function applyBackgroundPreferences(value) {
+    if (!value || typeof value !== "object") return;
+    const baseColor = typeof value.baseColor === "string" && /^#[0-9a-f]{6}$/i.test(value.baseColor) ? value.baseColor : "";
+    backgroundPreferences = {
+        enabled: value.enabled === true,
+        pattern: OPEN_CLANK_EFFECT_PATTERNS.includes(value.pattern) ? value.pattern : "none",
+        color: typeof value.color === "string" && /^#[0-9a-f]{6}$/i.test(value.color) ? value.color : "",
+        intensity: Number.isFinite(value.intensity) ? Math.max(0, Math.min(1, value.intensity)) : 0.65,
+        size: Number.isFinite(value.size) ? Math.max(0.25, Math.min(3, value.size)) : 1,
+    };
+    if (baseColor) document.documentElement.style.setProperty("--dashboard-base-color", baseColor);
+    else document.documentElement.style.removeProperty("--dashboard-base-color");
+    dashboardEffect?.updatePreferences(backgroundPreferences);
 }
 
-function initializeEffectPicker() {
-    effectsPatternSelect.replaceChildren();
-    for (const pattern of OPEN_CLANK_EFFECT_PATTERNS) {
-        const option = new Option(pattern === "none" ? "None" : pattern.replaceAll("-", " ").replace(/\b\w/g, character => character.toUpperCase()), pattern);
-        effectsPatternSelect.append(option);
-    }
-    dashboardEffect ??= createDashboardEffect({ host: dashboardEffectsHost, preferences: settings.effects, windowObject: window, documentObject: document, matchMedia: window.matchMedia.bind(window) });
-    syncEffectControls();
+function initializeBackgroundEffect(value) {
+    applyBackgroundPreferences(value);
+    dashboardEffect ??= createDashboardEffect({ host: dashboardEffectsHost, preferences: backgroundPreferences, windowObject: window, documentObject: document, matchMedia: window.matchMedia.bind(window) });
     dashboardEffect.setVisible(document.visibilityState === "visible");
-}
-
-function updateEffectPreference(key, value) {
-    if (!settings?.effects || settingsConflict || resetPending) return;
-    settings.effects = { ...settings.effects, [key]: value };
-    syncEffectControls();
-    scheduleSave();
 }
 
 function setStatus(message) {
@@ -1030,8 +1011,6 @@ function render() {
     renderFavoriteManager();
     renderVisibilityControls();
     renderFavoriteViews();
-    initializeEffectPicker();
-
     widgetGrid.replaceChildren();
     const movable = settings.widgets.filter(widget => widget.kind !== "favorites");
     movable.forEach((widget, movableIndex) => {
@@ -1041,18 +1020,6 @@ function render() {
     });
     startTimers();
 }
-
-effectsEnabledInput.addEventListener("change", () => updateEffectPreference("enabled", effectsEnabledInput.checked));
-effectsPatternSelect.addEventListener("change", () => updateEffectPreference("pattern", effectsPatternSelect.value));
-effectsAutoColorInput.addEventListener("change", () => {
-    effectsColorInput.disabled = effectsAutoColorInput.checked;
-    updateEffectPreference("color", effectsAutoColorInput.checked ? "" : effectsColorInput.value.toLowerCase());
-});
-effectsColorInput.addEventListener("change", () => updateEffectPreference("color", effectsColorInput.value.toLowerCase()));
-effectsIntensityInput.addEventListener("input", () => { effectsIntensityValue.value = Number(effectsIntensityInput.value).toFixed(2); });
-effectsIntensityInput.addEventListener("change", () => updateEffectPreference("intensity", Number(effectsIntensityInput.value)));
-effectsSizeInput.addEventListener("input", () => { effectsSizeValue.value = `${Number(effectsSizeInput.value).toFixed(2)}×`; });
-effectsSizeInput.addEventListener("change", () => updateEffectPreference("size", Number(effectsSizeInput.value)));
 
 document.querySelector("#favorites-source").addEventListener("change", () => {
     if (!settings || settingsConflict || resetPending) return;
@@ -1171,7 +1138,7 @@ document.addEventListener("WebUIMessage", event => {
             return;
         }
         settings = data.settings;
-        initializeEffectPicker();
+        initializeBackgroundEffect(data.newTabBackground);
         favorites = Array.isArray(data.favorites) ? data.favorites : [];
         favoriteCount = Number.isInteger(data.favoriteCount) ? data.favoriteCount : favorites.length;
         favoritesTruncated = Boolean(data.favoritesTruncated);
@@ -1182,6 +1149,8 @@ document.addEventListener("WebUIMessage", event => {
         render();
         if (data.favoritesError)
             setStatus(data.favoritesError);
+    } else if (name === "dashboardBackgroundChanged") {
+        applyBackgroundPreferences(data);
     } else if (name === "dashboardLocalSearchResults") {
         if (!isCanonicalUnsignedDecimalIdentifier(data?.requestId)) return;
         dashboardLocalSearchRequestId = data.requestId;
@@ -1245,7 +1214,6 @@ document.addEventListener("WebUIMessage", event => {
         resetPending = false;
         notesOverBudget = false;
         settings = data.settings;
-        initializeEffectPicker();
         favorites = Array.isArray(data.favorites) ? data.favorites : [];
         favoriteCount = Number.isInteger(data.favoriteCount) ? data.favoriteCount : favorites.length;
         favoritesTruncated = Boolean(data.favoritesTruncated);

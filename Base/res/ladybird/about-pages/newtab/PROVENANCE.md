@@ -28,3 +28,8 @@ Rendering algorithms are adapted from the separately supplied Open Clank referen
 The source's default effect ink is cyan `#62C7E8` for dark mode and blue `#2469D8` for light mode. Its remaining palette swatches are retained; a user color override replaces the primary swatch. Resource adaptations are the 1.8MP total backing-pixel budget, DPR cap 1.75, 180-particle/lane cap, 30fps owner loop, no loop while disabled/hidden/reduced-motion, and disposal on teardown. The effect module excludes whole-app startup, localStorage controls, user identity, authentication and remote emoji update flows.
 
 The project uses GNU AGPL version 3. This directory ships the full license as `LICENSE.open-clank`; the effect module is marked `AGPL-3.0-only`. It has no runtime dependency on the reference checkout.
+
+
+## Retired pattern selection
+
+The historical LCARS renderer remains in this file for provenance and source traceability, but it is no longer selectable through Appearance. Legacy DashboardStore values using LCARS or the unimplemented sweep pattern are normalized to disabled/none for display when imported into canonical Appearance settings. The original legacy DashboardStore JSON is left untouched so those values remain recoverable.

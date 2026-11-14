@@ -227,6 +227,7 @@ static void append_stack_summaries(JsonObject& stats, WebView::TabModel const& m
 NewTabPage::NewTabPage(u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id)
     : WebUIPage(web_ui_id)
     , BookmarkStoreObserver(Application::bookmark_store())
+    , WebView::SettingsObserver(Application::settings())
     , m_is_private(is_private)
     , m_owner_view_id(owner_view_id)
 {
@@ -350,6 +351,53 @@ void NewTabPage::bookmarks_changed()
         send_message("dashboardFavorites"_string, move(favorites));
 }
 
+JsonObject NewTabPage::current_new_tab_background() const
+{
+    JsonObject result;
+    auto const& appearance = Application::settings().appearance();
+    auto background = appearance.new_tab_background.value_or(m_private_new_tab_background.value_or(WebView::NewTabBackground {}));
+    result.set("baseColor"sv, background.base_color);
+    result.set("enabled"sv, background.enabled);
+    result.set("pattern"sv, background.pattern);
+    result.set("color"sv, background.color);
+    result.set("intensity"sv, background.intensity);
+    result.set("size"sv, background.size);
+    return result;
+}
+
+WebView::NewTabBackground NewTabPage::legacy_new_tab_background(JsonObject const& dashboard_settings) const
+{
+    WebView::NewTabBackground background;
+    auto effects = dashboard_settings.get_object("effects"sv);
+    if (!effects.has_value())
+        return background;
+    background.enabled = effects->get_bool("enabled"sv).value_or(false);
+    if (auto pattern = effects->get_string("pattern"sv); pattern.has_value())
+        background.pattern = *pattern;
+    if (auto color = effects->get_string("color"sv); color.has_value())
+        background.color = *color;
+    if (auto intensity = effects->get_double_with_precision_loss("intensity"sv); intensity.has_value())
+        background.intensity = *intensity;
+    if (auto size = effects->get_double_with_precision_loss("size"sv); size.has_value())
+        background.size = *size;
+    JsonObject appearance_json;
+    JsonObject serialized_background;
+    serialized_background.set("baseColor"sv, background.base_color);
+    serialized_background.set("enabled"sv, background.enabled);
+    serialized_background.set("pattern"sv, background.pattern);
+    serialized_background.set("color"sv, background.color);
+    serialized_background.set("intensity"sv, background.intensity);
+    serialized_background.set("size"sv, background.size);
+    appearance_json.set("newTabBackground"sv, move(serialized_background));
+    auto parsed = WebView::Settings::parse_appearance(JsonValue { move(appearance_json) });
+    return parsed.new_tab_background.value_or(WebView::NewTabBackground {});
+}
+
+void NewTabPage::appearance_changed()
+{
+    send_message("dashboardBackgroundChanged"_string, current_new_tab_background());
+}
+
 void NewTabPage::load_dashboard()
 {
     auto store = ensure_dashboard_store();
@@ -366,8 +414,21 @@ void NewTabPage::load_dashboard()
         send_message("dashboardError"_string, move(error));
         return;
     }
+    auto& application_settings = Application::settings();
+    auto appearance = application_settings.appearance();
+    if (!appearance.new_tab_background.has_value()) {
+        auto legacy = legacy_new_tab_background(state.value().settings);
+        if (m_is_private == WebView::IsPrivate::No) {
+            appearance.new_tab_background = legacy;
+            application_settings.set_appearance(move(appearance));
+        } else {
+            // Private dashboard state can supply a session-local fallback, but opening it never persists global Appearance.
+            m_private_new_tab_background = move(legacy);
+        }
+    }
     JsonObject result;
     result.set("settings"sv, state.value().settings);
+    result.set("newTabBackground"sv, current_new_tab_background());
     result.set("private"sv, m_is_private == WebView::IsPrivate::Yes);
     auto const& search_settings = Application::settings().search_engine_settings();
     result.set("searchFieldEnabled"sv, search_settings.search_field_enabled);

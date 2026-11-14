@@ -11,6 +11,18 @@ const browserUIDensity = document.querySelector("#browser-ui-density");
 const chromeRoundness = document.querySelector("#chrome-roundness");
 const chromeRoundnessRange = document.querySelector("#chrome-roundness-range");
 const compactTabTitles = document.querySelector("#compact-tab-titles");
+const newTabBackgroundBaseColor = document.querySelector("#new-tab-background-base-color");
+const newTabBackgroundBaseAuto = document.querySelector("#new-tab-background-base-auto");
+const newTabBackgroundEnabled = document.querySelector("#new-tab-background-enabled");
+const newTabBackgroundPattern = document.querySelector("#new-tab-background-pattern");
+const newTabBackgroundAutoColor = document.querySelector("#new-tab-background-auto-color");
+const newTabBackgroundColor = document.querySelector("#new-tab-background-color");
+const newTabBackgroundIntensity = document.querySelector("#new-tab-background-intensity");
+const newTabBackgroundIntensityValue = document.querySelector("#new-tab-background-intensity-value");
+const newTabBackgroundSize = document.querySelector("#new-tab-background-size");
+const newTabBackgroundSizeValue = document.querySelector("#new-tab-background-size-value");
+const DEFAULT_NEW_TAB_BACKGROUND = Object.freeze({ baseColor: "", enabled: false, pattern: "none", color: "", intensity: 0.65, size: 1 });
+const SUPPORTED_NEW_TAB_PATTERNS = new Set(["none", "dots", "clanker-routefield", "clanker-kene-weave", "clanker-gem-drift", "clanker-emoji-drift", "clanker-matrix-rain", "clanker-emoji-rain", "clanker-blueprint", "synapse", "rain", "constellations", "perlin-flow", "petals", "sparkles", "embers"]);
 
 function segmentedValue(control) {
     return control.querySelector("input:checked")?.value;
@@ -56,9 +68,24 @@ const loadSettings = settings => {
     chromeRoundness.value = String(Number.isInteger(APPEARANCE.chromeRoundness) ? APPEARANCE.chromeRoundness : 50);
     chromeRoundnessRange.value = chromeRoundness.value;
     compactTabTitles.checked = !!APPEARANCE.compactTabTitles;
+    const background = APPEARANCE.newTabBackground || DEFAULT_NEW_TAB_BACKGROUND;
+    newTabBackgroundBaseAuto.checked = !/^#[0-9a-f]{6}$/i.test(background.baseColor || "");
+    newTabBackgroundBaseColor.disabled = newTabBackgroundBaseAuto.checked;
+    newTabBackgroundBaseColor.value = newTabBackgroundBaseAuto.checked ? "#f3eedb" : background.baseColor;
+    newTabBackgroundEnabled.checked = background.enabled === true;
+    newTabBackgroundPattern.value = SUPPORTED_NEW_TAB_PATTERNS.has(background.pattern) ? background.pattern : "none";
+    newTabBackgroundAutoColor.checked = !/^#[0-9a-f]{6}$/i.test(background.color || "");
+    newTabBackgroundColor.disabled = newTabBackgroundAutoColor.checked;
+    newTabBackgroundColor.value = newTabBackgroundAutoColor.checked ? "#62c7e8" : background.color;
+    newTabBackgroundIntensity.value = String(background.intensity ?? 0.65);
+    newTabBackgroundIntensityValue.value = Number(newTabBackgroundIntensity.value).toFixed(2);
+    newTabBackgroundSize.value = String(background.size ?? 1);
+    newTabBackgroundSizeValue.value = `${Number(newTabBackgroundSize.value).toFixed(2)}×`;
 };
 
 function saveAppearance() {
+    // An explicit Appearance edit establishes the new canonical background setting.
+    APPEARANCE.newTabBackground ||= { ...DEFAULT_NEW_TAB_BACKGROUND };
     ladybird.sendMessage("setAppearance", APPEARANCE);
 }
 
@@ -126,6 +153,37 @@ compactTabTitles.addEventListener("change", () => {
     APPEARANCE.compactTabTitles = compactTabTitles.checked;
     saveAppearance();
 });
+
+function currentNewTabBackground() {
+    return { ...DEFAULT_NEW_TAB_BACKGROUND, ...(APPEARANCE.newTabBackground || {}) };
+}
+
+function updateNewTabBackground(key, value) {
+    APPEARANCE.newTabBackground = { ...currentNewTabBackground(), [key]: value };
+    saveAppearance();
+}
+
+newTabBackgroundBaseColor.addEventListener("change", () => {
+    newTabBackgroundBaseAuto.checked = false;
+    updateNewTabBackground("baseColor", newTabBackgroundBaseColor.value.toLowerCase());
+});
+newTabBackgroundBaseAuto.addEventListener("change", () => {
+    newTabBackgroundBaseColor.disabled = newTabBackgroundBaseAuto.checked;
+    updateNewTabBackground("baseColor", newTabBackgroundBaseAuto.checked ? "" : newTabBackgroundBaseColor.value.toLowerCase());
+});
+newTabBackgroundEnabled.addEventListener("change", () => updateNewTabBackground("enabled", newTabBackgroundEnabled.checked));
+newTabBackgroundPattern.addEventListener("change", () => {
+    if (SUPPORTED_NEW_TAB_PATTERNS.has(newTabBackgroundPattern.value)) updateNewTabBackground("pattern", newTabBackgroundPattern.value);
+});
+newTabBackgroundAutoColor.addEventListener("change", () => {
+    newTabBackgroundColor.disabled = newTabBackgroundAutoColor.checked;
+    updateNewTabBackground("color", newTabBackgroundAutoColor.checked ? "" : newTabBackgroundColor.value.toLowerCase());
+});
+newTabBackgroundColor.addEventListener("change", () => updateNewTabBackground("color", newTabBackgroundColor.value.toLowerCase()));
+newTabBackgroundIntensity.addEventListener("input", () => { newTabBackgroundIntensityValue.value = Number(newTabBackgroundIntensity.value).toFixed(2); });
+newTabBackgroundIntensity.addEventListener("change", () => updateNewTabBackground("intensity", Number(newTabBackgroundIntensity.value)));
+newTabBackgroundSize.addEventListener("input", () => { newTabBackgroundSizeValue.value = `${Number(newTabBackgroundSize.value).toFixed(2)}×`; });
+newTabBackgroundSize.addEventListener("change", () => updateNewTabBackground("size", Number(newTabBackgroundSize.value)));
 
 document.addEventListener("WebUIMessage", event => {
     if (event.detail.name === "loadFeatures") {

@@ -7,10 +7,10 @@
     color-scheme: light dark;
     font: var(--browser-ui-font-size, 16px)/1.5 var(--browser-ui-font-family, system-ui), sans-serif;
     --surface: Canvas;
-    --surface-raised: color-mix(in srgb, Canvas 92%, CanvasText 8%);
-    --border: color-mix(in srgb, CanvasText 20%, transparent);
-    --muted: color-mix(in srgb, CanvasText 68%, transparent);
-    --accent: LinkText;
+    --surface-raised: color-mix(in srgb, Canvas 92%, var(--text-color, CanvasText) 8%);
+    --border: color-mix(in srgb, var(--text-color, CanvasText) 20%, transparent);
+    --muted: color-mix(in srgb, var(--text-color, CanvasText) 68%, transparent);
+    --accent: var(--link, LinkText);
     --radius: 1.1rem;
 }
 
@@ -19,8 +19,8 @@
 body {
     margin: 0;
     min-width: 18rem;
-    color: CanvasText;
-    background: var(--surface);
+    color: var(--text-color, CanvasText);
+    background: var(--dashboard-base-color, var(--page, var(--surface)));
 }
 
 main {
@@ -66,10 +66,10 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
     border: 1px solid var(--border);
     border-radius: calc(var(--radius) + 0.3rem);
     background: var(--surface-raised);
-    box-shadow: 0 1.2rem 3rem color-mix(in srgb, CanvasText 8%, transparent);
+    box-shadow: 0 1.2rem 3rem color-mix(in srgb, var(--text-color, CanvasText) 8%, transparent);
 }
 .folder-picker { display: grid; gap: 0.25rem; color: var(--muted); font-size: 0.82rem; }
-.folder-picker select { min-width: min(14rem, 42vw); color: CanvasText; }
+.folder-picker select { min-width: min(14rem, 42vw); color: var(--text-color, CanvasText); }
 .favorite-folder-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
 .favorite-folder-actions .status { flex-basis: 100%; }
 .favorites-strip {
@@ -96,7 +96,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
     padding: 0.8rem;
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    color: CanvasText;
+    color: var(--text-color, CanvasText);
     text-decoration: none;
     background: var(--surface);
     overflow-wrap: anywhere;
@@ -142,7 +142,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
 .widget-menu > summary { border: 1px solid var(--border); border-radius: 0.7rem; background: var(--surface-raised); cursor: pointer; list-style: none; }
 .widget-menu > summary::-webkit-details-marker { display: none; }
 .widget-menu > summary svg { width: 1.2rem; height: 1.2rem; fill: currentColor; }
-.widget-menu-items { position: absolute; z-index: 5; top: calc(100% + 0.35rem); right: 0; display: grid; min-width: 12rem; padding: 0.35rem; border: 1px solid var(--border); border-radius: 0.7rem; background: var(--surface); box-shadow: 0 0.8rem 2rem color-mix(in srgb, CanvasText 18%, transparent); }
+.widget-menu-items { position: absolute; z-index: 5; top: calc(100% + 0.35rem); right: 0; display: grid; min-width: 12rem; padding: 0.35rem; border: 1px solid var(--border); border-radius: 0.7rem; background: var(--surface); box-shadow: 0 0.8rem 2rem color-mix(in srgb, var(--text-color, CanvasText) 18%, transparent); }
 .widget-menu-items button { min-height: 2.2rem; padding: 0.4rem 0.65rem; border: 0; border-radius: 0.4rem; background: transparent; text-align: left; }
 .widget-menu-items button:hover:not(:disabled) { background: var(--surface-raised); }
 .widget-menu-items button:disabled { opacity: 0.55; cursor: default; }
@@ -150,13 +150,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
 .widget-grid.is-drag-active { user-select: none; }
 .widget[data-drop-position="before"]::before, .widget[data-drop-position="after"]::after { content: ""; display: block; height: 4px; margin: -0.45rem 0 0.45rem; border-radius: 4px; background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); pointer-events: none; }
 .widget[data-drop-position="after"]::after { margin: 0.45rem 0 -0.45rem; }
-.dashboard-effects-settings { margin-top: 0.8rem; padding: 0.6rem 0.75rem; border: 1px solid var(--border); border-radius: 0.7rem; }
-.dashboard-effects-settings summary { cursor: pointer; font-weight: 600; }
-.dashboard-effects-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 0.6rem 1rem; padding-top: 0.7rem; }
-.dashboard-effects-controls label { display: grid; gap: 0.3rem; color: var(--muted); font-size: 0.86rem; }
-.dashboard-effects-controls label:has(input[type="checkbox"]) { display: flex; align-items: center; color: CanvasText; }
-.dashboard-effects-controls input[type="range"] { width: 100%; }
-.dashboard-effects-controls output { font-variant-numeric: tabular-nums; }
+.dashboard-background-link { margin: 0.5rem 0 0; color: var(--muted); font-size: 0.88rem; }
 .weather-widget-root { min-width: 0; }
 .widget-content { min-width: 0; }
 .widget-content .favorites-strip { grid-template-columns: repeat(auto-fill, minmax(7rem, 1fr)); }
@@ -237,7 +231,7 @@ html[data-browser-ui-density="compact"] .widget { padding: 0.6rem; }
 .favorites-customize > label { display: inline-block; margin: 0.7rem 0.35rem 0.7rem 0; }
 .favorites-customize select { min-width: 12rem; }
 #favorite-editor-form { display: grid; grid-template-columns: max-content minmax(12rem, 1fr); align-items: center; gap: 0.45rem 0.7rem; max-width: 42rem; margin-block: 0.5rem; }
-#favorite-editor-form input { min-width: 0; min-height: 2.4rem; border: 1px solid var(--border); border-radius: 0.55rem; padding: 0.4rem 0.6rem; background: var(--surface); color: CanvasText; font: inherit; }
+#favorite-editor-form input { min-width: 0; min-height: 2.4rem; border: 1px solid var(--border); border-radius: 0.55rem; padding: 0.4rem 0.6rem; background: var(--surface); color: var(--text-color, CanvasText); font: inherit; }
 .favorite-editor-actions { grid-column: 2; display: flex; gap: 0.5rem; flex-wrap: wrap; }
 #favorite-manage-list { display: grid; gap: 0.45rem; padding-left: 1.5rem; }
 #favorite-manage-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; }
@@ -262,6 +256,6 @@ html[data-browser-ui-density="compact"] .widget { padding: 0.6rem; }
 .favorites-customize { position: static; flex: 0 0 auto; margin: 0; border: 0; padding: 0; }
 .favorites-customize > summary { display: grid; place-items: center; min-height: 2.3rem; padding: 0.35rem 0.55rem; border: 1px solid var(--border); border-radius: 0.65rem; background: var(--surface-raised); cursor: pointer; list-style: none; font-size: 0.85rem; }
 .favorites-customize > summary::-webkit-details-marker { display: none; }
-.favorites-customize-panel { position: absolute; z-index: 10; top: calc(100% + 0.45rem); left: 0; right: auto; width: min(38rem, calc(100vw - 2rem)); max-height: min(70vh, 34rem); overflow: auto; padding: 0.85rem; border: 1px solid var(--border); border-radius: 0.85rem; background: var(--surface-raised); box-shadow: 0 0.8rem 2.4rem color-mix(in srgb, CanvasText 20%, transparent); }
+.favorites-customize-panel { position: absolute; z-index: 10; top: calc(100% + 0.45rem); left: 0; right: auto; width: min(38rem, calc(100vw - 2rem)); max-height: min(70vh, 34rem); overflow: auto; padding: 0.85rem; border: 1px solid var(--border); border-radius: 0.85rem; background: var(--surface-raised); box-shadow: 0 0.8rem 2.4rem color-mix(in srgb, var(--text-color, CanvasText) 20%, transparent); }
 #favorites-summary { margin: 0; }
 @media (max-width: 38rem) { .favorites-band { gap: 0.25rem; } .favorite-quick-add { flex-basis: 2rem; width: 2rem; height: 2rem; min-height: 2rem; } .favorites-customize > summary { min-height: 2rem; padding-inline: 0.4rem; } }

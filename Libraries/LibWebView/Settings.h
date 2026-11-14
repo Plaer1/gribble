@@ -74,6 +74,15 @@ enum class ColorTheme : u8 {
 #undef __ENUMERATE_COLOR_THEME
 };
 
+struct NewTabBackground {
+    String base_color;
+    bool enabled { false };
+    String pattern { "none"_string };
+    String color;
+    double intensity { 0.65 };
+    double size { 1.0 };
+};
+
 struct Appearance {
     bool show_menu_bar { false };
     ShowBookmarksBar show_bookmarks_bar { ShowBookmarksBar::Never };
@@ -86,6 +95,7 @@ struct Appearance {
     Optional<String> browser_font_family;
     Optional<u8> browser_font_size;
     u8 chrome_roundness { 50 };
+    Optional<NewTabBackground> new_tab_background;
 };
 
 enum class CustomizationSiteKind : u8 {

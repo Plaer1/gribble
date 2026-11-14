@@ -12,6 +12,7 @@
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/DashboardStore.h>
 #include <LibWebView/SessionIds.h>
+#include <LibWebView/Settings.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/WebUIPage.h>
 
@@ -21,13 +22,15 @@ class BrowserWindow;
 class Tab;
 
 class NewTabPage final : public WebUIPage
-    , public BookmarkStoreObserver {
+    , public BookmarkStoreObserver
+    , public WebView::SettingsObserver {
 public:
     NewTabPage(u64 web_ui_id, WebView::IsPrivate, Optional<u64> owner_view_id);
     virtual ~NewTabPage() override = default;
 
     virtual void received_message(String const& name, JsonValue const& data) override;
     virtual void bookmarks_changed() override;
+    virtual void appearance_changed() override;
 
 private:
     struct Owner {
@@ -49,8 +52,11 @@ private:
     void activate_stack(JsonValue const&);
     void open_bookmark_folder_as_stack(JsonValue const&);
     void append_favorite_data(JsonObject&, JsonObject const&) const;
+    JsonObject current_new_tab_background() const;
+    WebView::NewTabBackground legacy_new_tab_background(JsonObject const&) const;
 
     WebView::IsPrivate m_is_private;
+    Optional<WebView::NewTabBackground> m_private_new_tab_background;
     Optional<u64> m_owner_view_id;
     u64 m_last_dashboard_request_revision { 0 };
     u64 m_last_bookmark_stack_request_id { 0 };

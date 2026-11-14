@@ -1045,6 +1045,18 @@
                 gap: 12px;
             }
 
+            .new-tab-background-controls {
+                flex-wrap: wrap;
+                justify-content: flex-end;
+                min-width: 0;
+                max-width: min(100%, 27rem);
+            }
+
+            .new-tab-background-controls input[type="range"] {
+                width: min(15rem, 46vw);
+                min-width: 7rem;
+            }
+
             /* The content column is centered in the room right of the sidebar, so a wide window doesn't leave it leaning
                left. */
             .settings-content {
@@ -1532,6 +1544,21 @@
                                 <label><input type="radio" name="website-color-scheme" value="dark" />Dark</label>
                             </div>
                         </div>
+                        <h4 class="settings-group-heading">New Tab background</h4>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="gold">
+                            <label for="new-tab-background-base-color">Base color<p class="description">Use theme surface to follow the current browser theme.</p></label>
+                            <div class="setting-controls new-tab-background-controls"><label for="new-tab-background-base-auto"><input id="new-tab-background-base-auto" type="checkbox" switch />Use theme surface</label><input id="new-tab-background-base-color" type="color" /></div>
+                        </div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="cyan">
+                            <label for="new-tab-background-enabled">Enable background pattern<p class="description">Patterns run only on New Tab pages and start off by default.</p></label>
+                            <input id="new-tab-background-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="lime"><label for="new-tab-background-pattern">Pattern</label><select id="new-tab-background-pattern">
+                            <option value="none">None</option><option value="dots">Dots</option><option value="clanker-routefield">Route field</option><option value="clanker-kene-weave">Kene weave</option><option value="clanker-gem-drift">Gem drift</option><option value="clanker-emoji-drift">Emoji drift</option><option value="clanker-matrix-rain">Matrix rain</option><option value="clanker-emoji-rain">Emoji rain</option><option value="clanker-blueprint">Blueprint</option><option value="synapse">Synapse</option><option value="rain">Rain</option><option value="constellations">Constellations</option><option value="perlin-flow">Perlin flow</option><option value="petals">Petals</option><option value="sparkles">Sparkles</option><option value="embers">Embers</option>
+                        </select></div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="coral"><label for="new-tab-background-color">Pattern ink color<p class="description">Automatic uses the current theme-aware palette.</p></label><div class="setting-controls new-tab-background-controls"><label for="new-tab-background-auto-color"><input id="new-tab-background-auto-color" type="checkbox" switch />Automatic</label><input id="new-tab-background-color" type="color" /></div></div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="pink"><label for="new-tab-background-intensity">Intensity</label><div class="setting-controls new-tab-background-controls"><input id="new-tab-background-intensity" type="range" min="0" max="1" step="0.01" /><output id="new-tab-background-intensity-value"></output></div></div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="gold"><label for="new-tab-background-size">Scale</label><div class="setting-controls new-tab-background-controls"><input id="new-tab-background-size" type="range" min="0.25" max="3" step="0.05" /><output id="new-tab-background-size-value"></output></div></div>
                         <h4 class="settings-group-heading">Interface controls</h4>
                         <div class="card-group inline-container">
                             <label for="enable-force-dark">

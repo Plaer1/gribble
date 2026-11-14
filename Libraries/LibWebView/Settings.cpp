@@ -6,6 +6,7 @@
 
 #include <AK/ByteString.h>
 #include <AK/CharacterTypes.h>
+#include <cmath>
 #include <AK/Hex.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
@@ -54,6 +55,7 @@ static constexpr auto COMPACT_TAB_TITLES_KEY = "compactTabTitles"sv;
 static constexpr auto BROWSER_FONT_FAMILY_KEY = "browserFontFamily"sv;
 static constexpr auto BROWSER_FONT_SIZE_KEY = "browserFontSize"sv;
 static constexpr auto CHROME_ROUNDNESS_KEY = "chromeRoundness"sv;
+static constexpr auto NEW_TAB_BACKGROUND_KEY = "newTabBackground"sv;
 static constexpr auto SEARCH_ENGINE_REMOVED_BUILTINS_KEY = "removedBuiltinEngineIds"sv;
 
 static constexpr auto WINDOW_SETTINGS_KEY = "window"sv;
@@ -834,7 +836,7 @@ static JsonObject copy_unknown_settings_members(JsonObject const& object, IsKnow
 static bool is_known_appearance_key(StringView key)
 {
     return key.is_one_of(SHOW_MENU_BAR_KEY, SHOW_BOOKMARKS_BAR_KEY, INTERFACE_THEME_KEY, WEBSITE_COLOR_SCHEME_KEY,
-        COLOR_THEME_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY, CHROME_ROUNDNESS_KEY);
+        COLOR_THEME_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY, CHROME_ROUNDNESS_KEY, NEW_TAB_BACKGROUND_KEY);
 }
 
 static bool is_known_customization_site_key(StringView key)
@@ -1833,6 +1835,17 @@ JsonValue Settings::serialize_json() const
     if (m_appearance.browser_font_size.has_value() && *m_appearance.browser_font_size >= 10 && *m_appearance.browser_font_size <= 24)
         appearance.set(BROWSER_FONT_SIZE_KEY, *m_appearance.browser_font_size);
     appearance.set(CHROME_ROUNDNESS_KEY, m_appearance.chrome_roundness);
+    if (m_appearance.new_tab_background.has_value()) {
+        auto const& background = *m_appearance.new_tab_background;
+        JsonObject serialized_background;
+        serialized_background.set("baseColor"sv, background.base_color);
+        serialized_background.set("enabled"sv, background.enabled);
+        serialized_background.set("pattern"sv, background.pattern);
+        serialized_background.set("color"sv, background.color);
+        serialized_background.set("intensity"sv, background.intensity);
+        serialized_background.set("size"sv, background.size);
+        appearance.set(NEW_TAB_BACKGROUND_KEY, move(serialized_background));
+    }
     settings.set(APPEARANCE_KEY, move(appearance));
 
     JsonObject zoom_per_host;
@@ -2338,6 +2351,33 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
         appearance.browser_font_size = *size;
     if (auto roundness = settings.as_object().get_integer<u8>(CHROME_ROUNDNESS_KEY); roundness.has_value() && *roundness <= 100)
         appearance.chrome_roundness = *roundness;
+
+    if (auto background = settings.as_object().get_object(NEW_TAB_BACKGROUND_KEY); background.has_value()) {
+        NewTabBackground parsed;
+        auto base_color = background->get_string("baseColor"sv);
+        if (base_color.has_value() && (base_color->is_empty() || (base_color->bytes().size() == 7 && base_color->bytes()[0] == '#' && all_of(base_color->bytes().slice(1), [](u8 ch) { return is_ascii_hex_digit(ch); }))))
+            parsed.base_color = base_color->to_ascii_lowercase();
+        parsed.enabled = background->get_bool("enabled"sv).value_or(false);
+        if (auto pattern = background->get_string("pattern"sv); pattern.has_value()) {
+            static constexpr Array<StringView, 16> supported_patterns {
+                "none"sv, "dots"sv, "clanker-routefield"sv, "clanker-kene-weave"sv,
+                "clanker-gem-drift"sv, "clanker-emoji-drift"sv, "clanker-matrix-rain"sv,
+                "clanker-emoji-rain"sv, "clanker-blueprint"sv, "synapse"sv, "rain"sv,
+                "constellations"sv, "perlin-flow"sv, "petals"sv, "sparkles"sv, "embers"sv,
+            };
+            if (supported_patterns.contains_slow(*pattern))
+                parsed.pattern = *pattern;
+            else
+                parsed.enabled = false;
+        }
+        if (auto color = background->get_string("color"sv); color.has_value() && (color->is_empty() || (color->bytes().size() == 7 && color->bytes()[0] == '#' && all_of(color->bytes().slice(1), [](u8 ch) { return is_ascii_hex_digit(ch); }))))
+            parsed.color = color->to_ascii_lowercase();
+        if (auto intensity = background->get_double_with_precision_loss("intensity"sv); intensity.has_value() && std::isfinite(*intensity) && *intensity >= 0 && *intensity <= 1)
+            parsed.intensity = *intensity;
+        if (auto size = background->get_double_with_precision_loss("size"sv); size.has_value() && std::isfinite(*size) && *size >= 0.25 && *size <= 3)
+            parsed.size = *size;
+        appearance.new_tab_background = move(parsed);
+    }
 
     return appearance;
 }

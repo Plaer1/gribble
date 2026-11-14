@@ -8,7 +8,7 @@
  */
 
 export const OPEN_CLANK_EFFECT_PATTERNS = Object.freeze([
-  'none', 'dots', 'clanker-routefield', 'clanker-kene-weave', 'clanker-lcars',
+  'none', 'dots', 'clanker-routefield', 'clanker-kene-weave',
   'clanker-gem-drift', 'clanker-emoji-drift', 'clanker-matrix-rain', 'clanker-emoji-rain',
   'clanker-blueprint', 'synapse', 'rain', 'constellations', 'perlin-flow',
   'petals', 'sparkles', 'embers',
