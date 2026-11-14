@@ -410,21 +410,11 @@ QString toolbar_container_style_sheet(QPalette const& palette)
 {
     auto dark = is_dark(palette);
 
-    auto const& theme_chrome = Theme::chrome(palette);
     auto background_color = chrome_background(palette);
     auto background = style_sheet_color(background_color);
-    if (theme_chrome.brand_edge.isValid()) {
-        auto top = background_color.lighter(Theme::is_dark(palette) ? 118 : 104);
-        auto lower = mix(background_color, theme_chrome.brand_edge, Theme::is_dark(palette) ? 0.11 : 0.06);
-        background = qformatted("qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {}, stop:0.48 {}, stop:1 {})",
-            style_sheet_color(top), style_sheet_color(background_color), style_sheet_color(lower));
-    }
     auto surface_hover = style_sheet_color(chrome_control_surface_hover(palette));
     auto surface_pressed = style_sheet_color(chrome_control_surface_pressed(palette));
-    auto separator_color = chrome_border(palette);
-    if (theme_chrome.brand_edge.isValid())
-        separator_color = mix(theme_chrome.brand_edge, background_color, 0.70);
-    auto separator = style_sheet_color(separator_color);
+    auto separator = style_sheet_color(chrome_border(palette));
     auto window_controls_separator = style_sheet_color(mix(chrome_background(palette), chrome_border(palette), dark ? 0.36 : 0.46));
     auto text = style_sheet_color(chrome_button_text(palette));
     auto disabled_text = style_sheet_color(chrome_muted_text(palette));
@@ -435,7 +425,7 @@ QString toolbar_container_style_sheet(QPalette const& palette)
 QWidget#LadybirdToolbarContainer {{
     background: {0};
     border: 0;
-    border-top: 1px solid {10};
+    border-top: 1px solid transparent;
     border-bottom: 1px solid {3};
 }}
 
@@ -541,14 +531,12 @@ QWidget#LadybirdNavigationToolbar QToolButton#LadybirdCloseWindowButton[pressedO
 }}
 )",
         background, surface_hover, surface_pressed, separator, text, disabled_text, close_hover, close_text,
-        window_controls_separator, qRound(Theme::chrome_corner_radius(6)),
-        style_sheet_color(theme_chrome.brand_secondary.isValid() ? mix(theme_chrome.brand_secondary, background_color, 0.62) : Qt::transparent));
+        window_controls_separator, qRound(Theme::chrome_corner_radius(6)));
 }
 
 QString menu_bar_style_sheet(QPalette const& palette)
 {
     auto background = style_sheet_color(chrome_tab_strip_background(palette));
-    auto background_bottom = background;
     auto hover = style_sheet_color(chrome_control_surface_hover(palette));
     auto pressed = style_sheet_color(chrome_control_surface_pressed(palette));
     auto control_border = style_sheet_color(chrome_control_border(palette));
@@ -559,15 +547,15 @@ QString menu_bar_style_sheet(QPalette const& palette)
 
     return browser_scaled_style_sheet(R"(
 QMenuBar#LadybirdMenuBar {{
-    color: {5};
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {0}, stop:1 {1});
+    color: {4};
+    background: {0};
     border: 0;
     padding: 0 4px 0 0;
     spacing: 2px;
 }}
 
 QMenuBar#LadybirdMenuBar::item {{
-    color: {5};
+    color: {4};
     background: transparent;
     border: 1px solid transparent;
     border-radius: 6px;
@@ -575,17 +563,17 @@ QMenuBar#LadybirdMenuBar::item {{
 }}
 
 QMenuBar#LadybirdMenuBar::item:selected {{
-    background: {2};
-    border-color: {4};
+    background: {1};
+    border-color: {3};
 }}
 
 QMenuBar#LadybirdMenuBar::item:pressed {{
-    background: {3};
-    border-color: {4};
+    background: {2};
+    border-color: {3};
 }}
 
 QMenuBar#LadybirdMenuBar::item:disabled {{
-    color: {6};
+    color: {5};
 }}
 
 QMenuBar#LadybirdMenuBar QWidget#LadybirdMenuBarWindowControls {{
@@ -594,7 +582,7 @@ QMenuBar#LadybirdMenuBar QWidget#LadybirdMenuBarWindowControls {{
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdWindowButton,
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdCloseWindowButton {{
-    color: {5};
+    color: {4};
     background: transparent;
     border: 0;
     border-radius: 0;
@@ -602,30 +590,30 @@ QMenuBar#LadybirdMenuBar QToolButton#LadybirdCloseWindowButton {{
 }}
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdWindowButton:hover {{
-    background: {2};
+    background: {1};
 }}
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdWindowButton:pressed {{
-    background: {3};
+    background: {2};
 }}
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdCloseWindowButton:hover {{
-    color: {8};
-    background: {7};
+    color: {7};
+    background: {6};
 }}
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdCloseWindowButton:pressed {{
-    color: {8};
-    background: {7};
+    color: {7};
+    background: {6};
 }}
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdWindowButton[pressedOutside="true"],
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdCloseWindowButton[pressedOutside="true"] {{
-    color: {5};
+    color: {4};
     background: transparent;
 }}
 )",
-        background, background_bottom, hover, pressed, control_border, text, disabled_text, close_hover, close_text);
+        background, hover, pressed, control_border, text, disabled_text, close_hover, close_text);
 }
 
 // Hovering a frameless control only lifts it with this soft fill; its ring appears once it is pressed.
@@ -1212,15 +1200,8 @@ QWidget#LadybirdDevToolsBanner QPushButton:pressed {{
 QString tab_widget_style_sheet(QPalette const& palette)
 {
     auto dark = is_dark(palette);
-    auto const& theme_chrome = Theme::chrome(palette);
     auto tab_strip_background = chrome_tab_strip_background(palette);
     auto background = style_sheet_color(tab_strip_background);
-    if (theme_chrome.brand_edge.isValid()) {
-        auto top = mix(theme_chrome.toolbar, theme_chrome.strip, 0.18);
-        auto bottom = theme_chrome.strip;
-        background = qformatted("qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {}, stop:1 {})",
-            style_sheet_color(top), style_sheet_color(bottom));
-    }
     auto hover = style_sheet_color(chrome_control_surface_hover(palette));
     auto pressed = style_sheet_color(chrome_control_surface_pressed(palette));
     auto control_border = style_sheet_color(chrome_control_border(palette));
@@ -1236,7 +1217,7 @@ QWidget#LadybirdTabStrip {{
     color: {4};
     background: {0};
     border: 0;
-    border-top: 2px solid {10};
+    border-top: 2px solid transparent;
 }}
 
 QWidget#LadybirdVerticalTabBar {{
@@ -1287,7 +1268,7 @@ QPushButton#LadybirdTabButton {{
     color: {4};
     background: transparent;
     border: 1px solid transparent;
-    border-radius: {11}px;
+    border-radius: {10}px;
     padding: 0;
 }}
 
@@ -1367,7 +1348,6 @@ QWidget#LadybirdVerticalTabBar[verticalTabsPosition="right"] {{
         ,
         background, hover, pressed, control_border, text, close_hover, close_text, sidebar_separator, sidebar_separator_hover,
         style_sheet_color(chrome_sidebar_background(palette)),
-        style_sheet_color(Theme::chrome(palette).brand_edge.isValid() ? Theme::chrome(palette).brand_edge : Qt::transparent),
         qRound(Theme::chrome_corner_radius(11)));
 }
 

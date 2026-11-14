@@ -151,6 +151,7 @@ private:
 
     ToolbarArrangement m_arrangement { ToolbarArrangement::Row };
     QWidget* m_toolbar { nullptr };
+    QWidget* m_brand_band { nullptr };
     QWidget* m_navigation_buttons { nullptr };
     QWidget* m_location_edit_container { nullptr };
     QHBoxLayout* m_field_row_layout { nullptr };

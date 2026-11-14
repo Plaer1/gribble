@@ -653,6 +653,32 @@ static constexpr int SIDEBAR_FIELD_BOTTOM_MARGIN = 8;
 static constexpr int SIDEBAR_FOOTER_HEIGHT = 40;
 // NB: The container draws the line under the toolbar along its bottom edge, below the toolbar's full height.
 static constexpr int TOOLBAR_BOTTOM_LINE_HEIGHT = 1;
+static constexpr int OPEN_CLANK_BRAND_BAND_HEIGHT = 4;
+
+class OpenClankBrandBand final : public QWidget {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    explicit OpenClankBrandBand(QWidget* parent)
+        : QWidget(parent)
+    {
+    }
+
+protected:
+    virtual void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        auto boundary_1 = width() * 82 / 100;
+        auto boundary_2 = width() * 88 / 100;
+        auto boundary_3 = width() * 92 / 100;
+        auto boundary_4 = width() * 96 / 100;
+        painter.fillRect(QRect(0, 0, boundary_1, height()), QColor(246, 190, 72));
+        painter.fillRect(QRect(boundary_1, 0, boundary_2 - boundary_1, height()), QColor(98, 199, 232));
+        painter.fillRect(QRect(boundary_2, 0, boundary_3 - boundary_2, height()), QColor(168, 222, 83));
+        painter.fillRect(QRect(boundary_3, 0, boundary_4 - boundary_3, height()), QColor(255, 119, 110));
+        painter.fillRect(QRect(boundary_4, 0, width() - boundary_4, height()), QColor(237, 106, 176));
+    }
+};
 static constexpr int PERFORMANCE_MONITOR_ROW_MARGIN = 2;
 // The address field and its suggestions are one surface. While it lists suggestions, the field grows downward into it,
 // as wide as the field in a toolbar row, but no narrower than the minimum, and this wide over the page in the sidebar. It
@@ -1181,6 +1207,12 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_toolbar->setFixedHeight(toolbar_height(false));
     m_toolbar->setSizePolicy(QSizePolicy::MinimumExpanding, QSizePolicy::Fixed);
 
+    m_brand_band = new OpenClankBrandBand(this);
+    m_brand_band->setObjectName("LadybirdOpenClankBrandBand");
+    m_brand_band->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_brand_band->setFixedHeight(0);
+    m_brand_band->hide();
+
     auto* toolbar_container_layout = new QVBoxLayout(this);
     toolbar_container_layout->setSpacing(0);
     toolbar_container_layout->setContentsMargins(0, 0, 0, TOOLBAR_BOTTOM_LINE_HEIGHT);
@@ -1408,6 +1440,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
 
     lay_out_as_row();
     toolbar_container_layout->addWidget(m_toolbar);
+    toolbar_container_layout->addWidget(m_brand_band);
 
     recreate_icons();
     update_chrome_style();
@@ -1726,7 +1759,7 @@ void WindowToolbar::set_arrangement(ToolbarArrangement arrangement, int sidebar_
 
 int WindowToolbar::height_in_row() const
 {
-    return toolbar_height(m_window_controls_visible) + TOOLBAR_BOTTOM_LINE_HEIGHT;
+    return toolbar_height(m_window_controls_visible) + TOOLBAR_BOTTOM_LINE_HEIGHT + m_brand_band->height();
 }
 
 // NB: This is known before the toolbar is laid out in the sidebar, so the sidebar can make room for it as it opens.
@@ -1734,7 +1767,7 @@ int WindowToolbar::height_in_sidebar() const
 {
     auto field_margins = m_location_edit_layout->contentsMargins();
     auto field_height = m_location_edit_container->sizeHint().height() - field_margins.top() - field_margins.bottom();
-    return SIDEBAR_FIELD_TOP_MARGIN + field_height + SIDEBAR_FIELD_BOTTOM_MARGIN;
+    return SIDEBAR_FIELD_TOP_MARGIN + field_height + SIDEBAR_FIELD_BOTTOM_MARGIN + m_brand_band->height();
 }
 
 void WindowToolbar::set_contents_opacity(qreal opacity)
@@ -2262,7 +2295,17 @@ void WindowToolbar::update_chrome_style()
     if (m_is_updating_chrome_style)
         return;
     m_is_updating_chrome_style = true;
-    auto style_sheet = ChromeStyle::toolbar_container_style_sheet(Theme::chrome_palette(*this));
+    auto palette = Theme::chrome_palette(*this);
+    auto const& colors = Theme::chrome(palette);
+    auto show_brand_band = colors.brand_edge.isValid();
+    auto brand_band_height = show_brand_band ? OPEN_CLANK_BRAND_BAND_HEIGHT : 0;
+    if (m_brand_band->height() != brand_band_height) {
+        m_brand_band->setFixedHeight(brand_band_height);
+        updateGeometry();
+    }
+    m_brand_band->setVisible(show_brand_band);
+
+    auto style_sheet = ChromeStyle::toolbar_container_style_sheet(palette);
     setStyleSheet(style_sheet);
     // NB: The sidebar's footer and top row lie outside the toolbar while the sidebar holds it, so what it shows there
     //     takes the style sheet itself.
