@@ -423,7 +423,7 @@
 
 /* Flow previews page through every home/sample when the viewport cannot fit them all. */
 #tab-mouse .mouse-floating-menu { position: absolute; }
-#tab-mouse .mouse-preview-frame { inset: 0 0 2.35rem; width: auto; height: auto; }
+#tab-mouse .mouse-preview-frame { inset: 0 auto auto 0; width: 100%; height: calc(100% - 2.35rem); aspect-ratio: auto; }
 #tab-mouse .radial-preview-pager {
     position: absolute;
     z-index: 8;

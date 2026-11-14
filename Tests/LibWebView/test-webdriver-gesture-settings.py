@@ -48,6 +48,24 @@ def run_test(webdriver_binary):
                                 enabled: document.querySelector('#gesture-enabled')?.checked,
                                 threshold: document.querySelector('#gesture-threshold')?.value,
                                 sequence: document.querySelector("#gesture-preview-path")?.dataset.sequence,
+                                mousePreview: (() => {
+                                    const rect = element => {
+                                        const value = element?.getBoundingClientRect();
+                                        return value ? { x: value.x, y: value.y, width: value.width, height: value.height } : null;
+                                    };
+                                    const svg = document.querySelector("#mouse-radial-preview");
+                                    return {
+                                        playground: rect(document.querySelector("#mouse-playground")),
+                                        menu: rect(document.querySelector("#mouse-floating-menu")),
+                                        frame: rect(svg?.parentElement),
+                                        svg: rect(svg),
+                                        capacity: svg?.dataset.flowPageCapacity ?? null,
+                                        canvasEntries: svg?.dataset.flowCanvasEntries ?? null,
+                                        page: svg?.dataset.flowPageIndex ?? null,
+                                        pageCount: svg?.dataset.flowPageCount ?? null,
+                                        pagerHidden: document.querySelector("#radial-preview-pager")?.hidden ?? null,
+                                    };
+                                })(),
                             });
                             setTimeout(poll, 50);
                         };
