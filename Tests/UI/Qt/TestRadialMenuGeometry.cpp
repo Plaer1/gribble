@@ -92,6 +92,7 @@ TEST_CASE(submenu_prototypes_follow_parent_direction_and_fit_targets)
     auto parent_origin = QPointF(450, 350);
     auto parent_node = QPointF(560, 350);
     auto options = RadialMenuConfiguration {};
+    options.edge_policy = Web::Interaction::RadialEdgePolicy::Fit;
     options.submenu_layout = RadialSubmenuLayout::Fan;
     auto fan = RadialMenuGeometry::calculate(safe, parent_node, 12, options, 0, true, parent_node, parent_origin);
     options.submenu_layout = RadialSubmenuLayout::Rings;
