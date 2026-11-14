@@ -175,7 +175,31 @@ def run_test(webdriver_binary, graphical):
             """,
                 "settings.searchEngine.custom.some(engine => engine.name === 'Custom suggestions')",
             )
-            engine_row_loaded = wait_for("[...document.querySelectorAll('#search-list .search-engine-row-summary')].some(button => button.textContent.includes('Custom suggestions'))")
+            engine_row_loaded = command(
+                "execute/async",
+                {
+                    "script": """
+                    const done = arguments[0];
+                    const list = document.querySelector('#search-list');
+                    const ready = () => [...document.querySelectorAll('#search-list .search-engine-row-summary')]
+                        .some(button => button.textContent.includes('Custom suggestions'));
+                    if (ready()) return done({result: true});
+                    if (!list) return done({error: 'Search engine list is missing.'});
+                    const observer = new MutationObserver(() => {
+                        if (!ready()) return;
+                        observer.disconnect();
+                        clearTimeout(timeout);
+                        done({result: true});
+                    });
+                    observer.observe(list, {childList: true, subtree: true, characterData: true});
+                    const timeout = setTimeout(() => {
+                        observer.disconnect();
+                        done({result: false, rows: [...document.querySelectorAll('#search-list .search-engine-row-summary')].map(button => button.textContent)});
+                    }, 5000);
+                    """,
+                    "args": [],
+                },
+            )
             assert engine_row_loaded.get("result"), f"New search engine did not appear in the workbench: {engine_row_loaded}"
             assert script("""
                 const row = [...document.querySelectorAll('#search-list .search-engine-row')]
@@ -220,11 +244,9 @@ def run_test(webdriver_binary, graphical):
             assert state()[:2] == [True, False], "Combined search preference did not survive a new browser process"
             assert script("return document.querySelector('#search-direct-site-suggestions').checked") is False
             change_settings(
-                """
-                const engine = settings.searchEngine.custom.find(engine => engine.name === 'Custom suggestions');
-                ladybird.sendMessage('removeCustomSearchEngine', { id: engine.id });
-            """,
+                "ladybird.sendMessage('removeCustomSearchEngine', { id: parameters[0] });",
                 "!settings.searchEngine.engine",
+                saved["searchEngine"]["defaultEngineId"],
             )
             assert state() == [True, True, "Choose a search engine to use search suggestions."]
             print("PASS: search and suggestions use one engine, migrate, and preserve the user's toggle")

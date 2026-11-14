@@ -127,7 +127,20 @@ def run_test(webdriver_binary):
                 const initialViewMode = viewMode.value;
                 connections.checked = true;
                 connections.dispatchEvent(new Event('change', {bubbles: true}));
-                const initialConnectionsVisible = document.querySelectorAll('#mouse-radial-preview .radial-preview-connection').length > 0;
+                const labeledPreview = document.querySelector('#mouse-radial-preview');
+                const labeledLayout = {
+                    width: labeledPreview.clientWidth,
+                    height: labeledPreview.clientHeight,
+                    capacity: Number(labeledPreview.dataset.flowPageCapacity),
+                    targetCount: labeledPreview.querySelectorAll('.radial-preview-item[data-entry-id]').length,
+                    connectionCount: labeledPreview.querySelectorAll('.radial-preview-connection').length,
+                };
+                const labeledGeometryConsistent = labeledLayout.connectionCount === labeledLayout.targetCount && labeledLayout.targetCount <= labeledLayout.capacity;
+                viewMode.value = 'icons';
+                viewMode.dispatchEvent(new Event('change', {bubbles: true}));
+                connections.checked = true;
+                connections.dispatchEvent(new Event('change', {bubbles: true}));
+                const connectionsShowWorks = document.querySelectorAll('#mouse-radial-preview .radial-preview-connection').length > 0;
                 connections.checked = false;
                 connections.dispatchEvent(new Event('change', {bubbles: true}));
                 const connectionsHideWorks = document.querySelectorAll('#mouse-radial-preview .radial-preview-connection').length === 0;
@@ -315,7 +328,9 @@ def run_test(webdriver_binary):
                     edgePolicy: edgePolicy.value,
                     initialViewMode,
                     legacyViewModeMigrated,
-                    initialConnectionsVisible,
+                    labeledLayout,
+                    labeledGeometryConsistent,
+                    connectionsShowWorks,
                     connectionsHideWorks,
                     commandIconUsesStableId,
                     viewMode: viewMode.value,
@@ -364,7 +379,8 @@ def run_test(webdriver_binary):
             assert mouse_setup["quickClick"] == "radial" and mouse_setup["quickToggleChecked"] and mouse_setup["toggleSyncedDropdown"] and mouse_setup["dropdownSyncedToggle"], mouse_setup
             assert mouse_setup["edgePolicy"] == "flow" and mouse_setup["previewAnchor"] == "top-left", mouse_setup
             assert mouse_setup["initialViewMode"] == "icons-labels" and mouse_setup["legacyViewModeMigrated"] and mouse_setup["viewMode"] == "icons" and not mouse_setup["showConnections"] and mouse_setup["compatibilityLabelsDerived"], mouse_setup
-            assert mouse_setup["initialConnectionsVisible"] and mouse_setup["connectionsHideWorks"] and mouse_setup["commandIconUsesStableId"], mouse_setup
+            assert mouse_setup["labeledLayout"]["width"] > 0 and mouse_setup["labeledLayout"]["height"] > 0 and mouse_setup["labeledGeometryConsistent"], mouse_setup
+            assert mouse_setup["connectionsShowWorks"] and mouse_setup["connectionsHideWorks"] and mouse_setup["commandIconUsesStableId"], mouse_setup
             assert mouse_setup["sampleContextUpdatesMenu"] and mouse_setup["previewContext"] == "link", mouse_setup
             assert mouse_setup["urlHiddenOnPage"] and mouse_setup["urlVisibleOnLink"], mouse_setup
             assert mouse_setup["flowCapacityBounded"] and mouse_setup["flowPreviewFinite"] and mouse_setup["flowGeometryInBounds"] and mouse_setup["flowTargetsNonOverlapping"] and mouse_setup["flowTotalEntries"] >= 5 and "later pages" in mouse_setup["flowNote"], mouse_setup
@@ -402,6 +418,9 @@ def run_test(webdriver_binary):
             })()""")
             assert folder_preview_positioned.get("result"), folder_preview_positioned
 
+            script("document.querySelector('#mouse-playground').scrollIntoView({block: 'center', inline: 'nearest'});")
+            playground_visible = wait_for("(() => { const scene = document.querySelector('#mouse-playground')?.getBoundingClientRect(); const handle = document.querySelector('#mouse-preview-drag-handle')?.getBoundingClientRect(); return !!scene && !!handle && scene.top >= 0 && scene.bottom <= innerHeight && handle.top >= 0 && handle.bottom <= innerHeight; })()")
+            assert playground_visible.get("result"), playground_visible
             drag_points = script("""
                 const handle = document.querySelector('#mouse-preview-drag-handle').getBoundingClientRect();
                 const hub = document.querySelector('#mouse-radial-preview').getBoundingClientRect();

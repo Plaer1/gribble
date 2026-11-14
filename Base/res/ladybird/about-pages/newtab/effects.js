@@ -1016,13 +1016,62 @@ function drawLcars(context,scene,time,pref,colors,reducedMotion) {
   scene.scanner.draw(context, { time:renderTime, reduced:reducedMotion, bounds:scene.safeBounds, size, intensity, colors, controls:scene.scannerControls });
 }
 
-function makeGemScene(width,height,size) {
+const MAX_GEM_GLOW_SPRITE_PIXELS = 524_288;
+
+function traceGemPolygon(context, shape, radius) {
+  context.beginPath();
+  if (shape === 0) {
+    context.moveTo(0, -radius); context.lineTo(radius * .8, 0); context.lineTo(0, radius); context.lineTo(-radius * .8, 0);
+  } else if (shape === 1) {
+    context.moveTo(-radius * .78, -radius * .35); context.lineTo(-radius * .18, -radius); context.lineTo(radius * .82, -radius * .42);
+    context.lineTo(radius * .58, radius * .72); context.lineTo(-radius * .55, radius * .9);
+  } else if (shape === 2) {
+    context.moveTo(0, -radius); context.lineTo(radius * .9, radius * .7); context.lineTo(-radius * .9, radius * .7);
+  } else {
+    context.moveTo(-radius * .72, -radius * .58); context.lineTo(radius * .42, -radius * .88); context.lineTo(radius, 0);
+    context.lineTo(radius * .35, radius * .86); context.lineTo(-radius * .82, radius * .52);
+  }
+  context.closePath();
+}
+
+function createGemGlowSprites(shards, size, colors, documentObject, requestedDpr) {
+  const brightShards = shards.filter(shard => shard.glowNoise < .11);
+  const geometries = brightShards.map(shard => {
+    const radius = Math.max(1.5 * size, (shard.baseRadius + shard.radiusNoise * 5) * size);
+    const blur = 9 * size;
+    const padding = radius + blur * 3;
+    return { shard, radius, blur, padding, side: padding * 2 };
+  });
+  const logicalPixelTotal = geometries.reduce((total, gem) => total + gem.side * gem.side, 0);
+  const spriteDpr = Math.min(requestedDpr, Math.sqrt(MAX_GEM_GLOW_SPRITE_PIXELS / Math.max(1, logicalPixelTotal)));
+  const sprites = new Map();
+  for (const gem of geometries) {
+    const canvas = documentObject.createElement('canvas');
+    canvas.width = Math.max(1, Math.ceil(gem.side * spriteDpr));
+    canvas.height = canvas.width;
+    const context = canvas.getContext('2d');
+    if (!context) continue;
+    context.setTransform(spriteDpr, 0, 0, spriteDpr, 0, 0);
+    context.translate(gem.padding, gem.padding);
+    traceGemPolygon(context, gem.shard.shape, gem.radius);
+    context.fillStyle = colors[gem.shard.color];
+    context.shadowColor = colors[gem.shard.color];
+    context.shadowBlur = gem.blur * spriteDpr / requestedDpr;
+    context.fill();
+    sprites.set(gem.shard, { canvas, padding: gem.padding, side: gem.side });
+  }
+  return sprites;
+}
+
+function makeGemScene(width,height,size,documentObject,colors,dpr) {
   const safe=sourceSafeBounds(width,height,size),baseCount=Math.max(140,Math.ceil(width*height/5600)),count=Math.min(MAX_PARTICLES,Math.ceil(baseCount*2.5));
-  return {kind:'clanker-gem-drift',width,height,baseCount,driftRenderTime:null,shards:Array.from({length:count},(_,index)=>{const seed=index*47+11;return {
+  const shards=Array.from({length:count},(_,index)=>{const seed=index*47+11;return {
     x:safe.left+sourceNoise(seed)*safe.width,y:safe.top+sourceNoise(seed+5)*safe.height,baseRadius:9,radiusNoise:sourceNoise(seed+9)*2-1,
     stretch:.7+sourceNoise(seed+13)*.55,rotation:sourceNoise(seed+17)*Math.PI*2,angle:0,color:index%6,shape:index%4,phase:sourceNoise(seed+23)*Math.PI*2,
     drift:(3+sourceNoise(seed+29)*9)*size,driftSpeedNoise:sourceNoise(seed+43),rotationNoise:sourceNoise(seed+47),rotationSpeedNoise:sourceNoise(seed+53),
-    rotationDirection:sourceNoise(seed+59)<.5?-1:1,glowNoise:sourceNoise(seed+31),intensityNoise:sourceNoise(seed+37)*2-1,renderX:null,renderY:null};})};
+    rotationDirection:sourceNoise(seed+59)<.5?-1:1,glowNoise:sourceNoise(seed+31),intensityNoise:sourceNoise(seed+37)*2-1,renderX:null,renderY:null};});
+  return {kind:'clanker-gem-drift',width,height,baseCount,driftRenderTime:null,shards,
+    glowSprites:createGemGlowSprites(shards,size,colors,documentObject,dpr)};
 }
 
 function drawGem(context,scene,time,pref,colors,reducedMotion) {
@@ -1041,13 +1090,12 @@ function drawGem(context,scene,time,pref,colors,reducedMotion) {
     if(!reducedMotion&&shard.rotationNoise<controls.rotationLikelihood&&elapsed>0)shard.angle+=elapsed*.00045*rotationSpeed*shard.rotationDirection;
     const x=shard.renderX,y=shard.renderY,radius=Math.max(1.5*size,(shard.baseRadius+shard.radiusNoise*5*controls.sizeVariation)*size),bright=shard.glowNoise<controls.glowLikelihood;
     const alphaScale=Math.max(0,1+shard.intensityNoise*.28*controls.intensityVariation),rotation=shard.rotation+shard.angle,edge=Math.max(0,Math.min(1,Math.min(x,y,scene.width-x,scene.height-y)/(radius+12*size)));
-    if(!edge)continue;context.save();context.translate(x,y);context.rotate(rotation);context.scale(shard.stretch,1);context.beginPath();
-    if(shard.shape===0){context.moveTo(0,-radius);context.lineTo(radius*.8,0);context.lineTo(0,radius);context.lineTo(-radius*.8,0);}
-    else if(shard.shape===1){context.moveTo(-radius*.78,-radius*.35);context.lineTo(-radius*.18,-radius);context.lineTo(radius*.82,-radius*.42);context.lineTo(radius*.58,radius*.72);context.lineTo(-radius*.55,radius*.9);}
-    else if(shard.shape===2){context.moveTo(0,-radius);context.lineTo(radius*.9,radius*.7);context.lineTo(-radius*.9,radius*.7);}
-    else{context.moveTo(-radius*.72,-radius*.58);context.lineTo(radius*.42,-radius*.88);context.lineTo(radius,0);context.lineTo(radius*.35,radius*.86);context.lineTo(-radius*.82,radius*.52);}
-    context.closePath();context.fillStyle=colors[shard.color];context.strokeStyle='#0E0F12';context.lineWidth=(bright?2:1.4)*size;context.globalAlpha=Math.min(1,intensity*alphaScale*(bright?.62:.22))*edge;
-    if(bright){context.shadowColor=colors[shard.color];context.shadowBlur=9*size;}context.fill();context.shadowBlur=0;
+    if(!edge)continue;context.save();context.translate(x,y);context.rotate(rotation);context.scale(shard.stretch,1);traceGemPolygon(context,shard.shape,radius);
+    context.fillStyle=colors[shard.color];context.strokeStyle='#0E0F12';context.lineWidth=(bright?2:1.4)*size;context.globalAlpha=Math.min(1,intensity*alphaScale*(bright?.62:.22))*edge;
+    const glowSprite=bright?scene.glowSprites?.get(shard):null;
+    if(glowSprite){context.shadowBlur=0;context.drawImage(glowSprite.canvas,-glowSprite.padding,-glowSprite.padding,glowSprite.side,glowSprite.side);}
+    else if(bright){context.shadowColor=colors[shard.color];context.shadowBlur=9*size;context.fill();context.shadowBlur=0;}
+    else context.fill();
     context.globalAlpha=Math.min(1,intensity*alphaScale*(bright?.8:.34))*edge;context.stroke();context.beginPath();context.moveTo(0,-radius*.7);context.lineTo(0,0);context.lineTo(radius*.5,radius*.34);context.strokeStyle=colors[(shard.color+2)%colors.length];context.lineWidth=.9*size;context.globalAlpha=Math.min(1,intensity*alphaScale*(bright?.58:.26))*edge;context.stroke();context.restore();
   }
 }
@@ -1111,11 +1159,11 @@ function sourceDriftState(shard, index, size, frame) {
     rotation: shard.rotation + shard.angle };
 }
 
-function makeSourceScene(pattern, width, height, documentObject, colors, size = 1, staticScale = 0) {
+function makeSourceScene(pattern, width, height, documentObject, colors, size = 1, staticScale = 0, canvasDpr = 1) {
   if (pattern === 'clanker-routefield') return makeRoutefieldScene(width, height, size);
   if (pattern === 'clanker-kene-weave') return makeKeneScene(width, height, size, documentObject, colors, staticScale);
   if (pattern === 'clanker-lcars') return makeLcarsScene(width, height, size);
-  if (pattern === 'clanker-gem-drift') return makeGemScene(width, height, size);
+  if (pattern === 'clanker-gem-drift') return makeGemScene(width, height, size, documentObject, colors, canvasDpr);
   if (pattern === 'clanker-emoji-drift') return makeEmojiDriftScene(width, height, size);
   if (pattern === 'clanker-matrix-rain' || pattern === 'clanker-emoji-rain') return makeCodeRainScene(pattern, width, height, size);
   if (pattern === 'synapse') {
@@ -1465,7 +1513,7 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     canvas.height = Math.max(1, Math.floor(height * dpr));
     context.setTransform(dpr, 0, 0, dpr, 0, 0);
     const palette = effectPalette(host, documentObject, current.color);
-    const sourceScene = makeSourceScene(current.pattern, width, height, documentObject, palette, current.size, staticScale);
+    const sourceScene = makeSourceScene(current.pattern, width, height, documentObject, palette, current.size, staticScale, dpr);
     state = { width, height, preferences: current, palette, documentObject, sourceScene };
     if (current.enabled && current.pattern !== 'none') drawFrame(context, state, 0, true);
     else context.clearRect(0, 0, width, height);
