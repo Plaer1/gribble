@@ -48,6 +48,8 @@ struct ChromeColors {
     // With increased contrast, the address field and the active tab are outlined. Otherwise these are transparent.
     QColor field_edge;
     QColor active_tab_edge;
+    QColor brand_edge {};
+    QColor brand_secondary {};
 };
 
 // The colors of menus, popovers, dialogs and the other surfaces that float over the chrome or the page.
@@ -79,6 +81,9 @@ void set_interface_theme(WebView::ThemePreference);
 
 // The chrome and panel colors, and the accent, are derived from the color theme's base colors.
 void set_color_theme(WebView::ColorTheme);
+void set_chrome_roundness(int);
+int chrome_roundness();
+qreal chrome_corner_radius(qreal default_radius);
 
 ChromeColors const& chrome();
 

@@ -141,15 +141,48 @@ void TabStackStrip::set_primary_host(QWidget* host)
 
 void TabStackStrip::apply_chrome_palette(QPalette const& palette)
 {
+    m_base_chrome_palette = palette;
+    m_has_chrome_palette = true;
     setPalette(palette);
     setAutoFillBackground(true);
-    for (auto* strip : all_projection_views()) {
-        strip->setPalette(palette);
-        strip->viewport()->setPalette(palette);
-    }
+    apply_projection_row_palettes();
     if (auto* popup_strip = compact_stack_popup_strip()) {
-        popup_strip->setPalette(palette);
-        popup_strip->viewport()->setPalette(palette);
+        auto popup_palette = palette;
+        auto depth = static_cast<int>(m_breadcrumb_path.size());
+        auto amount = min(24, depth * 4);
+        if (amount > 0) {
+            auto shade = [&](QPalette::ColorRole role) {
+                auto color = popup_palette.color(role);
+                color = Theme::is_dark(palette) ? color.lighter(100 + amount) : color.darker(100 + amount);
+                popup_palette.setColor(role, color);
+            };
+            for (auto role : { QPalette::Window, QPalette::Base, QPalette::AlternateBase, QPalette::Button })
+                shade(role);
+        }
+        popup_strip->setPalette(popup_palette);
+        popup_strip->viewport()->setPalette(popup_palette);
+    }
+}
+
+void TabStackStrip::apply_projection_row_palettes()
+{
+    if (!m_has_chrome_palette)
+        return;
+    auto strips = all_projection_views();
+    for (size_t index = 0; index < strips.size(); ++index) {
+        auto palette = m_base_chrome_palette;
+        auto amount = min(24, static_cast<int>(index) * 4);
+        if (amount > 0) {
+            auto shade = [&](QPalette::ColorRole role) {
+                auto color = palette.color(role);
+                color = Theme::is_dark(m_base_chrome_palette) ? color.lighter(100 + amount) : color.darker(100 + amount);
+                palette.setColor(role, color);
+            };
+            for (auto role : { QPalette::Window, QPalette::Base, QPalette::AlternateBase, QPalette::Button })
+                shade(role);
+        }
+        strips[index]->setPalette(palette);
+        strips[index]->viewport()->setPalette(palette);
     }
 }
 
@@ -1341,6 +1374,7 @@ void TabStackStrip::update_projections_and_selection()
         ? m_breadcrumb_path.size() - 1
         : 0;
     ensure_intermediate_strip_count(intermediate_count);
+    apply_projection_row_palettes();
     for (size_t index = 0; index < m_intermediate_strips.size(); ++index) {
         if (index >= intermediate_count)
             continue;

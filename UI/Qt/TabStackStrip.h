@@ -17,6 +17,7 @@
 #include <QElapsedTimer>
 #include <QFrame>
 #include <QPoint>
+#include <QPalette>
 #include <QPointer>
 #include <QWidget>
 
@@ -137,6 +138,7 @@ private:
     void update_projections_and_selection();
     void update_breadcrumb_controls();
     void update_horizontal_row_heights();
+    void apply_projection_row_palettes();
     Vector<TabStripView*> all_projection_views() const;
     void configure_projection_view(TabStripView&, bool is_primary);
     void apply_providers_to_projection_view(TabStripView&);
@@ -156,6 +158,8 @@ private:
     Mode m_mode { Mode::Horizontal };
     StackPresentation m_stack_presentation { StackPresentation::TwoLevel };
     bool m_horizontal_tabs_at_bottom { false };
+    QPalette m_base_chrome_palette;
+    bool m_has_chrome_palette { false };
     QPointer<QFrame> m_compact_popup;
     QLabel* m_drag_ghost { nullptr };
     QPoint m_drag_ghost_hot_spot;

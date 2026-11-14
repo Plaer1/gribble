@@ -392,8 +392,8 @@ static QRectF horizontal_tab_card_shape_rect(QRectF const& rect, HorizontalTabEn
 // right foot. Filling it closes it along the bottom edge, where the tab meets the toolbar.
 static QPainterPath horizontal_selected_tab_path(QRectF const& body)
 {
-    auto top_radius = HORIZONTAL_SELECTED_TAB_RADIUS;
-    auto flare = HORIZONTAL_TAB_FOOT_RADIUS;
+    auto top_radius = Theme::chrome_corner_radius(HORIZONTAL_SELECTED_TAB_RADIUS);
+    auto flare = Theme::chrome_corner_radius(HORIZONTAL_TAB_FOOT_RADIUS);
     auto left = body.left();
     auto right = body.right();
 
@@ -412,7 +412,7 @@ static QPainterPath horizontal_selected_tab_path(QRectF const& body)
 // The hovered horizontal tab's outline: the selected tab's body, with its rounded top corners but without its feet.
 static QPainterPath horizontal_hovered_tab_path(QRectF const& body)
 {
-    auto top_radius = HORIZONTAL_SELECTED_TAB_RADIUS;
+    auto top_radius = Theme::chrome_corner_radius(HORIZONTAL_SELECTED_TAB_RADIUS);
     auto left = body.left();
     auto right = body.right();
 
@@ -571,7 +571,7 @@ private:
                       : collapsed_vertical_tab_shape_rect(QRectF(rect())));
         // NB: The horizontal new tab button is a rounded square like the toolbar's buttons, while the sidebar's is rounded
         //     like the tabs above it.
-        auto radius = is_horizontal_new_tab_button ? HORIZONTAL_NEW_TAB_BUTTON_RADIUS : (expanded ? VERTICAL_TAB_RADIUS : COLLAPSED_VERTICAL_TAB_RADIUS);
+        auto radius = Theme::chrome_corner_radius(is_horizontal_new_tab_button ? HORIZONTAL_NEW_TAB_BUTTON_RADIUS : (expanded ? VERTICAL_TAB_RADIUS : COLLAPSED_VERTICAL_TAB_RADIUS));
         QPainterPath tab_path;
         tab_path.addRoundedRect(shape_rect, radius, radius);
         // NB: Hovered and pressed, the button looks like the toolbar's buttons, though in the shape of a tab.
@@ -1318,7 +1318,8 @@ void TabBar::paintEvent(QPaintEvent*)
         // NB: The closing tab narrows from its end, which is rounded like the top corners of a tab. Its bottom reaches
         //     past the clip's rounded corners, as the selected tab joins the toolbar there.
         QPainterPath clip;
-        clip.addRoundedRect(QRectF(rect).adjusted(0, 0, 0, HORIZONTAL_SELECTED_TAB_RADIUS), HORIZONTAL_SELECTED_TAB_RADIUS, HORIZONTAL_SELECTED_TAB_RADIUS);
+        auto selected_radius = Theme::chrome_corner_radius(HORIZONTAL_SELECTED_TAB_RADIUS);
+        clip.addRoundedRect(QRectF(rect).adjusted(0, 0, 0, selected_radius), selected_radius, selected_radius);
         painter.setClipPath(clip);
         // The closing tab fades out well before the gap it leaves closes, so none of it is seen cut short.
         painter.setOpacity(max(0.0, 1.0 - (m_layout_animation_progress / CLOSING_TAB_FADE_PORTION)));
@@ -1339,7 +1340,7 @@ void TabBar::paintEvent(QPaintEvent*)
             if (!tab_rect.isValid() || tab_rect.right() < 0 || tab_rect.left() > width())
                 return;
             auto body_rect = horizontal_selected_tab_body_rect(QRectF(tab_rect), horizontal_tab_end_room(index));
-            if (body_rect.width() < 2 * HORIZONTAL_SELECTED_TAB_RADIUS)
+            if (body_rect.width() < 2 * Theme::chrome_corner_radius(HORIZONTAL_SELECTED_TAB_RADIUS))
                 return;
             painter.setBrush(horizontal_tab_hover_surface(Theme::chrome_palette(*this), hover_progress));
             painter.setPen(Qt::NoPen);
@@ -1394,11 +1395,11 @@ void TabBar::paintEvent(QPaintEvent*)
             horizontal_body_rect = horizontal_selected_tab_body_rect(QRectF(tab_rect), horizontal_tab_end_room(index));
         QPainterPath tab_path;
         // NB: A tab too narrow for the selected tab's rounded corners, such as one just opening, has no room for its shape.
-        if (!is_vertical && selection > 0.0 && horizontal_body_rect.width() < 2 * HORIZONTAL_SELECTED_TAB_RADIUS)
+        if (!is_vertical && selection > 0.0 && horizontal_body_rect.width() < 2 * Theme::chrome_corner_radius(HORIZONTAL_SELECTED_TAB_RADIUS))
             selection = 0.0;
         if (!is_vertical && selection > 0.0)
             tab_path = horizontal_selected_tab_path(horizontal_body_rect);
-        auto vertical_tab_radius = is_collapsed_vertical ? COLLAPSED_VERTICAL_TAB_RADIUS : VERTICAL_TAB_RADIUS;
+        auto vertical_tab_radius = Theme::chrome_corner_radius(is_collapsed_vertical ? COLLAPSED_VERTICAL_TAB_RADIUS : VERTICAL_TAB_RADIUS);
         if (is_vertical)
             tab_path.addRoundedRect(shape_rect, vertical_tab_radius, vertical_tab_radius);
 
@@ -2415,14 +2416,15 @@ QPixmap TabBar::render_tab_drag_pixmap(int index) const
         QPainter painter(&card);
         painter.setRenderHint(QPainter::Antialiasing);
         QPainterPath shape;
-        shape.addRoundedRect(QRectF(QPointF(), tab_rect.size()), HORIZONTAL_SELECTED_TAB_RADIUS, HORIZONTAL_SELECTED_TAB_RADIUS);
+        auto selected_radius = Theme::chrome_corner_radius(HORIZONTAL_SELECTED_TAB_RADIUS);
+        shape.addRoundedRect(QRectF(QPointF(), tab_rect.size()), selected_radius, selected_radius);
         painter.setClipPath(shape);
         painter.fillPath(shape, Theme::chrome(*this).toolbar);
         const_cast<TabBar&>(*this).render(&painter, QPoint(), QRegion(tab_rect), QWidget::DrawChildren);
         painter.setClipping(false);
         painter.setPen(QPen(dark ? QColor(255, 255, 255, 26) : QColor(0, 0, 0, 36), 1));
         painter.setBrush(Qt::NoBrush);
-        painter.drawRoundedRect(QRectF(QPointF(), tab_rect.size()).adjusted(0.5, 0.5, -0.5, -0.5), HORIZONTAL_SELECTED_TAB_RADIUS - 0.5, HORIZONTAL_SELECTED_TAB_RADIUS - 0.5);
+        painter.drawRoundedRect(QRectF(QPointF(), tab_rect.size()).adjusted(0.5, 0.5, -0.5, -0.5), selected_radius - 0.5, selected_radius - 0.5);
     }
 
     // The card casts a tight shadow and a wider, softer one beneath it.
@@ -6425,7 +6427,8 @@ void TabBarButton::paintEvent(QPaintEvent*)
             painter.setPen(Qt::NoPen);
             painter.setBrush(isDown() ? Theme::panel().pressed : Theme::chrome(*this).hover);
             QRectF square { (width() - TAB_CLOSE_BUTTON_SIZE) / 2.0, (height() - TAB_CLOSE_BUTTON_SIZE) / 2.0, TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_BUTTON_SIZE };
-            painter.drawRoundedRect(square, TAB_BUTTON_RADIUS, TAB_BUTTON_RADIUS);
+            auto radius = Theme::chrome_corner_radius(TAB_BUTTON_RADIUS);
+            painter.drawRoundedRect(square, radius, radius);
         }
     } else {
         ChromeStyle::paint_control_frame(painter, *this);

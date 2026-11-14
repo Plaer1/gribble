@@ -410,11 +410,21 @@ QString toolbar_container_style_sheet(QPalette const& palette)
 {
     auto dark = is_dark(palette);
 
+    auto const& theme_chrome = Theme::chrome(palette);
     auto background_color = chrome_background(palette);
     auto background = style_sheet_color(background_color);
+    if (theme_chrome.brand_edge.isValid()) {
+        auto top = background_color.lighter(Theme::is_dark(palette) ? 118 : 104);
+        auto lower = mix(background_color, theme_chrome.brand_edge, Theme::is_dark(palette) ? 0.11 : 0.06);
+        background = qformatted("qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {}, stop:0.48 {}, stop:1 {})",
+            style_sheet_color(top), style_sheet_color(background_color), style_sheet_color(lower));
+    }
     auto surface_hover = style_sheet_color(chrome_control_surface_hover(palette));
     auto surface_pressed = style_sheet_color(chrome_control_surface_pressed(palette));
-    auto separator = style_sheet_color(chrome_border(palette));
+    auto separator_color = chrome_border(palette);
+    if (theme_chrome.brand_edge.isValid())
+        separator_color = mix(theme_chrome.brand_edge, background_color, 0.70);
+    auto separator = style_sheet_color(separator_color);
     auto window_controls_separator = style_sheet_color(mix(chrome_background(palette), chrome_border(palette), dark ? 0.36 : 0.46));
     auto text = style_sheet_color(chrome_button_text(palette));
     auto disabled_text = style_sheet_color(chrome_muted_text(palette));
@@ -425,7 +435,8 @@ QString toolbar_container_style_sheet(QPalette const& palette)
 QWidget#LadybirdToolbarContainer {{
     background: {0};
     border: 0;
-    border-bottom: 1px solid {3};
+    border-top: 1px solid {10};
+    border-bottom: 1px solid {11};
 }}
 
 QWidget#LadybirdToolbarContainer[bookmarksBarBelow="true"],
@@ -435,6 +446,7 @@ QWidget#LadybirdToolbarContainer[verticalTabs="true"] {{
 
 QWidget#LadybirdToolbarContainer[inSidebar="true"] {{
     background: transparent;
+    border-top: 0;
     border-bottom: 0;
 }}
 
@@ -444,7 +456,7 @@ QWidget#LadybirdSidebarFooter QToolButton {{
     color: {4};
     background: transparent;
     border: 0;
-    border-radius: 6px;
+    border-radius: {9}px;
     min-width: 30px;
     min-height: 28px;
     padding: 0;
@@ -529,7 +541,9 @@ QWidget#LadybirdNavigationToolbar QToolButton#LadybirdCloseWindowButton[pressedO
 }}
 )",
         background, surface_hover, surface_pressed, separator, text, disabled_text, close_hover, close_text,
-        window_controls_separator);
+        window_controls_separator, qRound(Theme::chrome_corner_radius(6)),
+        style_sheet_color(theme_chrome.brand_secondary.isValid() ? mix(theme_chrome.brand_secondary, background_color, 0.62) : Qt::transparent),
+        style_sheet_color(theme_chrome.brand_edge.isValid() ? theme_chrome.brand_edge : Qt::transparent));
 }
 
 QString menu_bar_style_sheet(QPalette const& palette)
@@ -769,7 +783,7 @@ QLineEdit#LadybirdLocationEdit QToolButton {{
 }}
 )",
                surface, hover, border, focus_border, text, placeholder, hover_border,
-               not_secure_text, not_secure_background, not_secure_hover, not_secure_pressed, zoom_text, zoom_background, zoom_hover, zoom_pressed, focus, LOCATION_EDIT_CORNER_RADIUS,
+               not_secure_text, not_secure_background, not_secure_hover, not_secure_pressed, zoom_text, zoom_background, zoom_hover, zoom_pressed, focus, qRound(Theme::chrome_corner_radius(LOCATION_EDIT_CORNER_RADIUS)),
                style_sheet_color(chrome.hover), style_sheet_color(panel.pressed))
         + text_selection_style_sheet({ "QLineEdit#LadybirdLocationEdit" }, Theme::address_field_text_selection(palette, QPalette::Active),
             Theme::address_field_text_selection(palette, QPalette::Inactive));
@@ -1199,8 +1213,15 @@ QWidget#LadybirdDevToolsBanner QPushButton:pressed {{
 QString tab_widget_style_sheet(QPalette const& palette)
 {
     auto dark = is_dark(palette);
+    auto const& theme_chrome = Theme::chrome(palette);
     auto tab_strip_background = chrome_tab_strip_background(palette);
     auto background = style_sheet_color(tab_strip_background);
+    if (theme_chrome.brand_edge.isValid()) {
+        auto top = mix(theme_chrome.toolbar, theme_chrome.strip, 0.18);
+        auto bottom = theme_chrome.strip;
+        background = qformatted("qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {}, stop:1 {})",
+            style_sheet_color(top), style_sheet_color(bottom));
+    }
     auto hover = style_sheet_color(chrome_control_surface_hover(palette));
     auto pressed = style_sheet_color(chrome_control_surface_pressed(palette));
     auto control_border = style_sheet_color(chrome_control_border(palette));
@@ -1216,6 +1237,7 @@ QWidget#LadybirdTabStrip {{
     color: {4};
     background: {0};
     border: 0;
+    border-top: 2px solid {10};
 }}
 
 QWidget#LadybirdVerticalTabBar {{
@@ -1266,7 +1288,7 @@ QPushButton#LadybirdTabButton {{
     color: {4};
     background: transparent;
     border: 1px solid transparent;
-    border-radius: 11px;
+    border-radius: {11}px;
     padding: 0;
 }}
 
@@ -1345,7 +1367,9 @@ QWidget#LadybirdVerticalTabBar[verticalTabsPosition="right"] {{
 #endif
         ,
         background, hover, pressed, control_border, text, close_hover, close_text, sidebar_separator, sidebar_separator_hover,
-        style_sheet_color(chrome_sidebar_background(palette)));
+        style_sheet_color(chrome_sidebar_background(palette)),
+        style_sheet_color(Theme::chrome(palette).brand_edge.isValid() ? Theme::chrome(palette).brand_edge : Qt::transparent),
+        qRound(Theme::chrome_corner_radius(11)));
 }
 
 QString autocomplete_popup_style_sheet(QPalette const&)
@@ -2419,7 +2443,8 @@ void paint_control_frame(QPainter& painter, QAbstractButton const& button, Contr
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setPen(Qt::NoPen);
     painter.setBrush(colors->background);
-    painter.drawRoundedRect(QRectF(button.rect()), CONTROL_FRAME_RADIUS, CONTROL_FRAME_RADIUS);
+    auto radius = Theme::chrome_corner_radius(CONTROL_FRAME_RADIUS);
+    painter.drawRoundedRect(QRectF(button.rect()), radius, radius);
     painter.restore();
 }
 

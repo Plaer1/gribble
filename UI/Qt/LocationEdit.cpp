@@ -83,7 +83,8 @@ private:
         if (isDown() || underMouse()) {
             painter.setPen(Qt::NoPen);
             painter.setBrush(isDown() ? Theme::panel().pressed : Theme::chrome(*this).hover);
-            painter.drawRoundedRect(QRectF(rect()), LOCATION_BUTTON_RADIUS, LOCATION_BUTTON_RADIUS);
+            auto radius = Theme::chrome_corner_radius(LOCATION_BUTTON_RADIUS);
+            painter.drawRoundedRect(QRectF(rect()), radius, radius);
         }
 
         auto icon_rect = QRect(
@@ -149,7 +150,7 @@ private:
         painter->drawPixmap(offset, source);
 
         auto field_rect = sourceBoundingRect(Qt::LogicalCoordinates);
-        auto radius = static_cast<qreal>(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS);
+        auto radius = Theme::chrome_corner_radius(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS);
 
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, true);

@@ -17,6 +17,7 @@
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/SystemAppearance.h>
+#include <UI/Qt/Theme.h>
 #if defined(LADYBIRD_QT_HAVE_POSITIONING)
 #    include <UI/Qt/GeolocationProviderQt.h>
 #endif
@@ -72,6 +73,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     app->apply_browser_ui_appearance();
 
     if (auto const& browser_options = Ladybird::Application::browser_options(); !browser_options.headless_mode.has_value()) {
+        Ladybird::Theme::set_chrome_roundness(Ladybird::Application::settings().appearance().chrome_roundness);
         Ladybird::SystemAppearance::the().apply_interface_theme(Ladybird::Application::settings().appearance().interface_theme);
         Ladybird::SystemAppearance::the().apply_color_theme(Ladybird::Application::settings().appearance().color_theme);
 

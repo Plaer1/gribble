@@ -161,7 +161,8 @@ protected:
                 painter.setRenderHint(QPainter::Antialiasing, true);
                 painter.setPen(Qt::NoPen);
                 painter.setBrush(Theme::chrome(palette()).hover);
-                painter.drawRoundedRect(QRectF(rect()), ChromeStyle::CONTROL_FRAME_RADIUS, ChromeStyle::CONTROL_FRAME_RADIUS);
+                auto radius = Theme::chrome_corner_radius(ChromeStyle::CONTROL_FRAME_RADIUS);
+                painter.drawRoundedRect(QRectF(rect()), radius, radius);
                 painter.setRenderHint(QPainter::Antialiasing, false);
             }
             auto mode = isEnabled() ? icon_mode() : (m_icon_motion_is_hovered && underMouse() ? QIcon::Active : QIcon::Normal);
@@ -690,7 +691,7 @@ public:
         m_expanded = expanded;
         // The surface casts the shadow of a popover, and the field's focus ring goes around all of it.
         if (expanded)
-            m_shadow = &cast_floating_shadow(*this, ChromeStyle::LOCATION_EDIT_CORNER_RADIUS, FloatingShadowTone::FollowTheme, FloatingShadowKind::FocusedField);
+            m_shadow = &cast_floating_shadow(*this, Theme::chrome_corner_radius(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS), FloatingShadowTone::FollowTheme, FloatingShadowKind::FocusedField);
         else
             delete m_shadow.data();
         round_corners();
@@ -714,7 +715,7 @@ public:
         if (!internalWinId())
             return;
         if (m_expanded)
-            round_appkit_view_corners(*this, ChromeStyle::LOCATION_EDIT_CORNER_RADIUS, Qt::transparent);
+            round_appkit_view_corners(*this, Theme::chrome_corner_radius(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS), Qt::transparent);
         else
             round_appkit_view_corners(*this, 0, Qt::transparent);
 #endif
@@ -745,7 +746,7 @@ private:
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setPen(Qt::NoPen);
         painter.setBrush(chrome.field_focused);
-        auto radius = static_cast<qreal>(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS);
+        auto radius = Theme::chrome_corner_radius(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS);
         painter.drawRoundedRect(QRectF(rect()), radius, radius);
 #endif
         if (m_suggestions_area)
@@ -828,7 +829,8 @@ private:
         auto const& panel = Theme::panel();
         painter.setBrush(panel.page);
         painter.setPen(QPen(panel.separator, 1));
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4);
+        auto radius = Theme::chrome_corner_radius(4);
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
 
         auto font = this->font();
         font.setPixelSize(8);
@@ -2103,6 +2105,7 @@ bool WindowToolbar::event(QEvent* event)
 
 void WindowToolbar::appearance_changed()
 {
+    Theme::set_chrome_roundness(Application::settings().appearance().chrome_roundness);
     auto application_font = QApplication::font();
     setFont(application_font);
     m_toolbar->setFont(application_font);

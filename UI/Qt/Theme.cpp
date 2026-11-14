@@ -18,6 +18,22 @@
 namespace Ladybird::Theme {
 
 static WebView::ThemePreference s_interface_theme { WebView::ThemePreference::System };
+static int s_chrome_roundness { 50 };
+
+void set_chrome_roundness(int roundness)
+{
+    s_chrome_roundness = AK::clamp(roundness, 0, 100);
+}
+
+int chrome_roundness()
+{
+    return s_chrome_roundness;
+}
+
+qreal chrome_corner_radius(qreal default_radius)
+{
+    return default_radius * static_cast<qreal>(s_chrome_roundness) / 50.0;
+}
 
 void set_interface_theme(WebView::ThemePreference theme)
 {
@@ -216,11 +232,11 @@ static PanelColors const dark_panel {
 };
 
 static ChromeColors const open_clank_light_chrome {
-    .strip = rgb(0xf3eedb),
-    .toolbar = rgb(0xf4b827),
-    .sidebar = rgb(0xf4b827),
-    .field = rgb(0xfff4d6),
-    .field_focused = rgb(0xfff9e7),
+    .strip = rgb(0xf8f4e9),
+    .toolbar = rgb(0xeee4ce),
+    .sidebar = rgb(0xe4d8bb),
+    .field = rgb(0xfff8e9),
+    .field_focused = rgb(0xfffcf4),
     .text = rgb(0x17202a),
     .muted = rgb(0x59626c),
     .tab_title = rgb(0x34404a),
@@ -235,14 +251,16 @@ static ChromeColors const open_clank_light_chrome {
     .warning_fill = rgb(0xfde0b8),
     .warning_ink = rgb(0x6e3300),
     .frame = rgba(23, 32, 42, 0.18),
-    .field_edge = Qt::transparent,
-    .active_tab_edge = Qt::transparent,
+    .field_edge = rgba(197, 72, 130, 0.42),
+    .active_tab_edge = rgb(0xb87918),
+    .brand_edge = rgb(0xc58b25),
+    .brand_secondary = rgb(0xc84f87),
 };
 
 static ChromeColors const open_clank_dark_chrome {
     .strip = rgb(0x191a1e),
-    .toolbar = rgb(0x80601d),
-    .sidebar = rgb(0x202227),
+    .toolbar = rgb(0x2c3c47),
+    .sidebar = rgb(0x202a33),
     .field = rgb(0x191a1e),
     .field_focused = rgb(0x25272c),
     .text = rgb(0xfff4d6),
@@ -259,8 +277,10 @@ static ChromeColors const open_clank_dark_chrome {
     .warning_fill = rgb(0x4f3416),
     .warning_ink = rgb(0xffc46e),
     .frame = rgba(255, 255, 255, 0.12),
-    .field_edge = Qt::transparent,
-    .active_tab_edge = Qt::transparent,
+    .field_edge = rgba(231, 126, 170, 0.48),
+    .active_tab_edge = rgb(0x59c5d0),
+    .brand_edge = rgb(0x5ac8d5),
+    .brand_secondary = rgb(0xe77eaa),
 };
 
 static PanelColors const open_clank_light_panel {

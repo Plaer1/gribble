@@ -239,7 +239,7 @@ BookmarksBar::BookmarksBar(QWidget* parent)
 
 void BookmarksBar::update_chrome_style()
 {
-    setStyleSheet(ChromeStyle::bookmarks_bar_style_sheet(Theme::chrome_palette(*this), BOOKMARK_BUTTON_CORNER_RADIUS));
+    setStyleSheet(ChromeStyle::bookmarks_bar_style_sheet(Theme::chrome_palette(*this), qRound(Theme::chrome_corner_radius(BOOKMARK_BUTTON_CORNER_RADIUS))));
 }
 
 // A bookmark that is added slides into the bar, and the items after it move to make room. One that is removed slides

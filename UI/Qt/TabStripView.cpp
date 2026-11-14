@@ -1335,13 +1335,14 @@ void TabStripView::paintEvent(QPaintEvent* event)
         auto inset = rect.adjusted(horizontal_spacing, 2, -horizontal_spacing, -2);
         painter.setPen(Qt::NoPen);
         painter.setBrush(background);
-        painter.drawRoundedRect(inset, 4, 4);
+        auto card_radius = Theme::chrome_corner_radius(4);
+        painter.drawRoundedRect(inset, card_radius, card_radius);
         if (selected_stack_header) {
             auto outline = palette().color(QPalette::Highlight);
             outline.setAlpha(110);
             painter.setPen(QPen(outline, 1));
             painter.setBrush(Qt::NoBrush);
-            painter.drawRoundedRect(inset.adjusted(1, 1, -1, -1), 4, 4);
+            painter.drawRoundedRect(inset.adjusted(1, 1, -1, -1), card_radius, card_radius);
             painter.setPen(Qt::NoPen);
         }
         if (m_is_dragging && m_left_pressed_item == item.id) {
@@ -1353,7 +1354,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
             auto pen = QPen(outline, 1, Qt::DashLine);
             painter.setPen(pen);
             painter.setBrush(Qt::NoBrush);
-            painter.drawRoundedRect(inset.adjusted(1, 1, -1, -1), 4, 4);
+            painter.drawRoundedRect(inset.adjusted(1, 1, -1, -1), card_radius, card_radius);
         }
         if (m_axis == Axis::Horizontal && item.depth > 0) {
             // NB: Inline (accordion) children carry an accent under the row so the stack's extent stays visible.

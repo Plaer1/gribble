@@ -684,14 +684,22 @@ function appendNotes(content) {
     content.append(textarea);
 }
 
+function updateWeatherActivity() {
+    const active = weatherPageVisible && weatherInViewport && enabledWidget("weather");
+    weatherWidget?.setVisible(active);
+    weatherWidget?.setEnabled(active);
+}
+
 function appendWeather(content) {
+    weatherObserver?.disconnect();
+    weatherWidget?.dispose();
     const root = document.createElement("div");
     root.className = "weather-widget-root";
     content.append(root);
     weatherWidget = createWeatherWidget({
         root,
         preferences: settings.weather,
-        enabled: true,
+        enabled: false,
         onPreferencesChange: preferences => {
             if (!settings || settingsConflict || resetPending) return;
             settings.weather = preferences;
@@ -699,17 +707,19 @@ function appendWeather(content) {
         },
     });
     weatherInViewport = false;
+    weatherWidget.setVisible(false);
+    weatherWidget.setEnabled(false);
     if (typeof IntersectionObserver === "function") {
         weatherObserver = new IntersectionObserver(entries => {
             weatherInViewport = entries.some(entry => entry.isIntersecting);
-            weatherWidget?.setVisible(weatherPageVisible && weatherInViewport);
+            updateWeatherActivity();
         }, { threshold: 0.01 });
         weatherObserver.observe(root);
     } else {
         const bounds = root.getBoundingClientRect();
         weatherInViewport = bounds.bottom > 0 && bounds.top < window.innerHeight;
+        updateWeatherActivity();
     }
-    weatherWidget.setVisible(weatherPageVisible && weatherInViewport);
 }
 
 function appendWidgetContent(kind, content) {
@@ -835,7 +845,8 @@ function findDropTarget(clientX, clientY, sourceCard) {
     return null;
 }
 
-function finishWidgetPointerDrag(event, commit) {    if (!pointerDrag || event.pointerId !== pointerDrag.pointerId) return;
+function finishWidgetPointerDrag(event, commit) {
+    if (!pointerDrag || event.pointerId !== pointerDrag.pointerId) return;
     const drag = pointerDrag;
     pointerDrag = null;
     drag.card.classList.remove("is-dragging");
@@ -990,15 +1001,23 @@ document.querySelector("#reset-dashboard").addEventListener("click", () => {
 document.addEventListener("visibilitychange", () => {
     startTimers();
     weatherPageVisible = document.visibilityState === "visible";
-    weatherWidget?.setVisible(weatherPageVisible && weatherInViewport);
+    updateWeatherActivity();
     dashboardEffect?.setVisible(weatherPageVisible);
 });
 window.addEventListener("blur", cancelWidgetPointerDrag);
+document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && pointerDrag) {
+        event.preventDefault();
+        cancelWidgetPointerDrag();
+    }
+});
 window.addEventListener("pagehide", () => {
     cancelWidgetPointerDrag();
     flushPendingSave();
     stopTimers();
     weatherPageVisible = false;
+    weatherWidget?.setVisible(false);
+    weatherWidget?.setEnabled(false);
     weatherObserver?.disconnect();
     weatherObserver = null;
     weatherWidget?.setVisible(false);

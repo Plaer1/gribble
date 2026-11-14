@@ -5632,28 +5632,9 @@ void BrowserWindow::tab_title_changed(int index, QString const& title)
         update_window_title(title);
 }
 
-void BrowserWindow::handle_plain_leaf_click(WebView::SessionTabId id)
+void BrowserWindow::handle_plain_leaf_click(WebView::SessionTabId)
 {
-    auto const& settings = Application::settings().tab_settings();
-    // Do not steal the first click when the user's double-click policy closes a tab.
-    if (!settings.inline_address_editing || settings.leaf_double_click_action == WebView::LeafDoubleClickAction::Close)
-        return;
-    auto identity_result = session().logical_tab_identity(id);
-    if (identity_result.is_error() || !identity_result.value().has_value())
-        return;
-    auto identity = identity_result.value().value();
-    QPointer<BrowserWindow> window(this);
-    // Activation may change the nested projection; read its final visible anchor on the next event-loop turn.
-    QTimer::singleShot(0, this, [window, id, identity] {
-        if (!window)
-            return;
-        auto const* current = window->session().tab_model().tab(id);
-        auto current_identity = window->session().logical_tab_identity(id);
-        if (!current || current->window_id != window->m_logical_window_id || current_identity.is_error()
-            || !current_identity.value().has_value() || current_identity.value().value() != identity)
-            return;
-        window->edit_tab_address(id);
-    });
+    // A single click keeps its normal activation behavior. Inline editing is a double-click action.
 }
 
 bool BrowserWindow::inline_address_target_is_current(WebView::SessionTabId id, WebView::LogicalTabIdentity const& identity, u64 generation, LocationEdit const* original_field) const
@@ -5769,9 +5750,11 @@ void BrowserWindow::handle_leaf_double_click(WebView::SessionTabId id)
     if (!record || record->window_id != m_logical_window_id || hibernation_tab_is_blocked(id))
         return;
 
-    if (settings.leaf_double_click_action == WebView::LeafDoubleClickAction::Ignore)
+    if (settings.inline_address_editing) {
+        edit_tab_address(id);
         return;
-    if (settings.leaf_double_click_action == WebView::LeafDoubleClickAction::Rename && settings.inline_address_editing)
+    }
+    if (settings.leaf_double_click_action == WebView::LeafDoubleClickAction::Ignore)
         return;
     if (settings.leaf_double_click_action == WebView::LeafDoubleClickAction::Close) {
         if (auto index = m_tabs_container->index_of(id); index.has_value())
@@ -7077,6 +7060,7 @@ void BrowserWindow::changeEvent(QEvent* event)
 
 void BrowserWindow::appearance_changed()
 {
+    Theme::set_chrome_roundness(Application::settings().appearance().chrome_roundness);
     SystemAppearance::the().apply_interface_theme(Application::settings().appearance().interface_theme);
     SystemAppearance::the().apply_color_theme(Application::settings().appearance().color_theme);
     update_menu_bar_visibility();
