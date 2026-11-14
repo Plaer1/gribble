@@ -18,6 +18,7 @@
 #include <LibCompositing/DisplayList/DisplayListResourceStorage.h>
 #include <LibCompositing/WebGL/Types.h>
 #include <LibCore/AnonymousBuffer.h>
+#include <LibGfx/Point.h>
 #include <LibGfx/Size.h>
 #include <LibIPC/ConnectionFromClient.h>
 #include <LibImageDecoderClient/Client.h>
@@ -87,7 +88,7 @@ private:
     virtual void request_rendering_opportunity(Web::CompositorContextId, double maximum_frames_per_second) override;
     virtual void hurry_rendering_opportunity(Web::CompositorContextId) override;
     virtual void present_frame(Web::CompositorContextId, Gfx::IntRect viewport_rect) override;
-    virtual void request_screenshot(Web::CompositorContextId, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap) override;
+    virtual void request_screenshot(Web::CompositorContextId, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Optional<Gfx::FloatPoint> viewport_device_offset_override) override;
 
     virtual WebContentClientId web_content_client_id() const override { return m_web_content_client_id; }
     virtual void post_message_to_web_content(IPC::MessageBuffer&) override;

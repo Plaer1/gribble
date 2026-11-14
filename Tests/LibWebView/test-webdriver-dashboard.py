@@ -239,28 +239,40 @@ def run_test(webdriver_binary, screenshot_path=None):
             root_favorites = wait_for("document.querySelector('#favorites-summary')?.textContent === '5 favorites from bookmarks'")
             assert root_favorites.get("result"), f"Root favorites did not return after the native stack action: {root_favorites}"
 
-            centered = script("""
+            reachability = script("""
                 const strip = document.querySelector('#favorites-strip');
                 const links = [...strip.querySelectorAll('a')];
                 const bounds = strip.getBoundingClientRect();
+                strip.scrollLeft = 0;
                 const first = links[0].getBoundingClientRect();
+                const firstReachableAtStart = first.left >= bounds.left - 1 && first.right <= bounds.right + 1;
+                strip.scrollLeft = strip.scrollWidth;
                 const last = links.at(-1).getBoundingClientRect();
-                return {
+                const maxScrollLeft = strip.scrollWidth - strip.clientWidth;
+                const result = {
                     viewportWidth: innerWidth,
+                    pageWidth: document.documentElement.clientWidth,
                     scrollWidth: strip.scrollWidth,
                     clientWidth: strip.clientWidth,
+                    maxScrollLeft,
                     flexWrap: getComputedStyle(strip).flexWrap,
-                    firstLeft: first.left,
-                    lastRight: last.right,
-                    stripLeft: bounds.left,
-                    stripRight: bounds.right,
-                    groupCenter: (first.left + last.right) / 2,
-                    stripCenter: (bounds.left + bounds.right) / 2,
+                    firstReachableAtStart,
+                    lastReachableAtEnd: last.left >= bounds.left - 1 && last.right <= bounds.right + 1,
+                    stripWithinViewport: bounds.left >= 0 && bounds.right <= innerWidth + 1,
+                    count: links.length,
                 };
+                strip.scrollLeft = 0;
+                return result;
             """)
-            assert centered["scrollWidth"] <= centered["clientWidth"] + 1, centered
-            assert abs(centered["groupCenter"] - centered["stripCenter"]) <= 2, centered
-            assert centered["flexWrap"] == "nowrap", centered
+            assert reachability["count"] == 5, reachability
+            assert reachability["pageWidth"] <= reachability["viewportWidth"] + 1, reachability
+            assert reachability["stripWithinViewport"], reachability
+            assert reachability["flexWrap"] == "nowrap", reachability
+            assert reachability["firstReachableAtStart"], reachability
+            # This fixture deliberately uses five long bookmark titles, so the compact strip must
+            # clip to its viewport and expose the final item through horizontal scrolling.
+            assert reachability["maxScrollLeft"] > 0, reachability
+            assert reachability["lastReachableAtEnd"], reachability
 
             # Narrowing the real viewport keeps the same favorites in one row and makes both ends
             # reachable through horizontal scrolling instead of adding more grid rows.

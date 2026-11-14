@@ -1241,7 +1241,7 @@ void CompositorState::present_pending_frames_on_vsync(Optional<u64> display_id, 
     }
 }
 
-bool CompositorState::request_screenshot(Web::CompositorContextId context_id, Gfx::ShareableBitmap& target_bitmap)
+bool CompositorState::request_screenshot(Web::CompositorContextId context_id, Gfx::ShareableBitmap& target_bitmap, Optional<Gfx::FloatPoint> viewport_device_offset_override)
 {
     auto now = MonotonicTime::now();
     auto* context = presented_context_if_present(context_id);
@@ -1250,8 +1250,24 @@ bool CompositorState::request_screenshot(Web::CompositorContextId context_id, Gf
     if (!context->presenter.has_display_list() || !target_bitmap.is_valid() || !target_bitmap.bitmap())
         return false;
 
+    if (viewport_device_offset_override.has_value()) {
+        auto offset = *viewport_device_offset_override;
+        if (!isfinite(offset.x()) || !isfinite(offset.y()))
+            return false;
+    }
+
     auto composited_context_resolver = resolver_for(context_id);
     auto screenshot_inputs = m_core.frame_inputs_for_screenshot(context_id, now);
+    if (viewport_device_offset_override.has_value()) {
+        auto offset = *viewport_device_offset_override;
+        auto& frame_inputs = screenshot_inputs.frame_inputs;
+        if (auto viewport_node = frame_inputs.viewport_scroll_node_index; viewport_node.has_value()) {
+            // frame_inputs is freshly copied for this screenshot. Changing its snapshot cannot scroll the live page.
+            frame_inputs.presented_scroll_state_snapshot.set_device_offset_for_index(*viewport_node, offset);
+        } else if (offset != Gfx::FloatPoint {}) {
+            return false;
+        }
+    }
     context->presenter.paint_screenshot(*m_display_list_player, target_bitmap, screenshot_inputs.frame_inputs, &composited_context_resolver);
     if (!screenshot_inputs.scrollbar_fade_damage_rect.is_empty()) {
         if (auto viewport_rect = context->presenter.viewport_rect_for_ui_overlay(); viewport_rect.has_value())

@@ -126,10 +126,10 @@ void CompositorContextHandle::hurry_rendering_opportunity()
     m_host.hurry_rendering_opportunity(m_context_id);
 }
 
-void CompositorContextHandle::request_screenshot(NonnullRefPtr<Gfx::Bitmap> target_bitmap, Function<void(ScreenshotResult)>&& callback)
+void CompositorContextHandle::request_screenshot(NonnullRefPtr<Gfx::Bitmap> target_bitmap, Function<void(ScreenshotResult)>&& callback, Optional<Gfx::FloatPoint> viewport_device_offset_override)
 {
     m_host.flush_canvas_2d_stream();
-    m_host.request_screenshot(m_context_id, move(target_bitmap), move(callback));
+    m_host.request_screenshot(m_context_id, move(target_bitmap), move(callback), viewport_device_offset_override);
 }
 
 CompositorHost::CompositorHost()
@@ -606,10 +606,10 @@ void CompositorHost::hurry_rendering_opportunity(Web::CompositorContextId contex
         connection->hurry_rendering_opportunity(context_id);
 }
 
-void CompositorHost::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Function<void(ScreenshotResult)>&& callback)
+void CompositorHost::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Function<void(ScreenshotResult)>&& callback, Optional<Gfx::FloatPoint> viewport_device_offset_override)
 {
     if (auto* connection = compositor_connection()) {
-        connection->request_screenshot(context_id, move(target_bitmap), move(callback));
+        connection->request_screenshot(context_id, move(target_bitmap), move(callback), viewport_device_offset_override);
         return;
     }
     if (callback)

@@ -239,7 +239,7 @@ bool CompositorConnectionFrameSink::submit(CompositorFrame&& frame)
             return false;
     }
     if (auto& request = frame.screenshot_request; request.has_value()) {
-        auto encoded_message = MUST(Messages::CompositorWebContentServer::RequestScreenshot::static_encode(context_id, request->id, request->target));
+        auto encoded_message = MUST(Messages::CompositorWebContentServer::RequestScreenshot::static_encode(context_id, request->id, request->target, request->viewport_device_offset_override));
         return post(encoded_message);
     }
     return true;
@@ -869,7 +869,7 @@ bool CompositorConnection::read_webgl_buffer_sub_data(Compositing::CanvasId canv
     return response->success();
 }
 
-void CompositorConnection::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Function<void(ScreenshotResult)>&& callback)
+void CompositorConnection::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Function<void(ScreenshotResult)>&& callback, Optional<Gfx::FloatPoint> viewport_device_offset_override)
 {
     if (!can_send_message_to_compositor()) {
         if (callback)
@@ -883,7 +883,7 @@ void CompositorConnection::request_screenshot(Web::CompositorContextId context_i
     auto request_id = Compositing::ScreenshotRequestId { m_next_screenshot_request_id++ };
     m_screenshots.set(request_id, PendingScreenshot { move(target_bitmap), move(callback) });
     // The screenshot is of what the compositor composes, so it goes after the frames handed to the Paint thread before.
-    paint_stage_request_screenshot(new ScreenshotRequestForPaintThread { context_id, { request_id, move(shareable_bitmap) } });
+    paint_stage_request_screenshot(new ScreenshotRequestForPaintThread { context_id, { request_id, move(shareable_bitmap), viewport_device_offset_override } });
 }
 
 void CompositorConnection::key_event(u64 page_id, Web::KeyEvent event)

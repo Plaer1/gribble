@@ -190,8 +190,13 @@ void View::start_native_node_picker(u64 generation)
         if (generation != m_native_node_capture_generation)
             return;
         if (event.type == DevTools::DevToolsDelegate::NodePickerEvent::Type::Hovered
-            || event.type == DevTools::DevToolsDelegate::NodePickerEvent::Type::Previewed)
+            || event.type == DevTools::DevToolsDelegate::NodePickerEvent::Type::Previewed) {
+            if (event.node_id.has_value())
+                highlight_dom_node(*event.node_id, {});
+            else
+                clear_highlighted_dom_node();
             return;
+        }
         if (auto* ui = ConnectionFromUI::the()) {
             auto selected_node_id = event.node_id.map([](auto node_id) { return static_cast<u64>(node_id.value()); });
             ui->async_view_native_node_picker_result(view_id(), generation, move(selected_node_id));
@@ -221,6 +226,9 @@ void View::capture_native_node_screenshot(u64 generation, Web::UniqueNodeID node
 {
     if (generation == 0 || generation != m_native_node_capture_generation || node_id == 0)
         return;
+
+    // Remove the picker outline before capturing so the saved image is the page, not the UI highlight.
+    stop_node_picker();
 
     auto weak_view = make_weak_ptr();
     take_dom_node_screenshot(node_id)

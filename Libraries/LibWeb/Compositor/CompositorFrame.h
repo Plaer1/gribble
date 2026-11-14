@@ -60,6 +60,7 @@ struct CompositorFrame {
     struct ScreenshotRequest {
         Compositing::ScreenshotRequestId id;
         Gfx::ShareableBitmap target;
+        Optional<Gfx::FloatPoint> viewport_device_offset_override;
     };
     Optional<ScreenshotRequest> screenshot_request;
 };

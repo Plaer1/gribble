@@ -286,8 +286,8 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     custom_heading->setObjectName("LadybirdSiteSettingsHost");
     custom_heading->setContentsMargins(10, 0, 10, 4);
     layout->addWidget(custom_heading);
-    m_scripts_site_gate = new QCheckBox("Allow userscripts on this site", m_site_page);
-    m_styles_site_gate = new QCheckBox("Allow user styles on this site", m_site_page);
+    m_scripts_site_gate = new PopoverCheckBox("Allow userscripts on this site", m_site_page);
+    m_styles_site_gate = new PopoverCheckBox("Allow user styles on this site", m_site_page);
     for (auto* gate : { m_scripts_site_gate, m_styles_site_gate }) {
         gate->setContentsMargins(10, 0, 10, 0);
         layout->addWidget(gate);
@@ -584,7 +584,7 @@ void SiteSettingsPopover::set_site_customizations(WebView::Customization::SiteHo
             applicability = item.metadata_matches ? QStringLiteral("Metadata matches this page") : QStringLiteral("No metadata match for this page");
         detail->setText(kind + QStringLiteral(" · ") + qstring_from_ak_string(item.name) + QStringLiteral("\n") + applicability + (item.enabled ? QString {} : QStringLiteral(" · disabled in manager")));
         row_layout->addWidget(detail, 1);
-        auto* blocked = new QCheckBox("Block", row);
+        auto* blocked = new PopoverCheckBox("Block", row);
         blocked->setAccessibleName(qformatted("Block {} on this site", qstring_from_ak_string(item.name)));
         blocked->setChecked(item.site_disabled);
         bool global_enabled = item.is_style ? page.styles_globally_enabled : page.scripts_globally_enabled;
@@ -746,13 +746,22 @@ void SiteSettingsPopover::fit_to_page()
     auto* available_screen = parentWidget() ? parentWidget()->screen() : nullptr;
     if (!available_screen)
         available_screen = QGuiApplication::primaryScreen();
+    int maximum_page_height = QWIDGETSIZE_MAX;
     if (available_screen) {
         constexpr int shadow_and_edge_space = 142;
-        m_site_page_scroll_area->setMaximumHeight(qMax(80, available_screen->availableGeometry().height() - shadow_and_edge_space));
+        maximum_page_height = qMax(80, available_screen->availableGeometry().height() - shadow_and_edge_space);
+        m_site_page_scroll_area->setMaximumHeight(maximum_page_height);
     }
     // Activate only the page container that is shown, so the hidden page cannot affect the card's requested height.
-    if (!m_site_page_scroll_area->isHidden())
+    if (!m_site_page_scroll_area->isHidden()) {
         m_site_page->layout()->activate();
+        // QScrollArea's default size hint is smaller than its contents. Give the visible page its natural height
+        // when it fits, capped to the screen so the single scroll area takes over on short displays or long lists.
+        auto preferred_page_height = m_site_page->sizeHint().height();
+        m_site_page_scroll_area->setMinimumHeight(qMin(preferred_page_height, maximum_page_height));
+    } else {
+        m_site_page_scroll_area->setMinimumHeight(0);
+    }
     if (!m_blocked_page->isHidden())
         m_blocked_page->layout()->activate();
     card().layout()->activate();

@@ -539,11 +539,11 @@ void ConnectionFromWebContent::present_frame(Web::CompositorContextId context_id
     m_compositor_state->present_frame(context_id, viewport_rect);
 }
 
-void ConnectionFromWebContent::request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap)
+void ConnectionFromWebContent::request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Optional<Gfx::FloatPoint> viewport_device_offset_override)
 {
     if (!context_is_owned_by_this_connection(context_id))
         return;
-    if (m_compositor_state->request_screenshot(context_id, target_bitmap))
+    if (m_compositor_state->request_screenshot(context_id, target_bitmap, viewport_device_offset_override))
         async_did_complete_screenshot(request_id);
     else
         async_did_fail_screenshot(request_id);
