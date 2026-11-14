@@ -394,7 +394,7 @@ void RadialMenuWidget::rebuild_home_items(RadialHome home)
         for (auto* action : m_current_native_menu->actions()) {
             if (!action || action->isSeparator())
                 continue;
-            if (auto id = radial_action_id(*action))
+            if (auto id = radial_action_id(*action); id.has_value())
                 native_action_ids.append(*id);
         }
 
