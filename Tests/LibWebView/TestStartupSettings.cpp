@@ -205,9 +205,18 @@ TEST_CASE(removed_builtin_search_engine_stays_removed_until_search_settings_rese
 {
     remove_settings_file();
     auto settings = WebView::Settings::create(settings_path());
+    auto selected_engine = settings.find_search_engine_by_id("builtin:youtube"sv);
+    VERIFY(selected_engine.has_value());
+    auto selection = settings.search_engine_settings();
+    selection.engine = selected_engine;
+    settings.set_search_engine_settings(move(selection));
     VERIFY(settings.search_engine_settings().engine.has_value());
     auto default_id = settings.search_engine_settings().engine->id;
+    EXPECT_EQ(default_id, "builtin:youtube"sv);
     EXPECT(!settings.remove_builtin_search_engine(default_id).is_error());
+    auto fallback = settings.search_engine_settings().engine;
+    VERIFY(fallback.has_value());
+    EXPECT_EQ(fallback->id, "builtin:google"sv);
     EXPECT(!settings.find_search_engine_by_id(default_id).has_value());
     auto available = settings.available_search_engines();
     EXPECT(!any_of(available, [&](auto const& engine) { return engine.id == default_id; }));
@@ -220,6 +229,9 @@ TEST_CASE(removed_builtin_search_engine_stays_removed_until_search_settings_rese
 
     auto reloaded = WebView::Settings::create(settings_path());
     EXPECT(!reloaded.find_search_engine_by_id(default_id).has_value());
+    auto reloaded_selection = reloaded.search_engine_settings().engine;
+    VERIFY(reloaded_selection.has_value());
+    EXPECT_EQ(reloaded_selection->id, "builtin:google"sv);
     auto still_disabled = reloaded.find_search_engine_by_id(disabled_id);
     VERIFY(still_disabled.has_value());
     EXPECT(!still_disabled->enabled);
