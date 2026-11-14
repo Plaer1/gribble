@@ -66,6 +66,7 @@ static constexpr BrowserCommandDescriptor commands[] {
     { "COMMAND_STACK_UNGROUP"sv, "Ungroup containing stack"sv, "Stacks"sv, "Remove the containing stack while keeping its children in place."sv, BrowserCommandWindow | BrowserCommandActiveTab | BrowserCommandStack },
     { "COMMAND_STACK_HIBERNATE_BACKGROUND"sv, "Hibernate stack background tabs"sv, "Stacks"sv, "Ask the native tab lifecycle to hibernate eligible background tabs in the containing stack."sv, BrowserCommandWindow | BrowserCommandActiveTab | BrowserCommandStack },
     { "COMMAND_OPEN_SETTINGS"sv, "Open settings"sv, "Browser"sv, "Open the browser settings page."sv, BrowserCommandWindow | BrowserCommandActiveTab },
+    { "COMMAND_OPEN_MAGIC_BOX"sv, "Open Magic Box"sv, "Browser"sv, "Search commands, tabs, and stacks, or enter an address or search query."sv, BrowserCommandWindow | BrowserCommandActiveTab },
     { "COMMAND_OPEN_COLOR_SCHEME_CHOOSER"sv, "Choose website color scheme"sv, "Appearance"sv, "Open the native Auto, Dark, and Light chooser."sv, BrowserCommandWindow | BrowserCommandActiveTab },
     { "COMMAND_OPEN_CONTRAST_CHOOSER"sv, "Choose preferred contrast"sv, "Appearance"sv, "Open the native contrast chooser."sv, BrowserCommandWindow | BrowserCommandActiveTab },
     { "COMMAND_OPEN_MOTION_CHOOSER"sv, "Choose preferred motion"sv, "Appearance"sv, "Open the native motion chooser."sv, BrowserCommandWindow | BrowserCommandActiveTab },

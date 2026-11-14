@@ -14,6 +14,7 @@
 #include <AK/GenericShorthands.h>
 #include <AK/LexicalPath.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/NumericLimits.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Types.h>
 #include <AK/kmalloc.h>
@@ -66,6 +67,7 @@
 #endif
 
 #include <QApplication>
+#include <QClipboard>
 #include <QCursor>
 #include <QEvent>
 #include <QGuiApplication>
@@ -90,6 +92,7 @@
 #include <QStyleHints>
 #include <QTextEdit>
 #include <QTimer>
+#include <QToolTip>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWindow>
@@ -146,6 +149,37 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
                                   .initial_session_storage = {},
                               })
 {
+    on_page_navigation_started = [this] { cancel_element_screenshot_capture(); };
+    on_native_node_picker_result = [this](u64 generation, Optional<u64> node_id) {
+        if (!m_element_screenshot_capture_active || generation != m_element_screenshot_capture_generation)
+            return;
+        if (node_id.has_value()) {
+            m_element_screenshot_capture_active = false;
+            stop_native_node_picker(generation);
+            capture_node_screenshot(generation, *node_id);
+        } else {
+            cancel_element_screenshot_capture();
+        }
+    };
+    on_dom_node_screenshot_ready = [this](u64 generation, ByteString path, String error) {
+        if (generation != m_element_screenshot_capture_generation)
+            return;
+        m_element_screenshot_capture_generation = 0;
+        m_element_screenshot_capture_active = false;
+        if (path.is_empty()) {
+            if (!error.is_empty()) {
+                warnln("Element screenshot failed: {}", error);
+                QToolTip::showText(mapToGlobal(rect().center()), tr("Could not capture this element: %1").arg(qstring_from_ak_string(error)), this, rect(), 5000);
+            }
+            return;
+        }
+        auto image_path = QString::fromLocal8Bit(path.characters(), static_cast<qsizetype>(path.length()));
+        QImage image(image_path);
+        if (!image.isNull())
+            QApplication::clipboard()->setImage(image);
+        else
+            warnln("Element screenshot was saved but could not be loaded for clipboard copy: {}", path);
+    };
 #ifdef LADYBIRD_QT_USE_RHI_WIDGET
     // Keep the QRhiWidget out of the top-level QWidget backing store. If it is
     // parented before becoming native, Qt propagates its RHI config to the whole
@@ -392,6 +426,7 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
 
 WebContentView::~WebContentView()
 {
+    cancel_element_screenshot_capture();
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     destroy_iosurface_layer();
 #elif defined(LADYBIRD_QT_USE_VULKAN_WINDOW)
@@ -1686,6 +1721,7 @@ void WebContentView::start_screenshot()
     }
 
     auto& overlay = select_screenshot(frame, ScreenshotSelectionOverlay::Purpose::SaveScreenshot);
+    overlay.on_element_requested = [this] { start_element_screenshot_capture(); };
     overlay.on_finished = [this](QImage screenshot) {
         auto image = screenshot.convertToFormat(QImage::Format_ARGB32);
         auto bitmap = MUST(Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Unpremultiplied, { image.width(), image.height() }, image.bytesPerLine(), image.bits()));
@@ -1694,6 +1730,29 @@ void WebContentView::start_screenshot()
     overlay.on_full_page_requested = [this] {
         take_and_save_screenshot(ScreenshotType::Full);
     };
+}
+
+void WebContentView::start_element_screenshot_capture()
+{
+    if (m_element_screenshot_capture_active || view_id() == 0)
+        return;
+    if (m_next_element_screenshot_capture_generation == NumericLimits<u64>::max())
+        return;
+    auto generation = ++m_next_element_screenshot_capture_generation;
+    m_element_screenshot_capture_generation = generation;
+    m_element_screenshot_capture_active = true;
+    setFocus(Qt::OtherFocusReason);
+    start_native_node_picker(generation);
+}
+
+void WebContentView::cancel_element_screenshot_capture()
+{
+    if (m_element_screenshot_capture_generation == 0)
+        return;
+    auto generation = m_element_screenshot_capture_generation;
+    m_element_screenshot_capture_generation = 0;
+    m_element_screenshot_capture_active = false;
+    cancel_native_node_capture(generation);
 }
 
 // An overlay shown for a moment, such as to select or view a screenshot, hands the focus back once it is done.
@@ -1964,6 +2023,7 @@ void WebContentView::deregister_accessibility_interfaces()
 void WebContentView::hideEvent(QHideEvent* event)
 {
     WebContentViewBase::hideEvent(event);
+    cancel_element_screenshot_capture();
     set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
 #ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     if (m_page_surface)

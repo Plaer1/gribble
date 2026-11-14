@@ -35,14 +35,14 @@ SPDX-License-Identifier: BSD-2-Clause
             </form>
 
             <section class="favorites-section" aria-labelledby="favorites-title">
-                <div class="section-heading">
-                    <div>
-                        <h2 id="favorites-title">Favorites</h2>
-                        <p id="favorites-summary" class="muted"></p>
-                    </div>
-                </div>
-                <details id="favorites-customize" class="favorites-customize">
-                    <summary>Customize favorites</summary>
+                <div class="favorites-band">
+                    <h2 id="favorites-title" class="visually-hidden">Favorites</h2>
+                    <p id="favorites-summary" class="visually-hidden" aria-live="polite"></p>
+                    <nav id="favorites-strip" class="favorites-strip favorites-strip-compact" aria-label="Favorite sites"></nav>
+                    <button id="favorite-quick-add" class="favorite-quick-add" type="button" aria-label="Add favorite" title="Add favorite">+</button>
+                    <details id="favorites-customize" class="favorites-customize">
+                        <summary aria-label="More favorites options" title="More favorites options">More</summary>
+                        <div class="favorites-customize-panel">
                     <label for="favorites-source">Show</label>
                     <select id="favorites-source">
                         <option value="favorites">My favorites</option>
@@ -71,9 +71,9 @@ SPDX-License-Identifier: BSD-2-Clause
                             <p id="favorite-folder-action-status" class="status" role="status" aria-live="polite"></p>
                         </div>
                     </div>
-                </details>
-                <nav id="favorites-strip" class="favorites-strip favorites-strip-compact" aria-label="Favorite sites"></nav>
-                <button id="favorite-quick-add" class="favorite-quick-add" type="button">Add favorite</button>
+                        </div>
+                    </details>
+                </div>
             </section>
 
             <section class="layout-tools" aria-label="Dashboard customization">

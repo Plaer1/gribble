@@ -11,6 +11,7 @@
 #include <UI/Qt/ScreenshotSelectionOverlay.h>
 
 #include <QApplication>
+#include <QButtonGroup>
 #include <QEvent>
 #include <QFontMetricsF>
 #include <QFrame>
@@ -82,13 +83,9 @@ ScreenshotSelectionOverlay::ScreenshotSelectionOverlay(QImage frame, QWidget* pa
     layout->setSpacing(INSTRUCTIONS_ROW_SPACING);
     auto* text_layout = new QHBoxLayout;
     text_layout->setSpacing(INSTRUCTIONS_BUTTON_SPACING);
-    auto text = purpose == Purpose::ReportIssue ? tr("Drag to select the part of the page that shows the problem.") : tr("Drag to select the part of the page to save.");
+    auto text = purpose == Purpose::ReportIssue ? tr("Drag to select the part of the page that shows the problem.") : tr("Choose Selection, Element, or Full Page.");
     text_layout->addWidget(new InstructionsLabel(text, instructions), 1);
     layout->addLayout(text_layout);
-    auto* button_layout = new QHBoxLayout;
-    button_layout->setSpacing(INSTRUCTIONS_BUTTON_SPACING);
-    button_layout->addStretch();
-    layout->addLayout(button_layout);
 
     auto add_button = [&](QHBoxLayout& row, QString const& text, char const* object_name, auto on_click) {
         auto* button = new QPushButton(text, instructions);
@@ -103,12 +100,36 @@ ScreenshotSelectionOverlay::ScreenshotSelectionOverlay(QImage frame, QWidget* pa
         m_buttons.append(button);
         return button;
     };
+
+    if (purpose == Purpose::SaveScreenshot) {
+        auto* mode_layout = new QHBoxLayout;
+        mode_layout->setSpacing(INSTRUCTIONS_BUTTON_SPACING);
+        auto* mode_group = new QButtonGroup(instructions);
+        mode_group->setExclusive(true);
+        auto* selection_mode = add_button(*mode_layout, tr("Selection"), "ScreenshotSelectionModeButton", [] { });
+        selection_mode->setCheckable(true);
+        selection_mode->setChecked(true);
+        mode_group->addButton(selection_mode);
+        auto* element_mode = add_button(*mode_layout, tr("Element"), "ScreenshotElementModeButton", [this] {
+            auto on_requested = AK::move(on_element_requested);
+            dismiss();
+            if (on_requested)
+                on_requested();
+        });
+        mode_group->addButton(element_mode);
+        auto* full_page_mode = add_button(*mode_layout, tr("Full Page"), "ScreenshotFullPageModeButton", [this] { use_full_page(); });
+        mode_group->addButton(full_page_mode);
+        layout->addLayout(mode_layout);
+    }
+
+    auto* button_layout = new QHBoxLayout;
+    button_layout->setSpacing(INSTRUCTIONS_BUTTON_SPACING);
+    button_layout->addStretch();
+    layout->addLayout(button_layout);
     add_button(*button_layout, tr("Capture Visible Page"), "ScreenshotSelectionWholeFrameButton", [this] { use_whole_frame(); });
     // A report can go without a screenshot, and a saved screenshot can show all of the page rather than what is visible.
     if (purpose == Purpose::ReportIssue)
         add_button(*button_layout, tr("Continue Without Screenshot"), "ScreenshotSelectionSkipButton", [this] { skip(); });
-    else
-        add_button(*button_layout, tr("Capture Full Page"), "ScreenshotSelectionFullPageButton", [this] { use_full_page(); });
     m_close_button = add_button(*text_layout, {}, "ScreenshotSelectionCancelButton", [this] { dismiss(); });
     m_close_button->setToolTip(tr("Close"));
     m_close_button->setAccessibleName(tr("Close"));

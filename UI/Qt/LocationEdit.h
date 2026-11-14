@@ -79,6 +79,7 @@ public:
     void set_suggestions_maximum_height(int);
     bool is_editing_location() const { return m_is_editing_location; }
     void show_autocomplete();
+    void submit_query(String);
     void park_editing_session();
     bool has_parked_editing_session() const { return m_parked_editing_session.has_value(); }
     // Shows the focus ring of a focused field at once, rather than fading it in, as the focus moves to it from another

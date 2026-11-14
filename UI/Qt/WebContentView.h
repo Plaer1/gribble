@@ -289,6 +289,8 @@ private:
     void start_web_compat_report();
     ScreenshotSelectionOverlay& select_screenshot(QImage const& frame, ScreenshotSelectionOverlay::Purpose, Function<void()> on_close = {});
     void start_screenshot();
+    void start_element_screenshot_capture();
+    void cancel_element_screenshot_capture();
     QPointer<QWidget> show_transient_overlay(QWidget&);
     void close_transient_overlay(QWidget&, QPointer<QWidget> const& focus_to_restore);
 
@@ -357,6 +359,9 @@ private:
     QPointer<ScreenshotViewer> m_screenshot_viewer;
     Vector<QPointer<QWidget>> m_floating_surfaces;
     bool m_suggestions_over_page { false };
+    u64 m_element_screenshot_capture_generation { 0 };
+    u64 m_next_element_screenshot_capture_generation { 0 };
+    bool m_element_screenshot_capture_active { false };
     PageOverlay* m_web_compat_report_overlay { nullptr };
 
     bool handle_native_gesture_event(QNativeGestureEvent const&);

@@ -296,6 +296,10 @@ bool BrowserCommandDispatcher::dispatch(Tab& tab, StringView command_id, Browser
     }
     if (command_id == "COMMAND_OPEN_SETTINGS"sv)
         return activate_if_enabled(actions.open_settings_page_action());
+    if (command_id == "COMMAND_OPEN_MAGIC_BOX"sv) {
+        window->show_magic_box();
+        return true;
+    }
     if (command_id == "COMMAND_OPEN_COLOR_SCHEME_CHOOSER"sv)
         return choose_native_menu_action(actions.color_scheme_menu());
     if (command_id == "COMMAND_OPEN_CONTRAST_CHOOSER"sv)

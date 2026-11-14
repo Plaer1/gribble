@@ -247,6 +247,8 @@ private:
     QPointer<QWidget> m_site_settings_popover_anchor;
     // The site the open popover shows, which its changes apply to whatever the tab shows by then.
     Optional<URL::Origin> m_site_settings_popover_origin;
+    String m_site_settings_popover_url;
+    u64 m_site_customization_request_id { 0 };
     QTimer* m_content_blocking_update_timer { nullptr };
     QPointer<Popover> m_zoom_popover;
     QPointer<QAction> m_translate_action;

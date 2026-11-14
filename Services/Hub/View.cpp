@@ -8,6 +8,7 @@
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/View.h>
 #include <LibWebView/PageTranslation.h>
+#include <LibDevTools/DevToolsDelegate.h>
 
 namespace Hub {
 
@@ -177,6 +178,76 @@ void View::set_tab_restore_disposition(WebView::TabRestoreDisposition dispositio
     push_state_to_ui();
 }
 
+void View::start_native_node_picker(u64 generation)
+{
+    cancel_native_node_capture(m_native_node_capture_generation);
+    if (generation == 0)
+        return;
+
+    m_native_node_capture_generation = generation;
+    start_node_picker([this, generation](DevTools::DevToolsDelegate::NodePickerEvent event) {
+        if (generation != m_native_node_capture_generation)
+            return;
+        if (event.type == DevTools::DevToolsDelegate::NodePickerEvent::Type::Hovered
+            || event.type == DevTools::DevToolsDelegate::NodePickerEvent::Type::Previewed)
+            return;
+        if (auto* ui = ConnectionFromUI::the()) {
+            auto selected_node_id = event.node_id.map([](auto node_id) { return static_cast<u64>(node_id); });
+            ui->async_view_native_node_picker_result(view_id(), generation, move(selected_node_id));
+        }
+    });
+    push_state_to_ui();
+}
+
+void View::stop_native_node_picker(u64 generation)
+{
+    if (generation == 0 || generation != m_native_node_capture_generation)
+        return;
+    stop_node_picker();
+    push_state_to_ui();
+}
+
+void View::cancel_native_node_capture(u64 generation)
+{
+    if (generation == 0 || generation != m_native_node_capture_generation)
+        return;
+    m_native_node_capture_generation = 0;
+    stop_node_picker();
+    push_state_to_ui();
+}
+
+void View::capture_native_node_screenshot(u64 generation, Web::UniqueNodeID node_id)
+{
+    if (generation == 0 || generation != m_native_node_capture_generation || node_id == 0)
+        return;
+
+    auto weak_view = make_weak_ptr();
+    take_dom_node_screenshot(node_id)
+        ->when_resolved([weak_view, generation](LexicalPath const& path) {
+            auto* implementation = weak_view.ptr();
+            if (!implementation)
+                return;
+            auto& view = static_cast<View&>(*implementation);
+            if (generation != view.m_native_node_capture_generation)
+                return;
+            view.m_native_node_capture_generation = 0;
+            Application::the().display_download_confirmation_dialog("Element screenshot"sv, path);
+            if (auto* ui = ConnectionFromUI::the())
+                ui->async_view_dom_node_screenshot_ready(view.view_id(), generation, path.string(), {});
+        })
+        .when_rejected([weak_view, generation](Error const& error) {
+            auto* implementation = weak_view.ptr();
+            if (!implementation)
+                return;
+            auto& view = static_cast<View&>(*implementation);
+            if (generation != view.m_native_node_capture_generation)
+                return;
+            view.m_native_node_capture_generation = 0;
+            if (auto* ui = ConnectionFromUI::the())
+                ui->async_view_dom_node_screenshot_ready(view.view_id(), generation, {}, MUST(String::formatted("{}", error)));
+        });
+}
+
 void View::set_candidate_wake_retry_ready(bool ready)
 {
     m_candidate_wake_retry_ready = ready;
@@ -266,6 +337,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
 
     add_navigation_listener({
         .on_load_start = [this](URL::URL const& url) {
+            cancel_native_node_capture(m_native_node_capture_generation);
             if (auto* ui = ConnectionFromUI::the()) {
                 push_state_to_ui();
                 ui->async_view_navigation_load_start(view_id(), url);

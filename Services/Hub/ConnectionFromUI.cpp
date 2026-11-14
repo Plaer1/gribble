@@ -8,6 +8,7 @@
 #include <AK/Array.h>
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
+#include <Hub/SiteHotlist.h>
 #include <Hub/Proxies.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
@@ -1327,6 +1328,75 @@ void ConnectionFromUI::view_node_picker_cancel(u64 view_id)
         view->node_picker_cancel();
         view->push_state_to_ui();
     }
+}
+
+void ConnectionFromUI::view_start_native_node_picker(u64 view_id, u64 generation)
+{
+    if (auto* view = find_view(view_id))
+        view->start_native_node_picker(generation);
+}
+
+void ConnectionFromUI::view_stop_native_node_picker(u64 view_id, u64 generation)
+{
+    if (auto* view = find_view(view_id))
+        view->stop_native_node_picker(generation);
+}
+
+void ConnectionFromUI::view_cancel_native_node_capture(u64 view_id, u64 generation)
+{
+    if (auto* view = find_view(view_id))
+        view->cancel_native_node_capture(generation);
+}
+
+void ConnectionFromUI::view_capture_node_screenshot(u64 view_id, u64 generation, u64 node_id)
+{
+    if (auto* view = find_view(view_id))
+        view->capture_native_node_screenshot(generation, node_id);
+}
+
+void ConnectionFromUI::view_request_site_customizations(u64 view_id, u64 request_id, String expected_url, u64 offset)
+{
+    auto* view = find_view(view_id);
+    if (!view)
+        return;
+
+    auto page = Hub::query_site_customization_hotlist(*view, request_id, expected_url, offset);
+    WebView::Customization::SiteHotlistPage result;
+    if (page.is_error()) {
+        result.request_id = request_id;
+        result.current_url = move(expected_url);
+        result.error = MUST(String::formatted("{}", page.error()));
+    } else {
+        result = page.release_value();
+    }
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_view_site_customizations_result(view_id, move(result));
+}
+
+void ConnectionFromUI::view_set_site_customization_disabled(u64 view_id, u64 request_id, String expected_url, String installation_id, String installation_incarnation, u32 active_revision, bool disabled)
+{
+    auto* view = find_view(view_id);
+    if (!view)
+        return;
+
+    auto mutation = Hub::set_site_customization_disabled(*view, expected_url, installation_id, installation_incarnation, active_revision, disabled);
+    WebView::Customization::SiteHotlistPage result;
+    if (mutation.is_error()) {
+        result.request_id = request_id;
+        result.current_url = move(expected_url);
+        result.error = MUST(String::formatted("{}", mutation.error()));
+    } else {
+        auto page = Hub::query_site_customization_hotlist(*view, request_id, expected_url, 0);
+        if (page.is_error()) {
+            result.request_id = request_id;
+            result.current_url = move(expected_url);
+            result.error = MUST(String::formatted("{}", page.error()));
+        } else {
+            result = page.release_value();
+        }
+    }
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_view_site_customizations_result(view_id, move(result));
 }
 
 void ConnectionFromUI::view_alert_closed(u64 view_id)

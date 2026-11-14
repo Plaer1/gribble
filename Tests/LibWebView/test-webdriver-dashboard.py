@@ -136,7 +136,7 @@ def run_test(webdriver_binary, screenshot_path=None):
                 };
             """)
             assert initial["title"] == "New tab", initial
-            assert initial["favoriteSummary"] == "0 saved sites", initial
+            assert initial["favoriteSummary"] == "0 favorites", initial
             assert initial["favorites"] == [], initial
             independent = script("""
                 document.querySelector('#dashboard-customize').open = true;
@@ -147,7 +147,7 @@ def run_test(webdriver_binary, screenshot_path=None):
                 return true;
             """)
             assert independent, "Could not add independent favorite"
-            independent_saved = wait_for("document.querySelector('#favorites-summary')?.textContent === '1 saved sites'")
+            independent_saved = wait_for("document.querySelector('#favorites-summary')?.textContent === '1 favorite'")
             assert independent_saved.get("result"), f"Independent favorite did not render: {independent_saved}"
             independent_state = script("return JSON.parse(document.querySelector('#favorites-strip a')?.href ? JSON.stringify({href: document.querySelector('#favorites-strip a').href, source: document.querySelector('#favorites-source').value}) : '{}')")
             assert independent_state == {"href": "https://independent.example.test/", "source": "favorites"}, independent_state
@@ -164,9 +164,8 @@ def run_test(webdriver_binary, screenshot_path=None):
                 document.querySelector('#favorite-url').value = 'about:blank';
                 document.querySelector('#favorite-editor-form').requestSubmit();
             """)
-            second_added = wait_for("document.querySelectorAll('#favorite-manage-list li').length === 2")
-            assert second_added.get("result"), f"Second independent favorite did not render: {second_added}"
-            assert script("return [...document.querySelectorAll('#favorites-strip a')].some(link => link.href === 'about:blank')"), "Allowed about: favorites did not render in the strip"
+            second_added = wait_for("document.querySelectorAll('#favorite-manage-list li').length === 2 && [...document.querySelectorAll('#favorites-strip a')].some(link => link.href === 'about:blank')")
+            assert second_added.get("result"), f"Second independent favorite did not render in the strip and editor: {second_added}"
             reordered = script("""
                 const rows = [...document.querySelectorAll('#favorite-manage-list li')];
                 rows[1].querySelectorAll('button')[1].click();
@@ -184,7 +183,7 @@ def run_test(webdriver_binary, screenshot_path=None):
             assert (config / "Bookmarks.json").read_bytes() == bookmarks_before_independent_edit, "Independent favorites changed the shared bookmarks file"
             source_switch = script("document.querySelector('#favorites-source').value = 'bookmarks'; document.querySelector('#favorites-source').dispatchEvent(new Event('change', {bubbles:true})); return true;")
             assert source_switch, "Could not select bookmarks source"
-            bookmark_root = wait_for("document.querySelector('#favorites-summary')?.textContent === '5 saved sites'")
+            bookmark_root = wait_for("document.querySelector('#favorites-summary')?.textContent === '5 favorites from bookmarks'")
             assert bookmark_root.get("result"), f"Bookmark source did not load: {bookmark_root}"
             assert {"resources", "clock", "notes", "blocking", "stacks"}.issubset(initial["visibleWidgets"]), initial
             assert initial["notes"] == "", initial
@@ -234,7 +233,7 @@ def run_test(webdriver_binary, screenshot_path=None):
                 folder.value = '';
                 folder.dispatchEvent(new Event('change', {bubbles: true}));
             """)
-            root_favorites = wait_for("document.querySelector('#favorites-summary')?.textContent === '5 saved sites'")
+            root_favorites = wait_for("document.querySelector('#favorites-summary')?.textContent === '5 favorites from bookmarks'")
             assert root_favorites.get("result"), f"Root favorites did not return after the native stack action: {root_favorites}"
 
             centered = script("""

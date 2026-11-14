@@ -1709,6 +1709,12 @@ void LocationEdit::set_shows_host_only(bool shows_host_only)
     }
 }
 
+void LocationEdit::submit_query(String query)
+{
+    m_autocomplete->close();
+    m_omnibox.navigate_directly_to_query(AK::move(query));
+}
+
 QString LocationEdit::current_query() const
 {
     if (m_omnibox.is_editing())

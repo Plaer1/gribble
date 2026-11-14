@@ -317,7 +317,7 @@ TEST_CASE(browser_navigation_uses_real_request_client_and_retains_body_until_ado
     EXPECT(mismatched_start.is_error());
     auto retry_refused_id = browser_client->send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(
         0, url, Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, key,
-        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), false, {}, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
+        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), false, Optional<HTTP::Cookie::SameSiteStatus> {}, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
     VERIFY(retry_refused_id);
     EXPECT(!retry_refused_id->accepted());
     auto refused_id_metadata = browser_client->browser_navigation_metadata(0);
@@ -395,7 +395,7 @@ TEST_CASE(browser_navigation_uses_real_request_client_and_retains_body_until_ado
     // a second network request. This deliberately bypasses RequestClient's monotonic local ID allocator.
     auto replay = browser_client->send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(
         browser_request->id(), url, Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, key,
-        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), false, {}, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
+        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), false, Optional<HTTP::Cookie::SameSiteStatus> {}, consumer_client->request_server_client_id(), Core::System::getpid(), 1);
     VERIFY(replay);
     EXPECT(!replay->accepted());
     EXPECT_EQ(http_server.request_count(), 1u);
@@ -873,7 +873,7 @@ TEST_CASE(browser_navigation_enforces_per_issuer_record_cap_and_reuses_retired_c
 
     auto replay_rejected_cap_id = issuer->send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(
         64, url, Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, key,
-        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), false, {}, consumer->request_server_client_id(), Core::System::getpid(), 65);
+        HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), false, Optional<HTTP::Cookie::SameSiteStatus> {}, consumer->request_server_client_id(), Core::System::getpid(), 65);
     VERIFY(replay_rejected_cap_id);
     EXPECT(!replay_rejected_cap_id->accepted());
     EXPECT_EQ(http_server.request_count(), 64u);

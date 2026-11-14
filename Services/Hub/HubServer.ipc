@@ -317,6 +317,12 @@ endpoint HubServer
     view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) =|
     view_node_picker_preview(u64 view_id, Web::DevicePixelPoint position) =|
     view_node_picker_cancel(u64 view_id) =|
+    view_start_native_node_picker(u64 view_id, u64 generation) =|
+    view_stop_native_node_picker(u64 view_id, u64 generation) =|
+    view_cancel_native_node_capture(u64 view_id, u64 generation) =|
+    view_capture_node_screenshot(u64 view_id, u64 generation, u64 node_id) =|
+    view_request_site_customizations(u64 view_id, u64 request_id, String expected_url, u64 offset) =|
+    view_set_site_customization_disabled(u64 view_id, u64 request_id, String expected_url, String installation_id, String installation_incarnation, u32 active_revision, bool disabled) =|
     view_alert_closed(u64 view_id) =|
     view_confirm_closed(u64 view_id, bool accepted) =|
     view_prompt_closed(u64 view_id, Optional<Utf16String> response) =|

@@ -2154,6 +2154,19 @@ document.querySelector("#source-file").addEventListener("change", async event =>
 
 document.addEventListener("WebUILoaded", () => {
     const parameters = new URLSearchParams(location.search);
+    const requestedSite = parameters.get("site");
+    if (requestedSite && requestedSite.length <= 8192) {
+        try {
+            const siteURL = new URL(requestedSite);
+            if (["http:", "https:"].includes(siteURL.protocol) && !siteURL.username && !siteURL.password) {
+                document.querySelector("#match-preview-url").value = siteURL.href;
+                document.querySelector("#match-preview-result").textContent = "Site context loaded. Select an item to preview its metadata for this site.";
+                document.querySelector("#match-preview-result").dataset.error = "false";
+            }
+        } catch {
+            // Ignore malformed or unsupported site context from an internal link.
+        }
+    }
     const requestedKind = parameters.get("kind");
     if (requestedKind === "script" || requestedKind === "style")
         selectTab(requestedKind);

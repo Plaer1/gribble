@@ -37,6 +37,7 @@ TEST_CASE(browser_command_catalog_is_unique_stable_and_context_typed)
 
     constexpr StringView stage04_ids[] {
         "COMMAND_STACK_MOVE_TO_NEW_WINDOW"sv,
+        "COMMAND_OPEN_MAGIC_BOX"sv,
         "COMMAND_OPEN_COLOR_SCHEME_CHOOSER"sv, "COMMAND_OPEN_CONTRAST_CHOOSER"sv, "COMMAND_OPEN_MOTION_CHOOSER"sv,
         "COMMAND_OPEN_USER_AGENT_CHOOSER"sv, "COMMAND_OPEN_NAVIGATOR_MODE_CHOOSER"sv,
     };

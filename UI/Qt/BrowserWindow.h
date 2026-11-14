@@ -324,6 +324,7 @@ public slots:
     void open_next_tab();
     void open_previous_tab();
     void show_all_tabs();
+    void show_magic_box();
     void move_focus_between_chrome_and_page();
     void open_file();
     void show_find_in_page();
@@ -531,6 +532,7 @@ private:
     QMenu* m_ladybird_menu { nullptr };
     QMenu* m_user_script_commands_menu { nullptr };
     QAction* m_open_customizations_action { nullptr };
+    QAction* m_magic_box_action { nullptr };
     QWidget* m_ladybird_menu_zoom_row { nullptr };
     QPushButton* m_ladybird_menu_zoom_out { nullptr };
     QPushButton* m_ladybird_menu_zoom_level { nullptr };

@@ -1004,12 +1004,19 @@ function startTimers() {
 }
 
 function renderFavoriteViews() {
+    const fromBookmarks = settings?.favoritesSource === "bookmarks";
+    if (!fromBookmarks) {
+        favorites = Array.isArray(settings?.favorites) ? settings.favorites : [];
+        favoriteCount = favorites.length;
+        favoritesTruncated = false;
+    }
     favoritesStrip.replaceChildren();
     renderFavorites(favoritesStrip);
     const total = favoriteCount;
+    const label = fromBookmarks ? `favorite${total === 1 ? "" : "s"} from bookmarks` : `favorite${total === 1 ? "" : "s"}`;
     document.querySelector("#favorites-summary").textContent = favoritesTruncated
-        ? `Showing ${favorites.length} of ${total} saved sites${isPrivate ? " · bookmark data is read-only" : ""}`
-        : `${total} saved sites${isPrivate ? " · bookmark data is read-only" : ""}`;
+        ? `Showing ${favorites.length} of ${total} ${label}${isPrivate ? " · bookmark data is read-only" : ""}`
+        : `${total} ${label}${isPrivate && fromBookmarks ? " · bookmark data is read-only" : ""}`;
 }
 
 function render() {

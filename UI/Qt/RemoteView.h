@@ -10,6 +10,7 @@
 #include <AK/Queue.h>
 #include <Hub/View.h>
 #include <LibWebView/ContextMenuRequest.h>
+#include <LibWebView/Customization/SiteHotlist.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/WebCompatReport.h>
 #include <UI/Qt/Actions.h>
@@ -196,6 +197,12 @@ public:
     void node_picker_pick(Web::DevicePixelPoint device_pixel_point) { HubConnection::the().async_view_node_picker_pick(view_id(), move(device_pixel_point)); }
     void node_picker_preview(Web::DevicePixelPoint device_pixel_point) { HubConnection::the().async_view_node_picker_preview(view_id(), move(device_pixel_point)); }
     void node_picker_cancel() { HubConnection::the().async_view_node_picker_cancel(view_id()); }
+    void start_native_node_picker(u64 generation) { HubConnection::the().async_view_start_native_node_picker(view_id(), generation); }
+    void stop_native_node_picker(u64 generation) { HubConnection::the().async_view_stop_native_node_picker(view_id(), generation); }
+    void cancel_native_node_capture(u64 generation) { HubConnection::the().async_view_cancel_native_node_capture(view_id(), generation); }
+    void capture_node_screenshot(u64 generation, u64 node_id) { HubConnection::the().async_view_capture_node_screenshot(view_id(), generation, node_id); }
+    void request_site_customizations(u64 request_id, String expected_url, u64 offset) { HubConnection::the().async_view_request_site_customizations(view_id(), request_id, move(expected_url), offset); }
+    void set_site_customization_disabled(u64 request_id, String expected_url, String installation_id, String installation_incarnation, u32 active_revision, bool disabled) { HubConnection::the().async_view_set_site_customization_disabled(view_id(), request_id, move(expected_url), move(installation_id), move(installation_incarnation), active_revision, disabled); }
     WebView::ContentBlockingSnapshot content_blocking_snapshot() const { return m_state.content_blocking_snapshot; }
     void alert_closed() { HubConnection::the().async_view_alert_closed(view_id()); }
     void confirm_closed(bool accepted) { HubConnection::the().async_view_confirm_closed(view_id(), accepted); }
@@ -394,6 +401,10 @@ public:
     decltype(Hub::View::on_request_accept_dialog) on_request_accept_dialog;
     decltype(Hub::View::on_request_website_issue_report) on_request_website_issue_report;
     decltype(Hub::View::on_request_screenshot) on_request_screenshot;
+    Function<void(u64, Optional<u64>)> on_native_node_picker_result;
+    Function<void(u64, ByteString, String)> on_dom_node_screenshot_ready;
+    Function<void()> on_page_navigation_started;
+    Function<void(WebView::Customization::SiteHotlistPage)> on_site_customizations_result;
     decltype(Hub::View::on_request_dismiss_dialog) on_request_dismiss_dialog;
     decltype(Hub::View::on_accessibility_tree_received) on_accessibility_tree_received;
     decltype(Hub::View::on_accessibility_tree_changed) on_accessibility_tree_changed;

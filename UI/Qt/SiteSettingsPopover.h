@@ -13,12 +13,15 @@
 #include <LibURL/Origin.h>
 #include <LibWebCommon/Permissions/Permissions.h>
 #include <LibWebView/ContentBlocking.h>
+#include <LibWebView/Customization/SiteHotlist.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/ViewImplementation.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Popover.h>
 
+class QCheckBox;
 class QLabel;
+class QScrollArea;
 class QPushButton;
 class QToolButton;
 class QVBoxLayout;
@@ -39,6 +42,7 @@ public:
         bool is_private { false };
         bool site_specific_settings_available { true };
         bool is_browser_page { false };
+        String page_url;
         QIcon favicon;
         WebView::ContentBlockingSnapshot content_blocking;
         Vector<WebView::SitePermissionRow> permissions;
@@ -47,6 +51,7 @@ public:
     bool site_specific_settings_available() const { return m_site_specific_settings_available; }
     void set_content_blocking(WebView::ContentBlockingSnapshot const&);
     void set_permissions(Vector<WebView::SitePermissionRow> const&);
+    void set_site_customizations(WebView::Customization::SiteHotlistPage const&);
     void update_chrome_style(QPalette const&);
 
     Function<void(bool)> on_content_blocking_toggle;
@@ -58,6 +63,9 @@ public:
     Function<void()> on_open_filter_lists;
     Function<void()> on_open_user_scripts;
     Function<void()> on_open_user_styles;
+    Function<void(u64)> on_request_site_customizations;
+    Function<void(WebView::Customization::SiteHotlistRow const&, bool)> on_set_site_customization_disabled;
+    Function<void(bool is_style, bool enabled)> on_site_global_gate_toggle;
     Function<void()> on_pick_element;
     Function<void()> on_zap_element;
 
@@ -80,6 +88,7 @@ private:
     WebView::Settings& m_settings;
     String m_origin;
     String m_host;
+    String m_page_url;
     bool m_is_private { false };
     bool m_site_specific_settings_available { true };
     bool m_is_browser_page { false };
@@ -90,6 +99,14 @@ private:
     QLabel* m_favicon { nullptr };
     QLabel* m_host_label { nullptr };
     QLabel* m_security_label { nullptr };
+    QScrollArea* m_site_customization_scroll_area { nullptr };
+    QWidget* m_site_customization_rows { nullptr };
+    QVBoxLayout* m_site_customization_layout { nullptr };
+    QLabel* m_site_customization_status { nullptr };
+    QCheckBox* m_scripts_site_gate { nullptr };
+    QCheckBox* m_styles_site_gate { nullptr };
+    QPushButton* m_site_customization_more { nullptr };
+    WebView::Customization::SiteHotlistPage m_site_customization_page;
     QWidget* m_permission_rows { nullptr };
     Vector<PermissionRow> m_permissions;
     bool m_has_decided_permissions { false };

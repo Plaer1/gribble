@@ -49,6 +49,7 @@ add_library(ladybird_impl STATIC
     LadybirdButton.cpp
     LocationEdit.cpp
     Menu.cpp
+    MagicBoxDialog.cpp
     NativeTextEditingLineEdit.cpp
     NativeWindowContainer.cpp
     NewTabPage.cpp

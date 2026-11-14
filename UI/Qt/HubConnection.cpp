@@ -826,8 +826,12 @@ void HubConnection::view_hibernation_finished(u64 view_id, u64 operation_nonce, 
 
 void HubConnection::view_load_start(u64 view_id)
 {
-    if (auto* view = RemoteView::find(view_id); view && view->on_load_start)
-        view->on_load_start();
+    if (auto* view = RemoteView::find(view_id); view) {
+        if (view->on_page_navigation_started)
+            view->on_page_navigation_started();
+        if (view->on_load_start)
+            view->on_load_start();
+    }
 }
 
 void HubConnection::view_load_finish(u64 view_id, URL::URL url)
@@ -976,6 +980,24 @@ void HubConnection::view_request_screenshot(u64 view_id)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_screenshot)
         view->on_request_screenshot();
+}
+
+void HubConnection::view_native_node_picker_result(u64 view_id, u64 generation, Optional<u64> node_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_native_node_picker_result)
+        view->on_native_node_picker_result(generation, node_id);
+}
+
+void HubConnection::view_dom_node_screenshot_ready(u64 view_id, u64 generation, ByteString path, String error)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_dom_node_screenshot_ready)
+        view->on_dom_node_screenshot_ready(generation, move(path), move(error));
+}
+
+void HubConnection::view_site_customizations_result(u64 view_id, WebView::Customization::SiteHotlistPage page)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_site_customizations_result)
+        view->on_site_customizations_result(move(page));
 }
 
 void HubConnection::view_accessibility_tree_received(u64 view_id, u64 sequence, Vector<WebView::AccessibilityNodeData> nodes)

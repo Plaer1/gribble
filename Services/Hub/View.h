@@ -47,6 +47,10 @@ public:
     bool update_logical_tab_window(WebView::LogicalTabIdentity const&, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id);
     void set_tab_restore_disposition(WebView::TabRestoreDisposition, String restore_failure_message);
     void set_candidate_wake_retry_ready(bool);
+    void start_native_node_picker(u64 generation);
+    void stop_native_node_picker(u64 generation);
+    void cancel_native_node_capture(u64 generation);
+    void capture_native_node_screenshot(u64 generation, Web::UniqueNodeID);
     void set_initial_session_storage(NonnullOwnPtr<WebView::StorageJar> storage) { m_initial_session_storage = move(storage); }
     void set_hibernation_status(Optional<u64> operation_nonce, HibernationStatus, String message = {});
     bool allows_session_storage_mutation() const { return m_hibernation_status == HibernationStatus::Idle && m_tab_restore_disposition != WebView::TabRestoreDisposition::FailedClosed && !m_candidate_wake_retry_ready; }
@@ -107,6 +111,7 @@ private:
     HibernationStatus m_hibernation_status { HibernationStatus::Idle };
     String m_hibernation_status_message;
     bool m_candidate_wake_retry_ready { false };
+    u64 m_native_node_capture_generation { 0 };
     ByteBuffer m_last_state_pushed_to_ui;
 
     // What the view waits to hear from the user, through the UI.

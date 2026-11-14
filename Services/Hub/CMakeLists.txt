@@ -18,6 +18,7 @@ set(SOURCES
     ConnectionFromUI.cpp
     HibernationCoordinator.cpp
     HibernationJournal.cpp
+    SiteHotlist.cpp
     Proxies.cpp
     View.cpp
 )

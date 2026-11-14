@@ -19,6 +19,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
+#include <LibWebCommon/Interaction/BrowserCommandCatalog.h>
 #include <LibWebView/Customization/Manager.h>
 #include <LibWebView/Customization/Runtime.h>
 #include <LibWebView/HistoryStore.h>
@@ -33,6 +34,7 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/ApplicationActions.h>
 #include <UI/Qt/BookmarkDialog.h>
+#include <UI/Qt/BrowserCommandDispatcher.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
@@ -41,6 +43,7 @@
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/LadybirdButton.h>
 #include <UI/Qt/LocationEdit.h>
+#include <UI/Qt/MagicBoxDialog.h>
 #include <UI/Qt/TabStripAddressEditor.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/Motion.h>
@@ -67,6 +70,7 @@
 #include <QCursor>
 #include <QGuiApplication>
 #include <QFrame>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QInputDialog>
@@ -923,6 +927,13 @@ void BrowserWindow::initialize_application_actions()
     m_open_customizations_action->setObjectName("OpenCustomizationsAction");
     QObject::connect(m_open_customizations_action, &QAction::triggered, this, &BrowserWindow::open_customizations);
     addAction(m_open_customizations_action);
+    m_magic_box_action = new QAction(tr("Open Magic Box…"), this);
+    m_magic_box_action->setObjectName("MagicBoxAction");
+    m_magic_box_action->setShortcut(QKeySequence(Qt::Key_F2));
+    m_magic_box_action->setShortcutContext(Qt::WindowShortcut);
+    m_magic_box_action->setShortcutVisibleInContextMenu(true);
+    QObject::connect(m_magic_box_action, &QAction::triggered, this, &BrowserWindow::show_magic_box);
+    addAction(m_magic_box_action);
     addAction(application.open_downloads_action());
     addAction(application.toggle_bookmark_bar_action());
     addAction(application.toggle_sidebar_action());
@@ -974,6 +985,7 @@ void BrowserWindow::initialize_ladybird_menu()
     m_ladybird_menu->addAction(application.new_window_action());
     m_ladybird_menu->addAction(application.new_private_window_action());
     m_ladybird_menu->addAction(application.reopen_recently_closed_tab_action());
+    m_ladybird_menu->addAction(m_magic_box_action);
     if (m_is_private == WebView::IsPrivate::Yes) {
         auto* restart_private_session_action = m_ladybird_menu->addAction("Start a Fresh Private Session…");
         QObject::connect(restart_private_session_action, &QAction::triggered, this, [this] {
@@ -1076,6 +1088,217 @@ void BrowserWindow::open_customizations()
     auto url = URL::Parser::basic_parse("about:customization"sv);
     VERIFY(url.has_value());
     (void)try_new_tab_from_url(url.release_value(), Web::HTML::ActivateTab::Yes, TabLocation::after_current_tab());
+}
+
+static QIcon magic_box_command_icon(StringView command_id)
+{
+    auto filename = qstring_from_ak_string(command_id);
+    if (filename.startsWith(QStringLiteral("COMMAND_")))
+        filename.remove(0, 8);
+    filename = filename.toLower().replace(QLatin1Char('_'), QLatin1Char('-'));
+    auto uri = QStringLiteral("resource://ladybird/icons/commands/%1.svg").arg(filename).toUtf8();
+    return load_icon_from_uri({ uri.constData(), static_cast<size_t>(uri.size()) });
+}
+
+static QHash<QString, QString> magic_box_command_shortcuts(BrowserWindow const& window)
+{
+    QHash<QString, QString> shortcuts;
+    for (auto* action : window.findChildren<QAction*>()) {
+        auto sequence = action->shortcut();
+        if (sequence.isEmpty())
+            continue;
+        auto action_title = action->text();
+        action_title.remove(QLatin1Char('&'));
+        action_title.remove(QStringLiteral("…"));
+        action_title = action_title.trimmed();
+        if (!action_title.isEmpty())
+            shortcuts.insert(action_title.toCaseFolded(), sequence.toString(QKeySequence::NativeText));
+    }
+    return shortcuts;
+}
+
+void BrowserWindow::show_magic_box()
+{
+    auto* initial_tab = current_tab();
+    if (!initial_tab)
+        return;
+
+    QVector<MagicBoxDialog::Item> items;
+    auto& model = session().tab_model();
+    QHash<qint64, QIcon> live_tab_icons;
+    for (int index = 0; index < m_tabs_container->count(); ++index) {
+        if (auto* tab = m_tabs_container->tab(index))
+            live_tab_icons.insert(tab->logical_tab_id(), tab->tab_icon());
+    }
+    auto current_record = model.tab(initial_tab->logical_tab_id());
+    auto command_shortcuts = magic_box_command_shortcuts(*this);
+    u16 available_contexts = Web::Interaction::BrowserCommandWindow | Web::Interaction::BrowserCommandActiveTab;
+    if (current_record && current_record->parent_stack.has_value())
+        available_contexts |= Web::Interaction::BrowserCommandStack;
+    auto current_url = initial_tab->view().url();
+    if (current_url.scheme().is_one_of("http"sv, "https"sv))
+        available_contexts |= Web::Interaction::BrowserCommandSiteHost;
+
+    for (auto const& command : Web::Interaction::browser_command_catalog()) {
+        if ((command.required_contexts & available_contexts) != command.required_contexts)
+            continue;
+        MagicBoxDialog::Item item;
+        item.kind = MagicBoxDialog::ItemKind::Command;
+        item.id = qstring_from_ak_string(command.id);
+        item.title = qstring_from_ak_string(command.label);
+        item.detail = qstring_from_ak_string(command.category);
+        item.shortcut = command_shortcuts.value(item.title.toCaseFolded());
+        item.icon = magic_box_command_icon(command.id);
+        items.append(AK::move(item));
+    }
+
+    struct TreePage {
+        Optional<WebView::StackId> parent;
+        size_t offset { 0 };
+    };
+    Vector<TreePage> pending_pages;
+    pending_pages.append({ {}, 0 });
+    constexpr size_t page_size = 64;
+    constexpr size_t maximum_model_items = 10000;
+    size_t visited_items = 0;
+    while (!pending_pages.is_empty() && visited_items < maximum_model_items) {
+        auto page_state = pending_pages.take_last();
+        auto page = model.children_page(m_logical_window_id, page_state.parent, page_state.offset, page_size);
+        for (auto const& model_item : page.items) {
+            if (++visited_items > maximum_model_items)
+                break;
+            if (model_item.kind == WebView::ModelItemId::Kind::Tab) {
+                WebView::SessionTabId tab_id { model_item.value };
+                auto const* record = model.tab(tab_id);
+                if (!record)
+                    continue;
+
+                MagicBoxDialog::Item item;
+                item.kind = MagicBoxDialog::ItemKind::Tab;
+                item.id = QString::number(tab_id);
+                auto const& display_title = record->display_title_override.has_value() ? *record->display_title_override : record->title;
+                item.title = display_title.is_empty() ? qstring_from_ak_string(record->url.serialize()) : qstring_from_ak_string(display_title);
+                item.detail = qstring_from_ak_string(record->url.serialize());
+                item.icon = live_tab_icons.value(tab_id, QIcon::fromTheme(QStringLiteral("web-browser")));
+                items.append(AK::move(item));
+            } else {
+                WebView::StackId stack_id { model_item.value };
+                auto const* stack = model.stack(stack_id);
+                if (!stack)
+                    continue;
+
+                MagicBoxDialog::Item item;
+                item.kind = MagicBoxDialog::ItemKind::Stack;
+                item.id = QString::number(stack_id.value);
+                item.title = stack->name.is_empty() ? tr("Unnamed stack") : qstring_from_ak_string(stack->name);
+                item.detail = tr("Stack · %1 tabs").arg(static_cast<qulonglong>(stack->descendant_count));
+                item.icon = QIcon::fromTheme(QStringLiteral("folder"));
+                if (stack->last_active_tab.has_value())
+                    item.icon = live_tab_icons.value(*stack->last_active_tab, item.icon);
+                items.append(AK::move(item));
+                pending_pages.append({ stack_id, 0 });
+            }
+        }
+        if (page.has_more)
+            pending_pages.append({ page_state.parent, page_state.offset + page.items.size() });
+    }
+
+    QPointer<BrowserWindow> origin_window(this);
+    QPointer<Tab> origin_tab(initial_tab);
+    auto origin_tab_id = initial_tab->logical_tab_id();
+    auto origin_view_id = initial_tab->view().view_id();
+    auto origin_identity = initial_tab->view().logical_tab_identity();
+    auto origin_url = initial_tab->view().url().serialize();
+    QPointer<QWidget> previous_focus(QApplication::focusWidget());
+    auto* dialog = new MagicBoxDialog(this, AK::move(items));
+    auto available_geometry = screen()->availableGeometry();
+    QRect window_client_geometry(mapToGlobal(contentsRect().topLeft()), contentsRect().size());
+    auto dialog_bounds = available_geometry.intersected(window_client_geometry);
+    if (dialog_bounds.isEmpty()) {
+        dialog->deleteLater();
+        return;
+    }
+    auto maximum_size = dialog_bounds.size();
+    dialog->setMaximumSize(maximum_size);
+    dialog->setMinimumSize(min(600, maximum_size.width()), min(360, maximum_size.height()));
+    dialog->resize(min(760, maximum_size.width()), min(500, maximum_size.height()));
+    dialog->adjustSize();
+    auto dialog_top_left = dialog_bounds.center() - QPoint(dialog->width() / 2, dialog->height() / 2);
+    dialog_top_left.setX(qBound(dialog_bounds.left(), dialog_top_left.x(), dialog_bounds.right() - dialog->width() + 1));
+    dialog_top_left.setY(qBound(dialog_bounds.top(), dialog_top_left.y(), dialog_bounds.bottom() - dialog->height() + 1));
+    dialog->move(dialog_top_left);
+    QPointer<MagicBoxDialog> dialog_guard(dialog);
+    auto dialog_result = dialog->exec();
+    if (!dialog_guard)
+        return;
+    auto selected = dialog_guard->selected_item();
+    auto input = dialog_guard->query();
+    dialog_guard->deleteLater();
+    if (origin_window && origin_tab && origin_window->current_tab() == origin_tab.data()
+        && origin_window->isActiveWindow() && previous_focus && previous_focus->window() == origin_window.data())
+        previous_focus->setFocus(Qt::OtherFocusReason);
+    if (dialog_result != QDialog::Accepted || !origin_window || !origin_tab)
+        return;
+
+    QTimer::singleShot(0, origin_window.data(), [origin_window, origin_tab, origin_tab_id, origin_view_id, origin_identity, origin_url, selected = AK::move(selected), input = AK::move(input)]() mutable {
+        auto origin_is_unchanged = [&] {
+            if (!origin_window || !origin_tab || origin_window->current_tab() != origin_tab.data()
+                || origin_tab->logical_tab_id() != origin_tab_id
+                || origin_tab->view().view_id() != origin_view_id || !origin_window->isActiveWindow()
+                || Application::the().active_window_if_any() != origin_window.data()
+                || origin_tab->view().url().serialize() != origin_url)
+                return false;
+            auto identity = origin_tab->view().logical_tab_identity();
+            return identity.has_value() == origin_identity.has_value()
+                && (!identity.has_value() || *identity == *origin_identity);
+        };
+        if (!origin_is_unchanged())
+            return;
+
+        if (!selected.has_value()) {
+            if (!input.isEmpty())
+                origin_tab->location_edit().submit_query(ak_string_from_qstring(input));
+            return;
+        }
+
+        if (selected->kind == MagicBoxDialog::ItemKind::Command) {
+            auto command_id = selected->id.toUtf8();
+            (void)BrowserCommandDispatcher::dispatch(*origin_tab,
+                { command_id.constData(), static_cast<size_t>(command_id.size()) }, {});
+            return;
+        }
+
+        Optional<WebView::SessionTabId> target_tab_id;
+        if (selected->kind == MagicBoxDialog::ItemKind::Tab) {
+            bool ok = false;
+            auto id = selected->id.toLongLong(&ok);
+            if (ok) {
+                WebView::SessionTabId candidate { id };
+                if (auto const* record = origin_window->session().tab_model().tab(candidate); record && record->window_id == origin_window->m_logical_window_id)
+                    target_tab_id = candidate;
+            }
+        } else {
+            bool ok = false;
+            auto id = selected->id.toLongLong(&ok);
+            if (ok) {
+                WebView::StackId stack_id { id };
+                if (auto const* stack = origin_window->session().tab_model().stack(stack_id); stack && stack->window_id == origin_window->m_logical_window_id) {
+                    auto preferred = origin_window->session().tab_model().preferred_descendant(stack_id, maximum_model_items);
+                    if (!preferred.is_error() && preferred.value().has_value())
+                        target_tab_id = preferred.value().value();
+                }
+            }
+        }
+
+        if (!target_tab_id.has_value() || !origin_is_unchanged())
+            return;
+        QPointer<Tab> target(origin_window->try_materialize_tab(*target_tab_id));
+        if (!target || !origin_is_unchanged())
+            return;
+        auto target_index = origin_window->tab_index(target.data());
+        if (target_index >= 0)
+            origin_window->activate_tab(target_index);
+    });
 }
 
 // The menu's zoom row: its label like an item's, and the page's zoom level between buttons to zoom out and in.

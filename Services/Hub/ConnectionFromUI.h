@@ -213,6 +213,12 @@ private:
     virtual void view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) override;
     virtual void view_node_picker_preview(u64 view_id, Web::DevicePixelPoint position) override;
     virtual void view_node_picker_cancel(u64 view_id) override;
+    virtual void view_start_native_node_picker(u64 view_id, u64 generation) override;
+    virtual void view_stop_native_node_picker(u64 view_id, u64 generation) override;
+    virtual void view_cancel_native_node_capture(u64 view_id, u64 generation) override;
+    virtual void view_capture_node_screenshot(u64 view_id, u64 generation, u64 node_id) override;
+    virtual void view_request_site_customizations(u64 view_id, u64 request_id, String expected_url, u64 offset) override;
+    virtual void view_set_site_customization_disabled(u64 view_id, u64 request_id, String expected_url, String installation_id, String installation_incarnation, u32 active_revision, bool disabled) override;
     virtual void view_alert_closed(u64 view_id) override;
     virtual void view_confirm_closed(u64 view_id, bool accepted) override;
     virtual void view_prompt_closed(u64 view_id, Optional<Utf16String> response) override;

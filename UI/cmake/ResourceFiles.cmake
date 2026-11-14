@@ -92,6 +92,7 @@ set(RADIAL_COMMAND_ICONS
     stack-ungroup.svg
     stack-hibernate-background.svg
     open-settings.svg
+    open-magic-box.svg
     open-color-scheme-chooser.svg
     open-contrast-chooser.svg
     open-motion-chooser.svg

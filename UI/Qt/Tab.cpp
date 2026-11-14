@@ -73,6 +73,8 @@
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QUrl>
+#include <QUrlQuery>
 #include <QVariantAnimation>
 
 namespace Ladybird {
@@ -644,6 +646,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
             m_view->cancel_radial_menu();
         m_gesture_hovered_link.clear();
         m_location_edit->set_url(url);
+        if (m_site_settings_popover && m_site_settings_popover->isVisible())
+            refresh_site_settings_popover();
         m_window->tab_widget().update_bookmarks_bar_visibility();
     };
 
@@ -2004,6 +2008,38 @@ void Tab::show_site_settings_popover(QWidget* anchor)
     if (!m_site_settings_popover) {
         m_site_settings_popover = new SiteSettingsPopover(this, Application::settings());
         m_location_edit->follow_site_settings_popover(*m_site_settings_popover);
+        view().on_site_customizations_result = [this](WebView::Customization::SiteHotlistPage page) {
+            if (!m_site_settings_popover || !m_site_settings_popover->isVisible())
+                return;
+            if (page.request_id != m_site_customization_request_id || page.current_url != m_site_settings_popover_url)
+                return;
+            if (view().url().serialize() != page.current_url)
+                return;
+            m_site_settings_popover->set_site_customizations(page);
+        };
+        m_site_settings_popover->on_request_site_customizations = [this](u64 offset) {
+            if (!m_site_settings_popover || m_site_settings_popover_url.is_empty() || view().url().serialize() != m_site_settings_popover_url)
+                return;
+            auto request_id = ++m_site_customization_request_id;
+            view().request_site_customizations(request_id, m_site_settings_popover_url, offset);
+        };
+        m_site_settings_popover->on_set_site_customization_disabled = [this](WebView::Customization::SiteHotlistRow const& row, bool disabled) {
+            if (!m_site_settings_popover || !m_site_settings_popover->isVisible() || view().url().serialize() != m_site_settings_popover_url)
+                return;
+            auto request_id = ++m_site_customization_request_id;
+            view().set_site_customization_disabled(request_id, m_site_settings_popover_url, row.installation_id, row.installation_incarnation, row.active_revision, disabled);
+        };
+        m_site_settings_popover->on_site_global_gate_toggle = [this](bool is_style, bool enabled) {
+            if (!m_site_settings_popover || !m_site_settings_popover->isVisible() || view().url().serialize() != m_site_settings_popover_url)
+                return;
+            auto kind = is_style ? WebView::CustomizationSiteKind::UserStyles : WebView::CustomizationSiteKind::Userscripts;
+            if (Application::settings().set_customization_site_enabled_for_site(view().is_private(), kind, view().url(), enabled).is_error()) {
+                if (m_window && m_window->statusBar())
+                    m_window->statusBar()->showMessage("Could not update the site customization setting", 5000);
+            }
+            auto request_id = ++m_site_customization_request_id;
+            view().request_site_customizations(request_id, m_site_settings_popover_url, 0);
+        };
         m_site_settings_popover->on_content_blocking_toggle = [this](bool enabled) {
             auto snapshot = view().content_blocking_snapshot();
             if (!snapshot.site.has_value() || !snapshot.can_toggle())
@@ -2031,12 +2067,18 @@ void Tab::show_site_settings_popover(QWidget* anchor)
         m_site_settings_popover->on_open_filter_lists = [this] {
             (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:settings#blocking"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
         };
-        m_site_settings_popover->on_open_user_scripts = [this] {
-            (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:customization?kind=script"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        auto open_customizations = [this](StringView kind) {
+            QUrl target(QStringLiteral("about:customization"));
+            QUrlQuery query;
+            query.addQueryItem(QStringLiteral("kind"), qstring_from_ak_string(kind));
+            query.addQueryItem(QStringLiteral("site"), qstring_from_ak_string(view().permission_origin().serialize()));
+            target.setQuery(query);
+            auto parsed = URL::Parser::basic_parse(ak_string_from_qstring(target.toString()).bytes_as_string_view());
+            if (parsed.has_value())
+                (void)m_window->try_new_tab_from_url(parsed.release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
         };
-        m_site_settings_popover->on_open_user_styles = [this] {
-            (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:customization?kind=style"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
-        };
+        m_site_settings_popover->on_open_user_scripts = [open_customizations] { open_customizations("script"sv); };
+        m_site_settings_popover->on_open_user_styles = [open_customizations] { open_customizations("style"sv); };
         // A change reaches every page of the site at once, and the panel shows it right away. It applies to the site
         // the panel was opened for: its menu runs a nested event loop, during which the tab may move on to another.
         m_site_settings_popover->on_permission_change = [this](Web::Permissions::PermissionName name, Optional<WebView::PermissionDecision> decision) {
@@ -2054,6 +2096,7 @@ void Tab::show_site_settings_popover(QWidget* anchor)
     }
 
     m_site_settings_popover_origin = origin;
+    m_site_settings_popover_url = view().url().serialize();
     m_site_settings_popover_anchor = anchor ? anchor : &site_settings_anchor();
     m_site_settings_popover->update_chrome_style(palette());
     m_site_settings_popover->set_site({
@@ -2062,6 +2105,7 @@ void Tab::show_site_settings_popover(QWidget* anchor)
         .is_private = view().is_private() == WebView::IsPrivate::Yes,
         .site_specific_settings_available = site_specific_settings_available,
         .is_browser_page = view().url().scheme() == "about"sv,
+        .page_url = m_site_settings_popover_url,
         .favicon = m_favicon,
         .content_blocking = view().content_blocking_snapshot(),
         .permissions = view().site_permission_rows(),
@@ -2071,6 +2115,10 @@ void Tab::show_site_settings_popover(QWidget* anchor)
     m_site_settings_popover->show();
     move_popover_below(*m_site_settings_popover, *popover_anchor, PopoverAlignment::Leading);
     m_site_settings_popover->raise();
+    if (site_specific_settings_available) {
+        auto request_id = ++m_site_customization_request_id;
+        view().request_site_customizations(request_id, m_site_settings_popover_url, 0);
+    }
 }
 
 // What the popovers about a site hang from: the site settings button, or the field for a page with no host, which has no
@@ -2087,7 +2135,8 @@ void Tab::refresh_site_settings_popover()
 {
     if (!m_site_settings_popover)
         return;
-    if (!view().permission_origin().is_same_origin(*m_site_settings_popover_origin)) {
+    if (!view().permission_origin().is_same_origin(*m_site_settings_popover_origin)
+        || view().url().serialize() != m_site_settings_popover_url) {
         m_site_settings_popover->close();
         return;
     }
