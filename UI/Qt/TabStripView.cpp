@@ -6,6 +6,7 @@
 
 #include <UI/Qt/TabStripView.h>
 #include <UI/Qt/SystemAppearance.h>
+#include <UI/Qt/Theme.h>
 
 #include <AK/NumericLimits.h>
 #include <LibWebView/TabModel.h>

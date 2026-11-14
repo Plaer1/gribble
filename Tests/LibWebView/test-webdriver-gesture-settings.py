@@ -100,8 +100,15 @@ def run_test(webdriver_binary):
                 return { legacyVisible, canonical: document.querySelector('#tab-mouse').dataset.title === 'Mouse' };
             """)
             assert route == {"legacyVisible": True, "canonical": True}, route
-            initial_preview_centered = wait_for("""(() => { const frame = document.querySelector('.mouse-preview-frame'); return frame.clientWidth > 0 && Math.abs(frame.scrollLeft - Math.max(0, (frame.scrollWidth - frame.clientWidth) / 2)) <= 1; })()""")
-            assert initial_preview_centered.get("result"), initial_preview_centered
+            initial_preview_positioned = wait_for("""(() => {
+                const scene = document.querySelector('#mouse-playground')?.getBoundingClientRect();
+                const menu = document.querySelector('#mouse-floating-menu')?.getBoundingClientRect();
+                const svg = document.querySelector('#mouse-radial-preview')?.getBoundingClientRect();
+                return !!scene && !!menu && !!svg && menu.width > 0 && svg.width > 0
+                    && menu.left >= scene.left && menu.top >= scene.top
+                    && menu.right <= scene.right && menu.bottom <= scene.bottom;
+            })()""")
+            assert initial_preview_positioned.get("result"), initial_preview_positioned
 
             mouse_setup = script("""
                 const mode = document.querySelector('input[name="mouse-mode"][value="radial"]');
@@ -322,6 +329,7 @@ def run_test(webdriver_binary):
                     mainApplyEnabled: !document.querySelector('#mouse-apply').disabled,
                     modeApplyIdCount,
                     folderId,
+                    addedURLId: addedURL?.id ?? "",
                     layout: document.querySelector('#mouse-field-layout').value,
                     radius: Number(document.querySelector('#mouse-field-radius').value),
                     childOrder,
@@ -376,22 +384,62 @@ def run_test(webdriver_binary):
             assert mouse_draft == {"mode": True, "layout": "spiral", "radius": 145, "unavailable": True, "dirty": True, "preview": "Non-executing radial menu preview"}, mouse_draft
             folder_preview = script("""const folder = [...document.querySelectorAll('#mouse-entry-tree button.mouse-entry-row[data-entry-id]')].find(row => row.dataset.entryId === arguments[0]); if (!folder) return { opened: false }; folder.click(); document.querySelector('#mouse-entry-open-folder').click(); return { opened: true };""", mouse_setup["folderId"])
             assert folder_preview["opened"], folder_preview
-            folder_preview_centered = wait_for("""(() => {
-                const frame = document.querySelector('.mouse-preview-frame');
-                const svg = document.querySelector('#mouse-radial-preview');
-                if (!frame || !svg || !frame.clientWidth || !frame.clientHeight) return false;
-                const isFlow = document.querySelector('#mouse-field-edgePolicy')?.value === 'flow';
-                const originX = Number(svg.dataset.flowOriginX);
-                const originY = Number(svg.dataset.flowOriginY);
-                const expectedLeft = isFlow && Number.isFinite(originX)
-                    ? Math.max(0, Math.min(originX - frame.clientWidth / 2, frame.scrollWidth - frame.clientWidth))
-                    : Math.max(0, (frame.scrollWidth - frame.clientWidth) / 2);
-                const expectedTop = isFlow && Number.isFinite(originY)
-                    ? Math.max(0, Math.min(originY - frame.clientHeight / 2, frame.scrollHeight - frame.clientHeight))
-                    : Math.max(0, (frame.scrollHeight - frame.clientHeight) / 2);
-                return Math.abs(frame.scrollLeft - expectedLeft) <= 1 && Math.abs(frame.scrollTop - expectedTop) <= 1;
+            folder_preview_positioned = wait_for("""(() => {
+                const scene = document.querySelector('#mouse-playground')?.getBoundingClientRect();
+                const menu = document.querySelector('#mouse-floating-menu')?.getBoundingClientRect();
+                const svg = document.querySelector('#mouse-radial-preview')?.getBoundingClientRect();
+                return !!scene && !!menu && !!svg && svg.width > 0
+                    && menu.left >= scene.left && menu.top >= scene.top
+                    && menu.right <= scene.right && menu.bottom <= scene.bottom;
             })()""")
-            assert folder_preview_centered.get("result"), folder_preview_centered
+            assert folder_preview_positioned.get("result"), folder_preview_positioned
+
+            drag_points = script("""
+                const handle = document.querySelector('#mouse-preview-drag-handle').getBoundingClientRect();
+                const hub = document.querySelector('#mouse-radial-preview').getBoundingClientRect();
+                const photo = document.querySelector('[data-mouse-sample-context="image"]').getBoundingClientRect();
+                return {
+                    start: [Math.round(handle.left + handle.width / 2), Math.round(handle.top + handle.height / 2)],
+                    delta: [Math.round(photo.left + photo.width / 2 - hub.left - hub.width / 2), Math.round(photo.top + photo.height / 2 - hub.top - hub.height / 2)],
+                    urlVisibleBefore: !!document.querySelector('#mouse-radial-preview [data-entry-id="' + arguments[0] + '"]'),
+                    hrefBefore: location.href,
+                };
+            """, mouse_setup["addedURLId"])
+            command("actions", {"actions": [{
+                "type": "pointer", "id": "mouse-preview-drag", "parameters": {"pointerType": "mouse"},
+                "actions": [
+                    {"type": "pointerMove", "origin": "viewport", "x": drag_points["start"][0], "y": drag_points["start"][1]},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pointerMove", "origin": "pointer", "x": drag_points["delta"][0], "y": drag_points["delta"][1], "duration": 250},
+                    {"type": "pointerUp", "button": 0},
+                ],
+            }]})
+            parked_context = wait_for("""(() => {
+                const svg = document.querySelector('#mouse-radial-preview').getBoundingClientRect();
+                const photo = document.querySelector('[data-mouse-sample-context="image"]').getBoundingClientRect();
+                const x = svg.left + svg.width / 2;
+                const y = svg.top + svg.height / 2;
+                return document.querySelector('#mouse-preview-context').value === 'image'
+                    && x >= photo.left && x <= photo.right && y >= photo.top && y <= photo.bottom;
+            })()""")
+            assert parked_context.get("result"), parked_context
+            assert drag_points["urlVisibleBefore"], drag_points
+            parked_position_after_edit = script("""
+                const menu = document.querySelector('#mouse-floating-menu').getBoundingClientRect();
+                const row = [...document.querySelectorAll('#mouse-entry-tree button.mouse-entry-row')]
+                    .find(candidate => candidate.dataset.entryId === arguments[0]);
+                row?.click();
+                const after = document.querySelector('#mouse-floating-menu').getBoundingClientRect();
+                return {
+                    context: document.querySelector('#mouse-preview-context').value,
+                    leftDelta: Math.abs(menu.left - after.left),
+                    topDelta: Math.abs(menu.top - after.top),
+                    photoContext: document.querySelector('[data-mouse-sample-context="image"]').getAttribute('aria-current'),
+                    urlHiddenOnPhoto: !document.querySelector('#mouse-radial-preview [data-entry-id="' + arguments[0] + '"]'),
+                    hrefUnchanged: location.href === arguments[1],
+                };
+            """, mouse_setup["addedURLId"], drag_points["hrefBefore"])
+            assert parked_position_after_edit["context"] == "image" and parked_position_after_edit["leftDelta"] < 1 and parked_position_after_edit["topDelta"] < 1 and parked_position_after_edit["photoContext"] == "true" and parked_position_after_edit["urlHiddenOnPhoto"] and parked_position_after_edit["hrefUnchanged"], parked_position_after_edit
             mouse_applied = command(
                 "execute/async",
                 {

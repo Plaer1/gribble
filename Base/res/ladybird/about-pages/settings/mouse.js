@@ -99,6 +99,10 @@ const inspectorBackground = document.querySelector("#mouse-entry-background");
 const inspectorContexts = document.querySelector("#mouse-entry-contexts");
 const folderTarget = document.querySelector("#mouse-entry-target-folder");
 const previewContext = document.querySelector("#mouse-preview-context");
+const playground = document.querySelector("#mouse-playground");
+const floatingMenu = document.querySelector("#mouse-floating-menu");
+const dragHandle = document.querySelector("#mouse-preview-drag-handle");
+const libraryDetails = document.querySelector("#mouse-library-details");
 
 let saved = clone(DEFAULT_MOUSE);
 let draft = clone(DEFAULT_MOUSE);
@@ -116,7 +120,7 @@ let pendingDeleteId = null;
 const fieldInputs = new Map();
 
 const preview = createRadialPreview(previewSvg, {
-    select: id => { selectedEntryId = id; renderEditor(); },
+    select: id => { selectedEntryId = id; libraryDetails.open = true; renderEditor(); },
     reorder: reorderEntries,
     enter: id => enterFolder(id),
     back: () => leaveFolder(),
@@ -125,13 +129,13 @@ const preview = createRadialPreview(previewSvg, {
 
 function renderPreview()
 {
-    preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null, previewAnchor.value);
+    preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null, previewAnchor.value, true);
     const capacity = Number(previewSvg.dataset.flowPageCapacity) || 0;
     const total = Number(previewSvg.dataset.flowTotalEntries) || 0;
     const canvasCount = Number(previewSvg.dataset.flowCanvasEntries) || 0;
     const canvasSummary = canvasCount === total
-        ? `The scrollable canvas lays out all ${total} entries.`
-        : `The canvas safely lays out ${canvasCount} entries; all ${total} remain available in the shortcut tree.`;
+        ? `The preview lays out all ${total} visible entries.`
+        : `The preview lays out ${canvasCount} entries; all ${total} remain available in the shortcut tree.`;
     previewFlowNote.textContent = draft.radial.edgePolicy === "flow"
         ? (capacity === 0
             ? `No full-size target fits in this preview viewport. ${canvasSummary}`
@@ -547,7 +551,7 @@ function renderEntryTree()
             const kind = document.createElement("small");
             kind.textContent = entry.kind === "command" ? (catalogById.has(entry.command) ? "Command" : `Unavailable · ${entry.command}`) : entry.kind === "url" ? "URL shortcut" : `${entry.children?.length ?? 0} child items`;
             button.append(title, kind);
-            button.addEventListener("click", () => { selectedEntryId = entry.id; renderEditor(); });
+            button.addEventListener("click", () => { libraryDetails.open = true; selectedEntryId = entry.id; renderEditor(); });
             item.append(button);
             if (entry.kind === "submenu" && entry.children?.length)
                 item.append(buildList(entry.children, depth + 1));
@@ -640,16 +644,16 @@ function currentPreviewEntries()
     if (!draft.radial.includeChromeMenus)
         return custom;
     const nativeLabels = {
-        page: ["Native sample · Back", "Native sample · Reload"],
-        link: ["Native sample · Open link", "Native sample · Copy link"],
-        image: ["Native sample · Open image", "Native sample · Copy image"],
-        media: ["Native sample · Play media", "Native sample · Save media"],
-        editable: ["Native sample · Undo", "Native sample · Paste"],
-        selection: ["Native sample · Copy selection", "Native sample · Search selection"],
+        page: [["Native sample · Back", "page-back.svg"], ["Native sample · Reload", "page-refresh.svg"]],
+        link: [["Native sample · Open link", "new-tab-link.svg"], ["Native sample · Copy link", "copy-hovered-link-url.svg"]],
+        image: [["Native sample · Open image", "image-open.svg"], ["Native sample · Copy image", "image-copy.svg"]],
+        media: [["Native sample · Play media", "media-play.svg"], ["Native sample · Save media", "browser-action.svg"]],
+        editable: [["Native sample · Undo", "edit-undo.svg"], ["Native sample · Paste", "edit-paste.svg"]],
+        selection: [["Native sample · Copy selection", "edit-copy.svg"], ["Native sample · Search selection", "browser-action.svg"]],
     }[context] ?? [];
     const samples = draft.radial.nativePlacement === "branch"
         ? [{ id: "native-sample-branch", kind: "submenu", label: "Native actions (sample branch)", children: [], previewOnly: true }]
-        : nativeLabels.map((label, index) => ({ id: `native-sample-${index}`, kind: "command", label, previewOnly: true }));
+        : nativeLabels.map(([label, icon], index) => ({ id: `native-sample-${index}`, kind: "command", label, icon, previewOnly: true }));
     return [...custom, ...samples];
 }
 
@@ -730,6 +734,8 @@ function addEntry(entry, parentId)
         return false;
     }
     target.push(entry);
+    libraryDetails.open = true;
+    document.querySelector("#mouse-add-menu").open = false;
     selectedEntryId = entry.id;
     selectedParentId = parentId;
     markDirtyTree("Shortcut added to the draft.");
@@ -998,10 +1004,12 @@ function selectSampleContext(context)
 {
     if (!CONTEXTS.includes(context) || context === "all")
         return;
+    const changed = previewContext.value !== context;
     previewContext.value = context;
     for (const sample of document.querySelectorAll("[data-mouse-sample-context]"))
         sample.setAttribute("aria-current", String(sample.dataset.mouseSampleContext === context));
-    renderPreview();
+    if (changed)
+        renderPreview();
 }
 
 previewContext.addEventListener("change", () => {
@@ -1009,15 +1017,115 @@ previewContext.addEventListener("change", () => {
         sample.setAttribute("aria-current", String(sample.dataset.mouseSampleContext === previewContext.value));
     renderPreview();
 });
-for (const sample of document.querySelectorAll("[data-mouse-sample-context]")) {
-    sample.addEventListener("pointerenter", () => selectSampleContext(sample.dataset.mouseSampleContext));
-    sample.addEventListener("focus", () => selectSampleContext(sample.dataset.mouseSampleContext));
-    sample.addEventListener("click", event => {
-        if (sample instanceof HTMLAnchorElement)
-            event.preventDefault();
-        selectSampleContext(sample.dataset.mouseSampleContext);
-    });
+
+let menuDrag = null;
+
+function contextAtMenuHub()
+{
+    const hub = previewSvg.getBoundingClientRect();
+    const x = hub.left + hub.width / 2;
+    const y = hub.top + hub.height / 2;
+    const candidates = [...playground.querySelectorAll("[data-mouse-sample-context]")]
+        .filter(sample => {
+            const rect = sample.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+        })
+        .sort((left, right) => {
+            const a = left.getBoundingClientRect();
+            const b = right.getBoundingClientRect();
+            return a.width * a.height - b.width * b.height;
+        });
+    if (candidates.length)
+        selectSampleContext(candidates[0].dataset.mouseSampleContext);
 }
+
+function clampFloatingMenu(left, top)
+{
+    const inset = 6;
+    const maxLeft = Math.max(inset, playground.clientWidth - floatingMenu.offsetWidth - inset);
+    const maxTop = Math.max(inset, playground.clientHeight - floatingMenu.offsetHeight - inset);
+    floatingMenu.style.left = `${Math.max(inset, Math.min(maxLeft, left))}px`;
+    floatingMenu.style.top = `${Math.max(inset, Math.min(maxTop, top))}px`;
+    floatingMenu.style.transform = "none";
+}
+
+dragHandle.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || menuDrag)
+        return;
+    const scene = playground.getBoundingClientRect();
+    const menu = floatingMenu.getBoundingClientRect();
+    menuDrag = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        left: menu.left - scene.left,
+        top: menu.top - scene.top,
+        context: previewContext.value,
+    };
+    dragHandle.setPointerCapture(event.pointerId);
+    dragHandle.classList.add("is-dragging");
+    event.preventDefault();
+});
+dragHandle.addEventListener("pointermove", event => {
+    if (!menuDrag || event.pointerId !== menuDrag.pointerId)
+        return;
+    clampFloatingMenu(menuDrag.left + event.clientX - menuDrag.startX, menuDrag.top + event.clientY - menuDrag.startY);
+    contextAtMenuHub();
+    event.preventDefault();
+});
+function finishMenuDrag(event, cancelled = false)
+{
+    if (!menuDrag || (event && event.pointerId !== menuDrag.pointerId))
+        return;
+    const state = menuDrag;
+    menuDrag = null;
+    dragHandle.classList.remove("is-dragging");
+    if (cancelled) {
+        clampFloatingMenu(state.left, state.top);
+        selectSampleContext(state.context);
+    }
+    if (event && dragHandle.hasPointerCapture?.(event.pointerId))
+        dragHandle.releasePointerCapture(event.pointerId);
+}
+dragHandle.addEventListener("pointerup", event => finishMenuDrag(event));
+dragHandle.addEventListener("pointercancel", event => finishMenuDrag(event, true));
+dragHandle.addEventListener("lostpointercapture", event => finishMenuDrag(event, true));
+dragHandle.addEventListener("keydown", event => {
+    if (event.key === "Escape" && menuDrag) {
+        event.preventDefault();
+        finishMenuDrag(null, true);
+        return;
+    }
+    const offsets = { ArrowLeft: [-12, 0], ArrowRight: [12, 0], ArrowUp: [0, -12], ArrowDown: [0, 12] };
+    const offset = offsets[event.key];
+    if (!offset)
+        return;
+    event.preventDefault();
+    const scene = playground.getBoundingClientRect();
+    const menu = floatingMenu.getBoundingClientRect();
+    clampFloatingMenu(menu.left - scene.left + offset[0], menu.top - scene.top + offset[1]);
+    contextAtMenuHub();
+});
+window.addEventListener("resize", () => {
+    if (!playground || !floatingMenu)
+        return;
+    const scene = playground.getBoundingClientRect();
+    const menu = floatingMenu.getBoundingClientRect();
+    clampFloatingMenu(menu.left - scene.left, menu.top - scene.top);
+});
+playground.addEventListener("focusin", event => {
+    const sample = event.target.closest?.("[data-mouse-sample-context]");
+    if (sample)
+        selectSampleContext(sample.dataset.mouseSampleContext);
+});
+playground.addEventListener("click", event => {
+    const sample = event.target.closest?.("[data-mouse-sample-context]");
+    if (!sample)
+        return;
+    if (sample instanceof HTMLAnchorElement)
+        event.preventDefault();
+    selectSampleContext(sample.dataset.mouseSampleContext);
+});
 document.querySelector("#mouse-export").addEventListener("click", () => {
     const error = validateConfiguration(draft);
     if (error) { setStatus(error, true); return; }

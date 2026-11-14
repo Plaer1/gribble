@@ -436,7 +436,7 @@ QWidget#LadybirdToolbarContainer {{
     background: {0};
     border: 0;
     border-top: 1px solid {10};
-    border-bottom: 1px solid {11};
+    border-bottom: 1px solid {3};
 }}
 
 QWidget#LadybirdToolbarContainer[bookmarksBarBelow="true"],
@@ -542,8 +542,7 @@ QWidget#LadybirdNavigationToolbar QToolButton#LadybirdCloseWindowButton[pressedO
 )",
         background, surface_hover, surface_pressed, separator, text, disabled_text, close_hover, close_text,
         window_controls_separator, qRound(Theme::chrome_corner_radius(6)),
-        style_sheet_color(theme_chrome.brand_secondary.isValid() ? mix(theme_chrome.brand_secondary, background_color, 0.62) : Qt::transparent),
-        style_sheet_color(theme_chrome.brand_edge.isValid() ? theme_chrome.brand_edge : Qt::transparent));
+        style_sheet_color(theme_chrome.brand_secondary.isValid() ? mix(theme_chrome.brand_secondary, background_color, 0.62) : Qt::transparent));
 }
 
 QString menu_bar_style_sheet(QPalette const& palette)

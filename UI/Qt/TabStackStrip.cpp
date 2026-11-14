@@ -5,6 +5,7 @@
  */
 
 #include <UI/Qt/TabStackStrip.h>
+#include <UI/Qt/Theme.h>
 
 #include <AK/NumericLimits.h>
 #include <UI/Qt/TabStripView.h>

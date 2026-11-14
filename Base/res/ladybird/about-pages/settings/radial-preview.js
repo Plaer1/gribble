@@ -298,6 +298,7 @@ export function createRadialPreview(svg, callbacks)
     let lastCenterPoint = null;
     let targetPositions = [];
     let lastAnchor = "center";
+    let lastCompact = false;
     let lastRender = 0;
     const velocities = new Map();
     const observer = new IntersectionObserver(records => {
@@ -334,13 +335,13 @@ export function createRadialPreview(svg, callbacks)
         return { width: Math.max(1, box.width), height: Math.max(1, box.height) };
     }
 
-    function resizeArtboard(radial, items, isSubmenu)
+    function resizeArtboard(radial, items, isSubmenu, compact)
     {
         const viewport = svg.parentElement;
         const width = Math.max(1, viewport.clientWidth || 520);
         const height = Math.max(1, viewport.clientHeight || 390);
-        let size = canvasSize(radial, items.length, isSubmenu, width, height);
-        if (radial.edgePolicy === "flow") {
+        let size = compact ? { width, height } : canvasSize(radial, items.length, isSubmenu, width, height);
+        if (!compact && radial.edgePolicy === "flow") {
             const nodeSize = Math.max(24, radial.nodeSize);
             const captionWidth = radial.showLabels ? Math.max(nodeSize, radial.labelWidth) : 0;
             const spacing = Math.max(nodeSize + 12, radial.ringGap);
@@ -350,8 +351,8 @@ export function createRadialPreview(svg, callbacks)
             const side = Math.ceil(Math.max(width, height) + 3 * requiredArea + 2 * Math.max(horizontalSpacing, verticalSpacing));
             size = { width: Math.max(width, side), height: Math.max(height, side) };
         }
-        svg.style.width = size.width + "px";
-        svg.style.height = size.height + "px";
+        svg.style.width = compact ? "100%" : size.width + "px";
+        svg.style.height = compact ? "100%" : size.height + "px";
     }
 
     function centerArtboard()
@@ -370,9 +371,10 @@ export function createRadialPreview(svg, callbacks)
         : null;
     artboardResizeObserver?.observe(svg.parentElement);
 
-    function render(radial, items, chosenId, _context, isSubmenu, previewAnchor = "center")
+    function render(radial, items, chosenId, _context, isSubmenu, previewAnchor = "center", compact = false)
     {
         config = radial;
+        lastCompact = compact;
         entries = items;
         selectedId = chosenId;
         submenu = isSubmenu;
@@ -380,7 +382,7 @@ export function createRadialPreview(svg, callbacks)
             centerWhenVisible = true;
             lastAnchor = previewAnchor;
         }
-        resizeArtboard(config, entries, submenu);
+        resizeArtboard(config, entries, submenu, compact);
         const { width, height } = dimensions();
         const viewport = svg.parentElement;
         let submenuOutwardAngle = null;
@@ -406,17 +408,23 @@ export function createRadialPreview(svg, callbacks)
         let canvasGeometry = null;
         let viewportGeometry = null;
         if (config.edgePolicy === "flow") {
-            canvasGeometry = flowSlots(config, entries.length, width, height, previewAnchor, entries.length, submenuOutwardAngle);
-            viewportGeometry = keepTemplate
-                ? { center: { x: viewportWidth / 2, y: viewportHeight / 2 }, rawAnchor: { x: viewportWidth / 2, y: viewportHeight / 2 }, centerRadius: Math.max(config.deadZone, 16), positions: viewportTemplate, pageCapacity: entries.length, totalSlots: entries.length, captionWidth: flowLabelWidth(config, viewportWidth) }
-                : flowSlots(config, entries.length, viewportWidth, viewportHeight, previewAnchor, pageBudget, submenuOutwardAngle);
-            if (keepTemplate) {
-                const dx = canvasGeometry.center.x - viewportWidth / 2;
-                const dy = canvasGeometry.center.y - viewportHeight / 2;
-                positions = viewportTemplate.map(position => ({ x: position.x + dx, y: position.y + dy }));
-                canvasGeometry.positions = positions;
-            } else {
+            if (compact) {
+                canvasGeometry = flowSlots(config, entries.length, width, height, previewAnchor, pageBudget, submenuOutwardAngle);
+                viewportGeometry = canvasGeometry;
                 positions = canvasGeometry.positions;
+            } else {
+                canvasGeometry = flowSlots(config, entries.length, width, height, previewAnchor, entries.length, submenuOutwardAngle);
+                viewportGeometry = keepTemplate
+                    ? { center: { x: viewportWidth / 2, y: viewportHeight / 2 }, rawAnchor: { x: viewportWidth / 2, y: viewportHeight / 2 }, centerRadius: Math.max(config.deadZone, 16), positions: viewportTemplate, pageCapacity: entries.length, totalSlots: entries.length, captionWidth: flowLabelWidth(config, viewportWidth) }
+                    : flowSlots(config, entries.length, viewportWidth, viewportHeight, previewAnchor, pageBudget, submenuOutwardAngle);
+                if (keepTemplate) {
+                    const dx = canvasGeometry.center.x - viewportWidth / 2;
+                    const dy = canvasGeometry.center.y - viewportHeight / 2;
+                    positions = viewportTemplate.map(position => ({ x: position.x + dx, y: position.y + dy }));
+                    canvasGeometry.positions = positions;
+                } else {
+                    positions = canvasGeometry.positions;
+                }
             }
         } else {
             positions = layoutPositions(config, entries, width, height, submenu);
@@ -508,7 +516,9 @@ export function createRadialPreview(svg, callbacks)
                 iconPath = "folder.svg";
             else if (entry.kind === "url")
                 iconPath = "external-link.svg";
-            else if (entry.previewOnly || !entry.command)
+            else if (entry.previewOnly)
+                iconPath = entry.icon || "browser-action.svg";
+            else if (!entry.command)
                 iconPath = "browser-action.svg";
             else if (entry.available !== false && /^COMMAND_[A-Z0-9_]+$/.test(entry.command))
                 iconPath = `${entry.command.slice("COMMAND_".length).toLowerCase().replaceAll("_", "-")}.svg`;
@@ -675,7 +685,7 @@ export function createRadialPreview(svg, callbacks)
 
     document.addEventListener("visibilitychange", () => document.hidden ? stop() : schedule());
     reducedMotion.addEventListener?.("change", () => motionAllowed() ? schedule() : stop());
-    window.addEventListener("resize", () => { if (config) render(config, entries, selectedId, "page", submenu, lastAnchor); });
+    window.addEventListener("resize", () => { if (config) render(config, entries, selectedId, "page", submenu, lastAnchor, lastCompact); });
     function centerView()
     {
         centerWhenVisible = true;
