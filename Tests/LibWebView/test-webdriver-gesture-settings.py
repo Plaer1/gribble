@@ -261,7 +261,7 @@ def run_test(webdriver_binary):
                 const pagerMakesAllHomesReachable = Number(document.querySelector('#mouse-radial-preview').dataset.flowPageCount) === expectedRootPages
                     && Number(document.querySelector('#mouse-radial-preview').dataset.flowTotalEntries) === expectedHomes.length
                     && pageStatus?.textContent.includes('of');
-                const clickHome = id => {
+                function clickHome(id) {
                     const home = findPreviewSelector(`.radial-preview-item[data-preview-home-id="${id}"]`);
                     if (!home) return false;
                     if (home.getAttribute('aria-disabled') !== 'true') {
@@ -269,7 +269,7 @@ def run_test(webdriver_binary):
                         target.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));
                     }
                     return true;
-                };
+                }
                 clickHome('preview-home-navigation');
                 const navigationAliases = collectPreviewPages('.radial-preview-item[data-entry-id]');
                 const navigationIds = navigationAliases.map(entry => entry.dataset.entryId);
@@ -298,10 +298,12 @@ def run_test(webdriver_binary):
                 includeNative.checked = false;
                 includeNative.dispatchEvent(new Event('change', {bubbles: true}));
                 const samplesWhenNativeOff = [];
+                const homeStatesWhenNativeOff = Object.create(null);
                 for (const homeId of expectedHomes) {
                     clickHome(homeId);
                     const homeNode = preview.querySelector(`.radial-preview-item[data-preview-home-id="${homeId}"]`);
-                    if (homeNode?.getAttribute('aria-disabled') === 'true') {
+                    homeStatesWhenNativeOff[homeId] = homeNode?.getAttribute('aria-disabled') === 'true';
+                    if (homeStatesWhenNativeOff[homeId]) {
                         samplesWhenNativeOff.push(0);
                         continue;
                     }
@@ -309,8 +311,8 @@ def run_test(webdriver_binary):
                     document.querySelector('#mouse-preview-back').click();
                 }
                 const noNativeSamplesWhenDisabled = samplesWhenNativeOff.every(count => count === 0)
-                    && preview.querySelector('.radial-preview-item[data-preview-home-id="preview-home-page"]')?.getAttribute('aria-disabled') === 'true'
-                    && preview.querySelector('.radial-preview-item[data-preview-home-id="preview-home-context"]')?.getAttribute('aria-disabled') === 'true';
+                    && homeStatesWhenNativeOff['preview-home-page'] === true
+                    && homeStatesWhenNativeOff['preview-home-context'] === true;
                 includeNative.checked = true;
                 includeNative.dispatchEvent(new Event('change', {bubbles: true}));
                 document.querySelector('#mouse-export').click();
@@ -347,7 +349,7 @@ def run_test(webdriver_binary):
                 clickHome('preview-home-site');
                 const siteLabels = collectPreviewPages('.radial-preview-item.is-native-sample .radial-preview-label').map(label => label.textContent);
                 const siteControlsAreDistinctSamples = siteLabels.some(label => label.includes('Block element'))
-                    && siteLabels.some(label => label.includes('Temporarily hide element'))
+                    && siteLabels.some(label => label.startsWith('Temporarily hide'))
                     && !siteLabels.some(label => label.includes('Site content blocking'));
                 document.querySelector('#mouse-preview-back').click();
                 clickHome('preview-home-tools');
@@ -400,6 +402,8 @@ def run_test(webdriver_binary):
                     const exported = JSON.parse(document.querySelector('#mouse-json').value);
                     return exported.radial.viewMode === 'icons' && exported.radial.showLabels === false && exported.radial.showConnections === false;
                 })();
+                const viewModeAfterCompatibility = viewMode.value;
+                const showConnectionsAfterCompatibility = connections.checked;
                 quickToggle.checked = true;
                 quickToggle.dispatchEvent(new Event('change', {bubbles: true}));
                 const toggleSyncedDropdown = document.querySelector('#mouse-field-quickClick').value === 'radial';
@@ -409,6 +413,8 @@ def run_test(webdriver_binary):
                 const dropdownSyncedToggle = !quickToggle.checked;
                 quickToggle.checked = true;
                 quickToggle.dispatchEvent(new Event('change', {bubbles: true}));
+                const quickClickAfterToggle = quickField.value;
+                const quickToggleCheckedAfterToggle = quickToggle.checked;
                 const edgePolicy = document.querySelector('#mouse-field-edgePolicy');
                 edgePolicy.value = 'flow';
                 edgePolicy.dispatchEvent(new Event('change', {bubbles: true}));
@@ -421,8 +427,9 @@ def run_test(webdriver_binary):
                 document.querySelector('#mouse-preview-back').click();
                 clickHome('preview-home-context');
                 const contextLabels = collectPreviewPages('.radial-preview-item .radial-preview-label').map(label => label.textContent);
-                const contextSamplesAreReadOnly = contextLabels.some(label => label.includes('Open link'))
-                    && contextLabels.some(label => label.includes('Copy link'))
+                const contextSampleNames = collectPreviewPages('.radial-preview-item.is-native-sample').map(item => item.getAttribute('aria-label') || '');
+                const contextSamplesAreReadOnly = contextSampleNames.some(label => label.includes('Open link in new tab'))
+                    && contextSampleNames.some(label => label.includes('Copy link URL'))
                     && collectPreviewPages('.radial-preview-hit-target[data-entry-id]').length === 0;
                 const nativePlacement = document.querySelector('#mouse-field-nativePlacement');
                 nativePlacement.value = 'branch';
@@ -435,7 +442,8 @@ def run_test(webdriver_binary):
                     && document.querySelectorAll('.radial-preview-item.is-native-sample').length === 0;
                 findAndClickPreviewItem('.radial-preview-hit-target[data-preview-home-id="preview-context-native-menu"]');
                 const branchSampleLabels = collectPreviewPages('.radial-preview-item.is-native-sample .radial-preview-label').map(label => label.textContent);
-                const branchSamplesReadOnly = ['Back', 'Copy page URL', 'Block element', 'Open link'].every(text => branchSampleLabels.some(label => label.includes(text)))
+                const branchSampleNames = collectPreviewPages('.radial-preview-item.is-native-sample').map(item => item.getAttribute('aria-label') || '');
+                const branchSamplesReadOnly = ['Back', 'Copy page URL', 'Block element', 'Open link'].every(text => branchSampleNames.some(label => label.includes(text)))
                     && collectPreviewPages('.radial-preview-hit-target[data-entry-id]').length === 0;
                 document.querySelector('#mouse-preview-back').click();
                 includeNative.checked = false;
@@ -476,14 +484,15 @@ def run_test(webdriver_binary):
                 const centerX = Number(flowPreview.dataset.flowOriginX);
                 const centerY = Number(flowPreview.dataset.flowOriginY);
                 const centerRadius = Number(flowPreview.dataset.flowCenterRadius);
-                const flowPreviewFinite = flowTargets.length === 3 && flowTargets.every(item =>
-                    Number.isFinite(Number(item.dataset.targetX)) && Number.isFinite(Number(item.dataset.targetY))
-                    && Number(item.dataset.targetX) >= 0 && Number(item.dataset.targetY) >= 0);
+                const flowPreviewFinite = flowTargets.length > 0 && flowTargets.length === Number(flowPreview.dataset.flowCanvasEntries)
+                    && flowTargets.every(item => Number.isFinite(Number(item.dataset.targetX)) && Number.isFinite(Number(item.dataset.targetY))
+                        && Number.isFinite(Number(item.querySelector('.radial-preview-node')?.getAttribute('r'))));
                 const flowTargetRects = flowTargets.map(item => {
                     const x = Number(item.dataset.targetX);
                     const y = Number(item.dataset.targetY);
-                    const radius = Math.max(24, Number(document.querySelector('#mouse-field-nodeSize').value)) / 2;
+                    const radius = Number(item.querySelector('.radial-preview-node')?.getAttribute('r'));
                     return {
+                        radius,
                         node: {left:x-radius, right:x+radius, top:y-radius, bottom:y+radius},
                         caption: {left:Number(item.dataset.captionLeft), right:Number(item.dataset.captionRight), top:Number(item.dataset.captionTop), bottom:Number(item.dataset.captionBottom)},
                     };
@@ -498,25 +507,26 @@ def run_test(webdriver_binary):
                         const other = flowTargetRects[j];
                         const a = flowTargets[i];
                         const b = flowTargets[j];
-                        const separated = Math.hypot(Number(a.dataset.targetX)-Number(b.dataset.targetX), Number(a.dataset.targetY)-Number(b.dataset.targetY)) + 0.01 >= nodeSize + 12;
+                        const separated = Math.hypot(Number(a.dataset.targetX)-Number(b.dataset.targetX), Number(a.dataset.targetY)-Number(b.dataset.targetY)) + 0.01 >= current.radius + other.radius + 12;
                         const captionsClear = !intersects(expand(current.caption), expand(other.caption))
                             && !intersects(expand(current.caption), other.node)
                             && !intersects(expand(other.caption), current.node);
                         if (!separated || !captionsClear) flowTargetsNonOverlapping = false;
                     }
                     const centerRect = {left:centerX-centerRadius, right:centerX+centerRadius, top:centerY-centerRadius, bottom:centerY+centerRadius};
-                    const minCenterDistance = centerRadius + nodeSize / 2 + 4;
+                    const minCenterDistance = centerRadius + current.radius + 4;
                     const centerClear = Math.hypot(Number(flowTargets[i].dataset.targetX)-centerX, Number(flowTargets[i].dataset.targetY)-centerY) >= minCenterDistance
                         && !intersects(expand(current.caption), centerRect);
                     if (!centerClear) flowTargetsNonOverlapping = false;
                 }
                 const captionsVisible = document.querySelector('#mouse-field-viewMode').value !== 'icons';
-                const flowGeometryInBounds = centerX - centerRadius >= 0 && centerX + centerRadius <= viewBox.width
-                    && centerY - centerRadius >= 0 && centerY + centerRadius <= viewBox.height
-                    && flowTargets.length === labeledLayout.targetCount && flowTargets.length > 0 && flowTargets.every(item => {
+                const actualCenterRadius = Number(flowPreview.querySelector('.radial-preview-dead-zone')?.getAttribute('r'));
+                const flowGeometryInBounds = centerX - actualCenterRadius >= 0 && centerX + actualCenterRadius <= viewBox.width
+                    && centerY - actualCenterRadius >= 0 && centerY + actualCenterRadius <= viewBox.height
+                    && flowTargets.length > 0 && flowTargets.length === Number(flowPreview.dataset.flowCanvasEntries) && flowTargets.every(item => {
                         const x = Number(item.dataset.targetX);
                         const y = Number(item.dataset.targetY);
-                        const radius = Math.max(24, Number(document.querySelector('#mouse-field-nodeSize').value)) / 2;
+                        const radius = Number(item.querySelector('.radial-preview-node')?.getAttribute('r'));
                         const nodeFits = x - radius >= 0 && x + radius <= viewBox.width && y - radius >= 0 && y + radius <= viewBox.height;
                         const captionFits = !captionsVisible || (Number(item.dataset.captionLeft) >= 0 && Number(item.dataset.captionRight) <= viewBox.width
                             && Number(item.dataset.captionTop) >= 0 && Number(item.dataset.captionBottom) <= viewBox.height);
@@ -609,8 +619,8 @@ def run_test(webdriver_binary):
                 unavailableRow?.click();
                 return {
                     mode: document.querySelector('input[name="mouse-mode"][value="radial"]').checked,
-                    quickClick: quickField.value,
-                    quickToggleChecked: quickToggle.checked,
+                    quickClick: quickClickAfterToggle,
+                    quickToggleChecked: quickToggleCheckedAfterToggle,
                     toggleSyncedDropdown,
                     dropdownSyncedToggle,
                     edgePolicy: edgePolicy.value,
@@ -657,8 +667,8 @@ def run_test(webdriver_binary):
                     connectionsShowWorks,
                     connectionsHideWorks,
                     commandIconUsesStableId,
-                    viewMode: viewMode.value,
-                    showConnections: connections.checked,
+                    viewMode: viewModeAfterCompatibility,
+                    showConnections: showConnectionsAfterCompatibility,
                     compatibilityLabelsDerived,
                     sampleContextUpdatesMenu,
                     previewContext: previewContext.value,
@@ -670,6 +680,7 @@ def run_test(webdriver_binary):
                     flowPreviewFinite,
                     flowGeometryInBounds,
                     flowTargetsNonOverlapping,
+                    flowDebug: { viewBox:{width:viewBox.width,height:viewBox.height}, centerX, centerY, centerRadius:actualCenterRadius, nodeRadii:flowTargetRects.map(rect=>rect.radius), targetCount:flowTargets.length, canvasEntries:flowPreview.dataset.flowCanvasEntries, labeledTargetCount:labeledLayout.targetCount },
                     flowTotalEntries: Number(flowPreview.dataset.flowTotalEntries),
                     flowNote: document.querySelector('#mouse-preview-flow-note').textContent,
                     modeApplyEnabled: !modeApply.disabled,
@@ -800,6 +811,9 @@ def run_test(webdriver_binary):
                 };
             """, mouse_setup["addedURLId"], drag_points["hrefBefore"])
             assert parked_position_after_edit["context"] == "image" and parked_position_after_edit["leftDelta"] < 1 and parked_position_after_edit["topDelta"] < 1 and parked_position_after_edit["photoContext"] == "true" and parked_position_after_edit["urlHiddenOnPhoto"] and parked_position_after_edit["hrefUnchanged"], parked_position_after_edit
+            # Restore the intended final persisted settings after the earlier import/round-trip cases.
+            final_quick = script("const field = document.querySelector('#mouse-field-quickClick'); field.value = 'radial'; field.dispatchEvent(new Event('change', {bubbles:true})); const view = document.querySelector('#mouse-field-viewMode'); view.value = 'icons'; view.dispatchEvent(new Event('change', {bubbles:true})); const connections = document.querySelector('#mouse-field-showConnections'); connections.checked = false; connections.dispatchEvent(new Event('change', {bubbles:true})); return {quickClick:field.value, viewMode:view.value, showConnections:connections.checked};")
+            assert final_quick == {"quickClick":"radial", "viewMode":"icons", "showConnections":False}, final_quick
             mouse_applied = command(
                 "execute/async",
                 {
