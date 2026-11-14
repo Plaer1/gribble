@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include <AK/ErrorOr.h>
+#include <AK/Error.h>
 #include <AK/StringView.h>
 #include <LibWebView/Customization/SiteHotlist.h>
 

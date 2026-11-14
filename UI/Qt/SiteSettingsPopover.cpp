@@ -11,10 +11,12 @@
 #include <UI/Qt/Theme.h>
 
 #include <QFrame>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
 #include <QPushButton>
+#include <QScreen>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QToolButton>
@@ -139,8 +141,13 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     pages->setContentsMargins(0, 0, 0, 0);
     pages->setSpacing(0);
 
-    // The site.
-    m_site_page = new QWidget(&card());
+    // The site page scrolls as a whole when its controls exceed the available screen height.
+    m_site_page_scroll_area = new QScrollArea(&card());
+    m_site_page_scroll_area->setWidgetResizable(true);
+    m_site_page_scroll_area->setFrameShape(QFrame::NoFrame);
+    m_site_page_scroll_area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_site_page = new QWidget;
+    m_site_page_scroll_area->setWidget(m_site_page);
     auto* layout = new QVBoxLayout(m_site_page);
     layout->setContentsMargins(6, 14, 6, 8);
     layout->setSpacing(0);
@@ -293,26 +300,16 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
         if (m_site_specific_settings_available && !m_is_private && on_site_global_gate_toggle)
             on_site_global_gate_toggle(true, enabled);
     });
-    auto* applicability_note = new QLabel("Metadata preview only; this does not prove a script or style ran.", m_site_page);
-    applicability_note->setObjectName("LadybirdSiteSettingsDetail");
-    applicability_note->setWordWrap(true);
-    applicability_note->setContentsMargins(10, 0, 10, 4);
-    layout->addWidget(applicability_note);
     m_site_customization_status = new QLabel("Open a web page to see installed customizations.", m_site_page);
     m_site_customization_status->setObjectName("LadybirdSiteSettingsDetail");
     m_site_customization_status->setWordWrap(true);
     m_site_customization_status->setContentsMargins(10, 0, 10, 4);
     layout->addWidget(m_site_customization_status);
-    m_site_customization_scroll_area = new QScrollArea(m_site_page);
-    m_site_customization_scroll_area->setWidgetResizable(true);
-    m_site_customization_scroll_area->setFrameShape(QFrame::NoFrame);
-    m_site_customization_scroll_area->setMaximumHeight(220);
-    m_site_customization_rows = new QWidget;
+    m_site_customization_rows = new QWidget(m_site_page);
     m_site_customization_layout = new QVBoxLayout(m_site_customization_rows);
     m_site_customization_layout->setContentsMargins(0, 0, 0, 0);
     m_site_customization_layout->setSpacing(4);
-    m_site_customization_scroll_area->setWidget(m_site_customization_rows);
-    layout->addWidget(m_site_customization_scroll_area);
+    layout->addWidget(m_site_customization_rows);
     m_site_customization_more = new QPushButton("Show more", m_site_page);
     m_site_customization_more->setVisible(false);
     m_site_customization_more->setAttribute(Qt::WA_LayoutUsesWidgetRect);
@@ -414,7 +411,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     });
     links->addWidget(site_settings_link);
     layout->addLayout(links);
-    pages->addWidget(m_site_page);
+    pages->addWidget(m_site_page_scroll_area);
 
     // What was blocked on the page.
     m_blocked_page = new QWidget(&card());
@@ -551,7 +548,21 @@ void SiteSettingsPopover::set_site_customizations(WebView::Customization::SiteHo
     if (page.rows.is_empty()) {
         m_site_customization_status->setText(QStringLiteral("No installed userscripts or user styles."));
     } else {
-        m_site_customization_status->setText(qformatted("Showing {} installed items{}", page.rows.size(), page.has_more ? " · more available" : ""));
+        u64 matching_items = 0;
+        u64 unavailable_previews = 0;
+        for (auto const& item : page.rows) {
+            matching_items += item.metadata_matches;
+            unavailable_previews += item.metadata_preview_unavailable;
+        }
+        auto nonmatching_items = page.rows.size() - matching_items - unavailable_previews;
+        auto summary = qformatted("{} {} match this page", matching_items, matching_items == 1 ? "item" : "items");
+        if (nonmatching_items > 0)
+            summary += qformatted(" · {} without a match", nonmatching_items);
+        if (unavailable_previews > 0)
+            summary += qformatted(" · {} preview unavailable", unavailable_previews);
+        if (page.has_more)
+            summary += QStringLiteral(" · more installed items");
+        m_site_customization_status->setText(summary);
     }
     if (page.is_private)
         m_site_customization_status->setText(m_site_customization_status->text() + QStringLiteral(" · private-session settings are memory-only"));
@@ -724,19 +735,26 @@ void SiteSettingsPopover::set_content_blocking(WebView::ContentBlockingSnapshot 
 void SiteSettingsPopover::show_blocked_resources(bool show)
 {
     // NB: The page shown before is hidden first, so that the popover never has to fit both pages at once.
-    (show ? m_site_page : m_blocked_page)->hide();
-    (show ? m_blocked_page : m_site_page)->show();
+    (show ? m_site_page_scroll_area : m_blocked_page)->hide();
+    (show ? m_blocked_page : m_site_page_scroll_area)->show();
     fit_to_page();
 }
 
 void SiteSettingsPopover::fit_to_page()
 {
-    // NB: The page's and the card's layouts take in a row that shows or hides only once they are activated, so they are
-    //     activated before the popover's own, which would otherwise keep the card at its old height.
-    for (auto* page : { m_site_page, m_blocked_page }) {
-        if (!page->isHidden())
-            page->layout()->activate();
+    // The Popover reserves 126px vertically for transparent shadow margins. Leave a little extra room for placement.
+    auto* available_screen = parentWidget() ? parentWidget()->screen() : nullptr;
+    if (!available_screen)
+        available_screen = QGuiApplication::primaryScreen();
+    if (available_screen) {
+        constexpr int shadow_and_edge_space = 142;
+        m_site_page_scroll_area->setMaximumHeight(qMax(80, available_screen->availableGeometry().height() - shadow_and_edge_space));
     }
+    // Activate only the page container that is shown, so the hidden page cannot affect the card's requested height.
+    if (!m_site_page_scroll_area->isHidden())
+        m_site_page->layout()->activate();
+    if (!m_blocked_page->isHidden())
+        m_blocked_page->layout()->activate();
     card().layout()->activate();
     layout()->activate();
     adjustSize();

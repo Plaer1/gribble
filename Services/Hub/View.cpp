@@ -7,6 +7,7 @@
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/View.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibDevTools/DevToolsDelegate.h>
 
@@ -192,7 +193,7 @@ void View::start_native_node_picker(u64 generation)
             || event.type == DevTools::DevToolsDelegate::NodePickerEvent::Type::Previewed)
             return;
         if (auto* ui = ConnectionFromUI::the()) {
-            auto selected_node_id = event.node_id.map([](auto node_id) { return static_cast<u64>(node_id); });
+            auto selected_node_id = event.node_id.map([](auto node_id) { return static_cast<u64>(node_id.value()); });
             ui->async_view_native_node_picker_result(view_id(), generation, move(selected_node_id));
         }
     });
@@ -231,7 +232,7 @@ void View::capture_native_node_screenshot(u64 generation, Web::UniqueNodeID node
             if (generation != view.m_native_node_capture_generation)
                 return;
             view.m_native_node_capture_generation = 0;
-            Application::the().display_download_confirmation_dialog("Element screenshot"sv, path);
+            static_cast<WebView::Application&>(Application::the()).display_download_confirmation_dialog("Element screenshot"sv, path);
             if (auto* ui = ConnectionFromUI::the())
                 ui->async_view_dom_node_screenshot_ready(view.view_id(), generation, path.string(), {});
         })

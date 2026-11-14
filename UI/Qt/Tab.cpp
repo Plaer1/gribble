@@ -2073,7 +2073,8 @@ void Tab::show_site_settings_popover(QWidget* anchor)
             query.addQueryItem(QStringLiteral("kind"), qstring_from_ak_string(kind));
             query.addQueryItem(QStringLiteral("site"), qstring_from_ak_string(view().permission_origin().serialize()));
             target.setQuery(query);
-            auto parsed = URL::Parser::basic_parse(ak_string_from_qstring(target.toString()).bytes_as_string_view());
+            auto target_string = ak_string_from_qstring(target.toString());
+            auto parsed = URL::Parser::basic_parse(target_string.bytes_as_string_view());
             if (parsed.has_value())
                 (void)m_window->try_new_tab_from_url(parsed.release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
         };

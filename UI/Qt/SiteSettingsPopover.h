@@ -99,7 +99,7 @@ private:
     QLabel* m_favicon { nullptr };
     QLabel* m_host_label { nullptr };
     QLabel* m_security_label { nullptr };
-    QScrollArea* m_site_customization_scroll_area { nullptr };
+    QScrollArea* m_site_page_scroll_area { nullptr };
     QWidget* m_site_customization_rows { nullptr };
     QVBoxLayout* m_site_customization_layout { nullptr };
     QLabel* m_site_customization_status { nullptr };
