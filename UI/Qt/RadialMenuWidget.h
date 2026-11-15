@@ -67,8 +67,7 @@ private:
         PreviousPage,
         NextPage,
         Back,
-        Cancel,
-        NativeBranch
+        Cancel
     };
     struct Item {
         ItemKind kind { ItemKind::NativeAction };
@@ -105,6 +104,7 @@ private:
     void rebuild_items();
     void rebuild_root_items();
     void rebuild_home_items(RadialHome);
+    void append_native_menu_items(Vector<Item>&, QMenu&);
     void append_shortcut_item(Vector<Item>&, Shortcut const&);
     void rebuild_geometry();
     void refresh_action_connections();

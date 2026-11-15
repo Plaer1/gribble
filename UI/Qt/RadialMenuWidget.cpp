@@ -329,6 +329,39 @@ static Optional<ActionID> radial_action_id(QAction const& action)
     return static_cast<ActionID>(value);
 }
 
+void RadialMenuWidget::append_native_menu_items(Vector<Item>& destination, QMenu& menu)
+{
+    for (auto* action : menu.actions()) {
+        if (!action || action->isSeparator())
+            continue;
+        Item item;
+        item.action = action;
+        item.submenu = action->menu();
+        item.kind = item.submenu ? ItemKind::NativeSubmenu : ItemKind::NativeAction;
+        auto hidden = !action->isVisible() || (!m_options.show_disabled && !action->isEnabled());
+        item.enabled = !hidden && action->isEnabled();
+        item.hidden_slot = hidden;
+        item.checked = action->isChecked();
+        item.checkable = action->isCheckable();
+        if (!hidden) {
+            item.label = action->text();
+            item.tooltip = action->toolTip();
+            item.icon = action->icon();
+            item.tint_icon = item.icon.isNull();
+            if (item.icon.isNull()) {
+                auto semantic_icon = action->property(RADIAL_ICON_RESOURCE_PROPERTY).toString();
+                if (!semantic_icon.isEmpty()) {
+                    auto icon_name = semantic_icon.toUtf8();
+                    item.icon = fallback_icon({ icon_name.constData(), static_cast<size_t>(icon_name.size()) });
+                } else {
+                    item.icon = item.submenu ? fallback_icon("folder.svg"sv) : fallback_icon("browser-action.svg"sv);
+                }
+            }
+        }
+        destination.append(AK::move(item));
+    }
+}
+
 void RadialMenuWidget::append_shortcut_item(Vector<Item>& destination, Shortcut const& shortcut)
 {
     if (!context_matches(shortcut, m_request)) {
@@ -407,67 +440,6 @@ void RadialMenuWidget::rebuild_home_items(RadialHome home)
             if (auto id = radial_action_id(*action); id.has_value())
                 native_action_ids.append(*id);
         }
-
-        if (m_options.native_placement == Web::Interaction::RadialNativePlacement::Branch) {
-            if (home == RadialHome::Context) {
-                Item branch;
-                branch.kind = ItemKind::NativeBranch;
-                branch.label = m_current_native_menu->title();
-                if (branch.label.isEmpty())
-                    branch.label = tr("Page context");
-                branch.tooltip = branch.label;
-                branch.icon = fallback_icon("folder.svg"sv);
-                branch.submenu = m_current_native_menu;
-                auto has_visible_action = false;
-                auto has_enabled_action = false;
-                for (auto* action : m_current_native_menu->actions()) {
-                    if (!action || action->isSeparator() || !action->isVisible())
-                        continue;
-                    has_visible_action = true;
-                    has_enabled_action |= action->isEnabled();
-                }
-                branch.enabled = has_visible_action && (has_enabled_action || m_options.show_disabled);
-                branch.hidden_slot = !branch.enabled;
-                home_iterator->items.append(AK::move(branch));
-            }
-        } else {
-            for (auto* action : m_current_native_menu->actions()) {
-                if (!action || action->isSeparator())
-                    continue;
-                auto action_id = radial_action_id(*action);
-                auto action_home
-                    = action_id.has_value() ? radial_home_for_native_action(*action_id) : RadialHome::Tools;
-                if (action_home != home)
-                    continue;
-
-                Item item;
-                item.action = action;
-                item.submenu = action->menu();
-                item.kind = item.submenu ? ItemKind::NativeSubmenu : ItemKind::NativeAction;
-                auto hidden = !action->isVisible() || (!m_options.show_disabled && !action->isEnabled());
-                item.enabled = !hidden && action->isEnabled();
-                item.hidden_slot = hidden;
-                item.checked = action->isChecked();
-                item.checkable = action->isCheckable();
-                if (!hidden) {
-                    item.label = action->text();
-                    item.tooltip = action->toolTip();
-                    item.icon = action->icon();
-                    item.tint_icon = item.icon.isNull();
-                    if (item.icon.isNull()) {
-                        auto semantic_icon = action->property(RADIAL_ICON_RESOURCE_PROPERTY).toString();
-                        if (!semantic_icon.isEmpty()) {
-                            auto icon_name = semantic_icon.toUtf8();
-                            item.icon = fallback_icon({ icon_name.constData(), static_cast<size_t>(icon_name.size()) });
-                        } else {
-                            item.icon
-                                = item.submenu ? fallback_icon("folder.svg"sv) : fallback_icon("browser-action.svg"sv);
-                        }
-                    }
-                }
-                home_iterator->items.append(AK::move(item));
-            }
-        }
     }
 
     for (auto const& shortcut : m_shortcuts) {
@@ -501,7 +473,20 @@ void RadialMenuWidget::rebuild_root_items()
     for (auto const& home : m_homes)
         rebuild_home_items(home.id);
 
+    if (m_current_native_menu && m_options.include_chrome_menus)
+        append_native_menu_items(m_items, *m_current_native_menu);
+
     for (auto& home : m_homes) {
+        auto has_visible_item = false;
+        for (auto const& child : home.items) {
+            if (!child.hidden_slot) {
+                has_visible_item = true;
+                break;
+            }
+        }
+        if (!has_visible_item)
+            continue;
+
         auto const& descriptor = radial_home_descriptor(home.id);
         Item item;
         item.kind = ItemKind::Category;
@@ -536,36 +521,7 @@ void RadialMenuWidget::rebuild_items()
     } else if (m_levels.is_empty()) {
         rebuild_root_items();
     } else if (m_current_native_menu && m_options.include_chrome_menus) {
-        for (auto* action : m_current_native_menu->actions()) {
-            if (!action || action->isSeparator())
-                continue;
-            Item item;
-            item.action = action;
-            item.submenu = action->menu();
-            item.kind = item.submenu ? ItemKind::NativeSubmenu : ItemKind::NativeAction;
-            auto hidden = !action->isVisible() || (!m_options.show_disabled && !action->isEnabled());
-            item.enabled = !hidden && action->isEnabled();
-            item.hidden_slot = hidden;
-            item.checked = action->isChecked();
-            item.checkable = action->isCheckable();
-            if (!hidden) {
-                item.label = action->text();
-                item.tooltip = action->toolTip();
-                item.icon = action->icon();
-                item.tint_icon = item.icon.isNull();
-                if (item.icon.isNull()) {
-                    auto semantic_icon = action->property(RADIAL_ICON_RESOURCE_PROPERTY).toString();
-                    if (!semantic_icon.isEmpty()) {
-                        auto icon_name = semantic_icon.toUtf8();
-                        item.icon = fallback_icon({ icon_name.constData(), static_cast<size_t>(icon_name.size()) });
-                    } else {
-                        item.icon
-                            = item.submenu ? fallback_icon("folder.svg"sv) : fallback_icon("browser-action.svg"sv);
-                    }
-                }
-            }
-            m_items.append(AK::move(item));
-        }
+        append_native_menu_items(m_items, *m_current_native_menu);
     } else if (m_current_shortcuts) {
         for (auto const& shortcut : *m_current_shortcuts)
             append_shortcut_item(m_items, shortcut);
@@ -1309,6 +1265,7 @@ void RadialMenuWidget::start_spring()
         std::fill(m_offsets.begin(), m_offsets.end(), QPointF(0, 0));
         std::fill(m_velocities.begin(), m_velocities.end(), QPointF(0, 0));
         m_motion_timer.stop();
+        update_translucent_silhouette_mask();
         update();
         return;
     }
