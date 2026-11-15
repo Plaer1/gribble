@@ -5635,10 +5635,24 @@ void TabWidget::rebuild_layout_for_vertical_tabs()
 
     auto* top_row_layout = new QHBoxLayout;
     top_row_layout->setSpacing(0);
+    auto unified_sidebar_controls = !use_native_macos_window_controls()
+        && m_vertical_tabs_expanded
+        && toolbar_is_in_sidebar();
+    if (unified_sidebar_controls) {
+        if (m_window_controls->parentWidget() != m_vertical_tab_bar_column)
+            m_window_controls->setParent(m_vertical_tab_bar_column);
+    } else if (!use_native_macos_window_controls() && m_window_controls->parentWidget() == m_vertical_tab_bar_column) {
+        m_window_controls->setParent(this);
+        m_window_controls->hide();
+    }
     if (m_vertical_tabs_expanded) {
         // The open sidebar's top row holds its edge toggle and navigation controls; All Tabs follows the window controls.
         top_row_layout->setContentsMargins(vertical_tabs_are_on_right() ? SIDEBAR_TOGGLE_PAGE_SIDE_MARGIN : 0, 0, SIDEBAR_TOGGLE_PAGE_SIDE_MARGIN, 0);
         top_row_layout->addStrut(WindowToolbar::toolbar_height(should_show_window_controls_in_tab_toolbar()));
+        if (unified_sidebar_controls) {
+            top_row_layout->addWidget(m_window_controls, 0, Qt::AlignVCenter);
+            m_window_controls->setVisible(m_tab_bar_visible && m_window_controls_visible);
+        }
         if (!sidebar_toggle_stays_in_corner()) {
             m_vertical_tabs_toggle_button->setParent(m_vertical_tab_bar_column);
             // NB: The button was smaller while it sat in the collapsed sidebar's slot.
@@ -6130,8 +6144,8 @@ void TabWidget::update_tab_chrome_visibility()
         && !m_primary_strip_row_transition_active
         && ((show_tab_strips && is_horizontal && !m_horizontal_tabs_at_bottom && m_tabs_on_top) || (!use_native_macos_window_controls() && toolbar_is_in_sidebar()));
     if (m_window_controls_reveal) {
-        // NB: Without a toolbar row or a tab strip, nothing holds the window controls, so they stay out of sight.
-        if (show_window_controls && !is_horizontal) {
+        // In unified mode the open sidebar's top row hosts these controls; ordinary vertical layouts reveal them over the page.
+        if (show_window_controls && !is_horizontal && !toolbar_is_in_sidebar()) {
             m_window_controls_reveal->hold(*m_window_controls);
             return;
         }
