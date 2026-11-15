@@ -800,7 +800,7 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
             .navigable_id = navigable_id,
             .navigation_id = navigation_id,
             .document_id = *document_id,
-            .document_url = destination_url.value_or(host.url()),
+            .document_url = destination_url.value_or(host.view().url()),
         };
         for (size_t index = 0; index < descriptors.size(); ++index) {
             auto const& descriptor = descriptors[index];
@@ -1363,7 +1363,7 @@ void Runtime::report_document_script_snapshot_issues(WebContentPage& host, Web::
 void Runtime::report_document_script_execution_diagnostics(WebContentPage& host, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, StringView encoded_diagnostics)
 {
     constexpr size_t maximum_report_bytes = 64 * 1024;
-    constexpr size_t maximum_report_issues = Web::Customization::DocumentScriptRuntime::maximum_descriptors;
+    constexpr size_t maximum_report_issues = maximum_document_script_snapshot_issues;
     if (!host.is_open() || &host.view().session() != m_session.ptr() || host.view().is_private() != m_is_private
         || encoded_diagnostics.bytes().size() > maximum_report_bytes)
         return;
@@ -1552,7 +1552,7 @@ void Runtime::report_document_user_style_activity(WebContentPage& host, Web::HTM
     if (root.size() != 2 || root.get_u32("version"sv) != 1u || !styles.has_value() || styles->size() > maximum_report_styles)
         return;
 
-    auto const& document_url = navigable->active_document().url();
+    auto const& document_url = navigable->active_document_url();
     auto site = Web::content_blocking_site(document_url);
     Vector<CurrentDocumentStyleActivity> validated;
     validated.ensure_capacity(styles->size());
@@ -1595,7 +1595,7 @@ void Runtime::report_document_user_style_activity(WebContentPage& host, Web::HTM
         auto individually_disabled = m_manager.is_site_disabled(*id, document_url);
         if (!globally_enabled || individually_disabled.is_error() || individually_disabled.value())
             continue;
-        validated.append({ *id, *incarnation, *revision });
+        validated.append({ *id, *incarnation, *revision, document_url });
     }
 
     m_document_user_style_activity_statuses.remove_all_matching([&](auto const& status) {
@@ -1647,8 +1647,8 @@ void Runtime::publish_site_activity_for_view(u64 view_id)
             if (script.state != "ran"sv || !document_scripts_enabled)
                 continue;
             auto active = m_manager.active(script.installation_id);
-            if (active.is_error() || !active.value().has_value() || !active.value()->enabled
-                || active.value()->installation_incarnation != script.installation_incarnation || active.value()->active_revision != script.revision)
+            if (active.is_error() || !active.value().has_value() || !active.value()->is_active || !active.value()->installation.enabled
+                || active.value()->installation_incarnation != script.installation_incarnation || active.value()->revision != script.revision)
                 continue;
             auto disabled = m_manager.is_site_disabled(script.installation_id, script.document_url);
             if (disabled.is_error() || disabled.value())
@@ -1663,8 +1663,8 @@ void Runtime::publish_site_activity_for_view(u64 view_id)
             if (!document_styles_enabled)
                 continue;
             auto active = m_manager.active(style.installation_id);
-            if (active.is_error() || !active.value().has_value() || !active.value()->enabled
-                || active.value()->installation_incarnation != style.installation_incarnation || active.value()->active_revision != style.revision)
+            if (active.is_error() || !active.value().has_value() || !active.value()->is_active || !active.value()->installation.enabled
+                || active.value()->installation_incarnation != style.installation_incarnation || active.value()->revision != style.revision)
                 continue;
             auto disabled = m_manager.is_site_disabled(style.installation_id, style.document_url);
             if (disabled.is_error() || disabled.value())

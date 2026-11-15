@@ -76,12 +76,12 @@ void CrashReportOutbox::reports_changed()
         observer.crash_reports_changed();
 }
 
-void CrashReportOutbox::add_observer(Badge<CrashReportOutbox>, CrashReportOutboxObserver& observer)
+void CrashReportOutbox::add_observer(Badge<CrashReportOutboxObserver>, CrashReportOutboxObserver& observer)
 {
     m_observers.append(observer);
 }
 
-void CrashReportOutbox::remove_observer(Badge<CrashReportOutbox>, CrashReportOutboxObserver& observer)
+void CrashReportOutbox::remove_observer(Badge<CrashReportOutboxObserver>, CrashReportOutboxObserver& observer)
 {
     m_observers.remove_first_matching([&](auto& candidate) { return &candidate == &observer; });
 }

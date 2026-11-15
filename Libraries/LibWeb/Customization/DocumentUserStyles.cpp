@@ -5,6 +5,7 @@
  */
 
 #include <AK/CharacterTypes.h>
+#include <AK/Find.h>
 #include <AK/HashTable.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
@@ -349,7 +350,7 @@ void apply_user_styles_to_document(DOM::Document& document, ReadonlySpan<UserSty
         if (seen.contains(key))
             continue;
         seen.set(move(key));
-        auto record = records.find_if([&](auto const& candidate) {
+        auto record = AK::find_if(records.begin(), records.end(), [&](auto const& candidate) {
             return candidate.installation_id == input.installation_id && candidate.revision == input.revision;
         });
         if (record == records.end() || record->installation_incarnation.is_empty())

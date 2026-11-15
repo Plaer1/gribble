@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Find.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
@@ -232,14 +233,14 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
 
     EXPECT(client->m_nested_end_rejected);
     EXPECT_EQ(client->m_runtime->diagnostics().size(), 4u);
-    auto thrown_start = client->m_runtime->diagnostics().find_if([](auto const& diagnostic) {
+    auto thrown_start = AK::find_if(client->m_runtime->diagnostics().begin(), client->m_runtime->diagnostics().end(), [](auto const& diagnostic) {
         return diagnostic.installation_id == "throwing-start"sv;
     });
     VERIFY(thrown_start != client->m_runtime->diagnostics().end());
     EXPECT_EQ(thrown_start->revision, 1u);
     EXPECT_EQ(thrown_start->code, "script-threw"sv);
     for (auto id : { "start-a"sv, "start-b"sv, "start-c"sv }) {
-        auto successful_start = client->m_runtime->diagnostics().find_if([&](auto const& diagnostic) {
+        auto successful_start = AK::find_if(client->m_runtime->diagnostics().begin(), client->m_runtime->diagnostics().end(), [&](auto const& diagnostic) {
             return diagnostic.installation_id == id;
         });
         VERIFY(successful_start != client->m_runtime->diagnostics().end());
@@ -338,8 +339,8 @@ TEST_CASE(document_script_activity_records_success_and_url_nonmatch)
     EXPECT(has_comment(*document, "MATCHED"sv));
     EXPECT(!has_comment(*document, "UNMATCHED"sv));
 
-    auto ran = client->m_runtime->diagnostics().find_if([](auto const& diagnostic) { return diagnostic.installation_id == "activity-ran"sv; });
-    auto unmatched_result = client->m_runtime->diagnostics().find_if([](auto const& diagnostic) { return diagnostic.installation_id == "activity-unmatched"sv; });
+    auto ran = AK::find_if(client->m_runtime->diagnostics().begin(), client->m_runtime->diagnostics().end(), [](auto const& diagnostic) { return diagnostic.installation_id == "activity-ran"sv; });
+    auto unmatched_result = AK::find_if(client->m_runtime->diagnostics().begin(), client->m_runtime->diagnostics().end(), [](auto const& diagnostic) { return diagnostic.installation_id == "activity-unmatched"sv; });
     VERIFY(ran != client->m_runtime->diagnostics().end());
     VERIFY(unmatched_result != client->m_runtime->diagnostics().end());
     EXPECT_EQ(ran->code, "script-ran"sv);

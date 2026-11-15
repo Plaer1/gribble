@@ -183,7 +183,7 @@ ErrorOr<WebView::Customization::SiteHotlistPage> query_site_customization_hotlis
         if (script.state != "ran"sv)
             continue;
         auto active = TRY(manager->active(script.installation_id));
-        if (!active.has_value() || !active->enabled || active->active_revision != script.revision
+        if (!active.has_value() || !active->is_active || !active->installation.enabled || active->revision != script.revision
             || active->installation_incarnation != script.installation_incarnation)
             continue;
         auto document_site = Web::content_blocking_site(script.document_url);
@@ -197,7 +197,7 @@ ErrorOr<WebView::Customization::SiteHotlistPage> query_site_customization_hotlis
     HashTable<String> counted_styles;
     for (auto const& style : activity.styles) {
         auto active = TRY(manager->active(style.installation_id));
-        if (!active.has_value() || !active->enabled || active->active_revision != style.revision
+        if (!active.has_value() || !active->is_active || !active->installation.enabled || active->revision != style.revision
             || active->installation_incarnation != style.installation_incarnation)
             continue;
         auto document_site = Web::content_blocking_site(style.document_url);
