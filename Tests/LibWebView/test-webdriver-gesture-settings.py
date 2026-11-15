@@ -164,6 +164,15 @@ def run_test(webdriver_binary):
                     return pages;
                 };
                 const collectPreviewPages = selector => collectPreviewPageGroups(selector).flat();
+                const returnPreviewToRoot = () => {
+                    const back = document.querySelector('#mouse-preview-back');
+                    let levels = 0;
+                    while (back && !back.disabled && levels < 10) {
+                        back.click();
+                        ++levels;
+                    }
+                    return !!back?.disabled;
+                };
                 const findPreviewSelector = selector => {
                     while (pageBack && !pageBack.disabled) pageBack.click();
                     for (let guard = 0; guard < 24; ++guard) {
@@ -417,6 +426,7 @@ def run_test(webdriver_binary):
                 const edgePolicy = document.querySelector('#mouse-field-edgePolicy');
                 edgePolicy.value = 'flow';
                 edgePolicy.dispatchEvent(new Event('change', {bubbles: true}));
+                const rootBeforeContextSamples = returnPreviewToRoot();
                 const hashBeforeSample = location.hash;
                 document.querySelector('[data-mouse-sample-context="link"]').click();
                 const sampleContextUpdatesMenu = previewContext.value === 'link'
@@ -424,23 +434,25 @@ def run_test(webdriver_binary):
                     && location.hash === hashBeforeSample;
                 const contextLabels = collectPreviewPages('.radial-preview-item .radial-preview-label').map(label => label.textContent);
                 const contextSampleNames = collectPreviewPages('.radial-preview-item.is-native-sample').map(item => item.getAttribute('aria-label') || '');
-                const contextSamplesAreReadOnly = contextSampleNames.some(label => label.includes('Open link in new tab'))
+                const contextSamplesAreReadOnly = rootBeforeContextSamples && contextSampleNames.some(label => label.includes('Open link in new tab'))
                     && contextSampleNames.some(label => label.includes('Copy link URL'))
                     && collectPreviewPages('.radial-preview-hit-target[data-entry-id]').length === 0
                     && collectPreviewPages('.radial-preview-hit-target.is-native-sample').length === 0;
                 const labelsForContext = context => {
                     previewContext.value = context;
                     previewContext.dispatchEvent(new Event('change', {bubbles: true}));
-                    return collectPreviewPages('.radial-preview-item.is-native-sample .radial-preview-label').map(label => label.textContent);
+                    return collectPreviewPages('.radial-preview-item.is-native-sample').map(item => item.getAttribute('aria-label') || '');
                 };
+                returnPreviewToRoot();
                 const imageContextLabels = labelsForContext('image');
                 const mediaContextLabels = labelsForContext('media');
-                const siteSamplesRestrictedByContext = imageContextLabels.includes('Open image')
-                    && mediaContextLabels.includes('Play media')
+                const siteSamplesRestrictedByContext = imageContextLabels.some(label => label.includes('Open image'))
+                    && mediaContextLabels.some(label => label.includes('Play media'))
                     && !imageContextLabels.some(label => label.includes('Block element') || label.includes('Temporarily hide'))
                     && !mediaContextLabels.some(label => label.includes('Block element') || label.includes('Temporarily hide'));
                 previewContext.value = 'page';
                 previewContext.dispatchEvent(new Event('change', {bubbles: true}));
+                returnPreviewToRoot();
                 const nativePlacementControlHidden = !document.querySelector('#mouse-field-nativePlacement');
                 const legacyBranchConfiguration = JSON.parse(JSON.stringify(originalConfiguration));
                 legacyBranchConfiguration.radial.nativePlacement = 'branch';
@@ -452,7 +464,8 @@ def run_test(webdriver_binary):
                     && legacyBranchExport.radial.nativePlacement === 'branch'
                     && !document.querySelector('#mouse-apply').disabled
                     && !collectPreviewPages('.radial-preview-item[data-preview-home-id="preview-context-native-menu"]').length
-                    && collectPreviewPages('.radial-preview-item.is-native-sample .radial-preview-label').includes('Back');
+                    && returnPreviewToRoot()
+                    && collectPreviewPages('.radial-preview-item.is-native-sample').some(item => (item.getAttribute('aria-label') || '').includes('Back'));
                 const invalidLegacyPlacement = JSON.parse(JSON.stringify(originalConfiguration));
                 invalidLegacyPlacement.radial.nativePlacement = 'page';
                 document.querySelector('#mouse-json').value = JSON.stringify(invalidLegacyPlacement);
@@ -473,8 +486,8 @@ def run_test(webdriver_binary):
                 const nativeRootAddExport = JSON.parse(document.querySelector('#mouse-json').value);
                 const addedNativeNeighborEntry = nativeRootAddExport.radial.entries.find(entry => entry.id === addedNativeNeighborId);
                 const nativeRootAddUsesRealRoot = !!addedNativeNeighborEntry && addedNativeNeighborEntry.command === 'COMMAND_PAGE_FORWARD';
-                const nativeRootAddDoesNotSerializePreviewIds = !JSON.stringify(nativeRootAddExport).includes('preview-home')
-                    && collectPreviewPages('.radial-preview-item.is-native-sample .radial-preview-label').includes('Forward')
+                const nativeRootAddDoesNotSerializePreviewIds = returnPreviewToRoot() && !JSON.stringify(nativeRootAddExport).includes('preview-home')
+                    && collectPreviewPages('.radial-preview-item.is-native-sample').some(item => (item.getAttribute('aria-label') || '').includes('Forward'))
                     && collectPreviewPages('.radial-preview-item[data-preview-home-id="preview-home-shortcuts"]').length > 0;
                 document.querySelector('#mouse-json').value = JSON.stringify(originalConfiguration);
                 document.querySelector('#mouse-import').click();
@@ -555,6 +568,9 @@ def run_test(webdriver_binary):
                 const radius = document.querySelector('#mouse-field-radius');
                 radius.value = '145';
                 radius.dispatchEvent(new Event('change', {bubbles: true}));
+                returnPreviewToRoot();
+                previewContext.value = 'link';
+                previewContext.dispatchEvent(new Event('change', {bubbles: true}));
                 document.querySelector('#mouse-add-folder').click();
                 const folderId = document.querySelector('#mouse-entry-tree [aria-current="true"]')?.dataset.entryId;
                 const addCommand = commandId => {

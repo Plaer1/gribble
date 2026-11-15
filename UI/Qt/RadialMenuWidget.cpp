@@ -803,7 +803,7 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
             auto caption_background
                 = hovered ? palette().color(QPalette::Highlight) : palette().color(QPalette::Window);
             if (checked && !hovered)
-                caption_background = palette().color(QPalette::AlternateBase);
+                caption_background = composite_on_surface(palette().color(QPalette::AlternateBase));
             auto text_color = palette().color(QPalette::WindowText);
             if (!enabled)
                 text_color = muted_text_color(caption_background);
