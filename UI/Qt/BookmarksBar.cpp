@@ -561,7 +561,10 @@ bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
         m_selected_bookmark_menu_parent_folder_id = {};
         report_context_menu_item();
 
-        replace_context_menu(m_context_menu, *this, Application::bookmarks().bookmarks_bar_context_menu()).popup(position);
+        auto& context_menu = replace_context_menu(m_context_menu, *this, Application::bookmarks().bookmarks_bar_context_menu());
+        auto* browser_window = as_if<BrowserWindow>(window());
+        if (!browser_window || !browser_window->try_execute_chrome_radial_context_menu(context_menu, position, this))
+            context_menu.popup(position);
     } else if (auto* button = as_if<QToolButton>(item)) {
         extract_item_properties(button->defaultAction());
         auto* menu = context_menu_for_selected_item();
@@ -576,7 +579,9 @@ bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
             button->setProperty(BOOKMARK_CONTEXT_MENU_OPEN_PROPERTY, false);
             button->update();
         });
-        context_menu.popup(position);
+        auto* browser_window = as_if<BrowserWindow>(window());
+        if (!browser_window || !browser_window->try_execute_chrome_radial_context_menu(context_menu, position, button))
+            context_menu.popup(position);
     } else if (auto* dropdown = as_if<QMenu>(item)) {
         if (!dropdown->rect().contains(event->pos()))
             return false;
@@ -600,7 +605,9 @@ bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
         QObject::connect(&context_menu, &QMenu::triggered, dropdown, [dropdown] {
             dropdown->close();
         });
-        context_menu.popup(position);
+        auto* browser_window = as_if<BrowserWindow>(window());
+        if (!browser_window || !browser_window->try_execute_chrome_radial_context_menu(context_menu, position, dropdown))
+            context_menu.popup(position);
     }
 
     return true;

@@ -26,7 +26,6 @@
 #include <LibWebView/TabModelSnapshot.h>
 #include <LibWebView/URL.h>
 #include <UI/Qt/BookmarkStackImport.h>
-#include <UI/Qt/SessionStore.h>
 #ifndef LADYBIRD_HUB_IN_OWN_PROCESS
 #    include <Hub/Application.h>
 #endif
@@ -34,6 +33,7 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/ApplicationActions.h>
 #include <UI/Qt/BookmarkDialog.h>
+#include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/BrowserCommandDispatcher.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
@@ -44,12 +44,14 @@
 #include <UI/Qt/LadybirdButton.h>
 #include <UI/Qt/LocationEdit.h>
 #include <UI/Qt/MagicBoxDialog.h>
-#include <UI/Qt/TabStripAddressEditor.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/Motion.h>
 #include <UI/Qt/Popover.h>
+#include <UI/Qt/RadialMenuWidget.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/SessionStore.h>
+#include <UI/Qt/TabStripAddressEditor.h>
+#include <UI/Qt/TabStripView.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
 #if defined(AK_OS_MACOS)
@@ -60,25 +62,30 @@
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WindowControlButton.h>
 
+#include <type_traits>
+
 #include <QAbstractButton>
 #include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
 #include <QColor>
 #include <QContextMenuEvent>
-#include <QToolButton>
+#include <QCoreApplication>
 #include <QCursor>
-#include <QGuiApplication>
+#include <QEvent>
+#include <QEventLoop>
 #include <QFrame>
+#include <QGuiApplication>
 #include <QHash>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QListWidget>
-#include <QKeyEvent>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPalette>
@@ -93,6 +100,7 @@
 #include <QSurfaceFormat>
 #include <QTabBar>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWidget>
@@ -822,6 +830,14 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     initialize_application_menu();
     initialize_ladybird_menu();
     initialize_window_context_menu();
+    m_chrome_radial_hold_timer = new QTimer(this);
+    m_chrome_radial_hold_timer->setSingleShot(true);
+    QObject::connect(m_chrome_radial_hold_timer, &QTimer::timeout, this, [this] {
+        if (!m_chrome_radial_press_source)
+            return;
+        m_chrome_radial_hold_fired = true;
+        dispatch_chrome_radial_press(true);
+    });
     update_chrome_style();
     m_tabs_container->set_brand_band_below_tabs(Application::settings().appearance().brand_band_below_tabs);
 
@@ -1440,6 +1456,309 @@ void BrowserWindow::initialize_window_context_menu()
     add_tab_layout("In the &Sidebar", TabLayoutChoice::InTheSidebar);
 }
 
+
+bool BrowserWindow::is_chrome_context_source(QWidget const& widget) const
+{
+    if (widget.window() != this)
+        return false;
+    for (auto* ancestor = &widget; ancestor; ancestor = ancestor->parentWidget()) {
+        if (as_if<WebContentView>(ancestor))
+            return false;
+        if (ancestor == m_tabs_container || ancestor->property(WINDOW_DRAG_REGION_PROPERTY).toBool() || as_if<WindowControlButton>(ancestor))
+            return true;
+    }
+    return &widget == this;
+}
+
+bool BrowserWindow::handle_chrome_radial_input(QObject* object, QEvent* event)
+{
+    if (event == m_replayed_chrome_context_event)
+        return false;
+    auto* widget = as_if<QWidget>(object);
+    if (m_active_chrome_radial_popup && m_active_chrome_radial_popup->isVisible()) {
+        if (event->type() == QEvent::ApplicationDeactivate || (widget == this && (event->type() == QEvent::Hide || event->type() == QEvent::Close || event->type() == QEvent::Move || event->type() == QEvent::Resize))) {
+            m_active_chrome_radial_popup->cancel();
+            return false;
+        }
+        if (event->type() == QEvent::MouseButtonPress) {
+            auto* mouse_event = static_cast<QMouseEvent*>(event);
+            bool receiver_is_popup = widget && widget->window() == m_active_chrome_radial_popup;
+            bool point_is_inside = m_active_chrome_radial_popup->geometry().contains(mouse_event->globalPosition().toPoint());
+            if (!receiver_is_popup || !point_is_inside) {
+                m_active_chrome_radial_popup->cancel();
+                return true;
+            }
+        }
+    }
+    if (!widget)
+        return false;
+
+    if (event->type() == QEvent::WindowDeactivate) {
+        if (m_chrome_radial_hold_timer)
+            m_chrome_radial_hold_timer->stop();
+        if (m_chrome_radial_press_source) {
+            m_suppressed_context_source = m_chrome_radial_press_source;
+            m_suppressed_context_position = m_chrome_radial_press_position;
+            QTimer::singleShot(500, this, [this] { m_suppressed_context_source.clear(); });
+        }
+        m_chrome_radial_press_source.clear();
+        return false;
+    }
+
+    if (event->type() == QEvent::MouseButtonPress)
+        m_suppressed_context_source.clear();
+
+    if (event->type() == QEvent::ContextMenu && m_suppressed_context_source) {
+        auto* context_event = static_cast<QContextMenuEvent*>(event);
+        bool belongs_to_source = false;
+        for (auto* ancestor = widget; ancestor; ancestor = ancestor->parentWidget()) {
+            if (ancestor == m_suppressed_context_source) {
+                belongs_to_source = true;
+                break;
+            }
+        }
+        if (belongs_to_source && context_event->globalPos() == m_suppressed_context_position) {
+            m_suppressed_context_source.clear();
+            return true;
+        }
+    }
+
+    if (event->type() != QEvent::MouseButtonPress && event->type() != QEvent::MouseButtonRelease && event->type() != QEvent::MouseMove)
+        return false;
+    if (event->type() == QEvent::MouseMove && !m_chrome_radial_press_source)
+        return false;
+
+    auto const& mouse = Application::settings().mouse_settings();
+    auto const& radial = mouse.radial;
+    if (mouse.mode != Web::Interaction::MouseInteractionMode::Radial || !radial.include_chrome_menus)
+        return false;
+
+    if (event->type() == QEvent::MouseButtonPress) {
+        auto* mouse_event = static_cast<QMouseEvent*>(event);
+        if (mouse_event->button() != Qt::RightButton || mouse_event->modifiers().testFlag(Qt::ShiftModifier) || !is_chrome_context_source(*widget))
+            return false;
+        m_chrome_radial_press_source = widget;
+        m_chrome_radial_press_position = mouse_event->globalPosition().toPoint();
+        m_chrome_radial_hold_fired = false;
+        m_chrome_radial_gesture_cancelled = false;
+        m_chrome_radial_hold_timer->start(static_cast<int>(radial.hold_delay_ms));
+        return true;
+    }
+
+    if (event->type() == QEvent::MouseMove && m_chrome_radial_press_source) {
+        auto* mouse_event = static_cast<QMouseEvent*>(event);
+        if ((mouse_event->globalPosition().toPoint() - m_chrome_radial_press_position).manhattanLength() > QApplication::startDragDistance()) {
+            m_chrome_radial_hold_timer->stop();
+            m_suppressed_context_source = m_chrome_radial_press_source;
+            m_suppressed_context_position = m_chrome_radial_press_position;
+            m_chrome_radial_gesture_cancelled = true;
+        }
+        return false;
+    }
+
+    if (event->type() == QEvent::MouseButtonRelease && m_chrome_radial_press_source) {
+        auto* mouse_event = static_cast<QMouseEvent*>(event);
+        if (mouse_event->button() != Qt::RightButton)
+            return false;
+        m_chrome_radial_hold_timer->stop();
+        if (m_chrome_radial_gesture_cancelled) {
+            m_chrome_radial_press_source.clear();
+            m_chrome_radial_gesture_cancelled = false;
+            return true;
+        }
+        auto should_open_radial = m_chrome_radial_hold_fired || radial.quick_click == Web::Interaction::RadialQuickClick::Radial;
+        QPointer<BrowserWindow> window_guard(this);
+        dispatch_chrome_radial_press(should_open_radial);
+        if (!window_guard)
+            return true;
+        m_chrome_radial_press_source.clear();
+        m_chrome_radial_hold_fired = false;
+        return true;
+    }
+    return false;
+}
+
+void BrowserWindow::dispatch_chrome_radial_press(bool radial)
+{
+    auto source = m_chrome_radial_press_source;
+    auto global_position = m_chrome_radial_press_position;
+    m_chrome_radial_hold_timer->stop();
+    m_chrome_radial_press_source.clear();
+    m_chrome_radial_hold_fired = false;
+    if (!source || !is_chrome_context_source(*source))
+        return;
+
+    QPointer<BrowserWindow> window_guard(this);
+    m_force_chrome_radial_menu = radial;
+    auto find_ancestor = [&](auto* tag) -> decltype(tag) {
+        using WidgetType = std::remove_pointer_t<decltype(tag)>;
+        for (auto* ancestor = source.data(); ancestor; ancestor = ancestor->parentWidget()) {
+            if (auto* match = as_if<WidgetType>(ancestor))
+                return match;
+        }
+        return nullptr;
+    };
+    if (auto* strip_view = find_ancestor(static_cast<TabStripView*>(nullptr))) {
+        QPointer<TabStripView> strip_guard(strip_view);
+        auto item = strip_view->item_at_global(global_position);
+        if (item.has_value())
+            show_model_item_context_menu(item.value(), global_position);
+        else
+            show_window_context_menu(global_position);
+        if (window_guard && strip_guard) {
+            m_suppressed_context_source = strip_guard;
+            m_suppressed_context_position = global_position;
+            QTimer::singleShot(500, this, [this] { m_suppressed_context_source.clear(); });
+        }
+        if (window_guard)
+            m_force_chrome_radial_menu = false;
+        return;
+    }
+
+    if (auto* location_edit = find_ancestor(static_cast<LocationEdit*>(nullptr))) {
+        QPointer<LocationEdit> location_guard(location_edit);
+        QContextMenuEvent context_event(QContextMenuEvent::Mouse, location_edit->mapFromGlobal(global_position), global_position);
+        m_replayed_chrome_context_event = &context_event;
+        QCoreApplication::sendEvent(location_edit, &context_event);
+        if (window_guard)
+            m_replayed_chrome_context_event = nullptr;
+        if (window_guard && location_guard) {
+            m_suppressed_context_source = location_guard;
+            m_suppressed_context_position = global_position;
+            QTimer::singleShot(500, this, [this] { m_suppressed_context_source.clear(); });
+        }
+        if (window_guard)
+            m_force_chrome_radial_menu = false;
+        return;
+    }
+
+    if (auto* tab_bar = find_ancestor(static_cast<TabBar*>(nullptr))) {
+        QPointer<TabBar> tab_bar_guard(tab_bar);
+        QContextMenuEvent context_event(QContextMenuEvent::Mouse, tab_bar->mapFromGlobal(global_position), global_position);
+        m_replayed_chrome_context_event = &context_event;
+        QCoreApplication::sendEvent(tab_bar, &context_event);
+        if (window_guard)
+            m_replayed_chrome_context_event = nullptr;
+        if (window_guard && tab_bar_guard) {
+            m_suppressed_context_source = tab_bar_guard;
+            m_suppressed_context_position = global_position;
+            QTimer::singleShot(500, this, [this] { m_suppressed_context_source.clear(); });
+        }
+        if (window_guard)
+            m_force_chrome_radial_menu = false;
+        return;
+    }
+
+    if (find_ancestor(static_cast<BookmarksBar*>(nullptr))) {
+        QPointer<QWidget> source_guard(source);
+        QMouseEvent press(QEvent::MouseButtonPress, source->mapFromGlobal(global_position), global_position, Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        m_replayed_chrome_context_event = &press;
+        QCoreApplication::sendEvent(source, &press);
+        if (window_guard) {
+            m_replayed_chrome_context_event = nullptr;
+            m_force_chrome_radial_menu = false;
+        }
+        return;
+    }
+    QPointer<QWidget> generic_source_guard(source);
+    if (generic_source_guard) {
+        m_suppressed_context_source = generic_source_guard;
+        m_suppressed_context_position = global_position;
+        QTimer::singleShot(500, this, [this] { m_suppressed_context_source.clear(); });
+    }
+    show_window_context_menu(global_position);
+    if (window_guard)
+        m_force_chrome_radial_menu = false;
+}
+
+bool BrowserWindow::try_execute_chrome_radial_context_menu(QMenu& menu, QPoint global_position, QWidget* source, QAction** selected_action, bool stack_local_menu)
+{
+    if (!m_force_chrome_radial_menu)
+        return false;
+    if (selected_action)
+        *selected_action = nullptr;
+    QPointer<BrowserWindow> window_guard(this);
+    QPointer<QMenu> menu_guard(&menu);
+    QPointer<QWidget> source_guard(source);
+    if (stack_local_menu) {
+        auto source_palette = source ? source->palette() : palette();
+        auto source_font = source ? source->font() : font();
+        menu.setPalette(source_palette);
+        menu.setFont(source_font);
+        menu.setParent(nullptr);
+    }
+
+    QMetaObject::invokeMethod(&menu, "aboutToShow", Qt::DirectConnection);
+    if (!menu_guard || !window_guard || (source && !source_guard))
+        return true;
+
+    QPointer<QAction> selected;
+    QEventLoop loop;
+    Vector<QPointer<QMenu>> shown_menus;
+    QObject::connect(&menu, &QMenu::aboutToShow, &loop, [&shown_menus, menu_guard] {
+        if (menu_guard)
+            shown_menus.append(menu_guard);
+    });
+    auto radial_options = Application::settings().mouse_settings().radial;
+    auto* popup = new RadialMenuWidget(*this, menu, AK::move(radial_options), {}, {}, false,
+        [&](QAction* action) {
+            if (menu_guard && action && action->isEnabled())
+                selected = action;
+            loop.quit();
+        },
+        [](auto const&) { },
+        [&] { loop.quit(); });
+    QPointer<RadialMenuWidget> popup_guard(popup);
+    m_active_chrome_radial_popup = popup;
+    QObject::connect(this, &QObject::destroyed, &loop, &QEventLoop::quit);
+    if (source_guard)
+        QObject::connect(source_guard, &QObject::destroyed, popup, [popup] { popup->cancel(); });
+    QObject::connect(popup, &QObject::destroyed, &loop, &QEventLoop::quit);
+    popup->open_at(global_position);
+    loop.exec();
+    if (popup_guard) {
+        popup->hide();
+        delete popup;
+    }
+    if (window_guard)
+        m_active_chrome_radial_popup.clear();
+    for (size_t index = shown_menus.size(); index > 0; --index) {
+        auto shown_menu = shown_menus[index - 1];
+        if (shown_menu)
+            QMetaObject::invokeMethod(shown_menu.data(), "aboutToHide", Qt::DirectConnection);
+    }
+    if (!window_guard)
+        return true;
+    if (source && (!source_guard || !source_guard->isVisible()))
+        return true;
+    if (selected && menu_guard && (!source || source_guard)) {
+        QPointer<QAction> action_guard(selected);
+        m_force_chrome_radial_menu = false;
+        selected->trigger();
+        if (!window_guard)
+            return true;
+        if (selected_action && action_guard)
+            *selected_action = action_guard.data();
+    }
+    return true;
+}
+
+void BrowserWindow::mouse_settings_changed()
+{
+    if (m_active_chrome_radial_popup)
+        m_active_chrome_radial_popup->cancel();
+    if (m_chrome_radial_hold_timer)
+        m_chrome_radial_hold_timer->stop();
+    if (m_chrome_radial_press_source) {
+        m_suppressed_context_source = m_chrome_radial_press_source;
+        m_suppressed_context_position = m_chrome_radial_press_position;
+        QTimer::singleShot(500, this, [this] { m_suppressed_context_source.clear(); });
+    }
+    m_chrome_radial_press_source.clear();
+    m_chrome_radial_hold_fired = false;
+    m_chrome_radial_gesture_cancelled = false;
+}
+
 void BrowserWindow::show_window_context_menu(QPoint global_position)
 {
     m_reopen_closed_tab_action->setEnabled(session().has_closed_units());
@@ -1448,7 +1767,8 @@ void BrowserWindow::show_window_context_menu(QPoint global_position)
     for (auto* action : m_tab_layout_actions->actions())
         action->setChecked(action->data().toInt() == current_tab_layout);
 
-    execute_context_menu(*m_window_context_menu, global_position);
+    if (!try_execute_chrome_radial_context_menu(*m_window_context_menu, global_position, this))
+        execute_context_menu(*m_window_context_menu, global_position);
 }
 
 void BrowserWindow::update_tabs_display()
@@ -3499,7 +3819,12 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         add_stack_presentation_submenu(menu);
         menu.addSeparator();
         add_hibernate_submenu(menu, {}, stack_id);
-        auto* selected = menu.exec(position);
+        QAction* selected = nullptr;
+        QPointer<BrowserWindow> window_guard(this);
+        if (!try_execute_chrome_radial_context_menu(menu, position, this, &selected, true))
+            selected = menu.exec(position);
+        if (!window_guard)
+            return;
         // This menu is stack-allocated. Detach it before a move action can close its parent window.
         menu.setParent(nullptr);
         if (any_of(live_tab_ids_in(stack_id), [&](auto id) { return hibernation_tab_is_blocked(id); }))
@@ -3852,7 +4177,12 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
     menu.addSeparator();
     auto* reopen_closed = menu.addAction("Reopen Closed Tab");
     reopen_closed->setEnabled(m_session->has_closed_units());
-    auto* selected = menu.exec(position);
+    QAction* selected = nullptr;
+    QPointer<BrowserWindow> window_guard(this);
+    if (!try_execute_chrome_radial_context_menu(menu, position, this, &selected, true))
+        selected = menu.exec(position);
+    if (!window_guard)
+        return;
     auto const* renamed_tab_record = model.tab(tab_id);
     if (selected == rename_tab_action && renamed_tab_record && renamed_tab_record->window_id == m_logical_window_id) {
         rename_tab(tab_id);
@@ -7100,6 +7430,8 @@ bool BrowserWindow::event(QEvent* event)
 
 bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
 {
+    if (handle_chrome_radial_input(object, event))
+        return true;
     auto* widget = as_if<QWidget>(object);
     if (!widget || widget->window() != this)
         return QMainWindow::eventFilter(object, event);

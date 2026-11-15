@@ -55,7 +55,7 @@ class AllTabsPopover;
 class LocationEdit;
 class TabStripAddressEditor;
 class BrowserCommandDispatcher;
-
+class RadialMenuWidget;
 class ExitFullscreenButton : public QPushButton {
     Q_OBJECT
 
@@ -237,6 +237,7 @@ public:
     static bool has_chrome_in_titlebar();
 
     void show_window_context_menu(QPoint global_position);
+    bool try_execute_chrome_radial_context_menu(QMenu&, QPoint global_position, QWidget* source = nullptr, QAction** selected_action = nullptr, bool stack_local_menu = false);
 
     template<typename Callback>
     void for_each_tab(Callback&& callback)
@@ -420,6 +421,7 @@ private:
     void activate_previous_usable_tab();
     void finish_tab_cycler(bool commit);
     virtual void tab_settings_changed() override;
+    virtual void mouse_settings_changed() override;
     void show_model_item_context_menu(WebView::ModelItemId, QPoint);
     bool show_tab_context_menu(Tab&, QPoint);
     void reorder_tab_by_keyboard(WebView::ModelItemId, int direction);
@@ -490,6 +492,20 @@ private:
 
     SessionStore* m_session { nullptr };
     TabWidget* m_tabs_container { nullptr };
+    QTimer* m_chrome_radial_hold_timer { nullptr };
+    QPointer<QWidget> m_chrome_radial_press_source;
+    QPoint m_chrome_radial_press_position;
+    QPoint m_suppressed_context_position;
+    bool m_chrome_radial_hold_fired { false };
+    bool m_chrome_radial_gesture_cancelled { false };
+    bool m_force_chrome_radial_menu { false };
+    QEvent* m_replayed_chrome_context_event { nullptr };
+    QPointer<RadialMenuWidget> m_active_chrome_radial_popup;
+    QPointer<QWidget> m_suppressed_context_source;
+
+    bool handle_chrome_radial_input(QObject*, QEvent*);
+    void dispatch_chrome_radial_press(bool radial);
+    bool is_chrome_context_source(QWidget const&) const;
     HashMap<Tab*, WebView::SessionTabId> m_logical_id_by_tab;
     QPushButton* m_new_tab_button { nullptr };
     LadybirdButton* m_ladybird_button { nullptr };

@@ -1817,9 +1817,11 @@ void TabBar::contextMenuEvent(QContextMenuEvent* event)
 
     m_pressed_tab = nullptr;
     if (auto* tab = m_tab_widget->tab(tab_index)) {
-        if (auto* browser_window = as_if<BrowserWindow>(window()); browser_window && browser_window->show_tab_context_menu(*tab, event->globalPos()))
+        auto* browser_window = as_if<BrowserWindow>(window());
+        if (browser_window && browser_window->show_tab_context_menu(*tab, event->globalPos()))
             return;
-        execute_context_menu(*tab->context_menu(), event->globalPos());
+        if (!browser_window || !browser_window->try_execute_chrome_radial_context_menu(*tab->context_menu(), event->globalPos(), this))
+            execute_context_menu(*tab->context_menu(), event->globalPos());
     }
 }
 

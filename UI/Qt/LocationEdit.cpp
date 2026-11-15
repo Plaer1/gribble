@@ -852,8 +852,17 @@ void LocationEdit::contextMenuEvent(QContextMenuEvent* event)
     if (!added_paste_and_go_action)
         menu->addAction(paste_and_go_action);
 
-    execute_context_menu(*menu, event->globalPos());
-    delete menu;
+    auto* browser_window = qobject_cast<BrowserWindow*>(window());
+    QPointer<BrowserWindow> window_guard(browser_window);
+    QPointer<LocationEdit> self_guard(this);
+    QPointer<QMenu> menu_guard(menu);
+    bool handled_radially = browser_window && browser_window->try_execute_chrome_radial_context_menu(*menu, event->globalPos(), this);
+    if ((browser_window && !window_guard) || !self_guard || !menu_guard)
+        return;
+    if (!handled_radially)
+        execute_context_menu(*menu, event->globalPos());
+    if (menu_guard)
+        delete menu;
 }
 
 // Leaving a tab parks its omnibox's editing session: the suggestion popup closes, but everything else is kept,
