@@ -240,25 +240,101 @@ def run_test(webdriver_binary):
             assert set(changes) == {"contentBlockers"}, changes
             assert script("return !document.querySelector('#enable-content-blocking').checked;")
 
+            # Seed this section explicitly because earlier fixture steps and the profile's
+            # current Appearance state are unrelated to the tuned defaults under test.
+            seeded_background = change("setAppearance", {"newTabBackground": {
+                "baseColor": "",
+                "enabled": False,
+                "pattern": "clanker-emoji-drift",
+                "color": "",
+                "intensity": 0.65,
+                "size": 2.3,
+            }})
+            seeded = seeded_background.get("appearance", {}).get("newTabBackground", {})
+            assert seeded.get("pattern") == "clanker-emoji-drift" and seeded.get("enabled") is False, seeded_background
+            assert seeded.get("intensity") == 0.65 and seeded.get("size") == 2.3, seeded_background
+
             # The Open Clank family follows the interface scheme on browser-owned pages,
             # independently of the website color-scheme preference.
             command("url", {"url": "about:settings#appearance"})
-            command(
+            settings_ready = command(
                 "execute/async",
                 {
-                    "script": "const done = arguments[0]; const ready = () => document.querySelector('#color-theme'); if (ready()) return done(); const observer = new MutationObserver(() => { if (!ready()) return; observer.disconnect(); done(); }); observer.observe(document.documentElement, {childList: true, subtree: true});",
+                    "script": r"""
+                    const done = arguments[0];
+                    let latestAppearance;
+                    const controls = () => ({
+                        pattern: document.querySelector('#new-tab-background-pattern'),
+                        enabled: document.querySelector('#new-tab-background-enabled'),
+                        intensity: document.querySelector('#new-tab-background-intensity'),
+                        size: document.querySelector('#new-tab-background-size'),
+                        advanced: document.querySelector('#new-tab-background-advanced-controls'),
+                    });
+                    const sample = () => {
+                        const current = controls();
+                        return {
+                            backend: latestAppearance?.newTabBackground && {
+                                pattern: latestAppearance.newTabBackground.pattern,
+                                enabled: latestAppearance.newTabBackground.enabled,
+                                intensity: latestAppearance.newTabBackground.intensity,
+                                size: latestAppearance.newTabBackground.size,
+                            },
+                            controls: {
+                                pattern: current.pattern?.value,
+                                enabled: current.enabled?.checked,
+                                intensity: current.intensity?.value,
+                                size: current.size?.value,
+                                advancedOpen: current.advanced?.open,
+                            },
+                        };
+                    };
+                    const renderedSeededValues = () => {
+                        const state = sample().controls;
+                        return state.pattern === 'clanker-emoji-drift'
+                            && state.enabled === false
+                            && Number(state.intensity) === 100
+                            && Number(state.size) === 100
+                            && state.advancedOpen === false;
+                    };
+                    const backendSeededValues = () => {
+                        const background = latestAppearance?.newTabBackground;
+                        return background?.pattern === 'clanker-emoji-drift'
+                            && background.enabled === false
+                            && background.intensity === 0.65
+                            && background.size === 2.3;
+                    };
+                    const finish = source => {
+                        clearTimeout(timeout);
+                        document.removeEventListener('WebUIMessage', listener);
+                        done({ ready: true, source });
+                    };
+                    const listener = event => {
+                        if (event.detail.name !== 'loadSettings') return;
+                        latestAppearance = event.detail.data.appearance;
+                        if (backendSeededValues() && renderedSeededValues()) finish('loadSettings');
+                    };
+                    const timeout = setTimeout(() => {
+                        document.removeEventListener('WebUIMessage', listener);
+                        done({ ready: false, state: sample() });
+                    }, 10000);
+                    document.addEventListener('WebUIMessage', listener);
+                    // The preceding native setAppearance acknowledgement proved the seed was saved.
+                    // If hydration beat this script, the fully matching rendered state is sufficient.
+                    if (renderedSeededValues()) finish('rendered-seed');
+                    """,
                     "args": [],
                 },
             )
+            assert settings_ready.get("ready") is True, settings_ready
             background_controls = command(
                 "execute/async",
                 {
                     "script": r"""
                     const done = arguments[0];
-                    const waitForAppearance = predicate => new Promise((resolve, reject) => {
+                    const waitForAppearance = (predicate, expected = 'Appearance controls') => new Promise((resolve, reject) => {
                         const timeout = setTimeout(() => {
                             document.removeEventListener('WebUIMessage', listener);
-                            reject(new Error('Timed out waiting for Appearance controls to save'));
+                            reject(new Error(`Timed out waiting for ${expected} to save`));
                         }, 8000);
                         const listener = event => {
                             if (event.detail.name !== 'loadSettings') return;
@@ -272,7 +348,8 @@ def run_test(webdriver_binary):
                     });
                     const changeAndWait = async (element, value, predicate) => {
                         if (!element?.isConnected) throw new Error('Refusing to dispatch a change on a detached settings control');
-                        const saved = waitForAppearance(predicate);
+                        const expected = `${element.id || element.name || element.type}=${value}`;
+                        const saved = waitForAppearance(predicate, expected);
                         if (element.type === 'checkbox') element.checked = value;
                         else element.value = value;
                         element.dispatchEvent(new Event('change', { bubbles: true }));
@@ -281,8 +358,8 @@ def run_test(webdriver_binary):
                     (async () => {
                         const pattern = document.querySelector('#new-tab-background-pattern');
                         const enabled = document.querySelector('#new-tab-background-enabled');
-                        const intensityGain = document.querySelector('#new-tab-background-intensity');
-                        const sizeGain = document.querySelector('#new-tab-background-size');
+                        let intensityGain = document.querySelector('#new-tab-background-intensity');
+                        let sizeGain = document.querySelector('#new-tab-background-size');
                         if (pattern.value !== 'clanker-emoji-drift' || enabled.checked || Number(intensityGain.value) !== 100 || Number(sizeGain.value) !== 100)
                             throw new Error(`Tuned defaults are not presented correctly: ${JSON.stringify({ pattern: pattern.value, enabled: enabled.checked, intensity: intensityGain.value, size: sizeGain.value })}`);
                         const disclosure = document.querySelector('#new-tab-background-advanced-controls');
@@ -293,7 +370,12 @@ def run_test(webdriver_binary):
                         if (emojiGainInputs.some(input => !input || Number(input.value) !== 100)
                             || emojiGainRanges.some(input => !input || Number(input.value) !== 100))
                             throw new Error('Emoji drift speed, quantity, and rotation gain controls should each display 100% at the tuned baseline');
+                        await changeAndWait(intensityGain, intensityGain.min, appearance => appearance.newTabBackground?.intensity === 0);
+                        intensityGain = document.querySelector('#new-tab-background-intensity');
                         await changeAndWait(intensityGain, '100', appearance => appearance.newTabBackground?.intensity === 0.65);
+                        sizeGain = document.querySelector('#new-tab-background-size');
+                        await changeAndWait(sizeGain, sizeGain.min, appearance => appearance.newTabBackground?.size === 0.25);
+                        sizeGain = document.querySelector('#new-tab-background-size');
                         await changeAndWait(sizeGain, '100', appearance => appearance.newTabBackground?.size === 2.3);
                         await changeAndWait(pattern, 'clanker-matrix-rain', appearance => appearance.newTabBackground?.pattern === 'clanker-matrix-rain');
                         let disclosureOpened = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain']?.advancedSettings === true);
@@ -313,7 +395,21 @@ def run_test(webdriver_binary):
                         const sizeCeiling = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling');
                         if (legacySize || !sizeFloor || !sizeCeiling || Number(sizeFloor.value) !== 44.44444444444444 || Number(sizeCeiling.value) !== 155.55555555555556)
                             throw new Error('Canonical particle bounds did not replace the visible legacy variation control');
-                        await changeAndWait(sizeFloor, '40', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 40);
+                        await changeAndWait(sizeFloor, '0', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 0);
+                        const ceilingRangeAtZeroFloor = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling-range');
+                        const ceilingNumberAtZeroFloor = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling');
+                        if (ceilingRangeAtZeroFloor?.min !== '0' || ceilingNumberAtZeroFloor?.min !== '0')
+                            throw new Error(`Ceiling minimum did not follow committed zero floor: ${JSON.stringify({ rangeMin: ceilingRangeAtZeroFloor?.min, numberMin: ceilingNumberAtZeroFloor?.min })}`);
+                        const ceilingToTwenty = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling');
+                        await changeAndWait(ceilingToTwenty, '20', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 0 && appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeCeiling === 20);
+                        const floorRangeAfterCeiling = document.querySelector('input#background-control-clanker-gem-drift-gemSizeFloor-range');
+                        const floorNumberAfterCeiling = document.querySelector('input#background-control-clanker-gem-drift-gemSizeFloor');
+                        if (floorRangeAfterCeiling?.max !== '20' || floorNumberAfterCeiling?.max !== '20')
+                            throw new Error(`Floor maximum did not follow committed ceiling 20: ${JSON.stringify({ rangeMax: floorRangeAfterCeiling?.max, numberMax: floorNumberAfterCeiling?.max })}`);
+                        const restoreCeiling = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling');
+                        await changeAndWait(restoreCeiling, '155.55555555555556', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeCeiling === 155.55555555555556);
+                        const restoreFloor = document.querySelector('input#background-control-clanker-gem-drift-gemSizeFloor');
+                        await changeAndWait(restoreFloor, '40', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 40);
                         await changeAndWait(pattern, 'clanker-matrix-rain', appearance => appearance.newTabBackground?.pattern === 'clanker-matrix-rain');
                         const retainedValue = document.querySelector('#background-control-clanker-matrix-rain-splashColorVariance')?.value;
                         if (retainedValue !== '0.32') throw new Error(`Off-step setting was not retained across pattern switch: ${retainedValue}`);
@@ -329,9 +425,10 @@ def run_test(webdriver_binary):
                         if (!keneSpeedGain || Number(keneSpeedGain.value) !== 100 || !keneSpeedRange || Number(keneSpeedRange.value) !== 100)
                             throw new Error('Kene speed number and slider should display 100% for tuned raw speed35');
                         await changeAndWait(keneSpeedGain, '200', appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeed === 70);
-                        await changeAndWait(keneSpeedGain, '100', appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeed === 35);
+                        let currentKeneSpeedGain = document.querySelector('input#background-control-clanker-kene-weave-snakeSpeed');
+                        await changeAndWait(currentKeneSpeedGain, '100', appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeed === 35);
                         const variationToggle = document.querySelector('input[data-background-control-pattern="clanker-kene-weave"][data-background-control-key="snakeSpeedVariationToggle"]');
-                        await changeAndWait(variationToggle, true, appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeedVariationToggle === true);
+                        if (!variationToggle?.isConnected || variationToggle.checked !== true) throw new Error('Snake speed variation should remain enabled by its tuned default');
                         const variation = document.querySelector('input#background-control-clanker-kene-weave-snakeSpeedVariation');
                         if (!variation) throw new Error('Conditional snake speed variation input did not render');
                         await changeAndWait(variation, '45', appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeedVariation === 45);

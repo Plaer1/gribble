@@ -68,6 +68,30 @@ function backgroundControlsForSelectedPattern()
     return { pattern, definitions: BACKGROUND_EFFECT_CONTROLS[pattern] || [], values: getBackgroundControls(pattern, background.controls) };
 }
 
+function syncBackgroundSizeEndpointConstraints(pattern, committedKey)
+{
+    if (pattern !== "clanker-gem-drift" && pattern !== "clanker-emoji-drift")
+        return;
+    const values = getBackgroundControls(pattern, currentNewTabBackground().controls);
+    for (const key of ["gemSizeFloor", "gemSizeCeiling"]) {
+        const definition = BACKGROUND_EFFECT_CONTROLS[pattern].find(candidate => candidate.key === key);
+        const minimum = key === "gemSizeFloor" ? definition.min : values.gemSizeFloor;
+        const maximum = key === "gemSizeFloor" ? values.gemSizeCeiling : definition.max;
+        const displayedValue = Number.isFinite(definition.displayBase) && definition.displayBase > 0
+            ? gainFromRaw(values[key], definition.displayBase)
+            : values[key];
+        for (const suffix of ["-range", ""]) {
+            const input = document.getElementById(`background-control-${pattern}-${key}${suffix}`);
+            if (!input)
+                continue;
+            input.min = String(minimum);
+            input.max = String(maximum);
+            if (key !== committedKey && input !== document.activeElement)
+                input.value = String(displayedValue);
+        }
+    }
+}
+
 function updateBackgroundControlValue(pattern, key, value, shouldSave)
 {
     const background = currentNewTabBackground();
@@ -76,6 +100,7 @@ function updateBackgroundControlValue(pattern, key, value, shouldSave)
     patternValues[key] = value;
     controls[pattern] = patternValues;
     APPEARANCE.newTabBackground = { ...background, controls };
+    syncBackgroundSizeEndpointConstraints(pattern, key);
     renderedBackgroundControlPattern = pattern;
     renderedBackgroundControlValues = JSON.stringify(getBackgroundControls(pattern, controls));
     if (shouldSave)
@@ -146,15 +171,18 @@ function renderBackgroundControls({ preserveFocused = true } = {})
             const displayBase = Number.isFinite(definition.displayBase) && definition.displayBase > 0 ? definition.displayBase : null;
             const toDisplay = value => displayBase ? gainFromRaw(value, displayBase) : value;
             const fromDisplay = value => displayBase ? rawFromGain(value, displayBase) : value;
-            const dynamicMinimum = definition.key === "gemSizeCeiling" ? values.gemSizeFloor : definition.min;
-            const dynamicMaximum = definition.key === "gemSizeFloor" ? values.gemSizeCeiling : definition.max;
-            const displayMinimum = toDisplay(dynamicMinimum);
-            const displayMaximum = toDisplay(dynamicMaximum);
+            const currentDisplayBounds = () => {
+                const currentValues = getBackgroundControls(pattern, currentNewTabBackground().controls);
+                const minimum = definition.key === "gemSizeCeiling" ? currentValues.gemSizeFloor : definition.min;
+                const maximum = definition.key === "gemSizeFloor" ? currentValues.gemSizeCeiling : definition.max;
+                return { minimum: toDisplay(minimum), maximum: toDisplay(maximum) };
+            };
+            const initialBounds = currentDisplayBounds();
             const displayStep = definition.step === "any" ? "any" : toDisplay(definition.step);
             const range = document.createElement("input");
             range.type = "range";
-            range.min = String(displayMinimum);
-            range.max = String(displayMaximum);
+            range.min = String(initialBounds.minimum);
+            range.max = String(initialBounds.maximum);
             range.step = String(displayStep);
             range.value = String(toDisplay(values[definition.key]));
             range.id = `${id}-range`;
@@ -163,8 +191,8 @@ function renderBackgroundControls({ preserveFocused = true } = {})
             range.dataset.backgroundControlPattern = pattern;
             const number = document.createElement("input");
             number.type = "number";
-            number.min = String(displayMinimum);
-            number.max = String(displayMaximum);
+            number.min = String(initialBounds.minimum);
+            number.max = String(initialBounds.maximum);
             number.step = "any";
             number.value = String(toDisplay(values[definition.key]));
             number.id = id;
@@ -181,7 +209,8 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                 const parsed = Number(raw);
                 if (!Number.isFinite(parsed))
                     return;
-                const bounded = Math.max(displayMinimum, Math.min(displayMaximum, parsed));
+                const { minimum, maximum } = currentDisplayBounds();
+                const bounded = Math.max(minimum, Math.min(maximum, parsed));
                 if (source === range) {
                     number.value = range.value;
                 } else {
@@ -216,7 +245,8 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                 const displayed = Number(range.value);
                 if (!Number.isFinite(displayed))
                     return;
-                const boundedDisplay = Math.max(displayMinimum, Math.min(displayMaximum, displayed));
+                const { minimum, maximum } = currentDisplayBounds();
+                const boundedDisplay = Math.max(minimum, Math.min(maximum, displayed));
                 const rawValue = fromDisplay(boundedDisplay);
                 const precisionScale = rawStepPrecision === null ? null : 10 ** rawStepPrecision;
                 const value = precisionScale === null ? rawValue : Math.round(rawValue * precisionScale) / precisionScale;
@@ -243,7 +273,8 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                     lastDisplayedRangeValue = range.value;
                     return;
                 }
-                const boundedDisplay = Math.max(displayMinimum, Math.min(displayMaximum, parsed));
+                const { minimum, maximum } = currentDisplayBounds();
+                const boundedDisplay = Math.max(minimum, Math.min(maximum, parsed));
                 const value = fromDisplay(boundedDisplay);
                 const displayedValue = toDisplay(value);
                 number.value = String(displayedValue);
