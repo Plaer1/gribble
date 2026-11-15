@@ -1695,6 +1695,7 @@ bool BrowserWindow::try_execute_chrome_radial_context_menu(QMenu& menu, QPoint g
     QPointer<QAction> selected;
     QEventLoop loop;
     Vector<QPointer<QMenu>> shown_menus;
+    shown_menus.append(menu_guard);
     QObject::connect(&menu, &QMenu::aboutToShow, &loop, [&shown_menus, menu_guard] {
         if (menu_guard)
             shown_menus.append(menu_guard);
