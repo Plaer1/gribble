@@ -69,17 +69,16 @@ void SiteCustomizationsButton::paintEvent(QPaintEvent*)
     QStyleOptionToolButton option;
     initStyleOption(&option);
     auto chrome_palette = Theme::chrome_palette(*this);
+    auto const& colors = Theme::chrome(chrome_palette);
     option.palette = chrome_palette;
     QPainter painter(this);
     style()->drawPrimitive(QStyle::PE_PanelButtonTool, &option, &painter, this);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
-    auto script_ink = m_site_supported && m_executed_scripts > 0
-        ? chrome_palette.color(QPalette::Text)
-        : chrome_palette.color(QPalette::Disabled, QPalette::Text);
-    auto style_ink = m_site_supported && m_active_styles > 0
-        ? chrome_palette.color(QPalette::Text)
-        : chrome_palette.color(QPalette::Disabled, QPalette::Text);
+    auto script_active = m_site_supported && m_executed_scripts > 0;
+    auto style_active = m_site_supported && m_active_styles > 0;
+    auto script_ink = script_active ? colors.icon : colors.disabled;
+    auto style_ink = style_active ? colors.icon : colors.disabled;
 
     // A small split document: code brackets occupy the upper-left side, while the CSS hash sits
     // on the lower-right side. The diagonal keeps the two activity states visually independent.
@@ -126,19 +125,13 @@ void SiteCustomizationsButton::paintEvent(QPaintEvent*)
     painter.drawLine(QPointF(19, 21), QPointF(26, 21));
     painter.restore();
 
-    auto script_badge = m_site_supported && m_executed_scripts > 0
-        ? chrome_palette.color(QPalette::Highlight)
-        : chrome_palette.color(QPalette::Mid);
-    auto style_badge = m_site_supported && m_active_styles > 0
-        ? chrome_palette.color(QPalette::Highlight)
-        : chrome_palette.color(QPalette::Mid);
-    auto draw_badge = [&](QRectF rect, QString const& text, QColor background) {
-        painter.setPen(QPen(chrome_palette.color(QPalette::Base), 0.7));
+    auto script_badge = script_active ? Theme::accent_fill() : colors.toolbar;
+    auto style_badge = style_active ? Theme::accent_fill() : colors.toolbar;
+    auto draw_badge = [&](QRectF rect, QString const& text, QColor background, QColor ink) {
+        painter.setPen(QPen(colors.separator, 0.7));
         painter.setBrush(background);
         painter.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2);
-        painter.setPen(m_site_supported && background == chrome_palette.color(QPalette::Highlight)
-                ? chrome_palette.color(QPalette::HighlightedText)
-                : chrome_palette.color(QPalette::Base));
+        painter.setPen(ink);
         auto badge_font = painter.font();
         badge_font.setPixelSize(8);
         badge_font.setBold(true);
@@ -156,15 +149,15 @@ void SiteCustomizationsButton::paintEvent(QPaintEvent*)
     auto style_text = badge(m_active_styles);
     auto badge_width = [](QString const& text) { return text.size() > 1 ? 17.0 : 13.0; };
     if (m_site_supported && !script_text.isEmpty())
-        draw_badge(QRectF(0.5, 0.5, badge_width(script_text), 11), script_text, script_badge);
+        draw_badge(QRectF(0.5, 0.5, badge_width(script_text), 11), script_text, script_badge, script_active ? QColor(Qt::white) : colors.icon);
     if (m_site_supported && !style_text.isEmpty())
-        draw_badge(QRectF(width() - badge_width(style_text) - 0.5, height() - 11.5, badge_width(style_text), 11), style_text, style_badge);
+        draw_badge(QRectF(width() - badge_width(style_text) - 0.5, height() - 11.5, badge_width(style_text), 11), style_text, style_badge, style_active ? QColor(Qt::white) : colors.icon);
 
     if (hasFocus()) {
         QStyleOptionFocusRect focus;
         focus.initFrom(this);
         focus.rect = rect().adjusted(2, 2, -2, -2);
-        focus.backgroundColor = chrome_palette.color(QPalette::Base);
+        focus.backgroundColor = colors.field;
         style()->drawPrimitive(QStyle::PE_FrameFocusRect, &focus, &painter, this);
     }
 }
