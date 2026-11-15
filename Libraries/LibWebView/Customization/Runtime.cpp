@@ -761,6 +761,7 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
 
     Vector<Web::Customization::WireDocumentScriptDescriptor> descriptors;
     Vector<String> descriptor_display_names;
+    Vector<String> descriptor_installation_incarnations;
     Vector<Web::Customization::WireDocumentScriptValueSet> value_sets;
     DocumentScriptSnapshotPayload snapshot;
     size_t value_blob_estimate = 8;
@@ -805,7 +806,7 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
         for (size_t index = 0; index < descriptors.size(); ++index) {
             auto const& descriptor = descriptors[index];
             execution_status.expected_installation_ids.append(descriptor.installation_id);
-            execution_status.expected_installation_incarnations.append(installation_incarnation(descriptor.installation_id));
+            execution_status.expected_installation_incarnations.append(descriptor_installation_incarnations[index]);
             execution_status.expected_revisions.append(descriptor.revision);
             execution_status.expected_stage_indices.append(static_cast<u8>(descriptor.stage));
             execution_status.expected_display_names.append(descriptor_display_names[index]);
@@ -1203,6 +1204,7 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
                 .gm = gm.serialized(),
             });
             descriptor_display_names.append(installation.name.bytes().size() <= maximum_execution_diagnostic_display_name_bytes ? installation.name : String {});
+            descriptor_installation_incarnations.append(revisioned.installation_incarnation);
             if (value_set.has_value()) {
                 value_entry_count += value_set->values.size();
                 value_sets.append(value_set.release_value());
