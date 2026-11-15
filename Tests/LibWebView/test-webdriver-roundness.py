@@ -42,7 +42,7 @@ def run_test(webdriver_binary):
                     const check = () => {
                         const range = document.querySelector('#chrome-roundness-range');
                         const number = document.querySelector('#chrome-roundness');
-                        if (range && number) return done();
+                        if (range && number && number.value !== '') return done();
                         setTimeout(check, 20);
                     };
                     check();
@@ -60,6 +60,7 @@ def run_test(webdriver_binary):
                         const [data, done] = arguments;
                         const listener = event => {
                             if (event.detail.name !== 'loadSettings' || !event.detail.data.appearance) return;
+                            if (!Object.entries(data).every(([key, value]) => event.detail.data.appearance[key] === value)) return;
                             document.removeEventListener('WebUIMessage', listener);
                             done(event.detail.data.appearance);
                         };
