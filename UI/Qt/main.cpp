@@ -74,6 +74,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     if (auto const& browser_options = Ladybird::Application::browser_options(); !browser_options.headless_mode.has_value()) {
         Ladybird::Theme::set_chrome_roundness(Ladybird::Application::settings().appearance().chrome_roundness);
+        Ladybird::SystemAppearance::set_user_prefers_reduced_motion(Ladybird::Application::settings().appearance().low_motion);
         Ladybird::SystemAppearance::the().apply_interface_theme(Ladybird::Application::settings().appearance().interface_theme);
         Ladybird::SystemAppearance::the().apply_color_theme(Ladybird::Application::settings().appearance().color_theme);
 

@@ -579,6 +579,7 @@ private:
     QBoxLayout* m_vertical_tabs_content_layout { nullptr };
     QSpacerItem* m_vertical_tabs_header_spacer { nullptr };
     bool m_tab_bar_visible { true };
+    int m_tab_count_for_strip_visibility { -1 };
     bool m_window_controls_visible { true };
     bool m_vertical_tabs_enabled { false };
     bool m_horizontal_tabs_at_bottom { false };

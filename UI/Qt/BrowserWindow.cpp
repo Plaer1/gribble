@@ -6051,6 +6051,7 @@ void BrowserWindow::tab_favicon_changed(int index, QIcon const& icon)
 void BrowserWindow::update_chrome_style()
 {
     auto const& chrome = Theme::chrome(Theme::chrome_palette(*this));
+    statusBar()->setVisible(Application::settings().appearance().show_status_bar);
     auto status_palette = statusBar()->palette();
     status_palette.setColor(QPalette::Window, chrome.toolbar);
     status_palette.setColor(QPalette::WindowText, chrome.text);
@@ -7284,13 +7285,13 @@ void BrowserWindow::changeEvent(QEvent* event)
 
 void BrowserWindow::appearance_changed()
 {
-    Theme::set_chrome_roundness(Application::settings().appearance().chrome_roundness);
-    SystemAppearance::the().apply_interface_theme(Application::settings().appearance().interface_theme);
-    SystemAppearance::the().apply_color_theme(Application::settings().appearance().color_theme);
+    auto const& appearance = Application::settings().appearance();
+    Theme::set_chrome_roundness(appearance.chrome_roundness);
+    SystemAppearance::set_user_prefers_reduced_motion(appearance.low_motion);
+    SystemAppearance::the().apply_interface_theme(appearance.interface_theme);
+    SystemAppearance::the().apply_color_theme(appearance.color_theme);
     update_menu_bar_visibility();
     update_chrome_style();
-
-    auto const& appearance = Application::settings().appearance();
     auto application_font = QApplication::font();
     m_tabs_container->setFont(application_font);
     statusBar()->setFont(application_font);

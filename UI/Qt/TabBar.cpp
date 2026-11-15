@@ -962,6 +962,7 @@ TabBar::TabBar(TabWidget* tab_widget)
         m_selection_animation->stop();
         // NB: The animation only reports its start value on its first step, after the tab bar may have repainted.
         m_selection_progress = 0.0;
+        m_selection_animation->setDuration(SystemAppearance::prefers_reduced_motion() ? 0 : Motion::FAST);
         m_selection_animation->start();
     });
 
@@ -1010,6 +1011,11 @@ TabBar::TabBar(TabWidget* tab_widget)
         hide_tab_preview();
         ensure_tab_visible(index);
         update_tab_button_geometry();
+    });
+    connect(&SystemAppearance::the(), &SystemAppearance::motion_preference_changed, this, [this] {
+        // The tab loading ring is continuous and is deliberately handled by its owner rather than the finite-animation
+        // sweep: resume it if loading continues after the user turns reduced motion off.
+        update_loading_ring_animation();
     });
 }
 
@@ -2259,6 +2265,7 @@ void TabBar::update_layout_animation()
         m_layout_animation_start_end_rooms = AK::move(start_end_rooms);
         m_layout_animation_progress = 0.0;
         m_layout_animation->stop();
+        m_layout_animation->setDuration(SystemAppearance::prefers_reduced_motion() ? 0 : Motion::BASE);
         m_layout_animation->start();
     }
 
@@ -2732,6 +2739,7 @@ void TabBar::start_hover_animation(int tab_index, qreal target_progress)
     m_hover_animation_tab_index = tab_index;
     m_hover_animation->setStartValue(start_progress);
     m_hover_animation->setEndValue(target_progress);
+    m_hover_animation->setDuration(SystemAppearance::prefers_reduced_motion() ? 0 : Motion::FAST);
     m_hover_animation->start();
 }
 
@@ -4322,9 +4330,10 @@ void TabWidget::set_tab_bar_visible(bool visible)
 
     m_tab_bar_visible = visible;
 
+    auto show_tab_strips = visible && m_tab_bar->count() > 1;
     if (m_tab_stack_strip) {
-        m_tab_stack_strip->setVisible(visible);
-        m_tab_stack_strip->primary_strip().setVisible(visible);
+        m_tab_stack_strip->setVisible(show_tab_strips);
+        m_tab_stack_strip->primary_strip().setVisible(show_tab_strips);
     }
 
     if (!m_tab_bar_visible)
@@ -4471,7 +4480,7 @@ void TabWidget::set_vertical_tabs_expanded(bool expanded)
 
     if (!m_vertical_tabs_toggle_animation) {
         m_vertical_tabs_toggle_animation = new QVariantAnimation(this);
-        m_vertical_tabs_toggle_animation->setDuration(Motion::SLOW);
+        m_vertical_tabs_toggle_animation->setDuration(SystemAppearance::prefers_reduced_motion() ? 0 : Motion::SLOW);
         m_vertical_tabs_toggle_animation->setEasingCurve(Motion::move_easing());
         m_vertical_tabs_toggle_animation->setStartValue(0.0);
         m_vertical_tabs_toggle_animation->setEndValue(1.0);
@@ -4496,6 +4505,7 @@ void TabWidget::set_vertical_tabs_expanded(bool expanded)
             slide_page_with_toggling_sidebar();
         });
     }
+    m_vertical_tabs_toggle_animation->setDuration(SystemAppearance::prefers_reduced_motion() ? 0 : Motion::SLOW);
     m_vertical_tabs_toggle_animation->start();
 }
 
@@ -5157,7 +5167,7 @@ bool TabWidget::vertical_tabs_are_on_right() const
 
 int TabWidget::vertical_tabs_layout_width() const
 {
-    if (!m_tab_bar_visible)
+    if (!m_tab_bar_visible || (m_tab_bar->count() <= 1 && !toolbar_is_in_sidebar()))
         return 0;
     // NB: While the sidebar opens or closes, the page keeps its room, and resizes once at the end.
     if (m_vertical_tabs_toggling)
@@ -5167,7 +5177,7 @@ int TabWidget::vertical_tabs_layout_width() const
 
 bool TabWidget::should_show_window_controls_in_tab_toolbar() const
 {
-    return m_window_controls_visible && ((m_tab_bar->tab_layout() == TabLayout::Horizontal && (m_horizontal_tabs_at_bottom || !m_tabs_on_top)) || (m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar()));
+    return m_window_controls_visible && ((m_tab_bar->tab_layout() == TabLayout::Horizontal && (m_horizontal_tabs_at_bottom || !m_tabs_on_top || m_tab_bar->count() <= 1)) || (m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar()));
 }
 
 // The native window controls sit in the window's top left corner, so the open sidebar on the left holds them.
@@ -5351,7 +5361,7 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
     auto new_tab_button_room = HORIZONTAL_NEW_TAB_BUTTON_GAP - HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_SIZE + horizontal_tab_strip_drag_space();
     if (m_tab_stack_strip) {
         m_tab_stack_strip->set_primary_host(m_tab_bar_row);
-        m_tab_stack_strip->primary_strip().setVisible(m_tab_bar_visible);
+        m_tab_stack_strip->primary_strip().setVisible(m_tab_bar_visible && m_tab_bar->count() > 1);
     }
     auto* horizontal_tabs_widget = m_tab_stack_strip ? static_cast<QWidget*>(&m_tab_stack_strip->primary_strip()) : static_cast<QWidget*>(m_tab_bar);
     auto tab_contents_alignment = m_tab_stack_strip ? (m_horizontal_tabs_at_bottom ? Qt::AlignBottom : Qt::AlignTop) : (m_horizontal_tabs_at_bottom ? Qt::AlignTop : Qt::AlignBottom);
@@ -5869,7 +5879,7 @@ void TabWidget::update_vertical_tabs_resize_handle()
     auto is_vertical = m_tab_bar->tab_layout() != TabLayout::Horizontal;
     // NB: The handle is a native view over the page, and shows what Qt drew behind it rather than the page. While the
     //     sidebar opens or closes, its edge moves away from the handle, so the handle stays hidden until it settles.
-    auto show_resize_handle = m_tab_bar_visible && is_vertical && m_vertical_tabs_expanded && !m_vertical_tabs_toggling;
+    auto show_resize_handle = m_tab_bar_visible && m_tab_bar->count() > 1 && is_vertical && m_vertical_tabs_expanded && !m_vertical_tabs_toggling;
     m_vertical_tabs_resize_handle->setVisible(show_resize_handle);
     if (!show_resize_handle) {
         m_vertical_tabs_resize_handle->releaseMouse();
@@ -5898,7 +5908,7 @@ void TabWidget::update_vertical_tabs_content_separator()
 {
     // NB: The toolbar's bottom line is only there over the page. Over the collapsed sidebar, the sidebar's color takes its
     //     place, so that the toolbar's color doesn't show in a line along the sidebar's top.
-    auto show_top_edge = m_tab_bar_visible && m_tab_bar->tab_layout() != TabLayout::Horizontal && !m_vertical_tabs_expanded;
+    auto show_top_edge = m_tab_bar_visible && m_tab_bar->count() > 1 && m_tab_bar->tab_layout() != TabLayout::Horizontal && !m_vertical_tabs_expanded;
     m_collapsed_sidebar_top_edge->setVisible(show_top_edge);
     if (show_top_edge) {
         auto palette = m_collapsed_sidebar_top_edge->palette();
@@ -5912,7 +5922,7 @@ void TabWidget::update_vertical_tabs_content_separator()
     // NB: With the toolbar in the sidebar, the page runs up to the window's top, so there is no toolbar above it to
     //     separate it from.
     auto has_page_bookmarks_bar = !m_bookmarks_bar->isHidden();
-    auto show_content_separator = m_tab_bar_visible && m_tab_bar->tab_layout() != TabLayout::Horizontal && !has_page_bookmarks_bar && !toolbar_is_in_sidebar();
+    auto show_content_separator = m_tab_bar_visible && m_tab_bar->count() > 1 && m_tab_bar->tab_layout() != TabLayout::Horizontal && !has_page_bookmarks_bar && !toolbar_is_in_sidebar();
     m_vertical_tabs_content_separator->setVisible(show_content_separator);
     if (!show_content_separator)
         return;
@@ -5970,6 +5980,9 @@ void TabWidget::update_vertical_tabs_button_layout()
 
 void TabWidget::update_tab_layout()
 {
+    if (m_tab_count_for_strip_visibility != m_tab_bar->count())
+        update_tab_chrome_visibility();
+
     if (m_tab_bar->tab_layout() != TabLayout::Horizontal) {
         if (m_tab_stack_strip) {
             m_tab_stack_strip->setMinimumWidth(0);
@@ -6057,18 +6070,29 @@ void TabWidget::update_tab_button_visibility()
 
 void TabWidget::update_tab_chrome_visibility()
 {
+    m_tab_count_for_strip_visibility = m_tab_bar->count();
     auto tab_layout = m_tab_bar->tab_layout();
     auto is_horizontal = tab_layout == TabLayout::Horizontal;
-    auto show_top_row = m_tab_bar_visible && is_horizontal;
+    auto show_tab_strips = m_tab_bar_visible && m_tab_count_for_strip_visibility > 1;
+    auto show_top_row = show_tab_strips && is_horizontal;
     m_tab_bar_row->setVisible(show_top_row);
+    if (m_tab_stack_strip) {
+        m_tab_stack_strip->setVisible(show_tab_strips);
+        m_tab_stack_strip->primary_strip().setVisible(show_tab_strips);
+    } else {
+        m_tab_bar->setVisible(show_tab_strips);
+    }
+    m_new_tab_button->setVisible(show_tab_strips);
     m_toolbar->setVisible(m_tab_bar_visible);
     m_toolbar_placeholder->setVisible(m_tab_bar_visible && m_toolbar_follows_page_column);
-    m_vertical_tab_bar_column->setVisible(m_tab_bar_visible && !is_horizontal);
+    auto show_vertical_sidebar_chrome = m_tab_bar_visible && !is_horizontal
+        && (show_tab_strips || toolbar_is_in_sidebar() || vertical_tabs_hold_window_controls());
+    m_vertical_tab_bar_column->setVisible(show_vertical_sidebar_chrome);
     update_vertical_tabs_content_separator();
 
     auto show_window_controls = m_window_controls_visible
         && m_tab_bar_visible
-        && ((is_horizontal && !m_horizontal_tabs_at_bottom && m_tabs_on_top) || (!use_native_macos_window_controls() && toolbar_is_in_sidebar()));
+        && ((show_tab_strips && is_horizontal && !m_horizontal_tabs_at_bottom && m_tabs_on_top) || (!use_native_macos_window_controls() && toolbar_is_in_sidebar()));
     if (m_window_controls_reveal) {
         // NB: Without a toolbar row or a tab strip, nothing holds the window controls, so they stay out of sight.
         if (show_window_controls && !is_horizontal) {
@@ -6078,6 +6102,7 @@ void TabWidget::update_tab_chrome_visibility()
         m_window_controls_reveal->release();
     }
     m_window_controls->setVisible(show_window_controls);
+    update_toolbar_window_controls_visibility();
     update_all_tabs_button_host();
 }
 
@@ -6090,7 +6115,7 @@ void TabWidget::update_all_tabs_button_host()
 
     auto is_horizontal = m_tab_bar->tab_layout() == TabLayout::Horizontal;
     auto tab_controls_visible = m_window_controls_visible && m_tab_bar_visible
-        && ((is_horizontal && !m_horizontal_tabs_at_bottom && m_tabs_on_top) || (!is_horizontal && toolbar_is_in_sidebar()));
+        && ((is_horizontal && m_tab_count_for_strip_visibility > 1 && !m_horizontal_tabs_at_bottom && m_tabs_on_top) || (!is_horizontal && toolbar_is_in_sidebar()));
     auto toolbar_controls_visible = m_tab_bar_visible && should_show_window_controls_in_tab_toolbar() && !toolbar_is_in_sidebar();
 
     if (toolbar_controls_visible) {
@@ -6165,7 +6190,8 @@ void TabWidget::refresh_chrome_style()
 
 void TabWidget::update_vertical_tabs_overlay_geometry()
 {
-    if (!m_tab_bar_visible || m_tab_bar->tab_layout() == TabLayout::Horizontal) {
+    if (!m_tab_bar_visible || m_tab_bar->tab_layout() == TabLayout::Horizontal
+        || (m_tab_bar->count() <= 1 && !toolbar_is_in_sidebar())) {
         m_vertical_tab_bar_column->hide();
         return;
     }

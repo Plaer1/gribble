@@ -11,9 +11,13 @@
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
 
+#include <QAbstractAnimation>
 #include <QAccessibilityHints>
 #include <QApplication>
+#include <QPointer>
+#include <QSet>
 #include <QStyleHints>
+#include <QVector>
 #include <QWidget>
 
 #if defined(AK_OS_LINUX)
@@ -25,6 +29,53 @@
 #endif
 
 namespace Ladybird {
+
+static bool s_user_prefers_reduced_motion { false };
+
+static void settle_running_animations()
+{
+    if (!qApp)
+        return;
+
+    QVector<QPointer<QAbstractAnimation>> animations;
+    QSet<QAbstractAnimation*> seen;
+    auto append_animations = [&](QObject& owner) {
+        for (auto* animation : owner.findChildren<QAbstractAnimation*>()) {
+            if (!seen.contains(animation)) {
+                seen.insert(animation);
+                animations.append(animation);
+            }
+        }
+    };
+    for (auto* window : QApplication::topLevelWidgets())
+        append_animations(*window);
+    append_animations(*qApp);
+
+    for (auto animation : animations) {
+        if (!animation || animation->state() != QAbstractAnimation::Running || animation->totalDuration() < 0)
+            continue;
+        // Continuous indicators have owners that re-evaluate their state when motion preferences change. Do not stop
+        // unrelated infinite animations here, since most have no resume hook.
+        animation->setCurrentTime(animation->totalDuration());
+        if (animation && animation->state() == QAbstractAnimation::Running)
+            animation->stop();
+    }
+}
+
+bool SystemAppearance::user_prefers_reduced_motion()
+{
+    return s_user_prefers_reduced_motion;
+}
+
+void SystemAppearance::set_user_prefers_reduced_motion(bool enabled)
+{
+    if (s_user_prefers_reduced_motion == enabled)
+        return;
+    s_user_prefers_reduced_motion = enabled;
+    if (enabled)
+        settle_running_animations();
+    emit the().motion_preference_changed();
+}
 
 SystemAppearance& SystemAppearance::the()
 {
@@ -62,6 +113,13 @@ SystemAppearance::SystemAppearance()
     QObject::connect(QGuiApplication::styleHints()->accessibility(), &QAccessibilityHints::contrastPreferenceChanged, this, [] {
         notify_widgets_of_palette_change();
     });
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    QObject::connect(QGuiApplication::styleHints()->accessibility(), &QAccessibilityHints::motionPreferenceChanged, this, [this] {
+        if (prefers_reduced_motion())
+            settle_running_animations();
+        emit motion_preference_changed();
+    });
+#endif
     observe_platform_changes();
 }
 
@@ -288,8 +346,12 @@ void SystemAppearance::observe_platform_changes()
 
 bool SystemAppearance::prefers_reduced_motion()
 {
-    // FIXME: Ask the platform.
-    return false;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    auto platform_prefers_reduced_motion = QGuiApplication::styleHints()->accessibility()->motionPreference() == Qt::MotionPreference::ReducedMotion;
+#else
+    auto platform_prefers_reduced_motion = false;
+#endif
+    return user_prefers_reduced_motion() || platform_prefers_reduced_motion;
 }
 #endif
 

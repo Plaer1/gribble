@@ -23,7 +23,7 @@ bool SystemAppearance::query_system_prefers_dark() const
 
 bool SystemAppearance::prefers_reduced_motion()
 {
-    return [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
+    return user_prefers_reduced_motion() || [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
 }
 
 void SystemAppearance::observe_platform_changes()

@@ -5,6 +5,7 @@
  */
 
 #include <UI/Qt/RadialMenuWidget.h>
+#include <UI/Qt/SystemAppearance.h>
 
 #include <AK/Assertions.h>
 #include <AK/Format.h>
@@ -184,6 +185,15 @@ RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Inte
     m_motion_timer.setTimerType(Qt::PreciseTimer);
     m_motion_timer.setInterval(4); // Bound animation to 240 updates per second.
     QObject::connect(&m_motion_timer, &QTimer::timeout, this, [this] { advance_spring(); });
+    QObject::connect(&SystemAppearance::the(), &SystemAppearance::motion_preference_changed, this, [this] {
+        if (should_use_motion())
+            return;
+        std::fill(m_offsets.begin(), m_offsets.end(), QPointF {});
+        std::fill(m_velocities.begin(), m_velocities.end(), QPointF {});
+        m_motion_timer.stop();
+        update_translucent_silhouette_mask();
+        update();
+    });
 #if defined(AK_OS_LINUX)
     m_silhouette_mask_timer.setSingleShot(true);
     QObject::connect(&m_silhouette_mask_timer, &QTimer::timeout, this, [this] {
@@ -1366,7 +1376,7 @@ void RadialMenuWidget::advance_spring()
 
 bool RadialMenuWidget::should_use_motion() const
 {
-    if (!m_options.motion_enabled)
+    if (SystemAppearance::prefers_reduced_motion() || !m_options.motion_enabled)
         return false;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
     if (m_options.respect_reduced_motion
