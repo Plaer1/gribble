@@ -4132,12 +4132,15 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         auto const* current_record = model.tab(tab_id);
         if (!current_record || current_record->window_id != m_logical_window_id || !current_record->parent_stack.has_value())
             return;
+        auto affected_stack_ancestors = stack_ancestors(current_record->parent_stack);
         auto root_items = model.children(m_logical_window_id);
         auto result = model.move_items({ WebView::ModelItemId::tab(tab_id) }, m_logical_window_id, {}, root_items.size(), true);
-        if (result.is_error())
+        if (result.is_error()) {
             report_error("remove the tab from its stack"sv, result.error());
-        else
+        } else {
+            (void)normalize_stack_ancestors_after_membership_change(affected_stack_ancestors);
             persist_stack_mutation();
+        }
     } else if (selected == close && current_tab_is_present()) {
         if (auto current_index = m_tabs_container->index_of(tab_id); current_index.has_value())
             request_to_close_tab(static_cast<int>(current_index.value()));
@@ -5292,7 +5295,7 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
 
     bool stack_topology_changed = prune_pending_stack_closes();
     if (!closed.is_error())
-        stack_topology_changed |= normalize_closed_stack_ancestors(affected_stack_ancestors);
+        stack_topology_changed |= normalize_stack_ancestors_after_membership_change(affected_stack_ancestors);
     // A pending Close Stack may have been dissolved when its last successful
     // member close left a single leaf. Drop that now-stale bookkeeping record.
     stack_topology_changed |= prune_pending_stack_closes();
@@ -5564,7 +5567,7 @@ bool BrowserWindow::prune_empty_stack_subtree(WebView::StackId stack_id)
     if (model.child_count(m_logical_window_id, stack_id) != 0)
         return false;
     if (auto removed = model.ungroup_stack(stack_id); removed.is_error()) {
-        dbgln("Unable to remove an empty stack after its tabs closed: {}", removed.error());
+        dbgln("Unable to remove an empty stack after a membership change: {}", removed.error());
         return false;
     }
     return true;
@@ -5604,7 +5607,7 @@ Vector<WebView::StackId> BrowserWindow::stack_ancestors(Optional<WebView::StackI
     return ancestors;
 }
 
-bool BrowserWindow::normalize_closed_stack_ancestors(Vector<WebView::StackId> const& ancestors)
+bool BrowserWindow::normalize_stack_ancestors_after_membership_change(Vector<WebView::StackId> const& ancestors)
 {
     auto& model = session().tab_model();
     bool changed = false;
@@ -5618,13 +5621,13 @@ bool BrowserWindow::normalize_closed_stack_ancestors(Vector<WebView::StackId> co
         if (stack->descendant_count == 0) {
             changed |= prune_empty_stack_subtree(stack_id);
             if (model.stack(stack_id)) {
-                dbgln("Unable to remove an empty stack after its tabs closed");
+                dbgln("Unable to remove an empty stack after a membership change");
                 failed = true;
             }
             return;
         }
         // Multi-leaf ancestors remain meaningful stack structure. Only empty
-        // stacks and the single-leaf path are normalized by this close.
+        // stacks and the single-leaf path are normalized after a membership change.
         if (stack->descendant_count > 1)
             return;
 
@@ -5638,7 +5641,7 @@ bool BrowserWindow::normalize_closed_stack_ancestors(Vector<WebView::StackId> co
                 continue;
             changed |= prune_empty_stack_subtree(nested_id);
             if (model.stack(nested_id)) {
-                dbgln("Unable to remove an empty nested stack after its tabs closed");
+                dbgln("Unable to remove an empty nested stack after a membership change");
                 failed = true;
                 return;
             }
@@ -5666,7 +5669,7 @@ bool BrowserWindow::normalize_closed_stack_ancestors(Vector<WebView::StackId> co
         if (!stack || stack->window_id != m_logical_window_id || stack->descendant_count != 1)
             return;
         if (auto ungrouped = model.ungroup_stack(stack_id); ungrouped.is_error()) {
-            dbgln("Unable to dissolve a single-tab stack after its tab closed: {}", ungrouped.error());
+            dbgln("Unable to dissolve a single-tab stack after a membership change: {}", ungrouped.error());
             failed = true;
             return;
         }
@@ -5762,7 +5765,7 @@ void BrowserWindow::request_close_stack(WebView::StackId stack_id)
     m_pending_stack_closes.append({ .stack_id = stack_id, .tab_ids = tab_ids });
     if (tab_ids.is_empty()) {
         bool topology_changed = prune_pending_stack_closes();
-        topology_changed |= normalize_closed_stack_ancestors(outer_stack_ancestors);
+        topology_changed |= normalize_stack_ancestors_after_membership_change(outer_stack_ancestors);
         if (topology_changed)
             persist_stack_mutation();
         return;
