@@ -4441,7 +4441,7 @@ void TabWidget::set_everything_in_sidebar(bool everything_in_sidebar)
 // the window, as without.
 bool TabWidget::toolbar_is_in_sidebar() const
 {
-    if (!m_everything_in_sidebar || !m_vertical_tabs_enabled || !m_vertical_tabs_expanded)
+    if (m_tab_count_for_strip_visibility <= 1 || !m_everything_in_sidebar || !m_vertical_tabs_enabled || !m_vertical_tabs_expanded)
         return false;
     // NB: While the sidebar opens or closes, the toolbar moves once its contents have faded out of where it was.
     if (toggle_moves_toolbar())
@@ -5993,8 +5993,15 @@ void TabWidget::update_vertical_tabs_button_layout()
 
 void TabWidget::update_tab_layout()
 {
-    if (m_tab_count_for_strip_visibility != m_tab_bar->count())
+    if (m_tab_count_for_strip_visibility != m_tab_bar->count()) {
+        auto toolbar_was_in_sidebar = toolbar_is_in_sidebar();
         update_tab_chrome_visibility();
+        if (toolbar_was_in_sidebar != toolbar_is_in_sidebar()) {
+            // Unified mode uses the regular address row for one tab and returns to the sidebar once tabs are available.
+            rebuild_layout();
+            return;
+        }
+    }
 
     if (m_tab_bar->tab_layout() != TabLayout::Horizontal) {
         if (m_tab_stack_strip) {
