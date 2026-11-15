@@ -4385,11 +4385,10 @@ void TabWidget::set_tabs_on_top(bool value)
     rebuild_layout();
 }
 
-void TabWidget::set_brand_band_below_tabs(bool enabled)
+void TabWidget::set_brand_band_below_tabs(bool)
 {
-    if (m_brand_band_below_tabs == enabled)
-        return;
-    m_brand_band_below_tabs = enabled;
+    // Kept as a compatibility setter for persisted Appearance callers. The
+    // brand band now always follows the horizontal tab rows when they exist.
     update_brand_band_host();
 }
 
@@ -6254,7 +6253,7 @@ void TabWidget::set_primary_strip_row_visible(bool visible, bool allow_transitio
 
 void TabWidget::update_brand_band_host()
 {
-    if (!m_brand_band_below_tabs || !m_tab_bar_visible || m_tab_bar->count() <= 1
+    if (!m_tab_bar_visible || m_tab_bar->count() <= 1
         || m_tab_bar->tab_layout() != TabLayout::Horizontal) {
         m_toolbar->set_brand_band_host(nullptr);
         return;

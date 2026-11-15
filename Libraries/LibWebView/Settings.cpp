@@ -70,7 +70,7 @@ struct BackgroundControlDefinition {
     double maximum;
 };
 
-static constexpr Array<BackgroundControlDefinition, 80> BACKGROUND_CONTROL_DEFINITIONS {{
+static constexpr Array<BackgroundControlDefinition, 84> BACKGROUND_CONTROL_DEFINITIONS {{
     { "clanker-kene-weave"sv, "advancedSettings"sv, true, 0.0, 0.0 },
     { "clanker-kene-weave"sv, "snakeCount"sv, false, 1.0, 64.0 },
     { "clanker-kene-weave"sv, "snakeSpeed"sv, false, 25.0, 500.0 },
@@ -87,6 +87,8 @@ static constexpr Array<BackgroundControlDefinition, 80> BACKGROUND_CONTROL_DEFIN
     { "clanker-gem-drift"sv, "driftSpeed"sv, false, 25.0, 500.0 },
     { "clanker-gem-drift"sv, "driftSpeedVariation"sv, false, 0.0, 100.0 },
     { "clanker-gem-drift"sv, "gemSizeVariation"sv, false, 0.0, 999.0 },
+    { "clanker-gem-drift"sv, "gemSizeFloor"sv, false, 0.0, 1000.0 },
+    { "clanker-gem-drift"sv, "gemSizeCeiling"sv, false, 0.0, 1000.0 },
     { "clanker-gem-drift"sv, "intensityVariation"sv, false, 0.0, 999.0 },
     { "clanker-gem-drift"sv, "middleIntensity"sv, false, 0.0, 200.0 },
     { "clanker-gem-drift"sv, "totalQuantity"sv, false, 0.0, 250.0 },
@@ -98,6 +100,8 @@ static constexpr Array<BackgroundControlDefinition, 80> BACKGROUND_CONTROL_DEFIN
     { "clanker-emoji-drift"sv, "driftSpeed"sv, false, 0.0, 200.0 },
     { "clanker-emoji-drift"sv, "driftSpeedVariation"sv, false, 0.0, 100.0 },
     { "clanker-emoji-drift"sv, "gemSizeVariation"sv, false, 0.0, 999.0 },
+    { "clanker-emoji-drift"sv, "gemSizeFloor"sv, false, 0.0, 1000.0 },
+    { "clanker-emoji-drift"sv, "gemSizeCeiling"sv, false, 0.0, 1000.0 },
     { "clanker-emoji-drift"sv, "intensityVariation"sv, false, 0.0, 999.0 },
     { "clanker-emoji-drift"sv, "middleIntensity"sv, false, 0.0, 200.0 },
     { "clanker-emoji-drift"sv, "totalQuantity"sv, false, 0.0, 250.0 },
@@ -186,6 +190,12 @@ static JsonObject normalize_background_controls(JsonObject const& raw)
                 return;
             values.set(key, JsonValue { clamp(*number, definition->minimum, definition->maximum) });
         });
+        if ((pattern == "clanker-gem-drift"sv || pattern == "clanker-emoji-drift"sv)) {
+            auto floor = values.get_double_with_precision_loss("gemSizeFloor"sv);
+            auto ceiling = values.get_double_with_precision_loss("gemSizeCeiling"sv);
+            if (floor.has_value() && ceiling.has_value() && *floor > *ceiling)
+                values.set("gemSizeFloor"sv, JsonValue { *ceiling });
+        }
         if (!values.is_empty())
             normalized.set(pattern, JsonValue { move(values) });
     });
@@ -2515,8 +2525,10 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
             };
             if (supported_patterns.contains_slow(*pattern))
                 parsed.pattern = *pattern;
-            else
+            else {
+                parsed.pattern = "none"_string;
                 parsed.enabled = false;
+            }
         }
         if (auto color = background->get_string("color"sv); color.has_value() && (color->is_empty() || (color->bytes().size() == 7 && color->bytes()[0] == '#' && all_of(color->bytes().slice(1), [](u8 ch) { return is_ascii_hex_digit(ch); }))))
             parsed.color = color->to_ascii_lowercase();

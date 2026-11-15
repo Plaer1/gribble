@@ -251,36 +251,204 @@ set(ABOUT_NEWTAB_EMOJI_ROOT_RESOURCES
 list(TRANSFORM ABOUT_NEWTAB_EMOJI_ROOT_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/newtab/emoji-assets/")
 
 set(ABOUT_NEWTAB_EMOJI_STANDARD_RESOURCES
+    emoji_u00a9.svg
+    emoji_u1f197.svg
+    emoji_u1f30b.svg
+    emoji_u1f31f.svg
+    emoji_u1f321.svg
+    emoji_u1f32f.svg
+    emoji_u1f337.svg
+    emoji_u1f338.svg
+    emoji_u1f33f.svg
+    emoji_u1f347.svg
+    emoji_u1f34e.svg
+    emoji_u1f355.svg
+    emoji_u1f359.svg
+    emoji_u1f360.svg
+    emoji_u1f367.svg
+    emoji_u1f36f.svg
+    emoji_u1f377.svg
+    emoji_u1f381.svg
+    emoji_u1f39e.svg
+    emoji_u1f3a7.svg
+    emoji_u1f3b0.svg
+    emoji_u1f3b9.svg
+    emoji_u1f3c9.svg
+    emoji_u1f3d3.svg
+    emoji_u1f3de.svg
+    emoji_u1f40c.svg
+    emoji_u1f41d.svg
+    emoji_u1f429.svg
+    emoji_u1f431.svg
+    emoji_u1f436.svg
+    emoji_u1f438.svg
+    emoji_u1f44a.svg
+    emoji_u1f44d.svg
+    emoji_u1f463.svg
+    emoji_u1f480.svg
+    emoji_u1f495.svg
+    emoji_u1f49c.svg
+    emoji_u1f4aa.svg
+    emoji_u1f4bf.svg
+    emoji_u1f4e0.svg
+    emoji_u1f4fa.svg
+    emoji_u1f52c.svg
+    emoji_u1f58d.svg
+    emoji_u1f5e3.svg
     emoji_u1f600.svg
     emoji_u1f602.svg
+    emoji_u1f604.svg
     emoji_u1f609.svg
     emoji_u1f60d.svg
-    emoji_u1f44d.svg
-    emoji_u1f436.svg
-    emoji_u1f431.svg
-    emoji_u1f338.svg
-    emoji_u1f98b.svg
-    emoji_u1f31f.svg
+    emoji_u1f60e.svg
+    emoji_u1f615.svg
+    emoji_u1f61c.svg
+    emoji_u1f624.svg
+    emoji_u1f62b.svg
+    emoji_u1f631.svg
+    emoji_u1f641.svg
+    emoji_u1f64c.svg
     emoji_u1f680.svg
-    emoji_u1f355.svg
+    emoji_u1f69c.svg
+    emoji_u1f6d1.svg
+    emoji_u1f6f8.svg
+    emoji_u1f912.svg
+    emoji_u1f921.svg
+    emoji_u1f92a.svg
+    emoji_u1f940.svg
+    emoji_u1f94a.svg
+    emoji_u1f952.svg
+    emoji_u1f95b.svg
+    emoji_u1f963.svg
+    emoji_u1f96a.svg
+    emoji_u1f973.svg
+    emoji_u1f980.svg
+    emoji_u1f98a.svg
+    emoji_u1f98b.svg
+    emoji_u1f9a0.svg
+    emoji_u1f9c0.svg
+    emoji_u1f9c7.svg
+    emoji_u1f9e6.svg
+    emoji_u1f9f5.svg
+    emoji_u1fa75.svg
+    emoji_u1fa82.svg
+    emoji_u1fa95.svg
+    emoji_u1faab.svg
+    emoji_u1fab8.svg
+    emoji_u1fad1.svg
+    emoji_u1fad8.svg
+    emoji_u1fae3.svg
+    emoji_u231a.svg
+    emoji_u260e.svg
+    emoji_u263a.svg
+    emoji_u264e.svg
+    emoji_u2665.svg
+    emoji_u26a0.svg
+    emoji_u26d3.svg
+    emoji_u270f.svg
+    emoji_u2b50.svg
     LICENSE
     ATTRIBUTION.md
 )
 list(TRANSFORM ABOUT_NEWTAB_EMOJI_STANDARD_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/newtab/emoji-assets/standard/")
 
 set(ABOUT_NEWTAB_EMOJI_KITCHEN_RESOURCES
+    k_1f004_1f0cf.webp
+    k_1f193_1f4ca.webp
+    k_1f198_1f440.webp
+    k_1f304_1f3ce_fe0f.webp
+    k_1f30a_1f6b2.webp
+    k_1f31a_1f337.webp
+    k_1f31f_1f321_fe0f.webp
+    k_1f31f_1f3a4.webp
+    k_1f329_fe0f_1f947.webp
+    k_1f32d_2764_fe0f_200d_1fa79.webp
+    k_1f333_1f58d_fe0f.webp
+    k_1f338_1f339.webp
+    k_1f338_1f42f.webp
+    k_1f33c_1f430.webp
+    k_1f341_1fa70.webp
+    k_1f347_1f628.webp
+    k_1f34c_1f622.webp
+    k_1f353_1f373.webp
+    k_1f355_1f357.webp
+    k_1f358_1f433.webp
+    k_1f35e_1f3a7.webp
+    k_1f363_1f4c9.webp
+    k_1f368_1f642_200d_2194_fe0f.webp
+    k_1f36e_1f636_200d_1f32b_fe0f.webp
+    k_1f373_26ce.webp
+    k_1f37d_fe0f_1f606.webp
+    k_1f381_1fa70.webp
+    k_1f388_1f4f0.webp
+    k_1f39e_fe0f_1f4ab.webp
+    k_1f3a2_1f925.webp
+    k_1f3a8_1f451.webp
+    k_1f3ae_1f92a.webp
+    k_1f3b3_1f40d.webp
+    k_1f3ba_1f42e.webp
+    k_1f3c6_1f508.webp
+    k_1f3cf_1f587_fe0f.webp
+    k_1f3d5_fe0f_1f971.webp
+    k_1f3e0_1f4e0.webp
+    k_1f409_1f618.webp
+    k_1f414_1f428.webp
+    k_1f41f_1fada.webp
+    k_1f42d_1f9a9.webp
+    k_1f431_1f433.webp
+    k_1f435_1f4a1.webp
+    k_1f436_1f437.webp
+    k_1f43c_1fab3.webp
+    k_1f44d_1f451.webp
+    k_1f44d_2604_fe0f.webp
+    k_1f460_1f4a5.webp
+    k_1f47d_1f497.webp
+    k_1f48c_1f680.webp
+    k_1f494_1f636.webp
+    k_1f498_1fa75.webp
+    k_1f49c_1f49d.webp
+    k_1f49e_1f9c7.webp
+    k_1f4aa_26f0_fe0f.webp
+    k_1f4b8_1f9a0.webp
+    k_1f4c9_1f9e6.webp
+    k_1f4e3_1f6cd_fe0f.webp
+    k_1f4f7_1f9f3.webp
+    k_1f514_1f602.webp
+    k_1f573_fe0f_1f916.webp
+    k_1f5bc_fe0f_1f911.webp
+    k_1f5f3_fe0f_1f916.webp
     k_1f600_1f601.webp
     k_1f602_1f603.webp
+    k_1f603_1f94e.webp
+    k_1f608_1fa84.webp
     k_1f60d_1f60e.webp
-    k_1f44d_1f451.webp
-    k_1f436_1f437.webp
-    k_1f431_1f433.webp
-    k_1f338_1f339.webp
-    k_1f31f_1f321_fe0f.webp
+    k_1f60e_1f61f.webp
+    k_1f613_1f9a8.webp
+    k_1f619_1f633.webp
+    k_1f61e_1fad7.webp
+    k_1f624_1f9c4.webp
+    k_1f62a_1f975.webp
+    k_1f62f_1f97a.webp
+    k_1f635_1f9e9.webp
+    k_1f642_200d_2195_fe0f_2651.webp
     k_1f680_1f69a.webp
-    k_1f355_1f357.webp
+    k_1f682_1f974.webp
+    k_1f6b2_1f96d.webp
+    k_1f6f6_264b.webp
+    k_1f913_1f98a.webp
+    k_1f922_1fae0.webp
+    k_1f92b_1f997.webp
+    k_1f945_1fa75.webp
+    k_1f952_1fae6.webp
+    k_1f968_1faa4.webp
+    k_1f976_1f9e9.webp
     k_1f98b_1f98c.webp
-    k_1f49c_1f49d.webp
+    k_1f98b_26d3_fe0f.webp
+    k_1f9c7_1fa84.webp
+    k_1f9ff_1fab3.webp
+    k_1faab_263a_fe0f.webp
+    k_1fae6_26c5.webp
+    k_2b50_ae_fe0f.webp
 )
 list(TRANSFORM ABOUT_NEWTAB_EMOJI_KITCHEN_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/newtab/emoji-assets/kitchen/")
 

@@ -5219,6 +5219,7 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     Optional<WebView::SessionTabId> stack_sibling_activation;
     auto const& model = session().tab_model();
     auto const* closing_record = model.tab(*id);
+    auto affected_stack_ancestors = stack_ancestors(closing_record ? closing_record->parent_stack : Optional<WebView::StackId> {});
     auto can_activate_candidate = [&](WebView::SessionTabId candidate) {
         auto const* record = model.tab(candidate);
         return candidate != *id && record && record->window_id == m_logical_window_id
@@ -5287,8 +5288,17 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     auto closed = session().tab_model().close_snapshot({ *id });
     if (closed.is_error())
         dbgln("Unable to remove the logical tab record: {}", closed.error());
-    (void)prune_pending_stack_closes();
-    persist_tab_model_snapshot();
+
+    bool stack_topology_changed = prune_pending_stack_closes();
+    if (!closed.is_error())
+        stack_topology_changed |= normalize_closed_stack_ancestors(affected_stack_ancestors);
+    // A pending Close Stack may have been dissolved when its last successful
+    // member close left a single leaf. Drop that now-stale bookkeeping record.
+    stack_topology_changed |= prune_pending_stack_closes();
+    if (stack_topology_changed)
+        persist_stack_mutation();
+    else
+        persist_tab_model_snapshot();
     Application::the().update_reopen_recently_closed_actions();
 
     if (was_current && tab_count() > 0) {
@@ -5574,6 +5584,102 @@ bool BrowserWindow::prune_pending_stack_closes()
     return changed;
 }
 
+Vector<WebView::StackId> BrowserWindow::stack_ancestors(Optional<WebView::StackId> stack_id) const
+{
+    auto const& model = session().tab_model();
+    Vector<WebView::StackId> ancestors;
+    auto maximum_depth = model.stack_count() + 1;
+    while (stack_id.has_value() && ancestors.size() < maximum_depth) {
+        auto current_id = stack_id.value();
+        if (ancestors.contains_slow(current_id))
+            break;
+        auto const* stack = model.stack(current_id);
+        if (!stack || stack->window_id != m_logical_window_id)
+            break;
+        ancestors.append(current_id);
+        stack_id = stack->parent_stack;
+    }
+    return ancestors;
+}
+
+bool BrowserWindow::normalize_closed_stack_ancestors(Vector<WebView::StackId> const& ancestors)
+{
+    auto& model = session().tab_model();
+    bool changed = false;
+    bool failed = false;
+    auto normalize_single_leaf_stack = [&](auto&& self, WebView::StackId stack_id, size_t remaining_depth) -> void {
+        if (failed || remaining_depth == 0)
+            return;
+        auto const* stack = model.stack(stack_id);
+        if (!stack || stack->window_id != m_logical_window_id)
+            return;
+        if (stack->descendant_count == 0) {
+            changed |= prune_empty_stack_subtree(stack_id);
+            if (model.stack(stack_id)) {
+                dbgln("Unable to remove an empty stack after its tabs closed");
+                failed = true;
+            }
+            return;
+        }
+        // Multi-leaf ancestors remain meaningful stack structure. Only empty
+        // stacks and the single-leaf path are normalized by this close.
+        if (stack->descendant_count > 1)
+            return;
+
+        auto children = model.children(m_logical_window_id, stack_id);
+        for (auto child : children) {
+            if (child.kind != WebView::ModelItemId::Kind::Stack)
+                continue;
+            WebView::StackId nested_id { child.value };
+            auto const* nested = model.stack(nested_id);
+            if (!nested || nested->descendant_count != 0)
+                continue;
+            changed |= prune_empty_stack_subtree(nested_id);
+            if (model.stack(nested_id)) {
+                dbgln("Unable to remove an empty nested stack after its tabs closed");
+                failed = true;
+                return;
+            }
+        }
+
+        stack = model.stack(stack_id);
+        if (!stack || stack->window_id != m_logical_window_id || stack->descendant_count != 1)
+            return;
+
+        if (remaining_depth > 1) {
+            for (auto child : model.children(m_logical_window_id, stack_id)) {
+                if (child.kind != WebView::ModelItemId::Kind::Stack)
+                    continue;
+                WebView::StackId nested_id { child.value };
+                auto const* nested = model.stack(nested_id);
+                if (nested && nested->descendant_count == 1) {
+                    self(self, nested_id, remaining_depth - 1);
+                    break;
+                }
+            }
+        }
+        if (failed)
+            return;
+        stack = model.stack(stack_id);
+        if (!stack || stack->window_id != m_logical_window_id || stack->descendant_count != 1)
+            return;
+        if (auto ungrouped = model.ungroup_stack(stack_id); ungrouped.is_error()) {
+            dbgln("Unable to dissolve a single-tab stack after its tab closed: {}", ungrouped.error());
+            failed = true;
+            return;
+        }
+        changed = true;
+    };
+
+    auto maximum_depth = model.stack_count() + 1;
+    for (auto stack_id : ancestors) {
+        if (failed)
+            break;
+        normalize_single_leaf_stack(normalize_single_leaf_stack, stack_id, maximum_depth);
+    }
+    return changed;
+}
+
 void BrowserWindow::request_close_stack(WebView::StackId stack_id)
 {
     constexpr size_t maximum_stack_close_tabs = 100'000;
@@ -5650,9 +5756,12 @@ void BrowserWindow::request_close_stack(WebView::StackId stack_id)
         return;
     }
 
+    auto outer_stack_ancestors = stack_ancestors(current_stack->parent_stack);
     m_pending_stack_closes.append({ .stack_id = stack_id, .tab_ids = tab_ids });
     if (tab_ids.is_empty()) {
-        if (prune_pending_stack_closes())
+        bool topology_changed = prune_pending_stack_closes();
+        topology_changed |= normalize_closed_stack_ancestors(outer_stack_ancestors);
+        if (topology_changed)
             persist_stack_mutation();
         return;
     }

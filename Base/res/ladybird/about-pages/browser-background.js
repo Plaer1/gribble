@@ -17,7 +17,7 @@ const SUPPORTED_PATTERNS = Object.freeze([
     "clanker-emoji-drift", "clanker-matrix-rain", "clanker-emoji-rain", "clanker-blueprint",
     "synapse", "rain", "constellations", "perlin-flow", "petals", "sparkles", "embers",
 ]);
-const DEFAULT_PREFERENCES = Object.freeze({ enabled: false, pattern: "none", color: "", intensity: 0.65, size: 1 });
+const DEFAULT_PREFERENCES = Object.freeze({ enabled: false, pattern: "clanker-emoji-drift", color: "", intensity: 0.65, size: 2.3 });
 const root = document.documentElement;
 
 let generation = 0;

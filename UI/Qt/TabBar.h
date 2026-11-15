@@ -588,7 +588,6 @@ private:
     bool m_vertical_tabs_enabled { false };
     bool m_horizontal_tabs_at_bottom { false };
     bool m_tabs_on_top { false };
-    bool m_brand_band_below_tabs { false };
     QVariantAnimation* m_primary_strip_row_animation { nullptr };
     int m_primary_strip_row_height { 0 };
     bool m_primary_strip_row_visibility_initialized { false };

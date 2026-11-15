@@ -344,6 +344,8 @@ private:
     bool inline_address_target_is_current(WebView::SessionTabId, WebView::LogicalTabIdentity const&, u64 generation, LocationEdit const*) const;
     bool prune_pending_stack_closes();
     bool prune_empty_stack_subtree(WebView::StackId);
+    Vector<WebView::StackId> stack_ancestors(Optional<WebView::StackId>) const;
+    bool normalize_closed_stack_ancestors(Vector<WebView::StackId> const&);
     bool stack_has_protected_tabs(WebView::StackId) const;
     ErrorOr<WebView::StackId> wrap_stack_in_stack(WebView::StackId, String name);
     bool move_stack_to_window_from_context(WebView::StackId, BrowserWindow& target_window);

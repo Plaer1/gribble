@@ -280,8 +280,22 @@ def run_test(webdriver_binary):
                     };
                     (async () => {
                         const pattern = document.querySelector('#new-tab-background-pattern');
-                        await changeAndWait(pattern, 'clanker-matrix-rain', appearance => appearance.newTabBackground?.pattern === 'clanker-matrix-rain');
+                        const enabled = document.querySelector('#new-tab-background-enabled');
+                        const intensityGain = document.querySelector('#new-tab-background-intensity');
+                        const sizeGain = document.querySelector('#new-tab-background-size');
+                        if (pattern.value !== 'clanker-emoji-drift' || enabled.checked || Number(intensityGain.value) !== 100 || Number(sizeGain.value) !== 100)
+                            throw new Error(`Tuned defaults are not presented correctly: ${JSON.stringify({ pattern: pattern.value, enabled: enabled.checked, intensity: intensityGain.value, size: sizeGain.value })}`);
                         const disclosure = document.querySelector('#new-tab-background-advanced-controls');
+                        if (disclosure.open) throw new Error('Advanced controls should remain collapsed by default');
+                        const emojiGainKeys = ['driftSpeed', 'totalQuantity', 'rotationSpeed'];
+                        const emojiGainInputs = emojiGainKeys.map(key => document.querySelector(`input#background-control-clanker-emoji-drift-${key}`));
+                        const emojiGainRanges = emojiGainKeys.map(key => document.querySelector(`input#background-control-clanker-emoji-drift-${key}-range`));
+                        if (emojiGainInputs.some(input => !input || Number(input.value) !== 100)
+                            || emojiGainRanges.some(input => !input || Number(input.value) !== 100))
+                            throw new Error('Emoji drift speed, quantity, and rotation gain controls should each display 100% at the tuned baseline');
+                        await changeAndWait(intensityGain, '100', appearance => appearance.newTabBackground?.intensity === 0.65);
+                        await changeAndWait(sizeGain, '100', appearance => appearance.newTabBackground?.size === 2.3);
+                        await changeAndWait(pattern, 'clanker-matrix-rain', appearance => appearance.newTabBackground?.pattern === 'clanker-matrix-rain');
                         let disclosureOpened = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain']?.advancedSettings === true);
                         disclosure.querySelector('summary').click();
                         await disclosureOpened;
@@ -294,16 +308,28 @@ def run_test(webdriver_binary):
                         await disclosureOpened;
                         const gemSpeed = document.querySelector('input#background-control-clanker-gem-drift-driftSpeed');
                         await changeAndWait(gemSpeed, '275', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.driftSpeed === 275);
+                        const legacySize = document.querySelector('input#background-control-clanker-gem-drift-gemSizeVariation');
+                        const sizeFloor = document.querySelector('input#background-control-clanker-gem-drift-gemSizeFloor');
+                        const sizeCeiling = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling');
+                        if (legacySize || !sizeFloor || !sizeCeiling || Number(sizeFloor.value) !== 44.44444444444444 || Number(sizeCeiling.value) !== 155.55555555555556)
+                            throw new Error('Canonical particle bounds did not replace the visible legacy variation control');
+                        await changeAndWait(sizeFloor, '40', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 40);
                         await changeAndWait(pattern, 'clanker-matrix-rain', appearance => appearance.newTabBackground?.pattern === 'clanker-matrix-rain');
                         const retainedValue = document.querySelector('#background-control-clanker-matrix-rain-splashColorVariance')?.value;
                         if (retainedValue !== '0.32') throw new Error(`Off-step setting was not retained across pattern switch: ${retainedValue}`);
-                        const reset = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain'] === undefined && appearance.newTabBackground?.controls?.['clanker-gem-drift']?.driftSpeed === 275);
+                        const reset = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain'] === undefined && appearance.newTabBackground?.controls?.['clanker-gem-drift']?.driftSpeed === 275 && appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 40);
                         document.querySelector('#new-tab-background-reset-controls').click();
                         const afterReset = await reset;
                         await changeAndWait(pattern, 'clanker-kene-weave', appearance => appearance.newTabBackground?.pattern === 'clanker-kene-weave');
                         disclosureOpened = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.advancedSettings === true);
                         disclosure.querySelector('summary').click();
                         await disclosureOpened;
+                        const keneSpeedGain = document.querySelector('input#background-control-clanker-kene-weave-snakeSpeed');
+                        const keneSpeedRange = document.querySelector('input#background-control-clanker-kene-weave-snakeSpeed-range');
+                        if (!keneSpeedGain || Number(keneSpeedGain.value) !== 100 || !keneSpeedRange || Number(keneSpeedRange.value) !== 100)
+                            throw new Error('Kene speed number and slider should display 100% for tuned raw speed35');
+                        await changeAndWait(keneSpeedGain, '200', appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeed === 70);
+                        await changeAndWait(keneSpeedGain, '100', appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeed === 35);
                         const variationToggle = document.querySelector('input[data-background-control-pattern="clanker-kene-weave"][data-background-control-key="snakeSpeedVariationToggle"]');
                         await changeAndWait(variationToggle, true, appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeedVariationToggle === true);
                         const variation = document.querySelector('input#background-control-clanker-kene-weave-snakeSpeedVariation');
@@ -319,6 +345,7 @@ def run_test(webdriver_binary):
                             pattern: afterConditionalHide.newTabBackground.pattern,
                             matrixControlsRemoved: afterReset.newTabBackground.controls?.['clanker-matrix-rain'] === undefined,
                             gemDriftSpeed: afterReset.newTabBackground.controls?.['clanker-gem-drift']?.driftSpeed,
+                            gemDriftSizeFloor: afterReset.newTabBackground.controls?.['clanker-gem-drift']?.gemSizeFloor,
                             retainedConditionalValue: afterConditionalHide.newTabBackground.controls?.['clanker-kene-weave']?.snakeSpeedVariation,
                             conditionalInputHidden: document.querySelector('#background-control-clanker-kene-weave-snakeSpeedVariation') === null,
                         });
@@ -327,7 +354,7 @@ def run_test(webdriver_binary):
                     "args": [],
                 },
             )
-            assert background_controls == {"pattern": "clanker-kene-weave", "matrixControlsRemoved": True, "gemDriftSpeed": 275, "retainedConditionalValue": 45, "conditionalInputHidden": True}, background_controls
+            assert background_controls == {"pattern": "clanker-kene-weave", "matrixControlsRemoved": True, "gemDriftSpeed": 275, "gemDriftSizeFloor": 40, "retainedConditionalValue": 45, "conditionalInputHidden": True}, background_controls
 
             # Enabling the new-tab-only restriction from Never must persist an effective bar mode in one save.
             change("setAppearance", {"showBookmarksBar": "never", "bookmarksBarOnlyOnNewTab": False})

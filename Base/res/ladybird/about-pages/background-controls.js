@@ -20,16 +20,17 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
             "min": 1,
             "max": 64,
             "step": 1,
-            "default": 7,
+            "default": 36,
             "advanced": true
         },
         {
             "key": "snakeSpeed",
-            "label": "Snake speed",
+            "label": "Snake speed gain",
             "min": 25,
             "max": 500,
             "step": 5,
-            "default": 100,
+            "default": 35,
+            "displayBase": 35,
             "unit": "%",
             "advanced": true
         },
@@ -37,7 +38,7 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
             "key": "snakeSpeedVariationToggle",
             "label": "Vary speed per snake",
             "type": "toggle",
-            "default": false,
+            "default": true,
             "advanced": true
         },
         {
@@ -67,7 +68,7 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
             "min": 0,
             "max": 100,
             "step": 5,
-            "default": 0,
+            "default": 45,
             "unit": "%",
             "advanced": true
         },
@@ -85,7 +86,7 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
             "key": "shorterLastLonger",
             "label": "Shorter snakes last longer",
             "type": "toggle",
-            "default": false,
+            "default": true,
             "advanced": true
         },
         {
@@ -106,7 +107,7 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
             "key": "longerDisappearSooner",
             "label": "Longer snakes disappear sooner",
             "type": "toggle",
-            "default": false,
+            "default": true,
             "advanced": true
         },
         {
@@ -153,11 +154,32 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
         },
         {
             "key": "gemSizeVariation",
-            "label": "Size variation",
+            "label": "Legacy size variation",
             "min": 0,
             "max": 999,
             "step": 1,
             "default": 100,
+            "unit": "%",
+            "advanced": true,
+            "hidden": true
+        },
+        {
+            "key": "gemSizeFloor",
+            "label": "Minimum particle size",
+            "min": 0,
+            "max": 1000,
+            "step": "any",
+            "default": 44.44444444444444,
+            "unit": "%",
+            "advanced": true
+        },
+        {
+            "key": "gemSizeCeiling",
+            "label": "Maximum particle size",
+            "min": 0,
+            "max": 1000,
+            "step": "any",
+            "default": 155.55555555555556,
             "unit": "%",
             "advanced": true
         },
@@ -241,11 +263,12 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
         },
         {
             "key": "driftSpeed",
-            "label": "Drift speed",
+            "label": "Drift speed gain",
             "min": 0,
             "max": 200,
             "step": 5,
-            "default": 100,
+            "default": 10,
+            "displayBase": 10,
             "unit": "%",
             "advanced": true
         },
@@ -261,11 +284,32 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
         },
         {
             "key": "gemSizeVariation",
-            "label": "Size variation",
+            "label": "Legacy size variation",
             "min": 0,
             "max": 999,
             "step": 1,
-            "default": 100,
+            "default": 69,
+            "unit": "%",
+            "advanced": true,
+            "hidden": true
+        },
+        {
+            "key": "gemSizeFloor",
+            "label": "Minimum particle size",
+            "min": 0,
+            "max": 1000,
+            "step": "any",
+            "default": 61.66666666666667,
+            "unit": "%",
+            "advanced": true
+        },
+        {
+            "key": "gemSizeCeiling",
+            "label": "Maximum particle size",
+            "min": 0,
+            "max": 1000,
+            "step": "any",
+            "default": 138.33333333333334,
             "unit": "%",
             "advanced": true
         },
@@ -275,7 +319,7 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
             "min": 0,
             "max": 999,
             "step": 1,
-            "default": 100,
+            "default": 0,
             "unit": "%",
             "advanced": true
         },
@@ -291,11 +335,12 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
         },
         {
             "key": "totalQuantity",
-            "label": "Total quantity",
+            "label": "Quantity gain",
             "min": 0,
             "max": 250,
             "step": 5,
-            "default": 100,
+            "default": 145,
+            "displayBase": 145,
             "unit": "%",
             "advanced": true
         },
@@ -315,17 +360,18 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
             "min": 0,
             "max": 100,
             "step": 1,
-            "default": 35,
+            "default": 82,
             "unit": "%",
             "advanced": true
         },
         {
             "key": "rotationSpeed",
-            "label": "Rotation speed",
+            "label": "Rotation speed gain",
             "min": 0,
             "max": 500,
-            "step": 5,
-            "default": 100,
+            "step": "any",
+            "default": 3,
+            "displayBase": 3,
             "unit": "%",
             "advanced": true
         },
@@ -335,7 +381,7 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
             "min": 0,
             "max": 100,
             "step": 1,
-            "default": 30,
+            "default": 33,
             "unit": "%",
             "advanced": true
         },
@@ -796,6 +842,10 @@ export function normalizeBackgroundControls(raw)
             if (value !== undefined)
                 values[definition.key] = value;
         }
+        if ((pattern === "clanker-gem-drift" || pattern === "clanker-emoji-drift")
+            && typeof values.gemSizeFloor === "number" && typeof values.gemSizeCeiling === "number"
+            && values.gemSizeFloor > values.gemSizeCeiling)
+            values.gemSizeFloor = values.gemSizeCeiling;
         if (Object.keys(values).length > 0)
             normalized[pattern] = values;
     }
@@ -810,5 +860,31 @@ export function getBackgroundControls(pattern, allControls)
 
     const values = Object.fromEntries(definitions.map(definition => [definition.key, definition.default]));
     const normalized = normalizeBackgroundControls(allControls);
-    return Object.assign(values, normalized[pattern] || {});
+    const stored = isRecord(allControls) && isRecord(allControls[pattern]) ? allControls[pattern] : {};
+    Object.assign(values, normalized[pattern] || {});
+    if (pattern === "clanker-gem-drift" || pattern === "clanker-emoji-drift") {
+        const normalizedValues = normalized[pattern] || {};
+        const hasExplicitFloor = Object.hasOwn(normalizedValues, "gemSizeFloor");
+        const hasExplicitCeiling = Object.hasOwn(normalizedValues, "gemSizeCeiling");
+        const hasExplicitBounds = hasExplicitFloor || hasExplicitCeiling;
+        if (!hasExplicitBounds && Object.hasOwn(stored, "gemSizeVariation")) {
+            const legacyVariation = normalizeValue(BACKGROUND_EFFECT_CONTROLS[pattern].find(definition => definition.key === "gemSizeVariation"), stored.gemSizeVariation);
+            if (legacyVariation !== undefined) {
+                const span = legacyVariation * (5 / 9);
+                values.gemSizeFloor = Math.max(100 / 6, 100 - span);
+                values.gemSizeCeiling = 100 + span;
+                values.legacySizeVariation = legacyVariation;
+            }
+        } else {
+            const legacyVariation = Object.hasOwn(normalizedValues, "gemSizeVariation") ? normalizedValues.gemSizeVariation : values.gemSizeVariation;
+            const span = legacyVariation * (5 / 9);
+            if (!hasExplicitFloor)
+                values.gemSizeFloor = Math.max(100 / 6, 100 - span);
+            if (!hasExplicitCeiling)
+                values.gemSizeCeiling = 100 + span;
+        }
+        if (values.gemSizeFloor > values.gemSizeCeiling)
+            values.gemSizeFloor = values.gemSizeCeiling;
+    }
+    return values;
 }

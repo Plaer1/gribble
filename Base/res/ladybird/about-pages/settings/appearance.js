@@ -13,7 +13,6 @@ const browserUIDensity = document.querySelector("#browser-ui-density");
 const chromeRoundness = document.querySelector("#chrome-roundness");
 const chromeRoundnessRange = document.querySelector("#chrome-roundness-range");
 const lowMotion = document.querySelector("#low-motion");
-const brandBandBelowTabs = document.querySelector("#brand-band-below-tabs");
 const showStatusBar = document.querySelector("#show-status-bar");
 const compactTabTitles = document.querySelector("#compact-tab-titles");
 const newTabBackgroundBaseColor = document.querySelector("#new-tab-background-base-color");
@@ -30,7 +29,7 @@ const newTabBackgroundAdvancedControls = document.querySelector("#new-tab-backgr
 const newTabBackgroundControlList = document.querySelector("#new-tab-background-control-list");
 const newTabBackgroundControlsEmpty = document.querySelector("#new-tab-background-controls-empty");
 const newTabBackgroundResetControls = document.querySelector("#new-tab-background-reset-controls");
-const DEFAULT_NEW_TAB_BACKGROUND = Object.freeze({ baseColor: "", enabled: false, pattern: "none", color: "", intensity: 0.65, size: 1, controls: {} });
+const DEFAULT_NEW_TAB_BACKGROUND = Object.freeze({ baseColor: "", enabled: false, pattern: "clanker-emoji-drift", color: "", intensity: 0.65, size: 2.3, controls: {} });
 const SUPPORTED_NEW_TAB_PATTERNS = new Set(["none", "dots", "clanker-routefield", "clanker-kene-weave", "clanker-gem-drift", "clanker-emoji-drift", "clanker-matrix-rain", "clanker-emoji-rain", "clanker-blueprint", "synapse", "rain", "constellations", "perlin-flow", "petals", "sparkles", "embers"]);
 
 function segmentedValue(control) {
@@ -40,6 +39,18 @@ function segmentedValue(control) {
 function setSegmentedValue(control, value) {
     for (const input of control.querySelectorAll("input")) input.checked = input.value === value;
 }
+
+const BACKGROUND_GAIN_BASELINES = Object.freeze({ intensity: 0.65, size: 2.3 });
+const gainFromRaw = (value, baseline) => value * 100 / baseline;
+const rawFromGain = (value, baseline) => value * baseline / 100;
+const gainLabel = value => `${Number(value.toFixed(2))}%`;
+const configureGainRange = (control, minimum, maximum, step, baseline) => {
+    control.min = String(gainFromRaw(minimum, baseline));
+    control.max = String(gainFromRaw(maximum, baseline));
+    control.step = String(gainFromRaw(step, baseline));
+};
+configureGainRange(newTabBackgroundIntensity, 0, 1, 0.01, BACKGROUND_GAIN_BASELINES.intensity);
+configureGainRange(newTabBackgroundSize, 0.25, 3, 0.05, BACKGROUND_GAIN_BASELINES.size);
 
 let APPEARANCE = {};
 let AVAILABLE_BROWSER_FONT_FAMILIES = [];
@@ -100,7 +111,7 @@ function renderBackgroundControls({ preserveFocused = true } = {})
     let count = 0;
     for (const definition of definitions) {
         // advancedSettings is the disclosure's persisted open state, not an individual control.
-        if (definition.key === "advancedSettings")
+        if (definition.key === "advancedSettings" || definition.hidden === true)
             continue;
         if (!controlValueIsVisible(definition, values))
             continue;
@@ -132,22 +143,30 @@ function renderBackgroundControls({ preserveFocused = true } = {})
             });
             inputs.append(input);
         } else {
+            const displayBase = Number.isFinite(definition.displayBase) && definition.displayBase > 0 ? definition.displayBase : null;
+            const toDisplay = value => displayBase ? gainFromRaw(value, displayBase) : value;
+            const fromDisplay = value => displayBase ? rawFromGain(value, displayBase) : value;
+            const dynamicMinimum = definition.key === "gemSizeCeiling" ? values.gemSizeFloor : definition.min;
+            const dynamicMaximum = definition.key === "gemSizeFloor" ? values.gemSizeCeiling : definition.max;
+            const displayMinimum = toDisplay(dynamicMinimum);
+            const displayMaximum = toDisplay(dynamicMaximum);
+            const displayStep = definition.step === "any" ? "any" : toDisplay(definition.step);
             const range = document.createElement("input");
             range.type = "range";
-            range.min = String(definition.min);
-            range.max = String(definition.max);
-            range.step = String(definition.step);
-            range.value = String(values[definition.key]);
+            range.min = String(displayMinimum);
+            range.max = String(displayMaximum);
+            range.step = String(displayStep);
+            range.value = String(toDisplay(values[definition.key]));
             range.id = `${id}-range`;
             range.setAttribute("aria-label", `${definition.label} slider`);
             range.dataset.backgroundControlKey = definition.key;
             range.dataset.backgroundControlPattern = pattern;
             const number = document.createElement("input");
             number.type = "number";
-            number.min = String(definition.min);
-            number.max = String(definition.max);
+            number.min = String(displayMinimum);
+            number.max = String(displayMaximum);
             number.step = "any";
-            number.value = String(values[definition.key]);
+            number.value = String(toDisplay(values[definition.key]));
             number.id = id;
             number.setAttribute("aria-label", `${definition.label} value`);
             number.dataset.backgroundControlKey = definition.key;
@@ -162,7 +181,7 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                 const parsed = Number(raw);
                 if (!Number.isFinite(parsed))
                     return;
-                const bounded = Math.max(definition.min, Math.min(definition.max, parsed));
+                const bounded = Math.max(displayMinimum, Math.min(displayMaximum, parsed));
                 if (source === range) {
                     number.value = range.value;
                 } else {
@@ -181,7 +200,9 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                 rangeDirty = true;
             });
             number.addEventListener("input", () => updatePairedControl(number.value, number));
-            const rangePrecision = (() => {
+            const rawStepPrecision = (() => {
+                if (definition.step === "any")
+                    return null;
                 const text = String(definition.step).toLowerCase();
                 const [coefficient, exponentText] = text.split("e");
                 const fractionalDigits = coefficient.includes(".") ? coefficient.length - coefficient.indexOf(".") - 1 : 0;
@@ -192,14 +213,16 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                 if (!rangeDirty)
                     return;
                 rangeDirty = false;
-                const parsed = Number(range.value);
-                if (!Number.isFinite(parsed))
+                const displayed = Number(range.value);
+                if (!Number.isFinite(displayed))
                     return;
-                const bounded = Math.max(definition.min, Math.min(definition.max, parsed));
-                const precisionScale = 10 ** rangePrecision;
-                const value = Math.round(bounded * precisionScale) / precisionScale;
-                number.value = String(value);
-                range.value = String(value);
+                const boundedDisplay = Math.max(displayMinimum, Math.min(displayMaximum, displayed));
+                const rawValue = fromDisplay(boundedDisplay);
+                const precisionScale = rawStepPrecision === null ? null : 10 ** rawStepPrecision;
+                const value = precisionScale === null ? rawValue : Math.round(rawValue * precisionScale) / precisionScale;
+                const displayedValue = toDisplay(value);
+                number.value = String(displayedValue);
+                range.value = String(displayedValue);
                 lastDisplayedRangeValue = range.value;
                 const lastValid = getBackgroundControls(pattern, currentNewTabBackground().controls)[definition.key];
                 if (Object.is(lastValid, value))
@@ -215,16 +238,19 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                 const raw = number.value.trim();
                 const parsed = raw ? Number(raw) : Number.NaN;
                 if (!Number.isFinite(parsed)) {
-                    number.value = String(lastValid);
-                    range.value = String(lastValid);
+                    number.value = String(toDisplay(lastValid));
+                    range.value = String(toDisplay(lastValid));
                     lastDisplayedRangeValue = range.value;
                     return;
                 }
-                const bounded = Math.max(definition.min, Math.min(definition.max, parsed));
-                number.value = String(bounded);
-                range.value = String(bounded);
+                const boundedDisplay = Math.max(displayMinimum, Math.min(displayMaximum, parsed));
+                const value = fromDisplay(boundedDisplay);
+                const displayedValue = toDisplay(value);
+                number.value = String(displayedValue);
+                range.value = String(displayedValue);
                 lastDisplayedRangeValue = range.value;
-                updateBackgroundControlValue(pattern, definition.key, bounded, true);
+                if (!Object.is(lastValid, value))
+                    updateBackgroundControlValue(pattern, definition.key, value, true);
             });
             inputs.append(range, number, output);
         }
@@ -275,7 +301,6 @@ const loadSettings = settings => {
     chromeRoundness.value = String(Number.isInteger(APPEARANCE.chromeRoundness) ? APPEARANCE.chromeRoundness : 50);
     chromeRoundnessRange.value = chromeRoundness.value;
     lowMotion.checked = APPEARANCE.lowMotion === true;
-    brandBandBelowTabs.checked = APPEARANCE.brandBandBelowTabs === true;
     showStatusBar.checked = APPEARANCE.showStatusBar === true;
     compactTabTitles.checked = !!APPEARANCE.compactTabTitles;
     const background = APPEARANCE.newTabBackground || DEFAULT_NEW_TAB_BACKGROUND;
@@ -287,10 +312,10 @@ const loadSettings = settings => {
     newTabBackgroundAutoColor.checked = !/^#[0-9a-f]{6}$/i.test(background.color || "");
     newTabBackgroundColor.disabled = newTabBackgroundAutoColor.checked;
     newTabBackgroundColor.value = newTabBackgroundAutoColor.checked ? "#62c7e8" : background.color;
-    newTabBackgroundIntensity.value = String(background.intensity ?? 0.65);
-    newTabBackgroundIntensityValue.value = Number(newTabBackgroundIntensity.value).toFixed(2);
-    newTabBackgroundSize.value = String(background.size ?? 1);
-    newTabBackgroundSizeValue.value = `${Number(newTabBackgroundSize.value).toFixed(2)}×`;
+    newTabBackgroundIntensity.value = String(gainFromRaw(background.intensity ?? BACKGROUND_GAIN_BASELINES.intensity, BACKGROUND_GAIN_BASELINES.intensity));
+    newTabBackgroundIntensityValue.value = gainLabel(Number(newTabBackgroundIntensity.value));
+    newTabBackgroundSize.value = String(gainFromRaw(background.size ?? BACKGROUND_GAIN_BASELINES.size, BACKGROUND_GAIN_BASELINES.size));
+    newTabBackgroundSizeValue.value = gainLabel(Number(newTabBackgroundSize.value));
     renderBackgroundControls();
 };
 
@@ -365,11 +390,6 @@ lowMotion.addEventListener("change", () => {
     saveAppearance();
 });
 
-brandBandBelowTabs.addEventListener("change", () => {
-    APPEARANCE.brandBandBelowTabs = brandBandBelowTabs.checked;
-    saveAppearance();
-});
-
 showStatusBar.addEventListener("change", () => {
     APPEARANCE.showStatusBar = showStatusBar.checked;
     saveAppearance();
@@ -419,10 +439,10 @@ newTabBackgroundAutoColor.addEventListener("change", () => {
     updateNewTabBackground("color", newTabBackgroundAutoColor.checked ? "" : newTabBackgroundColor.value.toLowerCase());
 });
 newTabBackgroundColor.addEventListener("change", () => updateNewTabBackground("color", newTabBackgroundColor.value.toLowerCase()));
-newTabBackgroundIntensity.addEventListener("input", () => { newTabBackgroundIntensityValue.value = Number(newTabBackgroundIntensity.value).toFixed(2); });
-newTabBackgroundIntensity.addEventListener("change", () => updateNewTabBackground("intensity", Number(newTabBackgroundIntensity.value)));
-newTabBackgroundSize.addEventListener("input", () => { newTabBackgroundSizeValue.value = `${Number(newTabBackgroundSize.value).toFixed(2)}×`; });
-newTabBackgroundSize.addEventListener("change", () => updateNewTabBackground("size", Number(newTabBackgroundSize.value)));
+newTabBackgroundIntensity.addEventListener("input", () => { newTabBackgroundIntensityValue.value = gainLabel(Number(newTabBackgroundIntensity.value)); });
+newTabBackgroundIntensity.addEventListener("change", () => updateNewTabBackground("intensity", rawFromGain(Number(newTabBackgroundIntensity.value), BACKGROUND_GAIN_BASELINES.intensity)));
+newTabBackgroundSize.addEventListener("input", () => { newTabBackgroundSizeValue.value = gainLabel(Number(newTabBackgroundSize.value)); });
+newTabBackgroundSize.addEventListener("change", () => updateNewTabBackground("size", rawFromGain(Number(newTabBackgroundSize.value), BACKGROUND_GAIN_BASELINES.size)));
 
 document.addEventListener("WebUIMessage", event => {
     if (event.detail.name === "loadFeatures") {

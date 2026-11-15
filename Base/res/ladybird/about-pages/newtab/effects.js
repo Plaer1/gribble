@@ -51,14 +51,200 @@ const JUNCTION_RARE_UPWARD_PROBABILITY = 1 / 10000;
 // without the reference app's remote emoji catalogue.
 const LOCAL_EMOJI_GLYPHS = Object.freeze(['✨', '🌟', '💫', '🌸', '🍃', '🦋', '🌙', '☀️']);
 const LOCAL_STANDARD_EMOJI_FILES = Object.freeze([
-  'emoji_u1f600.svg', 'emoji_u1f602.svg', 'emoji_u1f609.svg', 'emoji_u1f60d.svg',
-  'emoji_u1f44d.svg', 'emoji_u1f436.svg', 'emoji_u1f431.svg', 'emoji_u1f338.svg',
-  'emoji_u1f98b.svg', 'emoji_u1f31f.svg', 'emoji_u1f680.svg', 'emoji_u1f355.svg',
+  'emoji_u00a9.svg',
+  'emoji_u1f197.svg',
+  'emoji_u1f30b.svg',
+  'emoji_u1f31f.svg',
+  'emoji_u1f321.svg',
+  'emoji_u1f32f.svg',
+  'emoji_u1f337.svg',
+  'emoji_u1f338.svg',
+  'emoji_u1f33f.svg',
+  'emoji_u1f347.svg',
+  'emoji_u1f34e.svg',
+  'emoji_u1f355.svg',
+  'emoji_u1f359.svg',
+  'emoji_u1f360.svg',
+  'emoji_u1f367.svg',
+  'emoji_u1f36f.svg',
+  'emoji_u1f377.svg',
+  'emoji_u1f381.svg',
+  'emoji_u1f39e.svg',
+  'emoji_u1f3a7.svg',
+  'emoji_u1f3b0.svg',
+  'emoji_u1f3b9.svg',
+  'emoji_u1f3c9.svg',
+  'emoji_u1f3d3.svg',
+  'emoji_u1f3de.svg',
+  'emoji_u1f40c.svg',
+  'emoji_u1f41d.svg',
+  'emoji_u1f429.svg',
+  'emoji_u1f431.svg',
+  'emoji_u1f436.svg',
+  'emoji_u1f438.svg',
+  'emoji_u1f44a.svg',
+  'emoji_u1f44d.svg',
+  'emoji_u1f463.svg',
+  'emoji_u1f480.svg',
+  'emoji_u1f495.svg',
+  'emoji_u1f49c.svg',
+  'emoji_u1f4aa.svg',
+  'emoji_u1f4bf.svg',
+  'emoji_u1f4e0.svg',
+  'emoji_u1f4fa.svg',
+  'emoji_u1f52c.svg',
+  'emoji_u1f58d.svg',
+  'emoji_u1f5e3.svg',
+  'emoji_u1f600.svg',
+  'emoji_u1f602.svg',
+  'emoji_u1f604.svg',
+  'emoji_u1f609.svg',
+  'emoji_u1f60d.svg',
+  'emoji_u1f60e.svg',
+  'emoji_u1f615.svg',
+  'emoji_u1f61c.svg',
+  'emoji_u1f624.svg',
+  'emoji_u1f62b.svg',
+  'emoji_u1f631.svg',
+  'emoji_u1f641.svg',
+  'emoji_u1f64c.svg',
+  'emoji_u1f680.svg',
+  'emoji_u1f69c.svg',
+  'emoji_u1f6d1.svg',
+  'emoji_u1f6f8.svg',
+  'emoji_u1f912.svg',
+  'emoji_u1f921.svg',
+  'emoji_u1f92a.svg',
+  'emoji_u1f940.svg',
+  'emoji_u1f94a.svg',
+  'emoji_u1f952.svg',
+  'emoji_u1f95b.svg',
+  'emoji_u1f963.svg',
+  'emoji_u1f96a.svg',
+  'emoji_u1f973.svg',
+  'emoji_u1f980.svg',
+  'emoji_u1f98a.svg',
+  'emoji_u1f98b.svg',
+  'emoji_u1f9a0.svg',
+  'emoji_u1f9c0.svg',
+  'emoji_u1f9c7.svg',
+  'emoji_u1f9e6.svg',
+  'emoji_u1f9f5.svg',
+  'emoji_u1fa75.svg',
+  'emoji_u1fa82.svg',
+  'emoji_u1fa95.svg',
+  'emoji_u1faab.svg',
+  'emoji_u1fab8.svg',
+  'emoji_u1fad1.svg',
+  'emoji_u1fad8.svg',
+  'emoji_u1fae3.svg',
+  'emoji_u231a.svg',
+  'emoji_u260e.svg',
+  'emoji_u263a.svg',
+  'emoji_u264e.svg',
+  'emoji_u2665.svg',
+  'emoji_u26a0.svg',
+  'emoji_u26d3.svg',
+  'emoji_u270f.svg',
+  'emoji_u2b50.svg'
 ]);
 const LOCAL_KITCHEN_EMOJI_FILES = Object.freeze([
-  'k_1f600_1f601.webp', 'k_1f602_1f603.webp', 'k_1f60d_1f60e.webp', 'k_1f44d_1f451.webp',
-  'k_1f436_1f437.webp', 'k_1f431_1f433.webp', 'k_1f338_1f339.webp', 'k_1f31f_1f321_fe0f.webp',
-  'k_1f680_1f69a.webp', 'k_1f355_1f357.webp', 'k_1f98b_1f98c.webp', 'k_1f49c_1f49d.webp',
+  'k_1f004_1f0cf.webp',
+  'k_1f193_1f4ca.webp',
+  'k_1f198_1f440.webp',
+  'k_1f304_1f3ce_fe0f.webp',
+  'k_1f30a_1f6b2.webp',
+  'k_1f31a_1f337.webp',
+  'k_1f31f_1f321_fe0f.webp',
+  'k_1f31f_1f3a4.webp',
+  'k_1f329_fe0f_1f947.webp',
+  'k_1f32d_2764_fe0f_200d_1fa79.webp',
+  'k_1f333_1f58d_fe0f.webp',
+  'k_1f338_1f339.webp',
+  'k_1f338_1f42f.webp',
+  'k_1f33c_1f430.webp',
+  'k_1f341_1fa70.webp',
+  'k_1f347_1f628.webp',
+  'k_1f34c_1f622.webp',
+  'k_1f353_1f373.webp',
+  'k_1f355_1f357.webp',
+  'k_1f358_1f433.webp',
+  'k_1f35e_1f3a7.webp',
+  'k_1f363_1f4c9.webp',
+  'k_1f368_1f642_200d_2194_fe0f.webp',
+  'k_1f36e_1f636_200d_1f32b_fe0f.webp',
+  'k_1f373_26ce.webp',
+  'k_1f37d_fe0f_1f606.webp',
+  'k_1f381_1fa70.webp',
+  'k_1f388_1f4f0.webp',
+  'k_1f39e_fe0f_1f4ab.webp',
+  'k_1f3a2_1f925.webp',
+  'k_1f3a8_1f451.webp',
+  'k_1f3ae_1f92a.webp',
+  'k_1f3b3_1f40d.webp',
+  'k_1f3ba_1f42e.webp',
+  'k_1f3c6_1f508.webp',
+  'k_1f3cf_1f587_fe0f.webp',
+  'k_1f3d5_fe0f_1f971.webp',
+  'k_1f3e0_1f4e0.webp',
+  'k_1f409_1f618.webp',
+  'k_1f414_1f428.webp',
+  'k_1f41f_1fada.webp',
+  'k_1f42d_1f9a9.webp',
+  'k_1f431_1f433.webp',
+  'k_1f435_1f4a1.webp',
+  'k_1f436_1f437.webp',
+  'k_1f43c_1fab3.webp',
+  'k_1f44d_1f451.webp',
+  'k_1f44d_2604_fe0f.webp',
+  'k_1f460_1f4a5.webp',
+  'k_1f47d_1f497.webp',
+  'k_1f48c_1f680.webp',
+  'k_1f494_1f636.webp',
+  'k_1f498_1fa75.webp',
+  'k_1f49c_1f49d.webp',
+  'k_1f49e_1f9c7.webp',
+  'k_1f4aa_26f0_fe0f.webp',
+  'k_1f4b8_1f9a0.webp',
+  'k_1f4c9_1f9e6.webp',
+  'k_1f4e3_1f6cd_fe0f.webp',
+  'k_1f4f7_1f9f3.webp',
+  'k_1f514_1f602.webp',
+  'k_1f573_fe0f_1f916.webp',
+  'k_1f5bc_fe0f_1f911.webp',
+  'k_1f5f3_fe0f_1f916.webp',
+  'k_1f600_1f601.webp',
+  'k_1f602_1f603.webp',
+  'k_1f603_1f94e.webp',
+  'k_1f608_1fa84.webp',
+  'k_1f60d_1f60e.webp',
+  'k_1f60e_1f61f.webp',
+  'k_1f613_1f9a8.webp',
+  'k_1f619_1f633.webp',
+  'k_1f61e_1fad7.webp',
+  'k_1f624_1f9c4.webp',
+  'k_1f62a_1f975.webp',
+  'k_1f62f_1f97a.webp',
+  'k_1f635_1f9e9.webp',
+  'k_1f642_200d_2195_fe0f_2651.webp',
+  'k_1f680_1f69a.webp',
+  'k_1f682_1f974.webp',
+  'k_1f6b2_1f96d.webp',
+  'k_1f6f6_264b.webp',
+  'k_1f913_1f98a.webp',
+  'k_1f922_1fae0.webp',
+  'k_1f92b_1f997.webp',
+  'k_1f945_1fa75.webp',
+  'k_1f952_1fae6.webp',
+  'k_1f968_1faa4.webp',
+  'k_1f976_1f9e9.webp',
+  'k_1f98b_1f98c.webp',
+  'k_1f98b_26d3_fe0f.webp',
+  'k_1f9c7_1fa84.webp',
+  'k_1f9ff_1fab3.webp',
+  'k_1faab_263a_fe0f.webp',
+  'k_1fae6_26c5.webp',
+  'k_2b50_ae_fe0f.webp'
 ]);
 const LOCAL_EMOJI_INVALIDATORS = new Set();
 const MAX_OWNED_WIDGET_OBSTACLES = 48;
@@ -88,13 +274,43 @@ function localEmojiAssetList(documentObject, cache) {
   });
 }
 
-function chooseEmojiArtwork(assets, controls, random) {
+function createEmojiDeck(items, seed) {
+  let cycle = 0;
+  let order = [];
+  let cursor = 0;
+  const refill = () => {
+    order = items.slice();
+    let state = (Math.floor(seed * 65537 + cycle * 2654435761) >>> 0) || 1;
+    const random = () => { state = (state * 1664525 + 1013904223) >>> 0; return state / 0x100000000; };
+    for (let index = order.length - 1; index > 0; index--) {
+      const selected = Math.floor(random() * (index + 1));
+      [order[index], order[selected]] = [order[selected], order[index]];
+    }
+    cursor = 0;
+    cycle++;
+  };
+  return {
+    next() {
+      if (!items.length) return null;
+      if (cursor >= order.length) refill();
+      if (!order.length) refill();
+      return order[cursor++];
+    },
+  };
+}
+
+function createEmojiDecks(assets, controls, seed) {
   const standard = assets.filter(asset => asset.kind === 'standard');
   const kitchen = assets.filter(asset => asset.kind === 'kitchen');
-  let pool;
-  if (controls.useOneEmojiPool) pool = assets;
-  else pool = random() < controls.emojiKitchenLikelihood ? kitchen : standard;
-  return pool.length ? pool[Math.floor(random() * pool.length)] : null;
+  if (controls.useOneEmojiPool) return { unified: createEmojiDeck([...standard, ...kitchen], seed), standard: null, kitchen: null };
+  return { unified: null, standard: createEmojiDeck(standard, seed + 101), kitchen: createEmojiDeck(kitchen, seed + 211) };
+}
+
+function chooseEmojiArtwork(decks, controls, random) {
+  if (!decks) return null;
+  if (decks.unified) return decks.unified.next();
+  const deck = random() < controls.emojiKitchenLikelihood ? decks.kitchen : decks.standard;
+  return deck?.next() || null;
 }
 
 function createOwnedWidgetObstacleCache(documentObject, host) {
@@ -264,7 +480,7 @@ function assignSplashStyle(drop, scene, controls, random) {
   // A Matrix drop can become a rare native emoji, so identity follows the
   // selected glyph on every restyle rather than just the scene mode.
   drop.emoji = scene.emojiIdentities.has(drop.ch);
-  drop.artwork = drop.emoji ? chooseEmojiArtwork(scene.emojiAssets || [], controls, random) : null;
+  drop.artwork = drop.emoji ? chooseEmojiArtwork(scene.emojiDecks, controls, random) : null;
 }
 
 function resetSplashDrop(drop, scene, controls, random) {
@@ -326,6 +542,7 @@ function createJunctionRainScene({ width, height, size = 1, mode = 'matrix', con
     emojiCharset: emoji.length ? emoji : ['✨'],
     emojiIdentities: new Set(emoji.length ? emoji : ['✨']),
     emojiAssets,
+    emojiDecks: createEmojiDecks(emojiAssets, controls, safeWidth * 31 + safeHeight * 17 + fontSize),
     variety: [],
     drops: [],
     accumulator: 0,
@@ -344,7 +561,7 @@ function sourceFrame(scene, controls, hitAt, random) {
       drop.ch = randomSplashChar(scene, controls, random);
       // Full-charset flicker may select a rare emoji in Matrix mode.
       drop.emoji = scene.emojiIdentities.has(drop.ch);
-      drop.artwork = drop.emoji ? chooseEmojiArtwork(scene.emojiAssets || [], controls, random) : null;
+      drop.artwork = drop.emoji ? chooseEmojiArtwork(scene.emojiDecks, controls, random) : null;
     }
     // Source is `vy -= .015 * gravity` because its default travels upward.
     // The Open Clank host keeps downward as the normal direction.
@@ -834,7 +1051,12 @@ function driftRendererControls(raw = {}) {
   return {
     driftSpeed: finite(raw.driftSpeed, 100, 0, 500) / 100,
     driftSpeedVariation: finite(raw.driftSpeedVariation, 20, 0, 100) / 100,
-    sizeVariation: finite(raw.gemSizeVariation, 100, 0, 999) / 100,
+    gemSizeFloor: raw.gemSizeFloor != null && Number.isFinite(Number(raw.gemSizeFloor)) ? finite(raw.gemSizeFloor, 0, 0, 1000) : null,
+    gemSizeCeiling: raw.gemSizeCeiling != null && Number.isFinite(Number(raw.gemSizeCeiling)) ? finite(raw.gemSizeCeiling, 0, 0, 1000) : null,
+    legacySizeVariation: raw.legacySizeVariation != null
+      ? finite(raw.legacySizeVariation, 100, 0, 999)
+      : raw.gemSizeFloor == null && raw.gemSizeCeiling == null
+        ? finite(raw.gemSizeVariation, 100, 0, 999) : null,
     intensityVariation: finite(raw.intensityVariation, 100, 0, 999) / 100,
     middleIntensity: finite(raw.middleIntensity, 100, 0, 200) / 100,
     totalQuantity: finite(raw.totalQuantity, 100, 0, 250) / 100,
@@ -906,24 +1128,30 @@ function sourceSmoothNoise(x, y) {
   return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
 }
 
-function sourcePointOnPolyline(points, progress) {
-  if (!points.length) return { x: 0, y: 0 };
-  const lengths = [];
-  let total = 0;
+function sourcePolyline(points) {
+  const cumulative = [0];
   for (let index = 1; index < points.length; index++) {
-    const length = Math.hypot(points[index].x - points[index - 1].x, points[index].y - points[index - 1].y);
-    lengths.push(length);
-    total += length;
+    cumulative.push(cumulative[index - 1] + Math.hypot(points[index].x - points[index - 1].x, points[index].y - points[index - 1].y));
   }
-  let target = ((progress % 1) + 1) % 1 * total;
-  for (let index = 0; index < lengths.length; index++) {
-    if (target <= lengths[index]) {
-      const amount = lengths[index] ? target / lengths[index] : 0;
-      return { x: points[index].x + (points[index + 1].x - points[index].x) * amount, y: points[index].y + (points[index + 1].y - points[index].y) * amount };
-    }
-    target -= lengths[index];
+  return { points, cumulative, total: cumulative[cumulative.length - 1] || 0 };
+}
+
+function sourcePointOnPolyline(route, progress) {
+  const { points, cumulative, total } = route;
+  if (!points?.length) return { x: 0, y: 0 };
+  if (points.length === 1 || total <= 0) return points[0];
+  const target = (((progress % 1) + 1) % 1) * total;
+  let low = 1, high = cumulative.length - 1;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (cumulative[middle] < target) low = middle + 1;
+    else high = middle;
   }
-  return points[points.length - 1];
+  const endIndex = low, startIndex = endIndex - 1;
+  const segmentLength = cumulative[endIndex] - cumulative[startIndex];
+  const amount = segmentLength > 0 ? (target - cumulative[startIndex]) / segmentLength : 0;
+  const start = points[startIndex], end = points[endIndex];
+  return { x: start.x + (end.x - start.x) * amount, y: start.y + (end.y - start.y) * amount };
 }
 
 function sourceSafeBounds(width, height, size) {
@@ -1087,7 +1315,7 @@ function makeKeneScene(width,height,size,documentObject,colors,staticScale,contr
   const sceneSeed=sourceNoise(width*31+height*17+Math.round(size*100))*10000,starts=junctionNodes.filter(outside);
   const randomWalk=seed=>{let current=starts[Math.floor(sourceNoise(seed)*starts.length)];if(!current)return[];let previous=null,points=[{x:current.x,y:current.y}];for(let step=0;step<48;step++){let candidates=[...current.neighbors.values()].filter(node=>node!==previous&&outside(node));if(!candidates.length)candidates=[...current.neighbors.values()].filter(outside);if(!candidates.length)break;const choice=Math.floor(sourceNoise(seed+step*37+current.x*.013+current.y*.017)*candidates.length),next=candidates[Math.min(choice,candidates.length-1)];if(!next)break;points.push({x:next.x,y:next.y});previous=current;current=next;}return points;};
   const snakePoints=Array.from({length:36},(_,i)=>randomWalk(sceneSeed+i*113)).filter(route=>route.length>1).slice(0,24);
-  const snakeRoutes=snakePoints.map(points=>{const cumulative=[0];for(let i=1;i<points.length;i++)cumulative.push(cumulative[i-1]+Math.hypot(points[i].x-points[i-1].x,points[i].y-points[i-1].y));return{points,cumulative,total:cumulative[cumulative.length-1]||1};});
+  const snakeRoutes=snakePoints.map(sourcePolyline);
   const snakes=Array.from({length:64},(_,index)=>{const seed=sceneSeed+index*131;return{routeIndex:snakeRoutes.length?Math.floor(sourceNoise(seed)*snakeRoutes.length):0,reverse:sourceNoise(seed+17)>.5,progress:sourceNoise(seed+23),cycle:0,lengthNoise:sourceNoise(seed+43),lifetimeNoise:sourceNoise(seed+61),speedNoise:sourceNoise(seed+71),lastTime:0,transitionAlpha:1,lastHead:null};});
   const staticCanvas=documentObject.createElement('canvas'),pixelRatio=Math.min(MAX_DPR,staticScale);
   staticCanvas.width=Math.max(1,Math.floor(width*pixelRatio));staticCanvas.height=Math.max(1,Math.floor(height*pixelRatio));
@@ -1123,7 +1351,7 @@ function drawKene(context,scene,time,pref,colors,reducedMotion,controls) {
       scene.snakeRoutes.forEach((candidate,index)=>{const endpoint=nextReverse?candidate.points[candidate.points.length-1]:candidate.points[0],distance=Math.hypot(endpoint.x-anchor.x,endpoint.y-anchor.y);if(distance<bestDistance){bestDistance=distance;bestIndex=index;}});
       snake.routeIndex=bestIndex;snake.reverse=nextReverse;snake.cycle++;snake.lengthNoise=sourceNoise(scene.snakeSeed+signalIndex*131+snake.cycle*47+43);snake.lifetimeNoise=sourceNoise(scene.snakeSeed+signalIndex*131+snake.cycle*47+61);snake.speedNoise=sourceNoise(scene.snakeSeed+signalIndex*131+snake.cycle*47+71);snake.transitionAlpha=1;}
     const progress=Math.max(0,Math.min(1,snake.progress)),route=scene.snakeRoutes[snake.routeIndex],reverse=snake.reverse,headProgress=reverse?1-progress:progress,headColorIndex=Math.floor(sourceNoise(random+31)*colors.length),tail=[];
-    for(let step=tailSteps;step>=0;step--){const pointProgress=headProgress+(reverse?step:-step)*.0024;if(pointProgress>=0&&pointProgress<=1)tail.push(sourcePointOnPolyline(route.points,pointProgress));}
+    for(let step=tailSteps;step>=0;step--){const pointProgress=headProgress+(reverse?step:-step)*.0024;if(pointProgress>=0&&pointProgress<=1)tail.push(sourcePointOnPolyline(route,pointProgress));}
     if(tail.length<2)continue;
     const fadeIn=Math.min(2200,duration*.5),elapsedMs=progress*duration,fadeInAlpha=elapsedMs<fadeIn?Math.max(0,elapsedMs/fadeIn):1,remaining=(1-progress)*duration,fadeOut=Math.min(2200,duration*.5),fadeOutAlpha=remaining<fadeOut?Math.max(0,remaining/fadeOut):1;
     const fade=Math.max(Math.min(1,fadeInAlpha,fadeOutAlpha),snake.transitionAlpha);snake.transitionAlpha=Math.max(0,snake.transitionAlpha-elapsed/2200);
@@ -1238,17 +1466,30 @@ function boundedSpriteDpr(sides, requestedDpr, maxPixels) {
   return dpr;
 }
 
+function sourceDriftRadius(shard, size, controls) {
+  if (controls.legacySizeVariation != null) {
+    const variation = controls.legacySizeVariation / 100;
+    return Math.max(1.5 * size, (shard.baseRadius + shard.radiusNoise * 5 * variation) * size);
+  }
+  const floor = finite(controls.gemSizeFloor, 0, 0, 1000);
+  const ceiling = finite(controls.gemSizeCeiling, floor, floor, 1000);
+  const unitNoise = Math.max(0, Math.min(1, (shard.radiusNoise + 1) / 2));
+  return Math.max(0, shard.baseRadius * (floor + (ceiling - floor) * unitNoise) / 100 * size);
+}
+
 function createGemGlowSprites(shards, size, colors, documentObject, requestedDpr, controls) {
   const brightShards = shards.filter(shard => shard.glowNoise < controls.glowLikelihood);
   const geometries = brightShards.map(shard => {
-    const radius = Math.max(1.5 * size, (shard.baseRadius + shard.radiusNoise * 5 * controls.sizeVariation) * size);
+    const radius = sourceDriftRadius(shard, size, controls);
+    if (radius <= 0) return null;
     const blur = 9 * size;
     const padding = radius + blur * 3;
     return { shard, radius, blur, padding, side: padding * 2 };
   });
-  const spriteDpr = boundedSpriteDpr(geometries.map(gem => gem.side), requestedDpr, MAX_GEM_GLOW_SPRITE_PIXELS);
+  const validGeometries = geometries.filter(Boolean);
+  const spriteDpr = boundedSpriteDpr(validGeometries.map(gem => gem.side), requestedDpr, MAX_GEM_GLOW_SPRITE_PIXELS);
   const sprites = new Map();
-  for (const gem of geometries) {
+  for (const gem of validGeometries) {
     const canvas = documentObject.createElement('canvas');
     canvas.width = Math.max(1, Math.ceil(gem.side * spriteDpr));
     canvas.height = canvas.width;
@@ -1290,7 +1531,8 @@ function drawGem(context,scene,time,pref,colors,reducedMotion,controls) {
     if(shard.renderX==null){shard.renderX=rawX;shard.renderY=rawY;}else{shard.renderX+=(rawX-shard.renderX)*lerp;shard.renderY+=(rawY-shard.renderY)*lerp;}
     const rotationSpeed=controls.rotationSpeed*(1+(shard.rotationSpeedNoise*2-1)*controls.rotationSpeedVariation*.65);
     if(!reducedMotion&&shard.rotationNoise<controls.rotationLikelihood&&elapsed>0)shard.angle+=elapsed*.00045*rotationSpeed*shard.rotationDirection;
-    const x=shard.renderX,y=shard.renderY,radius=Math.max(1.5*size,(shard.baseRadius+shard.radiusNoise*5*controls.sizeVariation)*size),bright=shard.glowNoise<controls.glowLikelihood;
+    const x=shard.renderX,y=shard.renderY,radius=sourceDriftRadius(shard, size, controls),bright=shard.glowNoise<controls.glowLikelihood;
+    if (radius <= 0) continue;
     const alphaScale=controls.middleIntensity*Math.max(0,1+shard.intensityNoise*.28*controls.intensityVariation),rotation=shard.rotation+shard.angle,edge=Math.max(0,Math.min(1,Math.min(x,y,scene.width-x,scene.height-y)/(radius+12*size)));
     if(!edge)continue;context.save();context.translate(x,y);context.rotate(rotation);context.scale(shard.stretch,1);traceGemPolygon(context,shard.shape,radius);
     context.fillStyle=colors[shard.color];context.strokeStyle='#0E0F12';context.lineWidth=(bright?2:1.4)*size;context.globalAlpha=Math.min(1,intensity*alphaScale*(bright?.62:.22))*edge;
@@ -1306,7 +1548,8 @@ function makeEmojiDriftScene(width, height, size, controls, emojiAssets) {
   const safeBounds = sourceSafeBounds(width, height, size);
   const baseCount = Math.max(140, Math.ceil(width * height / 5600));
   const count = Math.min(MAX_PARTICLES, Math.ceil(baseCount * 2.5));
-  return { kind: 'clanker-emoji-drift', width, height, baseCount: Math.min(baseCount, count), driftRenderTime: null, emojiAssets,
+  const emojiDecks = createEmojiDecks(emojiAssets, controls, width * 31 + height * 17 + Math.round(size * 100));
+  return { kind: 'clanker-emoji-drift', width, height, baseCount: Math.min(baseCount, count), driftRenderTime: null, emojiAssets, emojiDecks,
     shards: Array.from({ length: count }, (_, index) => {
       const seed = index * 47 + 11;
       let randomState = (Math.floor(seed * 8191 + index * 131) >>> 0) || 1;
@@ -1320,7 +1563,7 @@ function makeEmojiDriftScene(width, height, size, controls, emojiAssets) {
         rotationSpeedNoise: sourceNoise(seed + 53), rotationDirection: sourceNoise(seed + 59) < .5 ? -1 : 1,
         glowNoise: sourceNoise(seed + 31), intensityNoise: sourceNoise(seed + 37) * 2 - 1,
         driftMotionTime: 0, glyph: LOCAL_EMOJI_GLYPHS[index % LOCAL_EMOJI_GLYPHS.length],
-        artwork: chooseEmojiArtwork(emojiAssets, controls, random) };
+        artwork: chooseEmojiArtwork(emojiDecks, controls, random) };
     }) };
 }
 
@@ -1355,7 +1598,7 @@ function sourceDriftState(shard, index, size, frame, controls) {
   if (frame.elapsed > 0 && controls.driftSpeed > 0 && shard.rotationNoise < controls.rotationLikelihood)
     shard.angle += frame.elapsed * .00045 * controls.rotationSpeed * (1 + (shard.rotationSpeedNoise * 2 - 1) * controls.rotationSpeedVariation * .65) * shard.rotationDirection;
   return { x: shard.renderX, y: shard.renderY,
-    radius: Math.max(1.5 * size, (shard.baseRadius + shard.radiusNoise * 5 * controls.sizeVariation) * size),
+    radius: sourceDriftRadius(shard, size, controls),
     bright: shard.glowNoise < controls.glowLikelihood,
     alphaScale: controls.middleIntensity * Math.max(0, 1 + shard.intensityNoise * .28 * controls.intensityVariation),
     rotation: shard.rotation + shard.angle };
@@ -1434,7 +1677,7 @@ function makeSourceScene(pattern, width, height, documentObject, colors, size = 
         if (x < -12 || x > width + 12 || y < -12 || y > height + 12) break;
         points.push({ x, y });
       }
-      return { points, color: index % 6, phase: sourceNoise(seed + 11) };
+      return { ...sourcePolyline(points), color: index % 6, phase: sourceNoise(seed + 11) };
     }).filter(stream => stream.points.length > 4);
     return { kind: pattern, width, height, streams };
   }
@@ -1503,6 +1746,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
         shard.driftMotionTime += frame.elapsed * speedScale;
       }
       const state = sourceDriftState(shard, index, size, frame, driftControls);
+      if (state.radius <= 0) continue;
       const alpha = Math.min(1, pref.intensity * state.alphaScale * (state.bright ? .78 : .34));
       context.save(); context.translate(state.x, state.y); context.rotate(state.rotation); context.scale(shard.stretch, 1);
       context.font = `${Math.max(8, state.radius * 2.3)}px system-ui, sans-serif`;
@@ -1592,7 +1836,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
       context.strokeStyle = colors[stream.color]; context.lineWidth = Math.max(.65, size * .85);
       context.globalAlpha = .16 * pref.intensity; context.stroke();
       if (index % 6 !== 0) continue;
-      const head = sourcePointOnPolyline(stream.points, time / (10500 + index * 37) + stream.phase);
+      const head = sourcePointOnPolyline(stream, time / (10500 + index * 37) + stream.phase);
       context.beginPath(); context.arc(head.x, head.y, 2.1 * size, 0, Math.PI * 2);
       context.fillStyle = colors[(stream.color + 2) % colors.length]; context.globalAlpha = .8 * pref.intensity; context.fill();
     }

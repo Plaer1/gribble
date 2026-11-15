@@ -67,6 +67,15 @@ TEST_CASE(open_clank_theme_and_bookmarks_bar_new_tab_preference_roundtrip)
     remove_settings_file();
 }
 
+TEST_CASE(new_tab_background_tuned_defaults_remain_disabled)
+{
+    WebView::NewTabBackground defaults;
+    EXPECT(!defaults.enabled);
+    EXPECT_EQ(defaults.pattern, "clanker-emoji-drift"sv);
+    EXPECT_EQ(defaults.intensity, 0.65);
+    EXPECT_EQ(defaults.size, 2.3);
+}
+
 TEST_CASE(new_tab_background_is_optional_until_initialized_and_validates_supported_patterns)
 {
     remove_settings_file();
@@ -106,7 +115,7 @@ TEST_CASE(new_tab_background_is_optional_until_initialized_and_validates_support
     EXPECT_EQ(safe.pattern, "none"sv);
     EXPECT_EQ(safe.color, ""sv);
     EXPECT_EQ(safe.intensity, 0.65);
-    EXPECT_EQ(safe.size, 1.0);
+    EXPECT_EQ(safe.size, 2.3);
     remove_settings_file();
 }
 
@@ -123,6 +132,9 @@ TEST_CASE(new_tab_background_controls_round_trip_per_pattern_and_preserve_off_st
     background.controls.set("clanker-matrix-rain"sv, JsonValue { move(matrix_controls) });
     JsonObject gem_controls;
     gem_controls.set("driftSpeed"sv, 275.0);
+    gem_controls.set("gemSizeVariation"sv, 69.0);
+    gem_controls.set("gemSizeFloor"sv, 61.6666666667);
+    gem_controls.set("gemSizeCeiling"sv, 138.3333333333);
     background.controls.set("clanker-gem-drift"sv, JsonValue { move(gem_controls) });
     appearance.new_tab_background = background;
     settings.set_appearance(move(appearance));
@@ -137,6 +149,28 @@ TEST_CASE(new_tab_background_controls_round_trip_per_pattern_and_preserve_off_st
     auto gem = controls.get_object("clanker-gem-drift"sv);
     VERIFY(gem.has_value());
     EXPECT_EQ(gem->get_double_with_precision_loss("driftSpeed"sv).value_or(0), 275.0);
+    EXPECT_EQ(gem->get_double_with_precision_loss("gemSizeVariation"sv).value_or(0), 69.0);
+    EXPECT_EQ(gem->get_double_with_precision_loss("gemSizeFloor"sv).value_or(0), 61.6666666667);
+    EXPECT_EQ(gem->get_double_with_precision_loss("gemSizeCeiling"sv).value_or(0), 138.3333333333);
+
+    write_settings_file(R"({"appearance":{"newTabBackground":{"controls":{"clanker-emoji-drift":{"gemSizeVariation":69}}}}})"sv);
+    auto legacy = WebView::Settings::create(settings_path());
+    VERIFY(legacy.appearance().new_tab_background.has_value());
+    auto legacy_controls = legacy.appearance().new_tab_background->controls.get_object("clanker-emoji-drift"sv);
+    VERIFY(legacy_controls.has_value());
+    EXPECT_EQ(legacy_controls->get_double_with_precision_loss("gemSizeVariation"sv).value_or(-1), 69.0);
+    EXPECT(!legacy_controls->has("gemSizeFloor"sv));
+    EXPECT(!legacy_controls->has("gemSizeCeiling"sv));
+
+    write_settings_file(R"({"appearance":{"newTabBackground":{"controls":{"clanker-gem-drift":{"gemSizeVariation":100,"gemSizeFloor":900,"gemSizeCeiling":20,"gemSizeOther":3}}}}})"sv);
+    auto ordered = WebView::Settings::create(settings_path());
+    VERIFY(ordered.appearance().new_tab_background.has_value());
+    auto ordered_controls = ordered.appearance().new_tab_background->controls.get_object("clanker-gem-drift"sv);
+    VERIFY(ordered_controls.has_value());
+    EXPECT_EQ(ordered_controls->get_double_with_precision_loss("gemSizeFloor"sv).value_or(-1), 20.0);
+    EXPECT_EQ(ordered_controls->get_double_with_precision_loss("gemSizeCeiling"sv).value_or(-1), 20.0);
+    EXPECT_EQ(ordered_controls->get_double_with_precision_loss("gemSizeVariation"sv).value_or(-1), 100.0);
+    EXPECT(!ordered_controls->has("gemSizeOther"sv));
     remove_settings_file();
 }
 

@@ -77,10 +77,10 @@ enum class ColorTheme : u8 {
 struct NewTabBackground {
     String base_color;
     bool enabled { false };
-    String pattern { "none"_string };
+    String pattern { "clanker-emoji-drift"_string };
     String color;
     double intensity { 0.65 };
-    double size { 1.0 };
+    double size { 2.3 };
     JsonObject controls;
 };
 

@@ -1642,12 +1642,12 @@
                             <label for="new-tab-background-enabled">Enable background pattern<p class="description">Patterns apply to browser-owned pages, never regular websites, and start off by default.</p></label>
                             <input id="new-tab-background-enabled" type="checkbox" switch />
                         </div>
-                        <div class="card-group inline-container new-tab-background-control" data-accent="lime"><label for="new-tab-background-pattern">Pattern<p class="description">Emoji effects use a curated local sample (12 standard designs and 12 Kitchen combinations); no catalog is fetched.</p></label><select id="new-tab-background-pattern">
+                        <div class="card-group inline-container new-tab-background-control" data-accent="lime"><label for="new-tab-background-pattern">Pattern<p class="description">Emoji effects use bundled standard and Kitchen artwork; no catalog is downloaded.</p></label><select id="new-tab-background-pattern">
                             <option value="none">None</option><option value="dots">Dots</option><option value="clanker-routefield">Route field</option><option value="clanker-kene-weave">Kene weave</option><option value="clanker-gem-drift">Gem drift</option><option value="clanker-emoji-drift">Emoji drift</option><option value="clanker-matrix-rain">Matrix rain</option><option value="clanker-emoji-rain">Emoji rain</option><option value="clanker-blueprint">Blueprint</option><option value="synapse">Synapse</option><option value="rain">Rain</option><option value="constellations">Constellations</option><option value="perlin-flow">Perlin flow</option><option value="petals">Petals</option><option value="sparkles">Sparkles</option><option value="embers">Embers</option>
                         </select></div>
                         <div class="card-group inline-container new-tab-background-control" data-accent="coral"><label for="new-tab-background-color">Pattern ink color<p class="description">Automatic uses the current theme-aware palette.</p></label><div class="setting-controls new-tab-background-controls"><label for="new-tab-background-auto-color"><input id="new-tab-background-auto-color" type="checkbox" switch />Automatic</label><input id="new-tab-background-color" type="color" /></div></div>
-                        <div class="card-group inline-container new-tab-background-control" data-accent="pink"><label for="new-tab-background-intensity">Intensity</label><div class="setting-controls new-tab-background-controls"><input id="new-tab-background-intensity" type="range" min="0" max="1" step="0.01" /><output id="new-tab-background-intensity-value"></output></div></div>
-                        <div class="card-group inline-container new-tab-background-control" data-accent="gold"><label for="new-tab-background-size">Scale</label><div class="setting-controls new-tab-background-controls"><input id="new-tab-background-size" type="range" min="0.25" max="3" step="0.05" /><output id="new-tab-background-size-value"></output></div></div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="pink"><label for="new-tab-background-intensity">Intensity gain<p class="description">100% is the tuned default intensity.</p></label><div class="setting-controls new-tab-background-controls"><input id="new-tab-background-intensity" type="range" min="0" max="1" step="0.01" /><output id="new-tab-background-intensity-value"></output></div></div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="gold"><label for="new-tab-background-size">Overall size gain<p class="description">100% is the tuned default scale.</p></label><div class="setting-controls new-tab-background-controls"><input id="new-tab-background-size" type="range" min="0.25" max="3" step="0.05" /><output id="new-tab-background-size-value"></output></div></div>
                         <details id="new-tab-background-advanced-controls" class="new-tab-background-control new-tab-background-advanced">
                             <summary>Advanced pattern controls</summary>
                             <p class="description">Tune the selected pattern. Values stay saved when you switch patterns or close this section.</p>
@@ -1679,10 +1679,6 @@
                         <div class="card-group inline-container">
                             <label for="low-motion">Low motion<p class="description">Stops browser-interface and tab-strip animations and keeps browser-page backgrounds static.</p></label>
                             <input id="low-motion" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container">
-                            <label for="brand-band-below-tabs">Separator below tab strips<p class="description">Moves the Open Clank separator below the lowest visible horizontal tab strip.</p></label>
-                            <input id="brand-band-below-tabs" type="checkbox" switch />
                         </div>
                         <div class="card-group inline-container">
                             <label for="show-status-bar">Show status bar</label>
