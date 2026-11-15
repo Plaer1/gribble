@@ -40,6 +40,16 @@ public:
         return view.close_button_rect(index);
     }
 
+    static QRect audio_button_rect(TabStripView const& view, size_t index)
+    {
+        return view.audio_button_rect(index);
+    }
+
+    static bool close_button_visible(TabStripView const& view, ModelItemId item)
+    {
+        return view.close_button_visible(item);
+    }
+
     static bool dispatch(TabStripView& target, QObject const* source, QMimeData const& mime, QPoint global_position, Optional<ModelItemId> item, bool is_drop)
     {
         return target.dispatch_native_drag_payload(source, mime, global_position, item, is_drop);
@@ -446,6 +456,96 @@ TEST_CASE(hidden_or_modified_close_glyph_hit_regions_remain_tab_selection)
     QApplication::sendEvent(view.viewport(), &modified_release);
     EXPECT_EQ(closes, 0u);
     EXPECT(view.selected_tab_ids().contains_slow(SessionTabId { 2 }));
+}
+
+TEST_CASE(projected_audio_control_toggles_without_selecting_or_activating_leaf)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "Selected"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+        { .id = 2, .window_id = 1, .title = "Playing"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+    }));
+
+    Ladybird::TabStripView view(model, 1);
+    view.resize(480, 40);
+    view.show();
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    view.set_selected(ModelItemId::tab(1));
+    QPixmap icon_pixmap(16, 16);
+    icon_pixmap.fill(Qt::darkGreen);
+    view.set_audio_provider([&](SessionTabId id) -> Optional<Ladybird::TabStripView::AudioState> {
+        if (id != 2)
+            return {};
+        return Ladybird::TabStripView::AudioState { .icon = QIcon(icon_pixmap), .tooltip = QStringLiteral("Muted by audio policy"), .accessible_state = QStringLiteral("Muted") };
+    });
+    SessionTabId toggled_id = 0;
+    size_t activations = 0;
+    view.set_on_audio_toggle([&](SessionTabId id) { toggled_id = id; });
+    view.set_on_activate([&](ModelItemId) { ++activations; });
+    QApplication::processEvents();
+
+    auto index = Ladybird::TabStripViewTestAccess::index_of(view, ModelItemId::tab(2));
+    ASSERT(index.has_value());
+    auto local = Ladybird::TabStripViewTestAccess::audio_button_rect(view, index.value()).center();
+    auto global = view.viewport()->mapToGlobal(local);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(local), QPointF(local), QPointF(global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local), QPointF(local), QPointF(global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &release);
+
+    EXPECT_EQ(toggled_id, 2u);
+    EXPECT_EQ(activations, 0u);
+    EXPECT(view.selected() == Optional<ModelItemId> { ModelItemId::tab(1) });
+
+    // Fixed-width scrolling can make a leaf narrower than its speaker and close controls.
+    // The mute target stays inside the row; when the configured close target would overlap,
+    // the close glyph/hit target yields to mute instead of swapping targets under the pointer.
+    auto options = Ladybird::TabStripView::PresentationOptions {};
+    options.overflow_mode = Ladybird::TabStripView::OverflowMode::FixedWidthScroll;
+    options.preferred_horizontal_item_width = 36;
+    options.close_button_policy = Ladybird::TabStripView::CloseButtonPolicy::Always;
+    options.close_button_side = Ladybird::TabStripView::CloseButtonSide::Left;
+    view.set_presentation_options(options);
+    index = Ladybird::TabStripViewTestAccess::index_of(view, ModelItemId::tab(2));
+    ASSERT(index.has_value());
+    auto audio_rect = Ladybird::TabStripViewTestAccess::audio_button_rect(view, index.value());
+    auto row_rect = view.item_rect(index.value());
+    EXPECT(row_rect.contains(audio_rect));
+    if (audio_rect.intersects(Ladybird::TabStripViewTestAccess::close_button_rect(view, index.value())))
+        EXPECT(!Ladybird::TabStripViewTestAccess::close_button_visible(view, ModelItemId::tab(2)));
+    options.close_button_side = Ladybird::TabStripView::CloseButtonSide::Right;
+    view.set_presentation_options(options);
+    index = Ladybird::TabStripViewTestAccess::index_of(view, ModelItemId::tab(2));
+    ASSERT(index.has_value());
+    audio_rect = Ladybird::TabStripViewTestAccess::audio_button_rect(view, index.value());
+    row_rect = view.item_rect(index.value());
+    EXPECT(row_rect.contains(audio_rect));
+    if (audio_rect.intersects(Ladybird::TabStripViewTestAccess::close_button_rect(view, index.value())))
+        EXPECT(!Ladybird::TabStripViewTestAccess::close_button_visible(view, ModelItemId::tab(2)));
+
+    view.resize(240, 120);
+    view.set_projection(Ladybird::TabStripView::Axis::Vertical, {}, false);
+    QApplication::processEvents();
+    index = Ladybird::TabStripViewTestAccess::index_of(view, ModelItemId::tab(2));
+    ASSERT(index.has_value());
+    local = Ladybird::TabStripViewTestAccess::audio_button_rect(view, index.value()).center();
+    global = view.viewport()->mapToGlobal(local);
+    QMouseEvent vertical_press(QEvent::MouseButtonPress, QPointF(local), QPointF(local), QPointF(global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &vertical_press);
+    QMouseEvent vertical_release(QEvent::MouseButtonRelease, QPointF(local), QPointF(local), QPointF(global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &vertical_release);
+    EXPECT_EQ(toggled_id, 2u);
+    EXPECT_EQ(activations, 0u);
+    EXPECT(view.selected() == Optional<ModelItemId> { ModelItemId::tab(1) });
+
+    auto* accessible_root = QAccessible::queryAccessibleInterface(&view);
+    ASSERT(accessible_root && accessible_root->childCount() == 2);
+    auto* playing_tab = accessible_root->child(1);
+    ASSERT(playing_tab);
+    EXPECT(playing_tab->text(QAccessible::Name).contains(QStringLiteral("Muted")));
+    auto* actions = playing_tab->interface_cast(QAccessible::ActionInterface);
+    ASSERT(actions);
+    EXPECT(static_cast<QAccessibleActionInterface*>(actions)->actionNames().contains(QStringLiteral("Toggle tab audio")));
 }
 
 TEST_CASE(preferred_horizontal_extent_does_not_feedback_from_the_viewport)

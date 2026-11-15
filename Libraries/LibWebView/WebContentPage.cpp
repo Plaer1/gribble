@@ -3647,7 +3647,7 @@ void WebContentPage::report_document_script_snapshot_issues(Web::HTML::CrossProc
 
 void WebContentPage::report_document_script_execution_diagnostics(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String diagnostics_json)
 {
-    if (!is_open() || diagnostics_json.bytes().size() > 16 * 1024)
+    if (!is_open() || diagnostics_json.bytes().size() > 64 * 1024)
         return;
     auto& session = view().session();
     auto* manager = session.customization_manager_if_initialized();
@@ -3655,6 +3655,19 @@ void WebContentPage::report_document_script_execution_diagnostics(Web::HTML::Cro
     if (!runtime)
         return;
     runtime->report_document_script_execution_diagnostics(*this, navigable_id, navigation_id, document_id, diagnostics_json.bytes_as_string_view());
+}
+
+
+void WebContentPage::report_document_user_style_activity(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String activity_json)
+{
+    if (!is_open() || activity_json.bytes().size() > 64 * 1024)
+        return;
+    auto& session = view().session();
+    auto* manager = session.customization_manager_if_initialized();
+    auto* runtime = manager ? manager->runtime_if_exists() : nullptr;
+    if (!runtime)
+        return;
+    runtime->report_document_user_style_activity(*this, navigable_id, navigation_id, document_id, activity_json.bytes_as_string_view());
 }
 
 void WebContentPage::did_request_alert(Utf16String message)

@@ -35,6 +35,7 @@ class DownloadsButton;
 class DownloadsPopover;
 class FeedbackButton;
 class FeedbackPopover;
+class SiteCustomizationsButton;
 class LocationEdit;
 class PerformanceMonitorWidget;
 class Popover;
@@ -106,6 +107,7 @@ public:
     void show_downloads_popover();
     void update_downloads_button();
     void update_feedback_button();
+    void set_site_customizations_activity(u32 executed_scripts, u32 active_styles, bool site_supported, bool activity_complete);
 
 private:
     virtual bool event(QEvent*) override;
@@ -123,6 +125,7 @@ private:
     BrowserWindow& browser_window() const;
     void show_tab(Tab&);
     void show_location_edit(LocationEdit*);
+    void update_location_leading_controls();
     void place_menu_button();
     QToolButton* create_navigation_history_toolbar_button(QWidget& parent, QAction&, int direction);
     void recreate_icons();
@@ -188,6 +191,8 @@ private:
     Optional<QRect> m_field_clip;
     // NB: The fields of the tabs shown so far share this layout, which leaves room around them for the focus ring.
     QHBoxLayout* m_location_edit_layout { nullptr };
+    QWidget* m_location_leading_controls { nullptr };
+    SiteCustomizationsButton* m_site_customizations_button { nullptr };
     QPointer<LocationEdit> m_location_edit;
     QWidget* m_performance_monitor_row { nullptr };
     PerformanceMonitorWidget* m_performance_monitor { nullptr };

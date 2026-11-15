@@ -37,6 +37,30 @@ namespace WebView::Customization {
 class Manager;
 class NetworkFetch;
 
+struct WEBVIEW_API CurrentDocumentScriptActivity {
+    String installation_id;
+    String installation_incarnation;
+    u32 revision { 0 };
+    URL::URL document_url;
+    String state;
+};
+
+struct WEBVIEW_API CurrentDocumentStyleActivity {
+    String installation_id;
+    String installation_incarnation;
+    u32 revision { 0 };
+    URL::URL document_url;
+};
+
+struct WEBVIEW_API SiteCustomizationActivitySnapshot {
+    u64 revision { 0 };
+    bool script_activity_known { false };
+    bool style_activity_known { false };
+    bool complete { true };
+    Vector<CurrentDocumentScriptActivity> scripts;
+    Vector<CurrentDocumentStyleActivity> styles;
+};
+
 struct WEBVIEW_API DocumentScriptSnapshotPayload {
     String descriptors_json;
     ByteBuffer stored_values;
@@ -163,7 +187,12 @@ public:
     DocumentScriptSnapshotPayload document_script_snapshot(WebContentPage& host, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Optional<Web::HTML::CrossProcessId> document_id, Optional<URL::URL> const& destination_url = {}, bool destination_document_available = true, bool destination_is_browser_owned = false);
     void report_document_script_snapshot_issues(WebContentPage&, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, StringView encoded_issues);
     void report_document_script_execution_diagnostics(WebContentPage&, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, StringView encoded_diagnostics);
+    void report_document_user_style_activity(WebContentPage&, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, StringView encoded_activity);
     Vector<DocumentScriptExecutionDiagnostic> document_script_execution_diagnostics() const;
+    SiteCustomizationActivitySnapshot site_activity_for_view(u64 view_id) const;
+    void navigation_started_for_site_activity(u64 view_id);
+    void publish_site_activity_for_view(u64 view_id);
+    void publish_site_activity_for_session();
     void navigation_population_failed(WebContentPage&, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id);
     Vector<Web::Customization::WireDocumentScriptSnapshotIssue> const& document_script_snapshot_issues() const { return m_document_script_snapshot_issues; }
     void document_did_commit(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId displaced_document_id);
@@ -304,20 +333,37 @@ private:
     };
     Vector<SnapshotStatus> m_document_script_snapshot_statuses;
     Vector<Web::Customization::WireDocumentScriptSnapshotIssue> m_document_script_snapshot_issues;
+    struct UserStyleActivityStatus {
+        Web::PageId page_id;
+        u64 view_id { 0 };
+        Web::HTML::CrossProcessId navigable_id;
+        Utf16String navigation_id;
+        Web::HTML::CrossProcessId document_id;
+        URL::URL document_url;
+        Vector<CurrentDocumentStyleActivity> applied_styles;
+        u64 activity_revision { 0 };
+    };
     struct ExecutionReportStatus {
         Web::PageId page_id;
         u64 view_id { 0 };
         Web::HTML::CrossProcessId navigable_id;
         Utf16String navigation_id;
         Web::HTML::CrossProcessId document_id;
+        URL::URL document_url;
         Vector<String> expected_installation_ids {};
+        Vector<String> expected_installation_incarnations {};
         Vector<u32> expected_revisions {};
+        Vector<u8> expected_stage_indices {};
         Vector<String> expected_display_names {};
         Vector<DocumentScriptExecutionDiagnostic> diagnostics {};
         u8 reported_stage_mask { 0 };
+        u64 activity_revision { 0 };
     };
     Vector<ExecutionReportStatus> m_document_script_execution_statuses;
+    Vector<UserStyleActivityStatus> m_document_user_style_activity_statuses;
+    u64 m_next_site_activity_revision { 1 };
     HashMap<u64, u64> m_execution_status_close_listener_ids;
+    HashTable<u64> m_incomplete_site_activity_views;
     HashMap<String, NonnullRefPtr<XhrRequest>> m_xhrs;
     HashMap<u64, NonnullRefPtr<DownloadRequest>> m_downloads;
     HashMap<String, OpenTabHandle> m_open_tab_handles;
@@ -326,6 +372,7 @@ private:
     size_t m_tab_storage_bytes { 0 };
     OwnPtr<DownloadWatcher> m_download_watcher;
     Optional<String> m_last_broadcast_style_set;
+    Vector<CurrentDocumentStyleActivity> m_current_style_set_identities;
     Vector<String> m_style_set_issues;
 };
 

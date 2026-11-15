@@ -857,22 +857,27 @@ Document::~Document() = default;
 
 void Document::start_customization_scripts()
 {
-    // User styles are applied once per document before the first author token, independently of
-    // whether any userscript matches it.
-    if (!m_customization_user_styles_initialized && is_html_document() && !is_temporary_document_for_fragment_parsing() && !is_initial_about_blank() && !has_been_destroyed() && is_fully_active()) {
-        // Set this before the client hook: it may reenter this method while replacing or opening a parser.
+    bool should_apply_user_styles = !m_customization_user_styles_initialized && is_html_document()
+        && !is_temporary_document_for_fragment_parsing() && !is_initial_about_blank()
+        && !has_been_destroyed() && is_fully_active();
+    if (should_apply_user_styles)
         m_customization_user_styles_initialized = true;
-        page().client().customization_apply_user_styles(*this);
-    }
 
-    if (m_customization_scripts_initialized || !is_html_document() || is_temporary_document_for_fragment_parsing() || is_initial_about_blank() || has_been_destroyed() || !is_fully_active())
+    if (m_customization_scripts_initialized || !is_html_document() || is_temporary_document_for_fragment_parsing() || is_initial_about_blank() || has_been_destroyed() || !is_fully_active()) {
+        if (should_apply_user_styles)
+            page().client().customization_apply_user_styles(*this);
         return;
+    }
 
     // Set this before consulting the client or running source: document.open() can reenter the parser
     // and replace it while this call is on the stack.
     m_customization_scripts_initialized = true;
 
     auto wire_descriptors = page().client().document_script_descriptors_for_document(*this);
+    // Bind the exact browser navigation identity before reporting the successful style-sheet
+    // replacement. Styles still apply before the first author token and before any userscript.
+    if (should_apply_user_styles)
+        page().client().customization_apply_user_styles(*this);
     if (wire_descriptors.is_empty())
         return;
 

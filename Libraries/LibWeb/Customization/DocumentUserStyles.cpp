@@ -80,15 +80,21 @@ ErrorOr<Vector<UserStyleRecord>> parse_user_style_set(StringView encoded)
         auto const& object = value.as_object();
         auto id = object.get_string("id"sv);
         auto revision = object.get_u32("revision"sv);
+        auto incarnation = object.get_string("installationIncarnation"sv);
         auto order = object.get_i64("order"sv);
         auto source = object.get_string("source"sv);
         auto variables = object.get_array("variables"sv);
         auto disabled_hosts = object.get_array("disabledHosts"sv);
         if (!id.has_value() || !revision.has_value() || *revision == 0 || !order.has_value() || !source.has_value() || !variables.has_value())
             return Error::from_string_literal("User style record is missing fields");
-        if ((object.size() != 5 && object.size() != 6) || (object.size() == 6 && !disabled_hosts.has_value()) || source->bytes().size() > maximum_user_style_source_bytes || variables->size() > maximum_variable_count)
+        bool has_incarnation = object.has("installationIncarnation"sv);
+        bool has_disabled_hosts = object.has("disabledHosts"sv);
+        if (object.size() != 5 + static_cast<size_t>(has_incarnation) + static_cast<size_t>(has_disabled_hosts)
+            || (has_incarnation && (!incarnation.has_value() || incarnation->is_empty() || incarnation->bytes().size() > 128))
+            || (has_disabled_hosts && !disabled_hosts.has_value())
+            || source->bytes().size() > maximum_user_style_source_bytes || variables->size() > maximum_variable_count)
             return Error::from_string_literal("User style record exceeds its limits");
-        UserStyleRecord record { .installation_id = *id, .revision = *revision, .order = *order, .source = *source };
+        UserStyleRecord record { .installation_id = *id, .installation_incarnation = incarnation.value_or(String {}), .revision = *revision, .order = *order, .source = *source };
         if (disabled_hosts.has_value()) {
             if (disabled_hosts->size() > maximum_disabled_hosts_per_style)
                 return Error::from_string_literal("User style site override list exceeds its count limit");
@@ -213,7 +219,7 @@ static ErrorOr<void> validate_user_style_snapshot(ReadonlySpan<UserStyleRecord> 
     return {};
 }
 
-void apply_user_styles_to_document(DOM::Document& document, ReadonlySpan<UserStyleRecord> records)
+void apply_user_styles_to_document(DOM::Document& document, ReadonlySpan<UserStyleRecord> records, Function<void(Vector<AppliedUserStyle>)> on_success)
 {
     // Internal and resource pages never receive user styles. Their document-scoped style state
     // cannot contain a previously applied customization sheet: URL changes to these pages use a
@@ -336,9 +342,25 @@ void apply_user_styles_to_document(DOM::Document& document, ReadonlySpan<UserSty
         dbgln("Customization: user styles were not applied to {}: {}", document.url(), result.error());
         return;
     }
+    Vector<AppliedUserStyle> applied;
+    HashTable<String> seen;
+    for (auto const& input : inputs) {
+        auto key = MUST(String::formatted("{}:{}", input.installation_id, input.revision));
+        if (seen.contains(key))
+            continue;
+        seen.set(move(key));
+        auto record = records.find_if([&](auto const& candidate) {
+            return candidate.installation_id == input.installation_id && candidate.revision == input.revision;
+        });
+        if (record == records.end() || record->installation_incarnation.is_empty())
+            continue;
+        applied.append({ record->installation_id, record->installation_incarnation, record->revision });
+    }
+    if (on_success)
+        on_success(move(applied));
 }
 
-void apply_user_styles_to_page(Page& page, ReadonlySpan<UserStyleRecord> records)
+void apply_user_styles_to_page(Page& page, ReadonlySpan<UserStyleRecord> records, Function<void(DOM::Document&, Vector<AppliedUserStyle>)> on_document_applied)
 {
     auto navigables = page.hosted_navigables();
     Vector<GC::Root<DOM::Document>> documents;
@@ -370,7 +392,10 @@ void apply_user_styles_to_page(Page& page, ReadonlySpan<UserStyleRecord> records
         if (!is_current_active_document())
             continue;
 
-        apply_user_styles_to_document(document, records);
+        apply_user_styles_to_document(document, records, [&](Vector<AppliedUserStyle> applied) {
+            if (on_document_applied)
+                on_document_applied(document, move(applied));
+        });
     }
 }
 

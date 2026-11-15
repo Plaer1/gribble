@@ -12,7 +12,7 @@
 #include <AK/Random.h>
 #include <AK/StdLibExtras.h>
 #include <AK/StringBuilder.h>
-#include <LibCore/Environment.h>
+
 #include <LibCore/EventLoop.h>
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/Timer.h>
@@ -27,7 +27,7 @@
 
 namespace WebView {
 
-static constexpr auto default_endpoint = "https://reports.app.ladybird.org"sv;
+
 static constexpr auto challenge_path = "/api/v1/challenges"sv;
 static constexpr auto report_path = "/api/v1/reports"sv;
 static constexpr auto challenge_algorithm = "sha256-seed-nonce-le-v1"sv;
@@ -176,13 +176,6 @@ static Optional<int> retry_after_ms(HTTP::HeaderList const& headers)
 // A submission prepares its payload, solves the proof-of-work challenge off the main thread, and uploads the report.
 // It can outlive whatever started it.
 ReportSubmission::ReportSubmission() = default;
-
-static ReportSubmission::PostFunction& s_post_function = *new ReportSubmission::PostFunction;
-
-void ReportSubmission::set_post_function(PostFunction post_function)
-{
-    s_post_function = move(post_function);
-}
 
 // A submission of a payload prepared in advance sends that payload, so a retry of it keeps its submission ID.
 NonnullRefPtr<ReportSubmission> ReportSubmission::create(Payload payload)
@@ -371,94 +364,16 @@ void ReportSubmission::send_report(ProofOfWork proof)
 }
 
 // A response outside the 2xx range fails this attempt, and the activity names what was going on in that message.
-static Optional<URL::URL> report_server_url(StringView path)
+bool ReportSubmission::is_report_server_url(URL::URL const&)
 {
-    auto endpoint = Core::Environment::get("LADYBIRD_REPORTS_ENDPOINT"sv).value_or(default_endpoint);
-    auto url = URL::Parser::basic_parse(MUST(String::formatted("{}{}{}", endpoint,
-        endpoint.ends_with('/') ? ""sv : "/"sv, path.substring_view(1))));
-    if (!url.has_value() || (url->scheme() != "https"sv && url->scheme() != "http"sv))
-        return {};
-    return url;
-}
-
-bool ReportSubmission::is_report_server_url(URL::URL const& url)
-{
-    for (auto path : { challenge_path, report_path }) {
-        if (auto report_url = report_server_url(path); report_url.has_value() && *report_url == url)
-            return true;
-    }
+    // This fork never accepts a report-server destination. Crash details stay on this device.
     return false;
 }
 
-void ReportSubmission::post(StringView path, StringView activity, StringView content_type, ByteString body,
-    Optional<ProofOfWork> proof, Function<void(ByteString)> on_success)
+void ReportSubmission::post(StringView, StringView, StringView, ByteString,
+    Optional<ProofOfWork>, Function<void(ByteString)>)
 {
-    auto url = report_server_url(path);
-    if (!url.has_value()) {
-        fail("Invalid report server configuration."_string, ShouldRetry::No);
-        return;
-    }
-
-    auto headers = HTTP::HeaderList::create();
-    headers->set({ "Content-Type"sv, ByteString { content_type } });
-    if (proof.has_value()) {
-        headers->set({ "X-Ladybird-Challenge"sv, proof->token });
-        headers->set({ "X-Ladybird-Nonce"sv, ByteString::number(proof->nonce) });
-    }
-
-    if (s_post_function) {
-        // NB: The hook may answer before it returns, and that answer can end this submission or start a retry.
-        NonnullRefPtr protector = *this;
-        auto serial = ++m_post_serial;
-        arm_request_timeout();
-        auto cancel_post = s_post_function(*url, headers->headers(), move(body),
-            [weak_this = make_weak_ptr<ReportSubmission>(), serial, activity = ByteString { activity },
-                on_success = move(on_success)](PostResponse response) {
-                auto self = weak_this.strong_ref();
-                if (!self || self->m_post_serial != serial)
-                    return;
-                self->m_cancel_post = nullptr;
-                self->did_receive_response(activity, response.had_network_error, response.response_code,
-                    *HTTP::HeaderList::create(move(response.headers)), response.body.bytes(), on_success);
-            });
-        if (m_post_serial == serial && m_request_timeout)
-            m_cancel_post = move(cancel_post);
-        return;
-    }
-
-    auto request_client = Application::request_server_client(IsPrivate::No);
-    if (request_client.is_error()) {
-        fail("Could not start the report request."_string, ShouldRetry::Yes);
-        return;
-    }
-    m_request = request_client.value()->start_request("POST"sv, *url, {}, *headers, body.bytes(),
-        HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::No);
-    if (!m_request) {
-        fail("Could not connect to the report server."_string, ShouldRetry::Yes);
-        return;
-    }
-
-    arm_request_timeout();
-
-    m_request->set_buffered_request_finished_callback(
-        [weak_this = make_weak_ptr<ReportSubmission>(), activity = ByteString { activity },
-            on_success = move(on_success)](u64, Requests::RequestTimingInfo const&,
-            Optional<Requests::NetworkError> const& network_error, HTTP::HeaderList const& response_headers,
-            Optional<u32> response_code, Optional<String> const&,
-            Requests::CacheState,
-            Core::ImmutableBytes payload) {
-            auto self = weak_this.strong_ref();
-            if (!self || !self->m_request)
-                return;
-
-            // A request cannot be destroyed from inside its own callback.
-            Core::deferred_invoke([weak_this] {
-                if (auto self = weak_this.strong_ref())
-                    self->m_request = nullptr;
-            });
-
-            self->did_receive_response(activity, network_error.has_value(), response_code, response_headers, payload.bytes(), on_success);
-        });
+    fail("Crash reports stay on this device. Open a Gribble issue draft if you choose to report this crash."_string, ShouldRetry::No);
 }
 
 void ReportSubmission::arm_request_timeout()

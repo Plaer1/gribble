@@ -129,6 +129,13 @@ public:
     using AttentionProvider = Function<bool(WebView::SessionTabId)>;
     using ThumbnailProvider = Function<Optional<QPixmap>(WebView::SessionTabId, QSize)>;
     using MemoryDetailsProvider = Function<QString(WebView::SessionTabId)>;
+    struct AudioState {
+        QIcon icon;
+        QString tooltip;
+        QString accessible_state;
+    };
+    using AudioProvider = Function<Optional<AudioState>(WebView::SessionTabId)>;
+    using AudioToggleCallback = Function<void(WebView::SessionTabId)>;
     using CycleCallback = Function<void(int direction)>;
 
     TabStripView(WebView::TabModel const&, WebView::SessionWindowId, QWidget* parent = nullptr);
@@ -210,6 +217,9 @@ public:
     void set_attention_provider(AttentionProvider provider) { m_attention_provider = AK::move(provider); viewport()->update(); }
     void set_thumbnail_provider(ThumbnailProvider provider) { m_thumbnail_provider = AK::move(provider); m_inline_thumbnail_cache.clear(); viewport()->update(); }
     void set_memory_details_provider(MemoryDetailsProvider provider) { m_memory_details_provider = AK::move(provider); }
+    void set_audio_provider(AudioProvider provider) { m_audio_provider = AK::move(provider); viewport()->update(); }
+    void set_on_audio_toggle(AudioToggleCallback callback) { m_on_audio_toggle = AK::move(callback); }
+    void refresh_audio_state() { viewport()->update(); }
     void set_cycle_callback(CycleCallback callback) { m_cycle_callback = AK::move(callback); }
     void refresh_hover_preview();
 
@@ -269,6 +279,8 @@ private:
     Optional<size_t> index_of(WebView::ModelItemId) const;
     QRect item_rect(size_t index) const;
     QRect close_button_rect(size_t index) const;
+    QRect audio_button_rect(size_t index) const;
+    Optional<AudioState> audio_state_for(WebView::ModelItemId) const;
     bool close_button_visible(WebView::ModelItemId) const;
     void clear_close_alignment_state();
     void restore_close_alignment();
@@ -302,6 +314,8 @@ private:
     Optional<WebView::ModelItemId> m_hovered;
     Optional<WebView::ModelItemId> m_close_button_hovered;
     Optional<WebView::ModelItemId> m_close_button_pressed;
+    Optional<WebView::ModelItemId> m_audio_button_hovered;
+    Optional<WebView::ModelItemId> m_audio_button_pressed;
     Optional<WebView::ModelItemId> m_close_alignment_waiting_for_removal;
     Optional<QPoint> m_close_alignment_global_position;
     Optional<int> m_close_alignment_original_scroll_value;
@@ -348,6 +362,8 @@ private:
     AttentionProvider m_attention_provider;
     ThumbnailProvider m_thumbnail_provider;
     MemoryDetailsProvider m_memory_details_provider;
+    AudioProvider m_audio_provider;
+    AudioToggleCallback m_on_audio_toggle;
     CycleCallback m_cycle_callback;
     int m_wheel_tab_switch_accumulator { 0 };
     bool m_wheel_accumulator_uses_pixels { false };

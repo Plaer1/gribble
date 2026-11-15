@@ -23,6 +23,7 @@
 #include <LibUserCSSCompilerClient/CompilerIdentity.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
+#include <LibWeb/Customization/DocumentUserStyles.h>
 #include <LibWebCommon/Customization/UserCSSMetadata.h>
 #include <LibWebCommon/Customization/UserCSSResourcePolicy.h>
 #include <LibWebCommon/Customization/UserCSSSections.h>
@@ -587,6 +588,8 @@ void Runtime::ensure_tab_storage_close_listener(WebContentPage& page)
 void Runtime::clear_execution_statuses_for_view(u64 view_id)
 {
     m_document_script_execution_statuses.remove_all_matching([&](auto const& status) { return status.view_id == view_id; });
+    m_document_user_style_activity_statuses.remove_all_matching([&](auto const& status) { return status.view_id == view_id; });
+    m_incomplete_site_activity_views.remove(view_id);
     m_execution_status_close_listener_ids.remove(view_id);
 }
 
@@ -641,6 +644,9 @@ void Runtime::document_did_commit(Web::HTML::CrossProcessId navigable_id, Web::H
     m_document_script_execution_statuses.remove_all_matching([&](auto const& status) {
         return status.navigable_id == navigable_id && status.document_id == displaced_document_id;
     });
+    m_document_user_style_activity_statuses.remove_all_matching([&](auto const& status) {
+        return status.navigable_id == navigable_id && status.document_id == displaced_document_id;
+    });
     m_document_script_snapshot_issues.clear();
     for (auto const& status : m_document_script_snapshot_statuses) {
         for (auto const& issue : status.issues) {
@@ -666,6 +672,10 @@ void Runtime::navigation_population_failed(WebContentPage& host, Web::HTML::Cros
             && status.navigable_id == navigable_id && status.navigation_id == navigation_id;
     });
     m_document_script_execution_statuses.remove_all_matching([&](auto const& status) {
+        return status.page_id == host.id() && status.view_id == host.view().view_id()
+            && status.navigable_id == navigable_id && status.navigation_id == navigation_id;
+    });
+    m_document_user_style_activity_statuses.remove_all_matching([&](auto const& status) {
         return status.page_id == host.id() && status.view_id == host.view().view_id()
             && status.navigable_id == navigable_id && status.navigation_id == navigation_id;
     });
@@ -790,19 +800,24 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
             .navigable_id = navigable_id,
             .navigation_id = navigation_id,
             .document_id = *document_id,
+            .document_url = destination_url.value_or(host.url()),
         };
         for (size_t index = 0; index < descriptors.size(); ++index) {
             auto const& descriptor = descriptors[index];
             execution_status.expected_installation_ids.append(descriptor.installation_id);
+            execution_status.expected_installation_incarnations.append(installation_incarnation(descriptor.installation_id));
             execution_status.expected_revisions.append(descriptor.revision);
+            execution_status.expected_stage_indices.append(static_cast<u8>(descriptor.stage));
             execution_status.expected_display_names.append(descriptor_display_names[index]);
         }
         m_document_script_execution_statuses.remove_all_matching([&](auto const& existing) {
             return existing.page_id == execution_status.page_id && existing.view_id == execution_status.view_id
                 && existing.navigable_id == execution_status.navigable_id && existing.document_id == execution_status.document_id;
         });
-        if (m_document_script_execution_statuses.size() >= 256)
+        if (m_document_script_execution_statuses.size() >= 256) {
+            m_incomplete_site_activity_views.set(m_document_script_execution_statuses.first().view_id);
             m_document_script_execution_statuses.take_first();
+        }
         m_document_script_execution_statuses.append(move(execution_status));
         ensure_execution_status_close_listener(host);
         if (m_document_script_snapshot_statuses.size() >= 256)
@@ -1201,6 +1216,11 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
 
     if (descriptors.is_empty())
     {
+        // Keep a valid, empty wire snapshot so WebContent still binds this document to the
+        // browser-issued navigation ID. Styles need that identity even when no script matched.
+        auto encoded = Web::Customization::serialize_wire_document_script_descriptors(descriptors);
+        if (!encoded.is_error())
+            snapshot.descriptors_json = encoded.release_value();
         remember_status();
         return snapshot;
     }
@@ -1342,10 +1362,15 @@ void Runtime::report_document_script_snapshot_issues(WebContentPage& host, Web::
 
 void Runtime::report_document_script_execution_diagnostics(WebContentPage& host, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, StringView encoded_diagnostics)
 {
-    constexpr size_t maximum_report_bytes = 16 * 1024;
-    constexpr size_t maximum_report_issues = 64;
+    constexpr size_t maximum_report_bytes = 64 * 1024;
+    constexpr size_t maximum_report_issues = Web::Customization::DocumentScriptRuntime::maximum_descriptors;
     if (!host.is_open() || &host.view().session() != m_session.ptr() || host.view().is_private() != m_is_private
         || encoded_diagnostics.bytes().size() > maximum_report_bytes)
+        return;
+
+    auto navigable = host.hosted_navigable(navigable_id);
+    if (!navigable.has_value() || !host.hosts_active_document_of(*navigable)
+        || navigable->active_document().id() != document_id)
         return;
 
     auto status = m_document_script_execution_statuses.find_if([&](auto const& entry) {
@@ -1391,7 +1416,8 @@ void Runtime::report_document_script_execution_diagnostics(WebContentPage& host,
             if (!(is_ascii_alphanumeric(ch) || ch == '-' || ch == '_'))
                 return;
         }
-        bool allowed_code = *code == "document-became-inactive"sv || *code == "world-creation-failed"sv
+        bool allowed_code = *code == "script-not-matched"sv || *code == "script-ran"sv
+            || *code == "document-became-inactive"sv || *code == "world-creation-failed"sv
             || *code == "gm-api-install-failed"sv || *code == "require-threw"sv
             || *code == "world-run-refused"sv || *code == "script-threw"sv;
         if (!allowed_code)
@@ -1420,6 +1446,7 @@ void Runtime::report_document_script_execution_diagnostics(WebContentPage& host,
     }
 
     status->reported_stage_mask |= stage_bit;
+    status->activity_revision = m_next_site_activity_revision++;
     for (auto& diagnostic : validated) {
         auto existing = status->diagnostics.find_if([&](auto const& item) {
             return item.installation_id == diagnostic.installation_id && item.revision == diagnostic.revision && item.stage == diagnostic.stage;
@@ -1427,6 +1454,228 @@ void Runtime::report_document_script_execution_diagnostics(WebContentPage& host,
         if (existing == status->diagnostics.end())
             status->diagnostics.append(move(diagnostic));
     }
+    publish_site_activity_for_view(status->view_id);
+}
+
+SiteCustomizationActivitySnapshot Runtime::site_activity_for_view(u64 view_id) const
+{
+    SiteCustomizationActivitySnapshot snapshot;
+    snapshot.complete = !m_incomplete_site_activity_views.contains(view_id);
+    auto view = ViewImplementation::find_view_by_id(view_id);
+    if (!view.has_value() || !view->has_traversable()) {
+        snapshot.complete = false;
+        return snapshot;
+    }
+
+    struct ActiveDocumentIdentity {
+        Web::PageId page_id;
+        Web::HTML::CrossProcessId navigable_id;
+        Web::HTML::CrossProcessId document_id;
+    };
+    Vector<ActiveDocumentIdentity> active_documents;
+    view->traversable().for_each_hosting_page([&](WebContentPage& page) {
+        page.for_each_navigable_with_a_hosted_active_document([&](CanonicalNavigable const& navigable) {
+            active_documents.append({ page.id(), navigable.id(), navigable.active_document().id() });
+            return IterationDecision::Continue;
+        });
+    });
+    auto is_current_document = [&](Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id) {
+        return active_documents.find_if([&](auto const& active) {
+            return active.page_id == page_id && active.navigable_id == navigable_id && active.document_id == document_id;
+        }) != active_documents.end();
+    };
+    for (auto const& status : m_document_script_execution_statuses) {
+        if (status.view_id != view_id || !is_current_document(status.page_id, status.navigable_id, status.document_id))
+            continue;
+        snapshot.script_activity_known = true;
+        snapshot.revision = max(snapshot.revision, status.activity_revision);
+        for (size_t index = 0; index < status.expected_installation_ids.size(); ++index) {
+            auto const& id = status.expected_installation_ids[index];
+            auto const& incarnation = status.expected_installation_incarnations[index];
+            auto revision = status.expected_revisions[index];
+            auto stage_index = status.expected_stage_indices[index];
+            String state = "pending"_string;
+            auto stage_bit = static_cast<u8>(1u << stage_index);
+            if (status.reported_stage_mask & stage_bit) {
+                state = "not-matched"_string;
+                for (auto const& diagnostic : status.diagnostics) {
+                    if (diagnostic.installation_id != id || diagnostic.revision != revision)
+                        continue;
+                    if (diagnostic.stage == (stage_index == 0 ? "start"sv : stage_index == 1 ? "end"sv : "idle"sv)) {
+                        if (diagnostic.code == "script-ran"sv)
+                            state = "ran"_string;
+                        else if (diagnostic.code != "script-not-matched"sv)
+                            state = "failed"_string;
+                        break;
+                    }
+                }
+            }
+            snapshot.scripts.append({ id, incarnation, revision, status.document_url, move(state) });
+        }
+    }
+    for (auto const& status : m_document_user_style_activity_statuses) {
+        if (status.view_id != view_id || !is_current_document(status.page_id, status.navigable_id, status.document_id))
+            continue;
+        snapshot.style_activity_known = true;
+        snapshot.revision = max(snapshot.revision, status.activity_revision);
+        for (auto const& style : status.applied_styles)
+            snapshot.styles.append({ style.installation_id, style.installation_incarnation, style.revision, status.document_url });
+    }
+    return snapshot;
+}
+
+void Runtime::report_document_user_style_activity(WebContentPage& host, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, StringView encoded_activity)
+{
+    constexpr size_t maximum_report_bytes = 64 * 1024;
+    constexpr size_t maximum_report_styles = 256;
+    if (!host.is_open() || &host.view().session() != m_session.ptr() || host.view().is_private() != m_is_private
+        || encoded_activity.bytes().size() > maximum_report_bytes)
+        return;
+    auto navigable = host.hosted_navigable(navigable_id);
+    if (!navigable.has_value() || !host.hosts_active_document_of(*navigable)
+        || navigable->active_document().id() != document_id)
+        return;
+    // The renderer must report against the navigation identity the browser issued for this
+    // exact document. This status exists even for CSS-only pages with no matching scripts.
+    auto expected_document = m_document_script_execution_statuses.find_if([&](auto const& status) {
+        return status.page_id == host.id() && status.view_id == host.view().view_id()
+            && status.navigable_id == navigable_id && status.navigation_id == navigation_id && status.document_id == document_id;
+    });
+    if (expected_document == m_document_script_execution_statuses.end())
+        return;
+
+    auto parsed = JsonParser::parse(encoded_activity);
+    if (parsed.is_error() || !parsed.value().is_object())
+        return;
+    auto const& root = parsed.value().as_object();
+    auto styles = root.get_array("styles"sv);
+    if (root.size() != 2 || root.get_u32("version"sv) != 1u || !styles.has_value() || styles->size() > maximum_report_styles)
+        return;
+
+    auto const& document_url = navigable->active_document().url();
+    auto site = Web::content_blocking_site(document_url);
+    Vector<CurrentDocumentStyleActivity> validated;
+    validated.ensure_capacity(styles->size());
+    HashTable<String> seen;
+    for (auto const& value : styles->values()) {
+        if (!value.is_object())
+            return;
+        auto const& object = value.as_object();
+        auto id = object.get_string("id"sv);
+        auto incarnation = object.get_string("incarnation"sv);
+        auto revision = object.get_u32("revision"sv);
+        if (object.size() != 3 || !id.has_value() || id->is_empty() || id->bytes().size() > 128
+            || !incarnation.has_value() || incarnation->is_empty() || incarnation->bytes().size() > 128
+            || !revision.has_value() || *revision == 0)
+            return;
+        for (auto ch : id->bytes()) {
+            if (!(is_ascii_alphanumeric(ch) || ch == '-' || ch == '_'))
+                return;
+        }
+        auto key = MUST(String::formatted("{}:{}:{}", *id, *incarnation, *revision));
+        if (seen.contains(key))
+            return;
+        seen.set(move(key));
+        auto active = m_manager.store().active_revisioned_installation(*id);
+        if (active.is_error() || !active.value().has_value())
+            continue;
+        auto const& current = *active.value();
+        if (!current.is_active || current.installation.kind != Kind::Style || !current.installation.enabled
+            || current.installation_incarnation != *incarnation || current.revision != *revision)
+            continue;
+        bool browser_issued = m_current_style_set_identities.find_if([&](auto const& issued) {
+            return issued.installation_id == *id && issued.installation_incarnation == *incarnation && issued.revision == *revision;
+        }) != m_current_style_set_identities.end();
+        if (!browser_issued)
+            continue;
+        auto preview = m_manager.preview_user_style_sections(*id, *incarnation, *revision, document_url);
+        if (preview.is_error() || preview.value().matching_ranges == 0)
+            continue;
+        auto globally_enabled = site.has_value() && Application::settings().customization_site_enabled_for_host(CustomizationSiteKind::UserStyles, *site);
+        auto individually_disabled = m_manager.is_site_disabled(*id, document_url);
+        if (!globally_enabled || individually_disabled.is_error() || individually_disabled.value())
+            continue;
+        validated.append({ *id, *incarnation, *revision });
+    }
+
+    m_document_user_style_activity_statuses.remove_all_matching([&](auto const& status) {
+        return status.page_id == host.id() && status.view_id == host.view().view_id()
+            && status.navigable_id == navigable_id && status.document_id == document_id;
+    });
+    if (m_document_user_style_activity_statuses.size() >= 256) {
+        m_incomplete_site_activity_views.set(m_document_user_style_activity_statuses.first().view_id);
+        m_document_user_style_activity_statuses.take_first();
+    }
+    m_document_user_style_activity_statuses.append({ host.id(), host.view().view_id(), navigable_id, navigation_id, document_id, document_url, move(validated), m_next_site_activity_revision++ });
+    publish_site_activity_for_view(host.view().view_id());
+}
+
+void Runtime::navigation_started_for_site_activity(u64 view_id)
+{
+    m_document_script_execution_statuses.remove_all_matching([&](auto const& status) { return status.view_id == view_id; });
+    m_document_user_style_activity_statuses.remove_all_matching([&](auto const& status) { return status.view_id == view_id; });
+    if (auto view = ViewImplementation::find_view_by_id(view_id); view.has_value())
+        view->publish_site_customization_activity(0, 0, false);
+}
+
+void Runtime::publish_site_activity_for_session()
+{
+    Vector<u64> view_ids;
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        if (&view.session() == m_session.ptr())
+            view_ids.append(view.view_id());
+        return IterationDecision::Continue;
+    });
+    for (auto view_id : view_ids)
+        publish_site_activity_for_view(view_id);
+}
+
+void Runtime::publish_site_activity_for_view(u64 view_id)
+{
+    auto view = ViewImplementation::find_view_by_id(view_id);
+    if (!view.has_value() || &view->session() != m_session.ptr())
+        return;
+    auto activity = site_activity_for_view(view_id);
+    u32 script_count = 0;
+    u32 style_count = 0;
+    {
+        HashTable<String> counted_scripts;
+        HashTable<String> counted_styles;
+        for (auto const& script : activity.scripts) {
+            auto document_site = Web::content_blocking_site(script.document_url);
+            bool document_scripts_enabled = document_site.has_value() && Application::settings().customization_site_enabled_for_host(CustomizationSiteKind::Userscripts, *document_site);
+            if (script.state != "ran"sv || !document_scripts_enabled)
+                continue;
+            auto active = m_manager.active(script.installation_id);
+            if (active.is_error() || !active.value().has_value() || !active.value()->enabled
+                || active.value()->installation_incarnation != script.installation_incarnation || active.value()->active_revision != script.revision)
+                continue;
+            auto disabled = m_manager.is_site_disabled(script.installation_id, script.document_url);
+            if (disabled.is_error() || disabled.value())
+                continue;
+            auto key = MUST(String::formatted("{}:{}:{}", script.installation_id, script.installation_incarnation, script.revision));
+            if (counted_scripts.set(move(key)) == AK::HashSetResult::InsertedNewEntry)
+                ++script_count;
+        }
+        for (auto const& style : activity.styles) {
+            auto document_site = Web::content_blocking_site(style.document_url);
+            bool document_styles_enabled = document_site.has_value() && Application::settings().customization_site_enabled_for_host(CustomizationSiteKind::UserStyles, *document_site);
+            if (!document_styles_enabled)
+                continue;
+            auto active = m_manager.active(style.installation_id);
+            if (active.is_error() || !active.value().has_value() || !active.value()->enabled
+                || active.value()->installation_incarnation != style.installation_incarnation || active.value()->active_revision != style.revision)
+                continue;
+            auto disabled = m_manager.is_site_disabled(style.installation_id, style.document_url);
+            if (disabled.is_error() || disabled.value())
+                continue;
+            auto key = MUST(String::formatted("{}:{}:{}", style.installation_id, style.installation_incarnation, style.revision));
+            if (counted_styles.set(move(key)) == AK::HashSetResult::InsertedNewEntry)
+                ++style_count;
+        }
+    }
+    bool complete = activity.complete && activity.script_activity_known && activity.style_activity_known;
+    view->publish_site_customization_activity(script_count, style_count, complete);
 }
 
 Vector<DocumentScriptExecutionDiagnostic> Runtime::document_script_execution_diagnostics() const
@@ -1435,6 +1684,8 @@ Vector<DocumentScriptExecutionDiagnostic> Runtime::document_script_execution_dia
     Vector<DocumentScriptExecutionDiagnostic> result;
     for (auto const& status : m_document_script_execution_statuses) {
         for (auto const& diagnostic : status.diagnostics) {
+            if (diagnostic.code == "script-ran"sv || diagnostic.code == "script-not-matched"sv)
+                continue;
             bool already_present = result.find_if([&](auto const& existing) {
                 return existing.installation_id == diagnostic.installation_id && existing.revision == diagnostic.revision
                     && existing.stage == diagnostic.stage && existing.code == diagnostic.code;
@@ -2452,6 +2703,7 @@ void Runtime::installation_changed(StringView installation_id)
         page.async_customization_gm_dispatch({}, installation, payload);
     });
     broadcast_user_styles_if_changed();
+    publish_site_activity_for_session();
 }
 
 ErrorOr<void> Runtime::promote_staged_and_replace_values(StringView installation_id, u32 expected_staged_revision, Optional<u32> expected_active_revision, StringView expected_installation_incarnation, i64 expected_mutation_generation, bool allow_overwrite_local_edits, ReadonlySpan<Value> values)
@@ -2506,6 +2758,7 @@ void Runtime::site_override_changed(StringView installation_id, URL::URL const& 
     // applies the host change immediately. Existing JavaScript side effects cannot
     // be undone; userscripts omitted from a future snapshot require a reload.
     broadcast_user_styles_if_changed();
+    publish_site_activity_for_session();
 }
 
 void Runtime::customization_site_settings_changed()
@@ -2536,6 +2789,7 @@ void Runtime::customization_site_settings_changed()
 
     // The browser-owned style set applies/removes the merged site policy in open documents.
     broadcast_user_styles_if_changed();
+    publish_site_activity_for_session();
 }
 
 void Runtime::broadcast_user_styles_if_changed()
@@ -2965,6 +3219,7 @@ ErrorOr<Vector<StyleVariableInfo>> Runtime::style_variables(StringView installat
 String Runtime::user_style_set()
 {
     m_style_set_issues.clear();
+    m_current_style_set_identities.clear();
     JsonArray styles;
     size_t aggregate_disabled_host_bytes = 0;
     constexpr size_t maximum_disabled_host_wire_bytes = 4 * 1024 * 1024;
@@ -3105,6 +3360,7 @@ String Runtime::user_style_set()
 
             JsonObject record;
             record.set("id"sv, installation.id);
+            record.set("installationIncarnation"sv, active.value()->installation_incarnation);
             record.set("revision"sv, active.value()->revision);
             record.set("order"sv, installation.order);
             record.set("source"sv, body_text);
@@ -3114,6 +3370,7 @@ String Runtime::user_style_set()
                 disabled_host_values.must_append(host);
             record.set("disabledHosts"sv, move(disabled_host_values));
             styles.must_append(move(record));
+            m_current_style_set_identities.append({ installation.id, active.value()->installation_incarnation, active.value()->revision, {} });
         }
         offset += summaries.value().size();
         if (summaries.value().size() < 100)

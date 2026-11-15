@@ -23,7 +23,7 @@
 
 namespace WebView {
 
-// Shows one saved crash report at a time and sends it once the user chooses to.
+// Shows one saved crash report at a time and can prepare a private fork issue draft on request.
 class WEBVIEW_API CrashReportReview : public Weakable<CrashReportReview> {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -31,7 +31,7 @@ public:
     static constexpr size_t maximum_description_bytes = 16384;
     static constexpr size_t maximum_url_bytes = 4096;
 
-    // What an earlier attempt sent, which lets another attempt count as the same submission.
+    // Legacy upload choices retained for compatibility with old callers; this fork never resumes them.
     struct PreparedSubmission {
         ByteString manifest;
         String description;
@@ -47,23 +47,23 @@ public:
     explicit CrashReportReview(CrashReportStore& = CrashReportStore::the());
     ~CrashReportReview();
 
-    // Opens the named report, which goes on waiting until it is sent or declined.
+    // Opens the named local report for review.
     ErrorOr<Report> open(ByteString const& name);
 
-    // The user's answer that this report is not to be sent, after which it no longer waits.
+    // Marks the local report as reviewed without deleting its saved contents.
     ErrorOr<void> decline();
 
-    // The open report's text, exactly as it would be attached.
+    // The open report's text for explicit local viewing or copying.
     ErrorOr<ByteString> report_text() const;
 
     // What a report may say about the page that crashed: an http or https URL without its credentials and fragment.
     static Optional<String> website_from_url(URL::URL const&);
 
-    // A message for the user when these choices cannot be sent.
+    // Validates optional text and an explicitly selected URL before preparing a draft.
     static Optional<String> validate(StringView description, Optional<StringView> url);
+    static Optional<String> new_issue_draft_url(StringView description, Optional<StringView> url);
 
-    // Returns why nothing was sent, or nothing when the report is on its way. A report on its way keeps being sent if
-    // the review is destroyed, which then only stops hearing about it.
+    // Compatibility entry point; returns the local-only message and never starts transport.
     Optional<String> send(String const& description, Optional<String> const& url);
     PreparedSubmission prepared_submission() const { return { m_prepared_manifest, m_prepared_description, m_prepared_url }; }
     void set_prepared_submission(PreparedSubmission);

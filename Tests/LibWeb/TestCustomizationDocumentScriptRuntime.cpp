@@ -231,9 +231,20 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     VERIFY(second_client->m_runtime);
 
     EXPECT(client->m_nested_end_rejected);
-    EXPECT_EQ(client->m_runtime->diagnostics().size(), 1u);
-    EXPECT_EQ(client->m_runtime->diagnostics()[0].revision, 1u);
-    EXPECT_EQ(client->m_runtime->diagnostics()[0].code, "script-threw"sv);
+    EXPECT_EQ(client->m_runtime->diagnostics().size(), 4u);
+    auto thrown_start = client->m_runtime->diagnostics().find_if([](auto const& diagnostic) {
+        return diagnostic.installation_id == "throwing-start"sv;
+    });
+    VERIFY(thrown_start != client->m_runtime->diagnostics().end());
+    EXPECT_EQ(thrown_start->revision, 1u);
+    EXPECT_EQ(thrown_start->code, "script-threw"sv);
+    for (auto id : { "start-a"sv, "start-b"sv, "start-c"sv }) {
+        auto successful_start = client->m_runtime->diagnostics().find_if([&](auto const& diagnostic) {
+            return diagnostic.installation_id == id;
+        });
+        VERIFY(successful_start != client->m_runtime->diagnostics().end());
+        EXPECT_EQ(successful_start->code, "script-ran"sv);
+    }
     EXPECT(!has_comment(*document, "D"sv));
     EXPECT(client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::Idle).is_error());
     client->m_runtime->revoke_installation("delayed-revoke"sv, "old-incarnation"sv);
@@ -242,7 +253,7 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     EXPECT_EQ(count_comment(*document, "A"sv), 1u);
     EXPECT_EQ(count_comment(*document, "B"sv), 1u);
     EXPECT_EQ(count_comment(*document, "C"sv), 1u);
-    EXPECT(client->m_runtime->diagnostics().size() == 1);
+    EXPECT_EQ(client->m_runtime->diagnostics().size(), 4u);
 
     MUST(client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::End));
     EXPECT(has_comment(*document, "D"sv));
@@ -300,6 +311,39 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     client->m_runtime->revoke_installation("reentrant-revoke"sv, "reentrant-incarnation"sv);
     EXPECT(!client->m_runtime);
     EXPECT_EQ(client->m_reentrant_detach_count, 1u);
+    (void)event_loop;
+}
+
+TEST_CASE(document_script_activity_records_success_and_url_nonmatch)
+{
+    Core::EventLoop event_loop;
+    ensure_font_plugin_installed();
+    auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
+    auto& vm = Web::Bindings::main_thread_vm();
+    auto client = vm.heap().allocate<TestPageClient>();
+    auto document = create_active_document(client);
+    auto& bootstrap_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
+    EXPECT(vm.pop_execution_context() == &bootstrap_settings.realm_execution_context());
+    document->remove_all_children();
+    document->set_url(URL::Parser::basic_parse("https://runtime.example/activity"sv).release_value());
+
+    client->m_descriptors.append(descriptor("activity-ran"sv, "document.appendChild(document.createComment('MATCHED'))"sv, Web::Customization::DocumentScriptRunStage::Start, 0));
+    auto unmatched = descriptor("activity-unmatched"sv, "document.appendChild(document.createComment('UNMATCHED'))"sv, Web::Customization::DocumentScriptRunStage::Start, 1);
+    unmatched.patterns.matches = { "https://other.example/*"_string };
+    client->m_descriptors.append(move(unmatched));
+
+    auto parser = Web::HTML::HTMLParser::create_from_byte_string(*document, "<!doctype html><p>activity</p>"sv, Web::HTML::ParserScriptingMode::Normal, "UTF-8"sv);
+    parser->run_until_completion();
+    VERIFY(client->m_runtime);
+    EXPECT(has_comment(*document, "MATCHED"sv));
+    EXPECT(!has_comment(*document, "UNMATCHED"sv));
+
+    auto ran = client->m_runtime->diagnostics().find_if([](auto const& diagnostic) { return diagnostic.installation_id == "activity-ran"sv; });
+    auto unmatched_result = client->m_runtime->diagnostics().find_if([](auto const& diagnostic) { return diagnostic.installation_id == "activity-unmatched"sv; });
+    VERIFY(ran != client->m_runtime->diagnostics().end());
+    VERIFY(unmatched_result != client->m_runtime->diagnostics().end());
+    EXPECT_EQ(ran->code, "script-ran"sv);
+    EXPECT_EQ(unmatched_result->code, "script-not-matched"sv);
     (void)event_loop;
 }
 

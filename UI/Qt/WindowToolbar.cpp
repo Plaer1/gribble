@@ -32,6 +32,7 @@
 #include <UI/Qt/PerformanceMonitorWidget.h>
 #include <UI/Qt/Popover.h>
 #include <UI/Qt/RemoteDownloads.h>
+#include <UI/Qt/SiteCustomizationsButton.h>
 #include <UI/Qt/SuggestionProvider.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
@@ -1303,12 +1304,30 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_location_edit_container->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
     m_location_edit_layout = new QHBoxLayout(m_location_edit_container);
     m_location_edit_layout->setSpacing(0);
+
+    // LocationEdit supports one embedded leading control; keep the site activity split-button and
+    // optional feedback button inside a single width-reserving host so neither overlaps the field.
+    m_location_leading_controls = new QWidget(m_location_edit_container);
+    m_location_leading_controls->setObjectName("LadybirdLocationLeadingControls");
+    m_location_leading_controls->setAttribute(Qt::WA_TranslucentBackground);
+    m_location_leading_controls->setFixedSize(68, 24);
+    auto* leading_controls_layout = new QHBoxLayout(m_location_leading_controls);
+    leading_controls_layout->setContentsMargins(0, 0, 0, 0);
+    leading_controls_layout->setSpacing(2);
+    m_site_customizations_button = new SiteCustomizationsButton(m_location_leading_controls);
+    QObject::connect(m_site_customizations_button, &QToolButton::clicked, this, [this] {
+        if (m_tab && m_tab->is_loaded())
+            m_tab->show_site_customizations_popover(m_site_customizations_button);
+    });
+    leading_controls_layout->addWidget(m_site_customizations_button);
     if (m_feedback_button) {
-        m_feedback_button->setParent(m_location_edit_container);
+        m_feedback_button->setParent(m_location_leading_controls);
         m_feedback_button->set_size({ 28, 22 });
         m_feedback_button->setIconSize({ 16, 16 });
         m_feedback_button->hide();
+        leading_controls_layout->addWidget(m_feedback_button);
     }
+    m_location_leading_controls->hide();
 
     m_search_field_container = new QWidget(m_toolbar);
     m_search_field_container->setObjectName("LadybirdSearchFieldContainer");
@@ -1860,6 +1879,7 @@ void WindowToolbar::show_tab(Tab& tab)
     if (m_location_edit_layout->indexOf(&location_edit) == -1)
         m_location_edit_layout->addWidget(&location_edit);
     show_location_edit(&location_edit);
+    tab.update_site_customizations_activity_button();
 
     m_navigate_back_action.bind(tab.view().navigate_back_action());
     m_navigate_forward_action.bind(tab.view().navigate_forward_action());
@@ -1956,6 +1976,23 @@ void WindowToolbar::place_menu_button()
     m_menu_button->show();
 }
 
+void WindowToolbar::update_location_leading_controls()
+{
+    if (!m_location_leading_controls)
+        return;
+    auto width = 38 + (m_feedback_button && m_feedback_button_enabled ? 30 : 0);
+    m_location_leading_controls->setFixedSize(width, 30);
+    if (m_feedback_button)
+        m_feedback_button->setVisible(m_feedback_button_enabled && m_location_edit);
+    m_location_leading_controls->updateGeometry();
+}
+
+void WindowToolbar::set_site_customizations_activity(u32 executed_scripts, u32 active_styles, bool site_supported, bool activity_complete)
+{
+    if (m_site_customizations_button)
+        m_site_customizations_button->set_activity(executed_scripts, active_styles, site_supported, activity_complete);
+}
+
 void WindowToolbar::show_location_edit(LocationEdit* location_edit)
 {
     if (m_location_edit && m_location_edit != location_edit) {
@@ -1967,7 +2004,8 @@ void WindowToolbar::show_location_edit(LocationEdit* location_edit)
     }
     m_location_edit = location_edit;
     if (location_edit) {
-        location_edit->set_embedded_leading_control(m_feedback_button, m_feedback_button_enabled);
+        update_location_leading_controls();
+        location_edit->set_embedded_leading_control(m_location_leading_controls, true);
         location_edit->set_shows_host_only(m_arrangement == ToolbarArrangement::Sidebar);
         location_edit->set_suggestions_host(m_suggestions_area);
         QObject::connect(location_edit, &LocationEdit::editing_location_changed, this, &WindowToolbar::update_field_panel, Qt::UniqueConnection);
@@ -2344,10 +2382,12 @@ void WindowToolbar::config_variable_changed(WebView::ConfigVariableID variable)
         if (!show_button && m_feedback_popover)
             m_feedback_popover->close();
         m_feedback_button_enabled = show_button;
-        if (m_location_edit)
-            m_location_edit->set_embedded_leading_control(m_feedback_button, show_button);
-        else
+        if (m_location_edit) {
+            update_location_leading_controls();
+            m_location_edit->set_embedded_leading_control(m_location_leading_controls, true);
+        } else {
             m_feedback_button->hide();
+        }
     }
     if (variable == WebView::ConfigVariableID::ShowTabPerformanceMonitor)
         update_performance_monitor_row();
@@ -2378,6 +2418,10 @@ void WindowToolbar::update_chrome_style()
             parentWidget()->updateGeometry();
     }
     m_brand_band->setVisible(show_brand_band);
+    if (m_site_customizations_button) {
+        m_site_customizations_button->setPalette(chrome_palette);
+        m_site_customizations_button->update();
+    }
 
     auto style_sheet = ChromeStyle::toolbar_container_style_sheet(chrome_palette);
     setStyleSheet(style_sheet);

@@ -200,6 +200,7 @@ private:
     virtual void view_native_node_picker_result(u64 view_id, u64 generation, Optional<u64> node_id) override;
     virtual void view_dom_node_screenshot_ready(u64 view_id, u64 generation, ByteString path, String error) override;
     virtual void view_site_customizations_result(u64 view_id, WebView::Customization::SiteHotlistPage page) override;
+    virtual void view_site_customizations_activity_changed(u64 view_id, u64 revision, URL::URL current_url, u32 executed_script_count, u32 active_style_count, bool complete) override;
     virtual void view_accessibility_tree_received(u64 view_id, u64 sequence, Vector<WebView::AccessibilityNodeData> nodes) override;
     virtual void view_accessibility_tree_changed(u64 view_id, u64 base_sequence, u64 sequence, WebView::AccessibilityTreeDelta delta) override;
     virtual void view_accessibility_focus_changed(u64 view_id, i64 node_id) override;

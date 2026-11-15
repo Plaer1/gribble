@@ -220,6 +220,7 @@ private:
     void report_document_script_snapshot_issues(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, ReadonlySpan<Web::Customization::WireDocumentScriptSnapshotIssue>, bool snapshot_was_discarded = false);
     void remove_pending_document_script_snapshot(Web::HTML::CrossProcessId document_id);
     void remove_pending_document_script_snapshots_for_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id);
+    void report_document_user_style_activity(Web::DOM::Document&, Vector<Web::Customization::AppliedUserStyle>);
     PageClient(PageHost&, Web::PageId id, Optional<Web::HTML::CrossProcessId>);
 
     virtual void visit_edges(JS::Cell::Visitor&) override;

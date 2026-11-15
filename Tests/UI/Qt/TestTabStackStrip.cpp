@@ -16,6 +16,8 @@
 #include <QHBoxLayout>
 #include <QEventLoop>
 #include <QImage>
+#include <QIcon>
+#include <QPixmap>
 #include <QLabel>
 #include <QPointer>
 #include <QMouseEvent>
@@ -44,6 +46,11 @@ public:
         return view.close_button_rect(index);
     }
 
+    static QRect audio_button_rect(TabStripView const& view, size_t index)
+    {
+        return view.audio_button_rect(index);
+    }
+
     static bool dispatch(TabStripView& target, QObject const* source, QMimeData const& mime, QPoint global_position, Optional<ModelItemId> item, bool is_drop)
     {
         return target.dispatch_native_drag_payload(source, mime, global_position, item, is_drop);
@@ -56,6 +63,57 @@ static URL::URL stack_strip_url()
     auto parsed = URL::Parser::basic_parse("https://stack-strip.test/"sv);
     VERIFY(parsed.has_value());
     return parsed.release_value();
+}
+
+
+TEST_CASE(nested_projection_audio_provider_toggles_exact_leaf_without_activation)
+{
+    TabModel model;
+    MUST(model.create_stack({ .id = { 91 }, .window_id = 1, .name = "Audio stack"_string }));
+    MUST(model.insert_tab({ .id = 92, .window_id = 1, .parent_stack = StackId { 91 }, .title = "Silent sibling"_string, .url = stack_strip_url(), .lifecycle = TabLifecycle::Live }));
+    MUST(model.insert_tab({ .id = 93, .window_id = 1, .parent_stack = StackId { 91 }, .title = "Muted audio"_string, .url = stack_strip_url(), .lifecycle = TabLifecycle::Live }));
+
+    Ladybird::TabStackStrip strip(model, 1);
+    strip.resize(480, 180);
+    strip.show();
+    strip.set_current_tab(93);
+    QPixmap icon_pixmap(16, 16);
+    icon_pixmap.fill(Qt::darkGreen);
+    size_t provider_requests = 0;
+    strip.set_audio_provider([&](SessionTabId id) -> Optional<Ladybird::TabStripView::AudioState> {
+        ++provider_requests;
+        if (id != 93)
+            return {};
+        return Ladybird::TabStripView::AudioState { .icon = QIcon(icon_pixmap), .tooltip = QStringLiteral("Muted by policy"), .accessible_state = QStringLiteral("Muted") };
+    });
+    SessionTabId toggled = 0;
+    size_t activations = 0;
+    strip.set_on_audio_toggle([&](SessionTabId id) { toggled = id; });
+    strip.set_on_activate([&](SessionTabId) { ++activations; });
+    QApplication::processEvents();
+
+    Ladybird::TabStripView* child_row = nullptr;
+    Optional<size_t> index;
+    for (auto* projection : strip.visible_projection_views()) {
+        auto maybe_index = Ladybird::TabStripViewTestAccess::index_of(*projection, ModelItemId::tab(93));
+        if (maybe_index.has_value()) {
+            child_row = projection;
+            index = maybe_index;
+            break;
+        }
+    }
+    ASSERT(child_row && index.has_value());
+    auto point = Ladybird::TabStripViewTestAccess::audio_button_rect(*child_row, index.value()).center();
+    auto global = child_row->viewport()->mapToGlobal(point);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(child_row->viewport(), &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(child_row->viewport(), &release);
+
+    EXPECT(provider_requests > 0);
+    EXPECT_EQ(toggled, 93u);
+    EXPECT_EQ(activations, 0u);
+    EXPECT(strip.current_tab() == Optional<SessionTabId> { 93 });
 }
 
 TEST_CASE(native_cross_window_drag_ticket_is_process_local_one_shot_and_session_bound)

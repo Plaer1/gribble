@@ -400,6 +400,7 @@ public:
     Function<void(URL::URL const&, URL::Origin const&, String const& application_name, Function<void(bool)>)> on_request_external_url_confirmation;
     decltype(Hub::View::on_request_accept_dialog) on_request_accept_dialog;
     decltype(Hub::View::on_request_website_issue_report) on_request_website_issue_report;
+    Function<void(u64, URL::URL const&, u32, u32, bool)> on_site_customizations_activity_changed;
     decltype(Hub::View::on_request_screenshot) on_request_screenshot;
     Function<void(u64, Optional<u64>)> on_native_node_picker_result;
     Function<void(u64, ByteString, String)> on_dom_node_screenshot_ready;

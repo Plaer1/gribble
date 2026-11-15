@@ -224,6 +224,20 @@ TEST_CASE(a_website_keeps_its_query_but_not_its_credentials_or_fragment)
     EXPECT(!website(ByteString::formatted("{}a", longest_url)).has_value());
 }
 
+TEST_CASE(crash_issue_draft_is_a_fork_link_without_report_text)
+{
+    auto draft = CrashReportReview::new_issue_draft_url(
+        "The browser closed after I opened a menu."sv,
+        "https://user:private@example.com/path?q=1#local-fragment"sv);
+    VERIFY(draft.has_value());
+    EXPECT(draft->contains("github.com/Plaer1/gribble/issues/new"sv));
+    EXPECT(draft->contains("example.com"sv));
+    EXPECT(!draft->contains("private"sv));
+    EXPECT(!draft->contains("local-fragment"sv));
+    EXPECT(!draft->contains("Native stack"sv));
+    EXPECT(!CrashReportReview::new_issue_draft_url(ByteString::repeated('x', 7000), {}).has_value());
+}
+
 TEST_CASE(a_report_can_be_reopened_by_name_once_seen)
 {
     cleanup();
@@ -268,7 +282,7 @@ TEST_CASE(a_report_that_cannot_be_sent_is_not_sent)
     auto failed = false;
     review.on_failed = [&](auto, String const&) { failed = true; };
 
-    EXPECT_EQ(review.send(""_string, ""_string), "Enter a website URL or leave the option unchecked."sv);
+    EXPECT_EQ(review.send(""_string, ""_string), "Crash reports stay on this device. Open a Gribble issue draft if you choose to report this crash."sv);
     EXPECT(!review.is_sending());
     EXPECT(!failed);
 }
@@ -285,15 +299,7 @@ TEST_CASE(a_report_changed_after_it_was_reviewed_is_not_sent)
 
     write_named_report(name, "Ladybird crash report, format 1\nProcess: Browser\n"sv);
 
-    Optional<ReportSubmission::Failure> failure;
-    String reason;
-    review.on_failed = [&](auto kind, String message) {
-        failure = kind;
-        reason = move(message);
-    };
-
-    EXPECT(!review.send(""_string, {}).has_value());
-    EXPECT(failure == ReportSubmission::Failure::Preparation);
-    EXPECT_EQ(reason, "This report changed after it was reviewed, so it was not sent."sv);
+    EXPECT_EQ(review.send(""_string, {}), "Crash reports stay on this device. Open a Gribble issue draft if you choose to report this crash."sv);
     EXPECT(!review.is_sending());
+    EXPECT(is_pending(name));
 }

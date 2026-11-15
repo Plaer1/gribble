@@ -304,6 +304,10 @@ void TabStackStrip::configure_projection_view(TabStripView& view, bool is_primar
         if (m_on_close_requested)
             m_on_close_requested(item);
     });
+    view.set_on_audio_toggle([this](auto id) {
+        if (m_on_audio_toggle)
+            m_on_audio_toggle(id);
+    });
     view.set_on_drag_event([this](auto const& event) { handle_drag_event(event); });
     view.set_native_drag_callbacks(
         [this](auto item) -> Optional<String> {
@@ -328,6 +332,9 @@ void TabStackStrip::apply_providers_to_projection_view(TabStripView& view)
     view.set_attention_provider([this](WebView::SessionTabId id) { return m_attention_provider && m_attention_provider(id); });
     view.set_thumbnail_provider([this](WebView::SessionTabId id, QSize size) { return m_thumbnail_provider ? m_thumbnail_provider(id, size) : Optional<QPixmap> {}; });
     view.set_memory_details_provider([this](WebView::SessionTabId id) { return m_memory_details_provider ? m_memory_details_provider(id) : QString {}; });
+    view.set_audio_provider([this](WebView::SessionTabId id) -> Optional<TabStripView::AudioState> {
+        return m_audio_provider ? m_audio_provider(id) : Optional<TabStripView::AudioState> {};
+    });
 }
 
 void TabStackStrip::ensure_intermediate_strip_count(size_t count)
@@ -1290,6 +1297,10 @@ void TabStackStrip::show_compact_stack_popup(WebView::StackId stack_id)
         list->set_thumbnail_provider([this](WebView::SessionTabId id, QSize size) { return m_thumbnail_provider ? m_thumbnail_provider(id, size) : Optional<QPixmap> {}; });
     if (m_memory_details_provider)
         list->set_memory_details_provider([this](WebView::SessionTabId id) { return m_memory_details_provider ? m_memory_details_provider(id) : QString {}; });
+    if (m_audio_provider)
+        list->set_audio_provider([this](WebView::SessionTabId id) -> Optional<TabStripView::AudioState> {
+            return m_audio_provider ? m_audio_provider(id) : Optional<TabStripView::AudioState> {};
+        });
     list->set_on_activate([this](WebView::ModelItemId item) {
         if (item.kind != WebView::ModelItemId::Kind::Tab)
             return;
@@ -1319,6 +1330,10 @@ void TabStackStrip::show_compact_stack_popup(WebView::StackId stack_id)
     list->set_on_close_requested([this](auto item) {
         if (m_on_close_requested)
             m_on_close_requested(item);
+    });
+    list->set_on_audio_toggle([this](auto id) {
+        if (m_on_audio_toggle)
+            m_on_audio_toggle(id);
     });
 
     constexpr int row_height = 32;
@@ -1616,6 +1631,23 @@ void TabStackStrip::set_memory_details_provider(Function<QString(WebView::Sessio
         apply_providers_to_projection_view(*strip);
     if (auto* popup = compact_stack_popup_strip())
         apply_providers_to_projection_view(*popup);
+}
+
+void TabStackStrip::set_audio_provider(AudioProvider provider)
+{
+    m_audio_provider = AK::move(provider);
+    for (auto* strip : all_projection_views())
+        apply_providers_to_projection_view(*strip);
+    if (auto* popup = compact_stack_popup_strip())
+        apply_providers_to_projection_view(*popup);
+}
+
+void TabStackStrip::refresh_audio_state()
+{
+    for (auto* strip : all_projection_views())
+        strip->refresh_audio_state();
+    if (auto* popup = compact_stack_popup_strip())
+        popup->refresh_audio_state();
 }
 
 }

@@ -11,6 +11,8 @@
 #include <LibCrypto/Hash/SHA2.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/CrashReportDiagnostics.h>
+#include <LibWebView/Application.h>
+#include <LibWebView/ForkMetadata.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/WebUI/CrashReportsUI.h>
 
@@ -50,8 +52,8 @@ void CrashReportsUI::register_interfaces()
     register_interface("loadReports"sv, [this](auto const&) {
         load_reports();
     });
-    register_interface("sendReports"sv, [this](auto const& data) {
-        send_reports(data);
+    register_interface("copyReport"sv, [this](auto const& data) {
+        copy_report(data);
     });
     register_interface("deleteReports"sv, [this](auto const& data) {
         delete_reports(data);
@@ -100,7 +102,6 @@ void CrashReportsUI::load_reports()
     };
 
     auto& store = CrashReportStore::the();
-    auto& outbox = CrashReportOutbox::the();
 
     Vector<ByteString> names;
     if (auto pending = store.pending_report_names(); pending.is_error())
@@ -150,25 +151,13 @@ void CrashReportsUI::load_reports()
     serialized_groups.ensure_capacity(groups.size());
     for (auto const& group : groups) {
         JsonArray serialized_names;
-        bool is_sending = false;
-        bool could_not_send = false;
-        String note;
-        JsonArray included_websites;
         for (auto const& name : group.names) {
             serialized_names.must_append(String::from_utf8_with_replacement_character(name));
-            is_sending |= outbox.is_sending(name);
-            could_not_send |= outbox.could_not_send(name);
-            if (auto attempt = outbox.failed_attempt(name); attempt.has_value()) {
-                if (note.is_empty())
-                    note = attempt->description;
-                if (attempt->url.has_value())
-                    included_websites.must_append(*attempt->url);
-            }
         }
 
         JsonObject serialized_group;
         serialized_group.set("id"sv, String::from_utf8_with_replacement_character(group.id));
-        // A row only names a site when that is the whole truth about the websites it would send.
+        // A row names a site only when that is the whole truth about reports in the group.
         if (group.hosts.size() == 1)
             serialized_group.set("process"sv, MUST(String::formatted("{} on {}", group.process, group.hosts.first())));
         else if (group.hosts.size() > 1)
@@ -190,41 +179,13 @@ void CrashReportsUI::load_reports()
             serialized_website_of_each_report.must_append(website.has_value() ? JsonValue { *website } : JsonValue {});
         serialized_group.set("websiteOfEachReport"sv, move(serialized_website_of_each_report));
 
-        // A page opened after a failed attempt starts from the choices that were made for it.
-        serialized_group.set("note"sv, note);
-        serialized_group.set("includedWebsites"sv, move(included_websites));
-
-        serialized_group.set("isSending"sv, is_sending);
-        serialized_group.set("couldNotSend"sv, could_not_send);
         serialized_groups.must_append(move(serialized_group));
     }
 
-    async_send_message("loadReports"sv, move(serialized_groups));
-}
-
-void CrashReportsUI::send_reports(JsonValue const& data)
-{
-    if (!data.is_array())
-        return;
-
-    Vector<CrashReportOutbox::Report> reports;
-    data.as_array().for_each([&](JsonValue const& value) {
-        if (!value.is_object())
-            return;
-        auto name = value.as_object().get_string("name"sv);
-        auto description = value.as_object().get_string("description"sv);
-        if (!name.has_value())
-            return;
-
-        // The website only ever leaves this computer because the user ticked its box for this report.
-        auto report_name = name->to_byte_string();
-        Optional<String> url;
-        if (value.as_object().get_bool("includeWebsite"sv).value_or(false))
-            url = CrashReportStore::the().website(report_name);
-        reports.append({ move(report_name), description.has_value() ? *description : String {}, move(url) });
-    });
-
-    CrashReportOutbox::the().send(move(reports));
+    JsonObject payload;
+    payload.set("groups"sv, move(serialized_groups));
+    payload.set("issueRepository"sv, MUST(String::from_utf8(ForkMetadata::issue_repository.bytes())));
+    async_send_message("loadReports"sv, move(payload));
 }
 
 void CrashReportsUI::delete_reports(JsonValue const& data)
@@ -239,6 +200,19 @@ void CrashReportsUI::delete_reports(JsonValue const& data)
     });
 
     CrashReportOutbox::the().remove(names);
+}
+
+void CrashReportsUI::copy_report(JsonValue const& data)
+{
+    if (!data.is_string())
+        return;
+    auto report = CrashReportStore::the().saved_report(data.as_string().to_byte_string());
+    JsonObject response;
+    response.set("name"sv, data.as_string());
+    response.set("success"sv, !report.is_error());
+    if (!report.is_error())
+        Application::the().set_clipboard_text(String::from_utf8_with_replacement_character(report.value().text));
+    async_send_message("copyReport"sv, move(response));
 }
 
 void CrashReportsUI::show_report(JsonValue const& data)

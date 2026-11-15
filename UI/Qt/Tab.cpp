@@ -37,6 +37,7 @@
 #include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/Popover.h>
 #include <UI/Qt/RestoreSessionCard.h>
+#include <UI/Qt/SiteCustomizationsPopover.h>
 #include <UI/Qt/SiteSettingsPopover.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
@@ -623,6 +624,16 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
 
     view().on_top_level_navigation_commit = [this] {
+        if (m_site_customization_refresh_timer)
+            m_site_customization_refresh_timer->stop();
+        ++m_site_customization_request_id;
+        m_site_customizations_popover_url = {};
+        m_executed_script_count = 0;
+        m_active_style_count = 0;
+        m_site_activity_complete = false;
+        update_site_customizations_activity_button();
+        if (m_site_customizations_popover)
+            m_site_customizations_popover->close();
         if (m_view)
             m_view->cancel_radial_menu();
         m_has_unsaved_user_input = false;
@@ -640,7 +651,47 @@ void Tab::initialize(Optional<u64> hub_view_id)
         m_javascript_dialogs_blocked_for_document = false;
     };
 
+    view().on_site_customizations_result = [this](WebView::Customization::SiteHotlistPage page) {
+        if (page.request_id != m_site_customization_request_id || page.current_url != m_site_customizations_popover_url)
+            return;
+        if (view().url().serialize() != page.current_url)
+            return;
+        if (page.activity_revision >= m_site_activity_revision) {
+            m_site_activity_revision = page.activity_revision;
+            m_executed_script_count = page.executed_script_count;
+            m_active_style_count = page.active_style_count;
+            m_site_activity_complete = page.activity_complete;
+            update_site_customizations_activity_button();
+        }
+        if (m_site_customizations_popover && m_site_customizations_popover->isVisible())
+            m_site_customizations_popover->set_page(page);
+    };
+    view().on_site_customizations_activity_changed = [this](u64 revision, URL::URL const& current_url, u32 scripts, u32 styles, bool complete) {
+        auto serialized_url = current_url.serialize();
+        if (serialized_url != view().url().serialize() || revision < m_site_activity_revision)
+            return;
+        m_site_activity_revision = revision;
+        m_executed_script_count = scripts;
+        m_active_style_count = styles;
+        m_site_activity_complete = complete;
+        update_site_customizations_activity_button();
+        if (m_site_customizations_popover && m_site_customizations_popover->isVisible()) {
+            m_site_customizations_popover->set_activity(revision, serialized_url, scripts, styles, complete);
+            if (m_site_customization_refresh_timer)
+                m_site_customization_refresh_timer->start(160);
+        }
+    };
+
     view().on_url_change = [this](auto const& url) {
+        auto serialized_url = url.serialize();
+        if (serialized_url != m_site_customizations_popover_url) {
+            if (m_site_customization_refresh_timer)
+                m_site_customization_refresh_timer->stop();
+            ++m_site_customization_request_id;
+            m_site_customizations_popover_url = {};
+            if (m_site_customizations_popover)
+                m_site_customizations_popover->close();
+        }
         m_window->cancel_inline_tab_address_editor(m_session_tab_id);
         if (m_view)
             m_view->cancel_radial_menu();
@@ -1993,7 +2044,9 @@ void Tab::show_bookmark_popover()
 
 void Tab::close_popovers()
 {
-    for (auto* popover : { static_cast<QWidget*>(m_private_session_popover), static_cast<QWidget*>(m_site_settings_popover), static_cast<QWidget*>(m_zoom_popover), static_cast<QWidget*>(m_bookmark_popover) }) {
+    if (m_site_customization_refresh_timer)
+        m_site_customization_refresh_timer->stop();
+    for (auto* popover : { static_cast<QWidget*>(m_private_session_popover), static_cast<QWidget*>(m_site_settings_popover), static_cast<QWidget*>(m_site_customizations_popover), static_cast<QWidget*>(m_zoom_popover), static_cast<QWidget*>(m_bookmark_popover) }) {
         if (popover)
             popover->close();
     }
@@ -2008,40 +2061,6 @@ void Tab::show_site_settings_popover(QWidget* anchor)
     if (!m_site_settings_popover) {
         m_site_settings_popover = new SiteSettingsPopover(this, Application::settings());
         m_location_edit->follow_site_settings_popover(*m_site_settings_popover);
-        view().on_site_customizations_result = [this](WebView::Customization::SiteHotlistPage page) {
-            if (!m_site_settings_popover || !m_site_settings_popover->isVisible())
-                return;
-            if (page.request_id != m_site_customization_request_id || page.current_url != m_site_settings_popover_url)
-                return;
-            if (view().url().serialize() != page.current_url)
-                return;
-            m_site_settings_popover->set_site_customizations(page);
-            if (m_site_settings_popover_anchor)
-                move_popover_below(*m_site_settings_popover, *m_site_settings_popover_anchor, PopoverAlignment::Leading);
-        };
-        m_site_settings_popover->on_request_site_customizations = [this](u64 offset) {
-            if (!m_site_settings_popover || m_site_settings_popover_url.is_empty() || view().url().serialize() != m_site_settings_popover_url)
-                return;
-            auto request_id = ++m_site_customization_request_id;
-            view().request_site_customizations(request_id, m_site_settings_popover_url, offset);
-        };
-        m_site_settings_popover->on_set_site_customization_disabled = [this](WebView::Customization::SiteHotlistRow const& row, bool disabled) {
-            if (!m_site_settings_popover || !m_site_settings_popover->isVisible() || view().url().serialize() != m_site_settings_popover_url)
-                return;
-            auto request_id = ++m_site_customization_request_id;
-            view().set_site_customization_disabled(request_id, m_site_settings_popover_url, row.installation_id, row.installation_incarnation, row.active_revision, disabled);
-        };
-        m_site_settings_popover->on_site_global_gate_toggle = [this](bool is_style, bool enabled) {
-            if (!m_site_settings_popover || !m_site_settings_popover->isVisible() || view().url().serialize() != m_site_settings_popover_url)
-                return;
-            auto kind = is_style ? WebView::CustomizationSiteKind::UserStyles : WebView::CustomizationSiteKind::Userscripts;
-            if (Application::settings().set_customization_site_enabled_for_site(view().is_private(), kind, view().url(), enabled).is_error()) {
-                if (m_window && m_window->statusBar())
-                    m_window->statusBar()->showMessage("Could not update the site customization setting", 5000);
-            }
-            auto request_id = ++m_site_customization_request_id;
-            view().request_site_customizations(request_id, m_site_settings_popover_url, 0);
-        };
         m_site_settings_popover->on_content_blocking_toggle = [this](bool enabled) {
             auto snapshot = view().content_blocking_snapshot();
             if (!snapshot.site.has_value() || !snapshot.can_toggle())
@@ -2069,19 +2088,9 @@ void Tab::show_site_settings_popover(QWidget* anchor)
         m_site_settings_popover->on_open_filter_lists = [this] {
             (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:settings#blocking"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
         };
-        auto open_customizations = [this](StringView kind) {
-            QUrl target(QStringLiteral("about:customization"));
-            QUrlQuery query;
-            query.addQueryItem(QStringLiteral("kind"), qstring_from_ak_string(kind));
-            query.addQueryItem(QStringLiteral("site"), qstring_from_ak_string(view().permission_origin().serialize()));
-            target.setQuery(query);
-            auto target_string = ak_string_from_qstring(target.toString());
-            auto parsed = URL::Parser::basic_parse(target_string.bytes_as_string_view());
-            if (parsed.has_value())
-                (void)m_window->try_new_tab_from_url(parsed.release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        m_site_settings_popover->on_open_site_customizations = [this] {
+            show_site_customizations_popover(&site_settings_anchor());
         };
-        m_site_settings_popover->on_open_user_scripts = [open_customizations] { open_customizations("script"sv); };
-        m_site_settings_popover->on_open_user_styles = [open_customizations] { open_customizations("style"sv); };
         // A change reaches every page of the site at once, and the panel shows it right away. It applies to the site
         // the panel was opened for: its menu runs a nested event loop, during which the tab may move on to another.
         m_site_settings_popover->on_permission_change = [this](Web::Permissions::PermissionName name, Optional<WebView::PermissionDecision> decision) {
@@ -2118,9 +2127,117 @@ void Tab::show_site_settings_popover(QWidget* anchor)
     m_site_settings_popover->show();
     move_popover_below(*m_site_settings_popover, *popover_anchor, PopoverAlignment::Leading);
     m_site_settings_popover->raise();
-    if (site_specific_settings_available) {
+}
+
+void Tab::update_site_customizations_activity_button()
+{
+    if (!m_window || m_window->current_tab() != this)
+        return;
+    auto const& current_url = view().url();
+    bool supported = current_url.scheme() == "http"sv || current_url.scheme() == "https"sv;
+    m_window->toolbar().set_site_customizations_activity(m_executed_script_count, m_active_style_count, supported, m_site_activity_complete);
+}
+
+void Tab::show_site_customizations_popover(QWidget* anchor)
+{
+    auto url = view().url().serialize();
+    auto origin = view().permission_origin();
+    bool supported = !origin.is_opaque() && (origin.scheme() == "http"sv || origin.scheme() == "https"sv);
+    auto host = view().current_host_for_settings();
+    m_site_customizations_popover_url = url;
+    if (!m_site_customizations_popover) {
+        m_site_customizations_popover = new SiteCustomizationsPopover(this);
+        m_site_customization_refresh_timer = new QTimer(this);
+        m_site_customization_refresh_timer->setSingleShot(true);
+        QObject::connect(m_site_customization_refresh_timer, &QTimer::timeout, this, [this] {
+            if (!m_site_customizations_popover || !m_site_customizations_popover->isVisible()
+                || m_site_customizations_popover_url.is_empty() || view().url().serialize() != m_site_customizations_popover_url)
+                return;
+            if (m_site_customization_refresh_timer)
+                m_site_customization_refresh_timer->stop();
+            m_site_customizations_popover->expect_page(0);
+            auto request_id = ++m_site_customization_request_id;
+            view().request_site_customizations(request_id, m_site_customizations_popover_url, 0);
+        });
+        m_site_customizations_popover->on_request_page = [this](u64 offset) {
+            if (!m_site_customizations_popover || !m_site_customizations_popover->isVisible()
+                || m_site_customizations_popover_url.is_empty() || view().url().serialize() != m_site_customizations_popover_url)
+                return;
+            if (m_site_customization_refresh_timer)
+                m_site_customization_refresh_timer->stop();
+            m_site_customizations_popover->expect_page(offset);
+            auto request_id = ++m_site_customization_request_id;
+            view().request_site_customizations(request_id, m_site_customizations_popover_url, offset);
+        };
+        m_site_customizations_popover->on_set_item_enabled = [this](WebView::Customization::SiteHotlistRow const& row, bool enabled) {
+            if (!m_site_customizations_popover || !m_site_customizations_popover->isVisible()
+                || view().url().serialize() != m_site_customizations_popover_url)
+                return;
+            if (m_site_customization_refresh_timer)
+                m_site_customization_refresh_timer->stop();
+            m_site_customizations_popover->expect_page(0);
+            auto request_id = ++m_site_customization_request_id;
+            view().set_site_customization_disabled(request_id, m_site_customizations_popover_url, row.installation_id, row.installation_incarnation, row.active_revision, !enabled);
+        };
+        m_site_customizations_popover->on_set_site_enabled = [this](bool is_style, bool enabled) {
+            if (!m_site_customizations_popover || !m_site_customizations_popover->isVisible()
+                || view().url().serialize() != m_site_customizations_popover_url)
+                return;
+            auto kind = is_style ? WebView::CustomizationSiteKind::UserStyles : WebView::CustomizationSiteKind::Userscripts;
+            if (Application::settings().set_customization_site_enabled_for_site(view().is_private(), kind, view().url(), enabled).is_error()) {
+                if (m_window && m_window->statusBar())
+                    m_window->statusBar()->showMessage("Could not update the site customization setting", 5000);
+                return;
+            }
+            if (!enabled && !is_style && m_executed_script_count > 0)
+                m_site_customizations_popover->set_reload_required(true, QStringLiteral("Scripts have already changed this page. Reload to remove their changes."));
+            if (m_site_customization_refresh_timer)
+                m_site_customization_refresh_timer->stop();
+            m_site_customizations_popover->expect_page(0);
+            auto request_id = ++m_site_customization_request_id;
+            view().request_site_customizations(request_id, m_site_customizations_popover_url, 0);
+        };
+        m_site_customizations_popover->on_open_manager = [this](bool is_style, Optional<String> installation_id, bool create) {
+            auto url = view().url().serialize();
+            if (url != m_site_customizations_popover_url)
+                return;
+            auto origin = view().permission_origin();
+            if (origin.is_opaque() || (origin.scheme() != "http"sv && origin.scheme() != "https"sv))
+                return;
+            QUrl target(QStringLiteral("about:customization"));
+            QUrlQuery query;
+            query.addQueryItem(QStringLiteral("kind"), is_style ? QStringLiteral("style") : QStringLiteral("script"));
+            // The full URL above remains the stale-action guard; manager context is the
+            // credential-free origin, never a path/query/fragment or userinfo-bearing URL.
+            query.addQueryItem(QStringLiteral("site"), qstring_from_ak_string(origin.serialize()));
+            if (create)
+                query.addQueryItem(QStringLiteral("new"), is_style ? QStringLiteral("style") : QStringLiteral("script"));
+            else if (installation_id.has_value())
+                query.addQueryItem(QStringLiteral("edit"), qstring_from_ak_string(*installation_id));
+            target.setQuery(query);
+            auto target_string = ak_string_from_qstring(target.toString());
+            auto parsed = URL::Parser::basic_parse(target_string.bytes_as_string_view());
+            if (parsed.has_value())
+                (void)m_window->try_new_tab_from_url(parsed.release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        };
+        m_site_customizations_popover->on_reload_page = [this] {
+            if (view().url().serialize() == m_site_customizations_popover_url)
+                view().reload();
+        };
+    }
+    m_site_customizations_popover->update_chrome_style(palette());
+    m_site_customizations_popover->set_site(host, url, view().is_private() == WebView::IsPrivate::Yes, supported, m_favicon);
+    m_site_customizations_popover->set_activity(m_site_activity_revision, url, m_executed_script_count, m_active_style_count, m_site_activity_complete);
+    m_site_customizations_popover->set_reload_required(false);
+    auto* popover_anchor = anchor ? anchor : &site_settings_anchor();
+    move_popover_below(*m_site_customizations_popover, *popover_anchor, PopoverAlignment::Leading);
+    m_site_customizations_popover->show();
+    move_popover_below(*m_site_customizations_popover, *popover_anchor, PopoverAlignment::Leading);
+    m_site_customizations_popover->raise();
+    if (supported) {
+        m_site_customizations_popover->expect_page(0);
         auto request_id = ++m_site_customization_request_id;
-        view().request_site_customizations(request_id, m_site_settings_popover_url, 0);
+        view().request_site_customizations(request_id, m_site_customizations_popover_url, 0);
     }
 }
 

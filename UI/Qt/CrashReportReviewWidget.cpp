@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibURL/Parser.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <UI/Qt/CrashReportReviewWidget.h>
 #include <UI/Qt/ReportReview.h>
@@ -54,7 +55,7 @@ CrashReportReviewWidget::CrashReportReviewWidget(QString exit_text, QWidget* par
 
     m_website_option = new QWidget(m_review_page);
     auto* website_layout = create_group_layout(m_website_option);
-    m_include_website = new QCheckBox(tr("Include this website URL in the report"), m_website_option);
+    m_include_website = new QCheckBox(tr("Include this website URL in the issue draft"), m_website_option);
     m_include_website->setObjectName("CrashReportIncludeWebsite");
     m_website = new QLineEdit(m_website_option);
     m_website->setObjectName("CrashReportWebsite");
@@ -73,7 +74,7 @@ CrashReportReviewWidget::CrashReportReviewWidget(QString exit_text, QWidget* par
 
     auto* contents = new QWidget(m_review_page);
     auto* contents_layout = create_group_layout(contents);
-    auto* contents_summary = create_label(tr("Includes technical crash details, your Ladybird version and platform."), contents);
+    auto* contents_summary = create_label(tr("The local report contains technical crash details, your Ladybird version and platform. It is not added to the issue draft."), contents);
     contents_summary->setForegroundRole(QPalette::PlaceholderText);
     contents_layout->addWidget(contents_summary);
     m_details = create_details_panel(contents);
@@ -98,9 +99,10 @@ CrashReportReviewWidget::CrashReportReviewWidget(QString exit_text, QWidget* par
     m_validation->hide();
     review_layout->addWidget(m_validation);
 
-    auto* send_button = new QPushButton(tr("Send report"), m_review_page);
-    send_button->setObjectName("CrashReportSendButton");
-    send_button->setDefault(true);
+    auto* send_button = new QPushButton(tr("Open Gribble issue draft"), m_review_page);
+    send_button->setObjectName("CrashReportDraftButton");
+    send_button->setDefault(false);
+    send_button->setAutoDefault(false);
     auto* decline_button = new QPushButton(tr("Don’t send"), m_review_page);
     decline_button->setObjectName("CrashReportDeclineButton");
     auto* review_buttons = new QHBoxLayout;
@@ -139,7 +141,7 @@ CrashReportReviewWidget::CrashReportReviewWidget(QString exit_text, QWidget* par
     outcome_layout->addWidget(m_status_message);
     status_layout->addWidget(outcome);
 
-    m_retry_button = new QPushButton(tr("Try sending again"), m_status_page);
+    m_retry_button = new QPushButton(tr("Return to review"), m_status_page);
     m_retry_button->setObjectName("CrashReportRetryButton");
     m_cancel_button = new QPushButton(tr("Cancel"), m_status_page);
     m_cancel_button->setObjectName("CrashReportCancelButton");
@@ -165,22 +167,18 @@ CrashReportReviewWidget::CrashReportReviewWidget(QString exit_text, QWidget* par
     });
     layout->addWidget(m_report_text_page);
 
-    QObject::connect(send_button, &QPushButton::clicked, this, [this] { send(); });
+    QObject::connect(send_button, &QPushButton::clicked, this, [this] { open_issue_draft(); });
     QObject::connect(decline_button, &QPushButton::clicked, this, [this] {
-        if (WebView::CrashReportOutbox::the().is_sending(m_review.report_name())) {
-            show_already_sending();
-            return;
-        }
         if (auto result = m_review.decline(); result.is_error()) {
             warnln("Could not mark crash report as seen: {}", result.error());
-            m_validation->setText(tr("This report could not be declined. It may already have been sent or deleted."));
+            m_validation->setText(tr("This report could not be marked as reviewed. It may already have been deleted."));
             m_validation->show();
             return;
         }
         WebView::CrashReportOutbox::the().reports_changed();
         show_declined();
     });
-    QObject::connect(m_retry_button, &QPushButton::clicked, this, [this] { start_sending(); });
+    QObject::connect(m_retry_button, &QPushButton::clicked, this, [this] { show_page(*m_review_page); });
     QObject::connect(m_cancel_button, &QPushButton::clicked, this, [this] {
         m_review.cancel_sending();
         show_page(*m_review_page);
@@ -193,12 +191,6 @@ CrashReportReviewWidget::CrashReportReviewWidget(QString exit_text, QWidget* par
         });
     }
 
-    m_review.on_progress = [this](auto stage) { show_progress(stage); };
-    m_review.on_retry = [this](String const& reason, u32 retry_number, u32 maximum_retries, u32 delay_seconds) {
-        show_retry(reason, retry_number, maximum_retries, delay_seconds);
-    };
-    m_review.on_sent = [this] { show_sent(); };
-    m_review.on_failed = [this](auto failure, String const& reason) { show_failure(failure, reason); };
 
     update_chrome_style();
 }
@@ -248,41 +240,41 @@ ErrorOr<void> CrashReportReviewWidget::open_report(ByteString const& name, Optio
     return {};
 }
 
-void CrashReportReviewWidget::send()
+void CrashReportReviewWidget::open_issue_draft()
 {
     m_description = ak_string_from_qstring(m_description_edit->toPlainText());
     m_url.clear();
-    if (m_include_website->isChecked()) {
-        m_website->setText(m_website->text().trimmed());
-        m_url = ak_string_from_qstring(m_website->text());
-    }
+    if (m_include_website->isChecked())
+        m_url = ak_string_from_qstring(m_website->text().trimmed());
 
-    Optional<StringView> url;
+    Optional<StringView> url_view;
     if (m_url.has_value())
-        url = m_url->bytes_as_string_view();
-    // Checked before anything changes on screen, as the review checks the same when it sends.
-    if (auto error = WebView::CrashReportReview::validate(m_description, url); error.has_value()) {
+        url_view = m_url->bytes_as_string_view();
+    if (auto error = WebView::CrashReportReview::validate(m_description, url_view); error.has_value()) {
         m_validation->setText(qstring_from_ak_string(*error));
         m_validation->show();
         return;
     }
-
-    m_validation->hide();
-    start_sending();
-}
-
-void CrashReportReviewWidget::start_sending()
-{
-    show_progress(WebView::ReportSubmission::Stage::Preparing);
-    if (WebView::CrashReportOutbox::the().send_from_review(m_review, m_description, m_url).has_value())
-        show_already_sending();
-}
-
-// The list of crash reports took this report on first, so there is nothing left to answer here.
-void CrashReportReviewWidget::show_already_sending()
-{
+    auto draft = WebView::CrashReportReview::new_issue_draft_url(m_description, url_view);
+    if (!draft.has_value()) {
+        m_validation->setText(tr("Could not prepare a bounded issue draft. The report remains on this device."));
+        m_validation->show();
+        return;
+    }
+    auto parsed = URL::Parser::basic_parse(*draft);
+    if (!parsed.has_value()) {
+        m_validation->setText(tr("Could not open the issue draft. The report remains on this device."));
+        m_validation->show();
+        return;
+    }
+    if (!on_open_issue_draft) {
+        m_validation->setText(tr("The issue draft could not be opened. The crash report remains on this device."));
+        m_validation->show();
+        return;
+    }
+    on_open_issue_draft(*parsed);
     m_progress->hide();
-    show_outcome(tr("Report already on its way"), tr("This report is being sent from the list of crash reports."));
+    show_status(tr("Issue draft opened"), tr("Nothing was submitted. The crash report stays on this device; attach it only if you choose."), { m_exit_button }, m_exit_button);
 }
 
 void CrashReportReviewWidget::show_page(QWidget& page)
@@ -319,43 +311,33 @@ void CrashReportReviewWidget::show_status(QString const& title, QString const& m
     show_actions(all_actions, actions, primary);
 }
 
-void CrashReportReviewWidget::show_progress(WebView::ReportSubmission::Stage stage)
+void CrashReportReviewWidget::show_progress(WebView::ReportSubmission::Stage)
 {
-    // Until the report is sent, the user can stop sending it and return to the review.
-    auto is_sending = stage == WebView::ReportSubmission::Stage::Sending;
-    show_status(tr("Sending crash report"), is_sending ? tr("Sending crash report…") : tr("Preparing report…"), { m_cancel_button });
-    m_progress->setValue(progress_percent(stage));
-    m_progress->show();
+    m_progress->hide();
+    show_status(tr("Crash report stays on this device"), tr("No report is uploaded from this screen."), { m_exit_button }, m_exit_button);
 }
 
-void CrashReportReviewWidget::show_retry(String const& reason, u32 retry_number, u32 maximum_retries, u32 delay_seconds)
+void CrashReportReviewWidget::show_retry(String const&, u32, u32, u32)
 {
-    m_status_message->setText(retry_message(reason, retry_number, maximum_retries, delay_seconds));
+    m_status_message->setText(tr("Crash reports remain on this device; no retry is queued."));
 }
 
 void CrashReportReviewWidget::show_sent()
 {
     m_progress->setValue(100);
-    show_outcome(tr("Report sent"), tr("Thank you for helping Ladybird."));
+    show_outcome(tr("Report remains local"), tr("This fork does not submit crash reports."));
 }
 
 void CrashReportReviewWidget::show_declined()
 {
     m_progress->hide();
-    show_outcome(tr("Report not sent"), tr("This report stays on your device and is not sent."));
+    show_outcome(tr("Report remains local"), tr("This report stays on your device and is not sent."));
 }
 
-void CrashReportReviewWidget::show_failure(WebView::ReportSubmission::Failure failure, String const& reason)
+void CrashReportReviewWidget::show_failure(WebView::ReportSubmission::Failure, String const&)
 {
     m_progress->hide();
-
-    // Only sending can succeed on another attempt. A report that could not be prepared would fail the same way again.
-    if (failure == WebView::ReportSubmission::Failure::Sending) {
-        show_status(tr("Couldn’t send report"), qstring_from_ak_string(reason), { m_retry_button, m_cancel_button },
-            m_retry_button);
-        return;
-    }
-    show_outcome(tr("Couldn’t send report"), qstring_from_ak_string(reason));
+    show_status(tr("Crash report remains local"), tr("This fork does not upload crash reports."), { m_exit_button }, m_exit_button);
 }
 
 void CrashReportReviewWidget::show_outcome(QString const& title, QString const& message)

@@ -145,7 +145,8 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_request_alert(Web::PageId page_id, Utf16String message) =|
     customization_gm_request(Web::PageId page_id, [MaxBytes=64] String token, u64 request_id, [MaxBytes=64] String operation, [MaxBytes=16777216] String payload) =|
     report_document_script_snapshot_issues(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, [MaxBytes=131072] String issues_json) =|
-    report_document_script_execution_diagnostics(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, [MaxBytes=16384] String diagnostics_json) =|
+    report_document_script_execution_diagnostics(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, [MaxBytes=65536] String diagnostics_json) =|
+    report_document_user_style_activity(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, [MaxBytes=65536] String activity_json) =|
     did_request_before_unload(Web::PageId page_id, String source) =|
     did_request_confirm(Web::PageId page_id, Utf16String message) =|
     did_request_prompt(Web::PageId page_id, Utf16String message, Utf16String default_) =|

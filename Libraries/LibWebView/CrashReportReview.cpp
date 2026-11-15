@@ -6,8 +6,11 @@
 
 #include <AK/Hex.h>
 #include <AK/WeakPtr.h>
+#include <AK/StringBuilder.h>
 #include <LibCrypto/Hash/SHA2.h>
 #include <LibURL/URL.h>
+#include <LibURL/Parser.h>
+#include <LibWebView/ForkMetadata.h>
 #include <LibWebView/CrashReportDiagnostics.h>
 #include <LibWebView/CrashReportReview.h>
 
@@ -108,6 +111,39 @@ Optional<String> CrashReportReview::website_from_url(URL::URL const& url)
     return serialized_website;
 }
 
+Optional<String> CrashReportReview::new_issue_draft_url(StringView description, Optional<StringView> url)
+{
+    if (auto error = validate(description, url); error.has_value())
+        return {};
+
+    StringBuilder body;
+    body.append("Crash details remain on this device. This draft does not submit or attach the local crash report.\n\n"sv);
+    if (!description.is_empty()) {
+        body.append("What I was doing:\n"sv);
+        body.append(description);
+        body.append("\n\n"sv);
+    }
+    if (url.has_value()) {
+        auto parsed = URL::Parser::basic_parse(*url);
+        if (!parsed.has_value())
+            return {};
+        auto safe_url = website_from_url(*parsed);
+        if (!safe_url.has_value())
+            return {};
+        body.append("Website (included by choice):\n"sv);
+        body.append(*safe_url);
+        body.append("\n\n"sv);
+    }
+    body.append("Attach a crash report only if you have reviewed it and want to share it."sv);
+
+    auto title = URL::percent_encode("Gribble crash report"sv, URL::PercentEncodeSet::Component);
+    auto encoded_body = URL::percent_encode(body.string_view(), URL::PercentEncodeSet::Component);
+    auto result = MUST(String::formatted("https://github.com/{}/issues/new?title={}&body={}", ForkMetadata::issue_repository, title, encoded_body));
+    if (result.bytes().size() > 6000)
+        return {};
+    return result;
+}
+
 Optional<String> CrashReportReview::validate(StringView description, Optional<StringView> url)
 {
     if (description.length() > maximum_description_bytes)
@@ -124,64 +160,9 @@ Optional<String> CrashReportReview::validate(StringView description, Optional<St
     return {};
 }
 
-Optional<String> CrashReportReview::send(String const& description, Optional<String> const& url)
+Optional<String> CrashReportReview::send(String const&, Optional<String> const&)
 {
-    VERIFY(!m_report_name.is_empty());
-    VERIFY(!m_submission);
-
-    Optional<StringView> url_view;
-    if (url.has_value())
-        url_view = url->bytes_as_string_view();
-    if (auto error = validate(description, url_view); error.has_value())
-        return error;
-
-    // Sending the same choices again, after a failed or canceled attempt, sends the same submission, which the server
-    // recognizes if the earlier attempt reached it. Other choices make a new submission, carrying only those.
-    if (description != m_prepared_description || url != m_prepared_url) {
-        m_prepared_manifest = {};
-        m_prepared_description = description;
-        m_prepared_url = url;
-    }
-
-    auto submission = CrashReportSubmission::create(m_store,
-        {
-            .report_name = m_report_name,
-            .description = description.to_byte_string(),
-            .url = url.has_value() ? url->to_byte_string() : ByteString {},
-            .reviewed_text_digest = m_text_digest,
-            .manifest = m_prepared_manifest,
-        });
-
-    submission->on_progress = [weak_this = make_weak_ptr()](auto stage) {
-        if (auto* self = weak_this.ptr(); self && self->on_progress)
-            self->on_progress(stage);
-    };
-    submission->on_prepared = [weak_this = make_weak_ptr()](ByteString const& manifest) {
-        if (auto* self = weak_this.ptr())
-            self->m_prepared_manifest = manifest;
-    };
-    submission->on_retry = [weak_this = make_weak_ptr()](String reason, u32 retry_number, u32 maximum_retries, u32 delay_seconds) {
-        if (auto* self = weak_this.ptr(); self && self->on_retry)
-            self->on_retry(move(reason), retry_number, maximum_retries, delay_seconds);
-    };
-    submission->on_sent = [weak_this = make_weak_ptr()] {
-        if (auto* self = weak_this.ptr()) {
-            self->m_submission = nullptr;
-            if (self->on_sent)
-                self->on_sent();
-        }
-    };
-    submission->on_failed = [weak_this = make_weak_ptr()](auto failure, String reason) {
-        if (auto* self = weak_this.ptr()) {
-            self->m_submission = nullptr;
-            if (self->on_failed)
-                self->on_failed(failure, move(reason));
-        }
-    };
-
-    m_submission = submission;
-    submission->start();
-    return {};
+    return "Crash reports stay on this device. Open a Gribble issue draft if you choose to report this crash."_string;
 }
 
 void CrashReportReview::set_prepared_submission(PreparedSubmission submission)

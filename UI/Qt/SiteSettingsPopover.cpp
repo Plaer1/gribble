@@ -257,68 +257,17 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     });
     element_links->addWidget(blocking_settings_link);
 
-    auto* user_scripts_link = create_link(*m_site_page, "User scripts…");
-    user_scripts_link->setAccessibleName("Manage user scripts");
-    user_scripts_link->setMinimumHeight(36);
-    user_scripts_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    QObject::connect(user_scripts_link, &QPushButton::clicked, this, [this] {
+    m_site_customizations_link = create_link(*m_site_page, "Scripts and user CSS for this site…");
+    m_site_customizations_link->setAccessibleName("Open scripts and user CSS for this site");
+    m_site_customizations_link->setMinimumHeight(36);
+    m_site_customizations_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    QObject::connect(m_site_customizations_link, &QPushButton::clicked, this, [this] {
         close();
-        if (on_open_user_scripts)
-            on_open_user_scripts();
+        if (on_open_site_customizations)
+            on_open_site_customizations();
     });
-    element_links->addWidget(user_scripts_link);
-
-    auto* user_styles_link = create_link(*m_site_page, "User styles / CSS…");
-    user_styles_link->setAccessibleName("Manage user styles and CSS");
-    user_styles_link->setMinimumHeight(36);
-    user_styles_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    QObject::connect(user_styles_link, &QPushButton::clicked, this, [this] {
-        close();
-        if (on_open_user_styles)
-            on_open_user_styles();
-    });
-    element_links->addWidget(user_styles_link);
+    element_links->addWidget(m_site_customizations_link);
     layout->addLayout(element_links);
-
-    // Site-scoped customization controls use advisory metadata only. The list does not claim execution.
-    add_separator(*m_site_page, *layout, 6, 6);
-    auto* custom_heading = new QLabel("Scripts and styles for this site", m_site_page);
-    custom_heading->setObjectName("LadybirdSiteSettingsHost");
-    custom_heading->setContentsMargins(10, 0, 10, 4);
-    layout->addWidget(custom_heading);
-    m_scripts_site_gate = new PopoverCheckBox("Allow userscripts on this site", m_site_page);
-    m_styles_site_gate = new PopoverCheckBox("Allow user styles on this site", m_site_page);
-    for (auto* gate : { m_scripts_site_gate, m_styles_site_gate }) {
-        gate->setContentsMargins(10, 0, 10, 0);
-        layout->addWidget(gate);
-    }
-    QObject::connect(m_scripts_site_gate, &QCheckBox::toggled, this, [this](bool enabled) {
-        if (m_site_specific_settings_available && !m_is_private && on_site_global_gate_toggle)
-            on_site_global_gate_toggle(false, enabled);
-    });
-    QObject::connect(m_styles_site_gate, &QCheckBox::toggled, this, [this](bool enabled) {
-        if (m_site_specific_settings_available && !m_is_private && on_site_global_gate_toggle)
-            on_site_global_gate_toggle(true, enabled);
-    });
-    m_site_customization_status = new QLabel("Open a web page to see installed customizations.", m_site_page);
-    m_site_customization_status->setObjectName("LadybirdSiteSettingsDetail");
-    m_site_customization_status->setTextFormat(Qt::PlainText);
-    m_site_customization_status->setWordWrap(true);
-    m_site_customization_status->setContentsMargins(10, 0, 10, 4);
-    layout->addWidget(m_site_customization_status);
-    m_site_customization_rows = new QWidget(m_site_page);
-    m_site_customization_layout = new QVBoxLayout(m_site_customization_rows);
-    m_site_customization_layout->setContentsMargins(0, 0, 0, 0);
-    m_site_customization_layout->setSpacing(4);
-    layout->addWidget(m_site_customization_rows);
-    m_site_customization_more = new QPushButton("Show more", m_site_page);
-    m_site_customization_more->setVisible(false);
-    m_site_customization_more->setAttribute(Qt::WA_LayoutUsesWidgetRect);
-    QObject::connect(m_site_customization_more, &QPushButton::clicked, this, [this] {
-        if (m_site_customization_page.has_more && on_request_site_customizations)
-            on_request_site_customizations(m_site_customization_page.offset + 32);
-    });
-    layout->addWidget(m_site_customization_more);
 
     // The permissions the user decided for the site, or the page asked for. The rows are made for each site shown.
     m_permission_rows = new QWidget(m_site_page);
@@ -481,29 +430,7 @@ void SiteSettingsPopover::set_site(Site site)
     m_site_specific_settings_available = site.site_specific_settings_available;
     m_is_browser_page = site.is_browser_page;
     m_page_url = AK::move(site.page_url);
-    m_site_customization_page = {};
-    {
-        QSignalBlocker scripts_blocker(m_scripts_site_gate);
-        QSignalBlocker styles_blocker(m_styles_site_gate);
-        m_scripts_site_gate->setChecked(false);
-        m_styles_site_gate->setChecked(false);
-    }
-    m_scripts_site_gate->setEnabled(false);
-    m_styles_site_gate->setEnabled(false);
-    if (!m_site_specific_settings_available)
-        m_site_customization_status->setText("Installed customizations are available on HTTP and HTTPS pages.");
-    else if (m_page_url.is_empty())
-        m_site_customization_status->setText("Open a web page to see installed customizations.");
-    else
-        m_site_customization_status->setText("Loading installed customizations…");
-    m_site_customization_more->setVisible(false);
-    while (auto* item = m_site_customization_layout->takeAt(0)) {
-        if (auto* widget = item->widget()) {
-            widget->hide();
-            widget->deleteLater();
-        }
-        delete item;
-    }
+    m_site_customizations_link->setEnabled(m_site_specific_settings_available);
     content_settings_changed();
     m_host_label->setText(m_site_specific_settings_available ? qstring_from_ak_string(site.origin.host().serialize()) : (m_is_browser_page ? QStringLiteral("Browser page") : QStringLiteral("Page settings")));
     // Only HTTP pages receive a security warning; pages without a site origin have no connection to label.
@@ -519,91 +446,6 @@ void SiteSettingsPopover::set_site(Site site)
     update_autoplay();
     show_blocked_resources(false);
     set_content_blocking(site.content_blocking);
-}
-
-void SiteSettingsPopover::set_site_customizations(WebView::Customization::SiteHotlistPage const& page)
-{
-    // A late response for a different page must never replace the open site's rows.
-    if (page.current_url != m_page_url)
-        return;
-    m_site_customization_page = page;
-    QSignalBlocker scripts_blocker(m_scripts_site_gate);
-    QSignalBlocker styles_blocker(m_styles_site_gate);
-    m_scripts_site_gate->setChecked(page.scripts_globally_enabled);
-    m_styles_site_gate->setChecked(page.styles_globally_enabled);
-    bool has_valid_page = page.error.is_empty() && m_site_specific_settings_available;
-    m_scripts_site_gate->setEnabled(has_valid_page && !m_is_private);
-    m_styles_site_gate->setEnabled(has_valid_page && !m_is_private);
-    auto private_gate_tooltip = m_is_private ? QStringLiteral("Global site gates are shared settings and cannot be changed from a private window.") : QString {};
-    m_scripts_site_gate->setToolTip(private_gate_tooltip);
-    m_styles_site_gate->setToolTip(private_gate_tooltip);
-
-    while (auto* item = m_site_customization_layout->takeAt(0)) {
-        if (auto* widget = item->widget()) {
-            widget->hide();
-            widget->deleteLater();
-        }
-        delete item;
-    }
-    if (!page.error.is_empty()) {
-        m_site_customization_status->setText(qstring_from_ak_string(page.error));
-        m_site_customization_more->setVisible(false);
-        fit_to_page();
-        return;
-    }
-    if (page.rows.is_empty()) {
-        m_site_customization_status->setText(QStringLiteral("No installed userscripts or user styles."));
-    } else {
-        u64 matching_items = 0;
-        u64 unavailable_previews = 0;
-        for (auto const& item : page.rows) {
-            matching_items += item.metadata_matches;
-            unavailable_previews += item.metadata_preview_unavailable;
-        }
-        auto nonmatching_items = page.rows.size() - matching_items - unavailable_previews;
-        auto summary = qformatted("{} {} match this page", matching_items, matching_items == 1 ? "item" : "items");
-        if (nonmatching_items > 0)
-            summary += QStringLiteral(" · ") + qformatted("{} without a match", nonmatching_items);
-        if (unavailable_previews > 0)
-            summary += QStringLiteral(" · ") + qformatted("{} preview unavailable", unavailable_previews);
-        if (page.has_more)
-            summary += QStringLiteral(" · more installed items");
-        m_site_customization_status->setText(summary);
-    }
-    if (page.is_private)
-        m_site_customization_status->setText(m_site_customization_status->text() + QStringLiteral(" · private-session settings are memory-only"));
-    for (auto const& item : page.rows) {
-        auto* row = new QWidget(m_site_customization_rows);
-        auto* row_layout = new QHBoxLayout(row);
-        row_layout->setContentsMargins(0, 0, 0, 0);
-        row_layout->setSpacing(6);
-        auto* detail = new QLabel(row);
-        detail->setTextFormat(Qt::PlainText);
-        detail->setWordWrap(true);
-        auto kind = item.is_style ? QStringLiteral("Style") : QStringLiteral("Script");
-        QString applicability;
-        if (item.metadata_preview_unavailable)
-            applicability = QStringLiteral("Metadata preview unavailable");
-        else if (item.is_style)
-            applicability = qformatted("{} of {} style sections match", item.matching_style_sections, item.total_style_sections);
-        else
-            applicability = item.metadata_matches ? QStringLiteral("Metadata matches this page") : QStringLiteral("No metadata match for this page");
-        detail->setText(kind + QStringLiteral(" · ") + qstring_from_ak_string(item.name) + QStringLiteral("\n") + applicability + (item.enabled ? QString {} : QStringLiteral(" · disabled in manager")));
-        row_layout->addWidget(detail, 1);
-        auto* blocked = new PopoverCheckBox("Block", row);
-        blocked->setAccessibleName(qformatted("Block {} on this site", qstring_from_ak_string(item.name)));
-        blocked->setChecked(item.site_disabled);
-        bool global_enabled = item.is_style ? page.styles_globally_enabled : page.scripts_globally_enabled;
-        blocked->setEnabled(m_site_specific_settings_available && item.enabled && global_enabled && static_cast<bool>(on_set_site_customization_disabled));
-        QObject::connect(blocked, &QCheckBox::toggled, this, [this, item](bool disabled) {
-            if (on_set_site_customization_disabled)
-                on_set_site_customization_disabled(item, disabled);
-        });
-        row_layout->addWidget(blocked);
-        m_site_customization_layout->addWidget(row);
-    }
-    m_site_customization_more->setVisible(page.has_more);
-    fit_to_page();
 }
 
 // A permission the user never decided and the page never asked for has no row.

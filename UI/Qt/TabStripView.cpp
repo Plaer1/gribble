@@ -163,6 +163,8 @@ public:
         auto name = !display_title.is_empty() ? qstring_from_string(display_title) : qstring_from_string(tab->url.serialize());
         if (m_view.m_presentation_options.show_unread_indicators && m_view.m_attention_provider && m_view.m_attention_provider(tab->id))
             name.append(QStringLiteral(", unread"));
+        if (auto audio = m_view.audio_state_for(m_item); audio.has_value() && !audio->accessible_state.isEmpty())
+            name.append(QStringLiteral(", ") + audio->accessible_state);
         return name;
     }
 
@@ -215,7 +217,10 @@ public:
     {
         if (m_item.kind == WebView::ModelItemId::Kind::Stack)
             return { QAccessibleActionInterface::pressAction(), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
-        return { QAccessibleActionInterface::pressAction(), QStringLiteral("Close tab"), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
+        auto actions = QStringList { QAccessibleActionInterface::pressAction(), QStringLiteral("Close tab"), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
+        if (m_view.audio_state_for(m_item).has_value())
+            actions.append(QStringLiteral("Toggle tab audio"));
+        return actions;
     }
 
     void doAction(QString const& action_name) override
@@ -235,6 +240,10 @@ public:
         } else if (action_name == QStringLiteral("Close tab") && m_item.kind == WebView::ModelItemId::Kind::Tab) {
             if (m_view.m_on_close_requested)
                 m_view.m_on_close_requested(m_item);
+        } else if (action_name == QStringLiteral("Toggle tab audio") && m_item.kind == WebView::ModelItemId::Kind::Tab && m_view.audio_state_for(m_item).has_value()) {
+            auto* tab = m_view.m_model.tab(m_item.value);
+            if (tab && tab->window_id == m_view.m_window_id && m_view.m_on_audio_toggle)
+                m_view.m_on_audio_toggle(tab->id);
         }
     }
 
@@ -902,6 +911,10 @@ void TabStripView::rebuild_projection()
         m_close_button_pressed.clear();
     if (m_close_button_hovered.has_value() && !index_of(m_close_button_hovered.value()).has_value())
         m_close_button_hovered.clear();
+    if (m_audio_button_pressed.has_value() && !index_of(m_audio_button_pressed.value()).has_value())
+        m_audio_button_pressed.clear();
+    if (m_audio_button_hovered.has_value() && !index_of(m_audio_button_hovered.value()).has_value())
+        m_audio_button_hovered.clear();
     if (m_hovered.has_value() && !index_of(m_hovered.value()).has_value())
         m_hovered.clear();
     bool close_target_was_removed = m_close_alignment_waiting_for_removal.has_value() && !index_of(m_close_alignment_waiting_for_removal.value()).has_value();
@@ -1272,13 +1285,45 @@ QRect TabStripView::close_button_rect(size_t index) const
     return { edge, rect.center().y() - 9, 18, 18 };
 }
 
+QRect TabStripView::audio_button_rect(size_t index) const
+{
+    auto rect = item_rect(index);
+    if (rect.width() < 18 || rect.height() < 16)
+        return {};
+    auto audio_left = rect.right() - 23;
+    // When a right-side close target fits, keep the audio target just before it. Otherwise
+    // keep the audio target inside the row; close_button_visible() suppresses any overlap.
+    if (m_presentation_options.show_close_button && m_presentation_options.close_button_side == CloseButtonSide::Right) {
+        auto close_rect = close_button_rect(index);
+        if (close_rect.left() - rect.left() >= 20)
+            audio_left = close_rect.left() - 20;
+    }
+    audio_left = clamp(audio_left, rect.left() + 2, max(rect.left() + 2, rect.right() - 17));
+    return { audio_left, rect.center().y() - 8, 16, 16 };
+}
+
+Optional<TabStripView::AudioState> TabStripView::audio_state_for(WebView::ModelItemId item) const
+{
+    if (item.kind != WebView::ModelItemId::Kind::Tab || !m_audio_provider)
+        return {};
+    auto const* record = m_model.tab(item.value);
+    if (!record || record->window_id != m_window_id)
+        return {};
+    return m_audio_provider(record->id);
+}
+
 bool TabStripView::close_button_visible(WebView::ModelItemId item) const
 {
     if (!m_presentation_options.show_close_button || item.kind != WebView::ModelItemId::Kind::Tab)
         return false;
-    if (m_presentation_options.close_button_policy == CloseButtonPolicy::Always)
-        return true;
-    return m_selected == item || m_hovered == item || m_close_button_hovered == item || m_close_button_pressed == item;
+    bool visible = m_presentation_options.close_button_policy == CloseButtonPolicy::Always
+        || m_selected == item || m_hovered == item || m_close_button_hovered == item || m_close_button_pressed == item;
+    if (!visible)
+        return false;
+    if (auto index = index_of(item); index.has_value() && audio_state_for(item).has_value()
+        && close_button_rect(index.value()).intersects(audio_button_rect(index.value())))
+        return false;
+    return true;
 }
 
 size_t TabStripView::viewport_extent() const
@@ -1422,6 +1467,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
             if (m_icon_provider)
                 icon = m_icon_provider(tab->id);
         }
+        auto audio_state = audio_state_for(item.id);
         if (m_axis == Axis::Vertical)
             inset.adjust(static_cast<int>(item.depth * 16), 0, 0, 0);
         auto text_rect = inset.adjusted(8, 0, -6, 0);
@@ -1434,6 +1480,11 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 text_rect.setRight(close_button_rect(index).left() - 4);
             else
                 text_rect.setLeft(close_button_rect(index).right() + 4);
+        }
+        if (audio_state.has_value()) {
+            auto audio_rect = audio_button_rect(index);
+            if (audio_rect.left() > text_rect.left())
+                text_rect.setRight(min(text_rect.right(), audio_rect.left() - 4));
         }
         auto item_drag_feedback = m_drag_feedback_item == item.id ? m_drag_feedback : Optional<DragFeedback> {};
         auto is_docking_feedback = item_drag_feedback.has_value()
@@ -1524,6 +1575,15 @@ void TabStripView::paintEvent(QPaintEvent* event)
         if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_axis == Axis::Horizontal && m_presentation_options.compact_tab_titles && !horizontal_item_is_active(index) && !icon.isNull())
             label.clear();
         painter.drawText(text_rect, Qt::AlignVCenter | Qt::AlignLeft, painter.fontMetrics().elidedText(label, Qt::ElideRight, text_rect.width()));
+        if (audio_state.has_value() && !audio_state->icon.isNull()) {
+            auto audio_rect = audio_button_rect(index);
+            if (m_audio_button_hovered == item.id) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(palette().color(QPalette::Button));
+                painter.drawEllipse(audio_rect.adjusted(-1, -1, 1, 1));
+            }
+            audio_state->icon.paint(&painter, audio_rect, Qt::AlignCenter);
+        }
         if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_unread_indicators
             && m_attention_provider && m_attention_provider(item.id.value)) {
             auto indicator_color = selected ? palette().color(QPalette::HighlightedText) : palette().color(QPalette::Highlight);
@@ -1841,6 +1901,16 @@ void TabStripView::mousePressEvent(QMouseEvent* event)
         return;
     }
     setFocus(Qt::MouseFocusReason);
+    if (event->button() == Qt::LeftButton && item->kind == WebView::ModelItemId::Kind::Tab) {
+        auto index = index_of(item.value());
+        if (index.has_value() && audio_state_for(item.value()).has_value() && audio_button_rect(index.value()).contains(event->position().toPoint())) {
+            m_audio_button_pressed = item.value();
+            m_audio_button_hovered = item.value();
+            viewport()->update(item_rect(index.value()));
+            event->accept();
+            return;
+        }
+    }
     if (event->button() == Qt::LeftButton && event->modifiers() == Qt::NoModifier && item->kind == WebView::ModelItemId::Kind::Tab) {
         auto index = index_of(item.value());
         if (index.has_value() && close_button_visible(item.value()) && close_button_rect(index.value()).contains(event->position().toPoint())) {
@@ -1962,6 +2032,23 @@ void TabStripView::mouseMoveEvent(QMouseEvent* event)
         update_scrollbars();
         viewport()->update();
     }
+    Optional<WebView::ModelItemId> audio_hovered;
+    if (item.has_value() && item->kind == WebView::ModelItemId::Kind::Tab) {
+        auto index = index_of(item.value());
+        if (index.has_value() && audio_state_for(item.value()).has_value() && audio_button_rect(index.value()).contains(event->position().toPoint()))
+            audio_hovered = item.value();
+    }
+    if (audio_hovered != m_audio_button_hovered) {
+        auto old = m_audio_button_hovered;
+        m_audio_button_hovered = audio_hovered;
+        for (auto target : { old, audio_hovered }) {
+            if (!target.has_value())
+                continue;
+            auto index = index_of(target.value());
+            if (index.has_value())
+                viewport()->update(item_rect(index.value()));
+        }
+    }
     Optional<WebView::ModelItemId> close_hovered;
     if (item.has_value() && item->kind == WebView::ModelItemId::Kind::Tab && close_button_visible(item.value())) {
         auto index = index_of(item.value());
@@ -1985,6 +2072,10 @@ void TabStripView::mouseMoveEvent(QMouseEvent* event)
     auto pointer = event->position().toPoint();
     if (close_hovered.has_value())
         setToolTip(QStringLiteral("Close tab"));
+    else if (audio_hovered.has_value()) {
+        if (auto state = audio_state_for(audio_hovered.value()); state.has_value())
+            setToolTip(state->tooltip);
+    }
     else if (m_axis == Axis::Horizontal && horizontalScrollBar()->maximum() > 0
         && pointer.x() < 12 && horizontalScrollBar()->value() > 0)
         setToolTip(QStringLiteral("Scroll to earlier tabs"));
@@ -2014,6 +2105,19 @@ void TabStripView::mouseReleaseEvent(QMouseEvent* event)
     // QDrag::exec() owns release/drop processing. If Qt also forwards the initiating
     // release to this widget, do not dispatch the legacy synthetic Dropped event.
     if (m_native_drag_active) {
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::LeftButton && m_audio_button_pressed.has_value()) {
+        auto target = m_audio_button_pressed.value();
+        auto index = index_of(target);
+        bool activate_audio = index.has_value() && item_at(event->position().toPoint()) == target
+            && audio_button_rect(index.value()).contains(event->position().toPoint())
+            && audio_state_for(target).has_value();
+        m_audio_button_pressed.clear();
+        viewport()->update();
+        if (activate_audio && m_on_audio_toggle)
+            m_on_audio_toggle(target.value);
         event->accept();
         return;
     }
@@ -2373,6 +2477,8 @@ void TabStripView::clear_hover_state()
     m_inline_thumbnail_cache.clear();
     hide_hover_preview();
     m_close_button_hovered.clear();
+    m_audio_button_hovered.clear();
+    m_audio_button_pressed.clear();
     setToolTip(QString {});
     viewport()->update();
 }

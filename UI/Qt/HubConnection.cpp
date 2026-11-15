@@ -1000,6 +1000,12 @@ void HubConnection::view_site_customizations_result(u64 view_id, WebView::Custom
         view->on_site_customizations_result(move(page));
 }
 
+void HubConnection::view_site_customizations_activity_changed(u64 view_id, u64 revision, URL::URL current_url, u32 executed_script_count, u32 active_style_count, bool complete)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_site_customizations_activity_changed)
+        view->on_site_customizations_activity_changed(revision, current_url, executed_script_count, active_style_count, complete);
+}
+
 void HubConnection::view_accessibility_tree_received(u64 view_id, u64 sequence, Vector<WebView::AccessibilityNodeData> nodes)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_accessibility_tree_received)

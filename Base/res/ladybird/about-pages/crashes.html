@@ -64,7 +64,7 @@
                 text-decoration: underline;
             }
 
-            /* Each report is a thing of its own to send or delete, so it never shares a box with another. */
+            /* Each saved report can be reviewed, drafted about, copied, or deleted, so it never shares a box with another. */
             .report {
                 background-color: var(--tile);
                 border-radius: var(--card-radius);
@@ -307,11 +307,12 @@
             <span id="count"></span>
             <div id="actions">
                 <button id="delete-all" class="secondary-button">Delete all</button>
-                <button id="send-all" class="primary-button">Send all</button>
+
             </div>
         </header>
+        <p id="local-only-note">Saved reports stay on this device. Opening an issue draft does not submit or attach a report.</p>
         <div id="reports"></div>
-        <div id="empty" class="hidden">No crash reports waiting</div>
+        <div id="empty" class="hidden">No saved crash reports</div>
         <a id="settings" href="about:settings#feedback">Crash report settings</a>
 
         <template id="report-template">
@@ -326,7 +327,7 @@
                     </button>
                     <span class="report-status"></span>
                     <button class="quiet-button report-delete">Delete</button>
-                    <button class="quiet-button report-send">Send</button>
+                    <button class="quiet-button report-draft">Open draft for latest crash</button>
                 </div>
                 <div class="report-details">
                     <label class="report-note">
@@ -343,9 +344,10 @@
                         <span class="report-included">
                             Crash details, Ladybird version and platform.
                             <button class="report-show">Show report</button>
+                            <button class="report-copy">Copy report</button>
                         </span>
                         <button class="quiet-button report-delete">Delete</button>
-                        <button class="secondary-button report-send">Send</button>
+                        <button class="secondary-button report-draft">Open draft for latest crash</button>
                     </div>
                 </div>
             </section>
@@ -357,7 +359,7 @@
             const countElement = document.querySelector("#count");
             const actionsElement = document.querySelector("#actions");
             const deleteAllButton = document.querySelector("#delete-all");
-            const sendAllButton = document.querySelector("#send-all");
+            let issueRepository = "Plaer1/gribble";
             const template = document.querySelector("#report-template");
 
             // The cards outlive each update of the list, so what was typed into one or opened on it stays.
@@ -425,7 +427,7 @@
                 return label;
             }
 
-            // Every website that would be sent is listed with its own box, so nothing leaves that the user did not tick.
+            // Website information is included in a draft only when the user ticks its box.
             function updateWebsites(card, group) {
                 const list = card.querySelector(".report-website-list");
                 const key = JSON.stringify(group.websites);
@@ -440,28 +442,41 @@
                     });
                 }
 
-                list.querySelectorAll("input").forEach(input => {
-                    input.disabled = group.isSending;
-                });
+                list.querySelectorAll("input").forEach(input => { input.disabled = false; });
                 card.querySelector(".report-websites").classList.toggle("hidden", group.websites.length === 0);
                 card.querySelector(".report-websites-title").classList.toggle("hidden", group.websites.length < 2);
             }
 
-            function restoreChoices(card, group) {
-                card.querySelector("textarea").value = group.note;
-                card.querySelectorAll(".report-website input").forEach(input => {
-                    input.checked = group.includedWebsites.includes(input.value);
-                });
+            function restoreChoices(card) {
+                card.querySelector("textarea").value = "";
+                card.querySelectorAll(".report-website input").forEach(input => { input.checked = false; });
             }
 
-            function reportsToSend(group, card) {
-                const description = card.querySelector("textarea").value;
-                const ticked = tickedWebsites(card);
-                return group.names.map((name, index) => ({
-                    name,
-                    description,
-                    includeWebsite: ticked.has(group.websiteOfEachReport[index]),
-                }));
+            function issueDraftUrl(group, card) {
+                const description = card.querySelector("textarea").value.slice(0, 4096).trim();
+                const latestWebsite = group.websiteOfEachReport[0];
+                const selected = tickedWebsites(card);
+                let website = "";
+                if (latestWebsite && selected.has(latestWebsite)) {
+                    try {
+                        const parsed = new URL(latestWebsite);
+                        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+                        parsed.username = "";
+                        parsed.password = "";
+                        parsed.hash = "";
+                        website = parsed.href.slice(0, 4096);
+                    } catch { return null; }
+                }
+                const body = [
+                    "Crash details stay on this device. This draft does not attach or submit the local report.",
+                    description ? `What I was doing:\n${description}` : "",
+                    website ? `Website (included by choice):\n${website}` : "",
+                    "Attach the crash report only if you reviewed it and choose to share it.",
+                ].filter(Boolean).join("\n\n");
+                const url = new URL(`https://github.com/${issueRepository}/issues/new`);
+                url.searchParams.set("title", "Gribble crash report");
+                url.searchParams.set("body", body);
+                return url.href.length <= 6000 ? url.href : null;
             }
 
             function createCard(id) {
@@ -469,6 +484,9 @@
                 const toggle = card.querySelector(".report-toggle");
                 const showButton = card.querySelector(".report-show");
                 const reportText = card.querySelector(".report-text");
+                card.querySelector(".report-copy").addEventListener("click", () => {
+                    ladybird.sendMessage("copyReport", group().names[0]);
+                });
 
                 const group = () => groups.find(candidate => candidate.id === id);
 
@@ -480,9 +498,15 @@
                 card.querySelectorAll(".report-delete").forEach(button => {
                     button.addEventListener("click", () => ladybird.sendMessage("deleteReports", group().names));
                 });
-                card.querySelectorAll(".report-send").forEach(button => {
+                card.querySelectorAll(".report-draft").forEach(button => {
                     button.addEventListener("click", () => {
-                        ladybird.sendMessage("sendReports", reportsToSend(group(), card));
+                        const url = issueDraftUrl(group(), card);
+                        if (!url) {
+                            card.querySelector(".report-status").textContent = "Could not prepare a bounded draft. The report stays local.";
+                            return;
+                        }
+                        window.open(url, "_blank", "noopener,noreferrer");
+                        card.querySelector(".report-status").textContent = "Opening a draft. Nothing was submitted; the report stays local.";
                     });
                 });
                 showButton.addEventListener("click", () => {
@@ -508,14 +532,8 @@
                 reportTextNote.textContent = `Showing the latest of ${group.names.length}. The others are the same crash.`;
                 reportTextNote.classList.toggle("hidden", reportIsHidden || group.names.length === 1);
 
-                const status = card.querySelector(".report-status");
-                status.textContent = group.isSending ? "Sending…" : group.couldNotSend ? "Couldn’t send" : "";
-                status.classList.toggle("failed", !group.isSending && group.couldNotSend);
-
-                card.querySelectorAll(".report-delete, .report-send").forEach(button => {
-                    button.disabled = group.isSending;
-                });
-                card.querySelector("textarea").disabled = group.isSending;
+                card.querySelectorAll(".report-delete, .report-draft").forEach(button => { button.disabled = false; });
+                card.querySelector("textarea").disabled = false;
 
                 updateWebsites(card, group);
 
@@ -539,40 +557,33 @@
                     if (isNewCard) cards.set(group.id, createCard(group.id));
                     const card = cards.get(group.id);
                     updateCard(card, group);
-                    if (isNewCard) restoreChoices(card, group);
+                    if (isNewCard) restoreChoices(card);
                     const current = reportsElement.children[index];
                     if (current !== card) reportsElement.insertBefore(card, current ?? null);
                 });
 
                 const reportCount = groups.reduce((count, group) => count + group.names.length, 0);
-                const allSending = groups.every(group => group.isSending);
-                countElement.textContent = reportCount > 0 ? `${reportCount} not sent` : "";
+                countElement.textContent = reportCount > 0 ? `${reportCount} saved locally` : "";
                 actionsElement.classList.toggle("hidden", reportCount === 0);
                 emptyElement.classList.toggle("hidden", reportCount > 0);
-                deleteAllButton.disabled = allSending;
-                sendAllButton.disabled = allSending;
+                deleteAllButton.disabled = reportCount === 0;
             }
 
             deleteAllButton.addEventListener("click", () => {
-                const idle = groups.filter(group => !group.isSending);
-                ladybird.sendMessage(
-                    "deleteReports",
-                    idle.flatMap(group => group.names)
-                );
+                ladybird.sendMessage("deleteReports", groups.flatMap(group => group.names));
             });
 
-            sendAllButton.addEventListener("click", () => {
-                const idle = groups.filter(group => !group.isSending);
-                ladybird.sendMessage(
-                    "sendReports",
-                    idle.flatMap(group => reportsToSend(group, cards.get(group.id)))
-                );
-            });
 
             document.addEventListener("WebUIMessage", event => {
                 if (event.detail.name === "loadReports") {
-                    groups = event.detail.data;
+                    groups = event.detail.data.groups;
+                    issueRepository = event.detail.data.issueRepository || "Plaer1/gribble";
                     render();
+                } else if (event.detail.name === "copyReport") {
+                    const group = groups.find(candidate => candidate.names.includes(event.detail.data.name));
+                    const card = group && cards.get(group.id);
+                    const status = card && card.querySelector(".report-status");
+                    if (status) status.textContent = event.detail.data.success ? "Report copied to the clipboard; it remains local." : "Could not read the local report.";
                 } else if (event.detail.name === "showReport") {
                     const { name, text } = event.detail.data;
                     const group = groups.find(candidate => candidate.names[0] === name);

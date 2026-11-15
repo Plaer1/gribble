@@ -19,6 +19,7 @@
 #include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/ForkMetadata.h>
 #include <LibWebView/Utilities.h>
 #include <UI/Qt/BookmarkStore.h>
 
@@ -221,8 +222,8 @@ static Vector<BookmarkItem> create_default_bookmarks()
             .date_added = now,
             .last_modified = now,
             .data = BookmarkItem::Bookmark {
-                .url = URL::Parser::basic_parse("https://discord.com/invite/nvfjVJ4Svh"sv).release_value(),
-                .title = "Ladybird Discord"_string,
+                .url = URL::Parser::basic_parse(MUST(String::formatted("https://github.com/{}/issues"sv, WebView::ForkMetadata::issue_repository))).release_value(),
+                .title = "Gribble issues"_string,
                 .favicon_hash = {},
             },
         },

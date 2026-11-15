@@ -80,16 +80,7 @@ public:
     static ByteString build_manifest(Contents const&, ReadonlySpan<Attachment>);
     static NonnullRefPtr<ReportSubmission> create(Payload);
 
-    struct PostResponse {
-        bool had_network_error { false };
-        Optional<u32> response_code;
-        Vector<HTTP::Header> headers;
-        ByteString body;
-    };
-    using PostFunction = Function<Function<void()>(URL::URL const&, Vector<HTTP::Header>, ByteString body, Function<void(PostResponse)>)>;
-    // A process with no RequestServer of its own posts its reports through this.
-    static void set_post_function(PostFunction);
-    // Whether the URL is one that reports are posted to.
+    // Always false in this fork; reports are never sent to a report service.
     static bool is_report_server_url(URL::URL const&);
 
     virtual ~ReportSubmission();

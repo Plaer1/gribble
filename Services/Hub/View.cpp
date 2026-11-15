@@ -8,6 +8,8 @@
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/View.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/Customization/Manager.h>
+#include <LibWebView/Customization/Runtime.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibDevTools/DevToolsDelegate.h>
 
@@ -334,6 +336,10 @@ void View::did_get_permission_answer(u64 answer_id, Web::Permissions::PromptOutc
 
 void View::forward_callbacks_to_ui(bool is_tab)
 {
+    on_site_customizations_activity_changed = [this](u64 revision, URL::URL const& url, u32 scripts, u32 styles, bool complete) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_site_customizations_activity_changed(view_id(), revision, url, scripts, styles, complete);
+    };
     on_favicon_change = [this](Optional<Gfx::Bitmap const&> favicon) {
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
@@ -351,6 +357,14 @@ void View::forward_callbacks_to_ui(bool is_tab)
     add_navigation_listener({
         .on_load_start = [this](URL::URL const& url) {
             cancel_native_node_capture(m_native_node_capture_generation);
+            if (auto* manager = session().customization_manager_if_initialized()) {
+                if (auto* runtime = manager->runtime_if_exists())
+                    runtime->navigation_started_for_site_activity(view_id());
+                else
+                    publish_site_customization_activity(0, 0, false);
+            } else {
+                publish_site_customization_activity(0, 0, false);
+            }
             if (auto* ui = ConnectionFromUI::the()) {
                 push_state_to_ui();
                 ui->async_view_navigation_load_start(view_id(), url);
@@ -511,6 +525,10 @@ void View::forward_callbacks_to_ui(bool is_tab)
     };
 
     on_url_change = [this](auto const&... arguments) {
+        if (auto* manager = session().customization_manager_if_initialized()) {
+            if (auto* runtime = manager->runtime_if_exists())
+                runtime->publish_site_activity_for_view(view_id());
+        }
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
             ui->async_view_url_change(view_id(), arguments...);

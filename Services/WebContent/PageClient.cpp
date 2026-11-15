@@ -581,15 +581,44 @@ void PageClient::set_customization_user_styles(String const& encoded_styles)
 
             // Read the current snapshot at execution time so multiple browser updates coalesce
             // into this task instead of scheduling one application pass per snapshot.
-            Web::Customization::apply_user_styles_to_page(page_client->page(), page_client->m_customization_user_styles);
+            Web::Customization::apply_user_styles_to_page(page_client->page(), page_client->m_customization_user_styles,
+                [&](Web::DOM::Document& document, Vector<Web::Customization::AppliedUserStyle> applied) {
+                    page_client->report_document_user_style_activity(document, move(applied));
+                });
         }));
 }
 
 void PageClient::customization_apply_user_styles(Web::DOM::Document& document)
 {
-    if (m_customization_user_styles.is_empty())
+    if (m_is_closed)
         return;
-    Web::Customization::apply_user_styles_to_document(document, m_customization_user_styles);
+    Web::Customization::apply_user_styles_to_document(document, m_customization_user_styles, [&](Vector<Web::Customization::AppliedUserStyle> applied) {
+        report_document_user_style_activity(document, move(applied));
+    });
+}
+
+void PageClient::report_document_user_style_activity(Web::DOM::Document& document, Vector<Web::Customization::AppliedUserStyle> applied)
+{
+    if (m_is_closed || !document.is_fully_active() || document.has_been_destroyed())
+        return;
+    auto navigable = document.navigable();
+    if (!navigable || navigable->active_document().ptr() != &document)
+        return;
+    JsonArray styles;
+    for (auto const& style : applied) {
+        JsonObject record;
+        record.set("id"sv, style.installation_id);
+        record.set("incarnation"sv, style.installation_incarnation);
+        record.set("revision"sv, style.revision);
+        styles.must_append(move(record));
+    }
+    JsonObject root;
+    root.set("version"sv, 1);
+    root.set("styles"sv, move(styles));
+    auto encoded = root.serialized();
+    if (encoded.bytes().size() > 64 * 1024)
+        return;
+    client().async_report_document_user_style_activity(m_id, navigable->id(), document.customization_navigation_id(), document.id(), move(encoded));
 }
 
 Vector<Web::Customization::WireDocumentScriptDescriptor> PageClient::document_script_descriptors_for_document(Web::DOM::Document& document)
@@ -645,7 +674,7 @@ void PageClient::report_document_script_snapshot_issues(Web::HTML::CrossProcessI
 
 void PageClient::report_document_script_execution_diagnostics(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, String diagnostics_json)
 {
-    if (diagnostics_json.bytes().size() > 16 * 1024)
+    if (diagnostics_json.bytes().size() > 64 * 1024)
         return;
     client().async_report_document_script_execution_diagnostics(m_id, navigable_id, navigation_id, document_id, move(diagnostics_json));
 }

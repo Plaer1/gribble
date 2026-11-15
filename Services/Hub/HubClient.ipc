@@ -109,6 +109,9 @@ struct WebView::Customization::SiteHotlistRow {
     bool metadata_preview_unavailable;
     u64 matching_style_sections;
     u64 total_style_sections;
+    String script_activity;
+    bool style_active_here;
+    bool style_activity_known;
 }
 
 [ExistingCpp]
@@ -118,8 +121,13 @@ struct WebView::Customization::SiteHotlistPage {
     bool is_private;
     bool scripts_globally_enabled;
     bool styles_globally_enabled;
+    u64 activity_revision;
+    u32 executed_script_count;
+    u32 active_style_count;
+    bool activity_complete;
     Vector<WebView::Customization::SiteHotlistRow> rows;
     u64 offset;
+    u64 next_offset;
     bool has_more;
     String error;
 }
@@ -418,6 +426,7 @@ endpoint HubClient
     view_native_node_picker_result(u64 view_id, u64 generation, Optional<u64> node_id) =|
     view_dom_node_screenshot_ready(u64 view_id, u64 generation, ByteString path, String error) =|
     view_site_customizations_result(u64 view_id, WebView::Customization::SiteHotlistPage page) =|
+    view_site_customizations_activity_changed(u64 view_id, u64 revision, URL::URL current_url, u32 executed_script_count, u32 active_style_count, bool complete) =|
     view_accessibility_tree_received(u64 view_id, u64 sequence, Vector<WebView::AccessibilityNodeData> nodes) =|
     view_accessibility_tree_changed(u64 view_id, u64 base_sequence, u64 sequence, WebView::AccessibilityTreeDelta delta) =|
     view_accessibility_focus_changed(u64 view_id, i64 node_id) =|

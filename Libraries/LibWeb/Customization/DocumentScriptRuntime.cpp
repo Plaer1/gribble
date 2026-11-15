@@ -198,8 +198,11 @@ ErrorOr<void> DocumentScriptRuntime::run_stage(DocumentScriptRunStage stage)
         auto matches = entry.matcher->matches(m_document->url(), frame_context);
         if (matches.is_error())
             return Error::from_string_literal("Document script URL matching failed closed");
-        if (matches.release_value())
+        if (matches.release_value()) {
             matching_entries.append(index);
+        } else {
+            append_diagnostic(entry.installation_id, entry.revision, stage, "script-not-matched"sv);
+        }
     }
 
     m_stage_is_running = true;
@@ -257,6 +260,8 @@ ErrorOr<void> DocumentScriptRuntime::run_stage(DocumentScriptRunStage stage)
         }
         if (completion.value().type() == JS::Completion::Type::Throw)
             append_diagnostic(entry.installation_id, entry.revision, stage, "script-threw"sv);
+        else
+            append_diagnostic(entry.installation_id, entry.revision, stage, "script-ran"sv);
     }
 
     m_stage_is_running = false;
@@ -316,7 +321,7 @@ void DocumentScriptRuntime::detach()
 
 ErrorOr<String> serialize_document_script_execution_diagnostics(DocumentScriptRunStage stage, ReadonlySpan<DocumentScriptDiagnostic const> diagnostics)
 {
-    constexpr size_t maximum_encoded_bytes = 16 * 1024;
+    constexpr size_t maximum_encoded_bytes = 64 * 1024;
     if (!is_valid_stage(stage) || diagnostics.size() > DocumentScriptRuntime::maximum_diagnostics)
         return Error::from_string_literal("Invalid userscript execution diagnostics");
 

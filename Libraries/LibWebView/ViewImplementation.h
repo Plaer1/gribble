@@ -637,6 +637,9 @@ public:
     Function<void(ByteString const&)> on_enter_tooltip_area;
     Function<void()> on_leave_tooltip_area;
     Function<void(ContentBlockingSnapshot const&)> on_content_blocking_change;
+    Function<void(u64 revision, URL::URL const&, u32 executed_script_count, u32 active_style_count, bool complete)> on_site_customizations_activity_changed;
+    void publish_site_customization_activity(u32 executed_script_count, u32 active_style_count, bool complete);
+    u64 site_customization_activity_revision() const { return m_site_customization_activity_revision; }
     Function<void(Utf16String const& message)> on_request_alert;
     Function<void(String const& source, Function<void(bool)> on_complete)> on_request_before_unload;
     Function<void(Utf16String const& message)> on_request_confirm;
@@ -1256,6 +1259,7 @@ protected:
     u64 m_next_close_listener_id { 1 };
     bool m_close_listeners_notified { false };
     u64 m_next_navigation_listener_id { 1 };
+    u64 m_site_customization_activity_revision { 0 };
 
     Vector<BlockedResource> m_blocked_resources;
 

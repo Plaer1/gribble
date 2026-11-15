@@ -642,7 +642,7 @@ async function loadPage(statusSelectionGeneration = null) {
     }
 }
 
-async function loadItem(item) {
+async function loadItem(item, expectedKind = null) {
     const intent = ++stageRequestGeneration;
     const generation = ++selectionGeneration;
     ++matchPreviewGeneration;
@@ -660,6 +660,8 @@ async function loadItem(item) {
         const result = await sendRequest("getCustomization", { id: item.id }, "customizationLoaded");
         if (intent !== stageRequestGeneration || generation !== selectionGeneration)
             return;
+        if (expectedKind && result.kind !== expectedKind)
+            throw new Error("The requested customization does not have the selected kind.");
         selectedId = result.id;
         updateSelectedRow();
         selectedName = result.name;
@@ -2152,7 +2154,7 @@ document.querySelector("#source-file").addEventListener("change", async event =>
     }
 });
 
-document.addEventListener("WebUILoaded", () => {
+document.addEventListener("WebUILoaded", async () => {
     const parameters = new URLSearchParams(location.search);
     const requestedSite = parameters.get("site");
     if (requestedSite && requestedSite.length <= 8192) {
@@ -2174,6 +2176,37 @@ document.addEventListener("WebUILoaded", () => {
         loadPage();
 
     const install = parameters.get("install");
-    if (install)
+    if (install) {
+        // Preserve the existing install-review route when parameters are combined.
         installFromUrl(install);
+        return;
+    }
+
+    const editId = parameters.get("edit");
+    const newKind = parameters.get("new");
+    if (editId && newKind) {
+        setStatus("Choose either an existing item or a new draft, not both.", true);
+        return;
+    }
+    if (editId) {
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(editId)) {
+            setStatus("The requested customization ID is invalid.", true);
+            return;
+        }
+        const expectedKind = requestedKind === "script" || requestedKind === "style" ? requestedKind : null;
+        try {
+            await loadItem({ id: editId }, expectedKind);
+        } catch (error) {
+            setStatus(error.message, true);
+        }
+        return;
+    }
+    if (newKind) {
+        if (newKind !== "script" && newKind !== "style") {
+            setStatus("The requested customization kind is invalid.", true);
+            return;
+        }
+        if (await confirmDiscardDraft())
+            await beginNew(newKind);
+    }
 }, { once: true });

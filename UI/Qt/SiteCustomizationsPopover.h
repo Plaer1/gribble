@@ -1,0 +1,78 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Function.h>
+#include <AK/String.h>
+#include <QString>
+#include <QIcon>
+#include <LibWebView/Customization/SiteHotlist.h>
+#include <UI/Qt/Popover.h>
+
+class QLabel;
+class QPushButton;
+class QScrollArea;
+class QVBoxLayout;
+
+namespace Ladybird {
+
+class SiteCustomizationsPopover final : public Popover {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    explicit SiteCustomizationsPopover(QWidget* parent);
+
+    void set_site(String host, String url, bool is_private, bool site_supported, QIcon favicon = {});
+    void set_page(WebView::Customization::SiteHotlistPage const&);
+    void expect_page(u64 offset) { m_expected_page_offset = offset; }
+    void set_activity(u64 revision, String const& url, u32 executed_scripts, u32 active_styles, bool complete);
+    void set_reload_required(bool, QString message = {});
+    void update_chrome_style(QPalette const&);
+
+    Function<void(u64 offset)> on_request_page;
+    // `enabled` is positive UI state; Tab performs the backend's disabled = !enabled mapping.
+    Function<void(WebView::Customization::SiteHotlistRow const&, bool enabled)> on_set_item_enabled;
+    Function<void(bool is_style, bool enabled)> on_set_site_enabled;
+    Function<void(bool is_style, Optional<String> installation_id, bool create)> on_open_manager;
+    Function<void()> on_reload_page;
+
+private:
+    void rebuild_sections();
+    void update_summary();
+    void fit_to_page();
+
+    String m_host;
+    String m_url;
+    bool m_is_private { false };
+    bool m_site_supported { false };
+    u64 m_activity_revision { 0 };
+    u32 m_executed_scripts { 0 };
+    u32 m_active_styles { 0 };
+    bool m_activity_complete { false };
+    WebView::Customization::SiteHotlistPage m_page;
+    Optional<u64> m_expected_page_offset;
+
+    QLabel* m_favicon { nullptr };
+    QLabel* m_host_label { nullptr };
+    QLabel* m_activity_summary { nullptr };
+    QLabel* m_status { nullptr };
+    QLabel* m_reload_message { nullptr };
+    PopoverSwitch* m_scripts_gate { nullptr };
+    PopoverSwitch* m_styles_gate { nullptr };
+    QWidget* m_scripts_section { nullptr };
+    QWidget* m_styles_section { nullptr };
+    QVBoxLayout* m_scripts_rows { nullptr };
+    QVBoxLayout* m_styles_rows { nullptr };
+    QScrollArea* m_scroll_area { nullptr };
+    QPushButton* m_more_button { nullptr };
+    QPushButton* m_reload_button { nullptr };
+    QWidget* m_reload_row { nullptr };
+    bool m_has_received_page { false };
+    bool m_retry_page_request { false };
+};
+
+}

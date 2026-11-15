@@ -750,6 +750,29 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
             return icon.value();
         return {};
     });
+    stack_strip->set_audio_provider([this](WebView::SessionTabId id) -> Optional<TabStripView::AudioState> {
+        auto* tab = tab_host_for_id(id);
+        if (!tab || !tab->is_loaded())
+            return {};
+        bool shows_playing_audio = tab->view().tab_indicator_visible(WebView::TabIndicator::PlayingAudio);
+        auto mute_state = tab->view().page_mute_state();
+        bool is_policy_muted = tab->view().audio_policy_suppressed() && mute_state != Web::HTML::MuteState::Muted;
+        if (!shows_playing_audio && !is_policy_muted && mute_state == Web::HTML::MuteState::Unmuted)
+            return {};
+        bool is_muted = is_policy_muted || mute_state == Web::HTML::MuteState::Muted;
+        auto icon = create_chrome_icon(is_muted ? ChromeIcon::VolumeMuted : ChromeIcon::Volume, Theme::chrome_palette(*this));
+        auto state = is_muted ? QStringLiteral("Muted") : QStringLiteral("Playing audio");
+        return TabStripView::AudioState { .icon = AK::move(icon), .tooltip = tool_tip_for_page_mute_state(*tab), .accessible_state = state };
+    });
+    stack_strip->set_on_audio_toggle([this](WebView::SessionTabId id) {
+        auto* tab = tab_host_for_id(id);
+        if (!tab || !tab->is_loaded())
+            return;
+        auto current_id = tab->session_tab_id();
+        if (!current_id.has_value() || current_id.value() != id)
+            return;
+        tab->view().toggle_page_mute_state();
+    });
     stack_strip->set_loading_provider([this](WebView::SessionTabId id) {
         auto* tab = tab_host_for_id(id);
         return tab && tab->is_loading();
@@ -6695,6 +6718,8 @@ void BrowserWindow::update_audio_policy()
         tab->view().set_audio_policy_suppressed(suppress);
         update_tab_audio_button(*tab);
     }
+    if (auto* strip = m_tabs_container->tab_stack_strip())
+        strip->refresh_audio_state();
 }
 
 // The tab is shown playing audio, muted or not, while the view shows it playing audio. A muted tab keeps its button, as

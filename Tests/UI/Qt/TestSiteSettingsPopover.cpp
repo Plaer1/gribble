@@ -170,7 +170,7 @@ TEST_CASE(canceling_autoplay_does_not_reset_force_dark)
     EXPECT(force_dark_switch(popover).isChecked());
 }
 
-TEST_CASE(customization_links_open_the_matching_manager_section)
+TEST_CASE(customization_link_opens_the_combined_manager)
 {
     remove_settings();
     ScopeGuard cleanup { remove_settings };
@@ -179,33 +179,21 @@ TEST_CASE(customization_links_open_the_matching_manager_section)
     popover.set_site(site_for());
     popover.show();
 
-    size_t scripts_opened = 0;
-    size_t styles_opened = 0;
-    popover.on_open_user_scripts = [&] { ++scripts_opened; };
-    popover.on_open_user_styles = [&] { ++styles_opened; };
+    size_t opened = 0;
+    popover.on_open_site_customizations = [&] { ++opened; };
 
-    QPushButton* scripts = nullptr;
-    QPushButton* styles = nullptr;
+    QPushButton* customizations = nullptr;
     for (auto* button : popover.findChildren<QPushButton*>()) {
-        if (button->text() == "User scripts…")
-            scripts = button;
-        if (button->text() == "User styles / CSS…")
-            styles = button;
+        if (button->text() == "Scripts and user CSS for this site…")
+            customizations = button;
     }
-    VERIFY(scripts);
-    VERIFY(styles);
-    scripts->click();
-    EXPECT_EQ(scripts_opened, 1u);
-    EXPECT_EQ(styles_opened, 0u);
-
-    popover.set_site(site_for());
-    popover.show();
-    styles->click();
-    EXPECT_EQ(scripts_opened, 1u);
-    EXPECT_EQ(styles_opened, 1u);
+    VERIFY(customizations);
+    EXPECT(customizations->isEnabled());
+    customizations->click();
+    EXPECT_EQ(opened, 1u);
 }
 
-TEST_CASE(browser_pages_disable_site_mutations_and_keep_global_settings_links)
+TEST_CASE(browser_pages_disable_site_mutations_and_site_customization_link)
 {
     remove_settings();
     ScopeGuard cleanup { remove_settings };
@@ -226,8 +214,7 @@ TEST_CASE(browser_pages_disable_site_mutations_and_keep_global_settings_links)
     QPushButton* zap_element = nullptr;
     bool all_site_settings_enabled = false;
     bool filter_settings_enabled = false;
-    bool user_scripts_enabled = false;
-    bool user_styles_enabled = false;
+    QPushButton* site_customizations = nullptr;
     for (auto* checkbox : popover.findChildren<QCheckBox*>()) {
         if (checkbox->accessibleName() == "Content blocking on this site")
             content_blocking = checkbox;
@@ -243,10 +230,8 @@ TEST_CASE(browser_pages_disable_site_mutations_and_keep_global_settings_links)
             all_site_settings_enabled = button->isEnabled();
         } else if (button->text() == "Filter settings…") {
             filter_settings_enabled = button->isEnabled();
-        } else if (button->text() == "User scripts…") {
-            user_scripts_enabled = button->isEnabled();
-        } else if (button->text() == "User styles / CSS…") {
-            user_styles_enabled = button->isEnabled();
+        } else if (button->text() == "Scripts and user CSS for this site…") {
+            site_customizations = button;
         }
     }
 
@@ -254,6 +239,7 @@ TEST_CASE(browser_pages_disable_site_mutations_and_keep_global_settings_links)
     VERIFY(autoplay);
     VERIFY(block_element);
     VERIFY(zap_element);
+    VERIFY(site_customizations);
 
     QEventLoop visibility_event_loop;
     QTimer visibility_poll;
@@ -275,6 +261,5 @@ TEST_CASE(browser_pages_disable_site_mutations_and_keep_global_settings_links)
     EXPECT(!zap_element->isEnabled());
     EXPECT(all_site_settings_enabled);
     EXPECT(filter_settings_enabled);
-    EXPECT(user_scripts_enabled);
-    EXPECT(user_styles_enabled);
+    EXPECT(!site_customizations->isEnabled());
 }

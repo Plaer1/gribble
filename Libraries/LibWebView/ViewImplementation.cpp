@@ -70,6 +70,12 @@ static void fail_webdriver_content_commands_after_window_close(auto const& comma
 
 static u64 s_view_count = 1; // This has to start at 1 for Firefox DevTools.
 
+void ViewImplementation::publish_site_customization_activity(u32 executed_script_count, u32 active_style_count, bool complete)
+{
+    if (on_site_customizations_activity_changed)
+        on_site_customizations_activity_changed(++m_site_customization_activity_revision, url(), executed_script_count, active_style_count, complete);
+}
+
 void ViewImplementation::for_each_view(Function<IterationDecision(ViewImplementation&)> callback)
 {
     for (auto& view : all_views()) {

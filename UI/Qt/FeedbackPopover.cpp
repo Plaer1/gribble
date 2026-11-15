@@ -96,9 +96,9 @@ FeedbackPopover::FeedbackPopover(QWidget* parent)
     });
     layout->addWidget(m_report_site_row);
 
-    auto* report_bug_row = create_row(card(), "Report a bug on GitHub", ROW_WITH_DETAIL_HEIGHT);
+    auto* report_bug_row = create_row(card(), "Report a bug on Plaer1/gribble", ROW_WITH_DETAIL_HEIGHT);
     auto* report_bug_text = create_row_text(*report_bug_row, "Report a bug");
-    report_bug_text->addWidget(create_detail_label("On GitHub", *report_bug_row));
+    report_bug_text->addWidget(create_detail_label("Plaer1/gribble on GitHub", *report_bug_row));
     m_external_link_icon = create_row_icon(*report_bug_row, EXTERNAL_LINK_ICON_SIZE);
     report_bug_row->layout()->addWidget(m_external_link_icon);
     QObject::connect(report_bug_row, &QPushButton::clicked, this, [this] {

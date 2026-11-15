@@ -64,6 +64,8 @@ public:
     using NativeCrossWindowDropCallback = Function<bool(TabWindowDragRegistry::Source const&, QPoint, bool is_primary, bool is_drop)>;
     using NativeContentDropCallback = Function<bool(TabWindowDragRegistry::Source const&, QPoint, bool is_drop)>;
     using NativeDragFinishCallback = Function<void(StringView, bool accepted)>;
+    using AudioProvider = TabStripView::AudioProvider;
+    using AudioToggleCallback = TabStripView::AudioToggleCallback;
 
     TabStackStrip(WebView::TabModel const&, WebView::SessionWindowId, QWidget* parent = nullptr);
     virtual ~TabStackStrip() override;
@@ -127,6 +129,9 @@ public:
     void set_attention_provider(Function<bool(WebView::SessionTabId)> provider);
     void set_thumbnail_provider(Function<Optional<QPixmap>(WebView::SessionTabId, QSize)> provider);
     void set_memory_details_provider(Function<QString(WebView::SessionTabId)> provider);
+    void set_audio_provider(AudioProvider provider);
+    void set_on_audio_toggle(AudioToggleCallback callback) { m_on_audio_toggle = AK::move(callback); forward_requested_actions(); }
+    void refresh_audio_state();
 
 private:
     struct ChildRowTransition {
@@ -226,6 +231,8 @@ private:
     Function<bool(WebView::SessionTabId)> m_attention_provider;
     Function<Optional<QPixmap>(WebView::SessionTabId, QSize)> m_thumbnail_provider;
     Function<QString(WebView::SessionTabId)> m_memory_details_provider;
+    AudioProvider m_audio_provider;
+    AudioToggleCallback m_on_audio_toggle;
 };
 
 }

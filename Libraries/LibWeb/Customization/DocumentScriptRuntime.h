@@ -63,7 +63,7 @@ public:
     static constexpr size_t maximum_descriptors = 256;
     static constexpr size_t maximum_source_bytes = 2 * 1024 * 1024;
     static constexpr size_t maximum_total_source_bytes = 16 * 1024 * 1024;
-    static constexpr size_t maximum_diagnostics = 64;
+    static constexpr size_t maximum_diagnostics = maximum_descriptors;
 
     static ErrorOr<GC::Ref<DocumentScriptRuntime>> create(DOM::Document&, Vector<DocumentScriptDescriptor>);
 

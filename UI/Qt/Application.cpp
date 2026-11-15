@@ -34,7 +34,6 @@
 #include <LibWebView/NotificationBackend.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PictureInPictureManager.h>
-#include <LibWebView/ReportSubmission.h>
 #include <UI/Qt/SystemAppearance.h>
 #if defined(AK_OS_MACOS)
 #    include <AK/AtomicRefCounted.h>
@@ -927,15 +926,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
 
     create_platform_actions();
 
-    WebView::ReportSubmission::set_post_function([](auto const& url, auto headers, auto body, auto on_response) -> Function<void()> {
-        auto request_id = HubConnection::the().post_report(url, move(headers), move(body), [on_response = move(on_response)](auto response) {
-            on_response({ .had_network_error = response.had_network_error, .response_code = response.response_code, .headers = move(response.headers), .body = move(response.body) });
-        });
-        return [request_id] {
-            if (auto* hub = HubConnection::the_if_connected())
-                hub->stop_request(request_id);
-        };
-    });
+    // Crash reports are kept locally in this fork; no production report transport is installed.
 
 #    if defined(AK_OS_MACOS)
     // NB: The system tells of this through the run loop, and only this process has one.

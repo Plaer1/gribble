@@ -75,6 +75,7 @@ struct DeferredTab {
 
 class Popover;
 class SiteSettingsPopover;
+class SiteCustomizationsPopover;
 class Tab final
     : public QWidget
     , public WebView::SettingsObserver {
@@ -185,6 +186,8 @@ public:
     };
     void show_private_session_popover();
     void show_site_settings_popover(QWidget* anchor = nullptr);
+    void show_site_customizations_popover(QWidget* anchor = nullptr);
+    void update_site_customizations_activity_button();
     void refresh_site_settings_popover();
     void show_zoom_popover();
     void show_translation_menu();
@@ -244,12 +247,19 @@ private:
 
     QPointer<MessagePopover> m_private_session_popover;
     QPointer<SiteSettingsPopover> m_site_settings_popover;
+    QPointer<SiteCustomizationsPopover> m_site_customizations_popover;
     QPointer<QWidget> m_site_settings_popover_anchor;
     // The site the open popover shows, which its changes apply to whatever the tab shows by then.
     Optional<URL::Origin> m_site_settings_popover_origin;
     String m_site_settings_popover_url;
     u64 m_site_customization_request_id { 0 };
+    u64 m_site_activity_revision { 0 };
+    u32 m_executed_script_count { 0 };
+    u32 m_active_style_count { 0 };
+    bool m_site_activity_complete { false };
+    String m_site_customizations_popover_url;
     QTimer* m_content_blocking_update_timer { nullptr };
+    QTimer* m_site_customization_refresh_timer { nullptr };
     QPointer<Popover> m_zoom_popover;
     QPointer<QAction> m_translate_action;
     QPointer<QMenu> m_translation_menu;

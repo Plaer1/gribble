@@ -1853,6 +1853,9 @@ void WebContentView::show_crash_report_review()
     m_crash_report_review->on_exit = [this] {
         reload();
     };
+    m_crash_report_review->on_open_issue_draft = [this](URL::URL const& url) {
+        open_url_in_new_tab(url, Web::HTML::ActivateTab::Yes);
+    };
     m_crash_report_review->on_report_text_visibility_change = [this](bool visible) {
         m_crash_overlay->set_fills_tab(visible);
     };
@@ -1866,7 +1869,7 @@ void WebContentView::show_crash_report_review()
     auto reload_button_had_focus = m_crash_overlay_reload_button->hasFocus();
     m_crash_overlay_reload_button->hide();
     m_crash_overlay_url->hide();
-    m_crash_overlay_message->setText(tr("This page crashed. You can send us a crash report to help fix it."));
+    m_crash_overlay_message->setText(tr("Crash details stay on this device. Open a Gribble issue draft if you choose."));
     m_crash_report_container->layout()->addWidget(m_crash_report_review);
     m_crash_report_container->show();
     if (reload_button_had_focus)
