@@ -2039,6 +2039,38 @@ QToolButton* WindowToolbar::create_navigation_history_toolbar_button(QWidget& pa
     return button;
 }
 
+void WindowToolbar::refresh_chrome_controls()
+{
+    if (auto* layout = m_toolbar->layout()) {
+        layout->invalidate();
+        layout->activate();
+    }
+    if (m_toolbar_container_layout) {
+        m_toolbar_container_layout->invalidate();
+        m_toolbar_container_layout->activate();
+    }
+    if (auto* layout = m_window_controls->layout()) {
+        layout->invalidate();
+        layout->activate();
+    }
+
+    m_toolbar->updateGeometry();
+    m_toolbar->update();
+    m_window_controls->update();
+    if (m_window_controls_separator)
+        m_window_controls_separator->update();
+    if (m_minimize_window_button)
+        m_minimize_window_button->update();
+    if (m_maximize_window_button)
+        m_maximize_window_button->update();
+    if (m_close_window_button)
+        m_close_window_button->update();
+    if (m_menu_button)
+        m_menu_button->update();
+    if (m_all_tabs_button)
+        m_all_tabs_button->update();
+}
+
 void WindowToolbar::set_window_controls_visible(bool visible)
 {
     m_window_controls_visible = visible;

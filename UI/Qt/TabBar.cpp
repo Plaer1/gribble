@@ -6141,6 +6141,32 @@ void TabWidget::update_tab_chrome_visibility()
     update_toolbar_window_controls_visibility();
     update_all_tabs_button_host();
     update_brand_band_host();
+    if (count_changed)
+        schedule_chrome_controls_refresh();
+}
+
+void TabWidget::schedule_chrome_controls_refresh()
+{
+    if (m_chrome_controls_refresh_pending)
+        return;
+    m_chrome_controls_refresh_pending = true;
+    QTimer::singleShot(0, this, [this] {
+        m_chrome_controls_refresh_pending = false;
+        m_toolbar->refresh_chrome_controls();
+        if (auto* layout = m_window_controls->layout()) {
+            layout->invalidate();
+            layout->activate();
+        }
+        m_window_controls->update();
+        if (m_minimize_window_button)
+            m_minimize_window_button->update();
+        if (m_maximize_window_button)
+            m_maximize_window_button->update();
+        if (m_close_window_button)
+            m_close_window_button->update();
+        m_all_tabs_button->update();
+        m_ladybird_button->update();
+    });
 }
 
 void TabWidget::set_primary_strip_row_visible(bool visible, bool allow_transition)
@@ -6193,6 +6219,7 @@ void TabWidget::set_primary_strip_row_visible(bool visible, bool allow_transitio
             else
                 m_tab_bar->setVisible(m_primary_strip_row_target_visible);
             update_tab_chrome_visibility();
+            schedule_chrome_controls_refresh();
         });
     }
 

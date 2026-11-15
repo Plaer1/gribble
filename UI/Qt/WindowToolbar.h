@@ -74,6 +74,7 @@ public:
     void set_window_controls_visible(bool);
     void set_menu_button(QWidget*);
     void set_all_tabs_button(QWidget*, bool visible);
+    void refresh_chrome_controls();
     int lead_beside_collapsed_sidebar(QSize sidebar_toggle_size) const;
     void set_leading_room(int);
     void update_window_control_icons();
