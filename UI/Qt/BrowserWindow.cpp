@@ -1475,6 +1475,21 @@ bool BrowserWindow::handle_chrome_radial_input(QObject* object, QEvent* event)
     if (event == m_replayed_chrome_context_event)
         return false;
     auto* widget = as_if<QWidget>(object);
+    if (event->type() == QEvent::ContextMenu) {
+        auto* context_event = static_cast<QContextMenuEvent*>(event);
+        if (context_event->reason() == QContextMenuEvent::Mouse && widget && m_chrome_radial_press_source
+            && is_chrome_context_source(*widget) && widget->window() == m_chrome_radial_press_source->window()) {
+            auto related_widget = widget == m_chrome_radial_press_source
+                || widget->isAncestorOf(m_chrome_radial_press_source)
+                || m_chrome_radial_press_source->isAncestorOf(widget);
+            auto near_press = (context_event->globalPos() - m_chrome_radial_press_position).manhattanLength() <= 8;
+            if (related_widget && near_press)
+                return true;
+        }
+        if (context_event->reason() == QContextMenuEvent::Mouse && widget && m_active_chrome_radial_popup
+            && is_chrome_context_source(*widget))
+            return true;
+    }
     if (m_active_chrome_radial_popup && m_active_chrome_radial_popup->isVisible()) {
         if (event->type() == QEvent::ApplicationDeactivate || (widget == this && (event->type() == QEvent::Hide || event->type() == QEvent::Close || event->type() == QEvent::Move || event->type() == QEvent::Resize))) {
             m_active_chrome_radial_popup->cancel();
@@ -1482,7 +1497,7 @@ bool BrowserWindow::handle_chrome_radial_input(QObject* object, QEvent* event)
         }
         if (event->type() == QEvent::MouseButtonPress) {
             auto* mouse_event = static_cast<QMouseEvent*>(event);
-            bool receiver_is_popup = widget && widget->window() == m_active_chrome_radial_popup;
+            bool receiver_is_popup = !widget || widget->window() == m_active_chrome_radial_popup;
             bool point_is_inside = m_active_chrome_radial_popup->geometry().contains(mouse_event->globalPosition().toPoint());
             if (!receiver_is_popup || !point_is_inside) {
                 m_active_chrome_radial_popup->cancel();
