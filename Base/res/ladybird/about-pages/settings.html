@@ -1096,27 +1096,49 @@
             }
 
             .new-tab-background-control-row > label {
+                flex: 1 1 auto;
                 min-width: 0;
-                overflow-wrap: anywhere;
+                overflow-wrap: break-word;
+            }
+
+            .new-tab-background-control-row:has(input[type="range"]) {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr);
+                justify-content: stretch;
+                align-items: stretch;
+                gap: 0.35rem;
+            }
+
+            .new-tab-background-control-row:has(input[type="range"]) > label {
+                width: 100%;
             }
 
             .new-tab-background-control-row .control-inputs {
                 display: flex;
                 align-items: center;
                 gap: 0.45rem;
+                min-width: 0;
+            }
+
+            .new-tab-background-control-row:has(input[type="range"]) .control-inputs {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) 6.5rem auto;
+                width: 100%;
             }
 
             .new-tab-background-control-row input[type="range"] {
-                width: min(10rem, 26vw);
-                min-width: 5rem;
+                width: 100%;
+                min-width: 0;
             }
 
             .new-tab-background-control-row input[type="number"] {
-                width: 5.4rem;
+                box-sizing: border-box;
+                width: 6.5rem;
+                min-width: 0;
             }
 
             .new-tab-background-control-row output {
-                min-width: 2.5rem;
+                min-width: 0;
                 text-align: end;
             }
 

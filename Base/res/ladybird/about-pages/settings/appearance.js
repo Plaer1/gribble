@@ -168,13 +168,31 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                     range.value = String(bounded);
                 output.textContent = definition.unit || "";
             };
-            range.addEventListener("input", () => updatePairedControl(range.value, range));
-            number.addEventListener("input", () => updatePairedControl(number.value, number));
-            range.addEventListener("change", () => {
-                const value = Math.max(definition.min, Math.min(definition.max, Number(range.value)));
-                number.value = String(value);
-                updateBackgroundControlValue(pattern, definition.key, value, true);
+            let rangeDirty = false;
+            range.addEventListener("input", () => {
+                updatePairedControl(range.value, range);
+                rangeDirty = true;
             });
+            number.addEventListener("input", () => updatePairedControl(number.value, number));
+            const commitRangeValue = () => {
+                if (!rangeDirty)
+                    return;
+                rangeDirty = false;
+                const parsed = Number(range.value);
+                if (!Number.isFinite(parsed))
+                    return;
+                const value = Math.max(definition.min, Math.min(definition.max, parsed));
+                number.value = String(value);
+                range.value = String(value);
+                const lastValid = getBackgroundControls(pattern, currentNewTabBackground().controls)[definition.key];
+                if (Object.is(lastValid, value))
+                    return;
+                updateBackgroundControlValue(pattern, definition.key, value, true);
+            };
+            range.addEventListener("change", commitRangeValue);
+            range.addEventListener("pointerup", commitRangeValue);
+            range.addEventListener("keyup", commitRangeValue);
+            range.addEventListener("blur", commitRangeValue);
             number.addEventListener("change", () => {
                 const lastValid = getBackgroundControls(pattern, currentNewTabBackground().controls)[definition.key];
                 const raw = number.value.trim();
