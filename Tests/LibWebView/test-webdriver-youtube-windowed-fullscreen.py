@@ -169,6 +169,7 @@ def run_test(webdriver_binary):
               const originalVideoStyle=video.style.cssText;
               const originalFullBleedStyle=document.querySelector('#full-bleed-container').style.cssText;
               const originalMastheadStyle=document.querySelector('#masthead-container').style.cssText;
+              const originalPageManagerStyle=document.querySelector('ytd-page-manager').style.cssText;
               const originalScroll=window.scrollY;
               const beforeHandles=window.__opened||0;
               button().click();
@@ -179,6 +180,8 @@ def run_test(webdriver_binary):
               const below=document.querySelector('#below').getBoundingClientRect();
               check(Math.abs(player.top)<2 && Math.abs(player.left)<2 && Math.abs(player.width-innerWidth)<2,'player does not fill viewport origin/width');
               check(Math.abs(player.height-innerHeight)<2,'player does not fill viewport height');
+              check(document.querySelector('ytd-page-manager').style.marginTop==='0px','page-manager top offset was not removed during the mode');
+              check(window.scrollY===0,'entry did not align the player with the viewport origin');
               check(Math.abs(videoRect.top)<2 && Math.abs(videoRect.left)<2 && Math.abs(videoRect.width-innerWidth)<2 && Math.abs(videoRect.height-innerHeight)<2,'video retained native centering offsets or failed to fill the player box');
               check(below.top >= player.bottom-1,'below content was removed/overlapped');
               check(document.documentElement.scrollWidth<=document.documentElement.clientWidth+1,'viewport sizing introduced horizontal overflow');
@@ -215,6 +218,7 @@ def run_test(webdriver_binary):
               await waitFor(()=>replacement.querySelector('[data-ladybird-windowed-fullscreen]')?.getAttribute('aria-pressed')==='false','Escape exit');
               check(document.querySelector('#full-bleed-container').style.cssText===originalFullBleedStyle,'player inline layout was not restored');
               check(document.querySelector('#masthead-container').style.cssText===originalMastheadStyle,'masthead inline layout was not restored');
+              check(document.querySelector('ytd-page-manager').style.cssText===originalPageManagerStyle,'page-manager offset was not restored');
               check(video.style.cssText===originalVideoStyle,'video inline centering/style was not restored');
               check(!document.querySelector('ytd-watch-flexy').hasAttribute('theater'),'native theater state was not restored');
               check(window.scrollY===originalScroll,'exit did not restore the original scroll position');
@@ -234,7 +238,24 @@ def run_test(webdriver_binary):
               history.pushState({},'', '/watch?v=abcdefghijk');
               document.dispatchEvent(new Event('yt-navigate-finish'));
               await waitFor(()=>document.querySelector('[data-ladybird-windowed-fullscreen]'),'SPA watch-page remount');
-              done({ok:true, viewport:[innerWidth,innerHeight], player:{x:player.x,y:player.y,width:player.width,height:player.height}, belowTop:below.top, sameVideoNodeAndProperties:true, playbackNotExercised:true, scrolling:true, replacement:true, nativeTheaterExit:true, spa:true, restored:true});
+              const nativeTheaterButton=replacement.querySelector('.ytp-size-button');
+              nativeTheaterButton.click();
+              await waitFor(()=>document.querySelector('ytd-watch-flexy').hasAttribute('theater')
+                && document.querySelector('#full-bleed-container').contains(document.querySelector('#movie_player')),'pre-existing native theater mode');
+              window.scrollTo(0,120);
+              const scrolledTheaterPosition=window.scrollY;
+              check(scrolledTheaterPosition>0,'fixture could not establish a scrolled native-theater starting point');
+              replacement.querySelector('[data-ladybird-windowed-fullscreen]').click();
+              await waitFor(()=>replacement.querySelector('[data-ladybird-windowed-fullscreen]')?.getAttribute('aria-pressed')==='true','entry from native theater');
+              await waitFor(()=>Math.abs(document.querySelector('#movie_player').getBoundingClientRect().top)<2,'existing-theater player origin');
+              check(window.scrollY===0,'existing-theater entry did not align the player at scroll origin');
+              replacement.querySelector('[data-ladybird-windowed-fullscreen]').click();
+              await waitFor(()=>replacement.querySelector('[data-ladybird-windowed-fullscreen]')?.getAttribute('aria-pressed')==='false','existing-theater exit');
+              check(document.querySelector('ytd-watch-flexy').hasAttribute('theater'),'exit did not preserve pre-existing theater mode');
+              check(window.scrollY===scrolledTheaterPosition,'existing-theater exit did not restore its prior scroll position');
+              nativeTheaterButton.click();
+              await waitFor(()=>!document.querySelector('ytd-watch-flexy').hasAttribute('theater'),'fixture native theater cleanup');
+              done({ok:true, viewport:[innerWidth,innerHeight], player:{x:player.x,y:player.y,width:player.width,height:player.height}, belowTop:below.top, sameVideoNodeAndProperties:true, playbackNotExercised:true, scrolling:true, replacement:true, nativeTheaterExit:true, spa:true, restored:true, preExistingTheaterScrollRestored:true});
             } catch(error) { done({error:String(error), stack:error?.stack||''}); }
           })();
         """, "args": []})

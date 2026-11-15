@@ -18,7 +18,7 @@
     const OBSERVED_STYLE_PROPERTIES = [
         "position", "top", "right", "bottom", "left", "width", "height",
         "min-width", "min-height", "max-width", "max-height", "object-fit",
-        "z-index", "margin", "transform"
+        "z-index", "margin", "margin-top", "transform"
     ];
 
     let active = null;
@@ -221,20 +221,20 @@
             controls.append(button);
     };
 
-    const setViewportLayout = (state, alignPlayer = false) => {
-        const { fullBleed, masthead, pageManager, moviePlayer } = state.parts;
+    const setViewportLayout = (state, alignAtOrigin = false) => {
+        const { masthead, pageManager } = state.parts;
         const viewportHeight = Math.max(1, window.innerHeight);
         const width = Math.max(1, document.documentElement.clientWidth);
 
-        // YouTube's fixed masthead otherwise occupies the first 56 CSS pixels. Make it
-        // ordinary positioned content for this mode, retain the page manager's 56px
-        // document offset, and scroll the same full-bleed player block to viewport y=0.
+        // Put the masthead above the content origin and remove YouTube's normal top
+        // offset so the full-bleed player begins at document and viewport origin.
         setImportant(masthead, "position", "absolute");
-        setImportant(masthead, "top", "0px");
+        setImportant(masthead, "top", `${-state.mastheadHeight}px`);
         setImportant(masthead, "left", "0px");
         setImportant(masthead, "right", "0px");
         setImportant(masthead, "width", "100%");
         setImportant(masthead, "z-index", "1000");
+        setImportant(pageManager, "margin-top", "0px");
 
         for (const element of state.sizedElements) {
             setImportant(element, "width", `${width}px`);
@@ -255,10 +255,8 @@
         setImportant(state.parts.video, "max-height", "none");
         setImportant(state.parts.video, "object-fit", "contain");
         state.parts.moviePlayer.style.setProperty("background", "#000", "important");
-        if (alignPlayer) {
-            const playerTop = pageManager.getBoundingClientRect().top + window.scrollY;
-            window.scrollTo({ left: state.scrollX, top: Math.max(0, playerTop), behavior: "instant" });
-        }
+        if (alignAtOrigin)
+            window.scrollTo({ left: 0, top: 0, behavior: "instant" });
     };
 
     const scheduleResize = () => {
@@ -267,7 +265,7 @@
         resizeFrame = requestAnimationFrame(() => {
             resizeFrame = 0;
             if (active && !active.leaving)
-                setViewportLayout(active, false);
+                setViewportLayout(active);
         });
     };
 
@@ -292,6 +290,8 @@
             originalTheater: isTheater(parts.flexy),
             originalTheaterAttribute: parts.flexy.getAttribute("theater"),
             routeURL: location.href,
+            mastheadHeight: parts.masthead.getBoundingClientRect().height,
+            pageManagerStyles: captureProperties(parts.pageManager),
             entering: true,
             leaving: false,
             scrollX: window.scrollX,
@@ -365,6 +365,8 @@
         }
         if (state.parts.masthead.isConnected)
             restoreProperties(state.parts.masthead, state.mastheadStyles);
+        if (state.parts.pageManager.isConnected)
+            restoreProperties(state.parts.pageManager, state.pageManagerStyles);
         if (state.parts.flexy.isConnected && isTheater(state.parts.flexy) !== state.originalTheater) {
             const sizeButton = state.parts.moviePlayer.querySelector(".ytp-size-button") || state.parts.sizeButton;
             if (sizeButton.isConnected)
