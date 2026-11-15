@@ -20,6 +20,7 @@
 #include <QScreen>
 #include <QSignalBlocker>
 #include <QToolButton>
+#include <QTimer>
 #include <QVBoxLayout>
 
 namespace Ladybird {
@@ -443,24 +444,29 @@ void SiteCustomizationsPopover::update_summary()
 
 void SiteCustomizationsPopover::fit_to_page()
 {
-    auto* outer_layout = card().layout();
-    auto* body = m_scroll_area->widget();
-    if (body->layout())
-        body->layout()->activate();
-    if (outer_layout)
-        outer_layout->activate();
+    // Rows are rebuilt dynamically while this popover can already be visible. Let Qt
+    // process their show/layout events first so hidden-until-shown children are reflected
+    // in the content hint instead of sizing the card from just the section headings.
+    QTimer::singleShot(0, this, [this] {
+        auto* outer_layout = card().layout();
+        auto* body = m_scroll_area->widget();
+        if (body->layout())
+            body->layout()->activate();
+        if (outer_layout)
+            outer_layout->activate();
 
-    // QScrollArea's own sizeHint is intentionally small; replace that placeholder in the
-    // card's natural height with the actual content height before applying the popup cap.
-    auto natural_card_height = outer_layout ? outer_layout->sizeHint().height() : card().sizeHint().height();
-    auto scroll_area_hint = m_scroll_area->sizeHint().height();
-    auto body_content_height = body->sizeHint().height() + 2 * m_scroll_area->frameWidth();
-    auto desired_height = natural_card_height - scroll_area_hint + body_content_height;
-    desired_height = min(CUSTOMIZATIONS_POPOVER_MAX_HEIGHT, max(260, desired_height));
-    if (auto* screen = QGuiApplication::screenAt(mapToGlobal(rect().center())))
-        desired_height = min(desired_height, max(260, screen->availableGeometry().height() - 100));
-    card().setFixedHeight(desired_height);
-    adjustSize();
+        // QScrollArea's own sizeHint is intentionally small; replace that placeholder in the
+        // card's natural height with the actual content height before applying the popup cap.
+        auto natural_card_height = outer_layout ? outer_layout->sizeHint().height() : card().sizeHint().height();
+        auto scroll_area_hint = m_scroll_area->sizeHint().height();
+        auto body_content_height = body->sizeHint().height() + 2 * m_scroll_area->frameWidth();
+        auto desired_height = natural_card_height - scroll_area_hint + body_content_height;
+        desired_height = min(CUSTOMIZATIONS_POPOVER_MAX_HEIGHT, max(260, desired_height));
+        if (auto* screen = QGuiApplication::screenAt(mapToGlobal(rect().center())))
+            desired_height = min(desired_height, max(260, screen->availableGeometry().height() - 100));
+        card().setFixedHeight(desired_height);
+        adjustSize();
+    });
 }
 
 void SiteCustomizationsPopover::update_chrome_style(QPalette const& palette)

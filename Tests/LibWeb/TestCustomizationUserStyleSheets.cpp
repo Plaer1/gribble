@@ -145,6 +145,9 @@ TEST_CASE(customization_sheets_are_attached_to_the_user_origin_in_stable_order)
     MUST(content_blocker.set_patterns(empty_blocking_rules));
     Vector<String> blocking_rules { "##.advertisement"_string };
     MUST(content_blocker.set_patterns(blocking_rules));
+    // This fixture mutates the process-wide blocker directly, so invalidate this page's
+    // cached cosmetic sheet just as the normal PageHost policy-update path does.
+    fixture.page->invalidate_user_style();
     ScopeGuard clear_blocker_rules = [&] { (void)content_blocker.set_patterns(empty_blocking_rules); };
 
     auto inputs = Vector<CSS::StyleScope::CustomizationUserStyleSheetInput> {
