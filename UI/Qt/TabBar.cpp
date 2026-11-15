@@ -103,6 +103,10 @@ public:
         setAttribute(Qt::WA_TranslucentBackground);
         setFocusPolicy(Qt::NoFocus);
 
+        m_opacity_effect = new QGraphicsOpacityEffect(this);
+        m_opacity_effect->setOpacity(1.0);
+        setGraphicsEffect(m_opacity_effect);
+
         m_animation = new QVariantAnimation(this);
         m_animation->setDuration(Motion::EXIT);
         m_animation->setEasingCurve(Motion::exit_easing());
@@ -110,6 +114,7 @@ public:
         m_animation->setEndValue(1.0);
         QObject::connect(m_animation, &QVariantAnimation::valueChanged, this, [this](QVariant const& value) {
             m_progress = value.toDouble();
+            m_opacity_effect->setOpacity(1.0 - m_progress);
             update();
         });
         QObject::connect(m_animation, &QVariantAnimation::finished, this, [this] {
@@ -180,7 +185,6 @@ protected:
         painter.setCompositionMode(QPainter::CompositionMode_Source);
         painter.fillRect(event->rect(), Qt::transparent);
         painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
-        painter.setOpacity(1.0 - m_progress);
         for (auto const& row : m_rows) {
             auto destination = row.destination.translated(-m_bounds.topLeft()).translated(0, -qRound(3.0 * m_progress));
             painter.drawPixmap(destination, row.pixmap);
@@ -199,6 +203,7 @@ private:
     Vector<Row> m_rows;
     qint64 m_captured_pixels { 0 };
     QRect m_bounds;
+    QGraphicsOpacityEffect* m_opacity_effect { nullptr };
     QVariantAnimation* m_animation { nullptr };
     qreal m_progress { 0 };
 };

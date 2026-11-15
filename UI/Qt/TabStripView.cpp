@@ -1584,8 +1584,11 @@ void TabStripView::paintEvent(QPaintEvent* event)
             if (feedback == DragFeedback::GroupPending || feedback == DragFeedback::Group) {
                 auto const& chrome = Theme::chrome(palette());
                 auto is_brand_theme = chrome.brand_edge.isValid();
-                auto accent = is_brand_theme ? chrome.brand_edge : palette().color(QPalette::Highlight);
-                auto secondary = is_brand_theme && chrome.brand_secondary.isValid() ? chrome.brand_secondary : accent.lighter(118);
+                auto is_private_theme = Theme::is_private(palette());
+                auto accent = is_brand_theme ? chrome.brand_edge : (is_private_theme ? chrome.icon : Theme::accent());
+                auto secondary = is_brand_theme && chrome.brand_secondary.isValid()
+                    ? chrome.brand_secondary
+                    : (is_private_theme ? chrome.muted : accent.lighter(118));
                 bool reduced_motion = SystemAppearance::prefers_reduced_motion();
                 auto progress = clamp(m_drag_group_progress, 0.0, 1.0);
                 auto eased = reduced_motion ? 1.0 : Motion::move_easing().valueForProgress(progress);
@@ -1617,8 +1620,8 @@ void TabStripView::paintEvent(QPaintEvent* event)
                     }
                 }
 
-                auto outline = feedback == DragFeedback::Group ? accent : secondary;
-                outline.setAlpha(feedback == DragFeedback::Group ? 235 : 110 + qRound(35 * eased));
+                auto outline = feedback == DragFeedback::Group || !is_brand_theme ? accent : secondary;
+                outline.setAlpha(feedback == DragFeedback::Group ? 235 : (is_brand_theme ? 110 + qRound(35 * eased) : 220));
                 painter.setBrush(Qt::NoBrush);
                 painter.setPen(QPen(outline, feedback == DragFeedback::Group ? 2 : 1.5));
                 auto outline_inset = inset.adjusted(1, 1, -1, -1);
