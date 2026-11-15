@@ -362,6 +362,8 @@ JsonObject NewTabPage::current_new_tab_background() const
     result.set("color"sv, background.color);
     result.set("intensity"sv, background.intensity);
     result.set("size"sv, background.size);
+    if (!background.controls.is_empty())
+        result.set("controls"sv, JsonValue { background.controls });
     return result;
 }
 
@@ -380,6 +382,8 @@ WebView::NewTabBackground NewTabPage::legacy_new_tab_background(JsonObject const
         background.intensity = *intensity;
     if (auto size = effects->get_double_with_precision_loss("size"sv); size.has_value())
         background.size = *size;
+    if (auto controls = effects->get_object("controls"sv); controls.has_value())
+        background.controls = *controls;
     JsonObject appearance_json;
     JsonObject serialized_background;
     serialized_background.set("baseColor"sv, background.base_color);
@@ -388,6 +392,8 @@ WebView::NewTabBackground NewTabPage::legacy_new_tab_background(JsonObject const
     serialized_background.set("color"sv, background.color);
     serialized_background.set("intensity"sv, background.intensity);
     serialized_background.set("size"sv, background.size);
+    if (!background.controls.is_empty())
+        serialized_background.set("controls"sv, JsonValue { background.controls });
     appearance_json.set("newTabBackground"sv, move(serialized_background));
     auto parsed = WebView::Settings::parse_appearance(JsonValue { move(appearance_json) });
     return parsed.new_tab_background.value_or(WebView::NewTabBackground {});

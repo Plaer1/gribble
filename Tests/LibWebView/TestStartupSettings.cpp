@@ -5,6 +5,7 @@
  */
 
 #include <AK/LexicalPath.h>
+#include <AK/StringBuilder.h>
 #include <LibCore/File.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
@@ -106,6 +107,75 @@ TEST_CASE(new_tab_background_is_optional_until_initialized_and_validates_support
     EXPECT_EQ(safe.color, ""sv);
     EXPECT_EQ(safe.intensity, 0.65);
     EXPECT_EQ(safe.size, 1.0);
+    remove_settings_file();
+}
+
+TEST_CASE(new_tab_background_controls_round_trip_per_pattern_and_preserve_off_step_values)
+{
+    remove_settings_file();
+    auto settings = WebView::Settings::create(settings_path());
+    auto appearance = settings.appearance();
+    WebView::NewTabBackground background;
+    background.pattern = "clanker-matrix-rain"_string;
+    JsonObject matrix_controls;
+    matrix_controls.set("advancedSettings"sv, true);
+    matrix_controls.set("splashColorVariance"sv, 0.32);
+    background.controls.set("clanker-matrix-rain"sv, JsonValue { move(matrix_controls) });
+    JsonObject gem_controls;
+    gem_controls.set("driftSpeed"sv, 275.0);
+    background.controls.set("clanker-gem-drift"sv, JsonValue { move(gem_controls) });
+    appearance.new_tab_background = background;
+    settings.set_appearance(move(appearance));
+
+    auto reloaded = WebView::Settings::create(settings_path());
+    VERIFY(reloaded.appearance().new_tab_background.has_value());
+    auto const& controls = reloaded.appearance().new_tab_background->controls;
+    auto matrix = controls.get_object("clanker-matrix-rain"sv);
+    VERIFY(matrix.has_value());
+    EXPECT_EQ(matrix->get_bool("advancedSettings"sv).value_or(false), true);
+    EXPECT_EQ(matrix->get_double("splashColorVariance"sv).value_or(0), 0.32);
+    auto gem = controls.get_object("clanker-gem-drift"sv);
+    VERIFY(gem.has_value());
+    EXPECT_EQ(gem->get_double("driftSpeed"sv).value_or(0), 275.0);
+    remove_settings_file();
+}
+
+TEST_CASE(new_tab_background_controls_drop_unknown_and_invalid_values_and_clamp_numeric_values)
+{
+    remove_settings_file();
+    write_settings_file(R"({"appearance":{"newTabBackground":{"pattern":"clanker-matrix-rain","controls":{"clanker-matrix-rain":{"advancedSettings":true,"splashColorVariance":0.32,"splashBounce":99,"splashRainDown":"yes","unknownControl":5},"clanker-lcars":{"lcarsMode":true},"not-a-pattern":{"enabled":true}}}}})"sv);
+
+    auto settings = WebView::Settings::create(settings_path());
+    VERIFY(settings.appearance().new_tab_background.has_value());
+    auto const& controls = settings.appearance().new_tab_background->controls;
+    auto matrix = controls.get_object("clanker-matrix-rain"sv);
+    VERIFY(matrix.has_value());
+    EXPECT_EQ(matrix->get_bool("advancedSettings"sv).value_or(false), true);
+    EXPECT_EQ(matrix->get_double("splashColorVariance"sv).value_or(0), 0.32);
+    EXPECT_EQ(matrix->get_double("splashBounce"sv).value_or(0), 3.0);
+    EXPECT(!matrix->has("splashRainDown"sv));
+    EXPECT(!matrix->has("unknownControl"sv));
+    EXPECT(!controls.has("clanker-lcars"sv));
+    EXPECT(!controls.has("not-a-pattern"sv));
+    remove_settings_file();
+}
+
+TEST_CASE(new_tab_background_controls_over_size_limit_are_dropped)
+{
+    remove_settings_file();
+    write_settings_file(R"({"appearance":{"newTabBackground":{"controls":{"clanker-matrix-rain":{"advancedSettings":true,"splashColorVariance":0.32}}}}})"sv);
+    // Inflate the parent background object beyond the shared 16 KiB config bound.
+    auto file = MUST(Core::File::open(settings_path(), Core::File::OpenMode::Write | Core::File::OpenMode::Truncate));
+    StringBuilder oversized;
+    oversized.append(R"({"appearance":{"newTabBackground":{"controls":{"clanker-matrix-rain":{"advancedSettings":true,"splashColorVariance":0.32}},"padding":" )"sv);
+    for (size_t i = 0; i < 17 * 1024; ++i)
+        oversized.append('x');
+    oversized.append(R"("}}})"sv);
+    MUST(file->write_until_depleted(oversized.string_view().bytes()));
+
+    auto settings = WebView::Settings::create(settings_path());
+    VERIFY(settings.appearance().new_tab_background.has_value());
+    EXPECT(settings.appearance().new_tab_background->controls.is_empty());
     remove_settings_file();
 }
 

@@ -3960,7 +3960,7 @@ void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_fam
         font_size.clear();
     if (font_family.has_value() && (font_family->is_empty() || font_family->bytes().size() > 128))
         font_family.clear();
-    if (browser_background_json.has_value() && browser_background_json->bytes().size() > 4096)
+    if (browser_background_json.has_value() && browser_background_json->bytes().size() > 16 * 1024)
         browser_background_json.clear();
     if (chrome_roundness > 100)
         chrome_roundness = 50;

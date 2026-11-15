@@ -3716,8 +3716,10 @@ BrowserUIPresentation Application::browser_ui_presentation() const
         background_json.set("color"sv, background.color);
         background_json.set("intensity"sv, background.intensity);
         background_json.set("size"sv, background.size);
+        if (!background.controls.is_empty())
+            background_json.set("controls"sv, JsonValue { background.controls });
         auto serialized = background_json.serialized();
-        if (serialized.bytes().size() <= 4096)
+        if (serialized.bytes().size() <= 16 * 1024)
             browser_background_json = move(serialized);
     }
     return {

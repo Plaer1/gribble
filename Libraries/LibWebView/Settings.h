@@ -81,6 +81,7 @@ struct NewTabBackground {
     String color;
     double intensity { 0.65 };
     double size { 1.0 };
+    JsonObject controls;
 };
 
 struct Appearance {

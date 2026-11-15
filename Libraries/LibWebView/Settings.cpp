@@ -59,6 +59,138 @@ static constexpr auto LOW_MOTION_KEY = "lowMotion"sv;
 static constexpr auto BRAND_BAND_BELOW_TABS_KEY = "brandBandBelowTabs"sv;
 static constexpr auto SHOW_STATUS_BAR_KEY = "showStatusBar"sv;
 static constexpr auto NEW_TAB_BACKGROUND_KEY = "newTabBackground"sv;
+
+static constexpr size_t MAX_NEW_TAB_BACKGROUND_BYTES = 16 * 1024;
+
+struct BackgroundControlDefinition {
+    StringView pattern;
+    StringView key;
+    bool is_toggle;
+    double minimum;
+    double maximum;
+};
+
+static constexpr Array<BackgroundControlDefinition, 80> BACKGROUND_CONTROL_DEFINITIONS {{
+    { "clanker-kene-weave"sv, "advancedSettings"sv, true, 0.0, 0.0 },
+    { "clanker-kene-weave"sv, "snakeCount"sv, false, 1.0, 64.0 },
+    { "clanker-kene-weave"sv, "snakeSpeed"sv, false, 25.0, 500.0 },
+    { "clanker-kene-weave"sv, "snakeSpeedVariationToggle"sv, true, 0.0, 0.0 },
+    { "clanker-kene-weave"sv, "snakeSpeedVariation"sv, false, 0.0, 100.0 },
+    { "clanker-kene-weave"sv, "snakePaintTrail"sv, true, 0.0, 0.0 },
+    { "clanker-kene-weave"sv, "snakeLengthVariation"sv, false, 0.0, 100.0 },
+    { "clanker-kene-weave"sv, "snakeLifetimeVariation"sv, false, 0.0, 100.0 },
+    { "clanker-kene-weave"sv, "shorterLastLonger"sv, true, 0.0, 0.0 },
+    { "clanker-kene-weave"sv, "shorterLifetimeScale"sv, false, 0.0, 200.0 },
+    { "clanker-kene-weave"sv, "longerDisappearSooner"sv, true, 0.0, 0.0 },
+    { "clanker-kene-weave"sv, "longerLifetimeScale"sv, false, 0.0, 200.0 },
+    { "clanker-gem-drift"sv, "advancedSettings"sv, true, 0.0, 0.0 },
+    { "clanker-gem-drift"sv, "driftSpeed"sv, false, 25.0, 500.0 },
+    { "clanker-gem-drift"sv, "driftSpeedVariation"sv, false, 0.0, 100.0 },
+    { "clanker-gem-drift"sv, "gemSizeVariation"sv, false, 0.0, 999.0 },
+    { "clanker-gem-drift"sv, "intensityVariation"sv, false, 0.0, 999.0 },
+    { "clanker-gem-drift"sv, "middleIntensity"sv, false, 0.0, 200.0 },
+    { "clanker-gem-drift"sv, "totalQuantity"sv, false, 0.0, 250.0 },
+    { "clanker-gem-drift"sv, "glowLikelihood"sv, false, 0.0, 100.0 },
+    { "clanker-gem-drift"sv, "rotationLikelihood"sv, false, 0.0, 100.0 },
+    { "clanker-gem-drift"sv, "rotationSpeed"sv, false, 0.0, 500.0 },
+    { "clanker-gem-drift"sv, "rotationSpeedVariation"sv, false, 0.0, 100.0 },
+    { "clanker-emoji-drift"sv, "advancedSettings"sv, true, 0.0, 0.0 },
+    { "clanker-emoji-drift"sv, "driftSpeed"sv, false, 0.0, 200.0 },
+    { "clanker-emoji-drift"sv, "driftSpeedVariation"sv, false, 0.0, 100.0 },
+    { "clanker-emoji-drift"sv, "gemSizeVariation"sv, false, 0.0, 999.0 },
+    { "clanker-emoji-drift"sv, "intensityVariation"sv, false, 0.0, 999.0 },
+    { "clanker-emoji-drift"sv, "middleIntensity"sv, false, 0.0, 200.0 },
+    { "clanker-emoji-drift"sv, "totalQuantity"sv, false, 0.0, 250.0 },
+    { "clanker-emoji-drift"sv, "glowLikelihood"sv, false, 0.0, 100.0 },
+    { "clanker-emoji-drift"sv, "rotationLikelihood"sv, false, 0.0, 100.0 },
+    { "clanker-emoji-drift"sv, "rotationSpeed"sv, false, 0.0, 500.0 },
+    { "clanker-emoji-drift"sv, "rotationSpeedVariation"sv, false, 0.0, 100.0 },
+    { "clanker-emoji-drift"sv, "useOneEmojiPool"sv, true, 0.0, 0.0 },
+    { "clanker-emoji-drift"sv, "emojiKitchenLikelihood"sv, false, 0.0, 100.0 },
+    { "clanker-matrix-rain"sv, "advancedSettings"sv, true, 0.0, 0.0 },
+    { "clanker-matrix-rain"sv, "splashQuantity"sv, false, 0.3, 4.0 },
+    { "clanker-matrix-rain"sv, "splashRainSpeed"sv, false, 0.1, 4.0 },
+    { "clanker-matrix-rain"sv, "splashRainFlicker"sv, false, 0.0, 1.0 },
+    { "clanker-matrix-rain"sv, "splashRainSpread"sv, false, 0.0, 4.0 },
+    { "clanker-matrix-rain"sv, "splashRainDown"sv, true, 0.0, 0.0 },
+    { "clanker-matrix-rain"sv, "splashRainReverseChance"sv, false, 0.0, 100.0 },
+    { "clanker-matrix-rain"sv, "splashRainWaves"sv, true, 0.0, 0.0 },
+    { "clanker-matrix-rain"sv, "splashRainBounceSides"sv, true, 0.0, 0.0 },
+    { "clanker-matrix-rain"sv, "splashCharVariety"sv, false, 0.05, 1.0 },
+    { "clanker-matrix-rain"sv, "splashMinOpacity"sv, false, 0.02, 1.0 },
+    { "clanker-matrix-rain"sv, "splashMaxOpacity"sv, false, 0.02, 1.0 },
+    { "clanker-matrix-rain"sv, "splashSizeVariance"sv, false, 0.0, 1.4 },
+    { "clanker-matrix-rain"sv, "splashColorVarianceEnabled"sv, true, 0.0, 0.0 },
+    { "clanker-matrix-rain"sv, "splashColorVariance"sv, false, 0.0, 1.0 },
+    { "clanker-matrix-rain"sv, "splashRareUpward"sv, true, 0.0, 0.0 },
+    { "clanker-matrix-rain"sv, "splashBounce"sv, false, 0.0, 3.0 },
+    { "clanker-matrix-rain"sv, "splashGravity"sv, false, 0.1, 4.0 },
+    { "clanker-matrix-rain"sv, "splashCollisionForce"sv, false, 0.0, 4.0 },
+    { "clanker-matrix-rain"sv, "splashEmojiMix"sv, true, 0.0, 0.0 },
+    { "clanker-matrix-rain"sv, "splashEmojiRarity"sv, false, 1.0, 10000000.0 },
+    { "clanker-matrix-rain"sv, "useOneEmojiPool"sv, true, 0.0, 0.0 },
+    { "clanker-matrix-rain"sv, "emojiKitchenLikelihood"sv, false, 0.0, 100.0 },
+    { "clanker-emoji-rain"sv, "advancedSettings"sv, true, 0.0, 0.0 },
+    { "clanker-emoji-rain"sv, "splashQuantity"sv, false, 0.3, 4.0 },
+    { "clanker-emoji-rain"sv, "splashRainSpeed"sv, false, 0.1, 4.0 },
+    { "clanker-emoji-rain"sv, "splashRainFlicker"sv, false, 0.0, 1.0 },
+    { "clanker-emoji-rain"sv, "splashRainSpread"sv, false, 0.0, 4.0 },
+    { "clanker-emoji-rain"sv, "splashRainDown"sv, true, 0.0, 0.0 },
+    { "clanker-emoji-rain"sv, "splashRainReverseChance"sv, false, 0.0, 100.0 },
+    { "clanker-emoji-rain"sv, "splashRainWaves"sv, true, 0.0, 0.0 },
+    { "clanker-emoji-rain"sv, "splashRainBounceSides"sv, true, 0.0, 0.0 },
+    { "clanker-emoji-rain"sv, "splashCharVariety"sv, false, 0.05, 1.0 },
+    { "clanker-emoji-rain"sv, "splashMinOpacity"sv, false, 0.02, 1.0 },
+    { "clanker-emoji-rain"sv, "splashMaxOpacity"sv, false, 0.02, 1.0 },
+    { "clanker-emoji-rain"sv, "splashSizeVariance"sv, false, 0.0, 1.4 },
+    { "clanker-emoji-rain"sv, "splashColorVarianceEnabled"sv, true, 0.0, 0.0 },
+    { "clanker-emoji-rain"sv, "splashColorVariance"sv, false, 0.0, 1.0 },
+    { "clanker-emoji-rain"sv, "splashRareUpward"sv, true, 0.0, 0.0 },
+    { "clanker-emoji-rain"sv, "splashBounce"sv, false, 0.0, 3.0 },
+    { "clanker-emoji-rain"sv, "splashGravity"sv, false, 0.1, 4.0 },
+    { "clanker-emoji-rain"sv, "splashCollisionForce"sv, false, 0.0, 4.0 },
+    { "clanker-emoji-rain"sv, "useOneEmojiPool"sv, true, 0.0, 0.0 },
+    { "clanker-emoji-rain"sv, "emojiKitchenLikelihood"sv, false, 0.0, 100.0 },
+}};
+
+static BackgroundControlDefinition const* background_control_definition(StringView pattern, StringView key)
+{
+    for (auto const& definition : BACKGROUND_CONTROL_DEFINITIONS) {
+        if (definition.pattern == pattern && definition.key == key)
+            return &definition;
+    }
+    return nullptr;
+}
+
+static JsonObject normalize_background_controls(JsonObject const& raw)
+{
+    JsonObject normalized;
+    if (raw.serialized().bytes().size() > MAX_NEW_TAB_BACKGROUND_BYTES)
+        return normalized;
+    raw.for_each_member([&](auto const& pattern, JsonValue const& pattern_values) {
+        if (!pattern_values.is_object())
+            return;
+        JsonObject values;
+        pattern_values.as_object().for_each_member([&](auto const& key, JsonValue const& value) {
+            auto const* definition = background_control_definition(pattern, key);
+            if (!definition)
+                return;
+            if (definition->is_toggle) {
+                if (value.is_bool())
+                    values.set(key, JsonValue { value.as_bool() });
+                return;
+            }
+            auto number = value.get_double_with_precision_loss();
+            if (!number.has_value() || !std::isfinite(*number))
+                return;
+            values.set(key, JsonValue { clamp(*number, definition->minimum, definition->maximum) });
+        });
+        if (!values.is_empty())
+            normalized.set(pattern, JsonValue { move(values) });
+    });
+    return normalized;
+}
+
 static constexpr auto SEARCH_ENGINE_REMOVED_BUILTINS_KEY = "removedBuiltinEngineIds"sv;
 
 static constexpr auto WINDOW_SETTINGS_KEY = "window"sv;
@@ -1850,6 +1982,9 @@ JsonValue Settings::serialize_json() const
         serialized_background.set("color"sv, background.color);
         serialized_background.set("intensity"sv, background.intensity);
         serialized_background.set("size"sv, background.size);
+        auto controls = normalize_background_controls(background.controls);
+        if (!controls.is_empty())
+            serialized_background.set("controls"sv, JsonValue { move(controls) });
         appearance.set(NEW_TAB_BACKGROUND_KEY, move(serialized_background));
     }
     settings.set(APPEARANCE_KEY, move(appearance));
@@ -2388,6 +2523,10 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
             parsed.intensity = *intensity;
         if (auto size = background->get_double_with_precision_loss("size"sv); size.has_value() && std::isfinite(*size) && *size >= 0.25 && *size <= 3)
             parsed.size = *size;
+        if (background->serialized().bytes().size() <= MAX_NEW_TAB_BACKGROUND_BYTES) {
+            if (auto controls = background->get_object("controls"sv); controls.has_value())
+                parsed.controls = normalize_background_controls(*controls);
+        }
         appearance.new_tab_background = move(parsed);
     }
 
@@ -2396,6 +2535,8 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
 
 void Settings::set_appearance(Appearance appearance)
 {
+    if (appearance.new_tab_background.has_value())
+        appearance.new_tab_background->controls = normalize_background_controls(appearance.new_tab_background->controls);
     m_appearance = appearance;
     persist_settings();
 
