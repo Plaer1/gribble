@@ -103,6 +103,11 @@ TEST_CASE(nested_projection_audio_provider_toggles_exact_leaf_without_activation
         }
     }
     ASSERT(child_row && index.has_value());
+    // Selecting a nested tab reveals the secondary row with its normal extent animation.
+    // Wait until the viewport can receive the synthetic click instead of sending it into
+    // the partially expanded row.
+    wait_for_qt_timers(240);
+    EXPECT(child_row->height() >= 36);
     auto point = Ladybird::TabStripViewTestAccess::audio_button_rect(*child_row, index.value()).center();
     auto global = child_row->viewport()->mapToGlobal(point);
     QMouseEvent press(QEvent::MouseButtonPress, QPointF(point), QPointF(point), QPointF(global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);

@@ -935,7 +935,7 @@ void Document::run_customization_scripts(Web::Customization::DocumentScriptRunSt
 
     // Forward only bounded outcome codes. The browser correlates this diagnostic claim against
     // the exact descriptor snapshot it issued for this page/document; it is never authorization.
-    if (result.is_error() || has_been_destroyed() || !is_fully_active() || m_customization_navigation_id.is_empty())
+    if (result.is_error() || has_been_destroyed() || !is_fully_active())
         return;
     bool has_stage_diagnostic = false;
     for (auto const& diagnostic : runtime->diagnostics()) {

@@ -101,11 +101,15 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent)
     header_layout->addLayout(title_stack, 1);
     outer->addWidget(header);
 
-    m_activity_summary = new QLabel(&card());
+    auto* summary_container = new QWidget(&card());
+    auto* summary_layout = new QHBoxLayout(summary_container);
+    summary_layout->setContentsMargins(16, 0, 16, 10);
+    summary_layout->setSpacing(0);
+    m_activity_summary = new QLabel(summary_container);
     m_activity_summary->setObjectName("LadybirdSiteSettingsDetail");
-    m_activity_summary->setContentsMargins(16, 0, 16, 10);
     m_activity_summary->setWordWrap(true);
-    outer->addWidget(m_activity_summary);
+    summary_layout->addWidget(m_activity_summary);
+    outer->addWidget(summary_container);
 
     m_reload_row = new QWidget(&card());
     auto* reload_layout = new QHBoxLayout(m_reload_row);
@@ -439,8 +443,20 @@ void SiteCustomizationsPopover::update_summary()
 
 void SiteCustomizationsPopover::fit_to_page()
 {
-    card().adjustSize();
-    auto desired_height = min(CUSTOMIZATIONS_POPOVER_MAX_HEIGHT, card().sizeHint().height());
+    auto* outer_layout = card().layout();
+    auto* body = m_scroll_area->widget();
+    if (body->layout())
+        body->layout()->activate();
+    if (outer_layout)
+        outer_layout->activate();
+
+    // QScrollArea's own sizeHint is intentionally small; replace that placeholder in the
+    // card's natural height with the actual content height before applying the popup cap.
+    auto natural_card_height = outer_layout ? outer_layout->sizeHint().height() : card().sizeHint().height();
+    auto scroll_area_hint = m_scroll_area->sizeHint().height();
+    auto body_content_height = body->sizeHint().height() + 2 * m_scroll_area->frameWidth();
+    auto desired_height = natural_card_height - scroll_area_hint + body_content_height;
+    desired_height = min(CUSTOMIZATIONS_POPOVER_MAX_HEIGHT, max(260, desired_height));
     if (auto* screen = QGuiApplication::screenAt(mapToGlobal(rect().center())))
         desired_height = min(desired_height, max(260, screen->availableGeometry().height() - 100));
     card().setFixedHeight(desired_height);

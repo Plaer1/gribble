@@ -94,7 +94,7 @@ TEST_CASE(a_crash_screen_offers_the_website_without_including_it)
     EXPECT(website.isEnabled());
 
     child<QPushButton>(widget, "CrashReportDeclineButton").click();
-    EXPECT_EQ(status_title(widget), "Report not sent");
+    EXPECT_EQ(status_title(widget), "Report remains local");
 }
 
 TEST_CASE(the_review_offers_to_exit_before_and_after_answering)

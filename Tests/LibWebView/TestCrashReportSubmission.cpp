@@ -26,7 +26,7 @@ TEST_CASE(crash_report_submission_stays_local)
 
     auto directory = LexicalPath::join(environment.directory(), "CrashReports"sv).string();
     auto reports = MUST(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
-    auto name = ByteString { "2026-11-15T12-00-00Z-WebContent-local.txt"sv };
+    auto name = ByteString { "2026-11-15T12-00-00Z-WebContent-abc123.txt"sv };
     auto file = MUST(reports.open(name, Core::File::OpenMode::Write));
     MUST(file->write_until_depleted(report_text.bytes()));
 

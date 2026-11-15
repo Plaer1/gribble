@@ -232,18 +232,24 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     VERIFY(second_client->m_runtime);
 
     EXPECT(client->m_nested_end_rejected);
-    EXPECT_EQ(client->m_runtime->diagnostics().size(), 4u);
-    auto thrown_start = AK::find_if(client->m_runtime->diagnostics().begin(), client->m_runtime->diagnostics().end(), [](auto const& diagnostic) {
+    auto diagnostics = client->m_runtime->diagnostics();
+    EXPECT_EQ(diagnostics.size(), 5u);
+    auto thrown_start = AK::find_if(diagnostics.begin(), diagnostics.end(), [](auto const& diagnostic) {
         return diagnostic.installation_id == "throwing-start"sv;
     });
-    VERIFY(thrown_start != client->m_runtime->diagnostics().end());
+    VERIFY(thrown_start != diagnostics.end());
     EXPECT_EQ(thrown_start->revision, 1u);
     EXPECT_EQ(thrown_start->code, "script-threw"sv);
+    auto inactive_no_grant_start = AK::find_if(diagnostics.begin(), diagnostics.end(), [](auto const& diagnostic) {
+        return diagnostic.installation_id == "inactive-no-grant"sv;
+    });
+    VERIFY(inactive_no_grant_start != diagnostics.end());
+    EXPECT_EQ(inactive_no_grant_start->code, "script-ran"sv);
     for (auto id : { "start-a"sv, "start-b"sv, "start-c"sv }) {
-        auto successful_start = AK::find_if(client->m_runtime->diagnostics().begin(), client->m_runtime->diagnostics().end(), [&](auto const& diagnostic) {
+        auto successful_start = AK::find_if(diagnostics.begin(), diagnostics.end(), [&](auto const& diagnostic) {
             return diagnostic.installation_id == id;
         });
-        VERIFY(successful_start != client->m_runtime->diagnostics().end());
+        VERIFY(successful_start != diagnostics.end());
         EXPECT_EQ(successful_start->code, "script-ran"sv);
     }
     EXPECT(!has_comment(*document, "D"sv));
@@ -254,7 +260,7 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     EXPECT_EQ(count_comment(*document, "A"sv), 1u);
     EXPECT_EQ(count_comment(*document, "B"sv), 1u);
     EXPECT_EQ(count_comment(*document, "C"sv), 1u);
-    EXPECT_EQ(client->m_runtime->diagnostics().size(), 4u);
+    EXPECT_EQ(client->m_runtime->diagnostics().size(), 5u);
 
     MUST(client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::End));
     EXPECT(has_comment(*document, "D"sv));
@@ -339,10 +345,11 @@ TEST_CASE(document_script_activity_records_success_and_url_nonmatch)
     EXPECT(has_comment(*document, "MATCHED"sv));
     EXPECT(!has_comment(*document, "UNMATCHED"sv));
 
-    auto ran = AK::find_if(client->m_runtime->diagnostics().begin(), client->m_runtime->diagnostics().end(), [](auto const& diagnostic) { return diagnostic.installation_id == "activity-ran"sv; });
-    auto unmatched_result = AK::find_if(client->m_runtime->diagnostics().begin(), client->m_runtime->diagnostics().end(), [](auto const& diagnostic) { return diagnostic.installation_id == "activity-unmatched"sv; });
-    VERIFY(ran != client->m_runtime->diagnostics().end());
-    VERIFY(unmatched_result != client->m_runtime->diagnostics().end());
+    auto diagnostics = client->m_runtime->diagnostics();
+    auto ran = AK::find_if(diagnostics.begin(), diagnostics.end(), [](auto const& diagnostic) { return diagnostic.installation_id == "activity-ran"sv; });
+    auto unmatched_result = AK::find_if(diagnostics.begin(), diagnostics.end(), [](auto const& diagnostic) { return diagnostic.installation_id == "activity-unmatched"sv; });
+    VERIFY(ran != diagnostics.end());
+    VERIFY(unmatched_result != diagnostics.end());
     EXPECT_EQ(ran->code, "script-ran"sv);
     EXPECT_EQ(unmatched_result->code, "script-not-matched"sv);
     (void)event_loop;
