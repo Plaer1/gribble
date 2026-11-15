@@ -1580,6 +1580,18 @@
                         <div class="card-group inline-container"><label for="browser-ui-font-size">Browser interface text size</label><select id="browser-ui-font-size"><option value="">System default</option><option value="10">10 px</option><option value="11">11 px</option><option value="12">12 px</option><option value="13">13 px</option><option value="14">14 px</option><option value="15">15 px</option><option value="16">16 px</option><option value="17">17 px</option><option value="18">18 px</option><option value="19">19 px</option><option value="20">20 px</option><option value="21">21 px</option><option value="22">22 px</option><option value="23">23 px</option><option value="24">24 px</option></select></div>
                         <div class="card-group inline-container"><label for="browser-ui-density">Interface density</label><select id="browser-ui-density"><option value="regular">Regular</option><option value="compact">Compact</option></select></div>
                         <div class="card-group inline-container"><label for="chrome-roundness">Chrome roundness<p class="description">Adjust the corners of browser tabs, fields, and buttons.</p></label><div class="paired-setting-controls"><input id="chrome-roundness-range" type="range" min="0" max="100" step="1" aria-label="Chrome roundness slider" /><input id="chrome-roundness" type="number" min="0" max="100" step="1" /></div></div>
+                        <div class="card-group inline-container">
+                            <label for="low-motion">Low motion<p class="description">Stops browser-interface and tab-strip animations and keeps browser-page backgrounds static.</p></label>
+                            <input id="low-motion" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="brand-band-below-tabs">Separator below tab strips<p class="description">Moves the Open Clank separator below the lowest visible horizontal tab strip.</p></label>
+                            <input id="brand-band-below-tabs" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="show-status-bar">Show status bar</label>
+                            <input id="show-status-bar" type="checkbox" switch />
+                        </div>
                         <div class="card-group inline-container hidden" hidden><label for="compact-tab-titles">Use compact tab titles</label><input id="compact-tab-titles" type="checkbox" switch /></div>
                         <div class="card-group inline-container">
                             <label for="show-bookmarks-bar">Show bookmarks bar</label>

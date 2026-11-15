@@ -410,7 +410,8 @@ export function createRadialPreview(svg, callbacks)
 
     function motionAllowed()
     {
-        return visible && !document.hidden && config?.motionEnabled && !(config.respectReducedMotion && reducedMotion.matches);
+        const browserLowMotion = document.documentElement?.getAttribute("data-ladybird-low-motion") === "true";
+        return visible && !document.hidden && config?.motionEnabled && !browserLowMotion && !(config.respectReducedMotion && reducedMotion.matches);
     }
 
     function stop()
@@ -426,6 +427,19 @@ export function createRadialPreview(svg, callbacks)
             return;
         animationFrame = requestAnimationFrame(animate);
     }
+
+    const lowMotionObserver = new MutationObserver(() => {
+        if (motionAllowed()) {
+            schedule();
+            return;
+        }
+        stop();
+        // Re-render through the existing reduced-motion path so artwork snaps
+        // to its logical targets instead of freezing mid-spring.
+        if (config && lastRenderArguments)
+            render(...lastRenderArguments);
+    });
+    lowMotionObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-ladybird-low-motion"] });
 
     function dimensions()
     {

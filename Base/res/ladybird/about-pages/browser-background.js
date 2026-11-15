@@ -7,6 +7,7 @@ const OWNED_ATTRIBUTE = "data-ladybird-browser-owned";
 const CONFIG_ATTRIBUTE = "data-ladybird-browser-background";
 const FALLBACK_ATTRIBUTE = "data-ladybird-newtab-background-fallback";
 const THEME_ATTRIBUTE = "data-ladybird-browser-theme";
+const LOW_MOTION_ATTRIBUTE = "data-ladybird-low-motion";
 const ACTIVE_ATTRIBUTE = "data-ladybird-background-active";
 const MAX_CONFIG_LENGTH = 4096;
 const SUPPORTED_PATTERNS = Object.freeze([
@@ -21,6 +22,7 @@ let generation = 0;
 let host = null;
 let renderer = null;
 let rendererHost = null;
+let rendererLowMotion = false;
 let disposed = !root.hasAttribute(OWNED_ATTRIBUTE);
 let rootObserver = null;
 
@@ -49,11 +51,14 @@ function parseConfiguration(raw) {
 
 function currentConfiguration() {
     const canonical = root.getAttribute(CONFIG_ATTRIBUTE);
+    let configuration;
     if (canonical !== null) {
         // A present canonical value, including an explicit disabled value, always wins over the New Tab-only fallback.
-        return parseConfiguration(canonical) ?? { ...DEFAULT_PREFERENCES, baseColor: "" };
+        configuration = parseConfiguration(canonical) ?? { ...DEFAULT_PREFERENCES, baseColor: "" };
+    } else {
+        configuration = parseConfiguration(root.getAttribute(FALLBACK_ATTRIBUTE)) ?? { ...DEFAULT_PREFERENCES, baseColor: "" };
     }
-    return parseConfiguration(root.getAttribute(FALLBACK_ATTRIBUTE)) ?? { ...DEFAULT_PREFERENCES, baseColor: "" };
+    return { ...configuration, lowMotion: root.getAttribute(LOW_MOTION_ATTRIBUTE) === "true" };
 }
 
 function ensureHost() {
@@ -74,6 +79,7 @@ function disposeRenderer() {
     renderer?.dispose();
     renderer = null;
     rendererHost = null;
+    rendererLowMotion = false;
 }
 
 function clearHost() {
@@ -108,7 +114,7 @@ async function reconcile() {
         return;
     }
 
-    if (renderer && rendererHost === currentHost) {
+    if (renderer && rendererHost === currentHost && rendererLowMotion === configuration.lowMotion) {
         renderer.updatePreferences(configuration);
         return;
     }
@@ -124,12 +130,21 @@ async function reconcile() {
     if (disposed || currentGeneration !== generation || host !== currentHost || !host.isConnected)
         return;
     rendererHost = currentHost;
+    rendererLowMotion = configuration.lowMotion;
     renderer = effectModule.createDashboardEffect({
         host: currentHost,
         preferences: configuration,
         windowObject: window,
         documentObject: document,
-        matchMedia: window.matchMedia.bind(window),
+        matchMedia: query => {
+            const nativeQuery = window.matchMedia(query);
+            if (query !== "(prefers-reduced-motion: reduce)") return nativeQuery;
+            return {
+                get matches() { return configuration.lowMotion || nativeQuery.matches; },
+                addEventListener: (...args) => nativeQuery.addEventListener(...args),
+                removeEventListener: (...args) => nativeQuery.removeEventListener(...args),
+            };
+        },
     });
 }
 
@@ -181,7 +196,7 @@ if (!disposed) {
             return;
         void reconcile();
     });
-    rootObserver.observe(root, { attributes: true, attributeFilter: [OWNED_ATTRIBUTE, CONFIG_ATTRIBUTE, FALLBACK_ATTRIBUTE, THEME_ATTRIBUTE] });
+    rootObserver.observe(root, { attributes: true, attributeFilter: [OWNED_ATTRIBUTE, CONFIG_ATTRIBUTE, FALLBACK_ATTRIBUTE, THEME_ATTRIBUTE, LOW_MOTION_ATTRIBUTE] });
     colorSchemeQuery.addEventListener?.("change", colorSchemeChanged);
     window.addEventListener("pagehide", pageHidden);
     window.addEventListener("pageshow", pageShown);

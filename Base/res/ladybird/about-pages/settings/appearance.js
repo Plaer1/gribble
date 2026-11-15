@@ -10,6 +10,9 @@ const browserUIFontSize = document.querySelector("#browser-ui-font-size");
 const browserUIDensity = document.querySelector("#browser-ui-density");
 const chromeRoundness = document.querySelector("#chrome-roundness");
 const chromeRoundnessRange = document.querySelector("#chrome-roundness-range");
+const lowMotion = document.querySelector("#low-motion");
+const brandBandBelowTabs = document.querySelector("#brand-band-below-tabs");
+const showStatusBar = document.querySelector("#show-status-bar");
 const compactTabTitles = document.querySelector("#compact-tab-titles");
 const newTabBackgroundBaseColor = document.querySelector("#new-tab-background-base-color");
 const newTabBackgroundBaseAuto = document.querySelector("#new-tab-background-base-auto");
@@ -67,6 +70,9 @@ const loadSettings = settings => {
     browserUIDensity.value = APPEARANCE.density || "regular";
     chromeRoundness.value = String(Number.isInteger(APPEARANCE.chromeRoundness) ? APPEARANCE.chromeRoundness : 50);
     chromeRoundnessRange.value = chromeRoundness.value;
+    lowMotion.checked = APPEARANCE.lowMotion === true;
+    brandBandBelowTabs.checked = APPEARANCE.brandBandBelowTabs === true;
+    showStatusBar.checked = APPEARANCE.showStatusBar === true;
     compactTabTitles.checked = !!APPEARANCE.compactTabTitles;
     const background = APPEARANCE.newTabBackground || DEFAULT_NEW_TAB_BACKGROUND;
     newTabBackgroundBaseAuto.checked = !/^#[0-9a-f]{6}$/i.test(background.baseColor || "");
@@ -146,6 +152,21 @@ chromeRoundness.addEventListener("change", () => {
     const value = Number(chromeRoundness.value);
     if (!Number.isInteger(value) || value < 0 || value > 100) return;
     APPEARANCE.chromeRoundness = value;
+    saveAppearance();
+});
+
+lowMotion.addEventListener("change", () => {
+    APPEARANCE.lowMotion = lowMotion.checked;
+    saveAppearance();
+});
+
+brandBandBelowTabs.addEventListener("change", () => {
+    APPEARANCE.brandBandBelowTabs = brandBandBelowTabs.checked;
+    saveAppearance();
+});
+
+showStatusBar.addEventListener("change", () => {
+    APPEARANCE.showStatusBar = showStatusBar.checked;
     saveAppearance();
 });
 
