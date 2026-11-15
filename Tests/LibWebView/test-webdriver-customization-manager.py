@@ -454,7 +454,9 @@ def run_test(webdriver_binary):
                                             throw new Error(`${name} was not enabled after save`);
                                     }
                                     document.querySelector("#tab-script").click();
-                                    await waitFor(() => rows().length === 2 && !!rowNamed("Ordering companion"), "script rows");
+                                    await waitFor(() => rows().length === 3 && !!rowNamed("Ordering companion")
+                                        && rowNamed("YouTube Windowed Fullscreen")?.dataset.installationId === "gribble-youtube-windowed-fullscreen",
+                                        "script rows including the bundled YouTube installation ID");
                                     const search = document.querySelector("#customization-search");
                                     const searchFor = async (query, kind, expectedNames) => {
                                         document.querySelector(kind === "style" ? "#tab-style" : "#tab-script").click();
@@ -482,7 +484,9 @@ def run_test(webdriver_binary):
                                     await searchFor("<img", "script", ["<img src=x onerror=globalThis.injected=true>"]);
                                     search.value = "";
                                     search.dispatchEvent(new Event("input", {bubbles: true}));
-                                    await waitFor(() => rows().length === 2 && !!rowNamed("Ordering companion"), "cleared name search");
+                                    await waitFor(() => rows().length === 3 && !!rowNamed("Ordering companion")
+                                        && rowNamed("YouTube Windowed Fullscreen")?.dataset.installationId === "gribble-youtube-windowed-fullscreen",
+                                        "cleared name search including the bundled YouTube installation ID");
                                     rowNamed("Ordering companion").querySelector(".item-select").click();
                                     await waitFor(() => document.querySelector("#editor-context").textContent.includes("Editing Ordering companion"), "existing import target selection");
                                     const draft = editor.value + "\\n// draft survives candidate cancellation\\n";
@@ -651,10 +655,10 @@ def run_test(webdriver_binary):
                         deadline = time.monotonic() + 15
                         while time.monotonic() < deadline:
                             expected_order = execute("return [...document.querySelectorAll('#customization-list .list-row')].map(row => row.dataset.installationId)")
-                            if len(expected_order) == 2:
+                            if len(expected_order) == 3:
                                 break
                             time.sleep(0.05)
-                        assert len(expected_order) == 2, f"final script order was not available: {expected_order!r}"
+                        assert len(expected_order) == 3 and "gribble-youtube-windowed-fullscreen" in expected_order, f"final script order including the bundled YouTube installation ID was not available: {expected_order!r}"
 
                         # Keep this page's list tokens stale while a second manager page
                         # changes one row. The stale DOM checkbox action must be rejected,
@@ -689,8 +693,10 @@ def run_test(webdriver_binary):
                             });
                             (async () => {
                                 try {
-                                    await waitFor(() => document.querySelectorAll("#customization-list .list-row").length === 2,
-                                        "second manager list");
+                                    await waitFor(() => {
+                                        const rows = [...document.querySelectorAll("#customization-list .list-row")];
+                                        return rows.length === 3 && rows.some(row => row.dataset.installationId === "gribble-youtube-windowed-fullscreen");
+                                    }, "second manager list including the bundled YouTube script");
                                     const result = await send("listCustomizations", {
                                         offset: 0, limit: 100, query: "", kind: "script"
                                     }, "customizationsListed");

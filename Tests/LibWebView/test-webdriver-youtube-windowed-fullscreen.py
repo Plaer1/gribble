@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026-present, the Ladybird developers.
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""Exercise the shipped YouTube windowed-layout userscript on a local DOM fixture.
+
+Only this test's in-memory source copy changes the HTTPS YouTube @match entries
+and the script's exact host predicate to the owned loopback fixture. The shipped
+userscript is never changed to permit a test origin.
+"""
+
+import argparse
+import http.server
+import runpy
+import subprocess
+import threading
+from pathlib import Path
+
+helpers = runpy.run_path(str(Path(__file__).with_name("test-webdriver-delete-session.py")))
+policy = runpy.run_path(str(Path(__file__).with_name("test-webdriver-customization-site-policy.py")))
+
+
+class FixtureHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.split("?", 1)[0] not in {"/watch", "/next"}:
+            self.send_error(404)
+            return
+        body = b"""<!doctype html><meta charset=utf-8><title>Windowed player fixture</title>
+<style>
+* { box-sizing:border-box; }
+html, body { margin:0; min-height:100%; }
+#masthead-container { position:fixed; inset:0 0 auto; height:56px; background:#222; color:white; z-index:10; }
+ytd-page-manager { display:block; margin-top:56px; }
+#full-bleed-container { display:none; position:relative; width:100%; }
+ytd-watch-flexy[theater] #full-bleed-container { display:flex; }
+#player-full-bleed-container,#player-container,ytd-player,#container,#movie_player,.html5-video-container { position:relative; width:100%; }
+#movie_player { background:#000; }
+.html5-video-container { height:100%; }
+video { display:block; width:100%; height:100%; background:#050505; }
+#primary { display:flex; }
+#player { width:70%; height:300px; background:#111; }
+#below { min-height:1000px; padding:18px; }
+#comments { margin-top:30px; height:400px; }
+.ytp-right-controls { position:absolute; right:0; bottom:0; display:flex; z-index:2; }
+.ytp-button { width:44px; height:36px; border:0; color:white; background:#333; }
+.ytp-button svg { width:24px; height:24px; }
+</style>
+<div id=ytd-app><div id=masthead-container>Site masthead</div><ytd-page-manager><ytd-watch-flexy>
+<div id=full-bleed-container><div id=player-full-bleed-container><div id=player-container></div></div></div>
+<div id=primary><div id=player><ytd-player id=ytd-player><div id=container><div id=movie_player>
+<div class=html5-video-container><video id=fixture-video muted playsinline style="position:absolute;left:50%;top:0;transform:translateX(-50%)"></video></div>
+<div class=ytp-right-controls><button class="ytp-button ytp-size-button" aria-label="Theater mode">Theater</button><button class="ytp-button ytp-fullscreen-button">Fullscreen</button></div>
+</div></div></ytd-player></div><section id=below><h1>Video title</h1><p>Scroll target</p><div id=comments>Comments</div></section></div>
+</ytd-watch-flexy></ytd-page-manager></div>
+<script>
+window.open = (...args) => { window.__opened = (window.__opened || 0) + 1; return null; };
+const flexy = document.querySelector('ytd-watch-flexy');
+const fullBleedHost = document.querySelector('#player-container');
+const normalHost = document.querySelector('#player');
+const ytdPlayer = document.querySelector('ytd-player');
+function toggleTheater() {
+  if (flexy.hasAttribute('theater')) normalHost.append(ytdPlayer);
+  else fullBleedHost.append(ytdPlayer);
+  flexy.toggleAttribute('theater');
+}
+document.querySelector('.ytp-size-button').addEventListener('click', toggleTheater);
+window.__fixtureVideo = document.querySelector('video');
+window.__fixtureVideo.volume = 0.37;
+window.__fixtureVideo.muted = true;
+</script>"""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+def command(port, session, method, path, body=None):
+    status, payload, raw = helpers["request"](port, method, f"/session/{session}/{path}", body)
+    assert status == 200, f"WebDriver {method} {path} failed with HTTP {status}: {raw}"
+    return payload["value"]
+
+
+def run_test(webdriver_binary):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    fixture_port = server.server_port
+    webdriver, driver_port = helpers["launch_webdriver"](webdriver_binary, "--headless")
+    try:
+        session = helpers["create_session"](driver_port)
+        command(driver_port, session, "POST", "timeouts", {"script": 20000, "pageLoad": 30000})
+        command(driver_port, session, "POST", "url", {"url": "about:customization"})
+
+        source_path = Path(__file__).parents[2] / "Base/res/ladybird/userscripts/youtube-windowed-fullscreen.user.js"
+        source = source_path.read_text()
+        source = source.replace("// @match https://www.youtube.com/*", f"// @match http://127.0.0.1:{fixture_port}/*")
+        source = source.replace("// @match https://youtube.com/*", "")
+        source = source.replace("// @name YouTube Windowed Fullscreen", "// @name YouTube Windowed Fullscreen Fixture")
+        shipped_host_check = 'const isYouTubeHost = () => location.hostname === "youtube.com" || location.hostname === "www.youtube.com";'
+        fixture_host_check = f'const isYouTubeHost = () => location.hostname === "127.0.0.1" && location.port === "{fixture_port}";'
+        assert shipped_host_check in source, "Shipped host guard changed; review the explicit test-only substitution"
+        source = source.replace(shipped_host_check, fixture_host_check)
+        policy["install_one"](driver_port, session, "script", source, "YouTube Windowed Fullscreen Fixture")
+
+        command(driver_port, session, "POST", "url", {"url": f"http://127.0.0.1:{fixture_port}/watch?v=abcdefghijk"})
+        result = command(driver_port, session, "POST", "execute/async", {"script": """
+          const done=arguments[0];
+          const waitFor=(predicate,label)=>new Promise((resolve,reject)=>{
+            const end=Date.now()+10000;
+            const tick=()=>predicate()?resolve():Date.now()>end?reject(new Error('timeout: '+label)):setTimeout(tick,20);
+            tick();
+          });
+          (async()=>{
+            try {
+              const check=(value,message)=>{if(!value)throw new Error(message);};
+              await waitFor(()=>document.querySelector('[data-ladybird-windowed-fullscreen]'),'initial control');
+              const button=()=>document.querySelector('[data-ladybird-windowed-fullscreen]');
+              const video=window.__fixtureVideo;
+              const originalVolume=video.volume, originalMuted=video.muted;
+              const originalVideoStyle=video.style.cssText;
+              const originalFullBleedStyle=document.querySelector('#full-bleed-container').style.cssText;
+              const originalMastheadStyle=document.querySelector('#masthead-container').style.cssText;
+              const originalScroll=window.scrollY;
+              const beforeHandles=window.__opened||0;
+              button().click();
+              await waitFor(()=>button()?.getAttribute('aria-pressed')==='true','windowed mode entry');
+              await waitFor(()=>Math.abs(document.querySelector('#movie_player').getBoundingClientRect().height-innerHeight)<2,'viewport-height player');
+              const player=document.querySelector('#movie_player').getBoundingClientRect();
+              const videoRect=video.getBoundingClientRect();
+              const below=document.querySelector('#below').getBoundingClientRect();
+              check(Math.abs(player.top)<2 && Math.abs(player.left)<2 && Math.abs(player.width-innerWidth)<2,'player does not fill viewport origin/width');
+              check(Math.abs(player.height-innerHeight)<2,'player does not fill viewport height');
+              check(Math.abs(videoRect.top)<2 && Math.abs(videoRect.left)<2 && Math.abs(videoRect.width-innerWidth)<2 && Math.abs(videoRect.height-innerHeight)<2,'video retained native centering offsets or failed to fill the player box');
+              check(below.top >= player.bottom-1,'below content was removed/overlapped');
+              check(document.documentElement.scrollWidth<=document.documentElement.clientWidth+1,'viewport sizing introduced horizontal overflow');
+              check(getComputedStyle(document.body).overflowY!=='hidden','page scrolling was trapped');
+              check(document.querySelector('#masthead-container').getBoundingClientRect().bottom < 2,'masthead did not move into scrollable document area');
+              check(video===window.__fixtureVideo && video.volume===originalVolume && video.muted===originalMuted,'video node, mute state, or volume changed');
+              check(!document.fullscreenElement && (window.__opened||0)===beforeHandles,'native fullscreen or a new window was used');
+              document.querySelector('#below').scrollIntoView();
+              check(window.scrollY > 0 && document.querySelector('#below').getBoundingClientRect().top < innerHeight,'below content is not reachable by ordinary scrolling');
+              window.scrollTo(0,56);
+              window.dispatchEvent(new Event('resize'));
+              await new Promise(resolve=>requestAnimationFrame(resolve));
+              check(document.querySelector('#full-bleed-container').style.height===innerHeight+'px','resize did not reapply viewport height');
+
+              // Replace YouTube's right-control strip and ensure the script restores one button.
+              const controls=document.querySelector('.ytp-right-controls');
+              const replacement=controls.cloneNode(false);
+              replacement.innerHTML='<button class="ytp-button ytp-size-button" aria-label="Theater mode">Theater</button><button class="ytp-button ytp-fullscreen-button">Fullscreen</button>';
+              replacement.querySelector('.ytp-size-button').addEventListener('click',()=>toggleTheater());
+              controls.replaceWith(replacement);
+              await waitFor(()=>replacement.querySelector('[data-ladybird-windowed-fullscreen]'),'control replacement recovery');
+              check(document.querySelectorAll('[data-ladybird-windowed-fullscreen]').length===1,'duplicate control was injected');
+
+              // Escape leaves editable targets and open YouTube popups to their native handlers.
+              const input=document.createElement('input'); document.body.append(input); input.focus();
+              input.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+              check(button()?.getAttribute('aria-pressed')==='true','Escape from an editor closed windowed mode');
+              input.remove();
+              const popup=document.createElement('div'); popup.className='ytp-popup'; popup.style.cssText='position:absolute;width:100px;height:40px'; document.body.append(popup);
+              popup.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+              check(button()?.getAttribute('aria-pressed')==='true','Escape from a native popup closed windowed mode');
+              popup.remove();
+              document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+              await waitFor(()=>replacement.querySelector('[data-ladybird-windowed-fullscreen]')?.getAttribute('aria-pressed')==='false','Escape exit');
+              check(document.querySelector('#full-bleed-container').style.cssText===originalFullBleedStyle,'player inline layout was not restored');
+              check(document.querySelector('#masthead-container').style.cssText===originalMastheadStyle,'masthead inline layout was not restored');
+              check(video.style.cssText===originalVideoStyle,'video inline centering/style was not restored');
+              check(!document.querySelector('ytd-watch-flexy').hasAttribute('theater'),'native theater state was not restored');
+              check(window.scrollY===originalScroll,'exit did not restore the original scroll position');
+
+              replacement.querySelector('[data-ladybird-windowed-fullscreen]').click();
+              await waitFor(()=>replacement.querySelector('[data-ladybird-windowed-fullscreen]')?.getAttribute('aria-pressed')==='true','second entry');
+              replacement.querySelector('.ytp-size-button').click();
+              await waitFor(()=>replacement.querySelector('[data-ladybird-windowed-fullscreen]')?.getAttribute('aria-pressed')==='false','native theater exit');
+              check(!document.querySelector('ytd-watch-flexy').hasAttribute('theater'),'native theater exit left custom viewport styles active');
+              replacement.querySelector('[data-ladybird-windowed-fullscreen]').click();
+              await waitFor(()=>replacement.querySelector('[data-ladybird-windowed-fullscreen]')?.getAttribute('aria-pressed')==='true','third entry');
+              history.pushState({},'', '/next');
+              document.dispatchEvent(new Event('yt-navigate-start'));
+              await waitFor(()=>!document.querySelector('[data-ladybird-windowed-fullscreen]'),'SPA navigation cleanup');
+              await waitFor(()=>!document.querySelector('ytd-watch-flexy').hasAttribute('theater'),'SPA theater cleanup');
+              check(!document.querySelector('ytd-watch-flexy').hasAttribute('theater'),'SPA cleanup restored native layout');
+              history.pushState({},'', '/watch?v=abcdefghijk');
+              document.dispatchEvent(new Event('yt-navigate-finish'));
+              await waitFor(()=>document.querySelector('[data-ladybird-windowed-fullscreen]'),'SPA watch-page remount');
+              done({ok:true, viewport:[innerWidth,innerHeight], player:{x:player.x,y:player.y,width:player.width,height:player.height}, belowTop:below.top, sameVideoNodeAndProperties:true, playbackNotExercised:true, scrolling:true, replacement:true, nativeTheaterExit:true, spa:true, restored:true});
+            } catch(error) { done({error:String(error), stack:error?.stack||''}); }
+          })();
+        """})
+        assert result.get("ok") is True, result
+    finally:
+        server.shutdown()
+        webdriver.terminate()
+        try:
+            webdriver.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            webdriver.kill()
+            webdriver.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("webdriver_binary")
+    run_test(parser.parse_args().webdriver_binary)
+
+
+if __name__ == "__main__":
+    main()

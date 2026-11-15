@@ -726,3 +726,38 @@ TEST_CASE(manager_site_overrides_use_canonical_exact_http_hosts)
     MUST(manager->set_site_disabled(review.installation_id, *same_host_other_scheme_port, false));
     EXPECT(!MUST(manager->is_site_disabled(review.installation_id, *unicode_url)));
 }
+
+
+TEST_CASE(manager_remains_empty_until_bundled_youtube_script_is_validated_and_seeded)
+{
+    auto database = create_database();
+    auto manager = create_manager(*database);
+    EXPECT(MUST(manager->list(0, 10)).is_empty());
+
+    auto source_with_directive = [](StringView directive) {
+        StringBuilder source;
+        source.append("// ==UserScript==\n// @name YouTube Windowed Fullscreen\n// @namespace https://ladybird.org/gribble\n// @version 1.0.0\n// @match https://www.youtube.com/*\n"sv);
+        source.append(directive);
+        source.append("// ==/UserScript==\n"sv);
+        return MUST(source.to_string());
+    };
+    for (auto invalid_directive : {
+             "// @grant GM.setValue\n"sv,
+             "// @require https://example.test/helper.js\n"sv,
+             "// @resource image https://example.test/image.png\n"sv,
+             "// @updateURL https://example.test/update.user.js\n"sv,
+             "// @downloadURL https://example.test/download.user.js\n"sv,
+         }) {
+        EXPECT(manager->install_bundled_youtube_windowed_userscript_once(source_with_directive(invalid_directive)).is_error());
+        EXPECT(MUST(manager->list(0, 10)).is_empty());
+    }
+
+    auto source = source_with_directive("// @grant none\n"sv);
+    MUST(manager->install_bundled_youtube_windowed_userscript_once(source));
+    auto installed = MUST(manager->list(0, 10));
+    EXPECT_EQ(installed.size(), 1u);
+    EXPECT_EQ(installed[0].id, "gribble-youtube-windowed-fullscreen"sv);
+    EXPECT(installed[0].enabled);
+    MUST(manager->install_bundled_youtube_windowed_userscript_once(source));
+    EXPECT_EQ(MUST(manager->list(0, 10)).size(), 1u);
+}

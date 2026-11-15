@@ -7,6 +7,7 @@
 #include <AK/Format.h>
 #include <AK/NumericLimits.h>
 #include <AK/Random.h>
+#include <LibCore/Resource.h>
 #include <LibDatabase/Database.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
@@ -344,6 +345,28 @@ ErrorOr<Customization::Manager*> BrowsingSession::ensure_customization_manager(B
         ? TRY(Database::Database::create_memory_backed({ .foreign_keys = Database::Database::ForeignKeys::Yes }))
         : TRY(Database::Database::create(profile_data_directory, "Customization"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
     m_customization_manager = TRY(Customization::Manager::create(move(database)));
+
+    auto bundled_script = Core::Resource::load_from_uri("resource://ladybird/userscripts/youtube-windowed-fullscreen.user.js"sv);
+    if (bundled_script.is_error()) {
+        warnln("Unable to load the bundled YouTube windowed-fullscreen userscript; customization manager remains available: {}", bundled_script.error());
+        return m_customization_manager.ptr();
+    }
+    if (!bundled_script.value()->is_file()) {
+        warnln("The bundled YouTube windowed-fullscreen userscript resource is not a file; customization manager remains available");
+        return m_customization_manager.ptr();
+    }
+    auto bytes = bundled_script.value()->data();
+    if (bytes.size() > Customization::Manager::maximum_source_bytes) {
+        warnln("The bundled YouTube windowed-fullscreen userscript exceeds the customization source limit; customization manager remains available");
+        return m_customization_manager.ptr();
+    }
+    auto source = String::from_utf8(StringView { reinterpret_cast<char const*>(bytes.data()), bytes.size() });
+    if (source.is_error()) {
+        warnln("The bundled YouTube windowed-fullscreen userscript is not valid UTF-8; customization manager remains available");
+        return m_customization_manager.ptr();
+    }
+    if (auto result = m_customization_manager->install_bundled_youtube_windowed_userscript_once(source.value()); result.is_error())
+        warnln("Unable to install the bundled YouTube windowed-fullscreen userscript; customization manager remains available: {}", result.error());
     return m_customization_manager.ptr();
 }
 

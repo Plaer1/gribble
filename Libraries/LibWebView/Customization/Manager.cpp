@@ -314,6 +314,24 @@ ErrorOr<NonnullOwnPtr<Manager>> Manager::create(NonnullRefPtr<Database::Database
     return adopt_own(*new Manager(AK::move(store)));
 }
 
+ErrorOr<void> Manager::install_bundled_youtube_windowed_userscript_once(StringView source)
+{
+    constexpr auto bundled_installation_id = "gribble-youtube-windowed-fullscreen"sv;
+    SourcePreview preview;
+    auto installation = TRY(parse_installation(Kind::Script, MUST(String::from_utf8(bundled_installation_id)), MUST(String::from_utf8(source)), false, 0, true, preview));
+    auto metadata = parse_userscript_metadata(source);
+    if (!preview.valid || !metadata.metadata.has_value() || !installation.grants.is_empty() || !installation.dependencies.is_empty()
+        || preview.total_resources != 0 || metadata.metadata->update_url.has_value() || metadata.metadata->download_url.has_value())
+        return Error::from_string_literal("Bundled YouTube userscript must be valid and request no capabilities, dependencies, resources, or update URLs");
+    installation.id = MUST(String::from_utf8(bundled_installation_id));
+    installation.order = 0;
+    installation.enabled = true;
+    auto outcome = TRY(m_store->install_bundled_youtube_windowed_userscript_once(installation));
+    if (outcome == Database::MigrationOutcome::DatabaseTooNew)
+        return Error::from_string_literal("Bundled YouTube userscript receipt is newer than this build understands");
+    return {};
+}
+
 Manager::Manager(NonnullOwnPtr<Store> store)
     : m_store(AK::move(store))
 {

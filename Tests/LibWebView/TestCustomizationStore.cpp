@@ -37,6 +37,32 @@ static NonnullOwnPtr<Store> create_store(Database::Database& database)
     return MUST(Store::create(database));
 }
 
+static constexpr StringView bundled_youtube_source = R"SCRIPT(// ==UserScript==
+// @name YouTube Windowed Fullscreen
+// @namespace https://ladybird.org/gribble
+// @version 1.0.0
+// @match https://www.youtube.com/*
+// @grant none
+// ==/UserScript==
+
+)SCRIPT"sv;
+static constexpr StringView bundled_youtube_id = "gribble-youtube-windowed-fullscreen"sv;
+
+static Installation make_bundled_youtube_installation()
+{
+    return Installation {
+        .id = MUST(String::from_utf8(bundled_youtube_id)),
+        .kind = Kind::Script,
+        .name = "YouTube Windowed Fullscreen"_string,
+        .version = "1.0.0"_string,
+        .source = MUST(String::from_utf8(bundled_youtube_source)),
+        .grants = {},
+        .dependencies = {},
+        .order = 0,
+        .enabled = true,
+    };
+}
+
 static Installation make_installation(StringView version, StringView source)
 {
     return Installation {
@@ -1648,4 +1674,156 @@ TEST_CASE(summary_status_and_site_scope_filters_apply_before_pagination)
     EXPECT_EQ(disabled_and_unrestricted.items.size(), 10u);
     EXPECT(disabled_and_unrestricted.has_more);
     EXPECT_EQ(disabled_and_unrestricted.items.first().id, "bulk-001"sv);
+}
+
+
+TEST_CASE(bundled_youtube_userscript_installs_once_and_receipt_survives_removal)
+{
+    auto database = create_database();
+    auto store = create_store(*database);
+    auto installation = make_bundled_youtube_installation();
+
+    EXPECT_EQ(MUST(database->schema_version("Customization"sv)), Optional<u32> { 9 });
+    EXPECT(!MUST(database->schema_version("GribbleBundledYouTubeWindowedFullscreen"sv)).has_value());
+    EXPECT_EQ(MUST(store->install_bundled_youtube_windowed_userscript_once(installation)), Database::MigrationOutcome::Success);
+    auto active = MUST(store->active_revisioned_installation(bundled_youtube_id));
+    VERIFY(active.has_value());
+    EXPECT_EQ(active->installation.source, installation.source);
+    EXPECT(active->installation.enabled);
+    EXPECT(active->installation.grants.is_empty());
+    EXPECT(active->installation.dependencies.is_empty());
+    EXPECT_EQ(active->revision, 1u);
+    auto mutation_generation = active->mutation_generation;
+
+    EXPECT_EQ(MUST(store->install_bundled_youtube_windowed_userscript_once(installation)), Database::MigrationOutcome::Success);
+    active = MUST(store->active_revisioned_installation(bundled_youtube_id));
+    VERIFY(active.has_value());
+    EXPECT_EQ(active->revision, 1u);
+    EXPECT_EQ(active->mutation_generation, mutation_generation);
+
+    MUST(set_enabled_current(*store, bundled_youtube_id, false));
+    auto disabled = MUST(store->active_revisioned_installation(bundled_youtube_id));
+    VERIFY(disabled.has_value());
+    EXPECT(!disabled->installation.enabled);
+    auto local_edit = installation;
+    local_edit.source = "locally edited bundled script"_string;
+    local_edit.has_local_edits = true;
+    local_edit.enabled = false;
+    MUST(store->stage_install(local_edit));
+    promote_current_staged(*store, bundled_youtube_id, true);
+    EXPECT_EQ(MUST(store->active_installation(bundled_youtube_id))->source, local_edit.source);
+    MUST(remove_current(*store, bundled_youtube_id));
+
+    EXPECT(!MUST(store->active_installation(bundled_youtube_id)).has_value());
+    EXPECT_EQ(MUST(store->install_bundled_youtube_windowed_userscript_once(installation)), Database::MigrationOutcome::Success);
+    EXPECT(!MUST(store->active_installation(bundled_youtube_id)).has_value());
+    EXPECT_EQ(MUST(database->schema_version("Customization"sv)), Optional<u32> { 9 });
+    EXPECT_EQ(MUST(database->schema_version("GribbleBundledYouTubeWindowedFullscreen"sv)), Optional<u32> { 1 });
+}
+
+TEST_CASE(bundled_youtube_userscript_preserves_active_and_staged_id_collisions)
+{
+    {
+        auto database = create_database();
+        auto store = create_store(*database);
+        auto user_installation = make_installation("7"sv, "user-owned active source"sv);
+        user_installation.id = MUST(String::from_utf8(bundled_youtube_id));
+        user_installation.enabled = false;
+        MUST(store->stage_install(user_installation));
+        promote_current_staged(*store, bundled_youtube_id);
+        auto before = MUST(store->active_revisioned_installation(bundled_youtube_id));
+        VERIFY(before.has_value());
+
+        MUST(store->install_bundled_youtube_windowed_userscript_once(make_bundled_youtube_installation()));
+        auto after = MUST(store->active_revisioned_installation(bundled_youtube_id));
+        VERIFY(after.has_value());
+        EXPECT_EQ(after->installation.source, "user-owned active source"sv);
+        EXPECT(!after->installation.enabled);
+        EXPECT_EQ(after->revision, before->revision);
+        EXPECT_EQ(after->mutation_generation, before->mutation_generation);
+    }
+    {
+        auto database = create_database();
+        auto store = create_store(*database);
+        auto staged_user_installation = make_installation("8"sv, "user-owned staged source"sv);
+        staged_user_installation.id = MUST(String::from_utf8(bundled_youtube_id));
+        auto staged_revision = MUST(store->stage_install(staged_user_installation));
+
+        MUST(store->install_bundled_youtube_windowed_userscript_once(make_bundled_youtube_installation()));
+        auto pending = MUST(store->pending_installation(bundled_youtube_id));
+        VERIFY(pending.has_value());
+        EXPECT_EQ(pending->revision, staged_revision);
+        EXPECT_EQ(pending->installation.source, "user-owned staged source"sv);
+        EXPECT(!MUST(store->active_installation(bundled_youtube_id)).has_value());
+    }
+}
+
+TEST_CASE(bundled_youtube_userscript_migration_rolls_back_and_retries_atomically)
+{
+    auto database = create_database();
+    auto store = create_store(*database);
+    MUST(database->execute_raw(R"SQL(
+        CREATE TRIGGER reject_bundled_youtube_revision
+        BEFORE INSERT ON CustomizationRevisions
+        WHEN NEW.id = 'gribble-youtube-windowed-fullscreen'
+        BEGIN SELECT RAISE(ABORT, 'intentional bundled userscript test failure'); END;
+    )SQL"sv));
+
+    EXPECT(store->install_bundled_youtube_windowed_userscript_once(make_bundled_youtube_installation()).is_error());
+    EXPECT(!MUST(database->schema_version("GribbleBundledYouTubeWindowedFullscreen"sv)).has_value());
+    EXPECT(!MUST(store->pending_installation(bundled_youtube_id)).has_value());
+    EXPECT(!MUST(store->active_installation(bundled_youtube_id)).has_value());
+
+    MUST(database->execute_raw("DROP TRIGGER reject_bundled_youtube_revision;"sv));
+    MUST(store->install_bundled_youtube_windowed_userscript_once(make_bundled_youtube_installation()));
+    EXPECT(MUST(store->active_installation(bundled_youtube_id)).has_value());
+    EXPECT_EQ(MUST(database->schema_version("GribbleBundledYouTubeWindowedFullscreen"sv)), Optional<u32> { 1 });
+}
+
+TEST_CASE(bundled_youtube_userscript_file_and_memory_stores_are_isolated)
+{
+    auto database_directory = ByteString::formatted("{}/ladybird-bundled-youtube-test-{}", Core::StandardPaths::tempfile_directory(), generate_random_uuid());
+    MUST(Core::Directory::create(database_directory, Core::Directory::CreateDirectories::Yes));
+    auto cleanup = ScopeGuard([&] { MUST(FileSystem::remove(database_directory, FileSystem::RecursionMode::Allowed)); });
+
+    {
+        auto profile_database = MUST(Database::Database::create(database_directory, "Customization"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
+        auto profile_store = create_store(*profile_database);
+        MUST(profile_store->install_bundled_youtube_windowed_userscript_once(make_bundled_youtube_installation()));
+        MUST(set_enabled_current(*profile_store, bundled_youtube_id, false));
+    }
+    {
+        auto profile_database = MUST(Database::Database::create(database_directory, "Customization"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
+        auto profile_store = create_store(*profile_database);
+        auto disabled = MUST(profile_store->active_installation(bundled_youtube_id));
+        VERIFY(disabled.has_value());
+        EXPECT(!disabled->enabled);
+        auto local_edit = make_bundled_youtube_installation();
+        local_edit.source = "persisted local edit"_string;
+        local_edit.has_local_edits = true;
+        local_edit.enabled = false;
+        MUST(profile_store->stage_install(local_edit));
+        promote_current_staged(*profile_store, bundled_youtube_id, true);
+    }
+    {
+        auto profile_database = MUST(Database::Database::create(database_directory, "Customization"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
+        auto profile_store = create_store(*profile_database);
+        auto edited = MUST(profile_store->active_installation(bundled_youtube_id));
+        VERIFY(edited.has_value());
+        EXPECT_EQ(edited->source, "persisted local edit"sv);
+        EXPECT(!edited->enabled);
+        MUST(remove_current(*profile_store, bundled_youtube_id));
+    }
+    {
+        auto reopened_profile_database = MUST(Database::Database::create(database_directory, "Customization"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
+        auto reopened_profile_store = create_store(*reopened_profile_database);
+        MUST(reopened_profile_store->install_bundled_youtube_windowed_userscript_once(make_bundled_youtube_installation()));
+        EXPECT(!MUST(reopened_profile_store->active_installation(bundled_youtube_id)).has_value());
+
+        auto private_database = create_database();
+        auto private_store = create_store(*private_database);
+        MUST(private_store->install_bundled_youtube_windowed_userscript_once(make_bundled_youtube_installation()));
+        EXPECT(MUST(private_store->active_installation(bundled_youtube_id)).has_value());
+        EXPECT(!MUST(reopened_profile_store->active_installation(bundled_youtube_id)).has_value());
+    }
 }

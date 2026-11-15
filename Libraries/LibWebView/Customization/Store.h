@@ -129,6 +129,7 @@ public:
 
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
     static ErrorOr<NonnullOwnPtr<Store>> create(NonnullRefPtr<Database::Database>);
+    ErrorOr<Database::MigrationOutcome> install_bundled_youtube_windowed_userscript_once(Installation const&);
 
     ErrorOr<u32> stage_install(Installation const&);
     // Compare the active and staged revisions and stage/return the new pending snapshot in one

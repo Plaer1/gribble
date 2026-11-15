@@ -94,6 +94,7 @@ public:
     static constexpr StringView style_variables_value_key = "usercss.variables"sv;
 
     static ErrorOr<NonnullOwnPtr<Manager>> create(NonnullRefPtr<Database::Database>);
+    ErrorOr<void> install_bundled_youtube_windowed_userscript_once(StringView source);
     ~Manager();
 
     Store& store() { return *m_store; }

@@ -581,6 +581,49 @@ static ErrorOr<u32> stage_install_in_transaction(Database::Database& database, I
     return static_cast<u32>(revision);
 }
 
+ErrorOr<Database::MigrationOutcome> Store::install_bundled_youtube_windowed_userscript_once(Installation const& installation)
+{
+    constexpr auto bundled_installation_id = "gribble-youtube-windowed-fullscreen"sv;
+    if (installation.id != bundled_installation_id || installation.kind != Kind::Script || !installation.enabled || !installation.grants.is_empty() || !installation.dependencies.is_empty())
+        return invalid_input();
+    TRY(validate(installation));
+
+    auto migrations = to_array<Database::Migration>({
+        {
+            .version = 1,
+            .backfill = [&](Database::Database& database) -> ErrorOr<void> {
+                // This receipt is intentionally independent from the Customization schema
+                // version and has no foreign key to the installation. Removal therefore
+                // remains durable across later session creation.
+                auto exists_query = TRY(database.prepare_statement("SELECT 1 AS found FROM CustomizationInstallations WHERE id = :id LIMIT 1;"sv));
+                bool installation_exists = false;
+                TRY(database.try_execute_bound_statement(exists_query, [&](auto& bind) -> ErrorOr<void> { return bind("id"sv, installation.id); }, [&](Database::ResultRow&) -> ErrorOr<void> {
+                    installation_exists = true;
+                    return {};
+                }));
+                if (installation_exists)
+                    return {};
+
+                auto staged_revision = TRY(stage_install_in_transaction(database, installation));
+                auto activate = TRY(database.prepare_statement("UPDATE CustomizationInstallations SET active_revision = :revision WHERE id = :id AND active_revision = 0;"sv));
+                TRY(database.try_execute_bound_statement(activate, [&](auto& bind) -> ErrorOr<void> {
+                    TRY(bind("revision"sv, staged_revision));
+                    return bind("id"sv, installation.id);
+                }));
+                auto mark_active = TRY(database.prepare_statement("UPDATE CustomizationRevisions SET staged = 0 WHERE id = :id AND revision = :revision AND staged = 1;"sv));
+                TRY(database.try_execute_bound_statement(mark_active, [&](auto& bind) -> ErrorOr<void> {
+                    TRY(bind("id"sv, installation.id));
+                    return bind("revision"sv, staged_revision);
+                }));
+                TRY(advance_mutation_generation(database, installation.id));
+                TRY(increment_order_generation(database, static_cast<i64>(Kind::Script)));
+                return {};
+            },
+        },
+    });
+    return m_database->migrate("GribbleBundledYouTubeWindowedFullscreen"sv, migrations);
+}
+
 ErrorOr<u32> Store::stage_install(Installation const& installation)
 {
     TRY(validate(installation));

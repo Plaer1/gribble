@@ -1,0 +1,469 @@
+// ==UserScript==
+// @name YouTube Windowed Fullscreen
+// @namespace ladybird
+// @version 1.0.0
+// @description Expand the current YouTube player to the browser content viewport without leaving the watch page.
+// @match https://www.youtube.com/*
+// @match https://youtube.com/*
+// @run-at document-idle
+// @noframes
+// @grant none
+// ==/UserScript==
+
+(() => {
+    "use strict";
+
+    const BUTTON_ATTRIBUTE = "data-ladybird-windowed-fullscreen";
+    const VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
+    const OBSERVED_STYLE_PROPERTIES = [
+        "position", "top", "right", "bottom", "left", "width", "height",
+        "min-width", "min-height", "max-width", "max-height", "object-fit",
+        "z-index", "margin", "transform"
+    ];
+
+    let active = null;
+    let controlsObserver = null;
+    let observedMoviePlayer = null;
+    let playerObserver = null;
+    let appObserver = null;
+    let resizeFrame = 0;
+    let scanFrame = 0;
+    let disposed = false;
+
+    const isYouTubeHost = () => location.hostname === "youtube.com" || location.hostname === "www.youtube.com";
+    const isWatchRoute = () => {
+        if (!isYouTubeHost() || location.pathname !== "/watch")
+            return false;
+        return VIDEO_ID_PATTERN.test(new URLSearchParams(location.search).get("v") || "");
+    };
+
+    const getPlayerParts = () => {
+        const flexy = document.querySelector("ytd-watch-flexy");
+        const fullBleed = document.querySelector("#full-bleed-container");
+        const moviePlayer = document.querySelector("#movie_player");
+        const masthead = document.querySelector("#masthead-container");
+        const pageManager = document.querySelector("ytd-page-manager");
+        const video = moviePlayer?.querySelector("video");
+        const sizeButton = moviePlayer?.querySelector(".ytp-size-button");
+        if (!flexy || !fullBleed || !moviePlayer || !masthead || !pageManager || !video || !sizeButton)
+            return null;
+        return { flexy, fullBleed, moviePlayer, masthead, pageManager, video, sizeButton };
+    };
+
+    const isTheater = flexy => flexy.hasAttribute("theater");
+
+    const captureProperties = element => {
+        const values = new Map();
+        for (const property of OBSERVED_STYLE_PROPERTIES) {
+            values.set(property, {
+                value: element.style.getPropertyValue(property),
+                priority: element.style.getPropertyPriority(property),
+            });
+        }
+        return values;
+    };
+
+    const restoreProperties = (element, values) => {
+        for (const [property, saved] of values) {
+            if (saved.value)
+                element.style.setProperty(property, saved.value, saved.priority);
+            else
+                element.style.removeProperty(property);
+        }
+    };
+
+    const setImportant = (element, property, value) => element.style.setProperty(property, value, "important");
+
+    const visibleNativeMenu = () => [...document.querySelectorAll(".ytp-popup, .ytp-settings-menu, .ytp-panel")]
+        .some(element => {
+            const style = getComputedStyle(element);
+            return style.display !== "none" && style.visibility !== "hidden" && element.getBoundingClientRect().width > 0;
+        });
+
+    const isEditableTarget = target => target instanceof Element && !!target.closest(
+        "input, textarea, select, [contenteditable=''], [contenteditable='true'], [role='textbox']"
+    );
+
+    const waitForTheaterState = (parts, desired) => new Promise((resolve, reject) => {
+        if (isTheater(parts.flexy) === desired) {
+            resolve();
+            return;
+        }
+        let timer = 0;
+        const observer = new MutationObserver(() => {
+            if (isTheater(parts.flexy) !== desired)
+                return;
+            observer.disconnect();
+            clearTimeout(timer);
+            resolve();
+        });
+        observer.observe(parts.flexy, { attributes: true, attributeFilter: ["theater"] });
+        timer = setTimeout(() => {
+            observer.disconnect();
+            reject(new Error("YouTube theater mode did not finish changing"));
+        }, 2000);
+    });
+
+    const waitForPlayerInFullBleed = parts => new Promise((resolve, reject) => {
+        if (parts.fullBleed.contains(parts.moviePlayer)) {
+            resolve();
+            return;
+        }
+        let timer = 0;
+        const observer = new MutationObserver(() => {
+            if (!parts.fullBleed.contains(parts.moviePlayer))
+                return;
+            observer.disconnect();
+            clearTimeout(timer);
+            resolve();
+        });
+        observer.observe(parts.flexy, { childList: true, subtree: true });
+        timer = setTimeout(() => {
+            observer.disconnect();
+            reject(new Error("YouTube did not move the current player into full-bleed layout"));
+        }, 2000);
+    });
+
+    const collectFullBleedSizingChain = parts => {
+        const chain = [parts.fullBleed];
+        let current = parts.moviePlayer;
+        while (current && current !== parts.fullBleed) {
+            chain.push(current);
+            current = current.parentElement;
+        }
+        if (current !== parts.fullBleed)
+            throw new Error("The current player is not a descendant of YouTube's full-bleed host");
+        const videoContainer = parts.moviePlayer.querySelector(".html5-video-container");
+        if (videoContainer)
+            chain.push(videoContainer);
+        return [...new Set(chain)];
+    };
+
+    const makeWindowIcon = () => {
+        const namespace = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(namespace, "svg");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("aria-hidden", "true");
+        svg.setAttribute("focusable", "false");
+        const path = document.createElementNS(namespace, "path");
+        path.setAttribute("d", "M5 3.75h14A2.25 2.25 0 0 1 21.25 6v12A2.25 2.25 0 0 1 19 20.25H5A2.25 2.25 0 0 1 2.75 18V6A2.25 2.25 0 0 1 5 3.75ZM4.25 8h15.5V6A.75.75 0 0 0 19 5.25H5a.75.75 0 0 0-.75.75v2Zm15.5 1.5H4.25V18c0 .414.336.75.75.75h14a.75.75 0 0 0 .75-.75V9.5ZM7 13h1.5v-1.5H10v-1.5H7V13Zm10 0h-1.5v-1.5H14v-1.5h3V13ZM7 15h1.5v1.5H10V18H7v-3Zm10 0h-1.5v1.5H14V18h3v-3Z");
+        path.setAttribute("fill", "currentColor");
+        svg.append(path);
+        return svg;
+    };
+
+    const updateButtonState = button => {
+        const pressed = !!active;
+        button.setAttribute("aria-pressed", String(pressed));
+        button.setAttribute("aria-label", pressed ? "Exit windowed fullscreen" : "Windowed fullscreen");
+        button.title = pressed ? "Exit windowed fullscreen" : "Windowed fullscreen";
+    };
+
+    const currentButton = () => document.querySelector(`[${BUTTON_ATTRIBUTE}]`);
+
+    const observePlayerControls = parts => {
+        if (observedMoviePlayer === parts.moviePlayer)
+            return;
+        controlsObserver?.disconnect();
+        observedMoviePlayer = parts.moviePlayer;
+        controlsObserver = new MutationObserver(() => {
+            if (!isWatchRoute())
+                return;
+            const currentParts = getPlayerParts();
+            if (currentParts?.moviePlayer !== observedMoviePlayer) {
+                controlsObserver?.disconnect();
+                controlsObserver = null;
+                observedMoviePlayer = null;
+                scheduleScan();
+                return;
+            }
+            const controls = currentParts.moviePlayer.querySelector(".ytp-right-controls");
+            if (controls && !controls.querySelector(`[${BUTTON_ATTRIBUTE}]`))
+                mountButton();
+        });
+        controlsObserver.observe(parts.moviePlayer, { childList: true, subtree: true });
+    };
+
+    const mountButton = () => {
+        if (disposed || !isWatchRoute())
+            return;
+        const parts = getPlayerParts();
+        const controls = parts?.moviePlayer.querySelector(".ytp-right-controls");
+        if (!parts || !controls)
+            return;
+        observePlayerControls(parts);
+        const existing = controls.querySelector(`[${BUTTON_ATTRIBUTE}]`);
+        if (existing) {
+            updateButtonState(existing);
+            return;
+        }
+        document.querySelectorAll(`[${BUTTON_ATTRIBUTE}]`).forEach(button => button.remove());
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "ytp-button";
+        button.setAttribute(BUTTON_ATTRIBUTE, "");
+        button.setAttribute("aria-pressed", "false");
+        button.append(makeWindowIcon());
+        button.addEventListener("click", () => {
+            if (active) {
+                if (!active.leaving)
+                    void leaveWindowedMode("button");
+                return;
+            }
+            void enterWindowedMode();
+        });
+        updateButtonState(button);
+        const fullscreenButton = controls.querySelector(".ytp-fullscreen-button");
+        if (fullscreenButton)
+            controls.insertBefore(button, fullscreenButton);
+        else
+            controls.append(button);
+    };
+
+    const setViewportLayout = (state, alignPlayer = false) => {
+        const { fullBleed, masthead, pageManager, moviePlayer } = state.parts;
+        const viewportHeight = Math.max(1, window.innerHeight);
+        const width = Math.max(1, document.documentElement.clientWidth);
+
+        // YouTube's fixed masthead otherwise occupies the first 56 CSS pixels. Make it
+        // ordinary positioned content for this mode, retain the page manager's 56px
+        // document offset, and scroll the same full-bleed player block to viewport y=0.
+        setImportant(masthead, "position", "absolute");
+        setImportant(masthead, "top", "0px");
+        setImportant(masthead, "left", "0px");
+        setImportant(masthead, "right", "0px");
+        setImportant(masthead, "width", "100%");
+        setImportant(masthead, "z-index", "1000");
+
+        for (const element of state.sizedElements) {
+            setImportant(element, "width", `${width}px`);
+            setImportant(element, "height", `${viewportHeight}px`);
+            setImportant(element, "min-width", `${width}px`);
+            setImportant(element, "min-height", `${viewportHeight}px`);
+            setImportant(element, "max-width", "none");
+            setImportant(element, "max-height", "none");
+        }
+        setImportant(state.parts.video, "width", "100%");
+        setImportant(state.parts.video, "height", "100%");
+        setImportant(state.parts.video, "position", "relative");
+        setImportant(state.parts.video, "left", "0px");
+        setImportant(state.parts.video, "top", "0px");
+        setImportant(state.parts.video, "margin", "0px");
+        setImportant(state.parts.video, "transform", "none");
+        setImportant(state.parts.video, "max-width", "none");
+        setImportant(state.parts.video, "max-height", "none");
+        setImportant(state.parts.video, "object-fit", "contain");
+        state.parts.moviePlayer.style.setProperty("background", "#000", "important");
+        if (alignPlayer) {
+            const playerTop = pageManager.getBoundingClientRect().top + window.scrollY;
+            window.scrollTo({ left: state.scrollX, top: Math.max(0, playerTop), behavior: "instant" });
+        }
+    };
+
+    const scheduleResize = () => {
+        if (!active || active.entering || active.leaving || resizeFrame)
+            return;
+        resizeFrame = requestAnimationFrame(() => {
+            resizeFrame = 0;
+            if (active && !active.leaving)
+                setViewportLayout(active, false);
+        });
+    };
+
+    const enterWindowedMode = async () => {
+        if (active || !isWatchRoute() || document.fullscreenElement)
+            return;
+        const parts = getPlayerParts();
+        if (!parts)
+            return;
+        const controls = parts.moviePlayer.querySelector(".ytp-right-controls");
+        if (!controls)
+            return;
+        const state = {
+            parts,
+            sizedElements: [],
+            savedStyles: new Map(),
+            mastheadStyles: captureProperties(parts.masthead),
+            movieBackground: {
+                value: parts.moviePlayer.style.getPropertyValue("background"),
+                priority: parts.moviePlayer.style.getPropertyPriority("background"),
+            },
+            originalTheater: isTheater(parts.flexy),
+            originalTheaterAttribute: parts.flexy.getAttribute("theater"),
+            routeURL: location.href,
+            entering: true,
+            leaving: false,
+            scrollX: window.scrollX,
+            scrollY: window.scrollY,
+            video: parts.video,
+            videoSource: parts.video.currentSrc,
+        };
+        active = state;
+        const button = currentButton();
+        if (button)
+            updateButtonState(button);
+        try {
+            if (!state.originalTheater) {
+                parts.sizeButton.click();
+                await waitForTheaterState(parts, true);
+            }
+            await waitForPlayerInFullBleed(parts);
+            if (!active || active !== state || state.leaving || !parts.video.isConnected || !parts.flexy.isConnected || !isWatchRoute())
+                throw new Error("The YouTube watch page changed while entering windowed mode");
+            if (state.pendingExit)
+                throw new Error("Windowed mode was canceled while YouTube changed its player layout");
+            if (!parts.fullBleed.contains(parts.moviePlayer) || getPlayerParts()?.moviePlayer !== parts.moviePlayer)
+                throw new Error("YouTube did not keep the current player in its full-bleed layout");
+            state.sizedElements = collectFullBleedSizingChain(parts);
+            state.savedStyles = new Map(state.sizedElements.map(element => [element, captureProperties(element)]));
+            state.savedStyles.set(parts.video, captureProperties(parts.video));
+            setViewportLayout(state, true);
+            playerObserver?.disconnect();
+            playerObserver = new MutationObserver(() => {
+                if (active === state && (!state.parts.moviePlayer.isConnected || !state.video.isConnected
+                    || !isTheater(state.parts.flexy) || !state.parts.fullBleed.contains(state.parts.moviePlayer))) {
+                    leaveWindowedMode("player-replaced");
+                    scheduleScan();
+                }
+            });
+            playerObserver.observe(state.parts.flexy, { childList: true, subtree: true, attributes: true, attributeFilter: ["theater"] });
+            state.entering = false;
+        } catch {
+            state.entering = false;
+            if (state.pendingExit)
+                await leaveWindowedMode(state.pendingExit.reason, state.pendingExit.restoreScroll);
+            else
+                await leaveWindowedMode("entry-failed", false);
+        }
+    };
+
+    const leaveWindowedMode = async (reason, restoreScroll = true) => {
+        const state = active;
+        if (!state || state.leaving)
+            return;
+        if (state.entering) {
+            state.pendingExit ||= { reason, restoreScroll };
+            return;
+        }
+        state.leaving = true;
+        if (reason === "player-replaced" || reason === "route-exit" || reason === "navigation-start" || reason === "page-hide") {
+            controlsObserver?.disconnect();
+            controlsObserver = null;
+            observedMoviePlayer = null;
+        }
+        playerObserver?.disconnect();
+        playerObserver = null;
+        if (resizeFrame) {
+            cancelAnimationFrame(resizeFrame);
+            resizeFrame = 0;
+        }
+        restoreProperties(state.parts.moviePlayer, new Map([["background", state.movieBackground]]));
+        for (const [element, values] of state.savedStyles) {
+            if (element.isConnected)
+                restoreProperties(element, values);
+        }
+        if (state.parts.masthead.isConnected)
+            restoreProperties(state.parts.masthead, state.mastheadStyles);
+        if (state.parts.flexy.isConnected && isTheater(state.parts.flexy) !== state.originalTheater) {
+            const sizeButton = state.parts.moviePlayer.querySelector(".ytp-size-button") || state.parts.sizeButton;
+            if (sizeButton.isConnected)
+                sizeButton.click();
+            try {
+                await waitForTheaterState(state.parts, state.originalTheater);
+            } catch {
+                // Keep the exact saved inline layout even if YouTube's native control stopped responding.
+            }
+        }
+        if (state.parts.flexy.isConnected) {
+            if (state.originalTheaterAttribute === null)
+                state.parts.flexy.removeAttribute("theater");
+            else
+                state.parts.flexy.setAttribute("theater", state.originalTheaterAttribute);
+        }
+        if (active === state)
+            active = null;
+        document.querySelectorAll(`[${BUTTON_ATTRIBUTE}]`).forEach(updateButtonState);
+        if (restoreScroll && state.parts.pageManager.isConnected && location.href === state.routeURL)
+            window.scrollTo({ left: state.scrollX, top: state.scrollY, behavior: "instant" });
+        if (reason === "player-replaced" || reason === "route-exit"
+            || (reason === "navigation-start" && location.href !== state.routeURL))
+            scheduleScan();
+    };
+
+    const scheduleScan = () => {
+        if (scanFrame || disposed)
+            return;
+        scanFrame = requestAnimationFrame(() => {
+            scanFrame = 0;
+            if (active?.leaving)
+                return;
+            if (!isWatchRoute()) {
+                if (active)
+                    void leaveWindowedMode("route-exit", false);
+                document.querySelectorAll(`[${BUTTON_ATTRIBUTE}]`).forEach(button => button.remove());
+                controlsObserver?.disconnect();
+                controlsObserver = null;
+                observedMoviePlayer = null;
+                appObserver?.disconnect();
+                appObserver = null;
+                return;
+            }
+            if (active && !active.leaving && (active.video !== getPlayerParts()?.video || active.videoSource !== getPlayerParts()?.video?.currentSrc))
+                void leaveWindowedMode("player-replaced");
+            mountButton();
+            const parts = getPlayerParts();
+            if (parts?.moviePlayer.querySelector(".ytp-right-controls")) {
+                appObserver?.disconnect();
+                appObserver = null;
+            } else if (!appObserver) {
+                appObserver = new MutationObserver(scheduleScan);
+                appObserver.observe(document.querySelector("ytd-app") || document.documentElement, { childList: true, subtree: true });
+            }
+        });
+    };
+
+    const onEscape = event => {
+        if (event.key !== "Escape" || !active || event.defaultPrevented || event.isComposing || isEditableTarget(event.target))
+            return;
+        if (active.leaving || document.fullscreenElement || visibleNativeMenu())
+            return;
+        event.preventDefault();
+        void leaveWindowedMode("escape");
+    };
+
+    const onNavigationStart = () => {
+        if (active)
+            void leaveWindowedMode("navigation-start", false);
+        document.querySelectorAll(`[${BUTTON_ATTRIBUTE}]`).forEach(button => button.remove());
+        controlsObserver?.disconnect();
+        controlsObserver = null;
+        observedMoviePlayer = null;
+        appObserver?.disconnect();
+        appObserver = null;
+    };
+
+    const onPageHide = () => {
+        disposed = true;
+        if (active)
+            void leaveWindowedMode("page-hide", false);
+        controlsObserver?.disconnect();
+        playerObserver?.disconnect();
+        appObserver?.disconnect();
+        appObserver = null;
+        if (resizeFrame)
+            cancelAnimationFrame(resizeFrame);
+        if (scanFrame)
+            cancelAnimationFrame(scanFrame);
+    };
+
+    document.addEventListener("keydown", onEscape, true);
+    window.addEventListener("resize", scheduleResize, { passive: true });
+    window.addEventListener("pagehide", onPageHide, { once: true });
+    window.addEventListener("popstate", scheduleScan);
+    window.addEventListener("hashchange", scheduleScan);
+    for (const eventName of ["yt-navigate-start", "yt-navigate-finish", "yt-page-data-updated"]) {
+        document.addEventListener(eventName, eventName === "yt-navigate-start" ? onNavigationStart : scheduleScan);
+    }
+
+    scheduleScan();
+})();
