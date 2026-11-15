@@ -48,6 +48,7 @@
 #include <QFontMetrics>
 #include <QFrame>
 #include <QGraphicsOpacityEffect>
+#include <QBoxLayout>
 #include <QHBoxLayout>
 #include <QLineEdit>
 #include <QMenu>
@@ -1214,6 +1215,8 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_brand_band->hide();
 
     auto* toolbar_container_layout = new QVBoxLayout(this);
+    m_toolbar_container_layout = toolbar_container_layout;
+    m_brand_band_layout = toolbar_container_layout;
     toolbar_container_layout->setSpacing(0);
     toolbar_container_layout->setContentsMargins(0, 0, 0, TOOLBAR_BOTTOM_LINE_HEIGHT);
 
@@ -1759,7 +1762,7 @@ void WindowToolbar::set_arrangement(ToolbarArrangement arrangement, int sidebar_
 
 int WindowToolbar::height_in_row() const
 {
-    return toolbar_height(m_window_controls_visible) + TOOLBAR_BOTTOM_LINE_HEIGHT + m_brand_band->height();
+    return toolbar_height(m_window_controls_visible) + TOOLBAR_BOTTOM_LINE_HEIGHT + (m_brand_band_in_toolbar ? m_brand_band->height() : 0);
 }
 
 // NB: This is known before the toolbar is laid out in the sidebar, so the sidebar can make room for it as it opens.
@@ -1767,7 +1770,7 @@ int WindowToolbar::height_in_sidebar() const
 {
     auto field_margins = m_location_edit_layout->contentsMargins();
     auto field_height = m_location_edit_container->sizeHint().height() - field_margins.top() - field_margins.bottom();
-    return SIDEBAR_FIELD_TOP_MARGIN + field_height + SIDEBAR_FIELD_BOTTOM_MARGIN + m_brand_band->height();
+    return SIDEBAR_FIELD_TOP_MARGIN + field_height + SIDEBAR_FIELD_BOTTOM_MARGIN + (m_brand_band_in_toolbar ? m_brand_band->height() : 0);
 }
 
 void WindowToolbar::set_contents_opacity(qreal opacity)
@@ -2118,6 +2121,40 @@ void WindowToolbar::set_bookmarks_bar_below(bool below)
     update();
 }
 
+void WindowToolbar::set_brand_band_host(QBoxLayout* host, int index)
+{
+    auto* target_layout = host ? host : m_toolbar_container_layout;
+    if (m_brand_band_layout == target_layout) {
+        if (host && index >= 0) {
+            auto current_index = target_layout->indexOf(m_brand_band);
+            auto target_index = index;
+            if (current_index >= 0 && current_index < target_index)
+                --target_index;
+            if (current_index != target_index) {
+                target_layout->removeWidget(m_brand_band);
+                target_layout->insertWidget(target_index, m_brand_band);
+                target_layout->invalidate();
+            }
+        }
+        return;
+    }
+
+    if (m_brand_band_layout)
+        m_brand_band_layout->removeWidget(m_brand_band);
+    m_brand_band->setParent(target_layout->parentWidget());
+    if (index >= 0)
+        target_layout->insertWidget(index, m_brand_band);
+    else
+        target_layout->addWidget(m_brand_band);
+    m_brand_band_layout = target_layout;
+    m_brand_band_in_toolbar = target_layout == m_toolbar_container_layout;
+    m_brand_band->setVisible(m_brand_band_visible);
+    target_layout->invalidate();
+    updateGeometry();
+    if (parentWidget())
+        parentWidget()->updateGeometry();
+}
+
 bool WindowToolbar::event(QEvent* event)
 {
     // An inactive window's toolbar icons drop to the muted color.
@@ -2299,9 +2336,14 @@ void WindowToolbar::update_chrome_style()
     auto const& brand_colors = Theme::chrome(chrome_palette);
     auto show_brand_band = brand_colors.brand_edge.isValid();
     auto brand_band_height = show_brand_band ? OPEN_CLANK_BRAND_BAND_HEIGHT : 0;
+    m_brand_band_visible = show_brand_band;
     if (m_brand_band->height() != brand_band_height) {
         m_brand_band->setFixedHeight(brand_band_height);
+        if (m_brand_band_layout)
+            m_brand_band_layout->invalidate();
         updateGeometry();
+        if (parentWidget())
+            parentWidget()->updateGeometry();
     }
     m_brand_band->setVisible(show_brand_band);
 

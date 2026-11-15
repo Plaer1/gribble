@@ -427,6 +427,7 @@ public:
     void set_vertical_tabs_enabled(bool);
     void set_horizontal_tabs_at_bottom(bool);
     void set_tabs_on_top(bool);
+    void set_brand_band_below_tabs(bool);
     void set_tab_presentation_options(TabStripView::PresentationOptions);
     void refresh_chrome_style();
     void set_everything_in_sidebar(bool);
@@ -514,6 +515,7 @@ private:
     int vertical_tabs_tab_width() const;
     void update_vertical_tabs_button_layout();
     void update_tab_chrome_visibility();
+    void update_brand_band_host();
     void recreate_icons();
     void update_vertical_tabs_toggle_icon();
     void update_chrome_style();
@@ -584,6 +586,7 @@ private:
     bool m_vertical_tabs_enabled { false };
     bool m_horizontal_tabs_at_bottom { false };
     bool m_tabs_on_top { false };
+    bool m_brand_band_below_tabs { false };
     bool m_everything_in_sidebar { false };
     bool m_vertical_tabs_expanded { true };
     bool m_vertical_tabs_expand_on_hover { false };

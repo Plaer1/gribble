@@ -3763,6 +3763,7 @@ void TabWidget::handle_current_tab_changed(int index)
     update_vertical_tabs_overlay_geometry();
     update_vertical_tabs_resize_handle();
     update_vertical_tabs_content_overlay();
+    update_brand_band_host();
 }
 
 void TabWidget::refresh_current_tab_bindings()
@@ -3772,6 +3773,8 @@ void TabWidget::refresh_current_tab_bindings()
 
 TabWidget::~TabWidget()
 {
+    if (m_toolbar)
+        m_toolbar->set_brand_band_host(nullptr);
     if (m_tile_host)
         m_tile_host->clear();
     if (m_stack_model && m_stack_model_observer_id.has_value())
@@ -4380,6 +4383,14 @@ void TabWidget::set_tabs_on_top(bool value)
         return;
     m_tabs_on_top = value;
     rebuild_layout();
+}
+
+void TabWidget::set_brand_band_below_tabs(bool enabled)
+{
+    if (m_brand_band_below_tabs == enabled)
+        return;
+    m_brand_band_below_tabs = enabled;
+    update_brand_band_host();
 }
 
 void TabWidget::set_horizontal_tabs_at_bottom(bool value)
@@ -5251,6 +5262,8 @@ void TabWidget::rebuild_layout()
     if (m_tab_stack_strip && m_vertical_tabs_enabled)
         m_tab_stack_strip->set_primary_host(nullptr);
 
+    // Layouts are cleared below. Return the brand band to its stable toolbar host first.
+    m_toolbar->set_brand_band_host(nullptr);
     clear_layout(*m_main_layout);
     clear_layout(*m_tab_bar_row_layout);
     clear_layout(*m_page_column_layout);
@@ -6104,6 +6117,42 @@ void TabWidget::update_tab_chrome_visibility()
     m_window_controls->setVisible(show_window_controls);
     update_toolbar_window_controls_visibility();
     update_all_tabs_button_host();
+    update_brand_band_host();
+}
+
+void TabWidget::update_brand_band_host()
+{
+    if (!m_brand_band_below_tabs || !m_tab_bar_visible || m_tab_bar->count() <= 1
+        || m_tab_bar->tab_layout() != TabLayout::Horizontal) {
+        m_toolbar->set_brand_band_host(nullptr);
+        return;
+    }
+
+    if (m_horizontal_tabs_at_bottom) {
+        // At the bottom of the window, the root and child rows follow the page; the band follows those rows.
+        m_toolbar->set_brand_band_host(m_main_layout);
+        return;
+    }
+
+    if (m_tabs_on_top) {
+        auto page_column_index = m_main_layout->indexOf(m_page_column);
+        if (page_column_index >= 0) {
+            m_toolbar->set_brand_band_host(m_main_layout, page_column_index);
+            return;
+        }
+    } else {
+        // With tabs below the address row, the root and child rows share the page-column layout.
+        auto last_strip_index = m_page_column_layout->indexOf(m_tab_bar_row);
+        if (m_tab_stack_strip)
+            last_strip_index = max(last_strip_index, m_page_column_layout->indexOf(m_tab_stack_strip));
+        if (last_strip_index >= 0) {
+            m_toolbar->set_brand_band_host(m_page_column_layout, last_strip_index + 1);
+            return;
+        }
+    }
+
+    // During layout transitions the strip may temporarily have no host; keep the band with the toolbar until it settles.
+    m_toolbar->set_brand_band_host(nullptr);
 }
 
 void TabWidget::update_all_tabs_button_host()

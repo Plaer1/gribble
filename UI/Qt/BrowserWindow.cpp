@@ -823,6 +823,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     initialize_ladybird_menu();
     initialize_window_context_menu();
     update_chrome_style();
+    m_tabs_container->set_brand_band_below_tabs(Application::settings().appearance().brand_band_below_tabs);
 
     m_exit_button = new ExitFullscreenButton { this };
     m_fullscreen_mode = new FullscreenMode { this, m_exit_button };
@@ -7301,6 +7302,7 @@ void BrowserWindow::appearance_changed()
 
     m_tabs_container->update_bookmarks_bar_visibility();
     apply_tab_presentation_settings();
+    m_tabs_container->set_brand_band_below_tabs(appearance.brand_band_below_tabs);
     for_each_tab([](Tab& tab) {
         tab.view().update_palette();
     });

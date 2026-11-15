@@ -22,6 +22,7 @@
 
 class QAction;
 class QHBoxLayout;
+class QBoxLayout;
 class QLineEdit;
 class QToolButton;
 class QCompleter;
@@ -78,6 +79,8 @@ public:
     void update_window_control_icons();
     void set_vertical_tabs_enabled(bool);
     void set_bookmarks_bar_below(bool);
+    // Moves the single brand band into a horizontal strip layout, or restores it to the toolbar when host is null.
+    void set_brand_band_host(QBoxLayout* host, int index = -1);
 
     ToolbarArrangement arrangement() const { return m_arrangement; }
     // The sidebar's own margin plus the given inset keeps the toolbar's contents clear of the sidebar's edges.
@@ -152,6 +155,10 @@ private:
     ToolbarArrangement m_arrangement { ToolbarArrangement::Row };
     QWidget* m_toolbar { nullptr };
     QWidget* m_brand_band { nullptr };
+    QBoxLayout* m_toolbar_container_layout { nullptr };
+    QBoxLayout* m_brand_band_layout { nullptr };
+    bool m_brand_band_visible { false };
+    bool m_brand_band_in_toolbar { true };
     QWidget* m_navigation_buttons { nullptr };
     QWidget* m_location_edit_container { nullptr };
     QHBoxLayout* m_field_row_layout { nullptr };
