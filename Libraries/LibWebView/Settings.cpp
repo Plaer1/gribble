@@ -165,7 +165,8 @@ static BackgroundControlDefinition const* background_control_definition(StringVi
 static JsonObject normalize_background_controls(JsonObject const& raw)
 {
     JsonObject normalized;
-    if (raw.serialized().bytes().size() > MAX_NEW_TAB_BACKGROUND_BYTES)
+    auto serialized_raw = raw.serialized();
+    if (serialized_raw.bytes().size() > MAX_NEW_TAB_BACKGROUND_BYTES)
         return normalized;
     raw.for_each_member([&](auto const& pattern, JsonValue const& pattern_values) {
         if (!pattern_values.is_object())
@@ -2523,7 +2524,8 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
             parsed.intensity = *intensity;
         if (auto size = background->get_double_with_precision_loss("size"sv); size.has_value() && std::isfinite(*size) && *size >= 0.25 && *size <= 3)
             parsed.size = *size;
-        if (background->serialized().bytes().size() <= MAX_NEW_TAB_BACKGROUND_BYTES) {
+        auto serialized_background = background->serialized();
+        if (serialized_background.bytes().size() <= MAX_NEW_TAB_BACKGROUND_BYTES) {
             if (auto controls = background->get_object("controls"sv); controls.has_value())
                 parsed.controls = normalize_background_controls(*controls);
         }
