@@ -133,10 +133,10 @@ TEST_CASE(new_tab_background_controls_round_trip_per_pattern_and_preserve_off_st
     auto matrix = controls.get_object("clanker-matrix-rain"sv);
     VERIFY(matrix.has_value());
     EXPECT_EQ(matrix->get_bool("advancedSettings"sv).value_or(false), true);
-    EXPECT_EQ(matrix->get_double("splashColorVariance"sv).value_or(0), 0.32);
+    EXPECT_EQ(matrix->get_double_with_precision_loss("splashColorVariance"sv).value_or(0), 0.32);
     auto gem = controls.get_object("clanker-gem-drift"sv);
     VERIFY(gem.has_value());
-    EXPECT_EQ(gem->get_double("driftSpeed"sv).value_or(0), 275.0);
+    EXPECT_EQ(gem->get_double_with_precision_loss("driftSpeed"sv).value_or(0), 275.0);
     remove_settings_file();
 }
 
@@ -151,8 +151,8 @@ TEST_CASE(new_tab_background_controls_drop_unknown_and_invalid_values_and_clamp_
     auto matrix = controls.get_object("clanker-matrix-rain"sv);
     VERIFY(matrix.has_value());
     EXPECT_EQ(matrix->get_bool("advancedSettings"sv).value_or(false), true);
-    EXPECT_EQ(matrix->get_double("splashColorVariance"sv).value_or(0), 0.32);
-    EXPECT_EQ(matrix->get_double("splashBounce"sv).value_or(0), 3.0);
+    EXPECT_EQ(matrix->get_double_with_precision_loss("splashColorVariance"sv).value_or(0), 0.32);
+    EXPECT_EQ(matrix->get_double_with_precision_loss("splashBounce"sv).value_or(0), 3.0);
     EXPECT(!matrix->has("splashRainDown"sv));
     EXPECT(!matrix->has("unknownControl"sv));
     EXPECT(!controls.has("clanker-lcars"sv));

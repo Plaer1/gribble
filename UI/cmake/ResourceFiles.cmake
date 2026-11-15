@@ -225,6 +225,34 @@ set(ABOUT_PAGES
     blocking.html
     bookmarks.html
     browser-background.js
+    background-controls.js
+    newtab/emoji-assets/standard/emoji_u1f600.svg
+    newtab/emoji-assets/standard/emoji_u1f602.svg
+    newtab/emoji-assets/standard/emoji_u1f609.svg
+    newtab/emoji-assets/standard/emoji_u1f60d.svg
+    newtab/emoji-assets/standard/emoji_u1f44d.svg
+    newtab/emoji-assets/standard/emoji_u1f436.svg
+    newtab/emoji-assets/standard/emoji_u1f431.svg
+    newtab/emoji-assets/standard/emoji_u1f338.svg
+    newtab/emoji-assets/standard/emoji_u1f98b.svg
+    newtab/emoji-assets/standard/emoji_u1f31f.svg
+    newtab/emoji-assets/standard/emoji_u1f680.svg
+    newtab/emoji-assets/standard/emoji_u1f355.svg
+    newtab/emoji-assets/standard/LICENSE
+    newtab/emoji-assets/standard/ATTRIBUTION.md
+    newtab/emoji-assets/kitchen/k_1f600_1f601.webp
+    newtab/emoji-assets/kitchen/k_1f602_1f603.webp
+    newtab/emoji-assets/kitchen/k_1f60d_1f60e.webp
+    newtab/emoji-assets/kitchen/k_1f44d_1f451.webp
+    newtab/emoji-assets/kitchen/k_1f436_1f437.webp
+    newtab/emoji-assets/kitchen/k_1f431_1f433.webp
+    newtab/emoji-assets/kitchen/k_1f338_1f339.webp
+    newtab/emoji-assets/kitchen/k_1f31f_1f321_fe0f.webp
+    newtab/emoji-assets/kitchen/k_1f680_1f69a.webp
+    newtab/emoji-assets/kitchen/k_1f355_1f357.webp
+    newtab/emoji-assets/kitchen/k_1f98b_1f98c.webp
+    newtab/emoji-assets/kitchen/k_1f49c_1f49d.webp
+    newtab/emoji-assets/ATTRIBUTION.md
     crashes.html
     downloads.html
     history.html

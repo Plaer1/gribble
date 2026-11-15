@@ -945,6 +945,7 @@
                 box-sizing: border-box;
                 padding: 28px 12px;
                 border-right: 1px solid var(--separator-soft);
+                background-color: var(--browser-ui-opaque-surface, var(--page));
                 overflow: auto;
             }
 
@@ -1055,6 +1056,72 @@
             .new-tab-background-controls input[type="range"] {
                 width: min(15rem, 46vw);
                 min-width: 7rem;
+            }
+
+            .new-tab-background-advanced {
+                grid-column: 1 / -1;
+                min-width: 0;
+                border: 0;
+                border-radius: 0;
+                padding: 0;
+                background: transparent;
+            }
+
+            .new-tab-background-advanced > summary {
+                cursor: pointer;
+                font-weight: 600;
+                padding: 0.65rem 0.8rem;
+                border: 1px solid var(--browser-ui-card-border, var(--separator-soft));
+                border-radius: var(--browser-ui-card-radius, var(--radius, 0.7rem));
+                background: var(--browser-ui-card-surface, color-mix(in srgb, var(--surface) 90%, transparent));
+            }
+
+            .new-tab-background-control-list {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+                gap: 0.45rem;
+                margin: 0.6rem 0;
+            }
+
+            .new-tab-background-control-row {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 0.75rem;
+                min-width: 0;
+                padding: 0.45rem 0.6rem;
+                border: 1px solid var(--browser-ui-card-border, var(--separator-soft));
+                border-radius: var(--browser-ui-control-radius, 7px);
+                background: var(--browser-ui-card-surface, color-mix(in srgb, var(--surface) 90%, transparent));
+            }
+
+            .new-tab-background-control-row > label {
+                min-width: 0;
+                overflow-wrap: anywhere;
+            }
+
+            .new-tab-background-control-row .control-inputs {
+                display: flex;
+                align-items: center;
+                gap: 0.45rem;
+            }
+
+            .new-tab-background-control-row input[type="range"] {
+                width: min(10rem, 26vw);
+                min-width: 5rem;
+            }
+
+            .new-tab-background-control-row input[type="number"] {
+                width: 5.4rem;
+            }
+
+            .new-tab-background-control-row output {
+                min-width: 2.5rem;
+                text-align: end;
+            }
+
+            .new-tab-background-advanced > button {
+                margin-block-start: 0.4rem;
             }
 
             /* The content column is centered in the room right of the sidebar, so a wide window doesn't leave it leaning
@@ -1305,14 +1372,14 @@
 
             .card-group,
             .card.card-body.inline-container {
-                padding: 14px 0;
-                border-bottom: 1px solid var(--separator-soft);
+                padding: 0.75rem 0.9rem;
+                border: 1px solid var(--browser-ui-card-border, var(--separator-soft));
+                border-radius: var(--browser-ui-card-radius, var(--radius, 0.7rem));
+                background: var(--browser-ui-card-surface, color-mix(in srgb, var(--surface) 90%, transparent));
             }
 
             .card-group:not(.hidden) ~ .card-group:not(.hidden) {
-                margin-top: 0;
-                padding-top: 14px;
-                border-top: none;
+                margin-top: 0.5rem;
             }
 
             body.searching #tab-appearance .settings-group-heading { display: none; }
@@ -1553,12 +1620,19 @@
                             <label for="new-tab-background-enabled">Enable background pattern<p class="description">Patterns apply to browser-owned pages, never regular websites, and start off by default.</p></label>
                             <input id="new-tab-background-enabled" type="checkbox" switch />
                         </div>
-                        <div class="card-group inline-container new-tab-background-control" data-accent="lime"><label for="new-tab-background-pattern">Pattern</label><select id="new-tab-background-pattern">
+                        <div class="card-group inline-container new-tab-background-control" data-accent="lime"><label for="new-tab-background-pattern">Pattern<p class="description">Emoji effects use a curated local sample (12 standard designs and 12 Kitchen combinations); no catalog is fetched.</p></label><select id="new-tab-background-pattern">
                             <option value="none">None</option><option value="dots">Dots</option><option value="clanker-routefield">Route field</option><option value="clanker-kene-weave">Kene weave</option><option value="clanker-gem-drift">Gem drift</option><option value="clanker-emoji-drift">Emoji drift</option><option value="clanker-matrix-rain">Matrix rain</option><option value="clanker-emoji-rain">Emoji rain</option><option value="clanker-blueprint">Blueprint</option><option value="synapse">Synapse</option><option value="rain">Rain</option><option value="constellations">Constellations</option><option value="perlin-flow">Perlin flow</option><option value="petals">Petals</option><option value="sparkles">Sparkles</option><option value="embers">Embers</option>
                         </select></div>
                         <div class="card-group inline-container new-tab-background-control" data-accent="coral"><label for="new-tab-background-color">Pattern ink color<p class="description">Automatic uses the current theme-aware palette.</p></label><div class="setting-controls new-tab-background-controls"><label for="new-tab-background-auto-color"><input id="new-tab-background-auto-color" type="checkbox" switch />Automatic</label><input id="new-tab-background-color" type="color" /></div></div>
                         <div class="card-group inline-container new-tab-background-control" data-accent="pink"><label for="new-tab-background-intensity">Intensity</label><div class="setting-controls new-tab-background-controls"><input id="new-tab-background-intensity" type="range" min="0" max="1" step="0.01" /><output id="new-tab-background-intensity-value"></output></div></div>
                         <div class="card-group inline-container new-tab-background-control" data-accent="gold"><label for="new-tab-background-size">Scale</label><div class="setting-controls new-tab-background-controls"><input id="new-tab-background-size" type="range" min="0.25" max="3" step="0.05" /><output id="new-tab-background-size-value"></output></div></div>
+                        <details id="new-tab-background-advanced-controls" class="new-tab-background-control new-tab-background-advanced">
+                            <summary>Advanced pattern controls</summary>
+                            <p class="description">Tune the selected pattern. Values stay saved when you switch patterns or close this section.</p>
+                            <div id="new-tab-background-control-list" class="new-tab-background-control-list"></div>
+                            <p id="new-tab-background-controls-empty" class="description hidden">This pattern has no additional controls.</p>
+                            <button id="new-tab-background-reset-controls" type="button">Reset selected pattern controls</button>
+                        </details>
                         <h4 class="settings-group-heading">Interface controls</h4>
                         <div class="card-group inline-container">
                             <label for="enable-force-dark">

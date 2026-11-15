@@ -250,6 +250,85 @@ def run_test(webdriver_binary):
                     "args": [],
                 },
             )
+            background_controls = command(
+                "execute/async",
+                {
+                    "script": r"""
+                    const done = arguments[0];
+                    const waitForAppearance = predicate => new Promise((resolve, reject) => {
+                        const timeout = setTimeout(() => {
+                            document.removeEventListener('WebUIMessage', listener);
+                            reject(new Error('Timed out waiting for Appearance controls to save'));
+                        }, 8000);
+                        const listener = event => {
+                            if (event.detail.name !== 'loadSettings') return;
+                            const appearance = event.detail.data.appearance;
+                            if (!appearance || !predicate(appearance)) return;
+                            clearTimeout(timeout);
+                            document.removeEventListener('WebUIMessage', listener);
+                            resolve(appearance);
+                        };
+                        document.addEventListener('WebUIMessage', listener);
+                    });
+                    const changeAndWait = async (element, value, predicate) => {
+                        if (!element?.isConnected) throw new Error('Refusing to dispatch a change on a detached settings control');
+                        const saved = waitForAppearance(predicate);
+                        if (element.type === 'checkbox') element.checked = value;
+                        else element.value = value;
+                        element.dispatchEvent(new Event('change', { bubbles: true }));
+                        return saved;
+                    };
+                    (async () => {
+                        const pattern = document.querySelector('#new-tab-background-pattern');
+                        await changeAndWait(pattern, 'clanker-matrix-rain', appearance => appearance.newTabBackground?.pattern === 'clanker-matrix-rain');
+                        const disclosure = document.querySelector('#new-tab-background-advanced-controls');
+                        let disclosureOpened = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain']?.advancedSettings === true);
+                        disclosure.querySelector('summary').click();
+                        await disclosureOpened;
+                        const offStep = document.querySelector('input#background-control-clanker-matrix-rain-splashColorVariance');
+                        if (!offStep) throw new Error('Matrix Rain splash color variance input did not render');
+                        await changeAndWait(offStep, '0.32', appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain']?.splashColorVariance === 0.32);
+                        await changeAndWait(pattern, 'clanker-gem-drift', appearance => appearance.newTabBackground?.pattern === 'clanker-gem-drift');
+                        disclosureOpened = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.advancedSettings === true);
+                        disclosure.querySelector('summary').click();
+                        await disclosureOpened;
+                        const gemSpeed = document.querySelector('input#background-control-clanker-gem-drift-driftSpeed');
+                        await changeAndWait(gemSpeed, '275', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.driftSpeed === 275);
+                        await changeAndWait(pattern, 'clanker-matrix-rain', appearance => appearance.newTabBackground?.pattern === 'clanker-matrix-rain');
+                        const retainedValue = document.querySelector('#background-control-clanker-matrix-rain-splashColorVariance')?.value;
+                        if (retainedValue !== '0.32') throw new Error(`Off-step setting was not retained across pattern switch: ${retainedValue}`);
+                        const reset = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain'] === undefined && appearance.newTabBackground?.controls?.['clanker-gem-drift']?.driftSpeed === 275);
+                        document.querySelector('#new-tab-background-reset-controls').click();
+                        const afterReset = await reset;
+                        await changeAndWait(pattern, 'clanker-kene-weave', appearance => appearance.newTabBackground?.pattern === 'clanker-kene-weave');
+                        disclosureOpened = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.advancedSettings === true);
+                        disclosure.querySelector('summary').click();
+                        await disclosureOpened;
+                        const variationToggle = document.querySelector('input[data-background-control-pattern="clanker-kene-weave"][data-background-control-key="snakeSpeedVariationToggle"]');
+                        await changeAndWait(variationToggle, true, appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeedVariationToggle === true);
+                        const variation = document.querySelector('input#background-control-clanker-kene-weave-snakeSpeedVariation');
+                        if (!variation) throw new Error('Conditional snake speed variation input did not render');
+                        await changeAndWait(variation, '45', appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeedVariation === 45);
+                        const hideDependent = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeedVariationToggle === false && appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeedVariation === 45);
+                        const currentVariationToggle = document.querySelector('input[data-background-control-pattern="clanker-kene-weave"][data-background-control-key="snakeSpeedVariationToggle"]');
+                        if (!currentVariationToggle?.isConnected || currentVariationToggle.checked !== true) throw new Error('Conditional toggle was not present in the current rendered control list');
+                        currentVariationToggle.checked = false;
+                        currentVariationToggle.dispatchEvent(new Event('change', { bubbles: true }));
+                        const afterConditionalHide = await hideDependent;
+                        done({
+                            pattern: afterConditionalHide.newTabBackground.pattern,
+                            matrixControlsRemoved: afterReset.newTabBackground.controls?.['clanker-matrix-rain'] === undefined,
+                            gemDriftSpeed: afterReset.newTabBackground.controls?.['clanker-gem-drift']?.driftSpeed,
+                            retainedConditionalValue: afterConditionalHide.newTabBackground.controls?.['clanker-kene-weave']?.snakeSpeedVariation,
+                            conditionalInputHidden: document.querySelector('#background-control-clanker-kene-weave-snakeSpeedVariation') === null,
+                        });
+                    })().catch(error => done({ error: String(error), stack: error.stack }));
+                    """,
+                    "args": [],
+                },
+            )
+            assert background_controls == {"pattern": "clanker-kene-weave", "matrixControlsRemoved": True, "gemDriftSpeed": 275, "retainedConditionalValue": 45, "conditionalInputHidden": True}, background_controls
+
             # Enabling the new-tab-only restriction from Never must persist an effective bar mode in one save.
             change("setAppearance", {"showBookmarksBar": "never", "bookmarksBarOnlyOnNewTab": False})
             bookmark_bar_update = command(

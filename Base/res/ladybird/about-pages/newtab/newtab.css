@@ -126,9 +126,9 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
 .widget {
     min-width: 0;
     padding: 1rem;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface-raised);
+    border: 1px solid var(--browser-ui-card-border, var(--border));
+    border-radius: var(--browser-ui-card-radius, var(--radius));
+    background: var(--browser-ui-card-surface, color-mix(in srgb, var(--surface-raised) 90%, transparent));
 }
 .widget.width-2 { grid-column: span 2; }
 .widget-heading { margin-bottom: 0.8rem; }
@@ -138,10 +138,10 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
 .widget-drag-handle:active { cursor: grabbing; }
 .widget-drag-handle svg { display: block; width: 1rem; height: 1rem; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
 .widget-menu { position: relative; }
-.widget-menu > summary { border: 1px solid var(--border); border-radius: var(--browser-ui-control-radius, 0.7rem); background: var(--surface-raised); cursor: pointer; list-style: none; }
+.widget-menu > summary { border: 1px solid var(--border); border-radius: var(--browser-ui-control-radius, 0.7rem); background: var(--browser-ui-opaque-surface, var(--surface-raised)); cursor: pointer; list-style: none; }
 .widget-menu > summary::-webkit-details-marker { display: none; }
 .widget-menu > summary svg { width: 1.2rem; height: 1.2rem; fill: currentColor; }
-.widget-menu-items { position: absolute; z-index: 5; top: calc(100% + 0.35rem); right: 0; display: grid; min-width: 12rem; padding: 0.35rem; border: 1px solid var(--border); border-radius: var(--browser-ui-control-radius, 0.7rem); background: var(--surface); box-shadow: 0 0.8rem 2rem color-mix(in srgb, var(--text-color, CanvasText) 18%, transparent); }
+.widget-menu-items { position: absolute; z-index: 5; top: calc(100% + 0.35rem); right: 0; display: grid; min-width: 12rem; padding: 0.35rem; border: 1px solid var(--border); border-radius: var(--browser-ui-control-radius, 0.7rem); background: var(--browser-ui-opaque-surface, var(--surface)); box-shadow: 0 0.8rem 2rem color-mix(in srgb, var(--text-color, CanvasText) 18%, transparent); }
 .widget-menu-items button { min-height: 2.2rem; padding: 0.4rem 0.65rem; border: 0; border-radius: 0.4rem; background: transparent; text-align: left; }
 .widget-menu-items button:hover:not(:disabled) { background: var(--surface-raised); }
 .widget-menu-items button:disabled { opacity: 0.55; cursor: default; }
@@ -255,6 +255,6 @@ html[data-browser-ui-density="compact"] .widget { padding: 0.6rem; }
 .favorites-customize { position: static; flex: 0 0 auto; margin: 0; border: 0; padding: 0; }
 .favorites-customize > summary { display: grid; place-items: center; min-height: 2.3rem; padding: 0.35rem 0.55rem; border: 1px solid var(--border); border-radius: var(--browser-ui-control-radius, 0.65rem); background: var(--surface-raised); cursor: pointer; list-style: none; font-size: 0.85rem; }
 .favorites-customize > summary::-webkit-details-marker { display: none; }
-.favorites-customize-panel { position: absolute; z-index: 10; top: calc(100% + 0.45rem); left: 0; right: auto; width: min(38rem, calc(100vw - 2rem)); max-height: min(70vh, 34rem); overflow: auto; padding: 0.85rem; border: 1px solid var(--border); border-radius: 0.85rem; background: var(--surface-raised); box-shadow: 0 0.8rem 2.4rem color-mix(in srgb, var(--text-color, CanvasText) 20%, transparent); }
+.favorites-customize-panel { position: absolute; z-index: 10; top: calc(100% + 0.45rem); left: 0; right: auto; width: min(38rem, calc(100vw - 2rem)); max-height: min(70vh, 34rem); overflow: auto; padding: 0.85rem; border: 1px solid var(--border); border-radius: 0.85rem; background: var(--browser-ui-opaque-surface, var(--surface-raised)); box-shadow: 0 0.8rem 2.4rem color-mix(in srgb, var(--text-color, CanvasText) 20%, transparent); }
 #favorites-summary { margin: 0; }
 @media (max-width: 38rem) { .favorites-band { gap: 0.25rem; } .favorite-quick-add { flex-basis: 2rem; width: 2rem; height: 2rem; min-height: 2rem; } .favorites-customize > summary { min-height: 2rem; padding-inline: 0.4rem; } }

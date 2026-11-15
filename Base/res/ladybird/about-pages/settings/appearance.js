@@ -1,3 +1,5 @@
+import { BACKGROUND_EFFECT_CONTROLS, getBackgroundControls, normalizeBackgroundControls } from "../background-controls.js";
+
 const showMenuBar = document.querySelector("#show-menu-bar");
 const showMenuBarGroup = document.querySelector("#show-menu-bar-group");
 const showBookmarksBar = document.querySelector("#show-bookmarks-bar");
@@ -24,7 +26,11 @@ const newTabBackgroundIntensity = document.querySelector("#new-tab-background-in
 const newTabBackgroundIntensityValue = document.querySelector("#new-tab-background-intensity-value");
 const newTabBackgroundSize = document.querySelector("#new-tab-background-size");
 const newTabBackgroundSizeValue = document.querySelector("#new-tab-background-size-value");
-const DEFAULT_NEW_TAB_BACKGROUND = Object.freeze({ baseColor: "", enabled: false, pattern: "none", color: "", intensity: 0.65, size: 1 });
+const newTabBackgroundAdvancedControls = document.querySelector("#new-tab-background-advanced-controls");
+const newTabBackgroundControlList = document.querySelector("#new-tab-background-control-list");
+const newTabBackgroundControlsEmpty = document.querySelector("#new-tab-background-controls-empty");
+const newTabBackgroundResetControls = document.querySelector("#new-tab-background-reset-controls");
+const DEFAULT_NEW_TAB_BACKGROUND = Object.freeze({ baseColor: "", enabled: false, pattern: "none", color: "", intensity: 0.65, size: 1, controls: {} });
 const SUPPORTED_NEW_TAB_PATTERNS = new Set(["none", "dots", "clanker-routefield", "clanker-kene-weave", "clanker-gem-drift", "clanker-emoji-drift", "clanker-matrix-rain", "clanker-emoji-rain", "clanker-blueprint", "synapse", "rain", "constellations", "perlin-flow", "petals", "sparkles", "embers"]);
 
 function segmentedValue(control) {
@@ -37,10 +43,171 @@ function setSegmentedValue(control, value) {
 
 let APPEARANCE = {};
 let AVAILABLE_BROWSER_FONT_FAMILIES = [];
+let renderedBackgroundControlPattern = "";
+let renderedBackgroundControlValues = "";
 
 const loadFeatures = features => {
     showMenuBarGroup.classList.toggle("hidden", !features?.menuBar);
 };
+
+function backgroundControlsForSelectedPattern()
+{
+    const background = currentNewTabBackground();
+    const pattern = SUPPORTED_NEW_TAB_PATTERNS.has(background.pattern) ? background.pattern : "none";
+    return { pattern, definitions: BACKGROUND_EFFECT_CONTROLS[pattern] || [], values: getBackgroundControls(pattern, background.controls) };
+}
+
+function updateBackgroundControlValue(pattern, key, value, shouldSave)
+{
+    const background = currentNewTabBackground();
+    const controls = normalizeBackgroundControls(background.controls);
+    const patternValues = { ...(controls[pattern] || {}) };
+    patternValues[key] = value;
+    controls[pattern] = patternValues;
+    APPEARANCE.newTabBackground = { ...background, controls };
+    renderedBackgroundControlPattern = pattern;
+    renderedBackgroundControlValues = JSON.stringify(getBackgroundControls(pattern, controls));
+    if (shouldSave)
+        saveAppearance();
+}
+
+function controlValueIsVisible(definition, values)
+{
+    if (!definition.showWhen)
+        return true;
+    return values[definition.showWhen.key] === definition.showWhen.value;
+}
+
+function renderBackgroundControls({ preserveFocused = true } = {})
+{
+    if (!newTabBackgroundControlList)
+        return;
+    const { pattern, definitions, values } = backgroundControlsForSelectedPattern();
+    const serializedValues = JSON.stringify(values);
+    const hasControls = definitions.length > 0;
+    newTabBackgroundAdvancedControls.hidden = !hasControls;
+    const desiredOpen = hasControls && values.advancedSettings === true;
+    if (newTabBackgroundAdvancedControls.open !== desiredOpen)
+        newTabBackgroundAdvancedControls.open = desiredOpen;
+    if (preserveFocused && renderedBackgroundControlPattern === pattern && renderedBackgroundControlValues === serializedValues)
+        return;
+    if (preserveFocused && renderedBackgroundControlPattern === pattern && newTabBackgroundControlList.contains(document.activeElement))
+        return;
+
+    renderedBackgroundControlPattern = pattern;
+    renderedBackgroundControlValues = serializedValues;
+    newTabBackgroundControlList.replaceChildren();
+    let count = 0;
+    for (const definition of definitions) {
+        // advancedSettings is the disclosure's persisted open state, not an individual control.
+        if (definition.key === "advancedSettings")
+            continue;
+        if (!controlValueIsVisible(definition, values))
+            continue;
+
+        const row = document.createElement("div");
+        row.className = "new-tab-background-control-row";
+        row.dataset.backgroundControlKey = definition.key;
+        row.dataset.backgroundControlPattern = pattern;
+        row.id = `background-control-row-${pattern}-${definition.key}`;
+        const label = document.createElement("label");
+        label.htmlFor = `background-control-${pattern}-${definition.key}`;
+        label.textContent = definition.label;
+        row.append(label);
+
+        const inputs = document.createElement("div");
+        inputs.className = "control-inputs";
+        const id = `background-control-${pattern}-${definition.key}`;
+        if (definition.type === "toggle") {
+            const input = document.createElement("input");
+            input.type = "checkbox";
+            input.setAttribute("switch", "");
+            input.id = id;
+            input.checked = values[definition.key] === true;
+            input.dataset.backgroundControlKey = definition.key;
+            input.dataset.backgroundControlPattern = pattern;
+            input.addEventListener("change", () => {
+                updateBackgroundControlValue(pattern, definition.key, input.checked, true);
+                renderBackgroundControls({ preserveFocused: false });
+            });
+            inputs.append(input);
+        } else {
+            const range = document.createElement("input");
+            range.type = "range";
+            range.min = String(definition.min);
+            range.max = String(definition.max);
+            range.step = String(definition.step);
+            range.value = String(values[definition.key]);
+            range.id = `${id}-range`;
+            range.setAttribute("aria-label", `${definition.label} slider`);
+            range.dataset.backgroundControlKey = definition.key;
+            range.dataset.backgroundControlPattern = pattern;
+            const number = document.createElement("input");
+            number.type = "number";
+            number.min = String(definition.min);
+            number.max = String(definition.max);
+            number.step = "any";
+            number.value = String(values[definition.key]);
+            number.id = id;
+            number.setAttribute("aria-label", `${definition.label} value`);
+            number.dataset.backgroundControlKey = definition.key;
+            number.dataset.backgroundControlPattern = pattern;
+            const output = document.createElement("output");
+            output.htmlFor = `${id}-range ${id}`;
+            output.textContent = definition.unit || "";
+            const updatePairedControl = (raw, source) => {
+                if (source === number && !raw.trim())
+                    return;
+                const parsed = Number(raw);
+                if (!Number.isFinite(parsed))
+                    return;
+                const bounded = Math.max(definition.min, Math.min(definition.max, parsed));
+                if (source === range)
+                    number.value = raw;
+                else
+                    range.value = String(bounded);
+                output.textContent = definition.unit || "";
+            };
+            range.addEventListener("input", () => updatePairedControl(range.value, range));
+            number.addEventListener("input", () => updatePairedControl(number.value, number));
+            range.addEventListener("change", () => {
+                const value = Math.max(definition.min, Math.min(definition.max, Number(range.value)));
+                number.value = String(value);
+                updateBackgroundControlValue(pattern, definition.key, value, true);
+            });
+            number.addEventListener("change", () => {
+                const lastValid = getBackgroundControls(pattern, currentNewTabBackground().controls)[definition.key];
+                const raw = number.value.trim();
+                const parsed = raw ? Number(raw) : Number.NaN;
+                if (!Number.isFinite(parsed)) {
+                    number.value = String(lastValid);
+                    range.value = String(lastValid);
+                    return;
+                }
+                const bounded = Math.max(definition.min, Math.min(definition.max, parsed));
+                number.value = String(bounded);
+                range.value = String(bounded);
+                updateBackgroundControlValue(pattern, definition.key, bounded, true);
+            });
+            inputs.append(range, number, output);
+        }
+        row.append(inputs);
+        newTabBackgroundControlList.append(row);
+        count++;
+    }
+    newTabBackgroundControlsEmpty.classList.toggle("hidden", count > 0);
+    newTabBackgroundResetControls.disabled = definitions.length === 0;
+}
+
+newTabBackgroundAdvancedControls.addEventListener("toggle", () => {
+    const { pattern, definitions, values } = backgroundControlsForSelectedPattern();
+    if (definitions.length === 0)
+        return;
+    const open = newTabBackgroundAdvancedControls.open;
+    if (values.advancedSettings === open)
+        return;
+    updateBackgroundControlValue(pattern, "advancedSettings", open, true);
+});
 
 const loadSettings = settings => {
     if (!Object.hasOwn(settings, "appearance")) {
@@ -87,6 +254,7 @@ const loadSettings = settings => {
     newTabBackgroundIntensityValue.value = Number(newTabBackgroundIntensity.value).toFixed(2);
     newTabBackgroundSize.value = String(background.size ?? 1);
     newTabBackgroundSizeValue.value = `${Number(newTabBackgroundSize.value).toFixed(2)}×`;
+    renderBackgroundControls();
 };
 
 function saveAppearance() {
@@ -194,7 +362,20 @@ newTabBackgroundBaseAuto.addEventListener("change", () => {
 });
 newTabBackgroundEnabled.addEventListener("change", () => updateNewTabBackground("enabled", newTabBackgroundEnabled.checked));
 newTabBackgroundPattern.addEventListener("change", () => {
-    if (SUPPORTED_NEW_TAB_PATTERNS.has(newTabBackgroundPattern.value)) updateNewTabBackground("pattern", newTabBackgroundPattern.value);
+    if (!SUPPORTED_NEW_TAB_PATTERNS.has(newTabBackgroundPattern.value))
+        return;
+    updateNewTabBackground("pattern", newTabBackgroundPattern.value);
+    renderedBackgroundControlPattern = "";
+    renderBackgroundControls({ preserveFocused: false });
+});
+newTabBackgroundResetControls.addEventListener("click", () => {
+    const background = currentNewTabBackground();
+    const controls = { ...normalizeBackgroundControls(background.controls) };
+    delete controls[background.pattern];
+    APPEARANCE.newTabBackground = { ...background, controls };
+    renderedBackgroundControlPattern = "";
+    saveAppearance();
+    renderBackgroundControls({ preserveFocused: false });
 });
 newTabBackgroundAutoColor.addEventListener("change", () => {
     newTabBackgroundColor.disabled = newTabBackgroundAutoColor.checked;

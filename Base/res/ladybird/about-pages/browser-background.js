@@ -1,3 +1,5 @@
+import { normalizeBackgroundControls } from "./background-controls.js";
+
 /*
  * Copyright (c) 2026-present, the Ladybird developers.
  * SPDX-License-Identifier: BSD-2-Clause
@@ -9,7 +11,7 @@ const FALLBACK_ATTRIBUTE = "data-ladybird-newtab-background-fallback";
 const THEME_ATTRIBUTE = "data-ladybird-browser-theme";
 const LOW_MOTION_ATTRIBUTE = "data-ladybird-low-motion";
 const ACTIVE_ATTRIBUTE = "data-ladybird-background-active";
-const MAX_CONFIG_LENGTH = 4096;
+const MAX_CONFIG_LENGTH = 16384;
 const SUPPORTED_PATTERNS = Object.freeze([
     "none", "dots", "clanker-routefield", "clanker-kene-weave", "clanker-gem-drift",
     "clanker-emoji-drift", "clanker-matrix-rain", "clanker-emoji-rain", "clanker-blueprint",
@@ -43,6 +45,7 @@ function parseConfiguration(raw) {
             color: normalizedHex(parsed.color),
             intensity: Number.isFinite(parsed.intensity) ? Math.max(0, Math.min(1, parsed.intensity)) : DEFAULT_PREFERENCES.intensity,
             size: Number.isFinite(parsed.size) ? Math.max(0.25, Math.min(3, parsed.size)) : DEFAULT_PREFERENCES.size,
+            controls: normalizeBackgroundControls(parsed.controls),
         };
     } catch {
         return null;
