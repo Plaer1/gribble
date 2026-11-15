@@ -149,7 +149,7 @@ public:
             return;
         m_captured_pixels += physical_pixel_area;
         m_bounds |= destination;
-        m_rows.append({ .source = &row, .pixmap = move(pixmap), .destination = destination });
+        m_rows.append({ .source = &row, .pixmap = AK::move(pixmap), .destination = destination });
     }
 
     bool start()
@@ -3948,13 +3948,25 @@ void TabWidget::begin_close_tab_chrome_transition()
         m_tab_stack_strip->set_close_transition_active(true);
 
     if (!SystemAppearance::prefers_reduced_motion()) {
-        auto* overlay = new TabChromeDepartureOverlay(*this);
-        m_close_tab_chrome_overlay = overlay;
-        if (m_tab_stack_strip) {
-            for (auto* strip : m_tab_stack_strip->visible_projection_views())
-                overlay->capture_row(*strip);
-        } else {
-            overlay->capture_row(*m_tab_bar);
+        auto should_capture_departing_chrome = m_tab_bar->count() <= 2;
+        if (!should_capture_departing_chrome && m_tab_stack_strip) {
+            for (auto* strip : m_tab_stack_strip->visible_projection_views()) {
+                if (strip != &m_tab_stack_strip->primary_strip() && strip->isVisible() && strip->projection_count() <= 2) {
+                    should_capture_departing_chrome = true;
+                    break;
+                }
+            }
+        }
+
+        if (should_capture_departing_chrome) {
+            auto* overlay = new TabChromeDepartureOverlay(*this);
+            m_close_tab_chrome_overlay = overlay;
+            if (m_tab_stack_strip) {
+                for (auto* strip : m_tab_stack_strip->visible_projection_views())
+                    overlay->capture_row(*strip);
+            } else {
+                overlay->capture_row(*m_tab_bar);
+            }
         }
     }
 
