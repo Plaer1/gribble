@@ -7418,6 +7418,9 @@ void BrowserWindow::appearance_changed()
         tab.view().update_palette();
     });
     m_tabs_container->refresh_chrome_style();
+    m_tabs_container->tab_strip().update();
+    for (auto* strip : m_tabs_container->tab_strip().visible_projection_views())
+        strip->viewport()->update();
 }
 
 void BrowserWindow::config_variable_changed(WebView::ConfigVariableID variable)
