@@ -8,6 +8,8 @@
 #include <UI/Qt/Theme.h>
 
 #include <AK/NumericLimits.h>
+#include <UI/Qt/Motion.h>
+#include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/TabStripView.h>
 
 #include <QApplication>
@@ -18,6 +20,7 @@
 #include <QString>
 #include <QTimer>
 #include <QToolButton>
+#include <QVariantAnimation>
 #include <QVBoxLayout>
 
 namespace Ladybird {
@@ -68,7 +71,13 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
     m_primary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_secondary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_primary_strip->setFixedHeight(horizontal_strip_row_height);
-    m_secondary_strip->setFixedHeight(horizontal_strip_row_height);
+    m_secondary_strip->setMinimumHeight(0);
+    m_secondary_strip->setMaximumHeight(horizontal_strip_row_height);
+    register_child_row_transition(*m_secondary_strip);
+    QObject::connect(&SystemAppearance::the(), &SystemAppearance::motion_preference_changed, this, [this] {
+        for (auto& transition : m_child_row_transitions)
+            set_child_row_visible(*transition.view, transition.target_visible);
+    });
     m_breadcrumb_layout = new QHBoxLayout;
     m_breadcrumb_layout->setContentsMargins(0, 0, 0, 0);
     m_breadcrumb_layout->setSpacing(2);
@@ -336,7 +345,8 @@ void TabStackStrip::ensure_intermediate_strip_count(size_t count)
         auto row_height = m_presentation_options.show_tab_thumbnails
             ? max(m_presentation_options.horizontal_row_height, m_presentation_options.tab_thumbnail_height + 8)
             : m_presentation_options.horizontal_row_height;
-        strip->setFixedHeight(row_height);
+        strip->setMinimumHeight(0);
+        strip->setMaximumHeight(row_height);
         auto* new_tab_button = new QToolButton(strip);
         new_tab_button->setObjectName(QStringLiteral("LadybirdStackNewTabButton"));
         new_tab_button->setText(QStringLiteral("+"));
@@ -355,6 +365,8 @@ void TabStackStrip::ensure_intermediate_strip_count(size_t count)
         auto index = m_layout->indexOf(m_secondary_strip);
         m_layout->insertWidget(index < 0 ? m_layout->count() - 1 : index, strip);
         m_intermediate_strips.append(strip);
+        register_child_row_transition(*strip);
+        set_child_row_height(*strip, row_height);
         m_intermediate_new_tab_buttons.append(new_tab_button);
         m_configured_intermediate_roots.append(WebView::StackId { 0 });
         configure_projection_view(*strip, false);
@@ -364,7 +376,101 @@ void TabStackStrip::ensure_intermediate_strip_count(size_t count)
         });
     }
     for (size_t index = 0; index < m_intermediate_strips.size(); ++index)
-        m_intermediate_strips[index]->setVisible(index < count && m_mode == Mode::Horizontal && m_stack_presentation == StackPresentation::TwoLevel);
+        set_child_row_visible(*m_intermediate_strips[index], index < count && m_mode == Mode::Horizontal && m_stack_presentation == StackPresentation::TwoLevel);
+}
+
+void TabStackStrip::register_child_row_transition(TabStripView& view)
+{
+    auto* animation = new QVariantAnimation(this);
+    animation->setStartValue(0);
+    animation->setEndValue(horizontal_strip_row_height);
+    QPointer<TabStripView> guarded_view(&view);
+    QObject::connect(animation, &QVariantAnimation::valueChanged, this, [this, guarded_view](QVariant const& value) {
+        if (!guarded_view)
+            return;
+        guarded_view->setMinimumHeight(0);
+        guarded_view->setMaximumHeight(max(0, value.toInt()));
+        if (m_on_geometry_changed)
+            m_on_geometry_changed();
+    });
+    QObject::connect(animation, &QVariantAnimation::finished, this, [this, guarded_view] {
+        if (!guarded_view)
+            return;
+        auto* transition = child_row_transition(*guarded_view);
+        if (!transition)
+            return;
+        guarded_view->setMaximumHeight(transition->full_height);
+        if (transition->target_visible) {
+            guarded_view->setMinimumHeight(transition->full_height);
+            guarded_view->show();
+        } else {
+            guarded_view->setMinimumHeight(0);
+            guarded_view->hide();
+        }
+        if (m_on_geometry_changed)
+            m_on_geometry_changed();
+    });
+    m_child_row_transitions.append({ &view, animation, horizontal_strip_row_height, false });
+}
+
+TabStackStrip::ChildRowTransition* TabStackStrip::child_row_transition(TabStripView& view)
+{
+    for (auto& transition : m_child_row_transitions) {
+        if (transition.view == &view)
+            return &transition;
+    }
+    return nullptr;
+}
+
+void TabStackStrip::set_child_row_height(TabStripView& view, int height)
+{
+    auto* transition = child_row_transition(view);
+    if (!transition || transition->full_height == height)
+        return;
+    transition->full_height = height;
+    if (transition->animation->state() == QAbstractAnimation::Running)
+        transition->animation->stop();
+    view.setMinimumHeight(transition->target_visible ? height : 0);
+    view.setMaximumHeight(height);
+    view.setVisible(transition->target_visible);
+}
+
+void TabStackStrip::set_child_row_visible(TabStripView& view, bool visible)
+{
+    auto* transition = child_row_transition(view);
+    if (!transition)
+        return;
+    auto* animation = transition->animation;
+    auto can_animate = m_mode == Mode::Horizontal
+        && m_stack_presentation == StackPresentation::TwoLevel
+        && isVisible()
+        && !SystemAppearance::prefers_reduced_motion();
+    if (!can_animate) {
+        animation->stop();
+        transition->target_visible = visible;
+        view.setMaximumHeight(transition->full_height);
+        view.setMinimumHeight(visible ? transition->full_height : 0);
+        view.setVisible(visible);
+        return;
+    }
+    if (transition->target_visible == visible && animation->state() != QAbstractAnimation::Running && view.isHidden() == !visible)
+        return;
+    if (transition->target_visible == visible && animation->state() == QAbstractAnimation::Running)
+        return;
+
+    auto current_height = view.isHidden() ? 0 : view.height();
+    transition->target_visible = visible;
+    view.setMinimumHeight(0);
+    if (visible) {
+        view.setMaximumHeight(current_height);
+        view.show();
+    }
+    animation->stop();
+    animation->setStartValue(current_height);
+    animation->setEndValue(visible ? transition->full_height : 0);
+    animation->setDuration(visible ? Motion::BASE : Motion::EXIT);
+    animation->setEasingCurve(visible ? Motion::enter_easing() : Motion::exit_easing());
+    animation->start();
 }
 
 Vector<TabStripView*> TabStackStrip::all_projection_views() const
@@ -904,22 +1010,19 @@ void TabStackStrip::set_primary_width(Optional<int> width)
 
 void TabStackStrip::update_horizontal_row_heights()
 {
-    auto update_height = [this](TabStripView* view) {
-        auto row_height = m_presentation_options.show_tab_thumbnails
-            ? max(m_presentation_options.horizontal_row_height, m_presentation_options.tab_thumbnail_height + 8)
-            : m_presentation_options.horizontal_row_height;
-        view->setFixedHeight(row_height);
-    };
-
+    auto row_height = m_presentation_options.show_tab_thumbnails
+        ? max(m_presentation_options.horizontal_row_height, m_presentation_options.tab_thumbnail_height + 8)
+        : m_presentation_options.horizontal_row_height;
     if (m_mode == Mode::Horizontal && m_primary_strip)
-        update_height(m_primary_strip);
+        m_primary_strip->setFixedHeight(row_height);
     auto action_size = clamp(m_presentation_options.horizontal_row_height - 4, child_row_action_minimum_size, child_row_action_maximum_size);
     for (size_t index = 0; index < m_intermediate_strips.size(); ++index) {
-        update_height(m_intermediate_strips[index]);
+        m_intermediate_strips[index]->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        set_child_row_height(*m_intermediate_strips[index], row_height);
         m_intermediate_new_tab_buttons[index]->setFixedSize(action_size, action_size);
         m_intermediate_strips[index]->set_trailing_action_button(m_intermediate_new_tab_buttons[index]);
     }
-    update_height(m_secondary_strip);
+    set_child_row_height(*m_secondary_strip, row_height);
     m_secondary_new_tab_button->setFixedSize(action_size, action_size);
     m_secondary_strip->set_trailing_action_button(m_secondary_new_tab_button);
 }
@@ -937,11 +1040,8 @@ void TabStackStrip::set_mode(Mode mode)
         m_primary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         m_primary_strip->setFixedHeight(row_height);
         m_secondary_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        m_secondary_strip->setFixedHeight(row_height);
-        for (auto* strip : m_intermediate_strips) {
+        for (auto* strip : m_intermediate_strips)
             strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-            strip->setFixedHeight(row_height);
-        }
     } else {
         m_primary_strip->setMinimumHeight(0);
         m_primary_strip->setMaximumHeight(QWIDGETSIZE_MAX);
@@ -1399,7 +1499,7 @@ void TabStackStrip::update_projections_and_selection()
                 selection = WebView::ModelItemId::tab(m_current_tab.value());
         }
         m_primary_strip->set_selected(selection);
-        m_secondary_strip->hide();
+        set_child_row_visible(*m_secondary_strip, false);
         m_breadcrumb_layout->setEnabled(false);
         m_up_button->hide();
         for (auto* button : m_breadcrumb_buttons)
@@ -1412,7 +1512,7 @@ void TabStackStrip::update_projections_and_selection()
         m_up_button->hide();
         for (auto* button : m_breadcrumb_buttons)
             button->hide();
-        m_secondary_strip->hide();
+        set_child_row_visible(*m_secondary_strip, false);
         return;
     }
 
@@ -1427,7 +1527,7 @@ void TabStackStrip::update_projections_and_selection()
     if (m_shown_stack.has_value() && m_current_tab.has_value())
         secondary_selection = direct_child_containing(m_current_tab.value(), m_shown_stack.value());
     m_secondary_strip->set_selected(secondary_selection);
-    m_secondary_strip->setVisible(m_shown_stack.has_value());
+    set_child_row_visible(*m_secondary_strip, m_shown_stack.has_value());
     for (size_t index = 0; index < intermediate_count; ++index) {
         Optional<WebView::ModelItemId> selection;
         if (m_current_tab.has_value())

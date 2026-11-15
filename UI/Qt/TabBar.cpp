@@ -5188,7 +5188,7 @@ int TabWidget::vertical_tabs_layout_width() const
 
 bool TabWidget::should_show_window_controls_in_tab_toolbar() const
 {
-    return m_window_controls_visible && ((m_tab_bar->tab_layout() == TabLayout::Horizontal && (m_horizontal_tabs_at_bottom || !m_tabs_on_top || m_tab_bar->count() <= 1)) || (m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar()));
+    return m_window_controls_visible && (m_primary_strip_row_transition_active || (m_tab_bar->tab_layout() == TabLayout::Horizontal && (m_horizontal_tabs_at_bottom || !m_tabs_on_top || m_tab_bar->count() <= 1)) || (m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar()));
 }
 
 // The native window controls sit in the window's top left corner, so the open sidebar on the left holds them.
@@ -5234,6 +5234,15 @@ void TabWidget::update_toolbar_window_controls_visibility()
 
 void TabWidget::rebuild_layout()
 {
+    if (m_primary_strip_row_animation && m_primary_strip_row_animation->state() == QAbstractAnimation::Running)
+        m_primary_strip_row_animation->stop();
+    m_primary_strip_row_transition_active = false;
+    m_primary_strip_row_visibility_initialized = false;
+    if (m_tab_bar_row) {
+        m_tab_bar_row->setMinimumHeight(0);
+        m_tab_bar_row->setMaximumHeight(QWIDGETSIZE_MAX);
+    }
+
     // NB: Moving the page stack between layouts drops keyboard focus from the page, which leaves the window's keyboard
     //     shortcuts dead until something is clicked. Give focus back to whatever had it.
     QPointer<QWidget> focus_widget = QApplication::focusWidget();
@@ -5351,7 +5360,9 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
 {
     auto tab_height = m_tab_stack_strip ? m_tab_stack_strip->primary_strip().height() : horizontal_tab_height(*m_tab_bar);
     auto row_height = max(ChromeStyle::density_metric(HORIZONTAL_TAB_STRIP_HEIGHT, 32), tab_height + 1);
-    m_tab_bar_row->setMinimumHeight(row_height);
+    m_primary_strip_row_height = row_height;
+    m_tab_bar_row->setMinimumHeight(0);
+    m_tab_bar_row->setMaximumHeight(QWIDGETSIZE_MAX);
     m_tab_bar_row_layout->setSpacing(0);
     // Reserve the traffic-light gap only when native window controls share the tab row.
     auto leading_margin = use_native_macos_window_controls() && (m_horizontal_tabs_at_bottom || m_tabs_on_top) ? HORIZONTAL_TAB_STRIP_LEADING_MARGIN : 0;
@@ -6090,18 +6101,22 @@ void TabWidget::update_tab_button_visibility()
 
 void TabWidget::update_tab_chrome_visibility()
 {
-    m_tab_count_for_strip_visibility = m_tab_bar->count();
+    auto tab_count = m_tab_bar->count();
+    auto count_changed = tab_count != m_tab_count_for_strip_visibility;
+    m_tab_count_for_strip_visibility = tab_count;
     auto tab_layout = m_tab_bar->tab_layout();
     auto is_horizontal = tab_layout == TabLayout::Horizontal;
-    auto show_tab_strips = m_tab_bar_visible && m_tab_count_for_strip_visibility > 1;
+    auto show_tab_strips = m_tab_bar_visible && tab_count > 1;
     auto show_top_row = show_tab_strips && is_horizontal;
-    m_tab_bar_row->setVisible(show_top_row);
-    if (m_tab_stack_strip) {
+    if (m_tab_stack_strip)
         m_tab_stack_strip->setVisible(show_tab_strips);
+    auto allow_row_transition = (count_changed || m_primary_strip_row_transition_active) && m_primary_strip_row_visibility_initialized;
+    if (is_horizontal)
+        set_primary_strip_row_visible(show_top_row, allow_row_transition);
+    else if (m_tab_stack_strip)
         m_tab_stack_strip->primary_strip().setVisible(show_tab_strips);
-    } else {
+    else
         m_tab_bar->setVisible(show_tab_strips);
-    }
     m_new_tab_button->setVisible(show_tab_strips);
     m_toolbar->setVisible(m_tab_bar_visible);
     m_toolbar_placeholder->setVisible(m_tab_bar_visible && m_toolbar_follows_page_column);
@@ -6112,6 +6127,7 @@ void TabWidget::update_tab_chrome_visibility()
 
     auto show_window_controls = m_window_controls_visible
         && m_tab_bar_visible
+        && !m_primary_strip_row_transition_active
         && ((show_tab_strips && is_horizontal && !m_horizontal_tabs_at_bottom && m_tabs_on_top) || (!use_native_macos_window_controls() && toolbar_is_in_sidebar()));
     if (m_window_controls_reveal) {
         // NB: Without a toolbar row or a tab strip, nothing holds the window controls, so they stay out of sight.
@@ -6125,6 +6141,70 @@ void TabWidget::update_tab_chrome_visibility()
     update_toolbar_window_controls_visibility();
     update_all_tabs_button_host();
     update_brand_band_host();
+}
+
+void TabWidget::set_primary_strip_row_visible(bool visible, bool allow_transition)
+{
+    auto* strip = m_tab_stack_strip ? static_cast<QWidget*>(&m_tab_stack_strip->primary_strip()) : static_cast<QWidget*>(m_tab_bar);
+    auto* animation = m_primary_strip_row_animation;
+    auto can_animate = allow_transition
+        && m_primary_strip_row_visibility_initialized
+        && m_tab_bar_visible
+        && isVisible()
+        && m_tab_bar->tab_layout() == TabLayout::Horizontal
+        && !SystemAppearance::prefers_reduced_motion();
+
+    if (!m_primary_strip_row_visibility_initialized || !can_animate) {
+        if (animation)
+            animation->stop();
+        m_primary_strip_row_transition_active = false;
+        m_primary_strip_row_visibility_initialized = true;
+        m_primary_strip_row_target_visible = visible;
+        m_tab_bar_row->setMinimumHeight(visible ? m_primary_strip_row_height : 0);
+        m_tab_bar_row->setMaximumHeight(QWIDGETSIZE_MAX);
+        m_tab_bar_row->setVisible(visible);
+        strip->setVisible(visible);
+        return;
+    }
+
+    if (m_primary_strip_row_target_visible == visible
+        && (!animation || animation->state() != QAbstractAnimation::Running)
+        && m_tab_bar_row->isVisible() == visible)
+        return;
+
+    if (!animation) {
+        animation = new QVariantAnimation(this);
+        m_primary_strip_row_animation = animation;
+        connect(animation, &QVariantAnimation::valueChanged, this, [this](QVariant const& value) {
+            m_tab_bar_row->setMinimumHeight(0);
+            m_tab_bar_row->setMaximumHeight(max(0, value.toInt()));
+        });
+        connect(animation, &QVariantAnimation::finished, this, [this] {
+            m_primary_strip_row_transition_active = false;
+            m_tab_bar_row->setMaximumHeight(QWIDGETSIZE_MAX);
+            m_tab_bar_row->setMinimumHeight(m_primary_strip_row_target_visible ? m_primary_strip_row_height : 0);
+            m_tab_bar_row->setVisible(m_primary_strip_row_target_visible);
+            if (m_tab_stack_strip)
+                m_tab_stack_strip->primary_strip().setVisible(m_primary_strip_row_target_visible);
+            else
+                m_tab_bar->setVisible(m_primary_strip_row_target_visible);
+            update_tab_chrome_visibility();
+        });
+    }
+
+    auto current_height = m_tab_bar_row->isVisible() ? m_tab_bar_row->height() : 0;
+    m_primary_strip_row_target_visible = visible;
+    m_primary_strip_row_transition_active = true;
+    m_tab_bar_row->setMinimumHeight(0);
+    m_tab_bar_row->setMaximumHeight(current_height);
+    m_tab_bar_row->show();
+    strip->show();
+    animation->stop();
+    animation->setStartValue(current_height);
+    animation->setEndValue(visible ? m_primary_strip_row_height : 0);
+    animation->setDuration(visible ? Motion::BASE : Motion::EXIT);
+    animation->setEasingCurve(visible ? Motion::enter_easing() : Motion::exit_easing());
+    animation->start();
 }
 
 void TabWidget::update_brand_band_host()
@@ -6170,7 +6250,7 @@ void TabWidget::update_all_tabs_button_host()
     }
 
     auto is_horizontal = m_tab_bar->tab_layout() == TabLayout::Horizontal;
-    auto tab_controls_visible = m_window_controls_visible && m_tab_bar_visible
+    auto tab_controls_visible = m_window_controls_visible && m_tab_bar_visible && !m_primary_strip_row_transition_active
         && ((is_horizontal && m_tab_count_for_strip_visibility > 1 && !m_horizontal_tabs_at_bottom && m_tabs_on_top) || (!is_horizontal && toolbar_is_in_sidebar()));
     auto toolbar_controls_visible = m_tab_bar_visible && should_show_window_controls_in_tab_toolbar() && !toolbar_is_in_sidebar();
 

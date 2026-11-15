@@ -369,6 +369,11 @@ TabStripView::TabStripView(WebView::TabModel const& model, WebView::SessionWindo
         m_loading_activity_phase = static_cast<u8>((m_loading_activity_phase + 1) % 16);
         viewport()->update();
     });
+    QObject::connect(&SystemAppearance::the(), &SystemAppearance::motion_preference_changed, this, [this] {
+        // The strip's activity indicator uses a timer rather than a QVariantAnimation; re-evaluate it when
+        // Low motion or the platform accessibility preference changes so it can stop and resume with the page.
+        refresh_loading_activity();
+    });
     m_hover_preview_timer = new QTimer(this);
     m_hover_preview_timer->setSingleShot(true);
     m_hover_preview_timer->setInterval(350);

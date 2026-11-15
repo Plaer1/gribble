@@ -29,6 +29,7 @@ class QObject;
 class QPalette;
 class QTimer;
 class QToolButton;
+class QVariantAnimation;
 class QVBoxLayout;
 
 namespace Ladybird {
@@ -127,6 +128,13 @@ public:
     void set_memory_details_provider(Function<QString(WebView::SessionTabId)> provider);
 
 private:
+    struct ChildRowTransition {
+        TabStripView* view { nullptr };
+        QVariantAnimation* animation { nullptr };
+        int full_height { 0 };
+        bool target_visible { false };
+    };
+
     void handle_user_activation(WebView::ModelItemId);
     void handle_new_tab_button_clicked(TabStripView const&);
     void navigate_to_stack(WebView::StackId, bool preserve_current_tab);
@@ -138,6 +146,10 @@ private:
     void update_projections_and_selection();
     void update_breadcrumb_controls();
     void update_horizontal_row_heights();
+    void register_child_row_transition(TabStripView&);
+    ChildRowTransition* child_row_transition(TabStripView&);
+    void set_child_row_height(TabStripView&, int height);
+    void set_child_row_visible(TabStripView&, bool visible);
     void apply_projection_row_palettes();
     Vector<TabStripView*> all_projection_views() const;
     void configure_projection_view(TabStripView&, bool is_primary);
@@ -170,6 +182,7 @@ private:
     TabStripView* m_secondary_strip { nullptr };
     QToolButton* m_secondary_new_tab_button { nullptr };
     Vector<TabStripView*> m_intermediate_strips;
+    Vector<ChildRowTransition> m_child_row_transitions;
     Vector<QToolButton*> m_intermediate_new_tab_buttons;
     Vector<WebView::StackId> m_configured_intermediate_roots;
     QVBoxLayout* m_layout { nullptr };

@@ -1376,7 +1376,7 @@ void RadialMenuWidget::advance_spring()
 
 bool RadialMenuWidget::should_use_motion() const
 {
-    if (SystemAppearance::prefers_reduced_motion() || !m_options.motion_enabled)
+    if (SystemAppearance::user_prefers_reduced_motion() || !m_options.motion_enabled)
         return false;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
     if (m_options.respect_reduced_motion

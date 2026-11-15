@@ -515,6 +515,7 @@ private:
     int vertical_tabs_tab_width() const;
     void update_vertical_tabs_button_layout();
     void update_tab_chrome_visibility();
+    void set_primary_strip_row_visible(bool visible, bool allow_transition);
     void update_brand_band_host();
     void recreate_icons();
     void update_vertical_tabs_toggle_icon();
@@ -587,6 +588,11 @@ private:
     bool m_horizontal_tabs_at_bottom { false };
     bool m_tabs_on_top { false };
     bool m_brand_band_below_tabs { false };
+    QVariantAnimation* m_primary_strip_row_animation { nullptr };
+    int m_primary_strip_row_height { 0 };
+    bool m_primary_strip_row_visibility_initialized { false };
+    bool m_primary_strip_row_target_visible { false };
+    bool m_primary_strip_row_transition_active { false };
     bool m_everything_in_sidebar { false };
     bool m_vertical_tabs_expanded { true };
     bool m_vertical_tabs_expand_on_hover { false };
