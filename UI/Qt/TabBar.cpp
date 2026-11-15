@@ -6167,6 +6167,10 @@ void TabWidget::set_primary_strip_row_visible(bool visible, bool allow_transitio
         return;
     }
 
+    // Repeated chrome refreshes during the same count transition must not restart its duration.
+    if (m_primary_strip_row_target_visible == visible && animation && animation->state() == QAbstractAnimation::Running)
+        return;
+
     if (m_primary_strip_row_target_visible == visible
         && (!animation || animation->state() != QAbstractAnimation::Running)
         && m_tab_bar_row->isVisible() == visible)
