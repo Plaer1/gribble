@@ -164,7 +164,7 @@ RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Inte
         popup_palette.setColor(QPalette::ButtonText, text);
         popup_palette.setColor(QPalette::Mid, separator);
         popup_palette.setColor(QPalette::Highlight, Theme::accent_fill());
-        popup_palette.setColor(QPalette::HighlightedText, text);
+        popup_palette.setColor(QPalette::HighlightedText, Qt::white);
         popup_palette.setColor(QPalette::ToolTipBase, surface);
         popup_palette.setColor(QPalette::ToolTipText, text);
     };
@@ -782,8 +782,12 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
             auto icon_rect = node_rect.adjusted(node_rect.width() * 0.24, node_rect.height() * 0.24,
                 -node_rect.width() * 0.24, -node_rect.height() * 0.24);
             if (item.tint_icon) {
-                paint_palette_icon(painter, icon, icon_rect.toAlignedRect(),
-                    enabled ? palette().color(QPalette::ButtonText) : muted_text_color(background));
+                auto icon_color = palette().color(QPalette::ButtonText);
+                if (!enabled)
+                    icon_color = muted_text_color(background);
+                else if (hovered)
+                    icon_color = palette().color(QPalette::HighlightedText);
+                paint_palette_icon(painter, icon, icon_rect.toAlignedRect(), icon_color);
             } else {
                 painter.save();
                 if (!enabled)
@@ -800,7 +804,11 @@ void RadialMenuWidget::paintEvent(QPaintEvent*)
                 = hovered ? palette().color(QPalette::Highlight) : palette().color(QPalette::Window);
             if (checked && !hovered)
                 caption_background = palette().color(QPalette::AlternateBase);
-            auto text_color = enabled ? palette().color(QPalette::WindowText) : muted_text_color(caption_background);
+            auto text_color = palette().color(QPalette::WindowText);
+            if (!enabled)
+                text_color = muted_text_color(caption_background);
+            else if (hovered)
+                text_color = palette().color(QPalette::HighlightedText);
             captions.append(Caption { label_rect, AK::move(elided_label), text_color, caption_background });
         }
     }
@@ -1265,7 +1273,7 @@ void RadialMenuWidget::start_spring()
         std::fill(m_offsets.begin(), m_offsets.end(), QPointF(0, 0));
         std::fill(m_velocities.begin(), m_velocities.end(), QPointF(0, 0));
         m_motion_timer.stop();
-        update_translucent_silhouette_mask();
+        refresh_translucent_silhouette_mask_now();
         update();
         return;
     }

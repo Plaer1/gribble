@@ -35,7 +35,6 @@ const PREVIEW_HOMES = [
 ];
 const PREVIEW_HOME_BY_ID = new Map(PREVIEW_HOMES.map(home => [home.id, home]));
 const SHORTCUTS_HOME_ID = "preview-home-shortcuts";
-const CONTEXT_MENU_BRANCH_ID = "preview-context-native-menu";
 const BUILTIN_ALIAS_COMMANDS = new Map([
     ["default-back", "COMMAND_PAGE_BACK"],
     ["default-reload", "COMMAND_PAGE_REFRESH"],
@@ -46,25 +45,20 @@ const BUILTIN_ALIAS_COMMANDS = new Map([
 const NATIVE_ALIAS_STOCK_IDS = new Set(["default-back", "default-reload"]);
 const NATIVE_HOME_SAMPLES = new Map([
     ["preview-home-navigation", [
-        { id: "native-nav-back", aliasId: "default-back", label: "Native sample · Back", icon: "page-back.svg" },
-        { id: "native-nav-forward", label: "Native sample · Forward", icon: "page-forward.svg" },
-        { id: "native-nav-reload", aliasId: "default-reload", label: "Native sample · Reload", icon: "page-refresh.svg" },
+        { id: "native-nav-back", aliasId: "default-back", contexts: ["page"], label: "Native sample · Back", icon: "page-back.svg" },
+        { id: "native-nav-forward", contexts: ["page"], label: "Native sample · Forward", icon: "page-forward.svg" },
+        { id: "native-nav-reload", aliasId: "default-reload", contexts: ["page"], label: "Native sample · Reload", icon: "page-refresh.svg" },
     ]],
     ["preview-home-page", [
-        { id: "native-page-copy-url", label: "Native sample · Copy page URL", icon: "page-copy-url.svg" },
-        { id: "native-page-screenshot", label: "Native sample · Take screenshot", icon: "page-take-screenshot.svg" },
-        { id: "native-page-report", label: "Native sample · Report website issue", icon: "page-report-issue.svg" },
-        { id: "native-page-source", label: "Native sample · View source", icon: "page-view-source.svg" },
+        { id: "native-page-source", contexts: ["page"], label: "Native sample · View page source", icon: "page-view-source.svg" },
+        { id: "native-page-report", contexts: ["page"], label: "Native sample · Report website issue", icon: "page-report-issue.svg" },
+        { id: "native-page-screenshot", contexts: ["page"], label: "Native sample · Take screenshot", icon: "page-take-screenshot.svg" },
     ]],
     ["preview-home-site", [
         { id: "native-site-block-element", label: "Native sample · Block element", icon: "page-block-element.svg" },
         { id: "native-site-temporary-hide", label: "Native sample · Temporarily hide element", icon: "page-zap-element.svg" },
     ]],
-    ["preview-home-tools", [
-        { id: "native-tools-inspect", label: "Native sample · Inspect element", icon: "page-zap-element.svg" },
-    ]],
 ]);
-const BRANCH_SUPPRESSED_ALIAS_IDS = new Set(["default-back", "default-reload"]);
 const FIELD_MENUS = [
     { id: "view", title: "View", open: true },
     { id: "motion", title: "Motion" },
@@ -72,7 +66,7 @@ const FIELD_MENUS = [
 ];
 const FIELD_GROUPS = [
     { id: "activation", menu: "more", title: "Activation and selection", fields: ["holdDelayMs", "quickClick", "selectionMode", "includeChromeMenus"] },
-    { id: "layout", menu: "more", title: "Layout and placement", fields: ["layout", "radius", "nodeSize", "itemsPerRing", "startAngle", "clockwise", "edgePolicy", "nativePlacement"] },
+    { id: "layout", menu: "more", title: "Layout and placement", fields: ["layout", "radius", "nodeSize", "itemsPerRing", "startAngle", "clockwise", "edgePolicy"] },
     { id: "submenus", menu: "more", title: "Submenus and targeting", fields: ["submenuLayout", "ringGap", "fanSweep", "submenuCurve", "submenuDistance", "submenuDelayMs", "deadZone", "hysteresis", "centerAction"] },
     { id: "appearance", menu: "view", title: "Items and labels", fields: ["viewMode", "showConnections", "labelWidth", "showDisabled", "menuOpacity", "hoverScale"] },
     { id: "motion", menu: "motion", title: "Motion and gravity", fields: ["motionEnabled", "stiffness", "damping", "mass", "attraction", "repulsion", "respectReducedMotion"] },
@@ -99,7 +93,6 @@ const FIELDS = {
     hysteresis: { label: "Selection hysteresis", type: "range", min: 0, max: 48, step: 1, unit: "px", help: "Keeps a choice stable near item boundaries." },
     centerAction: { label: "Center action", type: "select", values: ["back", "cancel"], labels: ["Go back", "Cancel menu"], help: "The center node remains a safe way to leave the current level." },
     edgePolicy: { label: "Near screen edges", type: "select", values: ["flow", "fit", "clamp"], labels: ["Soft space-filling flow", "Fit menu on screen", "Clamp the origin"], help: "Flow packs full-size targets into available edge or corner space. Preview the origin at an edge or corner above." },
-    nativePlacement: { label: "Native action placement", type: "select", values: ["mixed", "branch"], labels: ["Mix with shortcuts", "Keep native actions in a branch"], help: "All native actions remain available in either organization." },
     viewMode: { label: "Icon and label layout", type: "select", values: ["icons-labels", "icons", "labels"], labels: ["Icons and labels", "Icons only", "Labels only"], help: "Controls how radial targets are presented. Native actions keep their own icon when available." },
     showConnections: { label: "Show radial connections", type: "bool", help: "Draw subtle connectors between the menu origin and its targets." },
     labelWidth: { label: "Maximum label width", type: "range", min: 72, max: 240, step: 1, unit: "px", help: "Wraps long names instead of clipping them." },
@@ -353,6 +346,8 @@ function validateConfiguration(config)
     const radial = config.radial;
     if (!radial || typeof radial !== "object" || Array.isArray(radial))
         return "Mouse radial settings are missing.";
+    if (Object.hasOwn(radial, "nativePlacement") && !["mixed", "branch"].includes(radial.nativePlacement))
+        return "Legacy native action placement has an unsupported choice.";
     for (const [key, definition] of Object.entries(FIELDS)) {
         const value = radial[key];
         if (definition.type === "bool") {
@@ -702,39 +697,44 @@ function nativeSample(id, label, icon)
 function nativeContextPreviewEntries(context)
 {
     const labels = {
-        link: [["native-context-open-link", "Native sample · Open link in new tab", "new-tab-link.svg"], ["native-context-copy-link", "Native sample · Copy link URL", "copy-hovered-link-url.svg"]],
-        image: [["native-context-open-image", "Native sample · Open image", "image-open.svg"], ["native-context-save-image", "Native sample · Save image", "image-save.svg"], ["native-context-copy-image", "Native sample · Copy image", "image-copy.svg"]],
-        media: [["native-context-play-media", "Native sample · Play media", "media-play.svg"], ["native-context-pause-media", "Native sample · Pause media", "media-pause.svg"], ["native-context-mute-media", "Native sample · Mute media", "media-mute.svg"]],
-        editable: [["native-context-undo", "Native sample · Undo", "edit-undo.svg"], ["native-context-redo", "Native sample · Redo", "edit-redo.svg"], ["native-context-cut", "Native sample · Cut", "edit-cut.svg"], ["native-context-paste", "Native sample · Paste", "edit-paste.svg"]],
+        link: [["native-context-open-link", "Native sample · Open link in new tab", "new-tab-link.svg"], ["native-context-copy-link", "Native sample · Copy link URL", "copy-hovered-link-url.svg"], ["native-context-download-link", "Native sample · Download linked file", "download-hovered-link.svg"], ["native-context-save-link", "Native sample · Save link as", "save-hovered-link-as.svg"]],
+        image: [["native-context-open-image-tab", "Native sample · Open image in new tab", "new-tab-link.svg"], ["native-context-open-image", "Native sample · Open image", "image-open.svg"], ["native-context-copy-image", "Native sample · Copy image", "image-copy.svg"], ["native-context-copy-image-url", "Native sample · Copy image address", "page-copy-url.svg"], ["native-context-save-image", "Native sample · Save image as", "image-save.svg"]],
+        media: [["native-context-play-media", "Native sample · Play media", "media-play.svg"], ["native-context-mute-media", "Native sample · Mute media", "media-mute.svg"], ["native-context-media-controls", "Native sample · Show media controls", "media-pause.svg"]],
+        editable: [["native-context-cut", "Native sample · Cut", "edit-cut.svg"], ["native-context-copy", "Native sample · Copy", "edit-copy.svg"], ["native-context-paste", "Native sample · Paste", "edit-paste.svg"], ["native-context-select-all", "Native sample · Select all", "edit-copy.svg"]],
         selection: [["native-context-copy-selection", "Native sample · Copy selection", "edit-copy.svg"], ["native-context-search-selection", "Native sample · Search selected text", "page-find.svg"]],
     }[context] ?? [];
     return labels.map(([id, label, icon]) => nativeSample(id, label, icon));
 }
 
-function nativeBranchMenuPreviewEntries(context)
+function nativeRootPreviewEntries(context)
 {
-    const entries = [
-        nativeSample("native-branch-back", "Native sample · Back", "page-back.svg"),
-        nativeSample("native-branch-forward", "Native sample · Forward", "page-forward.svg"),
-        nativeSample("native-branch-reload", "Native sample · Reload", "page-refresh.svg"),
-        nativeSample("native-branch-copy-page-url", "Native sample · Copy page URL", "page-copy-url.svg"),
-        nativeSample("native-branch-screenshot", "Native sample · Take screenshot", "page-take-screenshot.svg"),
-        nativeSample("native-branch-report", "Native sample · Report website issue", "page-report-issue.svg"),
-        nativeSample("native-branch-source", "Native sample · View source", "page-view-source.svg"),
-        nativeSample("native-branch-block-element", "Native sample · Block element", "page-block-element.svg"),
-        nativeSample("native-branch-temporary-hide", "Native sample · Temporarily hide element", "page-zap-element.svg"),
-        nativeSample("native-branch-inspect", "Native sample · Inspect element", "page-zap-element.svg"),
-        ...nativeContextPreviewEntries(context),
-    ];
+    if (!draft.radial.includeChromeMenus)
+        return [];
+
+    // These are read-only examples of native actions. The real radial menu keeps
+    // each QAction at root in source order; this preview never invents category
+    // or whole-menu wrappers for them.
+    const samplesFor = homeId => (NATIVE_HOME_SAMPLES.get(homeId) ?? [])
+        .filter(sample => !sample.contexts || sample.contexts.includes(context))
+        .map(nativeHomeSample);
+    const entries = [];
+    if (context === "page")
+        entries.push(...samplesFor("preview-home-navigation"));
+    entries.push(...nativeContextPreviewEntries(context));
+    if (["page", "link", "editable", "selection"].includes(context))
+        entries.push(...samplesFor("preview-home-site"));
+    if (context === "page")
+        entries.push(...samplesFor("preview-home-page"));
+    if (context === "page")
+        entries.push(nativeSample("native-page-inspect", "Native sample · Inspect element", "page-zap-element.svg"));
+    entries.push(nativeSample("native-page-copy-url", "Native sample · Copy page URL", "page-copy-url.svg"));
     return entries;
 }
 
 function availablePreviewEntry(entry)
 {
     const available = entry.kind !== "command" || catalogById.has(entry.command);
-    const nativeAlias = entry.previewNativeAlias === true && draft.radial.includeChromeMenus
-        && NATIVE_ALIAS_STOCK_IDS.has(entry.id) && BUILTIN_ALIAS_COMMANDS.get(entry.id) === entry.command;
-    return { ...entry, available, previewNativeAlias: nativeAlias };
+    return { ...entry, available };
 }
 
 function isStockAlias(entry)
@@ -744,30 +744,11 @@ function isStockAlias(entry)
 
 function nativeHomeSample(sample)
 {
-    return nativeSample(sample.id, sample.label, sample.icon);
+    return { ...nativeSample(sample.id, sample.label, sample.icon), aliasId: sample.aliasId };
 }
 
 function previewHomeEntries(homeId)
 {
-    const includeNative = draft.radial.includeChromeMenus;
-    const placement = draft.radial.nativePlacement;
-    if (homeId === "preview-home-context") {
-        if (!includeNative)
-            return [];
-        if (placement === "branch") {
-            return [{
-                id: CONTEXT_MENU_BRANCH_ID,
-                kind: "submenu",
-                label: "Native context menu",
-                icon: "browser-action.svg",
-                previewOnly: true,
-                previewHome: true,
-                previewDescription: "Read-only representative of the original native context menu for the selected context.",
-            }];
-        }
-        return nativeContextPreviewEntries(previewContext.value);
-    }
-
     if (homeId === SHORTCUTS_HOME_ID) {
         return draft.radial.entries
             .filter(entry => !isStockAlias(entry) && contextMatches(entry, previewContext.value))
@@ -781,30 +762,22 @@ function previewHomeEntries(homeId)
     const entries = [];
     for (const id of home.entryIds ?? []) {
         const entry = draft.radial.entries.find(candidate => candidate.id === id);
-        if (isStockAlias(entry) && contextMatches(entry, previewContext.value)) {
-            if (placement === "branch" && includeNative && BRANCH_SUPPRESSED_ALIAS_IDS.has(entry.id))
-                continue;
-            const available = entry.kind !== "command" || catalogById.has(entry.command);
-            if (draft.radial.showDisabled || available)
-                entries.push(availablePreviewEntry({ ...entry, previewNativeAlias: NATIVE_ALIAS_STOCK_IDS.has(entry.id) }));
-        }
-    }
-
-    if (!includeNative || placement !== "mixed")
-        return entries;
-    const samples = NATIVE_HOME_SAMPLES.get(homeId) ?? [];
-    for (const sample of samples) {
-        const alias = sample.aliasId ? draft.radial.entries.find(entry => entry.id === sample.aliasId) : null;
-        if (sample.aliasId && isStockAlias(alias) && contextMatches(alias, previewContext.value))
+        if (!entry || !isStockAlias(entry) || !contextMatches(entry, previewContext.value))
             continue;
-        entries.push(nativeHomeSample(sample));
+        // Back and Reload are already represented by their native QAction at root.
+        // Keep the stored rows editable in the tree but do not show a duplicate.
+        if (draft.radial.includeChromeMenus && NATIVE_ALIAS_STOCK_IDS.has(entry.id)
+            && nativeRootPreviewEntries(previewContext.value).some(sample => sample.aliasId === entry.id))
+            continue;
+        const available = entry.kind !== "command" || catalogById.has(entry.command);
+        if (draft.radial.showDisabled || available)
+            entries.push(availablePreviewEntry(entry));
     }
     return entries;
 }
+
 function currentPreviewEntries()
 {
-    if (previewParentId === CONTEXT_MENU_BRANCH_ID)
-        return draft.radial.includeChromeMenus ? nativeBranchMenuPreviewEntries(previewContext.value) : [];
     if (previewParentId !== null) {
         const nodes = parentEntries(previewParentId) ?? [];
         return nodes.filter(entry => contextMatches(entry, previewContext.value))
@@ -814,9 +787,12 @@ function currentPreviewEntries()
     if (previewHomeId !== null)
         return previewHomeEntries(previewHomeId);
 
-    return PREVIEW_HOMES.map(home => {
+    const roots = nativeRootPreviewEntries(previewContext.value);
+    for (const home of PREVIEW_HOMES) {
         const children = previewHomeEntries(home.id);
-        return {
+        if (children.length === 0)
+            continue;
+        roots.push({
             id: home.id,
             kind: "submenu",
             label: home.label,
@@ -824,10 +800,10 @@ function currentPreviewEntries()
             icon: home.icon,
             previewOnly: true,
             previewHome: true,
-            previewDisabled: children.length === 0,
-            previewDescription: children.length === 0 ? `${home.label} is empty for this preview context.` : `Open ${home.label} preview home.`,
-        };
-    });
+            previewDescription: `Open the configured ${home.label} shortcuts.`,
+        });
+    }
+    return roots;
 }
 
 function updateBreadcrumb()
@@ -835,9 +811,7 @@ function updateBreadcrumb()
     const names = [];
     if (previewHomeId)
         names.push(PREVIEW_HOME_BY_ID.get(previewHomeId)?.label ?? "Preview home");
-    if (previewParentId === CONTEXT_MENU_BRANCH_ID) {
-        names.push("Native context menu");
-    } else if (previewParentId) {
+    if (previewParentId) {
         let parent = previewParentId;
         while (parent) {
             const found = findEntry(parent);
@@ -852,7 +826,7 @@ function updateBreadcrumb()
     const contextLabel = previewContext.options[previewContext.selectedIndex]?.textContent ?? "Page background";
     document.querySelector("#mouse-preview-breadcrumb").textContent = names.length
         ? `Preview · ${contextLabel} · ${names.join(" / ")}`
-        : `Preview · ${contextLabel} · Category homes`;
+        : `Preview · ${contextLabel} · Native actions and configured shortcuts`;
     document.querySelector("#mouse-preview-back").disabled = previewParentId === null && previewHomeId === null;
 }
 
@@ -949,14 +923,6 @@ function enterPreviewBranch(id)
         preview.centerView();
         return;
     }
-    if (id === CONTEXT_MENU_BRANCH_ID) {
-        previewHomeId = "preview-home-context";
-        previewParentId = CONTEXT_MENU_BRANCH_ID;
-        selectedEntryId = null;
-        renderEditor();
-        preview.centerView();
-        return;
-    }
     enterFolder(id);
 }
 
@@ -974,9 +940,7 @@ function enterFolder(id)
 
 function leaveFolder()
 {
-    if (previewParentId === CONTEXT_MENU_BRANCH_ID) {
-        previewParentId = null;
-    } else if (previewParentId) {
+    if (previewParentId) {
         const found = findEntry(previewParentId);
         previewParentId = found?.parent?.id ?? null;
         if (previewParentId === null)
