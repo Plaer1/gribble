@@ -155,6 +155,7 @@ function renderBackgroundControls({ preserveFocused = true } = {})
             const output = document.createElement("output");
             output.htmlFor = `${id}-range ${id}`;
             output.textContent = definition.unit || "";
+            let lastDisplayedRangeValue = range.value;
             const updatePairedControl = (raw, source) => {
                 if (source === number && !raw.trim())
                     return;
@@ -162,18 +163,31 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                 if (!Number.isFinite(parsed))
                     return;
                 const bounded = Math.max(definition.min, Math.min(definition.max, parsed));
-                if (source === range)
-                    number.value = raw;
-                else
+                if (source === range) {
+                    number.value = range.value;
+                } else {
                     range.value = String(bounded);
+                    lastDisplayedRangeValue = range.value;
+                }
                 output.textContent = definition.unit || "";
             };
             let rangeDirty = false;
             range.addEventListener("input", () => {
-                updatePairedControl(range.value, range);
+                const displayedValue = range.value;
+                if (displayedValue === lastDisplayedRangeValue)
+                    return;
+                lastDisplayedRangeValue = displayedValue;
+                updatePairedControl(displayedValue, range);
                 rangeDirty = true;
             });
             number.addEventListener("input", () => updatePairedControl(number.value, number));
+            const rangePrecision = (() => {
+                const text = String(definition.step).toLowerCase();
+                const [coefficient, exponentText] = text.split("e");
+                const fractionalDigits = coefficient.includes(".") ? coefficient.length - coefficient.indexOf(".") - 1 : 0;
+                const exponent = exponentText ? Number(exponentText) : 0;
+                return Math.max(0, Math.min(12, fractionalDigits - exponent));
+            })();
             const commitRangeValue = () => {
                 if (!rangeDirty)
                     return;
@@ -181,9 +195,12 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                 const parsed = Number(range.value);
                 if (!Number.isFinite(parsed))
                     return;
-                const value = Math.max(definition.min, Math.min(definition.max, parsed));
+                const bounded = Math.max(definition.min, Math.min(definition.max, parsed));
+                const precisionScale = 10 ** rangePrecision;
+                const value = Math.round(bounded * precisionScale) / precisionScale;
                 number.value = String(value);
                 range.value = String(value);
+                lastDisplayedRangeValue = range.value;
                 const lastValid = getBackgroundControls(pattern, currentNewTabBackground().controls)[definition.key];
                 if (Object.is(lastValid, value))
                     return;
@@ -200,11 +217,13 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                 if (!Number.isFinite(parsed)) {
                     number.value = String(lastValid);
                     range.value = String(lastValid);
+                    lastDisplayedRangeValue = range.value;
                     return;
                 }
                 const bounded = Math.max(definition.min, Math.min(definition.max, parsed));
                 number.value = String(bounded);
                 range.value = String(bounded);
+                lastDisplayedRangeValue = range.value;
                 updateBackgroundControlValue(pattern, definition.key, bounded, true);
             });
             inputs.append(range, number, output);
