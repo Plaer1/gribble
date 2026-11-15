@@ -39,6 +39,7 @@ static Ladybird::SiteSettingsPopover::Site site_for(String host = "example.com"_
         .origin = URL::Origin { "https"_string, URL::Host { host }, {} },
         .host_for_settings = move(host),
         .is_private = is_private,
+        .page_url = "https://example.com/"_string,
         .favicon = {},
         .content_blocking = {},
         .permissions = {},

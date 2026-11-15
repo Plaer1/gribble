@@ -45,6 +45,11 @@ public:
         return view.audio_button_rect(index);
     }
 
+    static QRect item_rect(TabStripView const& view, size_t index)
+    {
+        return view.item_rect(index);
+    }
+
     static bool close_button_visible(TabStripView const& view, ModelItemId item)
     {
         return view.close_button_visible(item);
@@ -509,7 +514,7 @@ TEST_CASE(projected_audio_control_toggles_without_selecting_or_activating_leaf)
     index = Ladybird::TabStripViewTestAccess::index_of(view, ModelItemId::tab(2));
     ASSERT(index.has_value());
     auto audio_rect = Ladybird::TabStripViewTestAccess::audio_button_rect(view, index.value());
-    auto row_rect = view.item_rect(index.value());
+    auto row_rect = Ladybird::TabStripViewTestAccess::item_rect(view, index.value());
     EXPECT(row_rect.contains(audio_rect));
     if (audio_rect.intersects(Ladybird::TabStripViewTestAccess::close_button_rect(view, index.value())))
         EXPECT(!Ladybird::TabStripViewTestAccess::close_button_visible(view, ModelItemId::tab(2)));
@@ -518,7 +523,7 @@ TEST_CASE(projected_audio_control_toggles_without_selecting_or_activating_leaf)
     index = Ladybird::TabStripViewTestAccess::index_of(view, ModelItemId::tab(2));
     ASSERT(index.has_value());
     audio_rect = Ladybird::TabStripViewTestAccess::audio_button_rect(view, index.value());
-    row_rect = view.item_rect(index.value());
+    row_rect = Ladybird::TabStripViewTestAccess::item_rect(view, index.value());
     EXPECT(row_rect.contains(audio_rect));
     if (audio_rect.intersects(Ladybird::TabStripViewTestAccess::close_button_rect(view, index.value())))
         EXPECT(!Ladybird::TabStripViewTestAccess::close_button_visible(view, ModelItemId::tab(2)));

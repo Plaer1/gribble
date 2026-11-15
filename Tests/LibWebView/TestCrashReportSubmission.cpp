@@ -22,11 +22,11 @@ static constexpr auto report_text = "Ladybird crash report, format 1\nProcess: W
 TEST_CASE(crash_report_submission_stays_local)
 {
     Test::HeadlessTestEnvironment environment { "TestCrashReportSubmission"sv };
-    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto app = TRY_OR_FAIL(environment.create_application());
 
     auto directory = LexicalPath::join(environment.directory(), "CrashReports"sv).string();
     auto reports = MUST(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
-    auto name = "2026-11-15T12-00-00Z-WebContent-local.txt"_byte_string;
+    auto name = ByteString { "2026-11-15T12-00-00Z-WebContent-local.txt"sv };
     auto file = MUST(reports.open(name, Core::File::OpenMode::Write));
     MUST(file->write_until_depleted(report_text.bytes()));
 
@@ -55,7 +55,7 @@ TEST_CASE(crash_report_submission_stays_local)
     MUST(Core::Environment::set("LADYBIRD_REPORTS_ENDPOINT"sv, "http://127.0.0.1:9/collect"sv, Core::Environment::Overwrite::Yes));
     WebView::ReportSubmission::Contents contents;
     contents.kind = "crash"sv;
-    contents.client_version = "1.0"_byte_string;
+    contents.client_version = ByteString { "1.0"sv };
     WebView::ReportSubmission::Payload payload;
     payload.manifest = WebView::ReportSubmission::build_manifest(contents, {});
     auto submission = WebView::ReportSubmission::create(move(payload));
