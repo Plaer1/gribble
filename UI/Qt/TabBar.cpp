@@ -90,6 +90,118 @@ namespace Ladybird {
 
 static constexpr auto LADYBIRD_TAB_MIME_TYPE = "application/x-ladybird-tab";
 static constexpr int HORIZONTAL_TAB_STRIP_HEIGHT = 35;
+
+class TabChromeDepartureOverlay final : public QWidget {
+public:
+    explicit TabChromeDepartureOverlay(QWidget& host)
+        : QWidget(&host)
+        , m_host(&host)
+    {
+        setObjectName(QStringLiteral("TabChromeDepartureOverlay"));
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_NoSystemBackground);
+        setAttribute(Qt::WA_TranslucentBackground);
+        setFocusPolicy(Qt::NoFocus);
+
+        m_animation = new QVariantAnimation(this);
+        m_animation->setDuration(Motion::EXIT);
+        m_animation->setEasingCurve(Motion::exit_easing());
+        m_animation->setStartValue(0.0);
+        m_animation->setEndValue(1.0);
+        QObject::connect(m_animation, &QVariantAnimation::valueChanged, this, [this](QVariant const& value) {
+            m_progress = value.toDouble();
+            update();
+        });
+        QObject::connect(m_animation, &QVariantAnimation::finished, this, [this] {
+            hide();
+            deleteLater();
+        });
+    }
+
+    void capture_row(QWidget& row)
+    {
+        if (!m_host || !row.isVisible())
+            return;
+        auto row_origin = row.mapTo(m_host, QPoint {});
+        auto destination = QRect(row_origin, row.size()).intersected(m_host->rect());
+        if (destination.isEmpty())
+            return;
+        auto device_pixel_ratio = row.devicePixelRatioF();
+        if (!qIsFinite(device_pixel_ratio) || device_pixel_ratio <= 0)
+            return;
+        auto remaining_pixel_budget = maximum_capture_pixels - m_captured_pixels;
+        auto physical_width_as_real = destination.width() * device_pixel_ratio;
+        auto physical_height_as_real = destination.height() * device_pixel_ratio;
+        if (!qIsFinite(physical_width_as_real) || !qIsFinite(physical_height_as_real)
+            || physical_width_as_real <= 0 || physical_height_as_real <= 0
+            || physical_width_as_real > remaining_pixel_budget || physical_height_as_real > remaining_pixel_budget)
+            return;
+        auto physical_width = static_cast<qint64>(qCeil(physical_width_as_real));
+        auto physical_height = static_cast<qint64>(qCeil(physical_height_as_real));
+        if (physical_width <= 0 || physical_height <= 0 || physical_width > remaining_pixel_budget / physical_height)
+            return;
+        auto crop = destination.translated(-row_origin);
+        auto pixmap = row.grab(crop);
+        if (pixmap.isNull())
+            return;
+        auto physical_pixel_area = static_cast<qint64>(pixmap.width()) * pixmap.height();
+        if (physical_pixel_area <= 0 || physical_pixel_area > remaining_pixel_budget)
+            return;
+        m_captured_pixels += physical_pixel_area;
+        m_bounds |= destination;
+        m_rows.append({ .source = &row, .pixmap = move(pixmap), .destination = destination });
+    }
+
+    bool start()
+    {
+        if (!m_host)
+            return false;
+        m_rows.remove_all_matching([](auto const& row) {
+            return row.source && row.source->isVisible();
+        });
+        if (m_rows.is_empty() || SystemAppearance::prefers_reduced_motion())
+            return false;
+        m_bounds = {};
+        for (auto const& row : m_rows)
+            m_bounds |= row.destination;
+        if (m_bounds.isEmpty())
+            return false;
+        setGeometry(m_bounds);
+        raise();
+        show();
+        m_animation->start();
+        return true;
+    }
+
+protected:
+    void paintEvent(QPaintEvent* event) override
+    {
+        QPainter painter(this);
+        painter.setCompositionMode(QPainter::CompositionMode_Source);
+        painter.fillRect(event->rect(), Qt::transparent);
+        painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        painter.setOpacity(1.0 - m_progress);
+        for (auto const& row : m_rows) {
+            auto destination = row.destination.translated(-m_bounds.topLeft()).translated(0, -qRound(3.0 * m_progress));
+            painter.drawPixmap(destination, row.pixmap);
+        }
+    }
+
+private:
+    struct Row {
+        QPointer<QWidget> source;
+        QPixmap pixmap;
+        QRect destination;
+    };
+
+    static constexpr qint64 maximum_capture_pixels = 1'500'000;
+    QPointer<QWidget> m_host;
+    Vector<Row> m_rows;
+    qint64 m_captured_pixels { 0 };
+    QRect m_bounds;
+    QVariantAnimation* m_animation { nullptr };
+    qreal m_progress { 0 };
+};
 static QPalette tab_stack_strip_palette(QPalette palette)
 {
     auto strip = ChromeStyle::chrome_tab_strip_background(palette);
@@ -3824,6 +3936,84 @@ ErrorOr<void> TabWidget::bind_stack_model(WebView::TabModel& model, WebView::Ses
     return {};
 }
 
+void TabWidget::begin_close_tab_chrome_transition()
+{
+    cancel_close_tab_chrome_transition();
+    m_close_tab_chrome_transition_active = true;
+
+    // Settle any opening row first. The close will then change the final layout
+    // synchronously, before BrowserWindow activates the survivor.
+    set_primary_strip_row_visible(m_primary_strip_row_target_visible, false);
+    if (m_tab_stack_strip)
+        m_tab_stack_strip->set_close_transition_active(true);
+
+    if (!SystemAppearance::prefers_reduced_motion()) {
+        auto* overlay = new TabChromeDepartureOverlay(*this);
+        m_close_tab_chrome_overlay = overlay;
+        if (m_tab_stack_strip) {
+            for (auto* strip : m_tab_stack_strip->visible_projection_views())
+                overlay->capture_row(*strip);
+        } else {
+            overlay->capture_row(*m_tab_bar);
+        }
+    }
+
+    // QStackedWidget may synchronously select and paint its next page while a
+    // tab is removed. Hold those updates until the final strip geometry has
+    // been laid out, so the surviving page's first frame uses its final origin.
+    m_close_transition_stacked_updates_were_enabled = m_stacked_widget && m_stacked_widget->updatesEnabled();
+    if (m_close_transition_stacked_updates_were_enabled)
+        m_stacked_widget->setUpdatesEnabled(false);
+}
+
+void TabWidget::finish_close_tab_chrome_transition()
+{
+    if (!m_close_tab_chrome_transition_active)
+        return;
+
+    // Apply final toolbar/strip geometry while page activation is still pending.
+    update_tab_layout();
+    if (m_main_layout)
+        m_main_layout->activate();
+    if (m_page_column_layout)
+        m_page_column_layout->activate();
+    if (m_tab_bar_row_layout)
+        m_tab_bar_row_layout->activate();
+    if (m_stacked_widget && m_stacked_widget->layout())
+        m_stacked_widget->layout()->activate();
+
+    m_close_tab_chrome_transition_active = false;
+    if (m_tab_stack_strip)
+        m_tab_stack_strip->set_close_transition_active(false);
+    if (m_stacked_widget && m_close_transition_stacked_updates_were_enabled) {
+        m_stacked_widget->setUpdatesEnabled(true);
+        m_stacked_widget->update();
+    }
+    m_close_transition_stacked_updates_were_enabled = false;
+
+    auto* overlay = static_cast<TabChromeDepartureOverlay*>(m_close_tab_chrome_overlay.data());
+    if (!overlay)
+        return;
+    if (!overlay->start())
+        cancel_close_tab_chrome_transition();
+}
+
+void TabWidget::cancel_close_tab_chrome_transition()
+{
+    m_close_tab_chrome_transition_active = false;
+    if (m_stacked_widget && m_close_transition_stacked_updates_were_enabled) {
+        m_stacked_widget->setUpdatesEnabled(true);
+        m_stacked_widget->update();
+    }
+    m_close_transition_stacked_updates_were_enabled = false;
+    if (m_tab_stack_strip)
+        m_tab_stack_strip->set_close_transition_active(false);
+    if (auto* overlay = m_close_tab_chrome_overlay.data()) {
+        m_close_tab_chrome_overlay = nullptr;
+        delete overlay;
+    }
+}
+
 void TabWidget::add_tab(Tab* widget, QString const& label)
 {
     insert_tab(m_tab_bar->count(), widget, label);
@@ -3986,6 +4176,8 @@ void TabWidget::ScopedDeferredTabInsertBatch::finish()
 
 void TabWidget::insert_tab(int index, Tab* widget, QString const& label)
 {
+    if (!m_close_tab_chrome_transition_active)
+        cancel_close_tab_chrome_transition();
     auto defer_chrome_update = m_deferred_tab_insert_batch_is_active;
     if (defer_chrome_update)
         m_deferred_tab_insert_batch_needs_chrome_update = true;
@@ -4330,6 +4522,8 @@ void TabWidget::set_tab_bar_visible(bool visible)
 {
     if (m_tab_bar_visible == visible)
         return;
+    if (!m_close_tab_chrome_transition_active)
+        cancel_close_tab_chrome_transition();
 
     m_tab_bar_visible = visible;
 
@@ -4354,6 +4548,8 @@ void TabWidget::set_tab_bar_visible(bool visible)
 void TabWidget::set_window_controls_visible(bool visible)
 {
     auto changed = m_window_controls_visible != visible;
+    if (changed && !m_close_tab_chrome_transition_active)
+        cancel_close_tab_chrome_transition();
     m_window_controls_visible = visible;
     update_toolbar_window_controls_visibility();
     update_tab_chrome_visibility();
@@ -4387,6 +4583,8 @@ void TabWidget::set_tabs_on_top(bool value)
 
 void TabWidget::set_brand_band_below_tabs(bool)
 {
+    if (!m_close_tab_chrome_transition_active)
+        cancel_close_tab_chrome_transition();
     // Kept as a compatibility setter for persisted Appearance callers. The
     // brand band now always follows the horizontal tab rows when they exist.
     update_brand_band_host();
@@ -5065,6 +5263,8 @@ bool TabWidget::eventFilter(QObject* watched, QEvent* event)
 
 void TabWidget::resizeEvent(QResizeEvent* event)
 {
+    if (!m_close_tab_chrome_transition_active)
+        cancel_close_tab_chrome_transition();
     QWidget::resizeEvent(event);
     update_tab_layout();
     slide_page_with_toggling_sidebar();
@@ -5233,6 +5433,8 @@ void TabWidget::update_toolbar_window_controls_visibility()
 
 void TabWidget::rebuild_layout()
 {
+    if (!m_close_tab_chrome_transition_active)
+        cancel_close_tab_chrome_transition();
     if (m_primary_strip_row_animation && m_primary_strip_row_animation->state() == QAbstractAnimation::Running)
         m_primary_strip_row_animation->stop();
     m_primary_strip_row_transition_active = false;
@@ -6191,6 +6393,7 @@ void TabWidget::set_primary_strip_row_visible(bool visible, bool allow_transitio
         && m_tab_bar_visible
         && isVisible()
         && m_tab_bar->tab_layout() == TabLayout::Horizontal
+        && !m_close_tab_chrome_transition_active
         && !SystemAppearance::prefers_reduced_motion();
 
     if (!m_primary_strip_row_visibility_initialized || !can_animate) {
@@ -6365,6 +6568,8 @@ void TabWidget::update_chrome_style()
 
 void TabWidget::refresh_chrome_style()
 {
+    if (!m_close_tab_chrome_transition_active)
+        cancel_close_tab_chrome_transition();
     update_chrome_style();
 }
 
@@ -6387,6 +6592,8 @@ void TabWidget::set_vertical_tabs_hover_expanded(bool expanded)
     expanded &= can_expand_vertical_tabs_on_hover();
     if (m_vertical_tabs_hover_expanded == expanded)
         return;
+    if (!m_close_tab_chrome_transition_active)
+        cancel_close_tab_chrome_transition();
 
     m_vertical_tabs_hover_expanded = expanded;
     m_vertical_tabs_hover_expand_animation->stop();

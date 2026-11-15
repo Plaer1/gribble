@@ -5,6 +5,7 @@
  */
 
 #include <UI/Qt/TabStripView.h>
+#include <UI/Qt/Motion.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
 
@@ -39,6 +40,7 @@
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QResizeEvent>
+#include <QRectF>
 #include <QScrollBar>
 #include <QScreen>
 #include <QTimer>
@@ -1433,6 +1435,15 @@ void TabStripView::paintEvent(QPaintEvent* event)
             else
                 text_rect.setLeft(close_button_rect(index).right() + 4);
         }
+        auto item_drag_feedback = m_drag_feedback_item == item.id ? m_drag_feedback : Optional<DragFeedback> {};
+        auto is_docking_feedback = item_drag_feedback.has_value()
+            && (item_drag_feedback.value() == DragFeedback::GroupPending || item_drag_feedback.value() == DragFeedback::Group);
+        QRect docking_glyph_rect;
+        // Reserve a small, separate trailing slot so the docking cue never paints over the tab title or close target.
+        if (is_docking_feedback && text_rect.width() >= 78) {
+            docking_glyph_rect = QRect(text_rect.right() - 15, text_rect.center().y() - 7, 14, 14);
+            text_rect.setRight(docking_glyph_rect.left() - 3);
+        }
         constexpr int icon_size = 16;
         auto minimum_title_width = painter.fontMetrics().horizontalAdvance(QStringLiteral("M"));
         bool compact_icon_only = m_axis == Axis::Horizontal && m_presentation_options.compact_tab_titles
@@ -1568,44 +1579,57 @@ void TabStripView::paintEvent(QPaintEvent* event)
         if (m_drag_feedback_item == item.id && m_drag_feedback.has_value()) {
             auto feedback = m_drag_feedback.value();
             painter.save();
-            if (feedback == DragFeedback::GroupPending) {
-                painter.setBrush(Qt::NoBrush);
-                auto pen = QPen(palette().color(QPalette::Link), 3);
-                pen.setDashPattern({ 2, 2 });
-                painter.setPen(pen);
-                painter.drawRoundedRect(inset, 7, 7);
-                auto progress_width = max(0, inset.width() - 16);
-                if (progress_width > 0 && m_drag_group_progress > 0.0) {
-                    painter.setPen(QPen(palette().color(QPalette::Link), 2));
-                    auto progress_end = inset.left() + 8 + qRound(progress_width * m_drag_group_progress);
-                    painter.drawLine(inset.left() + 8, inset.top() + 2, progress_end, inset.top() + 2);
+            painter.setClipRect(rect);
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            if (feedback == DragFeedback::GroupPending || feedback == DragFeedback::Group) {
+                auto const& chrome = Theme::chrome(palette());
+                auto is_brand_theme = chrome.brand_edge.isValid();
+                auto accent = is_brand_theme ? chrome.brand_edge : palette().color(QPalette::Highlight);
+                auto secondary = is_brand_theme && chrome.brand_secondary.isValid() ? chrome.brand_secondary : accent.lighter(118);
+                bool reduced_motion = SystemAppearance::prefers_reduced_motion();
+                auto progress = clamp(m_drag_group_progress, 0.0, 1.0);
+                auto eased = reduced_motion ? 1.0 : Motion::move_easing().valueForProgress(progress);
+
+                // Pending feedback is a pair of small cards easing together. Reduced motion uses
+                // the settled silhouette from the start; the dwell timer and drop semantics are unchanged.
+                if (!docking_glyph_rect.isEmpty()) {
+                    qreal separation = reduced_motion ? 0.0 : (1.0 - eased) * 3.0;
+                    QRectF back_card(docking_glyph_rect.left() + 2.0 - separation, docking_glyph_rect.top() + 2.0, 9.0, 10.0);
+                    QRectF front_card(docking_glyph_rect.left() + 3.0 + separation, docking_glyph_rect.top(), 9.0, 11.0);
+                    auto back_fill = secondary;
+                    auto front_fill = accent;
+                    back_fill.setAlpha(feedback == DragFeedback::Group ? 170 : 105);
+                    front_fill.setAlpha(feedback == DragFeedback::Group ? 220 : 145);
+                    painter.setPen(QPen(secondary, 1));
+                    painter.setBrush(back_fill);
+                    painter.drawRoundedRect(back_card, Theme::chrome_corner_radius(3), Theme::chrome_corner_radius(3));
+                    painter.setPen(QPen(accent, 1));
+                    painter.setBrush(front_fill);
+                    painter.drawRoundedRect(front_card, Theme::chrome_corner_radius(3), Theme::chrome_corner_radius(3));
+                    if (is_brand_theme) {
+                        static QColor const brand_accents[] {
+                            QColor(246, 190, 72), QColor(98, 199, 232), QColor(168, 222, 83), QColor(255, 119, 110), QColor(237, 106, 176)
+                        };
+                        auto stripe_width = 2;
+                        auto stripe_x = docking_glyph_rect.left() + 2;
+                        for (size_t accent_index = 0; accent_index < array_size(brand_accents); ++accent_index)
+                            painter.fillRect(QRect(stripe_x + static_cast<int>(accent_index) * stripe_width, docking_glyph_rect.bottom() - 2, stripe_width - 1, 1), brand_accents[accent_index]);
+                    }
                 }
-                auto pending = QStringLiteral("Grouping… %1%").arg(qRound(m_drag_group_progress * 100));
-                auto cue_area = text_rect;
-                if (item.id.kind == WebView::ModelItemId::Kind::Stack)
-                    cue_area.adjust(14, 0, 0, 0);
-                auto cue = QRect(cue_area.left(), inset.bottom() - 19, max(0, cue_area.width()), 15);
-                if (cue.width() >= 52) {
+
+                auto outline = feedback == DragFeedback::Group ? accent : secondary;
+                outline.setAlpha(feedback == DragFeedback::Group ? 235 : 110 + qRound(35 * eased));
+                painter.setBrush(Qt::NoBrush);
+                painter.setPen(QPen(outline, feedback == DragFeedback::Group ? 2 : 1.5));
+                auto outline_inset = inset.adjusted(1, 1, -1, -1);
+                painter.drawRoundedRect(outline_inset, Theme::chrome_corner_radius(6), Theme::chrome_corner_radius(6));
+                if (feedback == DragFeedback::Group && is_brand_theme) {
+                    auto marker = chrome.brand_secondary.isValid() ? chrome.brand_secondary : secondary;
                     painter.setPen(Qt::NoPen);
-                    painter.setBrush(palette().color(QPalette::AlternateBase));
-                    painter.drawRoundedRect(cue.adjusted(-2, 0, 2, 0), 6, 6);
-                    painter.setPen(palette().color(QPalette::Text));
-                    painter.drawText(cue, Qt::AlignCenter, painter.fontMetrics().elidedText(pending, Qt::ElideRight, cue.width()));
-                }
-            } else if (feedback == DragFeedback::Group) {
-                painter.setBrush(Qt::NoBrush);
-                painter.setPen(QPen(palette().color(QPalette::Highlight), 3));
-                painter.drawRoundedRect(inset.adjusted(1, 1, -1, -1), 7, 7);
-                auto ready = m_drag_feedback_hint.isEmpty() ? QStringLiteral("Stack with…") : m_drag_feedback_hint;
-                auto cue_area = text_rect;
-                if (item.id.kind == WebView::ModelItemId::Kind::Stack)
-                    cue_area.adjust(14, 0, 0, 0);
-                auto cue = QRect(cue_area.left(), inset.top() + 3, max(0, cue_area.width()), 18);
-                if (cue.width() >= 52) {
-                    painter.setPen(palette().color(QPalette::HighlightedText));
-                    painter.setBrush(palette().color(QPalette::Highlight));
-                    painter.drawRoundedRect(cue.adjusted(-2, 0, 2, 0), 7, 7);
-                    painter.drawText(cue, Qt::AlignCenter, painter.fontMetrics().elidedText(ready, Qt::ElideRight, cue.width()));
+                    painter.setBrush(marker);
+                    auto marker_size = max(0, min(4, min(outline_inset.width(), outline_inset.height())));
+                    if (marker_size > 0)
+                        painter.drawEllipse(QRect(outline_inset.right() - marker_size - 2, outline_inset.top() + 2, marker_size, marker_size));
                 }
             } else {
                 painter.setPen(QPen(palette().color(QPalette::Highlight), 3));

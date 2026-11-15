@@ -5281,6 +5281,7 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
         dbgln("Unable to forget the closed tab's Hub identity and saved candidate");
         statusBar()->showMessage("The tab closed, but its saved page cleanup is still pending. It will not be restored into a reused tab ID.", 10000);
     }
+    m_tabs_container->begin_close_tab_chrome_transition();
     if (was_current)
         set_current_tab(nullptr);
     uninitialize_tab(tab);
@@ -5299,6 +5300,7 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
         persist_stack_mutation();
     else
         persist_tab_model_snapshot();
+    m_tabs_container->finish_close_tab_chrome_transition();
     Application::the().update_reopen_recently_closed_actions();
 
     if (was_current && tab_count() > 0) {

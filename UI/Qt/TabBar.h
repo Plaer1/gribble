@@ -368,6 +368,10 @@ public:
     bool tab_drop_area_contains(QWidget const&, QPoint position) const;
     QWidget* tab_bar_row() const { return m_tab_bar_row; }
 
+    void begin_close_tab_chrome_transition();
+    void finish_close_tab_chrome_transition();
+    void cancel_close_tab_chrome_transition();
+
     void add_tab(Tab* widget, QString const& label);
     void insert_tab(int index, Tab* widget, QString const& label);
     void remove_tab(int index);
@@ -593,6 +597,9 @@ private:
     bool m_primary_strip_row_visibility_initialized { false };
     bool m_primary_strip_row_target_visible { false };
     bool m_primary_strip_row_transition_active { false };
+    bool m_close_tab_chrome_transition_active { false };
+    bool m_close_transition_stacked_updates_were_enabled { false };
+    QPointer<QWidget> m_close_tab_chrome_overlay;
     bool m_chrome_controls_refresh_pending { false };
     bool m_everything_in_sidebar { false };
     bool m_vertical_tabs_expanded { true };

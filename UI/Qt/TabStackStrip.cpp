@@ -444,6 +444,7 @@ void TabStackStrip::set_child_row_visible(TabStripView& view, bool visible)
     auto can_animate = m_mode == Mode::Horizontal
         && m_stack_presentation == StackPresentation::TwoLevel
         && isVisible()
+        && !m_close_transition_active
         && !SystemAppearance::prefers_reduced_motion();
     if (!can_animate) {
         animation->stop();
@@ -1049,6 +1050,29 @@ void TabStackStrip::set_mode(Mode mode)
     }
     update_projections_and_selection();
     update_horizontal_row_heights();
+    if (m_on_geometry_changed)
+        m_on_geometry_changed();
+}
+
+void TabStackStrip::set_close_transition_active(bool active)
+{
+    if (m_close_transition_active == active)
+        return;
+    m_close_transition_active = active;
+    if (!active)
+        return;
+
+    // Finish any opening/reflow extent animation before the close computes final
+    // page geometry. The departing row can then be represented by its paint-only
+    // capture without keeping the live layout temporarily tall.
+    for (auto& transition : m_child_row_transitions) {
+        if (!transition.view)
+            continue;
+        transition.animation->stop();
+        transition.view->setMinimumHeight(transition.target_visible ? transition.full_height : 0);
+        transition.view->setMaximumHeight(transition.full_height);
+        transition.view->setVisible(transition.target_visible);
+    }
     if (m_on_geometry_changed)
         m_on_geometry_changed();
 }
