@@ -219,6 +219,44 @@ function renderBackgroundControls({ preserveFocused = true } = {})
                 }
                 output.textContent = definition.unit || "";
             };
+            if (definition.step === "any") {
+                range.addEventListener("keydown", event => {
+                    const { minimum, maximum } = currentDisplayBounds();
+                    const span = maximum - minimum;
+                    const current = Number(range.value);
+                    if (!Number.isFinite(minimum) || !Number.isFinite(maximum) || !Number.isFinite(current) || span <= 0)
+                        return;
+                    const arrowIncrement = span / 100;
+                    let next;
+                    switch (event.key) {
+                    case "ArrowLeft":
+                    case "ArrowDown":
+                        next = current - arrowIncrement;
+                        break;
+                    case "ArrowRight":
+                    case "ArrowUp":
+                        next = current + arrowIncrement;
+                        break;
+                    case "PageDown":
+                        next = current - span / 10;
+                        break;
+                    case "PageUp":
+                        next = current + span / 10;
+                        break;
+                    case "Home":
+                        next = minimum;
+                        break;
+                    case "End":
+                        next = maximum;
+                        break;
+                    default:
+                        return;
+                    }
+                    event.preventDefault();
+                    range.value = String(Math.max(minimum, Math.min(maximum, next)));
+                    range.dispatchEvent(new Event("input", { bubbles: true }));
+                });
+            }
             let rangeDirty = false;
             range.addEventListener("input", () => {
                 const displayedValue = range.value;

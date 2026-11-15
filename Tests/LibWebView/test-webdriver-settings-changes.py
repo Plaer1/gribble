@@ -252,7 +252,7 @@ def run_test(webdriver_binary):
             }})
             seeded = seeded_background.get("appearance", {}).get("newTabBackground", {})
             assert seeded.get("pattern") == "clanker-emoji-drift" and seeded.get("enabled") is False, seeded_background
-            assert seeded.get("intensity") == 0.65 and seeded.get("size") == 2.3, seeded_background
+            assert abs(float(seeded.get("intensity", -1)) - 0.65) < 1e-9 and abs(float(seeded.get("size", -1)) - 2.3) < 1e-9, seeded_background
 
             # The Open Clank family follows the interface scheme on browser-owned pages,
             # independently of the website color-scheme preference.
@@ -300,8 +300,8 @@ def run_test(webdriver_binary):
                         const background = latestAppearance?.newTabBackground;
                         return background?.pattern === 'clanker-emoji-drift'
                             && background.enabled === false
-                            && background.intensity === 0.65
-                            && background.size === 2.3;
+                            && Math.abs(background.intensity - 0.65) < 1e-9
+                            && Math.abs(background.size - 2.3) < 1e-9;
                     };
                     const finish = source => {
                         clearTimeout(timeout);
@@ -331,14 +331,18 @@ def run_test(webdriver_binary):
                 {
                     "script": r"""
                     const done = arguments[0];
+                    let lastObservedBackground = null;
+                    const near = (actual, expected) => Number.isFinite(Number(actual)) && Math.abs(Number(actual) - expected) < 1e-9;
                     const waitForAppearance = (predicate, expected = 'Appearance controls') => new Promise((resolve, reject) => {
                         const timeout = setTimeout(() => {
                             document.removeEventListener('WebUIMessage', listener);
-                            reject(new Error(`Timed out waiting for ${expected} to save`));
+                            reject(new Error(`Timed out waiting for ${expected} to save; last background=${JSON.stringify(lastObservedBackground)}`));
                         }, 8000);
                         const listener = event => {
                             if (event.detail.name !== 'loadSettings') return;
                             const appearance = event.detail.data.appearance;
+                            if (appearance?.newTabBackground)
+                                lastObservedBackground = appearance.newTabBackground;
                             if (!appearance || !predicate(appearance)) return;
                             clearTimeout(timeout);
                             document.removeEventListener('WebUIMessage', listener);
@@ -372,18 +376,20 @@ def run_test(webdriver_binary):
                             throw new Error('Emoji drift speed, quantity, and rotation gain controls should each display 100% at the tuned baseline');
                         await changeAndWait(intensityGain, intensityGain.min, appearance => appearance.newTabBackground?.intensity === 0);
                         intensityGain = document.querySelector('#new-tab-background-intensity');
-                        await changeAndWait(intensityGain, '100', appearance => appearance.newTabBackground?.intensity === 0.65);
+                        await changeAndWait(intensityGain, '100', appearance => near(appearance.newTabBackground?.intensity, 0.65));
                         sizeGain = document.querySelector('#new-tab-background-size');
-                        await changeAndWait(sizeGain, sizeGain.min, appearance => appearance.newTabBackground?.size === 0.25);
+                        await changeAndWait(sizeGain, sizeGain.min, appearance => near(appearance.newTabBackground?.size, 0.25));
                         sizeGain = document.querySelector('#new-tab-background-size');
-                        await changeAndWait(sizeGain, '100', appearance => appearance.newTabBackground?.size === 2.3);
+                        await changeAndWait(sizeGain, '100', appearance => near(appearance.newTabBackground?.size, 2.3));
                         await changeAndWait(pattern, 'clanker-matrix-rain', appearance => appearance.newTabBackground?.pattern === 'clanker-matrix-rain');
                         let disclosureOpened = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain']?.advancedSettings === true);
                         disclosure.querySelector('summary').click();
                         await disclosureOpened;
                         const offStep = document.querySelector('input#background-control-clanker-matrix-rain-splashColorVariance');
                         if (!offStep) throw new Error('Matrix Rain splash color variance input did not render');
-                        await changeAndWait(offStep, '0.32', appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain']?.splashColorVariance === 0.32);
+                        await changeAndWait(offStep, '0.31', appearance => near(appearance.newTabBackground?.controls?.['clanker-matrix-rain']?.splashColorVariance, 0.31));
+                        const restoreOffStep = document.querySelector('input#background-control-clanker-matrix-rain-splashColorVariance');
+                        await changeAndWait(restoreOffStep, '0.32', appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain']?.splashColorVariance === 0.32);
                         await changeAndWait(pattern, 'clanker-gem-drift', appearance => appearance.newTabBackground?.pattern === 'clanker-gem-drift');
                         disclosureOpened = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.advancedSettings === true);
                         disclosure.querySelector('summary').click();
@@ -393,7 +399,7 @@ def run_test(webdriver_binary):
                         const legacySize = document.querySelector('input#background-control-clanker-gem-drift-gemSizeVariation');
                         const sizeFloor = document.querySelector('input#background-control-clanker-gem-drift-gemSizeFloor');
                         const sizeCeiling = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling');
-                        if (legacySize || !sizeFloor || !sizeCeiling || Number(sizeFloor.value) !== 44.44444444444444 || Number(sizeCeiling.value) !== 155.55555555555556)
+                        if (legacySize || !sizeFloor || !sizeCeiling || !near(sizeFloor.value, 44.44444444444444) || !near(sizeCeiling.value, 155.55555555555556))
                             throw new Error('Canonical particle bounds did not replace the visible legacy variation control');
                         await changeAndWait(sizeFloor, '0', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 0);
                         const ceilingRangeAtZeroFloor = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling-range');
@@ -407,7 +413,7 @@ def run_test(webdriver_binary):
                         if (floorRangeAfterCeiling?.max !== '20' || floorNumberAfterCeiling?.max !== '20')
                             throw new Error(`Floor maximum did not follow committed ceiling 20: ${JSON.stringify({ rangeMax: floorRangeAfterCeiling?.max, numberMax: floorNumberAfterCeiling?.max })}`);
                         const restoreCeiling = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling');
-                        await changeAndWait(restoreCeiling, '155.55555555555556', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeCeiling === 155.55555555555556);
+                        await changeAndWait(restoreCeiling, '155.55555555555556', appearance => near(appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeCeiling, 155.55555555555556));
                         const restoreFloor = document.querySelector('input#background-control-clanker-gem-drift-gemSizeFloor');
                         await changeAndWait(restoreFloor, '40', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 40);
                         await changeAndWait(pattern, 'clanker-matrix-rain', appearance => appearance.newTabBackground?.pattern === 'clanker-matrix-rain');
