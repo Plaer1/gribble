@@ -226,33 +226,6 @@ set(ABOUT_PAGES
     bookmarks.html
     browser-background.js
     background-controls.js
-    newtab/emoji-assets/standard/emoji_u1f600.svg
-    newtab/emoji-assets/standard/emoji_u1f602.svg
-    newtab/emoji-assets/standard/emoji_u1f609.svg
-    newtab/emoji-assets/standard/emoji_u1f60d.svg
-    newtab/emoji-assets/standard/emoji_u1f44d.svg
-    newtab/emoji-assets/standard/emoji_u1f436.svg
-    newtab/emoji-assets/standard/emoji_u1f431.svg
-    newtab/emoji-assets/standard/emoji_u1f338.svg
-    newtab/emoji-assets/standard/emoji_u1f98b.svg
-    newtab/emoji-assets/standard/emoji_u1f31f.svg
-    newtab/emoji-assets/standard/emoji_u1f680.svg
-    newtab/emoji-assets/standard/emoji_u1f355.svg
-    newtab/emoji-assets/standard/LICENSE
-    newtab/emoji-assets/standard/ATTRIBUTION.md
-    newtab/emoji-assets/kitchen/k_1f600_1f601.webp
-    newtab/emoji-assets/kitchen/k_1f602_1f603.webp
-    newtab/emoji-assets/kitchen/k_1f60d_1f60e.webp
-    newtab/emoji-assets/kitchen/k_1f44d_1f451.webp
-    newtab/emoji-assets/kitchen/k_1f436_1f437.webp
-    newtab/emoji-assets/kitchen/k_1f431_1f433.webp
-    newtab/emoji-assets/kitchen/k_1f338_1f339.webp
-    newtab/emoji-assets/kitchen/k_1f31f_1f321_fe0f.webp
-    newtab/emoji-assets/kitchen/k_1f680_1f69a.webp
-    newtab/emoji-assets/kitchen/k_1f355_1f357.webp
-    newtab/emoji-assets/kitchen/k_1f98b_1f98c.webp
-    newtab/emoji-assets/kitchen/k_1f49c_1f49d.webp
-    newtab/emoji-assets/ATTRIBUTION.md
     crashes.html
     downloads.html
     history.html
@@ -271,6 +244,45 @@ set(ABOUT_PAGES
     welcome.js
 )
 list(TRANSFORM ABOUT_PAGES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/")
+
+set(ABOUT_NEWTAB_EMOJI_ROOT_RESOURCES
+    ATTRIBUTION.md
+)
+list(TRANSFORM ABOUT_NEWTAB_EMOJI_ROOT_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/newtab/emoji-assets/")
+
+set(ABOUT_NEWTAB_EMOJI_STANDARD_RESOURCES
+    emoji_u1f600.svg
+    emoji_u1f602.svg
+    emoji_u1f609.svg
+    emoji_u1f60d.svg
+    emoji_u1f44d.svg
+    emoji_u1f436.svg
+    emoji_u1f431.svg
+    emoji_u1f338.svg
+    emoji_u1f98b.svg
+    emoji_u1f31f.svg
+    emoji_u1f680.svg
+    emoji_u1f355.svg
+    LICENSE
+    ATTRIBUTION.md
+)
+list(TRANSFORM ABOUT_NEWTAB_EMOJI_STANDARD_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/newtab/emoji-assets/standard/")
+
+set(ABOUT_NEWTAB_EMOJI_KITCHEN_RESOURCES
+    k_1f600_1f601.webp
+    k_1f602_1f603.webp
+    k_1f60d_1f60e.webp
+    k_1f44d_1f451.webp
+    k_1f436_1f437.webp
+    k_1f431_1f433.webp
+    k_1f338_1f339.webp
+    k_1f31f_1f321_fe0f.webp
+    k_1f680_1f69a.webp
+    k_1f355_1f357.webp
+    k_1f98b_1f98c.webp
+    k_1f49c_1f49d.webp
+)
+list(TRANSFORM ABOUT_NEWTAB_EMOJI_KITCHEN_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/newtab/emoji-assets/kitchen/")
 
 set(ABOUT_NEWTAB_RESOURCES
     newtab.js
@@ -438,6 +450,18 @@ function(copy_resources_to_build base_directory bundle_target)
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
 
+    copy_resource_set(ladybird/about-pages/newtab/emoji-assets RESOURCES ${ABOUT_NEWTAB_EMOJI_ROOT_RESOURCES}
+        DESTINATION ${base_directory} TARGET ${bundle_target}
+    )
+
+    copy_resource_set(ladybird/about-pages/newtab/emoji-assets/standard RESOURCES ${ABOUT_NEWTAB_EMOJI_STANDARD_RESOURCES}
+        DESTINATION ${base_directory} TARGET ${bundle_target}
+    )
+
+    copy_resource_set(ladybird/about-pages/newtab/emoji-assets/kitchen RESOURCES ${ABOUT_NEWTAB_EMOJI_KITCHEN_RESOURCES}
+        DESTINATION ${base_directory} TARGET ${bundle_target}
+    )
+
     copy_resource_set(ladybird/templates RESOURCES ${WEB_TEMPLATES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
@@ -483,6 +507,9 @@ function(install_ladybird_resources destination component)
     install(FILES ${ABOUT_PAGES} DESTINATION "${destination}/ladybird/about-pages" COMPONENT ${component})
     install(FILES ${ABOUT_SETTINGS_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/settings" COMPONENT ${component})
     install(FILES ${ABOUT_NEWTAB_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/newtab" COMPONENT ${component})
+    install(FILES ${ABOUT_NEWTAB_EMOJI_ROOT_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/newtab/emoji-assets" COMPONENT ${component})
+    install(FILES ${ABOUT_NEWTAB_EMOJI_STANDARD_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/newtab/emoji-assets/standard" COMPONENT ${component})
+    install(FILES ${ABOUT_NEWTAB_EMOJI_KITCHEN_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/newtab/emoji-assets/kitchen" COMPONENT ${component})
     install(FILES ${WEB_TEMPLATES} DESTINATION "${destination}/ladybird/templates" COMPONENT ${component})
     if (PDFJS_BUILD_FILES)
         install(FILES ${PDFJS_BUILD_FILES} DESTINATION "${destination}/ladybird/pdfjs/build" COMPONENT ${component})
