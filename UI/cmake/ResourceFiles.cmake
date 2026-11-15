@@ -24,6 +24,11 @@ set(INTERNAL_RESOURCES
 )
 list(TRANSFORM INTERNAL_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/")
 
+set(BUNDLED_USERSCRIPT_RESOURCES
+    youtube-windowed-fullscreen.user.js
+)
+list(TRANSFORM BUNDLED_USERSCRIPT_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/userscripts/")
+
 set(LADYBIRD_BRAND_RESOURCES
     clanker-eye-gold.svg
     LICENSE.open-clank.txt
@@ -591,6 +596,10 @@ function(copy_resources_to_build base_directory bundle_target)
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
 
+    copy_resource_set(ladybird/userscripts RESOURCES ${BUNDLED_USERSCRIPT_RESOURCES}
+        DESTINATION ${base_directory} TARGET ${bundle_target}
+    )
+
     copy_resource_set(ladybird/icons RESOURCES ${LADYBIRD_BRAND_RESOURCES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
@@ -668,6 +677,7 @@ function(install_ladybird_resources destination component)
         install(FILES ${LADYBIRD_ICU_DATA_FILE} DESTINATION "${destination}/icu" COMPONENT ${component})
     endif()
     install(FILES ${INTERNAL_RESOURCES} DESTINATION "${destination}/ladybird" COMPONENT ${component})
+    install(FILES ${BUNDLED_USERSCRIPT_RESOURCES} DESTINATION "${destination}/ladybird/userscripts" COMPONENT ${component})
     install(FILES ${LADYBIRD_BRAND_RESOURCES} DESTINATION "${destination}/ladybird/icons" COMPONENT ${component})
     install(FILES ${RADIAL_COMMAND_ICONS} DESTINATION "${destination}/ladybird/icons/commands" COMPONENT ${component})
     install(FILES ${SITE_COMPATIBILITY_RESOURCES} DESTINATION "${destination}/ladybird/site-compatibility" COMPONENT ${component})

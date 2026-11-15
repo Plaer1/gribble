@@ -214,8 +214,9 @@
         });
         updateButtonState(button);
         const fullscreenButton = controls.querySelector(".ytp-fullscreen-button");
-        if (fullscreenButton)
-            controls.insertBefore(button, fullscreenButton);
+        const insertionParent = fullscreenButton?.parentElement;
+        if (insertionParent && controls.contains(insertionParent))
+            insertionParent.insertBefore(button, fullscreenButton);
         else
             controls.append(button);
     };

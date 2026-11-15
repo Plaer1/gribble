@@ -17,7 +17,6 @@ import threading
 from pathlib import Path
 
 helpers = runpy.run_path(str(Path(__file__).with_name("test-webdriver-delete-session.py")))
-policy = runpy.run_path(str(Path(__file__).with_name("test-webdriver-customization-site-policy.py")))
 
 
 class FixtureHandler(http.server.BaseHTTPRequestHandler):
@@ -42,14 +41,16 @@ video { display:block; width:100%; height:100%; background:#050505; }
 #below { min-height:1000px; padding:18px; }
 #comments { margin-top:30px; height:400px; }
 .ytp-right-controls { position:absolute; right:0; bottom:0; display:flex; z-index:2; }
-.ytp-button { width:44px; height:36px; border:0; color:white; background:#333; }
-.ytp-button svg { width:24px; height:24px; }
+.ytp-right-controls-right { display:flex; }
+.ytp-button { width:44px; height:36px; border:0; color:white; background:#333; display:inline-flex; align-items:center; justify-content:center; overflow:hidden; }
+.ytp-size-button::before { content:""; width:16px; height:11px; border:1px solid currentColor; }
+.ytp-fullscreen-button::before { content:""; width:12px; height:12px; border:1px solid currentColor; }
 </style>
 <div id=ytd-app><div id=masthead-container>Site masthead</div><ytd-page-manager><ytd-watch-flexy>
 <div id=full-bleed-container><div id=player-full-bleed-container><div id=player-container></div></div></div>
 <div id=primary><div id=player><ytd-player id=ytd-player><div id=container><div id=movie_player>
 <div class=html5-video-container><video id=fixture-video muted playsinline style="position:absolute;left:50%;top:0;transform:translateX(-50%)"></video></div>
-<div class=ytp-right-controls><button class="ytp-button ytp-size-button" aria-label="Theater mode">Theater</button><button class="ytp-button ytp-fullscreen-button">Fullscreen</button></div>
+<div class=ytp-right-controls><div class=ytp-right-controls-left></div><div class=ytp-right-controls-right><button class="ytp-button ytp-size-button" aria-label="Theater mode"></button><button class="ytp-button ytp-fullscreen-button" aria-label="Fullscreen"></button></div></div>
 </div></div></ytd-player></div><section id=below><h1>Video title</h1><p>Scroll target</p><div id=comments>Comments</div></section></div>
 </ytd-watch-flexy></ytd-page-manager></div>
 <script>
@@ -85,6 +86,50 @@ def command(port, session, method, path, body=None):
     return payload["value"]
 
 
+def install_fixture_script(port, session, source, name):
+    result = command(port, session, "POST", "execute/async", {
+        "script": """
+          const [source, name] = arguments;
+          const done = arguments[arguments.length - 1];
+          const waitFor = (predicate, label) => new Promise((resolve, reject) => {
+            const deadline = Date.now() + 15000;
+            const poll = () => {
+              if (predicate()) return resolve();
+              if (Date.now() >= deadline) return reject(new Error(`Timed out waiting for ${label}`));
+              setTimeout(poll, 25);
+            };
+            poll();
+          });
+          (async () => {
+            try {
+              const tab = document.querySelector("#tab-script");
+              tab.click();
+              await waitFor(() => tab.getAttribute("aria-selected") === "true", "script tab");
+              document.querySelector("#new-script").click();
+              await waitFor(() => {
+                const workspace = document.querySelector("#editor-workspace");
+                const indicator = document.querySelector("#draft-indicator");
+                const editor = document.querySelector("#source-editor");
+                return workspace && !workspace.hidden && indicator?.textContent === "New draft"
+                  && editor?.value.includes("// @name        New userscript");
+              }, "new script draft readiness");
+              const editor = document.querySelector("#source-editor");
+              editor.value = source;
+              editor.dispatchEvent(new Event("input", {bubbles: true}));
+              document.querySelector("#stage-source").click();
+              await waitFor(() => !document.querySelector("#review-panel").hidden, "review");
+              document.querySelector("#confirm-save").click();
+              await waitFor(() => [...document.querySelectorAll("#customization-list .list-row")]
+                .some(row => row.querySelector(".item-select")?.textContent.includes(name)), "saved row");
+              done({saved: true});
+            } catch (error) { done({error: String(error)}); }
+          })();
+        """,
+        "args": [source, name],
+    })
+    assert result.get("saved") is True, result
+
+
 def run_test(webdriver_binary):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -104,7 +149,7 @@ def run_test(webdriver_binary):
         fixture_host_check = f'const isYouTubeHost = () => location.hostname === "127.0.0.1" && location.port === "{fixture_port}";'
         assert shipped_host_check in source, "Shipped host guard changed; review the explicit test-only substitution"
         source = source.replace(shipped_host_check, fixture_host_check)
-        policy["install_one"](driver_port, session, "script", source, "YouTube Windowed Fullscreen Fixture")
+        install_fixture_script(driver_port, session, source, "YouTube Windowed Fullscreen Fixture")
 
         command(driver_port, session, "POST", "url", {"url": f"http://127.0.0.1:{fixture_port}/watch?v=abcdefghijk"})
         result = command(driver_port, session, "POST", "execute/async", {"script": """
@@ -151,7 +196,7 @@ def run_test(webdriver_binary):
               // Replace YouTube's right-control strip and ensure the script restores one button.
               const controls=document.querySelector('.ytp-right-controls');
               const replacement=controls.cloneNode(false);
-              replacement.innerHTML='<button class="ytp-button ytp-size-button" aria-label="Theater mode">Theater</button><button class="ytp-button ytp-fullscreen-button">Fullscreen</button>';
+              replacement.innerHTML='<div class="ytp-right-controls-left"></div><div class="ytp-right-controls-right"><button class="ytp-button ytp-size-button" aria-label="Theater mode"></button><button class="ytp-button ytp-fullscreen-button" aria-label="Fullscreen"></button></div>';
               replacement.querySelector('.ytp-size-button').addEventListener('click',()=>toggleTheater());
               controls.replaceWith(replacement);
               await waitFor(()=>replacement.querySelector('[data-ladybird-windowed-fullscreen]'),'control replacement recovery');
@@ -192,7 +237,7 @@ def run_test(webdriver_binary):
               done({ok:true, viewport:[innerWidth,innerHeight], player:{x:player.x,y:player.y,width:player.width,height:player.height}, belowTop:below.top, sameVideoNodeAndProperties:true, playbackNotExercised:true, scrolling:true, replacement:true, nativeTheaterExit:true, spa:true, restored:true});
             } catch(error) { done({error:String(error), stack:error?.stack||''}); }
           })();
-        """})
+        """, "args": []})
         assert result.get("ok") is True, result
     finally:
         server.shutdown()

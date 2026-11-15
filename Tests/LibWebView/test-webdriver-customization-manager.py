@@ -178,6 +178,23 @@ def run_test(webdriver_binary):
                     # deadline so script timeouts return a useful phase diagnostic.
                     command("timeouts", {"script": 45000, "pageLoad": 30000})
                     manager_handle = request("GET", "window")
+                    bundle_readiness = execute_async(
+                        """
+                        const done = arguments[arguments.length - 1];
+                        const installationId = "gribble-youtube-windowed-fullscreen";
+                        const deadline = Date.now() + 15000;
+                        const poll = () => {
+                            const rows = [...document.querySelectorAll("#customization-list .list-row")];
+                            if (rows.some(row => row.dataset.installationId === installationId))
+                                return done({ready: true, installationId});
+                            if (Date.now() >= deadline)
+                                return done({ready: false, installationId, rows: rows.map(row => row.dataset.installationId)});
+                            setTimeout(poll, 25);
+                        };
+                        poll();
+                        """
+                    )
+                    assert bundle_readiness.get("ready") is True, f"bundled userscript row did not become ready before fixture edits: {bundle_readiness!r}"
                     if pass_number == 0:
                         intent_result = execute_async(
                             """
@@ -223,7 +240,12 @@ def run_test(webdriver_binary):
                                 };
                                 try {
                                     const editor = document.querySelector("#source-editor");
+                                    const waitForNewScriptDraft = label => waitFor(() =>
+                                        document.querySelector("#review-panel").hidden
+                                        && document.querySelector("#editor-context").textContent.startsWith("New source is parsed for metadata only")
+                                        && editor.value.includes("@name        New userscript"), label);
                                     document.querySelector("#new-script").click();
+                                    await waitForNewScriptDraft("new userscript editor before delayed-cancellation draft");
                                     const oldSource = "// ==UserScript==\\n// @name Delayed cancellation source\\n// @namespace webdriver-intent-fixture\\n// @version 1.0\\n// @grant none\\n// ==/UserScript==\\n";
                                     editor.value = oldSource;
                                     editor.dispatchEvent(new Event("input", {bubbles: true}));
@@ -235,6 +257,7 @@ def run_test(webdriver_binary):
                                     await waitFor(() => heldCancellationData !== null, "held cancellation acknowledgement");
                                     document.removeEventListener("WebUIMessage", delayCancellationReply, true);
                                     document.querySelector("#new-script").click();
+                                    await waitForNewScriptDraft("new userscript editor before winning draft");
                                     const winningSource = "// ==UserScript==\\n// @name Latest cancellation winner\\n// @namespace webdriver-intent-fixture\\n// @version 1.0\\n// @grant none\\n// ==/UserScript==\\n";
                                     editor.value = winningSource;
                                     editor.dispatchEvent(new Event("input", {bubbles: true}));
@@ -347,7 +370,10 @@ def run_test(webdriver_binary):
                             await waitFor(() => tab.getAttribute("aria-selected") === "true"
                                 && rows().every(row => row.querySelector(".item-select")?.textContent.includes(`· ${kind} ·`)), `${kind} list refresh`);
                             document.querySelector(kind === "style" ? "#new-style" : "#new-script").click();
-                            await waitFor(() => document.querySelector("#review-panel").hidden, `${name} fresh editor`);
+                            const defaultName = kind === "style" ? "@name        New user style" : "@name        New userscript";
+                            await waitFor(() => document.querySelector("#review-panel").hidden
+                                && document.querySelector("#editor-context").textContent.startsWith("New source is parsed for metadata only")
+                                && editor.value.includes(defaultName), `${name} new editor reset`);
                             editor.value = source;
                             editor.dispatchEvent(new Event("input", {bubbles: true}));
                             document.querySelector("#stage-source").click();
