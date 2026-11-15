@@ -252,6 +252,24 @@ const MAX_OWNED_WIDGET_COVERAGE = .55;
 const MAX_KENE_TRAIL_SEGMENTS = 4096;
 const KENE_TRAIL_LIFETIME_MS = 2600;
 
+function createEmojiLoadRepaintGate({ requestFrame, cancelFrame, canPaint, isContinuous, paint }) {
+  let pendingFrame = 0;
+  return {
+    invalidate() {
+      if (!canPaint() || isContinuous() || pendingFrame) return;
+      pendingFrame = requestFrame(() => {
+        pendingFrame = 0;
+        if (canPaint() && !isContinuous()) paint();
+      });
+    },
+    cancel() {
+      if (!pendingFrame) return;
+      cancelFrame(pendingFrame);
+      pendingFrame = 0;
+    },
+  };
+}
+
 function localEmojiAssetList(documentObject, cache) {
   const ImageClass = documentObject?.defaultView?.Image;
   if (typeof ImageClass !== 'function') return [];
@@ -1954,6 +1972,7 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     return false;
   };
   const removeCanvas = () => {
+    emojiLoadRepaintGate?.cancel();
     if (emojiInvalidator) LOCAL_EMOJI_INVALIDATORS.delete(emojiInvalidator);
     emojiInvalidator = null;
     obstacleCache?.dispose(); obstacleCache = null;
@@ -1973,8 +1992,10 @@ export function createDashboardEffect({ host, preferences, windowObject = global
   let resizeObserver;
   let obstacleCache;
   let emojiInvalidator;
+  let emojiLoadRepaintGate;
 
   function resize() {
+    emojiLoadRepaintGate?.cancel();
     if (!current.enabled || current.pattern === 'none' || !visible || documentObject.hidden)
       return;
     if (!ensureCanvas()) return;
@@ -2008,11 +2029,11 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     if (emojiInvalidator) LOCAL_EMOJI_INVALIDATORS.delete(emojiInvalidator);
     state = { width, height, preferences: current, palette, documentObject, sourceScene,
       controls: patternControls, driftControls, obstacleCache };
-    emojiInvalidator = () => {
-      if (!disposed && visible && !documentObject.hidden && state?.sourceScene && context)
-        drawFrame(context, state, animationTime, mediaQuery?.matches === true);
-    };
-    LOCAL_EMOJI_INVALIDATORS.add(emojiInvalidator);
+    emojiInvalidator = needsEmojiImages ? () => {
+      if (shouldRun()) return;
+      emojiLoadRepaintGate?.invalidate();
+    } : null;
+    if (emojiInvalidator) LOCAL_EMOJI_INVALIDATORS.add(emojiInvalidator);
     if (current.enabled && current.pattern !== 'none') drawFrame(context, state, 0, true);
     else context.clearRect(0, 0, width, height);
   }
@@ -2021,9 +2042,23 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     return !disposed && visible && current.enabled && current.pattern !== 'none' && current.pattern !== 'dots' && !documentObject.hidden && !mediaQuery?.matches;
   }
 
+  function canPaintEmojiAssets() {
+    return !disposed && visible && current.enabled && current.pattern !== 'none'
+      && !documentObject.hidden && !!state?.sourceScene && !!context;
+  }
+
+  emojiLoadRepaintGate = createEmojiLoadRepaintGate({
+    requestFrame: callback => windowObject.requestAnimationFrame(callback),
+    cancelFrame: frameId => windowObject.cancelAnimationFrame(frameId),
+    canPaint: canPaintEmojiAssets,
+    isContinuous: shouldRun,
+    paint: () => drawFrame(context, state, animationTime, true),
+  });
+
   function stop() {
     if (raf) windowObject.cancelAnimationFrame(raf);
     raf = 0;
+    emojiLoadRepaintGate?.cancel();
   }
 
   function frame(timestamp) {
