@@ -13,7 +13,7 @@
     margin: 1rem 0;
     padding: 1rem;
     border: 1px solid var(--mouse-line);
-    border-radius: 12px;
+    border-radius: var(--browser-ui-card-radius, 12px);
     background: var(--mouse-surface);
 }
 #tab-mouse .mouse-mode-options {
@@ -29,7 +29,7 @@
     gap: .65rem;
     align-items: flex-start;
     border: 1px solid var(--mouse-line);
-    border-radius: 9px;
+    border-radius: max(0px, calc(var(--browser-ui-card-radius, 12px) - 3px));
     padding: .75rem;
     background: var(--mouse-panel);
 }
@@ -58,7 +58,7 @@
 #tab-mouse .mouse-inspector-pane {
     min-width: 0;
     border: 1px solid var(--mouse-line);
-    border-radius: 10px;
+    border-radius: max(0px, calc(var(--browser-ui-card-radius, 12px) - 2px));
     padding: .85rem;
     background: var(--mouse-panel);
 }
@@ -82,7 +82,7 @@
     aspect-ratio: 4 / 3;
     overflow: auto;
     border: 1px solid var(--mouse-line);
-    border-radius: 10px;
+    border-radius: max(0px, calc(var(--browser-ui-card-radius, 12px) - 2px));
     background: var(--mouse-panel);
 }
 #mouse-radial-preview { display: block; width: 100%; height: 100%; min-height: 18rem; touch-action: none; }

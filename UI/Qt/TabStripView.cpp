@@ -2186,7 +2186,8 @@ QPixmap TabStripView::drag_preview(WebView::ModelItemId source, QPoint& hot_spot
     auto face = palette().color(QPalette::Base);
     face.setAlpha(160);
     painter.setBrush(face);
-    painter.drawRoundedRect(card, 9, 9);
+    auto card_radius = Theme::chrome_corner_radius(9);
+    painter.drawRoundedRect(card, card_radius, card_radius);
 
     QString title;
     QIcon icon;
@@ -2231,7 +2232,8 @@ QPixmap TabStripView::drag_preview(WebView::ModelItemId source, QPoint& hot_spot
         auto badge = QRect(preview_width - 42, 13, 28, 22);
         painter.setPen(Qt::NoPen);
         painter.setBrush(palette().color(QPalette::Highlight));
-        painter.drawRoundedRect(badge, 11, 11);
+        auto badge_radius = Theme::chrome_corner_radius(11);
+        painter.drawRoundedRect(badge, badge_radius, badge_radius);
         painter.setPen(palette().color(QPalette::HighlightedText));
         painter.drawText(badge, Qt::AlignCenter, QString::number(count));
     }

@@ -24,6 +24,7 @@
 #include <QPainterPath>
 #include <QPalette>
 #include <QProxyStyle>
+#include <QRegularExpression>
 #include <QStyleHints>
 #include <QStyleOption>
 #include <QWidget>
@@ -144,6 +145,36 @@ template<typename... Parameters>
 static QString browser_scaled_style_sheet(CheckedFormatString<Parameters...>&& format, Parameters const&... parameters)
 {
     return apply_browser_font_metrics(qformatted(move(format), parameters...));
+}
+
+static QString apply_chrome_corner_radius(QString style_sheet)
+{
+    if (Theme::chrome_roundness() == 50)
+        return style_sheet;
+
+    static QRegularExpression const radius_declaration(R"((border-(?:[a-z]+-)*radius:\s*)(\d+(?:\.\d+)?)px)");
+    auto matches = radius_declaration.globalMatch(style_sheet);
+    if (!matches.hasNext())
+        return style_sheet;
+
+    QString scaled_style_sheet;
+    qsizetype cursor = 0;
+    while (matches.hasNext()) {
+        auto match = matches.next();
+        auto value_start = match.capturedStart(2);
+        scaled_style_sheet += style_sheet.mid(cursor, value_start - cursor);
+        auto default_radius = match.captured(2).toDouble();
+        scaled_style_sheet += QString::number(qRound(Theme::chrome_corner_radius(default_radius)));
+        cursor = match.capturedEnd(2);
+    }
+    scaled_style_sheet += style_sheet.mid(cursor);
+    return scaled_style_sheet;
+}
+
+template<typename... Parameters>
+static QString browser_scaled_chrome_style_sheet(CheckedFormatString<Parameters...>&& format, Parameters const&... parameters)
+{
+    return apply_chrome_corner_radius(browser_scaled_style_sheet(move(format), parameters...));
 }
 
 bool is_dark(QPalette const& palette)
@@ -343,7 +374,7 @@ static QString text_selection_style_sheet(QStringList const& selectors, Theme::T
     QStringList active_selectors;
     for (auto const& selector : selectors)
         active_selectors.append(selector + ":active");
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 {} {{
     selection-background-color: {};
     selection-color: {};
@@ -371,7 +402,7 @@ QString menu_zoom_row_style_sheet()
 
     // NB: Menus drawn by Qt are drawn by the application style, so that their rows line up on one right edge, which the
     //     style sheet cannot do. Only the widgets put into menus are styled here.
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdMenuZoomRow QLabel {{
     color: {0};
     background: transparent;
@@ -421,7 +452,7 @@ QString toolbar_container_style_sheet(QPalette const& palette)
     auto close_hover = style_sheet_color(chrome_destructive_hover());
     auto close_text = style_sheet_color(chrome_destructive_text());
 
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdToolbarContainer {{
     background: {0};
     border: 0;
@@ -531,7 +562,7 @@ QWidget#LadybirdNavigationToolbar QToolButton#LadybirdCloseWindowButton[pressedO
 }}
 )",
         background, surface_hover, surface_pressed, separator, text, disabled_text, close_hover, close_text,
-        window_controls_separator, qRound(Theme::chrome_corner_radius(6)));
+        window_controls_separator, 6);
 }
 
 QString menu_bar_style_sheet(QPalette const& palette)
@@ -545,7 +576,7 @@ QString menu_bar_style_sheet(QPalette const& palette)
     auto close_hover = style_sheet_color(chrome_destructive_hover());
     auto close_text = style_sheet_color(chrome_destructive_text());
 
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QMenuBar#LadybirdMenuBar {{
     color: {4};
     background: {0};
@@ -658,7 +689,7 @@ QString location_edit_style_sheet(QPalette const& palette)
     auto zoom_hover = style_sheet_color(over(panel.pressed, surface_color));
     auto zoom_pressed = style_sheet_color(over(panel.pressed, over(panel.control, surface_color)));
 
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QLineEdit#LadybirdLocationEdit {{
     color: {4};
     background: {0};
@@ -770,7 +801,7 @@ QLineEdit#LadybirdLocationEdit QToolButton {{
 }}
 )",
                surface, hover, border, focus_border, text, placeholder, hover_border,
-               not_secure_text, not_secure_background, not_secure_hover, not_secure_pressed, zoom_text, zoom_background, zoom_hover, zoom_pressed, focus, qRound(Theme::chrome_corner_radius(LOCATION_EDIT_CORNER_RADIUS)),
+               not_secure_text, not_secure_background, not_secure_hover, not_secure_pressed, zoom_text, zoom_background, zoom_hover, zoom_pressed, focus, LOCATION_EDIT_CORNER_RADIUS,
                style_sheet_color(chrome.hover), style_sheet_color(panel.pressed))
         + text_selection_style_sheet({ "QLineEdit#LadybirdLocationEdit" }, Theme::address_field_text_selection(palette, QPalette::Active),
             Theme::address_field_text_selection(palette, QPalette::Inactive));
@@ -828,7 +859,7 @@ QString find_in_page_style_sheet(QPalette const&)
     // Without a match, the field is tinted red, and its count says so in red.
     auto no_match_fill = Theme::is_dark() ? QColor(0x3a2225) : QColor(0xfde8e8);
     auto no_match_text = Theme::is_dark() ? QColor(0xff9a8f) : QColor(0xb3261e);
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdFindInPageField {{
     background: {0};
     border-radius: 7px;
@@ -887,7 +918,7 @@ QString javascript_dialog_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
     auto primary = Theme::primary();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdJavaScriptDialogOverlay {{
     background: rgba(0, 0, 0, 56);
 }}
@@ -996,7 +1027,7 @@ QString bookmark_dialog_style_sheet(QPalette const& palette)
     auto accent = style_sheet_color(chrome_accent());
     auto text = style_sheet_color(chrome_text(palette));
 
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QDialog#LadybirdBookmarkDialog {{
     color: {6};
     background: {0};
@@ -1098,7 +1129,7 @@ QString report_review_style_sheet(QPalette const& palette)
     auto text = style_sheet_color(chrome_text(palette));
     auto muted = style_sheet_color(chrome_muted_text(palette));
 
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdReportReview QLineEdit,
 QWidget#LadybirdReportReview QPlainTextEdit {{
     color: {3};
@@ -1165,7 +1196,7 @@ QString devtools_banner_style_sheet(QPalette const& palette)
     auto pressed = style_sheet_color(chrome_surface_pressed(palette));
     auto text = style_sheet_color(chrome_text(palette));
 
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdDevToolsBanner {{
     background: {0};
     border-top: 1px solid {1};
@@ -1212,7 +1243,7 @@ QString tab_widget_style_sheet(QPalette const& palette)
     // The sidebar's edge shows up clearly while it can be dragged, to show that the sidebar can be resized.
     auto sidebar_separator_hover = style_sheet_color(mix(tab_strip_background, chrome_text(palette), dark ? 0.30 : 0.28));
 
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdTabStrip {{
     color: {4};
     background: {0};
@@ -1348,13 +1379,13 @@ QWidget#LadybirdVerticalTabBar[verticalTabsPosition="right"] {{
         ,
         background, hover, pressed, control_border, text, close_hover, close_text, sidebar_separator, sidebar_separator_hover,
         style_sheet_color(chrome_sidebar_background(palette)),
-        qRound(Theme::chrome_corner_radius(11)));
+        11);
 }
 
 QString autocomplete_popup_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QListView#LadybirdAutocompleteList {{
     color: {0};
     background: transparent;
@@ -1368,7 +1399,7 @@ QListView#LadybirdAutocompleteList {{
 QString downloads_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdDownloadsPopover {{
     color: {0};
     background: {1};
@@ -1480,7 +1511,7 @@ QString message_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
     auto primary = Theme::primary();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdMessagePopover {{
     color: {0};
     background: {1};
@@ -1544,7 +1575,7 @@ QString bookmark_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
     auto primary = Theme::primary();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdBookmarkPopover {{
     color: {0};
     background: {1};
@@ -1642,7 +1673,7 @@ QPushButton#LadybirdBookmarkPopoverDone:pressed {{
 QString permission_prompt_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdPermissionPrompt {{
     color: {0};
     background: {1};
@@ -1701,7 +1732,7 @@ QPushButton#LadybirdPermissionPromptBlock:focus {{
 QString screenshot_selection_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#ScreenshotSelectionInstructions {{
     color: {0};
     background: {1};
@@ -1787,7 +1818,7 @@ QPushButton#ScreenshotViewerCloseButton:pressed {
 QString site_settings_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdSiteSettingsPopover {{
     color: {0};
     background: {1};
@@ -1888,7 +1919,7 @@ QToolButton#LadybirdPopoverIconButton {{
 QString feedback_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdFeedbackPopover {{
     color: {0};
     background: {1};
@@ -1932,7 +1963,7 @@ QPushButton#LadybirdPopoverRow:pressed {{
 QString all_tabs_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdAllTabsPopover {{
     color: {0};
     background: {1};
@@ -1974,7 +2005,7 @@ QFrame#LadybirdPopoverSeparator {{
 QString zoom_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdZoomPopover {{
     color: {0};
     background: {1};
@@ -2145,7 +2176,8 @@ public:
             painter->setRenderHint(QPainter::Antialiasing, !widget || !shows_opaque_pixels_only(*widget));
             painter->setPen(QPen(over(panel.edge, panel.surface), 1));
             painter->setBrush(panel.surface);
-            painter->drawRoundedRect(QRectF(option->rect).adjusted(0.5, 0.5, -0.5, -0.5), MENU_RADIUS - 0.5, MENU_RADIUS - 0.5);
+            auto radius = Theme::chrome_corner_radius(MENU_RADIUS);
+            painter->drawRoundedRect(QRectF(option->rect).adjusted(0.5, 0.5, -0.5, -0.5), qMax<qreal>(0, radius - 0.5), qMax<qreal>(0, radius - 0.5));
             painter->restore();
             return;
         }
@@ -2233,7 +2265,7 @@ void install_application_style()
 QString primary_button_style_sheet()
 {
     auto primary = Theme::primary();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QPushButton {{
     color: #ffffff;
     background: {0};
@@ -2259,7 +2291,7 @@ QString restore_session_card_style_sheet()
 {
     auto const& panel = Theme::panel();
     auto primary = Theme::primary();
-    return browser_scaled_style_sheet(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdRestoreSessionCard {{
     color: {0};
     background: {1};

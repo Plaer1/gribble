@@ -895,7 +895,7 @@ private:
 QFrame#LadybirdTabPreviewCard {{
     background: {};
     border: 1px solid {};
-    border-radius: 10px;
+    border-radius: {}px;
 }}
 
 QLabel#LadybirdTabPreviewTitle {{
@@ -907,7 +907,7 @@ QLabel#LadybirdTabPreviewURL {{
     color: {};
 }}
 )",
-            card_background, border, text, muted_text));
+            card_background, border, qRound(Theme::chrome_corner_radius(10)), text, muted_text));
     }
 
     QFrame* m_card { nullptr };
@@ -3654,10 +3654,6 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     m_tile_drop_hint->setObjectName("LadybirdTileDropHint");
     m_tile_drop_hint->setAlignment(Qt::AlignCenter);
     m_tile_drop_hint->setWordWrap(true);
-    m_tile_drop_hint->setStyleSheet(QStringLiteral("QLabel#LadybirdTileDropHint { color: %1; background-color: %2; border: 1px solid %3; border-radius: 9px; padding: 7px 10px; }")
-                                        .arg(ChromeStyle::style_sheet_color(ChromeStyle::chrome_button_text(Theme::chrome_palette(*this))),
-                                            ChromeStyle::style_sheet_color(ChromeStyle::chrome_surface(Theme::chrome_palette(*this))),
-                                            ChromeStyle::style_sheet_color(ChromeStyle::chrome_border(Theme::chrome_palette(*this)))));
     m_tile_drop_hint->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_tile_drop_hint->hide();
     m_page_column->setAcceptDrops(true);
@@ -6570,6 +6566,14 @@ void TabWidget::update_chrome_style()
         m_tab_stack_strip->apply_chrome_palette(tab_stack_strip_palette(Theme::chrome_palette(*this)));
     if (m_tile_host)
         m_tile_host->update_chrome_palette(Theme::chrome_palette(*this));
+    if (m_tile_drop_hint) {
+        auto palette = Theme::chrome_palette(*this);
+        m_tile_drop_hint->setStyleSheet(QStringLiteral("QLabel#LadybirdTileDropHint { color: %1; background-color: %2; border: 1px solid %3; border-radius: %4px; padding: 7px 10px; }")
+                                            .arg(ChromeStyle::style_sheet_color(ChromeStyle::chrome_button_text(palette)))
+                                            .arg(ChromeStyle::style_sheet_color(ChromeStyle::chrome_surface(palette)))
+                                            .arg(ChromeStyle::style_sheet_color(ChromeStyle::chrome_border(palette)))
+                                            .arg(QString::number(qRound(Theme::chrome_corner_radius(9)))));
+    }
     m_vertical_tab_bar_column->setStyleSheet(style_sheet);
     m_vertical_tabs_content_separator->setStyleSheet(style_sheet);
     m_vertical_tabs_resize_handle->setStyleSheet(style_sheet);

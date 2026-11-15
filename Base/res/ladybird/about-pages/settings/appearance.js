@@ -53,6 +53,8 @@ configureGainRange(newTabBackgroundIntensity, 0, 1, 0.01, BACKGROUND_GAIN_BASELI
 configureGainRange(newTabBackgroundSize, 0.25, 3, 0.05, BACKGROUND_GAIN_BASELINES.size);
 
 let APPEARANCE = {};
+let chromeRoundnessSaveTimer = null;
+let lastSubmittedChromeRoundness = null;
 let AVAILABLE_BROWSER_FONT_FAMILIES = [];
 let renderedBackgroundControlPattern = "";
 let renderedBackgroundControlValues = "";
@@ -346,7 +348,23 @@ const loadSettings = settings => {
         return;
     }
 
-    APPEARANCE = settings.appearance || {};
+    const incomingAppearance = settings.appearance || {};
+    const pendingChromeRoundness = chromeRoundnessSaveTimer !== null
+        ? APPEARANCE.chromeRoundness
+        : null;
+    lastSubmittedChromeRoundness = Number.isInteger(incomingAppearance.chromeRoundness)
+        ? incomingAppearance.chromeRoundness
+        : 50;
+    APPEARANCE = { ...incomingAppearance };
+    if (Number.isInteger(pendingChromeRoundness)) {
+        // A reply for an earlier Appearance write must not erase a newer drag
+        // that is still waiting for its coalesced write.
+        APPEARANCE.chromeRoundness = pendingChromeRoundness;
+        if (pendingChromeRoundness === lastSubmittedChromeRoundness) {
+            clearTimeout(chromeRoundnessSaveTimer);
+            chromeRoundnessSaveTimer = null;
+        }
+    }
 
     showMenuBar.checked = !!APPEARANCE.showMenuBar;
     showBookmarksBar.value = APPEARANCE.showBookmarksBar || "never";
@@ -389,9 +407,41 @@ const loadSettings = settings => {
 };
 
 function saveAppearance() {
+    if (chromeRoundnessSaveTimer !== null) {
+        clearTimeout(chromeRoundnessSaveTimer);
+        chromeRoundnessSaveTimer = null;
+    }
     // An explicit Appearance edit establishes the new canonical background setting.
     APPEARANCE.newTabBackground ||= { ...DEFAULT_NEW_TAB_BACKGROUND };
     ladybird.sendMessage("setAppearance", APPEARANCE);
+    lastSubmittedChromeRoundness = Number.isInteger(APPEARANCE.chromeRoundness)
+        ? APPEARANCE.chromeRoundness
+        : lastSubmittedChromeRoundness;
+}
+
+function scheduleChromeRoundnessSave() {
+    const value = chromeRoundnessRange.valueAsNumber;
+    if (!Number.isInteger(value) || value < 0 || value > 100)
+        return;
+
+    chromeRoundness.value = String(value);
+    APPEARANCE.chromeRoundness = value;
+    if (chromeRoundnessSaveTimer !== null)
+        clearTimeout(chromeRoundnessSaveTimer);
+    chromeRoundnessSaveTimer = setTimeout(() => {
+        chromeRoundnessSaveTimer = null;
+        if (APPEARANCE.chromeRoundness !== lastSubmittedChromeRoundness)
+            saveAppearance();
+    }, 120);
+}
+
+function flushChromeRoundnessSave() {
+    if (chromeRoundnessSaveTimer !== null)
+        clearTimeout(chromeRoundnessSaveTimer);
+    chromeRoundnessSaveTimer = null;
+    if (Number.isInteger(APPEARANCE.chromeRoundness)
+        && APPEARANCE.chromeRoundness !== lastSubmittedChromeRoundness)
+        saveAppearance();
 }
 
 showMenuBar.addEventListener("change", () => {
@@ -444,14 +494,18 @@ browserUIDensity.addEventListener("change", () => {
 });
 
 chromeRoundness.addEventListener("input", () => { chromeRoundnessRange.value = chromeRoundness.value; });
-chromeRoundnessRange.addEventListener("input", () => { chromeRoundness.value = chromeRoundnessRange.value; });
+chromeRoundnessRange.addEventListener("input", scheduleChromeRoundnessSave);
 chromeRoundnessRange.addEventListener("change", () => chromeRoundness.dispatchEvent(new Event("change", { bubbles: true })));
+chromeRoundnessRange.addEventListener("pointerup", flushChromeRoundnessSave);
+chromeRoundnessRange.addEventListener("keyup", flushChromeRoundnessSave);
+chromeRoundnessRange.addEventListener("blur", flushChromeRoundnessSave);
 chromeRoundness.addEventListener("change", () => {
     if (chromeRoundness.value.trim() === "" || !chromeRoundness.checkValidity()) return;
     const value = Number(chromeRoundness.value);
     if (!Number.isInteger(value) || value < 0 || value > 100) return;
+    chromeRoundnessRange.value = String(value);
     APPEARANCE.chromeRoundness = value;
-    saveAppearance();
+    flushChromeRoundnessSave();
 });
 
 lowMotion.addEventListener("change", () => {
