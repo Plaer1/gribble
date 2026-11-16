@@ -65,6 +65,18 @@
 
 namespace Ladybird {
 
+static void set_download_header_text_palette(QHeaderView& header, Theme::PanelColors const& panel)
+{
+    auto palette = header.palette();
+    for (auto group : { QPalette::Active, QPalette::Inactive }) {
+        palette.setColor(group, QPalette::ButtonText, panel.text);
+        palette.setColor(group, QPalette::WindowText, panel.text);
+    }
+    palette.setColor(QPalette::Disabled, QPalette::ButtonText, panel.muted);
+    palette.setColor(QPalette::Disabled, QPalette::WindowText, panel.muted);
+    header.setPalette(palette);
+}
+
 static void apply_download_panel_palette(QWidget& widget, Theme::PanelColors const& panel)
 {
     auto palette = widget.palette();
@@ -237,6 +249,9 @@ static Optional<JsonArray> parse_metalink_records(QByteArray const& data, QStrin
                     if (!value.isEmpty())
                         record.set(key, ak_string_from_qstring(value));
                 }
+                auto source_filename = attributes.value(dta_namespace, QLatin1StringView("sourceFilename")).toString();
+                if (!source_filename.isEmpty())
+                    record.set("sourceFilename"sv, ak_string_from_qstring(source_filename));
                 current_record = AK::move(record);
                 current_has_url = false;
                 current_url_priority = -1;
@@ -322,6 +337,8 @@ static QByteArray write_metalink(JsonArray const& items, QString& error)
             if (auto value = item.get_string(key); value.has_value())
                 writer.writeAttribute(dta_namespace, attribute, qstring_from_ak_string(*value));
         }
+        if (auto source_filename = item.get_string("sourceFilename"sv); source_filename.has_value() && !source_filename->is_empty())
+            writer.writeAttribute(dta_namespace, QLatin1StringView("sourceFilename"), qstring_from_ak_string(*source_filename));
         if (auto description = item.get_string("description"sv); description.has_value() && !description->is_empty()) {
             writer.writeStartElement(metalink_namespace, QLatin1StringView("description"));
             writer.writeCharacters(qstring_from_ak_string(*description));
@@ -2440,6 +2457,7 @@ void DownloadCenterWindow::refresh_appearance()
                        .arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.muted.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(radius), panel.separator_soft.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.control.name(QColor::HexArgb))
                        .arg(panel.link.name(QColor::HexArgb), panel.page.name(QColor::HexArgb));
     setStyleSheet(css);
+    set_download_header_text_palette(*m_table->horizontalHeader(), panel);
 }
 
 void DownloadCenterWindow::appearance_changed()

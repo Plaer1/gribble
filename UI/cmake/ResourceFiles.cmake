@@ -106,6 +106,7 @@ set(RADIAL_COMMAND_ICONS
     open-navigator-mode-chooser.svg
     open-customizations.svg
     open-downloads.svg
+    quick-download.svg
     open-about.svg
     toggle-menu-bar.svg
     open-history.svg

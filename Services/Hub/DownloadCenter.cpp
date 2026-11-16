@@ -40,7 +40,8 @@
 
 namespace Hub {
 
-static constexpr size_t maximum_persisted_queue_bytes = 8 * 1024 * 1024;
+static constexpr size_t maximum_persisted_queue_bytes = 32 * 1024 * 1024;
+static constexpr size_t maximum_planner_request_bytes = 8 * 1024 * 1024;
 static constexpr size_t maximum_queue_jobs = 10'000;
 static constexpr size_t maximum_items_per_enqueue = 10'000;
 
@@ -1398,7 +1399,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         if (!planner_request.has_value())
             return error_result("A bounded planner request is required.");
         auto serialized_planner_request = planner_request->serialized();
-        if (serialized_planner_request.bytes().size() > maximum_persisted_queue_bytes)
+        if (serialized_planner_request.bytes().size() > maximum_planner_request_bytes)
             return error_result("The planner request exceeds its size limit.");
         auto result = Web::Downloads::plan(JsonValue { *planner_request });
         if (result.is_error())

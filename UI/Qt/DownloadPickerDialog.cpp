@@ -46,6 +46,18 @@
 
 namespace Ladybird {
 
+static void set_download_header_text_palette(QHeaderView& header, Theme::PanelColors const& panel)
+{
+    auto palette = header.palette();
+    for (auto group : { QPalette::Active, QPalette::Inactive }) {
+        palette.setColor(group, QPalette::ButtonText, panel.text);
+        palette.setColor(group, QPalette::WindowText, panel.text);
+    }
+    palette.setColor(QPalette::Disabled, QPalette::ButtonText, panel.muted);
+    palette.setColor(QPalette::Disabled, QPalette::WindowText, panel.muted);
+    header.setPalette(palette);
+}
+
 static void apply_download_panel_palette(QWidget& widget, Theme::PanelColors const& panel)
 {
     auto palette = widget.palette();
@@ -1455,13 +1467,23 @@ void DownloadPickerDialog::edit_file_type_preset(bool creating)
     }
 
     QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("DownloadFileTypeEditor"));
     dialog.setWindowTitle(creating ? tr("Add file type") : tr("Edit file type"));
     dialog.setFont(font());
+    dialog.setMinimumSize(560, 260);
+    dialog.resize(600, 290);
+    dialog.setAttribute(Qt::WA_StyledBackground, true);
     auto* form = new QFormLayout(&dialog);
+    form->setContentsMargins(18, 16, 18, 14);
+    form->setHorizontalSpacing(14);
+    form->setVerticalSpacing(12);
+    form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
     auto* label = new QLineEdit(get_string(current, "label"sv), &dialog);
     label->setMaxLength(128);
+    label->setMinimumWidth(360);
     form->addRow(tr("Name"), label);
     auto* extensions = new QLineEdit(&dialog);
+    extensions->setMinimumWidth(360);
     extensions->setPlaceholderText(tr("jxl, avif, tar.gz"));
     if (auto values = current.get_array("extensions"sv); values.has_value()) {
         QStringList entries;
@@ -1473,6 +1495,7 @@ void DownloadPickerDialog::edit_file_type_preset(bool creating)
     }
     form->addRow(tr("Extensions"), extensions);
     auto* mime_types = new QLineEdit(&dialog);
+    mime_types->setMinimumWidth(360);
     mime_types->setPlaceholderText(tr("image/avif, application/x-custom"));
     if (auto values = current.get_array("mimeTypes"sv); values.has_value()) {
         QStringList entries;
@@ -1486,11 +1509,27 @@ void DownloadPickerDialog::edit_file_type_preset(bool creating)
     auto* expression = new QLineEdit(get_string(current, "expression"sv), &dialog);
     expression->setPlaceholderText(tr("Optional bounded pattern, e.g. *.foo or /\\.foo$/i"));
     expression->setMaxLength(256);
+    expression->setMinimumWidth(360);
     form->addRow(tr("Advanced expression"), expression);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
     form->addRow(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    auto const& panel = Theme::panel();
+    auto radius = Theme::chrome_corner_radius(8);
+    dialog.setStyleSheet(QStringLiteral(R"(
+        QDialog#DownloadFileTypeEditor { background:%1; color:%2; border:1px solid %3; border-radius:%6px; }
+        QDialog#DownloadFileTypeEditor QLabel { color:%2; }
+        QDialog#DownloadFileTypeEditor QLineEdit { background:%4; color:%2; border:1px solid %3; border-radius:%6px; padding:7px 9px; min-height:30px; }
+        QDialog#DownloadFileTypeEditor QLineEdit:focus { border:2px solid %5; }
+        QDialog#DownloadFileTypeEditor QPushButton { background:%7; color:%2; border:1px solid %3; border-radius:%6px; padding:7px 14px; min-width:76px; }
+        QDialog#DownloadFileTypeEditor QPushButton:hover { background:%8; }
+        QDialog#DownloadFileTypeEditor QPushButton:pressed { background:%9; }
+        QDialog#DownloadFileTypeEditor QPushButton:focus { border:2px solid %5; }
+    )").arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.link.name(QColor::HexArgb), QString::number(radius), panel.control.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb)));
+    apply_download_panel_palette(dialog, panel);
+    for (auto* child : dialog.findChildren<QWidget*>())
+        apply_download_panel_palette(*child, panel);
     if (dialog.exec() != QDialog::Accepted)
         return;
     if (label->text().trimmed().isEmpty()) {
@@ -1641,6 +1680,7 @@ void DownloadPickerDialog::refresh_theme()
         QScrollBar::add-line,QScrollBar::sub-line { width:0; height:0; border:0; }
         QScrollBar::add-page,QScrollBar::sub-page { background:transparent; }
     )").arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(radius), panel.muted.name(QColor::HexArgb), panel.separator_soft.name(QColor::HexArgb), panel.control.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.information.name(QColor::HexArgb)).arg(panel.link.name(QColor::HexArgb)));
+    set_download_header_text_palette(*m_candidates_table->horizontalHeader(), panel);
 }
 
 }
