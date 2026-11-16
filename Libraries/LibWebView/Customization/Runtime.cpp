@@ -627,7 +627,7 @@ void Runtime::web_content_client_disconnected(WebContentClient& client)
     if (!owner.has_value())
         return;
 
-    auto owner_ref = owner.value();
+    NonnullRefPtr<ExecutionOwner> owner_ref = *owner.value();
     Vector<String> tokens;
     for (auto const& entry : m_tokens) {
         if (entry.value.owner.ptr() == owner_ref.ptr())
@@ -646,13 +646,13 @@ void Runtime::web_content_client_disconnected(WebContentClient& client)
         return IterationDecision::Continue;
     });
     m_document_script_snapshot_statuses.remove_all_matching([&](auto const& status) {
-        return page_ids.contains(status.page_id);
+        return page_ids.contains_slow(status.page_id);
     });
     m_document_script_execution_statuses.remove_all_matching([&](auto const& status) {
-        return page_ids.contains(status.page_id);
+        return page_ids.contains_slow(status.page_id);
     });
     m_document_user_style_activity_statuses.remove_all_matching([&](auto const& status) {
-        return page_ids.contains(status.page_id);
+        return page_ids.contains_slow(status.page_id);
     });
 
     m_document_script_snapshot_issues.clear();
@@ -667,7 +667,7 @@ void Runtime::web_content_client_disconnected(WebContentClient& client)
     }
 
     // Drop the map's owning reference only after tokens and LRU keys have stopped retaining it.
-    if (auto current_owner = m_owners.get(client.child_id()); current_owner.has_value() && current_owner->ptr() == owner_ref.ptr())
+    if (auto current_owner = m_owners.get(client.child_id()); current_owner.has_value() && current_owner.value() == owner_ref.ptr())
         m_owners.remove(client.child_id());
 }
 
@@ -758,11 +758,13 @@ void Runtime::prune_registry_if_needed()
     for (auto const& token : closed)
         revoke_token(token);
     m_navigable_order.remove_all_matching([&](auto const& key) {
-        return m_tokens.find_if([&](auto const& entry) {
-            return key.owner.ptr() == entry.value.owner.ptr()
+        for (auto const& entry : m_tokens) {
+            if (key.owner.ptr() == entry.value.owner.ptr()
                 && key.navigable_id == entry.value.navigable_id
-                && (!key.document_id.has_value() || key.document_id.value() == entry.value.context.document_id);
-        }) == m_tokens.end();
+                && (!key.document_id.has_value() || key.document_id.value() == entry.value.context.document_id))
+                return false;
+        }
+        return true;
     });
     while (m_registry.live_handle_count() > registry_prune_threshold && !m_navigable_order.is_empty()) {
         auto oldest = m_navigable_order.take_first();
@@ -1327,14 +1329,18 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
         return snapshot;
     }
     if (document_id.has_value()) {
-        auto token = m_tokens.find_if([&](auto const& entry) {
-            return entry.value.page.ptr() == &host
+        Optional<NonnullRefPtr<ExecutionOwner>> token_owner;
+        for (auto const& entry : m_tokens) {
+            if (entry.value.page.ptr() == &host
                 && entry.value.navigable_id == navigable_id
                 && entry.value.context.document_id == document_id.value()
-                && entry.value.navigation_id == navigation_id;
-        });
-        if (token != m_tokens.end())
-            m_navigable_order.append({ token->value.owner, navigable_id, document_id });
+                && entry.value.navigation_id == navigation_id) {
+                token_owner = entry.value.owner;
+                break;
+            }
+        }
+        if (token_owner.has_value())
+            m_navigable_order.append(NavigableKey { .owner = *token_owner, .navigable_id = navigable_id, .document_id = document_id });
     }
     snapshot.descriptors_json = encoded.release_value();
     snapshot.stored_values = encoded_values.release_value();
