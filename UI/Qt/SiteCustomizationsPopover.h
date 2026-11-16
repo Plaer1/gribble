@@ -8,6 +8,7 @@
 
 #include <AK/Function.h>
 #include <AK/String.h>
+#include <AK/Vector.h>
 #include <QString>
 #include <QIcon>
 #include <LibWebView/Customization/SiteHotlist.h>
@@ -15,7 +16,6 @@
 
 class QLabel;
 class QPushButton;
-class QScrollArea;
 class QVBoxLayout;
 
 namespace Ladybird {
@@ -28,7 +28,7 @@ public:
 
     void set_site(String host, String url, bool is_private, bool site_supported, QIcon favicon = {});
     void set_page(WebView::Customization::SiteHotlistPage const&);
-    void expect_page(u64 offset) { m_expected_page_offset = offset; }
+    void expect_page(u64 offset);
     void set_activity(u64 revision, String const& url, u32 executed_scripts, u32 active_styles, bool complete);
     void set_reload_required(bool, QString message = {});
     void update_chrome_style(QPalette const&);
@@ -43,7 +43,7 @@ public:
 private:
     void rebuild_sections();
     void update_summary();
-    void fit_to_page();
+    void fit_to_page(bool rebuild_rows = true);
 
     String m_host;
     String m_url;
@@ -67,10 +67,17 @@ private:
     QWidget* m_styles_section { nullptr };
     QVBoxLayout* m_scripts_rows { nullptr };
     QVBoxLayout* m_styles_rows { nullptr };
-    QScrollArea* m_scroll_area { nullptr };
-    QPushButton* m_more_button { nullptr };
+    QPushButton* m_previous_button { nullptr };
+    QPushButton* m_next_button { nullptr };
     QPushButton* m_reload_button { nullptr };
     QWidget* m_reload_row { nullptr };
+    QLabel* m_page_label { nullptr };
+    size_t m_visible_row_offset { 0 };
+    size_t m_visible_row_budget { 0 };
+    size_t m_visible_row_count { 0 };
+    size_t m_relevant_row_count { 0 };
+    Vector<size_t> m_page_start_offsets;
+    Optional<size_t> m_pending_visible_start;
     bool m_has_received_page { false };
     bool m_retry_page_request { false };
 };

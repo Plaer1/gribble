@@ -8,6 +8,7 @@
 #include <AK/HashTable.h>
 #include <AK/Platform.h>
 #include <AK/kmalloc.h>
+#include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
 
@@ -31,6 +32,24 @@
 namespace Ladybird {
 
 static bool s_user_prefers_reduced_motion { false };
+static QString s_open_clank_scrollbar_rules;
+
+static void update_open_clank_scrollbar_rules(bool enabled)
+{
+    if (!qApp)
+        return;
+
+    auto style_sheet = qApp->styleSheet();
+    if (!s_open_clank_scrollbar_rules.isEmpty())
+        style_sheet.replace(s_open_clank_scrollbar_rules, QString {});
+
+    s_open_clank_scrollbar_rules = enabled ? QStringLiteral("\n") + ChromeStyle::open_clank_scrollbar_style_sheet() : QString {};
+    if (enabled)
+        style_sheet += s_open_clank_scrollbar_rules;
+
+    if (qApp->styleSheet() != style_sheet)
+        qApp->setStyleSheet(style_sheet);
+}
 
 static void settle_running_animations()
 {
@@ -130,6 +149,8 @@ void SystemAppearance::update()
         return;
 
     m_prefers_dark = prefers_dark;
+    if (m_color_theme == WebView::ColorTheme::OpenClank)
+        update_open_clank_scrollbar_rules(true);
     emit changed();
 }
 
@@ -156,6 +177,8 @@ void SystemAppearance::apply_interface_theme(WebView::ThemePreference theme)
     // NB: Some platform themes, such as KDE's, ignore requests for a color scheme. Qt then neither changes its color
     //     scheme nor tells anyone, so the chrome learns of the switch from us instead.
     update_interface_appearance(was_dark);
+    if (m_color_theme == WebView::ColorTheme::OpenClank)
+        update_open_clank_scrollbar_rules(true);
 }
 
 void SystemAppearance::update_interface_appearance(bool was_dark)
@@ -176,6 +199,7 @@ void SystemAppearance::apply_color_theme(WebView::ColorTheme theme)
         return;
     m_color_theme = theme;
     Theme::set_color_theme(theme);
+    update_open_clank_scrollbar_rules(theme == WebView::ColorTheme::OpenClank);
     notify_widgets_of_palette_change();
 }
 

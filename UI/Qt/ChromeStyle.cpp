@@ -1916,6 +1916,54 @@ QToolButton#LadybirdPopoverIconButton {{
         style_sheet_color(panel.separator), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(panel.pressed));
 }
 
+QString open_clank_scrollbar_style_sheet()
+{
+    auto const& panel = Theme::panel();
+    auto accent = Theme::accent_fill();
+    auto thumb = style_sheet_color(accent);
+    auto hover = style_sheet_color(accent.lighter(112));
+    auto pressed = style_sheet_color(panel.text);
+
+    // Keep this fragment self-identifying: SystemAppearance removes exactly this rule
+    // when the user changes to another chrome theme, preserving every other app rule.
+    return QStringLiteral(R"(
+/* Ladybird Open Clank scrollbar colors */
+QScrollBar:vertical {
+    background: transparent;
+    width: 12px;
+    margin: 2px 1px;
+    border: 0;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 12px;
+    margin: 1px 2px;
+    border: 0;
+}
+QScrollBar::handle:vertical {
+    background: %1;
+    min-height: 28px;
+    margin: 1px 2px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal {
+    background: %1;
+    min-width: 28px;
+    margin: 2px 1px;
+    border-radius: 4px;
+}
+QScrollBar::handle:hover { background: %2; }
+QScrollBar::handle:pressed { background: %3; }
+QScrollBar::add-line, QScrollBar::sub-line,
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: transparent;
+    border: 0;
+    width: 0;
+    height: 0;
+}
+)").arg(thumb, hover, pressed);
+}
+
 QString feedback_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();

@@ -12,15 +12,15 @@
 #include <UI/Qt/Theme.h>
 
 #include <QFrame>
+#include <QFontMetrics>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
-#include <QScrollArea>
 #include <QScreen>
 #include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QToolButton>
-#include <QTimer>
 #include <QVBoxLayout>
 
 namespace Ladybird {
@@ -70,12 +70,28 @@ static QString style_activity_label(WebView::Customization::SiteHotlistRow const
     return QStringLiteral("Style state unavailable");
 }
 
+static bool is_relevant_customization(WebView::Customization::SiteHotlistRow const& item)
+{
+    if (!item.is_style)
+        return item.metadata_matches || item.metadata_preview_unavailable || item.site_disabled || item.script_activity != "not-matched"sv;
+    return item.metadata_matches || item.metadata_preview_unavailable || item.site_disabled || item.style_active_here;
+}
+
+static size_t relevant_customization_count(Vector<WebView::Customization::SiteHotlistRow> const& rows)
+{
+    size_t count = 0;
+    for (auto const& item : rows) {
+        if (is_relevant_customization(item))
+            ++count;
+    }
+    return count;
+}
+
 SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent)
     : Popover(parent)
 {
     setAccessibleName("Site scripts and user CSS");
     card().setObjectName("LadybirdSiteSettingsPopover");
-    card().setFixedWidth(CUSTOMIZATIONS_POPOVER_WIDTH);
 
     auto* outer = new QVBoxLayout(&card());
     outer->setContentsMargins(0, 0, 0, 0);
@@ -83,7 +99,7 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent)
 
     auto* header = new QWidget(&card());
     auto* header_layout = new QHBoxLayout(header);
-    header_layout->setContentsMargins(16, 14, 16, 10);
+    header_layout->setContentsMargins(16, 10, 16, 8);
     header_layout->setSpacing(10);
     m_favicon = new QLabel(header);
     m_favicon->setObjectName("LadybirdSiteSettingsFavicon");
@@ -94,21 +110,27 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent)
     title_stack->setSpacing(2);
     auto* title = new QLabel(QStringLiteral("Scripts and user CSS"), header);
     title->setObjectName("LadybirdPopoverHeading");
+    title->setWordWrap(true);
+    title->setMinimumWidth(0);
     title_stack->addWidget(title);
     m_host_label = new QLabel(header);
     m_host_label->setObjectName("LadybirdSiteSettingsHost");
     m_host_label->setTextFormat(Qt::PlainText);
+    m_host_label->setWordWrap(true);
+    m_host_label->setMinimumWidth(0);
     title_stack->addWidget(m_host_label);
     header_layout->addLayout(title_stack, 1);
     outer->addWidget(header);
 
     auto* summary_container = new QWidget(&card());
     auto* summary_layout = new QHBoxLayout(summary_container);
-    summary_layout->setContentsMargins(16, 0, 16, 10);
+    summary_layout->setContentsMargins(16, 0, 16, 6);
     summary_layout->setSpacing(0);
     m_activity_summary = new QLabel(summary_container);
     m_activity_summary->setObjectName("LadybirdSiteSettingsDetail");
     m_activity_summary->setWordWrap(true);
+    m_activity_summary->setMinimumWidth(0);
+    m_activity_summary->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     summary_layout->addWidget(m_activity_summary);
     outer->addWidget(summary_container);
 
@@ -132,26 +154,23 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent)
     m_reload_row->hide();
     outer->addWidget(m_reload_row);
 
-    m_scroll_area = new QScrollArea(&card());
-    m_scroll_area->setWidgetResizable(true);
-    m_scroll_area->setFrameShape(QFrame::NoFrame);
-    m_scroll_area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    auto* body = new QWidget;
+    auto* body = new QWidget(&card());
     auto* body_layout = new QVBoxLayout(body);
-    body_layout->setContentsMargins(12, 0, 12, 8);
-    body_layout->setSpacing(8);
-    m_scroll_area->setWidget(body);
+    body_layout->setContentsMargins(12, 0, 12, 4);
+    body_layout->setSpacing(2);
 
     m_scripts_section = new QWidget(body);
     m_styles_section = new QWidget(body);
     auto make_section = [&](QWidget& section, QString const& heading, bool is_style, QVBoxLayout*& rows) {
         auto* layout = new QVBoxLayout(&section);
-        layout->setContentsMargins(10, 8, 10, 8);
-        layout->setSpacing(4);
+        layout->setContentsMargins(8, 2, 8, 2);
+        layout->setSpacing(2);
         auto* header_row = new QHBoxLayout;
         header_row->setContentsMargins(0, 0, 0, 0);
         auto* section_title = new QLabel(heading, &section);
         section_title->setObjectName("LadybirdSiteSettingsHost");
+        section_title->setMinimumWidth(0);
+        section_title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         header_row->addWidget(section_title, 1);
         auto* new_button = make_link(section, QStringLiteral("New"));
         new_button->setAccessibleName(QStringLiteral("Create a new %1").arg(is_style ? QStringLiteral("user style") : QStringLiteral("user script")));
@@ -174,6 +193,9 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent)
         auto* gate_row = new QHBoxLayout;
         auto* gate_label = new QLabel(is_style ? QStringLiteral("Allow user CSS on this site") : QStringLiteral("Allow scripts on this site"), &section);
         gate_label->setObjectName("LadybirdPopoverDetail");
+        gate_label->setWordWrap(true);
+        gate_label->setMinimumWidth(0);
+        gate_label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         gate_row->addWidget(gate_label, 1);
         auto* gate = new PopoverSwitch(&section);
         if (is_style)
@@ -202,25 +224,60 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent)
     m_status->setWordWrap(true);
     m_status->setContentsMargins(2, 4, 2, 4);
     body_layout->addWidget(m_status);
-    m_more_button = make_link(*body, QStringLiteral("Show more matching items"));
-    m_more_button->setVisible(false);
-    QObject::connect(m_more_button, &QPushButton::clicked, this, [this] {
-        if (!on_request_page)
+    auto* paging = new QWidget(body);
+    auto* paging_layout = new QHBoxLayout(paging);
+    paging_layout->setContentsMargins(0, 0, 0, 0);
+    paging_layout->setSpacing(4);
+    m_previous_button = make_link(*paging, QStringLiteral("Previous"));
+    m_previous_button->setAccessibleName(QStringLiteral("Show previous matching customization"));
+    m_previous_button->setEnabled(false);
+    m_previous_button->setVisible(false);
+    QObject::connect(m_previous_button, &QPushButton::clicked, this, [this] {
+        if (m_page_start_offsets.size() <= 1)
             return;
+        m_page_start_offsets.take_last();
+        m_visible_row_offset = m_page_start_offsets.last();
+        m_visible_row_budget = 0;
+        fit_to_page();
+    });
+    paging_layout->addWidget(m_previous_button);
+    m_page_label = new QLabel(paging);
+    m_page_label->setObjectName("LadybirdSiteSettingsDetail");
+    m_page_label->setAlignment(Qt::AlignCenter);
+    paging_layout->addWidget(m_page_label, 1);
+    m_next_button = make_link(*paging, QStringLiteral("Next"));
+    m_next_button->setAccessibleName(QStringLiteral("Show next matching customization"));
+    m_next_button->setVisible(false);
+    QObject::connect(m_next_button, &QPushButton::clicked, this, [this] {
         if (m_retry_page_request) {
+            m_pending_visible_start.clear();
             m_expected_page_offset = 0;
-            on_request_page(0);
+            m_next_button->setEnabled(false);
+            m_previous_button->setEnabled(false);
+            if (on_request_page)
+                on_request_page(0);
             return;
         }
-        if (!m_page.has_more)
+        auto next_visible_start = m_visible_row_offset + m_visible_row_count;
+        if (next_visible_start < m_relevant_row_count) {
+            m_visible_row_offset = next_visible_start;
+            m_page_start_offsets.append(next_visible_start);
+            m_visible_row_budget = 0;
+            fit_to_page();
             return;
-        m_expected_page_offset = m_page.next_offset;
-        on_request_page(m_page.next_offset);
+        }
+        if (m_page.has_more && on_request_page) {
+            if (!m_pending_visible_start.has_value())
+                m_pending_visible_start = next_visible_start;
+            m_expected_page_offset = m_page.next_offset;
+            m_next_button->setEnabled(false);
+            m_previous_button->setEnabled(false);
+            on_request_page(m_page.next_offset);
+        }
     });
-    body_layout->addWidget(m_more_button);
-    body_layout->addStretch(1);
-    m_scroll_area->setWidget(body);
-    outer->addWidget(m_scroll_area, 1);
+    paging_layout->addWidget(m_next_button);
+    body_layout->addWidget(paging);
+    outer->addWidget(body);
 
     set_site({}, {}, false, false);
 }
@@ -238,14 +295,28 @@ void SiteCustomizationsPopover::set_site(String host, String url, bool is_privat
     m_activity_complete = false;
     m_activity_revision = 0;
     m_page = {};
-    m_expected_page_offset = 0;
+    m_expected_page_offset.clear();
+    m_visible_row_offset = 0;
+    m_visible_row_budget = 0;
+    m_visible_row_count = 0;
+    m_relevant_row_count = 0;
+    m_page_start_offsets.clear();
+    m_page_start_offsets.append(0);
+    m_pending_visible_start.clear();
     m_has_received_page = false;
     m_retry_page_request = false;
-    m_more_button->setText(QStringLiteral("Show more matching items"));
     m_reload_row->hide();
     update_summary();
-    rebuild_sections();
     fit_to_page();
+}
+
+void SiteCustomizationsPopover::expect_page(u64 offset)
+{
+    m_expected_page_offset = offset;
+    if (m_next_button)
+        m_next_button->setEnabled(false);
+    if (m_previous_button)
+        m_previous_button->setEnabled(false);
 }
 
 void SiteCustomizationsPopover::set_activity(u64 revision, String const& url, u32 executed_scripts, u32 active_styles, bool complete)
@@ -257,6 +328,7 @@ void SiteCustomizationsPopover::set_activity(u64 revision, String const& url, u3
     m_active_styles = active_styles;
     m_activity_complete = complete;
     update_summary();
+    fit_to_page(false);
 }
 
 void SiteCustomizationsPopover::set_page(WebView::Customization::SiteHotlistPage const& page)
@@ -270,29 +342,46 @@ void SiteCustomizationsPopover::set_page(WebView::Customization::SiteHotlistPage
         // Error replies may carry revision zero. Keep the last good rows/counts, rebuild
         // controls from them to roll back optimistic switches, and expose an explicit retry.
         m_retry_page_request = true;
-        rebuild_sections();
+        m_page.error = page.error;
+        m_pending_visible_start.clear();
+        if (m_scripts_gate)
+            m_scripts_gate->setEnabled(false);
+        if (m_styles_gate)
+            m_styles_gate->setEnabled(false);
         m_status->setText(qstring_from_ak_string(page.error));
-        m_more_button->setText(QStringLiteral("Retry"));
-        m_more_button->setVisible(m_site_supported);
+        m_status->setVisible(true);
         fit_to_page();
         return;
     }
-    if (page.activity_revision < m_activity_revision)
+    if (page.activity_revision < m_activity_revision) {
+        rebuild_sections();
+        fit_to_page();
         return;
+    }
     m_retry_page_request = false;
     if (page.offset > 0 && page.activity_revision != m_page.activity_revision) {
         // Activity changed while the user paged through a bounded candidate scan. Restart the
         // cursor so rows from different active-document snapshots are never mixed.
         m_status->setText(QStringLiteral("Refreshing current-page matches…"));
+        m_status->setVisible(true);
+        m_pending_visible_start.clear();
         m_expected_page_offset = 0;
+        m_next_button->setEnabled(false);
+        m_previous_button->setEnabled(false);
         if (on_request_page)
             on_request_page(0);
         return;
     }
     m_has_received_page = true;
-    m_more_button->setText(QStringLiteral("Show more matching items"));
-    if (page.offset == 0)
+    if (page.offset == 0) {
+        m_visible_row_offset = 0;
+        m_visible_row_budget = 0;
+        m_visible_row_count = 0;
+        m_page_start_offsets.clear();
+        m_page_start_offsets.append(0);
+        m_pending_visible_start.clear();
         m_page = page;
+    }
     else {
         // The backend cursor spans prioritized active rows and generic candidates; consumed
         // candidates can outnumber returned rows. Append only the requested cursor page.
@@ -308,6 +397,19 @@ void SiteCustomizationsPopover::set_page(WebView::Customization::SiteHotlistPage
         m_page.activity_complete = page.activity_complete;
         m_page.executed_script_count = page.executed_script_count;
         m_page.active_style_count = page.active_style_count;
+        if (m_pending_visible_start.has_value()) {
+            auto pending_start = m_pending_visible_start.value();
+            auto relevant_count = relevant_customization_count(m_page.rows);
+            if (relevant_count > pending_start) {
+                m_visible_row_offset = pending_start;
+                m_visible_row_budget = 0;
+                if (m_page_start_offsets.is_empty() || m_page_start_offsets.last() != pending_start)
+                    m_page_start_offsets.append(pending_start);
+                m_pending_visible_start.clear();
+            } else if (!m_page.has_more) {
+                m_pending_visible_start.clear();
+            }
+        }
     }
     m_activity_revision = page.activity_revision;
     m_executed_scripts = page.executed_script_count;
@@ -327,7 +429,6 @@ void SiteCustomizationsPopover::set_page(WebView::Customization::SiteHotlistPage
         m_styles_gate->setToolTip(m_is_private ? QStringLiteral("Global site gates are shared settings and cannot be changed in a private window.") : QString {});
     }
 
-    rebuild_sections();
     update_summary();
     fit_to_page();
 }
@@ -336,7 +437,7 @@ void SiteCustomizationsPopover::set_reload_required(bool required, QString messa
 {
     m_reload_row->setVisible(required);
     m_reload_message->setText(message.isEmpty() ? QStringLiteral("Changes to active items take effect after a reload.") : message);
-    fit_to_page();
+    fit_to_page(false);
 }
 
 void SiteCustomizationsPopover::rebuild_sections()
@@ -353,25 +454,35 @@ void SiteCustomizationsPopover::rebuild_sections()
     clear_rows(m_scripts_rows);
     clear_rows(m_styles_rows);
 
-    u32 visible_scripts = 0;
-    u32 visible_styles = 0;
+    m_relevant_row_count = relevant_customization_count(m_page.rows);
+    m_visible_row_count = 0;
+    auto relevant_index = size_t { 0 };
     for (auto const& item : m_page.rows) {
-        bool is_script = !item.is_style;
-        bool is_relevant = is_script
-            ? (item.metadata_matches || item.metadata_preview_unavailable || item.site_disabled || item.script_activity != "not-matched"sv)
-            : (item.metadata_matches || item.metadata_preview_unavailable || item.site_disabled || item.style_active_here);
-        if (!is_relevant)
+        if (!is_relevant_customization(item))
             continue;
+        if (relevant_index++ < m_visible_row_offset)
+            continue;
+        if (m_visible_row_count >= m_visible_row_budget)
+            break;
+
+        bool is_script = !item.is_style;
         auto* section = is_script ? m_scripts_section : m_styles_section;
         auto* rows = is_script ? m_scripts_rows : m_styles_rows;
         auto* row = new QWidget(section);
+        row->setObjectName("LadybirdSiteCustomizationRow");
+        row->setProperty("siteCustomizationId", qstring_from_ak_string(item.installation_id));
         auto* row_layout = new QHBoxLayout(row);
-        row_layout->setContentsMargins(0, 2, 0, 2);
-        row_layout->setSpacing(6);
+        row_layout->setContentsMargins(0, 1, 0, 1);
+        row_layout->setSpacing(5);
         auto* detail = new QLabel(row);
         detail->setObjectName("LadybirdSiteSettingsDetail");
         detail->setTextFormat(Qt::PlainText);
-        detail->setWordWrap(false);
+        // Names can be long, and the browser font may be substantially wider than the
+        // system font. Wrap them inside the bounded flyout instead of clipping at the
+        // switch/edit controls or introducing a scrollbar.
+        detail->setWordWrap(true);
+        detail->setMinimumWidth(0);
+        detail->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         auto name = qstring_from_ak_string(item.name);
         auto status = is_script
             ? (item.metadata_preview_unavailable && item.script_activity == "not-matched"sv ? QStringLiteral("Match unavailable") : script_activity_label(item.script_activity))
@@ -392,7 +503,7 @@ void SiteCustomizationsPopover::rebuild_sections()
         enabled->setAccessibleName(QStringLiteral("Enable %1 for this site").arg(name));
         bool global_enabled = is_script ? m_page.scripts_globally_enabled : m_page.styles_globally_enabled;
         enabled->setChecked(item.enabled && global_enabled && !item.site_disabled);
-        enabled->setEnabled(m_site_supported && item.enabled && global_enabled && m_page.error.is_empty());
+        enabled->setEnabled(m_site_supported && item.enabled && global_enabled && m_page.error.is_empty() && !m_retry_page_request);
         enabled->setToolTip(item.site_disabled ? QStringLiteral("Disabled for this site") : !item.enabled ? QStringLiteral("This item is off in the manager") : !global_enabled ? QStringLiteral("All items of this kind are off for this site") : QStringLiteral("Enabled for this site"));
         QObject::connect(enabled, &QCheckBox::toggled, this, [this, item](bool is_enabled) {
             bool script_already_ran = !item.is_style && item.script_activity == "ran"sv;
@@ -412,25 +523,46 @@ void SiteCustomizationsPopover::rebuild_sections()
         });
         row_layout->addWidget(edit);
         rows->addWidget(row);
-        is_script ? ++visible_scripts : ++visible_styles;
+        row->show();
+        ++m_visible_row_count;
     }
 
-    if (m_page.error.is_empty()) {
-        if (!m_site_supported) {
-            m_status->setText(QStringLiteral("Scripts and user CSS are available on HTTP and HTTPS pages."));
-        } else if (!m_has_received_page) {
-            m_status->setText(QStringLiteral("Loading matching items…"));
-        } else if (visible_scripts == 0 && visible_styles == 0 && !m_page.has_more) {
-            m_status->setText(QStringLiteral("No matching scripts or user CSS are installed for this page."));
-        } else if (visible_scripts || visible_styles) {
-            m_status->setText(m_page.has_more
-                    ? QStringLiteral("Showing matching items first. More installed items are available below.")
-                    : QStringLiteral("Only items that match or have activity on this page are shown."));
-        } else {
-            m_status->setText(m_page.has_more ? QStringLiteral("More installed items are available below.") : QStringLiteral("No matching scripts or user CSS are installed for this page."));
-        }
+    auto status_text = QString {};
+    if (!m_page.error.is_empty())
+        status_text = qstring_from_ak_string(m_page.error);
+    else if (!m_site_supported)
+        status_text = QStringLiteral("Scripts and user CSS are available on HTTP and HTTPS pages.");
+    else if (!m_has_received_page)
+        status_text = QStringLiteral("Loading matching items…");
+    else if (m_relevant_row_count == 0 && !m_page.has_more)
+        status_text = QStringLiteral("No matching scripts or user CSS are installed for this page.");
+    else if (m_visible_row_offset >= m_relevant_row_count && m_page.has_more)
+        status_text = QStringLiteral("Checking more installed items…");
+    m_status->setText(status_text);
+    m_status->setVisible(!status_text.isEmpty());
+
+    auto has_previous = m_page_start_offsets.size() > 1;
+    auto next_visible_start = m_visible_row_offset + m_visible_row_count;
+    auto has_next = next_visible_start < m_relevant_row_count || m_page.has_more || m_retry_page_request;
+    m_previous_button->setVisible(has_previous);
+    m_previous_button->setEnabled(has_previous && !m_expected_page_offset.has_value());
+    m_next_button->setVisible(has_next);
+    m_next_button->setText(m_retry_page_request ? QStringLiteral("Retry") : QStringLiteral("Next"));
+    m_next_button->setEnabled(has_next && !m_expected_page_offset.has_value());
+    bool show_page_index = m_relevant_row_count > m_visible_row_count || m_page.has_more || has_previous;
+    if (m_visible_row_count > 0) {
+        auto first_index = m_visible_row_offset + 1;
+        auto last_index = m_visible_row_offset + m_visible_row_count;
+        auto page_text = first_index == last_index
+            ? QStringLiteral("Item %1").arg(static_cast<qulonglong>(first_index))
+            : QStringLiteral("Items %1–%2").arg(static_cast<qulonglong>(first_index)).arg(static_cast<qulonglong>(last_index));
+        if (!m_page.has_more)
+            page_text += QStringLiteral(" of %1").arg(static_cast<qulonglong>(m_relevant_row_count));
+        m_page_label->setText(page_text);
+    } else {
+        m_page_label->clear();
     }
-    m_more_button->setVisible(m_site_supported && m_page.has_more && m_page.error.is_empty());
+    m_page_label->setVisible(show_page_index);
 }
 
 void SiteCustomizationsPopover::update_summary()
@@ -442,31 +574,86 @@ void SiteCustomizationsPopover::update_summary()
             : QStringLiteral("At least ") + script_summary + QStringLiteral(" · ") + style_summary + QStringLiteral(" · Some activity is unavailable"));
 }
 
-void SiteCustomizationsPopover::fit_to_page()
+void SiteCustomizationsPopover::fit_to_page(bool rebuild_rows)
 {
-    // Rows are rebuilt dynamically while this popover can already be visible. Let Qt
-    // process their show/layout events first so hidden-until-shown children are reflected
-    // in the content hint instead of sizing the card from just the section headings.
-    QTimer::singleShot(0, this, [this] {
-        auto* outer_layout = card().layout();
-        auto* body = m_scroll_area->widget();
-        if (body->layout())
-            body->layout()->activate();
-        if (outer_layout)
-            outer_layout->activate();
+    m_relevant_row_count = relevant_customization_count(m_page.rows);
+    auto* host_window = parentWidget() ? parentWidget()->window() : nullptr;
+    auto host_rect = host_window
+        ? QRect(host_window->mapToGlobal(host_window->rect().topLeft()), host_window->size())
+        : QRect {};
+    auto* screen = host_window ? QGuiApplication::screenAt(host_rect.center()) : nullptr;
+    if (!screen && host_window)
+        screen = host_window->screen();
+    if (!screen)
+        screen = QGuiApplication::primaryScreen();
 
-        // QScrollArea's own sizeHint is intentionally small; replace that placeholder in the
-        // card's natural height with the actual content height before applying the popup cap.
-        auto natural_card_height = outer_layout ? outer_layout->sizeHint().height() : card().sizeHint().height();
-        auto scroll_area_hint = m_scroll_area->sizeHint().height();
-        auto body_content_height = body->sizeHint().height() + 2 * m_scroll_area->frameWidth();
-        auto desired_height = natural_card_height - scroll_area_hint + body_content_height;
-        desired_height = min(CUSTOMIZATIONS_POPOVER_MAX_HEIGHT, max(260, desired_height));
-        if (auto* screen = QGuiApplication::screenAt(mapToGlobal(rect().center())))
-            desired_height = min(desired_height, max(260, screen->availableGeometry().height() - 100));
-        card().setFixedHeight(desired_height);
-        adjustSize();
-    });
+    auto available = screen ? screen->availableGeometry() : QRect {};
+    if (host_rect.isValid()) {
+        auto bounded = available.intersected(host_rect);
+        if (!bounded.isEmpty())
+            available = bounded;
+    }
+    auto shadow_margins = layout() ? layout()->contentsMargins() : QMargins {};
+    auto configured_font_scale = static_cast<qreal>(ChromeStyle::font_size_metric(13)) / 13.0;
+    auto system_font_height = max(1, QFontMetrics(QGuiApplication::font()).height());
+    auto current_font_scale = static_cast<qreal>(fontMetrics().height()) / system_font_height;
+    auto font_scale = max(configured_font_scale, current_font_scale);
+    auto desired_width = qRound(CUSTOMIZATIONS_POPOVER_WIDTH * max(1.0, font_scale));
+    auto maximum_width = available.isEmpty()
+        ? desired_width
+        : max(1, available.width() - shadow_margins.left() - shadow_margins.right() - 16);
+    desired_width = min(desired_width, maximum_width);
+    auto maximum_height = available.isEmpty()
+        ? CUSTOMIZATIONS_POPOVER_MAX_HEIGHT
+        : min(CUSTOMIZATIONS_POPOVER_MAX_HEIGHT, max(1, available.height() - shadow_margins.top() - shadow_margins.bottom() - 24));
+    card().setFixedWidth(desired_width);
+    card().setMinimumHeight(0);
+    card().setMaximumHeight(QWIDGETSIZE_MAX);
+    card().resize(desired_width, max(1, card().height()));
+
+    auto rows_remaining = m_relevant_row_count - min(m_visible_row_offset, m_relevant_row_count);
+    // Each row always contains a name line and a status line. Use the actual styled
+    // detail-label metrics as a conservative lower bound so a large cursor cache
+    // cannot trigger one QWidget rebuild per row during fitting.
+    QLabel row_height_probe(&card());
+    row_height_probe.setObjectName("LadybirdSiteSettingsDetail");
+    row_height_probe.setWordWrap(true);
+    row_height_probe.setText(QStringLiteral("M\nM"));
+    row_height_probe.ensurePolished();
+    auto minimum_row_height = max(1, 2 * QFontMetrics(row_height_probe.font()).height() + 2);
+    auto maximum_row_budget = max(1, maximum_height / minimum_row_height);
+    auto safe_row_budget = min(rows_remaining, static_cast<size_t>(maximum_row_budget));
+    auto budget = rebuild_rows ? safe_row_budget : m_visible_row_count;
+    auto needs_rebuild = rebuild_rows;
+    int natural_height = 0;
+    auto* card_layout = card().layout();
+    while (true) {
+        if (needs_rebuild) {
+            m_visible_row_budget = budget;
+            rebuild_sections();
+            needs_rebuild = false;
+        }
+        if (card_layout) {
+            card_layout->invalidate();
+            card_layout->activate();
+            auto width = card().contentsRect().width();
+            auto layout_height = card_layout->totalHeightForWidth(width);
+            if (layout_height < 0)
+                layout_height = card_layout->totalSizeHint().height();
+            natural_height = layout_height + card().contentsMargins().top() + card().contentsMargins().bottom();
+        } else {
+            natural_height = card().sizeHint().height();
+        }
+        if (natural_height <= maximum_height || budget <= 1)
+            break;
+        --budget;
+        needs_rebuild = true;
+    }
+
+    // If the fixed header and one wrapped row cannot fit even after all optional rows
+    // have been paged away, keep the content's natural size instead of clipping controls.
+    card().setFixedHeight(natural_height);
+    adjustSize();
 }
 
 void SiteCustomizationsPopover::update_chrome_style(QPalette const& palette)
@@ -475,6 +662,7 @@ void SiteCustomizationsPopover::update_chrome_style(QPalette const& palette)
     setStyleSheet(ChromeStyle::site_settings_popover_style_sheet(palette));
     m_favicon->update();
     update();
+    fit_to_page();
 }
 
 }

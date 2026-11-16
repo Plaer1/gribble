@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Format.h>
 #include <AK/LexicalPath.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
@@ -13,14 +14,23 @@
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/WebView/Utilities.h>
+#include <LibWebView/Customization/SiteHotlist.h>
 #include <LibWebView/Settings.h>
+#include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/SiteCustomizationsPopover.h>
 #include <UI/Qt/SiteSettingsPopover.h>
 
 #include <QCheckBox>
 #include <QEventLoop>
+#include <QFont>
+#include <QLabel>
+#include <QLayout>
 #include <QMenu>
 #include <QPushButton>
+#include <QSet>
+#include <QScrollArea>
 #include <QTimer>
+#include <QWidget>
 
 static ByteString settings_path()
 {
@@ -263,4 +273,89 @@ TEST_CASE(browser_pages_disable_site_mutations_and_site_customization_link)
     EXPECT(all_site_settings_enabled);
     EXPECT(filter_settings_enabled);
     EXPECT(!site_customizations->isEnabled());
+}
+
+TEST_CASE(site_customization_flyout_fits_wrapped_rows_and_pages_the_rest)
+{
+    auto scrollbar_style = Ladybird::ChromeStyle::open_clank_scrollbar_style_sheet();
+    EXPECT(scrollbar_style.contains(QStringLiteral("QScrollBar:vertical")));
+    EXPECT(scrollbar_style.contains(QStringLiteral("QScrollBar:horizontal")));
+    EXPECT(scrollbar_style.contains(QStringLiteral("min-height: 28px")));
+    EXPECT(scrollbar_style.contains(QStringLiteral("min-width: 28px")));
+
+    constexpr int entry_count = 8;
+    constexpr int font_sizes[] { 13, 18, 24 };
+    int width_at_13 = 0;
+    int width_at_18 = 0;
+    int width_at_24 = 0;
+    for (auto font_size : font_sizes) {
+        for (auto window_size : { QSize(1200, 900), QSize(800, 600) }) {
+            QWidget window;
+            window.setGeometry(40, 50, window_size.width(), window_size.height());
+            Ladybird::SiteCustomizationsPopover popover(&window);
+            auto font = popover.font();
+            font.setPixelSize(font_size);
+            popover.setFont(font);
+
+            auto site_url = "https://example.com/watch"_string;
+            popover.set_site("example.com"_string, site_url, false, true);
+            popover.expect_page(0);
+
+            WebView::Customization::SiteHotlistPage page;
+            page.current_url = site_url;
+            page.activity_revision = 1;
+            page.activity_complete = true;
+            for (int index = 0; index < entry_count; ++index) {
+                WebView::Customization::SiteHotlistRow row;
+                row.installation_id = MUST(String::formatted("script-{}", index));
+                row.name = MUST(String::formatted("YouTube Windowed Fullscreen {} with a deliberately long userscript name", index));
+                row.enabled = true;
+                row.metadata_matches = true;
+                row.script_activity = "ran"_string;
+                page.rows.append(move(row));
+            }
+
+            popover.set_page(page);
+            EXPECT(popover.findChildren<QScrollArea*>().isEmpty());
+            EXPECT(popover.card().height() <= 520);
+            EXPECT(popover.card().width() <= window.width());
+            auto shadow_margins = popover.layout()->contentsMargins();
+            EXPECT(popover.card().height() <= window.height() - shadow_margins.top() - shadow_margins.bottom() - 24);
+            if (window_size.width() == 1200) {
+                if (font_size == 13)
+                    width_at_13 = popover.card().width();
+                else if (font_size == 18)
+                    width_at_18 = popover.card().width();
+                else
+                    width_at_24 = popover.card().width();
+            }
+
+            auto visible_row_ids = [&] {
+                QSet<QString> ids;
+                for (auto* row : popover.findChildren<QWidget*>("LadybirdSiteCustomizationRow")) {
+                    if (!row->isHidden())
+                        ids.insert(row->property("siteCustomizationId").toString());
+                }
+                return ids;
+            };
+            auto reached_ids = QSet<QString> {};
+            for (int step = 0; step < entry_count; ++step) {
+                reached_ids.unite(visible_row_ids());
+                if (reached_ids.size() == static_cast<qsizetype>(entry_count))
+                    break;
+                QPushButton* next = nullptr;
+                for (auto* button : popover.findChildren<QPushButton*>()) {
+                    if (button->accessibleName() == QStringLiteral("Show next matching customization"))
+                        next = button;
+                }
+                if (!next || next->isHidden())
+                    break;
+                next->click();
+            }
+            reached_ids.unite(visible_row_ids());
+            EXPECT_EQ(reached_ids.size(), static_cast<qsizetype>(entry_count));
+        }
+    }
+    EXPECT(width_at_13 < width_at_18);
+    EXPECT(width_at_18 < width_at_24);
 }
