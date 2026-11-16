@@ -1356,7 +1356,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_search_field_completer->setCompletionMode(QCompleter::UnfilteredPopupCompletion);
     m_search_field_completer->setMaxVisibleItems(8);
     m_search_field->setCompleter(m_search_field_completer);
-    m_search_field_suggestion_provider->on_suggestions = [this](WebView::AutocompleteQueryID query_id, Vector<WebView::AutocompleteSuggestion> suggestions) {
+    m_search_field_suggestion_provider->on_suggestions = [this](WebView::AutocompleteQueryID query_id, Vector<WebView::AutocompleteSuggestion> suggestions, WebView::AutocompleteResultKind) {
         if (query_id != m_search_field_suggestion_query_id)
             return;
         auto query = ak_string_from_qstring(m_search_field->text());

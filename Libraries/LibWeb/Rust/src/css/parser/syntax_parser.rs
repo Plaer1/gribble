@@ -9,8 +9,7 @@ use crate::css::counter_style::{CounterStyleData, FfiCounterStyle};
 use crate::css::css_enums::{keyword_from_ascii_case_insensitive, keyword_to_generic_font_family};
 use crate::css::css_string::CssString;
 use crate::css::css_tokenizer::{
-    CssNumberType, ParserSource, ParserString, ParserToken, ParserTokenFeed, ParserTokenKind, SourcePosition,
-    TokenizerInput, tokenize_for_parser,
+    CssNumberType, ParserSource, ParserString, ParserTokenKind, SourcePosition, TokenizerInput, tokenize_for_parser,
 };
 use crate::css::declaration_block::{
     DeclarationBlock, DeclarationBlockBuilder, DeclaredProperty, SharedDeclarationBlock,
@@ -30,8 +29,8 @@ use crate::css::parser::arbitrary_substitution::{
     ArbitrarySubstitutionFunction, arbitrary_substitution_function, arguments_are_valid, declaration_value_is_valid,
 };
 use crate::css::parser::component_value::{
-    ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList, ParserTokens,
-    consume_a_component_value, consume_a_list_of_component_values, trim_whitespace,
+    ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList,
+    consume_a_list_of_component_values, trim_whitespace,
 };
 use crate::css::parser::descriptor_parser::parse_descriptor;
 use crate::css::parser::query_parser::{
@@ -3170,8 +3169,11 @@ impl<'a> SyntaxParseBuilder<'a> {
                 .first()
                 .is_some_and(|declaration| descriptor_at_rule(declaration.rule_context).is_some())
         {
-            for declaration in declarations {
-                self.collect_usercss_variable_references(&declaration.value);
+            if self.collect_usercss_variable_references && !self.invalid_usercss_variable_reference {
+                for declaration in declarations {
+                    let component_values = declaration.value.component_values();
+                    self.collect_usercss_variable_references(&component_values);
+                }
             }
             let descriptors = collect_descriptors(declarations, context);
             for descriptor in &descriptors {
@@ -4223,13 +4225,11 @@ pub extern "C" fn rust_css_syntax_substitute_usercss_variables(
     };
 
     let parse_context = ParseContext::default();
-    let (mut parser, diagnostics) = Parser::from_source(TokenizerInput::Utf16(&source), Vec::new());
+    let source_storage = source_of(TokenizerInput::Utf16(&source));
+    let mut parser = Parser::new(&source_storage, Vec::new());
     let mut parse = SyntaxParseBuilder::new_with_usercss_reference_collection(Some(&parse_context), false, true);
-    parse.diagnostics = diagnostics;
-    while let Some(rule) = parser.consume_next_stylesheet_rule() {
-        parse.append_root(&rule);
-    }
-    parse.diagnostics.splice(0..0, parser.tokens.diagnostics);
+    parser.parse_stylesheet(&mut parse);
+    parse.diagnostics.splice(0..0, parser.token_diagnostics());
     let parsed = parse.finish();
     let Some(transformed) = transform_usercss_source(&source, &bindings, &parsed) else {
         return false;
@@ -4515,7 +4515,7 @@ mod tests {
         UserCSSBindings, at_rule_is_supported, at_rule_kind, collect_descriptors, consume_a_list_of_component_values,
         has_ignored_vendor_prefix, parse_block_contents, parse_font_feature_values, parse_keyframe_selectors,
         parse_page_selector_list, parse_rule, parse_rule_prelude, parse_stylesheet, rule_kind, token_diagnostics,
-        tokenize_for_parser, transform_usercss_source,
+        source_of, tokenize_for_parser, transform_usercss_source,
     };
     use crate::css::parser::value_parser::ParseContext;
 
@@ -4531,17 +4531,19 @@ mod tests {
         super::parse_stylesheet_uncached(source.into(), Some(&parse_context()))
     }
 
+    fn parse_usercss_for_test(source: &[u16], context: &ParseContext<'_>) -> ParsedStyleSheet {
+        let source_storage = source_of(TokenizerInput::Utf16(source));
+        let mut parser = Parser::new(&source_storage, Vec::new());
+        let mut parse = SyntaxParseBuilder::new_with_usercss_reference_collection(Some(context), false, true);
+        parser.parse_stylesheet(&mut parse);
+        parse.diagnostics.splice(0..0, parser.token_diagnostics());
+        parse.finish()
+    }
+
     fn substitute_usercss_for_test(source_text: &str, bindings: &[(&str, &str)]) -> Option<String> {
         let source = utf16(source_text);
-        let (mut parser, diagnostics) = Parser::from_source(TokenizerInput::Utf16(&source), Vec::new());
         let context = parse_context();
-        let mut parse = SyntaxParseBuilder::new_with_usercss_reference_collection(Some(&context), false, true);
-        parse.diagnostics = diagnostics;
-        while let Some(rule) = parser.consume_next_stylesheet_rule() {
-            parse.append_root(&rule);
-        }
-        parse.diagnostics.splice(0..0, parser.tokens.diagnostics);
-        let parsed = parse.finish();
+        let parsed = parse_usercss_for_test(&source, &context);
         let bindings = bindings
             .iter()
             .map(|(name, value)| {
@@ -4593,14 +4595,8 @@ mod tests {
     #[test]
     fn usercss_ast_allows_url_components_only_for_image_bindings() {
         let source = utf16("a{background-image:var(--image)}");
-        let (mut parser, diagnostics) = Parser::from_source(TokenizerInput::Utf16(&source), Vec::new());
         let context = parse_context();
-        let mut parse = SyntaxParseBuilder::new_with_usercss_reference_collection(Some(&context), false, true);
-        parse.diagnostics = diagnostics;
-        while let Some(rule) = parser.consume_next_stylesheet_rule() {
-            parse.append_root(&rule);
-        }
-        let parsed = parse.finish();
+        let parsed = parse_usercss_for_test(&source, &context);
         let bindings = [(
             utf16("--image"),
             UserCSSBinding {

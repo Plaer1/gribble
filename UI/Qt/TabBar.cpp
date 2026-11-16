@@ -4850,7 +4850,6 @@ void TabWidget::set_vertical_tabs_expanded(bool expanded)
 //     views over the page leave trails of what moves below them.
 void TabWidget::float_sidebar_buttons_while_toggling()
 {
-    auto controls_float = !use_native_macos_window_controls() && vertical_tabs_hold_window_controls();
     auto floats = m_vertical_tabs_toggling;
     if (!floats) {
         if (m_floating_buttons_strip)

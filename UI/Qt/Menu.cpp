@@ -28,6 +28,8 @@ namespace Ladybird {
 static constexpr auto DYNAMIC_HISTORY_MENU_ITEM_PROPERTY = "LadybirdDynamicHistoryMenuItem";
 static constexpr size_t RECENT_HISTORY_MENU_ITEM_LIMIT = 15;
 
+static void set_action_shortcuts(ActionID id, QAction& qaction);
+
 // The radial menu uses stable semantic identifiers instead of guessing an icon from localized QAction text.
 static char const* radial_icon_resource(ActionID id)
 {
@@ -70,6 +72,7 @@ static char const* radial_icon_resource(ActionID id)
     case ActionID::AddBookmark: return "add-bookmark";
     case ActionID::AddBookmarkAllTabs: return "add-bookmark-all-tabs";
     case ActionID::AddBookmarkFolder: return "add-bookmark-folder";
+    case ActionID::EmptyBookmarkFolder: return "";
     case ActionID::DeleteBookmark: return "bookmark-delete";
     case ActionID::DeleteBookmarkFolder: return "bookmark-delete-folder";
     case ActionID::EditBookmark: return "bookmark-edit";

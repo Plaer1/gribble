@@ -1263,7 +1263,7 @@ void LocationEdit::update_text_margins()
     auto leading_margin = m_text_leading_margin;
     if (m_embedded_leading_control && m_embedded_leading_control_enabled && !m_is_editing_location) {
         auto control_start = m_leading_icon_button->isHidden()
-            ? LOCATION_LEADING_EDGE_MARGIN
+            ? LOCATION_LEADING_ICON_X
             : m_leading_icon_button->x() + m_leading_icon_button->width() + LOCATION_LEADING_ITEM_GAP;
         leading_margin = control_start + m_embedded_leading_control->width() + LOCATION_LEADING_ITEM_GAP - LOCATION_TEXT_PADDING;
     }
@@ -1291,7 +1291,7 @@ void LocationEdit::update_embedded_leading_control()
         return;
 
     auto control_start = m_leading_icon_button->isHidden()
-        ? LOCATION_LEADING_EDGE_MARGIN
+        ? LOCATION_LEADING_ICON_X
         : m_leading_icon_button->x() + m_leading_icon_button->width() + LOCATION_LEADING_ITEM_GAP;
     auto* control_host = m_embedded_leading_control->parentWidget();
     if (!control_host)
@@ -1442,8 +1442,21 @@ void LocationEdit::update_location_icon()
 
         m_leading_icon_button->setAccessibleName("Connection is not secure");
         m_leading_icon_button->setToolTip("The connection to this site is not secure");
-        // NB: The pill is wider than the icon, so the text follows it.
-        show_indicator(leading_indicator_inset(*this, *m_leading_icon_button) + width + LOCATION_LEADING_ITEM_GAP - LOCATION_TEXT_PADDING);
+        m_leading_icon_button->setIcon(warning_icon);
+        m_leading_icon_button->setIconSize({ 14, 14 });
+        if (use_icon_only_warning) {
+            m_leading_icon_button->setToolButtonStyle(Qt::ToolButtonIconOnly);
+            m_leading_icon_button->setText({});
+            m_leading_icon_button->setFixedSize(LOCATION_SITE_SETTINGS_BUTTON_WIDTH, LOCATION_PILL_HEIGHT);
+            show_indicator(LOCATION_SITE_SETTINGS_BUTTON_WIDTH);
+            return;
+        }
+
+        m_leading_icon_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        m_leading_icon_button->setText("Not secure");
+        m_leading_icon_button->setFont(font);
+        m_leading_icon_button->setFixedSize(pill_width, LOCATION_PILL_HEIGHT);
+        show_indicator(pill_width);
     };
 
     if (m_is_editing_location) {

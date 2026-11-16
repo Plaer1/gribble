@@ -32,7 +32,6 @@ public:
 
     void set_screenshot(QImage);
     void set_page_dumps(String);
-    void set_platform_features(ByteString const&);
 
     Function<void()> on_select_screenshot;
     Function<void(QImage const&)> on_view_screenshot;
@@ -55,7 +54,6 @@ private:
     void update_chrome_style();
 
     WebView::WebCompatReport::IncludePageDumps include_page_dumps() const;
-    WebView::WebCompatReport::IncludePlatformFeatures include_platform_features() const;
 
     WebView::WebCompatReport m_report;
     QImage m_screenshot;
@@ -71,7 +69,6 @@ private:
     QPushButton* m_remove_screenshot_button { nullptr };
     QPushButton* m_save_screenshot_button { nullptr };
     QCheckBox* m_include_page_dumps { nullptr };
-    QCheckBox* m_include_platform_features { nullptr };
     QPushButton* m_show_report_button { nullptr };
     QPushButton* m_export_diagnostics_button { nullptr };
     QPlainTextEdit* m_report_text { nullptr };

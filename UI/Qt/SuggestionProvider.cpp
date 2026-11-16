@@ -106,7 +106,7 @@ void SuggestionProvider::query(WebView::AutocompleteQueryID query_id, String que
     if (auto local_query = Application::settings().resolve_local_search_query(query); local_query.has_value()) {
         cancel();
         if (on_suggestions)
-            on_suggestions(query_id, local_search_scope_suggestions(*local_query, m_is_private, m_session_window_id, m_current_tab_id, max_suggestions));
+            on_suggestions(query_id, local_search_scope_suggestions(*local_query, m_is_private, m_session_window_id, m_current_tab_id, max_suggestions), WebView::AutocompleteResultKind::Final);
         return;
     }
 

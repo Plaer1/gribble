@@ -125,6 +125,7 @@ RadialHome radial_home_for_native_action(ActionID id)
     case ActionID::ToggleMenuBar:
     case ActionID::ManageBookmarks:
     case ActionID::ToggleBookmarksBar:
+    case ActionID::EmptyBookmarkFolder: // Disabled placeholder for an empty bookmark folder.
     case ActionID::BookmarkItem:
     case ActionID::AddBookmark:
     case ActionID::AddBookmarkAllTabs:
