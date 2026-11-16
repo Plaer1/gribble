@@ -730,6 +730,7 @@ JsonValue DownloadCenter::make_snapshot(WebView::IsPrivate is_private) const
         JsonObject object;
         object.set("id"sv, job.id);
         object.set("url"sv, job.url.serialize());
+        object.set("filename"sv, lexical_path(job.destination.bytes_as_string_view()).basename());
         object.set("destination"sv, job.destination);
         object.set("destinationRoot"sv, job.destination_root);
         object.set("relativePath"sv, job.relative_path);
@@ -1124,14 +1125,18 @@ ErrorOr<Optional<LexicalPath>> DownloadCenter::update_job_from_response(StringVi
     if (!files.has_value() || files->size() != 1 || !files->at(0).is_object())
         return Error::from_string_literal("The download planner returned an invalid response filename");
     auto planned_candidate = files->at(0).as_object();
-    auto relative_path = planned_candidate.get_string("relativePath"sv);
-    if (!relative_path.has_value() || !is_safe_relative_path(*relative_path))
+    auto relative_path_view = planned_candidate.get_string("relativePath"sv);
+    if (!relative_path_view.has_value() || !is_safe_relative_path(*relative_path_view))
         return Error::from_string_literal("The response filename produced an unsafe destination path");
+    auto owned_relative_path = String::from_utf8(relative_path_view->bytes());
+    if (owned_relative_path.is_error())
+        return Error::from_string_literal("The response filename path is not valid UTF-8");
+    auto relative_path = owned_relative_path.release_value();
 
     auto root = FileSystem::real_path(job->destination_root);
     if (root.is_error() || !FileSystem::is_directory(root.value()) || root.value().view() != job->destination_root.bytes_as_string_view())
         return Error::from_string_literal("The download destination folder changed before response metadata was applied");
-    auto target = string_from_path_bytes(LexicalPath::join(root.value().view(), relative_path->bytes_as_string_view()).string());
+    auto target = string_from_path_bytes(LexicalPath::join(root.value().view(), relative_path.bytes_as_string_view()).string());
     auto root_view = root.value().view();
     if (!is_destination_within_root(root_view, target.bytes_as_string_view()))
         return Error::from_string_literal("The response filename escaped the selected destination folder");
@@ -1194,7 +1199,10 @@ ErrorOr<Optional<LexicalPath>> DownloadCenter::update_job_from_response(StringVi
             }
             if (!found)
                 return Error::from_string_literal("No unused destination name is available for the response filename");
-            relative_path = MUST(String::from_utf8(target.bytes_as_string_view().substring_view(root_view.ends_with('/') ? root_view.length() : root_view.length() + 1)));
+            auto unique_relative_path = String::from_utf8(target.bytes_as_string_view().substring_view(root_view.ends_with('/') ? root_view.length() : root_view.length() + 1));
+            if (unique_relative_path.is_error())
+                return Error::from_string_literal("The unique response destination path is not valid UTF-8");
+            relative_path = unique_relative_path.release_value();
         }
     }
 
@@ -1216,11 +1224,11 @@ ErrorOr<Optional<LexicalPath>> DownloadCenter::update_job_from_response(StringVi
     auto previous_destination = job->destination;
     auto previous_relative_path = job->relative_path;
     auto previous_may_replace = job->may_replace_destination;
-    planned_candidate.set("relativePath"sv, *relative_path);
+    planned_candidate.set("relativePath"sv, relative_path);
     planned_candidate.set("filename"sv, lexical_path(target.bytes_as_string_view()).basename());
     job->candidate = move(planned_candidate);
     job->destination = target;
-    job->relative_path = relative_path.release_value();
+    job->relative_path = move(relative_path);
     if (!same_destination)
         job->may_replace_destination = false;
     if (is_private == WebView::IsPrivate::No) {

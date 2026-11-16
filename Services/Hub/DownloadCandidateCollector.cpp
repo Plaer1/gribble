@@ -131,6 +131,8 @@ struct DownloadCandidateCollectionState final
                     add_error("A candidate was missing its URL or source document identity"sv);
                     continue;
                 }
+                // get_string() returns Optional<String const&>; own the URL before candidate.set() can rehash its object.
+                String candidate_url = maybe_url.value();
                 auto namespace_id = source_document->get_u64("namespaceId"sv);
                 auto local_id = source_document->get_u64("localId"sv);
                 if (!namespace_id.has_value() || !local_id.has_value()) {
@@ -156,7 +158,7 @@ struct DownloadCandidateCollectionState final
                 identity.set("sourceDocumentId"sv, candidate.get("sourceDocumentId"sv).value());
                 if (auto kind = candidate.get_string("kind"sv); kind.has_value())
                     identity.set("kind"sv, kind.value());
-                identity.set("url"sv, maybe_url.value());
+                identity.set("url"sv, candidate_url);
                 identity.set("sourceUrl"sv, trusted_source_url.value());
                 if (auto referrer = candidate.get_string("referrer"sv); referrer.has_value())
                     identity.set("referrer"sv, referrer.value());
@@ -193,8 +195,20 @@ struct DownloadCandidateCollectionState final
         } else {
             add_error("A frame could not complete candidate collection"sv);
         }
-        if (object.has_array("errors"sv))
-            add_error("One or more documents reported collection warnings"sv);
+        if (auto frame_errors = object.get_array("errors"sv); frame_errors.has_value()) {
+            constexpr size_t max_frame_error_bytes = 256;
+            for (auto const& error : frame_errors->values()) {
+                if (!error.is_string())
+                    continue;
+                auto message = error.as_string().bytes_as_string_view();
+                auto length = min(message.length(), max_frame_error_bytes);
+                while (length > 0 && length < message.length() && (static_cast<u8>(message[length]) & 0xc0) == 0x80)
+                    --length;
+                add_error(message.substring_view(0, length));
+                if (errors.size() >= max_errors)
+                    break;
+            }
+        }
     }
 
     void finish_if_ready()

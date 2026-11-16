@@ -22,6 +22,7 @@
 #include <UI/Qt/Theme.h>
 
 #include <QAbstractTableModel>
+#include <QBrush>
 #include <QApplication>
 #include <QComboBox>
 #include <QClipboard>
@@ -551,7 +552,11 @@ public:
 
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override
     {
-        if (orientation != Qt::Horizontal || role != Qt::DisplayRole)
+        if (orientation != Qt::Horizontal)
+            return {};
+        if (role == Qt::ForegroundRole)
+            return QBrush(Theme::panel().text);
+        if (role != Qt::DisplayRole)
             return {};
         switch (section) {
         case Name: return tr("File");
@@ -1158,10 +1163,27 @@ void DownloadCenterWindow::queue_imported_metadata(JsonArray const& records, Jso
     if (batch < 1 || batch > 10000)
         batch = 1;
     u32 next_index = 1;
+    auto now = QDateTime::currentDateTime();
     for (auto const& value : records.values()) {
         if (!value.is_object())
             continue;
         auto record = value.as_object();
+        if (!record.get_object("dateParts"sv).has_value()) {
+            auto date_for_mask = now;
+            if (auto start_date = record.get_integer<u64>("startDate"sv); start_date.has_value() && *start_date <= static_cast<u64>(NumericLimits<qint64>::max())) {
+                auto imported_date = QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(*start_date));
+                if (imported_date.isValid())
+                    date_for_mask = imported_date.toLocalTime();
+            }
+            JsonObject date_parts;
+            date_parts.set("y"sv, date_for_mask.date().year());
+            date_parts.set("m"sv, date_for_mask.date().month());
+            date_parts.set("d"sv, date_for_mask.date().day());
+            date_parts.set("hh"sv, date_for_mask.time().hour());
+            date_parts.set("mm"sv, date_for_mask.time().minute());
+            date_parts.set("ss"sv, date_for_mask.time().second());
+            record.set("dateParts"sv, AK::move(date_parts));
+        }
         record.remove("viewId"sv);
         if (!record.get_string("mask"sv).has_value())
             record.set("mask"sv, default_mask);
@@ -1177,15 +1199,6 @@ void DownloadCenterWindow::queue_imported_metadata(JsonArray const& records, Jso
     JsonObject rename_request;
     rename_request.set("operation"sv, "rename"_string);
     rename_request.set("candidates"sv, AK::move(planned_records));
-    auto now = QDateTime::currentDateTime();
-    JsonObject date_parts;
-    date_parts.set("y"sv, now.date().year());
-    date_parts.set("m"sv, now.date().month());
-    date_parts.set("d"sv, now.date().day());
-    date_parts.set("hh"sv, now.time().hour());
-    date_parts.set("mm"sv, now.time().minute());
-    date_parts.set("ss"sv, now.time().second());
-    rename_request.set("dateParts"sv, AK::move(date_parts));
     QString error;
     auto renamed = run_download_planner(rename_request, error);
     if (!error.isEmpty()) {

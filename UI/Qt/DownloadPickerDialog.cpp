@@ -16,6 +16,7 @@
 #include <UI/Qt/Theme.h>
 
 #include <QAbstractTableModel>
+#include <QBrush>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -189,7 +190,11 @@ public:
 
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override
     {
-        if (orientation != Qt::Horizontal || role != Qt::DisplayRole)
+        if (orientation != Qt::Horizontal)
+            return {};
+        if (role == Qt::ForegroundRole)
+            return QBrush(Theme::panel().text);
+        if (role != Qt::DisplayRole)
             return {};
         switch (section) {
         case Include: return tr("Queue");

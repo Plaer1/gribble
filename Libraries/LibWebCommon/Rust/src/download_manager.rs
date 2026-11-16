@@ -1546,6 +1546,9 @@ fn rename(request: &Value) -> Result<Value, String> {
                 };
                 object.insert("sourceFilename".to_owned(), json!(unmasked_filename));
             }
+            if let Some(global_date_parts) = request.get("dateParts").and_then(valid_date_parts) {
+                object.insert("dateParts".to_owned(), global_date_parts);
+            }
             object.insert("index".to_owned(), json!(index));
             object.insert("batch".to_owned(), json!(batch_number));
             if global_mask.is_some() {
@@ -2520,6 +2523,32 @@ mod tests {
         let url_only_export = call(json!({"operation":"exportMetadata","format":"json","items":url_only["files"].clone()}));
         let url_only_import = call(json!({"operation":"importMetadata","format":"json","data":url_only_export["data"]}));
         assert_eq!(url_only_import["items"][0]["sourceFilename"], "alpha.txt");
+    }
+
+    #[test]
+    fn rename_persists_explicit_global_date_parts_across_response_replan() {
+        let initial = call(json!({
+            "operation":"rename",
+            "candidates":[{"url":"https://files.test/download","filename":"old.bin"}],
+            "mask":"*y*-*m*-*d*_*hh*.*mm*.*ss*_*name*.*ext*",
+            "dateParts":{"y":2025,"m":6,"d":7,"hh":8,"mm":9,"ss":10}
+        }));
+        assert_eq!(initial["files"][0]["dateParts"], json!({"y":2025,"m":6,"d":7,"hh":8,"mm":9,"ss":10}));
+        let response_replan = call(json!({
+            "operation":"rename",
+            "candidates":[{
+                "url":"https://files.test/download",
+                "filename":"header.bin",
+                "sourceFilename":"header.bin",
+                "dateParts":initial["files"][0]["dateParts"].clone()
+            }],
+            "mask":"*y*-*m*-*d*_*hh*.*mm*.*ss*_*name*.*ext*"
+        }));
+        assert_eq!(response_replan["files"][0]["relativePath"], "2025-06-07_08.09.10_header.bin");
+        assert_eq!(response_replan["files"][0]["dateParts"], initial["files"][0]["dateParts"]);
+        let exported = call(json!({"operation":"exportMetadata","format":"json","items":initial["files"].clone()}));
+        let imported = call(json!({"operation":"importMetadata","format":"json","data":exported["data"]}));
+        assert_eq!(imported["items"][0]["dateParts"], initial["files"][0]["dateParts"]);
     }
 
     #[test]

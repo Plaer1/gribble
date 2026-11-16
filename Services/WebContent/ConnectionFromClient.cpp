@@ -3508,17 +3508,21 @@ void ConnectionFromClient::collect_download_candidates(Web::PageId page_id, u64 
     };
 
     if (auto page = this->page(page_id); page.has_value()) {
-        if (!page->page().has_local_traversable()) {
+        auto hosted_navigables = page->page().hosted_navigables();
+        if (hosted_navigables.is_empty()) {
             fatal_error = true;
-            warnings.must_append("The page has no active traversable"_string);
+            warnings.must_append("The page has no active local documents"_string);
         } else {
-            auto navigable = page->page().local_traversable();
             bool found_document = false;
+            HashTable<Web::HTML::CrossProcessId> visited_document_ids;
             size_t text_budget_remaining = max_text_code_units;
-            for (auto& local_navigable : navigable->hosted_inclusive_descendant_navigables()) {
+            for (auto& local_navigable : hosted_navigables) {
                 auto document = local_navigable->active_document();
                 if (!document)
                     continue;
+                if (visited_document_ids.contains(document->id()))
+                    continue;
+                visited_document_ids.set(document->id());
                 found_document = true;
                 auto serialized_source_url = document->url().serialize();
                 if (serialized_source_url.byte_count() > max_field_url) {
