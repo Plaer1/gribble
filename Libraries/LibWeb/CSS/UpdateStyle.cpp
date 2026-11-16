@@ -915,8 +915,17 @@ void Document::update_style()
     auto const stopped_passes = [&] { return style_update_statistics().style_update_pass_guard_hits; };
     auto stopped_before = stopped_passes();
     CSS::update_style(read, *this);
-    if (stopped_passes() == stopped_before)
+    auto try_pending_native_appearance_detection = [&] {
+        if (!native_appearance_detector_pending() || native_appearance_detector_snapshot_in_progress() || native_appearance_detector_attempt_count() >= 32)
+            return;
+        auto local_navigable = navigable();
+        if (local_navigable && local_navigable->active_document().ptr() == this)
+            local_navigable->page().update_native_appearance_for(*local_navigable);
+    };
+    if (stopped_passes() == stopped_before) {
+        try_pending_native_appearance_detection();
         return;
+    }
 
     // NB: A style update stops after a number of passes with what they fed back still pending, as a chain of custom
     //     property animations does that moves one level per pass. What reads the style next wants them all, such as a
@@ -929,6 +938,7 @@ void Document::update_style()
         if (stopped_passes() == exchange(stopped_before, stopped_passes()))
             break;
     }
+    try_pending_native_appearance_detection();
 }
 
 bool Document::let_style_update_fly(Layout::RustFFI::FfiFlightBlocker blocker)

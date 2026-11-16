@@ -258,10 +258,10 @@ def run_test(default):
             assert evaluate("return document.querySelector('#fd-theme-darkColorScheme').value") == "Default", "A manual palette color must switch the scheme selector back to Default"
             assert evaluate("return document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=text]').value") == "#123456"
             evaluate("const engine=document.querySelector('#fd-theme-engine'); engine.value='cssFilter'; engine.dispatchEvent(new Event('change',{bubbles:true}))")
-            wait_for_condition("return document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=color]').disabled")
+            wait_for_condition("return document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=color]').disabled && document.querySelector('[data-force-dark-path=\"theme.scrollbarColor\"] input[type=color]').disabled && document.querySelector('[data-force-dark-path=\"theme.selectionColor\"] input[type=color]').disabled")
             wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
             evaluate("const engine=document.querySelector('#fd-theme-engine'); engine.value='dynamicTheme'; engine.dispatchEvent(new Event('change',{bubbles:true}))")
-            wait_for_condition("return !document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=color]').disabled")
+            wait_for_condition("return !document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=color]').disabled && !document.querySelector('[data-force-dark-path=\"theme.scrollbarColor\"] input[type=color]').disabled && !document.querySelector('[data-force-dark-path=\"theme.selectionColor\"] input[type=color]').disabled")
             wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
             status, _, raw = command("POST", "url", {"url": f"about:settings?site={site_query}#force-dark-controls"})
             assert status == 200, raw

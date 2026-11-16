@@ -8,13 +8,16 @@
 
 #include <AK/AnyOf.h>
 #include <AK/JsonObject.h>
+#include <AK/JsonArray.h>
 #include <AK/SourceLocation.h>
+#include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibAudio/RecordStream.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/Color.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibWeb/Bindings/CSS.h>
@@ -74,6 +77,109 @@
 #include <LibWebCommon/Loader/ContentBlocking.h>
 
 namespace Web {
+
+namespace {
+
+Optional<bool> detect_native_dark_theme(DOM::Document& document, JsonArray const& hints, bool system_dark, bool is_top_frame)
+{
+    bool has_applicable_hint = false;
+    size_t processed_hints = 0;
+    for (auto const& value : hints.values()) {
+        if (processed_hints++ >= 128)
+            break;
+        if (!value.is_object())
+            continue;
+        auto const& hint = value.as_object();
+        bool iframe_hint = hint.has("iframe"sv);
+        if (!is_top_frame && !iframe_hint)
+            continue;
+        if (hint.get_bool("noDarkTheme"sv).value_or(false))
+            return false;
+        if (hint.get_bool("systemTheme"sv).value_or(false) && system_dark)
+            return true;
+        auto target_selector = hint.get_string("target"sv);
+        auto matches = hint.get_array("match"sv);
+        if (!target_selector.has_value() || !matches.has_value() || target_selector->is_empty() || target_selector->bytes().size() > 4096 || matches->is_empty())
+            continue;
+        has_applicable_hint = true;
+        auto target_result = document.query_selector(Utf16String::from_utf8(target_selector->bytes_as_string_view()));
+        if (target_result.is_error())
+            continue;
+        auto target = target_result.release_value();
+        if (!target)
+            continue;
+        size_t processed_matches = 0;
+        for (auto const& match_value : matches->values()) {
+            if (processed_matches++ >= 128)
+                break;
+            if (!match_value.is_string() || match_value.as_string().is_empty() || match_value.as_string().bytes().size() > 4096)
+                continue;
+            auto matched = target->matches(Utf16String::from_utf8(match_value.as_string().bytes_as_string_view()));
+            if (!matched.is_error() && matched.release_value())
+                return true;
+        }
+    }
+    // A target/match hint is intentionally left pending when its target or authored class has not
+    // appeared yet. Document::update_style retries it on later authored style/mutation updates.
+    if (has_applicable_hint)
+        return {};
+
+    auto root = document.document_element();
+    if (!root)
+        return {};
+    auto meta_result = document.query_selector(Utf16String::from_utf8("meta[name=\"color-scheme\"]"));
+    if (!meta_result.is_error()) {
+        auto meta = meta_result.release_value();
+        if (meta) {
+            if (auto content = meta->get_attribute(Utf16FlyString::from_utf8("content")); content.has_value()) {
+                auto value = Utf16View(*content).trim_ascii_whitespace();
+                if (value.equals_ignoring_ascii_case("dark"sv) || value.equals_ignoring_ascii_case("only dark"sv))
+                    return true;
+                if (value.equals_ignoring_ascii_case("light"sv) || value.equals_ignoring_ascii_case("only light"sv))
+                    return false;
+            }
+        }
+    }
+
+    if (root->has_class(Utf16FlyString::from_utf8("dark")))
+        return true;
+    if (auto body = document.body(); body && body->has_class(Utf16FlyString::from_utf8("dark")))
+        return true;
+    if (auto theme = root->get_attribute(Utf16FlyString::from_utf8("data-theme")); theme.has_value() && Utf16View(*theme).equals_ignoring_ascii_case("dark"sv))
+        return true;
+
+
+
+    auto root_style = root->computed_style();
+    if (!root_style)
+        return {};
+    auto root_background = root_style->background_color();
+    auto body = document.body();
+    auto body_background = Gfx::Color::Transparent;
+    if (body) {
+        auto body_style = body->computed_style();
+        if (body_style)
+            body_background = body_style->background_color();
+    }
+    auto text_color = root_style->color();
+    auto srgb_lightness = [](Gfx::Color color) {
+        return (0.2126 * color.red() + 0.7152 * color.green() + 0.0722 * color.blue()) / 255.0;
+    };
+    auto luminance = [&](Gfx::Color color) {
+        double alpha = color.alpha() / 255.0;
+        return (1.0 - alpha) + alpha * srgb_lightness(color);
+    };
+    if (root_background.alpha() == 0 && body_background.alpha() == 0)
+        return Optional<bool> { srgb_lightness(text_color) > 0.5 };
+    auto root_luminance = luminance(root_background);
+    auto body_luminance = (1.0 - body_background.alpha() / 255.0) * root_luminance
+        + body_background.alpha() / 255.0 * srgb_lightness(body_background);
+    if (body_background.alpha() == 0)
+        body_luminance = root_luminance;
+    return Optional<bool> { body_luminance < 0.5 };
+}
+
+}
 
 GC_DEFINE_ALLOCATOR(Page);
 
@@ -888,9 +994,32 @@ Vector<GC::Root<HTML::LocalNavigable>> Page::hosted_navigables() const
 
 void Page::set_native_appearance_policy(JsonObject context, String data_id)
 {
-    set_native_appearance_preferred_color_scheme({});
+    bool detector_inputs_changed = !m_native_appearance_policy_context.has_value() || m_native_appearance_data_id != data_id;
+    if (m_native_appearance_policy_context.has_value()) {
+        auto previous_system_dark = m_native_appearance_policy_context->get_bool("systemDark"sv);
+        auto next_system_dark = context.get_bool("systemDark"sv);
+        detector_inputs_changed |= previous_system_dark != next_system_dark;
+        auto previous_options = m_native_appearance_policy_context->get_object("options"sv);
+        auto next_options = context.get_object("options"sv);
+        auto serialized_local_fixes = [](Optional<JsonObject const&> const& options) {
+            if (!options.has_value())
+                return String {};
+            auto local_fixes = options->get("localFixes"sv);
+            return local_fixes.has_value() ? local_fixes->serialized() : String {};
+        };
+        detector_inputs_changed |= serialized_local_fixes(previous_options) != serialized_local_fixes(next_options);
+    }
     m_native_appearance_policy_context = move(context);
     m_native_appearance_data_id = move(data_id);
+    if (detector_inputs_changed) {
+        for (auto const& navigable : hosted_navigables()) {
+            if (auto document = navigable->active_document()) {
+                document->set_native_appearance_detected_dark_theme({});
+                document->set_native_appearance_detector_pending(false);
+                document->set_native_appearance_detector_attempt_count(0);
+            }
+        }
+    }
     for (auto const& navigable : hosted_navigables()) {
         // The new policy fully replaces the legacy automatic filter on this page. Dynamic mode installs its own theme;
         // stylesheet/filter engines must not inherit the legacy paint resolver.
@@ -912,8 +1041,14 @@ void Page::clear_native_appearance_policy()
     m_native_appearance_policy_context = {};
     set_native_appearance_preferred_color_scheme({});
     m_native_appearance_data_id = {};
-    for (auto const& navigable : hosted_navigables())
+    for (auto const& navigable : hosted_navigables()) {
+        if (auto document = navigable->active_document()) {
+            document->set_native_appearance_detected_dark_theme({});
+            document->set_native_appearance_detector_pending(false);
+            document->set_native_appearance_detector_attempt_count(0);
+        }
         update_native_appearance_for(*navigable);
+    }
 }
 
 void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
@@ -931,9 +1066,12 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
         if (is_preferred_scheme_owner)
             set_native_appearance_preferred_color_scheme({});
         document->set_native_appearance_svg_filters({});
-        auto result = document->style_scope().set_native_appearance_user_style_sheet(Utf16View {});
-        if (result.is_error())
-            dbgln("Failed to clear native appearance stylesheet: {}", result.error());
+        if (!document->native_appearance_user_style_sheet_text().is_empty()) {
+            auto result = document->style_scope().set_native_appearance_user_style_sheet(Utf16View {});
+            if (result.is_error())
+                dbgln("Failed to clear native appearance stylesheet: {}", result.error());
+            document->set_native_appearance_user_style_sheet_text({});
+        }
         navigable.set_native_appearance_theme({});
     };
 
@@ -966,8 +1104,67 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
     request.set("url"sv, document->url().serialize());
     request.set("isTopFrame"sv, navigable.is_top_level_traversable());
     request.set("isPDF"sv, document->is_pdf_viewer_document());
+    if (auto detected = document->native_appearance_detected_dark_theme(); detected.has_value())
+        request.set("detectedDarkTheme"sv, *detected);
+    auto second_evaluation_request = request;
 
     auto evaluation = Web::Appearance::process(JsonValue { move(request) });
+    auto options = m_native_appearance_policy_context->get_object("options"sv);
+    bool detector_enabled = options.has_value() && options->get_bool("detectDarkTheme"sv).value_or(true);
+    bool explicit_host_override = second_evaluation_request.get_bool("hostOverride"sv).has_value();
+    bool evaluation_enabled = !evaluation.is_error() && evaluation.value().is_object() && evaluation.value().as_object().get_bool("enabled"sv).value_or(false);
+    if (!detector_enabled || explicit_host_override || !evaluation_enabled)
+        document->set_native_appearance_detector_pending(false);
+    if (detector_enabled && !explicit_host_override && document->readiness() == HTML::DocumentReadyState::Complete && !document->native_appearance_detected_dark_theme().has_value() && !document->native_appearance_detector_snapshot_in_progress() && document->native_appearance_detector_attempt_count() < 32 && !evaluation.is_error() && evaluation.value().is_object()) {
+        auto const& initial_result = evaluation.value().as_object();
+        if (initial_result.get_bool("ok"sv).value_or(false) && initial_result.get_bool("enabled"sv).value_or(false)) {
+            auto saved_sheet = document->native_appearance_user_style_sheet_text();
+            auto saved_preferred_scheme = m_native_appearance_preferred_color_scheme;
+            document->set_native_appearance_detector_snapshot_in_progress(true);
+            ScopeGuard finish_snapshot = [&] { document->set_native_appearance_detector_snapshot_in_progress(false); };
+            document->set_native_appearance_detector_attempt_count(document->native_appearance_detector_attempt_count() + 1);
+            ErrorOr<void> detached;
+            if (!saved_sheet.is_empty())
+                detached = document->style_scope().set_native_appearance_user_style_sheet(Utf16View {});
+            if (detached.is_error()) {
+                dbgln("Could not suspend native appearance stylesheet for dark-theme detection: {}", detached.error());
+                document->set_native_appearance_detector_pending(false);
+            } else {
+                if (!saved_sheet.is_empty())
+                    document->set_native_appearance_user_style_sheet_text({});
+                if (is_preferred_scheme_owner)
+                    set_native_appearance_preferred_color_scheme({});
+                document->update_style();
+                bool system_dark = m_native_appearance_policy_context->get_bool("systemDark"sv).value_or(false);
+                bool is_dark = navigable.is_top_level_traversable();
+                Optional<bool> detected;
+                if (auto hints = initial_result.get_array("detectorHints"sv); hints.has_value())
+                    detected = detect_native_dark_theme(*document, *hints, system_dark, is_dark);
+                else
+                    detected = detect_native_dark_theme(*document, JsonArray {}, system_dark, is_dark);
+                if (is_preferred_scheme_owner)
+                    set_native_appearance_preferred_color_scheme(saved_preferred_scheme);
+                ErrorOr<void> restored;
+                if (!saved_sheet.is_empty())
+                    restored = document->style_scope().set_native_appearance_user_style_sheet(saved_sheet.utf16_view());
+                if (restored.is_error()) {
+                    dbgln("Could not restore native appearance stylesheet after dark-theme detection: {}", restored.error());
+                    document->set_native_appearance_user_style_sheet_text({});
+                } else if (!saved_sheet.is_empty()) {
+                    document->set_native_appearance_user_style_sheet_text(saved_sheet);
+                }
+                document->update_style();
+                if (detected.has_value()) {
+                    document->set_native_appearance_detected_dark_theme(*detected);
+                    document->set_native_appearance_detector_pending(false);
+                    second_evaluation_request.set("detectedDarkTheme"sv, *detected);
+                    evaluation = Web::Appearance::process(JsonValue { move(second_evaluation_request) });
+                } else {
+                    document->set_native_appearance_detector_pending(document->native_appearance_detector_attempt_count() < 32);
+                }
+            }
+        }
+    }
     if (evaluation.is_error() || !evaluation.value().is_object()) {
         dbgln("Native appearance evaluation failed for a hosted document");
         clear_document_appearance();
@@ -1172,11 +1369,14 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
     }
 
     auto css = Utf16String::from_utf8(stylesheet_builder.string_view());
-    auto stylesheet_result = document->style_scope().set_native_appearance_user_style_sheet(css.utf16_view());
-    if (stylesheet_result.is_error()) {
-        dbgln("Rejected native appearance stylesheet: {}", stylesheet_result.error());
-        clear_document_appearance();
-        return;
+    if (document->native_appearance_user_style_sheet_text() != css) {
+        auto stylesheet_result = document->style_scope().set_native_appearance_user_style_sheet(css.utf16_view());
+        if (stylesheet_result.is_error()) {
+            dbgln("Rejected native appearance stylesheet: {}", stylesheet_result.error());
+            clear_document_appearance();
+            return;
+        }
+        document->set_native_appearance_user_style_sheet_text(move(css));
     }
 
     if (!dynamic_engine) {

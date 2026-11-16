@@ -146,7 +146,7 @@ static ErrorOr<String> force_dark_standalone_stylesheet(JsonObject const& evalua
         return Error::from_string_literal("The appearance policy returned too many SVG filters");
 
     StringBuilder svg;
-    svg.append("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">");
+    svg.append("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">"sv);
     Vector<String> filter_ids;
     for (auto const& filter_value : filters->values()) {
         if (!filter_value.is_object())
@@ -159,9 +159,9 @@ static ErrorOr<String> force_dark_standalone_stylesheet(JsonObject const& evalua
             if (!((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '-'))
                 return Error::from_string_literal("The appearance policy returned an invalid SVG filter identifier");
         }
-        svg.append("<filter id=\"");
+        svg.append("<filter id=\""sv);
         svg.append(*id);
-        svg.append("\" color-interpolation-filters=\"sRGB\"><feColorMatrix type=\"matrix\" values=\"");
+        svg.append("\" color-interpolation-filters=\"sRGB\"><feColorMatrix type=\"matrix\" values=\""sv);
         bool first = true;
         for (auto const& coefficient : matrix->values()) {
             auto numeric_coefficient = coefficient.get_number_with_precision_loss<double>();
@@ -172,10 +172,10 @@ static ErrorOr<String> force_dark_standalone_stylesheet(JsonObject const& evalua
             svg.append(MUST(String::formatted("{}", *numeric_coefficient)));
             first = false;
         }
-        svg.append("\"/></filter>");
+        svg.append("\"/></filter>"sv);
         filter_ids.append(*id);
     }
-    svg.append("</svg>");
+    svg.append("</svg>"sv);
     auto svg_text = TRY(svg.to_string());
     auto encoded_svg = TRY(encode_base64(svg_text.bytes()));
     auto data_uri = MUST(String::formatted("data:image/svg+xml;base64,{}", encoded_svg));

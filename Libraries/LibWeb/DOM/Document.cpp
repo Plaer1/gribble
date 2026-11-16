@@ -5472,6 +5472,11 @@ void Document::update_readiness(HTML::DocumentReadyState readiness_value)
         }
     }
 
+    if (readiness_value == HTML::DocumentReadyState::Complete) {
+        if (auto local_navigable = navigable(); local_navigable && local_navigable->active_document().ptr() == this)
+            local_navigable->page().update_native_appearance_for(*local_navigable);
+    }
+
     // 4. Fire an event named readystatechange at document.
     dispatch_event(Event::create(
         HTML::EventNames::readystatechange,

@@ -449,6 +449,16 @@ public:
     bool is_pdf_viewer_document() const { return m_is_pdf_viewer_document; }
     void set_is_pdf_viewer_document(bool value) { m_is_pdf_viewer_document = value; }
     void set_native_appearance_svg_filters(Vector<NativeAppearanceSvgFilter> filters) { m_native_appearance_svg_filters = move(filters); }
+    Utf16String const& native_appearance_user_style_sheet_text() const { return m_native_appearance_user_style_sheet_text; }
+    void set_native_appearance_user_style_sheet_text(Utf16String text) { m_native_appearance_user_style_sheet_text = move(text); }
+    Optional<bool> native_appearance_detected_dark_theme() const { return m_native_appearance_detected_dark_theme; }
+    void set_native_appearance_detected_dark_theme(Optional<bool> value) { m_native_appearance_detected_dark_theme = value; }
+    bool native_appearance_detector_pending() const { return m_native_appearance_detector_pending; }
+    void set_native_appearance_detector_pending(bool value) { m_native_appearance_detector_pending = value; }
+    bool native_appearance_detector_snapshot_in_progress() const { return m_native_appearance_detector_snapshot_in_progress; }
+    void set_native_appearance_detector_snapshot_in_progress(bool value) { m_native_appearance_detector_snapshot_in_progress = value; }
+    u8 native_appearance_detector_attempt_count() const { return m_native_appearance_detector_attempt_count; }
+    void set_native_appearance_detector_attempt_count(u8 value) { m_native_appearance_detector_attempt_count = value; }
     NativeAppearanceSvgFilter const* native_appearance_svg_filter(Utf16View id) const
     {
         for (auto const& filter : m_native_appearance_svg_filters) {
@@ -2121,6 +2131,11 @@ private:
     Type m_type { Type::XML };
     bool m_is_pdf_viewer_document { false };
     Vector<NativeAppearanceSvgFilter> m_native_appearance_svg_filters;
+    Utf16String m_native_appearance_user_style_sheet_text;
+    Optional<bool> m_native_appearance_detected_dark_theme;
+    bool m_native_appearance_detector_pending { false };
+    bool m_native_appearance_detector_snapshot_in_progress { false };
+    u8 m_native_appearance_detector_attempt_count { 0 };
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     GC::Ptr<Node> m_focused_area;

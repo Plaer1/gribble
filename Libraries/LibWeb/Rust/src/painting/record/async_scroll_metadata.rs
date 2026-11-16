@@ -13,6 +13,7 @@ use crate::painting::chrome_geometry::{
     ChromeGeometry, ScrollbarColors, maximum_scroll_offset, minimum_scroll_offset, scrollbar_colors_for_paint,
 };
 use crate::painting::display_list::commands::*;
+use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::ffi::ScrollDirection;
 use crate::painting::paintable_geometry;
 use crate::painting::record::PaintRecorder;
@@ -223,7 +224,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         if !records_viewport_scrollbars {
             return;
         }
-        let colors = scrollbar_colors_for_paint(
+        let mut colors = scrollbar_colors_for_paint(
             self.source,
             paintable,
             self.inputs.uncaptured.root_background_source,
@@ -232,6 +233,9 @@ impl<O: Observer> PaintRecorder<'_, O> {
                 .canvas_color
                 .blend(self.inputs.uncaptured.background_color),
         );
+        colors.thumb = self.recorder.resolve_color(colors.thumb, ForceDarkRole::Background);
+        colors.thumb_outline = self.recorder.resolve_color(colors.thumb_outline, ForceDarkRole::Background);
+        colors.track = self.recorder.resolve_color(colors.track, ForceDarkRole::Background);
         for direction in [ScrollDirection::Vertical, ScrollDirection::Horizontal] {
             if let Some(scrollbar) = self.compositor_scrollbar_for(paintable, direction, colors, true) {
                 self.recorder.compositor_scrollbar(scrollbar);
