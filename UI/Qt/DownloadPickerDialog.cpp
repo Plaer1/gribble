@@ -9,6 +9,7 @@
 #include <AK/StdLibExtras.h>
 #include <LibWebCommon/Downloads/DownloadPlanner.h>
 #include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/DownloadCenterWindow.h>
 #include <UI/Qt/DownloadPickerDialog.h>
 #include <UI/Qt/RemoteDownloadCenter.h>
 #include <UI/Qt/StringUtils.h>
@@ -572,9 +573,9 @@ DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, W
 void DownloadPickerDialog::open_for(BrowserWindow& window, u64 view_id, WebView::IsPrivate is_private)
 {
     DownloadPickerDialog dialog(window, view_id, is_private);
-    dialog.exec();
-    if (!dialog.persist_preferences())
-        QMessageBox::warning(&window, QObject::tr("Picker settings not saved"), QObject::tr("The picker settings could not be saved to this browser session."));
+    QPointer<BrowserWindow> window_guard(&window);
+    auto result = dialog.exec();
+    dialog.finish_modal(window_guard.data(), result);
 }
 
 void DownloadPickerDialog::open_selection_for(BrowserWindow& window, u64 view_id, WebView::IsPrivate is_private)
@@ -584,26 +585,35 @@ void DownloadPickerDialog::open_selection_for(BrowserWindow& window, u64 view_id
     if (selection_index >= 0)
         dialog.m_scope->setCurrentIndex(selection_index);
     QTimer::singleShot(0, &dialog, [&dialog] { dialog.collect_candidates(); });
-    dialog.exec();
-    if (!dialog.persist_preferences())
-        QMessageBox::warning(&window, QObject::tr("Picker settings not saved"), QObject::tr("The picker settings could not be saved to this browser session."));
+    QPointer<BrowserWindow> window_guard(&window);
+    auto result = dialog.exec();
+    dialog.finish_modal(window_guard.data(), result);
 }
 
 void DownloadPickerDialog::open_quick_for(BrowserWindow& window, u64 view_id, WebView::IsPrivate is_private)
 {
     DownloadPickerDialog dialog(window, view_id, is_private, true);
-    dialog.exec();
-    if (!dialog.persist_preferences())
-        QMessageBox::warning(&window, QObject::tr("Picker settings not saved"), QObject::tr("The picker settings could not be saved to this browser session."));
+    QPointer<BrowserWindow> window_guard(&window);
+    auto result = dialog.exec();
+    dialog.finish_modal(window_guard.data(), result);
 }
 
 void DownloadPickerDialog::open_for_candidate(BrowserWindow& window, u64 view_id, WebView::IsPrivate is_private, JsonObject candidate)
 {
     DownloadPickerDialog dialog(window, view_id, is_private);
     dialog.set_initial_candidate(AK::move(candidate));
-    dialog.exec();
-    if (!dialog.persist_preferences())
-        QMessageBox::warning(&window, QObject::tr("Picker settings not saved"), QObject::tr("The picker settings could not be saved to this browser session."));
+    QPointer<BrowserWindow> window_guard(&window);
+    auto result = dialog.exec();
+    dialog.finish_modal(window_guard.data(), result);
+}
+
+void DownloadPickerDialog::finish_modal(BrowserWindow* window, int result)
+{
+    QPointer<BrowserWindow> window_guard(window);
+    if (!persist_preferences() && window_guard)
+        QMessageBox::warning(window_guard.data(), tr("Picker settings not saved"), tr("The picker settings could not be saved to this browser session."));
+    if (result == QDialog::Accepted && window_guard && m_saved_preferences.get_bool("openManagerOnQueue"sv).value_or(true))
+        DownloadCenterWindow::show_for(window_guard.data(), m_view_id, m_is_private);
 }
 
 void DownloadPickerDialog::set_initial_candidate(JsonObject candidate)

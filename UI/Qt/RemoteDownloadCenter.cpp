@@ -27,8 +27,7 @@ JsonValue RemoteDownloadCenter::request(JsonObject const& request)
         result.set("error"sv, "The browser service is not connected."sv);
         return result;
     }
-    auto response = HubConnection::the().download_center_request(JsonValue { request });
-    return move(response.result);
+    return HubConnection::the().download_center_request(JsonValue { request });
 }
 
 void RemoteDownloadCenter::collect(u64 view_id, bool selection_only, bool text_links, Completion completion)
@@ -98,8 +97,8 @@ void RemoteDownloadCenter::did_change(JsonValue snapshot)
         observer_ids.append(observer->id);
 
     for (auto observer_id : observer_ids) {
-        auto observer = AK::find_if(m_observers, [&](auto const& candidate) { return candidate->id == observer_id; });
-        if (observer != m_observers.end()) {
+        auto observer = m_observers.find_if([&](auto const& candidate) { return candidate->id == observer_id; });
+        if (!observer.is_end()) {
             // Keep the ref-counted entry alive across callbacks that unregister or reorder observers.
             auto retained = *observer;
             if (retained->callback)

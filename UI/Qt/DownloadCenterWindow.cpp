@@ -774,6 +774,34 @@ private:
     QString m_state_filter;
 };
 
+static constexpr StringView DOWNLOAD_COLUMN_IDS[] {
+    "file"sv,
+    "status"sv,
+    "transferred"sv,
+    "speed"sv,
+    "eta"sv,
+    "destination"sv,
+    "source"sv,
+};
+
+static constexpr int DOWNLOAD_COLUMN_DEFAULT_WIDTHS[] { 260, 100, 140, 100, 80, 240, 260 };
+
+static StringView download_column_id(int column)
+{
+    if (column < 0 || column >= static_cast<int>(array_size(DOWNLOAD_COLUMN_IDS)))
+        return {};
+    return DOWNLOAD_COLUMN_IDS[column];
+}
+
+static Optional<int> download_column_for_id(StringView id)
+{
+    for (int column = 0; column < static_cast<int>(array_size(DOWNLOAD_COLUMN_IDS)); ++column) {
+        if (DOWNLOAD_COLUMN_IDS[column] == id)
+            return column;
+    }
+    return {};
+}
+
 DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView::IsPrivate is_private)
     : QDialog(parent, Qt::Window)
     , WebView::SettingsObserver(Application::settings())
@@ -894,13 +922,27 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     m_table->setSortingEnabled(true);
     m_table->setContextMenuPolicy(Qt::CustomContextMenu);
     m_table->verticalHeader()->hide();
-    m_table->horizontalHeader()->setResizeContentsPrecision(50);
-    m_table->horizontalHeader()->setStretchLastSection(true);
-    m_table->horizontalHeader()->setSectionResizeMode(DownloadCenterTableModel::Name, QHeaderView::Stretch);
-    m_table->horizontalHeader()->setSectionResizeMode(DownloadCenterTableModel::Status, QHeaderView::ResizeToContents);
-    m_table->horizontalHeader()->setSectionResizeMode(DownloadCenterTableModel::Progress, QHeaderView::ResizeToContents);
-    m_table->horizontalHeader()->setSectionResizeMode(DownloadCenterTableModel::Speed, QHeaderView::ResizeToContents);
-    m_table->horizontalHeader()->setSectionResizeMode(DownloadCenterTableModel::ETA, QHeaderView::ResizeToContents);
+    auto* table_header = m_table->horizontalHeader();
+    table_header->setSectionsMovable(true);
+    table_header->setContextMenuPolicy(Qt::CustomContextMenu);
+    table_header->setStretchLastSection(false);
+    for (int column = 0; column < DownloadCenterTableModel::ColumnCount; ++column) {
+        table_header->setSectionResizeMode(column, QHeaderView::Interactive);
+        table_header->resizeSection(column, DOWNLOAD_COLUMN_DEFAULT_WIDTHS[column]);
+    }
+    m_table_layout_save_timer = new QTimer(this);
+    m_table_layout_save_timer->setSingleShot(true);
+    m_table_layout_save_timer->setInterval(500);
+    QObject::connect(m_table_layout_save_timer, &QTimer::timeout, this, [this] { save_table_layout(); });
+    QObject::connect(table_header, &QHeaderView::sectionMoved, this, [this] {
+        if (!m_applying_table_layout)
+            schedule_table_layout_save();
+    });
+    QObject::connect(table_header, &QHeaderView::sectionResized, this, [this] {
+        if (!m_applying_table_layout)
+            schedule_table_layout_save();
+    });
+    QObject::connect(table_header, &QWidget::customContextMenuRequested, this, [this](QPoint const& point) { show_table_column_menu(point); });
     root->addWidget(m_table, 1);
 
     m_feedback = new QLabel(this);
@@ -998,6 +1040,11 @@ void DownloadCenterWindow::set_context(u64 view_id, WebView::IsPrivate is_privat
 {
     if (m_view_id == view_id && m_is_private == is_private)
         return;
+    if (m_table_layout_save_timer && m_table_layout_save_timer->isActive()) {
+        m_table_layout_save_timer->stop();
+        save_table_layout();
+    }
+    m_table_layout_applied = false;
     m_view_id = view_id;
     m_is_private = is_private;
     setWindowTitle(is_private == WebView::IsPrivate::Yes ? tr("Private Downloads") : tr("Downloads"));
@@ -1343,7 +1390,8 @@ void DownloadCenterWindow::import_preferences_file()
         "directory"sv, "retryCount"sv, "retryDelayMs"sv, "completionNotifications"sv,
         "soundNotifications"sv, "showURL"sv, "showTooltips"sv, "removeMissingOnStart"sv,
         "mask"sv, "subfolder"sv, "presets"sv, "enabledPresetIds"sv,
-        "recentDirectories"sv, "recentMasks"sv, "scope"sv, "includeLinks"sv,
+        "recentDirectories"sv, "recentMasks"sv, "tableLayout"sv, "openManagerOnQueue"sv,
+        "scope"sv, "includeLinks"sv,
         "includeMedia"sv, "includeText"sv, "query"sv, "queryMode"sv, "inverted"sv,
     };
     JsonObject preferences;
@@ -1469,6 +1517,8 @@ void DownloadCenterWindow::refresh_snapshot()
     if (auto preferences = object.get_object("preferences"sv); preferences.has_value()) {
         m_preferences = *preferences;
         m_global_limit = preferences->get_integer<u32>("globalLimit"sv).value_or(4);
+        if (!m_table_layout_applied)
+            restore_table_layout();
         apply_display_preferences();
     }
     for (auto const& download : RemoteDownloads::the().downloads_of_session(m_is_private))
@@ -1499,7 +1549,193 @@ void DownloadCenterWindow::apply_display_preferences()
     auto show_url = m_preferences.get_bool("showURL"sv).value_or(true);
     auto show_tooltips = m_preferences.get_bool("showTooltips"sv).value_or(true);
     m_model->set_display_preferences(show_url, show_tooltips);
-    m_table->setColumnHidden(DownloadCenterTableModel::Address, !show_url);
+    bool source_hidden_by_layout = false;
+    if (auto layout = m_preferences.get_object("tableLayout"sv); layout.has_value()) {
+        if (auto hidden = layout->get_array("hidden"sv); hidden.has_value()) {
+            for (auto const& value : hidden->values()) {
+                if (value.is_string() && value.as_string() == "source"sv) {
+                    source_hidden_by_layout = true;
+                    break;
+                }
+            }
+        }
+    }
+    m_table->setColumnHidden(DownloadCenterTableModel::Address, !show_url || source_hidden_by_layout);
+}
+
+void DownloadCenterWindow::apply_default_table_layout()
+{
+    auto* header = m_table->horizontalHeader();
+    for (int column = 0; column < DownloadCenterTableModel::ColumnCount; ++column) {
+        auto visual = header->visualIndex(column);
+        if (visual != column)
+            header->moveSection(visual, column);
+        header->resizeSection(column, DOWNLOAD_COLUMN_DEFAULT_WIDTHS[column]);
+        m_table->setColumnHidden(column, false);
+    }
+}
+
+void DownloadCenterWindow::restore_table_layout()
+{
+    auto* header = m_table->horizontalHeader();
+    m_applying_table_layout = true;
+    auto layout = m_preferences.get_object("tableLayout"sv);
+    bool valid_layout = layout.has_value() && layout->get_integer<u8>("version"sv).value_or(0) == 1;
+    Vector<int> order;
+    if (valid_layout) {
+        auto saved_order = layout->get_array("order"sv);
+        valid_layout = saved_order.has_value() && saved_order->size() == static_cast<size_t>(DownloadCenterTableModel::ColumnCount);
+        QSet<int> seen_columns;
+        if (saved_order.has_value()) {
+            for (auto const& value : saved_order->values()) {
+                if (!value.is_string()) {
+                    valid_layout = false;
+                    continue;
+                }
+                auto column = download_column_for_id(value.as_string().bytes_as_string_view());
+                if (!column.has_value() || seen_columns.contains(*column)) {
+                    valid_layout = false;
+                    continue;
+                }
+                seen_columns.insert(*column);
+                order.append(*column);
+            }
+        }
+        valid_layout = valid_layout && order.size() == static_cast<size_t>(DownloadCenterTableModel::ColumnCount);
+    }
+
+    if (!valid_layout) {
+        apply_default_table_layout();
+        m_applying_table_layout = false;
+        m_table_layout_applied = true;
+        return;
+    }
+
+    for (int target_visual = 0; target_visual < static_cast<int>(order.size()); ++target_visual) {
+        auto logical = order[static_cast<size_t>(target_visual)];
+        auto current_visual = header->visualIndex(logical);
+        if (current_visual != target_visual)
+            header->moveSection(current_visual, target_visual);
+    }
+    if (auto widths = layout->get_object("widths"sv); widths.has_value()) {
+        for (int column = 0; column < DownloadCenterTableModel::ColumnCount; ++column) {
+            auto width = widths->get_integer<u32>(download_column_id(column));
+            if (width.has_value())
+                header->resizeSection(column, static_cast<int>(clamp(*width, 40u, 1600u)));
+        }
+    }
+    QSet<int> hidden_columns;
+    if (auto hidden = layout->get_array("hidden"sv); hidden.has_value()) {
+        for (auto const& value : hidden->values()) {
+            if (!value.is_string())
+                continue;
+            if (auto column = download_column_for_id(value.as_string().bytes_as_string_view()); column.has_value())
+                hidden_columns.insert(*column);
+        }
+    }
+    for (int column = 0; column < DownloadCenterTableModel::ColumnCount; ++column) {
+        auto required = column == DownloadCenterTableModel::Name || column == DownloadCenterTableModel::Status;
+        m_table->setColumnHidden(column, !required && hidden_columns.contains(column));
+    }
+    m_applying_table_layout = false;
+    m_table_layout_applied = true;
+}
+
+void DownloadCenterWindow::schedule_table_layout_save()
+{
+    if (m_table_layout_save_timer)
+        m_table_layout_save_timer->start();
+}
+
+void DownloadCenterWindow::save_table_layout()
+{
+    if (!rebind_request_view())
+        return;
+    auto* header = m_table->horizontalHeader();
+    JsonArray order;
+    JsonArray hidden;
+    JsonObject widths;
+    for (int visual = 0; visual < DownloadCenterTableModel::ColumnCount; ++visual) {
+        auto logical = header->logicalIndex(visual);
+        auto id = download_column_id(logical);
+        order.must_append(MUST(String::from_utf8(id)));
+    }
+    bool source_hidden_by_layout = false;
+    if (auto layout = m_preferences.get_object("tableLayout"sv); layout.has_value()) {
+        if (auto saved_hidden = layout->get_array("hidden"sv); saved_hidden.has_value()) {
+            for (auto const& value : saved_hidden->values()) {
+                if (value.is_string() && value.as_string() == "source"sv) {
+                    source_hidden_by_layout = true;
+                    break;
+                }
+            }
+        }
+    }
+    for (int column = 0; column < DownloadCenterTableModel::ColumnCount; ++column) {
+        auto id = download_column_id(column);
+        auto hidden_by_layout = m_table->isColumnHidden(column);
+        if (column == DownloadCenterTableModel::Address && !m_preferences.get_bool("showURL"sv).value_or(true))
+            hidden_by_layout = source_hidden_by_layout;
+        if (hidden_by_layout)
+            hidden.must_append(MUST(String::from_utf8(id)));
+        widths.set(id, static_cast<u32>(clamp(header->sectionSize(column), 40, 1600)));
+    }
+    JsonObject layout;
+    layout.set("version"sv, 1u);
+    layout.set("order"sv, AK::move(order));
+    layout.set("hidden"sv, AK::move(hidden));
+    layout.set("widths"sv, AK::move(widths));
+    JsonObject preferences;
+    preferences.set("tableLayout"sv, AK::move(layout));
+    JsonObject request;
+    request.set("operation"sv, "preferences"_string);
+    request.set("viewId"sv, m_view_id);
+    request.set("preferences"sv, AK::move(preferences));
+    auto result = RemoteDownloadCenter::the().request(request);
+    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
+        m_feedback->setText(tr("The table layout could not be saved to this browser session."));
+        return;
+    }
+    if (auto snapshot = result.as_object().get_object("snapshot"sv); snapshot.has_value()) {
+        if (auto saved = snapshot->get_object("preferences"sv); saved.has_value())
+            m_preferences = *saved;
+    }
+}
+
+void DownloadCenterWindow::reset_table_layout()
+{
+    m_preferences.remove("tableLayout"sv);
+    m_applying_table_layout = true;
+    apply_default_table_layout();
+    m_applying_table_layout = false;
+    apply_display_preferences();
+    schedule_table_layout_save();
+}
+
+void DownloadCenterWindow::show_table_column_menu(QPoint const& point)
+{
+    QMenu menu(this);
+    auto* header = m_table->horizontalHeader();
+    for (int column = 0; column < DownloadCenterTableModel::ColumnCount; ++column) {
+        auto label = m_model->headerData(column, Qt::Horizontal, Qt::DisplayRole).toString();
+        auto* action = menu.addAction(label);
+        action->setCheckable(true);
+        action->setChecked(!m_table->isColumnHidden(column));
+        auto required = column == DownloadCenterTableModel::Name || column == DownloadCenterTableModel::Status;
+        action->setEnabled(!required && (column != DownloadCenterTableModel::Address || m_preferences.get_bool("showURL"sv).value_or(true)));
+        if (required)
+            action->setToolTip(tr("File and Status columns are always shown."));
+        else if (column == DownloadCenterTableModel::Address && !m_preferences.get_bool("showURL"sv).value_or(true))
+            action->setToolTip(tr("Enable source URLs in Queue settings to show this column."));
+        QObject::connect(action, &QAction::toggled, &menu, [this, column](bool visible) {
+            m_table->setColumnHidden(column, !visible);
+            schedule_table_layout_save();
+        });
+    }
+    menu.addSeparator();
+    auto* reset = menu.addAction(tr("Reset columns to defaults"));
+    QObject::connect(reset, &QAction::triggered, &menu, [this] { reset_table_layout(); });
+    menu.exec(header->mapToGlobal(point));
 }
 
 void DownloadCenterWindow::handle_service_change()
@@ -1943,6 +2179,9 @@ void DownloadCenterWindow::edit_queue_preferences()
     auto* remove_missing = new QCheckBox(tr("Remove missing downloads when the queue starts"), form_content);
     remove_missing->setChecked(m_preferences.get_bool("removeMissingOnStart"sv).value_or(false));
     form->addRow(remove_missing);
+    auto* open_manager_on_queue = new QCheckBox(tr("Open Download Center after adding downloads"), form_content);
+    open_manager_on_queue->setChecked(m_preferences.get_bool("openManagerOnQueue"sv).value_or(true));
+    form->addRow(open_manager_on_queue);
     auto* conflict = new QComboBox(form_content);
     conflict->addItem(tr("Make unique names"), QStringLiteral("uniquify"));
     conflict->addItem(tr("Skip existing files"), QStringLiteral("skip"));
@@ -2011,6 +2250,7 @@ void DownloadCenterWindow::edit_queue_preferences()
     preferences.set("showURL"sv, show_url->isChecked());
     preferences.set("showTooltips"sv, show_tooltips->isChecked());
     preferences.set("removeMissingOnStart"sv, remove_missing->isChecked());
+    preferences.set("openManagerOnQueue"sv, open_manager_on_queue->isChecked());
     preferences.set("conflict"sv, ak_string_from_qstring(conflict->currentData().toString()));
     preferences.set("directory"sv, ak_string_from_qstring(directory->text()));
     JsonObject request;

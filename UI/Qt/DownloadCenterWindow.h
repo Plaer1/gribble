@@ -58,6 +58,12 @@ private:
     void update_summary();
     void handle_service_change();
     void apply_display_preferences();
+    void apply_default_table_layout();
+    void restore_table_layout();
+    void schedule_table_layout_save();
+    void save_table_layout();
+    void reset_table_layout();
+    void show_table_column_menu(QPoint const&);
     void edit_queue_preferences();
     void remove_terminal_queue_entries(QStringList const& states);
     void remove_visible_matches();
@@ -84,6 +90,9 @@ private:
     bool m_refresh_pending { false };
     u32 m_global_limit { 4 };
     QTimer* m_summary_timer { nullptr };
+    QTimer* m_table_layout_save_timer { nullptr };
+    bool m_applying_table_layout { false };
+    bool m_table_layout_applied { false };
     JsonObject m_preferences;
 
     QLabel* m_summary { nullptr };

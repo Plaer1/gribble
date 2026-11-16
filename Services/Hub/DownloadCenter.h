@@ -49,6 +49,8 @@ private:
         bool show_url { true };
         bool show_tooltips { true };
         bool remove_missing_on_start { false };
+        bool open_manager_on_queue { true };
+        JsonObject table_layout;
         String scope { "current"_string };
         bool include_links { true };
         bool include_media { true };

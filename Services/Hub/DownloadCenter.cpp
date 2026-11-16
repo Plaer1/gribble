@@ -30,6 +30,8 @@
 #include <LibURL/Parser.h>
 #include <LibURL/Host.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BrowsingSession.h>
+#include <LibWebView/Identity/Service.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Profile.h>
 #include <LibWebCommon/Downloads/DownloadPlanner.h>
@@ -139,6 +141,101 @@ static JsonArray json_array_from_strings(Vector<String> const& values)
     for (auto const& value : values)
         array.must_append(value);
     return array;
+}
+
+static bool is_table_column_id(StringView id)
+{
+    return id == "file"sv || id == "status"sv || id == "transferred"sv || id == "speed"sv || id == "eta"sv || id == "destination"sv || id == "source"sv;
+}
+
+static JsonObject default_table_layout()
+{
+    JsonObject layout;
+    layout.set("version"sv, 1);
+    JsonArray order;
+    for (auto id : { "file"sv, "status"sv, "transferred"sv, "speed"sv, "eta"sv, "destination"sv, "source"sv })
+        order.must_append(id);
+    layout.set("order"sv, order);
+    layout.set("hidden"sv, JsonArray {});
+    layout.set("widths"sv, JsonObject {});
+    return layout;
+}
+
+static Optional<JsonObject> normalize_table_layout(JsonObject const& input)
+{
+    if (input.is_empty())
+        return default_table_layout();
+    if (input.size() > 4)
+        return {};
+    bool keys_valid = true;
+    input.for_each_member([&](String const& key, JsonValue const&) {
+        if (key != "version"sv && key != "order"sv && key != "hidden"sv && key != "widths"sv)
+            keys_valid = false;
+    });
+    if (!keys_valid || input.get_integer<u32>("version"sv) != 1u)
+        return {};
+    auto order = input.get_array("order"sv);
+    if (!order.has_value() || order->size() != 7)
+        return {};
+    JsonArray normalized_order;
+    HashTable<String> seen_order;
+    for (auto const& value : order->values()) {
+        if (!value.is_string())
+            return {};
+        auto const& id = value.as_string();
+        if (!is_table_column_id(id) || seen_order.contains(id))
+            return {};
+        seen_order.set(id);
+        normalized_order.must_append(id);
+    }
+    if (seen_order.size() != 7)
+        return {};
+
+    JsonArray normalized_hidden;
+    if (input.has("hidden"sv)) {
+        auto hidden = input.get_array("hidden"sv);
+        if (!hidden.has_value() || hidden->size() > 7)
+            return {};
+        HashTable<String> seen_hidden;
+        for (auto const& value : hidden->values()) {
+            if (!value.is_string())
+                return {};
+            auto const& id = value.as_string();
+            if (!is_table_column_id(id) || id == "file"sv || id == "status"sv || seen_hidden.contains(id))
+                return {};
+            seen_hidden.set(id);
+            normalized_hidden.must_append(id);
+        }
+    }
+
+    JsonObject normalized_widths;
+    if (input.has("widths"sv)) {
+        auto widths = input.get_object("widths"sv);
+        if (!widths.has_value() || widths->size() > 7)
+            return {};
+        bool widths_valid = true;
+        widths->for_each_member([&](String const& id, JsonValue const& value) {
+            if (!is_table_column_id(id)) {
+                widths_valid = false;
+                return;
+            }
+            auto width = value.get_integer<u32>();
+            if (!width.has_value() || *width < 40 || *width > 1600) {
+                widths_valid = false;
+                return;
+            }
+            normalized_widths.set(id, *width);
+        });
+        if (!widths_valid)
+            return {};
+    }
+
+    JsonObject normalized;
+    normalized.set("version"sv, 1);
+    normalized.set("order"sv, move(normalized_order));
+    normalized.set("hidden"sv, move(normalized_hidden));
+    normalized.set("widths"sv, move(normalized_widths));
+    return normalized;
 }
 
 static bool bounded_text(StringView value, size_t maximum_bytes)
@@ -334,6 +431,8 @@ DownloadCenter& DownloadCenter::the()
 
 DownloadCenter::DownloadCenter()
 {
+    m_normal_preferences.table_layout = default_table_layout();
+    m_private_preferences.table_layout = default_table_layout();
     m_state_path = string_from_path_bytes(LexicalPath::join(WebView::Application::profile().paths().data, "DownloadCenter.json"sv).string());
     if (auto result = load_persistent_state(); result.is_error())
         dbgln("Download Center queue could not be restored: {}", result.error());
@@ -426,6 +525,11 @@ ErrorOr<void> DownloadCenter::load_persistent_state()
         m_normal_preferences.show_url = preferences->get_bool("showURL"sv).value_or(true);
         m_normal_preferences.show_tooltips = preferences->get_bool("showTooltips"sv).value_or(true);
         m_normal_preferences.remove_missing_on_start = preferences->get_bool("removeMissingOnStart"sv).value_or(false);
+        m_normal_preferences.open_manager_on_queue = preferences->get_bool("openManagerOnQueue"sv).value_or(true);
+        if (auto layout = preferences->get_object("tableLayout"sv); layout.has_value()) {
+            if (auto normalized = normalize_table_layout(*layout); normalized.has_value())
+                m_normal_preferences.table_layout = normalized.release_value();
+        }
         if (auto scope = preferences->get_string("scope"sv); scope.has_value() && (*scope == "current"sv || *scope == "selection"sv || *scope == "all"sv))
             m_normal_preferences.scope = scope.release_value();
         m_normal_preferences.include_links = preferences->get_bool("includeLinks"sv).value_or(true);
@@ -577,6 +681,8 @@ ErrorOr<void> DownloadCenter::persist_normal_state() const
     preferences.set("showURL"sv, m_normal_preferences.show_url);
     preferences.set("showTooltips"sv, m_normal_preferences.show_tooltips);
     preferences.set("removeMissingOnStart"sv, m_normal_preferences.remove_missing_on_start);
+    preferences.set("openManagerOnQueue"sv, m_normal_preferences.open_manager_on_queue);
+    preferences.set("tableLayout"sv, m_normal_preferences.table_layout.is_empty() ? default_table_layout() : m_normal_preferences.table_layout);
     preferences.set("scope"sv, m_normal_preferences.scope);
     preferences.set("includeLinks"sv, m_normal_preferences.include_links);
     preferences.set("includeMedia"sv, m_normal_preferences.include_media);
@@ -688,6 +794,8 @@ JsonValue DownloadCenter::make_snapshot(WebView::IsPrivate is_private) const
     preferences.set("showURL"sv, prefs.show_url);
     preferences.set("showTooltips"sv, prefs.show_tooltips);
     preferences.set("removeMissingOnStart"sv, prefs.remove_missing_on_start);
+    preferences.set("openManagerOnQueue"sv, prefs.open_manager_on_queue);
+    preferences.set("tableLayout"sv, prefs.table_layout.is_empty() ? default_table_layout() : prefs.table_layout);
     preferences.set("scope"sv, prefs.scope);
     preferences.set("includeLinks"sv, prefs.include_links);
     preferences.set("includeMedia"sv, prefs.include_media);
@@ -1153,6 +1261,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         preferences.set("showURL"sv, prefs.show_url);
         preferences.set("showTooltips"sv, prefs.show_tooltips);
         preferences.set("removeMissingOnStart"sv, prefs.remove_missing_on_start);
+        preferences.set("openManagerOnQueue"sv, prefs.open_manager_on_queue);
+        preferences.set("tableLayout"sv, prefs.table_layout.is_empty() ? default_table_layout() : prefs.table_layout);
         preferences.set("scope"sv, prefs.scope);
         preferences.set("includeLinks"sv, prefs.include_links);
         preferences.set("includeMedia"sv, prefs.include_media);
@@ -1191,6 +1301,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         auto show_url = values->get_bool("showURL"sv);
         auto show_tooltips = values->get_bool("showTooltips"sv);
         auto remove_missing = values->get_bool("removeMissingOnStart"sv);
+        auto open_manager_on_queue = values->get_bool("openManagerOnQueue"sv);
+        auto table_layout = values->get_object("tableLayout"sv);
         auto scope = values->get_string("scope"sv);
         auto include_links = values->get_bool("includeLinks"sv);
         auto include_media = values->get_bool("includeMedia"sv);
@@ -1204,6 +1316,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         auto directory = values->get_string("directory"sv);
         if ((values->has("conflict"sv) && !conflict.has_value()) || (values->has("directory"sv) && !directory.has_value()))
             return error_result("The conflict policy and destination path must be text.");
+        if ((values->has("openManagerOnQueue"sv) && !open_manager_on_queue.has_value()) || (values->has("tableLayout"sv) && !table_layout.has_value()))
+            return error_result("Download Center window preferences have invalid types.");
         if ((values->has("enabledPresetIds"sv) && !values->get_array("enabledPresetIds"sv).has_value()) || (values->has("recentDirectories"sv) && !values->get_array("recentDirectories"sv).has_value()) || (values->has("recentMasks"sv) && !values->get_array("recentMasks"sv).has_value()))
             return error_result("Preset and recent-choice preferences must be arrays.");
         if (values->has("hostLimits"sv) && !values->get_object("hostLimits"sv).has_value())
@@ -1259,6 +1373,14 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             candidate.start_paused = *start_paused;
         if ((values->has("completionNotifications"sv) && !completion_notifications.has_value()) || (values->has("soundNotifications"sv) && !sound_notifications.has_value()) || (values->has("showURL"sv) && !show_url.has_value()) || (values->has("showTooltips"sv) && !show_tooltips.has_value()) || (values->has("removeMissingOnStart"sv) && !remove_missing.has_value()))
             return error_result("Download Center display and notification preferences must be booleans.");
+        if (open_manager_on_queue.has_value())
+            candidate.open_manager_on_queue = *open_manager_on_queue;
+        if (table_layout.has_value()) {
+            auto normalized = normalize_table_layout(*table_layout);
+            if (!normalized.has_value())
+                return error_result("The Download Center column layout is invalid.");
+            candidate.table_layout = normalized.release_value();
+        }
         if (completion_notifications.has_value()) candidate.completion_notifications = *completion_notifications;
         if (sound_notifications.has_value()) candidate.sound_notifications = *sound_notifications;
         if (show_url.has_value()) candidate.show_url = *show_url;
@@ -1400,6 +1522,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             size_t input_index { 0 };
             URL::URL url;
             String relative_path;
+            String user_agent;
             JsonObject metadata;
         };
         Vector<PendingItem> pending_items;
@@ -1528,10 +1651,22 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                 }
                 metadata.set("referrer"sv, parsed_referrer->serialize());
             }
+            auto user_agent = WebView::Application::the().user_agent_string();
+            auto identity_view_id = metadata.get_integer<u64>("viewId"sv).value_or(view.view_id());
+            // ConnectionFromUI has already required an explicit source tab to be live and in
+            // the invoking session. Manual/imported rows inherit the invoking tab's identity.
+            // Identity resolution reads policy only; it does not materialize or wake any view.
+            auto resolved_identity = view.session().identity_service().resolve(identity_view_id, *url);
+            if (resolved_identity.is_error()) {
+                report_skip(item_index, "The source tab identity could not be resolved; this item was skipped."sv);
+                continue;
+            }
+            user_agent = resolved_identity.value().snapshot.user_agent.value_or(move(user_agent));
             pending_items.append({
                 .input_index = item_index,
                 .url = url.release_value(),
                 .relative_path = relative_path.release_value(),
+                .user_agent = move(user_agent),
                 .metadata = move(metadata),
             });
         }
@@ -1625,7 +1760,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             job.id = MUST(String::formatted("queue:{}", generate_random_uuid()));
             job.is_private = is_private;
             job.url = move(pending.url);
-            job.user_agent = WebView::Application::the().user_agent_string();
+            job.user_agent = move(pending.user_agent);
             job.candidate = move(pending.metadata);
             job.destination = move(target);
             job.destination_root = canonical_root_string;

@@ -69,6 +69,7 @@ private:
     JsonValue call_planner(JsonObject const&, QString& error) const;
     void show_error(QString const&);
     bool persist_preferences();
+    void finish_modal(BrowserWindow*, int result);
     void refresh_theme();
 
     QPointer<QWidget> m_browser_window;
