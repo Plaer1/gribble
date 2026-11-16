@@ -2408,7 +2408,6 @@ void DownloadCenterWindow::refresh_appearance()
         apply_download_panel_palette(*child, panel);
     auto radius = Theme::chrome_corner_radius(10);
     auto css = QStringLiteral(R"(
-        QDialog { background: %1; color: %2; }
         QDialog#LadybirdDownloadCenterWindow { background: %1; color: %2; }
         QMessageBox { background: %1; color: %2; }
         QMessageBox QLabel { color: %2; }
@@ -2419,8 +2418,8 @@ void DownloadCenterWindow::refresh_appearance()
         }
         QTableView#DownloadCenterTable { background: %4; alternate-background-color: %1; color: %2; border: 1px solid %5; border-radius: %6px; gridline-color: %7; }
         QTableView#DownloadCenterTable::item:selected { background: %8; color: %2; }
-        QHeaderView::section { background: %1; color: %2; border: 0; border-bottom: 1px solid %7; padding: 8px; }
-        QHeaderView::section:hover { background: %9; }
+        QHeaderView#DownloadTableHeader::section { background: %1; border: 0; border-bottom: 1px solid %7; padding: 8px; }
+        QHeaderView#DownloadTableHeader::section:hover { background: %9; }
         QPushButton, QToolButton { background: %4; color: %2; border: 1px solid %5; border-radius: %6px; padding: 7px 12px; }
         QPushButton:hover, QToolButton:hover { background: %9; }
         QPushButton:pressed, QToolButton:pressed, QToolButton:checked { background: %8; }

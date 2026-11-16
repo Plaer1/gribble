@@ -24,6 +24,7 @@ public:
     explicit DownloadHeaderView(QWidget* parent)
         : QHeaderView(Qt::Horizontal, parent)
     {
+        setObjectName(QStringLiteral("DownloadTableHeader"));
     }
 
 protected:

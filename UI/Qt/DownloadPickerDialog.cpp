@@ -1640,14 +1640,13 @@ void DownloadPickerDialog::refresh_theme()
         apply_download_panel_palette(*child, panel);
     auto radius = Theme::chrome_corner_radius(9);
     setStyleSheet(QStringLiteral(R"(
-        QDialog { background:%1; color:%2; }
         QDialog#LadybirdDownloadPickerDialog { background:%1; color:%2; }
         QMessageBox { background:%1; color:%2; }
         QMessageBox QLabel { color:%2; }
         QLabel { color:%2; }
         QLineEdit,QTextEdit,QComboBox,QListWidget,QTableView { background:%3; color:%2; border:1px solid %4; border-radius:%5px; padding:5px; }
-        QDialog#LadybirdDownloadPickerDialog QHeaderView::section { background:%1; color:%2; border:0; border-bottom:1px solid %7; padding:7px; }
-        QDialog#LadybirdDownloadPickerDialog QHeaderView::section:hover { background:%9; }
+        QDialog#LadybirdDownloadPickerDialog QHeaderView#DownloadTableHeader::section { background:%1; color:%2; border:0; border-bottom:1px solid %7; padding:7px; }
+        QDialog#LadybirdDownloadPickerDialog QHeaderView#DownloadTableHeader::section:hover { background:%9; }
         QPushButton,QToolButton { background:%8; color:%2; border:1px solid %4; border-radius:%5px; padding:6px 10px; }
         QPushButton:hover,QToolButton:hover { background:%9; }
         QPushButton:pressed,QToolButton:pressed,QToolButton:checked { background:%10; }
