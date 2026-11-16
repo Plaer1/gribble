@@ -4508,14 +4508,10 @@ pub extern "C" fn rust_css_syntax_parse_free(parse: OwnedArc<ParsedStyleSheet>) 
 #[cfg(test)]
 mod tests {
     use super::{
-        Declaration, FfiSyntaxDiagnostic, FfiSyntaxDiagnosticCode, FontFeatureValuesRuleKind,
-        MAXIMUM_USERCSS_BINDING_UNITS, MAXIMUM_USERCSS_VARIABLE_REFERENCES, PagePseudoClass, ParsedRuleChild,
-        ParsedRuleKind, ParsedRulePrelude, ParsedStyleSheet, Parser, ParserTokenKind, Rule, RuleContext,
-        RuleOrDeclarations, SyntaxNode, SyntaxParseBuilder, TOKEN_WINDOW_CHUNK_SIZE, TokenizerInput, UserCSSBinding,
-        UserCSSBindings, at_rule_is_supported, at_rule_kind, collect_descriptors, consume_a_list_of_component_values,
-        has_ignored_vendor_prefix, parse_block_contents, parse_font_feature_values, parse_keyframe_selectors,
-        parse_page_selector_list, parse_rule, parse_rule_prelude, parse_stylesheet, rule_kind, token_diagnostics,
-        source_of, tokenize_for_parser, transform_usercss_source,
+        FfiSyntaxDiagnosticCode, MAXIMUM_USERCSS_BINDING_UNITS, MAXIMUM_USERCSS_VARIABLE_REFERENCES,
+        PagePseudoClass, ParsedRuleChild, ParsedRuleKind, ParsedRulePrelude, ParsedStyleSheet, Parser, RuleContext,
+        SyntaxParseBuilder, TokenizerInput, UserCSSBinding, UserCSSBindings, consume_a_list_of_component_values,
+        parse_keyframe_selectors, parse_page_selector_list, source_of, tokenize_for_parser, transform_usercss_source,
     };
     use crate::css::parser::value_parser::ParseContext;
 
