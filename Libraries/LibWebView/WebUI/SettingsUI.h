@@ -81,6 +81,8 @@ private:
     void import_force_dark_settings(JsonValue const&);
     void apply_force_dark_import(JsonValue const&);
     void export_force_dark_settings(JsonValue const&);
+    void evaluate_force_dark_site(JsonValue const&);
+    void export_force_dark_stylesheet(JsonValue const&);
     void update_force_dark_data(JsonValue const&);
     void reset_force_dark_data(JsonValue const&);
     void reset_host_setting(JsonValue const&);

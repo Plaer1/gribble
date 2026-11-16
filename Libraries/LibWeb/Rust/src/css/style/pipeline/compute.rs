@@ -20,14 +20,38 @@ use crate::css::style_value::ShorthandPayload;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 
 fn native_appearance_ignore_image_analysis(custom_properties: super::custom_properties::CustomPropertyStores<'_>) -> bool {
-    let name = ak::Utf16FlyString::from_utf8("--gribble-internal-appearance-ignore-image-analysis");
+    static NAME: std::sync::OnceLock<ak::Utf16FlyString> = std::sync::OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        ak::Utf16FlyString::from_utf8("--gribble-internal-appearance-ignore-image-analysis")
+    });
+    let is_enabled = |entry: &crate::css::custom_properties::CustomPropertyEntry| {
+        if !entry.important || entry.declared.is_none() {
+            return false;
+        }
+        match entry.value.optional_data() {
+            Some(crate::css::style_value::StyleValueData::Number { value }) => *value == 1.0,
+            Some(crate::css::style_value::StyleValueData::Unresolved(payload)) if payload.source_text().len() <= 32 => {
+                use crate::css::parser::component_value::ComponentKind;
+                use crate::css::css_tokenizer::ParserTokenKind;
+                let components = payload.components();
+                let mut found_one = false;
+                for component in components.iter() {
+                    match &component.kind {
+                        ComponentKind::Token(ParserTokenKind::Whitespace) => continue,
+                        ComponentKind::Token(ParserTokenKind::Number { value, .. }) if *value == 1.0 && !found_one => found_one = true,
+                        _ => return false,
+                    }
+                }
+                found_one
+            }
+            _ => false,
+        }
+    };
     custom_properties.own
         .and_then(|store| store.get(name.raw_identity()))
-        .is_some_and(|entry| {
-            entry.important
-                && entry.declared.is_some()
-                && matches!(entry.value.optional_data(), Some(crate::css::style_value::StyleValueData::Number { value }) if *value == 1.0)
-        })
+        .filter(|entry| entry.declared.is_some())
+        .or_else(|| custom_properties.inherited.and_then(|store| store.get(name.raw_identity())).filter(|entry| entry.declared.is_some()))
+        .is_some_and(is_enabled)
 }
 
 
@@ -636,9 +660,12 @@ impl RetainedState {
         // The internal image-analysis marker is read from the custom-property store below. Keep
         // that dependency even when the property is absent so declaration-only changes invalidate
         // this element and its native image-analysis fact.
-        custom_property_reads.push(std::sync::Arc::<[u16]>::from(
-            "--gribble-internal-appearance-ignore-image-analysis".encode_utf16().collect::<Vec<_>>(),
-        ));
+        static IMAGE_ANALYSIS_MARKER_READ: std::sync::OnceLock<std::sync::Arc<[u16]>> = std::sync::OnceLock::new();
+        custom_property_reads.push(
+            IMAGE_ANALYSIS_MARKER_READ
+                .get_or_init(|| std::sync::Arc::<[u16]>::from("--gribble-internal-appearance-ignore-image-analysis".encode_utf16().collect::<Vec<_>>()))
+                .clone(),
+        );
         // Both longhands of a logical pair take their value from the one declared with higher
         // priority, so where the alias's physical counterpart is declared as well, the alias's
         // keyword computes directly only where the two inherit alike, and so mark the pair alike.

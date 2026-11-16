@@ -4151,11 +4151,8 @@ pub(crate) struct GroupValueFacts {
     effective_zoom: f32,
     display_before_box_type_transformation: u32,
     effective_color_scheme: i8,
-    /// https://drafts.csswg.org/css-ui/#appearance-disabling-properties
-    /// Whether an author declaration disables the element's native appearance.
-    native_appearance_disabled: bool,
-    /// Whether the native appearance sheet excludes this element's images from pixel classification.
-    native_appearance_ignore_image_analysis: bool,
+    /// Bit 0: author-disabled native appearance. Bit 1: native image-analysis exclusion.
+    native_appearance_flags: u8,
     /// What of the recorded specified values a group build reads in place of computed values, by
     /// [`read_in_place_bits_of`], so that a build of another group mostly need not look through them.
     read_in_place_bits: u16,
@@ -4196,8 +4193,7 @@ impl GroupValueFacts {
             effective_zoom: 1.0,
             display_before_box_type_transformation: 0,
             effective_color_scheme: -1,
-            native_appearance_disabled: false,
-            native_appearance_ignore_image_analysis: false,
+            native_appearance_flags: 0,
             read_in_place_bits: 0,
             current_color_groups: 0,
         }
@@ -4272,15 +4268,15 @@ impl GroupValueFacts {
     }
 
     pub(crate) fn native_appearance_disabled(&self) -> bool {
-        self.native_appearance_disabled
+        self.native_appearance_flags & 1 != 0
     }
 
     pub(crate) fn native_appearance_ignore_image_analysis(&self) -> bool {
-        self.native_appearance_ignore_image_analysis
+        self.native_appearance_flags & 2 != 0
     }
 
     pub(crate) fn set_native_appearance_ignore_image_analysis(&mut self, value: bool) {
-        self.native_appearance_ignore_image_analysis = value;
+        self.native_appearance_flags = (self.native_appearance_flags & !2) | (u8::from(value) << 1);
     }
 
     /// Whether these and `other` publish the same recorded specified values, zoom, box display
@@ -4296,8 +4292,7 @@ impl GroupValueFacts {
             && self.effective_zoom.to_bits() == other.effective_zoom.to_bits()
             && self.display_before_box_type_transformation == other.display_before_box_type_transformation
             && self.effective_color_scheme == other.effective_color_scheme
-            && self.native_appearance_disabled == other.native_appearance_disabled
-            && self.native_appearance_ignore_image_analysis == other.native_appearance_ignore_image_analysis
+            && self.native_appearance_flags == other.native_appearance_flags
             && (same_recorded_values
                 || (mine.len() == theirs.len()
                     && mine.iter().all(|held| {
@@ -4329,8 +4324,7 @@ impl GroupValueFacts {
         if self.effective_zoom.to_bits() != other.effective_zoom.to_bits()
             || self.display_before_box_type_transformation != other.display_before_box_type_transformation
             || self.effective_color_scheme != other.effective_color_scheme
-            || self.native_appearance_disabled != other.native_appearance_disabled
-            || self.native_appearance_ignore_image_analysis != other.native_appearance_ignore_image_analysis
+            || self.native_appearance_flags != other.native_appearance_flags
         {
             return Some("the zoom, box display, color scheme or native appearance".into());
         }
@@ -5348,8 +5342,7 @@ impl<'a> GroupValuesWriter<'a> {
                     display_before_box_type_transformation: self.display_before_box_type_transformation,
                     effective_color_scheme: i8::try_from(self.effective_color_scheme)
                         .expect("a color scheme is a small code"),
-                    native_appearance_disabled,
-                    native_appearance_ignore_image_analysis: false,
+                    native_appearance_flags: u8::from(native_appearance_disabled),
                     read_in_place_bits,
                     current_color_groups: 0,
                 },

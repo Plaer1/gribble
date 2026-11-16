@@ -1164,7 +1164,6 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
         if (skipped_image_exceptions > 0)
             dbgln("Ignored {} invalid or over-limit native image-analysis selectors", skipped_image_exceptions);
         if (!image_analysis_exceptions.is_empty()) {
-            stylesheet_builder.append("@property --gribble-internal-appearance-ignore-image-analysis { syntax: \"<number>\"; inherits: false; initial-value: 0; }\n"sv);
             for (auto const& selector : image_analysis_exceptions) {
                 stylesheet_builder.append(selector.bytes_as_string_view());
                 stylesheet_builder.append(" { --gribble-internal-appearance-ignore-image-analysis: 1 !important; }\n"sv);

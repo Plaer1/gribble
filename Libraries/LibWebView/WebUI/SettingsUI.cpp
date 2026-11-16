@@ -4,20 +4,25 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Base64.h>
 #include <AK/CharacterTypes.h>
 #include <AK/JsonArray.h>
 #include <AK/Platform.h>
 #include <AK/StringBuilder.h>
 #include <AK/Utf16String.h>
+#include <cmath>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/GeolocationProvider.h>
 #include <LibCore/Promise.h>
+#include <LibCore/TimeZone.h>
 #include <LibURL/Parser.h>
+#include <LibUnicode/TimeZone.h>
+#include <LibWebCommon/Appearance/PageAppearance.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWebCommon/Interaction/BrowserCommandCatalog.h>
-#include <LibWebCommon/Appearance/PageAppearance.h>
 #include <LibWebCommon/Loader/DynamicContentBlockingRules.h>
+#include <LibWebCommon/WebView/Utilities.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ContentBlockingLog.h>
@@ -66,6 +71,124 @@ static JsonObject force_dark_operation_request(StringView operation)
     JsonObject request;
     request.set("operation"sv, operation);
     return request;
+}
+
+static ErrorOr<JsonObject> force_dark_site_evaluation_request(JsonValue const& data)
+{
+    if (!data.is_object())
+        return Error::from_string_literal("Invalid site appearance request");
+
+    auto const& input = data.as_object();
+    auto raw_url = input.get_string("url"sv);
+    if (!raw_url.has_value() || raw_url->is_empty() || raw_url->bytes().size() > 8192)
+        return Error::from_string_literal("Enter a valid HTTP or HTTPS site URL");
+    auto target_url = URL::Parser::basic_parse(*raw_url);
+    if (!target_url.has_value() || (target_url->scheme() != "http"sv && target_url->scheme() != "https"sv))
+        return Error::from_string_literal("Enter a valid HTTP or HTTPS site URL");
+
+    auto raw_top_url = input.get_string("topURL"sv).value_or(*raw_url);
+    if (raw_top_url.is_empty() || raw_top_url.bytes().size() > 8192)
+        return Error::from_string_literal("The top-level site URL is invalid");
+    auto top_url = URL::Parser::basic_parse(raw_top_url);
+    if (!top_url.has_value() || (top_url->scheme() != "http"sv && top_url->scheme() != "https"sv))
+        return Error::from_string_literal("The top-level site URL is invalid");
+
+    bool is_top_frame = true;
+    if (input.has("isTopFrame"sv)) {
+        auto requested_frame = input.get_bool("isTopFrame"sv);
+        if (!requested_frame.has_value())
+            return Error::from_string_literal("isTopFrame must be a boolean");
+        is_top_frame = *requested_frame;
+    }
+
+    auto status = Application::the().force_dark_data_status();
+    auto data_revision = status.get_string("dataRevision"sv);
+    if (!data_revision.has_value() || data_revision->is_empty())
+        return Error::from_string_literal("Force Dark compatibility data is not available");
+
+    auto content = Application::settings().content_settings();
+    auto host = host_for_settings(*top_url);
+    auto host_override = content.force_dark_per_host.get(host);
+
+    auto now = UnixDateTime::now();
+    auto zone = Core::TimeZone::current_time_zone();
+    auto offset = Unicode::time_zone_offset(zone.utf16_view(), now);
+    i64 offset_minutes = offset.has_value() ? offset->offset.to_seconds() / 60 : 0;
+    auto local_seconds = now.milliseconds_since_epoch() / 1000 + offset_minutes * 60;
+    auto local_minutes = ((local_seconds / 60) % (24 * 60) + (24 * 60)) % (24 * 60);
+
+    JsonObject request = force_dark_operation_request("evaluate"sv);
+    request.set("dataId"sv, *data_revision);
+    request.set("options"sv, content.force_dark_options);
+    request.set("url"sv, *raw_url);
+    request.set("topURL"sv, raw_top_url);
+    request.set("isTopFrame"sv, is_top_frame);
+    request.set("enabled"sv, content.enable_force_dark);
+    request.set("hostOverride"sv, host_override.has_value() ? JsonValue { *host_override } : JsonValue {});
+    request.set("systemDark"sv, Application::the().system_prefers_dark());
+    request.set("localMinutes"sv, static_cast<u64>(local_minutes));
+    request.set("utcMillis"sv, max<i64>(0, now.milliseconds_since_epoch()));
+    request.set("timezoneOffsetMinutes"sv, offset_minutes);
+    return request;
+}
+
+static ErrorOr<String> force_dark_standalone_stylesheet(JsonObject const& evaluation)
+{
+    auto stylesheet = evaluation.get_string("stylesheet"sv);
+    auto filters = evaluation.get_array("svgFilters"sv);
+    if (!stylesheet.has_value() || !filters.has_value())
+        return Error::from_string_literal("The appearance policy returned an incomplete stylesheet");
+    if (stylesheet->bytes().size() > 128 * KiB)
+        return Error::from_string_literal("The generated stylesheet exceeds the size limit");
+    if (filters->is_empty())
+        return *stylesheet;
+    if (filters->size() > 2)
+        return Error::from_string_literal("The appearance policy returned too many SVG filters");
+
+    StringBuilder svg;
+    svg.append("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">");
+    Vector<String> filter_ids;
+    for (auto const& filter_value : filters->values()) {
+        if (!filter_value.is_object())
+            return Error::from_string_literal("The appearance policy returned an invalid SVG filter");
+        auto id = filter_value.as_object().get_string("id"sv);
+        auto matrix = filter_value.as_object().get_array("matrix"sv);
+        if (!id.has_value() || id->is_empty() || id->bytes().size() > 80 || !matrix.has_value() || matrix->size() != 20)
+            return Error::from_string_literal("The appearance policy returned an invalid SVG filter");
+        for (auto byte : id->bytes()) {
+            if (!((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '-'))
+                return Error::from_string_literal("The appearance policy returned an invalid SVG filter identifier");
+        }
+        svg.append("<filter id=\"");
+        svg.append(*id);
+        svg.append("\" color-interpolation-filters=\"sRGB\"><feColorMatrix type=\"matrix\" values=\"");
+        bool first = true;
+        for (auto const& coefficient : matrix->values()) {
+            auto numeric_coefficient = coefficient.get_number_with_precision_loss<double>();
+            if (!numeric_coefficient.has_value() || !std::isfinite(*numeric_coefficient) || *numeric_coefficient < -32 || *numeric_coefficient > 32)
+                return Error::from_string_literal("The appearance policy returned an invalid SVG matrix");
+            if (!first)
+                svg.append(' ');
+            svg.append(MUST(String::formatted("{}", *numeric_coefficient)));
+            first = false;
+        }
+        svg.append("\"/></filter>");
+        filter_ids.append(*id);
+    }
+    svg.append("</svg>");
+    auto svg_text = TRY(svg.to_string());
+    auto encoded_svg = TRY(encode_base64(svg_text.bytes()));
+    auto data_uri = MUST(String::formatted("data:image/svg+xml;base64,{}", encoded_svg));
+
+    String exported = *stylesheet;
+    for (auto const& id : filter_ids) {
+        auto old_reference = MUST(String::formatted("url(#{})", id));
+        auto new_reference = MUST(String::formatted("url(\"{}#{}\")", data_uri, id));
+        exported = TRY(exported.replace(old_reference, new_reference, ReplaceMode::All));
+    }
+    if (exported.bytes().size() > 256 * KiB)
+        return Error::from_string_literal("The self-contained stylesheet exceeds the size limit");
+    return exported;
 }
 
 static JsonObject normalize_force_dark_options_result(JsonObject const& options)
@@ -305,6 +428,12 @@ void SettingsUI::register_interfaces()
     });
     register_interface("exportForceDarkSettings"sv, [this](auto const& data) {
         export_force_dark_settings(data);
+    });
+    register_interface("evaluateForceDarkSite"sv, [this](auto const& data) {
+        evaluate_force_dark_site(data);
+    });
+    register_interface("exportForceDarkStylesheet"sv, [this](auto const& data) {
+        export_force_dark_stylesheet(data);
     });
     register_interface("updateForceDarkData"sv, [this](auto const& data) { update_force_dark_data(data); });
     register_interface("resetForceDarkData"sv, [this](auto const& data) { reset_force_dark_data(data); });
@@ -892,6 +1021,84 @@ void SettingsUI::reset_force_dark_data(JsonValue const& data)
     Application::the().reset_force_dark_data({}, force_dark_request_id(data), [weak_this = make_weak_ptr<SettingsUI>()](JsonObject status) {
         if (auto* self = weak_this.ptr()) self->async_send_message("forceDarkDataStatus"sv, move(status));
     });
+}
+
+
+void SettingsUI::evaluate_force_dark_site(JsonValue const& data)
+{
+    JsonObject response;
+    set_force_dark_request_id(response, data);
+    auto raw_url = data.is_object() ? data.as_object().get_string("url"sv) : Optional<String> {};
+    if (raw_url.has_value())
+        response.set("url"sv, *raw_url);
+
+    auto request = force_dark_site_evaluation_request(data);
+    if (request.is_error()) {
+        response.set("enabled"sv, false);
+        response.set("reason"sv, request.error().string_literal());
+        response.set("theme"sv, JsonObject {});
+        response.set("diagnostics"sv, JsonArray {});
+        response.set("error"sv, request.error().string_literal());
+        async_send_message("forceDarkSiteSummary"sv, move(response));
+        return;
+    }
+
+    auto evaluation = Web::Appearance::process(JsonValue { request.release_value() });
+    if (evaluation.is_error() || !evaluation.value().is_object() || !evaluation.value().as_object().get_bool("ok"sv).value_or(false)) {
+        response.set("enabled"sv, false);
+        response.set("reason"sv, "policy-unavailable"sv);
+        response.set("theme"sv, JsonObject {});
+        response.set("diagnostics"sv, JsonArray {});
+        response.set("error"sv, "The configured appearance policy could not be evaluated"sv);
+        async_send_message("forceDarkSiteSummary"sv, move(response));
+        return;
+    }
+
+    auto const& result = evaluation.value().as_object();
+    response.set("enabled"sv, result.get_bool("enabled"sv).value_or(false));
+    if (auto reason = result.get_string("reason"sv); reason.has_value())
+        response.set("reason"sv, *reason);
+    if (auto theme = result.get_object("theme"sv); theme.has_value())
+        response.set("theme"sv, *theme);
+    if (auto diagnostics = result.get_array("diagnostics"sv); diagnostics.has_value())
+        response.set("diagnostics"sv, *diagnostics);
+    response.set("ok"sv, true);
+    async_send_message("forceDarkSiteSummary"sv, move(response));
+}
+
+void SettingsUI::export_force_dark_stylesheet(JsonValue const& data)
+{
+    JsonObject response;
+    set_force_dark_request_id(response, data);
+    auto request = force_dark_site_evaluation_request(data);
+    if (request.is_error()) {
+        set_force_dark_error(response, request.error().string_literal());
+        async_send_message("forceDarkStylesheetExportResult"sv, move(response));
+        return;
+    }
+
+    auto evaluation = Web::Appearance::process(JsonValue { request.release_value() });
+    if (evaluation.is_error() || !evaluation.value().is_object() || !evaluation.value().as_object().get_bool("ok"sv).value_or(false)) {
+        set_force_dark_error(response, "The configured appearance policy could not generate a stylesheet"sv);
+        async_send_message("forceDarkStylesheetExportResult"sv, move(response));
+        return;
+    }
+
+    auto stylesheet = force_dark_standalone_stylesheet(evaluation.value().as_object());
+    if (stylesheet.is_error()) {
+        set_force_dark_error(response, "The generated compatibility stylesheet could not be exported"sv);
+        async_send_message("forceDarkStylesheetExportResult"sv, move(response));
+        return;
+    }
+
+    response.set("ok"sv, true);
+    response.set("text"sv, stylesheet.release_value());
+    if (auto engine = evaluation.value().as_object().get_string("engine"sv); engine.has_value())
+        response.set("engine"sv, *engine);
+    else
+        response.set("engine"sv, "unknown"sv);
+    response.set("note"sv, "Generated compatibility stylesheet. Native dynamic color painting is not serialized."sv);
+    async_send_message("forceDarkStylesheetExportResult"sv, move(response));
 }
 
 void SettingsUI::reset_host_setting(JsonValue const& data)
