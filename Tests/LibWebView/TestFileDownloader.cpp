@@ -652,6 +652,8 @@ private:
         VERIFY(request_has_header(observed[0], "Sec-Fetch-Site"sv, "same-origin"sv));
     }
 
+    static WebView::DownloadRequestContext test_download_context();
+
     void expect_download_referrer_uses_strict_origin_when_cross_origin(StringView destination_directory)
     {
         {
@@ -664,8 +666,9 @@ private:
             auto path = run_download(server, destination_directory, "same-origin-referrer.bin"sv, {}, move(context));
             expect_file_matches(path, response_body.bytes());
             auto requests = server.request_headers();
-            VERIFY_EQ(requests.size(), 1u);
-            VERIFY(request_has_header(requests[0], "Referer"sv, ByteString::formatted("http://127.0.0.1:{}/source/page?token=private", server.port()).view()));
+            VERIFY(requests.size() == 1u);
+            auto expected_referrer = ByteString::formatted("http://127.0.0.1:{}/source/page?token=private", server.port());
+            VERIFY(request_has_header(requests[0], "Referer"sv, expected_referrer.view()));
         }
 
         {
@@ -678,7 +681,7 @@ private:
             auto path = run_download(server, destination_directory, "cross-origin-referrer.bin"sv, {}, move(context));
             expect_file_matches(path, response_body.bytes());
             auto requests = server.request_headers();
-            VERIFY_EQ(requests.size(), 1u);
+            VERIFY(requests.size() == 1u);
             VERIFY(request_has_header(requests[0], "Referer"sv, "https://source.example.test/"sv));
         }
     }
@@ -2030,7 +2033,7 @@ TEST_CASE(file_downloader)
         };
         auto path = run_download(server, test_directory, "retry-partial-full-body.bin"sv, {}, move(request_context));
         expect_file_matches(path, body.bytes());
-        VERIFY_EQ(server.request_count(), 2u);
+        VERIFY(server.request_count() == 2u);
         VERIFY(server.range_requests().is_empty());
     }
 

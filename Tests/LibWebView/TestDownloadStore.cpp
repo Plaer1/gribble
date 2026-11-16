@@ -418,7 +418,7 @@ TEST_CASE(download_request_context_retry_policy_is_bounded_and_versioned)
     auto context = example_request_context();
     context.maximum_retries = 0;
     context.retry_delay_ms = 2500;
-    context.referrer = URL::Parser::basic_parse("https://source.example.test/path?token=value#fragment");
+    context.referrer = URL::Parser::basic_parse("https://source.example.test/path?token=value#fragment"sv);
     ASSERT(context.referrer.has_value());
     auto serialized = MUST(WebView::serialize_download_request_context(context));
     auto decoded = MUST(WebView::parse_download_request_context(serialized));
@@ -443,7 +443,7 @@ TEST_CASE(download_request_context_retry_policy_is_bounded_and_versioned)
     invalid_delay.retry_delay_ms = 60'001;
     EXPECT(WebView::serialize_download_request_context(invalid_delay).is_error());
     auto invalid_referrer = example_request_context();
-    invalid_referrer.referrer = URL::Parser::basic_parse("https://user:password@example.test/path");
+    invalid_referrer.referrer = URL::Parser::basic_parse("https://user:password@example.test/path"sv);
     EXPECT(WebView::serialize_download_request_context(invalid_referrer).is_error());
 
     EXPECT(WebView::parse_download_request_context(R"({"version":2,"includeCredentials":"omit","headers":[{"name":"User-Agent","valueBase64":"dGVzdA=="}],"maximumRetries":11,"retryDelayMs":2500})"sv).is_error());
