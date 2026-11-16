@@ -375,8 +375,17 @@ void BrowserOwnedNavigation::acquire_response_body(Function<void(bool)> completi
         return;
     }
 
+    // The renderer initially adopts the issued lease for this exact permitted consumer. TransferLease::Yes
+    // moves lease ownership to that consumer connection, even though the UI remains its original issuer.
+    // When the UI recaptures the body, name the retained owner so RequestServer can authorize the issuer's
+    // recapture without weakening its native lease checks.
+    if (!m_permitted_consumer_client_id.has_value() || !m_request_server->has_client(*m_permitted_consumer_client_id)) {
+        fail_capture();
+        completion(false);
+        return;
+    }
     auto request = m_request_server->ui_client().adopt_request(
-        m_request_server->ui_client().request_server_client_id(), *m_original_request_id, Requests::RequestClient::TransferLease::Yes, m_request_server->ui_client().request_server_client_id());
+        m_request_server->ui_client().request_server_client_id(), *m_original_request_id, Requests::RequestClient::TransferLease::Yes, *m_permitted_consumer_client_id);
     if (!request) {
         fail_capture();
         completion(false);

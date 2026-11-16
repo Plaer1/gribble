@@ -11,6 +11,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
 #include <LibCore/Socket.h>
+#include <LibCore/System.h>
 #include <LibCore/TCPServer.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibRequests/Request.h>
@@ -19,9 +20,11 @@
 #include <LibURL/Parser.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
+#include <LibWebCommon/Loader/BrowserNavigationRequest.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/Page/NavigationTarget.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/CanonicalNavigation.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/FileDownloader.h>
@@ -359,6 +362,116 @@ private:
     Optional<bool> m_succeeded;
 };
 
+}
+
+// An early renderer population may carry the UI-issued response body only when the ordinary transfer handle names
+// the exact live browser-owned request and the native transaction identity still matches.
+TEST_CASE(browser_owned_population_result_requires_exact_issued_transaction)
+{
+    TestFixture fixture;
+    auto& session = WebView::Application::default_session();
+    TestResponseServer response_server;
+    auto& manager = WebView::RequestServerManager::the();
+    auto const native_process_id = static_cast<i32>(Core::System::getpid());
+    constexpr u64 native_page_id = 123;
+
+    auto make_request = [](URL::URL const& url, Utf16String const& site) {
+        HTTP::NetworkIsolationKey network_isolation_key {
+            .top_level_site = site,
+            .frame_site = site,
+            .is_cross_site_main_frame_navigation = true,
+        };
+        return Web::Loader::BrowserNavigationRequest {
+            .url = url,
+            .headers = { { "User-Agent"sv, ""sv } },
+            .cache_mode = HTTP::CacheMode::NoStore,
+            .reload_navigation = false,
+            .reloaded_document_same_site_status = {},
+            .include_credentials = HTTP::Cookie::IncludeCredentials::No,
+            .same_site_context = {
+                .status = HTTP::Cookie::SameSiteStatus::CrossSite,
+                .is_top_level_navigation = true,
+                .is_safe_method = true,
+            },
+            .network_isolation_key = move(network_isolation_key),
+        };
+    };
+
+    auto exercise_issuer = [&](WebView::RequestServerInstance& issuer, int permitted_consumer_client_id, URL::URL const& url, Utf16String const& site) {
+        auto response_result = [&](int client_id, u64 request_id, Optional<Utf16String> response_site) {
+            auto result = result_with_response_body_of(client_id, request_id, move(response_site));
+            auto& params = result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>();
+            params.response.url_list.append(url);
+            params.coop_enforcement_result = { .url = url, .origin = url.origin(), .opener_policy = {} };
+            params.origin = url.origin();
+            return result;
+        };
+        auto owner = MUST(WebView::BrowserOwnedNavigation::create(session, make_request(url, site)));
+        auto issued = owner->request_network(issuer, permitted_consumer_client_id, native_process_id, native_page_id, owner->request_fingerprint());
+        VERIFY(issued.disposition == WebView::BrowserOwnedNavigation::NetworkDisposition::Issued);
+        VERIFY(issued.request_server_client_id == issuer.ui_client().request_server_client_id());
+        VERIFY(issued.request_server_request_id == owner->original_request_id().value());
+
+        auto exact_result = response_result(issued.request_server_client_id, issued.request_server_request_id, {});
+        VERIFY(owner->matches_issued_population_result(exact_result, session, permitted_consumer_client_id, native_process_id, native_page_id));
+
+        auto mismatched_request = response_result(issued.request_server_client_id, issued.request_server_request_id + 1, {});
+        EXPECT(!owner->matches_issued_population_result(mismatched_request, session, permitted_consumer_client_id, native_process_id, native_page_id));
+        auto mismatched_client = response_result(issued.request_server_client_id + 1, issued.request_server_request_id, {});
+        EXPECT(!owner->matches_issued_population_result(mismatched_client, session, permitted_consumer_client_id, native_process_id, native_page_id));
+        auto renderer_supplied_site = response_result(issued.request_server_client_id, issued.request_server_request_id, site);
+        EXPECT(!owner->matches_issued_population_result(renderer_supplied_site, session, permitted_consumer_client_id, native_process_id, native_page_id));
+
+        auto wrapped_result = response_result(issued.request_server_client_id, issued.request_server_request_id, {});
+        auto& wrapped_body = wrapped_result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>().response.body;
+        auto exact_handle = *wrapped_body.get_pointer<Web::HTML::NavigationResponseBodyHandle>();
+        wrapped_body.set<Web::HTML::BrowserOwnedNavigationResponseBodyHandle>({ .handle = move(exact_handle), .prefix = {} });
+        EXPECT(!owner->matches_issued_population_result(wrapped_result, session, permitted_consumer_client_id, native_process_id, native_page_id));
+
+        auto private_session = WebView::Application::session_for_new_view(WebView::IsPrivate::Yes);
+        EXPECT(!owner->matches_issued_population_result(exact_result, *private_session, permitted_consumer_client_id, native_process_id, native_page_id));
+        EXPECT(!owner->matches_issued_population_result(exact_result, session, permitted_consumer_client_id + 1, native_process_id, native_page_id));
+        EXPECT(!owner->matches_issued_population_result(exact_result, session, permitted_consumer_client_id, native_process_id + 1, native_page_id));
+        EXPECT(!owner->matches_issued_population_result(exact_result, session, permitted_consumer_client_id, native_process_id, native_page_id + 1));
+
+        owner->cancel();
+        EXPECT(!owner->matches_issued_population_result(exact_result, session, permitted_consumer_client_id, native_process_id, native_page_id));
+    };
+
+    auto url = response_server.unique_url();
+    auto site = URL::Site::serialize_for_partitioning(url.origin());
+    VERIFY(site.has_value());
+
+    // The site-bound and browser-wide RequestServers both may issue this transaction; for the latter the owner
+    // verifies the retained request's site even though the server itself has no site binding.
+    auto site_server = MUST(manager.instance_for_site(session, *site));
+    auto bound_consumer = MUST(manager.connect_new_client(*site_server, session, RequestServer::SiteBinding::Bound));
+    auto bound_site = site_server->control_client().send_sync_but_allow_failure<Messages::RequestServerControl::BindClientToSite>(
+        bound_consumer.client_id, *site, Optional<Utf16String> { *site });
+    VERIFY(bound_site);
+    exercise_issuer(*site_server, bound_consumer.client_id, url, *site);
+
+    auto browser_server = MUST(manager.browser_instance(session));
+    auto unbound_consumer = MUST(manager.connect_new_client(*browser_server, session, RequestServer::SiteBinding::Bound));
+    auto browser_site = browser_server->control_client().send_sync_but_allow_failure<Messages::RequestServerControl::BindClientToSite>(
+        unbound_consumer.client_id, *site, Optional<Utf16String> { *site });
+    VERIFY(browser_site);
+    auto unbound_url = response_server.unique_url();
+    auto unbound_site = URL::Site::serialize_for_partitioning(unbound_url.origin());
+    VERIFY(unbound_site.has_value());
+    exercise_issuer(*browser_server, unbound_consumer.client_id, unbound_url, *unbound_site);
+
+    // A request cannot be issued through a site-bound RequestServer for a different site.
+    auto wrong_site = URL::Site::serialize_for_partitioning(URL::Parser::basic_parse("https://wrong.example/"sv).release_value().origin());
+    VERIFY(wrong_site.has_value());
+    auto wrong_site_server = MUST(manager.instance_for_site(session, *wrong_site));
+    auto wrong_site_consumer = MUST(manager.connect_new_client(*wrong_site_server, session, RequestServer::SiteBinding::Bound));
+    auto wrong_site_binding = wrong_site_server->control_client().send_sync_but_allow_failure<Messages::RequestServerControl::BindClientToSite>(
+        wrong_site_consumer.client_id, *wrong_site, Optional<Utf16String> { *wrong_site });
+    VERIFY(wrong_site_binding);
+    auto wrong_site_owner = MUST(WebView::BrowserOwnedNavigation::create(session, make_request(url, *site)));
+    auto wrong_site_issuance = wrong_site_owner->request_network(*wrong_site_server, wrong_site_consumer.client_id, native_process_id, native_page_id, wrong_site_owner->request_fingerprint());
+    EXPECT(wrong_site_issuance.disposition == WebView::BrowserOwnedNavigation::NetworkDisposition::Declined);
 }
 
 // The UI process takes over a navigation's response body only from a RequestServer client it gave the renderer naming

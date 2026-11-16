@@ -940,6 +940,37 @@ private:
         Core::EventLoop::current().spin_until([&] { return timed_out || first_response_ready(); });
         VERIFY(!timed_out);
 
+        // Model the renderer receiving the UI-issued lease before the UI captures its sniffing prefix. Keep this
+        // request paused so the UI recapture and final consumer transfer exercise the same exact response body.
+        auto renderer_adopt_response = [&](u64 request_id) {
+            auto renderer_request = ordinary->adopt_request(issuer.request_server_client_id(), request_id,
+                Requests::RequestClient::TransferLease::Yes, ordinary_connection.client_id);
+            VERIFY(renderer_request);
+            VERIFY(renderer_request->request_server_client_id() == ordinary_connection.client_id);
+            renderer_request->set_body_delivery_paused(true);
+            bool renderer_headers_seen = false;
+            renderer_request->set_unbuffered_request_callbacks(
+                [&](NonnullRefPtr<HTTP::HeaderList>, Optional<u32> status, Optional<String> const&, Requests::CacheState) {
+                    VERIFY(status.has_value() && *status == 200);
+                    renderer_headers_seen = true;
+                },
+                [](Requests::ResponseData) { },
+                [](Core::ImmutableBytes) { },
+                [](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) { });
+            timed_out = false;
+            timeout->restart();
+            Core::EventLoop::current().spin_until([&] { return timed_out || renderer_headers_seen; });
+            VERIFY(!timed_out);
+            VERIFY(renderer_headers_seen);
+            renderer_request->set_unbuffered_request_callbacks(
+                [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) { },
+                [](Requests::ResponseData) { },
+                [](Core::ImmutableBytes) { },
+                [](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) { });
+            return renderer_request;
+        };
+        auto renderer_adoption = renderer_adopt_response(*original_request_id);
+
         auto renderer_result = make_untrusted_navigation_result(
             issuer.request_server_client_id(), *original_request_id + 1000);
         MUST(owner->normalize_population_result(renderer_result));
@@ -966,6 +997,7 @@ private:
         Core::EventLoop::current().spin_until([&] { return timed_out || capture_finished; });
         VERIFY(!timed_out);
         VERIFY(capture_succeeded);
+        VERIFY(renderer_adoption);
         VERIFY(owner->native_prefix().size() == sniff_size);
         for (size_t index = 0; index < owner->native_prefix().size(); ++index)
             VERIFY(owner->native_prefix()[index] == 'A');
@@ -1078,6 +1110,7 @@ private:
                 && metadata.value()->status_code.has_value() && *metadata.value()->status_code == 200;
         });
         VERIFY(!timed_out);
+        auto short_renderer_adoption = renderer_adopt_response(short_issued.request_server_request_id);
         auto short_renderer_result = make_untrusted_navigation_result(issuer.request_server_client_id(), short_issued.request_server_request_id + 1);
         MUST(short_owner->normalize_population_result(short_renderer_result));
         size_t short_capture_completions = 0;
@@ -1092,6 +1125,7 @@ private:
         VERIFY(!timed_out);
         VERIFY(short_capture_completions == 1);
         VERIFY(short_capture_succeeded);
+        VERIFY(short_renderer_adoption);
         VERIFY(short_owner->native_prefix() == short_body.bytes());
         auto short_destination = LexicalPath::join(destination_directory, "browser-owned-short.bin"sv);
         auto short_download_id = MUST(short_owner->adopt_as_download(short_destination));
