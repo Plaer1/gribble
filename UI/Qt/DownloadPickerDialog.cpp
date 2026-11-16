@@ -33,6 +33,7 @@
 #include <QListWidgetItem>
 #include <QListView>
 #include <QMessageBox>
+#include <QPalette>
 #include <QPushButton>
 #include <QSet>
 #include <QTableView>
@@ -43,6 +44,25 @@
 #include <algorithm>
 
 namespace Ladybird {
+
+static void apply_download_panel_palette(QWidget& widget, Theme::PanelColors const& panel)
+{
+    auto palette = widget.palette();
+    for (auto group : { QPalette::Active, QPalette::Inactive, QPalette::Disabled }) {
+        auto ink = group == QPalette::Disabled ? panel.muted : panel.text;
+        palette.setColor(group, QPalette::Window, panel.surface);
+        palette.setColor(group, QPalette::WindowText, ink);
+        palette.setColor(group, QPalette::Base, panel.page);
+        palette.setColor(group, QPalette::AlternateBase, panel.surface);
+        palette.setColor(group, QPalette::Text, ink);
+        palette.setColor(group, QPalette::Button, panel.control);
+        palette.setColor(group, QPalette::ButtonText, ink);
+        palette.setColor(group, QPalette::PlaceholderText, panel.muted);
+        palette.setColor(group, QPalette::Highlight, panel.pressed);
+        palette.setColor(group, QPalette::HighlightedText, panel.text);
+    }
+    widget.setPalette(palette);
+}
 
 static QString get_string(JsonObject const& object, StringView key)
 {
@@ -1583,6 +1603,9 @@ void DownloadPickerDialog::edit_file_type_preset(bool creating)
 void DownloadPickerDialog::refresh_theme()
 {
     auto const& panel = Theme::panel();
+    apply_download_panel_palette(*this, panel);
+    for (auto* child : findChildren<QWidget*>())
+        apply_download_panel_palette(*child, panel);
     auto radius = Theme::chrome_corner_radius(9);
     setStyleSheet(QStringLiteral(R"(
         QDialog { background:%1; color:%2; }
@@ -1612,7 +1635,7 @@ void DownloadPickerDialog::refresh_theme()
         QScrollBar::handle:hover { background:%2; }
         QScrollBar::add-line,QScrollBar::sub-line { width:0; height:0; border:0; }
         QScrollBar::add-page,QScrollBar::sub-page { background:transparent; }
-    )").arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(radius), panel.muted.name(QColor::HexArgb), panel.separator_soft.name(QColor::HexArgb), panel.control.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.information.name(QColor::HexArgb)).arg(panel.link.name(QColor::HexArgb));
+    )").arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(radius), panel.muted.name(QColor::HexArgb), panel.separator_soft.name(QColor::HexArgb), panel.control.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.information.name(QColor::HexArgb)).arg(panel.link.name(QColor::HexArgb)));
 }
 
 }

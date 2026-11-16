@@ -43,6 +43,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPalette>
 #include <QMap>
 #include <QPushButton>
 #include <QSortFilterProxyModel>
@@ -62,6 +63,25 @@
 #include <cmath>
 
 namespace Ladybird {
+
+static void apply_download_panel_palette(QWidget& widget, Theme::PanelColors const& panel)
+{
+    auto palette = widget.palette();
+    for (auto group : { QPalette::Active, QPalette::Inactive, QPalette::Disabled }) {
+        auto ink = group == QPalette::Disabled ? panel.muted : panel.text;
+        palette.setColor(group, QPalette::Window, panel.surface);
+        palette.setColor(group, QPalette::WindowText, ink);
+        palette.setColor(group, QPalette::Base, panel.page);
+        palette.setColor(group, QPalette::AlternateBase, panel.surface);
+        palette.setColor(group, QPalette::Text, ink);
+        palette.setColor(group, QPalette::Button, panel.control);
+        palette.setColor(group, QPalette::ButtonText, ink);
+        palette.setColor(group, QPalette::PlaceholderText, panel.muted);
+        palette.setColor(group, QPalette::Highlight, panel.pressed);
+        palette.setColor(group, QPalette::HighlightedText, panel.text);
+    }
+    widget.setPalette(palette);
+}
 
 static QString registrable_site_key(QUrl const& url)
 {
@@ -2365,6 +2385,9 @@ void DownloadCenterWindow::copy_selected_url()
 void DownloadCenterWindow::refresh_appearance()
 {
     auto const& panel = Theme::panel();
+    apply_download_panel_palette(*this, panel);
+    for (auto* child : findChildren<QWidget*>())
+        apply_download_panel_palette(*child, panel);
     auto radius = Theme::chrome_corner_radius(10);
     auto css = QStringLiteral(R"(
         QDialog { background: %1; color: %2; }
