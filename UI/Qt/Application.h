@@ -377,6 +377,8 @@ private:
     OwnPtr<WebView::NotificationBackend> m_notification_backend;
     OwnPtr<WebView::NotificationBackend> m_download_notification_backend;
     u64 m_next_download_notification_id { 1 };
+    Optional<u64> m_last_normal_download_notification_id;
+    Optional<u64> m_last_private_download_notification_id;
     HashMap<u64, NonnullRefPtr<WebView::ExternalURLHandler>> m_external_url_handlers;
     u64 m_next_external_url_handler_id { 1 };
     BrowserWindow* m_active_window { nullptr };

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <AK/Forward.h>
+#include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 
@@ -15,6 +16,6 @@ namespace Web::ReferrerPolicy {
 
 ReferrerPolicy parse_a_referrer_policy_from_a_referrer_policy_header(Fetch::Infrastructure::Response const&);
 void set_request_referrer_policy_on_redirect(Fetch::Infrastructure::Request&, Fetch::Infrastructure::Response const&);
-Optional<URL::URL> determine_requests_referrer(Fetch::Infrastructure::Request const&);
+WEB_API Optional<URL::URL> determine_requests_referrer(Fetch::Infrastructure::Request const&);
 
 }

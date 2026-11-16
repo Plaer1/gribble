@@ -24,6 +24,7 @@
 #include <QAbstractTableModel>
 #include <QApplication>
 #include <QComboBox>
+#include <QClipboard>
 #include <QDesktopServices>
 #include <QDateTime>
 #include <QFileInfo>
@@ -70,7 +71,8 @@ static QString registrable_site_key(QUrl const& url)
         return {};
     if (auto registrable_domain = host->registrable_domain(); registrable_domain.has_value())
         return qstring_from_ak_string(registrable_domain->bytes_as_string_view());
-    return qstring_from_ak_string(host->serialize().bytes_as_string_view());
+    auto serialized_host = host->serialize();
+    return qstring_from_ak_string(serialized_host.bytes_as_string_view());
 }
 
 static QString json_string(JsonObject const& object, StringView key)
@@ -214,7 +216,7 @@ static Optional<JsonArray> parse_metalink_records(QByteArray const& data, QStrin
                     if (!value.isEmpty())
                         record.set(key, ak_string_from_qstring(value));
                 }
-                current_record = move(record);
+                current_record = AK::move(record);
                 current_has_url = false;
                 current_url_priority = -1;
             } else if (inside_file && name == QLatin1StringView("url") && reader.namespaceUri() == QLatin1StringView("urn:ietf:params:xml:ns:metalink")) {
@@ -233,7 +235,7 @@ static Optional<JsonArray> parse_metalink_records(QByteArray const& data, QStrin
                     current_has_url = true;
                     current_url_priority = priority;
                 }
-            } else if (inside_file && ((name == QLatin1StringView("description") && reader.namespaceUri() == QLatin1StringView("urn:ietf:params:xml:ns:metalink")) || (name == QLatin1StringView("title") && reader.namespaceUri() == QLatin1StringView("http://www.downthemall.net/properties#"))) {
+            } else if (inside_file && ((name == QLatin1StringView("description") && reader.namespaceUri() == QLatin1StringView("urn:ietf:params:xml:ns:metalink")) || (name == QLatin1StringView("title") && reader.namespaceUri() == QLatin1StringView("http://www.downthemall.net/properties#")))) {
                 auto text = reader.readElementText(QXmlStreamReader::ErrorOnUnexpectedElement).trimmed();
                 if (!text.isEmpty())
                     current_record->set(name == QLatin1StringView("title") ? "title"sv : "description"sv, ak_string_from_qstring(text));
@@ -653,7 +655,7 @@ public:
         JsonArray ids;
         for (auto const& row : m_rows) {
             auto id = row.get_string("id"sv);
-            if (!id.has_value() || !id->starts_with("queue:"sv))
+            if (!id.has_value() || !id->bytes_as_string_view().starts_with("queue:"sv))
                 continue;
             auto state = json_string(row, "state"sv);
             if (states.contains(state))
@@ -702,7 +704,7 @@ private:
             if (state != QStringLiteral("running"))
                 continue;
             auto id = row.get_string("id"sv).value_or(String {});
-            if (id.starts_with("queue:"sv))
+            if (id.bytes_as_string_view().starts_with("queue:"sv))
                 ++m_managed_active_count;
             else
                 ++m_ordinary_active_count;
@@ -744,8 +746,9 @@ public:
     {
         if (m_state_filter == state)
             return;
-        m_state_filter = move(state);
-        invalidateFilter();
+        beginFilterChange();
+        m_state_filter = AK::move(state);
+        endFilterChange();
     }
 
 protected:
@@ -1102,11 +1105,11 @@ void DownloadCenterWindow::queue_imported_metadata(JsonArray const& records, Jso
         if (!record.get_integer<u32>("idx"sv).has_value())
             record.set("idx"sv, next_index);
         ++next_index;
-        planned_records.must_append(move(record));
+        planned_records.must_append(AK::move(record));
     }
     JsonObject rename_request;
     rename_request.set("operation"sv, "rename"_string);
-    rename_request.set("candidates"sv, move(planned_records));
+    rename_request.set("candidates"sv, AK::move(planned_records));
     auto now = QDateTime::currentDateTime();
     JsonObject date_parts;
     date_parts.set("y"sv, now.date().year());
@@ -1115,7 +1118,7 @@ void DownloadCenterWindow::queue_imported_metadata(JsonArray const& records, Jso
     date_parts.set("hh"sv, now.time().hour());
     date_parts.set("mm"sv, now.time().minute());
     date_parts.set("ss"sv, now.time().second());
-    rename_request.set("dateParts"sv, move(date_parts));
+    rename_request.set("dateParts"sv, AK::move(date_parts));
     QString error;
     auto renamed = run_download_planner(rename_request, error);
     if (!error.isEmpty()) {
@@ -1293,7 +1296,7 @@ void DownloadCenterWindow::export_preferences_file()
     document.set("format"sv, "ladybird-download-center-settings-v1"_string);
     document.set("version"sv, 1u);
     document.set("preferences"sv, *preferences);
-    auto serialized = JsonValue { move(document) }.serialized();
+    auto serialized = JsonValue { AK::move(document) }.serialized();
     auto path = QFileDialog::getSaveFileName(this, tr("Export download settings"), QStringLiteral("download-settings.json"), tr("JSON settings (*.json)"));
     if (path.isEmpty())
         return;
@@ -1370,7 +1373,7 @@ void DownloadCenterWindow::import_preferences_file()
     JsonObject request;
     request.set("operation"sv, "preferences"_string);
     request.set("viewId"sv, m_view_id);
-    request.set("preferences"sv, move(preferences));
+    request.set("preferences"sv, AK::move(preferences));
     auto result = RemoteDownloadCenter::the().request(request);
     if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
         m_feedback->setText(result.is_object() ? json_string(result.as_object(), "error"sv) : tr("The service rejected the settings import."));
@@ -1452,8 +1455,10 @@ void DownloadCenterWindow::refresh_snapshot()
         top_index = m_filter_model->index(0, 0);
     if (top_index.isValid()) {
         auto source_index = m_filter_model->mapToSource(top_index);
-        if (auto const* row = m_model->row(source_index.row()))
-            top_row_id = row->get("id"sv);
+        if (auto const* row = m_model->row(source_index.row())) {
+            if (auto id = row->get("id"sv); id.has_value())
+                top_row_id = *id;
+        }
     }
     auto sort_section = m_table->horizontalHeader()->sortIndicatorSection();
     auto sort_order = m_table->horizontalHeader()->sortIndicatorOrder();
@@ -1542,7 +1547,7 @@ void DownloadCenterWindow::perform_action(StringView action, bool selected_only,
     bool confirmed_running_removal = false;
     if (action == "remove"sv) {
         for (auto const& id : ids) {
-            if (!id.is_string() || !id.as_string().starts_with("queue:"sv))
+            if (!id.is_string() || !id.as_string().bytes_as_string_view().starts_with("queue:"sv))
                 continue;
             auto row_index = m_model->row_for_id(id);
             auto const* row = m_model->row(row_index);
@@ -1565,12 +1570,12 @@ void DownloadCenterWindow::perform_action(StringView action, bool selected_only,
 
     JsonArray id_array;
     for (auto& id : ids)
-        id_array.must_append(move(id));
+        id_array.must_append(AK::move(id));
     JsonObject request;
     request.set("operation"sv, "action"_string);
     request.set("viewId"sv, m_view_id);
     request.set("action"sv, MUST(String::from_utf8(action)));
-    request.set("ids"sv, move(id_array));
+    request.set("ids"sv, AK::move(id_array));
     if (confirm_file_deletion || confirmed_running_removal)
         request.set("confirmed"sv, true);
     auto result = RemoteDownloadCenter::the().request(request);
@@ -1598,7 +1603,7 @@ void DownloadCenterWindow::remove_terminal_queue_entries(QStringList const& stat
     request.set("operation"sv, "action"_string);
     request.set("viewId"sv, m_view_id);
     request.set("action"sv, "remove"_string);
-    request.set("ids"sv, move(ids));
+    request.set("ids"sv, AK::move(ids));
     auto result = RemoteDownloadCenter::the().request(request);
     if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
         report_request_error("remove"sv, result);
@@ -1634,7 +1639,7 @@ void DownloadCenterWindow::remove_ids(JsonArray ids, QString const& scope)
     request.set("operation"sv, "action"_string);
     request.set("viewId"sv, m_view_id);
     request.set("action"sv, "remove"_string);
-    request.set("ids"sv, move(ids));
+    request.set("ids"sv, AK::move(ids));
     if (has_running)
         request.set("confirmed"sv, true);
     auto result = RemoteDownloadCenter::the().request(request);
@@ -1657,7 +1662,7 @@ void DownloadCenterWindow::remove_visible_matches()
                 ids.must_append(*id);
         }
     }
-    remove_ids(move(ids), tr("the current status and search filters"));
+    remove_ids(AK::move(ids), tr("the current status and search filters"));
 }
 
 void DownloadCenterWindow::remove_all_managed_queue_entries()
@@ -1668,10 +1673,10 @@ void DownloadCenterWindow::remove_all_managed_queue_entries()
         if (!row)
             continue;
         auto id = row->get_string("id"sv);
-        if (id.has_value() && id->starts_with("queue:"sv))
+        if (id.has_value() && id->bytes_as_string_view().starts_with("queue:"sv))
             ids.must_append(*id);
     }
-    remove_ids(move(ids), tr("all managed queue entries"));
+    remove_ids(AK::move(ids), tr("all managed queue entries"));
 }
 
 void DownloadCenterWindow::remove_queue_batch()
@@ -1688,7 +1693,7 @@ void DownloadCenterWindow::remove_queue_batch()
             continue;
         auto id = row->get_string("id"sv);
         auto batch = row->get_integer<u32>("queueBatch"sv);
-        if (!id.has_value() || !id->starts_with("queue:"sv) || !batch.has_value())
+        if (!id.has_value() || !id->bytes_as_string_view().starts_with("queue:"sv) || !batch.has_value())
             continue;
         auto found = batches.find_if([&](auto const& item) { return item.id == *batch; });
         if (found == batches.end())
@@ -1770,7 +1775,7 @@ void DownloadCenterWindow::remove_by_host()
         if (auto id = row->get("id"sv); id.has_value())
             ids.must_append(*id);
     }
-    remove_ids(move(ids), tr("host %1").arg(host));
+    remove_ids(AK::move(ids), tr("host %1").arg(host));
 }
 
 void DownloadCenterWindow::remove_by_site()
@@ -1995,7 +2000,7 @@ void DownloadCenterWindow::edit_queue_preferences()
                 saved_host_limits.set(host, 0u);
         });
     }
-    preferences.set("hostLimits"sv, move(saved_host_limits));
+    preferences.set("hostLimits"sv, AK::move(saved_host_limits));
     preferences.set("globalLimit"sv, static_cast<u32>(global_limit->value()));
     preferences.set("perHostLimit"sv, static_cast<u32>(per_host_limit->value()));
     preferences.set("retryCount"sv, static_cast<u8>(retry_count->value()));
@@ -2011,7 +2016,7 @@ void DownloadCenterWindow::edit_queue_preferences()
     JsonObject request;
     request.set("operation"sv, "preferences"_string);
     request.set("viewId"sv, m_view_id);
-    request.set("preferences"sv, move(preferences));
+    request.set("preferences"sv, AK::move(preferences));
     auto result = RemoteDownloadCenter::the().request(request);
     if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
         report_request_error("preferences"sv, result);

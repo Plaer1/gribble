@@ -600,7 +600,7 @@ void DownloadPickerDialog::open_quick_for(BrowserWindow& window, u64 view_id, We
 void DownloadPickerDialog::open_for_candidate(BrowserWindow& window, u64 view_id, WebView::IsPrivate is_private, JsonObject candidate)
 {
     DownloadPickerDialog dialog(window, view_id, is_private);
-    dialog.set_initial_candidate(move(candidate));
+    dialog.set_initial_candidate(AK::move(candidate));
     dialog.exec();
     if (!dialog.persist_preferences())
         QMessageBox::warning(&window, QObject::tr("Picker settings not saved"), QObject::tr("The picker settings could not be saved to this browser session."));
@@ -614,7 +614,7 @@ void DownloadPickerDialog::set_initial_candidate(JsonObject candidate)
     }
     candidate.set("viewId"sv, m_view_id);
     m_all_candidates.clear();
-    m_all_candidates.append(move(candidate));
+    m_all_candidates.append(AK::move(candidate));
     apply_filter();
     m_status->setText(tr("A page link is ready. Review the file type, destination, and filename before enqueueing."));
 }
@@ -690,7 +690,7 @@ void DownloadPickerDialog::load_catalog_and_preferences()
                 auto id = get_string(preset, "id"sv);
                 if (!default_ids.contains(id))
                     m_custom_preset_ids.insert(id);
-                m_catalog_presets.append(move(preset));
+                m_catalog_presets.append(AK::move(preset));
             }
         } else {
             show_error(validation_error.isEmpty() ? tr("Saved file-type settings were invalid; using defaults until you save a valid catalog.") : validation_error);
@@ -772,7 +772,7 @@ void DownloadPickerDialog::collect_candidates()
     m_collection_text_links = m_include_text->isChecked();
     m_collection_dispatch_scheduled = false;
     m_collection_finished = false;
-    m_collection_views = move(views);
+    m_collection_views = AK::move(views);
     m_next_collection_view = 0;
     m_collection_pending = 0;
     m_collection_skipped_candidates = 0;
@@ -800,7 +800,7 @@ void DownloadPickerDialog::dispatch_collection_batch(u64 generation)
         ++m_collection_pending;
         RemoteDownloadCenter::the().collect(view_id, m_collection_selection_only, m_collection_text_links, [self, generation, view_id](JsonValue result) mutable {
             if (self)
-                self->receive_collection(generation, view_id, move(result));
+                self->receive_collection(generation, view_id, AK::move(result));
         });
     }
     if (m_collection_pending == 0 && m_next_collection_view == m_collection_views.size())
@@ -833,7 +833,7 @@ void DownloadPickerDialog::receive_collection(u64 generation, u64 view_id, JsonV
                 if (page_title.has_value() && !candidate.has("pageTitle"sv))
                     candidate.set("pageTitle"sv, *page_title);
                 if (m_all_candidates.size() < 10000)
-                    m_all_candidates.append(move(candidate));
+                    m_all_candidates.append(AK::move(candidate));
                 else
                     ++m_collection_skipped_candidates;
             }
@@ -947,7 +947,7 @@ void DownloadPickerDialog::import_pasted_text()
             continue;
         auto candidate = value.as_object();
         candidate.set("viewId"sv, m_view_id);
-        m_all_candidates.append(move(candidate));
+        m_all_candidates.append(AK::move(candidate));
     }
     Vector<size_t> selected;
     for (size_t index = first_new_index; index < m_all_candidates.size(); ++index)
@@ -988,9 +988,9 @@ void DownloadPickerDialog::apply_filter()
     }
     JsonObject request;
     request.set("operation"sv, "filter"_string);
-    request.set("candidates"sv, move(candidates));
+    request.set("candidates"sv, AK::move(candidates));
     request.set("presets"sv, json_array_from(m_catalog_presets));
-    request.set("enabledPresetIds"sv, move(enabled_ids));
+    request.set("enabledPresetIds"sv, AK::move(enabled_ids));
     request.set("query"sv, ak_string_from_qstring(m_query->text()));
     request.set("queryMode"sv, ak_string_from_qstring(m_query_mode->currentData().toString()));
     request.set("inverted"sv, m_invert->isChecked());
@@ -1091,7 +1091,7 @@ void DownloadPickerDialog::update_name_preview()
     }
     JsonObject request;
     request.set("operation"sv, "rename"_string);
-    request.set("candidates"sv, move(candidates));
+    request.set("candidates"sv, AK::move(candidates));
     request.set("mask"sv, ak_string_from_qstring(m_mask->text()));
     request.set("subfolder"sv, ak_string_from_qstring(m_subfolder->text()));
     request.set("startIndex"sv, 1u);
@@ -1104,7 +1104,7 @@ void DownloadPickerDialog::update_name_preview()
     date_parts.set("hh"sv, now.time().hour());
     date_parts.set("mm"sv, now.time().minute());
     date_parts.set("ss"sv, now.time().second());
-    request.set("dateParts"sv, move(date_parts));
+    request.set("dateParts"sv, AK::move(date_parts));
     QString error;
     auto result = call_planner(request, error);
     if (!error.isEmpty()) {
@@ -1158,7 +1158,7 @@ void DownloadPickerDialog::enqueue_selected()
     date_parts.set("hh"sv, now.time().hour());
     date_parts.set("mm"sv, now.time().minute());
     date_parts.set("ss"sv, now.time().second());
-    rename_request.set("dateParts"sv, move(date_parts));
+    rename_request.set("dateParts"sv, AK::move(date_parts));
     QString error;
     auto rename_result = call_planner(rename_request, error);
     if (!error.isEmpty()) {
@@ -1246,8 +1246,8 @@ bool DownloadPickerDialog::persist_preferences()
     preferences.set("startPaused"sv, m_start_paused->isChecked());
     preferences.set("mask"sv, ak_string_from_qstring(m_mask->text()));
     preferences.set("subfolder"sv, ak_string_from_qstring(m_subfolder->text()));
-    preferences.set("presets"sv, move(presets));
-    preferences.set("enabledPresetIds"sv, move(enabled_ids));
+    preferences.set("presets"sv, AK::move(presets));
+    preferences.set("enabledPresetIds"sv, AK::move(enabled_ids));
     preferences.set("scope"sv, ak_string_from_qstring(m_scope->currentData().toString()));
     preferences.set("includeLinks"sv, m_include_links->isChecked());
     preferences.set("includeMedia"sv, m_include_media->isChecked());
@@ -1258,7 +1258,7 @@ bool DownloadPickerDialog::persist_preferences()
     JsonObject request;
     request.set("operation"sv, "preferences"_string);
     request.set("viewId"sv, m_view_id);
-    request.set("preferences"sv, move(preferences));
+    request.set("preferences"sv, AK::move(preferences));
     auto result = RemoteDownloadCenter::the().request(request);
     if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
         return false;
@@ -1424,7 +1424,7 @@ void DownloadPickerDialog::edit_file_type_preset(bool creating)
     types.must_append("link"_string);
     types.must_append("media"_string);
     types.must_append("text"_string);
-    preset.set("types"sv, move(types));
+    preset.set("types"sv, AK::move(types));
 
     JsonArray proposed_presets;
     int preset_position = creating ? -1 : m_file_types->row(current_item);

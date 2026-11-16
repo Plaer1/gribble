@@ -14,6 +14,7 @@
 #include <LibGC/Function.h>
 #include <LibGfx/Forward.h>
 #include <LibWeb/CSS/ElementBoxKind.h>
+#include <LibWeb/Export.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/DOM/ViewportClient.h>
 #include <LibWeb/HTML/CORSSettingAttribute.h>
@@ -70,7 +71,7 @@ public:
     bool complete() const;
 
     // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc
-    Utf16String current_src() const;
+    WEB_API Utf16String current_src() const;
 
     // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
     GC::Ref<WebIDL::Promise> decode() const;

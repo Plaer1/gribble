@@ -30,6 +30,7 @@ struct Candidate {
     url: String,
     kind: String,
     filename: String,
+    source_filename: String,
     title: String,
     description: String,
     page_title: String,
@@ -110,14 +111,20 @@ fn candidate_from_value(value: &Value) -> Result<Candidate, String> {
     if !matches!(kind, "link" | "media" | "text") {
         return Err("Candidate kind must be link, media, or text".to_owned());
     }
+    let filename = bounded_string(
+        string_field(value, "filename").or_else(|| string_field(value, "fileName")),
+        1024,
+        "filename",
+    )?;
+    let source_filename = match string_field(value, "sourceFilename") {
+        Some(value) if !value.is_empty() => bounded_string(Some(value), 1024, "sourceFilename")?,
+        _ => filename.clone(),
+    };
     Ok(Candidate {
         url,
         kind: kind.to_owned(),
-        filename: bounded_string(
-            string_field(value, "filename").or_else(|| string_field(value, "fileName")),
-            1024,
-            "filename",
-        )?,
+        filename,
+        source_filename,
         title: bounded_string(string_field(value, "title"), 1024, "title")?,
         description: bounded_string(string_field(value, "description"), 2048, "description")?,
         page_title: bounded_string(string_field(value, "pageTitle"), 1024, "pageTitle")?,
@@ -150,6 +157,9 @@ fn candidate_json(candidate: &Candidate) -> Value {
     let mut object = Map::new();
     object.insert("url".to_owned(), json!(candidate.url));
     object.insert("kind".to_owned(), json!(candidate.kind));
+    if !candidate.source_filename.is_empty() {
+        object.insert("sourceFilename".to_owned(), json!(candidate.source_filename));
+    }
     for (key, value) in [
         ("filename", &candidate.filename),
         ("title", &candidate.title),
@@ -1357,7 +1367,9 @@ fn rename(request: &Value) -> Result<Value, String> {
         }
         let date_values = date_values(value, request);
         let mime = string_field(value, "mime").unwrap_or(&candidate.mime);
-        let (name, extension) = filename_parts(&candidate, mime);
+        let mut source_candidate = candidate.clone();
+        source_candidate.filename = candidate.source_filename.clone();
+        let (name, extension) = filename_parts(&source_candidate, mime);
         let url = basic_parse(candidate.url.as_str(), BasicParseOptions::new())
             .ok_or_else(|| "URL is invalid".to_owned())?;
         let host = url.serialized_host().unwrap_or_default();
@@ -1526,6 +1538,14 @@ fn rename(request: &Value) -> Result<Value, String> {
         if let Some(object) = planned.as_object_mut() {
             object.insert("relativePath".to_owned(), json!(safe_path));
             object.insert("filename".to_owned(), json!(path_basename(&safe_path)));
+            if candidate.source_filename.is_empty() {
+                let unmasked_filename = if extension.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name}.{extension}")
+                };
+                object.insert("sourceFilename".to_owned(), json!(unmasked_filename));
+            }
             object.insert("index".to_owned(), json!(index));
             object.insert("batch".to_owned(), json!(batch_number));
             if global_mask.is_some() {
@@ -1784,6 +1804,9 @@ fn export_metadata(request: &Value) -> Result<Value, String> {
                         warnings.push(json!({"index": index, "warning": "Aria2 export omitted a filename containing line/control characters"}));
                     }
                 }
+                if format == "json" && !candidate.source_filename.is_empty() {
+                    item["sourceFilename"] = json!(candidate.source_filename);
+                }
                 if !candidate.referrer.is_empty() {
                     item["referrer"] = json!(candidate.referrer);
                 }
@@ -1809,6 +1832,7 @@ fn export_metadata(request: &Value) -> Result<Value, String> {
                         "startDate",
                         "dateParts",
                         "mime",
+                        "sourceFilename",
                     ] {
                         if let Some(value) = record.get(key) {
                             object.insert(key.to_owned(), value.clone());
@@ -1824,6 +1848,7 @@ fn export_metadata(request: &Value) -> Result<Value, String> {
                     "startDate",
                     "dateParts",
                     "mime",
+                    "sourceFilename",
                     "title",
                     "description",
                     "pageTitle",
@@ -2460,6 +2485,41 @@ mod tests {
         .unwrap();
         assert_eq!(result["files"][0]["relativePath"], "004.bin");
         assert_eq!(result["files"][1]["relativePath"], "005.bin");
+    }
+
+    #[test]
+    fn rename_reuses_source_filename_and_json_roundtrips_it() {
+        let first = call(json!({"operation":"rename","candidates":[
+            {"url":"https://files.test/alpha.txt","filename":"alpha.txt"}
+        ],"mask":"dl-*name*.*ext*"}));
+        assert_eq!(first["files"][0]["relativePath"], "dl-alpha.txt");
+        assert_eq!(first["files"][0]["sourceFilename"], "alpha.txt");
+
+        let repeated = call(json!({"operation":"rename","candidates":first["files"].clone(),"mask":"dl-*name*.*ext*"}));
+        assert_eq!(repeated["files"][0]["relativePath"], "dl-alpha.txt");
+        assert_eq!(repeated["files"][0]["sourceFilename"], "alpha.txt");
+
+        let updated_header = call(json!({"operation":"rename","candidates":[
+            {"url":"https://files.test/alpha.txt","filename":"old-dl-alpha.txt","sourceFilename":"header-name.bin"}
+        ],"mask":"dl-*name*.*ext*"}));
+        assert_eq!(updated_header["files"][0]["relativePath"], "dl-header-name.bin");
+        assert_eq!(updated_header["files"][0]["sourceFilename"], "header-name.bin");
+
+        let exported = call(json!({"operation":"exportMetadata","format":"json","items":updated_header["files"].clone()}));
+        let imported = call(json!({"operation":"importMetadata","format":"json","data":exported["data"]}));
+        assert_eq!(imported["items"][0]["sourceFilename"], "header-name.bin");
+
+        let url_only = call(json!({"operation":"rename","candidates":[
+            {"url":"https://files.test/alpha.txt"}
+        ],"mask":"dl-*name*.*ext*"}));
+        assert_eq!(url_only["files"][0]["relativePath"], "dl-alpha.txt");
+        assert_eq!(url_only["files"][0]["sourceFilename"], "alpha.txt");
+        let url_only_again = call(json!({"operation":"rename","candidates":url_only["files"].clone(),"mask":"dl-*name*.*ext*"}));
+        assert_eq!(url_only_again["files"][0]["relativePath"], "dl-alpha.txt");
+        assert_eq!(url_only_again["files"][0]["sourceFilename"], "alpha.txt");
+        let url_only_export = call(json!({"operation":"exportMetadata","format":"json","items":url_only["files"].clone()}));
+        let url_only_import = call(json!({"operation":"importMetadata","format":"json","data":url_only_export["data"]}));
+        assert_eq!(url_only_import["items"][0]["sourceFilename"], "alpha.txt");
     }
 
     #[test]

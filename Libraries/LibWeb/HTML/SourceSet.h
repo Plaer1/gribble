@@ -9,6 +9,7 @@
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
 #include <LibURL/URL.h>
+#include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWebCommon/PixelUnits.h>
 
@@ -51,7 +52,7 @@ struct SourceSet {
     NonnullRefPtr<CSS::StyleValue const> m_source_size;
 };
 
-SourceSet parse_a_srcset_attribute(Utf16View);
+WEB_API SourceSet parse_a_srcset_attribute(Utf16View);
 [[nodiscard]] NonnullRefPtr<CSS::StyleValue const> parse_a_sizes_attribute(DOM::Document const&, Utf16View sizes, HTML::HTMLImageElement const* img = nullptr);
 
 }

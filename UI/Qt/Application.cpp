@@ -2880,6 +2880,9 @@ void Application::show_download_completion_notification(u32 completed_count, boo
         notification_id = m_next_download_notification_id++;
     WebView::PlatformNotification notification;
     notification.id = notification_id;
+    auto& previous_notification_id = is_private ? m_last_private_download_notification_id : m_last_normal_download_notification_id;
+    notification.replaces = previous_notification_id;
+    previous_notification_id = notification_id;
     notification.data = move(data);
     notification.attribution = "Gribble"_string;
     m_download_notification_backend->show(notification);

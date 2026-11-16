@@ -6,7 +6,7 @@
 
 #include <AK/Assertions.h>
 #include <AK/Find.h>
-#include <AK/Move.h>
+#include <AK/StdLibExtras.h>
 #include <LibCore/Timer.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteDownloadCenter.h>

@@ -48,6 +48,22 @@ static JsonObject error_result(StringView message)
     return result;
 }
 
+template<size_t N>
+static JsonObject error_result(char const (&message)[N])
+{
+    return error_result(StringView { message, N - 1 });
+}
+
+static String string_from_path_bytes(ByteString const& bytes)
+{
+    return MUST(String::from_utf8(bytes.view()));
+}
+
+static LexicalPath lexical_path(StringView path)
+{
+    return LexicalPath { ByteString { path } };
+}
+
 static bool is_http_url(URL::URL const& url)
 {
     return (url.scheme() == "http"sv || url.scheme() == "https"sv)
@@ -95,9 +111,9 @@ static bool is_job_destination_still_safe(StringView root, StringView relative_p
     auto expected = LexicalPath::join(canonical_root.value(), relative_path).string();
     if (expected != expected_destination)
         return false;
-    auto parent = LexicalPath { expected }.parent();
+    auto parent = lexical_path(expected.view()).parent();
     auto canonical_parent = FileSystem::real_path(parent.string());
-    return !canonical_parent.is_error() && is_destination_within_root(canonical_root->bytes_as_string_view(), canonical_parent->bytes_as_string_view());
+    return !canonical_parent.is_error() && is_destination_within_root(canonical_root.value().view(), canonical_parent.value().view());
 }
 
 static String state_for(WebView::FileDownloader::DownloadStatus status)
@@ -245,12 +261,8 @@ static Optional<JsonObject> normalize_host_limits(JsonObject const& values)
             return;
         }
         auto canonical_host = parsed->serialized_host();
-        if (canonical_host.is_error()) {
-            valid = false;
-            return;
-        }
         auto group = parsed->host()->registrable_domain();
-        auto normalized_group = group.has_value() ? *group : MUST(canonical_host->to_string());
+        auto normalized_group = group.has_value() ? *group : MUST(String::from_utf8(canonical_host));
         if (normalized_group != key) {
             valid = false;
             return;
@@ -276,7 +288,7 @@ static String download_host_group(URL::URL const& url)
         if (auto registrable_domain = host->registrable_domain(); registrable_domain.has_value())
             return registrable_domain.release_value();
     }
-    return MUST(url.serialized_host().to_string());
+    return MUST(String::from_utf8(url.serialized_host()));
 }
 
 static ErrorOr<void> write_atomically(StringView path, StringView contents)
@@ -322,7 +334,7 @@ DownloadCenter& DownloadCenter::the()
 
 DownloadCenter::DownloadCenter()
 {
-    m_state_path = LexicalPath::join(WebView::Application::profile().paths().data, "DownloadCenter.json"sv).string();
+    m_state_path = string_from_path_bytes(LexicalPath::join(WebView::Application::profile().paths().data, "DownloadCenter.json"sv).string());
     if (auto result = load_persistent_state(); result.is_error())
         dbgln("Download Center queue could not be restored: {}", result.error());
     rebuild_job_indexes();
@@ -351,7 +363,7 @@ ErrorOr<void> DownloadCenter::load_persistent_state()
     if (!parsed.is_object())
         return Error::from_string_literal("Download Center queue has invalid JSON");
     auto const& root = parsed.as_object();
-    if (root.get_integer<u32>("version"sv) != 1)
+    if (root.get_integer<u32>("version"sv) != 1u)
         return Error::from_string_literal("Download Center queue version is unsupported");
     auto jobs = root.get_array("jobs"sv);
     if (!jobs.has_value() || jobs->size() > maximum_queue_jobs)
@@ -377,7 +389,7 @@ ErrorOr<void> DownloadCenter::load_persistent_state()
         if (canonical_root.is_error() || !FileSystem::is_directory(canonical_root.value()))
             continue;
         auto expected_destination = LexicalPath::join(canonical_root.value(), *relative_path).string();
-        if (expected_destination != *destination)
+        if (expected_destination.view() != destination->bytes_as_string_view())
             continue;
         Job job;
         job.id = id.release_value();
@@ -473,7 +485,7 @@ void DownloadCenter::initialize_after_connection()
         if (!job.download_id.has_value())
             continue;
         auto native = native_downloads.find_if([&](auto const& download) { return download.id == *job.download_id; });
-        if (native == native_downloads.end() || native->is_private != WebView::IsPrivate::No || native->url != job.url || native->destination.string() != job.destination) {
+        if (native == native_downloads.end() || native->is_private != WebView::IsPrivate::No || native->url != job.url || native->destination.string().view() != job.destination.bytes_as_string_view()) {
             job.download_id = {};
         } else {
             job.state = state_for(native->status);
@@ -510,11 +522,11 @@ void DownloadCenter::flush_before_shutdown()
 {
     if (m_persist_timer) {
         m_persist_timer->stop();
-        m_persist_timer = {};
+        m_persist_timer = nullptr;
     }
     if (m_change_timer) {
         m_change_timer->stop();
-        m_change_timer = {};
+        m_change_timer = nullptr;
     }
     if (!m_normal_persist_pending)
         return;
@@ -539,7 +551,7 @@ ErrorOr<void> DownloadCenter::persist_normal_state() const
         JsonObject object;
         object.set("id"sv, job.id);
         object.set("url"sv, job.url.serialize());
-        object.set("filename"sv, LexicalPath { job.destination }.basename());
+        object.set("filename"sv, lexical_path(job.destination.bytes_as_string_view()).basename());
         object.set("destination"sv, job.destination);
         object.set("destinationRoot"sv, job.destination_root);
         object.set("relativePath"sv, job.relative_path);
@@ -640,7 +652,8 @@ JsonValue DownloadCenter::make_snapshot(WebView::IsPrivate is_private) const
         object.set("downloadId"sv, download.id);
         object.set("url"sv, download.url.serialize());
         object.set("filename"sv, download.destination.basename());
-        object.set("destination"sv, download.destination.string());
+        auto native_destination = download.destination.string();
+        object.set("destination"sv, MUST(String::from_utf8(native_destination.view())));
         object.set("state"sv, state_for(download.status));
         object.set("downloadedSize"sv, download.downloaded_size);
         if (download.total_size.has_value())
@@ -984,7 +997,7 @@ void DownloadCenter::pump(WebView::IsPrivate is_private)
         return;
     }
     m_dispatching = true;
-    ScopeGuard done = [&] { m_dispatching = false; };
+    ArmedScopeGuard done = [&] { m_dispatching = false; };
     bool destination_failed = false;
 
     do {
@@ -1034,7 +1047,7 @@ void DownloadCenter::pump(WebView::IsPrivate is_private)
             }
             if (m_jobs[index].download_id.has_value()) {
                 auto paused_download = WebView::Application::the().file_downloader().download(*m_jobs[index].download_id);
-                if (paused_download.has_value() && paused_download->is_private == is_private && paused_download->url == m_jobs[index].url && paused_download->destination.string() == m_jobs[index].destination && paused_download->status == WebView::FileDownloader::DownloadStatus::Paused && paused_download->can_resume) {
+                if (paused_download.has_value() && paused_download->is_private == is_private && paused_download->url == m_jobs[index].url && paused_download->destination.string().view() == m_jobs[index].destination.bytes_as_string_view() && paused_download->status == WebView::FileDownloader::DownloadStatus::Paused && paused_download->can_resume) {
                     auto download_id = paused_download->id;
                     m_jobs[index].state = "running"_string;
                     m_jobs[index].started = true;
@@ -1072,7 +1085,7 @@ void DownloadCenter::pump(WebView::IsPrivate is_private)
                 if (parsed_referrer.has_value() && is_http_url(*parsed_referrer))
                     request_context.referrer = parsed_referrer.release_value();
             }
-            auto native_id = WebView::Application::the().file_downloader().download_file(is_private, url, LexicalPath { destination }, may_replace ? WebView::FileDownloader::MayReplaceDestination::Yes : WebView::FileDownloader::MayReplaceDestination::No, {}, [this, job_id, is_private](u64 id) {
+            auto native_id = WebView::Application::the().file_downloader().download_file(is_private, url, lexical_path(destination.bytes_as_string_view()), may_replace ? WebView::FileDownloader::MayReplaceDestination::Yes : WebView::FileDownloader::MayReplaceDestination::No, {}, [this, job_id, is_private](u64 id) {
                 if (auto* pending = find_job(job_id, is_private)) {
                     pending->download_id = id;
                     index_job_download(job_id, id, is_private);
@@ -1116,7 +1129,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         auto planner_request = request.get_object("planner"sv);
         if (!planner_request.has_value())
             return error_result("A bounded planner request is required.");
-        if (planner_request->serialized().bytes().size() > maximum_persisted_queue_bytes)
+        auto serialized_planner_request = planner_request->serialized();
+        if (serialized_planner_request.bytes().size() > maximum_persisted_queue_bytes)
             return error_result("The planner request exceeds its size limit.");
         auto result = Web::Downloads::plan(JsonValue { *planner_request });
         if (result.is_error())
@@ -1537,28 +1551,28 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             if (existing.is_private == is_private && (existing.state == "queued"sv || existing.state == "paused"sv || existing.state == "running"sv))
                 reserved.set(existing.destination);
         }
-        auto root_view = canonical_root->bytes_as_string_view();
+        auto canonical_root_string = string_from_path_bytes(canonical_root.value());
+        auto root_view = canonical_root.value().view();
 
         // Resolve all destinations and collisions before creating any destination subdirectories.
         for (auto& pending : pending_items) {
-            auto target = LexicalPath::join(canonical_root.value(), pending.relative_path).string();
-            auto parent_path = LexicalPath { target }.parent();
-            auto parent_string = parent_path.string();
-            auto parent_view = parent_string.bytes_as_string_view();
+            auto target = string_from_path_bytes(LexicalPath::join(root_view, pending.relative_path.bytes_as_string_view()).string());
+            auto parent_path = lexical_path(target.bytes_as_string_view()).parent();
+            auto parent_view = parent_path.string().view();
             if (parent_view != root_view && !(parent_view.starts_with(root_view) && parent_view.length() > root_view.length() && parent_view[root_view.length()] == '/')) {
                 report_skip(pending.input_index, "Destination path escapes the selected folder."sv);
                 continue;
             }
 
             auto existing_ancestor = parent_path;
-            while (existing_ancestor.string() != canonical_root.value() && !FileSystem::exists(existing_ancestor.string()))
+            while (existing_ancestor.string().view() != root_view && !FileSystem::exists(existing_ancestor.string().view()))
                 existing_ancestor = existing_ancestor.parent();
-            auto canonical_ancestor = FileSystem::real_path(existing_ancestor.string());
+            auto canonical_ancestor = FileSystem::real_path(existing_ancestor.string().view());
             if (canonical_ancestor.is_error()) {
                 report_skip(pending.input_index, "Destination parent is unavailable."sv);
                 continue;
             }
-            auto ancestor_view = canonical_ancestor->bytes_as_string_view();
+            auto ancestor_view = canonical_ancestor.value().view();
             if (ancestor_view != root_view && !(ancestor_view.starts_with(root_view) && ancestor_view.length() > root_view.length() && ancestor_view[root_view.length()] == '/')) {
                 report_skip(pending.input_index, "Destination parent resolves outside the selected folder."sv);
                 continue;
@@ -1614,8 +1628,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             job.user_agent = WebView::Application::the().user_agent_string();
             job.candidate = move(pending.metadata);
             job.destination = move(target);
-            job.destination_root = canonical_root.value();
-            job.relative_path = MUST(job.destination.bytes_as_string_view().substring_view(root_view.ends_with('/') ? root_view.length() : root_view.length() + 1).to_string());
+            job.destination_root = canonical_root_string;
+            job.relative_path = MUST(String::from_utf8(job.destination.bytes_as_string_view().substring_view(root_view.ends_with('/') ? root_view.length() : root_view.length() + 1)));
             job.state = start_paused ? "paused"_string : "queued"_string;
             job.may_replace_destination = conflict == "overwrite"sv;
             candidates.append(move(job));
@@ -1630,14 +1644,14 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         for (auto& job : candidates) {
             auto input_index = job.candidate.get_integer<u64>("inputIndex"sv).value_or(0);
             job.candidate.remove("inputIndex"sv);
-            auto parent_path = LexicalPath { job.destination }.parent();
+            auto parent_path = lexical_path(job.destination.bytes_as_string_view()).parent();
             auto made_parent = Core::Directory::create(parent_path, Core::Directory::CreateDirectories::Yes);
             if (made_parent.is_error()) {
                 report_skip(static_cast<size_t>(input_index), "Unable to create destination directory."sv);
                 continue;
             }
-            auto canonical_parent = FileSystem::real_path(parent_path.string());
-            if (canonical_parent.is_error() || !is_destination_within_root(job.destination_root, canonical_parent->bytes_as_string_view())) {
+            auto canonical_parent = FileSystem::real_path(parent_path.string().view());
+            if (canonical_parent.is_error() || !is_destination_within_root(job.destination_root.bytes_as_string_view(), canonical_parent.value().view())) {
                 report_skip(static_cast<size_t>(input_index), "Destination directory changed outside the selected folder."sv);
                 continue;
             }
@@ -1673,7 +1687,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             candidates[index].order = position;
             position += 1024;
         }
-        prefs.directory = canonical_root.value();
+        prefs.directory = canonical_root_string;
         remember_recent(prefs.recent_directories, prefs.directory, 16);
         auto assigned_batch = prefs.next_batch;
         prefs.current_batch = assigned_batch;
@@ -1774,7 +1788,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                     auto download = downloader.download(*native_id);
                     if (!download.has_value() || download->is_private != is_private || download->status != WebView::FileDownloader::DownloadStatus::Completed || !FileSystem::is_regular_file(download->destination.string()) || FileSystem::is_link(download->destination.string()))
                         continue;
-                    deletable_paths.append(download->destination.string());
+                    auto destination_bytes = download->destination.string();
+                    deletable_paths.append(MUST(String::from_utf8(destination_bytes.view())));
                     continue;
                 }
                 auto* job = find_job(value.as_string(), is_private);
@@ -1878,7 +1893,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         }
 
         ++m_pump_suppression_depth;
-        ScopeGuard unsuppress_pumping = [&] { --m_pump_suppression_depth; };
+        ArmedScopeGuard unsuppress_pumping = [&] { --m_pump_suppression_depth; };
         if (*action != "clearCompleted"sv && *action != "clearMissing"sv && *action != "deleteFiles"sv && *action != "moveTop"sv && *action != "moveBottom"sv && *action != "moveUp"sv && *action != "moveDown"sv) {
         for (auto const& value : ids->values()) {
             if (!value.is_string())
