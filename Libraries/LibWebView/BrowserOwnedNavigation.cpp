@@ -344,7 +344,7 @@ void BrowserOwnedNavigation::acquire_response_body(Function<void(bool)> completi
     }
 
     auto request = m_request_server->ui_client().adopt_request(
-        m_request_server->ui_client().request_server_client_id(), *m_original_request_id, Requests::RequestClient::TransferLease::Yes);
+        m_request_server->ui_client().request_server_client_id(), *m_original_request_id, Requests::RequestClient::TransferLease::Yes, m_request_server->ui_client().request_server_client_id());
     if (!request) {
         fail_capture();
         completion(false);

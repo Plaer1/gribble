@@ -2285,6 +2285,9 @@ pub struct ConicGradientPayload {
 #[derive(Clone, PartialEq)]
 pub struct RadialGradientPayload {
     pub ending_shape: u8,
+    pub webkit: bool,
+    pub has_explicit_position: bool,
+    pub webkit_size_keyword: u16,
     pub size: RetainedStyleValueData,
     pub position: RetainedStyleValueData,
     pub color_stop_list: RetainedColorStopList,
@@ -3767,6 +3770,9 @@ impl StyleValueData {
             StyleValueData::RadialGradient(radial_gradient_payload) => {
                 let RadialGradientPayload {
                     ending_shape,
+                    webkit,
+                    has_explicit_position,
+                    webkit_size_keyword,
                     size,
                     position,
                     color_stop_list,
@@ -3775,6 +3781,9 @@ impl StyleValueData {
                     color_syntax,
                 } = &**radial_gradient_payload;
                 hasher.write_u8(*ending_shape);
+                write_bool(hasher, *webkit);
+                write_bool(hasher, *has_explicit_position);
+                hasher.write_u16(*webkit_size_keyword);
                 write_value(hasher, size);
                 write_value(hasher, position);
                 write_color_stops(hasher, color_stop_list);
@@ -4654,7 +4663,7 @@ mod equality_tests {
     fn unresolved(source: &str) -> StyleValueData {
         let values = consume_a_list_of_component_values(tokenize_for_parser(source.as_bytes())).unwrap();
         let serialized = serialize_component_values_to_utf16(&values, ComponentSerializationMode::Retokenize);
-        unresolved_value(&serialized, values, Default::default())
+        unresolved_value(&serialized, &values, Default::default())
     }
 
     #[test]
@@ -4805,9 +4814,4 @@ pub(crate) fn style_value_dependency_flags(value: &StyleValueData) -> u8 {
 
 pub(crate) fn retained_value_depends_on_current_color(value: &RetainedStyleValueData) -> bool {
     style_value_dependency_flags(value.data()) & 1 != 0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_depends_on_current_color(data: &StyleValueData) -> bool {
-    value_depends_on_current_color(data)
 }

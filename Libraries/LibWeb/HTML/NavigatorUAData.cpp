@@ -7,6 +7,8 @@
 #include <LibGC/Heap.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/HTML/NavigatorUAData.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -21,11 +23,13 @@ namespace Web::HTML {
 
 GC_DEFINE_ALLOCATOR(NavigatorUAData);
 
-GC::Ref<NavigatorUAData> NavigatorUAData::create(EnvironmentSettingsObject& settings, URL::URL const& url)
+GC::Ref<NavigatorUAData> NavigatorUAData::create(EnvironmentSettingsObject& settings)
 {
     // The values are those the requests of the environment carry, so the page and the server see the same browser.
     auto identity = Identity::identity_for_environment(settings);
-    auto user_agent = Identity::user_agent_for_url(identity.ptr(), current_loader_config()->config, url);
+    auto user_agent = identity && identity->identity.user_agent.has_value()
+        ? *identity->identity.user_agent
+        : Fetch::Infrastructure::environment_default_user_agent_value(current_loader_config()->config, settings);
     auto values = Identity::user_agent_client_hints(identity.ptr(), user_agent).value_or({});
     return GC::Heap::the().allocate<NavigatorUAData>(move(values));
 }

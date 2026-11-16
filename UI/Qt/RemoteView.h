@@ -114,6 +114,14 @@ public:
     void set_window_size(Gfx::IntSize size) { HubConnection::the().async_view_set_window_size(view_id(), size); }
     void set_system_visibility_state(Web::HTML::VisibilityState visibility_state) { HubConnection::the().async_view_set_system_visibility_state(view_id(), move(visibility_state)); }
     void set_presents_from_cpu_memory(bool presents_from_cpu_memory) { HubConnection::the().async_view_set_presents_from_cpu_memory(view_id(), presents_from_cpu_memory); }
+    void set_hosts_remote_layer(bool hosts_remote_layer) { HubConnection::the().async_view_set_hosts_remote_layer(view_id(), hosts_remote_layer); }
+    void set_wants_frame_notifications(bool wants_frame_notifications) { HubConnection::the().async_view_set_wants_frame_notifications(view_id(), wants_frame_notifications); }
+    // What the view shows, from the Compositor, scaled down to fit within the size given.
+    void take_frame_snapshot(Optional<Gfx::IntSize> maximum_size, Function<void(Optional<Gfx::ShareableBitmap>)>);
+    void begin_synchronized_resize(u64 token) { HubConnection::the().async_view_begin_synchronized_resize(view_id(), token); }
+    void await_synchronized_resize_frame(u64 token, Gfx::IntSize size) { HubConnection::the().async_view_await_synchronized_resize_frame(view_id(), token, size); }
+    void commit_synchronized_resize(u64 token) { HubConnection::the().async_view_commit_synchronized_resize(view_id(), token); }
+    void did_take_frame_snapshot(u64 request_id, Optional<Gfx::ShareableBitmap>);
     void set_has_system_focus(bool has_system_focus) { HubConnection::the().async_view_set_has_system_focus(view_id(), has_system_focus); }
     void load(URL::URL const& url, Web::Bindings::NavigationHistoryBehavior navigation_history_behavior = Web::Bindings::NavigationHistoryBehavior::Auto) { HubConnection::the().async_view_load(view_id(), url, navigation_history_behavior); }
     void load_from_user_input(URL::URL const&);
@@ -162,10 +170,10 @@ public:
     double zoom_level() const { return m_state.zoom_level; }
     double device_pixel_ratio() const { return m_device_pixel_ratio; }
     Optional<u64> display_id() const { return m_display_id; }
-    void set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second)
+    void set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second, bool screen_shows_high_dynamic_range)
     {
         m_display_id = display_id;
-        HubConnection::the().async_view_set_display_metadata(view_id(), display_id, maximum_frames_per_second);
+        HubConnection::the().async_view_set_display_metadata(view_id(), display_id, maximum_frames_per_second, screen_shows_high_dynamic_range);
     }
     void update_screen_rects();
     void set_scales_frames_to_fit(bool scales_frames_to_fit)
@@ -276,6 +284,8 @@ public:
     void did_keep_front_backing_store_as_backup() { m_backing_stores.keep_front_as_backup(); }
     void did_clear_backup_backing_store() { m_backing_stores.clear_backup(); }
     void did_clear_backing_stores() { m_backing_stores.clear(); }
+    void did_set_remote_layer(Compositing::RemoteLayerHostHandle host_handle) { remote_layer_changed(host_handle); }
+    void did_present_frame_in_remote_layer(Gfx::IntSize, double device_pixel_ratio);
 
     // Hands a backing store back to the page that presented it, which can have outlived the view.
     static void release_backing_store_to_page(u64 page_id, i32 bitmap_id);
@@ -287,6 +297,8 @@ protected:
     virtual bool try_show_radial_context_menu(Menu&, WebView::ContextMenuRequest const&) { return false; }
     virtual void show_context_menu(Menu&, Gfx::IntPoint) { }
     virtual void did_accept_presented_backing_store(i32, Gfx::IntRect) { }
+    // The handle's kind is None when the view has no remote layer, and goes on showing backing stores.
+    virtual void remote_layer_changed(Compositing::RemoteLayerHostHandle) { }
     virtual void release_backing_store(u64 page_id, i32 bitmap_id) { release_backing_store_to_page(page_id, bitmap_id); }
 
     void set_page_background_color_to_system_canvas(bool dark) { HubConnection::the().async_view_set_page_background_color_to_system_canvas(view_id(), dark); }
@@ -359,6 +371,7 @@ private:
     u64 m_hibernation_operation_nonce { 0 };
     bool m_hibernation_begin_in_flight { false };
     HashMap<u64, NonnullRefPtr<Core::Promise<String>>> m_pending_page_dumps;
+    HashMap<u64, Function<void(Optional<Gfx::ShareableBitmap>)>> m_pending_frame_snapshots;
     u64 m_next_request_id { 1 };
     u64 m_next_navigation_listener_id { 1 };
     WebView::PageBackingStores m_backing_stores;

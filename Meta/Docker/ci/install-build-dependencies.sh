@@ -67,6 +67,7 @@ case "${ID}" in
             libdrm-dev \
             libegl1-mesa-dev \
             libgl1-mesa-dev \
+            libncurses-dev \
             libpulse-dev \
             libstdc++-"${GCC_VERSION}"-dev \
             libtool \
@@ -104,8 +105,11 @@ case "${ID}" in
             gcc-c++ \
             git \
             glslang \
+            libavcodec-free \
             libdrm-devel \
+            liberation-mono-fonts \
             liberation-sans-fonts \
+            liberation-serif-fonts \
             libglvnd-devel \
             libstdc++-devel \
             libtool \
@@ -119,6 +123,7 @@ case "${ID}" in
             perl-IPC-Cmd \
             perl-lib \
             perl-Time-Piece \
+            procps-ng \
             pulseaudio \
             pulseaudio-libs-devel \
             python3 \

@@ -72,7 +72,8 @@ public:
     ErrorOr<bool> seal_browser_navigation(u64 original_request_id, int final_client_id);
     ErrorOr<bool> finish_browser_navigation_as_download(u64 original_request_id);
     ErrorOr<bool> cancel_browser_navigation(u64 original_request_id);
-    RefPtr<Request> adopt_request(int source_client_id, u64 source_request_id, TransferLease = TransferLease::No);
+    RefPtr<Request> adopt_request(int source_client_id, u64 source_request_id, TransferLease = TransferLease::No, Optional<int> owner_client_id = {});
+
 
     // Moves a response between RequestServers. The request leaves this client on export; the imported one is a new
     // request of the importing client.

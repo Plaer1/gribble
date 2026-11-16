@@ -427,6 +427,15 @@ bool WebContentPage::continue_navigation_population_in_selected_process(Web::HTM
             navigable->did_cancel_navigation(navigation_id);
             return;
         }
+        weak_loader->let_host_adopt_response_body(*host, [host, navigable_id, navigation_id, weak_loader] {
+            if (!weak_loader || !host->is_open())
+                return;
+            auto navigable = host->traversable().top_level_traversable().find(navigable_id);
+            if (!navigable.has_value())
+                return;
+            auto navigation = navigable->navigation_with_id(navigation_id);
+            if (!navigation || !navigation->state.has<CanonicalNavigation::Populating>() || navigation->loader().ptr() != weak_loader.ptr())
+                return;
 
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
         // 5. Queue a global task on the navigation and traversal task source, given navigable's active window, to run
@@ -443,6 +452,7 @@ bool WebContentPage::continue_navigation_population_in_selected_process(Web::HTM
         auto population_result = weak_loader->take_result();
         auto script_snapshot = serialized_document_script_snapshot(*host, weak_loader->request().navigable_id, weak_loader->request().navigation_id, population_result.document_id, destination_url, response_document.has_value(), destination_is_browser_owned);
         host->async_populate_navigation(weak_loader->request(), move(population_result), move(script_snapshot.descriptors_json), move(script_snapshot.stored_values));
+            });
     };
     // Wait for the exact destination RequestServer handoff before the host adopts the response.
     weak_loader->move_response_body_to(host->client(), move(finish_handoff));
@@ -645,6 +655,12 @@ void WebContentPage::did_present_bitmap(Gfx::IntRect content_rect, Gfx::IntRect 
     release_presented_bitmap(bitmap_id);
 }
 
+void WebContentPage::did_present_frame_in_remote_layer(Gfx::IntRect content_rect, Gfx::IntRect damage_rect, double device_pixel_ratio)
+{
+    if (displays_tab())
+        view().server_did_present_frame_in_remote_layer({}, content_rect.size(), damage_rect, device_pixel_ratio);
+}
+
 void WebContentPage::did_present_backing_stores(Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores)
 {
     dbgln_if(COMPOSITOR_DEBUG, "[Compositor] UI received {} backing stores for page {}", backing_stores.size(), m_id);
@@ -835,6 +851,20 @@ static bool navigation_can_violate(Web::ContentSecurityPolicy::RemoteViolationDi
     VERIFY_NOT_REACHED();
 }
 
+// The request's URL can be upgraded from http to https before the check, by upgrade-insecure-requests or HSTS, so the
+// report then names the upgraded URL.
+static URL::URL reported_navigation_url(Web::HTML::NavigationPopulationRequest const& request, bool url_is_https)
+{
+    auto url = request.history_entry.url;
+    if (url_is_https && url.scheme() == "http"sv) {
+        url.set_scheme("https"_string);
+        // NB: Unlike the URL parser, setting the scheme does not remove a port that is the new scheme's default port.
+        if (url.port() == 443)
+            url.set_port({});
+    }
+    return url;
+}
+
 // The process populating a navigation reports a violation of a policy of its source, which goes to the page found
 // hosting the source when the navigation was requested, while that page still hosts it.
 void WebContentPage::did_report_navigation_violation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective directive, bool url_is_https)
@@ -858,16 +888,36 @@ void WebContentPage::did_report_navigation_violation(Web::HTML::CrossProcessId n
     if (!source_page || !source_page->is_open() || !source_page->hosted_environment(fetch_client->id).has_value())
         return;
 
-    // The request's URL can be upgraded from http to https before the check, by upgrade-insecure-requests or HSTS, so
-    // the report then names the upgraded URL.
-    auto url = request.history_entry.url;
-    if (url_is_https && url.scheme() == "http"sv) {
-        url.set_scheme("https"_string);
-        // NB: Unlike the URL parser, setting the scheme does not remove a port that is the new scheme's default port.
-        if (url.port() == 443)
-            url.set_port({});
+    source_page->async_report_violation_of_environment(fetch_client->id, policy_index, directive, reported_navigation_url(request, url_is_https));
+}
+
+// The process populating a child navigable's navigation reports a violation of a policy of the navigable's container's
+// node document, which goes to the page hosting that document.
+void WebContentPage::did_report_container_document_navigation_violation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective directive, bool url_is_https)
+{
+    auto navigable = population_worker_navigable(navigable_id);
+    if (!navigable.has_value())
+        return;
+    auto navigation = navigable->navigation_with_id(navigation_id);
+    auto* creating = navigation ? navigation->state.get_pointer<CanonicalNavigation::CreatingNavigationParams>() : nullptr;
+    if (!creating || navigation->worker() != this)
+        return;
+
+    auto const& request = creating->loader->request();
+    if (directive == Web::ContentSecurityPolicy::RemoteViolationDirective::FormAction || !navigation_can_violate(directive, *navigable, request)) {
+        client().did_misbehave("did_report_container_document_navigation_violation"sv, "violation the navigation cannot have"sv);
+        return;
     }
-    source_page->async_report_violation_of_environment(fetch_client->id, policy_index, directive, move(url));
+
+    auto* container_document = navigable->container_document();
+    if (!container_document)
+        return;
+    auto const& host = container_document->host();
+    if (!host || !host->is_open())
+        return;
+
+    auto const& environment_id = container_document->relevant_global_object().relevant_settings_object().id();
+    host->async_report_violation_of_environment(environment_id, policy_index, directive, reported_navigation_url(request, url_is_https));
 }
 
 void WebContentPage::did_post_message_to_navigable(Web::HTML::CrossProcessId navigable_id, Web::HTML::PostedMessageDescriptor posted_message)
@@ -2225,6 +2275,18 @@ void WebContentPage::did_request_dismiss_notification_for_testing(u64 notificati
         recording_backend->dismiss(*id);
 }
 
+void WebContentPage::did_request_hold_next_notification_show_for_testing()
+{
+    if (auto* recording_backend = NotificationManager::the().backend().as_recording_backend())
+        recording_backend->hold_next_show_of(id());
+}
+
+void WebContentPage::did_request_fail_held_notification_show_for_testing()
+{
+    if (auto* recording_backend = NotificationManager::the().backend().as_recording_backend())
+        recording_backend->fail_held_shows_of(id());
+}
+
 void WebContentPage::did_cancel_geolocation_position_request(u64 request_id)
 {
     if (view().on_cancel_geolocation_position_request)
@@ -3011,15 +3073,15 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
 
 void WebContentPage::did_finish_navigation_params_creation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Optional<Web::HTML::NavigationPopulationResult> result)
 {
-    if (result.has_value() && contains_browser_owned_response_body(*result)) {
-        client().did_misbehave("did_finish_navigation_params_creation"sv, "renderer returned a browser-owned response body"sv);
+    if (result.has_value() && (contains_browser_owned_response_body(*result) || NavigationLoader::response_body_belongs_to_another_process(*result, client()))) {
+        client().did_misbehave("did_finish_navigation_params_creation"sv, "renderer returned an unowned response body"sv);
         return;
     }
 
     auto navigable = population_worker_navigable(navigable_id);
     if (!navigable.has_value()) {
         if (result.has_value())
-            NavigationLoader::discard(client().session(), *result);
+            NavigationLoader::discard(client().session(), client(), *result);
         return;
     }
 
@@ -3027,7 +3089,7 @@ void WebContentPage::did_finish_navigation_params_creation(Web::HTML::CrossProce
     auto* creating = ongoing_navigation ? ongoing_navigation->state.get_pointer<CanonicalNavigation::CreatingNavigationParams>() : nullptr;
     if (!creating || ongoing_navigation->worker() != this) {
         if (result.has_value())
-            NavigationLoader::discard(client().session(), *result);
+            NavigationLoader::discard(client().session(), client(), *result);
         return;
     }
 
@@ -3041,6 +3103,7 @@ void WebContentPage::did_finish_navigation_params_creation(Web::HTML::CrossProce
     auto loader = move(creating->loader);
     ongoing_navigation->state = CanonicalNavigation::AcquiringResponseBody { move(loader) };
     NonnullRefPtr acquiring_loader = *ongoing_navigation->loader();
+    acquiring_loader->refuse_made_up_local_file_urls(client(), *result);
     auto normalization = acquiring_loader->did_finish_navigation_params_creation(result.release_value());
     if (normalization.is_error()) {
         if (auto owner = acquiring_loader->browser_owned_navigation())
@@ -3063,14 +3126,14 @@ void WebContentPage::did_finish_navigation_params_creation(Web::HTML::CrossProce
     }
     if (current_navigation->history_entry->update_from_descriptor(Web::HTML::create_session_history_entry_descriptor(acquiring_loader->request().history_entry, 0)).is_error()) {
         auto rejected_result = acquiring_loader->take_result();
-        NavigationLoader::discard(client().session(), rejected_result);
+        NavigationLoader::discard(client().session(), client(), rejected_result);
         navigable->did_cancel_navigation(navigation_id);
         client().did_misbehave("did_finish_navigation_params_creation"sv, "replacement document state forms a cycle"sv);
         return;
     }
     current_navigation->url = current_navigation->history_entry->url;
 
-    acquiring_loader->acquire_response_body([page = NonnullRefPtr<WebContentPage>(*this), navigable_id, navigation_id = move(navigation_id)](bool succeeded) {
+    acquiring_loader->acquire_response_body(client(), [page = NonnullRefPtr<WebContentPage>(*this), navigable_id, navigation_id = move(navigation_id)](bool succeeded) {
         // The page may have closed while the body was fetched; its navigation then has nothing left to finish.
         if (!page->is_open())
             return;
@@ -3083,8 +3146,8 @@ void WebContentPage::did_finish_navigation_params_creation(Web::HTML::CrossProce
 
 void WebContentPage::did_finish_history_navigation_params_creation(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::NavigationPopulationResult result)
 {
-    if (contains_browser_owned_response_body(result)) {
-        client().did_misbehave("did_finish_history_navigation_params_creation"sv, "renderer returned a browser-owned response body"sv);
+    if (contains_browser_owned_response_body(result) || NavigationLoader::response_body_belongs_to_another_process(result, client())) {
+        client().did_misbehave("did_finish_history_navigation_params_creation"sv, "renderer returned an unowned response body"sv);
         return;
     }
 
@@ -3313,9 +3376,17 @@ Messages::WebContentClient::DidStartDownloadResponse WebContentPage::did_start_d
     // identifiers preserve the original RequestServer transfer lease, so only the process and navigation that
     // received that response may claim it, and only while its population is in flight.
     FileDownloader::ResponseFinished on_response_finished;
-    bool matches_in_flight_navigation = false;
+    Optional<int> owner_client_id;
     if (auto navigable = traversable().top_level_traversable().find(navigable_id); navigable.has_value()) {
         auto ongoing_navigation = navigation_id.has_value() ? navigable->navigation_with_id(*navigation_id) : nullptr;
+        bool names_in_flight_response_body = ongoing_navigation
+            && ongoing_navigation->state.has<CanonicalNavigation::Populating>()
+            && ongoing_navigation->loader()->response_body_matches(request_server_client_id, request_server_request_id);
+        if (names_in_flight_response_body && ongoing_navigation->loader()->response_body_was_handed_to_another_process(client())) {
+            client().did_misbehave("did_start_download"sv, "response body handed to another process"sv);
+            return { Optional<u64> {} };
+        }
+
         bool owns_navigation = ongoing_navigation
             && ((ongoing_navigation->state.has<CanonicalNavigation::CreatingNavigationParams>() && ongoing_navigation->worker() == this)
                 || (ongoing_navigation->state.has<CanonicalNavigation::Populating>() && ongoing_navigation->host() == this));
@@ -3336,12 +3407,12 @@ Messages::WebContentClient::DidStartDownloadResponse WebContentPage::did_start_d
                         timing, error);
             };
         }
-        if (owns_navigation && ongoing_navigation->loader()->response_body_matches(request_server_client_id, request_server_request_id)) {
-            matches_in_flight_navigation = true;
+        if (owns_navigation && names_in_flight_response_body) {
+            owner_client_id = ongoing_navigation->loader()->response_body_adopter_client_id();
             navigable->did_cancel_navigation(*navigation_id);
         }
     }
-    if (!matches_in_flight_navigation) {
+    if (!owner_client_id.has_value()) {
         if (on_response_finished)
             on_response_finished(
                 0, nullptr,
@@ -3358,7 +3429,7 @@ Messages::WebContentClient::DidStartDownloadResponse WebContentPage::did_start_d
     }
 
     auto& file_downloader = Application::the().file_downloader();
-    auto download_id = file_downloader.adopt_download(client().is_private(), url, destination.release_value(), total_size, same_site_context, request_server_client_id, request_server_request_id, initial_data.bytes(),
+    auto download_id = file_downloader.adopt_download(client().is_private(), url, destination.release_value(), total_size, same_site_context, request_server_client_id, request_server_request_id, *owner_client_id, initial_data.bytes(),
         move(on_response_finished));
     if (!is_download_in_progress(file_downloader, download_id))
         return { Optional<u64> {} };
@@ -4027,10 +4098,10 @@ void WebContentPage::retire_picture_in_picture_window_for_testing()
     PictureInPictureManager::the().close_window(*this);
 }
 
-Messages::WebContentTestClient::DidRequestTabAudibilityChangeCountForTestingResponse WebContentPage::did_request_tab_audibility_change_count_for_testing()
+Messages::WebContentTestClient::DidRequestTabAudibilityTransitionsForTestingResponse WebContentPage::did_request_tab_audibility_transitions_for_testing()
 {
     auto view = traversable().view();
-    return view.has_value() ? view->playing_audio_indicator_change_count() : 0;
+    return view.has_value() ? view->playing_audio_indicator_transitions() : Vector<bool> {};
 }
 
 void WebContentPage::did_request_close_tab_for_testing()

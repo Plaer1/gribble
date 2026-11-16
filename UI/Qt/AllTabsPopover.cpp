@@ -86,19 +86,29 @@ public:
 
     int highlighted_row() const { return m_highlighted_row; }
 
-    QObject* keyboard_tab() const
+    struct KeyboardIdentity {
+        Optional<WebView::SessionTabId> session_tab_id;
+        QPointer<QObject> object;
+    };
+
+    KeyboardIdentity keyboard_identity() const
     {
         if (m_keyboard_row < 0)
-            return nullptr;
-        return m_entries[m_rows[m_keyboard_row]].tab;
+            return {};
+        auto const& entry = m_entries[m_rows[m_keyboard_row]];
+        return { entry.session_tab_id, entry.tab };
     }
 
-    bool set_keyboard_tab(QObject* tab)
+    bool set_keyboard_identity(KeyboardIdentity const& identity)
     {
-        if (!tab)
+        if (!identity.session_tab_id.has_value() && !identity.object)
             return false;
         for (size_t row = 0; row < m_rows.size(); ++row) {
-            if (m_entries[m_rows[row]].tab == tab) {
+            auto const& entry = m_entries[m_rows[row]];
+            bool matches = identity.session_tab_id.has_value()
+                ? entry.session_tab_id == identity.session_tab_id
+                : entry.tab == identity.object;
+            if (matches) {
                 m_keyboard_row = static_cast<int>(row);
                 m_highlighted_row = m_keyboard_row;
                 update();
@@ -106,6 +116,12 @@ public:
             }
         }
         return false;
+    }
+
+    AllTabsPopover::TabActivationTarget activation_target_at(size_t index) const
+    {
+        auto const& entry = m_entries[index];
+        return { entry.session_tab_id, index };
     }
     QRect row_rect(int row) const { return { 0, row * ROW_HEIGHT, width(), ROW_HEIGHT }; }
     size_t row_count() const { return m_rows.size(); }
@@ -237,10 +253,12 @@ AllTabsPopover::AllTabsPopover(QWidget* parent)
     layout->addSpacing(8);
 
     m_tab_list = new AllTabsList(AllTabsList::Highlight::Keyboard, &card());
+    m_tab_list->setObjectName("LadybirdAllTabsOpenList");
     m_tab_list->on_activate = [this](size_t index) {
+        auto target = m_tab_list->activation_target_at(index);
         close();
         if (on_tab_activated)
-            on_tab_activated(index);
+            on_tab_activated(target);
     };
 
     m_scroll_area = new QScrollArea(&card());
@@ -298,12 +316,12 @@ void AllTabsPopover::set_tabs(Vector<Entry> entries)
     m_search_field->setPlaceholderText(QString("Search %1 tabs").arg(entries.size()));
     // NB: The search and the tab picked with the keyboard stay as they were while the list is filled again for tabs that
     //     open, close or change behind it. If that tab is gone, the highlight starts over.
-    QPointer<QObject> keyboard_tab = isVisible() ? m_tab_list->keyboard_tab() : nullptr;
+    auto keyboard_identity = isVisible() ? m_tab_list->keyboard_identity() : AllTabsList::KeyboardIdentity {};
     m_tab_list->set_entries(AK::move(entries));
     if (!isVisible())
         m_search_field->clear();
     update_search();
-    if (m_tab_list->set_keyboard_tab(keyboard_tab))
+    if (m_tab_list->set_keyboard_identity(keyboard_identity))
         m_scroll_area->ensureVisible(0, m_tab_list->row_rect(m_tab_list->highlighted_row()).center().y(), 0, ROW_HEIGHT);
 }
 

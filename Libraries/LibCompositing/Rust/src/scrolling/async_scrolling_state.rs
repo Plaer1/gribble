@@ -15,8 +15,11 @@ use super::{
 use crate::css_pixels::{CssPixelPoint, CssPixelRect};
 use crate::display_list::builder::read_command;
 use crate::display_list::commands::*;
+use crate::visual_context::{
+    CompositorScrollNodeRecord, CompositorSnapAreaRecord, CompositorSnapContainerRecord, VISUAL_VIEWPORT_NODE_INDEX,
+    VisualContextTree,
+};
 use libgfx_rust::{Color, CornerRadii, FloatPoint, FloatRect, IntRect};
-use std::io::Write;
 
 pub type AsyncScrollOperationID = u64;
 
@@ -230,7 +233,84 @@ fn stable_scroll_node_id_for(
     }
 }
 
-pub fn async_scrolling_state_from_display_list(display_list: &DisplayList) -> AsyncScrollingState {
+fn async_scroll_node_from(node: &CompositorScrollNodeRecord) -> AsyncScrollNode {
+    let parent_scroll_node_index =
+        (node.parent_scroll_node_index != VISUAL_VIEWPORT_NODE_INDEX).then_some(node.parent_scroll_node_index);
+    AsyncScrollNode {
+        scroll_node_index: node.scroll_node_index,
+        stable_node_id: stable_scroll_node_id_for(
+            node.scrollable_node_id,
+            node.scroll_node_kind,
+            node.pseudo_element_type,
+        ),
+        parent_scroll_node_index,
+        scrollport_rect: node.scrollport_rect,
+        min_scroll_offset: node.min_scroll_offset,
+        max_scroll_offset: node.max_scroll_offset,
+        is_viewport: node.is_viewport,
+        can_be_wheel_scrolled_horizontally: node.can_be_wheel_scrolled_horizontally,
+        can_be_wheel_scrolled_vertically: node.can_be_wheel_scrolled_vertically,
+        chains_scroll_to_ancestors_horizontally: node.chains_scroll_to_ancestors_horizontally,
+        chains_scroll_to_ancestors_vertically: node.chains_scroll_to_ancestors_vertically,
+        shows_overscroll_effect_horizontally: node.shows_overscroll_effect_horizontally,
+        shows_overscroll_effect_vertically: node.shows_overscroll_effect_vertically,
+    }
+}
+
+fn snap_strictness_from(value: u8) -> Option<SnapStrictness> {
+    match value {
+        0 => Some(SnapStrictness::None),
+        1 => Some(SnapStrictness::Proximity),
+        2 => Some(SnapStrictness::Mandatory),
+        _ => None,
+    }
+}
+
+fn snap_align_from(value: u8) -> Option<SnapAlign> {
+    match value {
+        0 => Some(SnapAlign::None),
+        1 => Some(SnapAlign::Start),
+        2 => Some(SnapAlign::End),
+        3 => Some(SnapAlign::Center),
+        _ => None,
+    }
+}
+
+fn async_snap_container_from(container: &CompositorSnapContainerRecord) -> Option<AsyncSnapContainer> {
+    Some(AsyncSnapContainer {
+        scroll_node_index: container.scroll_node_index,
+        geometry: SnapContainerGeometry {
+            snapport: container.snapport.into(),
+            min_scroll_offset: container.min_scroll_offset.into(),
+            max_scroll_offset: container.max_scroll_offset.into(),
+            strictness: snap_strictness_from(container.strictness)?,
+            axes: SnapAxes {
+                x: container.snaps_x,
+                y: container.snaps_y,
+            },
+            horizontal_writing_mode: container.horizontal_writing_mode,
+        },
+        areas: Vec::new(),
+    })
+}
+
+fn snap_area_geometry_from(area: &CompositorSnapAreaRecord) -> Option<SnapAreaGeometry> {
+    Some(SnapAreaGeometry {
+        identity: SnapAreaIdentity {
+            node_id: area.area_node_id,
+            pseudo_element_type: area.pseudo_element_type,
+        },
+        rect: area.rect.into(),
+        align_x: snap_align_from(area.align_x)?,
+        align_y: snap_align_from(area.align_y)?,
+        always_stop: area.always_stop,
+    })
+}
+
+pub fn async_scrolling_state_from(
+    display_list: &DisplayList,
+    visual_context_tree: &VisualContextTree,
+) -> AsyncScrollingState {
     let mut async_scrolling_state = AsyncScrollingState::default();
     let mut next_paint_order_index = 0u32;
     if let Some(metadata) = display_list.async_scrolling_metadata() {
@@ -243,6 +323,21 @@ pub fn async_scrolling_state_from_display_list(display_list: &DisplayList) -> As
         async_scrolling_state.viewport_keeps_horizontal_scrolls = metadata.viewport_keeps_horizontal_scrolls;
         async_scrolling_state.viewport_keeps_vertical_scrolls = metadata.viewport_keeps_vertical_scrolls;
         async_scrolling_state.device_pixels_per_css_pixel = metadata.device_pixels_per_css_pixel;
+    }
+    let scroll_table = visual_context_tree.compositor_scroll_table();
+    async_scrolling_state
+        .scroll_nodes
+        .extend(scroll_table.nodes.iter().map(async_scroll_node_from));
+    for container in scroll_table.snap_containers.iter() {
+        let Some(mut snap_container) = async_snap_container_from(container) else {
+            continue;
+        };
+        let first_area_index = container.first_area_index as usize;
+        let areas = &scroll_table.snap_areas[first_area_index..first_area_index + container.area_count as usize];
+        snap_container
+            .areas
+            .extend(areas.iter().filter_map(snap_area_geometry_from));
+        async_scrolling_state.snap_containers.push(snap_container);
     }
     display_list.for_each_compositor_metadata(|context, command_type, payload| {
         let mut append_wheel_hit_test_target = |target_scroll_node_index: SpatialNodeIndex, rect, corner_radii| {
@@ -270,33 +365,6 @@ pub fn async_scrolling_state_from_display_list(display_list: &DisplayList) -> As
                         context,
                         rect: command.rect,
                     });
-            }
-            DisplayListCommandType::CompositorScrollNode => {
-                let command = read_command::<CompositorScrollNode>(payload);
-                let parent_scroll_node_index = if command.parent_scroll_node_index.0 != 0 {
-                    Some(command.parent_scroll_node_index)
-                } else {
-                    None
-                };
-                async_scrolling_state.scroll_nodes.push(AsyncScrollNode {
-                    scroll_node_index: command.scroll_node_index,
-                    stable_node_id: stable_scroll_node_id_for(
-                        command.scrollable_node_id,
-                        command.scroll_node_kind,
-                        command.pseudo_element_type,
-                    ),
-                    parent_scroll_node_index,
-                    scrollport_rect: command.scrollport_rect,
-                    min_scroll_offset: command.min_scroll_offset,
-                    max_scroll_offset: command.max_scroll_offset,
-                    is_viewport: command.is_viewport,
-                    can_be_wheel_scrolled_horizontally: command.can_be_wheel_scrolled_horizontally,
-                    can_be_wheel_scrolled_vertically: command.can_be_wheel_scrolled_vertically,
-                    chains_scroll_to_ancestors_horizontally: command.chains_scroll_to_ancestors_horizontally,
-                    chains_scroll_to_ancestors_vertically: command.chains_scroll_to_ancestors_vertically,
-                    shows_overscroll_effect_horizontally: command.shows_overscroll_effect_horizontally,
-                    shows_overscroll_effect_vertically: command.shows_overscroll_effect_vertically,
-                });
             }
             DisplayListCommandType::CompositorWheelHitTestTarget => {
                 let command = read_command::<CompositorWheelHitTestTarget>(payload);
@@ -352,65 +420,6 @@ pub fn async_scrolling_state_from_display_list(display_list: &DisplayList) -> As
                 });
                 next_paint_order_index = next_paint_order_index.wrapping_add(1);
             }
-            DisplayListCommandType::CompositorSnapContainer => {
-                let command = read_command::<CompositorSnapContainer>(payload);
-                let strictness = match command.strictness {
-                    0 => SnapStrictness::None,
-                    1 => SnapStrictness::Proximity,
-                    2 => SnapStrictness::Mandatory,
-                    _ => return,
-                };
-                async_scrolling_state.snap_containers.push(AsyncSnapContainer {
-                    scroll_node_index: command.scroll_node_index,
-                    geometry: SnapContainerGeometry {
-                        snapport: command.snapport.into(),
-                        min_scroll_offset: command.min_scroll_offset.into(),
-                        max_scroll_offset: command.max_scroll_offset.into(),
-                        strictness,
-                        axes: SnapAxes {
-                            x: command.snaps_x,
-                            y: command.snaps_y,
-                        },
-                        horizontal_writing_mode: command.horizontal_writing_mode,
-                    },
-                    areas: Vec::new(),
-                });
-            }
-            DisplayListCommandType::CompositorSnapArea => {
-                let command = read_command::<CompositorSnapArea>(payload);
-                let snap_containers = &mut async_scrolling_state.snap_containers;
-                // A snap container's areas are recorded right after it.
-                let Some(container) = snap_containers
-                    .last_mut()
-                    .filter(|c| c.scroll_node_index == command.scroll_node_index)
-                else {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "Ignoring a snap area recorded without its snap container"
-                    );
-                    return;
-                };
-                let align = |value| match value {
-                    0 => Some(SnapAlign::None),
-                    1 => Some(SnapAlign::Start),
-                    2 => Some(SnapAlign::End),
-                    3 => Some(SnapAlign::Center),
-                    _ => None,
-                };
-                let (Some(align_x), Some(align_y)) = (align(command.align_x), align(command.align_y)) else {
-                    return;
-                };
-                container.areas.push(SnapAreaGeometry {
-                    identity: SnapAreaIdentity {
-                        node_id: command.area_node_id,
-                        pseudo_element_type: command.pseudo_element_type,
-                    },
-                    rect: command.rect.into(),
-                    align_x,
-                    align_y,
-                    always_stop: command.always_stop,
-                });
-            }
             _ => {}
         }
     });
@@ -456,14 +465,28 @@ fn point_to_json(point: CssPixelPoint) -> String {
     format!(r#"{{"x":{},"y":{}}}"#, point.x.to_double(), point.y.to_double())
 }
 
+fn int_rect_to_json(rect: IntRect) -> String {
+    format!(
+        r#"{{"x":{},"y":{},"width":{},"height":{}}}"#,
+        rect.x, rect.y, rect.width, rect.height
+    )
+}
+
+fn float_point_to_json(point: FloatPoint) -> String {
+    format!(r#"{{"x":{},"y":{}}}"#, point.x, point.y)
+}
+
 pub fn async_scrolling_state_to_json(state: &AsyncScrollingState) -> String {
     let mut scroll_nodes = Vec::new();
     for scroll_node in &state.scroll_nodes {
         scroll_nodes.push(format!(
-            r#"{{"scrollNodeIndex":{},"parentScrollNodeIndex":{},"isViewport":{}}}"#,
+            r#"{{"scrollNodeIndex":{},"parentScrollNodeIndex":{},"isViewport":{},"scrollportRect":{},"minScrollOffset":{},"maxScrollOffset":{}}}"#,
             scroll_node.scroll_node_index.0,
             scroll_node.parent_scroll_node_index.map_or(0, |index| index.0),
-            scroll_node.is_viewport
+            scroll_node.is_viewport,
+            int_rect_to_json(scroll_node.scrollport_rect),
+            float_point_to_json(scroll_node.min_scroll_offset),
+            float_point_to_json(scroll_node.max_scroll_offset)
         ));
     }
     let mut snap_containers = Vec::new();

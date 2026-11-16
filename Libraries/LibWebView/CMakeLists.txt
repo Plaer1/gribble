@@ -85,6 +85,7 @@ set(SOURCES
     PictureInPictureManager.cpp
     PictureInPictureWindow.cpp
     PermissionManager.cpp
+    PlatformFeatureDecisions.cpp
     Process.cpp
     ProcessManager.cpp
     ProcessSnapshot.cpp
@@ -116,6 +117,7 @@ set(SOURCES
     StorageAreaRegistry.cpp
     StorageJar.cpp
     StorageWriteBarrier.cpp
+    SystemProbeClient.cpp
     TestSpellChecker.cpp
     TestTranslator.cpp
     Translator.cpp
@@ -137,6 +139,7 @@ set(SOURCES
     WebUI/SettingsUI.cpp
     WebUI/ApplicationWebUI.cpp
     WebUI/CrashReportsUI.cpp
+    WebUI/SupportUI.cpp
     WebWorkerClient.cpp
     WorkerAgentManager.cpp
 )
@@ -212,7 +215,7 @@ add_custom_target(generate_build_information DEPENDS ${build_information_stamp})
 
 ladybird_lib(LibWebView webview EXPLICIT_SYMBOL_EXPORT)
 add_dependencies(LibWebView generate_build_information)
-target_link_libraries(LibWebView PUBLIC LibCompositing LibSandbox LibWebCommon LibRegex)
+target_link_libraries(LibWebView PUBLIC LibCompositing LibPlatformFeatures LibSandbox LibWebCommon LibRegex)
 target_link_libraries(LibWebView PRIVATE LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibUserCSSCompilerClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading SDL3::SDL3)
 
 if (LINUX)

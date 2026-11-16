@@ -263,6 +263,7 @@ private:
     virtual void validate_content_blockers(u64 request_id, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack, Core::AnonymousBuffer dynamic_rules, u8 active_tag_mask) override;
 
     virtual void set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host) override;
+    virtual void set_force_dark_for_local_roots(Web::PageId page_id, bool enabled) override;
     virtual void set_autoplay_settings(Web::PageId page_id, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies) override;
     virtual void set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme) override;
     virtual void set_preferred_contrast(Web::PageId page_id, Web::CSS::PreferredContrast) override;
@@ -286,6 +287,7 @@ private:
     virtual void set_is_scripting_enabled(Web::PageId page_id, bool) override;
     virtual void set_zoom_level(Web::PageId page_id, double zoom_level) override;
     virtual void set_maximum_frames_per_second(Web::PageId page_id, double) override;
+    virtual void set_screen_shows_high_dynamic_range(Web::PageId page_id, bool) override;
     virtual void set_frame_rate_capped(Web::PageId page_id, bool) override;
     virtual void set_window_position(Web::PageId page_id, Web::DevicePixelPoint) override;
     virtual void set_window_size(Web::PageId page_id, Web::DevicePixelSize) override;

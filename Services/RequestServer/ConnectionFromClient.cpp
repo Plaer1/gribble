@@ -217,7 +217,7 @@ void ConnectionFromClient::cancel_owned_work()
 void ConnectionFromClient::die()
 {
     Vector<Requests::RequestTransferLeaseKey> transfer_leases_to_cancel;
-    for (auto const& entry : m_request_transfer_leases) {
+    for (auto& entry : m_request_transfer_leases) {
         if (entry.value.browser_navigation.has_value()) {
             auto const& broker = *entry.value.browser_navigation;
             auto authorized_consumer = broker.sealed
@@ -228,6 +228,9 @@ void ConnectionFromClient::die()
         } else if (entry.value.owner.ptr() == this) {
             transfer_leases_to_cancel.append(entry.key);
         }
+        // A normal lease remains available if only its designated adopter disconnects.
+        if (entry.value.adopter_client_id == client_id())
+            entry.value.adopter_client_id = {};
     }
     for (auto const& transfer_lease : transfer_leases_to_cancel) {
         auto existing_lease = m_request_transfer_leases.get(transfer_lease);
@@ -522,6 +525,7 @@ Messages::RequestServer::StartBrowserNavigationResponse ConnectionFromClient::st
         .owner = *this,
         .request_id = request_id,
         .browser_navigation = move(browser_record),
+        .adopter_client_id = permitted_client_id,
     });
 
     // The request is now discoverable and leased. Starting it only from a deferred callback keeps cache/DNS/network
@@ -599,6 +603,7 @@ Messages::RequestServer::SealBrowserNavigationResponse ConnectionFromClient::sea
         return { false };
 
     broker.final_consumer_client_id = final_client_id;
+    lease->adopter_client_id = final_client_id;
     broker.sealed = true;
     return { true };
 }
@@ -754,7 +759,7 @@ void ConnectionFromClient::browser_navigation_lease_expired(Requests::RequestTra
 }
 
 
-void ConnectionFromClient::adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease)
+void ConnectionFromClient::adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease, Optional<int> owner_client_id)
 {
     if (is_live_request_id(target_request_id)) {
         did_misbehave("reused live request ID");
@@ -763,10 +768,22 @@ void ConnectionFromClient::adopt_request(int source_client_id, u64 source_reques
 
     auto lease_key = Requests::RequestTransferLeaseKey { source_client_id, source_request_id };
     auto found_lease = m_request_transfer_leases.get(lease_key);
-    if (!found_lease.has_value()) {
+    auto may_adopt = [&] {
+        if (!found_lease.has_value())
+            return false;
+        // The UI process must name the request owner (or the client that designated it); a bound client may
+        // adopt only the request explicitly designated for that client.
+        if (m_site_binding == SiteBinding::Unrestricted) {
+            if (!owner_client_id.has_value())
+                return false;
+            if (*owner_client_id == found_lease->owner->client_id())
+                return true;
+            return found_lease->owner.ptr() == this && found_lease->adopter_client_id == *owner_client_id;
+        }
+        return found_lease->adopter_client_id == client_id();
+    }();
+    if (!may_adopt) {
         async_request_finished(target_request_id, 0, {}, Requests::NetworkError::Unknown);
-        // A preserved target request can only be adopted by its owner. If its source lease has already expired or
-        // been retired, finish the local placeholder as well so RequestClient does not retain an unreachable lease.
         if (preserve_transfer_lease)
             async_request_transferred(target_request_id);
         return;
@@ -866,6 +883,7 @@ void ConnectionFromClient::adopt_request(int source_client_id, u64 source_reques
         if (current_lease.has_value()) {
             current_lease->owner = *this;
             current_lease->request_id = target_request_id;
+            current_lease->adopter_client_id = {};
             if (is_browser_navigation && current_lease->browser_navigation->sealed
                 && current_lease->browser_navigation->final_consumer_client_id == client_id()) {
                 current_lease->browser_navigation->final_adopted = true;

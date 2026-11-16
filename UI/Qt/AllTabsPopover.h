@@ -7,7 +7,9 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/Optional.h>
 #include <AK/Vector.h>
+#include <LibWebView/SessionIds.h>
 #include <UI/Qt/Popover.h>
 
 #include <QIcon>
@@ -32,14 +34,19 @@ public:
         QString title;
         QString detail;
         bool is_current { false };
+        Optional<WebView::SessionTabId> session_tab_id;
         // The tab the entry stands for, so the row picked with the keyboard stays on it as tabs open and close.
         QPointer<QObject> tab;
+    };
+    struct TabActivationTarget {
+        Optional<WebView::SessionTabId> session_tab_id;
+        size_t fallback_index { 0 };
     };
     void set_tabs(Vector<Entry>);
     void set_recently_closed(Vector<Entry>);
     void update_chrome_style(QPalette const&);
 
-    Function<void(size_t)> on_tab_activated;
+    Function<void(TabActivationTarget)> on_tab_activated;
     Function<void(size_t)> on_recently_closed_activated;
 
 private:

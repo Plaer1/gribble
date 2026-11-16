@@ -40,9 +40,13 @@ function loadSettings(settings) {
 
     if (Object.hasOwn(settings, "browsingData")) {
         BROWSING_DATA = settings.browsingData;
-        showBrowsingDataSettings();
-        estimateBrowsingDataSizes();
     }
+    const diskCache = settings.configVariableDefinitions?.find(variable => variable.name === "network.http_cache.maximum_size_mb");
+    if (diskCache && Number.isFinite(Number(diskCache.value))) {
+        BROWSING_DATA.diskCache = { maxSize: Number(diskCache.value) * MiB };
+        showBrowsingDataSettings();
+    }
+    estimateBrowsingDataSizes();
 }
 
 function updateBrowsingDataSizes(sizes) {
@@ -100,13 +104,19 @@ function saveBrowsingDataSettings() {
         return;
     }
 
-    BROWSING_DATA.diskCache = {};
-    BROWSING_DATA.diskCache.maxSize =
-        browsingDataSettingsMaxDiskCacheUnit.value === "MiB"
-            ? browsingDataSettingsMaxDiskCacheSize.value * MiB
-            : browsingDataSettingsMaxDiskCacheSize.value * GiB;
+    const maxSize = browsingDataSettingsMaxDiskCacheUnit.value === "MiB"
+        ? Number(browsingDataSettingsMaxDiskCacheSize.value)
+        : Number(browsingDataSettingsMaxDiskCacheSize.value) * 1024;
+    if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
+        browsingDataSettingsMaxDiskCacheSize.classList.add("error");
+        return;
+    }
 
-    ladybird.sendMessage("setBrowsingDataSettings", BROWSING_DATA);
+    BROWSING_DATA.diskCache = { maxSize: maxSize * MiB };
+    ladybird.sendMessage("setConfigVariable", {
+        name: "network.http_cache.maximum_size_mb",
+        value: maxSize,
+    });
     browsingDataSettingsMaxDiskCacheSize.classList.add("success");
 
     setTimeout(() => {

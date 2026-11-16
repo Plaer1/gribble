@@ -268,9 +268,6 @@ void SettingsUI::register_interfaces()
     register_interface("estimateBrowsingDataSizes"sv, [this](auto const& data) {
         estimate_browsing_data_sizes(data);
     });
-    register_interface("setBrowsingDataSettings"sv, [this](auto const& data) {
-        set_browsing_data_settings(data);
-    });
     register_interface("clearBrowsingData"sv, [this](auto const& data) {
         clear_browsing_data(data);
     });
@@ -341,11 +338,14 @@ void SettingsUI::load_features()
 
 JsonObject SettingsUI::serialize_settings() const
 {
-    auto settings = Application::settings().serialize_json();
+    auto settings_json = Application::settings().serialize_json();
+    auto settings = move(settings_json.as_object());
+
+    settings.set("defaultNewTabPageURL"sv, Settings::default_new_tab_page_url().serialize());
 
     // The sites the user allowed or blocked, for each permission.
     JsonObject site_settings;
-    site_settings.set("autoplay"sv, settings.as_object().get("autoplay"sv).value());
+    site_settings.set("autoplay"sv, settings.get("autoplay"sv).value());
     for (auto name : Web::Permissions::PERMISSION_NAMES) {
         JsonArray sites;
         for (auto const& site : Application::default_session().permission_manager->site_decisions(name)) {
@@ -371,13 +371,13 @@ JsonObject SettingsUI::serialize_settings() const
         site_settings.set(Web::Permissions::to_string(name), move(setting));
     }
 
-    settings.as_object().set("siteSettings"sv, move(site_settings));
+    settings.set("siteSettings"sv, move(site_settings));
 
     // This is UI capability data for the font picker, not a persisted browser preference.
     JsonArray available_browser_font_families;
     for (auto const& family : Application::the().available_ui_font_families())
         available_browser_font_families.must_append(family);
-    settings.as_object().set("availableBrowserFontFamilies"sv, move(available_browser_font_families));
+    settings.set("availableBrowserFontFamilies"sv, move(available_browser_font_families));
 
     JsonArray config_variables;
     for (auto const& variable : config_variable_definitions()) {
@@ -397,7 +397,7 @@ JsonObject SettingsUI::serialize_settings() const
         config_variables.must_append(move(variable_object));
     }
 
-    settings.as_object().set("configVariableDefinitions"sv, move(config_variables));
+    settings.set("configVariableDefinitions"sv, move(config_variables));
 
     JsonArray lists;
     for (auto const& list : Application::settings().content_blocker_lists()) {
@@ -422,10 +422,10 @@ JsonObject SettingsUI::serialize_settings() const
         object.set("compatibilityWarning"sv, compatibility_warning.has_value() ? JsonValue(compatibility_warning.value()) : JsonValue {});
         lists.must_append(move(object));
     }
-    settings.as_object().set("contentBlockerLists"sv, move(lists));
-    settings.as_object().set("contentBlockerListUpdateInProgress"sv, Application::the().content_blocker_list_update_in_progress());
+    settings.set("contentBlockerLists"sv, move(lists));
+    settings.set("contentBlockerListUpdateInProgress"sv, Application::the().content_blocker_list_update_in_progress());
     if (auto page = client().page(page_id())) {
-        if (auto content_blockers = settings.as_object().get_object("contentBlockers"sv); content_blockers.has_value()) {
+        if (auto content_blockers = settings.get_object("contentBlockers"sv); content_blockers.has_value()) {
             content_blockers->set("requestLogEnabled"sv, page->view().session().content_blocking_log().enabled());
             auto procedural_status = Application::the().content_blocker_procedural_cosmetic_status(page->view().session());
             switch (procedural_status) {
@@ -445,7 +445,7 @@ JsonObject SettingsUI::serialize_settings() const
         }
     }
 
-    return move(settings.as_object());
+    return settings;
 }
 
 void SettingsUI::load_current_settings()
@@ -1155,11 +1155,6 @@ void SettingsUI::estimate_browsing_data_sizes(JsonValue const& options)
         .when_rejected([](Error const& error) {
             dbgln("Failed to estimate browsing data sizes: {}", error);
         });
-}
-
-void SettingsUI::set_browsing_data_settings(JsonValue const& settings)
-{
-    Application::settings().set_browsing_data_settings(Settings::parse_browsing_data_settings(settings));
 }
 
 void SettingsUI::clear_browsing_data(JsonValue const& options)

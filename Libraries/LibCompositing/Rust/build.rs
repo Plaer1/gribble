@@ -104,10 +104,14 @@ fn expose_shared_abi_types_as_cpp_types(config: &mut cbindgen::Config) {
             "ReplayLayer",
             "ReplayMask",
             "CanvasId",
-            "VideoSinkResourceId",
+            "VideoSinkHandle",
             "Canvas2DPaintKind",
             "Canvas2DPatternRepetition",
             "PathGeometryData",
+            "CompositorScrollNodeKind",
+            "CompositorScrollNodeRecord",
+            "CompositorSnapContainerRecord",
+            "CompositorSnapAreaRecord",
         ]
         .map(String::from),
     );
@@ -154,12 +158,19 @@ fn expose_shared_abi_types_as_cpp_types(config: &mut cbindgen::Config) {
         ("ReplayLayer", "Compositing::ReplayLayer"),
         ("ReplayMask", "Compositing::ReplayMask"),
         ("CanvasId", "Compositing::CanvasId"),
-        ("VideoSinkResourceId", "Compositing::VideoSinkResourceId"),
+        ("VideoSinkHandle", "Media::VideoSinkHandle"),
         ("Canvas2DPaintKind", "Compositing::Canvas2DPaintKind"),
         ("Canvas2DPatternRepetition", "Compositing::Canvas2DPatternRepetition"),
         ("CapStyle", "Gfx::CapStyle"),
         ("JoinStyle", "Gfx::JoinStyle"),
         ("PathGeometryData", "Gfx::FFI::PathGeometryData"),
+        ("CompositorScrollNodeKind", "Compositing::CompositorScrollNodeKind"),
+        ("CompositorScrollNodeRecord", "Compositing::CompositorScrollNodeRecord"),
+        (
+            "CompositorSnapContainerRecord",
+            "Compositing::CompositorSnapContainerRecord",
+        ),
+        ("CompositorSnapAreaRecord", "Compositing::CompositorSnapAreaRecord"),
     ] {
         config.export.rename.insert(rust_name.to_string(), cpp_name.to_string());
     }
@@ -183,7 +194,7 @@ fn expose_shared_abi_types_as_cpp_types(config: &mut cbindgen::Config) {
             "LibGfx/StrokeStyle.h",
             "LibGfx/Vector3.h",
             "LibGfx/WindingRule.h",
-            "LibCompositing/DisplayList/AccumulatedVisualContext.h",
+            "LibCompositing/DisplayList/ContextRef.h",
             "LibCompositing/Forward.h",
             "LibCompositing/DisplayList/DisplayListCommandsGenerated.h",
         ]
@@ -395,8 +406,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         "FfiVisualAnimationTransformOperationKind",
         "FfiCompositorAnimationPublishOutcome",
         "FfiVisualAnimationSummary",
-        "FfiDisplayListReplayCallbacks",
-        "FfiDisplayList",
+        "FfiRasterPainter",
+        "RecordSpan",
+        "FfiReplaySelection",
         "FfiEasingDescriptor",
         "FfiEasingKind",
         "FfiLinearEasingPoint",
@@ -404,14 +416,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     ]
     .map(String::from)
     .to_vec();
-    let mut test_builder_config = ffi_config.clone();
-    test_builder_config.export.include.clear();
-    generate_ffi_header(
-        test_builder_config,
-        &[manifest_dir.join("src/test_builder.rs")],
-        &out_dir,
-        Path::new("TestBuilderRustFFI.h"),
-    );
     generate_ffi_header(
         ffi_config,
         &[
@@ -421,6 +425,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/filter_bytes.rs"),
             manifest_dir.join("src/visual_context/ffi_types.rs"),
             manifest_dir.join("src/host/replay.rs"),
+            manifest_dir.join("src/overlays.rs"),
             manifest_dir.join("src/display_list/storage.rs"),
             manifest_dir.join("src/display_list/canvas_2d.rs"),
             manifest_dir.join("src/display_list/canvas_2d_recorder.rs"),
@@ -447,6 +452,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         libgfx_src_dir.join("paint_enums.rs"),
     ];
     let commands_source = manifest_dir.join("src/display_list/commands.rs");
+    let scroll_table_source = manifest_dir.join("src/visual_context/scroll_table.rs");
     let types_sources: Vec<PathBuf> = libgfx_type_sources
         .iter()
         .cloned()
@@ -465,7 +471,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "OptionalAffineTransform",
             "FontResourceId",
             "ImageFrameResourceId",
-            "VideoSinkResourceId",
+            "VideoSinkHandle",
             "DisplayListResourceId",
             "CanvasId",
             "CompositorContextId",
@@ -486,7 +492,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "ContextRef",
         "FontResourceId",
         "ImageFrameResourceId",
-        "VideoSinkResourceId",
+        "VideoSinkHandle",
         "DisplayListResourceId",
         "CanvasId",
         "CompositorContextId",
@@ -503,6 +509,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into_iter()
         .filter(|name| !types_with_existing_cpp_definitions.contains(&name.as_str()))
         .collect();
+    commands_config.export.include.extend(
+        public_type_names(&scroll_table_source)?
+            .into_iter()
+            .filter(|name| name != "CompositorScrollTable"),
+    );
     commands_config.export.exclude = types_with_existing_cpp_definitions
         .iter()
         .map(|name| name.to_string())
@@ -545,6 +556,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("OptionalAffineTransform", "Optional<Gfx::AffineTransform>"),
         ("CompositorContextId", "Web::CompositorContextId"),
         ("UniqueNodeId", "Web::UniqueNodeID"),
+        ("VideoSinkHandle", "Media::VideoSinkHandle"),
     ];
     for (rust_name, cpp_name) in references_renamed_to_real_types {
         commands_config
@@ -575,6 +587,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "LibCompositing/DisplayList/ContextRef.h",
         "LibCompositing/DisplayList/DisplayListResourceIds.h",
         "LibCompositing/Forward.h",
+        "LibMedia/VideoSinkHandle.h",
         "LibWebCommon/PixelUnits.h",
         "LibCompositing/Types.h",
     ]
@@ -584,12 +597,35 @@ fn main() -> Result<(), Box<dyn Error>> {
     // The commands of the canvas 2D stream go into a list of their own, as only the canvas player plays them.
     let variants = display_list_command_type_variants(&commands_source)?;
     let mut after_includes = String::new();
-    for (macro_name, canvas_2d) in [
-        ("ENUMERATE_DISPLAY_LIST_COMMANDS", false),
-        ("ENUMERATE_CANVAS_2D_COMMANDS", true),
+    // The replay resolves these commands for the frame and hands the painter what they draw, or plays them itself.
+    let commands_the_replay_resolves = [
+        "FillRect",
+        "FillRectWithRoundedCorners",
+        "PaintScrollBar",
+        "DrawCompositedContext",
+        "DeclareMaskContent",
+        "DrawIsolatedGroup",
+        "PaintVectorImage",
+    ];
+    let belongs_to_list = |macro_name: &str, name: &str| {
+        let is_canvas_2d_command = name.starts_with("Canvas2D");
+        match macro_name {
+            "ENUMERATE_CANVAS_2D_COMMANDS" => is_canvas_2d_command,
+            "ENUMERATE_DISPLAY_LIST_COMMANDS_PLAYED_AS_RECORDED" => {
+                !is_canvas_2d_command
+                    && !name.starts_with("Compositor")
+                    && !commands_the_replay_resolves.contains(&name)
+            }
+            _ => !is_canvas_2d_command,
+        }
+    };
+    for macro_name in [
+        "ENUMERATE_DISPLAY_LIST_COMMANDS",
+        "ENUMERATE_DISPLAY_LIST_COMMANDS_PLAYED_AS_RECORDED",
+        "ENUMERATE_CANVAS_2D_COMMANDS",
     ] {
         after_includes.push_str(&format!("\n#define {macro_name}(V)"));
-        for name in variants.iter().filter(|name| name.starts_with("Canvas2D") == canvas_2d) {
+        for name in variants.iter().filter(|name| belongs_to_list(macro_name, name)) {
             after_includes.push_str(&format!(" \\\n    V({name})"));
         }
         after_includes.push('\n');
@@ -607,7 +643,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     generate_ffi_header_strict(
         commands_config,
-        &[commands_source],
+        &[commands_source, scroll_table_source],
         &out_dir,
         Path::new("DisplayList/DisplayListCommandsGenerated.h"),
     );

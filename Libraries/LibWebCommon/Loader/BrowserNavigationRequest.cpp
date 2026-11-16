@@ -308,7 +308,7 @@ ErrorOr<BrowserNavigationRequest> create_browser_navigation_request(URL::URL con
 
     auto wire_user_agent = identity && identity->identity.user_agent.has_value()
         ? *identity->identity.user_agent
-        : loader_config.user_agent_for_url(url);
+        : loader_config.user_agent_for(url.origin(), url.origin());
     TRY(append_raw_header("User-Agent"sv, wire_user_agent));
 
     // Match Fetch's cache-control header generation for each cache mode.

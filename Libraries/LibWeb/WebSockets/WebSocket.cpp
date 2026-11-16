@@ -251,7 +251,7 @@ ErrorOr<void> WebSocket::establish_web_socket_connection(URL::URL const& url_rec
 
     auto additional_headers = HTTP::HeaderList::create();
 
-    auto user_agent = current_loader_config()->config.user_agent_for_websocket_url(connection_url);
+    auto user_agent = Fetch::Infrastructure::default_user_agent_value(current_loader_config()->config, request);
     // AD-HOC: A WebSocket opens with the identity of the environment that opens it, as its fetches do.
     if (auto identity = Identity::identity_for_environment(client); identity && identity->identity.user_agent.has_value())
         user_agent = *identity->identity.user_agent;

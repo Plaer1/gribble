@@ -94,6 +94,8 @@ public:
             bool final_adopted { false };
         };
         Optional<BrowserNavigationRecord> browser_navigation;
+        // The bound client that may adopt the request, until it does or disconnects.
+        Optional<int> adopter_client_id {};
     };
 
     using RequestTransferLeaseMap = HashMap<Requests::RequestTransferLeaseKey, RequestTransferLease>;
@@ -127,7 +129,7 @@ private:
     virtual Messages::RequestServer::FinishBrowserNavigationAsDownloadResponse finish_browser_navigation_as_download(u64 original_request_id) override;
     virtual Messages::RequestServer::BrowserNavigationMetadataResponse browser_navigation_metadata(u64 original_request_id) override;
     virtual Messages::RequestServer::CancelBrowserNavigationResponse cancel_browser_navigation(u64 original_request_id) override;
-    virtual void adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease) override;
+    virtual void adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease, Optional<int> owner_client_id) override;
     virtual void release_request_transfer_lease(int source_client_id, u64 source_request_id) override;
     virtual Messages::RequestServer::StopRequestResponse stop_request(u64 request_id) override;
     virtual Messages::RequestServer::ExportRequestResponse export_request(u64 request_id) override;

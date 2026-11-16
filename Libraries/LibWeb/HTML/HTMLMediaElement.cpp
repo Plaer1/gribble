@@ -79,9 +79,8 @@ class HTMLMediaElement::ActiveVideoSink {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    ActiveVideoSink(Media::VideoSinkHandle handle, Compositing::VideoSinkResourceId resource_id)
+    explicit ActiveVideoSink(Media::VideoSinkHandle handle)
         : m_handle(handle)
-        , m_resource_id(resource_id)
     {
     }
 
@@ -91,17 +90,19 @@ public:
     }
 
     Media::VideoSinkHandle handle() const { return m_handle; }
-    Compositing::VideoSinkResourceId resource_id() const { return m_resource_id; }
 
     void register_with(Compositor::CompositorHost& compositor_host)
     {
         if (m_compositor_host == &compositor_host)
             return;
         unregister();
+        auto presentation_page = MUST(Compositing::VideoFramePresentationPage::create());
+        // Without a compositor to hear of it, the sink is registered when one connects.
+        if (!compositor_host.add_video_sink(m_handle, presentation_page))
+            return;
         m_compositor_host = &compositor_host;
         m_frame_counts_of_earlier_pages += exchange(m_frame_counts_of_this_page, {});
-        m_presentation_page = MUST(Compositing::VideoFramePresentationPage::create());
-        m_compositor_host->add_video_sink(m_handle, *m_presentation_page);
+        m_presentation_page = move(presentation_page);
     }
 
     void unregister()
@@ -171,7 +172,6 @@ public:
 
 private:
     Media::VideoSinkHandle m_handle;
-    Compositing::VideoSinkResourceId m_resource_id;
     Compositor::CompositorHost* m_compositor_host { nullptr };
     RefPtr<Compositing::VideoFramePresentationPage> m_presentation_page;
     WeakPtr<Compositing::VideoFrameHold> m_latest_hold;
@@ -1976,6 +1976,9 @@ Optional<Utf16String> HTMLMediaElement::verify_response_or_get_failure_reason(GC
     if (internal_response->status() == 200) {
         m_remote_fetch_data->offset = 0;
         set_expected_size_from_content_length();
+        // NB: The server sent the entire resource for a range request, whatever its Accept-Ranges header says. So
+        //     later requests for data wait for this fetch to reach it, rather than starting it over from the beginning.
+        m_remote_fetch_data->accepts_byte_ranges = false;
         return {};
     }
 
@@ -2084,13 +2087,6 @@ Optional<Media::VideoSinkHandle> HTMLMediaElement::video_sink_handle() const
     return m_active_video_sink->handle();
 }
 
-Optional<Compositing::VideoSinkResourceId> HTMLMediaElement::video_sink_resource_id() const
-{
-    if (!m_active_video_sink)
-        return {};
-    return m_active_video_sink->resource_id();
-}
-
 // https://html.spec.whatwg.org/multipage/media.html#media-data
 bool HTMLMediaElement::media_data_is_cors_cross_origin() const
 {
@@ -2139,7 +2135,7 @@ void HTMLMediaElement::attach_selected_video_track_sink(Media::Track const& trac
         if (auto* video_element = as_if<HTMLVideoElement>(&self))
             video_element->set_intrinsic_video_dimensions(size);
     }));
-    m_active_video_sink = make<ActiveVideoSink>(handle, Compositing::allocate_video_sink_resource_id());
+    m_active_video_sink = make<ActiveVideoSink>(handle);
     m_video_sink_is_ticking = true;
     add_current_video_sink(handle);
     video_sink_ticking_inputs_changed();
@@ -3017,7 +3013,7 @@ void HTMLMediaElement::update_ready_state()
     }
 }
 
-bool HTMLMediaElement::video_sink_should_tick() const
+bool HTMLMediaElement::video_sink_should_tick(DocumentWasLaidOut document_was_laid_out) const
 {
     Layout::ForcedReadScope read { document() };
     if (m_video_frame_was_recently_captured)
@@ -3029,17 +3025,22 @@ bool HTMLMediaElement::video_sink_should_tick() const
         return true;
     if (document().visibility_state() != VisibilityState::Visible)
         return false;
+    // A document that the rendering update didn't lay out isn't rendered (one in a display: none iframe, e.g.), so
+    // nothing of it is painted. Its layout isn't read either: A style update may be flying for it, which can make that
+    // layout stale at any moment.
+    if (document_was_laid_out == DocumentWasLaidOut::No)
+        return false;
     auto const* layout_node = this->layout_node(read);
     return layout_node && Painting::has_committed_box(*layout_node) && Painting::is_visible(*layout_node);
 }
 
-void HTMLMediaElement::sync_video_sink_ticking() const
+void HTMLMediaElement::sync_video_sink_ticking(DocumentWasLaidOut document_was_laid_out) const
 {
     auto handle = video_sink_handle();
     if (!handle.has_value())
         return;
 
-    auto should_tick = video_sink_should_tick();
+    auto should_tick = video_sink_should_tick(document_was_laid_out);
     if (m_video_sink_is_ticking == should_tick)
         return;
     m_video_sink_is_ticking = should_tick;

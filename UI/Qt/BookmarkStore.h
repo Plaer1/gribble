@@ -8,9 +8,10 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/Function.h>
-#include <AK/HashTable.h>
-#include <AK/Function.h>
 #include <AK/Error.h>
+#include <AK/Function.h>
+#include <AK/HashMap.h>
+#include <AK/HashTable.h>
 #include <AK/JsonValue.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
@@ -20,6 +21,7 @@
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
 #include <LibURL/URL.h>
+#include <LibWebView/Forward.h>
 
 namespace Ladybird {
 
@@ -67,11 +69,10 @@ class BookmarkStore : public Weakable<BookmarkStore> {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    // Bound the conservative JSON size estimate for a bulk stack export. JSON
-    // escaping can expand a UTF-8 byte to six ASCII bytes.
+    // Bulk stack imports are bounded before they replace the persisted bookmark tree.
     static constexpr size_t maximum_bulk_folder_serialized_bytes = 32 * 1024 * 1024;
 
-    static BookmarkStore create(ByteString bookmarks_path);
+    static BookmarkStore create(ByteString bookmarks_path, WebView::FaviconStore&);
 
     Vector<BookmarkItem> const& root_items() const { return m_items; }
 
@@ -93,6 +94,7 @@ public:
     void remove_item(StringView id);
 
     void update_favicon(URL::URL const& url, String favicon_hash);
+    Optional<ByteBuffer> favicon_png(String const& favicon_hash) const;
 
     using FaviconReader = Function<Optional<ByteBuffer>(String const& favicon_hash)>;
     JsonValue serialize_items(FaviconReader const& read_favicon = {}) const;
@@ -104,12 +106,15 @@ public:
 private:
     friend class BookmarkStoreTestAccess;
 
-    explicit BookmarkStore(ByteString bookmarks_path);
+    BookmarkStore(ByteString bookmarks_path, WebView::FaviconStore&);
 
     ErrorOr<String> add_folder_with_bookmarks_impl(Optional<String> title, Vector<BookmarkItem::Bookmark> bookmarks, Optional<String const&> target_folder_id, Function<ErrorOr<void>()> before_replace);
 
     Optional<BookmarkItem&> find_mutable_item_by_id(StringView id);
     Optional<Vector<BookmarkItem>&> find_containing_item_list(StringView id);
+
+    void read_missing_favicons();
+    bool cache_favicon(String const& favicon_hash);
 
     JsonValue serialize_store() const;
     void persist_bookmarks();
@@ -117,6 +122,10 @@ private:
 
     ByteString m_bookmarks_path;
     Vector<BookmarkItem> m_items;
+
+    WebView::FaviconStore& m_favicon_store;
+    HashMap<String, ByteBuffer> m_favicons;
+
     Vector<BookmarkStoreObserver&> m_observers;
 };
 

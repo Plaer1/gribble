@@ -1647,6 +1647,8 @@ pub(crate) fn value_depends_on_inherited_info_for_property(value: &StyleValueDat
                 || matches!(value, StyleValueData::Keyword { keyword }
                     if matches!(*keyword, keyword::LARGER | keyword::SMALLER | keyword::MATH))
         }
+        prop::_WEBKIT_TEXT_STROKE_WIDTH => matches!(value, StyleValueData::Keyword { keyword }
+            if matches!(*keyword, keyword::THIN | keyword::MEDIUM | keyword::THICK)),
         prop::LINE_HEIGHT => value_contains_percentage(value),
         prop::TEXT_ALIGN => matches!(value, StyleValueData::Keyword { keyword }
             if matches!(*keyword, keyword::MATCH_PARENT | keyword::_LIBWEB_INHERIT_OR_CENTER)),
@@ -2439,7 +2441,8 @@ fn property_has_dedicated_compute_rule(property_id: u16) -> bool {
     use crate::css::property_metadata::property_id as prop;
     matches!(
         property_id,
-        prop::ANIMATION_NAME
+        prop::_WEBKIT_TEXT_STROKE_WIDTH
+            | prop::ANIMATION_NAME
             | prop::BACKGROUND_ATTACHMENT
             | prop::BACKGROUND_CLIP
             | prop::BACKGROUND_ORIGIN
@@ -3131,6 +3134,7 @@ pub(crate) unsafe fn drive_property_computation(
     results: &mut LonghandDriverResults,
     effective_color_scheme: &mut i16,
     coordinate_overflow_keywords: bool,
+    preserve_background_lists: bool,
 ) {
     use crate::css::property_metadata::{
         NUMBER_OF_LONGHAND_PROPERTIES, REQUIRES_COMPUTATION_ALWAYS, REQUIRES_COMPUTATION_CASCADED,
@@ -3230,6 +3234,9 @@ pub(crate) unsafe fn drive_property_computation(
             || (background_image_is_selected && BACKGROUND_LAYER_LONGHANDS.contains(&property_id));
         if !required_driver_input && !property_is_selected && computed_property_words.is_some() {
             continue;
+        }
+        if BACKGROUND_LAYER_LONGHANDS.contains(&property_id) {
+            writer.set_uncoordinated_background_value(property_id, None);
         }
         set_longhand_bit(&mut evaluated_words, property_id);
         results.longhand_evaluations = results
@@ -3615,6 +3622,28 @@ pub(crate) unsafe fn drive_property_computation(
                 })
             };
             let native = match (absolutized, inherited_property_id) {
+                (_, prop::_WEBKIT_TEXT_STROKE_WIDTH) if matches!(value_data, StyleValueData::Keyword { .. }) => {
+                    let StyleValueData::Keyword { keyword } = value_data else {
+                        unreachable!()
+                    };
+                    let multiplier = match *keyword {
+                        keyword::THIN => 1.0,
+                        keyword::MEDIUM => 3.0,
+                        keyword::THICK => 5.0,
+                        _ => unreachable!("a text stroke width keyword is thin, medium or thick"),
+                    };
+                    let context = length_resolution_context.expect("text stroke widths require font metrics");
+                    results.depends_on_viewport_metrics |= context.font_metrics_depend_on_viewport_metrics;
+                    NativeValue::Px(context.font_metrics.font_size * context.zoom * multiplier / 48.0)
+                }
+                (Some(absolutized), prop::_WEBKIT_TEXT_STROKE_WIDTH) => {
+                    absolutized.map_or(NativeValue::Unchanged, NativeValue::Px)
+                }
+                (None, prop::_WEBKIT_TEXT_STROKE_WIDTH) => NativeValue::Px(
+                    crate::css::calc::resolve_calculated_length_without_context(value_data, 0.0)
+                        .expect("a calculated text stroke width resolves to a length"),
+                ),
+
                 (
                     Some(absolutized),
                     prop::BORDER_BOTTOM_WIDTH
@@ -3882,7 +3911,14 @@ pub(crate) unsafe fn drive_property_computation(
                 ) => {
                     // NB: The background properties are coordinated at compute time rather
                     //     than use time, unlike other coordinating list property groups.
-                    let layer_count = background_image_list_length
+                    let declared_count = match value_data {
+                        StyleValueData::ValueList { values, .. } if preserve_background_lists => {
+                            Some(values.as_slice().len())
+                        }
+                        _ => None,
+                    };
+                    let layer_count = declared_count
+                        .or(background_image_list_length)
                         .or_else(|| {
                             writer.get(prop::BACKGROUND_IMAGE).and_then(|value| match value.data() {
                                 StyleValueData::ValueList { values, .. } => Some(values.as_slice().len()),
@@ -3892,21 +3928,29 @@ pub(crate) unsafe fn drive_property_computation(
                         .expect("background-image must be a computed value list");
                     let resolution_context =
                         length_resolution_context.expect("background lists require a length resolution context");
-                    match absolutize_for_rule(value_data, resolution_context, current_effective_color_scheme, results) {
-                        Absolutized::Unchanged => {
-                            match repeat_style_value_list_to_n_elements(value_data, layer_count) {
-                                Some(None) => NativeValue::Unchanged,
-                                Some(Some(value)) => NativeValue::StyleValue(value),
-                                None => unsupported(),
-                            }
-                        }
+                    let full = match absolutize_for_rule(
+                        value_data,
+                        resolution_context,
+                        current_effective_color_scheme,
+                        results,
+                    ) {
+                        Absolutized::Unchanged => match &externally_absolutized {
+                            Some(value) => std::borrow::Cow::Owned(RetainedStyleValueData::from_arc(value.clone())),
+                            None => std::borrow::Cow::Borrowed(value),
+                        },
                         Absolutized::Changed(value) => {
-                            match repeat_style_value_list_to_n_elements(value.data(), layer_count) {
-                                Some(None) => NativeValue::StyleValue(value.into_arc()),
-                                Some(Some(value)) => NativeValue::StyleValue(value),
-                                None => unsupported(),
-                            }
+                            std::borrow::Cow::Owned(RetainedStyleValueData::from_arc(value.into_arc()))
                         }
+                    };
+                    let excess = matches!(full.data(), StyleValueData::ValueList { values, .. } if values.as_slice().len() > layer_count);
+                    writer.set_uncoordinated_background_value(property_id, excess.then(|| full.clone().into_owned()));
+                    match repeat_style_value_list_to_n_elements(full.data(), layer_count) {
+                        Some(None) => match full {
+                            std::borrow::Cow::Borrowed(_) => NativeValue::Unchanged,
+                            std::borrow::Cow::Owned(value) => NativeValue::StyleValue(value.into_arc()),
+                        },
+                        Some(Some(value)) => NativeValue::StyleValue(value),
+                        None => unsupported(),
                     }
                 }
                 (Some(_), prop::ANIMATION_NAME)
@@ -4327,6 +4371,7 @@ fn adjust_computed_box(
     )
     .0;
     box_type_input.position = inputs.position;
+    box_type_input.force_line_height_normal &= keyword_of(prop::APPEARANCE) != keyword::NONE;
     box_type_input.webkit_box_layout_transformation_applies =
         keyword_of(prop::_WEBKIT_BOX_ORIENT) == keyword::VERTICAL && keyword_of(prop::CONTINUE) != keyword::AUTO;
     let adjustments = compute_element_style_adjustments(&box_type_input, inputs.text_align);
@@ -4993,9 +5038,10 @@ pub(crate) fn compute_font_values<'a>(
 }
 
 /// The inputs every drive evaluates, selected or not.
-pub(crate) const REQUIRED_DRIVER_INPUTS: [u16; 10] = {
+pub(crate) const REQUIRED_DRIVER_INPUTS: [u16; 11] = {
     use crate::css::property_metadata::property_id as prop;
     [
+        prop::APPEARANCE,
         prop::COLOR_SCHEME,
         prop::DIRECTION,
         prop::DISPLAY,
@@ -5013,7 +5059,8 @@ pub(crate) fn is_required_driver_input(property_id: u16) -> bool {
     use crate::css::property_metadata::property_id as prop;
     matches!(
         property_id,
-        prop::COLOR_SCHEME
+        prop::APPEARANCE
+            | prop::COLOR_SCHEME
             | prop::DIRECTION
             | prop::DISPLAY
             | prop::FLOAT
@@ -6071,6 +6118,7 @@ unsafe fn create_document_style_record(
             force_position_static: false,
             force_symbol_display_inline: false,
             webkit_box_layout_transformation_applies: false,
+            in_top_layer: false,
         },
         color_scheme_input: input.color_scheme_input,
         is_th_element: false,
@@ -6122,6 +6170,7 @@ unsafe fn create_document_style_record(
                     &mut results,
                     &mut effective_color_scheme,
                     true,
+                    false,
                 );
             }
         }
@@ -6184,6 +6233,7 @@ pub(crate) struct AnimationKeyframeLonghands {
 /// from the underlying style, then all of that keyframe's specified values are
 /// cascaded together before its selected properties are evaluated. A custom
 /// property's value is the one `custom_property_values` holds at its index.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_animation_keyframe_longhands(
     underlying_longhands: crate::css::style::ViewLonghands<'_>,
     style_engine: &crate::css::style::StyleEngine,
@@ -6192,8 +6242,8 @@ pub(crate) fn compute_animation_keyframe_longhands(
     environment: &FfiStyleComputationEnvironment,
     length_contexts: &FfiAnimationLengthContexts,
     custom_property_values: &[Option<RetainedStyleValueData>],
+    preserve_background_lists: bool,
 ) -> AnimationKeyframeLonghands {
-    crate::css::ffi_stats::bump(crate::css::ffi_stats::FfiOp::AnimationKeyframeLonghandEntry);
     use crate::css::property_metadata::{
         FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, NUMBER_OF_LONGHAND_PROPERTIES,
     };
@@ -6347,6 +6397,7 @@ pub(crate) fn compute_animation_keyframe_longhands(
                         &mut results,
                         &mut effective_color_scheme,
                         false,
+                        preserve_background_lists,
                     );
                 }
             }
@@ -6621,6 +6672,7 @@ impl<'a> HostSampledEffects<'a> {
 /// What a sample reads of the element it samples and of the working set it samples over.
 pub(crate) struct AnimationSampleInput<'a> {
     pub(crate) style_node: u32,
+    pub(crate) record_dependencies: bool,
     /// The pseudo-element sampled, or `NO_PSEUDO_ELEMENT` for the element itself.
     pub(crate) pseudo_kind: u8,
     pub(crate) effects: HostSampledEffects<'a>,
@@ -6741,6 +6793,7 @@ impl FfiHostAnimationSample {
         };
         let input = AnimationSampleInput {
             style_node: self.style_node,
+            record_dependencies: true,
             pseudo_kind: self.pseudo_kind,
             effects,
             longhands,
@@ -6765,6 +6818,171 @@ impl FfiHostAnimationSample {
             length_contexts: self.length_contexts,
         };
         (input, callbacks)
+    }
+}
+
+#[repr(C)]
+pub struct FfiReflectedKeyframeProperty {
+    pub keyframe_index: usize,
+    pub property_id: u16,
+    pub value: *const StyleValueData,
+}
+
+/// Compute CSS keyframe declarations without sampling or publishing an effect.
+/// The callback receives underlying values with `keyframe_count` as their index.
+///
+/// # Safety
+/// The input, declarations, resource context, and callback must be live for the call.
+/// No caller may hold a borrow of the style engine.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_compute_css_keyframe_values(
+    input: &FfiHostAnimationSample,
+    read: &crate::render_state::BegunRead,
+    properties: *const FfiReflectedKeyframeProperty,
+    property_count: usize,
+    keyframe_count: usize,
+    resource_context: &FfiStyleSheetResourceContext,
+    context: *mut c_void,
+    emit: unsafe extern "C" fn(*mut c_void, usize, u16, *const StyleValueData),
+) {
+    use crate::css::animation as anim;
+    use crate::css::style::effect_descriptions::{
+        PublishedDeclaration, PublishedEffect, PublishedResourceContext, PublishedValue,
+    };
+    use crate::css::style::engine_calls::{document_host, with_engine};
+
+    // SAFETY: Guaranteed by the caller.
+    let (host, (sample, mut callbacks), properties) = unsafe {
+        (
+            document_host(input.host),
+            input.adopt(),
+            ak::slice_from_raw_parts(properties, property_count),
+        )
+    };
+    let Some(node) = crate::css::style::tree::StyleNodeID::from_raw(sample.style_node) else {
+        return;
+    };
+    let mut frames = vec![Vec::new(); keyframe_count];
+    for property in properties {
+        // SAFETY: Each declaration's value is live for the call.
+        let value = unsafe {
+            RetainedStyleValueData::from_retained_pointer(crate::css::style_value::retain_style_value(property.value))
+        };
+        frames[property.keyframe_index].push(PublishedDeclaration {
+            property_id: property.property_id,
+            value: PublishedValue::Declared(value),
+        });
+    }
+    let resource_context = resource_context.has_value.then(|| PublishedResourceContext {
+        // SAFETY: The resource context's URL is live for the call.
+        base_url: unsafe { ak::slice_from_raw_parts(resource_context.base_url, resource_context.base_url_length) }
+            .into(),
+        origin_clean: resource_context.origin_clean,
+    });
+    let effect = PublishedEffect::for_keyframe_computation(frames, resource_context);
+    let resolved = with_engine(read, host, |engine| {
+        let (writing_mode, direction) = computed_writing_mode_and_direction(sample.longhands);
+        let conversions = std::cell::RefCell::new(anim::KeyframeConversionCache::new(
+            None,
+            sample.stores,
+            sample.custom_property_registration_generation,
+        ));
+        anim::resolve_published_animation_declarations(
+            engine,
+            node,
+            sample.pseudo(),
+            &[anim::SelectedEffect {
+                effect: &effect,
+                current_key: 0.0,
+            }],
+            sample.longhands,
+            sample.stores,
+            writing_mode,
+            direction,
+            &[],
+            &conversions,
+        )
+        .resolved
+    });
+    let length_contexts = callbacks.length_contexts(resolved.container_relative_length_unit_mask);
+    let values = with_engine(read, host, |engine| {
+        let sibling_position = resolved
+            .uses_tree_counting_function
+            .then(|| engine.element_sibling_position(node))
+            .flatten();
+        let random_base_values = resolved
+            .unfixed_random_sharings
+            .iter()
+            .map(|sharing| FfiRandomBaseValue {
+                source: sharing.source.cast(),
+                value: engine.ensure_random_base_value(Some(node), &sharing.name, sharing.element_shared),
+            })
+            .collect::<Vec<_>>();
+        let mut environment = *sample.environment;
+        environment.has_tree_counting_context = sibling_position.is_some();
+        environment.sibling_count = sibling_position.map_or(0, |(count, _)| u64::from(count));
+        environment.sibling_index = sibling_position.map_or(0, |(_, index)| u64::from(index));
+        environment.random_base_values = random_base_values.as_ptr();
+        environment.random_base_value_count = random_base_values.len();
+        compute_animation_keyframe_longhands(
+            sample.longhands,
+            engine,
+            sample.inheritance_parent_record.as_ref(),
+            &resolved.properties,
+            &environment,
+            &length_contexts,
+            &[],
+            true,
+        )
+        .values
+    });
+    for (property, value) in resolved.properties.iter().zip(&values) {
+        let coordinated = sample
+            .longhands
+            .handle(property.physical_property_id)
+            .expect("an animated longhand has an underlying value");
+        let underlying = sample
+            .longhands
+            .uncoordinated_background_value(property.physical_property_id)
+            .unwrap_or(coordinated);
+        let mut reflected = value.clone();
+        // AD-HOC: Computed keyframe values need not have the underlying background list's length. For web
+        // compatibility, reflection preserves underlying layers beyond a shorter keyframe declaration.
+        if BACKGROUND_LAYER_LONGHANDS.contains(&property.physical_property_id)
+            && let StyleValueData::ValueList {
+                values: declared,
+                separator,
+                collapsible,
+            } = value.data()
+            && let StyleValueData::ValueList { values: base, .. } = coordinated.data()
+            && declared.as_slice().len() < base.as_slice().len()
+        {
+            let mut items = declared.as_slice().to_vec();
+            items.extend_from_slice(&base.as_slice()[items.len()..]);
+            reflected = RetainedStyleValueData::from_owned(StyleValueData::ValueList {
+                values: crate::css::style_value::RetainedStyleValueDataList::from_retained_values(items),
+                separator: *separator,
+                collapsible: *collapsible,
+            });
+        }
+        // SAFETY: The callback and underlying value are live for this call.
+        unsafe {
+            emit(
+                context,
+                keyframe_count,
+                property.physical_property_id,
+                underlying.pointer(),
+            );
+        }
+        // SAFETY: The callback is live, and each computed value stays live until it returns.
+        unsafe {
+            emit(
+                context,
+                property.keyframe_index,
+                property.physical_property_id,
+                reflected.pointer(),
+            );
+        };
     }
 }
 
@@ -6793,6 +7011,63 @@ pub unsafe extern "C" fn rust_sample_animation_effects(
     }
     let step = with_engine_and_arena(read, host, |engine, arena| {
         sample_in_engine(&sample, &mut callbacks, engine, arena)
+    });
+    finish_sample_with_host(&sample, &mut callbacks, host, read, step)
+}
+
+/// Sample an isolated effect list at the endpoint-inclusive keys supplied by the host.
+///
+/// # Safety
+/// The inputs and every value in the descriptions must remain live for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_sample_animation_effects_for_commit_styles(
+    input: &FfiHostAnimationSample,
+    descriptions: &crate::css::style::bridge::FfiAnimationEffectDescriptions,
+    read: &crate::render_state::BegunRead,
+) -> FfiHostAnimationSampleResult {
+    use crate::css::animation as anim;
+    use crate::css::style::engine_calls::{document_host, with_engine_and_arena};
+
+    // SAFETY: Guaranteed by the caller.
+    let (host, (mut sample, mut callbacks), descriptions) =
+        unsafe { (document_host(input.host), input.adopt(), descriptions.effects()) };
+    sample.record_dependencies = false;
+    let composed = sample
+        .effects
+        .as_slice()
+        .iter()
+        .filter_map(|effect| {
+            let description = descriptions
+                .iter()
+                .find(|description| description.identity == effect.identity)?;
+            if description.keyframes().len() < 2 {
+                return None;
+            }
+            Some(anim::FfiSampledAnimationEffect {
+                effect: anim::FfiAnimationPreparationEffect {
+                    identity: effect.identity,
+                    generation: effect.generation,
+                },
+                current_key: Option::<f64>::from(effect.current_key)?,
+            })
+        })
+        .collect();
+    let step = with_engine_and_arena(read, host, |engine, arena| {
+        let element_box = crate::layout::node_data::NodeSlotId {
+            index: sample.element_box_slot,
+        };
+        let reference_box =
+            crate::painting::ffi::committed_transform_reference_box(&arena.paintable_rows(), element_box);
+        let step = begin_animation_sample(
+            &sample,
+            &mut callbacks,
+            engine,
+            &descriptions,
+            composed,
+            reference_box,
+            Default::default(),
+        );
+        finish_sample_in_engine(&sample, &mut callbacks, engine, reference_box, step)
     });
     finish_sample_with_host(&sample, &mut callbacks, host, read, step)
 }
@@ -6853,7 +7128,7 @@ fn sample_in_engine(
     };
     let reference_box = crate::painting::ffi::committed_transform_reference_box(&arena.paintable_rows(), element_box);
     let composed = host_sampled_effects(input, engine);
-    match begin_animation_sample(
+    let step = begin_animation_sample(
         input,
         host,
         engine,
@@ -6861,7 +7136,18 @@ fn sample_in_engine(
         composed,
         reference_box,
         Default::default(),
-    ) {
+    );
+    finish_sample_in_engine(input, host, engine, reference_box, step)
+}
+
+fn finish_sample_in_engine(
+    input: &AnimationSampleInput,
+    host: &mut dyn AnimationSampleHost,
+    engine: &mut crate::css::style::StyleEngine,
+    reference_box: Option<CssPixelRect>,
+    step: AnimationSampleStep,
+) -> AnimationSampleStep {
+    match step {
         AnimationSampleStep::Resolved(sample) => match engine_length_contexts(input, engine, &sample) {
             Some(length_contexts) => AnimationSampleStep::Sampled(finish_animation_sample(
                 input,
@@ -7175,11 +7461,11 @@ fn finish_animation_sample(
         node,
         composed,
         resolved,
-        custom_properties,
+        mut custom_properties,
         mut result,
     } = sample;
     let table = input.longhands;
-    if input.pseudo_kind == crate::css::cascaded_properties::NO_PSEUDO_ELEMENT {
+    if input.record_dependencies && input.pseudo_kind == crate::css::cascaded_properties::NO_PSEUDO_ELEMENT {
         engine
             .note_keyframes_read_parent_reset_values(node, result.keyframes_inherited_non_inherited_style_groups != 0);
     }
@@ -7231,6 +7517,7 @@ fn finish_animation_sample(
         &environment,
         length_contexts,
         &custom_values,
+        false,
     );
     result.depends_on_viewport_metrics = computed_keyframes.depends_on_viewport_metrics;
     result.font_metrics_depend_on_viewport_metrics = computed_keyframes.font_metrics_depend_on_viewport_metrics;
@@ -7255,7 +7542,7 @@ fn finish_animation_sample(
 
     let has_non_custom_property_animation = resolved.properties.iter().any(|property| property.custom_name_id == 0);
 
-    let custom_results = anim::evaluate_animations(anim::ComputedAnimationBatch {
+    let mut batch = anim::ComputedAnimationBatch {
         context: input.animation_context(Some(&length_contexts.remaining), reference_box),
         device_pixels_per_css_pixel: input.environment.device_pixels_per_css_pixel,
         sampled_effects: &composed,
@@ -7270,7 +7557,9 @@ fn finish_animation_sample(
         overlay: host.overlay_for_mutation(),
         custom_underlying_values: &underlying_values,
         custom_initial_values: &initial_values,
-    });
+    };
+    let mut preparation = anim::prepare_animations(&mut batch);
+    let custom_results = anim::evaluate_prepared_animations(&preparation, &mut batch);
     result.outcome = FfiHostAnimationSampleOutcome::Evaluated;
     if !custom_results.is_empty() {
         let mut retained = custom_results
@@ -7291,19 +7580,33 @@ fn finish_animation_sample(
                 .cast::<crate::css::custom_properties::CustomPropertyStore>()
                 .as_ref()
         };
-        let names_in_a_cycle = engine.custom_properties_in_an_animated_cycle(
+        let cyclic_declarations = engine.check_custom_property_animation_cycles(
             node,
             cycle_pseudo,
             input.stores.base,
             input.stores.inheritance,
             &retained,
+            &mut custom_properties.intervals,
         );
-        for name in names_in_a_cycle {
-            let value = registry.invalid_at_computed_value_time(&name, inherited);
-            match retained.iter_mut().find(|(animated, _)| *animated == name) {
-                Some((_, animated)) => *animated = value,
-                None => retained.push((name, value)),
+        // NB: Preparations containing custom properties are not cached, so this sample owns its preparation.
+        let preparation =
+            std::sync::Arc::get_mut(&mut preparation).expect("custom-property preparations are not shared");
+        if preparation.replace_cyclic_custom_property_endpoints(&custom_properties.intervals, registry, inherited) {
+            retained = anim::evaluate_prepared_animations(preparation, &mut batch)
+                .into_iter()
+                .map(|(custom_name_id, value)| (custom_properties.name(custom_name_id).clone(), value))
+                .collect();
+            // NB: Resolve surviving unset markers to the inherited or initial value. See the AD-HOC comment
+            //     in PreparedAnimationBatch::replace_cyclic_custom_property_endpoints for why this is deferred.
+            for (name, value) in &mut retained {
+                if matches!(value.data(), StyleValueData::Keyword { keyword } if *keyword == keyword::UNSET) {
+                    *value = registry.invalid_at_computed_value_time(name, inherited);
+                }
             }
+        }
+        for name in cyclic_declarations {
+            let value = registry.invalid_at_computed_value_time(&name, inherited);
+            retained.push((name, value));
         }
         // The element's own custom properties that read an animated one move with it, whether or
         // not they resolved to what it inherits.
@@ -7333,6 +7636,23 @@ fn finish_animation_sample(
                 uncached_interval_values_may_need_substitution,
                 input.custom_property_registration_generation,
             );
+        }
+        assert_eq!(
+            custom_properties.registration_generation,
+            engine.custom_property_registration_generation(),
+            "animation sampling preserves custom property registrations"
+        );
+        let registry = engine.custom_property_registry();
+        let current_effects = described_effects(input, engine);
+        for interval in custom_properties.intervals {
+            let sampled_effect = composed[interval.effect_index].effect;
+            let effect = current_effects
+                .iter()
+                .find(|effect| {
+                    effect.identity == sampled_effect.identity && effect.generation == sampled_effect.generation
+                })
+                .expect("a sampled effect remains published with the same generation");
+            effect.update_retained_custom_property_interval_values(interval, registry);
         }
         let rows = retained
             .iter()
@@ -7454,6 +7774,13 @@ fn post_compute_adjusted_values(
         StyleValueData::Keyword { keyword: keyword::NONE },
     );
     adjust(
+        transformation.set_position_absolute,
+        prop::POSITION,
+        StyleValueData::Keyword {
+            keyword: keyword::ABSOLUTE,
+        },
+    );
+    adjust(
         adjusted_display != adjustment.display_before,
         prop::DISPLAY,
         StyleValueData::Display {
@@ -7484,6 +7811,7 @@ fn post_compute_adjusted_values(
     );
     for (changed, property_id) in [
         (transformation.set_float_none, prop::FLOAT),
+        (transformation.set_position_absolute, prop::POSITION),
         (
             transformation.changed_display || element_adjustment.changed_display,
             prop::DISPLAY,

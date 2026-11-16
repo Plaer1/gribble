@@ -34,6 +34,7 @@ private:
         track_installed_backing_stores(bitmap_ids);
         if (auto* ui = ConnectionFromUI::the())
             ui->async_view_install_backing_stores(m_view.view_id(), m_view.page().id().value(), move(bitmap_ids), move(backing_stores));
+        m_view.did_install_backing_stores_in_ui();
     }
 
     virtual void add(Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores) override
@@ -102,6 +103,7 @@ View::View(InitialState initial_state)
     m_display_id = initial_state.display_id;
     if (m_logical_tab_identity.has_value())
         set_session_tab_id(m_logical_tab_identity->tab_id);
+    m_screen_shows_high_dynamic_range = initial_state.screen_shows_high_dynamic_range;
     m_backing_stores = make<BackingStoresInUI>(*this);
     forward_callbacks_to_ui(initial_state.is_tab);
 
@@ -124,6 +126,7 @@ View::InitialState View::initial_state_for_related_view() const
         .device_pixel_ratio = device_pixel_ratio(),
         .maximum_frames_per_second = maximum_frames_per_second(),
         .display_id = display_id(),
+        .screen_shows_high_dynamic_range = m_screen_shows_high_dynamic_range,
         .system_theme = m_system_theme,
         .screen_rects = m_screen_rects,
         .owner_view_id = {},
@@ -909,6 +912,41 @@ void View::did_accept_presented_backing_store(i32 bitmap_id, Gfx::IntRect damage
 {
     if (auto* ui = ConnectionFromUI::the())
         ui->async_view_accept_presented_backing_store(view_id(), bitmap_id, damage_rect);
+}
+
+void View::did_create_remote_layer(Compositing::RemoteLayerHostHandle host_handle)
+{
+    m_ui_hosts_remote_layer = host_handle.kind != Compositing::RemoteLayerHostKind::None;
+    m_ui_awaits_first_frame_in_remote_layer = m_ui_hosts_remote_layer;
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_view_set_remote_layer(view_id(), host_handle);
+}
+
+// The UI shows the backing stores it was given, as when a page from another process comes to display the tab, until it
+// hears of a frame shown in the remote layer again.
+void View::did_install_backing_stores_in_ui()
+{
+    m_ui_awaits_first_frame_in_remote_layer = m_ui_hosts_remote_layer;
+}
+
+void View::did_present_frame_in_remote_layer(Gfx::IntSize size, double device_pixel_ratio)
+{
+    if (!exchange(m_ui_awaits_first_frame_in_remote_layer, false) && !m_wants_frame_notifications)
+        return;
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_view_did_present_frame_in_remote_layer(view_id(), size, device_pixel_ratio);
+}
+
+void View::did_hold_synchronized_resize_frame(u64 token)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_view_did_hold_synchronized_resize_frame(view_id(), token);
+}
+
+void View::did_commit_synchronized_resize(u64 token)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_view_did_commit_synchronized_resize(view_id(), token);
 }
 
 void View::prepare_page_for_navigable(WebView::WebContentPage& page)

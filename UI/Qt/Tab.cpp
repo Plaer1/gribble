@@ -15,6 +15,7 @@
 #include <LibWakeLock/DisplaySleepInhibitor.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Interaction/BrowserCommandCatalog.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/URL.h>
@@ -382,6 +383,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         .is_private = m_window->is_private(),
         .maximum_frames_per_second = m_window->refresh_rate(),
         .display_id = m_window->display_id(),
+        .screen_shows_high_dynamic_range = m_window->screen_shows_high_dynamic_range(),
         .owner_view_id = {},
         .is_tab = true,
         .logical_tab_identity = {},
@@ -515,7 +517,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_content_blocking_update_timer->setSingleShot(true);
     m_content_blocking_update_timer->setInterval(100);
     QObject::connect(m_content_blocking_update_timer, &QTimer::timeout, this, [this] {
-        if (m_site_settings_popover && m_site_settings_popover->isVisible())
+        // NB: A page that is not from a website has no content blocking settings to show.
+        if (m_site_settings_popover && m_site_settings_popover->isVisible() && m_site_settings_popover_origin.has_value())
             m_site_settings_popover->set_content_blocking(view().content_blocking_snapshot());
     });
     view().on_content_blocking_change = [this](auto const&) {
@@ -1791,6 +1794,9 @@ void Tab::update_hover_label()
 
     update_chrome_style();
     m_hover_label->setText(text);
+    // NB: The label adds room of its own around the text, so only its size hint is wide enough for the whole text.
+    size = m_hover_label->sizeHint();
+    position = { m_hover_text_is_on_right ? m_view->width() - size.width() : 0, m_view->height() - size.height() };
     m_hover_label->resize(size);
     m_hover_label->move(m_view->mapToGlobal(position));
     m_hover_label->raise();
@@ -2052,6 +2058,20 @@ void Tab::close_popovers()
     }
 }
 
+static QString explanation_for_page_without_site(URL::URL const& url)
+{
+    if (url.scheme() == "about"sv)
+        return QStringLiteral("Ladybird pages have no site settings.");
+    if (url.scheme() == "file"sv)
+        return QStringLiteral("Files on this computer have no site settings.");
+    // NB: A page from a website can still have no origin of its own to keep settings for, for example when its
+    //     Content-Security-Policy sandboxes it.
+    if (url.scheme().is_one_of("http"sv, "https"sv))
+        return QStringLiteral("This page has no site settings.");
+    return QStringLiteral("Pages that are not from a website have no site settings.");
+}
+
+
 void Tab::show_site_settings_popover(QWidget* anchor)
 {
     auto origin = view().permission_origin();
@@ -2111,17 +2131,22 @@ void Tab::show_site_settings_popover(QWidget* anchor)
     m_site_settings_popover_url = view().url().serialize();
     m_site_settings_popover_anchor = anchor ? anchor : &site_settings_anchor();
     m_site_settings_popover->update_chrome_style(palette());
-    m_site_settings_popover->set_site({
-        .origin = AK::move(origin),
-        .host_for_settings = view().current_host_for_settings(),
-        .is_private = view().is_private() == WebView::IsPrivate::Yes,
-        .site_specific_settings_available = site_specific_settings_available,
-        .is_browser_page = view().url().scheme() == "about"sv,
-        .page_url = m_site_settings_popover_url,
-        .favicon = m_favicon,
-        .content_blocking = view().content_blocking_snapshot(),
-        .permissions = view().site_permission_rows(),
-    });
+    if (origin.is_opaque()) {
+        m_site_settings_popover_origin = {};
+        m_site_settings_popover->set_page_without_site(title(), explanation_for_page_without_site(view().url()), m_favicon);
+    } else {
+        m_site_settings_popover->set_site({
+            .origin = AK::move(origin),
+            .host_for_settings = view().current_host_for_settings(),
+            .is_private = view().is_private() == WebView::IsPrivate::Yes,
+            .site_specific_settings_available = site_specific_settings_available,
+            .is_browser_page = view().url().scheme() == "about"sv,
+            .page_url = m_site_settings_popover_url,
+            .favicon = m_favicon,
+            .content_blocking = view().content_blocking_snapshot(),
+            .permissions = view().site_permission_rows(),
+        });
+    }
     auto* popover_anchor = m_site_settings_popover_anchor ? m_site_settings_popover_anchor.data() : &site_settings_anchor();
     move_popover_below(*m_site_settings_popover, *popover_anchor, PopoverAlignment::Leading);
     m_site_settings_popover->show();
@@ -2253,7 +2278,7 @@ QWidget& Tab::site_settings_anchor() const
 // instead, since its rows would be the new site's.
 void Tab::refresh_site_settings_popover()
 {
-    if (!m_site_settings_popover)
+    if (!m_site_settings_popover || !m_site_settings_popover_origin.has_value())
         return;
     if (!view().permission_origin().is_same_origin(*m_site_settings_popover_origin)
         || view().url().serialize() != m_site_settings_popover_url) {

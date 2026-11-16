@@ -40,7 +40,9 @@
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLLinkElement.h>
+#include <LibWeb/HTML/HTMLMeterElement.h>
 #include <LibWeb/HTML/HTMLObjectElement.h>
+#include <LibWeb/HTML/HTMLProgressElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/HTMLTableCellElement.h>
@@ -1516,6 +1518,7 @@ enum ElementConstructionFact : u32 {
     IsSvgResourceElement = 1 << 7,
     IsSvgGeometryElement = 1 << 8,
     IsHtmlSelectElement = 1 << 9,
+    IsHtmlProgressOrMeterElement = 1 << 10,
     // The layout algorithm a MathML element's tag name selects, as a MathMLLayoutKind in these bits.
     MathMLLayoutKindShift = 16,
     MathMLLayoutKindMask = 0x1f << MathMLLayoutKindShift,
@@ -1743,6 +1746,7 @@ static u32 kind_construction_facts(DOM::Element const& element)
     set(!is_input && html_element && html_element->uses_button_layout(), ElementConstructionFact::UsesButtonLayout);
     set(element.is_svg_geometry_element(), ElementConstructionFact::IsSvgGeometryElement);
     set(is<HTML::HTMLSelectElement>(element), ElementConstructionFact::IsHtmlSelectElement);
+    set(is<HTML::HTMLProgressElement>(element) || is<HTML::HTMLMeterElement>(element), ElementConstructionFact::IsHtmlProgressOrMeterElement);
     facts |= to_underlying(mathml_layout_kind(element)) << ElementConstructionFact::MathMLLayoutKindShift;
     return facts;
 }
@@ -2126,12 +2130,13 @@ void record_element_moved(DOM::Element& element, DOM::Node* old_parent, DOM::Ele
         // rather than computed values. Republish them for the moved subtree from its new place.
         Invalidation::invalidate_style_after_language_change(element);
 
-        // Whether an SVG element's position must become static depends on the SVG and
-        // foreignObject elements above it. A preserved move changes that chain without giving
-        // the moved subtree another arrival notification.
+        // Whether an SVG element's position must become static, and whether it gets a box at all, depends on the
+        // elements above it. A preserved move changes that chain without giving the moved subtree another arrival
+        // notification.
         element.for_each_shadow_including_inclusive_descendant([&](auto& node) {
             if (auto* descendant = as_if<DOM::Element>(node); descendant && descendant->namespace_uri() == Namespace::SVG && descendant->style_node_id() != no_style_node) {
                 StyleEngineFFI::style_engine_set_element_adjustment_facts(style_engine->host(), descendant->style_node_id(), element_style_adjustment_facts(*descendant));
+                StyleEngineFFI::style_engine_set_element_box_kind(style_engine->host(), descendant->style_node_id(), to_underlying(box_kind_for_layout(*descendant)));
                 style_engine->record_derived_element_style_input_change(descendant->style_node_id(), StyleEngine::RecomputeStyle);
             }
             // A table cell's hints come from the table it is now under.
@@ -2405,6 +2410,13 @@ void record_element_animation_effect_descriptions(DOM::Element& element, u8 slot
     if (StyleEngineFFI::style_engine_describes_animation_effects(style_engine->host(), element.style_node_id().value(), slot, versions.span()))
         return;
 
+    with_animation_effect_descriptions(effects, [&](auto const& descriptions) {
+        StyleEngineFFI::style_engine_set_element_animation_effect_descriptions(style_engine->host(), element.style_node_id().value(), slot, &descriptions);
+    });
+}
+
+void with_animation_effect_descriptions(ReadonlySpan<GC::Ref<Animations::KeyframeEffect>> effects, Function<void(StyleEngineFFI::FfiAnimationEffectDescriptions const&)> const& callback)
+{
     Vector<StyleEngineFFI::FfiPublishedAnimationEffect> ffi_effects;
     Vector<StyleEngineFFI::FfiPublishedAnimationKeyframe> ffi_keyframes;
     Vector<StyleEngineFFI::FfiPublishedAnimationDeclaration> ffi_declarations;
@@ -2487,14 +2499,20 @@ void record_element_animation_effect_descriptions(DOM::Element& element, u8 slot
         ffi_effects.unchecked_append(row);
     }
 
-    StyleEngineFFI::style_engine_set_element_animation_effect_descriptions(style_engine->host(),
-        element.style_node_id().value(), slot,
-        ffi_effects.data(), ffi_effects.size(),
-        ffi_keyframes.data(), ffi_keyframes.size(),
-        ffi_declarations.data(), ffi_declarations.size(),
-        ffi_custom_declarations.data(), ffi_custom_declarations.size(),
-        ffi_points.data(), ffi_points.size(),
-        base_url_bytes.data(), base_url_bytes.size());
+    callback({
+        .effects = ffi_effects.data(),
+        .effect_count = ffi_effects.size(),
+        .keyframes = ffi_keyframes.data(),
+        .keyframe_count = ffi_keyframes.size(),
+        .declarations = ffi_declarations.data(),
+        .declaration_count = ffi_declarations.size(),
+        .custom_declarations = ffi_custom_declarations.data(),
+        .custom_declaration_count = ffi_custom_declarations.size(),
+        .linear_points = ffi_points.data(),
+        .linear_point_count = ffi_points.size(),
+        .base_url_bytes = base_url_bytes.data(),
+        .base_url_byte_count = base_url_bytes.size(),
+    });
 }
 
 // An element's heading level, which `:heading()` tests. It follows from what the element is plus

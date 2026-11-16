@@ -377,7 +377,7 @@ input[type="checkbox"][switch]:checked::before {
     border-radius: var(--browser-ui-control-radius, 5px);
     color: var(--text);
     font-size: var(--browser-ui-font-size, 13px);
-    cursor: default;
+    cursor: pointer;
 }
 
 .segmented input {

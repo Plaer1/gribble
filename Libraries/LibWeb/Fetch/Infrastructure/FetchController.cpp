@@ -7,7 +7,8 @@
 #include <LibGC/Heap.h>
 #include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/VM.h>
-#include <LibWeb/Fetch/Engine/NetworkTransportHandle.h>
+#include <LibWeb/Fetch/Engine/EngineCommand.h>
+#include <LibWeb/Fetch/Engine/FetchExecutor.h>
 #include <LibWeb/Fetch/Fetching/PendingResponse.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
@@ -16,6 +17,7 @@
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
+#include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
@@ -56,6 +58,8 @@ void FetchController::visit_edges(JS::Cell::Visitor& visitor)
     visitor.visit(m_next_manual_redirect_steps);
     visitor.visit(m_algorithms);
     visitor.visit(m_task_destination);
+    visitor.visit(m_page);
+    visitor.visit(m_preflighted_fetch_controller);
     visitor.visit(m_pending_preloaded_response);
     visitor.visit(m_stop_steps);
     visitor.visit(m_pending_responses);
@@ -88,6 +92,12 @@ void FetchController::set_original_fetch_params(Badge<FetchParams>, FetchParams 
     m_original_fetch_params = fetch_params;
 }
 
+void FetchController::set_network_observation(Badge<FetchParams>, NonnullRefPtr<NetworkObservation> network_observation)
+{
+    VERIFY(!m_network_observation);
+    m_network_observation = move(network_observation);
+}
+
 void FetchController::report_webdriver_bidi_fetch_error(StringView error_text) const
 {
     if (!WebDriver::BiDi::network_events_enabled())
@@ -115,15 +125,10 @@ GC::Ref<FetchAlgorithms const> FetchController::algorithms() const
     return *m_algorithms;
 }
 
-void FetchController::set_network_transport(Engine::NetworkTransportHandle& network_transport)
+GC::Ref<Page> FetchController::page() const
 {
-    set_body_transport(network_transport);
-    m_control_block->set_has_started_request({});
-}
-
-void FetchController::set_body_transport(Engine::FetchBodyDeliveryGate::Transport& body_transport)
-{
-    m_body_transport = body_transport;
+    VERIFY(m_page);
+    return *m_page;
 }
 
 void FetchController::set_report_timing_steps(GC::Ref<GC::Function<void(JS::Object&)>> report_timing_steps)
@@ -220,9 +225,14 @@ void FetchController::terminate()
     stop_request();
 }
 
+void FetchController::set_started_fetch(Engine::FetchId fetch_id, Engine::FetchExecutor& fetch_executor)
+{
+    m_started_fetch = StartedFetch { fetch_id, fetch_executor };
+}
+
 void FetchController::stop_fetch()
 {
-    if (state() == State::Aborted || state() == State::Terminated)
+    if (m_control_block->is_canceled())
         return;
 
     m_control_block->set_state({}, State::Stopped);
@@ -252,26 +262,32 @@ void FetchController::stop_fetch()
     }
 }
 
-// Stops the network request of a fetch that is no longer ongoing. HTTP-network fetch reads a response's body in steps
-// that "abort when fetchParams is canceled" (step 18.1) — and once aborted, "the user agent should close connection
-// unless it would be bad for performance to do so" (step 18.2.4). So a canceled fetch's request has to stop as well as
-// a stopped one's: otherwise it streams on until the server ends the response, and its callbacks root the fetch's realm
-// for all that time.
-// https://fetch.spec.whatwg.org/#concept-http-network-fetch
+static Engine::EngineCommand stop_command(FetchControlBlock::State state, Engine::FetchId fetch_id)
+{
+    switch (state) {
+    case FetchControlBlock::State::Aborted:
+        return Engine::Command::Abort { fetch_id };
+    case FetchControlBlock::State::Terminated:
+        return Engine::Command::Terminate { fetch_id };
+    case FetchControlBlock::State::Stopped:
+        return Engine::Command::Stop { fetch_id };
+    case FetchControlBlock::State::Ongoing:
+        break;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+// Posts the command that stops the network request of a fetch that is no longer ongoing, to the executor the fetch was
+// started on.
 void FetchController::stop_request()
 {
     end_rendering_pending_operation(this);
-    VERIFY(state() != State::Ongoing);
+    VERIFY(!m_control_block->is_ongoing());
     m_awaited_network_completion.clear();
-    stop_body_transport();
-}
 
-void FetchController::stop_body_transport()
-{
-    if (auto body_transport = m_body_transport.strong_ref()) {
-        m_body_transport = nullptr;
-        body_transport->stop();
-    }
+    if (!m_started_fetch.has_value())
+        return;
+    m_started_fetch->fetch_executor->post(stop_command(state(), m_started_fetch->fetch_id));
 }
 
 void FetchController::fetch_task_queued(u64 fetch_task_id, HTML::TaskID event_id)

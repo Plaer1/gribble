@@ -217,10 +217,10 @@ static u64 allocate_web_content_connection_incarnation()
     return ++next_incarnation;
 }
 
-WebContentClient::WebContentClient(NonnullOwnPtr<IPC::Transport> transport, NonnullRefPtr<BrowsingSession> session, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id)
+WebContentClient::WebContentClient(NonnullOwnPtr<IPC::Transport> transport, BrowsingSession& session, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id)
     : IPC::ConnectionToServer<WebContentClientEndpoint, WebContentServerEndpoint, WebContentClientPageRoutingStub>(*this, move(transport))
-    , m_is_private(session->is_private())
-    , m_session(move(session))
+    , m_is_private(session.is_private())
+    , m_session(session)
     , m_request_server_site_bindings([this](RequestServerClientConnection& connection, Optional<Utf16String> const& top_level_site) {
         async_connect_to_request_server(move(connection.handle), connection.client_id, top_level_site);
     })
@@ -230,7 +230,6 @@ WebContentClient::WebContentClient(NonnullOwnPtr<IPC::Transport> transport, Nonn
     , m_audio_tab_id(allocate_audio_tab_id())
 {
     VERIFY(initial_page_id > 0);
-    VERIFY(m_session);
     clients().set(this);
 }
 
@@ -554,6 +553,7 @@ void WebContentClient::register_embedded_page(Web::PageId page_id, CanonicalTrav
 
     page.view().send_preferences_to_page(page);
     Application::the().apply_content_blocking_policy(page);
+    page.view().send_force_dark_to_embedded_page(page);
     if (Application::browser_options().webdriver_browser_endpoint.has_value())
         Application::the().push_webdriver_session_config(page);
     page.async_set_has_focus(traversable.has_system_focus());
@@ -734,6 +734,7 @@ void WebContentClient::replay_compositor_view_state_after_reconnect(Badge<Applic
         if (!m_compositor_contexts.contains(context_id))
             continue;
         auto& view = page->view();
+        view.recreate_remote_layer_after_compositor_reconnect({});
         Application::the().update_compositor_viewport(context_id, view.viewport_size().to_type<int>(), view.device_pixel_ratio());
         Application::the().update_compositor_display_metadata(context_id, view.display_id(), view.maximum_frames_per_second());
         Application::the().update_compositor_context_visibility(context_id, view.traversable().system_visibility_state());

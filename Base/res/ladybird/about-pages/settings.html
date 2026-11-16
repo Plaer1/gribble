@@ -2772,6 +2772,25 @@
             const containsValidURL = input => {
                 return input.value.length !== 0 && input.checkValidity();
             };
+
+            const ensureURLHasScheme = value => {
+                value = value.trim();
+                if (!value) {
+                    return value;
+                }
+
+                const hasScheme = /^[a-z][a-z\d+.-]*:/i.test(value);
+                // A host followed by a port can parse as a scheme with an opaque path.
+                const isHostWithPort =
+                    URL.parse(value)?.origin === "null" &&
+                    /^[^:/?#]+:\d+(?:[/?#]|$)/.test(value) &&
+                    !/^(?:about|blob|data|file|javascript|mailto|tel|urn):/i.test(value);
+                if (hasScheme && !isHostWithPort) {
+                    return value;
+                }
+
+                return value.startsWith("//") ? `https:${value}` : `https://${value}`;
+            };
         </script>
 
         <script src="resource://ladybird/about-pages/settings/advanced.js" type="module"></script>
@@ -2908,7 +2927,7 @@
             });
 
             // Links to sections that were merged into others still open where their settings went.
-            const MOVED_SECTIONS = { general: "appearance", services: "privacy", network: "advanced", gestures: "mouse", searchEngines: "search" };
+            const MOVED_SECTIONS = { general: "appearance", services: "privacy", browsing: "languages", network: "advanced", gestures: "mouse", searchEngines: "search" };
             function switchTabForHash() {
                 const hash = location.hash.slice(1);
                 const section = hash ? tabForDeepLink(hash) : "appearance";

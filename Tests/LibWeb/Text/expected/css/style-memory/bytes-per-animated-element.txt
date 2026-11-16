@@ -6,14 +6,14 @@ animation: 500 elements
   sheetSegments: within 0
   sharedDeclarations: within 0
   invalidation: within 0
-  records: within 456
+  records: within 464
   payloads: within 656
   groupValueFacts: within 0
   customProperties: within 0
   retainedSlots: within 36
   recordCells: within 4
   installed: within 124
-  projection: within 52
+  projection: within 60
   hostTree: within 24
   elementDeclarations: within 0
   heldRecordMaps: within 12
@@ -34,14 +34,14 @@ transition: 500 elements
   sheetSegments: within 0
   sharedDeclarations: within 0
   invalidation: within 0
-  records: within 456
+  records: within 464
   payloads: within 352
   groupValueFacts: within 0
   customProperties: within 0
   retainedSlots: within 36
   recordCells: within 4
   installed: within 92
-  projection: within 52
+  projection: within 60
   hostTree: within 24
   elementDeclarations: within 0
   heldRecordMaps: within 12

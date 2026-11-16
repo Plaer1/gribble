@@ -137,9 +137,42 @@ pub struct ExecutableSnapshot {
     /// For the compiled function only: its identifier table, as the words of
     /// its `Utf16FlyString`s, which the executable keeps alive.
     pub identifiers: Vec<u64>,
+    /// The property key table, as the words of the `Utf16FlyString`s of its
+    /// string keys (which the executable keeps alive), or 0 for symbols.
+    pub property_key_names: Vec<u64>,
     /// The global variables of the executable's realm that its `GetGlobal`
     /// and `SetGlobal` instructions access, if code may access them directly.
     pub globals: Option<GlobalsSnapshot>,
+    /// For a derived constructor among the inlining candidates whose
+    /// constructs JIT code can inline (see `ConstructTarget`): what its
+    /// super() constructs with.
+    pub super_constructor: Option<SuperConstructTarget>,
+    /// Whether the function is a class constructor with instance fields or
+    /// private methods, which InitializeInstanceElements adds to `this`.
+    pub has_instance_elements: bool,
+    /// For a base constructor with instance elements among the inlining
+    /// candidates whose constructs JIT code can inline: the values its
+    /// fields give `this`, by property offset, in the order
+    /// InitializeInstanceElements defines them. `this` is created with the
+    /// shape it has after that (see `ConstructTarget::this_shape`).
+    pub literal_instance_fields: Option<Vec<(u32, u64)>>,
+    /// For a derived constructor with instance elements among the inlining
+    /// candidates whose constructs JIT code can inline: its fields, if they
+    /// can be added to `this` like literal fields of a base constructor,
+    /// starting from the shape `this` always had there so far.
+    pub derived_instance_fields: Option<DerivedInstanceFields>,
+}
+
+/// The fields InitializeInstanceElements defines on `this` of a derived
+/// constructor, which only has fields with string or symbol names and
+/// literal initial values: from `shape`, which must not have their names
+/// and allows extensions, in order, the property offset of each field, its
+/// value, and the shape `this` gets if the field adds the property (the
+/// same one as an earlier field otherwise).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DerivedInstanceFields {
+    pub shape: CellId,
+    pub fields: Vec<(u32, u64, Option<CellId>)>,
 }
 
 /// The global object and the global declarative environment of a realm, and
@@ -203,6 +236,9 @@ pub struct GlobalValueSnapshot {
     pub cell: Option<CellId>,
     /// Which intrinsic the value is, if it is one the compiler knows.
     pub intrinsic: Option<Intrinsic>,
+    /// The snapshot executable of the value, if it is a function whose
+    /// calls JIT code may inline.
+    pub inline_executable: Option<u32>,
     /// How `instanceof` with the value on its right-hand side runs, if the
     /// value is a function that inherits `%Function.prototype%`'s
     /// `@@hasInstance` (which can never change): OrdinaryHasInstance with its
@@ -292,6 +328,23 @@ pub struct InlinedFunctionSnapshot {
     /// The function's `SharedFunctionInstanceData`, which all closures of
     /// the same function share.
     pub shared_data: CellId,
+    /// What `super` property access in the function resolves its base to,
+    /// if JIT code can tell (see `SuperBaseSnapshot`).
+    pub super_base: Option<SuperBaseSnapshot>,
+    /// Whether the function has a new.target of its own, which an arrow
+    /// function does not have.
+    pub has_own_new_target: bool,
+}
+
+/// The [[HomeObject]] of a method, an ordinary object with a shape that is
+/// not a dictionary, so that its prototype, the base of `super` property
+/// access in the method, stays `prototype` while it has `home_shape`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuperBaseSnapshot {
+    pub home: CellId,
+    pub home_shape: CellId,
+    /// The prototype, or None for null.
+    pub prototype: Option<CellId>,
 }
 
 // NB: The bits of the interpreter's feedback below are those of
@@ -403,6 +456,8 @@ pub struct FeedbackSnapshot {
     pub arith: Vec<u8>,
     /// `ValueFeedback` bits.
     pub value: Vec<u16>,
+    /// The `ValueFeedback` bits of the sites of the property lookup caches, indexed like the caches.
+    pub cache_value: Vec<u16>,
     pub call: Vec<CallFeedbackSnapshot>,
     pub keyed: Vec<KeyedFeedbackSnapshot>,
     /// The bound arguments of the bound functions that call sites forwarded
@@ -416,6 +471,8 @@ pub struct CallFeedbackSnapshot {
     pub target: Option<CellId>,
     /// `CallFeedback::Flags` bits.
     pub flags: u8,
+    /// `value_feedback` bits: the types of the values the calls returned.
+    pub value: u16,
     /// The index in `Snapshot::executables` of `target`'s executable, if it is
     /// an inlining candidate.
     pub inline_executable: Option<u32>,
@@ -437,11 +494,18 @@ pub struct CallFeedbackSnapshot {
 }
 
 /// A constructor whose construct JIT code can inline: a base constructor
-/// without fields, whose function object (of `function_shape`) holds
-/// `prototype` as the data property at `prototype_offset`. Its construct
-/// creates `this` as an empty plain object of `this_shape`, whose prototype
-/// that is, and runs the body of the snapshot executable `executable`
-/// (with no function environment).
+/// without private methods whose fields have string or symbol names and
+/// literal initial values (see `ExecutableSnapshot::literal_instance_fields`)
+/// if any, whose function object (of `function_shape`) holds `prototype` as
+/// the data property at `prototype_offset`. Its construct creates `this` as
+/// a plain object of `this_shape`, an empty object shape with that prototype
+/// plus the fields, and runs the body of the snapshot executable
+/// `executable` (with no function environment).
+///
+/// Or a derived constructor whose super() constructs with
+/// `super_constructor`. Its construct runs its body, and super() constructs
+/// with its parent and the same new target, down to a base constructor,
+/// which creates `this` as above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstructTarget {
     pub executable: u32,
@@ -450,8 +514,23 @@ pub struct ConstructTarget {
     pub prototype: CellId,
     pub this_shape: CellId,
     /// How many properties the new object gets room for (see
-    /// `SharedFunctionInstanceData::construct_reserve()`).
+    /// `SharedFunctionInstanceData::construct_reserve()`): those of the
+    /// super constructor for a derived constructor.
     pub reserve: u32,
+    pub super_constructor: Option<SuperConstructTarget>,
+}
+
+/// The constructor without fields that super() in a derived constructor
+/// JIT code can inline constructs with: `function`, the [[Prototype]] of the
+/// derived constructor while that has `function_shape`, whose body is the
+/// snapshot executable `executable`. If `function` is `derived` itself, the
+/// snapshot of its executable says what its super() constructs with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuperConstructTarget {
+    pub executable: u32,
+    pub function: CellId,
+    pub function_shape: CellId,
+    pub derived: bool,
 }
 
 /// How a callee forwards calls to another function.
@@ -1033,6 +1112,11 @@ pub struct RuntimeInfo {
     /// `function` makes it, or the empty value if that function is of
     /// another realm.
     pub to_object: u64,
+    /// `void libjs_jit_remember_vm_cache_get(VM*, u64 base, PropertyLookupCache*,
+    /// u64 name)`: copies the entry of the VM's keyed property lookup cache
+    /// that a megamorphic named get of `base` found after missing
+    /// the tables of its cache into those tables, or 0.
+    pub remember_vm_cache_get: u64,
     /// `u64 libjs_jit_array_create(VM*, u32 length, u64 function)`:
     /// ArrayCreate(length) as the builtin `function` (the Array constructor)
     /// makes it, or the empty value if that function is of another realm.
@@ -1060,6 +1144,41 @@ pub struct RuntimeInfo {
     /// interpreter as needed, and returns a slow path control word for the
     /// call, whose result is in its destination slot.
     pub finish_direct_call: u64,
+    /// `PreparedConstruct libjs_jit_prepare_construct(VM*, ExecutionContext*
+    /// frame, u32 pc)`: starts the `CallConstruct`, `SuperCall` or
+    /// `SuperCallWithForwardedArguments` instruction at `pc` of `frame`. In
+    /// two registers: the frame of an ECMAScript constructor the runtime
+    /// pushed for the construct stub to enter, and the value of the construct
+    /// if that frame returns something other than an object (an object, or
+    /// the empty value for a derived constructor); or 0 and a slow path
+    /// control word if the runtime ran the instruction to completion.
+    pub prepare_construct: u64,
+    /// `ConstructThis libjs_jit_construct_this(VM*, ECMAScriptFunctionObject*,
+    /// u64 new_target, u32 pc)`: for a construct with the function (with
+    /// `new_target`, or the empty value for the frame's new.target) whose
+    /// frame the construct stub may build like a call's: in two registers
+    /// its this value (an object, or the empty value for a derived
+    /// constructor) and its new target. Or 0 if the stub must not build the
+    /// frame, before anything observable happened, or 1 and a slow path
+    /// control word if making the this value threw.
+    pub construct_this: u64,
+    /// `i64 libjs_jit_throw_call_stack_size_exceeded(VM*, ExecutionContext*
+    /// frame, u32 pc)`: throws the error of a call with too little stack
+    /// left at `pc` of `frame`.
+    pub throw_call_stack_size_exceeded: u64,
+    /// `i64 libjs_jit_construct_result_error(VM*, ExecutionContext* frame,
+    /// u32 pc, u64 result)`: throws the error of a construct whose derived
+    /// constructor's frame returned `result`, which is not an object.
+    pub construct_result_error: u64,
+    /// `i64 libjs_jit_finish_direct_construct(VM*, ExecutionContext* frame,
+    /// u32 pc, u64 status, u64 value)`: like `finish_direct_call` for a
+    /// construct whose frame did not return to the construct stub, with the
+    /// value from `prepare_construct`.
+    pub finish_direct_construct: u64,
+    /// The address of the construct stub (see
+    /// `codegen::generate_construct_stub()`), or 0 if JIT code makes
+    /// constructs through `jit_call`.
+    pub construct_stub: u64,
     /// `i64 asm_helper_handle_raw_native_exception(VM*, u64 exception)`: unwinds
     /// the frame of a raw native function that threw, and returns a slow
     /// path control word for the exception.
@@ -1478,6 +1597,9 @@ pub struct RuntimeOffsets {
     pub execution_context_frame_initialized: u32,
     /// `ExecutionContext::executable` (cell pointer).
     pub execution_context_executable: u32,
+    /// `Executable::idle_collection_count` (u8), which JIT code clears at its entry like the interpreter's Enter, or 0
+    /// for code that does not.
+    pub executable_idle_collection_count: u32,
     /// `sizeof(ExecutionContext)`: where the slots start.
     pub execution_context_slots: u32,
     /// `VmHead::running_execution_context`.
@@ -1547,6 +1669,10 @@ pub struct RuntimeOffsets {
     pub execution_context_returns_to_native_caller: u32,
     /// `ExecutionContext::runs_jit_code` (bool).
     pub execution_context_runs_jit_code: u32,
+    /// `ExecutionContext::caller_is_derived_construct` (bool).
+    pub execution_context_caller_is_derived_construct: u32,
+    /// `ExecutionContext::new_target` (a value).
+    pub execution_context_new_target: u32,
     /// `EcmascriptFunctionObject::environment` (cell pointer).
     pub ecmascript_function_environment: u32,
     /// `EcmascriptFunctionObjectWithRareData::private_environment` (cell
@@ -1788,6 +1914,21 @@ pub struct RuntimeLayout {
     /// if it is there, where `u64_hash` is the MurmurHash3 64-bit finalizer.
     pub fly_string_cache: u64,
     pub fly_string_cache_mask: u32,
+    /// The address of the VM's cache of the concatenations that became
+    /// property keys, or 0 for code without one. Its entries are
+    /// `key_concatenation_cache_entry_size` bytes, and have the two strings
+    /// of a concatenation at `key_concatenation_cache_lhs` and
+    /// `key_concatenation_cache_rhs` and the string that it made at
+    /// `key_concatenation_cache_string`, as values (0 in an empty entry).
+    /// The concatenation of the string values `l` and `r` is at index
+    /// `((l >> 4) ^ ((r >> 4) * 33)) & key_concatenation_cache_mask` if it is
+    /// there.
+    pub key_concatenation_cache: u64,
+    pub key_concatenation_cache_mask: u32,
+    pub key_concatenation_cache_entry_size: u32,
+    pub key_concatenation_cache_lhs: u32,
+    pub key_concatenation_cache_rhs: u32,
+    pub key_concatenation_cache_string: u32,
     /// The address of the VM's strings of the integers below
     /// `numeric_string_cache_size` (cell pointers, or null where it made
     /// none yet), or 0 for code without them.
@@ -1898,6 +2039,8 @@ pub struct RuntimeLayout {
     pub property_iterator_property_values: u32,
     /// The size (u64) of `ObjectPropertyIteratorCacheData::property_values`.
     pub property_iterator_property_value_count: u32,
+    /// `ObjectPropertyIteratorCacheData::property_offsets`, the pointer to the first `u32`, or null.
+    pub property_iterator_property_offsets: u32,
     /// `ObjectPropertyIteratorFastPath::None`.
     pub property_iterator_fast_path_none: u8,
     /// `ObjectPropertyIteratorFastPath::PackedIndexed`.
@@ -1928,6 +2071,8 @@ pub struct RuntimeLayout {
     pub property_lookup_cache_entry_type_get_own_property: u32,
     /// `PropertyLookupCache::Entry::Type::ChangeOwnProperty`.
     pub property_lookup_cache_entry_type_change_own_property: u32,
+    /// `PropertyLookupCache::Entry::Type::GetPropertyInPrototypeChain`.
+    pub property_lookup_cache_entry_type_get_property_in_prototype_chain: u32,
     /// The mask that rounds the address of a cell down to its block, and
     /// where the block holds the class of its cells. A block of an allocator
     /// that classes share holds that class with `block_class_tail_tag` set,
@@ -1971,6 +2116,10 @@ pub struct RuntimeLayout {
     pub keyed_lookup_cache_dictionary_generation: u32,
     pub keyed_lookup_cache_shape: u32,
     pub keyed_lookup_cache_name: u32,
+    /// The offset in an entry of the object (a cell pointer) that holds the
+    /// property of a `GetPropertyInPrototypeChain` entry, or 0 if JIT code
+    /// does not use such entries.
+    pub keyed_lookup_cache_prototype: u32,
     /// The offset in an entry of the prototype chain validity (a cell
     /// pointer, or null for shapes without a prototype) that a
     /// `GetMissingProperty` entry relies on, or 0 if JIT code does not use
@@ -2000,6 +2149,13 @@ pub struct RuntimeLayout {
     pub property_lookup_cache_megamorphic_primary_entries: u32,
     /// `PropertyLookupCache::MegamorphicData::secondary_entries` (entries).
     pub property_lookup_cache_megamorphic_secondary_entries: u32,
+    /// `PropertyLookupCache::MegamorphicData::vm_cache_lessons` (u32): how
+    /// many entries compiled code copied into the tables from the VM's keyed
+    /// property lookup cache.
+    pub property_lookup_cache_megamorphic_vm_cache_lessons: u32,
+    /// `MAX_MEGAMORPHIC_VM_CACHE_LESSONS`: how many such entries a cache
+    /// takes.
+    pub property_lookup_cache_megamorphic_max_vm_cache_lessons: u32,
     /// `PropertyLookupCache::megamorphic_index_bits`: the size of both
     /// megamorphic tables is two to this power.
     pub property_lookup_cache_megamorphic_index_bits: u32,

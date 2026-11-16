@@ -17,6 +17,7 @@
 #include <AK/LexicalPath.h>
 #include <AK/NumberFormat.h>
 #include <AK/Platform.h>
+#include <AK/SaturatingMath.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StackInfo.h>
 #include <AK/StackUnwinder.h>
@@ -60,6 +61,11 @@ static constexpr double GC_TARGET_TIME_FRACTION { 0.1 };
 static constexpr double GC_MIN_GROWTH_FACTOR { 2 };
 static constexpr double GC_MAX_GROWTH_FACTOR { 8 };
 
+// The maximum factor goes down to the minimum as the live heap, counting the memory its cells own outside it, grows
+// from the first size to the second. Letting a large heap grow by the maximum factor would add gigabytes of garbage.
+static constexpr size_t GC_LARGE_HEAP_START_BYTES { 128 * 1024 * 1024 };
+static constexpr size_t GC_LARGE_HEAP_END_BYTES { 512 * 1024 * 1024 };
+
 // OPTIMIZATION: A program that allocates fast and keeps little alive gains from a budget far above the maximum factor,
 //               so the maximum never limits a budget below this.
 static constexpr size_t GC_MAX_BUDGET_FLOOR_BYTES { 256 * 1024 * 1024 };
@@ -69,6 +75,11 @@ static constexpr size_t GC_MAX_BUDGET_FLOOR_BYTES { 256 * 1024 * 1024 };
 //     1 GiB of such memory allocate gigabytes of cells between collections, so it only grows the threshold by a tenth.
 static constexpr size_t GC_EXTERNAL_GROWTH_FACTOR_NUMERATOR { 1 };
 static constexpr size_t GC_EXTERNAL_GROWTH_FACTOR_DENOMINATOR { 10 };
+
+// The share of the threshold that may be allocated before the sweep that follows a collection has to be done. Until a
+// block is swept, its dead cells keep their slots and whatever memory they own outside the heap, and a program that
+// keeps the event loop busy gives the sweep timer no chance to run, so allocation pays for the sweep as it goes.
+static constexpr size_t GC_SWEEP_ALLOCATION_SHARE_DENOMINATOR { 4 };
 
 static constexpr int GC_INCREMENTAL_SWEEP_INTERVAL_MS = 16;
 static constexpr int GC_INCREMENTAL_SWEEP_SLICE_MS = 5;
@@ -81,6 +92,12 @@ static constexpr int GC_IDLE_GC_INTERVAL_MS = 4000;
 // next page, gets this long to settle, and a burst of abandoned graphs, like closing a window of tabs, shares one
 // collection.
 static constexpr int GC_ABANDONED_OBJECT_GRAPH_MIN_DELAY_MS = 1000;
+
+// How long after a collection the thread gives the memory that its allocator holds back to the system, unless another
+// collection comes first. The allocator only looks for memory to give back when the thread allocates, so what an idle
+// thread freed, or what other threads freed of its memory, would stay. The delay keeps this away from a thread that is
+// busy, and leaves time for the work that a collection starts on other threads, like compressing source text.
+static constexpr int GC_ALLOCATOR_MEMORY_RELEASE_DELAY_MS = 5000;
 
 // Every thread that runs a VM has a heap of its own, and all but the main thread may come and go.
 AK_TLS_INITIAL_EXEC static thread_local constinit Heap* s_the = nullptr;
@@ -439,6 +456,9 @@ void Heap::will_allocate(size_t size, TriggersCollection triggers_collection)
     m_allocated_bytes_since_last_gc += size;
     m_total_allocated_bytes += size;
 
+    if (m_block_sweeps_in_progress == 0 && triggers_collection == TriggersCollection::Yes)
+        sweep_in_step_with_allocation();
+
     // Keep the idle GC timer armed while allocation is happening, so a proactive collection runs once the mutator's
     // allocation rate drops.
     if (!m_idle_gc_timer || !m_idle_gc_timer->is_active())
@@ -474,15 +494,19 @@ double Heap::next_growth_factor(size_t live_cell_bytes)
         ? (wanted_budget / live + m_wanted_growth_factor.value()) / 2
         : wanted_budget / live;
 
-    auto max_growth_factor = max(GC_MAX_GROWTH_FACTOR, static_cast<double>(GC_MAX_BUDGET_FLOOR_BYTES) / live);
+    auto heap_size = static_cast<double>(live_cell_bytes) + static_cast<double>(m_marked_external_bytes);
+    auto large_heap_share = clamp((heap_size - GC_LARGE_HEAP_START_BYTES) / (GC_LARGE_HEAP_END_BYTES - GC_LARGE_HEAP_START_BYTES), 0.0, 1.0);
+    auto max_growth_factor = GC_MAX_GROWTH_FACTOR - (GC_MAX_GROWTH_FACTOR - GC_MIN_GROWTH_FACTOR) * large_heap_share;
+    max_growth_factor = max(max_growth_factor, static_cast<double>(GC_MAX_BUDGET_FLOOR_BYTES) / live);
     return clamp(m_wanted_growth_factor.value(), GC_MIN_GROWTH_FACTOR, max_growth_factor);
 }
 
-void Heap::update_gc_bytes_threshold(size_t live_external_bytes)
+void Heap::update_gc_bytes_threshold()
 {
     // NB: Only marking knows how much the last collection found alive. A sweep also sees the cells allocated into
     //     blocks it has yet to reach, which are marked to keep them alive.
     auto live_cell_bytes = m_marked_cell_bytes;
+    auto live_external_bytes = m_marked_external_bytes;
     if (m_stats) {
         m_stats->live_cell_bytes = live_cell_bytes;
         m_stats->live_external_bytes = live_external_bytes;
@@ -816,7 +840,7 @@ Vector<Heap::RetainingPath> Heap::build_retaining_paths(ReadonlySpan<FlatPtr> ca
         path.steps.ensure_capacity(path_cells.size());
         for (size_t i = path_cells.size(); i > 0; --i) {
             auto& step = *path_cells[i - 1];
-            path.steps.unchecked_append({ class_name_of(step) });
+            path.steps.unchecked_append({ &step, class_name_of(step) });
         }
         paths.append(move(path));
     }
@@ -938,6 +962,7 @@ void Heap::run_collection(ReadonlySpan<FlatPtr> callee_saved_registers, Collecti
             }
         } else {
             m_marked_cell_bytes = 0;
+            m_marked_external_bytes = 0;
         }
         clear_weak_pointers_to_dead_cells(report);
         run_post_mark_phases(report);
@@ -997,6 +1022,8 @@ void Heap::run_collection(ReadonlySpan<FlatPtr> callee_saved_registers, Collecti
     }
     if (m_abandoned_object_graph_state == AbandonedObjectGraphState::WaitingToReleaseMemory && !m_incremental_sweep_active)
         schedule_release_of_abandoned_object_graph_memory();
+    if (!m_incremental_sweep_active)
+        schedule_release_of_allocator_memory();
 }
 
 void Heap::update_allocation_rate()
@@ -1505,8 +1532,12 @@ public:
                 if (cell->state() != Cell::State::Live)
                     continue;
                 auto* block = HeapBlock::from_cell(cell.ptr());
-                block->heap().m_marked_cell_bytes += block->cell_size();
-                cell->type_info().visit_edges(cell.ptr(), this);
+                auto& heap = block->heap();
+                auto const& type_info = block->type_info();
+                heap.m_marked_cell_bytes += block->cell_size();
+                if (type_info.external_memory_size)
+                    heap.m_marked_external_bytes = saturating_add(heap.m_marked_external_bytes, type_info.external_memory_size(cell.ptr()));
+                type_info.visit_edges(cell.ptr(), this);
             }
 
             bool marked_a_value = false;
@@ -1553,8 +1584,10 @@ void Heap::mark_live_cells_across(ReadonlySpan<Heap* const> heaps, HashMap<Cell*
         }
     }
 
-    for (auto* heap : heaps)
+    for (auto* heap : heaps) {
         heap->m_marked_cell_bytes = 0;
+        heap->m_marked_external_bytes = 0;
+    }
 
     Optional<MarkingVisitor> visitor;
     {
@@ -1609,14 +1642,12 @@ void Heap::sweep_dead_cells(bool print_report, Core::ElapsedTimer const& measure
     size_t live_cells = 0;
     size_t collected_cell_bytes = 0;
     size_t live_cell_bytes = 0;
-    size_t live_external_bytes = 0;
 
     {
         ScopedPhaseTimer timer { g_recording_phase_timings, g_phase_timings.sweep_block_iteration_us };
         for_each_block([&](auto& block) {
             bool block_has_live_cells = false;
             bool block_was_full = block.is_full();
-            auto* external_memory_size = block.type_info().external_memory_size;
             block.template for_each_cell_in_state<Cell::State::Live>([&](Cell* cell) {
                 if (!cell->is_marked()) {
                     dbgln_if(HEAP_DEBUG, "  ~ {}", cell);
@@ -1628,12 +1659,6 @@ void Heap::sweep_dead_cells(bool print_report, Core::ElapsedTimer const& measure
                     block_has_live_cells = true;
                     ++live_cells;
                     live_cell_bytes += block.cell_size();
-                    if (!external_memory_size)
-                        return;
-                    auto cell_external_memory_size = external_memory_size(cell);
-                    live_external_bytes = cell_external_memory_size > NumericLimits<size_t>::max() - live_external_bytes
-                        ? NumericLimits<size_t>::max()
-                        : live_external_bytes + cell_external_memory_size;
                 }
             });
             if (!block_has_live_cells)
@@ -1667,7 +1692,7 @@ void Heap::sweep_dead_cells(bool print_report, Core::ElapsedTimer const& measure
     {
         ScopedPhaseTimer timer { g_recording_phase_timings, g_phase_timings.sweep_update_threshold_us };
         m_sweep_duration_ns += MonotonicTime::now().nanoseconds() - sweep_start_ns;
-        update_gc_bytes_threshold(live_external_bytes);
+        update_gc_bytes_threshold();
     }
 
     if (print_report) {
@@ -1676,7 +1701,7 @@ void Heap::sweep_dead_cells(bool print_report, Core::ElapsedTimer const& measure
             .live_cells = live_cells,
             .collected_cell_bytes = collected_cell_bytes,
             .live_cell_bytes = live_cell_bytes,
-            .live_external_bytes = live_external_bytes,
+            .live_external_bytes = m_marked_external_bytes,
             .freed_block_count = empty_blocks.size(),
         };
     }
@@ -1705,13 +1730,13 @@ void Heap::sweep_block(HeapBlock& block)
 
     // Remove from the allocator's pending sweep list.
     block.m_sweep_list_node.remove();
+    ++m_blocks_swept;
 
     block.set_being_swept(true);
     bool block_has_live_cells = false;
     bool block_was_full = block.is_full();
     size_t collected_cells = 0;
     size_t live_cells = 0;
-    auto* external_memory_size = block.type_info().external_memory_size;
 
     block.for_each_cell_in_state<Cell::State::Live>([&](Cell* cell) {
         if (!cell->is_marked()) {
@@ -1722,12 +1747,6 @@ void Heap::sweep_block(HeapBlock& block)
             cell->set_marked(false);
             block_has_live_cells = true;
             ++live_cells;
-            if (!external_memory_size)
-                return;
-            auto cell_external_memory_size = external_memory_size(cell);
-            m_sweep_live_external_bytes = cell_external_memory_size > NumericLimits<size_t>::max() - m_sweep_live_external_bytes
-                ? NumericLimits<size_t>::max()
-                : m_sweep_live_external_bytes + cell_external_memory_size;
         }
     });
     block.set_being_swept(false);
@@ -1776,7 +1795,6 @@ void Heap::start_incremental_sweep()
     dbgln_if(INCREMENTAL_SWEEP_DEBUG, "[sweep] === Starting incremental sweep ===");
 
     m_incremental_sweep_active = true;
-    m_sweep_live_external_bytes = 0;
     incremental_sweep_stats().should_report = false;
     incremental_sweep_stats().total_blocks = 0;
     incremental_sweep_stats().batches.clear();
@@ -1800,6 +1818,8 @@ void Heap::start_incremental_sweep()
             m_allocators_to_sweep.append(allocator);
     }
     incremental_sweep_stats().total_blocks = total_blocks;
+    m_blocks_to_sweep = total_blocks;
+    m_blocks_swept = 0;
 
     dbgln_if(INCREMENTAL_SWEEP_DEBUG, "[sweep] {} blocks to sweep", total_blocks);
 
@@ -1808,7 +1828,7 @@ void Heap::start_incremental_sweep()
 
 void Heap::finish_incremental_sweep()
 {
-    update_gc_bytes_threshold(m_sweep_live_external_bytes);
+    update_gc_bytes_threshold();
 
     // NB: A graph abandoned during this sweep was alive when marking ran, so the threshold just set counts it.
     if (m_abandoned_object_graph_state == AbandonedObjectGraphState::WaitingToCollect)
@@ -1816,9 +1836,9 @@ void Heap::finish_incremental_sweep()
 
     dbgln_if(INCREMENTAL_SWEEP_DEBUG, "[sweep] === Sweep complete ===");
     dbgln_if(INCREMENTAL_SWEEP_DEBUG, "[sweep]     Live cell bytes: {} ({} KiB)", m_marked_cell_bytes, m_marked_cell_bytes / KiB);
-    dbgln_if(INCREMENTAL_SWEEP_DEBUG, "[sweep]     Live external bytes: {} ({} KiB)", m_sweep_live_external_bytes, m_sweep_live_external_bytes / KiB);
+    dbgln_if(INCREMENTAL_SWEEP_DEBUG, "[sweep]     Live external bytes: {} ({} KiB)", m_marked_external_bytes, m_marked_external_bytes / KiB);
     dbgln_if(INCREMENTAL_SWEEP_DEBUG, "[sweep]     Next GC threshold: {} ({} KiB)", m_gc_bytes_threshold, m_gc_bytes_threshold / KiB);
-    print_incremental_sweep_report(m_marked_cell_bytes, m_sweep_live_external_bytes, m_gc_bytes_threshold);
+    print_incremental_sweep_report(m_marked_cell_bytes, m_marked_external_bytes, m_gc_bytes_threshold);
 
     // Clear marks on cells allocated during sweep. Sweep already cleared
     // marks on cells it visited, so only these remain marked.
@@ -1837,6 +1857,7 @@ void Heap::finish_incremental_sweep()
 
     if (m_abandoned_object_graph_state == AbandonedObjectGraphState::WaitingToReleaseMemory)
         schedule_release_of_abandoned_object_graph_memory();
+    schedule_release_of_allocator_memory();
 }
 
 void Heap::finish_pending_incremental_sweep()
@@ -1856,6 +1877,37 @@ void Heap::finish_pending_incremental_sweep()
         }
         ++blocks_swept;
     }
+}
+
+void Heap::sweep_in_step_with_allocation()
+{
+    if (!m_incremental_sweep_active || is_gc_deferred())
+        return;
+
+    // Keep the share of blocks swept ahead of the share of the allocation allowance used since the collection. The
+    // allowance comes from the smallest threshold that the cells this collection found alive can give, since the
+    // threshold itself is only updated once the sweep is done. A collection that something asked for does not reset
+    // the bytes allocated towards the threshold, so this counts from the end of the collection instead.
+    auto smallest_threshold = max(static_cast<size_t>(static_cast<double>(m_marked_cell_bytes) * GC_MIN_GROWTH_FACTOR), GC_MIN_BYTES_THRESHOLD);
+    auto allowance = max(smallest_threshold / GC_SWEEP_ALLOCATION_SHARE_DENOMINATOR, static_cast<size_t>(1));
+    auto allocated = min(static_cast<size_t>(m_total_allocated_bytes - m_total_allocated_bytes_at_last_collection), allowance);
+    auto blocks_due = static_cast<size_t>(static_cast<double>(m_blocks_to_sweep) * static_cast<double>(allocated) / static_cast<double>(allowance));
+    // NB: Once every block is due, the sweep goes on until it finds nothing left to sweep, which finishes it.
+    auto is_ahead = [&] { return m_blocks_swept >= blocks_due && blocks_due < m_blocks_to_sweep; };
+    if (is_ahead())
+        return;
+
+    size_t blocks_swept = 0;
+    auto start_time = MonotonicTime::now();
+    while (!is_ahead()) {
+        if (sweep_next_block()) {
+            record_incremental_sweep_batch(blocks_swept, (MonotonicTime::now() - start_time).to_microseconds(), false);
+            finish_incremental_sweep();
+            return;
+        }
+        ++blocks_swept;
+    }
+    record_incremental_sweep_batch(blocks_swept, (MonotonicTime::now() - start_time).to_microseconds(), false);
 }
 
 void Heap::start_incremental_sweep_timer()
@@ -1990,6 +2042,16 @@ void Heap::schedule_release_of_abandoned_object_graph_memory()
     // NB: A timer, since a sweep can finish in the middle of any allocation, and the allocator can't be collected from
     //     everywhere.
     m_abandoned_object_graph_timer->restart(AK::Duration::zero());
+}
+
+void Heap::schedule_release_of_allocator_memory()
+{
+    if (!m_allocator_memory_release_timer) {
+        m_allocator_memory_release_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(GC_ALLOCATOR_MEMORY_RELEASE_DELAY_MS), [] {
+            ak_kmalloc_collect();
+        });
+    }
+    m_allocator_memory_release_timer->restart();
 }
 
 void Heap::defer_gc()

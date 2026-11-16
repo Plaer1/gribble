@@ -7,11 +7,8 @@
 #include <AK/Debug.h>
 #include <AK/Math.h>
 #include <Compositor/ConnectionFromWebContent.h>
-#include <Compositor/RasterizeDisplayList.h>
 #include <LibCompositing/DisplayList/Canvas2DTape.h>
 #include <LibCompositing/WebGL/WebGLSharedCommandBuffer.h>
-#include <LibCore/ElapsedTimer.h>
-#include <LibCore/Environment.h>
 #include <LibGfx/ColorSpace.h>
 #include <LibWebCommon/Page/InputEvent.h>
 
@@ -208,11 +205,6 @@ void ConnectionFromWebContent::post_message_to_render_clock(IPC::MessageBuffer& 
         (void)m_render_clock_connection->post_message(buffer);
 }
 
-void ConnectionFromWebContent::rendering_opportunity(Web::CompositorContextId context_id, i64 frame_time_nanoseconds, double frame_interval_milliseconds)
-{
-    async_rendering_opportunity(context_id, frame_time_nanoseconds, frame_interval_milliseconds);
-}
-
 ErrorOr<OwnPtr<IPC::MessageBuffer>> ConnectionFromWebContent::handle_raw(IPC::RawMessage& message)
 {
     auto outcome = m_compositor_state->handle_message_from_web_content(web_content_client_id(), message);
@@ -281,47 +273,34 @@ void ConnectionFromWebContent::destroy_context(Web::CompositorContextId context_
     m_compositor_state->destroy_context(context_id);
 }
 
-static bool display_list_timing_enabled()
+void ConnectionFromWebContent::register_typeface(Compositing::TypefaceRegistration registration)
 {
-    static bool enabled = [] {
-        auto value = Core::Environment::get("LADYBIRD_DISPLAY_LIST_TIMING"sv);
-        return value.has_value() && !value->is_empty() && *value != "0"sv;
-    }();
-    return enabled;
+    if (!m_registered_typefaces.register_typeface(move(registration)))
+        did_misbehave("WebContent registered a typeface under an id that names another one");
 }
 
-void ConnectionFromWebContent::update_display_list(Web::CompositorContextId context_id, Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties display_list_properties, IPC::Encoded<Optional<Compositing::DisplayList::AsyncScrollingMetadata>> async_scrolling_metadata, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, IPC::Encoded<Compositing::ScrollStateSnapshot> scroll_state_snapshot)
+void ConnectionFromWebContent::unregister_typeface(u64 typeface_id)
 {
-    auto timer = Core::ElapsedTimer::start_new(Core::TimerType::Precise);
-    auto display_list = Compositing::DisplayList::create_from_shared_buffer(move(display_list_properties), move(display_list_buffer), tape_size, run_count);
-    if (display_list.is_error()) {
-        dbgln("Compositor: Rejecting display list from WebContent: {}", display_list.error());
-        did_misbehave("WebContent published a display list its shared buffer does not hold");
-        return;
-    }
-    auto adopt_time = timer.elapsed_time();
-    if (!context_is_owned_by_this_connection(context_id))
-        return;
-    if (!m_compositor_state->update_display_list(context_id, display_list.release_value(), async_scrolling_metadata, move(visual_context_tree), move(resource_transaction), scroll_state_snapshot)) {
-        did_misbehave("WebContent published a display list with scrolling state the compositor cannot use");
-        return;
-    }
-    if (display_list_timing_enabled())
-        dbgln("DISPLAY_LIST_RECEIVE bytes={} adopt={} µs install={} µs", tape_size, adopt_time.to_microseconds(), (timer.elapsed_time() - adopt_time).to_microseconds());
+    m_registered_typefaces.unregister_typeface(typeface_id);
 }
 
-void ConnectionFromWebContent::update_display_list_resources(Web::CompositorContextId context_id, Compositing::DisplayListResourceTransaction resource_transaction)
+void ConnectionFromWebContent::register_image_frames(Vector<Compositing::DisplayListImageFrameResource> image_frames)
+{
+    for (auto& image_frame : image_frames)
+        m_registered_image_frames.register_image_frame(move(image_frame));
+}
+
+void ConnectionFromWebContent::unregister_image_frame(Compositing::ImageFrameResourceId image_frame_id)
+{
+    m_registered_image_frames.unregister_image_frame(image_frame_id);
+}
+
+void ConnectionFromWebContent::describe_display_list_fonts(Web::CompositorContextId context_id, Vector<Compositing::DisplayListFontDescription> fonts)
 {
     if (!context_is_owned_by_this_connection(context_id))
         return;
-    m_compositor_state->update_display_list_resources(context_id, move(resource_transaction));
-}
-
-void ConnectionFromWebContent::update_visual_context_tree(Web::CompositorContextId context_id, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction)
-{
-    if (!context_is_owned_by_this_connection(context_id))
-        return;
-    m_compositor_state->update_visual_context_tree(context_id, move(visual_context_tree), move(resource_transaction));
+    if (!m_compositor_state->describe_display_list_fonts(context_id, fonts, m_registered_typefaces))
+        did_misbehave("WebContent described a font of a typeface it has not registered");
 }
 
 Messages::CompositorWebContentServer::ReserveCanvasIdsResponse ConnectionFromWebContent::reserve_canvas_ids()
@@ -367,7 +346,7 @@ void ConnectionFromWebContent::create_canvas_2d_context(Compositing::CanvasId ca
     (void)m_canvas_host.create_2d_context(canvas_id, size, alpha, will_read_frequently, color_space);
 }
 
-void ConnectionFromWebContent::update_canvas_2d_stream(Vector<Compositing::Canvas2DCommandStreamSegment> segments, Vector<Compositing::FontResourceId> kept_font_ids, Vector<Compositing::DisplayListFontResource> added_fonts, Vector<Compositing::DisplayListImageFrameResource> image_frames)
+void ConnectionFromWebContent::update_canvas_2d_stream(Vector<Compositing::Canvas2DCommandStreamSegment> segments, Vector<Compositing::DisplayListFontDescription> fonts)
 {
     for (auto const& segment : segments) {
         if (Compositing::validate_canvas_2d_tape(segment.tape).is_error()) {
@@ -375,7 +354,8 @@ void ConnectionFromWebContent::update_canvas_2d_stream(Vector<Compositing::Canva
             return;
         }
     }
-    m_canvas_host.execute_canvas_2d_stream(segments, kept_font_ids, added_fonts, image_frames);
+    if (!m_canvas_host.execute_canvas_2d_stream(segments, fonts, m_registered_typefaces, m_registered_image_frames))
+        did_misbehave("WebContent described a font of a typeface it has not registered");
 }
 
 void ConnectionFromWebContent::destroy_canvas_context(Compositing::CanvasId canvas_id)
@@ -396,21 +376,10 @@ Messages::CompositorWebContentServer::GetCanvasPixelsResponse ConnectionFromWebC
     return m_canvas_host.read_back_pixels(canvas_id, rect, alpha_type, color_space);
 }
 
-Messages::CompositorWebContentServer::RasterizeDisplayListResponse ConnectionFromWebContent::rasterize_display_list(Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties display_list_properties, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Gfx::ShareableBitmap target_bitmap)
+void ConnectionFromWebContent::stage_rasterization(u64 token, Vector<Compositing::DisplayListFontDescription> fonts, Vector<Compositing::ImageFrameResourceId> image_frame_ids, Gfx::ShareableBitmap target_bitmap)
 {
-    auto display_list = Compositing::DisplayList::create_from_shared_buffer(move(display_list_properties), move(display_list_buffer), tape_size, run_count);
-    if (display_list.is_error()) {
-        dbgln("Compositor: Rejecting display list to rasterize from WebContent: {}", display_list.error());
-        did_misbehave("WebContent asked to rasterize a display list its shared buffer does not hold");
-        return false;
-    }
-    if (!target_bitmap.is_valid())
-        return false;
-    if (auto result = Compositor::rasterize_display_list(*display_list.value(), visual_context_tree, move(resource_transaction), *target_bitmap.bitmap()); result.is_error()) {
-        dbgln("Compositor: Not rasterizing display list from WebContent: {}", result.error());
-        return false;
-    }
-    return true;
+    if (!m_compositor_state->stage_rasterization(*this, token, fonts, image_frame_ids, m_registered_typefaces, move(target_bitmap)))
+        did_misbehave("WebContent staged a rasterization under a token in use, or with a typeface or an image frame it has not registered");
 }
 
 Messages::CompositorWebContentServer::AllocatePlaceholderCanvasResponse ConnectionFromWebContent::allocate_placeholder_canvas()
@@ -539,11 +508,25 @@ void ConnectionFromWebContent::present_frame(Web::CompositorContextId context_id
     m_compositor_state->present_frame(context_id, viewport_rect);
 }
 
-void ConnectionFromWebContent::request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Optional<Gfx::FloatPoint> viewport_device_offset_override)
+void ConnectionFromWebContent::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, u64 request_id)
+{
+    if (!context_is_owned_by_this_connection(context_id)) {
+        async_remote_descendants_prepared_for_screenshot(request_id);
+        return;
+    }
+    m_compositor_state->prepare_remote_descendants_for_screenshot(*this, context_id, request_id);
+}
+
+void ConnectionFromWebContent::did_paint_contexts_for_screenshot(u64 preparation_id)
+{
+    m_compositor_state->did_paint_contexts_for_screenshot(*this, preparation_id);
+}
+
+void ConnectionFromWebContent::request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap)
 {
     if (!context_is_owned_by_this_connection(context_id))
         return;
-    if (m_compositor_state->request_screenshot(context_id, target_bitmap, viewport_device_offset_override))
+    if (m_compositor_state->request_screenshot(context_id, target_bitmap))
         async_did_complete_screenshot(request_id);
     else
         async_did_fail_screenshot(request_id);

@@ -25,7 +25,7 @@ endpoint RequestServer
     seal_browser_navigation(u64 original_request_id, int final_client_id) => (bool sealed)
     finish_browser_navigation_as_download(u64 original_request_id) => (bool finished)
     cancel_browser_navigation(u64 original_request_id) => (bool canceled)
-    adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease) =|
+    adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease, Optional<int> owner_client_id) =|
     release_request_transfer_lease(int source_client_id, u64 source_request_id) =|
     stop_request(u64 request_id) => (bool success)
 

@@ -999,7 +999,7 @@ private:
 
         auto sealed = MUST(owner->seal_for_final_consumer(*instance, ordinary_connection.client_id));
         VERIFY(sealed);
-        auto final_request = ordinary->adopt_request(issuer.request_server_client_id(), *original_request_id, Requests::RequestClient::TransferLease::Yes);
+        auto final_request = ordinary->adopt_request(issuer.request_server_client_id(), *original_request_id, Requests::RequestClient::TransferLease::Yes, ordinary_connection.client_id);
         VERIFY(final_request);
         ByteBuffer final_tail;
         bool final_finished = false;
@@ -1593,7 +1593,7 @@ private:
                 auto exported = MUST(request_client.export_request(*request));
                 return request_client.import_request(move(exported));
             }
-            return request_client.adopt_request(request_client.request_server_client_id(), request->id());
+            return request_client.adopt_request(request_client.request_server_client_id(), request->id(), Requests::RequestClient::TransferLease::No, request_client.request_server_client_id());
         }();
         VERIFY(adopted_request);
 
@@ -1655,10 +1655,10 @@ private:
             });
         Core::EventLoop::current().spin_until([&] { return received_headers; });
 
-        DownloadWatcher watcher;
-        auto destination = LexicalPath::join(destination_directory, "adopted-cross-site.bin"sv);
-        auto download_id = WebView::Application::the().file_downloader().adopt_download(WebView::IsPrivate::No, *url, destination, body.size(), cross_site_navigation, request_client.request_server_client_id(), request->id());
-        watcher.watch(download_id);
+    DownloadWatcher watcher;
+    auto destination = LexicalPath::join(destination_directory, "adopted-cross-site.bin"sv);
+    auto download_id = WebView::Application::the().file_downloader().adopt_download(WebView::IsPrivate::No, *url, destination, body.size(), cross_site_navigation, request_client.request_server_client_id(), request->id(), request_client.request_server_client_id());
+    watcher.watch(download_id);
 
         Core::EventLoop::current().spin_until([&] { return watcher.is_finished(); });
         VERIFY(watcher.status() == WebView::FileDownloader::DownloadStatus::Completed);

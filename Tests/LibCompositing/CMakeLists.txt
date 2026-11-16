@@ -1,12 +1,10 @@
 ladybird_test_suite(LibCompositing)
 
 set(TEST_SOURCES
-    TestOverlayFade.cpp
     TestOverlayGeometry.cpp
     TestPausedDebuggerOverlay.cpp
     TestPictureInPictureControls.cpp
     TestScrollRequest.cpp
-    TestScrollState.cpp
     TestTextureUpload.cpp
     TestUIOverlays.cpp
     TestVideoFrameHold.cpp

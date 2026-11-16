@@ -56,6 +56,22 @@
 
 namespace JS {
 
+struct AsyncWaitQueue;
+
+// wake() receives an owned native queue reference on any thread. Dispatch it on the VM's thread, and release it even
+// if dispatch is canceled. destroy() runs on any thread after the final wake() returns; the other callbacks run on
+// the VM's thread, while their realm is live.
+struct AsyncWaitHooks {
+    AK_ALLOC_WITH_KMALLOC;
+
+    void* data;
+    void (*wake)(void*, AsyncWaitQueue const*);
+    void (*destroy)(void*);
+    void (*enqueue_resolution)(void*, u64, Realm&);
+    i32 (*schedule_timeout)(void*, u64, Realm&, double);
+    void (*cancel_timeout)(void*, Realm&, i32);
+};
+
 enum class HandledByHost {
     Handled,
     Unhandled,
@@ -180,6 +196,10 @@ public:
 
     PrimitiveString& empty_string();
 
+    // A realm with no intrinsics, global object, global environment or host-defined data, which nothing can give it. An
+    // object that belongs to no realm lives in it.
+    Realm& empty_realm();
+
     // This represents the list of errors from ErrorTypes.h whose messages are used in contexts which
     // must not fail to allocate when they are used. For example, we cannot allocate when we raise an
     // out-of-memory error, thus we pre-allocate that error string at VM creation time.
@@ -190,8 +210,6 @@ public:
         __Count,
     };
     Utf16String const& error_message(ErrorMessage) const;
-
-    bool did_reach_stack_space_limit() const;
 
     // Pushes onto the runtime's execution context stack in place, as the runtime itself does, unless the stack's
     // storage is full, which only the runtime can grow.
@@ -206,6 +224,7 @@ public:
         execution_context.caller_return_pc = 0;
         execution_context.caller_dst_raw = 0;
         execution_context.caller_is_construct = false;
+        execution_context.caller_is_derived_construct = false;
         auto& entry = execution_context_stack_entries()[length];
         entry.execution_context = &execution_context;
         entry.previous_running_execution_context = running_execution_context_or_null();
@@ -387,6 +406,12 @@ public:
     Function<void(Object const&, PropertyKey const&)> on_unimplemented_property_access;
 
     void set_agent(OwnPtr<Agent>);
+    void set_async_wait_hooks(AsyncWaitHooks);
+    static void dispatch_async_wait_queue(AsyncWaitQueue const*);
+    static void release_async_wait_queue(AsyncWaitQueue const*);
+    void resolve_async_wait(u64 id);
+    void timeout_async_wait(u64 id);
+    void async_wait_timer_fired(u64 id);
 
     // How Error.prototype.stack writes its frames and how Function.prototype.toString writes a built-in function: the
     // embedder's choice, since scripts read both to tell engines apart. This goes for all the VMs of the process, on any

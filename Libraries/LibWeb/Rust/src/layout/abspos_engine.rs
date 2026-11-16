@@ -412,6 +412,23 @@ struct AnchorCalcCallbackContext<'pass> {
 }
 
 impl AbsposEngine<'_> {
+    // https://drafts.csswg.org/css-anchor-position-1/#default-anchor
+    fn default_anchor(&self, positioned_box: Node) -> Option<Node> {
+        let style = self.style(positioned_box);
+        match style.anchor().position_anchor_type {
+            3 => self.anchor_lookup(positioned_box, style.position_anchor_name()),
+            0 if style.anchor().position_area.as_slice().is_empty() => None,
+            0 | 2 => {
+                let arena = self.pass.arena();
+                let anchor = arena.bound_row(arena.implicit_anchor_element(positioned_box)?);
+                let containing_block = arena.node_containing_block_if_live(positioned_box)?;
+                self.anchor_is_acceptable(anchor, positioned_box, containing_block)
+                    .then_some(anchor)
+            }
+            _ => None,
+        }
+    }
+
     /// The box `anchor_name` names for `positioned_box`.
     ///
     /// https://drafts.csswg.org/css-shadow-1/#tree-scoped-name
@@ -785,12 +802,7 @@ impl AbsposEngine<'_> {
             return (None, AnchorResolutionState::NO_SCROLL_SHIFT);
         }
         let containing_block_geometry = *entry_containing_block_geometry;
-        let default_anchor_box = if style.has_position_anchor() {
-            self.anchor_lookup(node, style.position_anchor_name())
-                .unwrap_or(NodeSlotId::INVALID)
-        } else {
-            NodeSlotId::INVALID
-        };
+        let default_anchor_box = self.default_anchor(node).unwrap_or(NodeSlotId::INVALID);
         let mut resolution_state = AnchorResolutionState {
             default_anchor_box,
             compensates_for_horizontal_scroll: false,
@@ -986,13 +998,10 @@ impl AbsposEngine<'_> {
             && insets_are_both_auto_or_both_not(style.inset_left(), style.inset_right());
         let centers_block = style.align_self() == align_self::ANCHOR_CENTER
             && insets_are_both_auto_or_both_not(style.inset_top(), style.inset_bottom());
-        if (!centers_inline && !centers_block)
-            || !style.has_position_anchor()
-            || !self.facts(positioned_box).is_absolutely_positioned()
-        {
+        if (!centers_inline && !centers_block) || !self.facts(positioned_box).is_absolutely_positioned() {
             return;
         }
-        let Some(anchor_box) = self.anchor_lookup(positioned_box, style.position_anchor_name()) else {
+        let Some(anchor_box) = self.default_anchor(positioned_box) else {
             return;
         };
         let anchor_rect = self.anchor_rect(anchor_box, containing_block_geometry, entry_coordinate_space_box);
@@ -1076,7 +1085,7 @@ impl AbsposEngine<'_> {
         // https://drafts.csswg.org/css-anchor-position-1/#position-area
         // If the box does not have a default anchor box, or is not an absolutely positioned box, this value has no
         // effect.
-        if !style.has_position_anchor() || !self.facts(positioned_box).is_absolutely_positioned() {
+        if !self.facts(positioned_box).is_absolutely_positioned() {
             return None;
         }
         let containing_block_style = self.style(containing_block);
@@ -1093,7 +1102,7 @@ impl AbsposEngine<'_> {
         )?
         .in_frame(self.pass.frame);
 
-        let anchor_box = self.anchor_lookup(positioned_box, style.position_anchor_name())?;
+        let anchor_box = self.default_anchor(positioned_box)?;
         let anchor_rect = self.anchor_rect(anchor_box, containing_block_geometry, entry_coordinate_space_box);
 
         // anchor_rect() is padding-box-relative, while containing_block_info.rect is content-box-relative. Normalize
@@ -1495,18 +1504,14 @@ unsafe extern "C" fn resolve_anchor_non_math_function(context: *mut c_void, shel
         return std::ptr::null();
     };
 
-    let style = engine.style(context.positioned_box);
     let bound_anchor_name = has_anchor_name.then(|| explicit_anchor_name.to_fly_string());
-    let anchor_name = if let Some(name) = &bound_anchor_name {
-        Some(name.raw())
-    } else if style.has_position_anchor() {
-        Some(style.position_anchor_name())
+    let anchor_box = if let Some(name) = &bound_anchor_name {
+        engine.anchor_lookup(context.positioned_box, name.raw())
     } else {
-        None
+        engine.default_anchor(context.positioned_box)
     };
     if engine.facts(context.positioned_box).is_absolutely_positioned()
-        && let Some(anchor_name) = anchor_name
-        && let Some(anchor_box) = engine.anchor_lookup(context.positioned_box, anchor_name)
+        && let Some(anchor_box) = anchor_box
     {
         let rect = engine.anchor_rect(
             anchor_box,
@@ -1909,7 +1914,13 @@ impl AbsposEngine<'_> {
     /// fill the space between them.
     /// https://drafts.csswg.org/css-position-3/#abspos-auto-size
     fn sizes_to_fit_content(&self, sized: OutOfFlowBox<'_>, equation: AxisEquation, inline_axis: bool) -> bool {
-        !equation.has_both_insets() || self.own_self_alignment_keyword(sized, inline_axis).is_some()
+        let style = *self.style_of(sized);
+        let (keyword, _) = if inline_axis {
+            SelfKeyword::justify_self_of(style, None)
+        } else {
+            SelfKeyword::align_self_of(style, None)
+        };
+        !equation.has_both_insets() || !matches!(keyword, SelfKeyword::Normal | SelfKeyword::Stretch)
     }
 
     // https://drafts.csswg.org/css-position-3/#abspos-auto-size
@@ -1926,8 +1937,13 @@ impl AbsposEngine<'_> {
         axis: SizingAxis,
         mut equation: AxisEquation,
     ) -> CssPixels {
-        let (anchor_aligns_inline, anchor_aligns_block) = inputs.containing_block_info.anchor_aligned_axes();
-        if equation.start.is_none() && equation.end.is_none() && !axis.select(anchor_aligns_inline, anchor_aligns_block)
+        let placement = axis.select(
+            inputs.containing_block_info.inline_placement,
+            inputs.containing_block_info.block_placement,
+        );
+        if equation.start.is_none()
+            && equation.end.is_none()
+            && placement.mode == abspos_inputs::AbsposAxisMode::StaticPosition
         {
             let static_position = static_position_rect_for_sizing(inputs);
             let rect = static_position.rect;
@@ -1944,8 +1960,11 @@ impl AbsposEngine<'_> {
                             - axis.select(rect.size.inline_size, rect.size.block_size),
                     );
                 }
-                // FIXME: Implement the center alignment case.
-                AxisEdge::Center => {}
+                AxisEdge::Center => {
+                    let center = offset + axis.select(rect.size.inline_size, rect.size.block_size) / 2;
+                    equation.start = Some((center * 2 - equation.containing_block_size).max(CssPixels::default()));
+                    equation.end = Some((equation.containing_block_size - center * 2).max(CssPixels::default()));
+                }
             }
         }
         equation.stretch_fit_size()
@@ -2374,12 +2393,14 @@ impl AbsposEngine<'_> {
             // https://drafts.csswg.org/css-sizing-4/#aspect-ratio-automatic
             // A block size transferred through the preferred aspect ratio from a definite inline size is definite, so
             // the content resolves percentages against it.
-            // NB: A box that establishes an orthogonal flow is sized in this axis before its contents are laid out,
-            //     which they are at that size.
+            // NB: Stretch sizing and orthogonal-flow sizing also provide a definite height. A content-derived height
+            //     doesn't provide a percentage basis, even if it can be calculated before inside layout.
             let is_definite = if is_replaced {
                 !sizing.should_treat_block_size_as_auto(sized.sized_box(), available_space, constraints)
             } else {
-                block_size.is_some() && sizing.establishes_orthogonal_flow(sized.node)
+                resolved_block_size.is_ok()
+                    && (sizing.establishes_orthogonal_flow(sized.node)
+                        || !self.sizes_to_fit_content(sized, equation, false))
             };
             if is_definite {
                 used.update_cells(|cells| cells.has_definite_block_size = true);
@@ -2493,12 +2514,6 @@ impl<'pass> AbsposEngine<'pass> {
             let used = sized.cells;
             if !style.inset_left().is_auto() && !style.inset_right().is_auto() {
                 used.update_cells(|cells| cells.has_definite_inline_size = true);
-            }
-            if !style.inset_top().is_auto()
-                && !style.inset_bottom().is_auto()
-                && (style.height().is_auto() || !style.height().is_intrinsic_sizing_constraint())
-            {
-                used.update_cells(|cells| cells.has_definite_block_size = true);
             }
         }
         if !self.facts(node).creates_block_formatting_context() {
@@ -2713,8 +2728,8 @@ impl<'pass> AbsposEngine<'pass> {
         }
     }
 
-    /// The keyword and safety of the box's own self-alignment in an axis of its containing block's frame, or None where
-    /// the box fills its inset-modified containing block rather than take its fit-content size there.
+    /// The keyword and safety for ordinary self-alignment in an axis of the containing block's frame. Anchor-center falls
+    /// back to center when no anchor placement is supplied. Stretch sizing is handled separately from self-alignment.
     /// https://drafts.csswg.org/css-align-3/#justify-abspos
     /// https://drafts.csswg.org/css-align-3/#align-abspos
     fn own_self_alignment_keyword(
@@ -2728,11 +2743,7 @@ impl<'pass> AbsposEngine<'pass> {
         } else {
             SelfKeyword::align_self_of(style, None)
         };
-        (!matches!(
-            keyword,
-            SelfKeyword::Normal | SelfKeyword::Stretch | SelfKeyword::AnchorCenter
-        ))
-        .then_some((keyword, safety))
+        (!matches!(keyword, SelfKeyword::Normal | SelfKeyword::Stretch)).then_some((keyword, safety))
     }
 
     /// The box's own self-alignment in an axis of its containing block's frame, where it takes its fit-content size in

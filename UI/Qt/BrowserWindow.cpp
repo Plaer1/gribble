@@ -22,6 +22,7 @@
 #include <LibWebCommon/Interaction/BrowserCommandCatalog.h>
 #include <LibWebView/Customization/Manager.h>
 #include <LibWebView/Customization/Runtime.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/TabModelSnapshot.h>
 #include <LibWebView/URL.h>
@@ -29,7 +30,6 @@
 #ifndef LADYBIRD_HUB_IN_OWN_PROCESS
 #    include <Hub/Application.h>
 #endif
-#include <UI/Qt/AllTabsPopover.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/ApplicationActions.h>
 #include <UI/Qt/BookmarkDialog.h>
@@ -88,6 +88,7 @@
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPalette>
 #include <QPlatformSurfaceEvent>
 #include <QPointer>
@@ -110,6 +111,7 @@
 namespace Ladybird {
 
 static constexpr int LADYBIRD_MENU_WIDTH = 280;
+static constexpr int WINDOW_CORNER_RADIUS = 6;
 static constexpr int WINDOW_RESIZE_BORDER_WIDTH = 6;
 static constexpr int WINDOW_RESIZE_CORNER_WIDTH = WINDOW_RESIZE_BORDER_WIDTH * 2;
 
@@ -816,8 +818,12 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     setAttribute(Qt::WA_ContentsMarginsRespectsSafeArea, false);
 #else
     setWindowFlag(Qt::FramelessWindowHint, uses_client_side_decorations());
+
+    // Wayland uses the window mask for input only, so the corners also need a transparent background.
+    if (QGuiApplication::platformName().startsWith("wayland"))
+        setAttribute(Qt::WA_TranslucentBackground);
 #endif
-    setAttribute(Qt::WA_OpaquePaintEvent);
+    setAttribute(Qt::WA_OpaquePaintEvent, !testAttribute(Qt::WA_TranslucentBackground));
 #if defined(AK_OS_MACOS)
     // NB: Qt would otherwise keep up to three window-sized surfaces for this window, and copy each whole surface from
     //     the previous one, while the page's own layer covers nearly all of them. With one surface, Qt repaints what
@@ -845,7 +851,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     };
     m_screen_observer->on_display_metadata_change = [this] {
         for_each_tab([this](auto& tab) {
-            tab.view().set_display_metadata(m_screen_observer->display_id(), m_screen_observer->refresh_rate());
+            tab.view().set_display_metadata(m_screen_observer->display_id(), m_screen_observer->refresh_rate(), m_screen_observer->screen_shows_high_dynamic_range());
         });
     };
 
@@ -5540,6 +5546,19 @@ void BrowserWindow::activate_tab(int index)
     set_current_tab(tab);
 }
 
+bool BrowserWindow::activate_logical_tab(WebView::SessionTabId id)
+{
+    auto const* record = session().tab_model().tab(id);
+    if (!record || record->window_id != m_logical_window_id)
+        return false;
+
+    auto* tab = try_materialize_tab(id);
+    if (!tab)
+        return false;
+    set_current_tab(tab);
+    return m_current_tab == tab;
+}
+
 Tab* BrowserWindow::activate_tab_with_url(URL::URL const& url, URL::ExcludeFragment exclude_fragment)
 {
     for (int index = 0; index < tab_count(); ++index) {
@@ -6567,13 +6586,20 @@ void BrowserWindow::create_menu_bar_window_controls()
         m_menu_bar_minimize_window_button = window_control_buttons.minimize;
         m_menu_bar_maximize_window_button = window_control_buttons.maximize;
         m_menu_bar_close_window_button = window_control_buttons.close;
-        menuBar()->setCornerWidget(m_menu_bar_window_controls, Qt::TopRightCorner);
+        auto on_left = window_controls_on_left();
+        if (!on_left)
+            menuBar()->setCornerWidget(m_menu_bar_window_controls, Qt::TopRightCorner);
 
         // NB: A menu bar insets its corner widgets by its leading padding, so the room before the first menu comes from
         //     a corner widget of its own, and the window controls can reach the window's edge.
         auto* leading_room = new QWidget(menuBar());
         auto* leading_room_layout = new QHBoxLayout(leading_room);
-        leading_room_layout->setContentsMargins(MENU_BAR_LEADING_ROOM, 0, 0, 0);
+        leading_room_layout->setContentsMargins(on_left ? 0 : MENU_BAR_LEADING_ROOM, 0, 0, 0);
+        if (on_left) {
+            leading_room_layout->setSpacing(0);
+            leading_room_layout->addWidget(m_menu_bar_window_controls);
+            leading_room_layout->addSpacing(MENU_BAR_LEADING_ROOM);
+        }
         menuBar()->setCornerWidget(leading_room, Qt::TopLeftCorner);
 
         connect(m_menu_bar_minimize_window_button, &QToolButton::clicked, this, [this] {
@@ -6791,60 +6817,7 @@ QString BrowserWindow::tool_tip_for_page_mute_state(Tab& tab) const
 
 void BrowserWindow::show_all_tabs()
 {
-    if (!m_all_tabs_popover) {
-        m_all_tabs_popover = new AllTabsPopover(this);
-        m_all_tabs_popover->update_chrome_style(palette());
-        m_all_tabs_popover->on_tab_activated = [this](size_t index) {
-            if (index >= m_all_tabs_tab_ids.size())
-                return;
-            auto tab_index = m_tabs_container->index_of(m_all_tabs_tab_ids[index]);
-            if (tab_index.has_value())
-                activate_tab(static_cast<int>(tab_index.value()));
-        };
-        m_all_tabs_popover->on_recently_closed_activated = [this](size_t index) {
-            if (index < m_recently_closed_unit_ids.size())
-                Application::the().reopen_recently_closed_tab(this, m_recently_closed_unit_ids[index]);
-        };
-    }
-
-    m_all_tabs_tab_ids.clear();
-    Vector<AllTabsPopover::Entry> entries;
-    entries.ensure_capacity(tab_count());
-    auto current_index = m_tabs_container->current_index();
-    for (int index = 0; index < tab_count(); ++index) {
-        auto id = tab_id_at_index(index);
-        if (!id.has_value())
-            continue;
-        auto const* record = m_session->tab_model().tab(id.value());
-        if (!record)
-            continue;
-        m_all_tabs_tab_ids.append(id.value());
-        auto title = qstring_from_ak_string(record->title);
-        auto detail = record->url.host().has_value() ? qstring_from_ak_string(record->url.serialized_host()) : QString {};
-        QIcon icon;
-        if (auto* tab = tab_host_for_id(id.value()))
-            icon = tab->favicon();
-        entries.append({ .icon = icon, .title = title, .detail = detail, .is_current = current_index == index, .tab = tab_host_for_id(id.value()) });
-    }
-    m_all_tabs_popover->set_tabs(AK::move(entries));
-
-    m_recently_closed_unit_ids.clear();
-    Vector<AllTabsPopover::Entry> recently_closed;
-    auto closed_units = m_session->recently_closed_units(12);
-    recently_closed.ensure_capacity(closed_units.size());
-    for (auto const& unit : closed_units) {
-        auto history_entry = Application::history_store().entry_for_url(unit.active_url);
-        auto title = history_entry.has_value() && history_entry->title.has_value() && !history_entry->title->is_empty()
-            ? qstring_from_ak_string(*history_entry->title)
-            : qstring_from_ak_string(unit.active_url.serialize());
-        if (unit.was_window)
-            title = unit.tab_count == 1 ? QStringLiteral("Window with 1 tab") : qformatted("Window with {} tabs", unit.tab_count);
-        recently_closed.append({ .icon = {}, .title = title, .detail = {}, .is_current = false, .tab = {} });
-        m_recently_closed_unit_ids.append(unit.id);
-    }
-    m_all_tabs_popover->set_recently_closed(AK::move(recently_closed));
-    move_popover_below(*m_all_tabs_popover, *m_show_all_tabs_button, PopoverAlignment::Trailing);
-    m_all_tabs_popover->show();
+    m_tabs_container->show_all_tabs();
 }
 
 void BrowserWindow::move_focus_between_chrome_and_page()
@@ -7399,16 +7372,9 @@ void BrowserWindow::set_window_rect(Optional<Web::DevicePixels> x, Optional<Web:
 
 void BrowserWindow::enter_fullscreen()
 {
-    m_tabs_container->tab_strip().hide();
-    m_new_tab_button->hide();
-    m_ladybird_button->hide();
-    m_show_all_tabs_button->hide();
-
-    // NB: Only the full-screen state changes, so the window comes back maximized if it was. And a window the user
-    //     already made full screen stays so after the page leaves full screen.
+    m_tabs_container->set_tab_bar_visible(false);
     m_window_was_fullscreen_before_page = isFullScreen();
     setWindowState(windowState() | Qt::WindowFullScreen);
-
     m_tabs_container->update_bookmarks_bar_visibility();
 }
 
@@ -7416,15 +7382,9 @@ void BrowserWindow::exit_fullscreen()
 {
     if (!current_tab())
         return;
-
-    m_tabs_container->tab_strip().show();
-    m_new_tab_button->show();
-    m_ladybird_button->show();
-    m_show_all_tabs_button->show();
-
+    m_tabs_container->set_tab_bar_visible(true);
     if (!m_window_was_fullscreen_before_page)
         setWindowState(windowState() & ~Qt::WindowFullScreen);
-
     m_tabs_container->update_bookmarks_bar_visibility();
 }
 
@@ -7553,12 +7513,12 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
 
     auto is_button = qobject_cast<QAbstractButton*>(object) != nullptr;
 
-    // The window controls run to the window's right edge. While the window can be resized, that edge still resizes it.
+    // The window controls run to the window's edge. While the window can be resized, that edge still resizes it.
     if (is_button && uses_client_side_decorations() && !isMaximized() && !isFullScreen()) {
         auto is_press = event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick;
         auto is_mouse_event = is_press || event->type() == QEvent::MouseMove;
         auto position = is_mouse_event ? widget->mapTo(this, static_cast<QMouseEvent*>(event)->position().toPoint()) : mapFromGlobal(QCursor::pos());
-        if (auto edges = resize_edges_for_position(position); edges.testFlag(Qt::RightEdge)) {
+        if (auto edges = resize_edges_for_position(position); edges & (Qt::LeftEdge | Qt::RightEdge)) {
             // NB: Even if the resize does not start, a press here must not reach the button and close the window.
             if (is_press) {
                 auto* handle = windowHandle();
@@ -7728,6 +7688,7 @@ void BrowserWindow::resizeEvent(QResizeEvent* event)
     if (m_inline_tab_address_target.has_value())
         cancel_inline_tab_address_editor(m_inline_tab_address_target);
     QWidget::resizeEvent(event);
+    update_window_border();
     if (m_tab_cycler_popup && m_tab_cycler_popup->isVisible())
         position_tab_cycler_popup();
 
@@ -7812,8 +7773,21 @@ bool BrowserWindow::should_draw_window_border() const
 
 void BrowserWindow::update_window_border()
 {
-    auto border_width = should_draw_window_border() ? 1 : 0;
-    setContentsMargins(border_width, border_width, border_width, border_width);
+    auto draw_border = should_draw_window_border();
+
+    // The rectangular contents must fit inside the inner edge of the rounded outline. Child widgets paint after us,
+    // and native page surfaces on Wayland are not clipped by the window mask.
+    auto contents_inset = draw_border ? qCeil(WINDOW_CORNER_RADIUS - ((WINDOW_CORNER_RADIUS - 1) / AK::sqrt(2.0))) : 0;
+    setContentsMargins(contents_inset, contents_inset, contents_inset, contents_inset);
+
+    if (draw_border) {
+        QPainterPath outline;
+        outline.addRoundedRect(QRectF(rect()), WINDOW_CORNER_RADIUS, WINDOW_CORNER_RADIUS);
+        setMask(QRegion(outline.toFillPolygon().toPolygon()));
+    } else {
+        clearMask();
+    }
+
     update();
 }
 
@@ -7828,16 +7802,22 @@ void BrowserWindow::paintEvent(QPaintEvent* event)
     }
     QMainWindow::paintEvent(event);
 
-    if (!should_draw_window_border())
-        return;
-
     QPainter painter(this);
+    if (!should_draw_window_border()) {
+#if !defined(AK_OS_MACOS)
+        painter.fillRect(rect(), palette().window());
+#endif
+        return;
+    }
+
+    if (testAttribute(Qt::WA_OpaquePaintEvent))
+        painter.fillRect(rect(), palette().window());
+    painter.setRenderHint(QPainter::Antialiasing);
+
     auto color = ChromeStyle::chrome_window_outline(Theme::chrome_palette(*this));
-    auto frame = rect();
-    painter.fillRect(QRect(frame.left(), frame.top(), frame.width(), 1), color);
-    painter.fillRect(QRect(frame.left(), frame.bottom(), frame.width(), 1), color);
-    painter.fillRect(QRect(frame.left(), frame.top(), 1, frame.height()), color);
-    painter.fillRect(QRect(frame.right(), frame.top(), 1, frame.height()), color);
+    painter.setPen(QPen(color, 1));
+    painter.setBrush(palette().window());
+    painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), WINDOW_CORNER_RADIUS - 0.5, WINDOW_CORNER_RADIUS - 0.5);
 }
 
 void BrowserWindow::moveEvent(QMoveEvent* event)

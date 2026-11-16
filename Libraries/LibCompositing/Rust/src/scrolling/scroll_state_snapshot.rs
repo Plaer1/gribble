@@ -79,8 +79,22 @@ impl Default for ScrollStateSnapshot {
 }
 
 impl ScrollStateSnapshot {
+    pub fn from_device_offsets(device_offsets: Vec<FloatPoint>) -> Self {
+        Self {
+            device_offsets,
+            ..Self::default()
+        }
+    }
+
     pub fn device_offsets(&self) -> &[FloatPoint] {
         &self.device_offsets
+    }
+
+    /// Whether this holds the offsets `other` holds, as the compositor receives them, which holds no zero offset.
+    pub fn holds_the_offsets_of(&self, other: &Self) -> bool {
+        let offset_at = |offsets: &[FloatPoint], index: usize| offsets.get(index).copied().unwrap_or_default();
+        let count = self.device_offsets.len().max(other.device_offsets.len());
+        (0..count).all(|index| offset_at(&self.device_offsets, index) == offset_at(&other.device_offsets, index))
     }
 
     // The world transforms of the tree under these offsets, in the layout viewport's space, kept until either changes.
@@ -191,5 +205,111 @@ impl Decode for ScrollStateSnapshot {
             });
         }
         Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoded(bytes: &[u8]) -> ScrollStateSnapshot {
+        Decoder::new(bytes, []).decode().unwrap()
+    }
+
+    fn encoded(snapshot: &ScrollStateSnapshot) -> Vec<u8> {
+        let mut encoder = Encoder::new();
+        encoder.encode(snapshot).unwrap();
+        encoder.finish().0
+    }
+
+    // An index far above any real node count, but still inside the range the decoder accepts. Densifying it would
+    // allocate (index + 1) * size_of::<FloatPoint>(), i.e. 512 MiB: the allocation the node-count bound exists to stop.
+    const MALICIOUS_INDEX: u32 = 0x0400_0000;
+
+    fn decode_snapshot(pairs: &[(u64, FloatPoint)]) -> ScrollStateSnapshot {
+        let mut encoder = Encoder::new();
+        encoder.encode(&(pairs.len() as u64)).unwrap();
+        for (index, offset) in pairs {
+            encoder.encode(index).unwrap();
+            encoder.encode(offset).unwrap();
+        }
+        decoded(&encoder.finish().0)
+    }
+
+    #[test]
+    fn binding_to_node_count_keeps_in_range_and_drops_out_of_range() {
+        // A single 16-byte wire pair can claim any node index the decoder accepts. The decoder stages the pair instead
+        // of densifying, so decoding cannot abort or over-allocate. The index is validated only once the compositor
+        // supplies the node count, which drops it.
+        let mut snapshot = decode_snapshot(&[
+            (3, FloatPoint { x: 10.0, y: 20.0 }),
+            (MALICIOUS_INDEX.into(), FloatPoint { x: 30.0, y: 40.0 }),
+        ]);
+
+        snapshot.set_node_count(8);
+
+        assert_eq!(
+            snapshot.device_offset_for_index(SpatialNodeIndex(3)),
+            FloatPoint { x: 10.0, y: 20.0 }
+        );
+        assert_eq!(
+            snapshot.device_offset_for_index(SpatialNodeIndex(MALICIOUS_INDEX)),
+            FloatPoint::default()
+        );
+        assert!(snapshot.device_offsets().len() <= 8);
+    }
+
+    #[test]
+    fn set_device_offset_ignores_index_at_or_past_node_count() {
+        let mut snapshot = ScrollStateSnapshot::default();
+        snapshot.set_node_count(4);
+
+        snapshot.set_device_offset_for_index(SpatialNodeIndex(3), FloatPoint { x: 5.0, y: 6.0 });
+        snapshot.set_device_offset_for_index(SpatialNodeIndex(4), FloatPoint { x: 7.0, y: 8.0 });
+        snapshot.set_device_offset_for_index(SpatialNodeIndex(MALICIOUS_INDEX), FloatPoint { x: 9.0, y: 9.0 });
+
+        assert_eq!(
+            snapshot.device_offset_for_index(SpatialNodeIndex(3)),
+            FloatPoint { x: 5.0, y: 6.0 }
+        );
+        assert_eq!(
+            snapshot.device_offset_for_index(SpatialNodeIndex(4)),
+            FloatPoint::default()
+        );
+        assert!(snapshot.device_offsets().len() <= 4);
+    }
+
+    #[test]
+    fn snapshots_that_differ_only_by_zero_offsets_hold_the_same_offsets() {
+        let mut snapshot = ScrollStateSnapshot::default();
+        snapshot.set_device_offset_for_index(SpatialNodeIndex(1), FloatPoint { x: 10.0, y: 20.0 });
+        let mut with_trailing_zero = snapshot.clone();
+        with_trailing_zero.set_device_offset_for_index(SpatialNodeIndex(5), FloatPoint::default());
+        assert!(snapshot.holds_the_offsets_of(&with_trailing_zero));
+        assert!(with_trailing_zero.holds_the_offsets_of(&snapshot));
+
+        let mut scrolled = snapshot.clone();
+        scrolled.set_device_offset_for_index(SpatialNodeIndex(5), FloatPoint { x: 0.0, y: 1.0 });
+        assert!(!snapshot.holds_the_offsets_of(&scrolled));
+        assert!(!scrolled.holds_the_offsets_of(&snapshot));
+    }
+
+    #[test]
+    fn wire_round_trip_preserves_scroll_offsets() {
+        let mut snapshot = ScrollStateSnapshot::default();
+        snapshot.set_device_offset_for_index(SpatialNodeIndex(3), FloatPoint { x: 10.0, y: 20.0 });
+
+        let mut decoded = decoded(&encoded(&snapshot));
+        decoded.set_node_count(8);
+
+        assert_eq!(
+            decoded.device_offset_for_index(SpatialNodeIndex(3)),
+            FloatPoint { x: 10.0, y: 20.0 }
+        );
+        // Indices that were never set are holes that decode back to zero offsets.
+        assert_eq!(
+            decoded.device_offset_for_index(SpatialNodeIndex(1)),
+            FloatPoint::default()
+        );
     }
 }

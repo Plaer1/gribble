@@ -18,9 +18,9 @@
 #include <LibHTTP/Forward.h>
 #include <LibRequests/Forward.h>
 #include <LibRequests/Request.h>
+#include <LibRequests/RequestTransferLease.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
-#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/RequestServerManager.h>
@@ -63,19 +63,28 @@ public:
     bool response_is_browser_owned() const { return m_response_is_browser_owned; }
     void set_document(CanonicalDocument const&, CanonicalNavigable const&);
 
+    void refuse_made_up_local_file_urls(WebContentClient const& population_worker, Web::HTML::NavigationPopulationResult&) const;
     ErrorOr<void> did_finish_navigation_params_creation(Web::HTML::NavigationPopulationResult);
-    void acquire_response_body(Function<void(bool)> completion_steps);
+    void acquire_response_body(WebContentClient const& population_worker, Function<void(bool)> completion_steps);
     void obtain_the_response_policies(CanonicalNavigable const&);
     void check_the_responses_adherence_to_its_embedder_policy(CanonicalNavigable const&);
     // Moves the response to the document host's RequestServer for its top-level site, if different.
     void move_response_body_to(WebContentClient& host_client, Function<void(bool)> completion_steps);
     bool response_body_matches(int request_server_client_id, u64 request_server_request_id) const;
+    Optional<Requests::RequestTransferLeaseKey> const& response_body_transfer_lease() const { return m_response_body_transfer_lease; }
+    // The host may adopt the response body once. The steps run once RequestServer has answered, or at once if there is
+    // nothing to designate.
+    void let_host_adopt_response_body(WebContentPage const& host, Function<void()> steps);
+    bool response_body_was_handed_to_another_process(WebContentClient const&) const;
+    // The host's client that RequestServer was told may adopt the response body.
+    Optional<int> response_body_adopter_client_id() const { return m_response_body_adopter_client_id; }
     Web::HTML::NavigationPopulationRequest const& request() const { return m_request; }
     Web::HTML::NavigationPopulationResult const& result() const;
     Web::HTML::NavigationPopulationResult take_result();
     void reclaim_response_body_after_failed_handoff();
 
-    static void discard(BrowsingSession& source_session, Web::HTML::NavigationPopulationResult&);
+    static bool response_body_belongs_to_another_process(Web::HTML::NavigationPopulationResult const&, WebContentClient const&);
+    static void discard(BrowsingSession const& source_session, WebContentClient const& population_worker, Web::HTML::NavigationPopulationResult&);
 
 private:
     NavigationLoader(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation);
@@ -83,6 +92,7 @@ private:
     void determine_the_origin_of_the_response();
     void did_acquire(bool succeeded);
     void set_response_body_callbacks(Requests::Request&);
+    void did_designate_response_body_adopter();
     void release_response_body();
 
     WeakPtr<BrowsingSession> m_source_session;
@@ -94,12 +104,14 @@ private:
     RefPtr<Requests::Request> m_response_body_request;
     RefPtr<HTTP::HeaderList> m_response_header_list;
     RefPtr<RequestServerInstance> m_response_body_request_server;
-    Optional<int> m_response_body_request_server_client_id;
-    Optional<u64> m_response_body_request_server_request_id;
+    Optional<Requests::RequestTransferLeaseKey> m_response_body_transfer_lease;
     // The top-level site of the document the response creates.
     Optional<Utf16String> m_top_level_site;
     bool m_response_body_was_handed_off { false };
+    WeakPtr<WebContentClient> m_response_body_host;
+    Optional<int> m_response_body_adopter_client_id;
     Function<void(bool)> m_completion_steps;
+    Function<void()> m_steps_after_adopter_designation;
 };
 
 }

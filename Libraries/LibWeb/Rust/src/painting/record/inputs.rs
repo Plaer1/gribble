@@ -69,6 +69,10 @@ pub(crate) struct RecordingInputs {
     pub opaque_canvas: bool,
     pub bitmap_rect: IntRect,
     pub publishes_recording: bool,
+    /// What the compositor clears the surface with below the recording, for a top-level traversable.
+    pub surface_clear_color: Option<Color>,
+    /// What the recording's display list is stamped with for async scrolling, but for the keyboard scroll state.
+    pub async_scrolling_metadata: Option<libcompositing_rust::ipc_types::Compositing_AsyncScrollingMetadata>,
     pub window_is_focused: bool,
     pub outline_auto_color: Color,
     pub selection_background_from_palette: Color,
@@ -82,6 +86,9 @@ pub(crate) struct RecordingInputs {
     pub document_supports_light_or_dark: bool,
     // The color scheme an SVG image renders in where neither the box that draws it nor its document opts into one.
     pub image_fallback_color_scheme: u8,
+    // Whether the document is an SVG image's, whose records go into the tapes of the documents that draw the image: the
+    // transforms, clips and effects of its boxes are recorded in the records, which name no visual context.
+    pub records_without_visual_contexts: bool,
     // The paintable the assistive technology's browse-mode focus is on, which paints the AT focus ring.
     pub accessibility_focus_target: Option<NodeSlotId>,
     pub inspector_highlight: Option<InspectorHighlight>,

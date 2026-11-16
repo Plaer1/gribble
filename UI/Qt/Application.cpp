@@ -24,6 +24,7 @@
 #include <Hub/IdentityMenu.h>
 #include <LibWebView/BrowsingSession.h>
 #include <UI/Qt/SessionStore.h>
+#include <LibWebCommon/MimeSniff/MimeType.h>
 #include <LibWebCommon/WebView/Utilities.h>
 #include <LibWebView/AutocompleteService.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -81,6 +82,7 @@
 #    include <UI/Qt/MacWindow.h>
 #    include <UI/Qt/MicrophoneAuthorizerMacOS.h>
 #    include <UI/Qt/ScrollbarPreferencesMac.h>
+#    include <UI/Qt/SoftwareUpdaterMac.h>
 #    include <UI/Qt/SpellCheckerMac.h>
 #endif
 
@@ -544,6 +546,25 @@ public:
         m_help_menu->addAction(create_application_action(*m_application_widget, application.report_website_issue_action(), IncludeActionIcon::No));
         m_help_menu->addSeparator();
         m_help_menu->addAction(create_application_action(*m_application_widget, application.open_about_page_action(), IncludeActionIcon::No));
+
+#if defined(AK_OS_MACOS)
+        if (auto* software_updater = Application::the().software_updater()) {
+            // NB: On macOS, this moves the item into the application menu, below About Ladybird.
+            auto* check_for_updates_action = make_action("Check for Updates…");
+            check_for_updates_action->setMenuRole(QAction::ApplicationSpecificRole);
+            QObject::connect(check_for_updates_action, &QAction::triggered, this, [software_updater]() {
+                software_updater->check_for_updates();
+            });
+            m_help_menu->addAction(check_for_updates_action);
+
+            auto* show_update_dialog_action = make_action("Show Update Dialog for Latest Version");
+            QObject::connect(show_update_dialog_action, &QAction::triggered, this, [software_updater]() {
+                software_updater->show_update_dialog_for_latest_version();
+            });
+            m_debug_menu->addSeparator();
+            m_debug_menu->addAction(show_update_dialog_action);
+        }
+#endif
     }
 
 #if defined(AK_OS_MACOS)
@@ -897,13 +918,15 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
 
     m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(TRY(JsonValue::from_string(state.settings_json))));
     m_data_directory = state.data_directory;
-    m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string()));
     create_session_store(state.data_directory, state.persists_sessions);
     create_history_store(state.data_directory, state.uses_sql_database);
-    // NB: Reports stay in files, which both of us read. This process keeps its own for when it crashes, and the next
-    //     launch recovers that the same as one of the Hub's.
+    m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
+
     m_browser_options.disable_sandbox = state.sandbox_is_disabled ? WebView::DisableSandbox::Yes : WebView::DisableSandbox::No;
     WebView::CrashReport::set_sandbox_is_disabled(m_browser_options.disable_sandbox);
+
+    // NB: Reports stay in files, which both of us read. This process keeps its own for when it crashes, and the next
+    //     launch recovers that the same as one of the Hub's.
     auto& crash_report_store = WebView::CrashReportStore::the();
     crash_report_store.set_directory(move(state.crash_report_directory));
     if (auto result = crash_report_store.initialize_browser_crash_handler(); result.is_error())
@@ -1114,12 +1137,13 @@ void Application::show_process_manager()
 void Application::create_platform_actions()
 {
 #ifndef LADYBIRD_HUB_IN_OWN_PROCESS
-    m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(WebView::Application::settings().serialize_json()));
-    m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(WebView::Application::profile().paths().config, "Bookmarks.json"sv).string()));
     auto& hub = WebView::Application::the();
+    m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(WebView::Application::settings().serialize_json()));
     m_data_directory = hub.profile().paths().data;
     create_session_store(WebView::Application::profile().paths().data, hub.persists_sessions());
     create_history_store(WebView::Application::profile().paths().data, WebView::Application::browser_options().disable_sql_database == WebView::DisableSQLDatabase::No);
+    m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(WebView::Application::profile().paths().config, "Bookmarks.json"sv).string(), *m_favicon_store));
+
     m_application_actions = make<ApplicationActions>(ApplicationActions::PageOptions {
         .user_agent = hub.user_agent_string(),
         .navigator_compatibility_mode = hub.navigator_compatibility_mode(),
@@ -1127,6 +1151,7 @@ void Application::create_platform_actions()
         .blocks_pop_ups = hub.blocks_pop_ups(),
         .devtools_enabled = hub.devtools_enabled(),
     });
+
     RemoteDownloads::the().set_downloads(Hub::ConnectionFromUI::downloads());
 #endif
     if (auto* hub = HubConnection::the_if_connected())
@@ -1135,6 +1160,9 @@ void Application::create_platform_actions()
         if (auto* hub = HubConnection::the_if_connected())
             hub->send_settings_changes(settings);
     };
+#if defined(AK_OS_MACOS)
+    m_software_updater = SoftwareUpdater::create();
+#endif
     m_web_ui_pages = make<WebUIPages>();
     m_bookmarks = make<Bookmarks>(*m_bookmark_store);
     m_web_ui_pages->register_page("history"_string, "History"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
@@ -2567,6 +2595,11 @@ Web::Clipboard::SystemClipboardItem Application::clipboard_item() const
         for (auto const& format : mime_data->formats()) {
             auto mime_type = ak_string_from_qstring(format);
             if (mime_type == "text/uri-list"sv)
+                continue;
+
+            // Qt can expose X11 selection targets such as SAVE_TARGETS alongside MIME types. These are clipboard
+            // protocol requests, not pasteable data, and reading them can block until Qt's Wayland pipe times out.
+            if (!Web::MimeSniff::MimeType::parse(mime_type).has_value())
                 continue;
 
             auto data = ak_byte_string_from_qbytearray(mime_data->data(format));

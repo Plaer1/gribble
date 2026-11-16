@@ -72,6 +72,11 @@ public:
 
     // While the sidebar is collapsed, the toolbar holds its toggle here; All Tabs follows the window controls.
     QWidget& sidebar_slot() { return *m_sidebar_slot; }
+    // The right sidebar's all-tabs button and toggle sit before any right-side window controls.
+    QWidget& trailing_sidebar_slot() { return *m_trailing_sidebar_slot; }
+    void restore_trailing_sidebar_slot();
+    int trailing_sidebar_slot_right_inset(bool window_controls_visible) const;
+    QWidget& window_controls() { return *m_window_controls; }
     void set_window_controls_visible(bool);
     void set_menu_button(QWidget*);
     void set_all_tabs_button(QWidget*, bool visible);
@@ -86,7 +91,7 @@ public:
 
     ToolbarArrangement arrangement() const { return m_arrangement; }
     // The sidebar's own margin plus the given inset keeps the toolbar's contents clear of the sidebar's edges.
-    void set_arrangement(ToolbarArrangement, int sidebar_inset = 0);
+    void set_arrangement(ToolbarArrangement, bool window_controls_on_left, int sidebar_inset = 0);
     QWidget& sidebar_footer() { return *m_sidebar_footer; }
     QWidget& navigation_buttons() { return *m_navigation_buttons; }
     static int navigation_buttons_width_in_sidebar();
@@ -185,6 +190,7 @@ private:
     QWidget* m_field_slot { nullptr };
     QWidget* m_suggestions_area { nullptr };
     bool m_window_controls_visible { false };
+    bool m_window_controls_on_left { false };
     int m_sidebar_inset { 0 };
     int m_sidebar_footer_leading_room { 0 };
     qreal m_contents_opacity { 1 };
@@ -198,6 +204,7 @@ private:
     PerformanceMonitorWidget* m_performance_monitor { nullptr };
     QWidget* m_window_controls_separator { nullptr };
     QWidget* m_sidebar_slot { nullptr };
+    QWidget* m_trailing_sidebar_slot { nullptr };
     QWidget* m_window_controls { nullptr };
     QToolButton* m_minimize_window_button { nullptr };
     QToolButton* m_maximize_window_button { nullptr };

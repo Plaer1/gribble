@@ -11,7 +11,6 @@ endif()
 ladybird_test_suite(LibWeb)
 
 set(TEST_SOURCES
-    BenchmarkDisplayListRecording.cpp
     TestBlobBytes.cpp
     TestContentBlocker.cpp
     TestPackagedScriptletCatalog.cpp
@@ -35,6 +34,7 @@ set(TEST_SOURCES
     TestFetchController.cpp
     TestFetchControllerRegistry.cpp
     TestFetchEngineMessages.cpp
+    TestFetchEngineRecord.cpp
     TestFetchExecutor.cpp
     TestFetchResponse.cpp
     TestFetchTaskDestination.cpp

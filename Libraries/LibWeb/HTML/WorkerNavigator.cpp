@@ -27,11 +27,6 @@ WorkerNavigator::WorkerNavigator(WorkerGlobalScope& global_scope)
 
 WorkerNavigator::~WorkerNavigator() = default;
 
-URL::URL WorkerNavigator::navigator_id_url() const
-{
-    return m_global_scope->url();
-}
-
 void WorkerNavigator::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
@@ -46,7 +41,7 @@ void WorkerNavigator::visit_edges(GC::Cell::Visitor& visitor)
 GC::Ref<NavigatorUAData> WorkerNavigator::user_agent_data()
 {
     if (!m_user_agent_data)
-        m_user_agent_data = NavigatorUAData::create(navigator_id_settings_object(), navigator_id_url());
+        m_user_agent_data = NavigatorUAData::create(navigator_id_settings_object());
     return *m_user_agent_data;
 }
 

@@ -36,6 +36,7 @@
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/Checks.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
+#include <LibWeb/Fetch/Fetching/FetchEventSink.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Fetching/NetworkBodyPump.h>
 #include <LibWeb/Fetch/Fetching/PendingResponse.h>
@@ -86,7 +87,6 @@
 #include <LibWeb/Streams/TransformStream.h>
 #include <LibWeb/UpgradeInsecureRequests/AbstractOperations.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
-#include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOrUtils.h>
 #include <LibWebCommon/Fetch/Infrastructure/DataURL.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
@@ -197,14 +197,6 @@ public:
                 m_usage = adopt_ref(*new HTTP::MemoryCacheUsage);
             return HTTP::MemoryCache::create(*m_usage);
         });
-    }
-
-    HTTP::MemoryCache* get_if_exists(Utf16String const& key)
-    {
-        auto it = m_cache.find(key);
-        if (it == m_cache.end())
-            return nullptr;
-        return it->value.ptr();
     }
 
     // NB: Each agent has one, as a cache entry can only be used on one thread.
@@ -326,13 +318,6 @@ static void store_response_in_cache(HTTP::MemoryCache& http_cache, Infrastructur
     http_cache.create_entry(request.current_url(), request.method(), request.header_list(), request.request_time(), response.status(), response.status_message(), response.header_list());
 }
 
-// Ends the delivery of a response's body that the fetch will not read.
-static void stop_discarded_response_body(Infrastructure::FetchController& controller, Infrastructure::Response const& response)
-{
-    response.release_request_transfer_lease();
-    controller.stop_body_transport();
-}
-
 // https://fetch.spec.whatwg.org/#concept-fetch
 GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure::Request& request, Infrastructure::FetchAlgorithms const& algorithms, UseParallelQueue use_parallel_queue, CreateResponseBodyTransferLease create_response_body_transfer_lease)
 {
@@ -389,6 +374,8 @@ GC::Ref<Infrastructure::FetchController> fetch(JS::Realm& realm, Infrastructure:
     auto fetch_params = Infrastructure::FetchParams::create(controller, request, algorithms, timing_info, current_loader_config());
     controller->set_task_destination(task_destination);
     controller->set_keepalive(request.keepalive());
+    // AD-HOC: A fetch's network requests are loaded and reported for the page of the realm that starts it.
+    controller->set_page(Bindings::principal_host_defined_page(realm));
     fetch_params->set_cross_origin_isolated_capability(cross_origin_isolated_capability);
     fetch_params->set_has_response_body_transfer_lease(create_response_body_transfer_lease == CreateResponseBodyTransferLease::Yes);
 
@@ -640,7 +627,7 @@ GC::Ptr<PendingResponse> main_fetch(JS::Realm& realm, Infrastructure::FetchParam
     auto request = fetch_params.request();
 
     if (WebDriver::BiDi::network_events_enabled())
-        WebDriver::BiDi::initialize_network_request(*request);
+        WebDriver::BiDi::initialize_network_request(fetch_params);
 
     // 2. Let response be null.
     RefPtr<Infrastructure::Response> response;
@@ -844,7 +831,9 @@ GC::Ptr<PendingResponse> main_fetch(JS::Realm& realm, Infrastructure::FetchParam
     }
 
     // 11. If recursive is false, then run the remaining steps in parallel.
-    auto in_parallel_steps = GC::create_function<void()>(GC::Heap::the(), GC::captures(realm, NonnullRefPtr { fetch_params }, fetch_params.controller(), request, response, get_response), [](auto& realm, NonnullRefPtr<Infrastructure::FetchParams const>& fetch_params, GC::Ref<Infrastructure::FetchController>& controller, NonnullRefPtr<Infrastructure::Request>& request, RefPtr<Infrastructure::Response>& response, GC::Ref<GC::Function<GC::Ref<PendingResponse>()>>& get_response) {
+    auto in_parallel_steps = GC::create_function<void(NonnullRefPtr<Engine::FetchEngineRecord>)>(GC::Heap::the(), GC::captures(realm, NonnullRefPtr { fetch_params }, fetch_params.controller(), request, response, get_response), [](auto& realm, NonnullRefPtr<Infrastructure::FetchParams const>& fetch_params, GC::Ref<Infrastructure::FetchController>& controller, NonnullRefPtr<Infrastructure::Request>& request, RefPtr<Infrastructure::Response>& response, GC::Ref<GC::Function<GC::Ref<PendingResponse>()>>& get_response, NonnullRefPtr<Engine::FetchEngineRecord> engine_record) {
+        fetch_params->set_engine_record(move(engine_record));
+
         // 12. If response is null, then set response to the result of running the steps corresponding to the first
         //     matching statement:
         auto pending_response = PendingResponse::create(controller, Infrastructure::Response::create());
@@ -943,7 +932,7 @@ GC::Ptr<PendingResponse> main_fetch(JS::Realm& realm, Infrastructure::FetchParam
                     // - should internalResponse to request be blocked due to nosniff
                     || Infrastructure::should_response_to_request_be_blocked_due_to_nosniff(internal_response, request) == Infrastructure::RequestOrResponseBlocking::Blocked)) {
                 // then set response and internalResponse to a network error.
-                stop_discarded_response_body(*controller, *internal_response);
+                fetch_params->discard_response_body(*internal_response);
                 response = internal_response = Infrastructure::Response::network_error("Response was blocked"_string);
             }
 
@@ -957,7 +946,7 @@ GC::Ptr<PendingResponse> main_fetch(JS::Realm& realm, Infrastructure::FetchParam
                 && internal_response->status() == 206
                 && internal_response->range_requested()
                 && !request->header_list()->contains("Range"sv)) {
-                stop_discarded_response_body(*controller, *internal_response);
+                fetch_params->discard_response_body(*internal_response);
                 response = internal_response = Infrastructure::Response::network_error("Response has status 206 and 'range-requested' flag set, but request has no 'Range' header"_string);
             }
 
@@ -1009,17 +998,21 @@ GC::Ptr<PendingResponse> main_fetch(JS::Realm& realm, Infrastructure::FetchParam
     });
     auto& agent = HTML::relevant_agent(realm.global_object());
     auto fetch_id = agent.fetch_controller_registry.defer_main_fetch_steps(in_parallel_steps);
-    auto start_fetch_input = fetch_params.start_fetch_input(fetch_id);
-    agent.fetch_executor->post(Engine::Command::StartFetch { move(start_fetch_input) });
+    auto controller = fetch_params.controller();
+    auto& fetch_executor = *agent.fetch_executor;
+    controller->set_started_fetch(fetch_id, fetch_executor);
+    auto event_sink = make<FetchEventSink>(*controller);
+    auto start_fetch_input = fetch_params.start_fetch_input(fetch_id, move(event_sink));
+    fetch_executor.post(Engine::Command::StartFetch { move(start_fetch_input) });
 
     return GC::Ptr<PendingResponse> {};
 }
 
-void run_deferred_main_fetch_steps(Engine::FetchId fetch_id)
+void run_deferred_main_fetch_steps(Engine::FetchId fetch_id, NonnullRefPtr<Engine::FetchEngineRecord> engine_record)
 {
     // An agent's fetch engine runs on the agent's thread.
     auto steps = HTML::surrounding_agent().fetch_controller_registry.take_deferred_main_fetch_steps(fetch_id);
-    steps->function()();
+    steps->function()(move(engine_record));
 }
 
 using RequestEnvironment = Variant<Empty, NonnullRefPtr<Infrastructure::ReservedClientContextSnapshot const>, NonnullRefPtr<Infrastructure::ClientContextSnapshot const>>;
@@ -1173,7 +1166,7 @@ void fetch_response_handover(JS::Realm& realm, Infrastructure::FetchParams const
             //    request’s URL, request’s initiator type, global, cacheState, bodyInfo, and responseStatus.
             if (fetch_params->request()->initiator_type().has_value()) {
                 auto initiator_type = Infrastructure::initiator_type_to_string(fetch_params->request()->initiator_type().value());
-                ResourceTiming::PerformanceResourceTiming::mark_resource_timing(timing_info, utf16_string_from_url_ascii(fetch_params->request()->url().serialize()), initiator_type, global, cache_state, body_info, response_status);
+                ResourceTiming::mark_resource_timing(timing_info, utf16_string_from_url_ascii(fetch_params->request()->url().serialize()), initiator_type, global, cache_state, body_info, response_status);
             }
         }));
     });
@@ -1262,7 +1255,7 @@ void fetch_response_handover(JS::Realm& realm, Infrastructure::FetchParams const
     auto algorithms = controller->algorithms();
 
     // NB: Nobody reads the body of a fetch stopped before its handover.
-    auto body_intent = fetch_params.control_block().state() == Infrastructure::FetchControlBlock::State::Stopped
+    auto body_intent = fetch_params.control_block().is_stopped()
         ? Engine::BodyIntent::DrainAndDiscard
         : fetch_params.control_block().body_intent();
 
@@ -1437,7 +1430,7 @@ void fetch_response_handover(JS::Realm& realm, Infrastructure::FetchParams const
             if (internal_response->body()->source().has_value() || has_whole_body) {
                 // NB: process_body() reads the body's source itself and ignores the bytes passed here.
                 success_steps->function()({});
-                fetch_params.controller()->stop_body_transport();
+                fetch_params.stop_body_transport();
             } else {
                 auto reader = body_view->stream()->get_a_reader();
                 if (reader.is_exception()) {
@@ -1881,7 +1874,7 @@ GC::Ref<PendingResponse> http_fetch(JS::Realm& realm, Infrastructure::FetchParam
             //       a service worker for that matter, it is applied here.
             if (request->response_tainting() == Infrastructure::Request::ResponseTainting::CORS
                 && !cors_check(request, *response)) {
-                stop_discarded_response_body(*controller, *response);
+                fetch_params->discard_response_body(*response);
                 returned_pending_response->resolve(Infrastructure::Response::network_error("Request with 'cors' response tainting failed CORS check"_string));
                 return;
             }
@@ -1904,7 +1897,7 @@ GC::Ref<PendingResponse> http_fetch(JS::Realm& realm, Infrastructure::FetchParam
         if (!internal_response->is_network_error()
             && (request->response_tainting() == Infrastructure::Request::ResponseTainting::Opaque || response->type() == Infrastructure::Response::Type::Opaque)
             && cross_origin_resource_policy_check(request->origin().get<URL::Origin>(), client_embedder_policy, *internal_response) == Infrastructure::RequestOrResponseBlocking::Blocked) {
-            stop_discarded_response_body(*controller, *internal_response);
+            fetch_params->discard_response_body(*internal_response);
             returned_pending_response->resolve(Infrastructure::Response::network_error("Response was blocked by cross-origin resource policy check"_string));
             return;
         }
@@ -1995,7 +1988,7 @@ GC::Ptr<PendingResponse> http_redirect_fetch(JS::Realm& realm, Infrastructure::F
     // AD-HOC: Navigation responses have a RequestServer transfer lease so they can move through the UI process.
     //         This response will be discarded in favor of either a network error or the redirect response, so
     //         release its lease and stop the request if it is still active.
-    stop_discarded_response_body(*fetch_params.controller(), *internal_response);
+    fetch_params.discard_response_body(*internal_response);
 
     // 5. If locationURL is failure, then return a network error.
     if (location_url_or_error.is_error())
@@ -2047,10 +2040,7 @@ GC::Ptr<PendingResponse> http_redirect_fetch(JS::Realm& realm, Infrastructure::F
         // 1. Set request’s method to `GET` and request’s body to null.
         request->set_method("GET"sv);
         request->set_body({});
-        if (auto state = request->webdriver_bidi_network_request(); state && state->request_header_overrides) {
-            request->header_list()->delete_("Content-Length"sv);
-            state->request_header_overrides->delete_("Content-Length"sv);
-        }
+        WebDriver::BiDi::remove_network_request_content_length_override(fetch_params);
 
         static constexpr Array request_body_header_names {
             "Content-Encoding"sv,
@@ -2173,7 +2163,7 @@ static void process_http_network_or_cache_response(JS::Object& global_object, In
             // 1. If request’s body’s source is null, then return a network error.
             auto source = request->body().get<Infrastructure::FetchBody>().source();
             if (!source.has_value()) {
-                stop_discarded_response_body(*fetch_params.controller(), *response);
+                fetch_params.discard_response_body(*response);
                 returned_pending_response->resolve(Infrastructure::Response::network_error("Request has body but no body source"_string));
                 return;
             }
@@ -2186,7 +2176,7 @@ static void process_http_network_or_cache_response(JS::Object& global_object, In
         if (!request->use_url_credentials() || is_authentication_fetch == IsAuthenticationFetch::Yes) {
             // 1. If fetchParams is canceled, then return the appropriate network error for fetchParams.
             if (fetch_params.is_canceled()) {
-                stop_discarded_response_body(*fetch_params.controller(), *response);
+                fetch_params.discard_response_body(*response);
                 returned_pending_response->resolve(Infrastructure::Response::appropriate_network_error(fetch_params));
                 return;
             }
@@ -2196,7 +2186,7 @@ static void process_http_network_or_cache_response(JS::Object& global_object, In
                 if (!intercepts.is_empty()) {
                     WebDriver::BiDi::block_network_request(fetch_params, response, "authRequired"_string, move(intercepts), WebDriver::BiDi::NetworkContinuation::create(realm.heap(), GC::create_function(realm.heap(), GC::captures(realm, NonnullRefPtr { fetch_params }, http_request, returned_pending_response, is_authentication_fetch, is_new_connection_fetch, include_credentials), [](auto& realm, auto& fetch_params, auto& http_request, auto& returned_pending_response, auto& is_authentication_fetch, auto& is_new_connection_fetch, auto& include_credentials, WebDriver::BiDi::NetworkContinuationAction action, RefPtr<Infrastructure::Response> continued_response) {
                         if (action == WebDriver::BiDi::NetworkContinuationAction::ProvideCredentials) {
-                            stop_discarded_response_body(*fetch_params->controller(), *continued_response);
+                            fetch_params->discard_response_body(*continued_response);
                             auto pending_response = http_network_or_cache_fetch(realm, *fetch_params, IsAuthenticationFetch::Yes);
                             pending_response->when_loaded(GC::create_function(GC::Heap::the(), GC::captures(returned_pending_response), [](GC::Ref<PendingResponse>& returned_pending_response, NonnullRefPtr<Infrastructure::Response> response) { returned_pending_response->resolve(response); }));
                         } else if (first_is_one_of(action, WebDriver::BiDi::NetworkContinuationAction::CancelAuthentication, WebDriver::BiDi::NetworkContinuationAction::Fail, WebDriver::BiDi::NetworkContinuationAction::ProvideResponse)) {
@@ -2214,14 +2204,14 @@ static void process_http_network_or_cache_response(JS::Object& global_object, In
             //           respectively, in request’s window.
             // FIXME: 3. Set the username given request’s current URL and username.
             // FIXME: 4. Set the password given request’s current URL and password.
-            stop_discarded_response_body(*fetch_params.controller(), *response);
+            fetch_params.discard_response_body(*response);
             dbgln("Fetch: Username/password prompt is not implemented. Aborting the request.");
             returned_pending_response->resolve(Infrastructure::Response::aborted_network_error());
             return;
         }
 
         // 4. Set response to the result of running HTTP-network-or-cache fetch given fetchParams and true.
-        stop_discarded_response_body(*fetch_params.controller(), *response);
+        fetch_params.discard_response_body(*response);
         inner_pending_response = http_network_or_cache_fetch(realm, fetch_params, IsAuthenticationFetch::Yes);
     }
 
@@ -2309,9 +2299,13 @@ static GC::Ref<PendingResponse> continue_http_network_or_cache_fetch(JS::Object&
         pending_forward_response = PendingResponse::create(fetch_params, Infrastructure::Response::create());
     }
 
-    // AD-HOC: If the controller is already in the non-spec Stopped state, we should cancel the network request immediately.
-    if (http_fetch_params->control_block().state() == Infrastructure::FetchControlBlock::State::Stopped)
-        http_fetch_params->controller()->stop_fetch();
+    // AD-HOC: If the controller is already in the non-spec Stopped state, we should report the stop for this request and
+    //         cancel the network request immediately.
+    if (http_fetch_params->control_block().is_stopped()) {
+        if (WebDriver::BiDi::network_events_enabled())
+            WebDriver::BiDi::network_fetch_error(fetch_params, "Fetch was stopped"sv);
+        http_fetch_params->stop_body_transport();
+    }
 
     auto returned_pending_response = PendingResponse::create(fetch_params);
 
@@ -2357,9 +2351,8 @@ static GC::Ref<PendingResponse> continue_http_network_or_cache_fetch(JS::Object&
         response->set_url_list(http_request->url_list());
 
         if (WebDriver::BiDi::network_events_enabled()) {
-            // NB: Instrumentation may have been enabled after httpRequest was cloned. The controller's original
-            //     request must share the identity reported by the prepared request, including on cancellation.
-            WebDriver::BiDi::synchronize_network_request(*fetch_params->request(), *http_request);
+            // NB: Instrumentation may have been enabled after httpRequest was cloned.
+            WebDriver::BiDi::initialize_network_request_with_its_navigable(*http_fetch_params);
             auto intercepts = WebDriver::BiDi::get_network_intercepts(*http_fetch_params, "responseStarted"sv);
             if (!response->is_network_error() && !intercepts.is_empty()) {
                 WebDriver::BiDi::block_network_request(*http_fetch_params, response, "responseStarted"_string, move(intercepts), WebDriver::BiDi::NetworkContinuation::create(realm.heap(), GC::create_function(realm.heap(), GC::captures(realm, fetch_params, http_request, returned_pending_response, is_authentication_fetch, is_new_connection_fetch, include_credentials), [](auto& realm, auto& fetch_params, auto& http_request, auto& returned_pending_response, auto& is_authentication_fetch, auto& is_new_connection_fetch, auto& include_credentials, WebDriver::BiDi::NetworkContinuationAction, RefPtr<Infrastructure::Response> continued_response) {
@@ -2392,10 +2385,10 @@ GC::Ref<PendingResponse> http_network_or_cache_fetch(JS::Realm& realm, Infrastru
     auto request_identity = Identity::identity_for_request(realm, *request);
 
     if (WebDriver::BiDi::network_events_enabled())
-        WebDriver::BiDi::initialize_network_request(*request);
+        WebDriver::BiDi::initialize_network_request(fetch_params);
 
     if (WebDriver::BiDi::network_configuration_enabled())
-        WebDriver::BiDi::apply_network_cache_behavior(*request);
+        WebDriver::BiDi::apply_network_cache_behavior(fetch_params);
 
     // 2. Let httpFetchParams be null.
     RefPtr<Infrastructure::FetchParams const> http_fetch_params;
@@ -2441,8 +2434,6 @@ GC::Ref<PendingResponse> http_network_or_cache_fetch(JS::Realm& realm, Infrastru
             //       source is null as only a single body is needed in that case. E.g., when request’s body’s source
             //       is null, redirects and authentication will end up failing the fetch.
             http_request = request->clone();
-            // NB: Existing interception overrides still apply after subscriptions or intercepts are removed.
-            http_request->set_webdriver_bidi_network_request(request->webdriver_bidi_network_request());
 
             // 2. Set httpFetchParams to a copy of fetchParams.
             auto new_http_fetch_params = Infrastructure::FetchParams::copy(fetch_params);
@@ -2543,10 +2534,11 @@ GC::Ref<PendingResponse> http_network_or_cache_fetch(JS::Realm& realm, Infrastru
         if (!http_request->header_list()->contains("User-Agent"sv)) {
             // 1. Let userAgent be httpRequest’s client’s environment default `User-Agent` value.
             // FIXME: Honor WebDriver BiDi emulated User-Agent.
-            // AD-HOC: The user's identity policy chooses the value per page and site; see Identity/RuntimeIdentity.h.
-            auto user_agent = request_identity
-                ? Identity::user_agent_for_url(request_identity.ptr(), fetch_params.loader_config(), http_request->current_url()).to_byte_string()
-                : Infrastructure::default_user_agent_value(fetch_params.loader_config(), http_request->current_url());
+            // Honor an explicit identity override; otherwise retain Fetch's request-aware default, including its
+            // top-level-origin policy for subresources and nested navigations.
+            auto user_agent = request_identity && request_identity->identity.user_agent.has_value()
+                ? request_identity->identity.user_agent->to_byte_string()
+                : Infrastructure::default_user_agent_value(fetch_params.loader_config(), *http_request).to_byte_string();
 
             // 2. Append (`User-Agent`, userAgent) to httpRequest’s header list.
             http_request->header_list()->append({ "User-Agent"sv, move(user_agent) });
@@ -2659,9 +2651,10 @@ GC::Ref<PendingResponse> http_network_or_cache_fetch(JS::Realm& realm, Infrastru
         // FIXME: 22. If there’s a proxy-authentication entry, use it as appropriate.
         // NOTE: This intentionally does not depend on httpRequest’s credentials mode.
 
-        WebDriver::BiDi::apply_network_request_header_overrides(*http_request);
+        // NB: Existing interception overrides still apply after subscriptions or intercepts are removed.
+        WebDriver::BiDi::apply_network_request_header_overrides(*http_fetch_params);
         if (WebDriver::BiDi::network_configuration_enabled())
-            WebDriver::BiDi::apply_network_extra_headers(*http_request);
+            WebDriver::BiDi::apply_network_extra_headers(*http_fetch_params);
 
         // 23. Set httpCache to the result of determining the HTTP cache partition, given httpRequest.
         http_cache = determine_the_http_cache_partition(*http_request);
@@ -2759,53 +2752,13 @@ static URL::URL content_blocker_source_url_for_request(Infrastructure::Request& 
     return request.current_url();
 }
 
-namespace {
-
-// A network response's body channel and the objects that fill it from the transport.
-struct NetworkBody {
-    NonnullRefPtr<Engine::FetchByteChannel> channel;
-    NonnullRefPtr<Engine::FetchBodyDeliveryGate> delivery_gate;
-    GC::Ref<NetworkBodyPump> body_pump;
-};
-
-}
-
-// https://fetch.spec.whatwg.org/#concept-http-network-fetch
-// NB: Step 9 of HTTP-network fetch. Steps 10 to 13 run in create_body_from_channel(), when the body's view is made.
-static NetworkBody create_network_body(RefPtr<Infrastructure::FetchParams const> fetch_params, Engine::FetchBodyDeliveryGate::NavigationHold navigation_hold, RefPtr<HTTP::MemoryCache> http_cache)
-{
-    // 9. Let buffer be an empty byte sequence.
-    // NB: The buffer is the FetchByteChannel; its watermarks are the user-agent-chosen lower and upper limits.
-    static constexpr Engine::FetchByteChannel::Watermarks network_body_watermarks { .low = 256 * KiB, .high = 1 * MiB };
-    auto delivery_gate = Engine::FetchBodyDeliveryGate::create(navigation_hold);
-    auto channel = Engine::FetchByteChannel::create(network_body_watermarks, delivery_gate->create_channel_sink());
-    delivery_gate->grant_credit(channel->initial_credit());
-
-    auto body_pump = GC::Heap::the().allocate<NetworkBodyPump>(move(fetch_params), channel, delivery_gate, move(http_cache));
-
-    return { move(channel), move(delivery_gate), body_pump };
-}
-
-// The gate detaches before the channel's ending reaches it.
-static void tear_down_network_body(Engine::FetchBodyDeliveryGate& delivery_gate, Engine::FetchByteChannel& channel, Requests::Request::TeardownReason reason)
-{
-    delivery_gate.detach_transport();
-    switch (reason) {
-    case Requests::Request::TeardownReason::Stopped:
-        (void)channel.cancel();
-        return;
-    case Requests::Request::TeardownReason::Transferred:
-        (void)channel.transfer_out();
-        return;
-    }
-    VERIFY_NOT_REACHED();
-}
-
 NonnullRefPtr<Engine::WholeBodyTransport> create_whole_body_transport(Engine::FetchBodyDeliveryGate& delivery_gate, Engine::FetchByteChannel& channel)
 {
     auto transport = Engine::WholeBodyTransport::create();
     transport->set_on_stop([delivery_gate = NonnullRefPtr { delivery_gate }, channel = NonnullRefPtr { channel }] {
-        tear_down_network_body(*delivery_gate, *channel, Requests::Request::TeardownReason::Stopped);
+        // The gate detaches before the channel's ending reaches it.
+        delivery_gate->detach_transport();
+        (void)channel->cancel();
     });
     return transport;
 }
@@ -2834,30 +2787,28 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, I
     HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
     // Only the bytes the navigation sniffs are delivered until it decides what the response becomes.
-    auto network_body = create_network_body(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held, nullptr);
-    network_body.body_pump->set_response(response);
+    auto body_pump = GC::make_root(NetworkBodyPump::create(nullptr, Engine::FetchBodyDeliveryGate::NavigationHold::Held, nullptr));
+    body_pump->set_response(response);
 
-    auto channel = network_body.channel;
-    auto delivery_gate = network_body.delivery_gate;
+    auto delivery_gate = body_pump->delivery_gate();
     if (!preloaded_prefix.is_empty()) {
         // These bytes have already been consumed by the browser-owned capture. Charge exactly their size against the
         // navigation hold and pass them through the native response pump before attaching the remaining transport.
         delivery_gate->release_hold_up_to(preloaded_prefix.size());
-        network_body.body_pump->handle_network_data(Requests::ResponseData::from_bytes(preloaded_prefix));
+        body_pump->handle_network_data(Requests::ResponseData::from_bytes(preloaded_prefix));
     }
 
     auto network_transport = Engine::NetworkTransportHandle::create(*request);
-    delivery_gate->attach_transport(network_transport);
+    body_pump->delivery_gate()->attach_transport(network_transport);
     // The observer hears the body's end at most once.
     auto network_settled = GC::make_root(on_network_settled);
-    network_transport->set_on_teardown([delivery_gate, channel, network_settled](Requests::Request::TeardownReason reason) {
-        tear_down_network_body(*delivery_gate, *channel, reason);
+    network_transport->set_on_teardown([body_pump, network_settled](Requests::Request::TeardownReason reason) {
+        body_pump->handle_network_teardown(reason);
         // A body that moves to another owner is reported there.
         if (reason == Requests::Request::TeardownReason::Stopped)
             network_settled->function()("Transferred navigation response was stopped"sv);
     });
 
-    auto body_pump = GC::make_root(network_body.body_pump);
     auto cross_origin_isolated_capability = Bindings::principal_host_defined_environment_settings_object(realm).cross_origin_isolated_capability();
     request->set_unbuffered_request_callbacks(
         [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) { },
@@ -2867,9 +2818,7 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, I
         [body_pump](Core::ImmutableBytes data) {
             body_pump->set_cached_response_body(move(data));
         },
-        [body_pump, delivery_gate, timing_info, cross_origin_isolated_capability, network_settled](u64, Requests::RequestTimingInfo const& request_timing_info, Optional<Requests::NetworkError> network_error) {
-            delivery_gate->detach_transport();
-
+        [body_pump, timing_info, cross_origin_isolated_capability, network_settled](u64, Requests::RequestTimingInfo const& request_timing_info, Optional<Requests::NetworkError> network_error) {
             if (network_error.has_value()) {
                 network_settled->function()("Transferred navigation response failed"sv);
                 body_pump->handle_network_error("Transferred navigation response failed"sv);
@@ -2880,18 +2829,40 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(JS::Realm& realm, I
                     timing_info->update_final_timings(request_timing_info, cross_origin_isolated_capability);
                     timing_info->set_end_time(HighResolutionTime::unsafe_shared_current_time());
                 }
-                body_pump->handle_network_complete(static_cast<u64>(max<i64>(request_timing_info.encoded_body_size, 0)));
+                body_pump->handle_network_complete(request_timing_info.encoded_body_size);
                 network_settled->function()({});
             }
         });
 
-    response.set_body(Infrastructure::ResponseBody { channel, {} });
+    response.set_body(Infrastructure::ResponseBody { body_pump->channel(), {} });
     response.set_network_transport({
         .handle = move(network_transport),
-        .body_delivery_gate = move(delivery_gate),
-        .body_channel = move(channel),
+        .body_delivery_gate = body_pump->delivery_gate(),
+        .body_channel = body_pump->channel(),
     });
     return create_body_view(realm, response, nullptr);
+}
+
+static Engine::Event::NetworkActivity::RequestStarted network_request_started(LoadRequest const& load_request, Infrastructure::Request const& request)
+{
+    Core::ImmutableBytes body;
+    if (auto const* fetch_body = request.body().get_pointer<Infrastructure::FetchBody>(); fetch_body && fetch_body->source().has_value())
+        body = *fetch_body->source();
+
+    Optional<String> initiator_type;
+    if (load_request.initiator_type().has_value())
+        initiator_type = MUST(Infrastructure::initiator_type_to_string(*load_request.initiator_type()).view().to_utf8());
+
+    return {
+        .url = load_request.url().value(),
+        .method = load_request.method(),
+        .headers = load_request.headers().headers(),
+        .body = move(body),
+        .initiator_type = move(initiator_type),
+        .referrer_policy = load_request.referrer_policy(),
+        .is_navigation_request = load_request.is_navigation_request(),
+        .priority = load_request.priority(),
+    };
 }
 
 // https://fetch.spec.whatwg.org/#concept-http-network-fetch
@@ -2908,8 +2879,8 @@ GC::Ref<PendingResponse> nonstandard_resource_loader_file_or_http_network_fetch(
     (void)is_new_connection_fetch;
 
     auto request = fetch_params.request();
-
-    auto& page = Bindings::principal_host_defined_page(realm);
+    auto* engine_record = fetch_params.engine_record();
+    VERIFY(engine_record);
 
     auto load_request_headers = request->header_list();
     if (g_disk_cache_enabled_for_navigations_for_testing && request->mode() == Infrastructure::Request::Mode::Navigate) {
@@ -2919,7 +2890,7 @@ GC::Ref<PendingResponse> nonstandard_resource_loader_file_or_http_network_fetch(
 
     LoadRequest load_request { move(load_request_headers) };
     load_request.set_url(request->current_url());
-    load_request.set_page(page);
+    load_request.set_page(fetch_params.controller()->page());
     load_request.set_method(request->method());
     load_request.set_cache_mode(request->cache_mode());
     load_request.set_include_credentials(include_credentials);
@@ -2966,19 +2937,32 @@ GC::Ref<PendingResponse> nonstandard_resource_loader_file_or_http_network_fetch(
 
     HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
-    // NB: Step 9 runs in create_network_body().
+    // NB: Step 9 runs in NetworkBodyPump::create().
     auto navigation_hold = fetch_params.has_response_body_transfer_lease()
         ? Engine::FetchBodyDeliveryGate::NavigationHold::Held
         : Engine::FetchBodyDeliveryGate::NavigationHold::None;
-    auto network_body = create_network_body(&fetch_params, navigation_hold, http_cache);
-    auto channel = network_body.channel;
-    auto delivery_gate = network_body.delivery_gate;
-    auto body_pump = network_body.body_pump;
+    auto body_pump = NetworkBodyPump::create(&fetch_params, navigation_hold, http_cache);
 
     // A load without a RequestServer request, such as one for a file: URL, hands over its whole body at once.
-    auto whole_body_transport = create_whole_body_transport(*delivery_gate, *channel);
+    auto whole_body_transport = create_whole_body_transport(*body_pump->delivery_gate(), *body_pump->channel());
 
-    auto on_headers_received = GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { fetch_params }, pending_response, request, body_pump, channel, delivery_gate, whole_body_transport, http_cache), [](auto& fetch_params, auto& pending_response, auto& request, auto& body_pump, auto& channel, auto& delivery_gate, auto& whole_body_transport, auto& http_cache, Engine::NetworkTransportHandle* network_transport, HTTP::HeaderList const& response_headers, Optional<u32> status_code, Optional<String> const& reason_phrase, Requests::CacheState cache_state) {
+    auto on_headers_received = GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { fetch_params }, NonnullRefPtr { *engine_record }, pending_response, request, body_pump, whole_body_transport, http_cache), [](auto& fetch_params, auto& engine_record, auto& pending_response, auto& request, auto& body_pump, auto& whole_body_transport, auto& http_cache, Engine::NetworkTransportHandle* network_transport, HTTP::HeaderList const& response_headers, Optional<u32> status_code, Optional<String> const& reason_phrase, Requests::CacheState cache_state) {
+        // 8. Run these steps, but abort when fetchParams is canceled:
+        // AD-HOC: A stopped fetch is not canceled, but takes no more headers either. A load without a RequestServer
+        //         request takes its headers regardless.
+        if (network_transport && !fetch_params->control_block().is_ongoing())
+            return;
+
+        if (network_transport) {
+            Engine::Event::NetworkActivity::ResponseHeaders headers {
+                .status_code = status_code.value_or(0),
+                .reason_phrase = reason_phrase,
+                .headers = response_headers.headers(),
+                .cache_state = cache_state,
+            };
+            engine_record->report_network_activity(network_transport->request_id(), move(headers));
+        }
+
         if (pending_response->is_resolved()) {
             // RequestServer will send us the response headers twice, the second time being for HTTP trailers. This
             // fetch algorithm is not interested in trailers, so just drop them here.
@@ -3013,13 +2997,13 @@ GC::Ref<PendingResponse> nonstandard_resource_loader_file_or_http_network_fetch(
         if (network_transport) {
             response->set_network_transport({
                 .handle = *network_transport,
-                .body_delivery_gate = delivery_gate,
-                .body_channel = channel,
+                .body_delivery_gate = body_pump->delivery_gate(),
+                .body_channel = body_pump->channel(),
             });
         } else {
             // A body without a RequestServer request is never held for its navigation.
-            delivery_gate->release_hold();
-            whole_body_transport->attach_to(delivery_gate);
+            body_pump->delivery_gate()->release_hold();
+            whole_body_transport->attach_to(*body_pump->delivery_gate());
         }
 
         (void)request;
@@ -3038,7 +3022,7 @@ GC::Ref<PendingResponse> nonstandard_resource_loader_file_or_http_network_fetch(
 
         // 14. Set response’s body to a new body whose stream is stream.
         // NB: The stream is made from the channel when the body's view is made.
-        response->set_body(Infrastructure::ResponseBody { channel, {} });
+        response->set_body(Infrastructure::ResponseBody { body_pump->channel(), {} });
 
         // NB: HTTP-network-or-cache fetch's "Store httpRequest and forwardResponse in httpCache" runs here, as the
         //     headers arrive, so that the entry exists before the end of the body finalizes it.
@@ -3055,7 +3039,12 @@ GC::Ref<PendingResponse> nonstandard_resource_loader_file_or_http_network_fetch(
         body_pump->handle_network_data(move(data));
     });
 
-    auto on_data_received = GC::create_function(GC::Heap::the(), GC::captures(deliver_body_data, whole_body_transport), [](auto& deliver_body_data, auto& whole_body_transport, Requests::ResponseData data) {
+    auto on_data_received = GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { fetch_params.control_block() }, NonnullRefPtr { *engine_record }, deliver_body_data, whole_body_transport), [](auto& control_block, auto& engine_record, auto& deliver_body_data, auto& whole_body_transport, Engine::NetworkTransportHandle* network_transport, Requests::ResponseData data) {
+        if (network_transport && control_block->is_ongoing() && engine_record->network_activity_observers().has_devtools_client()) {
+            Engine::Event::NetworkActivity::ResponseBodyBytes body_bytes { MUST(Core::ImmutableBytes::copy(data.bytes())) };
+            engine_record->report_network_activity(network_transport->request_id(), move(body_bytes));
+        }
+
         if (!whole_body_transport->is_attached()) {
             deliver_body_data->function()(move(data));
             return;
@@ -3071,13 +3060,12 @@ GC::Ref<PendingResponse> nonstandard_resource_loader_file_or_http_network_fetch(
         body_pump->set_cached_response_body(move(data));
     });
 
-    auto complete_load = GC::create_function(GC::Heap::the(), GC::captures(realm, pending_response, body_pump, delivery_gate, request, fetch_timing_info, cross_origin_isolated_capability), [](auto& realm, auto& pending_response, auto& body_pump, auto& delivery_gate, auto& request, auto& fetch_timing_info, auto& cross_origin_isolated_capability, bool success, Requests::RequestTimingInfo const& timing_info, Optional<StringView> error_message) {
+    auto complete_load = GC::create_function(GC::Heap::the(), GC::captures(realm, pending_response, body_pump, request, fetch_timing_info, cross_origin_isolated_capability), [](auto& realm, auto& pending_response, auto& body_pump, auto& request, auto& fetch_timing_info, auto& cross_origin_isolated_capability, bool success, Requests::RequestTimingInfo const& timing_info, Optional<StringView> error_message) {
         HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        delivery_gate->detach_transport();
 
         if (success) {
             fetch_timing_info->update_final_timings(timing_info, cross_origin_isolated_capability);
-            body_pump->handle_network_complete(Infrastructure::is_http_or_https_scheme(request->current_url().scheme()) ? Optional<u64>(max(timing_info.encoded_body_size, 0)) : Optional<u64> {});
+            body_pump->handle_network_complete(Infrastructure::is_http_or_https_scheme(request->current_url().scheme()) ? Optional<i64>(timing_info.encoded_body_size) : Optional<i64> {});
         } else {
             auto error = Utf16String::formatted("Load failed: {}", error_message.value_or("Unknown error"sv));
             body_pump->handle_network_error(error.to_utf8_but_should_be_ported_to_utf16());
@@ -3087,12 +3075,34 @@ GC::Ref<PendingResponse> nonstandard_resource_loader_file_or_http_network_fetch(
         }
     });
 
-    auto on_complete = GC::create_function(GC::Heap::the(), GC::captures(complete_load, whole_body_transport), [](auto& complete_load, auto& whole_body_transport, bool success, Requests::RequestTimingInfo const& timing_info, Optional<StringView> error_message) {
+    auto on_complete = GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { fetch_params.control_block() }, NonnullRefPtr { *engine_record }, body_pump, complete_load, whole_body_transport), [](auto& control_block, auto& engine_record, auto& body_pump, auto& complete_load, auto& whole_body_transport, bool success, Requests::RequestTimingInfo const& timing_info, Optional<StringView> error_message, Optional<ResourceLoader::NetworkRequestEnd> const& network_request_end) {
+        if (network_request_end.has_value()) {
+            // 1. Run these steps, but abort when fetchParams is canceled:
+            // AD-HOC: A stopped fetch is not canceled, but takes no more of its body either.
+            if (!control_block->is_ongoing()) {
+                body_pump->handle_network_teardown(Requests::Request::TeardownReason::Stopped);
+                return;
+            }
+
+            Engine::Event::NetworkActivity::RequestFinished finished {
+                .total_size = network_request_end->total_size,
+                .timing_info = timing_info,
+                .network_error = network_request_end->network_error,
+            };
+            engine_record->report_network_activity(network_request_end->request_id, move(finished));
+        }
+
         if (!success || !whole_body_transport->is_attached()) {
             complete_load->function()(success, timing_info, error_message);
             return;
         }
-        whole_body_transport->when_delivered([complete_load = GC::Root { complete_load }, timing_info] {
+        whole_body_transport->when_delivered([control_block, body_pump = GC::Root { body_pump }, complete_load = GC::Root { complete_load }, timing_info] {
+            // 1. Run these steps, but abort when fetchParams is canceled:
+            // AD-HOC: A stopped fetch is not canceled, but takes no more of its body either.
+            if (!control_block->is_ongoing()) {
+                body_pump->handle_network_teardown(Requests::Request::TeardownReason::Stopped);
+                return;
+            }
             complete_load->function()(true, timing_info, {});
         });
     });
@@ -3102,122 +3112,67 @@ GC::Ref<PendingResponse> nonstandard_resource_loader_file_or_http_network_fetch(
         : Requests::RequestClient::TransferLease::No;
     auto network_transport = ResourceLoader::the().load(load_request, on_headers_received, on_data_received, on_cached_body_available, on_complete, transfer_lease);
     if (network_transport) {
-        delivery_gate->attach_transport(*network_transport);
-        network_transport->set_on_teardown([delivery_gate, channel, body_pump = GC::Root { body_pump }](Requests::Request::TeardownReason reason) {
-            tear_down_network_body(*delivery_gate, *channel, reason);
-            body_pump->abandon_cache_entry(HTTP::MemoryCache::StoredResponse::Keep);
+        engine_record->report_network_activity(network_transport->request_id(), network_request_started(load_request, *request));
+        body_pump->delivery_gate()->attach_transport(*network_transport);
+        network_transport->set_on_teardown([body_pump = GC::Root { body_pump }](Requests::Request::TeardownReason reason) {
+            body_pump->handle_network_teardown(reason);
         });
         if (request->destination() == Infrastructure::Request::Destination::Font) {
             network_transport->set_on_requires_network([control_block = NonnullRefPtr { fetch_params.control_block() }] {
                 control_block->set_requires_network();
             });
         }
-        fetch_params.controller()->set_network_transport(*network_transport);
+        fetch_params.set_body_transport(*network_transport);
+        fetch_params.control_block().set_has_started_request();
     } else {
-        fetch_params.controller()->set_body_transport(whole_body_transport);
+        fetch_params.set_body_transport(whole_body_transport);
     }
 
     // To transmit request’s body body, run these steps:
-    // 1. If body is null and fetchParams’s process request end-of-body is non-null, then queue a fetch task given
-    //    fetchParams’s process request end-of-body and fetchParams’s task destination.
-    if (request->body().has<Empty>()) {
-        if (fetch_params.controller()->algorithms()->process_request_end_of_body()) {
-            Infrastructure::queue_fetch_task(fetch_params.controller(), fetch_params.controller()->task_destination(), GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { fetch_params }), [](auto& fetch_params) {
-                fetch_params->controller()->algorithms()->process_request_end_of_body()->function()();
-            }));
+    // NB: A CORS preflight's fetch params have no request body algorithms.
+    if (!fetch_params.is_cors_preflight()) {
+        auto& event_sink = engine_record->event_sink();
+
+        // 1. If body is null and fetchParams’s process request end-of-body is non-null, then queue a fetch task given
+        //    fetchParams’s process request end-of-body and fetchParams’s task destination.
+        // NB: The fetch's event sink checks for process request end-of-body and queues the task, on the fetch's agent.
+        if (request->body().has<Empty>()) {
+            event_sink.handle_event(Engine::Event::RequestBodyEndOfBody { .body_is_null = true });
         }
-    }
-    // 2. Otherwise, if body is non-null:
-    else if (auto const* body = request->body().get_pointer<Infrastructure::FetchBody>()) {
-        // 1. Let processBodyChunk given bytes be these steps:
-        // NB: The steps read only bytes's length, so they are given it.
-        auto process_body_chunk = GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { fetch_params }, fetch_params.controller()), [](auto& fetch_params, auto& controller, u64 length) {
-            // 1. If fetchParams is canceled, then abort these steps.
-            if (fetch_params->is_canceled())
-                return;
+        // 2. Otherwise, if body is non-null:
+        // NB: The fetch's event sink defines processBodyChunk, processEndOfBody and processBodyError (steps 1 to 3),
+        //     and runs them on the fetch's agent.
+        else if (auto const* body = request->body().get_pointer<Infrastructure::FetchBody>()) {
+            // 4. Incrementally read request’s body given processBodyChunk, processEndOfBody, processBodyError, and
+            //    fetchParams’s task destination.
+            // AD-HOC: A request holds its body's source and length but not its stream. A body with a source is read in
+            //         the chunks RequestServer reports sending it in, when it goes over the network, and otherwise as
+            //         one chunk of the whole source. A body without a source is read through the reader fetch()
+            //         acquired for its stream. If fetch() also acquired a reader for the stream of a body with a
+            //         source, the stream is read to its end through it, and what is read is ignored.
+            auto const& source = body->source();
+            if (source.has_value() && source->size() > 0 && network_transport) {
+                network_transport->set_on_upload_progress([engine_record = NonnullRefPtr { *engine_record }, length = source->size(), bytes_read = u64 { 0 }](u64 bytes_sent) mutable {
+                    bytes_sent = min(bytes_sent, length);
+                    if (bytes_sent <= bytes_read)
+                        return;
+                    auto chunk_length = bytes_sent - bytes_read;
+                    bytes_read = bytes_sent;
 
-            // 2. Run this step in parallel: transmit bytes.
-            // NB: A body's source was handed to RequestServer above.
-
-            // 3. If fetchParams’s process request body chunk length is non-null, then run fetchParams’s process
-            //    request body chunk length given bytes’s length.
-            if (controller->algorithms()->process_request_body_chunk_length())
-                controller->algorithms()->process_request_body_chunk_length()->function()(length);
-        });
-
-        // 2. Let processEndOfBody be these steps:
-        auto process_end_of_body = GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { fetch_params }, fetch_params.controller()), [](auto& fetch_params, auto& controller) {
-            // 1. If fetchParams is canceled, then abort these steps.
-            if (fetch_params->is_canceled())
-                return;
-
-            // 2. If fetchParams’s process request end-of-body is non-null, then run fetchParams’s process request
-            //    end-of-body.
-            if (controller->algorithms()->process_request_end_of_body())
-                controller->algorithms()->process_request_end_of_body()->function()();
-        });
-
-        // 3. Let processBodyError given e be these steps:
-        auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(realm, NonnullRefPtr { fetch_params }, fetch_params.controller()), [](auto& realm, auto& fetch_params, auto& controller, JS::Value error) {
-            // 1. If fetchParams is canceled, then abort these steps.
-            if (fetch_params->is_canceled())
-                return;
-
-            // 2. If e is an "AbortError" DOMException, then abort fetchParams’s controller.
-            auto const* exception = error.is_object() ? Bindings::dom_exception_from_object(error.as_object()) : nullptr;
-            if (exception && exception->name() == "AbortError"_utf16_fly_string)
-                controller->abort(realm, {});
-            // 3. Otherwise, terminate fetchParams’s controller.
-            else
-                controller->terminate();
-        });
-
-        // 4. Incrementally read request’s body given processBodyChunk, processEndOfBody, processBodyError, and
-        //    fetchParams’s task destination.
-        // AD-HOC: A request holds its body's source and length but not its stream. A body with a source is read in the
-        //         chunks RequestServer reports sending it in, when it goes over the network, and otherwise as one
-        //         chunk of the whole source. A body without a source is read through the reader fetch() acquired for
-        //         its stream.
-        auto const& source = body->source();
-        if (source.has_value() && source->size() > 0 && network_transport) {
-            network_transport->set_on_upload_progress([fetch_params = NonnullRefPtr { fetch_params }, process_body_chunk = GC::Root { process_body_chunk }, process_end_of_body = GC::Root { process_end_of_body }, length = source->size(), bytes_read = u64 { 0 }](u64 bytes_sent) mutable {
-                bytes_sent = min(bytes_sent, length);
-                if (bytes_sent <= bytes_read)
-                    return;
-                auto chunk_length = bytes_sent - bytes_read;
-                bytes_read = bytes_sent;
-
-                auto controller = fetch_params->controller();
-                Infrastructure::queue_fetch_task(controller, controller->task_destination(), GC::create_function(GC::Heap::the(), GC::captures(process_body_chunk, chunk_length), [](auto& process_body_chunk, auto& chunk_length) {
-                    process_body_chunk->function()(chunk_length);
-                }));
-                if (bytes_read == length)
-                    Infrastructure::queue_fetch_task(controller, controller->task_destination(), GC::Ref { *process_end_of_body });
-            });
-        } else if (source.has_value()) {
-            if (auto length = source->size(); length > 0) {
-                Infrastructure::queue_fetch_task(fetch_params.controller(), fetch_params.controller()->task_destination(), GC::create_function(GC::Heap::the(), GC::captures(process_body_chunk, length), [](auto& process_body_chunk, auto& length) {
-                    process_body_chunk->function()(length);
-                }));
+                    engine_record->event_sink().handle_event(Engine::Event::RequestBodyProgress { chunk_length });
+                    if (bytes_read == length)
+                        engine_record->event_sink().handle_event(Engine::Event::RequestBodyEndOfBody {});
+                });
+            } else if (source.has_value()) {
+                if (auto length = source->size(); length > 0)
+                    event_sink.handle_event(Engine::Event::RequestBodyProgress { length });
+                event_sink.handle_event(Engine::Event::RequestBodyEndOfBody {});
+            } else {
+                event_sink.handle_event(Engine::Event::ReadRequestBodyStream {});
             }
-            Infrastructure::queue_fetch_task(fetch_params.controller(), fetch_params.controller()->task_destination(), process_end_of_body);
-        } else if (auto const& request_body_reader = fetch_params.controller()->algorithms()->request_body_reader(); request_body_reader.has_value()) {
-            // FIXME: Send the bytes read here to RequestServer, which only receives a body's source.
-            auto process_body_chunk_bytes = GC::create_function(GC::Heap::the(), GC::captures(process_body_chunk), [](auto& process_body_chunk, ByteBuffer bytes) {
-                process_body_chunk->function()(bytes.size());
-            });
-            HTML::TemporaryExecutionContext const execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-            request_body_reader->body->incrementally_read_loop(request_body_reader->reader, fetch_params.controller()->task_destination(), process_body_chunk_bytes, process_end_of_body, process_body_error);
-        }
 
-        // AD-HOC: A body with a source is sent from its source, but its stream has to be read all the same: A stream
-        //         teed from it (that of a clone of the Request, e.g.) can't finish, or be canceled, until it is.
-        if (auto const& request_body_reader = fetch_params.controller()->algorithms()->request_body_reader(); source.has_value() && request_body_reader.has_value()) {
-            auto ignore_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
-            auto ignore_end_of_body = GC::create_function(GC::Heap::the(), [] { });
-            auto ignore_error = GC::create_function(GC::Heap::the(), [](JS::Value) { });
-            HTML::TemporaryExecutionContext const execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-            request_body_reader->body->incrementally_read_loop(request_body_reader->reader, fetch_params.controller()->task_destination(), ignore_chunk, ignore_end_of_body, ignore_error);
+            if (source.has_value())
+                event_sink.handle_event(Engine::Event::RequestBodySentFromSource {});
         }
     }
 
@@ -3277,12 +3232,19 @@ GC::Ref<PendingResponse> cors_preflight_fetch(JS::Realm& realm, Infrastructure::
     auto preflight_controller = GC::make_root(Infrastructure::FetchController::create(controller_registry));
     auto preflight_algorithms = Infrastructure::FetchAlgorithms::create(Infrastructure::FetchAlgorithms::Input { Engine::BodyIntent::DrainAndDiscard });
     auto preflight_fetch_params = Infrastructure::FetchParams::create(*preflight_controller, preflight, preflight_algorithms, timing_info, fetch_params.loader_config_snapshot());
+    // AD-HOC: The preflight's network request is loaded for the page of the fetch it is for, and reported as one of
+    //         that fetch's network requests.
+    preflight_controller->set_page(fetch_params.controller()->page());
+    preflight_controller->set_preflighted_fetch_controller(fetch_params.controller());
+    VERIFY(fetch_params.engine_record());
+    preflight_fetch_params->set_engine_record(*fetch_params.engine_record());
+    preflight_fetch_params->set_is_cors_preflight();
 
     auto returned_pending_response = PendingResponse::create(fetch_params);
 
     auto preflight_response = http_network_or_cache_fetch(realm, preflight_fetch_params);
 
-    preflight_response->when_loaded(GC::create_function(GC::Heap::the(), GC::captures(fetch_params.request(), returned_pending_response, GC::Ref { *preflight_controller }, preflight_fetch_params), [](NonnullRefPtr<Infrastructure::Request>& request, GC::Ref<PendingResponse>& returned_pending_response, GC::Ref<Infrastructure::FetchController>& preflight_controller, NonnullRefPtr<Infrastructure::FetchParams>& preflight_fetch_params, NonnullRefPtr<Infrastructure::Response> response) {
+    preflight_response->when_loaded(GC::create_function(GC::Heap::the(), GC::captures(fetch_params.request(), returned_pending_response, preflight_fetch_params), [](NonnullRefPtr<Infrastructure::Request>& request, GC::Ref<PendingResponse>& returned_pending_response, NonnullRefPtr<Infrastructure::FetchParams>& preflight_fetch_params, NonnullRefPtr<Infrastructure::Response> response) {
         dbgln_if(WEB_FETCH_DEBUG, "Fetch: Running 'CORS-preflight fetch' preflight_response load callback");
 
         if (WebDriver::BiDi::network_events_enabled()) {
@@ -3293,7 +3255,7 @@ GC::Ref<PendingResponse> cors_preflight_fetch(JS::Realm& realm, Infrastructure::
         }
 
         // NB: Only the preflight response's headers are read.
-        preflight_controller->stop_body_transport();
+        preflight_fetch_params->stop_body_transport();
 
         // 7. If a CORS check for request and response returns success and response’s status is an ok status, then:
         // NOTE: The CORS check is done on request rather than preflight to ensure the correct credentials mode is used.

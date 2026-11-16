@@ -4,41 +4,51 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The entry points of the scroll and input logic for the C++ of the Compositor around it.
+//! The entry points of the compositor's logic for the C++ of the Compositor around it, which calls them from its event
+//! loop only.
 
-use crate::context_state::ScrollCapabilities;
 use crate::core::messages::{MessagesFromPresentation, MessagesFromWebContent};
+use crate::core::presenting::{GpuBackend, PresentationCapabilities};
 use crate::core::{CompositorCore, ContextOwnerCheckResult};
-use crate::frame_inputs::{FrameInputs, ScrollbarOfFrame};
-use crate::host::{
-    ContextTimer, DisplayTickInputs, DisplayTickResult, FfiCompositorCoreHost, Host, PresentScheduling, PresentationId,
-    WebContentClientId,
+use crate::host::{ContextTimer, FfiCompositorCoreHost, Host, PresentationId, WebContentClientId};
+use crate::overlays::{
+    PausedDebuggerOverlayAction, PausedDebuggerOverlayState, PictureInPictureControl, PictureInPictureControlsState,
+    UIOverlays,
 };
+use crate::raster_host::{FfiRasterHost, RasterHost};
 use libcompositing_rust::display_list::commands::CompositorContextId;
-use libcompositing_rust::ffi::{FfiDisplayList, tree_sharing_handle};
 use libcompositing_rust::ipc_types::{
     Compositing_ContextVisibility as ContextVisibility, compositor_presentation_server, compositor_web_content_server,
 };
-use libcompositing_rust::scrolling::wheel_gesture_identity::TouchpadGestureEnd;
-use libcompositing_rust::scrolling::{ScrollStateSnapshot, SpatialNodeIndex};
 use libcompositing_rust::time::MonotonicTime;
-use libgfx_rust::{FloatPoint, IntRect, IntSize};
-use libipc_rust::cpp_connection::{EncodedValue, RawMessage};
+use libgfx_rust::{IntRect, IntSize};
+use libipc_rust::cpp_connection::RawMessage;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::Arc;
+
+fn time(nanoseconds: i64) -> MonotonicTime {
+    MonotonicTime::from_nanoseconds(nanoseconds)
+}
 
 /// # Safety
 ///
-/// `host.host` must outlive the core, and none of the host's entry points may call back into the core.
+/// `host.host` and `raster_host.host` must outlive the core, and none of their entry points may call back into the
+/// core.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compositor_core_create(
     host: FfiCompositorCoreHost,
+    raster_host: FfiRasterHost,
     scrollbars_always_shown: bool,
+    gpu: GpuBackend,
 ) -> *mut CompositorCore {
-    // SAFETY: The caller keeps the host alive for as long as the core, and its entry points out of the core.
-    let host = Rc::new(unsafe { Host::new(host) });
-    Box::into_raw(Box::new(CompositorCore::new(host, scrollbars_always_shown)))
+    // SAFETY: The caller keeps the hosts alive for as long as the core, and their entry points out of the core.
+    let (host, raster_host) = unsafe { (Rc::new(Host::new(host)), RasterHost::new(raster_host)) };
+    Box::into_raw(Box::new(CompositorCore::new(
+        host,
+        raster_host,
+        scrollbars_always_shown,
+        gpu,
+    )))
 }
 
 /// # Safety
@@ -57,29 +67,66 @@ pub extern "C" fn compositor_core_create_context(
     has_page_id: bool,
     page_id: u64,
     web_content_client_id: u64,
+    now_nanoseconds: i64,
 ) {
     core.create_context(
         CompositorContextId(context_id),
         has_page_id.then_some(page_id),
         WebContentClientId(web_content_client_id),
+        time(now_nanoseconds),
     );
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_destroy_context(core: &mut CompositorCore, context_id: u64) {
-    core.destroy_context(CompositorContextId(context_id));
+pub extern "C" fn compositor_core_destroy_context(core: &mut CompositorCore, context_id: u64, now_nanoseconds: i64) {
+    core.destroy_context(CompositorContextId(context_id), time(now_nanoseconds));
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_check_context_owner(
+pub extern "C" fn compositor_core_context_can_be_nested_in(
     core: &CompositorCore,
     context_id: u64,
-    web_content_client_id: u64,
-) -> ContextOwnerCheckResult {
-    core.check_context_owner(
-        CompositorContextId(context_id),
-        WebContentClientId(web_content_client_id),
-    )
+    parent_context_id: u64,
+) -> bool {
+    core.context_can_be_nested_in(CompositorContextId(context_id), CompositorContextId(parent_context_id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_presents_to_client(core: &CompositorCore, context_id: u64) -> bool {
+    core.presents_to_client(CompositorContextId(context_id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_context_is_effectively_visible(core: &CompositorCore, context_id: u64) -> bool {
+    core.context_is_effectively_visible(CompositorContextId(context_id))
+}
+
+/// Answers whether the context is nested in another, which is written through `parent_context_id`.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_parent_context(
+    core: &CompositorCore,
+    context_id: u64,
+    parent_context_id: &mut u64,
+) -> bool {
+    let Some(parent) = core.parent_context(CompositorContextId(context_id)) else {
+        return false;
+    };
+    *parent_context_id = parent.0;
+    true
+}
+
+/// Answers whether the context is bound to a presentation, which is written through `presentation_id`.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_bound_presentation(
+    core: &CompositorCore,
+    context_id: u64,
+    presentation_id: &mut u64,
+) -> bool {
+    let Some(bound_presentation) = core.bound_presentation(CompositorContextId(context_id)) else {
+        return false;
+    };
+    *presentation_id = bound_presentation.0;
+    true
 }
 
 #[unsafe(no_mangle)]
@@ -88,35 +135,22 @@ pub extern "C" fn compositor_core_set_parent_context(
     context_id: u64,
     has_parent_context: bool,
     parent_context_id: u64,
+    now_nanoseconds: i64,
 ) {
     core.set_parent_context(
         CompositorContextId(context_id),
         has_parent_context.then_some(CompositorContextId(parent_context_id)),
+        time(now_nanoseconds),
     );
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_stop_presenting_to_client(core: &CompositorCore, context_id: u64) {
-    core.stop_presenting_to_client(CompositorContextId(context_id));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_visibility(
+pub extern "C" fn compositor_core_stop_presenting_to_client(
     core: &CompositorCore,
     context_id: u64,
-    is_visible: bool,
     now_nanoseconds: i64,
 ) {
-    let visibility = if is_visible {
-        ContextVisibility::Visible
-    } else {
-        ContextVisibility::Hidden
-    };
-    core.set_visibility(
-        CompositorContextId(context_id),
-        visibility,
-        MonotonicTime::from_nanoseconds(now_nanoseconds),
-    );
+    core.stop_presenting_to_client(CompositorContextId(context_id), time(now_nanoseconds));
 }
 
 #[unsafe(no_mangle)]
@@ -124,289 +158,284 @@ pub extern "C" fn compositor_core_viewport_size_updated(
     core: &CompositorCore,
     context_id: u64,
     viewport_size: IntSize,
+    device_pixel_ratio: f64,
+    window_resize_in_progress: bool,
+    now_nanoseconds: i64,
 ) {
-    core.viewport_size_updated(CompositorContextId(context_id), viewport_size);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_paused_debugger_overlay_is_shown(
-    core: &CompositorCore,
-    context_id: u64,
-    is_shown: bool,
-) {
-    core.set_paused_debugger_overlay_is_shown(CompositorContextId(context_id), is_shown);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_bound_presentation(
-    core: &CompositorCore,
-    context_id: u64,
-    is_bound: bool,
-    presentation_id: u64,
-) {
-    core.set_bound_presentation(
+    core.viewport_size_updated(
         CompositorContextId(context_id),
-        is_bound.then_some(PresentationId(presentation_id)),
+        viewport_size,
+        device_pixel_ratio,
+        window_resize_in_progress,
+        time(now_nanoseconds),
     );
 }
 
-/// What the presentation a context is shown through makes of the user's scrolling.
+/// What a presentation makes of the frames and the scrolling of the contexts it shows.
 #[repr(C)]
-pub struct FfiScrollCapabilities {
+pub struct FfiPresentationCapabilities {
     pub synthesizes_scroll_momentum: bool,
     pub scrolls_elastically: bool,
     pub scrollbar_track_press_jumps: bool,
-    pub touchpad_gestures_end_when_fingers_lift: bool,
+    pub has_gpu_presentation_adapter: bool,
+    pub gpu_presentation_adapter_luid: u64,
+    pub cannot_present_gpu_images: bool,
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_scroll_capabilities(
+pub extern "C" fn compositor_core_register_presentation(
     core: &CompositorCore,
-    context_id: u64,
-    capabilities: FfiScrollCapabilities,
+    presentation_id: u64,
+    capabilities: &FfiPresentationCapabilities,
 ) {
-    core.set_scroll_capabilities(
-        CompositorContextId(context_id),
-        &ScrollCapabilities {
+    core.register_presentation(
+        PresentationId(presentation_id),
+        PresentationCapabilities {
             synthesizes_scroll_momentum: capabilities.synthesizes_scroll_momentum,
             scrolls_elastically: capabilities.scrolls_elastically,
             scrollbar_track_press_jumps: capabilities.scrollbar_track_press_jumps,
-            touchpad_gesture_end: if capabilities.touchpad_gestures_end_when_fingers_lift {
-                TouchpadGestureEnd::WhenFingersLift
-            } else {
-                TouchpadGestureEnd::AfterIdleDelay
-            },
+            gpu_presentation_adapter_luid: capabilities
+                .has_gpu_presentation_adapter
+                .then_some(capabilities.gpu_presentation_adapter_luid),
+            cannot_present_gpu_images: capabilities.cannot_present_gpu_images,
         },
     );
 }
 
-/// Answers false, changing nothing, for async scrolling metadata or a scroll state that do not decode, or that hold
-/// numbers no scroll can be calculated with.
-///
-/// # Safety
-///
-/// The storage of `display_list` must be a live display list storage handle, and `visual_context_tree` a live retained
-/// tree handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compositor_core_install_display_list_update(
+pub extern "C" fn compositor_core_unregister_presentation(
     core: &CompositorCore,
-    context_id: u64,
-    display_list: &FfiDisplayList<'_>,
-    visual_context_tree: *const c_void,
-    scroll_state_snapshot: EncodedValue<'_>,
+    presentation_id: u64,
     now_nanoseconds: i64,
-) -> bool {
-    // SAFETY: The caller lends a strong reference to the storage.
-    let Ok(display_list) = (unsafe { display_list.share() }) else {
-        return false;
-    };
-    let Ok(scroll_state_snapshot) = scroll_state_snapshot.decode::<ScrollStateSnapshot>() else {
-        return false;
-    };
-    core.install_display_list_update(
-        CompositorContextId(context_id),
-        Rc::new(display_list),
-        // SAFETY: The caller lends a strong reference to the tree.
-        unsafe { tree_sharing_handle(visual_context_tree) },
-        scroll_state_snapshot,
-        MonotonicTime::from_nanoseconds(now_nanoseconds),
-    )
-}
-
-/// Answers false, leaving everything as it was, for a tree that does not fit the installed display list.
-///
-/// # Safety
-///
-/// `visual_context_tree` must be a live retained tree handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn compositor_core_update_visual_context_tree(
-    core: &CompositorCore,
-    context_id: u64,
-    visual_context_tree: *const c_void,
-    now_nanoseconds: i64,
-) -> bool {
-    core.update_visual_context_tree(
-        CompositorContextId(context_id),
-        // SAFETY: The caller lends a strong reference to the tree.
-        unsafe { tree_sharing_handle(visual_context_tree) },
-        MonotonicTime::from_nanoseconds(now_nanoseconds),
-    )
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_needs_animation_frames(
-    core: &CompositorCore,
-    context_id: u64,
-    now_nanoseconds: i64,
-) -> bool {
-    core.needs_animation_frames(
-        CompositorContextId(context_id),
-        MonotonicTime::from_nanoseconds(now_nanoseconds),
-    )
-}
-
-/// What a frame is painted with besides the display list and its resources, lent for the duration of a call.
-#[repr(C)]
-pub struct FfiFrameInputs<'a> {
-    /// One strong reference to the tree, which the receiver takes over.
-    pub visual_context_tree: *const c_void,
-    pub presented_device_offsets: ak::Span<'a, FloatPoint>,
-    pub scrollbars: ak::Span<'a, ScrollbarOfFrame>,
-    pub has_viewport_scroll_node_index: bool,
-    pub viewport_scroll_node_index: SpatialNodeIndex,
-}
-
-type ReceiveFrameInputs = unsafe extern "C" fn(*mut c_void, &FfiFrameInputs<'_>);
-
-/// # Safety
-///
-/// `receive` must take over the tree reference and copy what it keeps of the rest.
-unsafe fn lend_frame_inputs(frame_inputs: &FrameInputs, receiver: *mut c_void, receive: ReceiveFrameInputs) {
-    let lent = FfiFrameInputs {
-        visual_context_tree: Arc::into_raw(frame_inputs.visual_context_tree.as_arc().clone()).cast(),
-        presented_device_offsets: ak::Span::new(frame_inputs.presented_scroll_state_snapshot.device_offsets()),
-        scrollbars: ak::Span::new(&frame_inputs.scrollbars),
-        has_viewport_scroll_node_index: frame_inputs.viewport_scroll_node_index.is_some(),
-        viewport_scroll_node_index: frame_inputs.viewport_scroll_node_index.unwrap_or_default(),
-    };
-    // SAFETY: The receiver takes the tree reference over and copies the rest before it returns.
-    unsafe { receive(receiver, &lent) };
-}
-
-/// Answers false, without calling `receive`, for a context that has no display list yet.
-///
-/// # Safety
-///
-/// `receive` must take over the tree reference of the inputs it is lent, copy what it keeps of the rest, and not call
-/// back into the core.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn compositor_core_frame_inputs(
-    core: &CompositorCore,
-    context_id: u64,
-    now_nanoseconds: i64,
-    receiver: *mut c_void,
-    receive: ReceiveFrameInputs,
-) -> bool {
-    let Some(frame_inputs) = core.frame_inputs(
-        CompositorContextId(context_id),
-        MonotonicTime::from_nanoseconds(now_nanoseconds),
-    ) else {
-        return false;
-    };
-    // SAFETY: The caller's receiver does as this function asks of it.
-    unsafe { lend_frame_inputs(&frame_inputs, receiver, receive) };
-    true
-}
-
-/// Answers with the scrollbar fade damage that the screenshot does not present on screen.
-///
-/// # Safety
-///
-/// The context must have a display list. `receive` must take over the tree reference of the inputs it is lent, copy
-/// what it keeps of the rest, and not call back into the core.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn compositor_core_frame_inputs_for_screenshot(
-    core: &CompositorCore,
-    context_id: u64,
-    now_nanoseconds: i64,
-    receiver: *mut c_void,
-    receive: ReceiveFrameInputs,
-    scrollbar_fade_damage_rect: &mut IntRect,
 ) {
-    let screenshot_inputs = core.frame_inputs_for_screenshot(
-        CompositorContextId(context_id),
-        MonotonicTime::from_nanoseconds(now_nanoseconds),
-    );
-    // SAFETY: The caller's receiver does as this function asks of it.
-    unsafe { lend_frame_inputs(&screenshot_inputs.frame_inputs, receiver, receive) };
-    *scrollbar_fade_damage_rect = screenshot_inputs.scrollbar_fade_damage_rect;
-}
-
-/// What the presentation knows of a context as a tick of a display begins.
-#[repr(C)]
-pub struct FfiDisplayTickInputs {
-    pub context_is_on_tick_display: bool,
-    pub present_is_scheduled_on_tick_display: bool,
-    pub ui_overlay_fades_need_frame: bool,
-    /// Whether the render clock of the context is due a tick now, of the interval that follows.
-    pub clock_tick_is_due: bool,
-    pub clock_tick_interval_in_milliseconds: f64,
+    core.unregister_presentation(PresentationId(presentation_id), time(now_nanoseconds));
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_display_tick(
+pub extern "C" fn compositor_core_set_presentation_gpu_capability(
+    core: &CompositorCore,
+    presentation_id: u64,
+    supported: bool,
+    adapter_luid: u64,
+    now_nanoseconds: i64,
+) {
+    core.set_presentation_gpu_capability(
+        PresentationId(presentation_id),
+        supported,
+        adapter_luid,
+        time(now_nanoseconds),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_set_scrollbar_track_press_jumps(
+    core: &CompositorCore,
+    presentation_id: u64,
+    jumps: bool,
+) {
+    core.set_scrollbar_track_press_jumps(PresentationId(presentation_id), jumps);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_bind_presentation(
     core: &CompositorCore,
     context_id: u64,
+    presentation_id: u64,
+    now_nanoseconds: i64,
+) {
+    core.bind_presentation(
+        CompositorContextId(context_id),
+        PresentationId(presentation_id),
+        time(now_nanoseconds),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_set_shown_in_remote_layer(
+    core: &CompositorCore,
+    context_id: u64,
+    shown: bool,
+    now_nanoseconds: i64,
+) {
+    core.set_shown_in_remote_layer(CompositorContextId(context_id), shown, time(now_nanoseconds));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_set_display_metadata(
+    core: &CompositorCore,
+    context_id: u64,
+    has_display_id: bool,
+    display_id: u64,
+    refresh_rate: f64,
+    now_nanoseconds: i64,
+) {
+    core.set_display_metadata(
+        CompositorContextId(context_id),
+        has_display_id.then_some(display_id),
+        refresh_rate,
+        time(now_nanoseconds),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_set_window_server_may_show_high_dynamic_range(
+    core: &CompositorCore,
+    may_show: bool,
+    now_nanoseconds: i64,
+) {
+    core.set_window_server_may_show_high_dynamic_range(may_show, time(now_nanoseconds));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_set_presents_from_cpu_memory(
+    core: &CompositorCore,
+    context_id: u64,
+    presents_from_cpu_memory: bool,
+    now_nanoseconds: i64,
+) {
+    core.set_presents_from_cpu_memory(
+        CompositorContextId(context_id),
+        presents_from_cpu_memory,
+        time(now_nanoseconds),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_request_rendering_opportunity(
+    core: &CompositorCore,
+    context_id: u64,
+    maximum_frames_per_second: f64,
+    now_nanoseconds: i64,
+) {
+    core.request_rendering_opportunity(
+        CompositorContextId(context_id),
+        maximum_frames_per_second,
+        time(now_nanoseconds),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_request_clock_tick(
+    core: &CompositorCore,
+    context_id: u64,
+    maximum_frames_per_second: f64,
+) {
+    core.request_clock_tick(CompositorContextId(context_id), maximum_frames_per_second);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_hurry_rendering_opportunity(
+    core: &CompositorCore,
+    context_id: u64,
+    now_nanoseconds: i64,
+) {
+    core.hurry_rendering_opportunity(CompositorContextId(context_id), time(now_nanoseconds));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_present_frame_of_page(
+    core: &CompositorCore,
+    context_id: u64,
+    viewport_rect: IntRect,
+    now_nanoseconds: i64,
+) {
+    core.present_frame_of_page(CompositorContextId(context_id), viewport_rect, time(now_nanoseconds));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_presented_store_released(
+    core: &CompositorCore,
+    context_id: u64,
+    bitmap_id: i32,
+    now_nanoseconds: i64,
+) {
+    core.presented_store_released(CompositorContextId(context_id), bitmap_id, time(now_nanoseconds));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_vsync(
+    core: &CompositorCore,
+    has_display_id: bool,
+    display_id: u64,
     frame_time_nanoseconds: i64,
     now_nanoseconds: i64,
-    inputs: FfiDisplayTickInputs,
-) -> DisplayTickResult {
-    core.display_tick(
-        CompositorContextId(context_id),
-        MonotonicTime::from_nanoseconds(frame_time_nanoseconds),
-        MonotonicTime::from_nanoseconds(now_nanoseconds),
-        &DisplayTickInputs {
-            context_is_on_tick_display: inputs.context_is_on_tick_display,
-            present_is_scheduled_on_tick_display: inputs.present_is_scheduled_on_tick_display,
-            ui_overlay_fades_need_frame: inputs.ui_overlay_fades_need_frame,
-            clock_tick_interval_in_milliseconds: inputs
-                .clock_tick_is_due
-                .then_some(inputs.clock_tick_interval_in_milliseconds),
-        },
-    )
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_timer_fired(
-    core: &CompositorCore,
-    context_id: u64,
-    timer: ContextTimer,
-    now_nanoseconds: i64,
 ) {
-    core.timer_fired(
-        CompositorContextId(context_id),
-        timer,
-        MonotonicTime::from_nanoseconds(now_nanoseconds),
+    core.vsync(
+        has_display_id.then_some(display_id),
+        time(frame_time_nanoseconds),
+        time(now_nanoseconds),
     );
 }
 
-/// A frame that the scroll and input logic of a context wants presented.
-#[repr(C)]
-pub struct FfiPresentRequest {
-    pub context_id: u64,
-    /// When false, the frame is at the viewport rect the context is presented at.
-    pub has_viewport_rect: bool,
-    pub viewport_rect: IntRect,
-    pub forced_damage_rect: IntRect,
-    pub scheduling: PresentScheduling,
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_gpu_work_finished(core: &CompositorCore, token: u64, now_nanoseconds: i64) {
+    core.gpu_work_finished(token, time(now_nanoseconds));
 }
 
-/// Hands over the frames asked for since the last call, in the order they were asked for.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_frame_ready_for_hand_off(core: &CompositorCore, token: u64, now_nanoseconds: i64) {
+    core.frame_ready_for_hand_off(token, time(now_nanoseconds));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_context_content_changed(
+    core: &CompositorCore,
+    context_id: u64,
+    now_nanoseconds: i64,
+) {
+    core.context_content_changed(CompositorContextId(context_id), time(now_nanoseconds));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_canvas_content_changed(
+    core: &CompositorCore,
+    web_content_client_id: u64,
+    canvas_id: u64,
+    now_nanoseconds: i64,
+) {
+    core.canvas_content_changed(
+        WebContentClientId(web_content_client_id),
+        canvas_id,
+        time(now_nanoseconds),
+    );
+}
+
+/// Paints a screenshot of the context into the surface, answering false for a context with nothing to paint yet.
 ///
 /// # Safety
 ///
-/// `receive` must not call back into the core.
+/// `surface` must be a live surface, which the call lends.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compositor_core_take_present_requests(
+pub unsafe extern "C" fn compositor_core_paint_screenshot(
     core: &CompositorCore,
-    receiver: *mut c_void,
-    receive: unsafe extern "C" fn(*mut c_void, FfiPresentRequest),
-) {
-    for request in core.take_present_requests() {
-        // SAFETY: The caller's receiver stays out of the core.
-        unsafe {
-            receive(
-                receiver,
-                FfiPresentRequest {
-                    context_id: request.context_id.0,
-                    has_viewport_rect: request.viewport_rect.is_some(),
-                    viewport_rect: request.viewport_rect.unwrap_or_default(),
-                    forced_damage_rect: request.forced_damage_rect,
-                    scheduling: request.scheduling,
-                },
-            );
-        }
-    }
+    context_id: u64,
+    surface: *mut c_void,
+    now_nanoseconds: i64,
+) -> bool {
+    let Some(surface) = core.raster().retain_surface(surface) else {
+        return false;
+    };
+    core.paint_screenshot(CompositorContextId(context_id), &surface, time(now_nanoseconds))
+}
+
+/// The surface that holds the frame on screen as a whole, with one reference that the caller takes over, and the size
+/// of the frame in it. Answers false where no frame is on screen.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_presented_frame_for_snapshot(
+    core: &CompositorCore,
+    context_id: u64,
+    now_nanoseconds: i64,
+    surface: &mut *mut c_void,
+    frame_size: &mut IntSize,
+) -> bool {
+    let Some((source, size)) =
+        core.presented_frame_for_snapshot(CompositorContextId(context_id), time(now_nanoseconds))
+    else {
+        return false;
+    };
+    *surface = core.raster().leak_surface(source);
+    *frame_size = size;
+    true
 }
 
 /// Takes a message of the CompositorWebContentServer endpoint that is marked [RustReceiver].
@@ -424,12 +453,13 @@ pub unsafe extern "C" fn compositor_core_handle_web_content_message(
     let mut stub = MessagesFromWebContent {
         core,
         client_id: WebContentClientId(web_content_client_id),
-        now: MonotonicTime::from_nanoseconds(now_nanoseconds),
+        now: time(now_nanoseconds),
     };
     // SAFETY: The caller hands over a message of that endpoint.
     unsafe {
         message.hand_to(|bytes, attachments| compositor_web_content_server::dispatch(&mut stub, bytes, attachments));
     };
+    core.finish_message(time(now_nanoseconds));
 }
 
 /// Takes a message of the CompositorPresentationServer endpoint that is marked [RustReceiver].
@@ -447,10 +477,114 @@ pub unsafe extern "C" fn compositor_core_handle_presentation_message(
     let mut stub = MessagesFromPresentation {
         core,
         presentation_id: PresentationId(presentation_id),
-        now: MonotonicTime::from_nanoseconds(now_nanoseconds),
+        now: time(now_nanoseconds),
     };
     // SAFETY: The caller hands over a message of that endpoint.
     unsafe {
         message.hand_to(|bytes, attachments| compositor_presentation_server::dispatch(&mut stub, bytes, attachments));
     };
+    core.finish_message(time(now_nanoseconds));
+}
+
+/// What the browser draws over a context's page. An action or control is none where it is out of range.
+#[repr(C)]
+pub struct FfiUIOverlays<'a> {
+    pub has_paused_debugger: bool,
+    pub paused_debugger_has_font_family: bool,
+    pub paused_debugger_font_family: ak::Span<'a, u8>,
+    pub paused_debugger_has_hovered_action: bool,
+    pub paused_debugger_hovered_action: u8,
+    pub has_picture_in_picture_controls: bool,
+    pub picture_in_picture_controls_shown: bool,
+    pub picture_in_picture_controls_has_hovered_control: bool,
+    pub picture_in_picture_controls_hovered_control: u8,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_set_visibility(
+    core: &CompositorCore,
+    context_id: u64,
+    is_visible: bool,
+    now_nanoseconds: i64,
+) -> bool {
+    let visibility = if is_visible {
+        ContextVisibility::Visible
+    } else {
+        ContextVisibility::Hidden
+    };
+    core.set_visibility(
+        CompositorContextId(context_id),
+        visibility,
+        MonotonicTime::from_nanoseconds(now_nanoseconds),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_timer_fired(
+    core: &CompositorCore,
+    context_id: u64,
+    timer: ContextTimer,
+    now_nanoseconds: i64,
+) {
+    core.timer_fired(
+        CompositorContextId(context_id),
+        timer,
+        MonotonicTime::from_nanoseconds(now_nanoseconds),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_set_ui_overlays(
+    core: &CompositorCore,
+    context_id: u64,
+    ui_overlays: &FfiUIOverlays<'_>,
+    now_nanoseconds: i64,
+) {
+    let paused_debugger = ui_overlays.has_paused_debugger.then(|| PausedDebuggerOverlayState {
+        font_family: ui_overlays
+            .paused_debugger_has_font_family
+            .then(|| String::from_utf8_lossy(ui_overlays.paused_debugger_font_family.as_slice()).into_owned()),
+        hovered_action: match (
+            ui_overlays.paused_debugger_has_hovered_action,
+            ui_overlays.paused_debugger_hovered_action,
+        ) {
+            (true, 0) => Some(PausedDebuggerOverlayAction::StepOver),
+            (true, 1) => Some(PausedDebuggerOverlayAction::Continue),
+            _ => None,
+        },
+    });
+    let picture_in_picture_controls =
+        ui_overlays
+            .has_picture_in_picture_controls
+            .then_some(PictureInPictureControlsState {
+                shown: ui_overlays.picture_in_picture_controls_shown,
+                hovered_control: match (
+                    ui_overlays.picture_in_picture_controls_has_hovered_control,
+                    ui_overlays.picture_in_picture_controls_hovered_control,
+                ) {
+                    (true, 0) => Some(PictureInPictureControl::BackToTab),
+                    (true, 1) => Some(PictureInPictureControl::Close),
+                    _ => None,
+                },
+            });
+    core.set_ui_overlays(
+        CompositorContextId(context_id),
+        UIOverlays {
+            paused_debugger,
+            picture_in_picture_controls,
+        },
+        MonotonicTime::from_nanoseconds(now_nanoseconds),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_check_context_owner(
+    core: &CompositorCore,
+    context_id: u64,
+    web_content_client_id: u64,
+) -> ContextOwnerCheckResult {
+    core.check_context_owner(
+        CompositorContextId(context_id),
+        WebContentClientId(web_content_client_id),
+    )
 }

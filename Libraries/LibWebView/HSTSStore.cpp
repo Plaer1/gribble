@@ -6,6 +6,7 @@
 
 #include <AK/Array.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/Format.h>
 #include <AK/Time.h>
 #include <LibDatabase/Database.h>
 #include <LibWebView/HSTSStore.h>
@@ -63,11 +64,8 @@ HSTSStore::HSTSStore(Optional<PersistedStorage> persisted_storage)
     m_persisted_storage->synchronization_timer = Core::Timer::create_repeating(
         DATABASE_SYNCHRONIZATION_TIMER,
         [this]() {
-            for (auto const& it : m_transient_storage.take_dirty_policies())
-                m_persisted_storage->insert_policy(it.key, it.value);
-
-            auto now = m_transient_storage.purge_expired_policies();
-            m_persisted_storage->database->execute_statement(m_persisted_storage->statements.delete_expired, {}, now.milliseconds_since_epoch());
+            if (auto result = m_persisted_storage->synchronize(m_transient_storage); result.is_error())
+                warnln("Unable to synchronize HSTS policies; changes will be retried: {}", result.error());
         });
     m_persisted_storage->synchronization_timer->start();
 }
@@ -78,7 +76,8 @@ HSTSStore::~HSTSStore()
         return;
 
     m_persisted_storage->synchronization_timer->stop();
-    m_persisted_storage->synchronization_timer->on_timeout();
+    if (auto result = m_persisted_storage->synchronize(m_transient_storage); result.is_error())
+        warnln("Unable to persist HSTS policies during shutdown; unsaved changes will be lost: {}", result.error());
 }
 
 // https://www.rfc-editor.org/rfc/rfc6797#section-8.1
@@ -211,9 +210,19 @@ UnixDateTime HSTSStore::TransientStorage::purge_expired_policies()
     return now;
 }
 
-void HSTSStore::PersistedStorage::insert_policy(String const& domain, StoredPolicy const& policy)
+ErrorOr<void> HSTSStore::PersistedStorage::synchronize(TransientStorage& transient_storage)
 {
-    database->execute_statement(statements.insert_policy, {}, domain, policy.expiry, policy.include_sub_domains, policy.last_observed_time);
+    // Keep the dirty set intact until every statement succeeds. If an insert or the expiry
+    // cleanup fails, the timer can retry the entire idempotent batch on its next tick.
+    for (auto const& [domain, policy] : transient_storage.dirty_policies()) {
+        TRY(database->try_execute_statement(statements.insert_policy, {}, domain, policy.expiry, policy.include_sub_domains, policy.last_observed_time));
+    }
+
+    auto now = transient_storage.purge_expired_policies();
+    TRY(database->try_execute_statement(statements.delete_expired, {}, now.milliseconds_since_epoch()));
+
+    transient_storage.clear_dirty_policies();
+    return {};
 }
 
 HSTSStore::TransientStorage::Policies HSTSStore::PersistedStorage::select_all_policies()

@@ -15,6 +15,7 @@
 #include <LibWebView/WebUI/ApplicationWebUI.h>
 #include <LibWebView/WebUI/CrashReportsUI.h>
 #include <LibWebView/WebUI/SettingsUI.h>
+#include <LibWebView/WebUI/SupportUI.h>
 
 namespace WebView {
 
@@ -25,7 +26,7 @@ static constexpr auto s_pages = to_array<WebUI::Page>({
     { "identity"sv, "Identity"sv, WebUI::PageType::Dynamic },
     { "crashes"sv, "Crash Reports"sv, WebUI::PageType::Dynamic },
     { "settings"sv, "Settings"sv, WebUI::PageType::Dynamic },
-    { "services"sv, "Services"sv, WebUI::PageType::Static },
+    { "support"sv, "Support"sv, WebUI::PageType::Dynamic },
     { "welcome"sv, "Welcome"sv, WebUI::PageType::Dynamic },
 });
 
@@ -100,6 +101,8 @@ ErrorOr<RefPtr<WebUI>> WebUI::create(WebContentClient& client, Web::PageId page_
         web_ui = TRY(create_web_ui<SettingsUI>(client, page_id, move(host)));
     else if (page->host == "crashes"sv)
         web_ui = TRY(create_web_ui<CrashReportsUI>(client, page_id, move(host)));
+    else if (page->host == "support"sv)
+        web_ui = TRY(create_web_ui<SupportUI>(client, page_id, move(host)));
     else if (page->type == PageType::Application)
         web_ui = TRY(create_web_ui<ApplicationWebUI>(client, page_id, move(host)));
 

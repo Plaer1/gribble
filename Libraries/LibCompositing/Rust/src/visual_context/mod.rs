@@ -7,6 +7,7 @@
 pub mod ffi_types;
 pub mod queries;
 pub mod scroll_state;
+mod scroll_table;
 pub mod serialize;
 pub mod visual_animations;
 pub mod world_transforms;
@@ -25,6 +26,10 @@ pub use crate::display_list::commands::{
     ClipMode, ClipNodeIndex, ContextRef, EffectNodeIndex, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX,
 };
 pub use queries::{ClipBehavior, should_cull_back_face};
+pub use scroll_table::{
+    CompositorScrollNodeKind, CompositorScrollNodeRecord, CompositorScrollTable, CompositorSnapAreaRecord,
+    CompositorSnapContainerRecord,
+};
 pub use world_transforms::WorldTransforms;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +170,8 @@ pub struct StickyData {
     pub scroller: SpatialNodeIndex,
     pub parent_sticky: Option<SpatialNodeIndex>,
     pub position_relative_to_scroller: FloatPoint,
+    // Where the box's border box was recorded, in device pixels — which is where replay rounds it to.
+    pub border_box_origin: FloatPoint,
     pub border_box_size: FloatSize,
     pub scrollport_size: FloatSize,
     pub containing_block_region: FloatRect,
@@ -192,6 +199,7 @@ impl StickyData {
             scroller,
             parent_sticky,
             position_relative_to_scroller: FloatPoint::default(),
+            border_box_origin: FloatPoint::default(),
             border_box_size: FloatSize::default(),
             scrollport_size: FloatSize::default(),
             containing_block_region: FloatRect::default(),
@@ -730,9 +738,10 @@ pub struct VisualContextTree {
     sampled_background_colors: HashMap<u32, libgfx_rust::Color>,
     // The compositor animations the main thread published with this tree, which name its nodes.
     visual_animations: std::sync::Arc<[VisualAnimation]>,
+    compositor_scroll_table: CompositorScrollTable,
 }
 
-// A tree is shared by the arena and by the handles C++ retains; any thread may come to hold it.
+// A tree is shared by the arena, recordings, display list storages and presentations; any thread may come to hold it.
 const _: () = {
     const fn assert_send_and_sync<T: Send + Sync>() {}
     assert_send_and_sync::<VisualContextTree>();
@@ -887,7 +896,22 @@ impl VisualContextTree {
             effect_slots: SlotAccounting::default(),
             sampled_background_colors: HashMap::new(),
             visual_animations: std::sync::Arc::from(Vec::new()),
+            compositor_scroll_table: CompositorScrollTable::default(),
         }
+    }
+
+    // A tree with no node but an identity visual viewport transform, for a list that names no other node.
+    pub fn create_identity() -> Self {
+        Self::create(TransformData {
+            matrix: libgfx_rust::FloatMatrix4x4::identity(),
+            origin: libgfx_rust::FloatPoint::default(),
+            sorting_context_root_index: None,
+            flattens_inherited_transform: false,
+            role: TransformDataRole::CssTransform,
+            synthetic_plane: false,
+            establishes_sorting_context: false,
+            bounds: libgfx_rust::FloatRect::default(),
+        })
     }
 
     // A tree over decoded arrays: no slot is free or quarantined, the live counts are recounted.
@@ -916,7 +940,21 @@ impl VisualContextTree {
             structural_epoch,
             sampled_background_colors: HashMap::new(),
             visual_animations: std::sync::Arc::from(Vec::new()),
+            compositor_scroll_table: CompositorScrollTable::default(),
         }
+    }
+
+    pub fn compositor_scroll_table(&self) -> &CompositorScrollTable {
+        &self.compositor_scroll_table
+    }
+
+    pub fn set_compositor_scroll_table(&mut self, table: CompositorScrollTable) -> bool {
+        debug_assert!(table.is_valid_for_tree(self));
+        if self.compositor_scroll_table == table {
+            return false;
+        }
+        self.compositor_scroll_table = table;
+        true
     }
 
     pub fn spatial_is_live(&self, index: SpatialNodeIndex) -> bool {

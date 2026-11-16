@@ -51,7 +51,6 @@ class LadybirdButton;
 class WebContentView;
 class BrowserWindow;
 class DevToolsBanner;
-class AllTabsPopover;
 class LocationEdit;
 class TabStripAddressEditor;
 class BrowserCommandDispatcher;
@@ -233,7 +232,7 @@ public:
     void on_tab_navigated_by_user(Tab&);
     FullscreenMode& fullscreen_mode();
 
-    LadybirdButton& ladybird_button() const { return *m_ladybird_button; }
+    LadybirdButton& ladybird_button() const { return m_tabs_container->ladybird_button(); }
     static bool has_chrome_in_titlebar();
 
     void show_window_context_menu(QPoint global_position);
@@ -268,6 +267,7 @@ public:
 
     double refresh_rate() const { return m_screen_observer->refresh_rate(); }
     Optional<u64> display_id() const { return m_screen_observer->display_id(); }
+    bool screen_shows_high_dynamic_range() const { return m_screen_observer->screen_shows_high_dynamic_range(); }
 
     void on_devtools_enabled();
     void on_devtools_disabled();
@@ -315,6 +315,7 @@ public slots:
     void open_new_tab();
     QAction* open_customizations_action() const { return m_open_customizations_action; }
     void activate_tab(int index);
+    bool activate_logical_tab(WebView::SessionTabId);
     bool definitely_close_tab(int index, TabCloseKind = TabCloseKind::User);
     void move_tab(int old_index, int new_index);
     void request_to_close_tab(int index);
@@ -507,8 +508,6 @@ private:
     void dispatch_chrome_radial_press(bool radial);
     bool is_chrome_context_source(QWidget const&) const;
     HashMap<Tab*, WebView::SessionTabId> m_logical_id_by_tab;
-    QPushButton* m_new_tab_button { nullptr };
-    LadybirdButton* m_ladybird_button { nullptr };
     Tab* m_current_tab { nullptr };
     QPointer<TabStripAddressEditor> m_inline_tab_address_editor;
     Optional<WebView::SessionTabId> m_inline_tab_address_target;
@@ -542,10 +541,6 @@ private:
     QToolButton* m_tab_chrome_minimize_button { nullptr };
     QToolButton* m_tab_chrome_maximize_button { nullptr };
     QToolButton* m_tab_chrome_close_button { nullptr };
-    QPushButton* m_show_all_tabs_button { nullptr };
-    AllTabsPopover* m_all_tabs_popover { nullptr };
-    Vector<WebView::SessionTabId> m_all_tabs_tab_ids;
-    Vector<i64> m_recently_closed_unit_ids;
 
     QMenu* m_ladybird_menu { nullptr };
     QMenu* m_user_script_commands_menu { nullptr };

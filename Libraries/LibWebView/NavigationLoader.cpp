@@ -8,6 +8,7 @@
 #include <LibHTTP/HeaderList.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
+#include <LibRequests/RequestControlClient.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
@@ -29,6 +30,8 @@
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <LibWebView/WebContentClient.h>
+#include <LibWebView/WebContentPage.h>
+#include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
 
@@ -128,6 +131,18 @@ Optional<NavigationLoader::ResponseDocument> NavigationLoader::response_document
     };
 }
 
+static Web::HTML::NavigationResponseBodyHandle const* response_body_handle(Web::HTML::NavigationPopulationResult const& result)
+{
+    if (!result.navigation_params.has<Web::HTML::NavigationParamsDescriptor>())
+        return nullptr;
+    auto const& response = result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>().response;
+    if (auto const* handle = response.body.get_pointer<Web::HTML::NavigationResponseBodyHandle>())
+        return handle;
+    if (auto const* owned_handle = response.body.get_pointer<Web::HTML::BrowserOwnedNavigationResponseBodyHandle>())
+        return &owned_handle->handle;
+    return nullptr;
+}
+
 static Web::HTML::NavigationResponseBodyHandle* response_body_handle(Web::HTML::NavigationPopulationResult& result)
 {
     if (!result.navigation_params.has<Web::HTML::NavigationParamsDescriptor>())
@@ -140,9 +155,68 @@ static Web::HTML::NavigationResponseBodyHandle* response_body_handle(Web::HTML::
     return nullptr;
 }
 
+static bool response_body_was_fetched_by(Web::HTML::NavigationResponseBodyHandle const& body_handle, WebContentClient const& population_worker)
+{
+    return population_worker.request_server_site_bindings().has_connected_client(body_handle.request_server_client_id);
+}
+
+bool NavigationLoader::response_body_belongs_to_another_process(Web::HTML::NavigationPopulationResult const& result, WebContentClient const& process)
+{
+    auto const* body_handle = response_body_handle(result);
+    if (!body_handle)
+        return false;
+
+    bool belongs_to_another_process = false;
+    auto check_bindings = [&](RequestServerSiteBindings const& bindings) {
+        if (!bindings.has_connected_client(body_handle->request_server_client_id))
+            return IterationDecision::Continue;
+        belongs_to_another_process = true;
+        return IterationDecision::Break;
+    };
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (&client == &process)
+            return IterationDecision::Continue;
+        return check_bindings(client.request_server_site_bindings());
+    });
+    if (!belongs_to_another_process)
+        WorkerAgentManager::the().for_each_request_server_site_bindings([&](RequestServerSiteBindings& bindings) { return check_bindings(bindings); });
+    if (!belongs_to_another_process) {
+        RequestServerManager::the().for_each_instance([&](RequestServerInstance& instance) {
+            if (instance.ui_client().request_server_client_id() != body_handle->request_server_client_id)
+                return IterationDecision::Continue;
+            belongs_to_another_process = true;
+            return IterationDecision::Break;
+        });
+    }
+    return belongs_to_another_process;
+}
+
 NavigationLoader::~NavigationLoader()
 {
     release_response_body();
+}
+
+// NB: The process that fetched the response reports the URLs it reached. Fetching never redirects a request to a
+//     file: URL, so one among them on a navigation the UI process did not admit to a file: URL is made up: the
+//     document it would create could read local files. Such a navigation creates an error document instead.
+void NavigationLoader::refuse_made_up_local_file_urls(WebContentClient const& population_worker, Web::HTML::NavigationPopulationResult& result) const
+{
+    if (m_request.history_entry.url.scheme() == "file"sv)
+        return;
+
+    auto is_file_url = [](URL::URL const& url) { return url.scheme() == "file"sv; };
+    auto names_a_local_file = result.redirected_url.has_value() && is_file_url(*result.redirected_url);
+    if (auto const* navigation_params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>()) {
+        names_a_local_file |= any_of(navigation_params->response.url_list, is_file_url);
+        if (navigation_params->request.has_value())
+            names_a_local_file |= any_of(navigation_params->request->url_list, is_file_url);
+    }
+    if (names_a_local_file) {
+        if (auto* source_session = m_source_session.ptr())
+            discard(*source_session, population_worker, result);
+        result.navigation_params = Web::HTML::NavigationParamsNullOrError {};
+        result.redirected_url.clear();
+    }
 }
 
 ErrorOr<void> NavigationLoader::did_finish_navigation_params_creation(Web::HTML::NavigationPopulationResult result)
@@ -156,30 +230,10 @@ ErrorOr<void> NavigationLoader::did_finish_navigation_params_creation(Web::HTML:
         m_response_is_browser_owned = m_browser_owned_navigation->has_owned_response();
     }
 
-    // NB: The process that fetched the response reports the URLs it reached. Fetching never redirects a request to a
-    //     file: URL, so one among them on a navigation the UI process did not admit to a file: URL is made up: the
-    //     document it would create could read local files. Such a navigation creates an error document instead.
-    if (m_request.history_entry.url.scheme() != "file"sv) {
-        auto is_file_url = [](URL::URL const& url) { return url.scheme() == "file"sv; };
-        auto names_a_local_file = result.redirected_url.has_value() && is_file_url(*result.redirected_url);
-        if (auto const* navigation_params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>()) {
-            names_a_local_file |= any_of(navigation_params->response.url_list, is_file_url);
-            if (navigation_params->request.has_value())
-                names_a_local_file |= any_of(navigation_params->request->url_list, is_file_url);
-        }
-        if (names_a_local_file) {
-            if (auto* source_session = m_source_session.ptr())
-                discard(*source_session, result);
-            result.navigation_params = Web::HTML::NavigationParamsNullOrError {};
-            result.redirected_url.clear();
-        }
-    }
-
     // This value originated in the UI-owned NavigationPopulationRequest. Ignore any renderer-returned identity and
     // restore the retained browser copy before the descriptor can be transferred to the committing process.
     if (auto* params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>())
         params->document_identity = m_request.document_identity;
-
     Web::HTML::apply_navigation_population_result(m_request, result);
     m_result = move(result);
     m_result->inline_content_origin = URL::Origin::create_opaque();
@@ -366,7 +420,7 @@ void NavigationLoader::check_the_responses_adherence_to_its_embedder_policy(Cano
     m_result->navigation_params = Web::HTML::NavigationParamsNullOrError { "Blocked by Cross-Origin-Embedder-Policy"_utf16 };
 }
 
-void NavigationLoader::acquire_response_body(Function<void(bool)> completion_steps)
+void NavigationLoader::acquire_response_body(WebContentClient const& population_worker, Function<void(bool)> completion_steps)
 {
     VERIFY(m_result.has_value());
     VERIFY(!m_response_body_request);
@@ -428,8 +482,7 @@ void NavigationLoader::acquire_response_body(Function<void(bool)> completion_ste
 
                 loader->m_response_header_list = headers;
                 loader->m_response_body_request_server = server;
-                loader->m_response_body_request_server_client_id = server->ui_client().request_server_client_id();
-                loader->m_response_body_request_server_request_id = *original_request_id;
+                loader->m_response_body_transfer_lease = Requests::RequestTransferLeaseKey { server->ui_client().request_server_client_id(), *original_request_id };
                 loader->m_response_body_request = move(request);
             }
             loader->did_acquire(succeeded);
@@ -438,29 +491,31 @@ void NavigationLoader::acquire_response_body(Function<void(bool)> completion_ste
     }
 
     auto* body_handle = response_body_handle(*m_result);
+
     if (!body_handle) {
         did_acquire(true);
         return;
     }
+    if (!response_body_was_fetched_by(*body_handle, population_worker)) {
+        did_acquire(false);
+        return;
+    }
 
     // The response lives in the RequestServer of the client that fetched it.
-    auto request_server = RequestServerManager::the().instance_for_client(body_handle->request_server_client_id);
+    auto owner_client_id = body_handle->request_server_client_id;
+    auto request_server = RequestServerManager::the().instance_for_client(owner_client_id);
     auto* source_session = m_source_session.ptr();
     if (!request_server || !source_session || &request_server->session() != source_session) {
         did_acquire(false);
         return;
     }
-    auto request = request_server->ui_client().adopt_request(
-        body_handle->request_server_client_id,
-        body_handle->request_server_request_id,
-        Requests::RequestClient::TransferLease::Yes);
+    auto request = request_server->ui_client().adopt_request(owner_client_id, body_handle->request_server_request_id, Requests::RequestClient::TransferLease::Yes, owner_client_id);
     if (!request) {
         did_acquire(false);
         return;
     }
     m_response_body_request_server = request_server;
-    m_response_body_request_server_client_id = body_handle->request_server_client_id;
-    m_response_body_request_server_request_id = body_handle->request_server_request_id;
+    m_response_body_transfer_lease = Requests::RequestTransferLeaseKey { body_handle->request_server_client_id, body_handle->request_server_request_id };
 
     request->set_body_delivery_paused(true);
     set_response_body_callbacks(*request);
@@ -574,7 +629,7 @@ void NavigationLoader::move_response_body_to(WebContentClient& host_client, Func
         return;
     }
 
-    auto* body_handle = response_body_handle(*m_result);
+    auto const* body_handle = response_body_handle(*m_result);
     if (!body_handle) {
         did_acquire(true);
         return;
@@ -600,8 +655,44 @@ void NavigationLoader::move_response_body_to(WebContentClient& host_client, Func
     // The handle names the lease the host adopts, which is now the UI process's request in the host's RequestServer.
     body_handle->request_server_client_id = request_server.ui_client().request_server_client_id();
     body_handle->request_server_request_id = request->id();
-    m_response_body_request_server_client_id = body_handle->request_server_client_id;
-    m_response_body_request_server_request_id = body_handle->request_server_request_id;
+    m_response_body_transfer_lease = Requests::RequestTransferLeaseKey { body_handle->request_server_client_id, body_handle->request_server_request_id };
+}
+
+void NavigationLoader::let_host_adopt_response_body(WebContentPage const& host, Function<void()> steps)
+{
+    VERIFY(m_result.has_value());
+    VERIFY(!m_steps_after_adopter_designation);
+
+    auto* host_process = host.routed_connection();
+    m_response_body_host = host_process;
+
+    // The host adopts the response through its client of the RequestServer that the body handle names.
+    Optional<int> host_client_id;
+    if (auto const* body_handle = response_body_handle(*m_result); body_handle && host_process)
+        host_client_id = host_process->request_server_site_bindings().client_id_for(body_handle->request_server_top_level_site);
+    if (!m_response_body_request || !m_response_body_request_server || m_response_body_request_server->is_retired() || !host_client_id.has_value()) {
+        steps();
+        return;
+    }
+
+    m_response_body_adopter_client_id = host_client_id;
+    m_steps_after_adopter_designation = move(steps);
+    auto designation = m_response_body_request_server->control_client().designate_request_adopter(*m_response_body_transfer_lease, *host_client_id);
+    auto weak_this = make_weak_ptr();
+    designation->when_resolved([weak_this](Empty) {
+        if (auto* loader = weak_this.ptr())
+            loader->did_designate_response_body_adopter();
+    });
+    designation->when_rejected([weak_this](Error&) {
+        if (auto* loader = weak_this.ptr())
+            loader->did_designate_response_body_adopter();
+    });
+}
+
+void NavigationLoader::did_designate_response_body_adopter()
+{
+    if (auto steps = move(m_steps_after_adopter_designation))
+        steps();
 }
 
 Web::HTML::NavigationPopulationResult NavigationLoader::take_result()
@@ -614,8 +705,12 @@ Web::HTML::NavigationPopulationResult NavigationLoader::take_result()
 
 bool NavigationLoader::response_body_matches(int request_server_client_id, u64 request_server_request_id) const
 {
-    return m_response_body_request_server_client_id == request_server_client_id
-        && m_response_body_request_server_request_id == request_server_request_id;
+    return m_response_body_transfer_lease == Requests::RequestTransferLeaseKey { request_server_client_id, request_server_request_id };
+}
+
+bool NavigationLoader::response_body_was_handed_to_another_process(WebContentClient const& process) const
+{
+    return m_response_body_host && m_response_body_host.ptr() != &process;
 }
 
 void NavigationLoader::reclaim_response_body_after_failed_handoff()
@@ -629,6 +724,8 @@ void NavigationLoader::reclaim_response_body_after_failed_handoff()
         if (m_browser_owned_navigation)
             m_browser_owned_navigation->cancel();
     }
+    m_response_body_host = nullptr;
+    m_response_body_adopter_client_id = {};
     release_response_body();
 }
 
@@ -670,19 +767,18 @@ void NavigationLoader::set_document(CanonicalDocument const& document, Canonical
         navigation_params->new_browsing_context_group_id = document.browsing_context().group()->id();
 }
 
-void NavigationLoader::discard(BrowsingSession& source_session, Web::HTML::NavigationPopulationResult& result)
+void NavigationLoader::discard(BrowsingSession const& source_session, WebContentClient const& population_worker, Web::HTML::NavigationPopulationResult& result)
 {
     if (auto const* params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>(); params && params->response.body.has<Web::HTML::BrowserOwnedNavigationResponseBodyHandle>())
         return;
-
-    auto* body_handle = response_body_handle(result);
-    if (!body_handle)
+    auto const* body_handle = response_body_handle(result);
+    if (!body_handle || !response_body_was_fetched_by(*body_handle, population_worker))
         return;
-
-    auto request_server = RequestServerManager::the().instance_for_client(body_handle->request_server_client_id);
+    auto owner_client_id = body_handle->request_server_client_id;
+    auto request_server = RequestServerManager::the().instance_for_client(owner_client_id);
     if (!request_server || &request_server->session() != &source_session)
         return;
-    auto request = request_server->ui_client().adopt_request(body_handle->request_server_client_id, body_handle->request_server_request_id);
+    auto request = request_server->ui_client().adopt_request(owner_client_id, body_handle->request_server_request_id, Requests::RequestClient::TransferLease::No, owner_client_id);
     if (request)
         request->stop();
 }

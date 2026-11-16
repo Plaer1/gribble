@@ -41,14 +41,14 @@ ALLOWED_REALM_MENTIONS = {
         11,
         "CSS Typed OM, parser-facing reification, style-value JS materialization, setlike/maplike glue, and wrappers of declaration blocks owned by Rust objects",
     ),
-    "Clipboard": (4, 16, "clipboard item/data callbacks still materialize JS values in caller-selected realms"),
+    "Clipboard": (4, 8, "the C++ facades create the Rust objects and wrap DataTransfers in a given realm"),
     "ContentSecurityPolicy": (4, 10, "CSP violation/report objects and callbacks still materialize JS-facing values"),
-    "CookieStore": (2, 19, "cookie-store async callbacks and promise/value materialization still thread realms"),
+    "CookieStore": (2, 3, "the C++ facade creates the Rust CookieStore in a given realm"),
     "Crypto": (2, 3, "CryptoKey wrappers use the caller's realm and wrapper world"),
     "DOM": (
-        10,
-        35,
-        "DOM abort plumbing, including the Rust AbortSignal adapter, and node helpers use callback/materialization realms",
+        9,
+        30,
+        "The AbortSignal and AbortController facades and node helpers use callback/materialization realms",
     ),
     "Fetch": (
         22,
@@ -81,7 +81,11 @@ ALLOWED_REALM_MENTIONS = {
     ),
     "StorageAPI": (2, 3, "the C++ glue of the Rust StorageManager creates one in a realm"),
     "Streams": (7, 17, "the C++ facade of the Rust streams creates streams and promises in caller-selected realms"),
-    "TrustedTypes": (2, 9, "Trusted Types policy factory operations still use selected realms"),
+    "TrustedTypes": (
+        4,
+        8,
+        "policy creation reports CSP violations in the caller's realm, and the Rust factory is created for its global's realm",
+    ),
     "WebAssembly": (
         2,
         8,

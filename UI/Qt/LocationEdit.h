@@ -126,9 +126,10 @@ private:
     int in_use_chips_width_beyond_icons() const;
     int trailing_text_margin() const;
     void update_trailing_item_positions();
+    void update_embedded_leading_control();
     void update_chrome_style();
     void update_location_icon();
-    void update_embedded_leading_control();
+    void update_editing_icon();
     void update_zoom_indicator();
     void update_translate_button();
     void update_in_use_chip_icons();
@@ -143,10 +144,8 @@ private:
     void slide_site_settings_knobs(qreal travel);
     void update_completion_title();
     void highlight_location();
-    bool text_matches_current_url() const;
     QString serialized_url() const;
     QString display_url() const;
-    QString current_query() const;
     void set_text_and_restart_editing(QString const& text);
 
     WebView::IsPrivate m_is_private;
@@ -156,6 +155,7 @@ private:
     QPointer<QWidget> m_embedded_leading_control;
     bool m_embedded_leading_control_enabled { false };
     bool m_shows_site_settings_button { false };
+    bool m_shows_editing_icon { false };
     QPointer<QWidget> m_site_settings_popover;
     QVariantAnimation* m_site_settings_knob_animation { nullptr };
     qreal m_site_settings_knob_travel { 0 };
@@ -170,6 +170,9 @@ private:
     InUseChip* m_location_in_use_chip { nullptr };
     InUseChip* m_microphone_in_use_chip { nullptr };
     QLabel* m_completion_title { nullptr };
+    // The editing icon on the button, unless it has to be set afresh.
+    Optional<WebView::Omnibox::EditingIcon::Kind> m_editing_icon_kind;
+    ByteBuffer m_editing_favicon_png;
     QVariantAnimation* m_focus_ring_animation { nullptr };
     QGraphicsEffect* m_focus_ring_effect { nullptr };
     QAction* m_zoom_action { nullptr };

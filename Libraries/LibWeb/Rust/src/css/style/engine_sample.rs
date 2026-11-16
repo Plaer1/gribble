@@ -350,6 +350,7 @@ fn push_longhands(property: u16, keeps: &impl Fn(u16) -> bool, properties: &mut 
 fn post_compute_adjusts(property: u16, facts: u32) -> bool {
     use element_adjustment_fact::{CHECK_INPUT_LINE_HEIGHT, FORCE_LINE_HEIGHT_NORMAL};
     match property {
+        prop::APPEARANCE => facts & FORCE_LINE_HEIGHT_NORMAL != 0,
         prop::LINE_HEIGHT => facts & (FORCE_LINE_HEIGHT_NORMAL | CHECK_INPUT_LINE_HEIGHT) != 0,
         _ => POST_COMPUTE_ADJUSTED_LONGHANDS.contains(&property),
     }
@@ -602,6 +603,7 @@ impl super::StyleEngine {
             root_effective_zoom: self.root_effective_zoom(),
         };
         let input = AnimationSampleInput {
+            record_dependencies: true,
             style_node: node.raw(),
             pseudo_kind: crate::css::cascaded_properties::NO_PSEUDO_ELEMENT,
             effects: HostSampledEffects::none(),
@@ -1083,6 +1085,11 @@ impl TickShownRecords {
         self.0
             .iter()
             .find_map(|(shown_node, shown)| (*shown_node == node).then_some(shown))
+    }
+
+    /// Whether a clock frame shows a record for `node`'s element or its pseudo-elements.
+    pub(super) fn shows_any(&self, node: StyleNodeID) -> bool {
+        !self.is_empty() && self.get(node).is_some()
     }
 
     /// The record shown for `node`'s element, where a clock frame shows one.

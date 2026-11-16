@@ -21,6 +21,7 @@ public:
         double device_pixel_ratio { 1.0 };
         double maximum_frames_per_second { 60.0 };
         Optional<u64> display_id;
+        bool screen_shows_high_dynamic_range { false };
         Core::AnonymousBuffer system_theme;
         Optional<ScreenRects> screen_rects;
         Optional<u64> owner_view_id;
@@ -67,6 +68,8 @@ public:
     void set_system_theme(Core::AnonymousBuffer);
     void set_screen_rects(ScreenRects);
     bool scales_frames_to_fit() const { return m_scales_frames_to_fit; }
+    void set_wants_frame_notifications(bool wants_frame_notifications) { m_wants_frame_notifications = wants_frame_notifications; }
+    void did_install_backing_stores_in_ui();
 
     using ViewImplementation::microphone_authorizer;
     using ViewImplementation::rect_fitting_frame;
@@ -92,6 +95,10 @@ private:
     virtual void did_accept_presented_backing_store(i32 bitmap_id, Gfx::IntRect damage_rect) override;
     // NB: The UI hands a backing store back, once it no longer shows what is in it.
     virtual void release_backing_store(i32) override { }
+    virtual void did_create_remote_layer(Compositing::RemoteLayerHostHandle) override;
+    virtual void did_present_frame_in_remote_layer(Gfx::IntSize, double device_pixel_ratio) override;
+    virtual void did_hold_synchronized_resize_frame(u64 token) override;
+    virtual void did_commit_synchronized_resize(u64 token) override;
 
     void forward_callbacks_to_ui(bool is_tab);
 
@@ -113,6 +120,9 @@ private:
     bool m_candidate_wake_retry_ready { false };
     u64 m_native_node_capture_generation { 0 };
     ByteBuffer m_last_state_pushed_to_ui;
+    bool m_wants_frame_notifications { false };
+    bool m_ui_hosts_remote_layer { false };
+    bool m_ui_awaits_first_frame_in_remote_layer { false };
 
     // What the view waits to hear from the user, through the UI.
     HashMap<u64, Function<void(bool)>> m_pending_answers;

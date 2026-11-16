@@ -1815,11 +1815,12 @@ void CanonicalTraversable::did_finish_history_navigation_params_creation(WebCont
     auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
     auto* creating = changing_navigable ? changing_navigable->population.get_pointer<ChangingNavigable::CreatingNavigationParams>() : nullptr;
     if (!creating || !source_page.take_owed_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id })) {
-        NavigationLoader::discard(source_page.client().session(), result);
+        NavigationLoader::discard(source_page.client().session(), source_page.client(), result);
         return;
     }
     auto loader = creating->loader;
     changing_navigable->population = ChangingNavigable::AcquiringResponseBody { loader };
+    loader->refuse_made_up_local_file_urls(source_page.client(), result);
     auto normalized = loader->did_finish_navigation_params_creation(move(result));
     if (normalized.is_error()) {
         if (auto owner = loader->browser_owned_navigation())
@@ -1827,10 +1828,11 @@ void CanonicalTraversable::did_finish_history_navigation_params_creation(WebCont
         did_fail_history_navigation_population(*operation, *changing_navigable);
         return;
     }
-    loader->acquire_response_body([this, operation_id, navigable_id](bool succeeded) {
+    loader->acquire_response_body(source_page.client(), [this, operation_id, navigable_id, weak_loader = loader->make_weak_ptr()](bool succeeded) {
         auto* operation = find_history_operation(operation_id);
         auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
-        if (!changing_navigable)
+        auto* acquiring = changing_navigable ? changing_navigable->population.get_pointer<ChangingNavigable::AcquiringResponseBody>() : nullptr;
+        if (!acquiring || !weak_loader || acquiring->loader.ptr() != weak_loader.ptr())
             return;
         if (!succeeded) {
             did_fail_history_navigation_population(*operation, *changing_navigable);
@@ -1910,80 +1912,88 @@ void CanonicalTraversable::continue_history_navigation_population(HistoryOperati
         auto* operation = find_history_operation(operation_id);
         auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
         auto* populating = changing_navigable ? changing_navigable->population.get_pointer<ChangingNavigable::Populating>() : nullptr;
-        if (!populating || !weak_loader || populating->loader.ptr() != weak_loader.ptr()) {
+        if (!populating || !weak_loader || populating->loader.ptr() != weak_loader.ptr())
             return;
-        }
         if (!succeeded || !endpoint->is_open()) {
             did_fail_history_navigation_population(*operation, *changing_navigable);
             return;
         }
-        if (operation->browser_owned_history_owner && operation->browser_owned_history_context.has_value()
-            && operation->browser_owned_history_context->is_reload_navigation) {
-            auto& owner = *operation->browser_owned_history_owner;
-            auto const& reload_context = *operation->browser_owned_history_context;
-            auto entry_identity = changing_navigable->target_entry->identity();
-            auto captured_identity = Web::Identity::DocumentIdentityCodec::decode(reload_context.document_identity);
-            bool captured_identity_is_valid = !captured_identity.is_error();
-            bool captured_identity_requires_no_store = captured_identity_is_valid
-                && captured_identity.value().mode == Web::Identity::DocumentIdentityMode::Resolved;
-            auto expected_cache_mode = captured_identity_requires_no_store
-                ? HTTP::CacheMode::NoStore
-                : (changing_navigable->target_entry_reload_bypasses_cache ? HTTP::CacheMode::Reload : HTTP::CacheMode::NoCache);
-            bool exact_reload_response = operation->parameters.has<Web::ReloadHistoryOperationParameters>()
-                && operation->browser_owned_history_entry_identity == Optional<Web::HTML::SessionHistoryEntryIdentity> { entry_identity }
-                && changing_navigable->target_entry_reload_pending
-                && captured_identity_is_valid
-                && owner.has_owned_response() && owner.original_request_id().has_value()
-                && owner.request_data().url == changing_navigable->target_entry->url
-                && owner.request_data().reload_navigation
-                && owner.request_data().reloaded_document_same_site_status == Optional<HTTP::Cookie::SameSiteStatus> { changing_navigable->target_entry->document_state->navigation_same_site_status }
-                && owner.request_data().cache_mode == expected_cache_mode;
-            if (!exact_reload_response) {
-                owner.cancel();
+        populating->loader->let_host_adopt_response_body(*endpoint, [this, operation_id, navigable_id, weak_loader, endpoint, job_page] {
+            auto* operation = find_history_operation(operation_id);
+            auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
+            auto* populating = changing_navigable ? changing_navigable->population.get_pointer<ChangingNavigable::Populating>() : nullptr;
+            if (!populating || !weak_loader || populating->loader.ptr() != weak_loader.ptr())
+                return;
+            if (!endpoint->is_open()) {
                 did_fail_history_navigation_population(*operation, *changing_navigable);
                 return;
             }
-        }
-        if (operation->browser_owned_history_owner && operation->browser_owned_history_on_response_ready) {
-            auto const* browser_traversal = operation->parameters.get_pointer<HistoryOperation::BrowserTraversal>();
-            if (!browser_traversal || browser_traversal->target_step != changing_navigable->target_entry->step
-                || !operation->browser_owned_history_entry_identity.has_value()
-                || *operation->browser_owned_history_entry_identity != changing_navigable->target_entry->identity()
-                || !operation->browser_owned_history_owner->has_successful_http_response()
-                || operation->browser_owned_history_owner->request_data().url != changing_navigable->target_entry->url) {
-                operation->browser_owned_history_owner->cancel();
-                did_fail_history_navigation_population(*operation, *changing_navigable);
+            if (operation->browser_owned_history_owner && operation->browser_owned_history_context.has_value()
+                && operation->browser_owned_history_context->is_reload_navigation) {
+                auto& owner = *operation->browser_owned_history_owner;
+                auto const& reload_context = *operation->browser_owned_history_context;
+                auto entry_identity = changing_navigable->target_entry->identity();
+                auto captured_identity = Web::Identity::DocumentIdentityCodec::decode(reload_context.document_identity);
+                bool captured_identity_is_valid = !captured_identity.is_error();
+                bool captured_identity_requires_no_store = captured_identity_is_valid
+                    && captured_identity.value().mode == Web::Identity::DocumentIdentityMode::Resolved;
+                auto expected_cache_mode = captured_identity_requires_no_store
+                    ? HTTP::CacheMode::NoStore
+                    : (changing_navigable->target_entry_reload_bypasses_cache ? HTTP::CacheMode::Reload : HTTP::CacheMode::NoCache);
+                bool exact_reload_response = operation->parameters.has<Web::ReloadHistoryOperationParameters>()
+                    && operation->browser_owned_history_entry_identity == Optional<Web::HTML::SessionHistoryEntryIdentity> { entry_identity }
+                    && changing_navigable->target_entry_reload_pending
+                    && captured_identity_is_valid
+                    && owner.has_owned_response() && owner.original_request_id().has_value()
+                    && owner.request_data().url == changing_navigable->target_entry->url
+                    && owner.request_data().reload_navigation
+                    && owner.request_data().reloaded_document_same_site_status == Optional<HTTP::Cookie::SameSiteStatus> { changing_navigable->target_entry->document_state->navigation_same_site_status }
+                    && owner.request_data().cache_mode == expected_cache_mode;
+                if (!exact_reload_response) {
+                    owner.cancel();
+                    did_fail_history_navigation_population(*operation, *changing_navigable);
+                    return;
+                }
+            }
+            if (operation->browser_owned_history_owner && operation->browser_owned_history_on_response_ready) {
+                auto const* browser_traversal = operation->parameters.get_pointer<HistoryOperation::BrowserTraversal>();
+                if (!browser_traversal || browser_traversal->target_step != changing_navigable->target_entry->step
+                    || !operation->browser_owned_history_entry_identity.has_value()
+                    || *operation->browser_owned_history_entry_identity != changing_navigable->target_entry->identity()
+                    || !operation->browser_owned_history_owner->has_successful_http_response()
+                    || operation->browser_owned_history_owner->request_data().url != changing_navigable->target_entry->url) {
+                    operation->browser_owned_history_owner->cancel();
+                    did_fail_history_navigation_population(*operation, *changing_navigable);
+                    return;
+                }
+                auto completed = operation->browser_owned_history_on_response_ready();
+                if (completed.is_error()) {
+                    operation->browser_owned_history_owner->cancel();
+                    did_fail_history_navigation_population(*operation, *changing_navigable);
+                    return;
+                }
+                operation->browser_owned_history_on_response_ready = {};
+                operation->browser_owned_history_on_failure = {};
+            }
+            auto& loader = *populating->loader;
+            auto response_document = loader.response_document();
+            Optional<URL::URL> destination_url;
+            if (response_document.has_value())
+                destination_url = response_document->response_url;
+            auto browser_owned_navigation = loader.browser_owned_navigation();
+            bool destination_is_browser_owned = loader.response_is_browser_owned() && browser_owned_navigation && browser_owned_navigation->has_owned_response()
+                && response_document.has_value() && !response_document->is_inline_content && destination_url.has_value()
+                && *destination_url == browser_owned_navigation->request_data().url;
+            Web::HTML::HistoryNavigationPopulation population { loader.request(), loader.take_result() };
+            auto script_snapshot = serialized_document_script_snapshot(*endpoint, navigable_id, population.request.navigation_id, population.result.document_id, destination_url, response_document.has_value(), destination_is_browser_owned);
+            endpoint->owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
+            if (endpoint == job_page) {
+                endpoint->async_continue_history_navigation_population(operation_id, move(population), move(script_snapshot.descriptors_json), move(script_snapshot.stored_values));
                 return;
             }
-            auto completed = operation->browser_owned_history_on_response_ready();
-            if (completed.is_error()) {
-                operation->browser_owned_history_owner->cancel();
-                did_fail_history_navigation_population(*operation, *changing_navigable);
-                return;
-            }
-            operation->browser_owned_history_on_response_ready = {};
-            operation->browser_owned_history_on_failure = {};
-        }
-        auto& loader = *populating->loader;
-        auto response_document = loader.response_document();
-        Optional<URL::URL> destination_url;
-        if (response_document.has_value())
-            destination_url = response_document->response_url;
-        auto browser_owned_navigation = loader.browser_owned_navigation();
-        bool destination_is_browser_owned = loader.response_is_browser_owned() && browser_owned_navigation && browser_owned_navigation->has_owned_response()
-            && response_document.has_value() && !response_document->is_inline_content && destination_url.has_value()
-            && *destination_url == browser_owned_navigation->request_data().url;
-        Web::HTML::HistoryNavigationPopulation population { loader.request(), loader.take_result() };
-        auto script_snapshot = serialized_document_script_snapshot(*endpoint, navigable_id, population.request.navigation_id, population.result.document_id, destination_url, response_document.has_value(), destination_is_browser_owned);
-        endpoint->owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
-        if (endpoint == job_page) {
-            endpoint->async_continue_history_navigation_population(operation_id, move(population), move(script_snapshot.descriptors_json), move(script_snapshot.stored_values));
-            return;
-        }
-        // NB: The job's steps ran in the process displaying the navigable's document. Another process hosts the document
-        //     the population creates, and creates it there.
-        endpoint->async_populate_history_entry_document(operation_id, changing_navigable->target_entry_descriptor(), operation->algorithm->navigation_type(),
-            changing_navigable->navigable().ongoing_navigation().has<CanonicalNavigable::Traversal>(), move(population), move(script_snapshot.descriptors_json), move(script_snapshot.stored_values));
+            endpoint->async_populate_history_entry_document(operation_id, changing_navigable->target_entry_descriptor(), operation->algorithm->navigation_type(),
+                changing_navigable->navigable().ongoing_navigation().has<CanonicalNavigable::Traversal>(), move(population), move(script_snapshot.descriptors_json), move(script_snapshot.stored_values));
+        });
     };
     loader->move_response_body_to(endpoint->client(), move(finish_handoff));
 }
@@ -2244,6 +2254,7 @@ void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operatio
             // NB: The address bar can already show a pending navigation's URL while the old document
             //     is still visible. Only apply the destination's zoom after its document is activated.
             view->apply_zoom_for_current_host();
+            view->send_force_dark_to_embedded_pages();
             view->m_external_url_request_policy.clear_page_request_allowance();
             if (view->on_top_level_navigation_commit)
                 view->on_top_level_navigation_commit();
@@ -2636,7 +2647,7 @@ void CanonicalTraversable::did_attempt_to_populate_the_history_entry_document(We
             && navigation->history_entry->update_from_descriptor(history_entry_descriptor).is_error()) {
             return;
         }
-        navigation->history_entry->document_state->save_the_origin_of_the_populated_document();
+        navigation->history_entry->document_state->save_the_state_of_the_populated_document();
         return;
     }
 

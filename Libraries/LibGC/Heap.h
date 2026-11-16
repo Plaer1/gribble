@@ -87,8 +87,10 @@ public:
     NEVER_INLINE void collect_garbage(CollectionType = CollectionType::CollectGarbage, bool print_report = false);
     NEVER_INLINE AK::JsonObject dump_graph();
 
-    // A cell on a retaining path, which reaches the next one through a field it visits.
+    // A cell on a retaining path, which reaches the next one through a field it visits. The cell is live until the next
+    // garbage collection at least.
     struct RetainingPathStep {
+        RawPtr<Cell> cell;
         StringView class_name;
     };
     struct RetainingPath {
@@ -108,6 +110,8 @@ public:
     bool should_collect_on_every_allocation() const { return m_should_collect_on_every_allocation; }
     // This is true for any CollectEverything cycle, not only heap teardown.
     bool is_collecting_everything() const { return m_collecting_garbage && m_current_collection_type == CollectionType::CollectEverything; }
+    // Whether a collection that marks the live cells runs, as opposed to one that only sweeps or a graph dump.
+    bool is_marking_for_collection() const { return m_collecting_garbage && m_current_collection_type == CollectionType::CollectGarbage; }
 
     void set_incremental_sweep_enabled(bool enabled) { m_incremental_sweep_enabled = enabled; }
     void set_should_collect_on_every_allocation(bool);
@@ -264,7 +268,7 @@ private:
     void will_allocate(size_t, TriggersCollection = TriggersCollection::Yes);
     void update_allocation_rate();
     double next_growth_factor(size_t live_cell_bytes);
-    void update_gc_bytes_threshold(size_t live_external_bytes);
+    void update_gc_bytes_threshold();
     void limit_gc_bytes_threshold_for_abandoned_object_graph();
 
     enum class IncludeIncomingCrossHeapMembers {
@@ -302,6 +306,7 @@ private:
     void start_incremental_sweep();
     void finish_incremental_sweep();
     void finish_pending_incremental_sweep();
+    void sweep_in_step_with_allocation();
     void start_incremental_sweep_timer();
     void stop_incremental_sweep_timer();
     void sweep_on_timer();
@@ -310,6 +315,7 @@ private:
     void idle_gc_on_timer();
     void on_abandoned_object_graph_timer();
     void schedule_release_of_abandoned_object_graph_memory();
+    void schedule_release_of_allocator_memory();
 
     struct Stats {
         AK_ALLOC_WITH_KMALLOC;
@@ -367,8 +373,10 @@ private:
 
     bool m_incremental_sweep_active { false };
     size_t m_block_sweeps_in_progress { 0 };
+    size_t m_blocks_to_sweep { 0 };
+    size_t m_blocks_swept { 0 };
     size_t m_marked_cell_bytes { 0 };
-    size_t m_sweep_live_external_bytes { 0 };
+    size_t m_marked_external_bytes { 0 };
     Vector<GC::Ptr<Cell>> m_cells_allocated_during_sweep;
     CellAllocator::SweepList m_allocators_to_sweep;
     RefPtr<Core::Timer> m_incremental_sweep_timer;
@@ -381,6 +389,7 @@ private:
     };
     AbandonedObjectGraphState m_abandoned_object_graph_state { AbandonedObjectGraphState::None };
     RefPtr<Core::Timer> m_abandoned_object_graph_timer;
+    RefPtr<Core::Timer> m_allocator_memory_release_timer;
     u64 m_total_allocated_bytes { 0 };
     // The context a heap created through LibGC/CAPI.h was created with.
     void* m_foreign_context { nullptr };

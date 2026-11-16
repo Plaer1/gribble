@@ -14,6 +14,7 @@
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
@@ -147,7 +148,7 @@ String user_agent_for_url(SharedDocumentIdentity const* identity, LoaderConfig c
 {
     if (identity && identity->identity.user_agent.has_value())
         return *identity->identity.user_agent;
-    return loader_config.user_agent_for_url(url);
+    return loader_config.user_agent_for(url.origin(), url.origin());
 }
 
 NavigatorCompatibilityMode navigator_compatibility_mode(SharedDocumentIdentity const* identity)
@@ -173,12 +174,12 @@ bool exposes_user_agent_data_for_realm(JS::Realm& realm)
     auto& settings = const_cast<HTML::EnvironmentSettingsObject&>(Bindings::principal_host_defined_environment_settings_object(const_cast<JS::Realm const&>(realm)));
     auto identity = identity_for_environment(settings);
     if (!identity)
-        return user_agent_client_hints(nullptr, current_loader_config()->config.user_agent_for_url(settings.creation_url)).has_value();
+        return user_agent_client_hints(nullptr, Fetch::Infrastructure::environment_default_user_agent_value(current_loader_config()->config, settings)).has_value();
     if (identity->identity.client_hints.mode == ClientHintsMode::Omit)
         return false;
     if (identity->identity.client_hints.mode == ClientHintsMode::Explicit)
         return true;
-    auto user_agent = user_agent_for_url(identity.ptr(), current_loader_config()->config, settings.creation_url);
+    auto user_agent = identity->identity.user_agent.value_or(Fetch::Infrastructure::environment_default_user_agent_value(current_loader_config()->config, settings));
     return user_agent_client_hints(identity.ptr(), user_agent).has_value();
 }
 

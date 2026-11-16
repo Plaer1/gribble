@@ -21,9 +21,8 @@ class NavigatorUAData final : public Bindings::GCAllocatedWrappable {
     GC_DECLARE_ALLOCATOR(NavigatorUAData);
 
 public:
-    // The NavigatorUAData of a navigator whose relevant settings object is the given one, and whose default
-    // `User-Agent` value is the given one.
-    [[nodiscard]] static GC::Ref<NavigatorUAData> create(EnvironmentSettingsObject&, URL::URL const&);
+    // The NavigatorUAData of a navigator whose relevant settings object is the given one.
+    [[nodiscard]] static GC::Ref<NavigatorUAData> create(EnvironmentSettingsObject&);
 
     virtual ~NavigatorUAData() override;
 

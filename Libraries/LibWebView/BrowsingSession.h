@@ -111,6 +111,9 @@ public:
     ErrorOr<Customization::Manager*> ensure_customization_manager(ByteString const& profile_data_directory);
     Customization::Manager* customization_manager_if_initialized() { return m_customization_manager.ptr(); }
 
+    // No two sessions of the application share an ID.
+    u64 id() const { return m_id; }
+
     // NB: Null for the ordinary session until Application fills these in during startup.
     OwnPtr<CookieJar> cookie_jar;
     OwnPtr<StorageJar> storage_jar;
@@ -129,6 +132,7 @@ public:
 private:
     explicit BrowsingSession(IsPrivate, u64 session_id);
 
+    u64 m_id { 0 };
     IsPrivate m_is_private { IsPrivate::No };
     u64 m_session_id { 0 };
     u64 m_content_blocking_policy_revision { 0 };

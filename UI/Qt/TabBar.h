@@ -57,6 +57,7 @@ class QWheelEvent;
 namespace Ladybird {
 
 class AllTabsPopover;
+class ChromeHeaderButton;
 class LadybirdButton;
 class SandboxOffBar;
 
@@ -196,6 +197,7 @@ private:
     void schedule_tab_preview(int index);
     void show_tab_preview();
     void hide_tab_preview();
+    void stop_following_previewed_tab_frames();
     QPoint tab_preview_position_for(int index, QSize const& popup_size) const;
 
     // Where the pinned tabs sit in vertical tabs: a grid of tiles when expanded, one icon column when collapsed, and a
@@ -237,6 +239,8 @@ private:
     void update_after_tab_layout_change();
     void finish_deferred_tab_insert_batch();
     TabMicrophoneIndicator* microphone_indicator(int index) const;
+    int horizontal_tab_min_width(int index) const;
+    int horizontal_tab_share() const;
 
     friend class TabWidget;
     bool m_is_finishing_deferred_tab_insert_batch { false };
@@ -247,6 +251,7 @@ private:
     WebView::VerticalTabsPosition m_vertical_tabs_position { WebView::VerticalTabsPosition::Left };
     bool m_horizontal_tabs_at_bottom { false };
     int m_available_width { 0 };
+    // NB: While locked, the unpinned tabs keep the share of the strip that they had (see horizontal_tab_share()).
     Optional<int> m_locked_tab_width;
     QTimer* m_tab_width_unlock_timer { nullptr };
     int m_hovered_tab_index { -1 };
@@ -311,6 +316,7 @@ private:
     int m_tab_preview_index { -1 };
     QPointer<Tab> m_previewed_tab;
     QMetaObject::Connection m_tab_preview_paint_connection;
+    QMetaObject::Connection m_tab_preview_change_connection;
     bool m_preview_enabled { true };
     bool m_preview_thumbnails_enabled { true };
     WebView::TabLoadProgressMode m_load_progress_mode { WebView::TabLoadProgressMode::FaviconSpinner };
@@ -474,9 +480,11 @@ private:
     bool vertical_tabs_effectively_expanded() const;
     bool cursor_is_over_vertical_tabs() const;
     bool vertical_tabs_are_on_right() const;
+    bool window_controls_are_on_left() const;
     int vertical_tabs_layout_width() const;
     bool should_show_window_controls_in_tab_toolbar() const;
     bool vertical_tabs_hold_window_controls() const;
+    int sidebar_ladybird_button_inset(bool after_window_controls) const;
     bool toolbar_is_in_sidebar() const;
     int vertical_tabs_header_spacing() const;
     int minimum_vertical_tabs_expanded_width() const;
@@ -489,7 +497,7 @@ private:
     void place_all_tabs_and_sidebar_toggle();
     void update_all_tabs_button_host();
     void place_sidebar_toggle_in_corner();
-    void place_collapsed_sidebar_buttons();
+    void place_toolbar_sidebar_buttons();
     void float_sidebar_buttons_while_toggling();
     bool slides_page_with_toggling_sidebar() const;
     void slide_page_with_toggling_sidebar();
@@ -557,8 +565,7 @@ private:
     bool m_deferred_tab_insert_batch_needs_chrome_update { false };
     Vector<SessionWindowId> m_recently_closed_unit_ids;
     LadybirdButton* m_ladybird_button { nullptr };
-    // The Ladybird button and the all-tabs button after it, which move together.
-    QToolButton* m_vertical_tabs_toggle_button { nullptr };
+    ChromeHeaderButton* m_vertical_tabs_toggle_button { nullptr };
     QToolButton* m_minimize_window_button { nullptr };
     QToolButton* m_maximize_window_button { nullptr };
     QToolButton* m_close_window_button { nullptr };
@@ -650,8 +657,8 @@ public:
     void set_placement(Placement);
     // Shows the button by fading it in, or fades it out and hides it.
     void set_revealed(bool);
-    // A sidebar row's close button is quieter, but on the hovered and the selected rows.
-    void set_row_emphasized(bool);
+    // A close button is dimmed, but on the hovered and the selected tabs.
+    void set_tab_emphasized(bool);
 
 protected:
     virtual bool event(QEvent* event) override;
@@ -663,9 +670,7 @@ private:
     Role m_role { Role::Close };
     Placement m_placement { Placement::Tab };
     bool m_revealed { false };
-    bool m_row_emphasized { false };
-    QIcon m_quiet_close_icon;
-    bool m_quiet_close_icon_is_dark { false };
+    bool m_tab_emphasized { false };
     qreal m_opacity { 1 };
     QVariantAnimation* m_reveal_animation { nullptr };
 };

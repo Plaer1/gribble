@@ -8,6 +8,7 @@
 #include <AK/ByteString.h>
 #include <AK/StringBuilder.h>
 #include <AK/Utf16StringBuilder.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP.h>
 #include <LibWeb/HTML/NavigatorID.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Identity/RuntimeIdentity.h>
@@ -23,6 +24,13 @@ using Identity::NavigatorScalarProperty;
 static RefPtr<Identity::SharedDocumentIdentity const> navigator_identity(NavigatorIDMixin const& navigator)
 {
     return Identity::identity_for_environment(navigator.navigator_id_settings_object());
+}
+
+static String user_agent_for_navigator(NavigatorIDMixin const& navigator, Identity::SharedDocumentIdentity const* identity)
+{
+    if (identity && identity->identity.user_agent.has_value())
+        return *identity->identity.user_agent;
+    return Fetch::Infrastructure::environment_default_user_agent_value(current_loader_config()->config, navigator.navigator_id_settings_object());
 }
 
 static Optional<Utf16String> identity_override(Identity::SharedDocumentIdentity const* identity, NavigatorScalarProperty property)
@@ -46,7 +54,7 @@ Utf16String NavigatorIDMixin::app_version() const
         return value.release_value();
 
     // 1. Let userAgent be this's relevant settings object's environment default `User-Agent` value.
-    auto user_agent = Identity::user_agent_for_url(identity.ptr(), current_loader_config()->config, navigator_id_url());
+    auto user_agent = user_agent_for_navigator(*this, identity.ptr());
 
     // 2. If userAgent does not start with `Mozilla/5.0 (`, then return the empty string.
     if (!user_agent.starts_with_bytes("Mozilla/5.0 ("sv))
@@ -106,7 +114,7 @@ Utf16String NavigatorIDMixin::oscpu() const
     auto identity = navigator_identity(*this);
     if (auto value = identity_override(identity.ptr(), NavigatorScalarProperty::Oscpu); value.has_value())
         return value.release_value();
-    auto user_agent = Identity::user_agent_for_url(identity.ptr(), current_loader_config()->config, navigator_id_url());
+    auto user_agent = user_agent_for_navigator(*this, identity.ptr());
     auto open = user_agent.find_byte_offset('(');
     auto close = user_agent.find_byte_offset(')');
     if (!open.has_value() || !close.has_value() || *close <= *open)
@@ -158,7 +166,7 @@ Utf16String NavigatorIDMixin::user_agent() const
     if (auto value = identity_override(identity.ptr(), NavigatorScalarProperty::UserAgent); value.has_value())
         return value.release_value();
     // The HTTP User-Agent remains the default when no JS-only navigator.userAgent override is set.
-    auto user_agent = Identity::user_agent_for_url(identity.ptr(), current_loader_config()->config, navigator_id_url());
+    auto user_agent = user_agent_for_navigator(*this, identity.ptr());
     return Utf16String::from_ascii_without_validation(user_agent.bytes());
 }
 

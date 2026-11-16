@@ -64,6 +64,7 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
+#include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/RemoteEnvironmentSettings.h>
@@ -86,6 +87,7 @@
 #include <LibWeb/WebDriver/UserPrompt.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
+#include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/WebDriver/Input.h>
 #include <LibWebCommon/WebView/Debugger.h>
@@ -112,9 +114,9 @@ static constexpr auto s_reported_content_blocking_count_delay = AK::Duration::fr
 
 GC_DEFINE_ALLOCATOR(PageClient);
 
-static Web::Geolocation::GeolocationPositionError::ErrorCode geolocation_position_error_code_from_ipc(u16 error_code)
+static Web::Geolocation::GeolocationPositionErrorCode geolocation_position_error_code_from_ipc(u16 error_code)
 {
-    using ErrorCode = Web::Geolocation::GeolocationPositionError::ErrorCode;
+    using ErrorCode = Web::Geolocation::GeolocationPositionErrorCode;
 
     switch (error_code) {
     case to_underlying(ErrorCode::PermissionDenied):
@@ -174,6 +176,7 @@ PageClient::PageClient(PageHost& owner, Web::PageId id, Optional<Web::HTML::Cros
     , m_page(Web::Page::create(*this))
     , m_id(id)
     , m_pending_root_navigable_id(pending_root_navigable_id)
+    , m_network_activity_observers(Web::HTML::surrounding_agent().network_activity_observers)
 {
     setup_palette();
 
@@ -198,13 +201,19 @@ PageClient::PageClient(PageHost& owner, Web::PageId id, Optional<Web::HTML::Cros
 
 PageClient::~PageClient() = default;
 
+void PageClient::finalize()
+{
+    Base::finalize();
+    if (m_has_devtools_client)
+        m_network_activity_observers->page_did_lose_devtools_client();
+}
+
 void PageClient::visit_edges(JS::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_page);
     for (auto& command : m_webdriver_input_commands)
         visitor.visit(command.value);
-    visitor.visit(m_top_level_document_console_client);
     for (auto& range : m_pending_text_fragment_generation_ranges)
         visitor.visit(range.value);
     for (auto& promise : m_pending_delete_all_cookies_promises)
@@ -806,6 +815,14 @@ void PageClient::set_preferred_color_scheme(Web::CSS::PreferredColorScheme color
     page().invalidate_style_for_preference_change();
 }
 
+void PageClient::set_screen_shows_high_dynamic_range(bool screen_shows_high_dynamic_range)
+{
+    if (m_screen_shows_high_dynamic_range == screen_shows_high_dynamic_range)
+        return;
+    m_screen_shows_high_dynamic_range = screen_shows_high_dynamic_range;
+    page().invalidate_style_for_preference_change();
+}
+
 void PageClient::set_preferred_contrast(Web::CSS::PreferredContrast contrast)
 {
     m_preferred_contrast = contrast;
@@ -931,8 +948,12 @@ void PageClient::set_viewport(Web::DevicePixelSize const& size, double device_pi
 
     // A viewport can arrive after the tab's document moved to another process, which leaves this page's traversable
     // remote. The page takes the viewport again once it displays the tab anew.
-    if (page().has_local_traversable())
-        page().local_traversable()->set_viewport_size(page().device_to_css_size(size), invalidate);
+    if (page().has_local_traversable()) {
+        if (invalidate == Web::InvalidateDisplayList::No)
+            page().local_traversable()->set_viewport_size_after_rendering_update_in_flight(page().device_to_css_size(size));
+        else
+            page().local_traversable()->set_viewport_size(page().device_to_css_size(size), invalidate);
+    }
     if (invalidate == Web::InvalidateDisplayList::PaintCommandsAndHitTestList)
         device_pixels_per_css_pixel_did_change();
     hurry_outstanding_rendering_opportunity();
@@ -1342,7 +1363,7 @@ void PageClient::page_did_change_active_document_in_top_level_browsing_context(W
         m_web_ui.clear();
 
     // The output that DevTools gets once it asks belongs to the document that the tab shows.
-    if (m_top_level_document_console_client && document.console_client() != m_top_level_document_console_client)
+    if (!document.console_client() || document.console_client().ptr() != m_top_level_document_console_client.ptr().ptr())
         m_console_output_buffer = {};
 
     if (auto console_client = attach_js_console(document))
@@ -1649,7 +1670,7 @@ void PageClient::geolocation_position_response(u64 request_id, WebView::Geolocat
     else if (auto coordinates = geolocation_coordinates_from_ipc(position); coordinates.has_value())
         page().receive_geolocation_position(request_id, *coordinates);
     else
-        page().receive_geolocation_position(request_id, Web::Geolocation::GeolocationPositionError::ErrorCode::PositionUnavailable);
+        page().receive_geolocation_position(request_id, Web::Geolocation::GeolocationPositionErrorCode::PositionUnavailable);
 }
 
 void PageClient::page_did_request_geolocation_position(u64 request_id, Web::HTML::CrossProcessId requesting_document_id)
@@ -1703,6 +1724,16 @@ void PageClient::page_did_request_click_notification_by_id_for_testing(u64 brows
 void PageClient::page_did_request_dismiss_notification_for_testing(u64 notification_id)
 {
     client().async_did_request_dismiss_notification_for_testing(m_id, notification_id);
+}
+
+void PageClient::page_did_request_hold_next_notification_show_for_testing()
+{
+    client().async_did_request_hold_next_notification_show_for_testing(m_id);
+}
+
+void PageClient::page_did_request_fail_held_notification_show_for_testing()
+{
+    client().async_did_request_fail_held_notification_show_for_testing(m_id);
 }
 
 Optional<Web::Permissions::PermissionSnapshot> PageClient::page_did_request_permission_snapshot(URL::Origin const& top_level_origin)
@@ -2089,6 +2120,11 @@ void PageClient::page_did_report_navigation_violation_of_remote_client(Web::HTML
     client().async_did_report_navigation_violation(m_id, navigation.navigable_id, navigation.navigation_id, policy_index, directive, url_is_https);
 }
 
+void PageClient::page_did_report_navigation_violation_of_container_document(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective directive, bool url_is_https)
+{
+    client().async_did_report_container_document_navigation_violation(m_id, navigable_id, navigation_id, policy_index, directive, url_is_https);
+}
+
 void PageClient::page_did_update_resource_count(i32 count_waiting)
 {
     client().async_did_update_resource_count(m_id, count_waiting);
@@ -2138,6 +2174,10 @@ void PageClient::page_did_close()
     m_content_blocking_log_batch_budget.clear_pending();
     m_content_blocking_log_batch_acknowledgement.reset();
     m_content_blocking_log_capture_enabled = false;
+
+    // A closed page has no DevTools client.
+    if (exchange(m_has_devtools_client, false))
+        m_network_activity_observers->page_did_lose_devtools_client();
 
     // NOTE: This only removes the strong reference the PageHost has for this PageClient.
     //       It will be GC'd 'later'.
@@ -2337,11 +2377,11 @@ void PageClient::page_did_retire_picture_in_picture_window_for_testing()
         (void)test_connection->send_sync_but_allow_failure<Messages::WebContentTestClient::RetirePictureInPictureWindowForTesting>(m_id);
 }
 
-u64 PageClient::page_did_request_tab_audibility_change_count_for_testing()
+Vector<bool> PageClient::page_did_request_tab_audibility_transitions_for_testing()
 {
     if (auto* test_connection = client().test_connection())
-        return test_connection->did_request_tab_audibility_change_count_for_testing(m_id);
-    return 0;
+        return test_connection->did_request_tab_audibility_transitions_for_testing(m_id);
+    return {};
 }
 
 String PageClient::dump_site_isolation_process_tree_for_testing()
@@ -3434,6 +3474,10 @@ void PageClient::set_has_devtools_client(bool has_devtools_client)
     if (m_has_devtools_client == has_devtools_client)
         return;
     m_has_devtools_client = has_devtools_client;
+    if (has_devtools_client)
+        m_network_activity_observers->page_did_gain_devtools_client();
+    else
+        m_network_activity_observers->page_did_lose_devtools_client();
 
     for (auto& navigable : Web::HTML::all_local_navigables()) {
         if (&navigable->page() != &page())
@@ -3530,15 +3574,16 @@ ErrorOr<WebView::DebuggerObjectProperties> PageClient::console_object_properties
 
 void PageClient::js_console_input(StringView js_source)
 {
-    if (m_top_level_document_console_client)
-        m_top_level_document_console_client->handle_input(js_source);
+    if (auto console_client = m_top_level_document_console_client.ptr())
+        console_client->handle_input(js_source);
 }
 
 Optional<Web::HTML::ConsoleInputCompletion> PageClient::complete_js_console_input(StringView input)
 {
-    if (!m_top_level_document_console_client)
+    auto console_client = m_top_level_document_console_client.ptr();
+    if (!console_client)
         return {};
-    return m_top_level_document_console_client->complete_input(input);
+    return console_client->complete_input(input);
 }
 
 void PageClient::run_javascript(StringView js_source)

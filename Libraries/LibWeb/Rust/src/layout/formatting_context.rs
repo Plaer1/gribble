@@ -85,6 +85,7 @@ pub(crate) struct ReplacedIntrinsicSize {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ReplacedMaxContentSizeLimits {
     pub(super) definite_size_in_ratio_determining_axis: Option<CssPixels>,
+    pub(super) stretch_fit_inline_size: Option<CssPixels>,
     pub(super) minimum_inline_size: Option<CssPixels>,
     pub(super) minimum_block_size: Option<CssPixels>,
 }
@@ -500,12 +501,6 @@ pub(crate) fn place_child(
         );
         return None;
     };
-    fragments.note_placed_box(
-        &run.pass,
-        node,
-        placement,
-        cells_kept_for_contained_abspos(run, node, || placed_child.geometry.cells),
-    );
     let PlacedChild {
         mut geometry,
         facts_decided_by_parent,
@@ -543,6 +538,12 @@ pub(crate) fn place_child(
         Some(root) => fragments.take_in_child_root_at_placement(node, root, pass),
         None => fragments.open_fragment_of_placed_box(node),
     }
+    fragments.note_placed_box(
+        &run.pass,
+        node,
+        placement,
+        cells_kept_for_contained_abspos(run, node, || geometry.cells),
+    );
     let mut abspos_boxes_placed_with_it = Vec::new();
     loop {
         let batch = fragments.take_drainable_abspos(node, pass);
@@ -552,12 +553,21 @@ pub(crate) fn place_child(
         abspos_boxes_placed_with_it.extend(lay_out_pending_abspos_children(run, batch));
     }
     let node_facts = NodeFacts::new(pass, node);
-    let own_anchor_candidate_border_box_rect = (node_facts.is_box() && node_facts.has_anchor_names()).then(|| {
+    let committed_offset = point_add(
+        offset,
+        committed_offset_delta_at_placement(
+            pass,
+            node,
+            facts_decided_by_parent.used_insets,
+            offset_from_relatively_positioned_inline_ancestors,
+        ),
+    );
+    let own_anchor_candidate_border_box_rect = (node_facts.is_box() && node_facts.is_anchor_candidate()).then(|| {
         let metrics = &geometry.cells;
         let collapsed = metrics.uses_collapsing_borders_model();
         CssPixelRect {
-            x: offset.x - metrics.border_box_left(collapsed),
-            y: offset.y - metrics.border_box_top(collapsed),
+            x: committed_offset.x - metrics.border_box_left(collapsed),
+            y: committed_offset.y - metrics.border_box_top(collapsed),
             width: metrics.border_box_inline_size(collapsed),
             height: metrics.border_box_block_size(collapsed),
         }
@@ -570,15 +580,7 @@ pub(crate) fn place_child(
         facts_decided_by_parent,
         abspos_layout_inputs,
         resolve_containing_line_box_index(pass, node, containing_line_box_fragment),
-        point_add(
-            offset,
-            committed_offset_delta_at_placement(
-                pass,
-                node,
-                facts_decided_by_parent.used_insets,
-                offset_from_relatively_positioned_inline_ancestors,
-            ),
-        ),
+        committed_offset,
         own_anchor_candidate_border_box_rect,
         physical_contents_shift,
     );
@@ -598,7 +600,10 @@ fn cells_kept_for_contained_abspos(
     let data = run.pass.node_data(node);
     let may_contain_abspos = node_facts::has_flag(data, NodeFlag::EstablishesAbsolutePositionContainingBlock)
         || node_facts::has_flag(data, NodeFlag::EstablishesFixedPositionContainingBlock)
-        || data.parent.get().is_invalid();
+        || data.parent.get().is_invalid()
+        || run
+            .fragments
+            .is_some_and(|fragments| fragments.any_pending_abspos_contained_by(node));
     may_contain_abspos.then(|| fragment_tree::CellsInFrame {
         cells: cells_in_run_frame(),
         frame: run.pass.frame,
@@ -739,6 +744,14 @@ pub(crate) fn box_baseline_with_content_baselines(
 
     // INTEROP: A range input's baseline is its bottom border edge in Chrome, whatever its internal layout.
     if facts.is_range_input_box() {
+        return metrics.margin_box_top(collapsed) + metrics.content_block_size() + metrics.border_box_bottom(collapsed);
+    }
+
+    // AD-HOC: A checkbox or radio button with its native appearance takes its bottom border edge as its baseline,
+    //         rather than the bottom margin edge of a replaced box, so the control sits on the line next to its label
+    //         text instead of above it. With "appearance: none" it's an ordinary box, and its baseline is synthesized
+    //         as usual.
+    if facts.is_non_devolvable_widget() {
         return metrics.margin_box_top(collapsed) + metrics.content_block_size() + metrics.border_box_bottom(collapsed);
     }
 
@@ -3433,6 +3446,16 @@ pub(crate) trait ChildRunShapes {
         inline_size: CssPixels,
         constraints: ContainingBlockConstraints,
     ) -> Option<ChildRunShape>;
+
+    /// The content inline sizes of `node` as this container measures them, where they depend on the container and so
+    /// can't be measured with `node` on its own.
+    fn child_content_inline_sizes(
+        &self,
+        _node: Node,
+        _constraints: ContainingBlockConstraints,
+    ) -> Option<sizing_context::ContentSizes> {
+        None
+    }
 }
 
 pub(crate) fn item_is_block_container_whose_committing_run_can_adopt_its_measurement(
@@ -4025,18 +4048,18 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
     let placement = facts_decided_by_parent
         .placement
         .expect("the root of a partial relayout keeps the placement it committed");
+    let Some(run_root_fragment) = fragment_arrival else {
+        panic!("the root of a partial relayout is laid out by a run of its own");
+    };
+    fragments.take_in_child_root_at_placement(root, run_root_fragment, pass);
+    // The retained offset already includes relative positioning. Publish it directly instead
+    // of applying placement adjustments a second time.
     fragments.note_placed_box(
         &run.pass,
         root,
         placement,
         cells_kept_for_contained_abspos(run, root, || root_geometry.cells),
     );
-    // The retained offset already includes relative positioning. Publish it directly instead
-    // of applying placement adjustments a second time.
-    let Some(run_root_fragment) = fragment_arrival else {
-        panic!("the root of a partial relayout is laid out by a run of its own");
-    };
-    fragments.take_in_child_root_at_placement(root, run_root_fragment, pass);
     fragments.build_fragment_for_placed_box(
         pass,
         root,

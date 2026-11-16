@@ -40,6 +40,7 @@ class WebUIPages;
 
 class Bookmarks;
 class ProcessManagerWindow;
+class SoftwareUpdater;
 
 struct WindowConfiguration {
     Optional<Web::DevicePixels> x {};
@@ -162,6 +163,10 @@ public:
     void end_bookmark_folder_action_scope(BookmarkFolderActionScopeToken);
     void open_bookmark_folder_as_stack(String const&, BookmarkStackPlan::OpenMode) const;
     BrowserWindow* non_private_window_if_any() const;
+
+#if defined(AK_OS_MACOS)
+    SoftwareUpdater* software_updater() { return m_software_updater.ptr(); }
+#endif
 
     Tab* active_tab() const { return m_active_window ? m_active_window->current_tab() : nullptr; }
     void update_reopen_recently_closed_actions() const;
@@ -339,9 +344,11 @@ private:
     OwnPtr<WebView::MicrophoneAuthorizer> m_microphone_authorizer;
     OwnPtr<WebView::Settings> m_settings;
     ByteString m_data_directory;
-    OwnPtr<BookmarkStore> m_bookmark_store;
     OwnPtr<WebView::DashboardStore> m_dashboard_store;
     OwnPtr<WebView::DashboardStore> m_private_dashboard_store;
+#if defined(AK_OS_MACOS)
+    OwnPtr<SoftwareUpdater> m_software_updater;
+#endif
     OwnPtr<SessionStore> m_session_store;
     OwnPtr<SessionStore> m_private_session_store;
     struct RetiredPrivateSessionStore {
@@ -351,6 +358,7 @@ private:
     Vector<RetiredPrivateSessionStore> m_retired_private_session_stores;
     OwnPtr<WebView::FaviconStore> m_favicon_store;
     OwnPtr<WebView::FaviconStore> m_private_favicon_store;
+    OwnPtr<BookmarkStore> m_bookmark_store;
     OwnPtr<WebView::HistoryStore> m_history_store;
     OwnPtr<WebView::AutocompleteService> m_autocomplete_service;
     bool m_should_remove_unreferenced_favicons { false };

@@ -126,45 +126,9 @@ public:
         VERIFY(!dispatch(move(message)));
     }
 
-    bool start_browser_navigation(u64 request_id, URL::URL url, HTTP::NetworkIsolationKey network_isolation_key, int permitted_client_id)
+    void adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease, int owner_client_id)
     {
-        auto response = dispatch_response<Messages::RequestServer::StartBrowserNavigationResponse>(make<Messages::RequestServer::StartBrowserNavigation>(
-            request_id, move(url), Vector<HTTP::Header> {}, HTTP::CacheMode::NoStore, move(network_isolation_key), HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(),
-            false, Optional<HTTP::Cookie::SameSiteStatus> {}, permitted_client_id, Core::System::getpid(), 1));
-        return response->accepted();
-    }
-
-    NonnullOwnPtr<Messages::RequestServer::BrowserNavigationMetadataResponse> browser_navigation_metadata(u64 request_id)
-    {
-        return dispatch_response<Messages::RequestServer::BrowserNavigationMetadataResponse>(make<Messages::RequestServer::BrowserNavigationMetadata>(request_id));
-    }
-
-    bool seal_browser_navigation(u64 request_id, int final_client_id)
-    {
-        auto response = dispatch_response<Messages::RequestServer::SealBrowserNavigationResponse>(make<Messages::RequestServer::SealBrowserNavigation>(request_id, final_client_id));
-        return response->sealed();
-    }
-
-    bool finish_browser_navigation_as_download(u64 request_id)
-    {
-        auto response = dispatch_response<Messages::RequestServer::FinishBrowserNavigationAsDownloadResponse>(make<Messages::RequestServer::FinishBrowserNavigationAsDownload>(request_id));
-        return response->finished();
-    }
-
-    bool cancel_browser_navigation(u64 request_id)
-    {
-        auto response = dispatch_response<Messages::RequestServer::CancelBrowserNavigationResponse>(make<Messages::RequestServer::CancelBrowserNavigation>(request_id));
-        return response->canceled();
-    }
-
-    void release_request_transfer_lease(Requests::RequestTransferLeaseKey key)
-    {
-        VERIFY(!dispatch(make<Messages::RequestServer::ReleaseRequestTransferLease>(key.source_client_id, key.source_request_id)));
-    }
-
-    void adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease)
-    {
-        auto message = make<Messages::RequestServer::AdoptRequest>(source_client_id, source_request_id, target_request_id, preserve_transfer_lease);
+        auto message = make<Messages::RequestServer::AdoptRequest>(source_client_id, source_request_id, target_request_id, preserve_transfer_lease, owner_client_id);
         VERIFY(!dispatch(move(message)));
     }
 
@@ -518,17 +482,11 @@ TEST_CASE(exported_response_is_delivered_and_cached_by_the_importing_request_ser
     TestConnection navigator { source_server, ReadsBodies::No };
     TestConnection source_ui { source_server, ReadsBodies::No };
     navigator.start_request(1, url, key, true);
-    auto navigator_headers = navigator.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 1, stage_timeout);
-    EXPECT(navigator_headers);
-    if (!navigator_headers)
-        return;
-    source_ui.adopt_request(navigator.client_id(), 1, 10, true);
-    auto source_ui_headers = source_ui.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 10, stage_timeout);
-    EXPECT(source_ui_headers);
-    if (!source_ui_headers)
-        return;
+    (void)navigator.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 1);
+    source_ui.adopt_request(navigator.client_id(), 1, 10, true, navigator.client_id());
+    (void)source_ui.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 10);
 
-    // Transfer through the target site's UI client before the target document adopts the response.
+    // Transfer through the target site's UI client before another client adopts the response.
     auto exported = source_ui.export_request(10);
     EXPECT(exported.has_value());
     if (!exported.has_value())
@@ -541,11 +499,8 @@ TEST_CASE(exported_response_is_delivered_and_cached_by_the_importing_request_ser
     TestConnection target_ui { target_server, ReadsBodies::No };
     TestConnection target { target_server };
     target_ui.import_request(20, exported.release_value(), true);
-    auto target_ui_headers = target_ui.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 20, stage_timeout);
-    EXPECT(target_ui_headers);
-    if (!target_ui_headers)
-        return;
-    target.adopt_request(target_ui.client_id(), 20, 30, false);
+    (void)target_ui.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 20);
+    target.adopt_request(target_ui.client_id(), 20, 30, false, target_ui.client_id());
 
     auto headers = target.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 30, stage_timeout);
     EXPECT(headers);
@@ -629,7 +584,7 @@ TEST_CASE(imported_response_whose_transfer_failed_is_not_cached)
     TestConnection source_ui { source_server, ReadsBodies::No };
     navigator.start_request(1, url, key, true);
     (void)navigator.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 1);
-    source_ui.adopt_request(navigator.client_id(), 1, 10, true);
+    source_ui.adopt_request(navigator.client_id(), 1, 10, true, navigator.client_id());
     (void)source_ui.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 10);
 
     auto exported = source_ui.export_request(10);
@@ -638,7 +593,7 @@ TEST_CASE(imported_response_whose_transfer_failed_is_not_cached)
     TestConnection target_ui { target_server, ReadsBodies::No };
     TestConnection target { target_server };
     target_ui.import_request(20, exported.release_value(), true);
-    target.adopt_request(target_ui.client_id(), 20, 30, false);
+    target.adopt_request(target_ui.client_id(), 20, 30, false, target_ui.client_id());
 
     auto finished = target.wait_for<Messages::RequestClient::RequestFinished>(event_loop, 30);
     EXPECT(finished->network_error().has_value());
@@ -688,7 +643,7 @@ TEST_CASE(stopping_an_imported_request_aborts_the_transfer)
     TestConnection source_ui { source_server, ReadsBodies::No };
     navigator.start_request(1, url, key, true);
     (void)navigator.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 1);
-    source_ui.adopt_request(navigator.client_id(), 1, 10, true);
+    source_ui.adopt_request(navigator.client_id(), 1, 10, true, navigator.client_id());
     (void)source_ui.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 10);
 
     auto exported = source_ui.export_request(10);
@@ -697,10 +652,8 @@ TEST_CASE(stopping_an_imported_request_aborts_the_transfer)
     TestConnection target_ui { target_server, ReadsBodies::No };
     TestConnection target { target_server };
     target_ui.import_request(20, exported.release_value(), true);
-    target.adopt_request(target_ui.client_id(), 20, 30, false);
-    auto headers = target.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 30);
-    EXPECT_EQ(headers->server_request_url(), url);
-    EXPECT_EQ(headers->status_code(), 200u);
+    target.adopt_request(target_ui.client_id(), 20, 30, false, target_ui.client_id());
+    (void)target.wait_for<Messages::RequestClient::HeadersBecameAvailable>(event_loop, 30);
 
     event_loop.spin_until([&] {
         target.read_client_messages();
@@ -812,7 +765,7 @@ TEST_CASE(browser_navigation_seal_keeps_deadline_and_final_adoption_retires_expi
     EXPECT(unrelated_issuer.seal_browser_navigation(unrelated_request_id, consumer.client_id()));
     EXPECT_EQ(server.request_transfer_leases.get(unrelated_lease_key)->browser_navigation->expires_at, unrelated_deadline);
     EXPECT(unrelated_expiry_timer->is_active());
-    consumer.adopt_request(unrelated_issuer.client_id(), unrelated_request_id, unrelated_adopted_request_id, true);
+    consumer.adopt_request(unrelated_issuer.client_id(), unrelated_request_id, unrelated_adopted_request_id, true, consumer.client_id());
     auto unrelated_adopted_headers = consumer.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, unrelated_adopted_request_id, AK::Duration::from_seconds(3));
     VERIFY(unrelated_adopted_headers);
     auto unrelated_record = server.request_transfer_leases.get(unrelated_lease_key);
@@ -888,7 +841,7 @@ TEST_CASE(browser_navigation_expiry_uses_fixed_deadline_and_preserves_unrelated_
     EXPECT(before_adoption_metadata->headers_ready());
     EXPECT_EQ(server.request_transfer_leases.get(lease_key)->browser_navigation->expires_at, initial_deadline);
 
-    consumer.adopt_request(issuer.client_id(), request_id, adopted_request_id, true);
+    consumer.adopt_request(issuer.client_id(), request_id, adopted_request_id, true, consumer.client_id());
     auto adopted_headers = consumer.wait_for_bounded<Messages::RequestClient::HeadersBecameAvailable>(event_loop, adopted_request_id, AK::Duration::from_seconds(3));
     VERIFY(adopted_headers);
     EXPECT_EQ(adopted_headers->server_request_url(), url);

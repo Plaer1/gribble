@@ -275,6 +275,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_content_blockers(u64 request_id, u64 policy_revision, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack, Core::AnonymousBuffer dynamic_rules, bool debug_attribution, u8 active_tag_mask) =|
 
     set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host) =|
+    set_force_dark_for_local_roots(Web::PageId page_id, bool enabled) =|
     set_autoplay_settings(Web::PageId page_id, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies) =|
     set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme color_scheme) =|
     set_preferred_contrast(Web::PageId page_id, Web::CSS::PreferredContrast contrast) =|
@@ -298,6 +299,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_is_scripting_enabled(Web::PageId page_id, bool is_scripting_enabled) =|
     set_zoom_level(Web::PageId page_id, double zoom_level) =|
     set_maximum_frames_per_second(Web::PageId page_id, double maximum_frames_per_second) =|
+    set_screen_shows_high_dynamic_range(Web::PageId page_id, bool screen_shows_high_dynamic_range) =|
     set_frame_rate_capped(Web::PageId page_id, bool capped) =|
 
     set_window_position(Web::PageId page_id, Web::DevicePixelPoint position) =|

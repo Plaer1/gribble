@@ -20,9 +20,9 @@ SuggestionProvider::SuggestionProvider(WebView::IsPrivate is_private, bool is_se
     , m_session_window_id(session_window_id)
     , m_current_tab_id(current_tab_id)
 {
-    m_autocomplete.on_autocomplete_query_complete = [this](auto query_id, auto suggestions, auto) {
+    m_autocomplete.on_autocomplete_query_complete = [this](auto query_id, auto suggestions, auto kind) {
         if (on_suggestions)
-            on_suggestions(query_id, move(suggestions));
+            on_suggestions(query_id, move(suggestions), kind);
     };
 }
 

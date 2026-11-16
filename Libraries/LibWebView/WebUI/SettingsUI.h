@@ -53,7 +53,6 @@ private:
     virtual void browsing_behavior_changed() override { broadcast_settings_change(); }
     virtual void search_engine_settings_changed() override { load_available_engines(); broadcast_settings_change(); }
     virtual void autoplay_settings_changed() override { broadcast_settings_change(); }
-    virtual void browsing_data_settings_changed() override { broadcast_settings_change(); }
     virtual void global_privacy_control_changed() override { broadcast_settings_change(); }
     virtual void crash_report_sending_changed() override { broadcast_settings_change(); }
     virtual void crash_reports_changed() override;
@@ -103,7 +102,6 @@ private:
     OwnPtr<SettingsUISitePermissionsObserver> m_site_permissions_observer;
 
     void estimate_browsing_data_sizes(JsonValue const&);
-    void set_browsing_data_settings(JsonValue const&);
     void clear_browsing_data(JsonValue const&);
     void set_global_privacy_control(JsonValue const&);
     void set_crash_report_sending(JsonValue const&);

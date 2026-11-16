@@ -274,6 +274,28 @@ impl VisualContextTree {
         Some(context_walk.point)
     }
 
+    /// Whether the node's scroll translations and the origins drawn in its space round to whole device pixels: no
+    /// transform but identities lies above it. A table of world transforms answers the same for every node at once.
+    pub fn translations_snap_to_device_pixels(&self, node: SpatialNodeIndex) -> bool {
+        let mut index = node;
+        loop {
+            let Some(spatial_node) = self.spatial_nodes.get(index.0 as usize) else {
+                return false;
+            };
+            if !spatial_node.data.is_live() {
+                return false;
+            }
+            if index == VISUAL_VIEWPORT_NODE_INDEX {
+                return true;
+            }
+            let local = self.local_transform(index, &[]);
+            if local.is_transform_or_perspective() && local.matrix != FloatMatrix4x4::identity() {
+                return false;
+            }
+            index = spatial_node.parent;
+        }
+    }
+
     /// The sum of the resolved offsets of the sticky nodes on the spatial chain from `index` up to the viewport, in
     /// device pixels.
     pub fn accumulated_sticky_offset(&self, index: SpatialNodeIndex, resolved_offsets: &[FloatPoint]) -> FloatPoint {
@@ -448,6 +470,43 @@ impl VisualContextTree {
         false
     }
 
+    pub fn nearest_layer_at_or_above(&self, mut effect: EffectNodeIndex) -> Option<EffectNodeIndex> {
+        while !effect.is_none() {
+            if self.effect_pushes_layer_at_replay(effect) {
+                return Some(effect);
+            }
+            effect = self.effect_nodes[effect.0 as usize].parent;
+        }
+        None
+    }
+
+    pub fn content_under_effect_composites_into_root_group(&self, effect: EffectNodeIndex) -> bool {
+        self.nearest_layer_at_or_above(effect)
+            .is_none_or(|layer| self.root_isolation_effect == Some(layer))
+    }
+
+    // The backdrop of an effect whose box's masks draw it is read where the outermost of those masks composites.
+    pub fn effect_backdrop_is_root_group(&self, effect: EffectNodeIndex) -> bool {
+        let mut reader = effect;
+        loop {
+            let parent = self.effect_nodes[reader.0 as usize].parent;
+            if parent.is_none()
+                || !matches!(&self.effect_nodes[parent.0 as usize].data, EffectNodeData::Mask(mask) if mask.masks_backdrop)
+            {
+                break;
+            }
+            reader = parent;
+        }
+        self.content_under_effect_composites_into_root_group(self.effect_nodes[reader.0 as usize].parent)
+    }
+
+    pub fn has_blend_mode_reading_root_group(&self) -> bool {
+        self.effect_nodes.iter().enumerate().any(|(index, node)| {
+            matches!(&node.data, EffectNodeData::Effects(effects) if effects.blend_mode != CompositingAndBlendingOperator::Normal)
+                && self.effect_backdrop_is_root_group(EffectNodeIndex(index as u32))
+        })
+    }
+
     // A blend mode or a backdrop filter reads what the canvas holds outside the effect's own layer.
     pub fn has_unisolated_destination_reading_effect(&self) -> bool {
         self.effect_nodes.iter().any(|node| {
@@ -513,6 +572,22 @@ impl VisualContextTree {
             && self.effect_is_none_or_live(context.effect)
             && (context.effect.is_none()
                 || self.clip_is_none_or_live(self.effect_nodes[context.effect.0 as usize].local_clip))
+    }
+
+    /// Visits the id of every image frame that a filter or backdrop filter of an effect node draws.
+    pub fn for_each_effects_filter_image_frame_id(&self, visit: &mut dyn FnMut(u64)) {
+        for node in &self.effect_nodes {
+            let EffectNodeData::Effects(effects) = &node.data else {
+                continue;
+            };
+            let backdrop_filter_bytes = effects.backdrop_filter.as_ref().map(|backdrop| &backdrop.filter);
+            for filter_bytes in effects.filter.iter().chain(backdrop_filter_bytes) {
+                let Some(filter) = libgfx_rust::filter::Filter::deserialize(filter_bytes) else {
+                    continue;
+                };
+                filter.for_each_image_frame_id(&mut |id| visit(id));
+            }
+        }
     }
 
     pub fn display_list_references_only_live_nodes(
@@ -633,6 +708,40 @@ mod tests {
             clip,
             effect: EffectNodeIndex::NONE,
             ..ContextRef::default()
+        }
+    }
+
+    #[test]
+    fn translations_snap_under_identities_as_the_world_transforms_table_says() {
+        let mut tree = identity_tree();
+        let scroller = tree.append_spatial(scroll(), VISUAL_VIEWPORT_NODE_INDEX);
+        let identity = tree.append_spatial(
+            SpatialData::Transform(transform_data(FloatMatrix4x4::identity(), FloatPoint::default())),
+            scroller,
+        );
+        let scroller_under_identity = tree.append_spatial(scroll(), identity);
+        let scaled = tree.append_spatial(
+            SpatialData::Transform(transform_data(scale_matrix(2.0, 2.0, 1.0), FloatPoint::default())),
+            scroller,
+        );
+        let scroller_under_scale = tree.append_spatial(scroll(), scaled);
+        let removed = tree.append_spatial(scroll(), VISUAL_VIEWPORT_NODE_INDEX);
+        assert!(tree.tombstone_spatial_slot(removed));
+
+        let world = WorldTransforms::new(&tree, &[], None);
+        let nodes = [
+            (VISUAL_VIEWPORT_NODE_INDEX, true),
+            (scroller, true),
+            (identity, true),
+            (scroller_under_identity, true),
+            (scaled, false),
+            (scroller_under_scale, false),
+            (removed, false),
+            (SpatialNodeIndex(tree.spatial_nodes.len() as u32), false),
+        ];
+        for (node, snaps) in nodes {
+            assert_eq!(tree.translations_snap_to_device_pixels(node), snaps, "{node:?}");
+            assert_eq!(world.translations_snap_to_device_pixels(node), snaps, "{node:?}");
         }
     }
 
@@ -1156,6 +1265,7 @@ mod tests {
                 scroller: viewport_scroll_node,
                 parent_sticky: None,
                 position_relative_to_scroller: point(0.0, 100.0),
+                border_box_origin: FloatPoint::default(),
                 border_box_size: FloatSize {
                     width: 800.0,
                     height: 50.0,
@@ -1182,6 +1292,7 @@ mod tests {
                 scroller: viewport_scroll_node,
                 parent_sticky: Some(header_node),
                 position_relative_to_scroller: point(0.0, 110.0),
+                border_box_origin: FloatPoint::default(),
                 border_box_size: FloatSize {
                     width: 800.0,
                     height: 10.0,
@@ -1231,6 +1342,7 @@ mod tests {
             scroller,
             parent_sticky,
             position_relative_to_scroller: point(0.0, top),
+            border_box_origin: FloatPoint::default(),
             border_box_size: FloatSize {
                 width: 10.0,
                 height: 10.0,

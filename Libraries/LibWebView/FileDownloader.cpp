@@ -373,7 +373,7 @@ void FileDownloader::follow_download_redirect(u64 download_id, HTTP::HeaderList 
     start_download_request(download_id, redirect_url.release_value());
 }
 
-u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, ReadonlyBytes initial_data,
+u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, int owner_client_id, ReadonlyBytes initial_data,
     ResponseFinished on_response_finished, Optional<DownloadRequestContext> request_context)
 {
     ScopeGuard report_failure = [&] {
@@ -408,9 +408,9 @@ u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, Le
             return download_id;
     }
 
-    // The response lives in the RequestServer of the client that fetched it.
+    // The response lives in the RequestServer of its owner.
     RefPtr<Requests::Request> request;
-    if (auto request_server = RequestServerManager::the().instance_for_client(request_server_client_id)) {
+    if (auto request_server = RequestServerManager::the().instance_for_client(owner_client_id)) {
         if (request_context.has_value()) {
             if (request_server->is_retired() || request_server->session().is_private() != is_private) {
                 fail_download(download_id, "The browsing session for this download is no longer available"_string);
@@ -419,7 +419,7 @@ u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, Le
             active->browsing_session = request_server->session();
             active->request_context = move(request_context);
         }
-        request = request_server->ui_client().adopt_request(request_server_client_id, request_server_request_id);
+        request = request_server->ui_client().adopt_request(request_server_client_id, request_server_request_id, Requests::RequestClient::TransferLease::No, owner_client_id);
     }
     if (!request) {
         fail_download(download_id, "Unable to adopt request to download file"_string);
@@ -491,7 +491,7 @@ ErrorOr<u64> FileDownloader::adopt_browser_owned_download(RequestServerInstance&
     }
 
     auto& ui_client = server.ui_client();
-    auto request = ui_client.adopt_request(ui_client.request_server_client_id(), original_request_id, Requests::RequestClient::TransferLease::Yes);
+    auto request = ui_client.adopt_request(ui_client.request_server_client_id(), original_request_id, Requests::RequestClient::TransferLease::Yes, ui_client.request_server_client_id());
     if (!request) {
         fail_download(download_id, "Unable to attach the browser-owned response to the download"_string);
         return Error::from_string_literal("Unable to attach the browser-owned response to the download");

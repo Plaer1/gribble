@@ -351,12 +351,12 @@ QFont chrome_title_font(QFont font)
     return font;
 }
 
-static QColor chrome_destructive_hover()
+QColor chrome_destructive_hover()
 {
     return QColor(196, 43, 28);
 }
 
-static QColor chrome_destructive_text()
+QColor chrome_destructive_text()
 {
     return QColor(255, 255, 255);
 }
@@ -731,7 +731,8 @@ QToolButton#LadybirdLocationIcon:hover {{
     background: {17};
 }}
 
-QToolButton#LadybirdLocationIcon:pressed {{
+QToolButton#LadybirdLocationIcon:pressed,
+QToolButton#LadybirdLocationIcon[panelOpen="true"] {{
     background: {18};
 }}
 
@@ -749,7 +750,8 @@ QToolButton#LadybirdLocationIcon[notSecure="true"]:hover {{
     background: {9};
 }}
 
-QToolButton#LadybirdLocationIcon[notSecure="true"]:pressed {{
+QToolButton#LadybirdLocationIcon[notSecure="true"]:pressed,
+QToolButton#LadybirdLocationIcon[notSecure="true"][panelOpen="true"] {{
     background: {10};
 }}
 

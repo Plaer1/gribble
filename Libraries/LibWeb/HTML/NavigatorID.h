@@ -8,7 +8,6 @@
 
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
-#include <LibURL/URL.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::HTML {
@@ -59,9 +58,6 @@ public:
 
     // The environment whose identity the navigator reports.
     virtual EnvironmentSettingsObject& navigator_id_settings_object() const = 0;
-
-protected:
-    virtual URL::URL navigator_id_url() const = 0;
 };
 
 }

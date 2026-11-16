@@ -24,8 +24,11 @@
 
 namespace WebView {
 
+static u64 s_next_id { 1 };
+
 BrowsingSession::BrowsingSession(IsPrivate is_private, u64 session_id)
-    : m_is_private(is_private)
+    : m_id(s_next_id++)
+    , m_is_private(is_private)
     , m_session_id(session_id)
     , m_content_blocking_log_action_nonce(AK::generate_random_uuid())
     , m_temporary_dynamic_blocking_rule_nonce(AK::generate_random_uuid())
