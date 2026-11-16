@@ -418,10 +418,14 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
         return true;
     }
     if (command_id == "COMMAND_TOGGLE_FULLSCREEN"sv) {
-        if (window->isFullScreen())
+        if (window->isFullScreen()) {
+            // An explicit browser command must leave native fullscreen even if a page entered fullscreen
+            // while the window was already fullscreen. Page-driven exits still use the saved prior state.
+            window->setWindowState(window->windowState() & ~Qt::WindowFullScreen);
             window->exit_fullscreen();
-        else
+        } else {
             window->enter_fullscreen();
+        }
         return true;
     }
 

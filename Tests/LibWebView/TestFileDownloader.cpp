@@ -8,6 +8,7 @@
 #include <AK/AnyOf.h>
 #include <AK/Array.h>
 #include <AK/ByteString.h>
+#include <AK/RefCounted.h>
 #include <AK/Mutex.h>
 #include <AK/ScopeGuard.h>
 #include <AK/String.h>
@@ -48,6 +49,10 @@
 #endif
 
 namespace {
+
+struct RendererHeaderObservation : public RefCounted<RendererHeaderObservation> {
+    bool seen { false };
+};
 
 class TestApplication : public WebView::Application {
     WEB_VIEW_APPLICATION(TestApplication)
@@ -948,25 +953,20 @@ private:
             VERIFY(renderer_request);
             VERIFY(renderer_request->request_server_client_id() == ordinary_connection.client_id);
             renderer_request->set_body_delivery_paused(true);
-            bool renderer_headers_seen = false;
+            auto header_observation = make_ref_counted<RendererHeaderObservation>();
             renderer_request->set_unbuffered_request_callbacks(
-                [&](NonnullRefPtr<HTTP::HeaderList>, Optional<u32> status, Optional<String> const&, Requests::CacheState) {
+                [header_observation](NonnullRefPtr<HTTP::HeaderList>, Optional<u32> status, Optional<String> const&, Requests::CacheState) {
                     VERIFY(status.has_value() && *status == 200);
-                    renderer_headers_seen = true;
+                    header_observation->seen = true;
                 },
                 [](Requests::ResponseData) { },
                 [](Core::ImmutableBytes) { },
                 [](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) { });
             timed_out = false;
             timeout->restart();
-            Core::EventLoop::current().spin_until([&] { return timed_out || renderer_headers_seen; });
+            Core::EventLoop::current().spin_until([&] { return timed_out || header_observation->seen; });
             VERIFY(!timed_out);
-            VERIFY(renderer_headers_seen);
-            renderer_request->set_unbuffered_request_callbacks(
-                [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) { },
-                [](Requests::ResponseData) { },
-                [](Core::ImmutableBytes) { },
-                [](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) { });
+            VERIFY(header_observation->seen);
             return renderer_request;
         };
         auto renderer_adoption = renderer_adopt_response(*original_request_id);

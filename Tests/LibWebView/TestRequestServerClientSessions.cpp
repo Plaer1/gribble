@@ -207,6 +207,17 @@ TEST_CASE(request_server_client_sessions)
         HTTP::Cookie::IncludeCredentials::Yes,
         Requests::RequestClient::TransferLease::Yes);
     VERIFY(original_request);
+    original_request->set_body_delivery_paused(true);
+
+    size_t retained_lease_completion_count = 0;
+    bool retained_lease_succeeded = false;
+    original_request->set_buffered_request_finished_callback([&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error, NonnullRefPtr<HTTP::HeaderList>, Optional<u32> response_code, Optional<String>, Requests::CacheState, Core::ImmutableBytes payload) {
+        ++retained_lease_completion_count;
+        retained_lease_succeeded = !network_error.has_value()
+            && response_code.has_value()
+            && *response_code == 200u
+            && StringView { payload.bytes() } == "lease-survived-rejection"sv;
+    });
 
     bool request_reached_loopback = false;
     bool loopback_wait_timed_out = false;
@@ -239,24 +250,21 @@ TEST_CASE(request_server_client_sessions)
     VERIFY(foreign_acquisition_succeeded.has_value());
     VERIFY(!*foreign_acquisition_succeeded);
 
-    auto retained_request = lease_owner.adopt_request(second_private_renderer_client->request_server_client_id(), original_request->id(), Requests::RequestClient::TransferLease::Yes, second_private_renderer_client->request_server_client_id());
-    VERIFY(retained_request);
-    bool retained_lease_completed = false;
-    bool retained_lease_succeeded = false;
-    retained_request->set_buffered_request_finished_callback([&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error, NonnullRefPtr<HTTP::HeaderList>, Optional<u32> response_code, Optional<String>, Requests::CacheState, Core::ImmutableBytes payload) {
-        retained_lease_completed = true;
-        retained_lease_succeeded = !network_error.has_value()
-            && response_code.has_value()
-            && *response_code == 200u
-            && StringView { payload.bytes() } == "lease-survived-rejection"sv;
-    });
-    bool adoption_wait_timed_out = false;
-    auto adoption_wait_timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(10), [&] { adoption_wait_timed_out = true; });
-    adoption_wait_timeout->start();
-    Core::EventLoop::current().spin_until([&] { return retained_lease_completed || adoption_wait_timed_out; });
-    adoption_wait_timeout->stop();
-    VERIFY(retained_lease_completed);
+    // The rejected foreign claim must not consume or cancel the original owner's request or transfer lease.
+    VERIFY(original_request);
+    VERIFY(original_request->has_transfer_lease());
+    VERIFY(original_request->transfer_lease().has_value());
+    VERIFY(*original_request->transfer_lease() == (Requests::RequestTransferLeaseKey { second_private_renderer_client->request_server_client_id(), original_request->id() }));
+    VERIFY(retained_lease_completion_count == 0);
+    original_request->resume_body_delivery();
+    bool owner_completion_wait_timed_out = false;
+    auto owner_completion_timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(10), [&] { owner_completion_wait_timed_out = true; });
+    owner_completion_timeout->start();
+    Core::EventLoop::current().spin_until([&] { return retained_lease_completion_count > 0 || owner_completion_wait_timed_out; });
+    owner_completion_timeout->stop();
+    VERIFY(retained_lease_completion_count == 1);
     VERIFY(retained_lease_succeeded);
+    original_request->release_transfer_lease();
 
     // Acquire a native Request body through NavigationLoader, while retaining the Fetch response URL supplied by the
     // navigation descriptor.

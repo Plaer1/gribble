@@ -69,6 +69,7 @@ public:
 
     virtual Function<void()> fetch_remote_suggestions(WebView::SearchEngine const& engine, String const& query, WebView::IsPrivate is_private, Function<void(RemoteResponse)> on_response) override
     {
+        ++m_remote_suggestion_request_count;
         if (on_fetch_remote_suggestions) {
             on_fetch_remote_suggestions(move(on_response));
             return [] { };
