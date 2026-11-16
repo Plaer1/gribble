@@ -2107,7 +2107,7 @@ void TabBar::mouseReleaseEvent(QMouseEvent* event)
 
 void TabBar::mouseDoubleClickEvent(QMouseEvent* event)
 {
-    if (window_has_chrome_in_titlebar(*this) && tab_index_at(event->pos()) < 0 && event->button() == Qt::LeftButton) {
+    if (!window()->isFullScreen() && tab_index_at(event->pos()) < 0 && event->button() == Qt::LeftButton) {
         toggle_window_maximized();
         event->accept();
         return;
@@ -5350,7 +5350,7 @@ bool TabWidget::eventFilter(QObject* watched, QEvent* event)
         }
     }
 
-    if ((watched == m_tab_bar_row || watched == m_vertical_tab_bar_column) && window_has_chrome_in_titlebar(*this)) {
+    if (watched == m_tab_bar_row || watched == m_vertical_tab_bar_column) {
         auto is_empty_chrome_area = [this, watched](QPoint position) {
             if (watched == m_vertical_tab_bar_column) {
                 auto* child = m_vertical_tab_bar_column->childAt(position);
@@ -5363,18 +5363,19 @@ bool TabWidget::eventFilter(QObject* watched, QEvent* event)
         if (event->type() == QEvent::MouseButtonDblClick) {
             auto* mouse_event = static_cast<QMouseEvent*>(event);
             if (mouse_event->button() == Qt::LeftButton && is_empty_chrome_area(mouse_event->pos())) {
-                toggle_window_maximized();
+                if (!window()->isFullScreen())
+                    toggle_window_maximized();
                 return true;
             }
         }
 
-        if (event->type() == QEvent::MouseButtonPress) {
+        if (window_has_chrome_in_titlebar(*this) && event->type() == QEvent::MouseButtonPress) {
             auto* mouse_event = static_cast<QMouseEvent*>(event);
             if (mouse_event->button() == Qt::LeftButton && is_empty_chrome_area(mouse_event->pos()) && start_window_move())
                 return true;
         }
 
-        if (event->type() == QEvent::ContextMenu) {
+        if (window_has_chrome_in_titlebar(*this) && event->type() == QEvent::ContextMenu) {
             auto* context_menu_event = static_cast<QContextMenuEvent*>(event);
             if (is_empty_chrome_area(context_menu_event->pos())) {
                 show_window_context_menu(*this, context_menu_event->globalPos());

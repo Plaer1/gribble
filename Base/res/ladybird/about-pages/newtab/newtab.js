@@ -47,6 +47,8 @@ let dashboardLocalSearchRequestId = null;
 let pointerDrag = null;
 let weatherWidget = null;
 let weatherObserver = null;
+let widgetPackingObserver = null;
+let widgetPackingFrame = null;
 let weatherInViewport = false;
 let weatherPageVisible = document.visibilityState === "visible";
 
@@ -984,10 +986,49 @@ function renderFavoriteViews() {
         : `${total} ${label}${isPrivate && fromBookmarks ? " · bookmark data is read-only" : ""}`;
 }
 
+function packWidgetRows() {
+    widgetPackingFrame = null;
+    const style = getComputedStyle(widgetGrid);
+    const rowHeight = Number.parseFloat(style.gridAutoRows);
+    const rowGap = Number.parseFloat(style.rowGap);
+    if (!Number.isFinite(rowHeight) || rowHeight <= 0 || !Number.isFinite(rowGap)) return;
+
+    for (const card of widgetGrid.querySelectorAll(":scope > .widget")) {
+        const height = card.getBoundingClientRect().height;
+        if (!Number.isFinite(height) || height <= 0) continue;
+        const span = Math.max(1, Math.ceil((height + rowGap) / (rowHeight + rowGap)));
+        const value = `span ${span}`;
+        if (card.style.gridRowEnd !== value)
+            card.style.gridRowEnd = value;
+    }
+}
+
+function scheduleWidgetPacking() {
+    if (widgetPackingFrame !== null || !widgetGrid.isConnected) return;
+    widgetPackingFrame = requestAnimationFrame(packWidgetRows);
+}
+
+function observeWidgetPacking() {
+    widgetPackingObserver?.disconnect();
+    widgetPackingObserver = null;
+    if (typeof ResizeObserver === "function") {
+        widgetPackingObserver = new ResizeObserver(scheduleWidgetPacking);
+        for (const card of widgetGrid.querySelectorAll(":scope > .widget"))
+            widgetPackingObserver.observe(card);
+    }
+    scheduleWidgetPacking();
+}
+
 function render() {
     if (!settings) return;
     weatherObserver?.disconnect();
     weatherObserver = null;
+    widgetPackingObserver?.disconnect();
+    widgetPackingObserver = null;
+    if (widgetPackingFrame !== null) {
+        cancelAnimationFrame(widgetPackingFrame);
+        widgetPackingFrame = null;
+    }
     weatherInViewport = false;
     weatherWidget?.dispose();
     weatherWidget = null;
@@ -1002,6 +1043,7 @@ function render() {
         const index = settings.widgets.indexOf(widget);
         widgetGrid.append(renderWidget(widget, index, movableIndex, movable.length));
     });
+    observeWidgetPacking();
     startTimers();
 }
 
@@ -1070,6 +1112,7 @@ document.addEventListener("visibilitychange", () => {
     updateWeatherActivity();
 });
 window.addEventListener("blur", cancelWidgetPointerDrag);
+window.addEventListener("resize", scheduleWidgetPacking, { passive: true });
 document.addEventListener("keydown", event => {
     if (event.key === "Escape" && pointerDrag) {
         event.preventDefault();
@@ -1085,6 +1128,12 @@ window.addEventListener("pagehide", () => {
     weatherWidget?.setEnabled(false);
     weatherObserver?.disconnect();
     weatherObserver = null;
+    widgetPackingObserver?.disconnect();
+    widgetPackingObserver = null;
+    if (widgetPackingFrame !== null) {
+        cancelAnimationFrame(widgetPackingFrame);
+        widgetPackingFrame = null;
+    }
     weatherWidget?.setVisible(false);
     weatherWidget?.dispose();
     weatherWidget = null;
