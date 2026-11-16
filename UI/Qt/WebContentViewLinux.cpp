@@ -1288,7 +1288,10 @@ bool WebContentView::create_page_surface()
         release_backing_store_to_page(store.page_id, store.bitmap_id);
     };
     m_page_surface->on_ready_to_present = [this] {
-        schedule_vulkan_window_update();
+        QTimer::singleShot(0, this, [this] {
+            if (m_page_surface)
+                schedule_vulkan_window_update();
+        });
     };
     return true;
 }

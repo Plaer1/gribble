@@ -12,6 +12,7 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/FaviconStore.h>
 #include <UI/Qt/BookmarkStore.h>
 
 namespace Ladybird {
@@ -53,7 +54,8 @@ TEST_CASE(bookmark_stack_folder_bulk_insert_is_atomic_and_preserves_order)
     remove_test_root();
     MUST(Core::Directory::create(test_root(), Core::Directory::CreateDirectories::Yes));
     auto path = LexicalPath::join(test_root(), "Bookmarks.json"sv).string();
-    auto store = BookmarkStore::create(path);
+    auto favicon_store = WebView::FaviconStore::create();
+    auto store = BookmarkStore::create(path, *favicon_store);
     auto parent_folder_id = store.add_folder("Existing destination"_string);
     auto before = MUST(MUST(Core::File::open(path, Core::File::OpenMode::Read))->read_until_eof());
 
@@ -68,7 +70,7 @@ TEST_CASE(bookmark_stack_folder_bulk_insert_is_atomic_and_preserves_order)
     EXPECT(store.find_item_by_id(parent_folder_id)->folder().children.is_empty());
     auto after_failure = MUST(MUST(Core::File::open(path, Core::File::OpenMode::Read))->read_until_eof());
     EXPECT_EQ(after_failure, before);
-    auto reloaded_after_failure = BookmarkStore::create(path);
+    auto reloaded_after_failure = BookmarkStore::create(path, *favicon_store);
     EXPECT(reloaded_after_failure.find_item_by_id(parent_folder_id)->folder().children.is_empty());
 
     Vector<BookmarkItem::Bookmark> oversized_bookmarks;
@@ -98,7 +100,7 @@ TEST_CASE(bookmark_stack_folder_bulk_insert_is_atomic_and_preserves_order)
     EXPECT_EQ(exported_folder.folder().children[1].bookmark().title, Optional<String> { "Second copy"_string });
     EXPECT_EQ(exported_folder.folder().children[2].bookmark().url, parse_url("https://bookmark-stack.example/last"sv));
 
-    auto reloaded = BookmarkStore::create(path);
+    auto reloaded = BookmarkStore::create(path, *favicon_store);
     auto reloaded_parent = reloaded.find_item_by_id(parent_folder_id);
     EXPECT(reloaded_parent.has_value());
     EXPECT_EQ(reloaded_parent->folder().children.size(), 1u);
@@ -114,7 +116,7 @@ TEST_CASE(bookmark_stack_folder_bulk_insert_is_atomic_and_preserves_order)
     EXPECT(empty_folder.has_value());
     EXPECT(empty_folder->is_folder());
     EXPECT(empty_folder->folder().children.is_empty());
-    auto reloaded_empty_store = BookmarkStore::create(path);
+    auto reloaded_empty_store = BookmarkStore::create(path, *favicon_store);
     auto reloaded_empty_folder = reloaded_empty_store.find_item_by_id(empty_folder_id);
     EXPECT(reloaded_empty_folder.has_value());
     EXPECT(reloaded_empty_folder->is_folder());
