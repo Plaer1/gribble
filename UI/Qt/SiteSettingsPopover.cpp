@@ -11,6 +11,7 @@
 #include <UI/Qt/Theme.h>
 
 #include <QFrame>
+#include <QComboBox>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -336,13 +337,22 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     auto* force_dark_label = new QLabel("Force dark mode", m_site_page);
     force_dark_label->setFixedHeight(ROW_HEIGHT);
     force_dark_row->addWidget(force_dark_label, 1);
-    m_force_dark_switch = new PopoverSwitch(m_site_page);
-    m_force_dark_switch->setAccessibleName("Force dark mode on this site");
-    QObject::connect(m_force_dark_switch, &QCheckBox::toggled, this, [this](bool enabled) {
-        if (m_site_specific_settings_available && !m_is_private && !m_host.is_empty())
-            m_settings.set_force_dark_for_host(m_host, enabled);
+    m_force_dark_override = new QComboBox(m_site_page);
+    m_force_dark_override->setAccessibleName("Website dark appearance override for this site");
+    m_force_dark_override->addItem("Use global rule", -1);
+    m_force_dark_override->addItem("Always request dark", 1);
+    m_force_dark_override->addItem("Never request dark", 0);
+    m_force_dark_override->setToolTip("This is the saved site override. It describes the configured request, not whether the renderer applies a filter to an already-dark page.");
+    QObject::connect(m_force_dark_override, &QComboBox::currentIndexChanged, this, [this](int) {
+        if (!m_site_specific_settings_available || m_is_private || m_host.is_empty())
+            return;
+        auto decision = m_force_dark_override->currentData().toInt();
+        if (decision < 0)
+            m_settings.reset_host_setting(WebView::HostSetting::ForceDark, m_host);
+        else
+            m_settings.set_force_dark_for_host(m_host, decision == 1);
     });
-    force_dark_row->addWidget(m_force_dark_switch);
+    force_dark_row->addWidget(m_force_dark_override);
     layout->addLayout(force_dark_row);
 
     add_separator(*m_site_page, *layout, 6, 2);
@@ -363,6 +373,13 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     });
     links->addWidget(m_reset_permissions_link);
     links->addStretch(1);
+    auto* force_dark_settings_link = create_link(*m_site_page, "Appearance settings…");
+    QObject::connect(force_dark_settings_link, &QPushButton::clicked, this, [this] {
+        close();
+        if (on_open_force_dark_settings)
+            on_open_force_dark_settings();
+    });
+    links->addWidget(force_dark_settings_link);
     auto* site_settings_link = create_link(*m_site_page, "All site settings");
     QObject::connect(site_settings_link, &QPushButton::clicked, this, [this] {
         close();
@@ -690,9 +707,10 @@ void SiteSettingsPopover::fit_to_page()
 
 void SiteSettingsPopover::content_settings_changed()
 {
-    QSignalBlocker blocker(m_force_dark_switch);
-    m_force_dark_switch->setChecked(m_site_specific_settings_available && m_settings.force_dark_for_host(m_host));
-    m_force_dark_switch->setEnabled(m_site_specific_settings_available && !m_is_private && !m_host.is_empty());
+    QSignalBlocker blocker(m_force_dark_override);
+    auto explicit_override = m_settings.content_settings().force_dark_per_host.get(m_host);
+    m_force_dark_override->setCurrentIndex(!explicit_override.has_value() ? 0 : (*explicit_override ? 1 : 2));
+    m_force_dark_override->setEnabled(m_site_specific_settings_available && !m_is_private && !m_host.is_empty());
     update_reset_link();
 }
 

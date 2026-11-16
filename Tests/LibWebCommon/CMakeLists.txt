@@ -1,6 +1,7 @@
 ladybird_test_suite(LibWebCommon)
 
 set(TEST_SOURCES
+    TestPageAppearance.cpp
     TestDocumentIdentity.cpp
     TestBrowserCommandCatalog.cpp
     TestMouseConfiguration.cpp

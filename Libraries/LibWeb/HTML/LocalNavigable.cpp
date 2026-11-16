@@ -1002,6 +1002,7 @@ void LocalNavigable::inherit_page_state_from(LocalNavigable const& parent)
     m_force_dark_enabled = parent.m_force_dark_enabled;
     m_force_dark_foreground_threshold = parent.m_force_dark_foreground_threshold;
     m_force_dark_background_threshold = parent.m_force_dark_background_threshold;
+    m_native_appearance_theme = parent.m_native_appearance_theme;
     m_should_show_caret_hit_test_debug_overlay = parent.m_should_show_caret_hit_test_debug_overlay;
 
     if (!m_is_svg_page && has_compositor_context() && parent.has_compositor_context())
@@ -6838,6 +6839,9 @@ void LocalNavigable::set_should_show_line_box_borders(bool value)
 
 void LocalNavigable::set_force_dark_settings(bool enabled, HashMap<String, bool> per_host)
 {
+    // The legacy IPC is the compatibility fallback when the native appearance bundle is unavailable.
+    // Do not let a theme from a previous successful delivery override this fallback's legacy state.
+    set_native_appearance_theme({});
     m_force_dark_default = enabled;
     m_force_dark_per_host = move(per_host);
     update_force_dark_for_active_document();
@@ -6883,6 +6887,18 @@ void LocalNavigable::set_force_dark_thresholds(i32 foreground, i32 background)
 
     for (auto const& child_navigable : child_navigables())
         child_navigable->set_force_dark_thresholds(foreground, background);
+}
+
+void LocalNavigable::set_native_appearance_theme(Optional<NativeAppearancePaintTheme> theme)
+{
+    if (m_native_appearance_theme == theme)
+        return;
+
+    m_native_appearance_theme = move(theme);
+    set_needs_repaint();
+
+    for (auto const& child_navigable : child_navigables())
+        child_navigable->set_native_appearance_theme(m_native_appearance_theme);
 }
 
 void LocalNavigable::set_should_show_caret_hit_test_debug_overlay(bool value)
@@ -7041,7 +7057,10 @@ void LocalNavigable::commit_mismatched_visual_context_tree_for_testing()
 // screenshot path above all) can leave it behind; kept in the config so a change compares unequal.
 PaintConfig LocalNavigable::stamp_paint_config(PaintConfig paint_config) const
 {
-    paint_config.force_dark_enabled = force_dark_applies_to_active_document();
+    paint_config.native_appearance_theme = m_native_appearance_theme;
+    paint_config.force_dark_enabled = m_native_appearance_theme.has_value()
+        ? !active_document_opts_out_of_force_dark()
+        : force_dark_applies_to_active_document();
     paint_config.force_dark_foreground_threshold = m_force_dark_foreground_threshold;
     paint_config.force_dark_background_threshold = m_force_dark_background_threshold;
     paint_config.should_show_line_box_borders = m_should_show_line_box_borders;

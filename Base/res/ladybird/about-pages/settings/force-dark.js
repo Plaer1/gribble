@@ -1,0 +1,775 @@
+const panel = document.querySelector("#force-dark-controls");
+const summaryState = document.querySelector("#force-dark-summary-state");
+const statusNode = document.querySelector("#force-dark-controls-status");
+const masterEnabled = document.querySelector("#enable-force-dark");
+const themeControls = document.querySelector("#force-dark-theme-controls");
+const siteControls = document.querySelector("#force-dark-site-controls");
+const automationControls = document.querySelector("#force-dark-automation-controls");
+const localFixes = document.querySelector("#force-dark-local-fixes");
+const customStylesheet = document.querySelector("#force-dark-custom-stylesheet");
+const presetsList = document.querySelector("#force-dark-presets-list");
+const profilesList = document.querySelector("#force-dark-profiles-list");
+const profilePreset = document.querySelector("#force-dark-profile-preset");
+const siteContext = new URLSearchParams(location.search).get("site") || "";
+const LOCAL_FIX_LABELS = [
+    ["darkSites", "Dark site rules"],
+    ["detector", "Dark theme detector rules"],
+    ["dynamic", "Dynamic theme rules"],
+    ["inversion", "Inversion rules"],
+    ["static", "Static theme rules"],
+];
+
+let CONTENT = {};
+let OPTIONS = {};
+let DATA_STATUS = {};
+let lastOptionsRequest = "";
+let optionRequestSequence = 0;
+let latestOptionRequestSequence = 0;
+let validatedOptionSequence = 0;
+let VALIDATED_OPTIONS = {};
+const pendingOptionRequests = new Map();
+let lastLocalFixRequest = "";
+let lastResetOptionsRequest = "";
+let lastImportRequest = "";
+let lastApplyRequest = "";
+let lastSiteRequest = "";
+let activeProfileIndex = -1;
+let activeProfileTheme = null;
+let renderedSchemeCatalog = "";
+let requestSequence = 0;
+
+const nextRequestId = prefix => `${prefix}-${Date.now()}-${++requestSequence}`;
+const clone = value => structuredClone(value);
+const getPath = (object, path) => path.split(".").reduce((current, part) => current?.[part], object);
+const setPath = (object, path, value) => {
+    const parts = path.split(".");
+    let current = object;
+    for (const part of parts.slice(0, -1)) {
+        if (!current[part] || typeof current[part] !== "object") current[part] = {};
+        current = current[part];
+    }
+    current[parts.at(-1)] = value;
+};
+const textFromList = value => Array.isArray(value) ? value.join("\n") : "";
+const listFromText = value => value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+const validColor = value => /^#[0-9a-f]{6}$/i.test(value || "");
+const schemeName = value => value || "Default";
+
+function report(message, isError = false) {
+    statusNode.textContent = message || "";
+    statusNode.classList.toggle("error", isError);
+}
+
+function saveOptions(message = "", groups = null) {
+    lastOptionsRequest = nextRequestId("options");
+    report(message || "Saving website appearance settings…");
+    const patch = {};
+    const groupNames = typeof groups === "string" ? [groups] : (groups || Object.keys(OPTIONS));
+    for (const key of groupNames)
+        if (Object.hasOwn(OPTIONS, key)) patch[key] = clone(OPTIONS[key]);
+    const requestSequence = ++optionRequestSequence;
+    latestOptionRequestSequence = requestSequence;
+    pendingOptionRequests.set(lastOptionsRequest, requestSequence);
+    ladybird.sendMessage("setForceDarkOptions", { requestId: lastOptionsRequest, options: patch });
+    renderSummaryState();
+    evaluateCurrentSite();
+}
+
+function saveLocalFixes() {
+    const fixes = {};
+    for (const [key] of LOCAL_FIX_LABELS)
+        fixes[key] = OPTIONS.localFixes?.[key] || "";
+    lastLocalFixRequest = nextRequestId("fixes");
+    const requestSequence = ++optionRequestSequence;
+    latestOptionRequestSequence = requestSequence;
+    pendingOptionRequests.set(lastLocalFixRequest, requestSequence);
+    report("Saving local compatibility rules…");
+    ladybird.sendMessage("setForceDarkLocalFixes", { requestId: lastLocalFixRequest, fixes });
+}
+
+function createField(definition, schemes = {}) {
+    const { path, label, description, type = "text", min, max, step, options } = definition;
+    const row = document.createElement("div");
+    row.className = "force-dark-field";
+    row.dataset.forceDarkPath = path;
+    const labelNode = document.createElement("label");
+    labelNode.textContent = label;
+    labelNode.htmlFor = `fd-${path.replaceAll(".", "-")}`;
+    row.append(labelNode);
+    let input;
+
+    const fieldValue = () => path.startsWith("theme.") && activeProfileTheme
+        ? getPath(activeProfileTheme, path.slice("theme.".length))
+        : getPath(OPTIONS, path);
+    const commit = value => {
+        if (path.startsWith("theme.") && activeProfileTheme) {
+            setPath(activeProfileTheme, path.slice("theme.".length), value);
+            report("Unsaved site-profile theme draft. Choose Save theme on the profile row to store it.");
+            return;
+        }
+        setPath(OPTIONS, path, value);
+        saveOptions("", path.split(".")[0]);
+    };
+
+    if (type === "boolean") {
+        input = document.createElement("input");
+        input.type = "checkbox";
+        input.setAttribute("switch", "");
+        input.id = labelNode.htmlFor;
+        input.checked = fieldValue() === true;
+        input.addEventListener("change", () => commit(input.checked));
+    } else if (type === "select" || type === "scheme") {
+        input = document.createElement("select");
+        input.id = labelNode.htmlFor;
+        const palette = path === "theme.darkColorScheme" ? schemes?.dark : schemes?.light;
+        const values = type === "scheme" ? Object.keys(palette || {}) : options;
+        for (const choice of values || []) {
+            const option = document.createElement("option");
+            if (typeof choice === "object") {
+                option.value = String(choice.value);
+                option.textContent = choice.label;
+            } else {
+                option.value = String(choice);
+                option.textContent = choice;
+            }
+            input.append(option);
+        }
+        const current = fieldValue();
+        const currentValue = type === "scheme" ? schemeName(current) : String(current ?? "");
+        if (![...input.options].some(option => option.value === currentValue))
+            input.append(new Option(currentValue, currentValue));
+        input.value = currentValue;
+        input.addEventListener("change", () => commit(type === "select" && definition.numeric ? Number(input.value) : input.value));
+    } else if (type === "range") {
+        const pair = document.createElement("div");
+        pair.className = "force-dark-range-pair";
+        const range = document.createElement("input");
+        range.type = "range";
+        range.min = String(min);
+        range.max = String(max);
+        range.step = String(step);
+        range.id = labelNode.htmlFor;
+        const number = document.createElement("input");
+        number.type = "number";
+        number.min = String(min);
+        number.max = String(max);
+        number.step = String(step);
+        number.setAttribute("aria-label", `${label} value`);
+        const current = Number(fieldValue() ?? definition.defaultValue ?? min);
+        range.value = String(current);
+        number.value = String(current);
+        range.addEventListener("input", () => { number.value = range.value; });
+        range.addEventListener("change", () => commit(Number(range.value)));
+        number.addEventListener("change", () => {
+            const value = Number(number.value);
+            if (!Number.isFinite(value)) return;
+            const clamped = Math.min(max, Math.max(min, value));
+            range.value = String(clamped);
+            number.value = String(clamped);
+            commit(clamped);
+        });
+        pair.append(range, number);
+        input = pair;
+    } else if (type === "color") {
+        const pair = document.createElement("div");
+        pair.className = "force-dark-range-pair";
+        const colorInput = document.createElement("input");
+        colorInput.type = "color";
+        colorInput.id = labelNode.htmlFor;
+        const text = document.createElement("input");
+        text.type = "text";
+        text.maxLength = 7;
+        text.setAttribute("aria-label", `${label} hex value`);
+        const value = fieldValue() || definition.defaultValue || "#000000";
+        colorInput.value = validColor(value) ? value : definition.defaultValue || "#000000";
+        text.value = value;
+        colorInput.addEventListener("input", () => { text.value = colorInput.value; });
+        colorInput.addEventListener("change", () => commit(colorInput.value.toLowerCase()));
+        text.addEventListener("change", () => {
+            const value = text.value.trim();
+            if (value === "" || value === "auto") {
+                commit("");
+                return;
+            }
+            if (!validColor(value)) {
+                text.value = fieldValue() || "";
+                return;
+            }
+            colorInput.value = value;
+            commit(value.toLowerCase());
+        });
+        pair.append(colorInput, text);
+        input = pair;
+    } else if (type === "patterns") {
+        input = document.createElement("textarea");
+        input.id = labelNode.htmlFor;
+        input.maxLength = 1024 * 2048;
+        input.rows = 3;
+        input.value = textFromList(fieldValue());
+        input.placeholder = "One URL pattern per line";
+        input.addEventListener("change", () => commit(listFromText(input.value)));
+    } else if (type === "textarea") {
+        input = document.createElement("textarea");
+        input.id = labelNode.htmlFor;
+        input.rows = definition.rows || 3;
+        input.maxLength = definition.maxLength || 4096;
+        input.value = String(fieldValue() ?? "");
+        input.addEventListener("change", () => commit(input.value));
+    } else {
+        input = document.createElement("input");
+        input.type = type === "number" ? "number" : "text";
+        input.id = labelNode.htmlFor;
+        input.maxLength = definition.maxLength || 128;
+        if (min !== undefined) input.min = String(min);
+        if (max !== undefined) input.max = String(max);
+        if (step !== undefined) input.step = String(step);
+        input.value = String(fieldValue() ?? definition.defaultValue ?? "");
+        input.placeholder = definition.placeholder || "";
+        input.addEventListener("change", () => {
+            if (type === "number") {
+                if (definition.nullable && input.value.trim() === "") {
+                    commit(null);
+                    return;
+                }
+                const value = Number(input.value);
+                if (!Number.isFinite(value)) return;
+                commit(Math.min(max ?? Number.MAX_SAFE_INTEGER, Math.max(min ?? 0, value)));
+            } else {
+                commit(input.value);
+            }
+        });
+    }
+    row.append(input);
+    if (description) {
+        const note = document.createElement("p");
+        note.className = "description";
+        note.textContent = description;
+        row.append(note);
+    }
+    return row;
+}
+
+const themeFields = [
+    { path: "theme.engine", label: "Engine", type: "select", options: [{ value: "dynamicTheme", label: "Dynamic — adapts to page colors" }, { value: "staticTheme", label: "Static — applies site compatibility rules" }, { value: "cssFilter", label: "CSS filters — fast overall transform" }, { value: "svgFilter", label: "SVG filter — vector-based transformation" }], description: "All four engines use native rendering; none starts an addon or page script." },
+    { path: "theme.mode", label: "Mode", type: "select", numeric: true, options: [{ value: 0, label: "Light" }, { value: 1, label: "Dark" }], description: "The requested color scheme for transformed pages." },
+    { path: "theme.brightness", label: "Brightness", type: "range", min: 0, max: 200, step: 1, defaultValue: 100 },
+    { path: "theme.contrast", label: "Contrast", type: "range", min: 0, max: 200, step: 1, defaultValue: 100 },
+    { path: "theme.grayscale", label: "Grayscale", type: "range", min: 0, max: 100, step: 1, defaultValue: 0 },
+    { path: "theme.sepia", label: "Sepia", type: "range", min: 0, max: 100, step: 1, defaultValue: 0 },
+    { path: "theme.useFont", label: "Use custom page font", type: "boolean", description: "Code and icon fonts keep their authored family." },
+    { path: "theme.fontFamily", label: "Page font family", type: "text", maxLength: 128, placeholder: "System default" },
+    { path: "theme.textStroke", label: "Text stroke", type: "range", min: 0, max: 2, step: 0.1, defaultValue: 0 },
+    { path: "theme.darkSchemeBackgroundColor", label: "Dark page background", type: "color", defaultValue: "#181a1b" },
+    { path: "theme.darkSchemeTextColor", label: "Dark page text", type: "color", defaultValue: "#e8e6e3" },
+    { path: "theme.lightSchemeBackgroundColor", label: "Light page background", type: "color", defaultValue: "#dcdad7" },
+    { path: "theme.lightSchemeTextColor", label: "Light page text", type: "color", defaultValue: "#181a1b" },
+    { path: "theme.scrollbarColor", label: "Scrollbar color", type: "color", defaultValue: "#808080", description: "Clear the hex value to use automatic colors." },
+    { path: "theme.selectionColor", label: "Selection color", type: "color", defaultValue: "#808080", description: "Clear the hex value to use automatic colors." },
+    { path: "theme.styleSystemControls", label: "Style form controls", type: "boolean" },
+    { path: "theme.darkColorScheme", label: "Dark color-scheme palette", type: "scheme" },
+    { path: "theme.lightColorScheme", label: "Light color-scheme palette", type: "scheme" },
+];
+const siteFields = [
+    { path: "enabledByDefault", label: "Enable by default", type: "boolean" },
+    { path: "detectDarkTheme", label: "Detect pages that are already dark", type: "boolean" },
+    { path: "enableForPDF", label: "Enable in the PDF viewer", type: "boolean" },
+    { path: "enableForFilePages", label: "Enable for local file pages", type: "boolean" },
+    { path: "enabledFor", label: "Enabled site patterns", type: "patterns", description: "Patterns are evaluated by native URL matching, one per line." },
+    { path: "disabledFor", label: "Disabled site patterns", type: "patterns" },
+];
+const automationFields = [
+    { path: "automation.enabled", label: "Enable scheduled appearance", type: "boolean" },
+    { path: "automation.mode", label: "Schedule source", type: "select", options: ["none", "system", "time", "location"] },
+    { path: "automation.behavior", label: "Schedule behavior", type: "select", options: ["OnOff", "Scheme"] },
+    { path: "time.activation", label: "Activate at", type: "text", maxLength: 5, placeholder: "18:00" },
+    { path: "time.deactivation", label: "Deactivate at", type: "text", maxLength: 5, placeholder: "09:00" },
+    { path: "location.latitude", label: "Latitude", type: "number", min: -90, max: 90, step: 0.000001, nullable: true },
+    { path: "location.longitude", label: "Longitude", type: "number", min: -180, max: 180, step: 0.000001, nullable: true },
+    { path: "changeBrowserTheme", label: "Link browser theme to schedule", type: "boolean", description: "Changes the browser theme only when requested by this schedule." },
+    { path: "updates.automatic", label: "Check compatibility data automatically", type: "boolean", description: "Optional weekly checks use the browser's independent data updater." },
+    { path: "updates.intervalDays", label: "Update interval (days)", type: "number", min: 1, max: 30, step: 1 },
+];
+
+function renderFields(container, definitions, schemes) {
+    container.replaceChildren(...definitions.map(definition => createField(definition, schemes)));
+}
+
+function makeLocalFixEditors() {
+    localFixes.replaceChildren();
+    for (const [key, label] of LOCAL_FIX_LABELS) {
+        const details = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = label;
+        const textarea = document.createElement("textarea");
+        textarea.rows = 5;
+        textarea.maxLength = 524288;
+        textarea.value = OPTIONS.localFixes?.[key] || "";
+        textarea.setAttribute("aria-label", `${label} local data`);
+        textarea.addEventListener("change", () => {
+            const fixes = { ...(OPTIONS.localFixes || {}) };
+            fixes[key] = textarea.value;
+            const totalBytes = new TextEncoder().encode(Object.values(fixes).join("\n")).length;
+            if (totalBytes > 2 * 1024 * 1024) {
+                report("Local compatibility rules exceed the combined 2 MiB limit.", true);
+                textarea.value = OPTIONS.localFixes?.[key] || "";
+                return;
+            }
+            OPTIONS.localFixes = fixes;
+            saveLocalFixes();
+        });
+        details.append(summary, textarea);
+        localFixes.append(details);
+    }
+}
+
+function renderPresets() {
+    const presets = Array.isArray(OPTIONS.presets) ? OPTIONS.presets : [];
+    presetsList.replaceChildren();
+    profilePreset.replaceChildren(new Option("Current theme", ""));
+    for (const preset of presets) {
+        profilePreset.append(new Option(preset.name || "Unnamed preset", preset.id));
+        const row = document.createElement("div");
+        row.className = "force-dark-profile-row";
+        const name = document.createElement("strong");
+        name.textContent = preset.name || "Unnamed preset";
+        const patterns = document.createElement("span");
+        patterns.textContent = textFromList(preset.urls);
+        patterns.title = patterns.textContent;
+        const apply = document.createElement("button");
+        apply.type = "button";
+        apply.className = "secondary-button";
+        apply.textContent = "Apply theme";
+        apply.addEventListener("click", () => {
+            OPTIONS.theme = clone(preset.theme);
+            saveOptions(`Applied preset “${preset.name}”.`, "theme");
+            renderAll();
+        });
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "secondary-button";
+        remove.textContent = "Remove";
+        remove.addEventListener("click", () => {
+            OPTIONS.presets = presets.filter(item => item.id !== preset.id);
+            OPTIONS.customThemes = (OPTIONS.customThemes || []).map(profile => {
+                if (profile.presetId !== preset.id) return profile;
+                const updated = { ...profile };
+                delete updated.presetId;
+                return updated;
+            });
+            saveOptions("", ["presets", "customThemes"]);
+            renderPresets();
+            renderProfiles();
+        });
+        row.append(name, patterns, apply, remove);
+        presetsList.append(row);
+    }
+}
+
+function renderProfiles() {
+    const profiles = Array.isArray(OPTIONS.customThemes) ? OPTIONS.customThemes : [];
+    profilesList.replaceChildren();
+    for (let index = 0; index < profiles.length; ++index) {
+        const profile = profiles[index];
+        const row = document.createElement("div");
+        row.className = "force-dark-profile-row";
+        const pattern = document.createElement("textarea");
+        pattern.rows = 2;
+        pattern.maxLength = 2048;
+        pattern.value = textFromList(profile.url);
+        pattern.placeholder = "One URL pattern per line";
+        pattern.setAttribute("aria-label", "Site profile URL pattern");
+        const preset = document.createElement("select");
+        preset.append(new Option("Custom theme", ""));
+        for (const item of OPTIONS.presets || []) preset.append(new Option(item.name, item.id));
+        preset.value = profile.presetId || "";
+        const edit = document.createElement("button");
+        edit.type = "button";
+        edit.className = "secondary-button";
+        edit.textContent = activeProfileIndex === index ? "Save theme" : "Edit theme";
+        edit.disabled = activeProfileIndex >= 0 && activeProfileIndex !== index;
+        edit.addEventListener("click", () => {
+            if (activeProfileIndex === index) {
+                profile.theme = clone(activeProfileTheme);
+                activeProfileTheme = null;
+                activeProfileIndex = -1;
+                OPTIONS.customThemes = profiles;
+                saveOptions("Saved the site-profile theme.", "customThemes");
+                renderAll();
+            } else {
+                activeProfileIndex = index;
+                activeProfileTheme = clone(profile.theme || OPTIONS.theme);
+                renderFields(themeControls, themeFields, DATA_STATUS.schemes || {});
+                customStylesheet.value = activeProfileTheme.stylesheet || "";
+                renderProfiles();
+                report("Editing this profile only. Save or cancel the draft in its row.");
+            }
+        });
+        const cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.className = "secondary-button";
+        cancel.textContent = "Cancel";
+        cancel.hidden = activeProfileIndex !== index;
+        cancel.addEventListener("click", () => {
+            activeProfileTheme = null;
+            activeProfileIndex = -1;
+            renderAll();
+            report("Site-profile theme edit cancelled.");
+        });
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "secondary-button";
+        remove.textContent = "Remove";
+        remove.addEventListener("click", () => {
+            OPTIONS.customThemes = profiles.filter((_, candidate) => candidate !== index);
+            activeProfileIndex = -1;
+            saveOptions("", "customThemes");
+            renderProfiles();
+        });
+        pattern.disabled = activeProfileIndex >= 0;
+        preset.disabled = activeProfileIndex >= 0;
+        remove.disabled = activeProfileIndex >= 0;
+        pattern.addEventListener("change", () => {
+            profile.url = listFromText(pattern.value);
+            OPTIONS.customThemes = profiles;
+            saveOptions("", "customThemes");
+        });
+        preset.addEventListener("change", () => {
+            profile.presetId = preset.value || undefined;
+            if (preset.value) {
+                const selected = (OPTIONS.presets || []).find(item => item.id === preset.value);
+                if (selected) profile.theme = clone(selected.theme);
+            }
+            OPTIONS.customThemes = profiles;
+            saveOptions("", "customThemes");
+        });
+        row.append(pattern, preset, edit, cancel, remove);
+        profilesList.append(row);
+    }
+}
+
+function updateSchemes(status = DATA_STATUS) {
+    const schemes = status?.schemes || {};
+    renderFields(themeControls, themeFields, schemes);
+    renderFields(siteControls, siteFields, schemes);
+    renderFields(automationControls, automationFields, schemes);
+    makeLocalFixEditors();
+    renderPresets();
+    renderProfiles();
+}
+
+function renderAll() {
+    updateSchemes();
+    customStylesheet.value = activeProfileTheme?.stylesheet || OPTIONS.theme?.stylesheet || "";
+    renderSummaryState();
+    renderSiteContext();
+}
+
+function renderSummaryState() {
+    const active = masterEnabled.checked;
+    const source = DATA_STATUS.source ? ` · ${DATA_STATUS.source}` : "";
+    summaryState.textContent = `${active ? "On" : "Off"}${source}`;
+    summaryState.setAttribute("aria-label", `${active ? "Force dark mode enabled" : "Force dark mode disabled"}${source}`);
+}
+
+function formatDataStatus(status) {
+    const state = status.state || "bundled";
+    const source = status.source || "bundled";
+    const updated = status.updatedAt ? new Date(status.updatedAt).toLocaleString() : "not yet updated";
+    const checked = status.lastCheckedAt ? new Date(status.lastCheckedAt).toLocaleString() : "not checked";
+    const accepted = Object.entries(status.counts || {}).map(([file, count]) => `${file}: ${count}`).join(" · ");
+    let label = `Compatibility data: ${state} (${source}); revision ${status.dataRevision ?? 0}; updated ${updated}; last checked ${checked}.`;
+    if (accepted) label += ` Accepted: ${accepted}.`;
+    if (status.error) label += ` ${status.error}`;
+    return label;
+}
+
+function updateDataStatus(status) {
+    DATA_STATUS = status || {};
+    const statusText = formatDataStatus(DATA_STATUS);
+    report(statusText, DATA_STATUS.state === "error");
+    renderSummaryState();
+    const schemeSignature = JSON.stringify(DATA_STATUS.schemes || {});
+    if (OPTIONS && Object.keys(OPTIONS).length && schemeSignature !== renderedSchemeCatalog) {
+        renderedSchemeCatalog = schemeSignature;
+        renderFields(themeControls, themeFields, DATA_STATUS.schemes || {});
+    }
+    evaluateCurrentSite();
+}
+
+function requestDataUpdate() {
+    const requestId = nextRequestId("data");
+    report("Checking for a compatibility data update…");
+    ladybird.sendMessage("updateForceDarkData", { requestId });
+}
+
+document.querySelector("#force-dark-reset-options").addEventListener("click", () => {
+    if (!confirm("Reset Force Dark appearance options to their defaults? Your global and per-site legacy enable choices are kept.")) return;
+    lastResetOptionsRequest = nextRequestId("reset-options");
+    const requestSequence = ++optionRequestSequence;
+    latestOptionRequestSequence = requestSequence;
+    pendingOptionRequests.set(lastResetOptionsRequest, requestSequence);
+    report("Resetting website appearance options…");
+    ladybird.sendMessage("resetForceDarkOptions", { requestId: lastResetOptionsRequest });
+});
+
+customStylesheet.addEventListener("change", () => {
+    const value = customStylesheet.value;
+    if (new TextEncoder().encode(value).length > 128 * 1024) {
+        report("The custom stylesheet exceeds the 128 KiB limit.", true);
+        customStylesheet.value = activeProfileTheme?.stylesheet || OPTIONS.theme?.stylesheet || "";
+        return;
+    }
+    if (activeProfileTheme) {
+        activeProfileTheme.stylesheet = value;
+        report("Unsaved site-profile stylesheet draft. Choose Save theme on the profile row to store it.");
+        return;
+    }
+    OPTIONS.theme.stylesheet = value;
+    saveOptions("", "theme");
+});
+
+document.querySelector("#force-dark-update-data").addEventListener("click", requestDataUpdate);
+document.querySelector("#force-dark-reset-data").addEventListener("click", () => {
+    if (!confirm("Restore the bundled compatibility data? This replaces the local compatibility lists and rules.")) return;
+    const requestId = nextRequestId("reset-data");
+    report("Restoring bundled compatibility data…");
+    ladybird.sendMessage("resetForceDarkData", { requestId });
+});
+
+document.querySelector("#force-dark-save-preset").addEventListener("click", () => {
+    const nameInput = document.querySelector("#force-dark-preset-name");
+    const urlsInput = document.querySelector("#force-dark-preset-urls");
+    const name = nameInput.value.trim();
+    if (!name) { report("Enter a name for this preset.", true); nameInput.focus(); return; }
+    const presets = Array.isArray(OPTIONS.presets) ? [...OPTIONS.presets] : [];
+    if (presets.length >= 128) { report("The preset limit is 128.", true); return; }
+    const id = globalThis.crypto?.randomUUID?.() || `preset-${Date.now()}-${++requestSequence}`;
+    presets.push({ id, name, urls: listFromText(urlsInput.value), theme: clone(OPTIONS.theme) });
+    OPTIONS.presets = presets;
+    saveOptions("Preset saved.", "presets");
+    nameInput.value = "";
+    urlsInput.value = "";
+    renderPresets();
+    renderProfiles();
+});
+
+document.querySelector("#force-dark-add-profile").addEventListener("click", () => {
+    const input = document.querySelector("#force-dark-profile-url");
+    const url = input.value.trim();
+    if (!url) { report("Enter a URL pattern for this site profile.", true); input.focus(); return; }
+    const profiles = Array.isArray(OPTIONS.customThemes) ? [...OPTIONS.customThemes] : [];
+    if (profiles.length >= 128) { report("The site profile limit is 128.", true); return; }
+    const presetId = profilePreset.value;
+    const preset = (OPTIONS.presets || []).find(item => item.id === presetId);
+    profiles.push({ url: [url], theme: clone(preset?.theme || OPTIONS.theme), ...(preset ? { presetId } : {}) });
+    OPTIONS.customThemes = profiles;
+    saveOptions("Site profile added.", "customThemes");
+    input.value = "";
+    renderProfiles();
+});
+
+function renderSiteContext() {
+    const context = document.querySelector("#force-dark-site-context");
+    const evaluation = document.querySelector("#force-dark-site-evaluation");
+    const exportCss = document.querySelector("#force-dark-export-css");
+    if (!siteContext) {
+        context.hidden = true;
+        evaluation.hidden = true;
+        exportCss.hidden = true;
+        return;
+    }
+    context.hidden = false;
+    evaluation.hidden = false;
+    exportCss.hidden = false;
+    document.querySelector("#force-dark-site-summary").textContent = siteContext;
+    const normalized = siteContext.replace(/\/$/, "");
+    const inEnabled = (OPTIONS.enabledFor || []).includes(normalized);
+    const inDisabled = (OPTIONS.disabledFor || []).includes(normalized);
+    document.querySelector("#force-dark-site-enabled").textContent = inEnabled ? "Remove from enabled sites" : "Add to enabled sites";
+    document.querySelector("#force-dark-site-disabled").textContent = inDisabled ? "Remove from disabled sites" : "Add to disabled sites";
+    document.querySelector("#force-dark-profile-url").value ||= normalized;
+    document.querySelector("#force-dark-site-enabled").onclick = () => updateSiteList("enabledFor", "disabledFor");
+    document.querySelector("#force-dark-site-disabled").onclick = () => updateSiteList("disabledFor", "enabledFor");
+}
+
+function updateSiteList(target, opposite) {
+    const normalized = siteContext.replace(/\/$/, "");
+    const alreadyPresent = (OPTIONS[target] || []).includes(normalized);
+    OPTIONS[target] = alreadyPresent ? (OPTIONS[target] || []).filter(value => value !== normalized) : [...new Set([...(OPTIONS[target] || []), normalized])];
+    if (!alreadyPresent)
+        OPTIONS[opposite] = (OPTIONS[opposite] || []).filter(value => value !== normalized);
+    saveOptions(`${alreadyPresent ? "Removed" : "Added"} ${normalized} ${alreadyPresent ? "from" : "to"} ${target === "enabledFor" ? "enabled" : "disabled"} sites.`, [target, opposite]);
+    renderSiteContext();
+}
+
+function renderSitePolicy(result) {
+    const node = document.querySelector("#force-dark-site-evaluation-result");
+    const theme = result.theme || {};
+    const state = result.enabled ? "requests a dark appearance" : "does not request a dark appearance";
+    const reason = result.reason ? ` Reason: ${result.reason}.` : "";
+    node.textContent = `Configured policy ${state}.${reason} Engine: ${theme.engine || OPTIONS.theme?.engine || "unknown"}; mode: ${theme.mode === 0 ? "light" : "dark"}.`;
+}
+
+function evaluateCurrentSite() {
+    if (!siteContext) return;
+    lastSiteRequest = nextRequestId("site-policy");
+    const now = new Date();
+    ladybird.sendMessage("evaluateForceDarkSite", {
+        requestId: lastSiteRequest,
+        url: siteContext,
+        topURL: siteContext,
+        isTopFrame: true,
+        systemDark: globalThis.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
+        localMinutes: now.getHours() * 60 + now.getMinutes(),
+        utcMillis: Date.now(),
+        timezoneOffsetMinutes: -now.getTimezoneOffset(),
+    });
+}
+
+function downloadText(filename, text, type = "application/json") {
+    const blob = new Blob([text], { type });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+document.querySelector("#force-dark-import").addEventListener("click", () => document.querySelector("#force-dark-import-file").click());
+document.querySelector("#force-dark-import-file").addEventListener("change", async event => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) { report("Settings file exceeds the 8 MiB import limit.", true); return; }
+    const text = await file.text();
+    lastImportRequest = nextRequestId("import");
+    report("Validating imported settings…");
+    ladybird.sendMessage("importForceDarkSettings", { requestId: lastImportRequest, text });
+});
+document.querySelector("#force-dark-export").addEventListener("click", () => {
+    lastApplyRequest = nextRequestId("export");
+    ladybird.sendMessage("exportForceDarkSettings", {
+        requestId: lastApplyRequest,
+        options: clone(OPTIONS),
+        enabled: masterEnabled.checked,
+        siteOverrides: CONTENT.forceDarkPerHost || {},
+    });
+});
+document.querySelector("#force-dark-export-css").addEventListener("click", () => {
+    if (!siteContext) return;
+    lastApplyRequest = nextRequestId("export-css");
+    ladybird.sendMessage("exportForceDarkStylesheet", { requestId: lastApplyRequest, url: siteContext, topURL: siteContext });
+});
+
+masterEnabled.addEventListener("change", () => {
+    renderSummaryState();
+    evaluateCurrentSite();
+});
+panel.addEventListener("toggle", () => {
+    if (panel.open && location.hash !== "#force-dark-controls")
+        history.replaceState(null, "", `${location.pathname}${location.search}#appearance`);
+    else if (!panel.open && location.hash === "#force-dark-controls")
+        history.replaceState(null, "", `${location.pathname}${location.search}#appearance`);
+});
+function syncDeepLink() {
+    if (location.hash === "#force-dark-controls") panel.open = true;
+}
+window.addEventListener("hashchange", syncDeepLink);
+syncDeepLink();
+
+function loadSettings(settings) {
+    if (Object.hasOwn(settings, "forceDarkDataStatus")) {
+        DATA_STATUS = settings.forceDarkDataStatus || DATA_STATUS;
+        updateDataStatus(DATA_STATUS);
+    }
+    // SettingsUI sends partial loadSettings messages for unrelated controls such as browser appearance.
+    // Keep the last full content snapshot unless this message actually contains content settings.
+    if (!Object.hasOwn(settings, "content"))
+        return;
+    CONTENT = settings.content || {};
+    OPTIONS = clone(CONTENT.forceDarkOptions || {});
+    if (!OPTIONS.theme) OPTIONS.theme = {};
+    VALIDATED_OPTIONS = clone(OPTIONS);
+    validatedOptionSequence = ++optionRequestSequence;
+    latestOptionRequestSequence = validatedOptionSequence;
+    masterEnabled.checked = !!CONTENT.enableForceDark;
+    activeProfileIndex = -1;
+    activeProfileTheme = null;
+    renderedSchemeCatalog = JSON.stringify(DATA_STATUS.schemes || {});
+    renderAll();
+}
+
+document.addEventListener("WebUIMessage", event => {
+    const { name, data = {} } = event.detail;
+    if (name === "loadSettings") {
+        loadSettings(data);
+    } else if (name === "forceDarkOptionsResult" && pendingOptionRequests.has(data.requestId)) {
+        const requestSequence = pendingOptionRequests.get(data.requestId);
+        pendingOptionRequests.delete(data.requestId);
+        if (!data.ok || !data.options) {
+            if (requestSequence === latestOptionRequestSequence) {
+                OPTIONS = clone(VALIDATED_OPTIONS);
+                renderAll();
+                report(data.error || "Website appearance settings were not saved; the last saved values were restored.", true);
+            }
+        } else {
+            const isReset = data.requestId === lastResetOptionsRequest;
+            const isLocalFix = data.requestId === lastLocalFixRequest;
+            if (requestSequence >= validatedOptionSequence && data.options) {
+                VALIDATED_OPTIONS = clone(data.options);
+                validatedOptionSequence = requestSequence;
+            }
+            if (requestSequence === latestOptionRequestSequence) {
+                OPTIONS = clone(VALIDATED_OPTIONS);
+                if (isReset) {
+                    activeProfileIndex = -1;
+                    activeProfileTheme = null;
+                    renderAll();
+                    report("Website appearance options restored to defaults. Legacy enable choices were kept.");
+                } else if (isLocalFix) {
+                    renderAll();
+                    report("Local compatibility rules saved.");
+                } else {
+                    renderAll();
+                    report("Website appearance settings saved.");
+                }
+                evaluateCurrentSite();
+            }
+        }
+    } else if (name === "forceDarkDataStatus") {
+        updateDataStatus(data);
+    } else if (name === "forceDarkSiteSummary" && data.requestId === lastSiteRequest && data.url === siteContext) {
+        renderSitePolicy(data);
+    } else if (name === "forceDarkImportResult" && data.requestId === lastImportRequest) {
+        if (!data.ok) { report(data.error || "Settings import could not be validated.", true); return; }
+        const diagnostics = Array.isArray(data.diagnostics)
+            ? data.diagnostics.slice(0, 8).map(item => (typeof item === "string" ? item : JSON.stringify(item)).slice(0, 500)).join("\n")
+            : "";
+        const presetCount = Array.isArray(data.options?.presets) ? data.options.presets.length : 0;
+        const profileCount = Array.isArray(data.options?.customThemes) ? data.options.customThemes.length : 0;
+        const overrideCount = data.siteOverrides && typeof data.siteOverrides === "object" ? Object.keys(data.siteOverrides).length : 0;
+        const importDetails = [
+            `Options version: ${data.options?.version ?? 1}`,
+            `${presetCount} named presets; ${profileCount} site profiles; ${overrideCount} site overrides`,
+            data.enabled === undefined ? "Global enable choice is unchanged" : `Global Force Dark: ${data.enabled ? "on" : "off"}`,
+        ].join("\n");
+        const summary = `Import these website appearance settings?\n\n${importDetails}${diagnostics ? `\n\nNotes:\n${diagnostics}` : ""}`;
+        if (!confirm(summary)) { report("Settings import cancelled."); return; }
+        const requestId = data.requestId;
+        lastApplyRequest = requestId;
+        ladybird.sendMessage("applyForceDarkImport", { requestId, options: data.options, enabled: data.enabled, siteOverrides: data.siteOverrides });
+        report("Applying imported settings…");
+    } else if (name === "forceDarkImportApplied" && data.requestId === lastApplyRequest) {
+        if (!data.ok) report(data.error || "Imported settings were not applied.", true);
+        else { report("Imported settings applied."); ladybird.sendMessage("loadCurrentSettings"); }
+    } else if (name === "forceDarkSettingsExportResult" && data.requestId === lastApplyRequest) {
+        if (!data.ok) { report(data.error || "Settings export failed.", true); return; }
+        downloadText("ladybird-website-appearance.json", data.text || "{}", "application/json");
+        report("Settings exported.");
+    } else if (name === "forceDarkStylesheetExportResult" && data.requestId === lastApplyRequest) {
+        if (!data.ok) { report(data.error || "Stylesheet export failed.", true); return; }
+        downloadText("ladybird-site-appearance.css", data.text || "", "text/css");
+        report("Site stylesheet exported.");
+    }
+});

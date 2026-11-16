@@ -1404,6 +1404,34 @@
                 margin-top: 0.5rem;
             }
 
+            #tab-appearance .card-group#force-dark-controls { grid-column: 1 / -1; }
+            #force-dark-controls > summary { display:flex; align-items:center; justify-content:space-between; gap:1rem; list-style:none; }
+            #force-dark-controls > summary::-webkit-details-marker { display:none; }
+            #force-dark-controls > summary::after { content:"▾"; color:var(--muted); }
+            #force-dark-controls:not([open]) > summary::after { content:"▸"; }
+            .force-dark-summary-state { color:var(--muted); font-size:.88em; white-space:nowrap; }
+            .force-dark-content { display:grid; gap:.65rem; margin-top:.8rem; }
+            .force-dark-master-row { margin:0; }
+            .force-dark-status,.force-dark-site-context,.force-dark-site-evaluation { padding:.7rem .85rem; border:1px solid var(--separator-soft); border-radius:var(--radius,.7rem); }
+            .force-dark-site-context { display:grid; grid-template-columns:auto 1fr auto auto; align-items:center; gap:.65rem; }
+            .force-dark-site-evaluation[hidden],.force-dark-site-context[hidden] { display:none; }
+            .force-dark-actions,.force-dark-inline-form { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; }
+            .force-dark-controls-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.5rem; }
+            .force-dark-field { min-width:0; display:grid; grid-template-columns:minmax(9rem,1fr) minmax(11rem,1.2fr); align-items:center; gap:.6rem; padding:.65rem .8rem; border:1px solid var(--separator-soft); border-radius:var(--radius,.7rem); background:var(--surface); }
+            .force-dark-field > label { font-weight:500; }
+            .force-dark-field .description { grid-column:1/-1; margin:.15rem 0 0; }
+            .force-dark-field input[type=text],.force-dark-field input[type=number],.force-dark-field select,.force-dark-field textarea,.force-dark-inline-form input,.force-dark-inline-form textarea,.force-dark-inline-form select { min-width:0; max-width:100%; }
+            .force-dark-range-pair { display:grid; grid-template-columns:minmax(5rem,1fr) 5rem; align-items:center; gap:.45rem; }
+            .force-dark-profile-editor { display:grid; gap:.55rem; padding:.8rem; border:1px solid var(--separator-soft); border-radius:var(--radius,.7rem); }
+            .force-dark-inline-form > input,.force-dark-inline-form > textarea,.force-dark-inline-form > select { flex:1 1 10rem; }
+            .force-dark-profile-row textarea { box-sizing:border-box; width:100%; min-width:0; resize:vertical; }
+            .force-dark-profile-row { display:grid; grid-template-columns:minmax(8rem,1fr) minmax(8rem,1fr) auto auto auto; align-items:center; gap:.5rem; padding:.5rem; border-bottom:1px solid var(--separator-soft); }
+            .force-dark-local-fixes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.55rem; }
+            .force-dark-local-fixes details,.force-dark-advanced { min-width:0; padding:.65rem .8rem; border:1px solid var(--separator-soft); border-radius:var(--radius,.7rem); }
+            .force-dark-advanced > textarea { box-sizing:border-box; width:100%; margin-top:.6rem; font-family:monospace; }
+            .force-dark-local-fixes textarea { box-sizing:border-box; width:100%; font-family:monospace; }
+            @media (max-width:800px) { .force-dark-controls-grid,.force-dark-local-fixes { grid-template-columns:minmax(0,1fr); } .force-dark-site-context { grid-template-columns:1fr; } .force-dark-field { grid-template-columns:1fr; } .force-dark-profile-row { grid-template-columns:1fr; } }
+
             body.searching #tab-appearance .settings-group-heading { display: none; }
             @media (min-width: 1024px) {
                 #tab-appearance > .card .card-body.settings-group-grid,
@@ -1663,18 +1691,63 @@
                             <button id="new-tab-background-reset-controls" type="button">Reset selected pattern controls</button>
                         </details>
                         <h4 class="settings-group-heading">Interface controls</h4>
-                        <div class="card-group inline-container">
-                            <label for="enable-force-dark">
-                                Force dark mode
-                                <p class="description">
-                                    Darken web pages that don’t provide a dark theme of their own.
-                                </p>
-                            </label>
-                            <div class="setting-controls">
-                                <input id="enable-force-dark" type="checkbox" switch />
-                                <button id="force-dark-settings" class="secondary-button" hidden>Overrides…</button>
+                        <details id="force-dark-controls" class="card-group force-dark-panel" data-filter-text="force dark website appearance themes colors fonts schedules compatibility sites profiles presets updates import export">
+                            <summary><span><strong>Website dark appearance</strong><span class="description">Choose how regular web pages are darkened and tune site exceptions.</span></span><span id="force-dark-summary-state" class="force-dark-summary-state">Loading…</span></summary>
+                            <div class="force-dark-content">
+                                <div class="card-group inline-container force-dark-master-row">
+                                    <label for="enable-force-dark">Force dark mode<p class="description">Apply the selected website appearance policy to eligible pages. Browser settings pages keep their native theme.</p></label>
+                                    <div class="setting-controls"><input id="enable-force-dark" type="checkbox" switch /><button id="force-dark-settings" class="secondary-button" hidden>Site overrides…</button></div>
+                                </div>
+                                <div id="force-dark-site-context" class="force-dark-site-context" hidden>
+                                    <strong>Configured for this site</strong><span id="force-dark-site-summary">Checking saved policy…</span>
+                                    <button id="force-dark-site-enabled" type="button" class="secondary-button">Add to enabled sites</button>
+                                    <button id="force-dark-site-disabled" type="button" class="secondary-button">Add to disabled sites</button>
+                                </div>
+                                <div id="force-dark-controls-status" class="force-dark-status" role="status" aria-live="polite"></div>
+                                <div class="force-dark-actions">
+                                    <button id="force-dark-update-data" type="button" class="secondary-button">Check for compatibility updates</button>
+                                    <button id="force-dark-reset-options" type="button" class="secondary-button">Reset appearance options</button>
+                                    <button id="force-dark-reset-data" type="button" class="secondary-button">Restore bundled compatibility data</button>
+                                    <button id="force-dark-import" type="button" class="secondary-button">Import settings…</button>
+                                    <button id="force-dark-export" type="button" class="secondary-button">Export settings…</button>
+                                    <button id="force-dark-export-css" type="button" class="secondary-button" hidden>Export site stylesheet…</button>
+                                    <input id="force-dark-import-file" type="file" accept="application/json,.json" hidden />
+                                </div>
+                                <div id="force-dark-site-evaluation" class="force-dark-site-evaluation" hidden>
+                                    <h4>Site policy preview</h4>
+                                    <p class="description">Configured/requested policy only; native dark detection may decide a page does not need the filter.</p>
+                                    <div class="force-dark-site-evaluation-result" id="force-dark-site-evaluation-result"></div>
+                                </div>
+                                <h4 class="settings-group-heading">Engine and theme</h4>
+                                <p class="description">Native appearance rules are attached before the first page paint; imports preserve upstream timing preferences without exposing a separate switch that has no native effect.</p>
+                                <div id="force-dark-theme-controls" class="force-dark-controls-grid"></div>
+                                <h4 class="settings-group-heading">Site lists and profiles</h4>
+                                <div id="force-dark-site-controls" class="force-dark-controls-grid"></div>
+                                <div class="force-dark-profile-editor">
+                                    <div class="force-dark-editor-heading"><strong>Named presets</strong><span class="description">Save the current theme and URL patterns as a reusable site preset.</span></div>
+                                    <div class="force-dark-inline-form"><input id="force-dark-preset-name" type="text" maxlength="128" placeholder="Preset name" /><textarea id="force-dark-preset-urls" rows="2" placeholder="One URL pattern per line"></textarea><button id="force-dark-save-preset" type="button" class="secondary-button">Save current theme</button></div>
+                                    <div id="force-dark-presets-list" class="force-dark-profile-list"></div>
+                                </div>
+                                <div class="force-dark-profile-editor">
+                                    <div class="force-dark-editor-heading"><strong>Site-specific themes</strong><span class="description">Create a site profile from the current theme or a named preset.</span></div>
+                                    <div class="force-dark-inline-form"><input id="force-dark-profile-url" type="text" maxlength="2048" placeholder="URL pattern or site URL" /><select id="force-dark-profile-preset"><option value="">Current theme</option></select><button id="force-dark-add-profile" type="button" class="secondary-button">Add site profile</button></div>
+                                    <div id="force-dark-profiles-list" class="force-dark-profile-list"></div>
+                                </div>
+                                <h4 class="settings-group-heading">Automation and compatibility</h4>
+                                <div id="force-dark-automation-controls" class="force-dark-controls-grid"></div>
+                                <h4 class="settings-group-heading">Developer controls</h4>
+                                <details id="force-dark-custom-css" class="force-dark-advanced">
+                                    <summary>Custom website stylesheet</summary>
+                                    <p class="description">Local CSS applied through the native appearance stylesheet path. Maximum 128 KiB; no privileged cross-origin fetches.</p>
+                                    <textarea id="force-dark-custom-stylesheet" rows="8" maxlength="131072" aria-label="Custom website stylesheet"></textarea>
+                                </details>
+                                <details id="force-dark-developer-fixes" class="force-dark-advanced">
+                                    <summary>Local compatibility rules</summary>
+                                    <p class="description">These bounded rules stay on this device. Native rendering does not fetch auxiliary CSS or send page URLs.</p>
+                                    <div id="force-dark-local-fixes" class="force-dark-local-fixes"></div>
+                                </details>
                             </div>
-                        </div>
+                        </details>
                         <div class="card-group inline-container" id="show-menu-bar-group">
                             <label for="show-menu-bar">Show system menu bar</label>
                             <input id="show-menu-bar" type="checkbox" switch />
@@ -2806,6 +2879,7 @@
         <script src="resource://ladybird/about-pages/settings/browsing-behavior.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/content.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/feedback.js" type="module"></script>
+        <script src="resource://ladybird/about-pages/settings/force-dark.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/languages.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/network.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/permissions.js" type="module"></script>
@@ -2934,7 +3008,7 @@
             });
 
             // Links to sections that were merged into others still open where their settings went.
-            const MOVED_SECTIONS = { general: "appearance", services: "privacy", browsing: "languages", network: "advanced", gestures: "mouse", searchEngines: "search" };
+            const MOVED_SECTIONS = { general: "appearance", "force-dark-controls": "appearance", services: "privacy", browsing: "languages", network: "advanced", gestures: "mouse", searchEngines: "search" };
             function switchTabForHash() {
                 const hash = location.hash.slice(1);
                 const section = hash ? tabForDeepLink(hash) : "appearance";

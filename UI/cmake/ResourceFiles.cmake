@@ -472,6 +472,7 @@ set(ABOUT_SETTINGS_RESOURCES
     content.js
     dialog-deep-link.js
     feedback.js
+    force-dark.js
     gestures.js
     mouse.js
     mouse.css
@@ -486,6 +487,18 @@ set(ABOUT_SETTINGS_RESOURCES
     tabs.js
 )
 list(TRANSFORM ABOUT_SETTINGS_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/settings/")
+
+set(DARK_APPEARANCE_RESOURCES
+    dark-sites.config
+    detector-hints.config
+    dynamic-theme-fixes.config
+    inversion-fixes.config
+    static-themes.config
+    color-schemes.drconf
+    LICENSE
+    NOTICE.md
+)
+list(TRANSFORM DARK_APPEARANCE_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/dark-appearance/")
 
 set(WEB_TEMPLATES
     directory.html
@@ -615,6 +628,10 @@ function(copy_resources_to_build base_directory bundle_target)
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
 
+    copy_resource_set(ladybird/dark-appearance RESOURCES ${DARK_APPEARANCE_RESOURCES}
+        DESTINATION ${base_directory} TARGET ${bundle_target}
+    )
+
     copy_resource_set(ladybird/about-pages/newtab RESOURCES ${ABOUT_NEWTAB_RESOURCES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
@@ -675,6 +692,7 @@ function(install_ladybird_resources destination component)
     install(FILES ${CONTENT_BLOCKING_RESOURCES} DESTINATION "${destination}/ladybird/content-blocking" COMPONENT ${component})
     install(FILES ${ABOUT_PAGES} DESTINATION "${destination}/ladybird/about-pages" COMPONENT ${component})
     install(FILES ${ABOUT_SETTINGS_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/settings" COMPONENT ${component})
+    install(FILES ${DARK_APPEARANCE_RESOURCES} DESTINATION "${destination}/ladybird/dark-appearance" COMPONENT ${component})
     install(FILES ${ABOUT_NEWTAB_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/newtab" COMPONENT ${component})
     install(FILES ${ABOUT_NEWTAB_EMOJI_ROOT_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/newtab/emoji-assets" COMPONENT ${component})
     install(FILES ${ABOUT_NEWTAB_EMOJI_STANDARD_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/newtab/emoji-assets/standard" COMPONENT ${component})

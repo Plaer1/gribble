@@ -156,6 +156,12 @@ public:
     // Remove only the reviewed revision. A stale revision does not remove a newer sheet.
     WEB_API bool remove_customization_user_style_sheet(StringView installation_id, u32 expected_revision);
 
+    // Install or remove this document's independent native appearance stylesheet. The
+    // stylesheet is parsed in the ordinary document context; @import is rejected during
+    // syntax-only preflight so validation cannot start a fetch. Empty input removes only
+    // this feature's sheet and leaves page/UserCSS/customization sheets intact.
+    WEB_API ErrorOr<void> set_native_appearance_user_style_sheet(Utf16View css_text);
+
     void build_rule_cache_if_needed() const;
 
     [[nodiscard]] TreeScopeID style_engine_tree_scope() const;
@@ -185,6 +191,7 @@ public:
     Vector<void const*> m_published_position_try_declarations;
 
     RefPtr<StyleSheetState> m_user_style_sheet;
+    RefPtr<StyleSheetState> m_native_appearance_user_style_sheet;
 
     bool m_needs_counter_style_cache_update : 1 { true };
     bool m_is_doing_counter_style_cache_update : 1 { false };

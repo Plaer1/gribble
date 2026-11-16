@@ -2092,6 +2092,19 @@ void Tab::show_site_settings_popover(QWidget* anchor)
         m_site_settings_popover->on_open_all_site_settings = [this] {
             (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:settings#permissions"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
         };
+        m_site_settings_popover->on_open_force_dark_settings = [this] {
+            if (!m_site_settings_popover || !m_site_settings_popover->site_specific_settings_available())
+                return;
+            QUrl target(QStringLiteral("about:settings"));
+            QUrlQuery query;
+            query.addQueryItem(QStringLiteral("site"), qstring_from_ak_string(m_site_settings_popover->site_origin_url()));
+            target.setQuery(query);
+            target.setFragment(QStringLiteral("force-dark-controls"));
+            auto target_string = ak_string_from_qstring(target.toString());
+            auto parsed = URL::Parser::basic_parse(target_string.bytes_as_string_view());
+            if (parsed.has_value())
+                (void)m_window->try_new_tab_from_url(parsed.release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        };
         m_site_settings_popover->on_report_broken_site = [] {
             ApplicationActions::the().report_website_issue_action().activate();
         };

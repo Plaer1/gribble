@@ -368,8 +368,10 @@ public:
     }
 
     String current_host_for_settings() const;
+    bool system_is_dark();
 
     bool force_dark_enabled() const;
+    void force_dark_compatibility_data_changed();
     bool can_set_force_dark() const;
     void set_force_dark_enabled(bool);
 

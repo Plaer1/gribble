@@ -215,6 +215,40 @@ def run_test(default):
             status, _, raw = command("POST", "url", {"url": "about:settings"})
             assert status == 200, raw
             wait_for_page("about:settings")
+            wait_for_condition("return document.querySelector('#force-dark-controls') !== null")
+            assert evaluate("return document.querySelector('#force-dark-controls').open === false"), "Website appearance section should start collapsed"
+            assert evaluate("return document.querySelectorAll('#force-dark-theme-controls [data-force-dark-path]').length >= 15"), "Theme controls should be populated from the normalized options"
+
+            site_origin = f"http://localhost:{server.server_port}"
+            site_query = site_origin.replace(":", "%3A").replace("/", "%2F")
+            status, _, raw = command("POST", "url", {"url": f"about:settings?site={site_query}#force-dark-controls"})
+            assert status == 200, raw
+            wait_for_page(f"about:settings?site={site_query}#force-dark-controls")
+            wait_for_condition("return document.querySelector('#force-dark-controls').open && !document.querySelector('#force-dark-site-context').hidden")
+
+            original_brightness = int(evaluate("return document.querySelector('#fd-theme-brightness').value"))
+            changed_brightness = original_brightness - 1 if original_brightness >= 200 else original_brightness + 1
+            evaluate(f"const input=document.querySelector('#fd-theme-brightness'); input.value='{changed_brightness}'; input.dispatchEvent(new Event('change',{{bubbles:true}}))")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            evaluate("document.dispatchEvent(new CustomEvent('WebUIMessage',{detail:{name:'loadSettings',data:{appearance:{lowMotion:true}}}}))")
+            assert evaluate("return document.querySelector('#fd-theme-brightness').value") == str(changed_brightness), "An unrelated partial settings update must preserve the current Force Dark controls"
+
+            status, _, raw = command("POST", "url", {"url": f"about:settings?site={site_query}#force-dark-controls"})
+            assert status == 200, raw
+            wait_for_page(f"about:settings?site={site_query}#force-dark-controls")
+            wait_for_condition(f"return document.querySelector('#fd-theme-brightness')?.value === '{changed_brightness}'")
+
+            profile_url = "https://appearance-profile.example/*"
+            evaluate(f"document.querySelector('#force-dark-profile-url').value='{profile_url}'; document.querySelector('#force-dark-add-profile').click()")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            evaluate("document.querySelector('#force-dark-profiles-list .force-dark-profile-row button').click()")
+            wait_for_condition("return document.querySelector('#force-dark-profiles-list .force-dark-profile-row button').textContent === 'Save theme' && !document.querySelector('#force-dark-profiles-list .force-dark-profile-row button:nth-of-type(2)').hidden")
+            profile_draft_brightness = changed_brightness - 1 if changed_brightness > 0 else changed_brightness + 1
+            evaluate(f"const input=document.querySelector('#fd-theme-brightness'); input.value='{profile_draft_brightness}'; input.dispatchEvent(new Event('change',{{bubbles:true}}))")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('Unsaved site-profile')")
+            evaluate("document.querySelector('#force-dark-profiles-list .force-dark-profile-row button:nth-of-type(2)').click()")
+            assert evaluate("return document.querySelector('#fd-theme-brightness').value") == str(changed_brightness), "Cancelling a profile draft must leave the global theme unchanged"
+
             evaluate("document.querySelector('#force-dark-settings').click()")
             wait_for_condition(
                 "return document.querySelector('#host-settings').open && document.querySelector('#host-settings-list button') !== null"

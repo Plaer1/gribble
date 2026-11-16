@@ -28,6 +28,7 @@
 #include <LibURL/Parser.h>
 #include <LibUnicode/Locale.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
+#include <LibWebCommon/Appearance/PageAppearance.h>
 #include <LibWebCommon/Loader/DynamicContentBlockingRules.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/Application.h>
@@ -220,6 +221,40 @@ static constexpr auto DEFAULT_ZOOM_LEVEL_FACTOR_KEY = "defaultZoomLevelFactor"sv
 static constexpr auto FORCE_DARK_PER_HOST_KEY = "forceDarkPerHost"sv;
 static constexpr auto ZOOM_PER_HOST_KEY = "zoomPerHost"sv;
 static constexpr auto ENABLE_FORCE_DARK_KEY = "enableForceDark"sv;
+static constexpr auto FORCE_DARK_OPTIONS_KEY = "forceDarkOptions"sv;
+
+
+static Optional<JsonObject> process_force_dark_options(JsonObject request)
+{
+    auto response = Web::Appearance::process(JsonValue { move(request) });
+    if (response.is_error() || !response.value().is_object())
+        return {};
+    auto const& object = response.value().as_object();
+    if (!object.get_bool("ok"sv).value_or(false))
+        return {};
+    auto options = object.get_object("options"sv);
+    if (!options.has_value())
+        return {};
+    return *options;
+}
+
+static JsonObject default_force_dark_options()
+{
+    JsonObject request;
+    request.set("operation"sv, "defaults"sv);
+    if (auto options = process_force_dark_options(move(request)); options.has_value())
+        return options.release_value();
+    warnln("Common appearance policy could not supply its force-dark defaults; using a safe empty options object");
+    return {};
+}
+
+static Optional<JsonObject> normalize_force_dark_options(JsonObject const& options)
+{
+    JsonObject request;
+    request.set("operation"sv, "normalize"sv);
+    request.set("options"sv, options);
+    return process_force_dark_options(move(request));
+}
 
 static constexpr auto TAB_SETTINGS_KEY = "tabs"sv;
 static constexpr auto TAB_BAR_POSITION_KEY = "tabBarPosition"sv;
@@ -1807,6 +1842,7 @@ Settings::Settings(ByteString settings_path)
 void Settings::reset_to_defaults()
 {
     static_cast<SettingsData&>(*this) = SettingsData();
+    m_content_settings.force_dark_options = default_force_dark_options();
     m_new_tab_page_url = default_new_tab_page_url();
     m_startup_settings = {};
     m_startup_settings.homepage_url = m_new_tab_page_url;
@@ -2023,6 +2059,7 @@ JsonValue Settings::serialize_json() const
     content_settings.set(DEFAULT_ZOOM_LEVEL_FACTOR_KEY, m_content_settings.default_zoom_level_factor);
     content_settings.set(ZOOM_PER_HOST_KEY, move(zoom_per_host));
     content_settings.set(ENABLE_FORCE_DARK_KEY, m_content_settings.enable_force_dark);
+    content_settings.set(FORCE_DARK_OPTIONS_KEY, m_content_settings.force_dark_options);
     JsonObject force_dark_per_host;
     for (auto const& [host, enabled] : m_content_settings.force_dark_per_host)
         force_dark_per_host.set(host, enabled);
@@ -2577,10 +2614,10 @@ void Settings::set_appearance(Appearance appearance)
 
 ContentSettings Settings::parse_content_settings(JsonValue const& settings)
 {
-    if (!settings.is_object())
-        return {};
-
     ContentSettings content_settings;
+    content_settings.force_dark_options = default_force_dark_options();
+    if (!settings.is_object())
+        return content_settings;
 
     if (auto default_zoom_level_factor = settings.as_object().get_double_with_precision_loss(DEFAULT_ZOOM_LEVEL_FACTOR_KEY); default_zoom_level_factor.has_value())
         content_settings.default_zoom_level_factor = *default_zoom_level_factor;
@@ -2592,6 +2629,13 @@ ContentSettings Settings::parse_content_settings(JsonValue const& settings)
     }
     if (auto enable_force_dark = settings.as_object().get_bool(ENABLE_FORCE_DARK_KEY); enable_force_dark.has_value())
         content_settings.enable_force_dark = *enable_force_dark;
+
+    if (auto options = settings.as_object().get_object(FORCE_DARK_OPTIONS_KEY); options.has_value()) {
+        if (auto normalized = normalize_force_dark_options(*options); normalized.has_value())
+            content_settings.force_dark_options = normalized.release_value();
+        else
+            warnln("Invalid stored force-dark options; using defaults");
+    }
 
     if (auto per_host = settings.as_object().get_object(FORCE_DARK_PER_HOST_KEY); per_host.has_value()) {
         per_host->for_each_member([&](auto const& host, JsonValue const& value) {
@@ -2605,11 +2649,31 @@ ContentSettings Settings::parse_content_settings(JsonValue const& settings)
 
 void Settings::set_content_settings(ContentSettings content_settings)
 {
+    if (content_settings.force_dark_options.is_empty())
+        content_settings.force_dark_options = m_content_settings.force_dark_options;
     m_content_settings = move(content_settings);
     persist_settings();
 
     for (auto& observer : m_observers)
         observer.content_settings_changed();
+}
+
+ErrorOr<void> Settings::set_force_dark_options(JsonObject const& options)
+{
+    auto normalized = normalize_force_dark_options(options);
+    if (!normalized.has_value())
+        return Error::from_string_literal("Invalid force-dark options");
+
+    auto current = JsonValue { m_content_settings.force_dark_options };
+    auto updated = JsonValue { *normalized };
+    if (current.equals(updated))
+        return {};
+
+    m_content_settings.force_dark_options = normalized.release_value();
+    persist_settings();
+    for (auto& observer : m_observers)
+        observer.content_settings_changed();
+    return {};
 }
 
 bool Settings::force_dark_for_host(StringView host) const

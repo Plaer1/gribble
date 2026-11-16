@@ -387,6 +387,7 @@ public:
     void update_force_dark_for_active_document();
     void set_force_dark_enabled(bool);
     void set_force_dark_thresholds(i32 foreground, i32 background);
+    void set_native_appearance_theme(Optional<NativeAppearancePaintTheme>);
     bool active_document_opts_out_of_force_dark() const;
     bool force_dark_applies_to_active_document() const;
     bool force_dark_enabled() const { return m_force_dark_enabled; }
@@ -680,6 +681,7 @@ private:
     HashMap<String, bool> m_force_dark_per_host;
     i32 m_force_dark_foreground_threshold { default_force_dark_foreground_threshold };
     i32 m_force_dark_background_threshold { default_force_dark_background_threshold };
+    Optional<NativeAppearancePaintTheme> m_native_appearance_theme;
     bool m_should_show_caret_hit_test_debug_overlay { false };
     // The navigable's presenter, which what presents a frame of it beside the event loop shares, and how many frames a
     // rendering update committed with it.

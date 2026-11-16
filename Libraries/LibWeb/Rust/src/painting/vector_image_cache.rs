@@ -8,6 +8,7 @@
 //! schemes and force-dark settings the pages that draw it asked for, until what it shows changes.
 
 use crate::css::css_pixels::CssPixels;
+use crate::painting::force_dark::NativeAppearanceTheme;
 use crate::painting::host::FfiVectorImageRenderRequest;
 use crate::painting::vector_image_records::VectorImageRecords;
 use crate::render_state::DocumentHost;
@@ -24,6 +25,16 @@ pub struct FfiVectorImageKey {
     pub force_dark_enabled: bool,
     pub force_dark_foreground_threshold: i32,
     pub force_dark_background_threshold: i32,
+    pub appearance_theme_enabled: bool,
+    pub appearance_mode: u8,
+    pub appearance_brightness: f32,
+    pub appearance_contrast: f32,
+    pub appearance_grayscale: f32,
+    pub appearance_sepia: f32,
+    pub appearance_dark_background: libgfx_rust::Color,
+    pub appearance_dark_text: libgfx_rust::Color,
+    pub appearance_light_background: libgfx_rust::Color,
+    pub appearance_light_text: libgfx_rust::Color,
 }
 
 /// What an SVG image is rendered for: two renderings for one key show the same.
@@ -36,6 +47,7 @@ pub(crate) struct VectorImageKey {
     force_dark_enabled: bool,
     force_dark_foreground_threshold: i32,
     force_dark_background_threshold: i32,
+    appearance_theme: Option<NativeAppearanceTheme>,
 }
 
 impl VectorImageKey {
@@ -48,6 +60,16 @@ impl VectorImageKey {
             force_dark_enabled: request.force_dark_enabled,
             force_dark_foreground_threshold: request.force_dark_foreground_threshold,
             force_dark_background_threshold: request.force_dark_background_threshold,
+            appearance_theme_enabled: request.appearance_theme_enabled,
+            appearance_mode: request.appearance_mode,
+            appearance_brightness: request.appearance_brightness,
+            appearance_contrast: request.appearance_contrast,
+            appearance_grayscale: request.appearance_grayscale,
+            appearance_sepia: request.appearance_sepia,
+            appearance_dark_background: request.appearance_dark_background,
+            appearance_dark_text: request.appearance_dark_text,
+            appearance_light_background: request.appearance_light_background,
+            appearance_light_text: request.appearance_light_text,
         })
     }
 
@@ -60,6 +82,17 @@ impl VectorImageKey {
             force_dark_enabled: key.force_dark_enabled,
             force_dark_foreground_threshold: key.force_dark_foreground_threshold,
             force_dark_background_threshold: key.force_dark_background_threshold,
+            appearance_theme: key.appearance_theme_enabled.then_some(NativeAppearanceTheme {
+                mode: key.appearance_mode,
+                brightness_bits: key.appearance_brightness.to_bits(),
+                contrast_bits: key.appearance_contrast.to_bits(),
+                grayscale_bits: key.appearance_grayscale.to_bits(),
+                sepia_bits: key.appearance_sepia.to_bits(),
+                dark_background: key.appearance_dark_background,
+                dark_text: key.appearance_dark_text,
+                light_background: key.appearance_light_background,
+                light_text: key.appearance_light_text,
+            }),
         }
     }
 }

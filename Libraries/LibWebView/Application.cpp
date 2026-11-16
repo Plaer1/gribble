@@ -42,6 +42,7 @@
 #include <LibRequests/RequestControlClient.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
+#include <LibWebCommon/Appearance/PageAppearance.h>
 #include <LibWebCommon/CSS/PropertyList.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
@@ -793,6 +794,17 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     resource_bytes.copy_to(Bytes { resource_pack_buffer.data<u8>(), resource_pack_buffer.size() });
     m_content_blocker_resource_pack_buffer = move(resource_pack_buffer);
 
+    if (auto result = load_force_dark_compatibility_data(); result.is_error()) {
+        warnln("Unable to load bundled force-dark compatibility data: {}", result.error());
+        m_force_dark_data_status.set("state"sv, "error"sv);
+        m_force_dark_data_status.set("source"sv, "bundled"sv);
+        m_force_dark_data_status.set("error"sv, "Bundled force-dark data could not be loaded"sv);
+        m_force_dark_data_status.set("counts"sv, JsonObject {});
+        m_force_dark_data_status.set("schemes"sv, JsonObject {});
+        m_force_dark_data_status.set("updatedAt"sv, JsonValue {});
+        m_force_dark_data_status.set("lastCheckedAt"sv, JsonValue {});
+    }
+
     if (auto result = load_content_blocker_lists(); result.is_error()) {
         warnln("\033[31;1mUnable to load all content blocker lists:\033[0m {}", result.error());
         warnln("    Configured lists: {}", m_browser_options.content_blocker_list_paths);
@@ -910,6 +922,62 @@ void Application::create_mach_port_server([[maybe_unused]] ByteString const& pro
             });
     };
 #endif
+}
+
+ErrorOr<void> Application::load_force_dark_compatibility_data()
+{
+    static constexpr Array<StringView, 6> resource_names {
+        "dark-sites.config"sv,
+        "detector-hints.config"sv,
+        "dynamic-theme-fixes.config"sv,
+        "inversion-fixes.config"sv,
+        "static-themes.config"sv,
+        "color-schemes.drconf"sv,
+    };
+
+    JsonObject files;
+    for (auto filename : resource_names) {
+        auto resource = TRY(Core::Resource::load_from_uri(MUST(String::formatted("resource://ladybird/dark-appearance/{}", filename))));
+        if (!resource->is_file())
+            return Error::from_string_literal("A bundled force-dark resource is not a file");
+        if (resource->data().size() > 2 * MiB)
+            return Error::from_string_literal("A bundled force-dark resource exceeds 2 MiB");
+        auto contents = TRY(String::from_utf8(StringView { reinterpret_cast<char const*>(resource->data().data()), resource->data().size() }));
+        if (contents.contains('\0'))
+            return Error::from_string_literal("A bundled force-dark resource contains NUL bytes");
+        files.set(filename, move(contents));
+    }
+
+    JsonObject request;
+    request.set("operation"sv, "loadData"sv);
+    request.set("files"sv, files);
+    auto result = TRY(Web::Appearance::process(JsonValue { move(request) }));
+    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false))
+        return Error::from_string_literal("Bundled force-dark data failed validation");
+    auto data_id = result.as_object().get_string("dataId"sv);
+    auto counts = result.as_object().get_object("counts"sv);
+    auto schemes = result.as_object().get_object("schemes"sv);
+    if (!data_id.has_value() || !counts.has_value() || !schemes.has_value())
+        return Error::from_string_literal("Force-dark data validator returned incomplete metadata");
+
+    JsonObject bundle;
+    bundle.set("version"sv, 1);
+    bundle.set("files"sv, move(files));
+    auto serialized_bundle = JsonValue { move(bundle) }.serialized();
+    auto shared_buffer = TRY(Core::AnonymousBuffer::create_with_size(serialized_bundle.bytes().size()));
+    serialized_bundle.bytes().copy_to(Bytes { shared_buffer.data<u8>(), shared_buffer.size() });
+
+    m_force_dark_compatibility_bundle = move(shared_buffer);
+    m_force_dark_data_status.clear();
+    m_force_dark_data_status.set("state"sv, "bundled"sv);
+    m_force_dark_data_status.set("source"sv, "bundled"sv);
+    m_force_dark_data_status.set("dataRevision"sv, *data_id);
+    m_force_dark_data_status.set("error"sv, JsonValue {});
+    m_force_dark_data_status.set("updatedAt"sv, JsonValue {});
+    m_force_dark_data_status.set("lastCheckedAt"sv, JsonValue {});
+    m_force_dark_data_status.set("counts"sv, *counts);
+    m_force_dark_data_status.set("schemes"sv, *schemes);
+    return {};
 }
 
 ByteString Application::content_blocker_list_path(StringView identifier) const

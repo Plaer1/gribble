@@ -8,6 +8,8 @@
 #include <AK/AnyOf.h>
 #include <AK/Debug.h>
 #include <AK/Error.h>
+#include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/NumericLimits.h>
 #include <AK/Random.h>
@@ -17,11 +19,15 @@
 #include <LibCompositing/FrameFitting.h>
 #include <LibCompositing/PausedDebuggerOverlay.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Resource.h>
+#include <LibCore/TimeZone.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/Timer.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
+#include <LibGfx/SystemTheme.h>
 #include <LibGfx/SharedImageBuffer.h>
+#include <LibWebCommon/Appearance/PageAppearance.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/Infra/Strings.h>
@@ -30,6 +36,7 @@
 #include <LibWebCommon/WebDriver/Input.h>
 #include <LibWebCommon/WebView/SiteIsolation.h>
 #include <LibWebCommon/WebView/Utilities.h>
+#include <LibUnicode/TimeZone.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalSessionHistoryEntry.h>
 #include <LibWebView/CrashReportOutbox.h>
@@ -993,6 +1000,15 @@ void ViewImplementation::send_system_theme_to_page(WebContentPage& page)
         page.async_update_system_theme(theme);
 }
 
+bool ViewImplementation::system_is_dark()
+{
+    auto theme = system_theme();
+    if (!theme.is_valid() || theme.size() < sizeof(Gfx::SystemTheme))
+        return Application::the().interface_color_scheme() == Web::CSS::PreferredColorScheme::Dark;
+    auto const* system_theme_data = theme.data<Gfx::SystemTheme>();
+    return system_theme_data->flag[static_cast<int>(Gfx::FlagRole::IsDark)];
+}
+
 // NB: The event is handled once it leaves the queue of pending input events, or when it never enters it.
 struct WebDriverInputData final : public Web::BrowserInputData {
     explicit WebDriverInputData(Function<void()> on_handled)
@@ -1661,7 +1677,30 @@ static void send_global_privacy_control(WebContentPage const& page)
 static void send_force_dark(WebContentPage const& page)
 {
     auto const& settings = Application::settings().content_settings();
-    page.async_set_force_dark_settings(settings.enable_force_dark, settings.force_dark_per_host);
+    auto compatibility_buffer = Application::the().force_dark_compatibility_bundle();
+    if (!compatibility_buffer.has_value()) {
+        // Preserve the established boolean behavior if packaged compatibility data is unavailable.
+        page.async_set_force_dark_settings(settings.enable_force_dark, settings.force_dark_per_host);
+        return;
+    }
+
+    auto now = UnixDateTime::now();
+    auto time_zone = Core::TimeZone::current_time_zone();
+    auto offset = Unicode::time_zone_offset(time_zone.utf16_view(), now).value_or(Unicode::TimeZoneOffset {}).offset;
+    auto local_seconds = now.seconds_since_epoch() + offset.to_seconds();
+    auto local_day_seconds = ((local_seconds % 86400) + 86400) % 86400;
+
+    JsonObject options;
+    options.set("options"sv, settings.force_dark_options);
+    options.set("enabled"sv, settings.enable_force_dark);
+    auto host = page.view().current_host_for_settings();
+    options.set("hostOverride"sv, settings.force_dark_per_host.get(host).map([](bool value) { return JsonValue { value }; }).value_or(JsonValue {}));
+    options.set("systemDark"sv, page.view().system_is_dark());
+    options.set("localMinutes"sv, static_cast<i64>(local_day_seconds / 60));
+    options.set("utcMillis"sv, now.milliseconds_since_epoch());
+    options.set("timezoneOffsetMinutes"sv, offset.to_seconds() / 60);
+    options.set("topURL"sv, page.view().url().serialize());
+    page.async_set_force_dark_options(move(options), compatibility_buffer.release_value());
 }
 
 void ViewImplementation::send_preferences_to_page(WebContentPage& page)
@@ -4585,7 +4624,11 @@ void ViewImplementation::content_settings_changed()
 {
     apply_zoom_for_current_host();
     did_change_state();
+    force_dark_compatibility_data_changed();
+}
 
+void ViewImplementation::force_dark_compatibility_data_changed()
+{
     // The page displaying the tab, and any page chosen to host its next document, host the tab's traversable.
     send_force_dark(page());
     traversable().for_each_pending_host(send_force_dark);
@@ -4597,6 +4640,7 @@ void ViewImplementation::content_settings_changed()
 void ViewImplementation::send_force_dark_to_embedded_page(WebContentPage& page) const
 {
     page.async_set_force_dark_for_local_roots(Application::settings().force_dark_for_host(current_host_for_settings()));
+    send_force_dark(page);
 }
 
 void ViewImplementation::send_force_dark_to_embedded_pages() const

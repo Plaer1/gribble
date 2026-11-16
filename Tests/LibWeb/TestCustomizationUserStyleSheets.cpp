@@ -178,6 +178,36 @@ TEST_CASE(customization_sheets_are_attached_to_the_user_origin_in_stable_order)
     EXPECT_EQ(after_recording[original_user_sheet_index + 2], later_sheet);
 }
 
+TEST_CASE(native_appearance_stylesheet_has_an_independent_user_origin_lifecycle)
+{
+    auto fixture = create_document();
+    auto document = fixture.document;
+    fixture.page->set_user_style("div { color: red; }"_utf16);
+    auto custom = Vector<CSS::StyleScope::CustomizationUserStyleSheetInput> {
+        style_sheet("preserved-custom"sv, 1, 0, "div { color: green; }"_utf16),
+    };
+    MUST(document->style_scope().replace_customization_user_style_sheets(custom));
+    auto before = collect_non_author_stylesheets(*document);
+    VERIFY(!before.is_empty());
+    auto original_user_sheet = before.last();
+
+    MUST(document->style_scope().set_native_appearance_user_style_sheet("div { color: blue !important; }"_utf16));
+    auto with_appearance = collect_non_author_stylesheets(*document);
+    EXPECT(with_appearance.size() >= before.size() + 1);
+    EXPECT_EQ(with_appearance.last()->native_rules().size(), 1u);
+    EXPECT(with_appearance.contains(original_user_sheet));
+    auto appearance_sheet = with_appearance.last();
+
+    EXPECT(document->style_scope().set_native_appearance_user_style_sheet("@import url(https://example.test/should-not-fetch.css);"_utf16).is_error());
+    auto after_rejected_import = collect_non_author_stylesheets(*document);
+    EXPECT_EQ(after_rejected_import.last(), appearance_sheet);
+
+    MUST(document->style_scope().set_native_appearance_user_style_sheet({}));
+    auto after_removal = collect_non_author_stylesheets(*document);
+    EXPECT(!after_removal.contains(appearance_sheet));
+    EXPECT(after_removal.contains(original_user_sheet));
+}
+
 TEST_CASE(customization_sheets_are_owned_by_one_document_scope)
 {
     auto first_fixture = create_document();

@@ -1,7 +1,8 @@
 /*
  * Copyright (c) 2026-present, the Ladybird developers.
+ * Copyright (c) 2026 Dark Reader Ltd.
  *
- * SPDX-License-Identifier: BSD-2-Clause
+ * SPDX-License-Identifier: BSD-2-Clause AND MIT
  */
 
 //! Force-dark: a paint-time color filter for pages that offer no dark theme of their own. A classifier decides
@@ -11,12 +12,60 @@ use ak::math;
 use libgfx_rust::Color;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ForceDarkSettings {
     /// Foreground colors dimmer than this invert. 255 inverts every foreground, 0 inverts none.
     pub foreground_brightness_threshold: i32,
     /// Background colors brighter than this invert. 0 inverts every background, 255 inverts none.
     pub background_brightness_threshold: i32,
+    /// When present, use Dark Reader's role-aware HSL palette mapping and tuning matrix instead of threshold inversion.
+    /// The renderer only sets this for the dynamicTheme engine; other engines must not use the paint resolver.
+    pub appearance_theme: Option<NativeAppearanceTheme>,
+}
+
+/// The bounded, fully normalized subset of a native appearance theme consumed by dynamic painting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NativeAppearanceTheme {
+    pub mode: u8,
+    pub brightness_bits: u32,
+    pub contrast_bits: u32,
+    pub grayscale_bits: u32,
+    pub sepia_bits: u32,
+    pub dark_background: Color,
+    pub dark_text: Color,
+    pub light_background: Color,
+    pub light_text: Color,
+}
+
+impl Default for NativeAppearanceTheme {
+    fn default() -> Self {
+        Self {
+            mode: 1,
+            brightness_bits: 100.0f32.to_bits(),
+            contrast_bits: 100.0f32.to_bits(),
+            grayscale_bits: 0.0f32.to_bits(),
+            sepia_bits: 0.0f32.to_bits(),
+            dark_background: Color::from_rgb(24, 26, 27),
+            dark_text: Color::from_rgb(232, 230, 227),
+            light_background: Color::from_rgb(220, 218, 215),
+            light_text: Color::from_rgb(24, 26, 27),
+        }
+    }
+}
+
+impl NativeAppearanceTheme {
+    fn brightness(self) -> f32 {
+        f32::from_bits(self.brightness_bits)
+    }
+    fn contrast(self) -> f32 {
+        f32::from_bits(self.contrast_bits)
+    }
+    fn grayscale(self) -> f32 {
+        f32::from_bits(self.grayscale_bits)
+    }
+    fn sepia(self) -> f32 {
+        f32::from_bits(self.sepia_bits)
+    }
 }
 
 impl Default for ForceDarkSettings {
@@ -26,13 +75,14 @@ impl Default for ForceDarkSettings {
         Self {
             foreground_brightness_threshold: 150,
             background_brightness_threshold: 205,
+            appearance_theme: None,
         }
     }
 }
 
 /// What a color is being used for; None marks a draw force-dark must leave alone. The roles map onto the two
 /// classifiers the way Chrome's DarkModeFilter::ShouldApplyToColor maps them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ForceDarkRole {
     #[default]
@@ -191,6 +241,209 @@ pub fn invert_lightness(color: Color) -> Color {
     adjust_gray(with_lightness(color, (LIGHTNESS_LIFT - l).min(1.0)))
 }
 
+#[derive(Clone, Copy)]
+struct Hsl {
+    h: f32,
+    s: f32,
+    l: f32,
+}
+
+fn rgb_to_hsl(color: Color) -> Hsl {
+    let r = color.red() as f32 / 255.0;
+    let g = color.green() as f32 / 255.0;
+    let b = color.blue() as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let lightness = (max + min) / 2.0;
+    if delta == 0.0 {
+        return Hsl {
+            h: 0.0,
+            s: 0.0,
+            l: lightness,
+        };
+    }
+    let saturation = delta / (1.0 - (2.0 * lightness - 1.0).abs());
+    let hue = if max == r {
+        ((g - b) / delta).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    } * 60.0;
+    Hsl {
+        h: hue,
+        s: saturation,
+        l: lightness,
+    }
+}
+
+fn hsl_to_rgb(hsl: Hsl, alpha: u8) -> Color {
+    let chroma = (1.0 - (2.0 * hsl.l - 1.0).abs()) * hsl.s;
+    let x = chroma * (1.0 - ((hsl.h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match hsl.h.rem_euclid(360.0) {
+        h if h < 60.0 => (chroma, x, 0.0),
+        h if h < 120.0 => (x, chroma, 0.0),
+        h if h < 180.0 => (0.0, chroma, x),
+        h if h < 240.0 => (0.0, x, chroma),
+        h if h < 300.0 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let m = hsl.l - chroma / 2.0;
+    Color::from_rgba(
+        ((r + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((g + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((b + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        alpha,
+    )
+}
+
+fn interpolate(low: f32, high: f32, value: f32, low_x: f32, high_x: f32) -> f32 {
+    low + (high - low) * ((value - low_x) / (high_x - low_x)).clamp(0.0, 1.0)
+}
+
+// Role formulas follow the free Dark Reader 4.9.135 dynamic color generator (`modify-colors.ts`), expressed in
+// native HSL and kept bounded to one paint color at a time.
+fn map_dynamic_hsl(mut hsl: Hsl, role: ForceDarkRole, theme: &NativeAppearanceTheme) -> Hsl {
+    let dark_mode = theme.mode == 1;
+    let background_pole = rgb_to_hsl(if dark_mode {
+        theme.dark_background
+    } else {
+        theme.light_background
+    });
+    let foreground_pole = rgb_to_hsl(if dark_mode { theme.dark_text } else { theme.light_text });
+    if !dark_mode {
+        let is_dark = hsl.l < 0.5;
+        let is_neutral = if is_dark {
+            hsl.l < 0.2 || hsl.s < 0.12
+        } else {
+            let is_blue = (200.0..280.0).contains(&hsl.h);
+            hsl.s < 0.24 || (hsl.l > 0.8 && is_blue)
+        };
+        if is_neutral {
+            let pole = if is_dark { foreground_pole } else { background_pole };
+            hsl.h = pole.h;
+            hsl.s = pole.s;
+        }
+        hsl.l = interpolate(foreground_pole.l, background_pole.l, hsl.l, 0.0, 1.0);
+        return hsl;
+    }
+
+    match role {
+        ForceDarkRole::Background | ForceDarkRole::Selection => {
+            let is_dark = hsl.l < 0.5;
+            let is_blue = (200.0..280.0).contains(&hsl.h);
+            let is_neutral = hsl.s < 0.12 || (hsl.l > 0.8 && is_blue);
+            if is_dark {
+                hsl.l = interpolate(0.0, 0.4, hsl.l, 0.0, 0.5);
+                if is_neutral {
+                    hsl.h = background_pole.h;
+                    hsl.s = background_pole.s;
+                }
+            } else {
+                hsl.l = interpolate(0.4, background_pole.l, hsl.l, 0.5, 1.0);
+                if is_neutral {
+                    hsl.h = background_pole.h;
+                    hsl.s = background_pole.s;
+                } else if (60.0..180.0).contains(&hsl.h) {
+                    if hsl.h > 120.0 {
+                        hsl.h = interpolate(135.0, 180.0, hsl.h, 120.0, 180.0);
+                    } else {
+                        hsl.h = interpolate(60.0, 105.0, hsl.h, 60.0, 120.0);
+                    }
+                }
+                if !is_neutral && (40.0..80.0).contains(&hsl.h) {
+                    hsl.l *= 0.75;
+                }
+            }
+        }
+        ForceDarkRole::Foreground | ForceDarkRole::ListSymbol | ForceDarkRole::Svg => {
+            let is_light = hsl.l > 0.5;
+            let is_neutral = hsl.l < 0.2 || hsl.s < 0.24;
+            let is_blue = !is_neutral && (205.0..245.0).contains(&hsl.h);
+            let modify_blue_hue = |hue: f32| interpolate(205.0, 220.0, hue, 205.0, 245.0);
+            if is_light {
+                hsl.l = interpolate(0.55, foreground_pole.l, hsl.l, 0.5, 1.0);
+                if is_neutral {
+                    hsl.h = foreground_pole.h;
+                    hsl.s = foreground_pole.s;
+                } else if is_blue {
+                    hsl.h = modify_blue_hue(hsl.h);
+                }
+            } else if is_neutral {
+                hsl.h = foreground_pole.h;
+                hsl.s = foreground_pole.s;
+                hsl.l = interpolate(foreground_pole.l, 0.55, hsl.l, 0.0, 0.5);
+            } else {
+                if is_blue {
+                    hsl.h = modify_blue_hue(hsl.h);
+                }
+                hsl.l = interpolate(foreground_pole.l, if is_blue { 0.60 } else { 0.55 }, hsl.l, 0.0, 0.5);
+            }
+        }
+        ForceDarkRole::Border => {
+            let is_dark = hsl.l < 0.5;
+            let is_neutral = hsl.l < 0.2 || hsl.s < 0.24;
+            if is_neutral {
+                let pole = if is_dark { foreground_pole } else { background_pole };
+                hsl.h = pole.h;
+                hsl.s = pole.s;
+            }
+            hsl.l = interpolate(0.5, 0.2, hsl.l, 0.0, 1.0);
+        }
+        ForceDarkRole::None => {}
+    }
+    hsl
+}
+
+fn apply_dynamic_tuning(color: Color, theme: &NativeAppearanceTheme) -> Color {
+    let mut r = color.red() as f32 / 255.0;
+    let mut g = color.green() as f32 / 255.0;
+    let mut b = color.blue() as f32 / 255.0;
+    let brightness = theme.brightness() / 100.0;
+    r *= brightness;
+    g *= brightness;
+    b *= brightness;
+
+    let contrast = theme.contrast() / 100.0;
+    let offset = (1.0 - contrast) / 2.0;
+    r = r * contrast + offset;
+    g = g * contrast + offset;
+    b = b * contrast + offset;
+
+    let grayscale = theme.grayscale() / 100.0;
+    let gray = r * 0.2126 + g * 0.7152 + b * 0.0722;
+    r = r * (1.0 - grayscale) + gray * grayscale;
+    g = g * (1.0 - grayscale) + gray * grayscale;
+    b = b * (1.0 - grayscale) + gray * grayscale;
+
+    let sepia = theme.sepia() / 100.0;
+    let old_r = r;
+    let old_g = g;
+    let old_b = b;
+    r = (1.0 - 0.607 * sepia) * old_r + 0.769 * sepia * old_g + 0.189 * sepia * old_b;
+    g = 0.349 * sepia * old_r + (1.0 - 0.314 * sepia) * old_g + 0.168 * sepia * old_b;
+    b = 0.272 * sepia * old_r + 0.534 * sepia * old_g + (1.0 - 0.869 * sepia) * old_b;
+    Color::from_rgba(
+        (r * 255.0).clamp(0.0, 255.0).round() as u8,
+        (g * 255.0).clamp(0.0, 255.0).round() as u8,
+        (b * 255.0).clamp(0.0, 255.0).round() as u8,
+        color.alpha(),
+    )
+}
+
+/// Apply role-aware palette mapping and the Dark Reader filter-matrix order (brightness, contrast, grayscale, sepia).
+/// The resolver is constructed per immutable recording settings, so a theme edit creates a new resolver/cache.
+pub fn resolve_appearance_theme_color(color: Color, role: ForceDarkRole, theme: &NativeAppearanceTheme) -> Color {
+    if role == ForceDarkRole::None || color.alpha() == 0 {
+        return color;
+    }
+    apply_dynamic_tuning(
+        hsl_to_rgb(map_dynamic_hsl(rgb_to_hsl(color), role, theme), color.alpha()),
+        theme,
+    )
+}
+
 /// Move lightness until what the color paints — its composite over the opaque backdrop — clears the target
 /// contrast, keeping the candidate nearest the original that does. Chrome only lightens, and judges the raw color;
 /// a backdrop left light needs the other direction, and a translucent color only ever shows as its composite.
@@ -263,6 +516,32 @@ fn resolve_against_backdrop_with(
 ) -> Color {
     if role == ForceDarkRole::None || color.alpha() == 0 {
         return color;
+    }
+    if let Some(theme) = settings.appearance_theme {
+        let resolved = resolve_appearance_theme_color(color, role, &theme);
+        let theme_background = if theme.mode == 1 {
+            theme.dark_background
+        } else {
+            theme.light_background
+        };
+        return match role {
+            ForceDarkRole::Border => adjust_border_against_backdrop(
+                resolved,
+                backdrop
+                    .filter(|backdrop| backdrop.alpha() == 255)
+                    .map(|backdrop| resolve_appearance_theme_color(backdrop, ForceDarkRole::Background, &theme))
+                    .unwrap_or(theme_background),
+            ),
+            ForceDarkRole::Selection => adjust_for_contrast(
+                resolved,
+                backdrop
+                    .filter(|backdrop| backdrop.alpha() == 255)
+                    .map(|backdrop| resolve_appearance_theme_color(backdrop, ForceDarkRole::Background, &theme))
+                    .unwrap_or(theme_background),
+                MINIMUM_VISIBLE_CONTRAST_RATIO,
+            ),
+            _ => resolved,
+        };
     }
     let resolved = if should_invert(color, role, settings) {
         invert(color)
@@ -340,6 +619,7 @@ pub fn resolve_each(colors: &[Color], role: ForceDarkRole, settings: &ForceDarkS
 pub struct ForceDarkResolver {
     settings: ForceDarkSettings,
     inverted: HashMap<u32, Color>,
+    appearance_colors: HashMap<(u32, ForceDarkRole), Color>,
 }
 
 const INVERTED_COLOR_CACHE_CAPACITY: usize = 1024;
@@ -353,6 +633,7 @@ impl ForceDarkResolver {
         Self {
             settings,
             inverted: HashMap::new(),
+            appearance_colors: HashMap::new(),
         }
     }
 
@@ -362,6 +643,32 @@ impl ForceDarkResolver {
 
     pub fn resolve_against_backdrop(&mut self, color: Color, role: ForceDarkRole, backdrop: Option<Color>) -> Color {
         let settings = self.settings;
+        if let Some(theme) = settings.appearance_theme {
+            let resolved = self.appearance_color(color, role, &theme);
+            let theme_background = if theme.mode == 1 {
+                theme.dark_background
+            } else {
+                theme.light_background
+            };
+            return match role {
+                ForceDarkRole::Border => adjust_border_against_backdrop(
+                    resolved,
+                    backdrop
+                        .filter(|backdrop| backdrop.alpha() == 255)
+                        .map(|backdrop| self.appearance_color(backdrop, ForceDarkRole::Background, &theme))
+                        .unwrap_or(theme_background),
+                ),
+                ForceDarkRole::Selection => adjust_for_contrast(
+                    resolved,
+                    backdrop
+                        .filter(|backdrop| backdrop.alpha() == 255)
+                        .map(|backdrop| self.appearance_color(backdrop, ForceDarkRole::Background, &theme))
+                        .unwrap_or(theme_background),
+                    MINIMUM_VISIBLE_CONTRAST_RATIO,
+                ),
+                _ => resolved,
+            };
+        }
         resolve_against_backdrop_with(color, role, backdrop, &settings, &mut |color| {
             self.invert_memoized(color)
         })
@@ -381,6 +688,19 @@ impl ForceDarkResolver {
         let inverted = invert_lightness(color);
         self.inverted.insert(color.0, inverted);
         inverted
+    }
+
+    fn appearance_color(&mut self, color: Color, role: ForceDarkRole, theme: &NativeAppearanceTheme) -> Color {
+        let key = (color.0, role);
+        if let Some(resolved) = self.appearance_colors.get(&key) {
+            return *resolved;
+        }
+        if self.appearance_colors.len() >= INVERTED_COLOR_CACHE_CAPACITY {
+            self.appearance_colors.clear();
+        }
+        let resolved = resolve_appearance_theme_color(color, role, theme);
+        self.appearance_colors.insert(key, resolved);
+        resolved
     }
 }
 
@@ -577,7 +897,95 @@ mod tests {
         ForceDarkSettings {
             foreground_brightness_threshold: foreground,
             background_brightness_threshold: background,
+            ..ForceDarkSettings::default()
         }
+    }
+
+    #[test]
+    fn dynamic_appearance_uses_role_palette_and_preserves_alpha() {
+        let theme = NativeAppearanceTheme::default();
+        let background = resolve_appearance_theme_color(WHITE, ForceDarkRole::Background, &theme);
+        let foreground = resolve_appearance_theme_color(BLACK, ForceDarkRole::Foreground, &theme);
+        assert_eq!(background, theme.dark_background);
+        assert_eq!(foreground, theme.dark_text);
+        let translucent =
+            resolve_appearance_theme_color(Color::from_rgba(255, 255, 255, 91), ForceDarkRole::Background, &theme);
+        assert_eq!(translucent.alpha(), 91);
+    }
+
+    #[test]
+    fn dynamic_appearance_tuning_changes_pixels_and_sepia_keeps_warm_tint() {
+        let base = NativeAppearanceTheme::default();
+        let white = Color::from_rgb(210, 180, 120);
+        let neutral = resolve_appearance_theme_color(white, ForceDarkRole::Foreground, &base);
+        let mut tuned = base;
+        tuned.brightness_bits = 75.0f32.to_bits();
+        tuned.contrast_bits = 90.0f32.to_bits();
+        tuned.grayscale_bits = 100.0f32.to_bits();
+        tuned.sepia_bits = 30.0f32.to_bits();
+        let adjusted = resolve_appearance_theme_color(white, ForceDarkRole::Foreground, &tuned);
+        assert_ne!(neutral, adjusted);
+        assert!(adjusted.red() > adjusted.green());
+        assert!(adjusted.green() > adjusted.blue());
+    }
+
+    #[test]
+    fn dynamic_tuning_matrix_applies_brightness_then_contrast_then_grayscale_then_sepia() {
+        let mut theme = NativeAppearanceTheme::default();
+        theme.brightness_bits = 125.0f32.to_bits();
+        theme.contrast_bits = 115.0f32.to_bits();
+        theme.grayscale_bits = 25.0f32.to_bits();
+        theme.sepia_bits = 35.0f32.to_bits();
+        assert_eq!(
+            apply_dynamic_tuning(Color::from_rgb(100, 150, 200), &theme),
+            Color::from_rgb(179, 204, 222)
+        );
+    }
+
+    #[test]
+    fn light_mode_uses_light_palette_poles_for_foreground_background_and_border() {
+        let mut theme = NativeAppearanceTheme::default();
+        theme.mode = 0;
+        assert_eq!(
+            resolve_appearance_theme_color(WHITE, ForceDarkRole::Background, &theme),
+            theme.light_background
+        );
+        assert_eq!(
+            resolve_appearance_theme_color(BLACK, ForceDarkRole::Foreground, &theme),
+            theme.light_text
+        );
+        assert_eq!(
+            resolve_appearance_theme_color(BLACK, ForceDarkRole::Border, &theme),
+            theme.light_text
+        );
+    }
+
+    #[test]
+    fn dark_background_orange_hue_lightness_adjustment_includes_hues_below_sixty() {
+        let theme = NativeAppearanceTheme::default();
+        let input = Hsl {
+            h: 50.0,
+            s: 0.8,
+            l: 0.8,
+        };
+        let mapped = map_dynamic_hsl(input, ForceDarkRole::Background, &theme);
+        let pole = rgb_to_hsl(theme.dark_background);
+        let expected_before_yellow_adjustment = interpolate(0.4, pole.l, input.l, 0.5, 1.0);
+        assert!((mapped.l - expected_before_yellow_adjustment * 0.75).abs() < 0.0001);
+    }
+
+    #[test]
+    fn dynamic_theme_is_selected_only_when_supplied() {
+        let mut settings = ForceDarkSettings::default();
+        assert_eq!(
+            resolve(BLACK, ForceDarkRole::Foreground, &settings),
+            invert_lightness(BLACK)
+        );
+        settings.appearance_theme = Some(NativeAppearanceTheme::default());
+        assert_eq!(
+            resolve(BLACK, ForceDarkRole::Foreground, &settings),
+            NativeAppearanceTheme::default().dark_text
+        );
     }
 
     #[test]

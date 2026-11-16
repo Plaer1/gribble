@@ -27,9 +27,9 @@ use libcompositing_rust::ipc_types::{
     Compositing_ScrollRequest,
 };
 use libcompositing_rust::scrolling::ScrollStateSnapshot;
-use libgfx_rust::IntRect;
 use libgfx_rust::font::FontHandle;
 use libgfx_rust::image_frame::ImageFrameHandle;
+use libgfx_rust::{Color, IntRect};
 use libipc_rust::wire::{Decode, Decoder};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -53,6 +53,17 @@ pub struct FfiPaintConfig {
     pub force_dark_enabled: bool,
     pub force_dark_foreground_threshold: i32,
     pub force_dark_background_threshold: i32,
+    pub appearance_theme_enabled: bool,
+    pub appearance_mode: u8,
+    pub appearance_brightness: f32,
+    pub appearance_contrast: f32,
+    pub appearance_grayscale: f32,
+    pub appearance_sepia: f32,
+    pub style_system_controls: bool,
+    pub appearance_dark_background: Color,
+    pub appearance_dark_text: Color,
+    pub appearance_light_background: Color,
+    pub appearance_light_text: Color,
     pub has_canvas_fill_rect: bool,
     pub canvas_fill_rect: IntRect,
 }

@@ -21,6 +21,16 @@ pub struct FfiRecordingInputs {
     pub force_dark_enabled: bool,
     pub force_dark_foreground_threshold: i32,
     pub force_dark_background_threshold: i32,
+    pub appearance_theme_enabled: bool,
+    pub appearance_mode: u8,
+    pub appearance_brightness: f32,
+    pub appearance_contrast: f32,
+    pub appearance_grayscale: f32,
+    pub appearance_sepia: f32,
+    pub appearance_dark_background: Color,
+    pub appearance_dark_text: Color,
+    pub appearance_light_background: Color,
+    pub appearance_light_text: Color,
     pub should_paint_overlay: bool,
     pub has_blocking_wheel_event_region_covering_viewport: bool,
     pub has_navigable_container_with_composited_context: bool,
@@ -125,7 +135,7 @@ impl FfiRecordingInputs {
     /// Nonempty arrays and byte buffers must be aligned, valid and immutable for this call. Fonts
     /// for enabled overlays must point to live `Gfx::Font`s.
     pub(crate) unsafe fn recording_inputs(&self) -> crate::painting::record::inputs::UnframedRecordingInputs {
-        use crate::painting::force_dark::ForceDarkSettings;
+        use crate::painting::force_dark::{ForceDarkSettings, NativeAppearanceTheme};
         use crate::painting::record::inputs::{
             CaretPaint, CaretTarget, FocusedAreaOutline, FocusedTextControlSelection, GridOverlays, InspectorHighlight,
             RecordingInputs, UnframedRecordingInputs,
@@ -175,6 +185,17 @@ impl FfiRecordingInputs {
             force_dark_settings: ForceDarkSettings {
                 foreground_brightness_threshold: self.force_dark_foreground_threshold,
                 background_brightness_threshold: self.force_dark_background_threshold,
+                appearance_theme: self.appearance_theme_enabled.then_some(NativeAppearanceTheme {
+                    mode: self.appearance_mode,
+                    brightness_bits: self.appearance_brightness.to_bits(),
+                    contrast_bits: self.appearance_contrast.to_bits(),
+                    grayscale_bits: self.appearance_grayscale.to_bits(),
+                    sepia_bits: self.appearance_sepia.to_bits(),
+                    dark_background: self.appearance_dark_background,
+                    dark_text: self.appearance_dark_text,
+                    light_background: self.appearance_light_background,
+                    light_text: self.appearance_light_text,
+                }),
             },
             should_paint_overlay: self.should_paint_overlay,
             canvas_fill_rect: self.canvas_fill_rect.has_value.then_some(self.canvas_fill_rect.value),
@@ -519,6 +540,16 @@ pub struct FfiVectorImageRenderRequest {
     pub force_dark_enabled: bool,
     pub force_dark_foreground_threshold: i32,
     pub force_dark_background_threshold: i32,
+    pub appearance_theme_enabled: bool,
+    pub appearance_mode: u8,
+    pub appearance_brightness: f32,
+    pub appearance_contrast: f32,
+    pub appearance_grayscale: f32,
+    pub appearance_sepia: f32,
+    pub appearance_dark_background: Color,
+    pub appearance_dark_text: Color,
+    pub appearance_light_background: Color,
+    pub appearance_light_text: Color,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

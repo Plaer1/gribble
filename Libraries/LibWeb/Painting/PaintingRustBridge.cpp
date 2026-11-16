@@ -383,6 +383,19 @@ static Layout::RustFFI::FfiRecordingPublishCallbacks recording_publish_callbacks
             paint_config.force_dark_enabled = request->force_dark_enabled;
             paint_config.force_dark_foreground_threshold = request->force_dark_foreground_threshold;
             paint_config.force_dark_background_threshold = request->force_dark_background_threshold;
+            if (request->appearance_theme_enabled) {
+                paint_config.native_appearance_theme = HTML::NativeAppearancePaintTheme {
+                    .mode = request->appearance_mode,
+                    .brightness = request->appearance_brightness,
+                    .contrast = request->appearance_contrast,
+                    .grayscale = request->appearance_grayscale,
+                    .sepia = request->appearance_sepia,
+                    .dark_background = request->appearance_dark_background,
+                    .dark_text = request->appearance_dark_text,
+                    .light_background = request->appearance_light_background,
+                    .light_text = request->appearance_light_text,
+                };
+            }
             return svg_image_data->render_at_scale({ { request->css_width, request->css_height }, request->raster_scale, static_cast<CSS::PreferredColorScheme>(request->color_scheme), paint_config });
         },
     };
@@ -535,6 +548,17 @@ Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRe
     inputs.force_dark_enabled = config.force_dark_enabled;
     inputs.force_dark_foreground_threshold = config.force_dark_foreground_threshold;
     inputs.force_dark_background_threshold = config.force_dark_background_threshold;
+    inputs.appearance_theme_enabled = config.native_appearance_theme.has_value();
+    auto appearance_theme = config.native_appearance_theme.value_or(HTML::NativeAppearancePaintTheme {});
+    inputs.appearance_mode = appearance_theme.mode;
+    inputs.appearance_brightness = appearance_theme.brightness;
+    inputs.appearance_contrast = appearance_theme.contrast;
+    inputs.appearance_grayscale = appearance_theme.grayscale;
+    inputs.appearance_sepia = appearance_theme.sepia;
+    inputs.appearance_dark_background = appearance_theme.dark_background;
+    inputs.appearance_dark_text = appearance_theme.dark_text;
+    inputs.appearance_light_background = appearance_theme.light_background;
+    inputs.appearance_light_text = appearance_theme.light_text;
     inputs.should_paint_overlay = config.paint_overlay;
     inputs.has_blocking_wheel_event_region_covering_viewport = wheel_event_region_state.has_blocking_wheel_event_region_covering_viewport;
     inputs.wheel_event_listener_state_generation = document.page().wheel_event_listener_state_generation();
@@ -657,6 +681,7 @@ void publish_rust_display_list_recording(Layout::BegunRead const& read, DOM::Doc
 
 Layout::RustFFI::FfiVectorImageKey vector_image_key_to_ffi(VectorImageKey const& key)
 {
+    auto appearance_theme = key.paint_config.native_appearance_theme.value_or(HTML::NativeAppearancePaintTheme {});
     return {
         .css_width = key.css_size.width(),
         .css_height = key.css_size.height(),
@@ -665,6 +690,16 @@ Layout::RustFFI::FfiVectorImageKey vector_image_key_to_ffi(VectorImageKey const&
         .force_dark_enabled = key.paint_config.force_dark_enabled,
         .force_dark_foreground_threshold = key.paint_config.force_dark_foreground_threshold,
         .force_dark_background_threshold = key.paint_config.force_dark_background_threshold,
+        .appearance_theme_enabled = key.paint_config.native_appearance_theme.has_value(),
+        .appearance_mode = appearance_theme.mode,
+        .appearance_brightness = appearance_theme.brightness,
+        .appearance_contrast = appearance_theme.contrast,
+        .appearance_grayscale = appearance_theme.grayscale,
+        .appearance_sepia = appearance_theme.sepia,
+        .appearance_dark_background = appearance_theme.dark_background,
+        .appearance_dark_text = appearance_theme.dark_text,
+        .appearance_light_background = appearance_theme.light_background,
+        .appearance_light_text = appearance_theme.light_text,
     };
 }
 

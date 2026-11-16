@@ -19,6 +19,7 @@
 #include <UI/Qt/Popover.h>
 
 class QCheckBox;
+class QComboBox;
 class QLabel;
 class QScrollArea;
 class QPushButton;
@@ -48,6 +49,7 @@ public:
     };
     void set_site(Site);
     bool site_specific_settings_available() const { return m_site_specific_settings_available; }
+    String const& site_origin_url() const { return m_origin; }
     void set_page_without_site(QString const& title, QString const& explanation, QIcon const& favicon);
     void set_content_blocking(WebView::ContentBlockingSnapshot const&);
     void set_permissions(Vector<WebView::SitePermissionRow> const&);
@@ -58,6 +60,7 @@ public:
     Function<void(Web::Permissions::PermissionName, Optional<WebView::PermissionDecision>)> on_permission_change;
     Function<void()> on_reset_permissions;
     Function<void()> on_open_all_site_settings;
+    Function<void()> on_open_force_dark_settings;
     Function<void()> on_report_broken_site;
     Function<void()> on_open_filter_lists;
     Function<void()> on_open_site_customizations;
@@ -88,7 +91,7 @@ private:
     bool m_site_specific_settings_available { true };
     bool m_is_browser_page { false };
     QLabel* m_force_dark_icon { nullptr };
-    PopoverSwitch* m_force_dark_switch { nullptr };
+    QComboBox* m_force_dark_override { nullptr };
     QWidget* m_site_page { nullptr };
     QWidget* m_blocked_page { nullptr };
     QWidget* m_no_site_page { nullptr };

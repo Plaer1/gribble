@@ -16,6 +16,7 @@
 #include <LibURL/Parser.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWebCommon/Interaction/BrowserCommandCatalog.h>
+#include <LibWebCommon/Appearance/PageAppearance.h>
 #include <LibWebCommon/Loader/DynamicContentBlockingRules.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
@@ -41,6 +42,76 @@ static JsonValue merge_settings_group(JsonValue const& root_settings, StringView
     if (changes.is_object())
         changes.as_object().for_each_member([&](auto const& name, JsonValue const& value) { merged.set(name, value); });
     return JsonValue { move(merged) };
+}
+
+
+static JsonValue deep_merge_json_objects(JsonValue const& current, JsonValue const& changes, size_t depth = 0)
+{
+    if (!current.is_object() || !changes.is_object() || depth >= 16)
+        return changes;
+
+    JsonObject merged = current.as_object();
+    changes.as_object().for_each_member([&](auto const& name, JsonValue const& value) {
+        auto previous = merged.get(name);
+        if (previous.has_value() && previous->is_object() && value.is_object())
+            merged.set(name, deep_merge_json_objects(*previous, value, depth + 1));
+        else
+            merged.set(name, value);
+    });
+    return JsonValue { move(merged) };
+}
+
+static JsonObject force_dark_operation_request(StringView operation)
+{
+    JsonObject request;
+    request.set("operation"sv, operation);
+    return request;
+}
+
+static JsonObject normalize_force_dark_options_result(JsonObject const& options)
+{
+    auto request = force_dark_operation_request("normalize"sv);
+    request.set("options"sv, options);
+    auto result = Web::Appearance::process(JsonValue { move(request) });
+    if (result.is_error() || !result.value().is_object()) {
+        JsonObject error;
+        error.set("ok"sv, false);
+        error.set("error"sv, "The common appearance policy could not normalize these options"sv);
+        return error;
+    }
+    return result.value().as_object();
+}
+
+static Optional<String> force_dark_request_id(JsonValue const& data)
+{
+    if (!data.is_object())
+        return {};
+    auto request_id = data.as_object().get_string("requestId"sv);
+    if (!request_id.has_value() || request_id->is_empty() || request_id->bytes().size() > 128)
+        return {};
+    return *request_id;
+}
+
+static void set_force_dark_request_id(JsonObject& response, JsonValue const& data)
+{
+    if (auto request_id = force_dark_request_id(data); request_id.has_value())
+        response.set("requestId"sv, *request_id);
+}
+
+static void set_force_dark_error(JsonObject& response, StringView message)
+{
+    response.set("ok"sv, false);
+    response.set("error"sv, message);
+}
+
+static void copy_force_dark_validation_error(JsonObject& target, JsonObject const& validation)
+{
+    if (auto error = validation.get_string("error"sv); error.has_value())
+        set_force_dark_error(target, error->bytes_as_string_view());
+    else
+        set_force_dark_error(target, "Invalid force-dark options"sv);
+    if (auto diagnostics = validation.get_array("diagnostics"sv); diagnostics.has_value())
+        target.set("diagnostics"sv, *diagnostics);
 }
 
 static StringView config_variable_type_to_string(JsonValue::Type type)
@@ -217,6 +288,24 @@ void SettingsUI::register_interfaces()
     register_interface("setContentSettings"sv, [this](auto const& data) {
         set_content_settings(data);
     });
+    register_interface("setForceDarkOptions"sv, [this](auto const& data) {
+        set_force_dark_options(data);
+    });
+    register_interface("resetForceDarkOptions"sv, [this](auto const& data) {
+        reset_force_dark_options(data);
+    });
+    register_interface("setForceDarkLocalFixes"sv, [this](auto const& data) {
+        set_force_dark_local_fixes(data);
+    });
+    register_interface("importForceDarkSettings"sv, [this](auto const& data) {
+        import_force_dark_settings(data);
+    });
+    register_interface("applyForceDarkImport"sv, [this](auto const& data) {
+        apply_force_dark_import(data);
+    });
+    register_interface("exportForceDarkSettings"sv, [this](auto const& data) {
+        export_force_dark_settings(data);
+    });
     register_interface("setBrowsingBehavior"sv, [this](auto const& data) {
         set_browsing_behavior(data);
     });
@@ -373,6 +462,8 @@ JsonObject SettingsUI::serialize_settings() const
 
     settings.set("siteSettings"sv, move(site_settings));
 
+    settings.set("forceDarkDataStatus"sv, Application::the().force_dark_data_status());
+
     // This is UI capability data for the font picker, not a persisted browser preference.
     JsonArray available_browser_font_families;
     for (auto const& family : Application::the().available_ui_font_families())
@@ -452,6 +543,7 @@ void SettingsUI::load_current_settings()
 {
     m_current_settings = serialize_settings();
     async_send_message("loadSettings"sv, *m_current_settings);
+    async_send_message("forceDarkDataStatus"sv, Application::the().force_dark_data_status());
 }
 
 void SettingsUI::broadcast_settings_change()
@@ -544,8 +636,246 @@ void SettingsUI::set_content_settings(JsonValue const& content_settings)
     // Host choices change through their own controls, independently of edits to the default.
     parsed_content_settings.zoom_per_host = current_content_settings.zoom_per_host;
     parsed_content_settings.force_dark_per_host = current_content_settings.force_dark_per_host;
+    parsed_content_settings.force_dark_options = current_content_settings.force_dark_options;
 
     Application::settings().set_content_settings(move(parsed_content_settings));
+}
+
+void SettingsUI::set_force_dark_options(JsonValue const& data)
+{
+    JsonObject response;
+    set_force_dark_request_id(response, data);
+    if (!data.is_object()) {
+        set_force_dark_error(response, "Invalid force-dark options request"sv);
+        async_send_message("forceDarkOptionsResult"sv, move(response));
+        return;
+    }
+
+    auto changes = data.as_object().get_object("options"sv);
+    if (!changes.has_value()) {
+        set_force_dark_error(response, "Force-dark options are missing"sv);
+        async_send_message("forceDarkOptionsResult"sv, move(response));
+        return;
+    }
+
+    auto const& current = Application::settings().content_settings().force_dark_options;
+    auto merged = deep_merge_json_objects(JsonValue { current }, JsonValue { *changes });
+    if (!merged.is_object()) {
+        set_force_dark_error(response, "Invalid force-dark options"sv);
+        async_send_message("forceDarkOptionsResult"sv, move(response));
+        return;
+    }
+    auto validation = normalize_force_dark_options_result(merged.as_object());
+    if (!validation.get_bool("ok"sv).value_or(false)) {
+        copy_force_dark_validation_error(response, validation);
+    } else if (auto validated_options = validation.get_object("options"sv); !validated_options.has_value()) {
+        set_force_dark_error(response, "Common appearance policy returned no normalized options"sv);
+    } else if (auto result = Application::settings().set_force_dark_options(*validated_options); result.is_error()) {
+        set_force_dark_error(response, "The force-dark options could not be saved"sv);
+    } else {
+        response.set("ok"sv, true);
+        response.set("options"sv, Application::settings().content_settings().force_dark_options);
+    }
+    async_send_message("forceDarkOptionsResult"sv, move(response));
+}
+
+void SettingsUI::reset_force_dark_options(JsonValue const& data)
+{
+    JsonObject response;
+    set_force_dark_request_id(response, data);
+    auto request = force_dark_operation_request("defaults"sv);
+    auto defaults = Web::Appearance::process(JsonValue { move(request) });
+    if (defaults.is_error() || !defaults.value().is_object()) {
+        set_force_dark_error(response, "Force-dark defaults are unavailable"sv);
+    } else if (!defaults.value().as_object().get_bool("ok"sv).value_or(false) || !defaults.value().as_object().get_object("options"sv).has_value()) {
+        set_force_dark_error(response, "Force-dark defaults are invalid"sv);
+    } else {
+        auto options = *defaults.value().as_object().get_object("options"sv);
+        if (auto result = Application::settings().set_force_dark_options(options); result.is_error()) {
+            set_force_dark_error(response, "The force-dark defaults could not be saved"sv);
+        } else {
+            response.set("ok"sv, true);
+            response.set("options"sv, Application::settings().content_settings().force_dark_options);
+        }
+    }
+    async_send_message("forceDarkOptionsResult"sv, move(response));
+}
+
+void SettingsUI::set_force_dark_local_fixes(JsonValue const& data)
+{
+    JsonObject response;
+    set_force_dark_request_id(response, data);
+    if (!data.is_object()) {
+        set_force_dark_error(response, "Invalid local compatibility settings"sv);
+        async_send_message("forceDarkOptionsResult"sv, move(response));
+        return;
+    }
+    auto fixes = data.as_object().get_object("fixes"sv);
+    if (!fixes.has_value()) {
+        set_force_dark_error(response, "Local compatibility settings are missing"sv);
+        async_send_message("forceDarkOptionsResult"sv, move(response));
+        return;
+    }
+    auto const& current = Application::settings().content_settings().force_dark_options;
+    JsonObject current_fixes;
+    if (auto existing = current.get_object("localFixes"sv); existing.has_value())
+        current_fixes = *existing;
+    auto merged_fixes = deep_merge_json_objects(JsonValue { current_fixes }, JsonValue { *fixes });
+    JsonObject changes;
+    changes.set("localFixes"sv, move(merged_fixes));
+    JsonValue merged = deep_merge_json_objects(JsonValue { current }, JsonValue { changes });
+    if (!merged.is_object()) {
+        set_force_dark_error(response, "Invalid local compatibility settings"sv);
+    } else if (auto result = Application::settings().set_force_dark_options(merged.as_object()); result.is_error()) {
+        set_force_dark_error(response, "The local compatibility settings could not be saved"sv);
+    } else {
+        response.set("ok"sv, true);
+        response.set("options"sv, Application::settings().content_settings().force_dark_options);
+    }
+    async_send_message("forceDarkOptionsResult"sv, move(response));
+}
+
+void SettingsUI::import_force_dark_settings(JsonValue const& data)
+{
+    JsonObject response;
+    set_force_dark_request_id(response, data);
+    if (!data.is_object()) {
+        set_force_dark_error(response, "Invalid import request"sv);
+        async_send_message("forceDarkImportResult"sv, move(response));
+        return;
+    }
+    auto text = data.as_object().get_string("text"sv);
+    if (!text.has_value()) {
+        set_force_dark_error(response, "Import data is missing"sv);
+        async_send_message("forceDarkImportResult"sv, move(response));
+        return;
+    }
+    auto request = force_dark_operation_request("import"sv);
+    request.set("text"sv, *text);
+    auto result = Web::Appearance::process(JsonValue { move(request) });
+    if (result.is_error() || !result.value().is_object()) {
+        set_force_dark_error(response, "The force-dark settings could not be imported"sv);
+    } else {
+        response = result.value().as_object();
+        set_force_dark_request_id(response, data);
+    }
+    async_send_message("forceDarkImportResult"sv, move(response));
+}
+
+void SettingsUI::apply_force_dark_import(JsonValue const& data)
+{
+    JsonObject response;
+    set_force_dark_request_id(response, data);
+    if (!data.is_object()) {
+        set_force_dark_error(response, "Invalid import application"sv);
+        async_send_message("forceDarkImportApplied"sv, move(response));
+        return;
+    }
+    auto options = data.as_object().get_object("options"sv);
+    if (!options.has_value()) {
+        set_force_dark_error(response, "Imported options are missing"sv);
+        async_send_message("forceDarkImportApplied"sv, move(response));
+        return;
+    }
+    if (data.as_object().has("enabled"sv) && !data.as_object().get_bool("enabled"sv).has_value()) {
+        set_force_dark_error(response, "Imported default enablement is invalid"sv);
+        async_send_message("forceDarkImportApplied"sv, move(response));
+        return;
+    }
+    if (data.as_object().has("siteOverrides"sv) && !data.as_object().get_object("siteOverrides"sv).has_value()) {
+        set_force_dark_error(response, "Imported site choices are invalid"sv);
+        async_send_message("forceDarkImportApplied"sv, move(response));
+        return;
+    }
+    auto validation = normalize_force_dark_options_result(*options);
+    if (!validation.get_bool("ok"sv).value_or(false)) {
+        copy_force_dark_validation_error(response, validation);
+        async_send_message("forceDarkImportApplied"sv, move(response));
+        return;
+    }
+    auto normalized = validation.get_object("options"sv);
+    if (!normalized.has_value()) {
+        set_force_dark_error(response, "Imported options are invalid"sv);
+        async_send_message("forceDarkImportApplied"sv, move(response));
+        return;
+    }
+
+    auto content = Application::settings().content_settings();
+    content.force_dark_options = *normalized;
+    if (auto enabled = data.as_object().get_bool("enabled"sv); enabled.has_value())
+        content.enable_force_dark = *enabled;
+
+    if (auto site_overrides = data.as_object().get_object("siteOverrides"sv); site_overrides.has_value()) {
+        if (site_overrides->size() > 1024) {
+            set_force_dark_error(response, "Imported site choices exceed the limit"sv);
+            async_send_message("forceDarkImportApplied"sv, move(response));
+            return;
+        }
+        HashMap<String, bool> validated_overrides;
+        bool valid = true;
+        site_overrides->for_each_member([&](auto const& host, JsonValue const& enabled) {
+            if (host.is_empty() || host.bytes().size() > 255 || !enabled.is_bool()) {
+                valid = false;
+                return;
+            }
+            validated_overrides.set(host, enabled.as_bool());
+        });
+        if (!valid) {
+            set_force_dark_error(response, "Imported site choices are invalid"sv);
+            async_send_message("forceDarkImportApplied"sv, move(response));
+            return;
+        }
+        content.force_dark_per_host = move(validated_overrides);
+    }
+    Application::settings().set_content_settings(move(content));
+    response.set("ok"sv, true);
+    async_send_message("forceDarkImportApplied"sv, move(response));
+}
+
+void SettingsUI::export_force_dark_settings(JsonValue const& data)
+{
+    JsonObject response;
+    set_force_dark_request_id(response, data);
+    auto const& content = Application::settings().content_settings();
+    auto request = force_dark_operation_request("export"sv);
+    if (data.is_object()) {
+        if (auto options = data.as_object().get_object("options"sv); options.has_value())
+            request.set("options"sv, *options);
+        else
+            request.set("options"sv, content.force_dark_options);
+        if (auto enabled = data.as_object().get_bool("enabled"sv); enabled.has_value())
+            request.set("enabled"sv, *enabled);
+        else
+            request.set("enabled"sv, content.enable_force_dark);
+        if (auto overrides = data.as_object().get_object("siteOverrides"sv); overrides.has_value())
+            request.set("siteOverrides"sv, *overrides);
+        else {
+            JsonObject host_overrides;
+            for (auto const& [host, enabled] : content.force_dark_per_host)
+                host_overrides.set(host, enabled);
+            request.set("siteOverrides"sv, move(host_overrides));
+        }
+    } else {
+        request.set("options"sv, content.force_dark_options);
+        request.set("enabled"sv, content.enable_force_dark);
+        JsonObject host_overrides;
+        for (auto const& [host, enabled] : content.force_dark_per_host)
+            host_overrides.set(host, enabled);
+        request.set("siteOverrides"sv, move(host_overrides));
+    }
+    auto result = Web::Appearance::process(JsonValue { move(request) });
+    if (result.is_error() || !result.value().is_object() || !result.value().as_object().get_bool("ok"sv).value_or(false)) {
+        set_force_dark_error(response, "The force-dark settings could not be exported"sv);
+    } else {
+        auto text = result.value().as_object().get_string("text"sv);
+        if (!text.has_value())
+            set_force_dark_error(response, "The force-dark export is invalid"sv);
+        else {
+            response.set("ok"sv, true);
+            response.set("text"sv, *text);
+        }
+    }
+    async_send_message("forceDarkSettingsExportResult"sv, move(response));
 }
 
 void SettingsUI::reset_host_setting(JsonValue const& data)

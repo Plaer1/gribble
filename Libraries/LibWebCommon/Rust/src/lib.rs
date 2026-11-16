@@ -15,6 +15,8 @@ mod rust_panic;
 
 pub mod download_manager;
 pub mod download_manager_ffi;
+pub mod page_appearance;
+pub mod page_appearance_ffi;
 pub mod fetch;
 pub mod html;
 pub mod mime_sniff;

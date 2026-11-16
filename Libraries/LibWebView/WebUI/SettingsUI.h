@@ -75,6 +75,12 @@ private:
     void set_languages(JsonValue const&);
     void set_appearance(JsonValue const&);
     void set_content_settings(JsonValue const&);
+    void set_force_dark_options(JsonValue const&);
+    void reset_force_dark_options(JsonValue const&);
+    void set_force_dark_local_fixes(JsonValue const&);
+    void import_force_dark_settings(JsonValue const&);
+    void apply_force_dark_import(JsonValue const&);
+    void export_force_dark_settings(JsonValue const&);
     void reset_host_setting(JsonValue const&);
     void set_tab_settings(JsonValue const&);
     void set_gesture_settings(JsonValue const&);

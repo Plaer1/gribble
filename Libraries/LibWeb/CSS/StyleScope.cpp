@@ -233,6 +233,7 @@ void StyleScope::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_node);
     visitor.visit(m_user_style_sheet);
+    visitor.visit(m_native_appearance_user_style_sheet);
     visitor.visit(m_style_sheets);
     for (auto& customization_sheet : m_customization_user_style_sheets)
         visitor.visit(customization_sheet.sheet);
@@ -403,6 +404,50 @@ bool StyleScope::remove_customization_user_style_sheet(StringView installation_i
     return true;
 }
 
+ErrorOr<void> StyleScope::set_native_appearance_user_style_sheet(Utf16View css_text)
+{
+    if (!m_node->is_document())
+        return Error::from_string_literal("Native appearance styles can only be installed in a document scope");
+
+    constexpr size_t maximum_native_appearance_style_bytes = 128 * KiB;
+    if (css_text.is_empty()) {
+        m_native_appearance_user_style_sheet = nullptr;
+    } else {
+        auto source_utf8 = TRY(css_text.to_utf8());
+        if (source_utf8.bytes().size() > maximum_native_appearance_style_bytes)
+            return Error::from_string_literal("Native appearance stylesheet exceeds 128 KiB");
+
+        // Constructing StyleSheetState can start resource work for @import. Inspect the
+        // syntax-only rule tree first, then create the ordinary document stylesheet only
+        // after the complete payload has passed this preflight.
+        Parser::Parser syntax_parser { Parser::ParsingParams { document() } };
+        auto rules = syntax_parser.parse_as_stylesheet_contents(css_text);
+        bool has_import_rule = false;
+        rules.for_each_rule([&](RustRuleView const& rule) {
+            if (rule.type() == RustRule::Type::Import) {
+                has_import_rule = true;
+                return false;
+            }
+            return true;
+        });
+        if (has_import_rule)
+            return Error::from_string_literal("Native appearance stylesheets with @import are not supported");
+
+        // The document ParsingParams retain the document's base URL and ordinary CSS
+        // resource policy. This dedicated slot does not replace Page::user_style or the
+        // customization stylesheet collection.
+        m_native_appearance_user_style_sheet = parse_css_stylesheet(Parser::ParsingParams { document() }, css_text);
+    }
+
+    invalidate_style_cache();
+    invalidate_counter_style_cache();
+    if (auto* style_computer = document().style_computer_if_created()) {
+        style_computer->non_author_style_sheets_key() = {};
+        record_non_author_stylesheets(document());
+    }
+    return {};
+}
+
 void StyleScope::build_user_style_sheet_if_needed()
 {
     if (m_user_style_sheet)
@@ -542,6 +587,8 @@ void StyleScope::for_each_stylesheet(CascadeOrigin cascade_origin, Function<void
             callback(*style_scope.m_user_style_sheet);
         for (auto& customization_sheet : style_scope.m_customization_user_style_sheets)
             callback(*customization_sheet.sheet);
+        if (style_scope.m_native_appearance_user_style_sheet)
+            callback(*style_scope.m_native_appearance_user_style_sheet);
     }
     if (cascade_origin == CascadeOrigin::Author) {
         for_each_active_css_style_sheet(move(callback));

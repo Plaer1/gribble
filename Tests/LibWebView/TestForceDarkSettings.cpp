@@ -80,3 +80,57 @@ TEST_CASE(force_dark_notifies_only_when_a_choice_changes)
     EXPECT_EQ(observer.changes, 3u);
     MUST(FileSystem::remove(path, FileSystem::RecursionMode::Disallowed));
 }
+
+
+TEST_CASE(force_dark_options_are_normalized_persisted_and_preserve_legacy_choices)
+{
+    auto path = LexicalPath::join(Core::StandardPaths::tempfile_directory(), ByteString::formatted("test-force-dark-options-{}.json", Core::System::getpid())).string();
+    if (FileSystem::exists(path))
+        MUST(FileSystem::remove(path, FileSystem::RecursionMode::Disallowed));
+
+    {
+        auto settings = WebView::Settings::create(path);
+        settings.set_force_dark_for_host("site.example"_string, false);
+        auto content = settings.content_settings();
+        content.enable_force_dark = true;
+        settings.set_content_settings(move(content));
+
+        JsonObject options;
+        JsonObject theme;
+        theme.set("brightness"sv, 137);
+        options.set("theme"sv, move(theme));
+        MUST(settings.set_force_dark_options(options));
+        EXPECT_EQ(settings.content_settings().force_dark_options.get_object("theme"sv)->get_integer<int>("brightness"sv), 137);
+        EXPECT(!settings.force_dark_for_host("site.example"sv));
+        EXPECT(settings.force_dark_for_host("other.example"sv));
+    }
+
+    {
+        auto settings = WebView::Settings::create(path);
+        EXPECT_EQ(settings.content_settings().force_dark_options.get_object("theme"sv)->get_integer<int>("brightness"sv), 137);
+        EXPECT(!settings.force_dark_for_host("site.example"sv));
+        EXPECT(settings.force_dark_for_host("other.example"sv));
+
+        JsonObject invalid_options;
+        JsonObject invalid_theme;
+        invalid_theme.set("brightness"sv, 999);
+        invalid_options.set("theme"sv, move(invalid_theme));
+        EXPECT(settings.set_force_dark_options(invalid_options).is_error());
+        EXPECT_EQ(settings.content_settings().force_dark_options.get_object("theme"sv)->get_integer<int>("brightness"sv), 137);
+    }
+
+    MUST(FileSystem::remove(path, FileSystem::RecursionMode::Disallowed));
+}
+
+
+TEST_CASE(force_dark_invalid_saved_options_use_defaults_without_losing_legacy_choices)
+{
+    auto json = MUST(JsonValue::from_string(R"({"enableForceDark":true,"forceDarkPerHost":{"site.example":false},"forceDarkOptions":{"theme":{"brightness":999}}})"sv));
+    auto content = WebView::Settings::parse_content_settings(json);
+    EXPECT(content.enable_force_dark);
+    EXPECT_EQ(content.force_dark_per_host.get("site.example"sv), false);
+    EXPECT(!content.force_dark_options.is_empty());
+
+    auto defaults = WebView::Settings::parse_content_settings(JsonValue {});
+    EXPECT(!defaults.force_dark_options.is_empty());
+}

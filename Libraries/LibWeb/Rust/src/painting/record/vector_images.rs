@@ -7,7 +7,7 @@
 use crate::css::css_pixels::CssPixels;
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::display_list::commands::DisplayListResourceId;
-use crate::painting::force_dark::ForceDarkSettings;
+use crate::painting::force_dark::{ForceDarkSettings, NativeAppearanceTheme};
 use crate::painting::host::{FfiLayerImageList, FfiVectorImageRenderRequest};
 use libgfx_rust::{FloatRect, FloatSize, IntSize};
 
@@ -57,6 +57,7 @@ pub(crate) struct VectorImageRenderRequest {
     force_dark_enabled: bool,
     force_dark_foreground_threshold: i32,
     force_dark_background_threshold: i32,
+    appearance_theme: Option<NativeAppearanceTheme>,
 }
 
 impl VectorImageRenderRequest {
@@ -80,6 +81,7 @@ impl VectorImageRenderRequest {
             force_dark_enabled: force_dark.is_some(),
             force_dark_foreground_threshold: force_dark_settings.foreground_brightness_threshold,
             force_dark_background_threshold: force_dark_settings.background_brightness_threshold,
+            appearance_theme: force_dark_settings.appearance_theme,
         }
     }
 
@@ -88,6 +90,7 @@ impl VectorImageRenderRequest {
     }
 
     pub(crate) fn to_ffi(self) -> FfiVectorImageRenderRequest {
+        let appearance_theme = self.appearance_theme.unwrap_or_default();
         let (owner, is_replaced_content, list, computed_index) = match self.source {
             VectorImageSource::Layer {
                 owner,
@@ -108,6 +111,16 @@ impl VectorImageRenderRequest {
             force_dark_enabled: self.force_dark_enabled,
             force_dark_foreground_threshold: self.force_dark_foreground_threshold,
             force_dark_background_threshold: self.force_dark_background_threshold,
+            appearance_theme_enabled: self.appearance_theme.is_some(),
+            appearance_mode: appearance_theme.mode,
+            appearance_brightness: f32::from_bits(appearance_theme.brightness_bits),
+            appearance_contrast: f32::from_bits(appearance_theme.contrast_bits),
+            appearance_grayscale: f32::from_bits(appearance_theme.grayscale_bits),
+            appearance_sepia: f32::from_bits(appearance_theme.sepia_bits),
+            appearance_dark_background: appearance_theme.dark_background,
+            appearance_dark_text: appearance_theme.dark_text,
+            appearance_light_background: appearance_theme.light_background,
+            appearance_light_text: appearance_theme.light_text,
         }
     }
 }

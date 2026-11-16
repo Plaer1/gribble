@@ -124,6 +124,7 @@ struct ContentSettings {
 
     bool enable_force_dark { false };
     HashMap<String, bool> force_dark_per_host;
+    JsonObject force_dark_options;
 };
 
 enum class VerticalTabsPosition : u8 {
@@ -580,6 +581,7 @@ public:
     static ContentSettings parse_content_settings(JsonValue const&);
     ContentSettings const& content_settings() const { return m_content_settings; }
     void set_content_settings(ContentSettings);
+    ErrorOr<void> set_force_dark_options(JsonObject const&);
 
     bool force_dark_for_host(StringView host) const;
     void set_force_dark_for_host(String const& host, bool enabled);

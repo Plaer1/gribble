@@ -217,6 +217,9 @@ public:
     ErrorOr<void> apply_temporary_dynamic_blocking_rule_change(BrowsingSession&, BrowsingSession::PreparedTemporaryDynamicBlockingRuleChange&&);
     u64 ensure_content_blocker_snapshot_revision(BrowsingSession&);
 
+    JsonObject force_dark_data_status() const { return m_force_dark_data_status; }
+    Optional<Core::AnonymousBuffer> force_dark_compatibility_bundle() const { return m_force_dark_compatibility_bundle; }
+
     bool content_blocker_list_update_in_progress() const;
     void update_content_blocker_lists(Badge<SettingsUI>);
     void download_content_blocker_list_if_needed(Badge<Application, SettingsUI>, StringView identifier);
@@ -534,6 +537,7 @@ private:
         Automatic,
         UserInitiated,
     };
+    ErrorOr<void> load_force_dark_compatibility_data();
     void start_content_blocker_list_update(ContentBlockerListUpdateTrigger, Optional<StringView> requested_identifier = {});
     void start_next_content_blocker_list_update();
     void start_content_blocker_list_update_attempt();
@@ -673,6 +677,8 @@ private:
     JsonValue m_site_compatibility_data;
     Optional<Core::AnonymousBuffer> m_content_blocker_list_buffer;
     Optional<Core::AnonymousBuffer> m_content_blocker_resource_pack_buffer;
+    Optional<Core::AnonymousBuffer> m_force_dark_compatibility_bundle;
+    JsonObject m_force_dark_data_status;
     Optional<Core::AnonymousBuffer> m_dynamic_content_blocking_rules_buffer;
     struct PreparedSessionDynamicRuleRebase {
         NonnullRefPtr<BrowsingSession> session;
