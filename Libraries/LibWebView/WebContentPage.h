@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/JsonValue.h>
 #include <AK/Noncopyable.h>
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
@@ -185,6 +187,8 @@ public:
     Optional<PresentedBackingStores> take_presented_backing_stores();
     void release_presented_bitmap(i32 bitmap_id);
     void fail_renderer_owned_downloads();
+    bool start_download_candidate_collection(u64 request_id, bool selection_only, bool text_links, Function<void(JsonValue)> callback);
+    void cancel_download_candidate_collection(u64 request_id);
     void reset_state_for_testing();
 
 private:
@@ -250,6 +254,7 @@ private:
     virtual void did_take_screenshot(Gfx::ShareableBitmap screenshot) override;
     virtual void did_get_internal_page_info(WebView::PageInfoType type, Optional<Core::AnonymousBuffer> info) override;
     virtual void did_get_selected_text(u64 request_id, ByteString selection) override;
+    virtual void did_collect_download_candidates(u64 request_id, JsonValue result) override;
     virtual void did_get_selected_text_for_lookup(u64 request_id, Optional<DictionaryLookup> lookup) override;
     virtual void did_select_word_for_dictionary_lookup(u64 request_id, bool selected) override;
     virtual void did_cut_selected_text(u64 request_id, ByteString selection) override;
@@ -444,6 +449,7 @@ private:
 
     WeakPtr<WebContentClient> m_client;
     Web::PageId m_id;
+    HashMap<u64, Function<void(JsonValue)>> m_download_candidate_callbacks;
     WeakPtr<CanonicalTraversable> m_traversable;
     bool m_is_open { true };
     WebCommon::ContentBlockingLogBatchSequence m_content_blocking_log_batch_sequence;

@@ -65,6 +65,7 @@ RadialHome radial_home_for_native_action(ActionID id)
     case ActionID::OpenInNewPrivateWindow:
     case ActionID::DownloadLinkedFile:
     case ActionID::DownloadLinkedFileAs:
+    case ActionID::QueueLinkedFileInDownloadCenter:
     case ActionID::CopyURL:
     case ActionID::OpenImage:
     case ActionID::SaveImage:

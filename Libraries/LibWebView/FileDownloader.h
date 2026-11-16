@@ -110,6 +110,8 @@ public:
     void resume_download(u64 id);
     void pause_active_downloads();
     void fail_download(u64 id, String);
+    // Removes one inactive history row without touching its downloaded file.
+    bool remove_inactive_download(u64 id, IsPrivate);
     Vector<u64> prune_inactive_downloads(IsPrivate);
     Vector<u64> remove_inactive_downloads_created_since(UnixDateTime, Optional<IsPrivate> = {});
 
@@ -133,6 +135,7 @@ private:
     ActiveDownload* active_download(u64 id);
     u64 start_download_with_callback(IsPrivate, URL::URL const&, LexicalPath, Optional<u64>, MayReplaceDestination, DownloadAllocatedCallback);
     void start_download_request(u64 id, URL::URL const&);
+    void retry_initial_download_request(u64 id);
     void follow_download_redirect(u64 id, HTTP::HeaderList const&);
     void attach_request_to_download(u64 id, size_t segment_index, NonnullRefPtr<Requests::Request>,
         ResponseFinished = {});

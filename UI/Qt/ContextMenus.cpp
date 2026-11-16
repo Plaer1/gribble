@@ -11,6 +11,8 @@
 #include <LibWebView/URL.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/ContextMenus.h>
+#include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/DownloadPickerDialog.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/StringUtils.h>
@@ -91,6 +93,16 @@ static void add_open_url_actions(Menu& menu, RemoteView& view, URL::URL const& u
     }
 }
 
+static BrowserWindow* browser_window_for_view(RemoteView& view)
+{
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = qobject_cast<BrowserWindow*>(widget);
+        if (window && window->tab_for_view(view))
+            return window;
+    }
+    return nullptr;
+}
+
 static void add_link_actions(Menu& menu, RemoteView& view, Web::HTML::PreparedNavigationDescriptor const& navigation)
 {
     auto url = navigation.url;
@@ -114,6 +126,16 @@ static void add_link_actions(Menu& menu, RemoteView& view, Web::HTML::PreparedNa
     })));
     menu.add_action(Action::create("Save Link As…"sv, ActionID::DownloadLinkedFileAs, on_view(view.view_id(), [url](RemoteView& view) {
         view.download_url(url, RemoteView::PromptForPath::Yes);
+    })));
+    menu.add_action(Action::create("Queue Link in Download Center…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view.view_id(), [url](RemoteView& source_view) {
+        auto* window = browser_window_for_view(source_view);
+        if (!window)
+            return;
+        JsonObject candidate;
+        candidate.set("kind"sv, "link"_string);
+        candidate.set("url"sv, url.serialize());
+        candidate.set("sourceUrl"sv, source_view.url().serialize());
+        DownloadPickerDialog::open_for_candidate(*window, source_view.view_id(), source_view.is_private(), move(candidate));
     })));
 }
 

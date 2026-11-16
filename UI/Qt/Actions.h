@@ -90,6 +90,7 @@ enum class ActionID {
     OpenInNewPrivateWindow,
     DownloadLinkedFile,
     DownloadLinkedFileAs,
+    QueueLinkedFileInDownloadCenter,
     CopyURL,
     CopyPageURL,
 

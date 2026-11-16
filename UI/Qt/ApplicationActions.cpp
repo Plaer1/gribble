@@ -11,6 +11,7 @@
 #include <LibWebView/UserAgent.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/ApplicationActions.h>
+#include <UI/Qt/DownloadCenterWindow.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Tab.h>
 
@@ -139,7 +140,23 @@ ApplicationActions::ApplicationActions(PageOptions const& options)
         Application::the().activate_or_open_tab_with_url(URL::about_version());
     });
     m_open_downloads_page_action = Action::create("Downloads"sv, ActionID::ViewDownloads, [] {
-        Application::the().activate_or_open_tab_with_url(URL::about_downloads());
+        auto& application = Application::the();
+        auto* window = application.active_window_if_any();
+        auto* tab = application.active_tab();
+        if (!window) {
+            application.activate_or_open_tab_with_url(URL::about_downloads());
+            return;
+        }
+        if (tab && tab->is_loaded()) {
+            DownloadCenterWindow::show_for(window, tab->view().view_id(), tab->view().is_private());
+            return;
+        }
+        auto loaded_views = window->loaded_download_view_ids();
+        if (!loaded_views.is_empty()) {
+            DownloadCenterWindow::show_for(window, loaded_views[0], window->is_private());
+            return;
+        }
+        application.activate_or_open_tab_with_url(URL::about_downloads());
     });
     m_open_settings_page_action = Action::create("Settings"sv, ActionID::OpenSettingsPage, [] {
         Application::the().activate_or_open_tab_with_url(URL::about_settings());

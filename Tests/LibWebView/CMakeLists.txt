@@ -94,6 +94,7 @@ set(TEST_SOURCES
     TestCustomizationURLMatcher.cpp
     TestDownloadSegmentation.cpp
     TestDownloadStore.cpp
+    TestDownloadPlanner.cpp
     TestDynamicContentBlockingRules.cpp
     TestExternalURLHandler.cpp
     TestFaviconStore.cpp

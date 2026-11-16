@@ -89,6 +89,7 @@ static char const* radial_icon_resource(ActionID id)
     case ActionID::OpenInNewPrivateWindow: return "open-hovered-link-in-private-window";
     case ActionID::DownloadLinkedFile: return "download-hovered-link";
     case ActionID::DownloadLinkedFileAs: return "save-hovered-link-as";
+    case ActionID::QueueLinkedFileInDownloadCenter: return "download-hovered-link";
     case ActionID::CopyURL: return "copy-hovered-link-url";
     case ActionID::CopyPageURL: return "page-copy-url";
     case ActionID::OpenImage: return "image-open";

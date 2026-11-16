@@ -9,16 +9,21 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ByteBuffer.h>
+#include <AK/CharacterTypes.h>
 #include <AK/Debug.h>
+#include <AK/HashTable.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/Math.h>
 #include <AK/OwnPtr.h>
 #include <AK/QuickSort.h>
+#include <AK/StringBuilder.h>
 #include <AK/Time.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16StringBuilder.h>
+#include <AK/Utf8View.h>
 #include <LibCompositing/FontServiceClient.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
@@ -37,6 +42,7 @@
 #include <LibJS/Runtime/Date.h>
 #include <LibJS/Runtime/HostObject.h>
 #include <LibJS/Runtime/Object.h>
+#include <LibURL/URL.h>
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
@@ -61,6 +67,7 @@
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Dump.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/GamepadRegistry.h>
 #include <LibWeb/HTML/AutoplaySettings.h>
@@ -69,6 +76,8 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
+#include <LibWeb/HTML/HTMLImageElement.h>
+#include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
@@ -77,9 +86,11 @@
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
+#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/SourceSet.h>
 #include <LibWeb/HTML/Storage.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
@@ -100,6 +111,7 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/RemoteImageCodecPlugin.h>
+#include <LibWeb/ReferrerPolicy/AbstractOperations.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
@@ -3232,6 +3244,459 @@ void ConnectionFromClient::request_internal_page_info(Web::PageId page_id, WebVi
     if (builder.length() > 0)
         memcpy(buffer.data<void>(), builder.string_view().characters_without_null_termination(), builder.length());
     async_did_get_internal_page_info(page_id, type, buffer);
+}
+
+static bool is_downloadable_http_url(URL::URL const& url)
+{
+    return url.scheme() == "http"sv || url.scheme() == "https"sv;
+}
+
+static String bounded_utf8(StringView input, size_t max_bytes);
+
+static String bounded_utf16_to_utf8(Utf16View input, size_t max_bytes)
+{
+    // UTF-16 input comes from page content. Convert lonely surrogates to U+FFFD before any UTF-8 parsing;
+    // never use MUST(String::from_utf8(...)) on WTF-8 produced from untrusted DOM text.
+    auto code_units = min(input.length_in_code_units(), max_bytes);
+    if (code_units == 0)
+        return {};
+    auto output_capacity = code_units * 3;
+    auto output = MUST(ByteBuffer::create_uninitialized(output_capacity));
+    auto written = input.substring_view(0, code_units).to_utf8_with_replacement_into(output.bytes());
+    VERIFY(written.has_value());
+    auto converted = String::from_utf8_without_validation(output.bytes().slice(0, *written));
+    if (converted.byte_count() <= max_bytes)
+        return converted;
+    auto safe_length = max_bytes;
+    auto bytes = converted.bytes_as_string_view();
+    while (safe_length > 0 && safe_length < bytes.length() && (static_cast<u8>(bytes[safe_length]) & 0xc0) == 0x80)
+        --safe_length;
+    return String::from_utf8_without_validation(bytes.substring_view(0, safe_length).bytes());
+}
+
+static String sanitized_metadata(String value, size_t max_bytes)
+{
+    auto bytes = value.bytes_as_string_view();
+    StringBuilder builder(min(bytes.length(), max_bytes));
+    bool previous_was_cr = false;
+    for (auto code_point : Utf8View { bytes }) {
+        if (code_point == '\r') {
+            builder.append_code_point('\n');
+            previous_was_cr = true;
+            continue;
+        }
+        if (code_point == '\n' && previous_was_cr) {
+            previous_was_cr = false;
+            continue;
+        }
+        previous_was_cr = false;
+        if (is_ascii_c0_control(code_point) && code_point != '\t' && code_point != '\n')
+            continue;
+        builder.append_code_point(code_point);
+        if (builder.length() >= max_bytes)
+            break;
+    }
+    auto result = MUST(builder.to_string());
+    return bounded_utf8(result.bytes_as_string_view(), max_bytes);
+}
+
+static Optional<String> checked_url_value(Utf16View view, size_t max_bytes, size_t& skipped)
+{
+    if (view.is_empty())
+        return {};
+    if (view.length_in_code_units() > max_bytes || !view.validate()) {
+        ++skipped;
+        return {};
+    }
+    auto converted = MUST(view.to_utf8(AllowLonelySurrogates::No));
+    if (converted.byte_count() > max_bytes) {
+        ++skipped;
+        return {};
+    }
+    return converted;
+}
+
+static Optional<String> checked_url_attribute(Web::DOM::Element const& element, StringView name, size_t max_bytes, size_t& skipped)
+{
+    auto value = element.get_attribute(Utf16FlyString::from_utf8(name));
+    if (!value.has_value() || value->is_empty())
+        return {};
+    return checked_url_value(value->utf16_view(), max_bytes, skipped);
+}
+
+static String bounded_utf8(StringView input, size_t max_bytes)
+{
+    if (input.length() <= max_bytes)
+        return MUST(String::from_utf8(input));
+    auto safe_length = max_bytes;
+    while (safe_length > 0 && safe_length < input.length() && (static_cast<u8>(input[safe_length]) & 0xc0) == 0x80)
+        --safe_length;
+    return MUST(String::from_utf8(input.substring_view(0, safe_length)));
+}
+
+static Utf16String bounded_attribute(Web::DOM::Element const& element, StringView name, size_t max_code_units)
+{
+    auto value = element.get_attribute(Utf16FlyString::from_utf8(name)).value_or(Utf16String {});
+    auto view = value.utf16_view();
+    if (view.length_in_code_units() > max_code_units)
+        return Utf16String::from_utf16(view.substring_view(0, max_code_units));
+    return value;
+}
+
+static bool text_is_in_noncontent_element(Web::DOM::Text const& text)
+{
+    size_t ancestor_depth = 0;
+    for (auto* ancestor = text.parent(); ancestor && ancestor_depth++ < 256; ancestor = ancestor->parent()) {
+        if (auto* element = as_if<Web::DOM::Element>(*ancestor)) {
+            auto tag = element->local_name().to_utf16_string().to_utf8();
+            if (tag == "script"sv || tag == "style"sv || tag == "noscript"sv || tag == "textarea"sv || tag == "option"sv)
+                return true;
+        }
+    }
+    return false;
+}
+
+static Web::ReferrerPolicy::ReferrerPolicy effective_download_referrer_policy(Web::DOM::Document const& document, Web::DOM::Element const& element)
+{
+    auto policy = element.hyperlink_referrer_policy();
+    if (policy != Web::ReferrerPolicy::ReferrerPolicy::EmptyString)
+        return policy;
+    return document.policy_container()->referrer_policy;
+}
+
+static String bounded_visible_link_text(Web::DOM::Element& element, size_t& text_node_budget, size_t max_bytes)
+{
+    Utf16StringBuilder text_builder(min(max_bytes, 256uz));
+    size_t units = 0;
+    element.for_each_in_subtree_of_type<Web::DOM::Text>([&](Web::DOM::Text& text) {
+        if (text_node_budget == 0 || units >= max_bytes)
+            return Web::TraversalDecision::Break;
+        --text_node_budget;
+        if (text_is_in_noncontent_element(text))
+            return Web::TraversalDecision::Continue;
+        auto text_view = text.data().utf16_view();
+        auto count = min(text_view.length_in_code_units(), max_bytes - units);
+        text_builder.append(text_view.substring_view(0, count));
+        units += count;
+        return units >= max_bytes ? Web::TraversalDecision::Break : Web::TraversalDecision::Continue;
+    });
+    return bounded_utf16_to_utf8(text_builder.to_string().utf16_view(), max_bytes);
+}
+
+template<typename Callback>
+static void append_srcset_candidates(Web::DOM::Element& element, StringView srcset_attribute, size_t& skipped, Callback&& append_source)
+{
+    auto raw_srcset = element.get_attribute(Utf16FlyString::from_utf8(srcset_attribute));
+    if (!raw_srcset.has_value() || raw_srcset->is_empty())
+        return;
+    auto srcset_view = raw_srcset->utf16_view();
+    if (srcset_view.length_in_code_units() > 8192) {
+        ++skipped;
+        return;
+    }
+    auto source_set = Web::HTML::parse_a_srcset_attribute(srcset_view);
+    for (auto const& source : source_set.m_sources) {
+        auto url_view = source.url.utf16_view();
+        if (auto url = checked_url_value(url_view, 8192, skipped); url.has_value())
+            append_source(move(*url));
+    }
+}
+
+void ConnectionFromClient::collect_download_candidates(Web::PageId page_id, u64 request_id, bool selection_only, bool text_links)
+{
+    JsonArray candidates;
+    JsonArray warnings;
+    String source_url;
+    String page_title;
+    HashTable<String> seen;
+    size_t serialized_budget = 0;
+    size_t visited_elements = 0;
+    size_t text_node_budget = 100000;
+    size_t metadata_nodes_remaining = 100000;
+    size_t text_nodes_remaining = 100000;
+    size_t skipped = 0;
+    bool fatal_error = false;
+    constexpr size_t max_candidates = 10000;
+    constexpr size_t max_elements = 100000;
+    constexpr size_t max_json_bytes = 4 * 1024 * 1024;
+    constexpr size_t max_text_code_units = 1024 * 1024;
+    constexpr size_t max_field_url = 8192;
+    constexpr size_t max_field_filename = 1024;
+    constexpr size_t max_field_title = 1024;
+    constexpr size_t max_field_description = 2048;
+    constexpr size_t max_field_page_title = 1024;
+    constexpr size_t max_field_mime = 256;
+
+    auto append_candidate = [&](String raw_url, String kind, String filename, String title, String description, String mime, URL::URL const& base_url, URL::URL const& source_document_url, Web::ReferrerPolicy::ReferrerPolicy referrer_policy, String const& candidate_page_title, String const& candidate_source_url, Web::HTML::CrossProcessId source_document_id) {
+        if (candidates.size() >= max_candidates || serialized_budget >= max_json_bytes) {
+            ++skipped;
+            return;
+        }
+        if (raw_url.is_empty() || raw_url.byte_count() > max_field_url) {
+            ++skipped;
+            return;
+        }
+        if (base_url.serialize().byte_count() > max_field_url) {
+            ++skipped;
+            return;
+        }
+        auto resolved = base_url.complete_url(raw_url.bytes_as_string_view());
+        if (!resolved.has_value() || !is_downloadable_http_url(*resolved)) {
+            ++skipped;
+            return;
+        }
+        auto canonical = resolved->serialize(URL::ExcludeFragment::Yes);
+        if (canonical.byte_count() > max_field_url) {
+            ++skipped;
+            return;
+        }
+        JsonObject item;
+        item.set("url"sv, canonical);
+        item.set("kind"sv, kind);
+        item.set("filename"sv, sanitized_metadata(move(filename), max_field_filename));
+        item.set("title"sv, sanitized_metadata(move(title), max_field_title));
+        item.set("description"sv, sanitized_metadata(move(description), max_field_description));
+        item.set("pageTitle"sv, sanitized_metadata(candidate_page_title, max_field_page_title));
+        String candidate_referrer;
+        if (is_downloadable_http_url(source_document_url)) {
+            auto referrer_request = Web::Fetch::Infrastructure::Request::create();
+            referrer_request->set_referrer(Web::Fetch::Infrastructure::Request::ReferrerType { source_document_url });
+            referrer_request->set_url(*resolved);
+            referrer_request->set_referrer_policy(referrer_policy);
+            if (auto referrer = Web::ReferrerPolicy::determine_requests_referrer(*referrer_request); referrer.has_value()) {
+                auto serialized_referrer = referrer->serialize(URL::ExcludeFragment::Yes);
+                if (serialized_referrer.byte_count() > max_field_url) {
+                    ++skipped;
+                    return;
+                }
+                candidate_referrer = move(serialized_referrer);
+            }
+        }
+        item.set("referrer"sv, candidate_referrer);
+        item.set("mime"sv, sanitized_metadata(move(mime), max_field_mime));
+        item.set("sourceUrl"sv, candidate_source_url);
+        JsonObject document_id;
+        document_id.set("namespaceId"sv, source_document_id.namespace_id);
+        document_id.set("localId"sv, source_document_id.local_id);
+        item.set("sourceDocumentId"sv, move(document_id));
+        auto serialized_item = item.serialized();
+        JsonObject identity;
+        identity.set("url"sv, canonical);
+        identity.set("kind"sv, kind);
+        identity.set("sourceUrl"sv, candidate_source_url);
+        identity.set("referrer"sv, candidate_referrer);
+        identity.set("namespaceId"sv, source_document_id.namespace_id);
+        identity.set("localId"sv, source_document_id.local_id);
+        auto dedup_key = identity.serialized();
+        if (seen.contains(dedup_key))
+            return;
+        auto record_size = serialized_item.byte_count();
+        if (record_size > max_json_bytes - min(serialized_budget, max_json_bytes)) {
+            ++skipped;
+            return;
+        }
+        serialized_budget += record_size;
+        seen.set(move(dedup_key));
+        candidates.must_append(move(item));
+    };
+
+    if (auto page = this->page(page_id); page.has_value()) {
+        auto navigable = page->page().local_traversable();
+        if (!navigable) {
+            fatal_error = true;
+            warnings.must_append("The page has no active traversable"_string);
+        } else {
+            bool found_document = false;
+            size_t text_budget_remaining = max_text_code_units;
+            for (auto& local_navigable : navigable->hosted_inclusive_descendant_navigables()) {
+                auto document = local_navigable->active_document();
+                if (!document)
+                    continue;
+                found_document = true;
+                auto serialized_source_url = document->url().serialize();
+                if (serialized_source_url.byte_count() > max_field_url) {
+                    ++skipped;
+                    continue;
+                }
+                auto candidate_source_url = serialized_source_url;
+                auto candidate_page_title = bounded_utf16_to_utf8(document->title().utf16_view(), max_field_page_title);
+                if (source_url.is_empty()) {
+                    source_url = candidate_source_url;
+                    page_title = sanitized_metadata(candidate_page_title, max_field_page_title);
+                }
+                auto const source_document_url = document->url();
+                auto default_referrer_policy = document->policy_container()->referrer_policy;
+                auto const base_url = document->base_url();
+                auto selection = document->get_selection();
+                auto range = selection && !selection->is_collapsed() ? selection->range() : nullptr;
+                if (selection_only && !range)
+                    continue;
+
+                String page_description;
+                if (!selection_only) {
+                    document->for_each_in_subtree_of_type<Web::DOM::Element>([&](Web::DOM::Element& element) {
+                        if (metadata_nodes_remaining == 0) {
+                            ++skipped;
+                            return Web::TraversalDecision::Break;
+                        }
+                        --metadata_nodes_remaining;
+                        if (element.local_name().to_utf16_string().to_utf8() == "meta"sv
+                            && bounded_attribute(element, "name"sv, 32).to_utf8().equals_ignoring_ascii_case("description"sv)) {
+                            page_description = bounded_utf16_to_utf8(bounded_attribute(element, "content"sv, max_field_description).utf16_view(), max_field_description);
+                            return Web::TraversalDecision::Break;
+                        }
+                        return Web::TraversalDecision::Continue;
+                    });
+                }
+
+                auto add_candidate_with_policy = [&](String url, String kind, String filename, String title, String description, String mime, Web::ReferrerPolicy::ReferrerPolicy policy) {
+                    append_candidate(move(url), move(kind), move(filename), move(title), move(description), move(mime), base_url, source_document_url, policy, candidate_page_title, candidate_source_url, document->id());
+                };
+                auto add_candidate = [&](String url, String kind, String filename, String title, String description, String mime) {
+                    add_candidate_with_policy(move(url), move(kind), move(filename), move(title), move(description), move(mime), default_referrer_policy);
+                };
+                auto add_srcset = [&](Web::DOM::Element& element, StringView attribute) {
+                    auto policy = effective_download_referrer_policy(*document, element);
+                    append_srcset_candidates(element, attribute, skipped, [&](String url) {
+                        auto description16 = bounded_attribute(element, "aria-description"sv, max_field_description);
+                        if (description16.is_empty() && element.local_name().to_utf16_string().to_utf8() == "img"sv)
+                            description16 = bounded_attribute(element, "alt"sv, max_field_description);
+                        auto description = description16.is_empty() ? page_description : bounded_utf16_to_utf8(description16.utf16_view(), max_field_description);
+                        add_candidate_with_policy(move(url), "media"_string, {}, bounded_utf16_to_utf8(bounded_attribute(element, "title"sv, max_field_title).utf16_view(), max_field_title), move(description), bounded_utf16_to_utf8(bounded_attribute(element, "type"sv, max_field_mime).utf16_view(), max_field_mime), policy);
+                    });
+                };
+
+                document->for_each_in_subtree_of_type<Web::DOM::Element>([&](Web::DOM::Element& element) {
+                    if (++visited_elements > max_elements || candidates.size() >= max_candidates || serialized_budget >= max_json_bytes) {
+                        ++skipped;
+                        return Web::TraversalDecision::Break;
+                    }
+                    if (selection_only && !selection->contains_node(element, true))
+                        return Web::TraversalDecision::Continue;
+                    auto tag = element.local_name().to_utf16_string().to_utf8();
+                    if (tag == "a"sv || tag == "area"sv) {
+                        auto href = checked_url_attribute(element, "href"sv, max_field_url, skipped).value_or(String {});
+                        auto title = bounded_utf16_to_utf8(bounded_attribute(element, "title"sv, max_field_title).utf16_view(), max_field_title);
+                        auto description = bounded_utf16_to_utf8(bounded_attribute(element, "aria-description"sv, max_field_description).utf16_view(), max_field_description);
+                        auto filename = bounded_utf16_to_utf8(bounded_attribute(element, "download"sv, max_field_filename).utf16_view(), max_field_filename);
+                        if (title.is_empty())
+                            title = bounded_visible_link_text(element, text_node_budget, max_field_title);
+                        if (description.is_empty())
+                            description = !title.is_empty() ? title : page_description;
+                        add_candidate_with_policy(move(href), "link"_string, move(filename), move(title), move(description), {}, effective_download_referrer_policy(*document, element));
+                    } else if (tag == "img"sv || tag == "source"sv || tag == "audio"sv || tag == "video"sv) {
+                        auto media_referrer_policy = effective_download_referrer_policy(*document, element);
+                        auto title = bounded_utf16_to_utf8(bounded_attribute(element, "title"sv, max_field_title).utf16_view(), max_field_title);
+                        auto description = bounded_utf16_to_utf8(bounded_attribute(element, "aria-description"sv, max_field_description).utf16_view(), max_field_description);
+                        if (tag == "img"sv && description.is_empty())
+                            description = bounded_utf16_to_utf8(bounded_attribute(element, "alt"sv, max_field_description).utf16_view(), max_field_description);
+                        if (description.is_empty())
+                            description = page_description;
+                        auto mime = bounded_utf16_to_utf8(bounded_attribute(element, "type"sv, max_field_mime).utf16_view(), max_field_mime);
+                        if (auto source = checked_url_attribute(element, "src"sv, max_field_url, skipped); source.has_value())
+                            add_candidate_with_policy(move(*source), "media"_string, {}, title, description, mime, media_referrer_policy);
+                        if (auto* image = as_if<Web::HTML::HTMLImageElement>(element); image) {
+                            if (auto current_source = checked_url_value(image->current_src().utf16_view(), max_field_url, skipped); current_source.has_value())
+                                add_candidate_with_policy(move(*current_source), "media"_string, {}, title, description, mime, media_referrer_policy);
+                        }
+                        if (auto* media = as_if<Web::HTML::HTMLMediaElement>(element); media) {
+                            if (auto current_source = checked_url_value(media->current_src().utf16_view(), max_field_url, skipped); current_source.has_value())
+                                add_candidate_with_policy(move(*current_source), "media"_string, {}, title, description, mime, media_referrer_policy);
+                        }
+                        for (auto lazy_name : { "data-src"sv, "data-original"sv, "data-original-src"sv, "data-lazy-src"sv }) {
+                            if (auto lazy_source = checked_url_attribute(element, lazy_name, max_field_url, skipped); lazy_source.has_value())
+                                add_candidate_with_policy(move(*lazy_source), "media"_string, {}, title, description, mime, media_referrer_policy);
+                        }
+                        add_srcset(element, "srcset"sv);
+                        add_srcset(element, "data-srcset"sv);
+                        add_srcset(element, "data-lazy-srcset"sv);
+                        add_srcset(element, "data-original-srcset"sv);
+                    }
+                    return Web::TraversalDecision::Continue;
+                });
+
+                if (text_links) {
+                    document->for_each_in_subtree_of_type<Web::DOM::Text>([&](Web::DOM::Text& text) {
+                        if (text_nodes_remaining == 0 || text_budget_remaining == 0) {
+                            ++skipped;
+                            return Web::TraversalDecision::Break;
+                        }
+                        --text_nodes_remaining;
+                        if (text_is_in_noncontent_element(text))
+                            return Web::TraversalDecision::Continue;
+                        auto text_view = text.data().utf16_view();
+                        size_t start = 0;
+                        size_t end = text_view.length_in_code_units();
+                        if (selection_only) {
+                            if (!range->intersects_node(text))
+                                return Web::TraversalDecision::Continue;
+                            if (range->start_container().ptr() == &text)
+                                start = min(static_cast<size_t>(range->start_offset()), end);
+                            if (range->end_container().ptr() == &text)
+                                end = min(static_cast<size_t>(range->end_offset()), end);
+                        }
+                        if (end <= start)
+                            return Web::TraversalDecision::Continue;
+                        auto selected_length = min(end - start, text_budget_remaining);
+                        if (selected_length < end - start)
+                            ++skipped;
+                        auto selected_part = text_view.substring_view(start, selected_length);
+                        text_budget_remaining -= selected_length;
+                        auto text_utf8 = bounded_utf16_to_utf8(selected_part, max_text_code_units * 3);
+                        auto bytes = text_utf8.bytes_as_string_view();
+                        size_t cursor = 0;
+                        while (cursor < bytes.length() && candidates.size() < max_candidates && serialized_budget < max_json_bytes) {
+                            auto remaining = bytes.substring_view(cursor);
+                            auto http = remaining.find("http://"sv);
+                            auto https = remaining.find("https://"sv);
+                            Optional<size_t> scheme_offset;
+                            size_t scheme_length = 0;
+                            if (http.has_value() && https.has_value()) {
+                                scheme_offset = min(*http, *https);
+                                scheme_length = *scheme_offset == *http ? 7 : 8;
+                            } else if (http.has_value()) {
+                                scheme_offset = http;
+                                scheme_length = 7;
+                            } else if (https.has_value()) {
+                                scheme_offset = https;
+                                scheme_length = 8;
+                            } else {
+                                break;
+                            }
+                            auto token_start = cursor + *scheme_offset;
+                            auto token_end = token_start + scheme_length;
+                            while (token_end < bytes.length() && !is_ascii_space(bytes[token_end]) && bytes[token_end] != '<' && bytes[token_end] != '>' && bytes[token_end] != '"' && bytes[token_end] != '\'')
+                                ++token_end;
+                            while (token_end > token_start && (bytes[token_end - 1] == '.' || bytes[token_end - 1] == ',' || bytes[token_end - 1] == ';' || bytes[token_end - 1] == ':' || bytes[token_end - 1] == '!' || bytes[token_end - 1] == '?' || bytes[token_end - 1] == ')' || bytes[token_end - 1] == ']'))
+                                --token_end;
+                            auto token = bytes.substring_view(token_start, token_end - token_start).to_byte_string();
+                            add_candidate(String::from_utf8_without_validation(token.bytes()), "text"_string, {}, {}, {}, {});
+                            cursor = max(token_end, token_start + scheme_length);
+                        }
+                        return Web::TraversalDecision::Continue;
+                    });
+                }
+            }
+            if (!found_document) {
+                fatal_error = true;
+                warnings.must_append("The page has no active document"_string);
+            }
+        }
+    } else {
+        fatal_error = true;
+        warnings.must_append("The page was closed before collection began"_string);
+    }
+
+    if (skipped > 0)
+        warnings.must_append(MUST(String::formatted("{} candidates were skipped by URL or size limits", skipped)));
+    JsonObject result;
+    result.set("ok"sv, !fatal_error);
+    result.set("candidates"sv, move(candidates));
+    result.set("sourceUrl"sv, source_url);
+    result.set("pageTitle"sv, page_title);
+    if (!warnings.is_empty())
+        result.set("errors"sv, move(warnings));
+    async_did_collect_download_candidates(page_id, request_id, move(result));
 }
 
 void ConnectionFromClient::get_selected_text(Web::PageId page_id, u64 request_id)

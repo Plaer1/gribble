@@ -1370,6 +1370,31 @@ void WebContentPage::did_get_internal_page_info(WebView::PageInfoType type, Opti
         view().did_receive_internal_page_info({}, type, info);
 }
 
+bool WebContentPage::start_download_candidate_collection(u64 request_id, bool selection_only, bool text_links, Function<void(JsonValue)> callback)
+{
+    constexpr size_t maximum_pending_collections = 8;
+    if (!is_open() || m_download_candidate_callbacks.size() >= maximum_pending_collections || m_download_candidate_callbacks.contains(request_id))
+        return false;
+    m_download_candidate_callbacks.set(request_id, move(callback));
+    client().async_collect_download_candidates(m_id, request_id, selection_only, text_links);
+    return true;
+}
+
+void WebContentPage::cancel_download_candidate_collection(u64 request_id)
+{
+    m_download_candidate_callbacks.remove(request_id);
+}
+
+void WebContentPage::did_collect_download_candidates(u64 request_id, JsonValue result)
+{
+    auto callback_it = m_download_candidate_callbacks.find(request_id);
+    if (callback_it == m_download_candidate_callbacks.end())
+        return;
+    auto callback = move(callback_it->value);
+    m_download_candidate_callbacks.remove(callback_it);
+    callback(move(result));
+}
+
 void WebContentPage::did_get_selected_text(u64 request_id, ByteString selection)
 {
     view().did_receive_selected_text({}, request_id, move(selection));

@@ -27,6 +27,8 @@ add_library(ladybird_impl STATIC
     BookmarksBar.cpp
     BookmarksPage.cpp
     DownloadPresentation.cpp
+    DownloadCenterWindow.cpp
+    DownloadPickerDialog.cpp
     DownloadsPage.cpp
     BrowserWindow.cpp
     BrowserCommandDispatcher.cpp
@@ -65,6 +67,7 @@ add_library(ladybird_impl STATIC
     RadialMenuStructure.cpp
     RadialMenuWidget.cpp
     RemoteView.cpp
+    RemoteDownloadCenter.cpp
     ReportReview.cpp
     RestoreSessionCard.cpp
     SandboxOffBar.cpp

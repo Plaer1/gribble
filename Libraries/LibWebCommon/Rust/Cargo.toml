@@ -12,6 +12,8 @@ ladybird_allocator = { path = "../../RustAllocator", optional = true }
 libhttp_rust = { path = "../../LibHTTP/Rust" }
 liburl_rust = { path = "../../LibURL/Rust", default-features = false }
 rustc-demangle = "0.1"
+regex = "1"
+serde_json = "1"
 
 [features]
 default = []

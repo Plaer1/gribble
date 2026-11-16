@@ -1053,7 +1053,7 @@ void BrowserWindow::initialize_ladybird_menu()
 #endif
     downloads_action->setShortcutContext(Qt::WidgetShortcut);
     QObject::connect(downloads_action, &QAction::triggered, this, [this] {
-        toolbar().show_downloads_popover();
+        ApplicationActions::the().open_downloads_page_action().activate();
     });
     m_ladybird_menu->addSeparator();
 
@@ -8028,6 +8028,17 @@ Tab* BrowserWindow::tab_for_view(RemoteView const& view) const
             return tab;
     }
     return nullptr;
+}
+
+Vector<u64> BrowserWindow::loaded_download_view_ids() const
+{
+    Vector<u64> view_ids;
+    for (int index = 0; index < tab_count(); ++index) {
+        auto* tab = tab_at(index);
+        if (tab && tab->is_loaded())
+            view_ids.append(tab->view().view_id());
+    }
+    return view_ids;
 }
 
 void BrowserWindow::report_activation_to_session_store()

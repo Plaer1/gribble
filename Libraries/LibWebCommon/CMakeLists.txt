@@ -1,4 +1,5 @@
 set(SOURCES
+    Downloads/DownloadPlanner.cpp
     Interaction/GestureConfiguration.cpp
     Interaction/MouseConfiguration.cpp
     Interaction/BrowserCommandCatalog.cpp
@@ -190,8 +191,13 @@ import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust FEA
 target_link_libraries(LibWebCommon PRIVATE libwebcommon_rust)
 target_link_libraries(libwebcommon_rust INTERFACE LibUnicode LibRegex)
 get_target_property(_libwebcommon_rust_lib libwebcommon_rust IMPORTED_LOCATION)
-set_property(SOURCE Fetch/Infrastructure/DataURL.cpp MimeSniff/MimeType.cpp MimeSniff/Resource.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebcommon_rust_lib})
+set_property(SOURCE Downloads/DownloadPlanner.cpp Fetch/Infrastructure/DataURL.cpp MimeSniff/MimeType.cpp MimeSniff/Resource.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebcommon_rust_lib})
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust)
+
+install(FILES Rust/DOWNLOAD_MANAGER_NOTICE.txt
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/ladybird"
+    COMPONENT ladybird_Runtime
+)
 
 if (ENABLE_INSTALL_HEADERS)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/CSS/PropertyList.h" "${CMAKE_CURRENT_BINARY_DIR}/CSS/PseudoElement.h" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWebCommon/CSS")

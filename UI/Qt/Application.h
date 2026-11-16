@@ -214,6 +214,8 @@ public:
     virtual bool supports_private_browsing_windows() const override { return true; }
 
 private:
+    friend class DownloadCompletionObserver;
+
     void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow);
     explicit Application();
 
@@ -239,6 +241,7 @@ private:
 
     OwnPtr<WebView::NotificationBackend> create_notification_backend();
     WebView::NotificationBackend& notification_backend();
+    void show_download_completion_notification(u32 completed_count, bool is_private, bool sound_enabled);
     void focus_view_from_notification(u64 view_id);
     void open_url_in_new_tab_from_notification(URL::URL const&, Optional<u64> view_id, WebView::IsPrivate);
 
@@ -372,6 +375,8 @@ private:
     Optional<QFont> m_platform_ui_font;
     HashMap<u64, NonnullOwnPtr<WebView::PictureInPictureWindow>> m_picture_in_picture_windows;
     OwnPtr<WebView::NotificationBackend> m_notification_backend;
+    OwnPtr<WebView::NotificationBackend> m_download_notification_backend;
+    u64 m_next_download_notification_id { 1 };
     HashMap<u64, NonnullRefPtr<WebView::ExternalURLHandler>> m_external_url_handlers;
     u64 m_next_external_url_handler_id { 1 };
     BrowserWindow* m_active_window { nullptr };

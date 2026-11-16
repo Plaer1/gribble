@@ -191,6 +191,7 @@ endpoint WebContentClient routed by Web::PageId page_id
 
     did_get_internal_page_info(Web::PageId page_id, WebView::PageInfoType type, Optional<Core::AnonymousBuffer> info) =|
 
+    did_collect_download_candidates(Web::PageId page_id, u64 request_id, JsonValue result) =|
     did_get_selected_text(Web::PageId page_id, u64 request_id, ByteString selection) =|
     did_get_selected_text_for_lookup(Web::PageId page_id, u64 request_id, Optional<WebView::DictionaryLookup> lookup) =|
     did_select_word_for_dictionary_lookup(Web::PageId page_id, u64 request_id, bool selected) =|

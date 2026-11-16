@@ -16,6 +16,8 @@ target_link_libraries(hubipc PRIVATE LibCore LibGfx LibHTTP LibIPC LibURL LibWeb
 set(SOURCES
     Application.cpp
     ConnectionFromUI.cpp
+    DownloadCandidateCollector.cpp
+    DownloadCenter.cpp
     HibernationCoordinator.cpp
     HibernationJournal.cpp
     SiteHotlist.cpp
@@ -29,7 +31,7 @@ add_dependencies(hubservice hubipc)
 target_include_directories(hubservice PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
 target_include_directories(hubservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
 
-target_link_libraries(hubservice PRIVATE LibCore LibGfx LibHTTP LibIPC LibRequests LibURL LibWebView hubipc session_history_snapshot_storage)
+target_link_libraries(hubservice PRIVATE LibCore LibGfx LibHTTP LibIPC LibRequests LibURL LibWebCommon LibWebView hubipc session_history_snapshot_storage)
 
 add_executable(Hub main.cpp)
 target_include_directories(Hub PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)

@@ -21,6 +21,7 @@
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/DownloadPickerDialog.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/StringUtils.h>
 
@@ -388,6 +389,12 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
     }
     if (command_id == "COMMAND_ADD_BOOKMARK_ALL_TABS"sv)
         return activate_existing_menu_action(Application::bookmarks().menu(), ActionID::AddBookmarkAllTabs);
+    if (command_id == "COMMAND_QUICK_DOWNLOAD"sv) {
+        if (!tab.is_loaded())
+            return false;
+        DownloadPickerDialog::open_quick_for(*window, tab.view().view_id(), tab.view().is_private());
+        return true;
+    }
     if (command_id == "COMMAND_OPEN_DOWNLOADS"sv)
         return activate_if_enabled(actions.open_downloads_page_action());
     if (command_id == "COMMAND_OPEN_ABOUT"sv)

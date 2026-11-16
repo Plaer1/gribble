@@ -14,6 +14,7 @@
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteDownloads.h>
+#include <UI/Qt/RemoteDownloadCenter.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebUIPage.h>
@@ -51,6 +52,7 @@ void HubConnection::did_initialize()
 
 void HubConnection::die()
 {
+    RemoteDownloadCenter::the().cancel_pending_collections();
     // NB: A Hub that ends before answering initialize() has just found that there is nothing for us to do.
     if (!m_did_initialize)
         return;
@@ -374,6 +376,16 @@ void HubConnection::download_updated(Hub::DownloadState download)
 void HubConnection::download_removed(u64 id, WebView::IsPrivate is_private)
 {
     RemoteDownloads::the().did_remove(id, is_private);
+}
+
+void HubConnection::download_center_changed(JsonValue snapshot)
+{
+    RemoteDownloadCenter::the().did_change(move(snapshot));
+}
+
+void HubConnection::download_candidates_collected(u64 view_id, u64 request_id, JsonValue result)
+{
+    RemoteDownloadCenter::the().did_collect(view_id, request_id, move(result));
 }
 
 void HubConnection::pip_open(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size)

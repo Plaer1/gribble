@@ -68,6 +68,8 @@ private:
     virtual Messages::HubServer::ViewMenuCommandsResponse view_menu_commands(u64 view_id) override;
     virtual Messages::HubServer::ViewInvokeMenuCommandResponse view_invoke_menu_command(u64 view_id, String token, String command_id) override;
     virtual Messages::HubServer::ViewIdentityMenuStateResponse view_identity_menu_state(u64 view_id) override;
+    virtual Messages::HubServer::DownloadCenterRequestResponse download_center_request(JsonValue request) override;
+    virtual void view_collect_download_candidates(u64 view_id, u64 request_id, bool selection_only, bool text_links) override;
     virtual Messages::HubServer::ViewApplyTabIdentityResponse view_apply_tab_identity(u64 view_id, u64 expected_revision, bool follow_settings, Optional<String> profile_id) override;
     virtual Messages::HubServer::ViewDescriptionResponse view_description(u64 view_id) override;
     virtual void ui_did_start() override;

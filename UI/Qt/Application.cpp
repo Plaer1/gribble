@@ -6,6 +6,7 @@
 
 #include <AK/Hex.h>
 #include <AK/Vector.h>
+#include <AK/Utf16String.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/Environment.h>
@@ -59,6 +60,7 @@
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/DownloadsPage.h>
+#include <UI/Qt/DownloadCenterWindow.h>
 #include <UI/Qt/EventLoopImplementationQt.h>
 #include <UI/Qt/ExternalURLHandler.h>
 #include <UI/Qt/HistoryPage.h>
@@ -921,6 +923,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     create_session_store(state.data_directory, state.persists_sessions);
     create_history_store(state.data_directory, state.uses_sql_database);
     m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
+    DownloadCenterWindow::initialize_completion_notifications();
 
     m_browser_options.disable_sandbox = state.sandbox_is_disabled ? WebView::DisableSandbox::Yes : WebView::DisableSandbox::No;
     WebView::CrashReport::set_sandbox_is_disabled(m_browser_options.disable_sandbox);
@@ -2848,6 +2851,38 @@ WebView::NotificationBackend& Application::notification_backend()
             hub->async_notification_closed(id, by_user == WebView::NotificationBackend::ByUser::Yes);
     };
     return *m_notification_backend;
+}
+
+void Application::show_download_completion_notification(u32 completed_count, bool is_private, bool sound_enabled)
+{
+    if (completed_count == 0)
+        return;
+    if (!m_download_notification_backend) {
+        m_download_notification_backend = create_notification_backend();
+        if (!m_download_notification_backend)
+            m_download_notification_backend = make<WebView::NoOpNotificationBackend>();
+    }
+
+    Web::NotificationsAPI::NotificationData data;
+    auto title = is_private ? "Private downloads finished"sv : "Downloads finished"sv;
+    String body;
+    if (completed_count == 1)
+        body = "1 download completed"_string;
+    else
+        body = MUST(String::formatted("{} downloads completed", completed_count));
+    data.title = Utf16String::from_utf8(title);
+    data.body = Utf16String::from_utf8(body);
+    data.tag = Utf16String::from_utf8("browser-download-completion"sv);
+    data.silent = !sound_enabled;
+
+    auto notification_id = m_next_download_notification_id++;
+    if (notification_id == 0)
+        notification_id = m_next_download_notification_id++;
+    WebView::PlatformNotification notification;
+    notification.id = notification_id;
+    notification.data = move(data);
+    notification.attribution = "Gribble"_string;
+    m_download_notification_backend->show(notification);
 }
 
 void Application::resolve_external_url_handler_for_hub(u64 request_id, URL::URL const& url)

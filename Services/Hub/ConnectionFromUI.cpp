@@ -8,6 +8,8 @@
 #include <AK/Array.h>
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
+#include <Hub/DownloadCandidateCollector.h>
+#include <Hub/DownloadCenter.h>
 #include <Hub/SiteHotlist.h>
 #include <Hub/Proxies.h>
 #include <LibCore/Environment.h>
@@ -34,6 +36,10 @@ ConnectionFromUI::ConnectionFromUI(NonnullOwnPtr<IPC::Transport> transport)
     : IPC::ConnectionFromClient<HubClientEndpoint, HubServerEndpoint>(*this, move(transport), 1)
 {
     s_the = this;
+    DownloadCenter::the().set_change_callback([this](JsonValue event) {
+        async_download_center_changed(move(event));
+    });
+    DownloadCenter::the().initialize_after_connection();
 
     // NB: The UI reads the gamepads.
     WebView::GamepadManager::the().set_source(make<GamepadSourceInUI>());
@@ -54,6 +60,8 @@ ConnectionFromUI::ConnectionFromUI(NonnullOwnPtr<IPC::Transport> transport)
 
 ConnectionFromUI::~ConnectionFromUI()
 {
+    DownloadCenter::the().flush_before_shutdown();
+    DownloadCenter::the().set_change_callback({});
     WebView::ApplicationWebUI::set_callbacks({});
     Application::settings().on_persist = nullptr;
     auto& browser_process = Application::the().browser_process();
@@ -165,6 +173,86 @@ void ConnectionFromUI::active_view_changed(Optional<u64> view_id)
     Application::the().set_active_view(view_id);
 }
 
+Messages::HubServer::DownloadCenterRequestResponse ConnectionFromUI::download_center_request(JsonValue request)
+{
+    if (!request.is_object()) {
+        JsonObject error;
+        error.set("ok"sv, false);
+        error.set("error"sv, "The Download Center request must be an object."sv);
+        return { JsonValue { move(error) } };
+    }
+    auto const& object = request.as_object();
+    auto view_id = object.get_integer<u64>("viewId"sv);
+    if (!view_id.has_value()) {
+        JsonObject error;
+        error.set("ok"sv, false);
+        error.set("error"sv, "A live tab is required for this Download Center operation."sv);
+        return { JsonValue { move(error) } };
+    }
+    auto* view = find_view(*view_id);
+    if (!view) {
+        JsonObject error;
+        error.set("ok"sv, false);
+        error.set("error"sv, "The tab is no longer available."sv);
+        return { JsonValue { move(error) } };
+    }
+    auto operation = object.get_string("operation"sv);
+    if (operation == "enqueue"sv) {
+        auto items = object.get_array("items"sv);
+        if (!items.has_value() || items->size() > 10'000) {
+            JsonObject error;
+            error.set("ok"sv, false);
+            error.set("error"sv, "The Download Center items are missing or exceed the 10000-item request bound."sv);
+            return { JsonValue { move(error) } };
+        }
+        for (auto const& value : *items) {
+            if (!value.is_object())
+                continue;
+            auto const& item = value.as_object();
+            if (!item.has("viewId"sv))
+                continue; // Manual and imported rows are explicitly authorized by this enqueue action.
+            auto source_view_id = item.get_integer<u64>("viewId"sv);
+            if (!source_view_id.has_value()) {
+                JsonObject error;
+                error.set("ok"sv, false);
+                error.set("error"sv, "A source tab identifier is invalid."sv);
+                return { JsonValue { move(error) } };
+            }
+            auto* source_view = find_view(*source_view_id);
+            if (!source_view || source_view->is_private() != view->is_private() || &source_view->session() != &view->session()) {
+                JsonObject error;
+                error.set("ok"sv, false);
+                error.set("error"sv, "A collected item came from a tab whose session is no longer available."sv);
+                return { JsonValue { move(error) } };
+            }
+        }
+    }
+    return { DownloadCenter::the().request(object, *view) };
+}
+
+void ConnectionFromUI::view_collect_download_candidates(u64 view_id, u64 request_id, bool selection_only, bool text_links)
+{
+    auto* view = find_view(view_id);
+    if (!view) {
+        JsonObject result;
+        result.set("ok"sv, false);
+        result.set("error"sv, "The tab is no longer available."sv);
+        async_download_candidates_collected(view_id, request_id, JsonValue { move(result) });
+        return;
+    }
+
+    DownloadCandidateCollector::collect(*view, selection_only, text_links, [this, view_id, request_id](JsonValue result) {
+        if (!find_view(view_id)) {
+            JsonObject stale;
+            stale.set("ok"sv, false);
+            stale.set("error"sv, "The tab closed while links were being collected."sv);
+            async_download_candidates_collected(view_id, request_id, JsonValue { move(stale) });
+            return;
+        }
+        async_download_candidates_collected(view_id, request_id, move(result));
+    });
+}
+
 void ConnectionFromUI::answer_clipboard_text(u64 request_id, Utf16String text)
 {
     Application::the().did_read_clipboard_text(request_id, move(text));
@@ -211,16 +299,19 @@ Vector<DownloadState> ConnectionFromUI::downloads()
 void ConnectionFromUI::download_added(WebView::FileDownloader::Download const& download)
 {
     async_download_added(state_of_download(download));
+    DownloadCenter::the().did_download_change(download);
 }
 
 void ConnectionFromUI::download_updated(WebView::FileDownloader::Download const& download)
 {
     async_download_updated(state_of_download(download));
+    DownloadCenter::the().did_download_change(download);
 }
 
 void ConnectionFromUI::download_removed(u64 id, WebView::IsPrivate is_private)
 {
     async_download_removed(id, is_private);
+    DownloadCenter::the().did_download_remove(id, is_private);
 }
 
 void ConnectionFromUI::cancel_download(u64 id)
@@ -826,6 +917,7 @@ void ConnectionFromUI::launch_devtools_client()
 
 void ConnectionFromUI::reset_private_browsing_session()
 {
+    DownloadCenter::the().discard_private_queue();
     Application::the().reset_private_browsing_session();
 }
 

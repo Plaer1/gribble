@@ -13,6 +13,8 @@ mod rust_demangle;
 #[path = "../../../RustPanic.rs"]
 mod rust_panic;
 
+pub mod download_manager;
+pub mod download_manager_ffi;
 pub mod fetch;
 pub mod html;
 pub mod mime_sniff;

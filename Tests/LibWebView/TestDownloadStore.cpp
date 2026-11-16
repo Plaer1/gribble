@@ -8,6 +8,7 @@
 #include <LibDatabase/Database.h>
 #include <LibHTTP/Cookie/IncludeCredentials.h>
 #include <LibHTTP/Header.h>
+#include <LibURL/Parser.h>
 #include <LibTest/TestCase.h>
 #include <LibWebView/DownloadStore.h>
 
@@ -410,6 +411,43 @@ TEST_CASE(download_request_context_codec_preserves_order_bytes_and_empty_values)
     EXPECT_EQ(decoded.headers[2].name, "Upgrade-Insecure-Requests"sv);
     EXPECT_EQ(decoded.headers[2].value, "1"sv);
     EXPECT_EQ(decoded.headers[3].name, "Sec-Fetch-Site"sv);
+}
+
+TEST_CASE(download_request_context_retry_policy_is_bounded_and_versioned)
+{
+    auto context = example_request_context();
+    context.maximum_retries = 0;
+    context.retry_delay_ms = 2500;
+    context.referrer = URL::Parser::basic_parse("https://source.example.test/path?token=value#fragment");
+    ASSERT(context.referrer.has_value());
+    auto serialized = MUST(WebView::serialize_download_request_context(context));
+    auto decoded = MUST(WebView::parse_download_request_context(serialized));
+    EXPECT_EQ(decoded.maximum_retries, 0);
+    EXPECT_EQ(decoded.retry_delay_ms, 2500u);
+    ASSERT(decoded.referrer.has_value());
+    EXPECT_EQ(decoded.referrer->serialize(), "https://source.example.test/path?token=value#fragment"sv);
+
+    auto retry_v2 = MUST(WebView::parse_download_request_context(R"({"version":2,"includeCredentials":"omit","headers":[{"name":"User-Agent","valueBase64":"dGVzdA=="}],"maximumRetries":2,"retryDelayMs":500})"sv));
+    EXPECT_EQ(retry_v2.maximum_retries, 2);
+    EXPECT_EQ(retry_v2.retry_delay_ms, 500u);
+    EXPECT(!retry_v2.referrer.has_value());
+
+    auto legacy = MUST(WebView::parse_download_request_context(R"({"version":1,"includeCredentials":"omit","headers":[{"name":"User-Agent","valueBase64":"dGVzdA=="}]})"sv));
+    EXPECT_EQ(legacy.maximum_retries, 5);
+    EXPECT_EQ(legacy.retry_delay_ms, 0u);
+
+    auto invalid_count = example_request_context();
+    invalid_count.maximum_retries = 11;
+    EXPECT(WebView::serialize_download_request_context(invalid_count).is_error());
+    auto invalid_delay = example_request_context();
+    invalid_delay.retry_delay_ms = 60'001;
+    EXPECT(WebView::serialize_download_request_context(invalid_delay).is_error());
+    auto invalid_referrer = example_request_context();
+    invalid_referrer.referrer = URL::Parser::basic_parse("https://user:password@example.test/path");
+    EXPECT(WebView::serialize_download_request_context(invalid_referrer).is_error());
+
+    EXPECT(WebView::parse_download_request_context(R"({"version":2,"includeCredentials":"omit","headers":[{"name":"User-Agent","valueBase64":"dGVzdA=="}],"maximumRetries":11,"retryDelayMs":2500})"sv).is_error());
+    EXPECT(WebView::parse_download_request_context(R"({"version":2,"includeCredentials":"omit","headers":[{"name":"User-Agent","valueBase64":"dGVzdA=="}],"maximumRetries":1,"retryDelayMs":60001})"sv).is_error());
 }
 
 TEST_CASE(download_request_context_round_trips_with_store_and_legacy_rows_remain_null)

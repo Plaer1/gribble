@@ -95,6 +95,7 @@ enum class StallBehavior {
     None,
     StallFirstRangeRequest,
     TrickleFirstRangeRequest,
+    DropFirstFullResponse,
 };
 
 class TestHttpServer {
@@ -316,14 +317,16 @@ private:
         response.append("Connection: close\r\n\r\n"sv);
 
         // Keep this socket on another thread so the accept loop can serve replacement requests.
-        if (is_partial && m_stall_pending.exchange(false)) {
+        bool should_stall_response = is_partial && (m_stall_behavior == StallBehavior::StallFirstRangeRequest || m_stall_behavior == StallBehavior::TrickleFirstRangeRequest);
+        bool should_drop_full_response = !is_partial && m_stall_behavior == StallBehavior::DropFirstFullResponse;
+        if ((should_stall_response || should_drop_full_response) && m_stall_pending.exchange(false)) {
             auto thread = Threading::Thread::construct("StalledConnection"sv, [this, client, response = response.to_byte_string(), start, length, response_body = &response_body] -> intptr_t {
                 (void)write_all(client, response.bytes());
 
-                if (m_stall_behavior == StallBehavior::StallFirstRangeRequest) {
+                if (m_stall_behavior == StallBehavior::DropFirstFullResponse || m_stall_behavior == StallBehavior::StallFirstRangeRequest) {
                     (void)write_all(client, response_body->bytes().slice(start, length / 2));
 
-                    while (!m_shutting_down.load())
+                    while (m_stall_behavior == StallBehavior::StallFirstRangeRequest && !m_shutting_down.load())
                         (void)Core::System::sleep_ms(50);
                 } else {
                     static constexpr size_t trickle_chunk_size = 256 * KiB;
@@ -647,6 +650,37 @@ private:
         VERIFY(request_has_header(observed[0], "User-Agent"sv, ""sv));
         VERIFY(request_has_header(observed[0], "Accept"sv, "application/x-ladybird-download-test"sv));
         VERIFY(request_has_header(observed[0], "Sec-Fetch-Site"sv, "same-origin"sv));
+    }
+
+    void expect_download_referrer_uses_strict_origin_when_cross_origin(StringView destination_directory)
+    {
+        {
+            auto response_body = make_body(4 * KiB);
+            TestHttpServer server { response_body, RangeSupport::No };
+            auto referrer = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/source/page?token=private#fragment", server.port()));
+            VERIFY(referrer.has_value());
+            auto context = test_download_context();
+            context.referrer = *referrer;
+            auto path = run_download(server, destination_directory, "same-origin-referrer.bin"sv, {}, move(context));
+            expect_file_matches(path, response_body.bytes());
+            auto requests = server.request_headers();
+            VERIFY_EQ(requests.size(), 1u);
+            VERIFY(request_has_header(requests[0], "Referer"sv, ByteString::formatted("http://127.0.0.1:{}/source/page?token=private", server.port()).view()));
+        }
+
+        {
+            auto response_body = make_body(4 * KiB);
+            TestHttpServer server { response_body, RangeSupport::No };
+            auto referrer = URL::Parser::basic_parse("https://source.example.test/private/path?token=private#fragment"sv);
+            VERIFY(referrer.has_value());
+            auto context = test_download_context();
+            context.referrer = *referrer;
+            auto path = run_download(server, destination_directory, "cross-origin-referrer.bin"sv, {}, move(context));
+            expect_file_matches(path, response_body.bytes());
+            auto requests = server.request_headers();
+            VERIFY_EQ(requests.size(), 1u);
+            VERIFY(request_has_header(requests[0], "Referer"sv, "https://source.example.test/"sv));
+        }
     }
 
     static WebView::DownloadRequestContext test_download_context()
@@ -1720,6 +1754,8 @@ TEST_CASE(file_downloader)
 
         expect_download_context_preserves_empty_ua_and_ordered_headers(test_directory);
         outln("download context preserves empty User-Agent and captured headers");
+        expect_download_referrer_uses_strict_origin_when_cross_origin(test_directory);
+        outln("download context derives same-origin and cross-origin Referer values");
         expect_download_context_survives_redirect_and_range_resume(test_directory);
         outln("download context survives redirect and range pause/resume");
         expect_browser_owned_download_attaches_without_refetch(test_directory);
@@ -1944,6 +1980,58 @@ TEST_CASE(file_downloader)
         VERIFY(server.refused_count() >= 1);
 
         VERIFY(server.request_count() <= 8);
+    }
+
+    {
+        TestHttpServer server { body, RangeSupport::No, RangeRequestBehavior::Serve, Validator::Yes, StallBehavior::None, {}, {}, {}, 500 };
+        WebView::DownloadRequestContext request_context {
+            .headers = { HTTP::Header::isomorphic_encode("User-Agent"sv, "Download Center retry test"sv) },
+            .include_credentials = HTTP::Cookie::IncludeCredentials::No,
+            .maximum_retries = 0,
+            .retry_delay_ms = 100,
+        };
+        auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
+        VERIFY(url.has_value());
+        auto destination = LexicalPath::join(test_directory, "retry-disabled.bin"sv);
+        auto download_id = WebView::Application::the().file_downloader().download_file(WebView::IsPrivate::No, *url, destination, WebView::FileDownloader::MayReplaceDestination::No, {}, {}, move(request_context));
+        DownloadWatcher watcher;
+        watcher.watch(download_id);
+        Core::EventLoop::current().spin_until([&] { return watcher.is_finished(); });
+        VERIFY(watcher.status() == WebView::FileDownloader::DownloadStatus::Failed);
+        VERIFY(server.request_count() == 1);
+    }
+
+    {
+        TestHttpServer server { body, RangeSupport::No, RangeRequestBehavior::Serve, Validator::Yes, StallBehavior::None, {}, {}, {}, 500 };
+        WebView::DownloadRequestContext request_context {
+            .headers = { HTTP::Header::isomorphic_encode("User-Agent"sv, "Download Center retry test"sv) },
+            .include_credentials = HTTP::Cookie::IncludeCredentials::No,
+            .maximum_retries = 1,
+            .retry_delay_ms = 100,
+        };
+        auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
+        VERIFY(url.has_value());
+        auto destination = LexicalPath::join(test_directory, "retry-once.bin"sv);
+        auto download_id = WebView::Application::the().file_downloader().download_file(WebView::IsPrivate::No, *url, destination, WebView::FileDownloader::MayReplaceDestination::No, {}, {}, move(request_context));
+        DownloadWatcher watcher;
+        watcher.watch(download_id);
+        Core::EventLoop::current().spin_until([&] { return watcher.is_finished(); });
+        VERIFY(watcher.status() == WebView::FileDownloader::DownloadStatus::Failed);
+        VERIFY(server.request_count() == 2);
+    }
+
+    {
+        TestHttpServer server { body, RangeSupport::No, RangeRequestBehavior::Serve, Validator::Yes, StallBehavior::DropFirstFullResponse };
+        WebView::DownloadRequestContext request_context {
+            .headers = { HTTP::Header::isomorphic_encode("User-Agent"sv, "Download Center partial retry test"sv) },
+            .include_credentials = HTTP::Cookie::IncludeCredentials::No,
+            .maximum_retries = 1,
+            .retry_delay_ms = 100,
+        };
+        auto path = run_download(server, test_directory, "retry-partial-full-body.bin"sv, {}, move(request_context));
+        expect_file_matches(path, body.bytes());
+        VERIFY_EQ(server.request_count(), 2u);
+        VERIFY(server.range_requests().is_empty());
     }
 
     {

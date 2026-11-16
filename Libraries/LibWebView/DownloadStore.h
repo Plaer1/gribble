@@ -11,6 +11,7 @@
 #include <AK/RefPtr.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
+#include <AK/Types.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
 #include <LibDatabase/Forward.h>
@@ -18,12 +19,17 @@
 #include <LibHTTP/Cookie/IncludeCredentials.h>
 #include <LibHTTP/Header.h>
 #include <LibWebView/Export.h>
+#include <LibURL/URL.h>
 
 namespace WebView {
 
 struct WEBVIEW_API DownloadRequestContext {
     Vector<HTTP::Header> headers;
+    Optional<URL::URL> referrer;
     HTTP::Cookie::IncludeCredentials include_credentials { HTTP::Cookie::IncludeCredentials::Yes };
+    // Retry cap is per range segment; the delay is the initial exponential-backoff base.
+    u8 maximum_retries { 5 };
+    u32 retry_delay_ms { 0 };
 };
 
 struct DownloadSegmentRecord {

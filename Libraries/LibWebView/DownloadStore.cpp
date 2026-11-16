@@ -12,6 +12,7 @@
 #include <AK/JsonValue.h>
 #include <AK/NumericLimits.h>
 #include <LibDatabase/Database.h>
+#include <LibURL/Parser.h>
 #include <LibWebView/DownloadStore.h>
 
 namespace WebView {
@@ -24,6 +25,16 @@ static constexpr u32 DOWNLOAD_SCHEMA_CONTEXT_RECONCILIATION_VERSION = 5u;
 static constexpr size_t maximum_request_context_headers = 256;
 static constexpr size_t maximum_request_context_raw_bytes = 64 * 1024;
 static constexpr size_t maximum_request_context_json_bytes = 128 * 1024;
+static constexpr size_t maximum_request_referrer_bytes = 4096;
+
+static bool is_valid_request_referrer(URL::URL const& url)
+{
+    return (url.scheme() == "http"sv || url.scheme() == "https"sv)
+        && url.host().has_value()
+        && url.username().is_empty()
+        && url.password().is_empty()
+        && url.serialize().bytes().size() <= maximum_request_referrer_bytes;
+}
 
 static bool is_allowed_request_context_header(StringView name)
 {
@@ -53,6 +64,10 @@ static ErrorOr<void> validate_download_request_context(DownloadRequestContext co
         return Error::from_string_literal("Invalid download request credential mode");
     if (context.headers.size() > maximum_request_context_headers)
         return Error::from_string_literal("Download request context has too many headers");
+    if (context.maximum_retries > 10 || context.retry_delay_ms > 60'000)
+        return Error::from_string_literal("Download retry settings are outside their supported bounds");
+    if (context.referrer.has_value() && !is_valid_request_referrer(*context.referrer))
+        return Error::from_string_literal("Download request context contains an invalid referrer URL");
 
     size_t raw_bytes = 0;
     size_t user_agent_count = 0;
@@ -94,9 +109,12 @@ ErrorOr<String> serialize_download_request_context(DownloadRequestContext const&
     }
 
     JsonObject serialized;
-    serialized.set("version"sv, 1);
+    serialized.set("version"sv, 3);
     serialized.set("includeCredentials"sv, context.include_credentials == HTTP::Cookie::IncludeCredentials::Yes ? "include"sv : "omit"sv);
     serialized.set("headers"sv, move(headers));
+    serialized.set("maximumRetries"sv, context.maximum_retries);
+    serialized.set("retryDelayMs"sv, context.retry_delay_ms);
+    serialized.set("referrer"sv, context.referrer.has_value() ? context.referrer->serialize() : ""_string);
     auto result = serialized.serialized();
     if (result.bytes().size() > maximum_request_context_json_bytes)
         return Error::from_string_literal("Serialized download request context exceeds the byte limit");
@@ -112,7 +130,8 @@ ErrorOr<DownloadRequestContext> parse_download_request_context(StringView serial
         return Error::from_string_literal("Invalid serialized download request context");
 
     auto const& object = json.value().as_object();
-    if (object.size() != 3 || object.get_integer<u32>("version"sv) != 1u)
+    auto version = object.get_integer<u32>("version"sv);
+    if (!version.has_value() || (*version != 1u && *version != 2u && *version != 3u) || object.size() != (*version == 1u ? 3uz : *version == 2u ? 5uz : 6uz))
         return Error::from_string_literal("Unsupported serialized download request context");
     auto credential_mode = object.get_string("includeCredentials"sv);
     auto serialized_headers = object.get_array("headers"sv);
@@ -129,6 +148,25 @@ ErrorOr<DownloadRequestContext> parse_download_request_context(StringView serial
 
     DownloadRequestContext context;
     context.include_credentials = *include_credentials;
+    if (*version >= 2u) {
+        auto maximum_retries = object.get_integer<u8>("maximumRetries"sv);
+        auto retry_delay_ms = object.get_integer<u32>("retryDelayMs"sv);
+        if (!maximum_retries.has_value() || !retry_delay_ms.has_value())
+            return Error::from_string_literal("Invalid serialized download retry policy");
+        context.maximum_retries = *maximum_retries;
+        context.retry_delay_ms = *retry_delay_ms;
+    }
+    if (*version == 3u) {
+        auto referrer_text = object.get_string("referrer"sv);
+        if (!referrer_text.has_value() || referrer_text->bytes().size() > maximum_request_referrer_bytes)
+            return Error::from_string_literal("Invalid serialized download referrer");
+        if (!referrer_text->is_empty()) {
+            auto referrer = URL::Parser::parse(*referrer_text);
+            if (referrer.is_error() || !is_valid_request_referrer(referrer.value()))
+                return Error::from_string_literal("Invalid serialized download referrer");
+            context.referrer = referrer.release_value();
+        }
+    }
     context.headers.ensure_capacity(serialized_headers->size());
     for (auto const& value : serialized_headers->values()) {
         if (!value.is_object() || value.as_object().size() != 2)
