@@ -30,6 +30,7 @@
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
+#include <LibWeb/Page/Page.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Selection/Selection.h>
@@ -911,6 +912,7 @@ void Document::drain_style_update_that_flew(Layout::BegunRead const& read)
 void Document::update_style()
 {
     Layout::ForcedReadScope read { style_computer().style_engine().render_document() };
+    bool had_style_work = CSS::document_has_style_work(read, *this) || m_flown_style_update_inputs.has_value();
     drain_flown_style_update(read);
     auto const stopped_passes = [&] { return style_update_statistics().style_update_pass_guard_hits; };
     auto stopped_before = stopped_passes();
@@ -923,7 +925,8 @@ void Document::update_style()
             local_navigable->page().update_native_appearance_for(*local_navigable);
     };
     if (stopped_passes() == stopped_before) {
-        try_pending_native_appearance_detection();
+        if (had_style_work)
+            try_pending_native_appearance_detection();
         return;
     }
 
@@ -938,7 +941,8 @@ void Document::update_style()
         if (stopped_passes() == exchange(stopped_before, stopped_passes()))
             break;
     }
-    try_pending_native_appearance_detection();
+    if (had_style_work)
+        try_pending_native_appearance_detection();
 }
 
 bool Document::let_style_update_fly(Layout::RustFFI::FfiFlightBlocker blocker)

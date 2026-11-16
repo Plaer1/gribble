@@ -884,6 +884,9 @@ fn validate_site_fix_command(command: &str, content: &str, strict_local: bool) -
     {
         return Err(format!("{command} content contains invalid or oversized data"));
     }
+    if command == "CSS" && contains_css_import_rule(content) {
+        return Err("CSS @import rules are unsupported by native appearance injection".into());
+    }
     if !strict_local {
         return Ok(());
     }
@@ -2435,17 +2438,20 @@ fn evaluate(request: &Value) -> Result<Value, String> {
             reason = "disabled-for-site";
         }
     }
+    let is_pdf = request.get("isPDF").and_then(Value::as_bool).unwrap_or(false);
+    let pdf_appearance_enabled = is_pdf && options["enableForPDF"].as_bool().unwrap_or(true);
     let dark_site = data
         .dark_sites
         .iter()
         .chain(local_data.iter().flat_map(|local| local.dark_sites.iter()))
         .any(|p| pattern_match(&site_url, p));
-    if explicit.is_none() && !enabled_for_match && enabled && dark_site {
+    if explicit.is_none() && !enabled_for_match && !pdf_appearance_enabled && enabled && dark_site {
         enabled = false;
         reason = "site-already-dark";
     }
     if explicit.is_none()
         && !enabled_for_match
+        && !pdf_appearance_enabled
         && options["detectDarkTheme"].as_bool().unwrap_or(true)
         && request
             .get("detectedDarkTheme")
@@ -2455,9 +2461,7 @@ fn evaluate(request: &Value) -> Result<Value, String> {
         enabled = false;
         reason = "native-dark-theme-detected";
     }
-    if request.get("isPDF").and_then(Value::as_bool).unwrap_or(false)
-        && !options["enableForPDF"].as_bool().unwrap_or(true)
-    {
+    if is_pdf && !options["enableForPDF"].as_bool().unwrap_or(true) {
         enabled = false;
         reason = "pdf-disabled";
     }
@@ -3046,6 +3050,23 @@ mod tests {
         invalid.remove("static-themes.config");
         assert!(compile_data(invalid).is_err());
         assert_eq!(data.counts["dynamicFixes"], json!(3));
+
+        let accepted = load_data(&json!({"files":sample_files()})).unwrap();
+        let accepted_id = accepted["dataId"].as_str().unwrap().to_owned();
+        let mut imported_with_unsupported_css = sample_files();
+        imported_with_unsupported_css.insert(
+            "dynamic-theme-fixes.config".into(),
+            "example.com\n\nCSS\n@import url(https://example.test/theme.css);".into(),
+        );
+        assert!(
+            load_data(&json!({"files":imported_with_unsupported_css})).is_err(),
+            "remote data containing @import must not replace the last valid cache entry"
+        );
+        let still_loaded = evaluate(&json!({
+            "dataId":accepted_id,"options":defaults(),"url":"https://www.example.com/","topURL":"https://www.example.com/","isTopFrame":true,
+            "enabled":true,"systemDark":false,"localMinutes":600,"utcMillis":0,"timezoneOffsetMinutes":0
+        })).unwrap();
+        assert_eq!(still_loaded["dataId"], json!(accepted_id));
     }
 
     #[test]
@@ -3137,6 +3158,12 @@ mod tests {
         assert!(invalid_css_error.contains("block"), "{invalid_css_error}");
         let valid_css = json!({"dynamic":"local.example\n\nCSS\n.LOGO { color: red; }"});
         validate_local_fixes(&valid_css).unwrap();
+        let import_css = json!({"dynamic":"local.example\n\nCSS\n@import url(https://example.test/theme.css);"});
+        let import_error = validate_local_fixes(&import_css).unwrap_err();
+        assert!(
+            import_error.contains("@import") && import_error.contains("unsupported"),
+            "local CSS imports are rejected before persisted settings can poison renderer output"
+        );
         let valid_static_invert = json!({"static":"local.example\n\nINVERT\nimg.logo"});
         validate_local_fixes(&valid_static_invert).unwrap();
         let invalid_static_selector = json!({"static":"local.example\n\nREMOVE BG\n, .logo"});
@@ -3298,6 +3325,41 @@ mod tests {
         let pdf = evaluate_url("https://example.test/document.pdf", true, 1200, true, None);
         assert_eq!(pdf["enabled"], json!(false));
         assert_eq!(pdf["reason"], json!("pdf-disabled"));
+        let mut pdf_files = sample_files();
+        pdf_files.insert("dark-sites.config".into(), "pdf-dark.example".into());
+        let pdf_data = compile_data(pdf_files).unwrap();
+        cache().lock().unwrap().push_front(pdf_data.clone());
+        let mut pdf_options = defaults();
+        pdf_options["enableForPDF"] = json!(true);
+        let pdf_options = normalize_options(&pdf_options).unwrap().0;
+        let enabled_pdf = evaluate(&json!({
+            "dataId":pdf_data.id,"options":pdf_options,"url":"https://pdf-dark.example/document.pdf","topURL":"https://pdf-dark.example/document.pdf",
+            "isTopFrame":true,"isPDF":true,"enabled":true,"detectedDarkTheme":true,"systemDark":false,"localMinutes":600,"utcMillis":0,"timezoneOffsetMinutes":0
+        })).unwrap();
+        assert_eq!(
+            enabled_pdf["enabled"],
+            json!(true),
+            "enabled PDF rendering bypasses webpage dark-site and detector suppression"
+        );
+        let disabled_pdf_options = options.clone();
+        let disabled_pdf = evaluate(&json!({
+            "dataId":pdf_data.id,"options":disabled_pdf_options,"url":"https://pdf-dark.example/document.pdf","topURL":"https://pdf-dark.example/document.pdf",
+            "isTopFrame":true,"isPDF":true,"enabled":true,"detectedDarkTheme":false,"systemDark":false,"localMinutes":1200,"utcMillis":0,"timezoneOffsetMinutes":0
+        })).unwrap();
+        assert_eq!(
+            disabled_pdf["enabled"],
+            json!(false),
+            "PDF preference remains an explicit gate"
+        );
+        let explicit_pdf_off = evaluate(&json!({
+            "dataId":pdf_data.id,"options":pdf_options,"url":"https://pdf-dark.example/document.pdf","topURL":"https://pdf-dark.example/document.pdf",
+            "isTopFrame":true,"isPDF":true,"enabled":true,"hostOverride":false,"detectedDarkTheme":false,"systemDark":false,"localMinutes":1200,"utcMillis":0,"timezoneOffsetMinutes":0
+        })).unwrap();
+        assert_eq!(
+            explicit_pdf_off["enabled"],
+            json!(false),
+            "an explicit host disable still wins for PDF documents"
+        );
         let file = evaluate_url("file:///tmp/document.html", false, 1200, true, None);
         assert_eq!(file["enabled"], json!(false));
         assert_eq!(file["reason"], json!("file-pages-disabled"));

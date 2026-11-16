@@ -127,11 +127,11 @@ Optional<bool> detect_native_dark_theme(DOM::Document& document, JsonArray const
     auto root = document.document_element();
     if (!root)
         return {};
-    auto meta_result = document.query_selector(Utf16String::from_utf8("meta[name=\"color-scheme\"]"));
+    auto meta_result = document.query_selector(Utf16String::from_utf8("meta[name=\"color-scheme\"]"sv));
     if (!meta_result.is_error()) {
         auto meta = meta_result.release_value();
         if (meta) {
-            if (auto content = meta->get_attribute(Utf16FlyString::from_utf8("content")); content.has_value()) {
+            if (auto content = meta->get_attribute(Utf16FlyString::from_utf8("content"sv)); content.has_value()) {
                 auto value = Utf16View(*content).trim_ascii_whitespace();
                 if (value.equals_ignoring_ascii_case("dark"sv) || value.equals_ignoring_ascii_case("only dark"sv))
                     return true;
@@ -141,11 +141,11 @@ Optional<bool> detect_native_dark_theme(DOM::Document& document, JsonArray const
         }
     }
 
-    if (root->has_class(Utf16FlyString::from_utf8("dark")))
+    if (root->has_class(Utf16FlyString::from_utf8("dark"sv)))
         return true;
-    if (auto body = document.body(); body && body->has_class(Utf16FlyString::from_utf8("dark")))
+    if (auto body = document.body(); body && body->has_class(Utf16FlyString::from_utf8("dark"sv)))
         return true;
-    if (auto theme = root->get_attribute(Utf16FlyString::from_utf8("data-theme")); theme.has_value() && Utf16View(*theme).equals_ignoring_ascii_case("dark"sv))
+    if (auto theme = root->get_attribute(Utf16FlyString::from_utf8("data-theme"sv)); theme.has_value() && Utf16View(*theme).equals_ignoring_ascii_case("dark"sv))
         return true;
 
 
@@ -155,7 +155,7 @@ Optional<bool> detect_native_dark_theme(DOM::Document& document, JsonArray const
         return {};
     auto root_background = root_style->background_color();
     auto body = document.body();
-    auto body_background = Gfx::Color::Transparent;
+    Gfx::Color body_background { Gfx::Color::Transparent };
     if (body) {
         auto body_style = body->computed_style();
         if (body_style)
@@ -1115,7 +1115,7 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
     bool evaluation_enabled = !evaluation.is_error() && evaluation.value().is_object() && evaluation.value().as_object().get_bool("enabled"sv).value_or(false);
     if (!detector_enabled || explicit_host_override || !evaluation_enabled)
         document->set_native_appearance_detector_pending(false);
-    if (detector_enabled && !explicit_host_override && document->readiness() == HTML::DocumentReadyState::Complete && !document->native_appearance_detected_dark_theme().has_value() && !document->native_appearance_detector_snapshot_in_progress() && document->native_appearance_detector_attempt_count() < 32 && !evaluation.is_error() && evaluation.value().is_object()) {
+    if (detector_enabled && !explicit_host_override && !document->is_pdf_viewer_document() && document->readiness() == HTML::DocumentReadyState::Complete && !document->native_appearance_detected_dark_theme().has_value() && !document->native_appearance_detector_snapshot_in_progress() && document->native_appearance_detector_attempt_count() < 32 && !evaluation.is_error() && evaluation.value().is_object()) {
         auto const& initial_result = evaluation.value().as_object();
         if (initial_result.get_bool("ok"sv).value_or(false) && initial_result.get_bool("enabled"sv).value_or(false)) {
             auto saved_sheet = document->native_appearance_user_style_sheet_text();
@@ -1273,6 +1273,12 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
     stylesheet_builder.append("\n"sv);
     if (auto compatibility_stylesheet = result.get_string("stylesheet"sv); compatibility_stylesheet.has_value())
         stylesheet_builder.append(compatibility_stylesheet->bytes_as_string_view());
+
+    // PDF page canvases bypass the native dynamic color resolver. This marker is set only for
+    // Ladybird's bundled PDF viewer, so ordinary website canvases are not filtered by this rule.
+    // CSS/SVG filter engines already transform the viewer canvas with their document-wide filter.
+    if (document->is_pdf_viewer_document() && mode == 1 && (dynamic_engine || engine == "staticTheme"sv))
+        stylesheet_builder.append("canvas { filter: invert(100%) hue-rotate(180deg) contrast(90%) !important; }\n"sv);
 
     if (dynamic_engine) {
         Vector<String> invert_selectors;

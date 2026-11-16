@@ -195,7 +195,7 @@ TEST_CASE(native_appearance_stylesheet_has_an_independent_user_origin_lifecycle)
     auto with_appearance = collect_non_author_stylesheets(*document);
     EXPECT(with_appearance.size() >= before.size() + 1);
     EXPECT_EQ(with_appearance.last()->native_rules().size(), 1u);
-    EXPECT(with_appearance.contains(original_user_sheet));
+    EXPECT(with_appearance.contains_slow(original_user_sheet));
     auto appearance_sheet = with_appearance.last();
 
     EXPECT(document->style_scope().set_native_appearance_user_style_sheet("@import url(https://example.test/should-not-fetch.css);"_utf16).is_error());
@@ -204,8 +204,8 @@ TEST_CASE(native_appearance_stylesheet_has_an_independent_user_origin_lifecycle)
 
     MUST(document->style_scope().set_native_appearance_user_style_sheet({}));
     auto after_removal = collect_non_author_stylesheets(*document);
-    EXPECT(!after_removal.contains(appearance_sheet));
-    EXPECT(after_removal.contains(original_user_sheet));
+    EXPECT(!after_removal.contains_slow(appearance_sheet));
+    EXPECT(after_removal.contains_slow(original_user_sheet));
 }
 
 TEST_CASE(customization_sheets_are_owned_by_one_document_scope)
