@@ -7,6 +7,10 @@
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/settings/blocking.css" />
         <style>
+            #mouse-radial-editor[hidden] {
+                display: none !important;
+            }
+
             body {
                 font-size: 14px;
                 line-height: 1.5;
@@ -1818,7 +1822,8 @@
                     <p id="mouse-mode-status" class="description" role="status" aria-live="polite">Loading Mouse settings…</p>
                     <p id="mouse-mode-note" class="description">Gesture mappings remain available below while another mode is selected.</p>
                 </section>
-                <section id="mouse-radial-editor" class="mouse-editor-card" aria-labelledby="mouse-radial-heading">
+                <p class="description">WARNING; RADIAL MENU BEST EDITED IN CODE FOR NOW. GUI WAS VERY UNSTABLE</p>
+                <section id="mouse-radial-editor" class="mouse-editor-card" aria-labelledby="mouse-radial-heading" hidden inert aria-hidden="true">
                     <div class="mouse-section-heading"><div><h3 id="mouse-radial-heading">Radial menu designer</h3><p class="description">Edit a draft, inspect the preview, then Apply. Preview items never run browser commands.</p></div><span id="mouse-radial-status" class="mouse-status" role="status" aria-live="polite">Loading Mouse settings…</span></div>
                     <div class="mouse-designer-layout">
                         <section class="mouse-settings-pane" aria-label="Radial menu settings">
