@@ -172,6 +172,7 @@ struct Hub::UIInfo {
     Vector<String> available_ui_font_families;
     Optional<String> system_font_family;
     Web::CSS::PreferredColorScheme interface_color_scheme;
+    bool system_prefers_dark;
     bool supports_picture_in_picture;
     bool has_location_source;
     bool has_translator;

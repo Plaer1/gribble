@@ -11,6 +11,7 @@
 
 #include <AK/Assertions.h>
 #include <AK/ByteBuffer.h>
+#include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/Queue.h>
 #include <AK/Utf16String.h>
@@ -154,6 +155,10 @@ public:
     bool has_local_traversable() const;
     GC::RootVector<GC::Ref<HTML::LocalNavigable>> local_roots() const;
     Vector<GC::Root<HTML::LocalNavigable>> hosted_navigables() const;
+    void set_native_appearance_policy(JsonObject context, String data_id);
+    void clear_native_appearance_policy();
+    void update_native_appearance_for(HTML::LocalNavigable&);
+    void set_native_appearance_preferred_color_scheme(Optional<CSS::PreferredColorScheme>);
     GC::Ptr<HTML::Navigable> navigable_with_id(HTML::CrossProcessId) const;
 
     void hold_navigable_being_destroyed(Badge<HTML::NavigableContainer>, GC::Ref<HTML::Navigable>);
@@ -709,6 +714,9 @@ private:
     bool m_accessibility_interested { false };
     Optional<CSS::PreferredColorScheme> m_preferred_color_scheme_override_for_testing;
     bool m_force_dark_for_local_roots { false };
+    Optional<JsonObject> m_native_appearance_policy_context;
+    String m_native_appearance_data_id;
+    Optional<CSS::PreferredColorScheme> m_native_appearance_preferred_color_scheme;
 
     // The chain of containers above a document leaves this process at a hosted root, and the process holding the
     // container above runs the steps for the rest of it.

@@ -783,6 +783,7 @@ Hub::UIInfo Application::current_ui_info() const
     info.available_ui_font_families = available_ui_font_families();
     info.system_font_family = system_font_family();
     info.interface_color_scheme = interface_color_scheme();
+    info.system_prefers_dark = SystemAppearance::the().prefers_dark();
     info.supports_picture_in_picture = supports_picture_in_picture();
     info.has_location_source = Core::GeolocationProvider::is_available();
     // NB: The Hub reads this before it first asks for a position, which is long before the UI's provider could tell it.

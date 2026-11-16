@@ -67,3 +67,47 @@ TEST_CASE(compatibility_data_load_and_evaluate_preserve_frame_context)
     EXPECT_EQ(evaluated.as_object().get_bool("isTopFrame"sv).value(), false);
     EXPECT_EQ(evaluated.as_object().get_array("noInvert"sv)->size(), 1u);
 }
+
+TEST_CASE(portable_settings_and_clock_policy_are_exposed_through_the_native_api)
+{
+    auto imported = MUST(Web::Appearance::process(MUST(JsonValue::from_string(R"({"operation":"import","text":"{\"enabled\":false,\"theme\":{\"brightness\":91}}"})"sv))));
+    EXPECT(imported.as_object().get_bool("ok"sv).value_or(false));
+    EXPECT_EQ(imported.as_object().get_bool("enabled"sv).value(), false);
+    auto imported_options = imported.as_object().get_object("options"sv);
+    VERIFY(imported_options.has_value());
+    EXPECT_EQ(imported_options->get_object("theme"sv)->get_double_with_precision_loss("brightness"sv).value(), 91.0);
+
+    JsonObject export_request;
+    export_request.set("operation"sv, "export"sv);
+    export_request.set("options"sv, *imported_options);
+    export_request.set("enabled"sv, false);
+    auto exported = MUST(Web::Appearance::process(JsonValue(move(export_request))));
+    EXPECT(exported.as_object().get_bool("ok"sv).value_or(false));
+    auto export_text = exported.as_object().get_string("text"sv);
+    VERIFY(export_text.has_value());
+    auto export_json = MUST(JsonValue::from_string(*export_text));
+    EXPECT_EQ(export_json.as_object().get_string("format"sv).value(), "gribble-force-dark"sv);
+
+    auto default_response = MUST(Web::Appearance::process(MUST(JsonValue::from_string(R"({"operation":"defaults"})"sv))));
+    auto options = *default_response.as_object().get_object("options"sv);
+    JsonObject automation;
+    automation.set("enabled"sv, true);
+    automation.set("mode"sv, "time"sv);
+    automation.set("behavior"sv, "OnOff"sv);
+    options.set("automation"sv, move(automation));
+    JsonObject time;
+    time.set("activation"sv, "18:00"sv);
+    time.set("deactivation"sv, "09:00"sv);
+    options.set("time"sv, move(time));
+    JsonObject clock_request;
+    clock_request.set("operation"sv, "automation"sv);
+    clock_request.set("options"sv, move(options));
+    clock_request.set("systemDark"sv, false);
+    clock_request.set("localMinutes"sv, 1080);
+    clock_request.set("utcMillis"sv, 0);
+    clock_request.set("timezoneOffsetMinutes"sv, 0);
+    auto clock = MUST(Web::Appearance::process(JsonValue(move(clock_request))));
+    EXPECT(clock.as_object().get_bool("ok"sv).value_or(false));
+    EXPECT_EQ(clock.as_object().get_bool("active"sv).value(), true);
+    EXPECT_EQ(clock.as_object().get_integer<u32>("mode"sv).value(), 1u);
+}

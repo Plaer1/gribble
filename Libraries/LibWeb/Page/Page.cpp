@@ -7,7 +7,9 @@
  */
 
 #include <AK/AnyOf.h>
+#include <AK/JsonObject.h>
 #include <AK/SourceLocation.h>
+#include <AK/StringBuilder.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibAudio/RecordStream.h>
 #include <LibGC/Heap.h>
@@ -16,8 +18,11 @@
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibWeb/Bindings/CSS.h>
+#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/CSS/Parser/Parser.h>
+#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -62,6 +67,8 @@
 #include <LibWeb/Translation/DocumentTranslator.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
+#include <LibWebCommon/Appearance/PageAppearance.h>
+#include <LibWebCommon/WebView/Utilities.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
@@ -428,11 +435,14 @@ CSS::PreferredColorScheme Page::preferred_color_scheme() const
     if (m_preferred_color_scheme_override_for_testing.has_value())
         return *m_preferred_color_scheme_override_for_testing;
 
-    // Force-dark presents a dark preference, the way Android WebView's force-dark does (Chrome itself leaves the
-    // preference alone and darkens per element): a page that can style itself dark does, the color-scheme opt-out keeps
-    // the filter away from it, and only pages with no dark support get filtered.
-    if (has_local_traversable() ? local_traversable()->force_dark_enabled() : m_force_dark_for_local_roots)
+    if (m_native_appearance_policy_context.has_value()) {
+        if (m_native_appearance_preferred_color_scheme.has_value())
+            return *m_native_appearance_preferred_color_scheme;
+    } else if (has_local_traversable() ? local_traversable()->force_dark_enabled() : m_force_dark_for_local_roots) {
+        // Legacy force-dark presents a dark preference, the way Android WebView's force-dark does (Chrome itself leaves
+        // the preference alone and darkens per element).
         return CSS::PreferredColorScheme::Dark;
+    }
 
     auto preferred_color_scheme = m_client->preferred_color_scheme();
 
@@ -874,6 +884,283 @@ Vector<GC::Root<HTML::LocalNavigable>> Page::hosted_navigables() const
     for (auto const& root : local_roots())
         navigables.extend(root->hosted_inclusive_descendant_navigables());
     return navigables;
+}
+
+void Page::set_native_appearance_policy(JsonObject context, String data_id)
+{
+    set_native_appearance_preferred_color_scheme({});
+    m_native_appearance_policy_context = move(context);
+    m_native_appearance_data_id = move(data_id);
+    for (auto const& navigable : hosted_navigables()) {
+        // The new policy fully replaces the legacy automatic filter on this page. Dynamic mode installs its own theme;
+        // stylesheet/filter engines must not inherit the legacy paint resolver.
+        navigable->set_force_dark_enabled(false);
+        update_native_appearance_for(*navigable);
+    }
+}
+
+void Page::set_native_appearance_preferred_color_scheme(Optional<CSS::PreferredColorScheme> scheme)
+{
+    if (m_native_appearance_preferred_color_scheme == scheme)
+        return;
+    m_native_appearance_preferred_color_scheme = scheme;
+    invalidate_style_for_preference_change();
+}
+
+void Page::clear_native_appearance_policy()
+{
+    m_native_appearance_policy_context = {};
+    set_native_appearance_preferred_color_scheme({});
+    m_native_appearance_data_id = {};
+    for (auto const& navigable : hosted_navigables())
+        update_native_appearance_for(*navigable);
+}
+
+void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
+{
+    auto document = navigable.active_document();
+    if (!document)
+        return;
+
+    bool is_preferred_scheme_owner = navigable.is_top_level_traversable();
+    if (!is_preferred_scheme_owner && !has_local_traversable()) {
+        auto roots = local_roots();
+        is_preferred_scheme_owner = !roots.is_empty() && roots[0].ptr() == &navigable;
+    }
+    auto clear_document_appearance = [&] {
+        if (is_preferred_scheme_owner)
+            set_native_appearance_preferred_color_scheme({});
+        document->set_native_appearance_svg_filters({});
+        auto result = document->style_scope().set_native_appearance_user_style_sheet(Utf16View {});
+        if (result.is_error())
+            dbgln("Failed to clear native appearance stylesheet: {}", result.error());
+        navigable.set_native_appearance_theme({});
+    };
+
+    if (!m_native_appearance_policy_context.has_value()) {
+        clear_document_appearance();
+        return;
+    }
+
+    JsonObject request = *m_native_appearance_policy_context;
+    if (navigable.is_top_level_traversable())
+        m_native_appearance_policy_context->set("topURL"sv, document->url().serialize());
+    auto top_url_string = m_native_appearance_policy_context->get_string("topURL"sv).value_or(document->url().serialize());
+    request.set("topURL"sv, top_url_string);
+    Optional<URL::URL> top_url;
+    if (navigable.is_top_level_traversable())
+        top_url = document->url();
+    else if (auto parsed_top_url = URL::create_with_url_or_path(top_url_string.to_byte_string()); parsed_top_url.has_value())
+        top_url = move(*parsed_top_url);
+    if (auto host_overrides = m_native_appearance_policy_context->get_object("hostOverrides"sv); host_overrides.has_value()) {
+        JsonValue host_override;
+        if (top_url.has_value()) {
+            auto host = WebView::host_for_settings(*top_url);
+            if (auto value = host_overrides->get_bool(host); value.has_value())
+                host_override = *value;
+        }
+        request.set("hostOverride"sv, move(host_override));
+    }
+    request.set("operation"sv, "evaluate"sv);
+    request.set("dataId"sv, m_native_appearance_data_id);
+    request.set("url"sv, document->url().serialize());
+    request.set("isTopFrame"sv, navigable.is_top_level_traversable());
+    request.set("isPDF"sv, document->is_pdf_viewer_document());
+
+    auto evaluation = Web::Appearance::process(JsonValue { move(request) });
+    if (evaluation.is_error() || !evaluation.value().is_object()) {
+        dbgln("Native appearance evaluation failed for a hosted document");
+        clear_document_appearance();
+        return;
+    }
+
+    auto const& result = evaluation.value().as_object();
+    if (!result.get_bool("ok"sv).value_or(false) || !result.get_bool("enabled"sv).value_or(false)) {
+        clear_document_appearance();
+        return;
+    }
+
+    auto theme = result.get_object("theme"sv);
+    auto engine = result.get_string("engine"sv).value_or(String {});
+    if (!theme.has_value()) {
+        clear_document_appearance();
+        return;
+    }
+
+    Vector<DOM::Document::NativeAppearanceSvgFilter> native_svg_filters;
+    auto valid_filter_id = [](String const& id) {
+        auto view = id.bytes_as_string_view();
+        constexpr StringView main_prefix = "gribble-appearance-main-"sv;
+        constexpr StringView reverse_prefix = "gribble-appearance-reverse-"sv;
+        StringView prefix;
+        if (view.starts_with(main_prefix))
+            prefix = main_prefix;
+        else if (view.starts_with(reverse_prefix))
+            prefix = reverse_prefix;
+        else
+            return false;
+        if (!id.is_ascii() || view.length() > 96 || view.length() != prefix.length() + 16)
+            return false;
+        auto suffix = view.substring_view(prefix.length());
+        for (auto character : suffix) {
+            if (!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f')))
+                return false;
+        }
+        return true;
+    };
+    if (engine == "svgFilter"sv) {
+        if (auto svg_filters = result.get_array("svgFilters"sv); svg_filters.has_value()) {
+            for (auto const& value : svg_filters->values()) {
+                if (native_svg_filters.size() >= 2 || !value.is_object())
+                    break;
+                auto const& filter = value.as_object();
+                auto id = filter.get_string("id"sv);
+                auto matrix = filter.get_array("matrix"sv);
+                if (!id.has_value() || !valid_filter_id(*id) || !matrix.has_value() || matrix->size() != 20) {
+                    dbgln("Rejected malformed native SVG appearance filter record");
+                    continue;
+                }
+                DOM::Document::NativeAppearanceSvgFilter native_filter;
+                native_filter.id = Utf16String::from_utf8(id->bytes_as_string_view());
+                bool valid_matrix = true;
+                for (size_t index = 0; index < 20; ++index) {
+                    auto coefficient = matrix->at(index).get_float_with_precision_loss();
+                    if (!coefficient.has_value() || !__builtin_isfinite(*coefficient) || *coefficient < -32.0f || *coefficient > 32.0f) {
+                        valid_matrix = false;
+                        break;
+                    }
+                    native_filter.matrix[index] = *coefficient;
+                }
+                if (!valid_matrix) {
+                    dbgln("Rejected out-of-range native SVG appearance matrix");
+                    continue;
+                }
+                native_svg_filters.append(move(native_filter));
+            }
+        }
+    }
+    document->set_native_appearance_svg_filters(move(native_svg_filters));
+
+    auto mode = theme->get_integer<u8>("mode"sv).value_or(1);
+    if (is_preferred_scheme_owner) {
+        if (theme->get_bool("styleSystemControls"sv).value_or(true))
+            set_native_appearance_preferred_color_scheme(mode == 1 ? CSS::PreferredColorScheme::Dark : CSS::PreferredColorScheme::Light);
+        else
+            set_native_appearance_preferred_color_scheme({});
+    }
+    auto theme_color = [&](StringView key, Gfx::Color fallback) {
+        auto value = theme->get_string(key);
+        if (!value.has_value())
+            return fallback;
+        return Gfx::Color::from_string(value->bytes_as_string_view()).value_or(fallback);
+    };
+
+    auto dark_background = theme_color("darkSchemeBackgroundColor"sv, Gfx::Color { 24, 26, 27 });
+    auto dark_text = theme_color("darkSchemeTextColor"sv, Gfx::Color { 232, 230, 227 });
+    auto light_background = theme_color("lightSchemeBackgroundColor"sv, Gfx::Color { 220, 218, 215 });
+    auto light_text = theme_color("lightSchemeTextColor"sv, Gfx::Color { 24, 26, 27 });
+    auto dynamic_engine = engine == "dynamicTheme"sv;
+    auto non_static_engine = engine == "cssFilter"sv || engine == "svgFilter"sv || dynamic_engine;
+
+    auto background_variable = non_static_engine ? "#ffffff"_string : (mode == 1 ? dark_background.to_string_without_alpha() : light_background.to_string_without_alpha());
+    auto text_variable = non_static_engine ? "#000000"_string : (mode == 1 ? dark_text.to_string_without_alpha() : light_text.to_string_without_alpha());
+    auto border_variable = non_static_engine ? "#808080"_string : "#777777"_string;
+    auto selection_background_variable = non_static_engine ? "#b3d7ff"_string : "#4a78b8"_string;
+
+    StringBuilder stylesheet_builder;
+    stylesheet_builder.append(":root {"sv);
+    stylesheet_builder.appendff(
+        " --gribble-appearance-background: {}; --gribble-appearance-text: {}; --gribble-appearance-border: {}; --gribble-appearance-foreground: {}; --gribble-appearance-neutral-background: {}; --gribble-appearance-neutral-text: {}; --gribble-appearance-selection-background: {}; --gribble-appearance-selection-text: {}; }}",
+        background_variable, text_variable, border_variable, text_variable, background_variable, text_variable,
+        selection_background_variable, text_variable);
+    stylesheet_builder.append("\n"sv);
+    if (auto compatibility_stylesheet = result.get_string("stylesheet"sv); compatibility_stylesheet.has_value())
+        stylesheet_builder.append(compatibility_stylesheet->bytes_as_string_view());
+
+    if (dynamic_engine) {
+        Vector<String> invert_selectors;
+        size_t selector_bytes = 0;
+        size_t skipped_inversion_selectors = 0;
+        auto invert_values = result.get_array("invert"sv);
+        if (invert_values.has_value()) {
+            CSS::Parser::Parser selector_parser { CSS::Parser::ParsingParams { *document } };
+            for (auto const& value : invert_values->values()) {
+                if (!value.is_string()) {
+                    ++skipped_inversion_selectors;
+                    continue;
+                }
+                auto const& selector = value.as_string();
+                if (selector.is_empty() || selector.bytes().size() > 4096 || invert_selectors.size() >= 128 || selector_bytes + selector.bytes().size() > 16 * KiB) {
+                    ++skipped_inversion_selectors;
+                    continue;
+                }
+                auto utf16_selector = Utf16String::from_utf8(selector.bytes_as_string_view());
+                if (!selector_parser.parse_as_selector(utf16_selector.utf16_view()).has_value()) {
+                    ++skipped_inversion_selectors;
+                    continue;
+                }
+                selector_bytes += selector.bytes().size();
+                invert_selectors.append(selector);
+            }
+        }
+        if (skipped_inversion_selectors > 0)
+            dbgln("Ignored {} invalid or over-limit native inversion selectors", skipped_inversion_selectors);
+        if (!invert_selectors.is_empty()) {
+            StringBuilder filter;
+            if (mode == 1)
+                filter.append("invert(100%) hue-rotate(180deg)"sv);
+            auto append_filter = [&](StringView name, float value, float default_value) {
+                if (value == default_value)
+                    return;
+                if (!filter.is_empty())
+                    filter.append(' ');
+                filter.appendff("{}({}%)", name, value);
+            };
+            append_filter("brightness"sv, theme->get_float_with_precision_loss("brightness"sv).value_or(100.0f), 100.0f);
+            auto contrast = theme->get_float_with_precision_loss("contrast"sv).value_or(100.0f);
+            if (mode == 1)
+                contrast = contrast > 10.0f ? contrast - 10.0f : 0.0f;
+            append_filter("contrast"sv, contrast, 100.0f);
+            append_filter("grayscale"sv, theme->get_float_with_precision_loss("grayscale"sv).value_or(0.0f), 0.0f);
+            append_filter("sepia"sv, theme->get_float_with_precision_loss("sepia"sv).value_or(0.0f), 0.0f);
+            if (!filter.is_empty()) {
+                for (size_t index = 0; index < invert_selectors.size(); ++index) {
+                    if (index)
+                        stylesheet_builder.append(",\n"sv);
+                    stylesheet_builder.append(invert_selectors[index].bytes_as_string_view());
+                }
+                stylesheet_builder.append(" { color-scheme: only light !important; filter: "sv);
+                stylesheet_builder.append(filter.string_view());
+                stylesheet_builder.append(" !important; }\n"sv);
+            }
+        }
+    }
+
+    auto css = Utf16String::from_utf8(stylesheet_builder.string_view());
+    auto stylesheet_result = document->style_scope().set_native_appearance_user_style_sheet(css.utf16_view());
+    if (stylesheet_result.is_error()) {
+        dbgln("Rejected native appearance stylesheet: {}", stylesheet_result.error());
+        clear_document_appearance();
+        return;
+    }
+
+    if (!dynamic_engine) {
+        navigable.set_native_appearance_theme({});
+        return;
+    }
+
+    HTML::NativeAppearancePaintTheme paint_theme;
+    paint_theme.mode = mode;
+    paint_theme.brightness = theme->get_float_with_precision_loss("brightness"sv).value_or(100.0f);
+    paint_theme.contrast = theme->get_float_with_precision_loss("contrast"sv).value_or(100.0f);
+    paint_theme.grayscale = theme->get_float_with_precision_loss("grayscale"sv).value_or(0.0f);
+    paint_theme.sepia = theme->get_float_with_precision_loss("sepia"sv).value_or(0.0f);
+    paint_theme.style_system_controls = theme->get_bool("styleSystemControls"sv).value_or(true);
+    paint_theme.dark_background = dark_background;
+    paint_theme.dark_text = dark_text;
+    paint_theme.light_background = light_background;
+    paint_theme.light_text = light_text;
+    navigable.set_native_appearance_theme(paint_theme);
 }
 
 GC::Ptr<HTML::Navigable> Page::navigable_with_id(HTML::CrossProcessId id) const

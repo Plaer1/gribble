@@ -368,7 +368,16 @@ impl DisplayListRecorder {
 
     // Images use only this much of the role; what happens after is decided by classifying the image itself.
     fn force_dark_applies(&self, force_dark_role: ForceDarkRole) -> bool {
-        self.force_dark.is_some() && force_dark_role != ForceDarkRole::None
+        let Some(resolver) = self.force_dark.as_ref() else {
+            return false;
+        };
+        // The light native palette transforms page colors, but its decoded images retain authored pixels.
+        // Legacy force-dark and dynamic dark mode continue to use image classification.
+        let appearance_allows_image_filter = resolver
+            .settings()
+            .appearance_theme
+            .map_or(true, |theme| theme.mode != 0);
+        appearance_allows_image_filter && force_dark_role != ForceDarkRole::None
     }
 
     /// Resolves a fill or stroke paint through force-dark; None means the authored paint goes out unchanged.

@@ -1,8 +1,12 @@
-Dark Reader compatibility data notice
+Dark Reader compatibility policy notice
 
 The six compatibility datasets installed under
 Base/res/ladybird/dark-appearance/ were copied from Dark Reader 4.9.135
 (commit b0934c83efd992e4fa75ae497bff20ac2da8cbe9) under the MIT license.
-See the adjacent data LICENSE and NOTICE.md for provenance. The Rust policy
-parser and native integration are Ladybird code and do not depend on the Dark
-Reader runtime.
+Several generator portions in page_appearance.rs (color-matrix coefficients,
+static palette values/mixes, text exclusions and filter stylesheet structure)
+are adapted from the same version under MIT. See the adjacent data LICENSE
+and NOTICE.md for provenance.
+
+The remaining policy parser, native integration and data transport are
+Ladybird code and do not depend on the Dark Reader runtime.

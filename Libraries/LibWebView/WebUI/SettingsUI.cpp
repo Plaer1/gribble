@@ -306,6 +306,8 @@ void SettingsUI::register_interfaces()
     register_interface("exportForceDarkSettings"sv, [this](auto const& data) {
         export_force_dark_settings(data);
     });
+    register_interface("updateForceDarkData"sv, [this](auto const& data) { update_force_dark_data(data); });
+    register_interface("resetForceDarkData"sv, [this](auto const& data) { reset_force_dark_data(data); });
     register_interface("setBrowsingBehavior"sv, [this](auto const& data) {
         set_browsing_behavior(data);
     });
@@ -876,6 +878,20 @@ void SettingsUI::export_force_dark_settings(JsonValue const& data)
         }
     }
     async_send_message("forceDarkSettingsExportResult"sv, move(response));
+}
+
+void SettingsUI::update_force_dark_data(JsonValue const& data)
+{
+    Application::the().update_force_dark_data({}, force_dark_request_id(data), [weak_this = make_weak_ptr<SettingsUI>()](JsonObject status) {
+        if (auto* self = weak_this.ptr()) self->async_send_message("forceDarkDataStatus"sv, move(status));
+    });
+}
+
+void SettingsUI::reset_force_dark_data(JsonValue const& data)
+{
+    Application::the().reset_force_dark_data({}, force_dark_request_id(data), [weak_this = make_weak_ptr<SettingsUI>()](JsonObject status) {
+        if (auto* self = weak_this.ptr()) self->async_send_message("forceDarkDataStatus"sv, move(status));
+    });
 }
 
 void SettingsUI::reset_host_setting(JsonValue const& data)

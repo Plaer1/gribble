@@ -114,6 +114,7 @@
 #include <LibWeb/ReferrerPolicy/AbstractOperations.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/UIEvents/InputTypes.h>
+#include <LibWebCommon/Appearance/PageAppearance.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/Loader/UserAgent.h>
@@ -4085,14 +4086,106 @@ void ConnectionFromClient::validate_content_blockers(u64 request_id, Core::Anony
 
 void ConnectionFromClient::set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host)
 {
-    if (auto page = this->page(page_id); page.has_value() && page->page().has_local_traversable())
-        page->page().local_traversable()->set_force_dark_settings(enabled, move(per_host));
+    if (auto page = this->page(page_id); page.has_value()) {
+        page->page().clear_native_appearance_policy();
+        if (page->page().has_local_traversable())
+            page->page().local_traversable()->set_force_dark_settings(enabled, move(per_host));
+    }
 }
 
 void ConnectionFromClient::set_force_dark_for_local_roots(Web::PageId page_id, bool enabled)
 {
-    if (auto page = this->page(page_id); page.has_value() && !page->page().has_local_traversable())
+    if (auto page = this->page(page_id); page.has_value() && !page->page().has_local_traversable()) {
+        page->page().clear_native_appearance_policy();
         page->page().set_force_dark_for_local_roots(enabled);
+    }
+}
+
+void ConnectionFromClient::set_force_dark_options(Web::PageId page_id, JsonValue options, Core::AnonymousBuffer compatibility_bundle)
+{
+    auto page_client = this->page(page_id);
+    if (!page_client.has_value())
+        return;
+
+    JsonObject payload;
+    if (options.is_object())
+        payload = options.as_object();
+
+    auto use_legacy_fallback = [&] {
+        page_client->page().clear_native_appearance_policy();
+        auto enabled = payload.get_bool("enabled"sv).value_or(false);
+        if (auto host_override = payload.get("hostOverride"sv); host_override.has_value() && host_override->is_bool())
+            enabled = host_override->as_bool();
+        if (page_client->page().has_local_traversable())
+            page_client->page().local_traversable()->set_force_dark_enabled(enabled);
+        else
+            page_client->page().set_force_dark_for_local_roots(enabled);
+    };
+
+    constexpr size_t maximum_compatibility_bundle_size = 8 * MiB;
+    auto bytes = compatibility_bundle.bytes();
+    if (bytes.is_empty() || bytes.size() > maximum_compatibility_bundle_size) {
+        dbgln("Native appearance data bundle was empty or exceeded its {} byte limit", maximum_compatibility_bundle_size);
+        use_legacy_fallback();
+        return;
+    }
+
+    StringView bundle_text { reinterpret_cast<char const*>(bytes.data()), bytes.size() };
+    auto parsed_bundle = JsonValue::from_string(bundle_text);
+    if (parsed_bundle.is_error() || !parsed_bundle.value().is_object()) {
+        dbgln("Native appearance data bundle was not valid JSON");
+        use_legacy_fallback();
+        return;
+    }
+    auto const& bundle = parsed_bundle.value().as_object();
+    if (bundle.get_integer<u8>("version"sv).value_or(0) != 1 || !bundle.has_object("files"sv)) {
+        dbgln("Native appearance data bundle had an unsupported version or missing files object");
+        use_legacy_fallback();
+        return;
+    }
+
+    JsonObject load_data_request;
+    load_data_request.set("operation"sv, "loadData"sv);
+    load_data_request.set("files"sv, *bundle.get_object("files"sv));
+    auto loaded_data = Web::Appearance::process(JsonValue { move(load_data_request) });
+    if (loaded_data.is_error() || !loaded_data.value().is_object()) {
+        dbgln("Native appearance compatibility data could not be loaded");
+        use_legacy_fallback();
+        return;
+    }
+    auto const& loaded_data_object = loaded_data.value().as_object();
+    auto data_id = loaded_data_object.get_string("dataId"sv);
+    if (!loaded_data_object.get_bool("ok"sv).value_or(false) || !data_id.has_value()) {
+        dbgln("Native appearance compatibility data failed validation");
+        use_legacy_fallback();
+        return;
+    }
+
+    auto supplied_options = payload.get_object("options"sv);
+    if (!supplied_options.has_value()) {
+        dbgln("Native appearance options payload had no options object");
+        use_legacy_fallback();
+        return;
+    }
+    JsonObject normalize_request;
+    normalize_request.set("operation"sv, "normalize"sv);
+    normalize_request.set("options"sv, *supplied_options);
+    auto normalized = Web::Appearance::process(JsonValue { move(normalize_request) });
+    if (normalized.is_error() || !normalized.value().is_object()) {
+        dbgln("Native appearance options could not be normalized");
+        use_legacy_fallback();
+        return;
+    }
+    auto const& normalized_object = normalized.value().as_object();
+    auto normalized_options = normalized_object.get_object("options"sv);
+    if (!normalized_object.get_bool("ok"sv).value_or(false) || !normalized_options.has_value()) {
+        dbgln("Native appearance options failed validation");
+        use_legacy_fallback();
+        return;
+    }
+
+    payload.set("options"sv, *normalized_options);
+    page_client->page().set_native_appearance_policy(move(payload), *data_id);
 }
 
 void ConnectionFromClient::set_autoplay_settings(Web::PageId, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies)

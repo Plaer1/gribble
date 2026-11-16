@@ -1,10 +1,15 @@
-# Compatibility data provenance
+# Compatibility data and generator provenance
 
 The six compatibility datasets in this directory are copied from Dark Reader
 4.9.135, commit `b0934c83efd992e4fa75ae497bff20ac2da8cbe9`, under its MIT
 license. They are data inputs to Ladybird's native policy and are not fetched
 at runtime. The upstream license is included as `LICENSE`.
 
-The parser and native policy integration are separate Ladybird code. Any
-compatibility rules not representable by the native renderer must be reported
+Selected pure generator behavior in `page_appearance.rs` is adapted from the
+same pinned version under MIT: color-matrix coefficients, static palette
+values/mixes, text exclusions, and CSS/SVG filter stylesheet structure. The
+policy parser, indexes, native API, settings transport and lifecycle are
+Ladybird code.
+
+Compatibility rules not representable by the native renderer must be reported
 diagnostically rather than silently treated as active.

@@ -1,7 +1,8 @@
 /*
  * Copyright (c) 2026-present, the Ladybird developers.
+ * Copyright (c) 2026 Dark Reader Ltd. (ported generator portions)
  *
- * SPDX-License-Identifier: BSD-2-Clause
+ * SPDX-License-Identifier: BSD-2-Clause AND MIT
  */
 
 //! Bounded native policy for first-party website appearance. Data is provided by
@@ -104,14 +105,39 @@ fn number(value: &Value, key: &str, fallback: f64, min: f64, max: f64) -> Result
 }
 
 fn valid_color(value: &str, allow_auto: bool) -> bool {
-    if value.is_empty() || (allow_auto && value == "auto") { return true; }
+    if allow_auto && (value.is_empty() || value == "auto") { return true; }
     let hex = value.strip_prefix('#').unwrap_or("");
     (hex.len() == 6 || hex.len() == 3) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn canonical_color(value: String, key: &str, allow_auto: bool) -> Result<String, String> {
     if !valid_color(&value, allow_auto) { return Err(format!("{key} must be a 3/6 digit hex color{}", if allow_auto { " or auto" } else { "" })); }
-    if value.starts_with('#') { Ok(value.to_ascii_lowercase()) } else { Ok(value) }
+    if value.starts_with('#') {
+        let value = value.to_ascii_lowercase();
+        if value.len() == 4 {
+            let mut expanded = String::with_capacity(7);
+            expanded.push('#');
+            for digit in value[1..].chars() { expanded.push(digit); expanded.push(digit); }
+            Ok(expanded)
+        } else {
+            Ok(value)
+        }
+    } else { Ok(value) }
+}
+
+fn multiline_string(value: &Value, key: &str, fallback: &str, max: usize) -> Result<String, String> {
+    let Some(raw) = value.get(key) else { return Ok(fallback.to_owned()) };
+    let Some(raw) = raw.as_str() else { return Err(format!("{key} must be text")) };
+    if raw.len() > max || raw.chars().any(|c| c == '\0' || (c.is_control() && c != '\n' && c != '\r' && c != '\t')) {
+        return Err(format!("{key} exceeds its text limit or contains control characters"));
+    }
+    Ok(raw.to_owned())
+}
+
+fn nested_object<'a>(input: &'a Value, key: &str, fallback: &'a Value) -> Result<&'a Value, String> {
+    let value = input.get(key).unwrap_or(fallback);
+    if !value.is_object() { return Err(format!("{key} must be an object")); }
+    Ok(value)
 }
 
 fn default_theme() -> Value {
@@ -158,7 +184,7 @@ fn normalize_theme(input: &Value, inherited: &Value) -> Result<Value, String> {
         "fontFamily": string(&merged,"fontFamily","Open Sans",128)?,
         "textStroke": number(&merged,"textStroke",0.0,0.0,2.0)?,
         "engine": engine,
-        "stylesheet": string(&merged,"stylesheet","",MAX_CSS)?,
+        "stylesheet": multiline_string(&merged,"stylesheet","",MAX_CSS)?,
         "darkSchemeBackgroundColor": canonical_color(string(&merged,"darkSchemeBackgroundColor","#181a1b",8)?,"darkSchemeBackgroundColor",false)?,
         "darkSchemeTextColor": canonical_color(string(&merged,"darkSchemeTextColor","#e8e6e3",8)?,"darkSchemeTextColor",false)?,
         "lightSchemeBackgroundColor": canonical_color(string(&merged,"lightSchemeBackgroundColor","#dcdad7",8)?,"lightSchemeBackgroundColor",false)?,
@@ -204,17 +230,17 @@ fn normalize_options(input: &Value) -> Result<(Value, Vec<Value>), String> {
     let enable_pdf = boolean(input,"enableForPDF",true)?;
     let enable_files = boolean(input,"enableForFilePages",false)?;
     let change_browser_theme = boolean(input,"changeBrowserTheme",false)?;
-    let automation_input = input.get("automation").unwrap_or(&defaults["automation"]);
+    let automation_input = nested_object(input,"automation",&defaults["automation"])?;
     let automation_mode = string(automation_input,"mode","none",16)?;
     if !["none","system","time","location"].contains(&automation_mode.as_str()) { return Err("automation.mode is unsupported".into()); }
     let behavior = string(automation_input,"behavior","OnOff",16)?;
     if !["OnOff","Scheme"].contains(&behavior.as_str()) { return Err("automation.behavior is unsupported".into()); }
     let automation = json!({"enabled": boolean(automation_input,"enabled",false)?, "mode": automation_mode, "behavior": behavior});
-    let time_input = input.get("time").unwrap_or(&defaults["time"]);
+    let time_input = nested_object(input,"time",&defaults["time"])?;
     let activation = string(time_input,"activation","18:00",5)?;
     let deactivation = string(time_input,"deactivation","09:00",5)?;
     if parse_minutes(&activation).is_none() || parse_minutes(&deactivation).is_none() { return Err("time values must use HH:MM".into()); }
-    let location_input = input.get("location").unwrap_or(&defaults["location"]);
+    let location_input = nested_object(input,"location",&defaults["location"])?;
     let latitude = nullable_number(location_input,"latitude",-90.0,90.0)?;
     let longitude = nullable_number(location_input,"longitude",-180.0,180.0)?;
     let presets = normalize_profiles(object.get("presets"), true, &theme)?;
@@ -233,14 +259,21 @@ fn normalize_options(input: &Value) -> Result<(Value, Vec<Value>), String> {
         "inversion": site_fix_text(local,"inversion")?,
         "static": site_fix_text(local,"static")?
     });
-    let updates_input = input.get("updates").unwrap_or(&defaults["updates"]);
-    let interval_days = updates_input.get("intervalDays").and_then(Value::as_u64).unwrap_or(7);
+    let updates_input = nested_object(input,"updates",&defaults["updates"])?;
+    let interval_days = match updates_input.get("intervalDays") {
+        None => 7,
+        Some(value) => value.as_u64().ok_or("updates.intervalDays must be an integer")?,
+    };
     if !(1..=30).contains(&interval_days) { return Err("updates.intervalDays must be 1 through 30".into()); }
     let updates = json!({"automatic": boolean(updates_input,"automatic",false)?, "intervalDays": interval_days});
     // Settings accepted by upstream extensions but without native meaning are
     // removed with a diagnostic instead of persisting misleading state.
     for key in ["syncSettings","syncSitesFixes","enableForProtectedPages","enableContextMenus","fetchNews","previewNewDesign","previewNewestDesign"] {
         if object.contains_key(key) { diagnostics.push(json!({"field":key,"message":"Extension-only setting is not used by native browser policy and was omitted"})); }
+    }
+    let supported_keys = ["version","theme","enabledByDefault","enabledFor","disabledFor","detectDarkTheme","enableForPDF","enableForFilePages","presets","customThemes","automation","time","location","changeBrowserTheme","updates","localFixes","syncSettings","syncSitesFixes","enableForProtectedPages","enableContextMenus","fetchNews","previewNewDesign","previewNewestDesign"];
+    for key in object.keys().filter(|key| !supported_keys.contains(&key.as_str())) {
+        diagnostics.push(json!({"field":key,"message":"Unknown setting was omitted by the native policy"}));
     }
     Ok((json!({
         "version":1,"theme":theme,"enabledByDefault":enabled_by_default,
@@ -271,13 +304,14 @@ fn normalize_profiles(value: Option<&Value>, presets: bool, global_theme: &Value
         let object = entry.as_object().ok_or_else(|| "Profile entry must be an object".to_owned())?;
         let key = if presets {"urls"} else {"url"};
         let patterns = normalize_patterns(object.get(key), key)?;
-        if patterns.is_empty() { return Err(format!("Profile {key} must not be empty")); }
-        let name = string(entry,"name","",128)?;
-        if name.is_empty() { return Err("Profile name must not be empty".into()); }
-        let mut normalized = json!({"name":name,key:patterns,"theme":normalize_theme(object.get("theme").unwrap_or(global_theme),global_theme)?});
+        if !presets && patterns.is_empty() { return Err(format!("Custom theme {key} must not be empty")); }
+        let mut normalized = json!({key:patterns,"theme":normalize_theme(object.get("theme").unwrap_or(global_theme),global_theme)?});
         if presets {
+            let name = string(entry,"name","",128)?;
+            if name.is_empty() { return Err("Preset name must not be empty".into()); }
             let id = string(entry,"id","",64)?;
             if id.is_empty() { return Err("Preset id must not be empty".into()); }
+            normalized["name"] = json!(name);
             normalized["id"] = json!(id);
         } else if let Some(id) = entry.get("presetId").and_then(Value::as_str) {
             if id.len() > 64 { return Err("custom theme presetId too long".into()); }
@@ -296,7 +330,7 @@ fn validate_local_fixes(local: &Value) -> Result<(), String> {
         ("detector", &["TARGET","MATCH","NO DARK THEME","SYSTEM THEME","IFRAME"] as &[&str]),
         ("dynamic", &["INVERT","CSS","IGNORE INLINE STYLE","IGNORE IMAGE ANALYSIS","IGNORE CSS URL"]),
         ("inversion", &["INVERT","NO INVERT","REMOVE BG","CSS"]),
-        ("static", &["NEUTRAL BG","NEUTRAL BG ACTIVE","NEUTRAL TEXT","NEUTRAL TEXT ACTIVE","NEUTRAL BORDER","RED BG","RED BG ACTIVE","RED TEXT","RED TEXT ACTIVE","RED BORDER","GREEN BG","GREEN BG ACTIVE","GREEN TEXT","GREEN TEXT ACTIVE","GREEN BORDER","BLUE BG","BLUE BG ACTIVE","BLUE TEXT","BLUE TEXT ACTIVE","BLUE BORDER","FADE BG","FADE TEXT","TRANSPARENT BG","NO IMAGE","NO COMMON"]),
+        ("static", &["NEUTRAL BG","NEUTRAL BG ACTIVE","NEUTRAL TEXT","NEUTRAL TEXT ACTIVE","NEUTRAL BORDER","RED BG","RED BG ACTIVE","RED TEXT","RED TEXT ACTIVE","RED BORDER","GREEN BG","GREEN BG ACTIVE","GREEN TEXT","GREEN TEXT ACTIVE","GREEN BORDER","BLUE BG","BLUE BG ACTIVE","BLUE TEXT","BLUE TEXT ACTIVE","BLUE BORDER","FADE BG","FADE TEXT","TRANSPARENT BG","NO IMAGE","NO COMMON","INVERT"]),
     ] {
         let text = site_fix_text(local,key)?;
         if !text.trim().is_empty() {
@@ -343,7 +377,7 @@ fn local_fix_data(local: &Value) -> Result<Option<Arc<CompiledData>>, String> {
     let detector = parse_site_fixes(&files["detector-hints.config"], &["TARGET","MATCH","NO DARK THEME","SYSTEM THEME","IFRAME"])?;
     let dynamic = parse_site_fixes(&files["dynamic-theme-fixes.config"], &["INVERT","CSS","IGNORE INLINE STYLE","IGNORE IMAGE ANALYSIS","IGNORE CSS URL"])?;
     let inversion = parse_site_fixes(&files["inversion-fixes.config"], &["INVERT","NO INVERT","REMOVE BG","CSS"])?;
-    let static_theme = parse_site_fixes(&files["static-themes.config"], &["NEUTRAL BG","NEUTRAL BG ACTIVE","NEUTRAL TEXT","NEUTRAL TEXT ACTIVE","NEUTRAL BORDER","RED BG","RED BG ACTIVE","RED TEXT","RED TEXT ACTIVE","RED BORDER","GREEN BG","GREEN BG ACTIVE","GREEN TEXT","GREEN TEXT ACTIVE","GREEN BORDER","BLUE BG","BLUE BG ACTIVE","BLUE TEXT","BLUE TEXT ACTIVE","BLUE BORDER","FADE BG","FADE TEXT","TRANSPARENT BG","NO IMAGE","NO COMMON"])?;
+    let static_theme = parse_site_fixes(&files["static-themes.config"], &["NEUTRAL BG","NEUTRAL BG ACTIVE","NEUTRAL TEXT","NEUTRAL TEXT ACTIVE","NEUTRAL BORDER","RED BG","RED BG ACTIVE","RED TEXT","RED TEXT ACTIVE","RED BORDER","GREEN BG","GREEN BG ACTIVE","GREEN TEXT","GREEN TEXT ACTIVE","GREEN BORDER","BLUE BG","BLUE BG ACTIVE","BLUE TEXT","BLUE TEXT ACTIVE","BLUE BORDER","FADE BG","FADE TEXT","TRANSPARENT BG","NO IMAGE","NO COMMON","INVERT"])?;
     let counts = json!({"darkSites":dark_sites.len(),"detectorHints":detector.len(),"dynamicFixes":dynamic.len(),"inversionFixes":inversion.len(),"staticThemes":static_theme.len()});
     let (indices,wildcard_indices,nonstandard_indices) = build_indices(&detector,&dynamic,&inversion,&static_theme)?;
     let compiled = Arc::new(CompiledData { id, source_files:files.clone(),dark_sites,detector,dynamic,inversion,static_theme,schemes:json!({"light":{},"dark":{}}),counts,indices,wildcard_indices,nonstandard_indices });
@@ -405,7 +439,7 @@ fn parse_site_fixes_with_policy(text: &str, allowed: &[&str], strict_local: bool
         }
         for line in &lines[command_at..] {
             let candidate = line.trim();
-            if strict_local && looks_like_unknown_command(candidate, allowed) {
+            if looks_like_unknown_command(candidate, allowed) {
                 return Err(format!("Unsupported site-fix command: {candidate}"));
             }
         }
@@ -433,15 +467,17 @@ fn validate_site_fix_command(command: &str, content: &str, strict_local: bool) -
     }
     if !strict_local { return Ok(()); }
     match command {
-        "INVERT" | "NO INVERT" | "IGNORE INLINE STYLE" | "IGNORE IMAGE ANALYSIS" | "IGNORE CSS URL" | "TARGET" | "MATCH" => {
-            if content.trim().is_empty() { return Err(format!("{command} requires at least one selector")); }
-            validate_selector_list(content).map_err(|error| format!("{command}: {error}"))?;
-        }
         "CSS" => {
             if content.trim().is_empty() { return Err("CSS requires a non-empty stylesheet".into()); }
             validate_css_structure(content)?;
         }
-        _ => {}
+        "NO DARK THEME" | "SYSTEM THEME" | "IFRAME" | "NO COMMON" => {
+            if !content.trim().is_empty() { return Err(format!("{command} does not accept a value")); }
+        }
+        _ => {
+            if content.trim().is_empty() { return Err(format!("{command} requires at least one selector")); }
+            validate_selector_list(content).map_err(|error| format!("{command}: {error}"))?;
+        }
     }
     Ok(())
 }
@@ -616,7 +652,8 @@ fn parse_color_schemes(text: &str) -> Result<Value, String> {
             else if let Some(color) = line.strip_prefix("text: ") { fg = Some(color.to_owned()); }
             else { return Err("Unknown color scheme directive".into()); }
             if let (Some(bg), Some(fg)) = (&bg, &fg) {
-                if !valid_color(bg, false) || !valid_color(fg, false) { return Err("Color scheme contains invalid color".into()); }
+                let bg = canonical_color(bg.clone(),"color scheme background",false)?;
+                let fg = canonical_color(fg.clone(),"color scheme text",false)?;
                 let object = json!({"backgroundColor":bg,"textColor":fg});
                 if mode == "DARK" { dark.insert(name.to_owned(), object); }
                 else if mode == "LIGHT" { light.insert(name.to_owned(), object); }
@@ -656,28 +693,39 @@ fn build_indices(detector: &[SiteFix], dynamic: &[SiteFix], inversion: &[SiteFix
     Ok((indices,wildcard_indices,nonstandard_indices))
 }
 
-fn compile_data(files: HashMap<String,String>) -> Result<CompiledData,String> {
+fn compile_data(files: HashMap<String,String>) -> Result<Arc<CompiledData>,String> {
     let total = files.values().map(String::len).sum::<usize>();
     if total > MAX_TOTAL_DATA { return Err("Compatibility data exceeds the aggregate 8 MiB limit".into()); }
     for name in DATA_FILES { let text = files.get(name).ok_or_else(|| format!("Missing {name}"))?; if text.len() > MAX_FILE { return Err(format!("{name} exceeds 2 MiB")); } }
+    let id = data_fingerprint(&files);
+    {
+        let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = cache.iter().position(|data| data.id == id && data.source_files == files) {
+            let existing = cache.remove(index).expect("cache index came from the cache");
+            cache.push_front(existing.clone());
+            return Ok(existing);
+        }
+    }
     let dark_sites = files[DATA_FILES[0]].lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect::<Vec<_>>();
     for p in &dark_sites { validate_pattern(p)?; }
     let detector = parse_site_fixes(&files[DATA_FILES[1]], &["TARGET","MATCH","NO DARK THEME","SYSTEM THEME","IFRAME"])?;
     let dynamic = parse_site_fixes(&files[DATA_FILES[2]], &["INVERT","CSS","IGNORE INLINE STYLE","IGNORE IMAGE ANALYSIS","IGNORE CSS URL"])?;
     let inversion = parse_site_fixes(&files[DATA_FILES[3]], &["INVERT","NO INVERT","REMOVE BG","CSS"])?;
-    let static_theme = parse_site_fixes(&files[DATA_FILES[4]], &["NEUTRAL BG","NEUTRAL BG ACTIVE","NEUTRAL TEXT","NEUTRAL TEXT ACTIVE","NEUTRAL BORDER","RED BG","RED BG ACTIVE","RED TEXT","RED TEXT ACTIVE","RED BORDER","GREEN BG","GREEN BG ACTIVE","GREEN TEXT","GREEN TEXT ACTIVE","GREEN BORDER","BLUE BG","BLUE BG ACTIVE","BLUE TEXT","BLUE TEXT ACTIVE","BLUE BORDER","FADE BG","FADE TEXT","TRANSPARENT BG","NO IMAGE","NO COMMON"])?;
+    let static_theme = parse_site_fixes(&files[DATA_FILES[4]], &["NEUTRAL BG","NEUTRAL BG ACTIVE","NEUTRAL TEXT","NEUTRAL TEXT ACTIVE","NEUTRAL BORDER","RED BG","RED BG ACTIVE","RED TEXT","RED TEXT ACTIVE","RED BORDER","GREEN BG","GREEN BG ACTIVE","GREEN TEXT","GREEN TEXT ACTIVE","GREEN BORDER","BLUE BG","BLUE BG ACTIVE","BLUE TEXT","BLUE TEXT ACTIVE","BLUE BORDER","FADE BG","FADE TEXT","TRANSPARENT BG","NO IMAGE","NO COMMON","INVERT"])?;
     let schemes = parse_color_schemes(&files[DATA_FILES[5]])?;
     let counts = json!({"darkSites":dark_sites.len(),"detectorHints":detector.len(),"dynamicFixes":dynamic.len(),"inversionFixes":inversion.len(),"staticThemes":static_theme.len()});
     let (indices,wildcard_indices,nonstandard_indices) = build_indices(&detector,&dynamic,&inversion,&static_theme)?;
-    let id = data_fingerprint(&files);
-    let mut cached = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = cached.iter().find(|data| data.id == id && data.source_files == files) { return Ok((**existing).clone()); }
-    drop(cached);
     // Fixed-size suffix index; avoid retaining a second copy of the 900 KiB corpus in the compiled index.
-    let compiled = CompiledData { id, source_files: files, dark_sites, detector, dynamic, inversion, static_theme, schemes, counts, indices, wildcard_indices, nonstandard_indices };
-    cached = cache().lock().unwrap_or_else(|e| e.into_inner());
-    cached.push_front(Arc::new(compiled.clone()));
-    while cached.len() > 2 { cached.pop_back(); }
+    let compiled = Arc::new(CompiledData { id, source_files: files, dark_sites, detector, dynamic, inversion, static_theme, schemes, counts, indices, wildcard_indices, nonstandard_indices });
+    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    // Another thread may have completed the same load while this one parsed.
+    if let Some(index) = cache.iter().position(|data| data.id == compiled.id && data.source_files == compiled.source_files) {
+        let existing = cache.remove(index).expect("cache index came from the cache");
+        cache.push_front(existing.clone());
+        return Ok(existing);
+    }
+    cache.push_front(compiled.clone());
+    while cache.len() > 2 { cache.pop_back(); }
     Ok(compiled)
 }
 
@@ -694,17 +742,31 @@ fn candidate_indices(data: &CompiledData, url: &str, fix_count: usize) -> Vec<us
 }
 
 fn matching_fixes(data: &CompiledData, list: &[SiteFix], url: &str) -> Vec<SiteFix> {
-    let indices = candidate_indices(data, url, data.detector.len()+data.dynamic.len()+data.inversion.len()+data.static_theme.len());
-    let mut all = Vec::new(); all.extend(data.detector.iter()); all.extend(data.dynamic.iter()); all.extend(data.inversion.iter()); all.extend(data.static_theme.iter());
-    indices.into_iter().filter_map(|i| all.get(i).copied()).filter(|fix| list.iter().any(|candidate| std::ptr::eq(candidate, *fix)) && fix.patterns.iter().any(|p| pattern_match(url,p))).cloned().collect()
+    if list.is_empty() { return Vec::new(); }
+    let (offset, count) = if std::ptr::eq(list.as_ptr(), data.detector.as_ptr()) {
+        (0, data.detector.len())
+    } else if std::ptr::eq(list.as_ptr(), data.dynamic.as_ptr()) {
+        (data.detector.len(), data.dynamic.len())
+    } else if std::ptr::eq(list.as_ptr(), data.inversion.as_ptr()) {
+        (data.detector.len() + data.dynamic.len(), data.inversion.len())
+    } else if std::ptr::eq(list.as_ptr(), data.static_theme.as_ptr()) {
+        (data.detector.len() + data.dynamic.len() + data.inversion.len(), data.static_theme.len())
+    } else {
+        return Vec::new();
+    };
+    let total_count = data.detector.len()+data.dynamic.len()+data.inversion.len()+data.static_theme.len();
+    candidate_indices(data,url,total_count).into_iter()
+        .filter(|index| *index >= offset && *index < offset + count)
+        .filter_map(|index| list.get(index-offset))
+        .filter(|fix| fix.patterns.iter().any(|pattern| pattern_match(url,pattern)))
+        .cloned().collect()
 }
 
 fn list_matches(url: &str, patterns: &[String]) -> bool { patterns.iter().any(|p| pattern_match(url,p)) }
 
-fn apply_clock(data: &CompiledData, automation: &Value, time: &Value, location: &Value, system_dark: bool, local_minutes: u64, utc_millis: u64, timezone_offset: i64, enabled: &mut bool, theme: &mut Value, diagnostics: &mut Vec<Value>) -> Result<(), String> {
-    if !automation["enabled"].as_bool().unwrap_or(false) { return Ok(()); }
+fn clock_active(automation: &Value, time: &Value, location: &Value, system_dark: bool, local_minutes: u64, utc_millis: u64, timezone_offset: i64, diagnostics: &mut Vec<Value>) -> Result<Option<bool>, String> {
+    if !automation["enabled"].as_bool().unwrap_or(false) { return Ok(None); }
     let mode = automation["mode"].as_str().unwrap_or("none");
-    let behavior = automation["behavior"].as_str().unwrap_or("OnOff");
     let active = match mode {
         "system" => Some(system_dark),
         "time" => {
@@ -722,11 +784,15 @@ fn apply_clock(data: &CompiledData, automation: &Value, time: &Value, location: 
         }
         _ => None,
     };
+    Ok(active)
+}
+
+fn apply_clock(automation: &Value, time: &Value, location: &Value, system_dark: bool, local_minutes: u64, utc_millis: u64, timezone_offset: i64, enabled: &mut bool, theme: &mut Value, diagnostics: &mut Vec<Value>) -> Result<(), String> {
+    let active = clock_active(automation, time, location, system_dark, local_minutes, utc_millis, timezone_offset, diagnostics)?;
     if let Some(active) = active {
-        if behavior == "OnOff" { *enabled &= active; }
+        if automation["behavior"].as_str().unwrap_or("OnOff") == "OnOff" { *enabled = active; }
         else { theme["mode"] = json!(if active {1} else {0}); }
     }
-    let _ = data;
     Ok(())
 }
 
@@ -804,10 +870,10 @@ fn apply_named_color_schemes(data: &CompiledData, theme: &mut Value, diagnostics
 fn rewrite_compatibility_variables(css: &str) -> String {
     let mut result = css.to_owned();
     for (from, to) in [
+        ("--darkreader-neutral-text-color", "--gribble-appearance-neutral-text"),
         ("--darkreader-neutral-background", "--gribble-appearance-neutral-background"),
         ("--darkreader--neutral-background", "--gribble-appearance-neutral-background"),
         ("--darkreader-neutral-text", "--gribble-appearance-neutral-text"),
-        ("--darkreader-neutral-text-color", "--gribble-appearance-neutral-text"),
         ("--darkreader-neutral-color", "--gribble-appearance-foreground"),
         ("--darkreader-selection-background", "--gribble-appearance-selection-background"),
         ("--darkreader-selection-text", "--gribble-appearance-selection-text"),
@@ -827,6 +893,312 @@ fn rewrite_compatibility_variables(css: &str) -> String {
         }
     }
     result
+}
+
+type ColorMatrix = [[f64; 5]; 5];
+
+fn identity_matrix() -> ColorMatrix {
+    [
+        [1.0,0.0,0.0,0.0,0.0], [0.0,1.0,0.0,0.0,0.0], [0.0,0.0,1.0,0.0,0.0],
+        [0.0,0.0,0.0,1.0,0.0], [0.0,0.0,0.0,0.0,1.0],
+    ]
+}
+
+fn multiply_matrix(left: ColorMatrix, right: ColorMatrix) -> ColorMatrix {
+    let mut out = [[0.0; 5]; 5];
+    for row in 0..5 { for col in 0..5 { for k in 0..5 { out[row][col] += left[row][k] * right[k][col]; } } }
+    out
+}
+
+fn filter_matrix(theme: &Value, include_mode: bool) -> ColorMatrix {
+    let mut matrix = identity_matrix();
+    let sepia = theme["sepia"].as_f64().unwrap_or(0.0) / 100.0;
+    if sepia != 0.0 {
+        matrix = multiply_matrix(matrix, [
+            [0.393+0.607*(1.0-sepia),0.769-0.769*(1.0-sepia),0.189-0.189*(1.0-sepia),0.0,0.0],
+            [0.349-0.349*(1.0-sepia),0.686+0.314*(1.0-sepia),0.168-0.168*(1.0-sepia),0.0,0.0],
+            [0.272-0.272*(1.0-sepia),0.534-0.534*(1.0-sepia),0.131+0.869*(1.0-sepia),0.0,0.0],
+            [0.0,0.0,0.0,1.0,0.0], [0.0,0.0,0.0,0.0,1.0],
+        ]);
+    }
+    let grayscale = theme["grayscale"].as_f64().unwrap_or(0.0) / 100.0;
+    if grayscale != 0.0 {
+        matrix = multiply_matrix(matrix, [
+            [0.2126+0.7874*(1.0-grayscale),0.7152-0.7152*(1.0-grayscale),0.0722-0.0722*(1.0-grayscale),0.0,0.0],
+            [0.2126-0.2126*(1.0-grayscale),0.7152+0.2848*(1.0-grayscale),0.0722-0.0722*(1.0-grayscale),0.0,0.0],
+            [0.2126-0.2126*(1.0-grayscale),0.7152-0.7152*(1.0-grayscale),0.0722+0.9278*(1.0-grayscale),0.0,0.0],
+            [0.0,0.0,0.0,1.0,0.0], [0.0,0.0,0.0,0.0,1.0],
+        ]);
+    }
+    let contrast = theme["contrast"].as_f64().unwrap_or(100.0) / 100.0;
+    if contrast != 1.0 {
+        let t = (1.0-contrast)/2.0;
+        matrix = multiply_matrix(matrix, [[contrast,0.0,0.0,0.0,t],[0.0,contrast,0.0,0.0,t],[0.0,0.0,contrast,0.0,t],[0.0,0.0,0.0,1.0,0.0],[0.0,0.0,0.0,0.0,1.0]]);
+    }
+    let brightness = theme["brightness"].as_f64().unwrap_or(100.0) / 100.0;
+    if brightness != 1.0 {
+        matrix = multiply_matrix(matrix, [[brightness,0.0,0.0,0.0,0.0],[0.0,brightness,0.0,0.0,0.0],[0.0,0.0,brightness,0.0,0.0],[0.0,0.0,0.0,1.0,0.0],[0.0,0.0,0.0,0.0,1.0]]);
+    }
+    if include_mode && theme["mode"].as_u64() == Some(1) {
+        matrix = multiply_matrix(matrix, [[0.333,-0.667,-0.667,0.0,1.0],[-0.667,0.333,-0.667,0.0,1.0],[-0.667,-0.667,0.333,0.0,1.0],[0.0,0.0,0.0,1.0,0.0],[0.0,0.0,0.0,0.0,1.0]]);
+    }
+    matrix
+}
+
+fn apply_matrix_color(color: [u8; 3], matrix: ColorMatrix) -> [u8; 3] {
+    let input = [color[0] as f64/255.0,color[1] as f64/255.0,color[2] as f64/255.0,1.0,1.0];
+    let mut output = [0u8;3];
+    for row in 0..3 {
+        let value = (0..5).map(|col| matrix[row][col]*input[col]).sum::<f64>();
+        output[row] = (value*255.0).round().clamp(0.0,255.0) as u8;
+    }
+    output
+}
+
+fn parse_hex_color(value: &str) -> Option<[u8;3]> {
+    let value = value.strip_prefix('#')?;
+    if value.len() != 6 { return None; }
+    Some([u8::from_str_radix(&value[0..2],16).ok()?,u8::from_str_radix(&value[2..4],16).ok()?,u8::from_str_radix(&value[4..6],16).ok()?])
+}
+
+fn rgb_string(color: [u8;3]) -> String { format!("rgb({}, {}, {})",color[0],color[1],color[2]) }
+
+// The matrix coefficients, static palette values/mixes, text exclusions, and
+// filter stylesheet structure below are adapted from Dark Reader 4.9.135
+// (MIT; see PAGE_APPEARANCE_NOTICE.txt and the bundled LICENSE).
+fn filter_value(theme: &Value) -> String {
+    let mut filters = Vec::new();
+    if theme["mode"].as_u64() == Some(1) { filters.push("invert(100%) hue-rotate(180deg)".to_owned()); }
+    for (field,name,default) in [("brightness","brightness",100.0),("contrast","contrast",100.0),("grayscale","grayscale",0.0),("sepia","sepia",0.0)] {
+        let value = theme[field].as_f64().unwrap_or(default);
+        if value != default { filters.push(format!("{name}({value}%)")); }
+    }
+    filters.join(" ")
+}
+
+fn svg_filter_reference(matrix: ColorMatrix, role: &str) -> (String, Value) {
+    // IDs are paint-resource cache keys, not authorization tokens. Hash the
+    // exact f32 coefficients consumed by native painting so CSS references
+    // change whenever their matrix changes.
+    let coefficients = matrix[..4].iter().flat_map(|row| row.iter().map(|value| *value as f32)).collect::<Vec<_>>();
+    let mut hash = 0xcbf29ce484222325u64;
+    for coefficient in &coefficients {
+        for byte in coefficient.to_bits().to_le_bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    let id = format!("gribble-appearance-{role}-{hash:016x}");
+    let values = coefficients.into_iter().map(|value| json!(value)).collect::<Vec<_>>();
+    (id, Value::Array(values))
+}
+
+fn create_text_style(theme: &Value) -> String {
+    let use_font = theme["useFont"].as_bool().unwrap_or(false);
+    let stroke = theme["textStroke"].as_f64().unwrap_or(0.0);
+    if !use_font && stroke <= 0.0 { return String::new(); }
+    let excluded = ["pre","pre *","code","[aria-hidden=\"true\"]","[class*=\"fa-\"]",".fa",".fab",".fad",".fal",".far",".fas",".fass",".fasr",".fat",".icofont","[style*=\"font-\"]","[class*=\"icon\"]","[class*=\"Icon\"]","[class*=\"symbol\"]","[class*=\"Symbol\"]",".glyphicon","[class*=\"material-symbol\"]","[class*=\"material-icon\"]","mu","[class*=\"mu-\"]",".typcn","[class*=\"vjs-\"]"];
+    let mut css = format!("*:not({}) {{\n",excluded.join(", "));
+    if use_font { css.push_str(&format!("  font-family: {} !important;\n",theme["fontFamily"].as_str().unwrap_or("Open Sans"))); }
+    if stroke > 0.0 { css.push_str(&format!("  -webkit-text-stroke: {stroke}px !important;\n  text-stroke: {stroke}px !important;\n")); }
+    css.push('}'); css
+}
+
+fn join_selectors(content: Option<&String>) -> String {
+    content.map(|value| parse_array(value).join(",\n")).unwrap_or_default()
+}
+
+fn emit_rule(lines: &mut Vec<String>, selectors: &str, selector_suffix: &str, declaration: &str) {
+    if selectors.trim().is_empty() { return; }
+    lines.push(format!("{selectors}{selector_suffix} {{\n  {declaration} !important;\n}}"));
+}
+
+fn selectors_with_pseudo(selectors: &str, pseudo: &str) -> String {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index,c) in selectors.char_indices() {
+        if escaped { escaped = false; continue; }
+        if c == '\\' { escaped = true; continue; }
+        if let Some(q) = quote { if c == q { quote = None; } continue; }
+        if c == '\'' || c == '"' { quote = Some(c); continue; }
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => { chunks.push(format!("{}{pseudo}",selectors[start..index].trim())); start=index+1; }
+            _ => {}
+        }
+    }
+    if start < selectors.len() { chunks.push(format!("{}{pseudo}",selectors[start..].trim())); }
+    chunks.join(",\n")
+}
+
+fn css_filter_stylesheet(theme: &Value, is_top_frame: bool, reverse_fixes: &[SiteFix], custom_css: &str, svg: bool) -> String {
+    let filter = if svg { "url(#gribble-svg-main-filter)".to_owned() } else { filter_value(theme) };
+    let reverse = if svg { "url(#gribble-svg-reverse-filter)" } else { "invert(100%) hue-rotate(180deg)" };
+    let mut lines = vec!["@media screen {".to_owned()];
+    if is_top_frame && !filter.is_empty() { lines.push(format!("html {{\n  -webkit-filter: {filter} !important;\n  filter: {filter} !important;\n}}")); }
+    if theme["mode"].as_u64() == Some(1) {
+        let invert = reverse_fixes.iter().filter_map(|fix|fix.commands.get("INVERT")).map(|v|parse_array(v)).flatten().collect::<Vec<_>>().join(",\n");
+        let no_invert = reverse_fixes.iter().filter_map(|fix|fix.commands.get("NO INVERT")).map(|v|parse_array(v)).flatten().collect::<Vec<_>>().join(",\n");
+        let remove_bg = reverse_fixes.iter().filter_map(|fix|fix.commands.get("REMOVE BG")).map(|v|parse_array(v)).flatten().collect::<Vec<_>>().join(",\n");
+        emit_rule(&mut lines,&invert,"",&format!("-webkit-filter: {reverse}"));
+        emit_rule(&mut lines,&invert,"",&format!("filter: {reverse}"));
+        emit_rule(&mut lines,&no_invert,"","-webkit-filter: none");
+        emit_rule(&mut lines,&no_invert,"","filter: none");
+        emit_rule(&mut lines,&remove_bg,"","background: white");
+    }
+    if theme["useFont"].as_bool().unwrap_or(false) || theme["textStroke"].as_f64().unwrap_or(0.0) > 0.0 { lines.push(create_text_style(theme)); }
+    lines.push(":-webkit-full-screen, :-webkit-full-screen *, :-moz-full-screen, :-moz-full-screen *, :fullscreen, :fullscreen * {\n  -webkit-filter: none !important;\n  filter: none !important;\n}".to_owned());
+    if is_top_frame { lines.push("html {\n  background: #fff !important;\n}".to_owned()); }
+    if !custom_css.trim().is_empty() { lines.push(custom_css.to_owned()); }
+    lines.push("}".to_owned());
+    lines.join("\n")
+}
+
+fn static_palette(theme: &Value) -> HashMap<&'static str,[u8;4]> {
+    let base = if theme["mode"].as_u64() == Some(1) {
+        HashMap::from([
+            ("neutralBg",[16,20,23,255]),("neutralText",[167,158,139,255]),("redBg",[64,12,32,255]),("redText",[247,142,102,255]),
+            ("greenBg",[32,64,48,255]),("greenText",[128,204,148,255]),("blueBg",[32,48,64,255]),("blueText",[128,182,204,255]),
+            ("fadeBg",[16,20,23,128]),("fadeText",[167,158,139,128]),
+        ])
+    } else {
+        HashMap::from([
+            ("neutralBg",[255,242,228,255]),("neutralText",[0,0,0,255]),("redBg",[255,85,170,255]),("redText",[140,14,48,255]),
+            ("greenBg",[192,255,170,255]),("greenText",[0,128,0,255]),("blueBg",[173,215,229,255]),("blueText",[28,16,171,255]),
+            ("fadeBg",[0,0,0,128]),("fadeText",[0,0,0,128]),
+        ])
+    };
+    let matrix = filter_matrix(theme,false);
+    base.into_iter().map(|(key,color)| { let rgb=apply_matrix_color([color[0],color[1],color[2]],matrix); (key,[rgb[0],rgb[1],rgb[2],color[3]]) }).collect()
+}
+
+fn color_string(color: [u8;4]) -> String {
+    if color[3] == 255 { rgb_string([color[0],color[1],color[2]]) }
+    else {
+        let alpha = if color[3] == 128 { 0.5 } else { color[3] as f64 / 255.0 };
+        format!("rgba({}, {}, {}, {:.3})",color[0],color[1],color[2],alpha)
+    }
+}
+
+fn mix_color(left: [u8;4], right: [u8;3], t: f64) -> [u8;4] {
+    [
+        (left[0] as f64*(1.0-t)+right[0] as f64*t).round() as u8,
+        (left[1] as f64*(1.0-t)+right[1] as f64*t).round() as u8,
+        (left[2] as f64*(1.0-t)+right[2] as f64*t).round() as u8,
+        left[3],
+    ]
+}
+
+fn static_rule_css(theme: &Value, matches: &[SiteFix], custom_css: &str) -> String {
+    let common = matches.iter().find(|fix|fix.patterns.iter().any(|p|p=="*"));
+    let specific = matches.iter().filter(|fix|!fix.patterns.iter().any(|p|p=="*"))
+        .max_by_key(|fix|fix.patterns.iter().map(|p|p.chars().filter(|c|*c!='*').count()).max().unwrap_or(0));
+    let Some(common) = common else { return custom_css.to_owned(); };
+    let common_disabled = specific.is_some_and(|fix|fix.commands.contains_key("NO COMMON"));
+    let palette = static_palette(theme);
+    let mut lines = Vec::new();
+    let commands = [
+        ("NEUTRAL BG","neutralBg","background-color",None,false), ("NEUTRAL BG ACTIVE","neutralBg","background-color",Some([255,255,255]),true),
+        ("NEUTRAL TEXT","neutralText","color",None,false), ("NEUTRAL TEXT ACTIVE","neutralText","color",Some([255,255,255]),false),
+        ("NEUTRAL BORDER","neutralBorder","border-color",None,false),
+        ("RED BG","redBg","background-color",None,false), ("RED BG ACTIVE","redBg","background-color",Some([255,0,64]),true),
+        ("RED TEXT","redText","color",None,false), ("RED TEXT ACTIVE","redText","color",Some([255,255,0]),false), ("RED BORDER","redBorder","border-color",None,false),
+        ("GREEN BG","greenBg","background-color",None,false), ("GREEN BG ACTIVE","greenBg","background-color",Some([128,255,182]),true),
+        ("GREEN TEXT","greenText","color",None,false), ("GREEN TEXT ACTIVE","greenText","color",Some([182,255,224]),false), ("GREEN BORDER","greenBorder","border-color",None,false),
+        ("BLUE BG","blueBg","background-color",None,false), ("BLUE BG ACTIVE","blueBg","background-color",Some([0,128,255]),true),
+        ("BLUE TEXT","blueText","color",None,false), ("BLUE TEXT ACTIVE","blueText","color",Some([182,224,255]),false), ("BLUE BORDER","blueBorder","border-color",None,false),
+        ("FADE BG","fadeBg","background-color",None,false), ("FADE TEXT","fadeText","color",None,false),
+    ];
+    for fix in [(!common_disabled).then_some(common),specific].into_iter().flatten() {
+        for (command,key,property,hover,is_background) in commands {
+            let selectors = join_selectors(fix.commands.get(command));
+            if selectors.is_empty() { continue; }
+            let color = if key == "neutralBorder" { mix_color(palette["neutralBg"],palette["neutralText"][..3].try_into().unwrap(),0.5) }
+                else if key == "redBorder" { mix_color(palette["redBg"],palette["redText"][..3].try_into().unwrap(),0.5) }
+                else if key == "greenBorder" { mix_color(palette["greenBg"],palette["greenText"][..3].try_into().unwrap(),0.5) }
+                else if key == "blueBorder" { mix_color(palette["blueBg"],palette["blueText"][..3].try_into().unwrap(),0.5) }
+                else { palette[key] };
+            emit_rule(&mut lines,&selectors,"",&format!("{property}: {}",color_string(color)));
+            if let Some(hover_color) = hover {
+                let hover_value = if is_background { mix_color(color,hover_color,0.075) } else { mix_color(color,hover_color,0.25) };
+                let active_value = if is_background { mix_color(color,hover_color,0.1) } else { mix_color(color,hover_color,0.5) };
+                emit_rule(&mut lines,&selectors_with_pseudo(&selectors,":hover"),"",&format!("{property}: {}",color_string(hover_value)));
+                let active_selectors = format!("{},\n{}",selectors_with_pseudo(&selectors,":active"),selectors_with_pseudo(&selectors,":focus"));
+                emit_rule(&mut lines,&active_selectors,"",&format!("{property}: {}",color_string(active_value)));
+            }
+        }
+        let selectors = join_selectors(fix.commands.get("TRANSPARENT BG"));
+        emit_rule(&mut lines,&selectors,"","background-color: transparent");
+        let selectors = join_selectors(fix.commands.get("NO IMAGE"));
+        emit_rule(&mut lines,&selectors,"","background-image: none");
+        let selectors = join_selectors(fix.commands.get("INVERT"));
+        emit_rule(&mut lines,&selectors,"","filter: invert(100%) hue-rotate(180deg)");
+    }
+    if theme["useFont"].as_bool().unwrap_or(false) || theme["textStroke"].as_f64().unwrap_or(0.0) > 0.0 { lines.push(create_text_style(theme)); }
+    if !custom_css.trim().is_empty() { lines.push(custom_css.to_owned()); }
+    lines.join("\n")
+}
+
+fn transformed_color(value: &str, theme: &Value, apply_mode: bool) -> Option<String> {
+    let color = parse_hex_color(value)?;
+    Some(rgb_string(apply_matrix_color(color,filter_matrix(theme,apply_mode))))
+}
+
+fn rgb_to_hsl(color: [u8; 3]) -> (f64, f64, f64) {
+    let [r, g, b] = color.map(|channel| channel as f64 / 255.0);
+    let maximum = r.max(g).max(b);
+    let minimum = r.min(g).min(b);
+    let lightness = (maximum + minimum) / 2.0;
+    let delta = maximum - minimum;
+    if delta == 0.0 {
+        return (0.0, 0.0, lightness);
+    }
+    let saturation = delta / (1.0 - (2.0 * lightness - 1.0).abs());
+    let hue = if maximum == r {
+        ((g - b) / delta).rem_euclid(6.0)
+    } else if maximum == g {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    } * 60.0;
+    (hue, saturation, lightness)
+}
+
+fn theme_control_css(theme: &Value) -> String {
+    let mut lines = Vec::new();
+    let selection = theme["selectionColor"].as_str().unwrap_or("auto");
+    if selection != "" {
+        let (background, foreground) = if selection == "auto" {
+            let mut selection_theme = theme.clone();
+            selection_theme["grayscale"] = json!(0);
+            (transformed_color("#0060d4",&selection_theme,true).unwrap_or_else(|| "#0060d4".to_owned()), transformed_color("#ffffff",&selection_theme,true).unwrap_or_else(|| "#ffffff".to_owned()))
+        } else {
+            let foreground = parse_hex_color(selection).map(|rgb| {
+                let luma = (rgb[0] as f64 * 0.299 + rgb[1] as f64 * 0.587 + rgb[2] as f64 * 0.114) / 255.0;
+                if luma < 0.5 { "#ffffff" } else { "#000000" }
+            }).unwrap_or("#ffffff");
+            (selection.to_owned(), foreground.to_owned())
+        };
+        lines.push(format!("::selection,\n::-moz-selection {{\n  background-color: {background} !important;\n  color: {foreground} !important;\n}}"));
+    }
+    let scrollbar = theme["scrollbarColor"].as_str().unwrap_or("");
+    if scrollbar != "" {
+        let (thumb, track) = if scrollbar == "auto" {
+            (transformed_color("#b0b0b0",theme,true).unwrap_or_else(|| "#b0b0b0".to_owned()), transformed_color("#f1f1f1",theme,true).unwrap_or_else(|| "#f1f1f1".to_owned()))
+        } else {
+            let track = parse_hex_color(scrollbar).map(|color| {
+                let (hue, saturation, lightness) = rgb_to_hsl(color);
+                format!("hsl({hue:.2}, {:.2}%, {:.2}%)", saturation * 100.0, (lightness * 100.0 - 40.0).clamp(0.0,100.0))
+            }).unwrap_or_else(|| scrollbar.to_owned());
+            (scrollbar.to_owned(),track)
+        };
+        lines.push(format!("* {{\n  scrollbar-color: {thumb} {track} !important;\n}}"));
+    }
+    lines.join("\n")
 }
 
 fn evaluate(request: &Value) -> Result<Value,String> {
@@ -849,34 +1221,41 @@ fn evaluate(request: &Value) -> Result<Value,String> {
     let site_url_parsed = basic_parse(site_url, BasicParseOptions::new()).ok_or("topURL is invalid")?;
     let site_url = site_url_parsed.serialize(ExcludeFragment::Yes).to_owned();
     let mut theme = options["theme"].clone();
-    apply_named_color_schemes(&data, &mut theme, &mut diagnostics);
-    for custom in options["customThemes"].as_array().into_iter().flatten() {
-        if normalize_patterns(custom.get("url"),"customThemes.url")?.iter().any(|p| pattern_match(&site_url,p)) {
-            theme = custom["theme"].clone();
-            break;
-        }
+    if let Some(preset) = options["presets"].as_array().into_iter().flatten().find(|preset| {
+        preset.get("urls").and_then(Value::as_array).is_some_and(|patterns| patterns.iter().filter_map(Value::as_str).any(|pattern| pattern_match(&site_url,pattern)))
+    }) {
+        theme = preset["theme"].clone();
     }
+    if let Some(custom) = options["customThemes"].as_array().into_iter().flatten().find(|custom| {
+        custom.get("url").and_then(Value::as_array).is_some_and(|patterns| patterns.iter().filter_map(Value::as_str).any(|pattern| pattern_match(&site_url,pattern)))
+    }) {
+        theme = custom["theme"].clone();
+    }
+    apply_named_color_schemes(&data, &mut theme, &mut diagnostics);
     let enabled_by_default = options["enabledByDefault"].as_bool().unwrap_or(true);
     let explicit = match request.get("hostOverride") { None | Some(Value::Null) => None, Some(Value::Bool(value)) => Some(*value), Some(_) => return Err("hostOverride must be boolean".into()) };
     let requested_enabled = request.get("enabled").and_then(Value::as_bool).ok_or("evaluate requires enabled")?;
     let mut enabled = explicit.unwrap_or(requested_enabled && enabled_by_default);
+    let enabled_for_match = explicit.is_none() && list_matches(&site_url, &normalize_patterns(options.get("enabledFor"),"enabledFor")?);
     let mut reason = if explicit.is_some() {"explicit-host-choice"} else {"default"};
     if explicit.is_none() {
-        if list_matches(&site_url, &normalize_patterns(options.get("disabledFor"),"disabledFor")?) { enabled = false; reason = "disabled-for-site"; }
-        else if list_matches(&site_url, &normalize_patterns(options.get("enabledFor"),"enabledFor")?) { enabled = true; reason = "enabled-for-site"; }
+        if enabled_for_match { enabled = true; reason = "enabled-for-site"; }
+        else if !enabled_by_default { enabled = false; }
+        else if list_matches(&site_url, &normalize_patterns(options.get("disabledFor"),"disabledFor")?) { enabled = false; reason = "disabled-for-site"; }
     }
     let dark_site = data.dark_sites.iter().chain(local_data.iter().flat_map(|local| local.dark_sites.iter())).any(|p| pattern_match(&site_url,p));
-    if explicit.is_none() && enabled && dark_site { enabled = false; reason = "site-already-dark"; }
-    if explicit.is_none() && options["detectDarkTheme"].as_bool().unwrap_or(true) && request.get("detectedDarkTheme").and_then(Value::as_bool).unwrap_or(false) { enabled = false; reason = "native-dark-theme-detected"; }
+    if explicit.is_none() && !enabled_for_match && enabled && dark_site { enabled = false; reason = "site-already-dark"; }
+    if explicit.is_none() && !enabled_for_match && options["detectDarkTheme"].as_bool().unwrap_or(true) && request.get("detectedDarkTheme").and_then(Value::as_bool).unwrap_or(false) { enabled = false; reason = "native-dark-theme-detected"; }
     if request.get("isPDF").and_then(Value::as_bool).unwrap_or(false) && !options["enableForPDF"].as_bool().unwrap_or(true) { enabled = false; reason = "pdf-disabled"; }
     if scheme == "file" && !options["enableForFilePages"].as_bool().unwrap_or(false) { enabled = false; reason = "file-pages-disabled"; }
+    if scheme == "about" { enabled = false; reason = "protected-page"; }
     if explicit.is_none() {
         let local_minutes = request.get("localMinutes").and_then(Value::as_u64).ok_or("evaluate requires localMinutes")?;
         if local_minutes > 1439 { return Err("localMinutes must be 0 through 1439".into()); }
         let timezone_offset = request.get("timezoneOffsetMinutes").and_then(Value::as_i64).ok_or("evaluate requires timezoneOffsetMinutes")?;
         if !(-840..=840).contains(&timezone_offset) { return Err("timezoneOffsetMinutes is out of range".into()); }
-        apply_clock(&data, &options["automation"], &options["time"], &options["location"], request.get("systemDark").and_then(Value::as_bool).unwrap_or(false), local_minutes, request.get("utcMillis").and_then(Value::as_u64).ok_or("evaluate requires utcMillis")?, timezone_offset, &mut enabled, &mut theme, &mut diagnostics)?;
-        if options["automation"]["enabled"].as_bool().unwrap_or(false) { reason = "automation"; }
+        apply_clock(&options["automation"], &options["time"], &options["location"], request.get("systemDark").and_then(Value::as_bool).unwrap_or(false), local_minutes, request.get("utcMillis").and_then(Value::as_u64).ok_or("evaluate requires utcMillis")?, timezone_offset, &mut enabled, &mut theme, &mut diagnostics)?;
+        if options["automation"]["enabled"].as_bool().unwrap_or(false) && options["automation"]["mode"].as_str() != Some("none") { reason = "automation"; }
     }
     let mut dynamic_matches = matching_fixes(&data,&data.dynamic,&url);
     let mut inversion_matches = matching_fixes(&data,&data.inversion,&url);
@@ -888,22 +1267,65 @@ fn evaluate(request: &Value) -> Result<Value,String> {
         static_matches.extend(matching_fixes(local,&local.static_theme,&url));
         detector_matches.extend(matching_fixes(local,&local.detector,&url));
     }
-    let mut css = String::new();
     let user_stylesheet = theme.get("stylesheet").and_then(Value::as_str).unwrap_or("");
-    if css.len().saturating_add(user_stylesheet.len()) > MAX_CSS { return Err("User stylesheet exceeds 128 KiB".into()); }
-    css.push_str(user_stylesheet);
-    if !user_stylesheet.is_empty() { css.push('\n'); }
-    for fix in dynamic_matches.iter().chain(inversion_matches.iter()).chain(static_matches.iter()) {
-        if let Some(text) = fix.commands.get("CSS") {
-            if css.len().saturating_add(text.len()) > MAX_CSS { return Err("Matched compatibility CSS exceeds 128 KiB".into()); }
-            css.push_str(text); css.push('\n');
+    let engine = theme["engine"].as_str().unwrap_or("dynamicTheme");
+    let fix_css = |fixes: &[SiteFix]| fixes.iter().filter_map(|fix| fix.commands.get("CSS")).map(String::as_str).collect::<Vec<_>>().join("\n");
+    let custom_css = user_stylesheet.trim();
+    let mut css = match engine {
+        "dynamicTheme" => {
+            let mut chunks = vec![fix_css(&dynamic_matches), fix_css(&inversion_matches)];
+            if !custom_css.is_empty() { chunks.push(custom_css.to_owned()); }
+            let mut output = chunks.into_iter().filter(|chunk| !chunk.is_empty()).collect::<Vec<_>>().join("\n");
+            if theme["useFont"].as_bool().unwrap_or(false) || theme["textStroke"].as_f64().unwrap_or(0.0) > 0.0 {
+                output.push('\n');
+                output.push_str(&create_text_style(&theme));
+            }
+            output
         }
+        "staticTheme" => {
+            if !custom_css.is_empty() {
+                custom_css.to_owned()
+            } else {
+                static_rule_css(&theme, &static_matches, "")
+            }
+        }
+        "cssFilter" | "svgFilter" => {
+            let compat_css = if theme["mode"].as_u64() == Some(1) { fix_css(&inversion_matches) } else { String::new() };
+            let custom = [compat_css.as_str(), custom_css].into_iter().filter(|value| !value.is_empty()).collect::<Vec<_>>().join("\n");
+            css_filter_stylesheet(&theme, is_top_frame, &inversion_matches, &custom, engine == "svgFilter")
+        }
+        _ => return Err("Unsupported appearance engine".into()),
+    };
+    let controls_css = theme_control_css(&theme);
+    if !controls_css.is_empty() {
+        css.push('\n');
+        css.push_str(&controls_css);
     }
     // Native paint transforms authored colors; strip the extension interpolation wrapper.
-    css = strip_color_wrappers(&css);
-    css = rewrite_compatibility_variables(&css);
+    css = rewrite_compatibility_variables(&strip_color_wrappers(&css));
+    if css.len() > MAX_CSS { return Err("Generated appearance stylesheet exceeds 128 KiB".into()); }
     if !css.is_empty() && !css.ends_with('\n') { css.push('\n'); }
-    let (invert,no_invert,ignore_inline,ignore_images,ignore_css_url) = collect_selector_lists(&dynamic_matches,&inversion_matches);
+    // Dynamic native painting consumes only dynamic-theme rules. Inversion
+    // engine commands are already emitted by their stylesheet generators.
+    let (invert,no_invert,ignore_inline,ignore_images,ignore_css_url) = if engine == "dynamicTheme" {
+        collect_dynamic_selector_lists(&dynamic_matches)
+    } else {
+        (Vec::new(),Vec::new(),Vec::new(),Vec::new(),Vec::new())
+    };
+    let svg_filters = if enabled && engine == "svgFilter" {
+        let (main_id, main_matrix) = svg_filter_reference(filter_matrix(&theme,true),"main");
+        let (reverse_id, reverse_matrix) = svg_filter_reference([[0.333,-0.667,-0.667,0.0,1.0],[-0.667,0.333,-0.667,0.0,1.0],[-0.667,-0.667,0.333,0.0,1.0],[0.0,0.0,0.0,1.0,0.0],[0.0,0.0,0.0,0.0,1.0]],"reverse");
+        json!([
+            {"id":main_id,"matrix":main_matrix},
+            {"id":reverse_id,"matrix":reverse_matrix}
+        ])
+    } else {
+        json!([])
+    };
+    if engine == "svgFilter" {
+        css = css.replace("#gribble-svg-main-filter", &format!("#{}", svg_filters[0]["id"].as_str().unwrap_or("")));
+        css = css.replace("#gribble-svg-reverse-filter", &format!("#{}", svg_filters[1]["id"].as_str().unwrap_or("")));
+    }
     let detector_hints = detector_matches.iter().map(|fix| {
         let mut hint = Map::new();
         hint.insert("url".into(),json!(fix.patterns));
@@ -917,20 +1339,12 @@ fn evaluate(request: &Value) -> Result<Value,String> {
         Value::Object(hint)
     }).collect::<Vec<_>>();
     if !enabled { css.clear(); }
-    diagnostics.extend(Vec::<Value>::new());
-    // This policy checkpoint supplies matched compatibility CSS and complete
-    // effective theme/options. Engine-generated root transforms are emitted by
-    // the follow-up stylesheet implementation artifact.
-    if enabled && theme["engine"] != "dynamicTheme" {
-        diagnostics.push(json!({"field":"theme.engine","message":"Engine stylesheet generation is pending the next policy artifact; native dynamic paint remains available."}));
-    }
-    Ok(json!({"ok":true,"enabled":enabled,"reason":reason,"engine":theme["engine"],"theme":theme,"stylesheet":css,"invert":invert,"noInvert":no_invert,"ignoreInlineStyle":ignore_inline,"ignoreImageAnalysis":ignore_images,"ignoreCSSURL":ignore_css_url,"detectorHints":detector_hints,"diagnostics":diagnostics,"dataId":data.id,"isTopFrame":is_top_frame}))
+    Ok(json!({"ok":true,"enabled":enabled,"reason":reason,"engine":theme["engine"],"theme":theme,"stylesheet":css,"svgFilters":svg_filters,"invert":invert,"noInvert":no_invert,"ignoreInlineStyle":ignore_inline,"ignoreImageAnalysis":ignore_images,"ignoreCSSURL":ignore_css_url,"detectorHints":detector_hints,"diagnostics":diagnostics,"dataId":data.id,"isTopFrame":is_top_frame}))
 }
 
-fn collect_selector_lists(dynamic: &[SiteFix], inversion: &[SiteFix]) -> (Vec<String>,Vec<String>,Vec<String>,Vec<String>,Vec<String>) {
-    let mut invert = Vec::new(); let mut no_invert = Vec::new(); let mut inline = Vec::new(); let mut images = Vec::new(); let mut css_urls = Vec::new();
+fn collect_dynamic_selector_lists(dynamic: &[SiteFix]) -> (Vec<String>,Vec<String>,Vec<String>,Vec<String>,Vec<String>) {
+    let mut invert = Vec::new(); let no_invert = Vec::new(); let mut inline = Vec::new(); let mut images = Vec::new(); let mut css_urls = Vec::new();
     for fix in dynamic { for (command,out) in [("INVERT",&mut invert),("IGNORE INLINE STYLE",&mut inline),("IGNORE IMAGE ANALYSIS",&mut images),("IGNORE CSS URL",&mut css_urls)] { if let Some(value)=fix.commands.get(command) { out.extend(parse_array(value)); } } }
-    for fix in inversion { for (command,out) in [("INVERT",&mut invert),("NO INVERT",&mut no_invert)] { if let Some(value)=fix.commands.get(command) { out.extend(parse_array(value)); } } }
     (dedup(invert),dedup(no_invert),dedup(inline),dedup(images),dedup(css_urls))
 }
 
@@ -963,6 +1377,95 @@ fn load_data(request: &Value) -> Result<Value,String> {
     Ok(json!({"ok":true,"dataId":data.id,"schemes":data.schemes,"counts":data.counts,"diagnostics":[]}))
 }
 
+fn normalize_site_overrides(value: Option<&Value>) -> Result<Value,String> {
+    let Some(value) = value else { return Ok(json!({})); };
+    let object = value.as_object().ok_or("siteOverrides must be an object")?;
+    if object.len() > 512 { return Err("siteOverrides exceeds 512 entries".into()); }
+    let mut normalized = Map::new();
+    for (host,enabled) in object {
+        if host.is_empty() || host.len() > 2048 || host.chars().any(char::is_control) { return Err("siteOverrides contains an invalid host key".into()); }
+        validate_pattern(host).map_err(|_|format!("siteOverrides host pattern is invalid: {host}"))?;
+        let enabled = enabled.as_bool().ok_or_else(||format!("siteOverrides[{host}] must be boolean"))?;
+        normalized.insert(host.to_ascii_lowercase(),json!(enabled));
+    }
+    Ok(Value::Object(normalized))
+}
+
+fn import_settings(request: &Value) -> Result<Value,String> {
+    let text = field_string(request,"text").ok_or("import requires text")?;
+    if text.len() > MAX_REQUEST { return Err("Import text exceeds 8 MiB".into()); }
+    let imported: Value = serde_json::from_str(text).map_err(|_|"Import must be valid JSON")?;
+    let object = imported.as_object().ok_or("Import root must be an object")?;
+    let is_native = object.get("format").and_then(Value::as_str) == Some("gribble-force-dark");
+    if let Some(format) = object.get("format").and_then(Value::as_str) {
+        if format != "gribble-force-dark" { return Err("Unsupported Force Dark export format".into()); }
+    }
+    if is_native && object.get("version").and_then(Value::as_u64) != Some(1) { return Err("Unsupported Gribble Force Dark export version".into()); }
+    let raw_options = if is_native { object.get("options").ok_or("Native export is missing options")? } else { &imported };
+    if !is_native && !["theme","enabledByDefault","enabledFor","disabledFor","customThemes","presets","automation","time","location","localFixes"].iter().any(|key| raw_options.get(*key).is_some()) {
+        return Err("JSON does not contain recognized Dark Reader settings".into());
+    }
+    let (options,diagnostics) = normalize_options(raw_options)?;
+    let enabled = object.get("enabled").map(|value| value.as_bool().ok_or("enabled must be boolean")).transpose()?;
+    let site_overrides = normalize_site_overrides(object.get("siteOverrides"))?;
+    let supported = ["version","schemeVersion","format","enabled","options","theme","enabledByDefault","enabledFor","disabledFor","detectDarkTheme","enableForPDF","enableForFilePages","presets","customThemes","automation","time","location","changeBrowserTheme","updates","localFixes","siteOverrides"];
+    let mut diagnostics = diagnostics;
+    for key in object.keys().filter(|key| !supported.contains(&key.as_str())).take(32) {
+        let field = key.chars().take(128).collect::<String>();
+        diagnostics.push(json!({"field":field,"message":"This addon-specific field is not used by native Force Dark and was ignored."}));
+    }
+    if let Some(theme) = raw_options.get("theme").and_then(Value::as_object) {
+        let supported_theme = ["mode","brightness","contrast","grayscale","sepia","useFont","fontFamily","textStroke","engine","stylesheet","darkSchemeBackgroundColor","darkSchemeTextColor","lightSchemeBackgroundColor","lightSchemeTextColor","scrollbarColor","selectionColor","styleSystemControls","lightColorScheme","darkColorScheme","immediateModify"];
+        for key in theme.keys().filter(|key| !supported_theme.contains(&key.as_str())).take(32) {
+            let field = key.chars().take(128).collect::<String>();
+            diagnostics.push(json!({"field":format!("theme.{field}"),"message":"This addon-only theme field was not imported."}));
+        }
+    }
+    for (collection_name, allowed_fields) in [("presets", ["id","name","urls","theme","presetId"].as_slice()), ("customThemes", ["url","theme","presetId"].as_slice())] {
+        if let Some(entries) = raw_options.get(collection_name).and_then(Value::as_array) {
+            for (index, entry) in entries.iter().enumerate() {
+                if let Some(entry) = entry.as_object() {
+                    for key in entry.keys().filter(|key| !allowed_fields.contains(&key.as_str())).take(8) {
+                        let field = key.chars().take(96).collect::<String>();
+                        diagnostics.push(json!({"field":format!("{collection_name}[{index}].{field}"),"message":"This addon-only profile field was not imported."}));
+                    }
+                }
+            }
+        }
+    }
+    diagnostics.truncate(128);
+    let mut result = Map::new();
+    result.insert("options".into(),options);
+    result.insert("siteOverrides".into(),site_overrides);
+    result.insert("diagnostics".into(),json!(diagnostics));
+    if let Some(enabled) = enabled { result.insert("enabled".into(),json!(enabled)); }
+    Ok(Value::Object(result))
+}
+
+fn export_settings(request: &Value) -> Result<Value,String> {
+    let (options,mut diagnostics) = normalize_options(request.get("options").ok_or("export requires options")?)?;
+    let enabled = request.get("enabled").and_then(Value::as_bool).ok_or("export requires enabled boolean")?;
+    let site_overrides = normalize_site_overrides(request.get("siteOverrides"))?;
+    let exported = json!({"format":"gribble-force-dark","version":1,"enabled":enabled,"options":options,"siteOverrides":site_overrides});
+    let text = serde_json::to_string_pretty(&exported).map_err(|_|"Could not serialize Force Dark settings")?;
+    if text.len() > MAX_REQUEST { return Err("Export exceeds 8 MiB".into()); }
+    diagnostics.shrink_to_fit();
+    Ok(json!({"text":text,"diagnostics":diagnostics}))
+}
+
+fn evaluate_automation(request: &Value) -> Result<Value,String> {
+    let (options, mut diagnostics) = normalize_options(request.get("options").ok_or("automation requires options")?)?;
+    let system_dark = request.get("systemDark").and_then(Value::as_bool).ok_or("automation requires systemDark boolean")?;
+    let local_minutes = request.get("localMinutes").and_then(Value::as_u64).ok_or("automation requires localMinutes")?;
+    if local_minutes > 1439 { return Err("localMinutes must be 0 through 1439".into()); }
+    let utc_millis = request.get("utcMillis").and_then(Value::as_u64).ok_or("automation requires utcMillis")?;
+    let timezone_offset = request.get("timezoneOffsetMinutes").and_then(Value::as_i64).ok_or("automation requires timezoneOffsetMinutes")?;
+    if !(-840..=840).contains(&timezone_offset) { return Err("timezoneOffsetMinutes is out of range".into()); }
+    let active = clock_active(&options["automation"], &options["time"], &options["location"], system_dark, local_minutes, utc_millis, timezone_offset, &mut diagnostics)?;
+    let mode = active.map(|value| u64::from(value)).unwrap_or_else(|| options["theme"]["mode"].as_u64().unwrap_or(1));
+    Ok(json!({"active":active,"mode":mode,"diagnostics":diagnostics}))
+}
+
 pub fn process(input: &[u8]) -> Vec<u8> {
     if input.len() > MAX_REQUEST { return err("Appearance request exceeds 8 MiB").to_string().into_bytes(); }
     let parsed = match serde_json::from_slice::<Value>(input) { Ok(value) => value, Err(_) => return err("Appearance request is not valid JSON").to_string().into_bytes() };
@@ -974,8 +1477,9 @@ pub fn process(input: &[u8]) -> Vec<u8> {
         },
         Some("loadData") => load_data(&parsed).unwrap_or_else(err),
         Some("evaluate") => evaluate(&parsed).unwrap_or_else(err),
-        Some("import") => err("Import support is provided by the policy-v2 operation"),
-        Some("export") => err("Export support is provided by the policy-v2 operation"),
+        Some("import") => import_settings(&parsed).map_err(|e|e.to_owned()).map(|mut value| { if let Value::Object(ref mut object)=value { object.insert("ok".into(),json!(true)); } value }).unwrap_or_else(err),
+        Some("export") => export_settings(&parsed).map(|mut value| { if let Value::Object(ref mut object)=value { object.insert("ok".into(),json!(true)); } value }).unwrap_or_else(err),
+        Some("automation") => evaluate_automation(&parsed).map(|mut value| { if let Value::Object(ref mut object)=value { object.insert("ok".into(),json!(true)); } value }).unwrap_or_else(err),
         _ => err("Unknown appearance operation"),
     };
     let output = result.to_string();
@@ -987,11 +1491,13 @@ pub fn process(input: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    static EVALUATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn sample_files() -> HashMap<String,String> {
         HashMap::from([
             ("dark-sites.config".into(),"dark.example".into()),
             ("detector-hints.config".into(),"example.com\n\nNO DARK THEME\n".into()),
-            ("dynamic-theme-fixes.config".into(),"*\n\nCSS\nbody { color: ${#fff}; }\n\nINVERT\nimg.logo".into()),
+            ("dynamic-theme-fixes.config".into(),"*\n\nCSS\nbody { color: ${#fff}; }\n\nINVERT\nimg.logo\n\nIGNORE IMAGE ANALYSIS\nimg.photograph".into()),
             ("inversion-fixes.config".into(),"example.com\n\nNO INVERT\nimg.keep".into()),
             ("static-themes.config".into(),"*\n\nNO COMMON\n".into()),
             ("color-schemes.drconf".into(),"Default\n\nDARK\nbackground: #000000\ntext: #ffffff\n\nLIGHT\nbackground: #ffffff\ntext: #000000\n".into()),
@@ -1006,6 +1512,33 @@ mod tests {
         assert!(diagnostics.is_empty());
         assert!(normalize_options(&json!({"theme":{"brightness":201}})).is_err());
         assert!(normalize_options(&json!({"theme":{"contrast":"NaN"}})).is_err());
+
+        let multiline = normalize_options(&json!({"theme":{"stylesheet":".sample {\n  color: #fff;\n}"}})).unwrap().0;
+        assert_eq!(multiline["theme"]["stylesheet"], json!(".sample {\n  color: #fff;\n}"));
+        assert!(normalize_options(&json!({"theme":{"lightSchemeBackgroundColor":""}})).is_err());
+        let shorthand = normalize_options(&json!({"theme":{"lightSchemeBackgroundColor":"#AbC"}})).unwrap().0;
+        assert_eq!(shorthand["theme"]["lightSchemeBackgroundColor"], json!("#aabbcc"));
+        for invalid in [
+            json!({"automation":[]} ),
+            json!({"time":"18:00"}),
+            json!({"location":false}),
+            json!({"updates":7}),
+            json!({"updates":{"intervalDays":"7"}}),
+        ] {
+            assert!(normalize_options(&invalid).is_err(), "must reject {invalid}");
+        }
+    }
+
+    #[test]
+    fn custom_profiles_and_global_presets_use_native_shapes() {
+        let (options, _) = normalize_options(&json!({
+            "presets":[{"id":"global","name":"Global","urls":[],"theme":{"brightness":95}}],
+            "customThemes":[{"url":["example.com"],"theme":{"contrast":110}}]
+        })).unwrap();
+        assert_eq!(options["presets"][0]["urls"], json!([]));
+        assert_eq!(options["customThemes"][0]["url"], json!(["example.com"]));
+        assert!(options["customThemes"][0].get("name").is_none());
+        assert!(normalize_options(&json!({"customThemes":[{"url":[],"theme":{}}]})).is_err());
     }
 
     #[test]
@@ -1014,6 +1547,7 @@ mod tests {
         let data = compile_data(files.clone()).unwrap();
         let repeated = compile_data(files).unwrap();
         assert_eq!(data.id, repeated.id);
+        assert!(Arc::ptr_eq(&data, &repeated), "identical bundle reload should reuse the cached compiled Arc");
         let mut invalid = sample_files(); invalid.remove("static-themes.config");
         assert!(compile_data(invalid).is_err());
         assert_eq!(data.counts["dynamicFixes"], json!(1));
@@ -1038,13 +1572,16 @@ mod tests {
 
     #[test]
     fn evaluation_returns_native_enabled_reason_effective_theme_and_exceptions() {
+        let _guard = EVALUATE_TEST_LOCK.lock().unwrap();
         let data = compile_data(sample_files()).unwrap();
-        cache().lock().unwrap().push_front(Arc::new(data.clone()));
+        cache().lock().unwrap().push_front(data.clone());
         let options = defaults();
         let result = evaluate(&json!({"dataId":data.id,"options":options,"url":"https://www.example.com/","isTopFrame":true,"enabled":true,"systemDark":false,"localMinutes":600,"utcMillis":0,"timezoneOffsetMinutes":0})).unwrap();
         assert_eq!(result["enabled"], json!(true));
         assert_eq!(result["engine"], json!("dynamicTheme"));
-        assert_eq!(result["noInvert"][0], json!("img.keep"));
+        assert_eq!(result["invert"][0], json!("img.logo"));
+        assert!(result["noInvert"].as_array().unwrap().is_empty(), "inversion-fix selectors belong to CSS/SVG filter engines, not native dynamic painting");
+        assert_eq!(result["ignoreImageAnalysis"][0], json!("img.photograph"));
         assert!(result["stylesheet"].as_str().unwrap().contains("color: #fff"));
     }
 
@@ -1071,10 +1608,15 @@ mod tests {
         assert!(invalid_css_error.contains("block"), "{invalid_css_error}");
         let valid_css = json!({"dynamic":"local.example\n\nCSS\n.LOGO { color: red; }"});
         validate_local_fixes(&valid_css).unwrap();
+        let valid_static_invert = json!({"static":"local.example\n\nINVERT\nimg.logo"});
+        validate_local_fixes(&valid_static_invert).unwrap();
+        let invalid_static_selector = json!({"static":"local.example\n\nREMOVE BG\n, .logo"});
+        assert!(validate_local_fixes(&invalid_static_selector).is_err());
     }
 
     #[test]
     fn pinned_full_corpus_parses_and_exposes_all_directive_families() {
+        let _guard = EVALUATE_TEST_LOCK.lock().unwrap();
         let files = HashMap::from([
             ("dark-sites.config".into(), include_str!("../../../../Base/res/ladybird/dark-appearance/dark-sites.config").to_owned()),
             ("detector-hints.config".into(), include_str!("../../../../Base/res/ladybird/dark-appearance/detector-hints.config").to_owned()),
@@ -1084,6 +1626,7 @@ mod tests {
             ("color-schemes.drconf".into(), include_str!("../../../../Base/res/ladybird/dark-appearance/color-schemes.drconf").to_owned()),
         ]);
         let data = compile_data(files).expect("pinned complete Dark Reader corpus must parse");
+        cache().lock().unwrap().push_front(data.clone());
         assert_eq!(data.dark_sites.len(), 1315);
         assert!(data.detector.len() > 100);
         assert!(data.dynamic.len() > 1000);
@@ -1092,17 +1635,181 @@ mod tests {
         assert_eq!(data.schemes["dark"]["Default"]["backgroundColor"], json!("#181a1b"));
         assert_eq!(data.schemes["light"]["Default"]["backgroundColor"], json!("#dcdad7"));
         assert!(data.indices.len() > 500);
+        for engine in ["dynamicTheme","staticTheme","cssFilter","svgFilter"] {
+            let mut options = defaults();
+            options["theme"]["engine"] = json!(engine);
+            let result = evaluate(&json!({"dataId":data.id,"options":options,"url":"https://www.google.com/search?q=dark","topURL":"https://www.google.com/","isTopFrame":true,"enabled":true,"systemDark":false,"localMinutes":600,"utcMillis":1_700_000_000_000u64,"timezoneOffsetMinutes":0})).expect("all supported engines should evaluate the complete pinned compatibility corpus");
+            assert_eq!(result["engine"], json!(engine));
+            assert!(result["stylesheet"].as_str().unwrap().len() <= MAX_CSS);
+            assert!(!result["diagnostics"].as_array().unwrap().iter().any(|diagnostic| diagnostic["field"] == "theme.engine"));
+        }
     }
 
     #[test]
     fn dark_site_and_explicit_host_choice_precedence_are_distinct() {
+        let _guard = EVALUATE_TEST_LOCK.lock().unwrap();
         let mut files = sample_files(); files.insert("dark-sites.config".into(), "dark.example".into());
-        let data = compile_data(files).unwrap(); cache().lock().unwrap().push_front(Arc::new(data.clone()));
+        let data = compile_data(files).unwrap(); cache().lock().unwrap().push_front(data.clone());
         let options = defaults();
         let automatic = evaluate(&json!({"dataId":data.id,"options":options,"url":"https://dark.example/","isTopFrame":true,"enabled":true,"systemDark":false,"localMinutes":1,"utcMillis":0,"timezoneOffsetMinutes":0})).unwrap();
         assert_eq!(automatic["enabled"], json!(false));
         let explicit = evaluate(&json!({"dataId":data.id,"options":options,"url":"https://dark.example/","isTopFrame":true,"enabled":true,"hostOverride":true,"systemDark":false,"localMinutes":1,"utcMillis":0,"timezoneOffsetMinutes":0})).unwrap();
         assert_eq!(explicit["enabled"], json!(true));
         assert_eq!(explicit["reason"], json!("explicit-host-choice"));
+    }
+
+    #[test]
+    fn enabled_list_precedes_automatic_dark_detection_and_custom_theme_precedes_preset() {
+        let _guard = EVALUATE_TEST_LOCK.lock().unwrap();
+        let mut files = sample_files();
+        files.insert("dark-sites.config".into(), "dark.example".into());
+        files.insert("color-schemes.drconf".into(), "Default\n\nDARK\nbackground: #000000\ntext: #ffffff\n\nLIGHT\nbackground: #ffffff\ntext: #000000\n\n================================\n\nOcean\n\nDARK\nbackground: #123\ntext: #abc\n\nLIGHT\nbackground: #abcdef\ntext: #fedcba\n".into());
+        let data = compile_data(files).unwrap();
+        cache().lock().unwrap().push_front(data.clone());
+        let mut options = defaults();
+        options["enabledFor"] = json!(["dark.example"]);
+        options["disabledFor"] = json!(["dark.example"]);
+        options["presets"] = json!([{"id":"preset","name":"Preset","urls":["example.com"],"theme":{"brightness":80,"darkColorScheme":"Ocean"}}]);
+        options["customThemes"] = json!([{"url":["example.com"],"theme":{"brightness":125,"darkColorScheme":"Ocean"}}]);
+        let options = normalize_options(&options).unwrap().0;
+        let mut request = json!({"dataId":data.id,"options":options,"url":"https://dark.example/","topURL":"https://dark.example/","isTopFrame":true,"enabled":true,"detectedDarkTheme":true,"systemDark":false,"localMinutes":600,"utcMillis":0,"timezoneOffsetMinutes":0});
+        let enabled_by_list = evaluate(&request).unwrap();
+        assert_eq!(enabled_by_list["enabled"], json!(true));
+        assert_eq!(enabled_by_list["reason"], json!("enabled-for-site"));
+
+        request["url"] = json!("https://www.example.com/");
+        request["topURL"] = json!("https://www.example.com/");
+        request["detectedDarkTheme"] = json!(false);
+        let profiled = evaluate(&request).unwrap();
+        assert_eq!(profiled["theme"]["brightness"], json!(125.0));
+        assert_eq!(profiled["theme"]["darkSchemeBackgroundColor"], json!("#112233"));
+        assert_eq!(profiled["theme"]["darkSchemeTextColor"], json!("#aabbcc"));
+
+        request["url"] = json!("about:blank");
+        request["topURL"] = json!("about:blank");
+        request["hostOverride"] = json!(true);
+        let protected = evaluate(&request).unwrap();
+        assert_eq!(protected["enabled"], json!(false));
+        assert_eq!(protected["reason"], json!("protected-page"));
+    }
+
+    #[test]
+    fn compatibility_aliases_are_rewritten_longest_first() {
+        let rewritten = rewrite_compatibility_variables("color: var(--darkreader-neutral-text-color); background: var(--darkreader-neutral-background);");
+        assert!(rewritten.contains("var(--gribble-appearance-neutral-text)"));
+        assert!(rewritten.contains("var(--gribble-appearance-neutral-background)"));
+        assert!(!rewritten.contains("appearance-neutral-text-color"));
+    }
+
+    #[test]
+    fn css_filter_svg_filter_and_static_engines_emit_real_stylesheets() {
+        let mut files = sample_files();
+        files.insert("inversion-fixes.config".into(), "example.com\n\nINVERT\nimg.logo\n\nNO INVERT\nimg.keep\n\nREMOVE BG\nbody.notice".into());
+        files.insert("static-themes.config".into(), "*\n\nNEUTRAL BG\nbody\n\nNEUTRAL BG ACTIVE\nbutton\n\nNEUTRAL TEXT\np\n\nTRANSPARENT BG\n.panel\n\nNO IMAGE\n.hero\n\nINVERT\nimg.icon\n\n====================\n\nexample.com\n\nNO COMMON\n\nRED BG\n.card\n\nNEUTRAL BG ACTIVE\nbutton\n\nNO IMAGE\n.hero\n\nINVERT\nimg.icon".into());
+        let data = compile_data(files).unwrap();
+        let _guard = EVALUATE_TEST_LOCK.lock().unwrap();
+        cache().lock().unwrap().push_front(data.clone());
+        let evaluate_engine = |engine: &str, top: bool, custom_stylesheet: &str| {
+            let mut options = defaults();
+            options["theme"]["engine"] = json!(engine);
+            options["theme"]["mode"] = json!(1);
+            options["theme"]["brightness"] = json!(82);
+            options["theme"]["useFont"] = json!(true);
+            options["theme"]["fontFamily"] = json!("Gribble Test Sans");
+            options["theme"]["textStroke"] = json!(0.4);
+            options["theme"]["selectionColor"] = json!("#336699");
+            options["theme"]["scrollbarColor"] = json!("#6688aa");
+            options["theme"]["stylesheet"] = json!(custom_stylesheet);
+            evaluate(&json!({"dataId":data.id,"options":options,"url":"https://www.example.com/","topURL":"https://www.example.com/","isTopFrame":top,"enabled":true,"systemDark":false,"localMinutes":600,"utcMillis":0,"timezoneOffsetMinutes":0})).unwrap()
+        };
+
+        let css_filter = evaluate_engine("cssFilter", false, "");
+        assert!(css_filter["stylesheet"].as_str().unwrap().contains("img.logo"));
+        assert!(css_filter["stylesheet"].as_str().unwrap().contains("img.keep"));
+        assert!(css_filter["invert"].as_array().unwrap().is_empty(), "CSS filter reverse selectors are stylesheet-only");
+        assert!(css_filter["noInvert"].as_array().unwrap().is_empty());
+        assert!(css_filter["stylesheet"].as_str().unwrap().contains("::selection"));
+        assert!(css_filter["stylesheet"].as_str().unwrap().contains("scrollbar-color:"));
+        assert!(css_filter["stylesheet"].as_str().unwrap().contains("font-family: Gribble Test Sans"));
+        assert!(!css_filter["stylesheet"].as_str().unwrap().contains("html {\n  -webkit-filter:"), "embedded documents must not receive a second whole-page filter");
+        assert!(!css_filter["diagnostics"].as_array().unwrap().iter().any(|d| d["field"] == "theme.engine"));
+        let css_top = evaluate_engine("cssFilter", true, "");
+        assert!(css_top["stylesheet"].as_str().unwrap().contains("html {\n  -webkit-filter:"));
+        let svg = evaluate_engine("svgFilter", true, "");
+        let svg_filters = svg["svgFilters"].as_array().unwrap();
+        assert_eq!(svg_filters.len(), 2);
+        for descriptor in svg_filters {
+            let id = descriptor["id"].as_str().unwrap();
+            let prefix = if id.starts_with("gribble-appearance-main-") { "gribble-appearance-main-" } else { "gribble-appearance-reverse-" };
+            assert_eq!(id.strip_prefix(prefix).unwrap().len(), 16);
+            assert!(id.strip_prefix(prefix).unwrap().bytes().all(|byte| byte.is_ascii_hexdigit()));
+            let matrix = descriptor["matrix"].as_array().unwrap();
+            assert_eq!(matrix.len(), 20);
+            assert!(matrix.iter().all(|value| value.as_f64().is_some_and(|number| number.is_finite() && (-32.0..=32.0).contains(&number))));
+            assert!(svg["stylesheet"].as_str().unwrap().contains(&format!("url(#{id})")));
+        }
+        assert!(!svg["stylesheet"].as_str().unwrap().contains("data:"), "SVG filters are native document paint resources, never data URI fetches");
+        assert!(svg["invert"].as_array().unwrap().is_empty());
+        assert!(svg["noInvert"].as_array().unwrap().is_empty());
+
+        let static_theme = evaluate_engine("staticTheme", true, "");
+        let static_css = static_theme["stylesheet"].as_str().unwrap();
+        assert!(static_css.contains(".card {"));
+        assert!(!static_css.contains("body {"), "site NO COMMON must suppress only the common static rules");
+        assert!(static_css.contains("button:hover"));
+        assert!(static_css.contains("button:active"));
+        assert!(static_css.contains("background-image: none"));
+        assert!(static_css.contains("img.icon"));
+        assert!(static_theme["invert"].as_array().unwrap().is_empty(), "static INVERT is stylesheet-only");
+        let custom = evaluate_engine("staticTheme", true, ".manual { color: #fff; }");
+        assert!(custom["stylesheet"].as_str().unwrap().contains(".manual"));
+        assert!(!custom["stylesheet"].as_str().unwrap().contains(".card {"), "a supplied static stylesheet replaces generated site rules, matching the source engine");
+    }
+
+    #[test]
+    fn import_export_roundtrip_native_and_dark_reader_settings() {
+        let imported = import_settings(&json!({"text":r##"{"enabled":false,"theme":{"engine":"cssFilter","mode":1,"brightness":88,"selectionColor":"#123456","injectionMode":"dynamic"},"enabledByDefault":true,"disabledFor":["example.com"],"enableContextMenus":true}"##})).unwrap();
+        assert_eq!(imported["enabled"], json!(false));
+        assert_eq!(imported["options"]["theme"]["engine"], json!("cssFilter"));
+        assert_eq!(imported["options"]["theme"]["selectionColor"], json!("#123456"));
+        assert_eq!(imported["options"]["disabledFor"], json!(["example.com"]));
+        assert!(imported["diagnostics"].as_array().unwrap().iter().any(|item| item["field"] == "enableContextMenus"));
+        assert!(imported["diagnostics"].as_array().unwrap().iter().any(|item| item["field"] == "theme.injectionMode"));
+
+        let exported = export_settings(&json!({"options":imported["options"],"enabled":false,"siteOverrides":{"example.com":true}})).unwrap();
+        let roundtrip = import_settings(&json!({"text":exported["text"]})).unwrap();
+        assert_eq!(roundtrip["options"], imported["options"]);
+        assert_eq!(roundtrip["enabled"], json!(false));
+        assert_eq!(roundtrip["siteOverrides"]["example.com"], json!(true));
+        assert!(import_settings(&json!({"text":"{\"format\":\"unknown\"}"})).is_err());
+        assert!(import_settings(&json!({"text":"[]"})).is_err());
+        let public_import = serde_json::from_slice::<Value>(&process(br#"{"operation":"import","text":"{\"theme\":{\"brightness\":91}}"}"#)).unwrap();
+        assert_eq!(public_import["ok"], json!(true));
+        let public_export = serde_json::from_slice::<Value>(&process(br#"{"operation":"export","options":{"theme":{"brightness":91}},"enabled":true}"#)).unwrap();
+        assert_eq!(public_export["ok"], json!(true));
+    }
+
+    #[test]
+    fn automation_operation_returns_clock_decision_without_site_policy() {
+        let mut options = defaults();
+        options["automation"] = json!({"enabled":true,"mode":"time","behavior":"OnOff"});
+        options["time"] = json!({"activation":"18:00","deactivation":"09:00"});
+        let request = |local_minutes| json!({"operation":"automation","options":options,"systemDark":false,"localMinutes":local_minutes,"utcMillis":0,"timezoneOffsetMinutes":0});
+        let active = evaluate_automation(&request(1080)).unwrap();
+        assert_eq!(active["active"], json!(true));
+        assert_eq!(active["mode"], json!(1));
+        let inactive = evaluate_automation(&request(540)).unwrap();
+        assert_eq!(inactive["active"], json!(false));
+        assert_eq!(inactive["mode"], json!(0));
+        let public_automation = serde_json::from_slice::<Value>(&process(br#"{"operation":"automation","options":{"automation":{"enabled":true,"mode":"system","behavior":"Scheme"}},"systemDark":true,"localMinutes":600,"utcMillis":0,"timezoneOffsetMinutes":0}"#)).unwrap();
+        assert_eq!(public_automation["ok"], json!(true));
+        assert_eq!(public_automation["active"], json!(true));
+        assert_eq!(public_automation["mode"], json!(1));
+
+        options["automation"] = json!({"enabled":true,"mode":"location","behavior":"Scheme"});
+        let missing_location = evaluate_automation(&json!({"options":options,"systemDark":false,"localMinutes":600,"utcMillis":0,"timezoneOffsetMinutes":0})).unwrap();
+        assert!(missing_location["active"].is_null());
+        assert_eq!(missing_location["mode"], json!(1));
+        assert!(!missing_location["diagnostics"].as_array().unwrap().is_empty());
     }
 }

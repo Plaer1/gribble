@@ -387,6 +387,7 @@ void ViewImplementation::did_change_active_document(Badge<CanonicalTraversable>)
     ignore_pending_permission_prompts();
     report_permission_presence();
     m_permissions_requested_by_page.clear();
+    force_dark_compatibility_data_changed();
     set_title(Utf16String::from_utf8(url().serialize()));
     set_favicon({});
     did_update_url();
@@ -1695,7 +1696,11 @@ static void send_force_dark(WebContentPage const& page)
     options.set("enabled"sv, settings.enable_force_dark);
     auto host = page.view().current_host_for_settings();
     options.set("hostOverride"sv, settings.force_dark_per_host.get(host).map([](bool value) { return JsonValue { value }; }).value_or(JsonValue {}));
-    options.set("systemDark"sv, page.view().system_is_dark());
+    JsonObject host_overrides;
+    for (auto const& [host, enabled] : settings.force_dark_per_host)
+        host_overrides.set(host, enabled);
+    options.set("hostOverrides"sv, move(host_overrides));
+    options.set("systemDark"sv, Application::the().system_prefers_dark());
     options.set("localMinutes"sv, static_cast<i64>(local_day_seconds / 60));
     options.set("utcMillis"sv, now.milliseconds_since_epoch());
     options.set("timezoneOffsetMinutes"sv, offset.to_seconds() / 60);

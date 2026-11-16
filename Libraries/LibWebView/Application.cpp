@@ -6,6 +6,7 @@
 
 #include <AK/AnyOf.h>
 #include <AK/Checked.h>
+#include <AK/CharacterTypes.h>
 #include <AK/Debug.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
@@ -42,6 +43,9 @@
 #include <LibRequests/RequestControlClient.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
+#if !defined(AK_OS_WINDOWS)
+#    include <unistd.h>
+#endif
 #include <LibWebCommon/Appearance/PageAppearance.h>
 #include <LibWebCommon/CSS/PropertyList.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
@@ -141,6 +145,20 @@ static ErrorOr<Core::AnonymousBuffer> create_dynamic_content_blocking_rules_buff
 static constexpr size_t maximum_content_blocker_list_update_attempts = 8;
 
 Application* Application::s_the = nullptr;
+
+struct Application::ForceDarkDataUpdate {
+    u64 generation { 0 };
+    Optional<String> request_id;
+    Function<void(JsonObject)> on_status;
+    RefPtr<Requests::Request> request;
+    RefPtr<Core::Timer> timeout;
+    JsonObject files;
+    String commit;
+    size_t file_index { 0 };
+    size_t total_bytes { 0 };
+    ByteBuffer body;
+    bool response_ok { false };
+};
 
 static constexpr double default_display_refresh_rate = 60.0;
 
@@ -924,19 +942,183 @@ void Application::create_mach_port_server([[maybe_unused]] ByteString const& pro
 #endif
 }
 
+static constexpr Array<StringView, 6> FORCE_DARK_RESOURCE_NAMES {
+    "dark-sites.config"sv,
+    "detector-hints.config"sv,
+    "dynamic-theme-fixes.config"sv,
+    "inversion-fixes.config"sv,
+    "static-themes.config"sv,
+    "color-schemes.drconf"sv,
+};
+
+static ByteString force_dark_data_cache_path(Profile const& profile)
+{
+    auto directory = LexicalPath::join(profile.paths().data, "Appearance"sv);
+    return LexicalPath::join(directory, "force-dark-data.json"sv).string();
+}
+
+ErrorOr<void> Application::activate_force_dark_data(JsonObject files, String source, String commit, Optional<UnixDateTime> updated_at)
+{
+    JsonObject request;
+    request.set("operation"sv, "loadData"sv);
+    request.set("files"sv, files);
+    auto result = TRY(Web::Appearance::process(JsonValue { move(request) }));
+    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false))
+        return Error::from_string_literal("Force-dark compatibility data failed validation");
+    auto data_id = result.as_object().get_string("dataId"sv);
+    auto counts = result.as_object().get_object("counts"sv);
+    auto schemes = result.as_object().get_object("schemes"sv);
+    if (!data_id.has_value() || !counts.has_value() || !schemes.has_value())
+        return Error::from_string_literal("Force-dark data validator returned incomplete metadata");
+
+    JsonObject bundle;
+    bundle.set("version"sv, 1);
+    bundle.set("files"sv, files);
+    auto serialized_bundle = JsonValue { move(bundle) }.serialized();
+    if (serialized_bundle.bytes().size() > 8 * MiB)
+        return Error::from_string_literal("Force-dark compatibility bundle exceeds 8 MiB");
+    auto shared_buffer = TRY(Core::AnonymousBuffer::create_with_size(serialized_bundle.bytes().size()));
+    serialized_bundle.bytes().copy_to(Bytes { shared_buffer.data<u8>(), shared_buffer.size() });
+
+    m_force_dark_compatibility_bundle = move(shared_buffer);
+    m_force_dark_data_files = move(files);
+    m_force_dark_data_commit = move(commit);
+    m_force_dark_data_updated_at = updated_at;
+    m_force_dark_data_status.clear();
+    m_force_dark_data_status.set("state"sv, source == "remote"sv ? "ready"sv : source == "cache"sv ? "ready"sv : "bundled"sv);
+    m_force_dark_data_status.set("source"sv, source);
+    m_force_dark_data_status.set("dataRevision"sv, *data_id);
+    m_force_dark_data_status.set("error"sv, JsonValue {});
+    m_force_dark_data_status.set("updatedAt"sv, updated_at.has_value() ? JsonValue { updated_at->milliseconds_since_epoch() } : JsonValue {});
+    m_force_dark_data_status.set("lastCheckedAt"sv, m_force_dark_data_last_checked_at.has_value() ? JsonValue { m_force_dark_data_last_checked_at->milliseconds_since_epoch() } : JsonValue {});
+    m_force_dark_data_status.set("counts"sv, *counts);
+    m_force_dark_data_status.set("schemes"sv, *schemes);
+    return {};
+}
+
+ErrorOr<void> Application::persist_force_dark_data(JsonObject const& files, StringView commit, UnixDateTime updated_at, UnixDateTime last_checked_at)
+{
+    auto path = force_dark_data_cache_path(profile());
+    auto directory = LexicalPath::dirname(path);
+    TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
+
+    JsonObject record;
+    record.set("version"sv, 1);
+    record.set("commit"sv, commit);
+    record.set("updatedAt"sv, updated_at.milliseconds_since_epoch());
+    record.set("lastCheckedAt"sv, last_checked_at.milliseconds_since_epoch());
+    record.set("files"sv, files);
+    auto serialized = JsonValue { move(record) }.serialized();
+    if (serialized.bytes().size() > 8 * MiB)
+        return Error::from_string_literal("Force-dark cache exceeds 8 MiB");
+
+#if defined(AK_OS_WINDOWS)
+    return Error::from_string_literal("Atomic force-dark cache replacement is unavailable on this platform");
+#else
+    StringBuilder template_builder;
+    template_builder.append(path);
+    template_builder.append(".tmp.XXXXXX"sv);
+    auto template_text = TRY(template_builder.to_string());
+    auto template_length = template_text.bytes().size();
+    int temporary_fd = -1;
+    auto mutable_template = TRY(ByteString::create_and_overwrite(template_length + 1, [&](Bytes bytes) -> ErrorOr<void> {
+        memcpy(bytes.data(), template_text.bytes().data(), template_length);
+        bytes[template_length] = '\0';
+        temporary_fd = TRY(Core::System::mkstemp(Span<char> { reinterpret_cast<char*>(bytes.data()), bytes.size() }));
+        return {};
+    }));
+    auto temporary_path = StringView { mutable_template.bytes().data(), template_length };
+    ArmedScopeGuard remove_temporary = [&] {
+        if (temporary_fd >= 0)
+            (void)Core::System::close(temporary_fd);
+        (void)Core::System::unlink(temporary_path);
+    };
+    auto file = TRY(Core::File::adopt_fd(temporary_fd, Core::File::OpenMode::Write));
+    temporary_fd = -1;
+    TRY(file->write_until_depleted(serialized.bytes()));
+    if (::fsync(file->fd()) < 0)
+        return Error::from_errno(errno);
+    file->close();
+    TRY(Core::System::rename(temporary_path, path));
+    remove_temporary.disarm();
+    return {};
+#endif
+}
+
+ErrorOr<void> Application::load_bundled_force_dark_data_files(JsonObject& files) const
+{
+    for (auto filename : FORCE_DARK_RESOURCE_NAMES) {
+        auto resource = TRY(Core::Resource::load_from_uri(MUST(String::formatted("resource://ladybird/dark-appearance/{}", filename))));
+        if (!resource->is_file()) return Error::from_string_literal("A bundled force-dark resource is not a file");
+        if (resource->data().size() > 2 * MiB) return Error::from_string_literal("A bundled force-dark resource exceeds 2 MiB");
+        auto contents = TRY(String::from_utf8(StringView { reinterpret_cast<char const*>(resource->data().data()), resource->data().size() }));
+        if (contents.contains('\0')) return Error::from_string_literal("A bundled force-dark resource contains NUL bytes");
+        files.set(filename, move(contents));
+    }
+    return {};
+}
+
 ErrorOr<void> Application::load_force_dark_compatibility_data()
 {
-    static constexpr Array<StringView, 6> resource_names {
-        "dark-sites.config"sv,
-        "detector-hints.config"sv,
-        "dynamic-theme-fixes.config"sv,
-        "inversion-fixes.config"sv,
-        "static-themes.config"sv,
-        "color-schemes.drconf"sv,
-    };
+    auto cache_path = force_dark_data_cache_path(profile());
+    if (auto cached = Core::File::open(cache_path, Core::File::OpenMode::Read); !cached.is_error()) {
+        auto size = cached.value()->size();
+        if (!size.is_error() && size.value() <= 8 * MiB) {
+            auto bytes = TRY(ByteBuffer::create_uninitialized(size.value()));
+            if (!cached.value()->read_until_filled(bytes.bytes()).is_error()) {
+                auto parsed = JsonValue::from_string(StringView { reinterpret_cast<char const*>(bytes.data()), bytes.size() });
+                if (!parsed.is_error() && parsed.value().is_object()) {
+                    auto const& object = parsed.value().as_object();
+                    auto version = object.get_u32("version"sv);
+                    auto commit = object.get_string("commit"sv);
+                    auto files = object.get_object("files"sv);
+                    auto updated_at = object.get_i64("updatedAt"sv);
+                    auto last_checked = object.get_i64("lastCheckedAt"sv);
+                    bool valid_commit = commit.has_value() && commit->bytes().size() == 40;
+                    if (valid_commit) {
+                        for (auto byte : commit->bytes()) {
+                            if (!is_ascii_hex_digit(byte)) {
+                                valid_commit = false;
+                                break;
+                            }
+                        }
+                    }
+                    auto now_ms = UnixDateTime::now().milliseconds_since_epoch();
+                    constexpr i64 one_day_ms = 24 * 60 * 60 * 1000;
+                    bool valid_timestamps = updated_at.has_value() && last_checked.has_value()
+                        && *updated_at > 0 && *last_checked >= *updated_at
+                        && *last_checked <= now_ms + one_day_ms;
+                    bool valid_files = files.has_value() && files->size() == FORCE_DARK_RESOURCE_NAMES.size();
+                    if (valid_files) {
+                        size_t total_bytes = 0;
+                        for (auto filename : FORCE_DARK_RESOURCE_NAMES) {
+                            auto contents = files->get_string(filename);
+                            if (!contents.has_value() || contents->bytes().size() > 2 * MiB || contents->contains('\0')) {
+                                valid_files = false;
+                                break;
+                            }
+                            total_bytes += contents->bytes().size();
+                            if (total_bytes > 8 * MiB) {
+                                valid_files = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (version.has_value() && *version == 1u && valid_commit && valid_timestamps && valid_files) {
+                        if (auto result = activate_force_dark_data(*files, "cache"_string, *commit, UnixDateTime::from_milliseconds_since_epoch(*updated_at)); !result.is_error()) {
+                            m_force_dark_data_last_checked_at = UnixDateTime::from_milliseconds_since_epoch(*last_checked);
+                            m_force_dark_data_status.set("lastCheckedAt"sv, *last_checked);
+                            return {};
+                        }
+                    }
+                }
+            }
+        }
+        warnln("Ignoring invalid or unreadable cached force-dark data; using bundled data");
+    }
 
     JsonObject files;
-    for (auto filename : resource_names) {
+    for (auto filename : FORCE_DARK_RESOURCE_NAMES) {
         auto resource = TRY(Core::Resource::load_from_uri(MUST(String::formatted("resource://ladybird/dark-appearance/{}", filename))));
         if (!resource->is_file())
             return Error::from_string_literal("A bundled force-dark resource is not a file");
@@ -947,37 +1129,133 @@ ErrorOr<void> Application::load_force_dark_compatibility_data()
             return Error::from_string_literal("A bundled force-dark resource contains NUL bytes");
         files.set(filename, move(contents));
     }
+    return activate_force_dark_data(move(files), "bundled"_string, {}, {});
+}
 
-    JsonObject request;
-    request.set("operation"sv, "loadData"sv);
-    request.set("files"sv, files);
-    auto result = TRY(Web::Appearance::process(JsonValue { move(request) }));
-    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false))
-        return Error::from_string_literal("Bundled force-dark data failed validation");
-    auto data_id = result.as_object().get_string("dataId"sv);
-    auto counts = result.as_object().get_object("counts"sv);
-    auto schemes = result.as_object().get_object("schemes"sv);
-    if (!data_id.has_value() || !counts.has_value() || !schemes.has_value())
-        return Error::from_string_literal("Force-dark data validator returned incomplete metadata");
+static constexpr size_t maximum_force_dark_commit_response_size = 64 * KiB;
+static constexpr size_t maximum_force_dark_resource_size = 2 * MiB;
+static constexpr size_t maximum_force_dark_update_size = 8 * MiB;
+static constexpr Array<StringView, 6> force_dark_remote_resource_names {
+    "dark-sites.config"sv, "detector-hints.config"sv, "dynamic-theme-fixes.config"sv,
+    "inversion-fixes.config"sv, "static-themes.config"sv, "color-schemes.drconf"sv,
+};
 
-    JsonObject bundle;
-    bundle.set("version"sv, 1);
-    bundle.set("files"sv, move(files));
-    auto serialized_bundle = JsonValue { move(bundle) }.serialized();
-    auto shared_buffer = TRY(Core::AnonymousBuffer::create_with_size(serialized_bundle.bytes().size()));
-    serialized_bundle.bytes().copy_to(Bytes { shared_buffer.data<u8>(), shared_buffer.size() });
+void Application::notify_force_dark_data_status()
+{
+    if (!m_force_dark_data_update || !m_force_dark_data_update->on_status) return;
+    auto status = m_force_dark_data_status;
+    status.set("completedFiles"sv, m_force_dark_data_update->file_index);
+    status.set("totalFiles"sv, force_dark_remote_resource_names.size());
+    if (m_force_dark_data_update->request_id.has_value()) status.set("requestId"sv, *m_force_dark_data_update->request_id);
+    m_force_dark_data_update->on_status(move(status));
+}
 
-    m_force_dark_compatibility_bundle = move(shared_buffer);
-    m_force_dark_data_status.clear();
-    m_force_dark_data_status.set("state"sv, "bundled"sv);
-    m_force_dark_data_status.set("source"sv, "bundled"sv);
-    m_force_dark_data_status.set("dataRevision"sv, *data_id);
-    m_force_dark_data_status.set("error"sv, JsonValue {});
-    m_force_dark_data_status.set("updatedAt"sv, JsonValue {});
-    m_force_dark_data_status.set("lastCheckedAt"sv, JsonValue {});
-    m_force_dark_data_status.set("counts"sv, *counts);
-    m_force_dark_data_status.set("schemes"sv, *schemes);
-    return {};
+bool Application::is_current_force_dark_data_update(u64 generation) const
+{
+    return m_force_dark_data_update && m_force_dark_data_update->generation == generation && m_force_dark_data_update_generation == generation;
+}
+
+void Application::update_force_dark_data(Badge<SettingsUI>, Optional<String> request_id, Function<void(JsonObject)> on_status)
+{
+    if (m_force_dark_data_update) {
+        auto status=m_force_dark_data_status; status.set("state"sv,"error"sv); status.set("error"sv,"A force-dark data update is already running"sv);
+        if(request_id.has_value())status.set("requestId"sv,*request_id); on_status(move(status)); return;
+    }
+    VERIFY(m_force_dark_data_update_generation < NumericLimits<u64>::max());
+    auto generation=++m_force_dark_data_update_generation;
+    m_force_dark_data_update=make<ForceDarkDataUpdate>();
+    m_force_dark_data_update->generation=generation; m_force_dark_data_update->request_id=move(request_id); m_force_dark_data_update->on_status=move(on_status);
+    m_force_dark_data_status.set("state"sv,"checking"sv); m_force_dark_data_status.set("error"sv,JsonValue {});
+    notify_force_dark_data_status(); start_force_dark_data_update_attempt(generation);
+}
+
+void Application::start_force_dark_data_update_attempt(u64 generation)
+{
+    if(!is_current_force_dark_data_update(generation)) return;
+    auto& update=*m_force_dark_data_update; URL::URL url;
+    if(update.commit.is_empty()) {
+        auto parsed=URL::Parser::basic_parse("https://api.github.com/repos/darkreader/darkreader/commits/main"sv);
+        if(!parsed.has_value()){finish_force_dark_data_update(generation,"The fixed GitHub commit URL is invalid"_string);return;}
+        url=parsed.release_value();
+    } else {
+        if(update.file_index>=force_dark_remote_resource_names.size()){finish_force_dark_data_update(generation,"Invalid force-dark resource index"_string);return;}
+        auto uri=MUST(String::formatted("https://raw.githubusercontent.com/darkreader/darkreader/{}/src/config/{}",update.commit,force_dark_remote_resource_names[update.file_index]));
+        auto parsed=URL::Parser::basic_parse(uri.bytes_as_string_view());
+        if(!parsed.has_value()||parsed->scheme()!="https"sv||parsed->serialized_host()!="raw.githubusercontent.com"sv){finish_force_dark_data_update(generation,"The pinned GitHub resource URL is invalid"_string);return;}
+        url=parsed.release_value();
+    }
+    auto headers=HTTP::HeaderList::create(); headers->set({"User-Agent"sv,Web::default_user_agent});
+    headers->set({"Accept"sv,update.commit.is_empty()?"application/vnd.github+json"sv:"application/octet-stream"sv}); headers->set({"Cache-Control"sv,"no-cache"sv});
+    auto client=request_server_client(); if(client.is_error()){finish_force_dark_data_update(generation,"Unable to launch the network service"_string);return;}
+    update.body.clear();update.response_ok=false;
+    update.request=client.value()->start_request("GET"sv,url,{},*headers,{},HTTP::CacheMode::NoStore,HTTP::Cookie::IncludeCredentials::No);
+    if(!update.request){finish_force_dark_data_update(generation,"Unable to start the force-dark data request"_string);return;}
+    update.timeout=Core::Timer::create_single_shot(AK::Duration::from_seconds(30),[this,generation]{finish_force_dark_data_update(generation,"The force-dark data request timed out"_string);});
+    update.request->set_stop_callback([this,generation]{if(is_current_force_dark_data_update(generation)&&m_force_dark_data_update->timeout)m_force_dark_data_update->timeout->stop();});
+    update.timeout->start();
+    update.request->set_unbuffered_request_callbacks(
+        [this,generation](NonnullRefPtr<HTTP::HeaderList>,Optional<u32> code,Optional<String> const&,Requests::CacheState){if(!is_current_force_dark_data_update(generation))return;if(code!=200u){finish_force_dark_data_update(generation,"GitHub returned an unsuccessful status or redirect"_string);return;}m_force_dark_data_update->response_ok=true;},
+        [this,generation](Requests::ResponseData data){did_receive_force_dark_data_update_data(generation,data.bytes());},
+        [this,generation](Core::ImmutableBytes data){did_receive_force_dark_data_update_data(generation,data.bytes());},
+        [this,generation](u64,Requests::RequestTimingInfo const&,Optional<Requests::NetworkError> network_error){
+            if(!is_current_force_dark_data_update(generation))return;auto& state=*m_force_dark_data_update;if(state.timeout)state.timeout->stop();state.request=nullptr;state.timeout=nullptr;
+            if(network_error.has_value()){finish_force_dark_data_update(generation,"The force-dark data request failed"_string);return;}if(!state.response_ok){finish_force_dark_data_update(generation,"GitHub completed without a successful response"_string);return;}
+            if(state.commit.is_empty()){
+                if(state.body.is_empty()||state.body.size()>maximum_force_dark_commit_response_size){finish_force_dark_data_update(generation,"GitHub returned invalid commit metadata"_string);return;}
+                auto body=String::from_utf8(StringView{reinterpret_cast<char const*>(state.body.data()),state.body.size()});if(body.is_error()){finish_force_dark_data_update(generation,"GitHub returned invalid commit metadata"_string);return;}
+                auto parsed=JsonValue::from_string(body.value());if(parsed.is_error()||!parsed.value().is_object()){finish_force_dark_data_update(generation,"GitHub returned invalid commit metadata"_string);return;}
+                auto commit=parsed.value().as_object().get_string("sha"sv);if(!commit.has_value()||commit->bytes().size()!=40||!all_of(commit->bytes(),[](u8 b){return is_ascii_hex_digit(b);})){finish_force_dark_data_update(generation,"GitHub returned an invalid commit identifier"_string);return;}
+                state.commit=commit->to_lowercase();m_force_dark_data_status.set("state"sv,"downloading"sv);notify_force_dark_data_status();start_force_dark_data_update_attempt(generation);return;
+            }
+            if(state.body.is_empty()||state.body.size()>maximum_force_dark_resource_size||any_of(state.body.bytes(),[](u8 b){return b==0;})){finish_force_dark_data_update(generation,"GitHub returned an empty or oversized compatibility file"_string);return;}
+            auto text=String::from_utf8(StringView{reinterpret_cast<char const*>(state.body.data()),state.body.size()});if(text.is_error()){finish_force_dark_data_update(generation,"GitHub returned a compatibility file that is not valid UTF-8"_string);return;}
+            state.total_bytes+=state.body.size();if(state.total_bytes>maximum_force_dark_update_size){finish_force_dark_data_update(generation,"The force-dark data set exceeds the aggregate limit"_string);return;}
+            state.files.set(force_dark_remote_resource_names[state.file_index],text.release_value());++state.file_index;
+            if(state.file_index<force_dark_remote_resource_names.size()){notify_force_dark_data_status();start_force_dark_data_update_attempt(generation);return;}
+            m_force_dark_data_status.set("state"sv,"validating"sv);notify_force_dark_data_status();JsonObject request;request.set("operation"sv,"loadData"sv);request.set("files"sv,state.files);
+            auto validated=Web::Appearance::process(JsonValue{move(request)});if(validated.is_error()||!validated.value().is_object()||!validated.value().as_object().get_bool("ok"sv).value_or(false)){finish_force_dark_data_update(generation,"The downloaded compatibility set failed validation"_string);return;}
+            auto now=UnixDateTime::now();if(persist_force_dark_data(state.files,state.commit,now,now).is_error()){finish_force_dark_data_update(generation,"The validated compatibility set could not be saved"_string);return;}
+            m_force_dark_data_last_checked_at=now;if(activate_force_dark_data(state.files,"remote"_string,state.commit,now).is_error()){finish_force_dark_data_update(generation,"The validated compatibility set could not be activated"_string);return;}
+            m_force_dark_data_status.set("lastCheckedAt"sv,now.milliseconds_since_epoch());ViewImplementation::for_each_view([](ViewImplementation& view){view.force_dark_compatibility_data_changed();return IterationDecision::Continue;});finish_force_dark_data_update(generation,{});
+        });
+}
+
+void Application::did_receive_force_dark_data_update_data(u64 generation,ReadonlyBytes bytes)
+{
+    if(!is_current_force_dark_data_update(generation))return;auto& update=*m_force_dark_data_update;auto limit=update.commit.is_empty()?maximum_force_dark_commit_response_size:maximum_force_dark_resource_size;
+    if(update.body.size()>limit||bytes.size()>limit-update.body.size()){finish_force_dark_data_update(generation,"A force-dark data response exceeded its size limit"_string);return;}
+    if(update.body.try_append(bytes).is_error())finish_force_dark_data_update(generation,"Unable to buffer the force-dark data response"_string);
+}
+
+void Application::finish_force_dark_data_update(u64 generation,Optional<String> error)
+{
+    if(!is_current_force_dark_data_update(generation))return;auto request=m_force_dark_data_update->request;if(m_force_dark_data_update->timeout)m_force_dark_data_update->timeout->stop();
+    VERIFY(m_force_dark_data_update_generation<NumericLimits<u64>::max());++m_force_dark_data_update_generation;m_force_dark_data_update->request=nullptr;if(request)request->stop();
+    auto checked=UnixDateTime::now();m_force_dark_data_last_checked_at=checked;m_force_dark_data_status.set("lastCheckedAt"sv,checked.milliseconds_since_epoch());
+    if(error.has_value()){
+        m_force_dark_data_status.set("state"sv,"error"sv);m_force_dark_data_status.set("error"sv,error.release_value());
+        if(!m_force_dark_data_commit.is_empty()&&m_force_dark_data_updated_at.has_value())(void)persist_force_dark_data(m_force_dark_data_files,m_force_dark_data_commit,*m_force_dark_data_updated_at,checked);
+    }else{m_force_dark_data_status.set("state"sv,"ready"sv);m_force_dark_data_status.set("error"sv,JsonValue{});}
+    auto callback=move(m_force_dark_data_update->on_status);auto request_id=move(m_force_dark_data_update->request_id);auto status=m_force_dark_data_status;if(request_id.has_value())status.set("requestId"sv,*request_id);
+    m_force_dark_data_update=nullptr;if(callback)callback(move(status));
+}
+
+void Application::cancel_force_dark_data_update()
+{
+    if(!m_force_dark_data_update)return;auto callback=move(m_force_dark_data_update->on_status);auto request_id=move(m_force_dark_data_update->request_id);auto status=m_force_dark_data_status;
+    status.set("state"sv,"error"sv);status.set("error"sv,"The update was cancelled by a reset"sv);if(request_id.has_value())status.set("requestId"sv,*request_id);
+    auto request=m_force_dark_data_update->request;VERIFY(m_force_dark_data_update_generation<NumericLimits<u64>::max());++m_force_dark_data_update_generation;
+    if(m_force_dark_data_update->timeout)m_force_dark_data_update->timeout->stop();m_force_dark_data_update->request=nullptr;m_force_dark_data_update=nullptr;if(request)request->stop();if(callback)callback(move(status));
+}
+
+void Application::reset_force_dark_data(Badge<SettingsUI>,Optional<String> request_id,Function<void(JsonObject)> on_status)
+{
+    cancel_force_dark_data_update();JsonObject files;if(load_bundled_force_dark_data_files(files).is_error()){auto status=m_force_dark_data_status;status.set("state"sv,"error"sv);status.set("error"sv,"Bundled force-dark data could not be loaded"sv);if(request_id.has_value())status.set("requestId"sv,*request_id);on_status(move(status));return;}
+    JsonObject req;req.set("operation"sv,"loadData"sv);req.set("files"sv,files);auto validated=Web::Appearance::process(JsonValue{move(req)});
+    if(validated.is_error()||!validated.value().is_object()||!validated.value().as_object().get_bool("ok"sv).value_or(false)){auto status=m_force_dark_data_status;status.set("state"sv,"error"sv);status.set("error"sv,"Bundled force-dark data failed validation"sv);if(request_id.has_value())status.set("requestId"sv,*request_id);on_status(move(status));return;}
+    auto path=force_dark_data_cache_path(profile());if(FileSystem::exists(path)){if(Core::System::unlink(path).is_error()){auto status=m_force_dark_data_status;status.set("state"sv,"error"sv);status.set("error"sv,"The previous force-dark cache could not be removed"sv);if(request_id.has_value())status.set("requestId"sv,*request_id);on_status(move(status));return;}}
+    m_force_dark_data_last_checked_at={};if(activate_force_dark_data(move(files),"bundled"_string,{},{}).is_error()){auto status=m_force_dark_data_status;status.set("state"sv,"error"sv);status.set("error"sv,"Bundled force-dark data could not be activated"sv);if(request_id.has_value())status.set("requestId"sv,*request_id);on_status(move(status));return;}
+    ViewImplementation::for_each_view([](ViewImplementation& view){view.force_dark_compatibility_data_changed();return IterationDecision::Continue;});auto status=m_force_dark_data_status;if(request_id.has_value())status.set("requestId"sv,*request_id);on_status(move(status));
 }
 
 ByteString Application::content_blocker_list_path(StringView identifier) const
@@ -4170,6 +4448,17 @@ static Web::CSS::PreferredColorScheme preferred_color_scheme_for(ThemePreference
 Web::CSS::PreferredColorScheme Application::interface_color_scheme() const
 {
     return preferred_color_scheme_for(m_settings->appearance().interface_theme);
+}
+
+void Application::set_system_prefers_dark(bool prefers_dark)
+{
+    if (m_system_prefers_dark == prefers_dark)
+        return;
+    m_system_prefers_dark = prefers_dark;
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.force_dark_compatibility_data_changed();
+        return IterationDecision::Continue;
+    });
 }
 
 void Application::update_website_color_scheme()

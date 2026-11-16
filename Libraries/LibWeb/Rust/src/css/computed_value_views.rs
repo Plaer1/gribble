@@ -1003,6 +1003,11 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
+    pub(crate) fn color_scheme_only(self) -> bool {
+        self.inherited_ui().color_scheme_only
+    }
+
+    #[inline]
     pub(crate) fn empty_cells(self) -> u8 {
         self.bit(StyleBitField::EmptyCells)
     }

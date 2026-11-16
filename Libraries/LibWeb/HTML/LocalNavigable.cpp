@@ -1473,6 +1473,7 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
     if (document)
         document->set_navigable(this);
     update_force_dark_for_active_document();
+    page().update_native_appearance_for(*this);
     set_needs_to_record_display_list();
 
     VERIFY(m_active_session_history_entry);

@@ -218,6 +218,10 @@ public:
     u64 ensure_content_blocker_snapshot_revision(BrowsingSession&);
 
     JsonObject force_dark_data_status() const { return m_force_dark_data_status; }
+    void update_force_dark_data(Badge<SettingsUI>, Optional<String> request_id, Function<void(JsonObject)> on_status);
+    void reset_force_dark_data(Badge<SettingsUI>, Optional<String> request_id, Function<void(JsonObject)> on_status);
+    bool system_prefers_dark() const { return m_system_prefers_dark; }
+    void set_system_prefers_dark(bool);
     Optional<Core::AnonymousBuffer> force_dark_compatibility_bundle() const { return m_force_dark_compatibility_bundle; }
 
     bool content_blocker_list_update_in_progress() const;
@@ -537,7 +541,17 @@ private:
         Automatic,
         UserInitiated,
     };
+    struct ForceDarkDataUpdate;
     ErrorOr<void> load_force_dark_compatibility_data();
+    ErrorOr<void> load_bundled_force_dark_data_files(JsonObject& files) const;
+    void start_force_dark_data_update_attempt(u64 generation);
+    bool is_current_force_dark_data_update(u64 generation) const;
+    void did_receive_force_dark_data_update_data(u64 generation, ReadonlyBytes);
+    void finish_force_dark_data_update(u64 generation, Optional<String> error = {});
+    void notify_force_dark_data_status();
+    void cancel_force_dark_data_update();
+    ErrorOr<void> activate_force_dark_data(JsonObject files, String source, String commit, Optional<UnixDateTime> updated_at);
+    ErrorOr<void> persist_force_dark_data(JsonObject const& files, StringView commit, UnixDateTime updated_at, UnixDateTime last_checked_at);
     void start_content_blocker_list_update(ContentBlockerListUpdateTrigger, Optional<StringView> requested_identifier = {});
     void start_next_content_blocker_list_update();
     void start_content_blocker_list_update_attempt();
@@ -679,6 +693,13 @@ private:
     Optional<Core::AnonymousBuffer> m_content_blocker_resource_pack_buffer;
     Optional<Core::AnonymousBuffer> m_force_dark_compatibility_bundle;
     JsonObject m_force_dark_data_status;
+    JsonObject m_force_dark_data_files;
+    String m_force_dark_data_commit;
+    Optional<UnixDateTime> m_force_dark_data_updated_at;
+    Optional<UnixDateTime> m_force_dark_data_last_checked_at;
+    OwnPtr<ForceDarkDataUpdate> m_force_dark_data_update;
+    u64 m_force_dark_data_update_generation { 0 };
+    bool m_system_prefers_dark { false };
     Optional<Core::AnonymousBuffer> m_dynamic_content_blocking_rules_buffer;
     struct PreparedSessionDynamicRuleRebase {
         NonnullRefPtr<BrowsingSession> session;

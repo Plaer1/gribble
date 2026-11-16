@@ -338,6 +338,11 @@ class WEB_API Document
     GC_DECLARE_ALLOCATOR(Document);
 
 public:
+    struct NativeAppearanceSvgFilter {
+        Utf16String id;
+        Array<float, 20> matrix;
+    };
+
     enum class Type {
         XML,
         HTML
@@ -441,6 +446,17 @@ public:
 
     void set_url(URL::URL const& url);
     URL::URL const& url() const { return m_url; }
+    bool is_pdf_viewer_document() const { return m_is_pdf_viewer_document; }
+    void set_is_pdf_viewer_document(bool value) { m_is_pdf_viewer_document = value; }
+    void set_native_appearance_svg_filters(Vector<NativeAppearanceSvgFilter> filters) { m_native_appearance_svg_filters = move(filters); }
+    NativeAppearanceSvgFilter const* native_appearance_svg_filter(Utf16View id) const
+    {
+        for (auto const& filter : m_native_appearance_svg_filters) {
+            if (filter.id.utf16_view() == id)
+                return &filter;
+        }
+        return nullptr;
+    }
     RefPtr<Web::Identity::SharedDocumentIdentity const> const& document_identity() const { return m_document_identity; }
     void set_document_identity(RefPtr<Web::Identity::SharedDocumentIdentity const> identity) { m_document_identity = move(identity); }
     URL::URL fallback_base_url() const;
@@ -2103,6 +2119,8 @@ private:
 
     // https://dom.spec.whatwg.org/#concept-document-type
     Type m_type { Type::XML };
+    bool m_is_pdf_viewer_document { false };
+    Vector<NativeAppearanceSvgFilter> m_native_appearance_svg_filters;
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     GC::Ptr<Node> m_focused_area;

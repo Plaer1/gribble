@@ -24,6 +24,7 @@
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/ReportSubmission.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/WebCompatReport.h>
 #include <LibWebView/WebUI/ApplicationWebUI.h>
@@ -928,7 +929,9 @@ void ConnectionFromUI::notify_compositor_gpu_presentation_unavailable()
 
 void ConnectionFromUI::ui_info_changed(Hub::UIInfo info)
 {
+    auto system_prefers_dark = info.system_prefers_dark;
     Application::the().set_ui_info(move(info));
+    WebView::Application::the().set_system_prefers_dark(system_prefers_dark);
 }
 
 Messages::HubServer::ProcessSnapshotsResponse ConnectionFromUI::process_snapshots()

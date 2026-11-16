@@ -81,6 +81,8 @@ private:
     void import_force_dark_settings(JsonValue const&);
     void apply_force_dark_import(JsonValue const&);
     void export_force_dark_settings(JsonValue const&);
+    void update_force_dark_data(JsonValue const&);
+    void reset_force_dark_data(JsonValue const&);
     void reset_host_setting(JsonValue const&);
     void set_tab_settings(JsonValue const&);
     void set_gesture_settings(JsonValue const&);

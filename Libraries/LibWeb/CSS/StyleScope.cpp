@@ -409,13 +409,13 @@ ErrorOr<void> StyleScope::set_native_appearance_user_style_sheet(Utf16View css_t
     if (!m_node->is_document())
         return Error::from_string_literal("Native appearance styles can only be installed in a document scope");
 
-    constexpr size_t maximum_native_appearance_style_bytes = 128 * KiB;
+    constexpr size_t maximum_native_appearance_style_bytes = 256 * KiB;
     if (css_text.is_empty()) {
         m_native_appearance_user_style_sheet = nullptr;
     } else {
         auto source_utf8 = TRY(css_text.to_utf8());
         if (source_utf8.bytes().size() > maximum_native_appearance_style_bytes)
-            return Error::from_string_literal("Native appearance stylesheet exceeds 128 KiB");
+            return Error::from_string_literal("Native appearance stylesheet exceeds 256 KiB");
 
         // Constructing StyleSheetState can start resource work for @import. Inspect the
         // syntax-only rule tree first, then create the ordinary document stylesheet only
