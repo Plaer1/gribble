@@ -43,6 +43,8 @@ static constexpr size_t max_cached_image_frames = 256;
 static constexpr size_t max_cached_image_bytes = 32 * 1024 * 1024;
 
 struct Canvas2DCommandPlayer::CachedImage {
+    AK_ALLOC_WITH_KMALLOC;
+
     CachedImage(Gfx::DecodedImageFrame frame, sk_sp<SkImage> image, size_t bytes, u64 last_used)
         : frame(move(frame))
         , image(move(image))
