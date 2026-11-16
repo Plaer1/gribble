@@ -240,6 +240,7 @@ set(ABOUT_PAGES
     customization.html
     customization.js
     customization.css
+    customization-import.js
     settings.html
     services.html
     version.html

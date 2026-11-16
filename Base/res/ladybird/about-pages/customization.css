@@ -67,6 +67,9 @@ input, textarea, select { border: 1px solid var(--border); border-radius: .35rem
 .install-url label { margin-inline: .25rem; font-size: .88rem; font-weight: 600; }
 .install-url input { width: clamp(12rem, 22vw, 21rem); }
 .transfer-actions { padding-left: .35rem; border-left: 1px solid var(--border); }
+.import-guide { position: relative; align-self: center; color: var(--muted); font-size: .84rem; }
+.import-guide > summary { cursor: pointer; color: CanvasText; }
+.import-guide > p { position: absolute; z-index: 2; top: calc(100% + .4rem); right: 0; width: min(28rem, 80vw); margin: 0; padding: .8rem; border: 1px solid var(--border); border-radius: .5rem; color: CanvasText; background: Canvas; box-shadow: 0 .4rem 1.2rem color-mix(in srgb, CanvasText 16%, transparent); }
 
 #global-status { min-height: 1.5em; margin: .6rem 0 .2rem; }
 #global-status[data-error="true"], [data-error="true"] { color: var(--danger); }
@@ -111,9 +114,22 @@ input, textarea, select { border: 1px solid var(--border); border-radius: .35rem
     max-width: 100%; margin: .4rem 0 0; padding-left: 1.25rem;
 }
 #customization-list { list-style: none; padding: 0; }
+.library-column-headings {
+    display: grid;
+    grid-template-columns: minmax(8rem, 1fr) minmax(8rem, .8fr) minmax(7rem, .7fr) 5rem 6.5rem;
+    align-items: end;
+    gap: .45rem;
+    padding: .45rem .1rem;
+    color: var(--muted);
+    border-bottom: 1px solid var(--border);
+    font-size: .78rem;
+    font-weight: 650;
+}
+.library-column-headings[hidden] { display: none; }
+.library-column-headings > span { min-width: 0; overflow-wrap: anywhere; }
 .list-row {
     display: grid;
-    grid-template-columns: minmax(8rem, 1fr) minmax(8rem, .8fr) minmax(7rem, .7fr) auto auto;
+    grid-template-columns: minmax(8rem, 1fr) minmax(8rem, .8fr) minmax(7rem, .7fr) 5rem 6.5rem;
     align-items: center;
     gap: .45rem;
     border-top: 1px solid var(--border);
@@ -128,7 +144,9 @@ input, textarea, select { border: 1px solid var(--border); border-radius: .35rem
     text-align: left;
     background: transparent;
 }
-.item-title { max-width: 100%; font-weight: 650; overflow-wrap: anywhere; }
+.item-heading { display: flex; align-items: baseline; justify-content: space-between; gap: .45rem; width: 100%; min-width: 0; }
+.item-title { min-width: 0; max-width: 100%; font-weight: 650; overflow-wrap: anywhere; }
+.item-edit-label { flex: 0 0 auto; color: var(--accent); font-size: .76rem; font-weight: 650; }
 .item-meta, .execution-status, .scope-status { color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
 .order-controls { display: flex; gap: .2rem; }
 .order-button { min-width: 2rem; padding: .2rem .4rem; }
@@ -184,8 +202,13 @@ footer p { max-width: 95ch; }
     .library-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .library-search { grid-column: 1 / -1; }
     .manager-layout.editor-open { grid-template-columns: minmax(15rem, .8fr) minmax(0, 1.2fr); }
-    .list-row { grid-template-columns: minmax(7rem, 1fr) minmax(7rem, .8fr) auto auto; }
-    .scope-status { grid-column: 1 / 3; }
+    .library-column-headings { grid-template-columns: minmax(7rem, 1fr) minmax(7rem, .8fr) 4rem 6rem; }
+    .library-column-headings > span:nth-child(3) { display: none; }
+    .list-row { grid-template-columns: minmax(7rem, 1fr) minmax(7rem, .8fr) 4rem 6rem; }
+    .scope-status { grid-column: 1 / 3; grid-row: 2; }
+    .scope-status::before { content: "Site scope: "; font-weight: 650; }
+    .order-controls { grid-column: 3; grid-row: 2; }
+    .list-enabled { grid-column: 4; grid-row: 2; justify-self: end; }
 }
 @media (max-width: 900px) {
     .page-header { flex-direction: column; }
@@ -199,6 +222,7 @@ footer p { max-width: 95ch; }
     .list-row { grid-template-columns: minmax(0, 1fr) auto; }
     .item-select { grid-column: 1 / -1; }
     .execution-status, .scope-status { grid-column: 1; }
+    .scope-status { grid-row: 3; }
     .order-controls { grid-column: 2; grid-row: 2; }
     .list-enabled { grid-column: 2; grid-row: 3; justify-self: end; }
     .library-filters { grid-template-columns: 1fr 1fr; }
@@ -214,6 +238,7 @@ footer p { max-width: 95ch; }
     .library-filters { grid-template-columns: minmax(0, 1fr); }
     .library-search { grid-column: auto; }
 }
+#customization-list .list-row:nth-child(even):not(.selected) { background: color-mix(in srgb, CanvasText 3%, Canvas); }
 .list-row.selected { border-inline-start: 3px solid var(--accent); padding-inline-start: .4rem; background: color-mix(in srgb, var(--accent) 5%, Canvas); }
 #library-filter-controls[hidden] { display: none !important; }
 
@@ -232,10 +257,21 @@ footer p { max-width: 95ch; }
 /* The library shares a narrow column with the editor while editing. Size controls to that pane, not the viewport. */
 .manager-layout.editor-open .library-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .manager-layout.editor-open .library-search { grid-column: 1 / -1; }
-.manager-layout.editor-open .list-row { grid-template-columns: minmax(0, 1fr) auto; }
+.manager-layout.editor-open .library-column-headings { display: none; }
+.manager-layout.editor-open .list-row { grid-template-columns: minmax(0, 1fr) auto; padding-inline: .35rem; }
 .manager-layout.editor-open .item-select { grid-column: 1 / -1; }
 .manager-layout.editor-open .execution-status,
-.manager-layout.editor-open .scope-status { grid-column: 1; }
+.manager-layout.editor-open .scope-status { grid-column: 1; grid-row: auto; }
+.manager-layout.editor-open .scope-status::before { content: "Site scope: "; font-weight: 650; }
 .manager-layout.editor-open .order-controls { grid-column: 2; grid-row: 2; }
 .manager-layout.editor-open .list-enabled { grid-column: 2; grid-row: 3; justify-self: end; }
+@media (max-width: 760px) {
+    .library-column-headings { display: none; }
+    .list-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .item-select { grid-column: 1 / -1; }
+    .execution-status, .scope-status { grid-column: 1; }
+    .order-controls { grid-column: 2; grid-row: 2; }
+    .list-enabled { grid-column: 2; grid-row: 3; justify-self: end; }
+    .import-guide > p { position: fixed; top: 5rem; right: 1rem; max-height: 40vh; overflow: auto; }
+}
 #source-editor { white-space: pre; overflow-wrap: normal; word-break: normal; overflow-x: auto; }

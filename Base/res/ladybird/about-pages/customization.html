@@ -27,7 +27,11 @@
             <div class="transfer-actions" aria-label="Import and export">
                 <button id="import-source" type="button">Import file</button>
                 <button id="export-backup" type="button">Export backup</button>
-                <input id="source-file" type="file" accept=".user.js,.user.css,.js,.css,.json,text/javascript,text/css,application/json" hidden>
+                <details class="import-guide">
+                    <summary>Supported formats</summary>
+                    <p>Import raw scripts/styles, Gribble backups, Stylus JSON, or Tampermonkey, Violentmonkey, and Greasemonkey ZIP backups. Unsupported settings, site-match overrides, and bundled files are called out before promotion.</p>
+                </details>
+                <input id="source-file" type="file" accept=".user.js,.user.css,.js,.css,.json,.zip,text/javascript,text/css,application/json,application/zip" hidden>
             </div>
         </div>
     </header>
@@ -94,6 +98,9 @@
                 </div>
             </div>
             <p id="library-summary" class="library-summary" aria-live="polite">Search and filters apply across your library.</p>
+            <div class="library-column-headings" aria-hidden="true">
+                <span>Name and version</span><span>Runtime status</span><span>Site scope</span><span>Order</span><span>Enablement</span>
+            </div>
             <p id="order-notice" class="order-notice" role="status" hidden>Choose Scripts or Styles to reorder items; move controls require Execution order with search and filters clear.</p>
             <p id="empty-library-note" class="empty-library-note" hidden>No saved customizations yet. Install, import, or create a script or style above.</p>
             <ul id="customization-list" aria-label="Saved customizations"></ul>

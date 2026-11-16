@@ -488,6 +488,7 @@ private:
     virtual void page_did_report_navigation_violation_of_remote_client(Web::HTML::RemoteClientNavigation const&, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective, bool url_is_https) override;
 
     void setup_palette();
+    void update_page_default_scrollbar_style();
     ConnectionFromClient& client() const;
     void send_dom_mutation(Web::DOM::Node const& target, WebView::Mutation mutation);
     Optional<u64> prepare_text_fragment_generation(GC::Ptr<Web::DOM::Range>);
@@ -500,6 +501,8 @@ private:
     PageHost& m_owner;
     GC::Ref<Web::Page> m_page;
     WebView::BrowserUIPresentation m_browser_ui_presentation;
+    Optional<Utf16String> m_page_user_style_before_open_clank_scrollbars;
+    Optional<Utf16String> m_page_user_style_with_open_clank_scrollbars;
     Optional<Web::HTML::CrossProcessId> m_browser_ui_document_id;
     bool m_is_browser_ui_document { false };
     RefPtr<Core::Timer> m_content_blocking_log_flush_timer;

@@ -2943,6 +2943,7 @@ void PageClient::set_browser_ui_presentation(
     WebView::BrowserUIPresentation presentation)
 {
     m_browser_ui_presentation = move(presentation);
+    update_page_default_scrollbar_style();
     if (!m_is_browser_ui_document || !m_browser_ui_document_id.has_value())
         return;
     if (!page().has_local_traversable())
@@ -2950,6 +2951,64 @@ void PageClient::set_browser_ui_presentation(
     auto document = page().local_traversable()->active_document();
     if (document && document->id() == *m_browser_ui_document_id)
         update_browser_ui_document_presentation(*document);
+}
+
+void PageClient::update_page_default_scrollbar_style()
+{
+    auto const& current_user_style = page().user_style();
+    bool current_style_is_ours = m_page_user_style_with_open_clank_scrollbars.has_value()
+        && current_user_style.has_value()
+        && current_user_style.value() == m_page_user_style_with_open_clank_scrollbars.value();
+
+    // Page::set_user_style() is also used by debugging and user style controls. If another
+    // owner replaced or cleared our combined source, adopt that exact new value as the base
+    // instead of restoring an older source later.
+    if (m_page_user_style_with_open_clank_scrollbars.has_value() && !current_style_is_ours) {
+        m_page_user_style_before_open_clank_scrollbars = current_user_style;
+        m_page_user_style_with_open_clank_scrollbars.clear();
+    }
+
+    if (m_browser_ui_presentation.theme != WebView::BrowserUITheme::OpenClank) {
+        if (!m_page_user_style_with_open_clank_scrollbars.has_value()) {
+            m_page_user_style_before_open_clank_scrollbars.clear();
+            return;
+        }
+
+        // Only restore while the page still contains the exact string this client installed.
+        auto original_user_style = m_page_user_style_before_open_clank_scrollbars.value_or(Utf16String {});
+        page().set_user_style(move(original_user_style));
+        m_page_user_style_before_open_clank_scrollbars.clear();
+        m_page_user_style_with_open_clank_scrollbars.clear();
+        return;
+    }
+
+    if (!m_page_user_style_with_open_clank_scrollbars.has_value())
+        m_page_user_style_before_open_clank_scrollbars = current_user_style;
+
+    static auto open_clank_scrollbar_layer_declaration = Utf16String::from_utf8(
+        "@layer gribble-scrollbar-default;\n"sv);
+    static auto open_clank_scrollbar_rules = Utf16String::from_utf8(
+        "@layer gribble-scrollbar-default {\n"
+        "  :root { scrollbar-color: #A56B00 #F3EEDB; }\n"
+        "  @media (prefers-color-scheme: dark) { :root { scrollbar-color: #F6BE48 #25272C; } }\n"
+        "}\n"sv);
+    Utf16StringBuilder combined_style;
+    // CSS Cascade explicitly ignores @layer statement rules when checking @import placement.
+    // Declaring this layer before preserved user CSS makes it the lowest-priority named layer;
+    // unlayered user rules also outrank it. Place the rule block after the preserved source so
+    // any original @import rules remain valid. These are normal User-origin defaults, so author
+    // origin rules continue to win.
+    combined_style.append(open_clank_scrollbar_layer_declaration.utf16_view());
+    if (m_page_user_style_before_open_clank_scrollbars.has_value()) {
+        combined_style.append(m_page_user_style_before_open_clank_scrollbars->utf16_view());
+        combined_style.append_ascii('\n');
+    }
+    combined_style.append(open_clank_scrollbar_rules.utf16_view());
+    auto replacement = combined_style.to_string();
+    bool replacement_is_current = current_user_style.has_value() && current_user_style.value() == replacement;
+    if (!replacement_is_current)
+        page().set_user_style(replacement);
+    m_page_user_style_with_open_clank_scrollbars = move(replacement);
 }
 
 void PageClient::set_browser_ui_document_presentation(

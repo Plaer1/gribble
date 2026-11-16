@@ -487,6 +487,7 @@ async function loadPage(statusSelectionGeneration = null) {
         list.replaceChildren();
         lastListItems = result.items;
         const visibleItems = result.items;
+        document.querySelector(".library-column-headings").hidden = visibleItems.length === 0;
         const hasAnyFilter = requestedQuery !== "" || requestedKind !== "all" || requestedEnabledFilter !== "all" || requestedScopeFilter !== "all";
         document.querySelector("#empty-library-note").hidden = !(requestedOffset === 0 && !hasAnyFilter && result.items.length === 0 && !result.hasMore);
         const firstShown = result.items.length ? requestedOffset + 1 : 0;
@@ -511,13 +512,19 @@ async function loadPage(statusSelectionGeneration = null) {
             const select = document.createElement("button");
             select.className = "item-select";
             select.type = "button";
+            const itemHeading = document.createElement("span");
+            itemHeading.className = "item-heading";
             const itemTitle = document.createElement("span");
             itemTitle.className = "item-title";
             itemTitle.textContent = item.name;
+            const editLabel = document.createElement("span");
+            editLabel.className = "item-edit-label";
+            editLabel.textContent = "Edit";
+            itemHeading.append(itemTitle, editLabel);
             const itemMeta = document.createElement("span");
             itemMeta.className = "item-meta";
             itemMeta.textContent = `${item.kind === "style" ? "UserCSS" : "Userscript"} · ${item.version || "no version"}`;
-            select.append(itemTitle, itemMeta);
+            select.append(itemHeading, itemMeta);
             select.setAttribute("aria-label", `Edit ${item.name}, ${item.kind}`);
             select.addEventListener("click", async () => {
                 if (!await confirmDiscardDraft())
@@ -1199,6 +1206,20 @@ async function readSelectedFile(file, intent) {
     const startingSourceGeneration = sourceGeneration;
     if (file.size > MAX_IMPORT_FILE_BYTES)
         throw new Error("Selected import file exceeds the 13 MiB limit.");
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith(".zip") || lowerName.endsWith(".json")) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (intent !== stageRequestGeneration || startingSelectionGeneration !== selectionGeneration || startingSourceGeneration !== sourceGeneration)
+            return;
+        const adapter = await import("resource://ladybird/about-pages/customization-import.js");
+        const adapted = await adapter.parseCustomizationImport(file.name, bytes);
+        if (intent !== stageRequestGeneration || startingSelectionGeneration !== selectionGeneration || startingSourceGeneration !== sourceGeneration)
+            return;
+        if (adapted) {
+            await importBackup(adapted.records, [], intent, adapted.warnings || [], adapted.format || "external");
+            return;
+        }
+    }
     const text = await file.text();
     if (intent !== stageRequestGeneration || startingSelectionGeneration !== selectionGeneration || startingSourceGeneration !== sourceGeneration)
         return;
@@ -1412,7 +1433,7 @@ function listIgnoredBackupFields(unknownTopLevelFields, records) {
     };
     for (const key of unknownTopLevelFields)
         append("backup.", key);
-    const knownRecordFields = ["id", "kind", "name", "enabled", "order", "source", "values", "variables"];
+    const knownRecordFields = ["id", "kind", "name", "enabled", "order", "source", "values", "variables", "importWarnings"];
     let unknownCount = unknownTopLevelFields.length;
     records.forEach((record, index) => {
         if (!record || typeof record !== "object" || Array.isArray(record))
@@ -1427,7 +1448,7 @@ function listIgnoredBackupFields(unknownTopLevelFields, records) {
     return `Unrecognized backup fields will be ignored: ${labels.join(", ")}${remainder}.`;
 }
 
-async function importBackup(records, unknownTopLevelFields = [], intent) {
+async function importBackup(records, unknownTopLevelFields = [], intent, formatWarnings = [], formatName = "backup") {
     if (records.length > 50)
         throw new Error("A backup import is limited to 50 customizations at a time.");
     if (records.some(record => !record || typeof record !== "object" || Array.isArray(record)))
@@ -1540,7 +1561,7 @@ async function importBackup(records, unknownTopLevelFields = [], intent) {
         candidateRequest.release();
         return;
     }
-    const lines = staged.map(({ review }) => `• ${review.name} (${review.kind})${review.addedGrants.length ? ` — grants: ${review.addedGrants.join(", ")}` : ""}${review.overwritesLocalEdits ? " — replaces local edits" : ""}`);
+    const lines = staged.map(({ record, review }) => `• ${review.name} (${review.kind})${review.addedGrants.length ? ` — grants: ${review.addedGrants.join(", ")}` : ""}${review.overwritesLocalEdits ? " — replaces local edits" : ""}${record.importWarnings?.length ? ` — ${record.importWarnings.join(" ")}` : ""}`);
     const valuesNotice = backupContainsStoredValues
         ? "\n\nThis backup includes userscript stored values. You will be asked separately for each script whether to replace that script's complete current value set."
         : "";
@@ -1552,7 +1573,8 @@ async function importBackup(records, unknownTopLevelFields = [], intent) {
         ? "\n\nPromotions happen one at a time. If a later item fails, earlier items remain installed."
         : "";
     const ignoredFieldsText = ignoredFieldsNotice ? `\n\n${ignoredFieldsNotice}` : "";
-    if (!window.confirm(`Import ${staged.length} customizations?\n${lines.join("\n")}${valuesNotice}${styleVariablesNotice}${duplicateMembersNotice}${ignoredFieldsText}${partialPromotionNotice}`)) {
+    const formatWarningsText = formatWarnings.length ? `\n\n${formatName} import notes:\n${formatWarnings.map(warning => `• ${String(warning).slice(0, 500)}`).join("\n")}` : "";
+    if (!window.confirm(`Import ${staged.length} customizations?\n${lines.join("\n")}${valuesNotice}${styleVariablesNotice}${duplicateMembersNotice}${formatWarningsText}${ignoredFieldsText}${partialPromotionNotice}`)) {
         await Promise.all(staged.map(({ review }) => cancelReviewWithRetry(review).catch(() => {})));
         if (intent === stageRequestGeneration)
             setStatus("Backup import cancelled.");
@@ -1598,7 +1620,7 @@ async function importBackup(records, unknownTopLevelFields = [], intent) {
         return;
     pageOffset = 0;
     await loadPage();
-    setStatus(`Imported ${staged.length} customizations.${backupContainsStoredValues ? ` Stored values were restored for ${restoredValuesCount} script${restoredValuesCount === 1 ? "" : "s"}; other scripts kept their existing values.` : ""}${styleVariablesByRecord.size ? ` Style variable overrides were saved with the source for ${restoredStyleVariablesCount} style${restoredStyleVariablesCount === 1 ? "" : "s"}.` : ""}`);
+    setStatus(`Imported ${staged.length} customizations from ${formatName}.${backupContainsStoredValues ? ` Stored values were restored for ${restoredValuesCount} script${restoredValuesCount === 1 ? "" : "s"}; other scripts kept their existing values.` : ""}${styleVariablesByRecord.size ? ` Style variable overrides were saved with the source for ${restoredStyleVariablesCount} style${restoredStyleVariablesCount === 1 ? "" : "s"}.` : ""}`);
 }
 
 async function exportBackup() {
