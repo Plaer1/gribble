@@ -1118,6 +1118,7 @@ impl CompositorCore {
         context_id: CompositorContextId,
         target: &SurfaceHandle,
         now: MonotonicTime,
+        capture_viewport_device_offset: Option<libgfx_rust::FloatPoint>,
     ) -> bool {
         let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
         else {
@@ -1126,7 +1127,27 @@ impl CompositorCore {
         let Some(display_list) = context.borrow().display_list() else {
             return false;
         };
-        let screenshot_inputs = context.borrow_mut().frame_inputs_for_screenshot(now);
+        let mut screenshot_inputs = context.borrow_mut().frame_inputs_for_screenshot(now);
+        if let Some(offset) = capture_viewport_device_offset {
+            if !offset.x.is_finite() || !offset.y.is_finite() {
+                return false;
+            }
+            let Some(viewport_scroll_node_index) = screenshot_inputs.frame_inputs.viewport_scroll_node_index else {
+                return false;
+            };
+            screenshot_inputs
+                .frame_inputs
+                .presented_scroll_state_snapshot
+                .set_device_offset_for_index(viewport_scroll_node_index, offset);
+            if screenshot_inputs
+                .frame_inputs
+                .presented_scroll_state_snapshot
+                .device_offset_for_index(viewport_scroll_node_index)
+                != offset
+            {
+                return false;
+            }
+        }
         let nested_contexts = ContextsNestedIn {
             core: self,
             parent_context_id: context_id,

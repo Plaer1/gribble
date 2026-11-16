@@ -21,7 +21,7 @@ use libcompositing_rust::ipc_types::{
     Compositing_ContextVisibility as ContextVisibility, compositor_presentation_server, compositor_web_content_server,
 };
 use libcompositing_rust::time::MonotonicTime;
-use libgfx_rust::{IntRect, IntSize};
+use libgfx_rust::{FloatPoint, IntRect, IntSize};
 use libipc_rust::cpp_connection::RawMessage;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -410,12 +410,19 @@ pub unsafe extern "C" fn compositor_core_paint_screenshot(
     core: &CompositorCore,
     context_id: u64,
     surface: *mut c_void,
+    has_capture_viewport_device_offset: bool,
+    capture_viewport_device_offset_x: f32,
+    capture_viewport_device_offset_y: f32,
     now_nanoseconds: i64,
 ) -> bool {
     let Some(surface) = core.raster().retain_surface(surface) else {
         return false;
     };
-    core.paint_screenshot(CompositorContextId(context_id), &surface, time(now_nanoseconds))
+    let capture_viewport_device_offset = has_capture_viewport_device_offset.then_some(FloatPoint {
+        x: capture_viewport_device_offset_x,
+        y: capture_viewport_device_offset_y,
+    });
+    core.paint_screenshot(CompositorContextId(context_id), &surface, time(now_nanoseconds), capture_viewport_device_offset)
 }
 
 /// The surface that holds the frame on screen as a whole, with one reference that the caller takes over, and the size

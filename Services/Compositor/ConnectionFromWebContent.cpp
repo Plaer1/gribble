@@ -522,11 +522,11 @@ void ConnectionFromWebContent::did_paint_contexts_for_screenshot(u64 preparation
     m_compositor_state->did_paint_contexts_for_screenshot(*this, preparation_id);
 }
 
-void ConnectionFromWebContent::request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap)
+void ConnectionFromWebContent::request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, bool has_capture_viewport_device_offset, float capture_viewport_device_offset_x, float capture_viewport_device_offset_y)
 {
     if (!context_is_owned_by_this_connection(context_id))
         return;
-    if (m_compositor_state->request_screenshot(context_id, target_bitmap))
+    if (m_compositor_state->request_screenshot(context_id, target_bitmap, has_capture_viewport_device_offset, Gfx::FloatPoint { capture_viewport_device_offset_x, capture_viewport_device_offset_y }))
         async_did_complete_screenshot(request_id);
     else
         async_did_fail_screenshot(request_id);

@@ -347,7 +347,7 @@ void Page::process_screenshot_requests()
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            }, viewport_device_offset);
+            }, Optional<Gfx::FloatPoint> { viewport_device_offset });
         } else {
             Layout::ForcedReadScope read { *navigable->active_document() };
             navigable->active_document()->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
@@ -371,7 +371,7 @@ void Page::process_screenshot_requests()
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            }, viewport_device_offset);
+            }, Optional<Gfx::FloatPoint> { viewport_device_offset });
         }
     }
 }

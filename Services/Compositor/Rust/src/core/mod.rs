@@ -649,10 +649,11 @@ impl CompositorCore {
         context_id: CompositorContextId,
         target: &SurfaceHandle,
         now: MonotonicTime,
+        capture_viewport_device_offset: Option<FloatPoint>,
     ) -> bool {
         let _entered = self.enter();
 
-        let painted = self.paint_screenshot_inner(context_id, target, now);
+        let painted = self.paint_screenshot_inner(context_id, target, now, capture_viewport_device_offset);
         self.finish_entry(now);
         painted
     }

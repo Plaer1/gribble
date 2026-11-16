@@ -284,7 +284,7 @@ ErrorOr<String> DocumentCosmeticRuntime::filter_for_picked_selector(DOM::Documen
         return Error::from_string_literal("Elements can only be blocked on web pages");
 
     auto selector_utf16 = Utf16String::from_utf8(selector);
-    if (document.query_selector_all(selector_utf16.utf16_view()).is_exception())
+    if (document.query_selector_all(selector_utf16).is_exception())
         return Error::from_string_literal("Picked selector is not a valid CSS selector");
 
     auto host = url.serialized_host().to_byte_string();

@@ -1743,8 +1743,6 @@ GC::Ref<PendingResponse> http_fetch(JS::Realm& realm, Infrastructure::FetchParam
         // Service-worker fetches are independent renderer requests, not the
         // browser-owned navigation fetch whose correlation the clone inherits.
         request_for_service_worker->set_browser_navigation_correlation({});
-        if (WebDriver::BiDi::network_events_enabled() || WebDriver::BiDi::network_configuration_enabled())
-            request_for_service_worker->set_webdriver_bidi_network_request(request->webdriver_bidi_network_request());
 
         // 2. If requestForServiceWorker’s body is non-null, then:
         if (!request_for_service_worker->body().has<Empty>()) {

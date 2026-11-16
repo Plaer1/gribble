@@ -28,7 +28,7 @@ namespace Ladybird {
 static constexpr auto DYNAMIC_HISTORY_MENU_ITEM_PROPERTY = "LadybirdDynamicHistoryMenuItem";
 static constexpr size_t RECENT_HISTORY_MENU_ITEM_LIMIT = 15;
 
-static void set_action_shortcuts(ActionID id, QAction& qaction);
+static void set_action_shortcuts(QAction& qaction, ActionID id);
 
 // The radial menu uses stable semantic identifiers instead of guessing an icon from localized QAction text.
 static char const* radial_icon_resource(ActionID id)
@@ -350,7 +350,7 @@ static void add_properties(QObject& object, T& menu_or_action)
         object.setProperty(key.to_byte_string().characters(), qstring_from_ak_string(value));
 }
 
-static void set_action_shortcuts(ActionID id, QAction& qaction)
+static void set_action_shortcuts(QAction& qaction, ActionID id)
 {
     qaction.setShortcuts({});
 
