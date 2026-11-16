@@ -291,7 +291,7 @@ def run_test(default):
             assert evaluate("return document.querySelector('#force-dark-custom-stylesheet').value") == rejected_stylesheet, "A rejected preset stylesheet must remain visible for correction"
             assert evaluate("return [...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].some(button=>button.textContent==='Save theme')"), "A rejected preset save must leave its draft available"
             evaluate(f"const field=document.querySelector('#force-dark-custom-stylesheet'); field.value={json.dumps(preset_stylesheet_before)}; field.dispatchEvent(new Event('change',{{bubbles:true}}))")
-            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('Unsaved theme draft')")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('Unsaved theme stylesheet draft')")
             evaluate("[...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].find(button=>button.textContent==='Save theme').click()")
             wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved') && !document.querySelector('#force-dark-controls-status').classList.contains('error')")
             evaluate("[...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].find(button=>button.textContent==='Apply theme').click()")
