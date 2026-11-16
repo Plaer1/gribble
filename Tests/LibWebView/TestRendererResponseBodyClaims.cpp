@@ -260,7 +260,7 @@ public:
         : m_view(view)
         , m_url(move(url))
         , m_navigation_id(Utf16String::from_utf8(generate_random_uuid()))
-        , m_loader(WebView::NavigationLoader::create(population_request_for(view, m_url, m_navigation_id)))
+        , m_loader(WebView::NavigationLoader::create(view.page().client().session(), population_request_for(view, m_url, m_navigation_id)))
     {
         view.traversable().set_ongoing_navigation({
             .url = m_url,
@@ -285,7 +285,7 @@ public:
             [](auto, auto const&, auto) { });
         Core::EventLoop::current().spin_until([&] { return m_received_response_headers; });
 
-        m_loader->did_finish_navigation_params_creation(result_with_response_body_of(client.request_server_client_id(), m_fetch->id(), move(top_level_site)));
+        MUST(m_loader->did_finish_navigation_params_creation(result_with_response_body_of(client.request_server_client_id(), m_fetch->id(), move(top_level_site))));
 
         Optional<bool> acquired;
         m_loader->acquire_response_body(m_view.page().client(), [&](bool succeeded) { acquired = succeeded; });
@@ -298,7 +298,7 @@ public:
     void move_response_body_to(WebView::HeadlessWebView const& host_view)
     {
         Optional<bool> moved;
-        m_loader->move_response_body_to(host_view.page().client().request_server_site_bindings(), [&](bool succeeded) { moved = succeeded; });
+        m_loader->move_response_body_to(host_view.page().client(), [&](bool succeeded) { moved = succeeded; });
         Core::EventLoop::current().spin_until([&] { return moved.has_value(); });
         VERIFY(*moved);
     }
@@ -338,7 +338,7 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     TestAdoption(Requests::RequestClient& client, Requests::RequestTransferLeaseKey lease)
-        : m_request(client.adopt_request(lease.source_client_id, lease.source_request_id, Requests::RequestClient::TransferLease::Yes).release_nonnull())
+        : m_request(client.adopt_request(lease.source_client_id, lease.source_request_id, Requests::RequestClient::TransferLease::Yes, client.request_server_client_id()).release_nonnull())
     {
         m_request->set_body_delivery_paused(true);
         m_request->set_unbuffered_request_callbacks(

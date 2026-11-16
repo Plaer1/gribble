@@ -5,6 +5,7 @@
  */
 
 #include "HeadlessTest.h"
+#include "ReportServer.h"
 #include <AK/LexicalPath.h>
 #include <AK/Random.h>
 #include <AK/ScopeGuard.h>
@@ -34,6 +35,7 @@
 #include <LibWebView/ProcessManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <LibWebView/Utilities.h>
+#include <LibWebView/WebContentClient.h>
 #include <LibWebView/WorkerAgentManager.h>
 
 
@@ -75,13 +77,13 @@ int connect_request_server_client(WebView::BrowsingSession& session)
     return client_id;
 }
 
-Requests::RequestClient& request_client_for_id(int client_id)
+NonnullRefPtr<Requests::RequestClient> connect_renderer_client(WebView::HeadlessWebView& view)
 {
-    for (auto& client : s_clients) {
-        if (client->request_server_client_id() == client_id)
-            return *client;
-    }
-    VERIFY_NOT_REACHED();
+    auto& stub = static_cast<WebContentClientStub&>(view.page().client());
+    auto handle = stub.did_lose_request_server_connection({}).take_handle();
+    auto client = make_ref_counted<Requests::RequestClient>(MUST(handle->create_transport()));
+    s_clients.append(client);
+    return client;
 }
 
 static Web::HTML::NavigationParamsVariantDescriptor navigation_params_with_response_handle(URL::URL const& url, int client_id, u64 request_id = 0xdeadbeef)
@@ -122,18 +124,27 @@ TEST_CASE(request_server_client_sessions)
     Test::HeadlessTestEnvironment environment { "TestRequestServerClientSessions"sv };
 
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
 
     auto normal_client = connect_request_server_client(WebView::Application::default_session());
     VERIFY(app->session_for_request_server_client(normal_client).ptr() == &WebView::Application::default_session());
 
     // The views of the first private session keep it alive after the user restarts private browsing.
     auto first_private_session = WebView::Application::session_for_new_view(WebView::IsPrivate::Yes);
+    auto first_private_view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+    auto& first_private_worker = first_private_view->page().client();
+    VERIFY(&first_private_worker.session() == first_private_session.ptr());
+    auto first_private_renderer_client = connect_renderer_client(*first_private_view);
     auto first_private_client = connect_request_server_client(*first_private_session);
     auto first_ui_private_client = client_id_of(*TRY_OR_FAIL(WebView::Application::request_server_client(WebView::IsPrivate::Yes)));
     VERIFY(app->session_for_request_server_client(first_ui_private_client) == first_private_session);
 
     app->reset_private_browsing_session();
     auto second_private_session = WebView::Application::session_for_new_view(WebView::IsPrivate::Yes);
+    auto second_private_view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+    auto& second_private_worker = second_private_view->page().client();
+    VERIFY(&second_private_worker.session() == second_private_session.ptr());
+    auto second_private_renderer_client = connect_renderer_client(*second_private_view);
     auto second_private_client = connect_request_server_client(*second_private_session);
 
     // The UI process's own private client is replaced along with the session, so its requests use the new cookies.
@@ -144,11 +155,15 @@ TEST_CASE(request_server_client_sessions)
     VERIFY(first_private_session->session_id() != second_private_session->session_id());
     VERIFY(app->session_for_request_server_client(first_private_client) == first_private_session);
     VERIFY(app->session_for_request_server_client(second_private_client) == second_private_session);
+    VERIFY(app->session_for_request_server_client(first_private_renderer_client->request_server_client_id()) == first_private_session);
+    VERIFY(app->session_for_request_server_client(second_private_renderer_client->request_server_client_id()) == second_private_session);
+    VERIFY(first_private_worker.request_server_site_bindings().has_connected_client(first_private_renderer_client->request_server_client_id()));
+    VERIFY(second_private_worker.request_server_site_bindings().has_connected_client(second_private_renderer_client->request_server_client_id()));
 
     // NavigationLoader must bind response-body client IDs to the exact source session. These two private
     // sessions have the same privacy mode but different identities; a handle from the replacement session
     // cannot be adopted by a loader created for the still-live previous session.
-    auto reject_foreign_navigation_handle = [&](WebView::BrowsingSession& source_session, int foreign_client_id) {
+    auto reject_foreign_navigation_handle = [&](WebView::BrowsingSession& source_session, WebView::WebContentClient const& population_worker, int foreign_client_id) {
         auto url = URL::Parser::basic_parse("https://ladybird.org/navigation-lease-test"sv).release_value();
         Web::HTML::NavigationPopulationRequest request {};
         request.history_entry.url = url;
@@ -162,7 +177,7 @@ TEST_CASE(request_server_client_sessions)
 
         bool completion_called = false;
         Optional<bool> acquisition_succeeded;
-        loader->acquire_response_body([&](bool succeeded) {
+        loader->acquire_response_body(population_worker, [&](bool succeeded) {
             completion_called = true;
             acquisition_succeeded = succeeded;
         });
@@ -172,15 +187,15 @@ TEST_CASE(request_server_client_sessions)
         // The client remains registered to its real owner after the rejected cross-session handle.
         VERIFY(app->session_for_request_server_client(foreign_client_id));
     };
-    reject_foreign_navigation_handle(*first_private_session, second_private_client);
-    reject_foreign_navigation_handle(*second_private_session, first_private_client);
-    reject_foreign_navigation_handle(WebView::Application::default_session(), first_private_client);
+    reject_foreign_navigation_handle(*first_private_session, second_private_worker, second_private_renderer_client->request_server_client_id());
+    reject_foreign_navigation_handle(*second_private_session, first_private_worker, first_private_renderer_client->request_server_client_id());
+    reject_foreign_navigation_handle(WebView::Application::default_session(), first_private_worker, first_private_renderer_client->request_server_client_id());
 
     // Keep a real RequestServer transfer lease alive behind a held loopback response. Rejecting that
     // cross-session handle must leave the original owner able to adopt and complete the exact request.
     ReportServerTest::ReportServer lease_server;
     lease_server.respond_with({ 200, ByteString { "lease-survived-rejection"sv }, {} });
-    auto& lease_owner = request_client_for_id(second_private_client);
+    auto& lease_owner = *second_private_renderer_client;
     auto lease_url = URL::Parser::basic_parse(ByteString::formatted("{}/held-lease", lease_server.endpoint())).release_value();
     auto original_request = lease_owner.start_request(
         ByteString { "GET"sv },
@@ -209,14 +224,14 @@ TEST_CASE(request_server_client_sessions)
     foreign_request.history_entry.url = url_for_navigation;
     auto foreign_loader = WebView::NavigationLoader::create(*first_private_session, move(foreign_request), {});
     MUST(foreign_loader->did_finish_navigation_params_creation({
-        .navigation_params = navigation_params_with_response_handle(url_for_navigation, second_private_client, original_request->id()),
+        .navigation_params = navigation_params_with_response_handle(url_for_navigation, second_private_renderer_client->request_server_client_id(), original_request->id()),
         .redirected_url = {},
         .classic_history_api_state = {},
         .replacement_document_state = {},
     }));
     bool foreign_completion_called = false;
     Optional<bool> foreign_acquisition_succeeded;
-    foreign_loader->acquire_response_body([&](bool succeeded) {
+    foreign_loader->acquire_response_body(second_private_worker, [&](bool succeeded) {
         foreign_completion_called = true;
         foreign_acquisition_succeeded = succeeded;
     });
@@ -224,7 +239,7 @@ TEST_CASE(request_server_client_sessions)
     VERIFY(foreign_acquisition_succeeded.has_value());
     VERIFY(!*foreign_acquisition_succeeded);
 
-    auto retained_request = lease_owner.adopt_request(second_private_client, original_request->id(), Requests::RequestClient::TransferLease::Yes);
+    auto retained_request = lease_owner.adopt_request(second_private_renderer_client->request_server_client_id(), original_request->id(), Requests::RequestClient::TransferLease::Yes, second_private_renderer_client->request_server_client_id());
     VERIFY(retained_request);
     bool retained_lease_completed = false;
     bool retained_lease_succeeded = false;
@@ -261,7 +276,7 @@ TEST_CASE(request_server_client_sessions)
         navigation_request.history_entry.url = actual_request_url;
         auto loader = WebView::NavigationLoader::create(*second_private_session, move(navigation_request), {});
         MUST(loader->did_finish_navigation_params_creation({
-            .navigation_params = navigation_params_with_response_handle(claimed_response_url, second_private_client, request_with_lease->id()),
+            .navigation_params = navigation_params_with_response_handle(claimed_response_url, second_private_renderer_client->request_server_client_id(), request_with_lease->id()),
             .redirected_url = {},
             .classic_history_api_state = {},
             .replacement_document_state = {},
@@ -271,7 +286,7 @@ TEST_CASE(request_server_client_sessions)
         bool acquisition_timed_out = false;
         auto acquisition_timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(10), [&] { acquisition_timed_out = true; });
         acquisition_timeout->start();
-        loader->acquire_response_body([&](bool succeeded) { acquisition_succeeded = succeeded; });
+        loader->acquire_response_body(second_private_worker, [&](bool succeeded) { acquisition_succeeded = succeeded; });
         Core::EventLoop::current().spin_until([&] { return acquisition_succeeded.has_value() || acquisition_timed_out; });
         acquisition_timeout->stop();
         VERIFY(acquisition_succeeded.has_value());
@@ -307,7 +322,6 @@ TEST_CASE(request_server_client_sessions)
 
     // When RequestServer restarts, every WebContent process gets a replacement client. The one for a view of the old
     // private session must keep using that session's cookies.
-    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
     app->reset_private_browsing_session();
     auto old_private_view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
     auto& old_private_session = old_private_view->page().client().session();

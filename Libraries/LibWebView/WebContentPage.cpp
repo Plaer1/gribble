@@ -3073,9 +3073,32 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
 
 void WebContentPage::did_finish_navigation_params_creation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Optional<Web::HTML::NavigationPopulationResult> result)
 {
-    if (result.has_value() && (contains_browser_owned_response_body(*result) || NavigationLoader::response_body_belongs_to_another_process(*result, client()))) {
-        client().did_misbehave("did_finish_navigation_params_creation"sv, "renderer returned an unowned response body"sv);
-        return;
+    if (result.has_value()) {
+        RefPtr<BrowserOwnedNavigation> owner;
+        auto navigable = population_worker_navigable(navigable_id);
+        auto ongoing_navigation = navigable.has_value() ? navigable->navigation_with_id(navigation_id) : nullptr;
+        auto* creating = ongoing_navigation ? ongoing_navigation->state.get_pointer<CanonicalNavigation::CreatingNavigationParams>() : nullptr;
+        if (creating && ongoing_navigation->worker() == this
+            && creating->loader->request().navigable_id == navigable_id
+            && creating->loader->request().navigation_id == navigation_id
+            && creating->loader->request().browser_owned_get_network_seam)
+            owner = creating->loader->browser_owned_navigation();
+
+        bool exact_browser_owned_body = false;
+        if (owner) {
+            auto const& target_site = owner->request_data().network_isolation_key.top_level_site;
+            auto permitted_consumer_client_id = client().request_server_site_bindings().client_id_for(target_site);
+            if (permitted_consumer_client_id.has_value()
+                && owner->request_data().url == creating->loader->request().history_entry.url) {
+                exact_browser_owned_body = owner->matches_issued_population_result(*result, client().session(), *permitted_consumer_client_id, static_cast<i32>(client().pid()), id().value());
+            }
+        }
+
+        if (contains_browser_owned_response_body(*result)
+            || (NavigationLoader::response_body_belongs_to_another_process(*result, client()) && !exact_browser_owned_body)) {
+            client().did_misbehave("did_finish_navigation_params_creation"sv, "renderer returned an unowned response body"sv);
+            return;
+        }
     }
 
     auto navigable = population_worker_navigable(navigable_id);
@@ -3146,11 +3169,6 @@ void WebContentPage::did_finish_navigation_params_creation(Web::HTML::CrossProce
 
 void WebContentPage::did_finish_history_navigation_params_creation(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::NavigationPopulationResult result)
 {
-    if (contains_browser_owned_response_body(result) || NavigationLoader::response_body_belongs_to_another_process(result, client())) {
-        client().did_misbehave("did_finish_history_navigation_params_creation"sv, "renderer returned an unowned response body"sv);
-        return;
-    }
-
     auto& host = this->traversable();
     host.top_level_traversable().did_finish_history_navigation_params_creation(*this, operation_id, navigable_id, move(result));
 }

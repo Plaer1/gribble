@@ -53,6 +53,7 @@ public:
     ~BrowserOwnedNavigation();
 
     NetworkResult request_network(RequestServerInstance&, int permitted_consumer_client_id, i32 native_process_id, u64 native_page_id, StringView fingerprint);
+    bool matches_issued_population_result(Web::HTML::NavigationPopulationResult const&, BrowsingSession const&, int permitted_consumer_client_id, i32 native_process_id, u64 native_page_id) const;
     bool decline_before_start();
     bool is_declined() const;
     ErrorOr<void> normalize_population_result(Web::HTML::NavigationPopulationResult&);

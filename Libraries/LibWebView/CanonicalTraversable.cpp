@@ -16,6 +16,7 @@
 #include <LibCore/Timer.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
+#include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/Loader/BrowserNavigationRequest.h>
 #include <LibWebCommon/Loader/LoaderConfigSnapshot.h>
 #include <LibWebCommon/Loader/SiteCompatibility.h>
@@ -1814,6 +1815,45 @@ void CanonicalTraversable::did_finish_history_navigation_params_creation(WebCont
     auto* operation = find_history_operation(operation_id);
     auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
     auto* creating = changing_navigable ? changing_navigable->population.get_pointer<ChangingNavigable::CreatingNavigationParams>() : nullptr;
+
+    bool is_browser_owned_wrapper = false;
+    if (auto const* params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>())
+        is_browser_owned_wrapper = params->response.body.has<Web::HTML::BrowserOwnedNavigationResponseBodyHandle>();
+
+    bool exact_browser_owned_body = false;
+    if (operation && changing_navigable && creating && operation->browser_owned_history_owner && operation->browser_owned_history_context.has_value()) {
+        auto loader = creating->loader;
+        auto owner = loader->browser_owned_navigation();
+        auto const& context = *operation->browser_owned_history_context;
+        auto const& request = loader->request();
+        auto const& owner_request = operation->browser_owned_history_owner->request_data();
+        bool exact_history_transaction = owner.ptr() == operation->browser_owned_history_owner.ptr()
+            && context.browser_owned_get_network_seam
+            && context.navigation_id == request.navigation_id
+            && context.document_identity == request.document_identity.value_or(String {})
+            && context.is_reload_navigation == owner_request.reload_navigation
+            && request.browser_owned_get_network_seam
+            && request.navigable_id == navigable_id
+            && changing_navigable->navigable().is_top_level_traversable()
+            && operation->browser_owned_history_entry_identity.has_value()
+            && *operation->browser_owned_history_entry_identity == changing_navigable->target_entry->identity()
+            && request.history_entry.url == changing_navigable->target_entry->url
+            && request.history_entry.url == owner_request.url;
+        if (exact_history_transaction) {
+            auto target_site = Optional<Utf16String> { owner_request.network_isolation_key.top_level_site };
+            auto permitted_consumer_client_id = source_page.client().request_server_site_bindings().client_id_for(target_site);
+            if (permitted_consumer_client_id.has_value()) {
+                exact_browser_owned_body = owner->matches_issued_population_result(result, source_page.client().session(), *permitted_consumer_client_id, static_cast<i32>(source_page.client().pid()), source_page.id().value());
+            }
+        }
+    }
+
+    if (is_browser_owned_wrapper
+        || (NavigationLoader::response_body_belongs_to_another_process(result, source_page.client()) && !exact_browser_owned_body)) {
+        source_page.client().did_misbehave("did_finish_history_navigation_params_creation"sv, "renderer returned an unowned response body"sv);
+        return;
+    }
+
     if (!creating || !source_page.take_owed_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id })) {
         NavigationLoader::discard(source_page.client().session(), source_page.client(), result);
         return;

@@ -202,6 +202,38 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
     return { NetworkDisposition::Failed };
 }
 
+bool BrowserOwnedNavigation::matches_issued_population_result(Web::HTML::NavigationPopulationResult const& result, BrowsingSession const& session, int permitted_consumer_client_id, i32 native_process_id, u64 native_page_id) const
+{
+    if (m_state != State::Issued || !m_request_server || m_request_server->is_retired() || !m_original_request_id.has_value()
+        || !m_permitted_consumer_client_id.has_value() || *m_permitted_consumer_client_id != permitted_consumer_client_id
+        || !m_native_process_id.has_value() || *m_native_process_id != native_process_id
+        || !m_native_page_id.has_value() || *m_native_page_id != native_page_id
+        || !m_source_session.ptr() || m_source_session.ptr() != &session || session.is_private() != IsPrivate::No
+        || &m_request_server->session() != &session || !m_request_server->has_client(permitted_consumer_client_id)
+        || m_request_data.url.includes_credentials() || !m_request_data.url.scheme().is_one_of("http"sv, "https"sv))
+        return false;
+
+    auto request_site = URL::Site::serialize_for_partitioning(m_request_data.url.origin());
+    if (!request_site.has_value() || m_request_data.network_isolation_key.top_level_site != request_site
+        || (m_request_server->site().has_value() && *m_request_server->site() != *request_site))
+        return false;
+
+    auto const* params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
+    if (!params)
+        return false;
+    // The special wrapper is never accepted from a renderer. This exception is only for the exact ordinary transfer
+    // handle that the admitted browser-owned request issued through its RequestServer.
+    auto const* body_handle = params->response.body.get_pointer<Web::HTML::NavigationResponseBodyHandle>();
+    if (!body_handle)
+        return false;
+
+    return body_handle->request_server_client_id == m_request_server->ui_client().request_server_client_id()
+        && body_handle->request_server_request_id == *m_original_request_id
+        // The renderer's serialized native body envelope deliberately omits the site. The UI process supplies the
+        // retained RequestServer site's value when it normalizes the exact issued lease.
+        && !body_handle->request_server_top_level_site.has_value();
+}
+
 bool BrowserOwnedNavigation::decline_before_start()
 {
     if (m_state == State::Pending) {
