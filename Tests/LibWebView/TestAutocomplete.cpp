@@ -640,6 +640,12 @@ TEST_CASE(autocomplete)
     outln("PASS: search field suggestions require the selected engine nickname when configured");
     outln("PASS: cancel_pending_query during query completion did not crash");
 
+    // The remote-row retention checks below use ordinary address-field queries, independently of the nickname gate.
+    auto remote_test_settings = WebView::Application::settings().search_engine_settings();
+    remote_test_settings.address_suggestions_enabled = true;
+    remote_test_settings.search_suggestions_require_nickname = false;
+    WebView::Application::settings().set_search_engine_settings(remote_test_settings);
+
     // The remote rows for the previous text stay while the search engine has yet to answer for the new text, so that
     // the list does not shrink at every key press.
     {

@@ -8,6 +8,7 @@
 #include "ReportServer.h"
 #include <AK/LexicalPath.h>
 #include <AK/Random.h>
+#include <AK/RefCounted.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/Directory.h>
 #include <LibCore/Environment.h>
@@ -41,6 +42,10 @@
 
 
 namespace {
+
+struct ResponseHeaderObservation : public RefCounted<ResponseHeaderObservation> {
+    Optional<u32> status;
+};
 
 class TestApplication : public Test::HeadlessApplication {
     WEB_VIEW_APPLICATION(TestApplication)
@@ -279,6 +284,25 @@ TEST_CASE(request_server_client_sessions)
             HTTP::Cookie::IncludeCredentials::Yes,
             Requests::RequestClient::TransferLease::Yes);
         VERIFY(request_with_lease);
+
+        // Wait until the renderer-owned request has actually received its response head before the UI client adopts
+        // its transfer lease. This preserves the native ownership handoff order across the two client connections.
+        request_with_lease->set_body_delivery_paused(true);
+        auto header_observation = make_ref_counted<ResponseHeaderObservation>();
+        request_with_lease->set_unbuffered_request_callbacks(
+            [header_observation](NonnullRefPtr<HTTP::HeaderList>, Optional<u32> status, Optional<String> const&, Requests::CacheState) {
+                header_observation->status = status;
+            },
+            [](Requests::ResponseData) { },
+            [](Core::ImmutableBytes) { },
+            [](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) { });
+        bool headers_timed_out = false;
+        auto headers_timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(10), [&] { headers_timed_out = true; });
+        headers_timeout->start();
+        Core::EventLoop::current().spin_until([&] { return header_observation->status.has_value() || headers_timed_out; });
+        headers_timeout->stop();
+        VERIFY(!headers_timed_out);
+        VERIFY(header_observation->status.has_value());
 
         Web::HTML::NavigationPopulationRequest navigation_request {};
         navigation_request.history_entry.url = actual_request_url;
