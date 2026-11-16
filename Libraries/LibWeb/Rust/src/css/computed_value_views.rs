@@ -603,6 +603,7 @@ scalar_accessors! {
     misc_layout: {
         appearance: u8 => appearance,
         native_appearance_disabled: bool => native_appearance_disabled,
+        native_appearance_ignore_image_analysis: bool => native_appearance_ignore_image_analysis,
         column_fill: u8 => column_fill,
         column_span: u8 => column_span,
         column_rule_style: u8 => column_rule_style,

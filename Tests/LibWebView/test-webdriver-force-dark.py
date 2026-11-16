@@ -281,8 +281,18 @@ def run_test(default):
             preset_theme_brightness = changed_brightness - 1 if changed_brightness > 0 else changed_brightness + 1
             evaluate(f"const input=document.querySelector('#fd-theme-brightness'); input.value='{preset_theme_brightness}'; input.dispatchEvent(new Event('change',{{bubbles:true}}))")
             wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('Unsaved theme draft')")
+            preset_stylesheet_before = evaluate("return document.querySelector('#force-dark-custom-stylesheet').value")
+            assert evaluate("return document.querySelector('#force-dark-custom-css .description').textContent.includes('@import is rejected')"), "The stylesheet editor should explain its @import restriction"
+            rejected_stylesheet = '@import url("https://example.invalid/blocked.css");'
+            evaluate(f"const field=document.querySelector('#force-dark-custom-stylesheet'); field.value={json.dumps(rejected_stylesheet)}; field.dispatchEvent(new Event('change',{{bubbles:true}}))")
             evaluate("[...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].find(button=>button.textContent==='Save theme').click()")
-            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').classList.contains('error')")
+            assert evaluate("return document.querySelector('#force-dark-custom-stylesheet').value") == rejected_stylesheet, "A rejected preset stylesheet must remain visible for correction"
+            assert evaluate("return [...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].some(button=>button.textContent==='Save theme')"), "A rejected preset save must leave its draft available"
+            evaluate(f"const field=document.querySelector('#force-dark-custom-stylesheet'); field.value={json.dumps(preset_stylesheet_before)}; field.dispatchEvent(new Event('change',{{bubbles:true}}))")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('Unsaved theme draft')")
+            evaluate("[...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].find(button=>button.textContent==='Save theme').click()")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved') && !document.querySelector('#force-dark-controls-status').classList.contains('error')")
             evaluate("[...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].find(button=>button.textContent==='Apply theme').click()")
             wait_for_condition(f"return document.querySelector('#fd-theme-brightness').value === '{preset_theme_brightness}'")
 

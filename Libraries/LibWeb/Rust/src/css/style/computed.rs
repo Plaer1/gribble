@@ -152,6 +152,14 @@ impl<'a> ViewLonghands<'a> {
     }
 
     /// Whether these are the longhands of the record of `other`.
+    pub(crate) fn native_appearance_ignore_image_analysis(self) -> bool {
+        self.0.rare().value_facts.native_appearance_ignore_image_analysis()
+    }
+
+    pub(crate) fn native_appearance_ignore_image_analysis_fact(self) -> bool {
+        self.0.facts().native_appearance_ignore_image_analysis()
+    }
+
     pub(crate) fn same_record_as(self, other: Self) -> bool {
         std::ptr::eq(self.0, other.0)
     }

@@ -94,16 +94,20 @@ pub(crate) fn paint_phase_mask<O: Observer>(
 }
 
 pub(crate) fn paint<O: Observer>(recorder: &mut PaintRecorder<'_, O>, paintable: NodeSlotId, phase: PaintPhase) {
-    let opts_out_of_color_transform = recorder
-        .source
-        .node_style_if_live(paintable)
-        .is_some_and(|style| style.color_scheme_only());
+    let style = recorder.source.node_style_if_live(paintable);
+    let opts_out_of_color_transform = style.is_some_and(|style| style.color_scheme_only());
     if opts_out_of_color_transform {
         // `color-scheme: only` is inherited. Suspend the central resolver for this node and its descendants; move and
         // restore it around every phase so recording cannot leak the exception to siblings.
         let force_dark = recorder.recorder.suspend_force_dark();
         paint_with_current_theme(recorder, paintable, phase);
         recorder.recorder.restore_force_dark(force_dark);
+        return;
+    }
+    if style.is_some_and(|style| style.native_appearance_ignore_image_analysis()) {
+        let previous = recorder.recorder.set_suppress_image_analysis(true);
+        paint_with_current_theme(recorder, paintable, phase);
+        recorder.recorder.set_suppress_image_analysis(previous);
         return;
     }
     paint_with_current_theme(recorder, paintable, phase);

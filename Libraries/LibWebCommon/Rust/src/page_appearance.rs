@@ -134,6 +134,89 @@ fn multiline_string(value: &Value, key: &str, fallback: &str, max: usize) -> Res
     Ok(raw.to_owned())
 }
 
+fn css_import_at_keyword(bytes: &[u8], start: usize) -> bool {
+    let mut index = start;
+    let mut name = String::new();
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 1;
+            if index >= bytes.len() { break; }
+            if bytes[index].is_ascii_hexdigit() {
+                let mut codepoint = 0u32;
+                let mut digits = 0;
+                while index < bytes.len() && digits < 6 && bytes[index].is_ascii_hexdigit() {
+                    codepoint = codepoint * 16 + (bytes[index] as char).to_digit(16).unwrap_or(0);
+                    index += 1;
+                    digits += 1;
+                }
+                if index < bytes.len() && bytes[index].is_ascii_whitespace() { index += 1; }
+                let Some(character) = char::from_u32(codepoint) else { return false };
+                name.push(character.to_ascii_lowercase());
+            } else {
+                name.push((bytes[index] as char).to_ascii_lowercase());
+                index += 1;
+            }
+        } else if bytes[index].is_ascii_alphanumeric() || bytes[index] == b'-' || bytes[index] == b'_' {
+            name.push((bytes[index] as char).to_ascii_lowercase());
+            index += 1;
+        } else {
+            break;
+        }
+        if name.len() > 16 { return false; }
+    }
+    name == "import"
+}
+
+fn contains_css_import_rule(stylesheet: &str) -> bool {
+    let bytes = stylesheet.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index += 2;
+            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') { index += 1; }
+            index = (index + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[index] == b'\'' || bytes[index] == b'"' {
+            let quote = bytes[index];
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' { index = (index + 2).min(bytes.len()); continue; }
+                if bytes[index] == quote { index += 1; break; }
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index] == b'\\' {
+            index += 1;
+            if index < bytes.len() && bytes[index].is_ascii_hexdigit() {
+                let mut digits = 0;
+                while index < bytes.len() && digits < 6 && bytes[index].is_ascii_hexdigit() { index += 1; digits += 1; }
+                if index < bytes.len() && bytes[index].is_ascii_whitespace() { index += 1; }
+            } else if index < bytes.len() {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index] == b'@' {
+            let mut token = index + 1;
+            loop {
+                while token < bytes.len() && bytes[token].is_ascii_whitespace() { token += 1; }
+                if token + 1 < bytes.len() && bytes[token] == b'/' && bytes[token + 1] == b'*' {
+                    token += 2;
+                    while token + 1 < bytes.len() && !(bytes[token] == b'*' && bytes[token + 1] == b'/') { token += 1; }
+                    token = (token + 2).min(bytes.len());
+                    continue;
+                }
+                break;
+            }
+            if css_import_at_keyword(bytes, token) { return true; }
+        }
+        index += 1;
+    }
+    false
+}
+
 fn nested_object<'a>(input: &'a Value, key: &str, fallback: &'a Value) -> Result<&'a Value, String> {
     let value = input.get(key).unwrap_or(fallback);
     if !value.is_object() { return Err(format!("{key} must be an object")); }
@@ -174,6 +257,10 @@ fn normalize_theme(input: &Value, inherited: &Value) -> Result<Value, String> {
     if mode > 1 { return Err("theme.mode must be 0 or 1".into()); }
     let engine = string(&merged, "engine", "dynamicTheme", 32)?;
     if !["dynamicTheme", "staticTheme", "cssFilter", "svgFilter"].contains(&engine.as_str()) { return Err("theme.engine is unsupported".into()); }
+    let stylesheet = multiline_string(&merged,"stylesheet","",MAX_CSS)?;
+    if contains_css_import_rule(&stylesheet) {
+        return Err("theme.stylesheet cannot use @import because native appearance stylesheets do not fetch imported resources".into());
+    }
     let mut result = json!({
         "mode": mode,
         "brightness": number(&merged,"brightness",100.0,0.0,200.0)?,
@@ -184,7 +271,7 @@ fn normalize_theme(input: &Value, inherited: &Value) -> Result<Value, String> {
         "fontFamily": string(&merged,"fontFamily","Open Sans",128)?,
         "textStroke": number(&merged,"textStroke",0.0,0.0,2.0)?,
         "engine": engine,
-        "stylesheet": multiline_string(&merged,"stylesheet","",MAX_CSS)?,
+        "stylesheet": stylesheet,
         "darkSchemeBackgroundColor": canonical_color(string(&merged,"darkSchemeBackgroundColor","#181a1b",8)?,"darkSchemeBackgroundColor",false)?,
         "darkSchemeTextColor": canonical_color(string(&merged,"darkSchemeTextColor","#e8e6e3",8)?,"darkSchemeTextColor",false)?,
         "lightSchemeBackgroundColor": canonical_color(string(&merged,"lightSchemeBackgroundColor","#dcdad7",8)?,"lightSchemeBackgroundColor",false)?,
@@ -571,12 +658,12 @@ fn bounded_regex(pattern: &str) -> Result<Regex, String> {
 
 fn pattern_match(url: &str, pattern: &str) -> bool {
     if pattern == "*" { return true; }
-    let Some((scheme, host, path, port)) = url_parts(url) else { return false };
     if pattern.starts_with('/') && pattern.ends_with('/') && pattern.len() > 2 {
         // Rust regex uses a linear-time engine and bounded compiled size.
         // ECMAScript-only lookarounds/backreferences are rejected at normalize time.
         return bounded_regex(&pattern[1..pattern.len()-1]).is_ok_and(|re| re.is_match(url));
     }
+    let Some((scheme, host, path, port)) = url_parts(url) else { return false };
     let mut text = pattern;
     let exact_host = text.starts_with('^');
     if exact_host { text = &text[1..]; }
@@ -730,13 +817,14 @@ fn compile_data(files: HashMap<String,String>) -> Result<Arc<CompiledData>,Strin
 }
 
 fn candidate_indices(data: &CompiledData, url: &str, fix_count: usize) -> Vec<usize> {
-    let Some((_, host, _, _)) = url_parts(url) else { return Vec::new() };
-    let labels = host.split('.').collect::<Vec<_>>();
     let mut found = data.wildcard_indices.clone();
     found.extend(data.nonstandard_indices.iter().copied());
-    for i in 0..labels.len() {
-        let suffix = labels[i..].join(".");
-        if let Some(indices) = data.indices.get(&suffix) { found.extend(indices.iter().copied()); }
+    if let Some((_,host,_,_)) = url_parts(url) {
+        let labels = host.split('.').collect::<Vec<_>>();
+        for i in 0..labels.len() {
+            let suffix = labels[i..].join(".");
+            if let Some(indices) = data.indices.get(&suffix) { found.extend(indices.iter().copied()); }
+        }
     }
     found.sort_unstable(); found.dedup(); found.retain(|i| *i < fix_count); found
 }
@@ -760,6 +848,22 @@ fn matching_fixes(data: &CompiledData, list: &[SiteFix], url: &str) -> Vec<SiteF
         .filter_map(|index| list.get(index-offset))
         .filter(|fix| fix.patterns.iter().any(|pattern| pattern_match(url,pattern)))
         .cloned().collect()
+}
+
+fn relevant_fixes(data: &CompiledData, list: &[SiteFix], url: &str) -> Vec<SiteFix> {
+    let matches = matching_fixes(data,list,url);
+    let common = matches.iter().find(|fix| fix.patterns.first().is_some_and(|pattern| pattern == "*"));
+    let mut most_specific: Option<(&SiteFix,usize)> = None;
+    for fix in matches.iter().filter(|fix| !fix.patterns.first().is_some_and(|pattern| pattern == "*")) {
+        // Match Dark Reader's compatibility behavior: specificity is the
+        // length of the first pattern, and ties retain the earlier rule.
+        let specificity = fix.patterns.first().map(|pattern| pattern.len()).unwrap_or(0);
+        if most_specific.is_none_or(|(_,best)| specificity > best) { most_specific = Some((fix,specificity)); }
+    }
+    let mut selected = Vec::with_capacity(2);
+    if let Some(common) = common { selected.push(common.clone()); }
+    if let Some((specific,_)) = most_specific { selected.push(specific.clone()); }
+    selected
 }
 
 fn list_matches(url: &str, patterns: &[String]) -> bool { patterns.iter().any(|p| pattern_match(url,p)) }
@@ -1220,6 +1324,11 @@ fn evaluate(request: &Value) -> Result<Value,String> {
     if site_url.len() > 8192 { return Err("topURL exceeds 8192 bytes".into()); }
     let site_url_parsed = basic_parse(site_url, BasicParseOptions::new()).ok_or("topURL is invalid")?;
     let site_url = site_url_parsed.serialize(ExcludeFragment::Yes).to_owned();
+    let top_scheme = site_url_parsed.scheme();
+    let inherits_top_policy = !is_top_frame
+        && scheme == "about"
+        && matches!(url.as_str(), "about:blank" | "about:srcdoc")
+        && (matches!(top_scheme,"http" | "https") || (top_scheme == "file" && options["enableForFilePages"].as_bool().unwrap_or(false)));
     let mut theme = options["theme"].clone();
     if let Some(preset) = options["presets"].as_array().into_iter().flatten().find(|preset| {
         preset.get("urls").and_then(Value::as_array).is_some_and(|patterns| patterns.iter().filter_map(Value::as_str).any(|pattern| pattern_match(&site_url,pattern)))
@@ -1235,12 +1344,22 @@ fn evaluate(request: &Value) -> Result<Value,String> {
     let enabled_by_default = options["enabledByDefault"].as_bool().unwrap_or(true);
     let explicit = match request.get("hostOverride") { None | Some(Value::Null) => None, Some(Value::Bool(value)) => Some(*value), Some(_) => return Err("hostOverride must be boolean".into()) };
     let requested_enabled = request.get("enabled").and_then(Value::as_bool).ok_or("evaluate requires enabled")?;
-    let mut enabled = explicit.unwrap_or(requested_enabled && enabled_by_default);
-    let enabled_for_match = explicit.is_none() && list_matches(&site_url, &normalize_patterns(options.get("enabledFor"),"enabledFor")?);
+    let mut global_active = requested_enabled;
     let mut reason = if explicit.is_some() {"explicit-host-choice"} else {"default"};
+    // Automation adjusts the global baseline first. Site lists, dark-site
+    // detection, and protected-document checks are final policy gates below.
+    if explicit.is_none() {
+        let local_minutes = request.get("localMinutes").and_then(Value::as_u64).ok_or("evaluate requires localMinutes")?;
+        if local_minutes > 1439 { return Err("localMinutes must be 0 through 1439".into()); }
+        let timezone_offset = request.get("timezoneOffsetMinutes").and_then(Value::as_i64).ok_or("evaluate requires timezoneOffsetMinutes")?;
+        if !(-840..=840).contains(&timezone_offset) { return Err("timezoneOffsetMinutes is out of range".into()); }
+        apply_clock(&options["automation"], &options["time"], &options["location"], request.get("systemDark").and_then(Value::as_bool).unwrap_or(false), local_minutes, request.get("utcMillis").and_then(Value::as_u64).ok_or("evaluate requires utcMillis")?, timezone_offset, &mut global_active, &mut theme, &mut diagnostics)?;
+        if options["automation"]["enabled"].as_bool().unwrap_or(false) && options["automation"]["mode"].as_str() != Some("none") { reason = "automation"; }
+    }
+    let mut enabled = explicit.unwrap_or(global_active && enabled_by_default);
+    let enabled_for_match = explicit.is_none() && global_active && list_matches(&site_url, &normalize_patterns(options.get("enabledFor"),"enabledFor")?);
     if explicit.is_none() {
         if enabled_for_match { enabled = true; reason = "enabled-for-site"; }
-        else if !enabled_by_default { enabled = false; }
         else if list_matches(&site_url, &normalize_patterns(options.get("disabledFor"),"disabledFor")?) { enabled = false; reason = "disabled-for-site"; }
     }
     let dark_site = data.dark_sites.iter().chain(local_data.iter().flat_map(|local| local.dark_sites.iter())).any(|p| pattern_match(&site_url,p));
@@ -1248,22 +1367,14 @@ fn evaluate(request: &Value) -> Result<Value,String> {
     if explicit.is_none() && !enabled_for_match && options["detectDarkTheme"].as_bool().unwrap_or(true) && request.get("detectedDarkTheme").and_then(Value::as_bool).unwrap_or(false) { enabled = false; reason = "native-dark-theme-detected"; }
     if request.get("isPDF").and_then(Value::as_bool).unwrap_or(false) && !options["enableForPDF"].as_bool().unwrap_or(true) { enabled = false; reason = "pdf-disabled"; }
     if scheme == "file" && !options["enableForFilePages"].as_bool().unwrap_or(false) { enabled = false; reason = "file-pages-disabled"; }
-    if scheme == "about" { enabled = false; reason = "protected-page"; }
-    if explicit.is_none() {
-        let local_minutes = request.get("localMinutes").and_then(Value::as_u64).ok_or("evaluate requires localMinutes")?;
-        if local_minutes > 1439 { return Err("localMinutes must be 0 through 1439".into()); }
-        let timezone_offset = request.get("timezoneOffsetMinutes").and_then(Value::as_i64).ok_or("evaluate requires timezoneOffsetMinutes")?;
-        if !(-840..=840).contains(&timezone_offset) { return Err("timezoneOffsetMinutes is out of range".into()); }
-        apply_clock(&options["automation"], &options["time"], &options["location"], request.get("systemDark").and_then(Value::as_bool).unwrap_or(false), local_minutes, request.get("utcMillis").and_then(Value::as_u64).ok_or("evaluate requires utcMillis")?, timezone_offset, &mut enabled, &mut theme, &mut diagnostics)?;
-        if options["automation"]["enabled"].as_bool().unwrap_or(false) && options["automation"]["mode"].as_str() != Some("none") { reason = "automation"; }
-    }
-    let mut dynamic_matches = matching_fixes(&data,&data.dynamic,&url);
-    let mut inversion_matches = matching_fixes(&data,&data.inversion,&url);
+    if scheme == "about" && !inherits_top_policy { enabled = false; reason = "protected-page"; }
+    let mut dynamic_matches = relevant_fixes(&data,&data.dynamic,&url);
+    let mut inversion_matches = relevant_fixes(&data,&data.inversion,&url);
     let mut static_matches = matching_fixes(&data,&data.static_theme,&url);
     let mut detector_matches = matching_fixes(&data,&data.detector,&url);
     if let Some(local) = &local_data {
-        dynamic_matches.extend(matching_fixes(local,&local.dynamic,&url));
-        inversion_matches.extend(matching_fixes(local,&local.inversion,&url));
+        dynamic_matches.extend(relevant_fixes(local,&local.dynamic,&url));
+        inversion_matches.extend(relevant_fixes(local,&local.inversion,&url));
         static_matches.extend(matching_fixes(local,&local.static_theme,&url));
         detector_matches.extend(matching_fixes(local,&local.detector,&url));
     }
@@ -1273,7 +1384,7 @@ fn evaluate(request: &Value) -> Result<Value,String> {
     let custom_css = user_stylesheet.trim();
     let mut css = match engine {
         "dynamicTheme" => {
-            let mut chunks = vec![fix_css(&dynamic_matches), fix_css(&inversion_matches)];
+            let mut chunks = vec![fix_css(&dynamic_matches)];
             if !custom_css.is_empty() { chunks.push(custom_css.to_owned()); }
             let mut output = chunks.into_iter().filter(|chunk| !chunk.is_empty()).collect::<Vec<_>>().join("\n");
             if theme["useFont"].as_bool().unwrap_or(false) || theme["textStroke"].as_f64().unwrap_or(0.0) > 0.0 {
@@ -1497,8 +1608,8 @@ mod tests {
         HashMap::from([
             ("dark-sites.config".into(),"dark.example".into()),
             ("detector-hints.config".into(),"example.com\n\nNO DARK THEME\n".into()),
-            ("dynamic-theme-fixes.config".into(),"*\n\nCSS\nbody { color: ${#fff}; }\n\nINVERT\nimg.logo\n\nIGNORE IMAGE ANALYSIS\nimg.photograph".into()),
-            ("inversion-fixes.config".into(),"example.com\n\nNO INVERT\nimg.keep".into()),
+            ("dynamic-theme-fixes.config".into(),"*\n\nCSS\nbody { color: ${#fff}; }\n\nINVERT\nimg.logo\n\nIGNORE IMAGE ANALYSIS\nimg.photograph\n\n====================\n\nexample.com\n\nCSS\n.broad-dynamic { color: red; }\n\nINVERT\nimg.broad\n\n====================\n\nwww.example.com\n\nCSS\n.specific-dynamic { color: blue; }\n\nINVERT\nimg.specific".into()),
+            ("inversion-fixes.config".into(),"*\n\nCSS\n.from-common-inversion { color: red; }\n\nNO INVERT\nimg.common\n\n====================\n\nexample.com\n\nCSS\n.from-broad-inversion { color: green; }\n\nNO INVERT\nimg.broad\n\n====================\n\nwww.example.com\n\nCSS\n.from-specific-inversion { color: blue; }\n\nNO INVERT\nimg.specific".into()),
             ("static-themes.config".into(),"*\n\nNO COMMON\n".into()),
             ("color-schemes.drconf".into(),"Default\n\nDARK\nbackground: #000000\ntext: #ffffff\n\nLIGHT\nbackground: #ffffff\ntext: #000000\n".into()),
         ])
@@ -1515,6 +1626,10 @@ mod tests {
 
         let multiline = normalize_options(&json!({"theme":{"stylesheet":".sample {\n  color: #fff;\n}"}})).unwrap().0;
         assert_eq!(multiline["theme"]["stylesheet"], json!(".sample {\n  color: #fff;\n}"));
+        assert!(normalize_options(&json!({"theme":{"stylesheet":"@import url(https://example.test/theme.css);"}})).is_err());
+        assert!(normalize_options(&json!({"theme":{"stylesheet":"@\\69mport url(https://example.test/theme.css);"}})).is_err(), "CSS escapes must not bypass import validation");
+        assert!(normalize_options(&json!({"theme":{"stylesheet":".sample::before { content: '@import'; }"}})).is_ok(), "an @import string literal is not an import rule");
+        assert!(normalize_options(&json!({"theme":{"stylesheet":".foo\\@import { color: red; }"}})).is_ok(), "an escaped at-sign in a selector is not an import rule");
         assert!(normalize_options(&json!({"theme":{"lightSchemeBackgroundColor":""}})).is_err());
         let shorthand = normalize_options(&json!({"theme":{"lightSchemeBackgroundColor":"#AbC"}})).unwrap().0;
         assert_eq!(shorthand["theme"]["lightSchemeBackgroundColor"], json!("#aabbcc"));
@@ -1550,7 +1665,7 @@ mod tests {
         assert!(Arc::ptr_eq(&data, &repeated), "identical bundle reload should reuse the cached compiled Arc");
         let mut invalid = sample_files(); invalid.remove("static-themes.config");
         assert!(compile_data(invalid).is_err());
-        assert_eq!(data.counts["dynamicFixes"], json!(1));
+        assert_eq!(data.counts["dynamicFixes"], json!(3));
     }
 
     #[test]
@@ -1561,6 +1676,7 @@ mod tests {
         assert!(!pattern_match("https://example.com/a", "http://example.com/a"));
         assert!(pattern_match("https://example.com/a/b", "example.com/a/*"));
         assert!(pattern_match("https://x.example.com/a", "*.example.com"));
+        assert!(pattern_match("about:srcdoc", r#"/about:srcdoc/"#), "bounded regexes can match valid hostless document URLs");
         assert!(pattern_match("https://www.example.com/a", "example.com"));
         assert!(!pattern_match("https://x.example.com/a", "example.com"));
         assert!(pattern_match("http://[::1]/a", "http://[::1]/a"));
@@ -1583,6 +1699,10 @@ mod tests {
         assert!(result["noInvert"].as_array().unwrap().is_empty(), "inversion-fix selectors belong to CSS/SVG filter engines, not native dynamic painting");
         assert_eq!(result["ignoreImageAnalysis"][0], json!("img.photograph"));
         assert!(result["stylesheet"].as_str().unwrap().contains("color: #fff"));
+        assert!(!result["stylesheet"].as_str().unwrap().contains("from-inversion"), "dynamic theme must not borrow inversion-filter CSS rules");
+        assert!(result["stylesheet"].as_str().unwrap().contains("specific-dynamic"));
+        assert!(!result["stylesheet"].as_str().unwrap().contains("broad-dynamic"), "dynamic fixes combine the common block and only the most-specific matching site block");
+        assert_eq!(result["invert"],json!(["img.logo","img.specific"]));
     }
 
     #[test]
@@ -1694,6 +1814,102 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_onoff_cannot_reenable_site_denials_or_protected_documents() {
+        let _guard = EVALUATE_TEST_LOCK.lock().unwrap();
+        let data = compile_data(sample_files()).unwrap();
+        cache().lock().unwrap().push_front(data.clone());
+        let mut options = defaults();
+        options["enabledByDefault"] = json!(false);
+        options["enabledFor"] = json!(["allowed.example"]);
+        options["disabledFor"] = json!(["blocked.example"]);
+        options["enableForPDF"] = json!(false);
+        options["enableForFilePages"] = json!(false);
+        options["automation"] = json!({"enabled":true,"mode":"time","behavior":"OnOff"});
+        options["time"] = json!({"activation":"18:00","deactivation":"09:00"});
+        let options = normalize_options(&options).unwrap().0;
+        let evaluate_url = |url: &str, is_pdf: bool, local_minutes: u64, initially_enabled: bool, host_override: Option<bool>| {
+            let mut request = json!({
+                "dataId":data.id,"options":options,"url":url,"topURL":url,"isTopFrame":true,
+                "enabled":initially_enabled,"isPDF":is_pdf,"systemDark":false,"localMinutes":local_minutes,
+                "utcMillis":0,"timezoneOffsetMinutes":0
+            });
+            if let Some(value) = host_override { request["hostOverride"] = json!(value); }
+            evaluate(&request).unwrap()
+        };
+        let scheduled_site = evaluate_url("https://allowed.example/",false,1200,false,None);
+        assert_eq!(scheduled_site["enabled"],json!(true));
+        assert_eq!(scheduled_site["reason"],json!("enabled-for-site"));
+        let unknown_site = evaluate_url("https://unknown.example/",false,1200,true,None);
+        assert_eq!(unknown_site["enabled"],json!(false), "enabledByDefault=false remains restrictive even while automation is active");
+        let schedule_off = evaluate_url("https://allowed.example/",false,600,true,None);
+        assert_eq!(schedule_off["enabled"],json!(false), "enabledFor cannot override a globally inactive schedule");
+        let manual_override = evaluate_url("https://blocked.example/",false,600,false,Some(true));
+        assert_eq!(manual_override["enabled"],json!(true));
+        assert_eq!(manual_override["reason"],json!("explicit-host-choice"));
+        let blocked_site = evaluate_url("https://blocked.example/",false,1200,true,None);
+        assert_eq!(blocked_site["enabled"],json!(false));
+        assert_eq!(blocked_site["reason"],json!("disabled-for-site"));
+        let pdf = evaluate_url("https://example.test/document.pdf",true,1200,true,None);
+        assert_eq!(pdf["enabled"],json!(false));
+        assert_eq!(pdf["reason"],json!("pdf-disabled"));
+        let file = evaluate_url("file:///tmp/document.html",false,1200,true,None);
+        assert_eq!(file["enabled"],json!(false));
+        assert_eq!(file["reason"],json!("file-pages-disabled"));
+        let protected = evaluate_url("about:blank",false,1200,true,None);
+        assert_eq!(protected["enabled"],json!(false));
+        assert_eq!(protected["reason"],json!("protected-page"));
+    }
+
+    #[test]
+    fn about_blank_and_srcdoc_children_inherit_only_an_eligible_top_page() {
+        let _guard = EVALUATE_TEST_LOCK.lock().unwrap();
+        let data = compile_data(sample_files()).unwrap();
+        cache().lock().unwrap().push_front(data.clone());
+        let mut options = defaults();
+        options["enableForFilePages"] = json!(true);
+        let options = normalize_options(&options).unwrap().0;
+        let evaluate_document = |url: &str, top_url: &str, is_top_frame: bool| evaluate(&json!({
+            "dataId":data.id,"options":options,"url":url,"topURL":top_url,"isTopFrame":is_top_frame,
+            "enabled":true,"systemDark":false,"localMinutes":600,"utcMillis":0,"timezoneOffsetMinutes":0
+        })).unwrap();
+
+        let blank_child = evaluate_document("about:blank","https://example.test/page",false);
+        assert_eq!(blank_child["enabled"],json!(true));
+        let srcdoc_child = evaluate_document("about:srcdoc","https://example.test/page",false);
+        assert_eq!(srcdoc_child["enabled"],json!(true));
+        assert!(srcdoc_child["stylesheet"].as_str().unwrap().contains("body { color:"), "common dynamic fixes apply to hostless srcdoc URLs");
+        let file_child = evaluate_document("about:blank","file:///tmp/page.html",false);
+        assert_eq!(file_child["enabled"],json!(true));
+        let top_blank = evaluate_document("about:blank","https://example.test/page",true);
+        assert_eq!(top_blank["enabled"],json!(false));
+        assert_eq!(top_blank["reason"],json!("protected-page"));
+        assert!(top_blank["stylesheet"].as_str().unwrap().is_empty(), "a protected top-level about page receives no common stylesheet");
+        let child_of_internal = evaluate_document("about:blank","about:settings",false);
+        assert_eq!(child_of_internal["enabled"],json!(false));
+        assert_eq!(child_of_internal["reason"],json!("protected-page"));
+        let internal_child = evaluate_document("about:settings","https://example.test/page",false);
+        assert_eq!(internal_child["enabled"],json!(false));
+        assert_eq!(internal_child["reason"],json!("protected-page"));
+
+        let mut static_options = options.clone();
+        static_options["theme"]["engine"] = json!("staticTheme");
+        let static_data = compile_data(HashMap::from([
+            ("dark-sites.config".into(),"".into()),
+            ("detector-hints.config".into(),"".into()),
+            ("dynamic-theme-fixes.config".into(),"*\n\nCSS\nbody { color: red; }".into()),
+            ("inversion-fixes.config".into(),"".into()),
+            ("static-themes.config".into(),"*\n\nNEUTRAL BG\nbody".into()),
+            ("color-schemes.drconf".into(),"Default\n\nDARK\nbackground: #000000\ntext: #ffffff\n\nLIGHT\nbackground: #ffffff\ntext: #000000".into()),
+        ])).unwrap();
+        cache().lock().unwrap().push_front(static_data.clone());
+        let static_srcdoc = evaluate(&json!({
+            "dataId":static_data.id,"options":static_options,"url":"about:srcdoc","topURL":"https://example.test/page","isTopFrame":false,
+            "enabled":true,"systemDark":false,"localMinutes":600,"utcMillis":0,"timezoneOffsetMinutes":0
+        })).unwrap();
+        assert!(static_srcdoc["stylesheet"].as_str().unwrap().contains("body {"), "static common rules apply to hostless srcdoc URLs");
+    }
+
+    #[test]
     fn compatibility_aliases_are_rewritten_longest_first() {
         let rewritten = rewrite_compatibility_variables("color: var(--darkreader-neutral-text-color); background: var(--darkreader-neutral-background);");
         assert!(rewritten.contains("var(--gribble-appearance-neutral-text)"));
@@ -1704,7 +1920,7 @@ mod tests {
     #[test]
     fn css_filter_svg_filter_and_static_engines_emit_real_stylesheets() {
         let mut files = sample_files();
-        files.insert("inversion-fixes.config".into(), "example.com\n\nINVERT\nimg.logo\n\nNO INVERT\nimg.keep\n\nREMOVE BG\nbody.notice".into());
+        files.insert("inversion-fixes.config".into(), "*\n\nCSS\n.from-common-inversion { color: red; }\n\nNO INVERT\nimg.common\n\n====================\n\nexample.com\n\nCSS\n.from-broad-inversion { color: green; }\n\nNO INVERT\nimg.broad\n\n====================\n\nwww.example.com\n\nCSS\n.from-specific-inversion { color: blue; }\n\nINVERT\nimg.logo\n\nNO INVERT\nimg.keep\n\nREMOVE BG\nbody.notice".into());
         files.insert("static-themes.config".into(), "*\n\nNEUTRAL BG\nbody\n\nNEUTRAL BG ACTIVE\nbutton\n\nNEUTRAL TEXT\np\n\nTRANSPARENT BG\n.panel\n\nNO IMAGE\n.hero\n\nINVERT\nimg.icon\n\n====================\n\nexample.com\n\nNO COMMON\n\nRED BG\n.card\n\nNEUTRAL BG ACTIVE\nbutton\n\nNO IMAGE\n.hero\n\nINVERT\nimg.icon".into());
         let data = compile_data(files).unwrap();
         let _guard = EVALUATE_TEST_LOCK.lock().unwrap();
@@ -1726,6 +1942,9 @@ mod tests {
         let css_filter = evaluate_engine("cssFilter", false, "");
         assert!(css_filter["stylesheet"].as_str().unwrap().contains("img.logo"));
         assert!(css_filter["stylesheet"].as_str().unwrap().contains("img.keep"));
+        assert!(css_filter["stylesheet"].as_str().unwrap().contains("from-common-inversion"));
+        assert!(css_filter["stylesheet"].as_str().unwrap().contains("from-specific-inversion"));
+        assert!(!css_filter["stylesheet"].as_str().unwrap().contains("from-broad-inversion"), "inversion fixes combine common and only the most-specific matching rule");
         assert!(css_filter["invert"].as_array().unwrap().is_empty(), "CSS filter reverse selectors are stylesheet-only");
         assert!(css_filter["noInvert"].as_array().unwrap().is_empty());
         assert!(css_filter["stylesheet"].as_str().unwrap().contains("::selection"));

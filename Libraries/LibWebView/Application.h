@@ -219,6 +219,9 @@ public:
 
     JsonObject force_dark_data_status() const { return m_force_dark_data_status; }
     void update_force_dark_data(Badge<SettingsUI>, Optional<String> request_id, Function<void(JsonObject)> on_status);
+    void force_dark_settings_changed(Badge<ApplicationSettingsObserver>);
+    void run_force_dark_maintenance(bool force_republish = false, bool allow_republish = true);
+    void maybe_start_automatic_force_dark_data_update();
     void reset_force_dark_data(Badge<SettingsUI>, Optional<String> request_id, Function<void(JsonObject)> on_status);
     bool system_prefers_dark() const { return m_system_prefers_dark; }
     void set_system_prefers_dark(bool);
@@ -542,14 +545,27 @@ private:
         UserInitiated,
     };
     struct ForceDarkDataUpdate;
+    struct PreparedForceDarkData {
+        JsonObject files;
+        String source;
+        String commit;
+        Optional<UnixDateTime> updated_at;
+        Core::AnonymousBuffer compatibility_bundle;
+        JsonObject status;
+    };
+    ErrorOr<PreparedForceDarkData> prepare_force_dark_data(JsonObject, String, String, Optional<UnixDateTime>);
+    void publish_force_dark_data(PreparedForceDarkData&&);
     ErrorOr<void> load_force_dark_compatibility_data();
     ErrorOr<void> load_bundled_force_dark_data_files(JsonObject& files) const;
+    ErrorOr<void> persist_force_dark_data_last_checked(UnixDateTime);
+    void load_force_dark_last_checked_at();
+    void start_force_dark_data_update(Optional<String>, Function<void(JsonObject)>, bool automatic);
     void start_force_dark_data_update_attempt(u64 generation);
     bool is_current_force_dark_data_update(u64 generation) const;
     void did_receive_force_dark_data_update_data(u64 generation, ReadonlyBytes);
     void finish_force_dark_data_update(u64 generation, Optional<String> error = {});
     void notify_force_dark_data_status();
-    void cancel_force_dark_data_update();
+    void cancel_force_dark_data_update(StringView reason = "The update was cancelled by a reset"sv, bool notify_status = true);
     ErrorOr<void> activate_force_dark_data(JsonObject files, String source, String commit, Optional<UnixDateTime> updated_at);
     ErrorOr<void> persist_force_dark_data(JsonObject const& files, StringView commit, UnixDateTime updated_at, UnixDateTime last_checked_at);
     void start_content_blocker_list_update(ContentBlockerListUpdateTrigger, Optional<StringView> requested_identifier = {});
@@ -700,6 +716,11 @@ private:
     OwnPtr<ForceDarkDataUpdate> m_force_dark_data_update;
     u64 m_force_dark_data_update_generation { 0 };
     bool m_system_prefers_dark { false };
+    bool m_applying_force_dark_automation_theme { false };
+    bool m_force_dark_automation_initialized { false };
+    Optional<bool> m_last_force_dark_automation_active;
+    u32 m_last_force_dark_automation_mode { 1 };
+    RefPtr<Core::Timer> m_force_dark_maintenance_timer;
     Optional<Core::AnonymousBuffer> m_dynamic_content_blocking_rules_buffer;
     struct PreparedSessionDynamicRuleRebase {
         NonnullRefPtr<BrowsingSession> session;

@@ -213,6 +213,13 @@ impl<'a> LonghandSource<'a> {
             Self::Values { values, .. } => values.facts().native_appearance_disabled(),
         }
     }
+
+    fn native_appearance_ignore_image_analysis(&self) -> bool {
+        match self {
+            Self::Longhands { longhands, .. } => longhands.native_appearance_ignore_image_analysis(),
+            Self::Values { values, .. } => values.facts().native_appearance_ignore_image_analysis(),
+        }
+    }
 }
 
 /// The C++ Color::value() bit layout.
@@ -2511,9 +2518,11 @@ fn build_misc_layout_group(
     parent: GroupShares<'_>,
 ) -> *const c_void {
     let native_appearance_disabled = values.native_appearance_disabled();
+    let native_appearance_ignore_image_analysis = values.native_appearance_ignore_image_analysis();
+    let parent_ignores_image_analysis = parent.parent.is_some_and(|payload| payload.native_appearance_ignore_image_analysis());
 
-    // NB: The generic builder only decodes property values, which leaves native_appearance_disabled at its default.
-    if !native_appearance_disabled {
+    // NB: The generic builder only decodes property values, which leaves native appearance facts at their defaults.
+    if !native_appearance_disabled && !native_appearance_ignore_image_analysis && !parent_ignores_image_analysis {
         let generic = build_generic_group(group_index::MISC_LAYOUT, values, input, used_color_scheme, parent);
         if !generic.is_null() {
             return generic;
@@ -2618,6 +2627,7 @@ fn build_misc_layout_group(
             payload.appearance = normalized_appearance;
             payload.computed_appearance = computed_appearance;
             payload.native_appearance_disabled = native_appearance_disabled;
+            payload.native_appearance_ignore_image_analysis = native_appearance_ignore_image_analysis;
             payload.column_height = ComputedSize::from_data(values.handle(property_id::COLUMN_HEIGHT));
             payload.outline_color = outline_color;
             payload.column_rule_color = column_rule_color;

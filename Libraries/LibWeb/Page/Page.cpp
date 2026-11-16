@@ -1136,6 +1136,42 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
         }
     }
 
+    if (dynamic_engine) {
+        Vector<String> image_analysis_exceptions;
+        size_t image_exception_bytes = 0;
+        size_t skipped_image_exceptions = 0;
+        if (auto selectors = result.get_array("ignoreImageAnalysis"sv); selectors.has_value()) {
+            CSS::Parser::Parser selector_parser { CSS::Parser::ParsingParams { *document } };
+            for (auto const& value : selectors->values()) {
+                if (!value.is_string()) {
+                    ++skipped_image_exceptions;
+                    continue;
+                }
+                auto const& selector = value.as_string();
+                if (selector.is_empty() || selector.bytes().size() > 4096 || image_analysis_exceptions.size() >= 128 || image_exception_bytes + selector.bytes().size() > 16 * KiB) {
+                    ++skipped_image_exceptions;
+                    continue;
+                }
+                auto utf16_selector = Utf16String::from_utf8(selector.bytes_as_string_view());
+                if (!selector_parser.parse_as_selector(utf16_selector.utf16_view()).has_value()) {
+                    ++skipped_image_exceptions;
+                    continue;
+                }
+                image_exception_bytes += selector.bytes().size();
+                image_analysis_exceptions.append(selector);
+            }
+        }
+        if (skipped_image_exceptions > 0)
+            dbgln("Ignored {} invalid or over-limit native image-analysis selectors", skipped_image_exceptions);
+        if (!image_analysis_exceptions.is_empty()) {
+            stylesheet_builder.append("@property --gribble-internal-appearance-ignore-image-analysis { syntax: \"<number>\"; inherits: false; initial-value: 0; }\n"sv);
+            for (auto const& selector : image_analysis_exceptions) {
+                stylesheet_builder.append(selector.bytes_as_string_view());
+                stylesheet_builder.append(" { --gribble-internal-appearance-ignore-image-analysis: 1 !important; }\n"sv);
+            }
+        }
+    }
+
     auto css = Utf16String::from_utf8(stylesheet_builder.string_view());
     auto stylesheet_result = document->style_scope().set_native_appearance_user_style_sheet(css.utf16_view());
     if (stylesheet_result.is_error()) {

@@ -28,6 +28,8 @@ let latestOptionRequestSequence = 0;
 let validatedOptionSequence = 0;
 let VALIDATED_OPTIONS = {};
 const pendingOptionRequests = new Map();
+const pendingThemeDraftSaves = new Map();
+const pendingStylesheetSaves = new Map();
 let lastLocalFixRequest = "";
 let lastResetOptionsRequest = "";
 let lastImportRequest = "";
@@ -58,6 +60,7 @@ const validColor = value => /^#[0-9a-f]{6}$/i.test(value || "");
 const schemeName = value => value || "Default";
 const activeThemeDraft = () => activeProfileTheme || activePresetTheme;
 const hasActiveThemeDraft = () => activeProfileIndex >= 0 || activePresetIndex >= 0;
+const isThemeDraftSavePending = (kind, index) => [...pendingThemeDraftSaves.values()].some(item => item.kind === kind && item.index === index);
 
 function syncThemeColorControl(path, value) {
     const row = themeControls.querySelector(`[data-force-dark-path="${path}"]`);
@@ -79,7 +82,7 @@ function report(message, isError = false) {
     statusNode.classList.toggle("error", isError);
 }
 
-function saveOptions(message = "", groups = null) {
+function saveOptions(message = "", groups = null, metadata = {}) {
     lastOptionsRequest = nextRequestId("options");
     report(message || "Saving website appearance settings…");
     const patch = {};
@@ -89,9 +92,12 @@ function saveOptions(message = "", groups = null) {
     const requestSequence = ++optionRequestSequence;
     latestOptionRequestSequence = requestSequence;
     pendingOptionRequests.set(lastOptionsRequest, requestSequence);
+    if (metadata.draftSave) pendingThemeDraftSaves.set(lastOptionsRequest, metadata.draftSave);
+    if (Object.hasOwn(metadata, "stylesheetValue")) pendingStylesheetSaves.set(lastOptionsRequest, metadata.stylesheetValue);
     ladybird.sendMessage("setForceDarkOptions", { requestId: lastOptionsRequest, options: patch });
     renderSummaryState();
     evaluateCurrentSite();
+    return lastOptionsRequest;
 }
 
 function saveLocalFixes() {
@@ -463,15 +469,14 @@ function renderPresets() {
         editTheme.type = "button";
         editTheme.className = "secondary-button";
         editTheme.textContent = activePresetIndex === index ? "Save theme" : "Edit theme";
-        editTheme.disabled = hasActiveThemeDraft() && activePresetIndex !== index;
+        editTheme.disabled = (hasActiveThemeDraft() && activePresetIndex !== index) || isThemeDraftSavePending("preset", index);
         editTheme.addEventListener("click", () => {
             if (activePresetIndex === index) {
-                preset.theme = clone(activePresetTheme);
-                activePresetTheme = null;
-                activePresetIndex = -1;
+                const savedTheme = clone(activePresetTheme);
+                preset.theme = savedTheme;
                 OPTIONS.presets = presets;
-                saveOptions("Saved preset theme.", "presets");
-                renderAll();
+                saveOptions("Saving preset theme…", "presets", { draftSave: { kind: "preset", index, theme: savedTheme } });
+                renderPresets();
             } else {
                 activePresetIndex = index;
                 activePresetTheme = clone(preset.theme || OPTIONS.theme);
@@ -488,6 +493,7 @@ function renderPresets() {
         cancel.className = "secondary-button";
         cancel.textContent = "Cancel";
         cancel.hidden = activePresetIndex !== index;
+        cancel.disabled = isThemeDraftSavePending("preset", index);
         cancel.addEventListener("click", () => {
             activePresetTheme = null;
             activePresetIndex = -1;
@@ -549,15 +555,14 @@ function renderProfiles() {
         edit.type = "button";
         edit.className = "secondary-button";
         edit.textContent = activeProfileIndex === index ? "Save theme" : "Edit theme";
-        edit.disabled = (activeProfileIndex >= 0 && activeProfileIndex !== index) || activePresetIndex >= 0;
+        edit.disabled = (activeProfileIndex >= 0 && activeProfileIndex !== index) || activePresetIndex >= 0 || isThemeDraftSavePending("profile", index);
         edit.addEventListener("click", () => {
             if (activeProfileIndex === index) {
-                profile.theme = clone(activeProfileTheme);
-                activeProfileTheme = null;
-                activeProfileIndex = -1;
+                const savedTheme = clone(activeProfileTheme);
+                profile.theme = savedTheme;
                 OPTIONS.customThemes = profiles;
-                saveOptions("Saved the site-profile theme.", "customThemes");
-                renderAll();
+                saveOptions("Saving site-profile theme…", "customThemes", { draftSave: { kind: "profile", index, theme: savedTheme } });
+                renderProfiles();
             } else {
                 activeProfileIndex = index;
                 activeProfileTheme = clone(profile.theme || OPTIONS.theme);
@@ -573,6 +578,7 @@ function renderProfiles() {
         cancel.className = "secondary-button";
         cancel.textContent = "Cancel";
         cancel.hidden = activeProfileIndex !== index;
+        cancel.disabled = isThemeDraftSavePending("profile", index);
         cancel.addEventListener("click", () => {
             activeProfileTheme = null;
             activeProfileIndex = -1;
@@ -624,7 +630,7 @@ function updateSchemes(status = DATA_STATUS) {
 
 function renderAll() {
     updateSchemes();
-    customStylesheet.value = activeThemeDraft()?.stylesheet || OPTIONS.theme?.stylesheet || "";
+    customStylesheet.value = activeThemeDraft()?.stylesheet ?? OPTIONS.theme?.stylesheet ?? "";
     renderSummaryState();
     renderSiteContext();
 }
@@ -682,7 +688,7 @@ customStylesheet.addEventListener("change", () => {
     const value = customStylesheet.value;
     if (new TextEncoder().encode(value).length > 128 * 1024) {
         report("The custom stylesheet exceeds the 128 KiB limit.", true);
-        customStylesheet.value = activeThemeDraft()?.stylesheet || OPTIONS.theme?.stylesheet || "";
+        customStylesheet.value = activeThemeDraft()?.stylesheet ?? OPTIONS.theme?.stylesheet ?? "";
         return;
     }
     if (activeThemeDraft()) {
@@ -691,7 +697,7 @@ customStylesheet.addEventListener("change", () => {
         return;
     }
     OPTIONS.theme.stylesheet = value;
-    saveOptions("", "theme");
+    saveOptions("", "theme", { stylesheetValue: value });
 });
 
 document.querySelector("#force-dark-update-data").addEventListener("click", requestDataUpdate);
@@ -876,12 +882,23 @@ document.addEventListener("WebUIMessage", event => {
         loadSettings(data);
     } else if (name === "forceDarkOptionsResult" && pendingOptionRequests.has(data.requestId)) {
         const requestSequence = pendingOptionRequests.get(data.requestId);
+        const draftSave = pendingThemeDraftSaves.get(data.requestId);
+        const stylesheetDraft = pendingStylesheetSaves.get(data.requestId);
         pendingOptionRequests.delete(data.requestId);
+        pendingThemeDraftSaves.delete(data.requestId);
+        pendingStylesheetSaves.delete(data.requestId);
         if (!data.ok || !data.options) {
             if (requestSequence === latestOptionRequestSequence) {
                 OPTIONS = clone(VALIDATED_OPTIONS);
                 renderAll();
-                report(data.error || "Website appearance settings were not saved; the last saved values were restored.", true);
+                if (stylesheetDraft !== undefined && !hasActiveThemeDraft())
+                    customStylesheet.value = stylesheetDraft;
+                const fallbackError = draftSave
+                    ? "Website appearance settings were not saved. The last saved options were restored; your theme draft is still open for correction."
+                    : stylesheetDraft !== undefined
+                        ? "Website appearance settings were not saved. The last saved options were restored; your stylesheet edit is still shown for correction."
+                        : "Website appearance settings were not saved; the last saved values were restored.";
+                report(data.error || fallbackError, true);
             }
         } else {
             const isReset = data.requestId === lastResetOptionsRequest;
@@ -892,6 +909,15 @@ document.addEventListener("WebUIMessage", event => {
             }
             if (requestSequence === latestOptionRequestSequence) {
                 OPTIONS = clone(VALIDATED_OPTIONS);
+                if (draftSave) {
+                    const sameDraft = draftSave.kind === "profile"
+                        ? activeProfileIndex === draftSave.index && JSON.stringify(activeProfileTheme) === JSON.stringify(draftSave.theme)
+                        : activePresetIndex === draftSave.index && JSON.stringify(activePresetTheme) === JSON.stringify(draftSave.theme);
+                    if (sameDraft) {
+                        if (draftSave.kind === "profile") { activeProfileIndex = -1; activeProfileTheme = null; }
+                        else { activePresetIndex = -1; activePresetTheme = null; }
+                    }
+                }
                 if (isReset) {
                     activeProfileIndex = -1;
                     activeProfileTheme = null;

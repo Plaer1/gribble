@@ -477,6 +477,7 @@ pub struct MiscLayoutValues {
     pub computed_appearance: u8,
     /// https://drafts.csswg.org/css-ui/#appearance-disabling-properties
     pub native_appearance_disabled: bool,
+    pub native_appearance_ignore_image_analysis: bool,
     pub outline_style: u8,
     pub object_fit: u8,
     pub column_height: ComputedSize,

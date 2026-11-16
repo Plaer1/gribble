@@ -1414,6 +1414,7 @@
             .force-dark-master-row { margin:0; }
             .force-dark-status,.force-dark-site-context,.force-dark-site-evaluation { padding:.7rem .85rem; border:1px solid var(--separator-soft); border-radius:var(--radius,.7rem); }
             .force-dark-site-context { display:grid; grid-template-columns:auto 1fr auto auto; align-items:center; gap:.65rem; }
+            .force-dark-site-context .force-dark-export-help { grid-column:1/-1; margin:0; }
             .force-dark-site-evaluation[hidden],.force-dark-site-context[hidden] { display:none; }
             .force-dark-actions,.force-dark-inline-form { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; }
             .force-dark-controls-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.5rem; }
@@ -1436,7 +1437,7 @@
             .force-dark-local-fixes details,.force-dark-advanced { min-width:0; padding:.65rem .8rem; border:1px solid var(--separator-soft); border-radius:var(--radius,.7rem); }
             .force-dark-advanced > textarea { box-sizing:border-box; width:100%; margin-top:.6rem; font-family:monospace; }
             .force-dark-local-fixes textarea { box-sizing:border-box; width:100%; font-family:monospace; }
-            @media (max-width:800px) { .force-dark-controls-grid,.force-dark-local-fixes { grid-template-columns:minmax(0,1fr); } .force-dark-site-context { grid-template-columns:1fr; } .force-dark-field { grid-template-columns:1fr; } .force-dark-profile-row,.force-dark-preset-row { grid-template-columns:1fr; } .force-dark-preset-actions { grid-column:auto; } }
+            @media (max-width:1023px) { .force-dark-controls-grid,.force-dark-local-fixes { grid-template-columns:minmax(0,1fr); } .force-dark-site-context { grid-template-columns:1fr; } .force-dark-field { grid-template-columns:1fr; } .force-dark-profile-row,.force-dark-preset-row { grid-template-columns:1fr; } .force-dark-preset-actions { grid-column:auto; } }
 
             body.searching #tab-appearance .settings-group-heading { display: none; }
             @media (min-width: 1024px) {
@@ -1708,6 +1709,7 @@
                                     <strong>Configured for this site</strong><span id="force-dark-site-summary">Checking saved policy…</span>
                                     <button id="force-dark-site-enabled" type="button" class="secondary-button">Add to enabled sites</button>
                                     <button id="force-dark-site-disabled" type="button" class="secondary-button">Add to disabled sites</button>
+                                    <p class="description force-dark-export-help">Stylesheet export contains generated compatibility rules and supported font/custom CSS, not a full copy of the transformed page CSS. Native paint adjustments are not included.</p>
                                 </div>
                                 <div id="force-dark-controls-status" class="force-dark-status" role="status" aria-live="polite"></div>
                                 <div class="force-dark-actions">
@@ -1716,7 +1718,7 @@
                                     <button id="force-dark-reset-data" type="button" class="secondary-button">Restore bundled compatibility data</button>
                                     <button id="force-dark-import" type="button" class="secondary-button">Import settings…</button>
                                     <button id="force-dark-export" type="button" class="secondary-button">Export settings…</button>
-                                    <button id="force-dark-export-css" type="button" class="secondary-button" hidden>Export site stylesheet…</button>
+                                    <button id="force-dark-export-css" type="button" class="secondary-button" hidden>Export generated stylesheet…</button>
                                     <input id="force-dark-import-file" type="file" accept="application/json,.json" hidden />
                                 </div>
                                 <div id="force-dark-site-evaluation" class="force-dark-site-evaluation" hidden>
@@ -1744,7 +1746,7 @@
                                 <h4 class="settings-group-heading">Developer controls</h4>
                                 <details id="force-dark-custom-css" class="force-dark-advanced">
                                     <summary>Custom website stylesheet</summary>
-                                    <p class="description">Local CSS applied through the native appearance stylesheet path. Maximum 128 KiB; no privileged cross-origin fetches.</p>
+                                    <p class="description">Local CSS applied through the native appearance stylesheet path. Maximum 128 KiB. @import is rejected; write rules directly here. No auxiliary stylesheet fetches.</p>
                                     <textarea id="force-dark-custom-stylesheet" rows="8" maxlength="131072" aria-label="Custom website stylesheet"></textarea>
                                 </details>
                                 <details id="force-dark-developer-fixes" class="force-dark-advanced">

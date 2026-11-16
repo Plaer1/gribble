@@ -304,6 +304,7 @@ impl_computed_payload_clone_and_eq!(MiscLayoutValues {
     appearance,
     computed_appearance,
     native_appearance_disabled,
+    native_appearance_ignore_image_analysis,
     outline_style,
     object_fit,
     column_height,
@@ -2106,6 +2107,12 @@ impl<'a> GroupPayloadRef<'a> {
             pointer: std::ptr::NonNull::new(pointer.cast_mut())?,
             payload: std::marker::PhantomData,
         })
+    }
+
+    /// Whether the MISC_LAYOUT payload marks this node as exempt from native image analysis.
+    pub(crate) fn native_appearance_ignore_image_analysis(self) -> bool {
+        assert_eq!(self.group_index, group_index::MISC_LAYOUT);
+        self.values::<MiscLayoutValues>().native_appearance_ignore_image_analysis
     }
 
     /// The computed values the payload's group holds.
@@ -4147,6 +4154,8 @@ pub(crate) struct GroupValueFacts {
     /// https://drafts.csswg.org/css-ui/#appearance-disabling-properties
     /// Whether an author declaration disables the element's native appearance.
     native_appearance_disabled: bool,
+    /// Whether the native appearance sheet excludes this element's images from pixel classification.
+    native_appearance_ignore_image_analysis: bool,
     /// What of the recorded specified values a group build reads in place of computed values, by
     /// [`read_in_place_bits_of`], so that a build of another group mostly need not look through them.
     read_in_place_bits: u16,
@@ -4188,6 +4197,7 @@ impl GroupValueFacts {
             display_before_box_type_transformation: 0,
             effective_color_scheme: -1,
             native_appearance_disabled: false,
+            native_appearance_ignore_image_analysis: false,
             read_in_place_bits: 0,
             current_color_groups: 0,
         }
@@ -4265,6 +4275,14 @@ impl GroupValueFacts {
         self.native_appearance_disabled
     }
 
+    pub(crate) fn native_appearance_ignore_image_analysis(&self) -> bool {
+        self.native_appearance_ignore_image_analysis
+    }
+
+    pub(crate) fn set_native_appearance_ignore_image_analysis(&mut self, value: bool) {
+        self.native_appearance_ignore_image_analysis = value;
+    }
+
     /// Whether these and `other` publish the same recorded specified values, zoom, box display
     /// and color scheme.
     pub(crate) fn publication_equals(&self, other: &Self) -> bool {
@@ -4279,6 +4297,7 @@ impl GroupValueFacts {
             && self.display_before_box_type_transformation == other.display_before_box_type_transformation
             && self.effective_color_scheme == other.effective_color_scheme
             && self.native_appearance_disabled == other.native_appearance_disabled
+            && self.native_appearance_ignore_image_analysis == other.native_appearance_ignore_image_analysis
             && (same_recorded_values
                 || (mine.len() == theirs.len()
                     && mine.iter().all(|held| {
@@ -4311,6 +4330,7 @@ impl GroupValueFacts {
             || self.display_before_box_type_transformation != other.display_before_box_type_transformation
             || self.effective_color_scheme != other.effective_color_scheme
             || self.native_appearance_disabled != other.native_appearance_disabled
+            || self.native_appearance_ignore_image_analysis != other.native_appearance_ignore_image_analysis
         {
             return Some("the zoom, box display, color scheme or native appearance".into());
         }
@@ -4519,6 +4539,10 @@ pub(crate) struct GroupValues<'a> {
 }
 
 impl GroupValues<'_> {
+    pub(crate) fn set_native_appearance_ignore_image_analysis(&mut self, value: bool) {
+        self.facts.set_native_appearance_ignore_image_analysis(value);
+    }
+
     /// Whether the values of `group` are those of `payload` itself, a seed the element holds as it
     /// is, which taking the values into it leaves.
     #[inline]
@@ -5325,6 +5349,7 @@ impl<'a> GroupValuesWriter<'a> {
                     effective_color_scheme: i8::try_from(self.effective_color_scheme)
                         .expect("a color scheme is a small code"),
                     native_appearance_disabled,
+                    native_appearance_ignore_image_analysis: false,
                     read_in_place_bits,
                     current_color_groups: 0,
                 },
@@ -6535,6 +6560,7 @@ impl MiscLayoutValues {
             appearance: 0,
             computed_appearance: 7,
             native_appearance_disabled: false,
+            native_appearance_ignore_image_analysis: false,
             outline_style: 1,
             object_fit: 0,
             column_height: ComputedSize::keyword(ComputedSizeKind::Auto),

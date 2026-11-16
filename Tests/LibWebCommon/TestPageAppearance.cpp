@@ -65,7 +65,7 @@ TEST_CASE(compatibility_data_load_and_evaluate_preserve_frame_context)
     auto evaluated = MUST(Web::Appearance::process(JsonValue(move(evaluate))));
     EXPECT(evaluated.as_object().get_bool("ok"sv).value_or(false));
     EXPECT_EQ(evaluated.as_object().get_bool("isTopFrame"sv).value(), false);
-    EXPECT_EQ(evaluated.as_object().get_array("noInvert"sv)->size(), 1u);
+    EXPECT_EQ(evaluated.as_object().get_array("noInvert"sv)->size(), 0u);
 }
 
 TEST_CASE(portable_settings_and_clock_policy_are_exposed_through_the_native_api)
