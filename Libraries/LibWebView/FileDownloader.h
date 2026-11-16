@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Badge.h>
+#include <AK/Error.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
@@ -92,7 +93,8 @@ public:
 
     using RedirectPolicy = Function<bool(URL::URL const&)>;
     using DownloadAllocatedCallback = Function<void(u64)>;
-    u64 download_file(IsPrivate, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No, RedirectPolicy = {}, DownloadAllocatedCallback = {}, Optional<DownloadRequestContext> = {});
+    using ResponseMetadataCallback = Function<ErrorOr<Optional<LexicalPath>>(URL::URL const&, HTTP::HeaderList const&)>;
+    u64 download_file(IsPrivate, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No, RedirectPolicy = {}, DownloadAllocatedCallback = {}, Optional<DownloadRequestContext> = {}, ResponseMetadataCallback = {});
     using ResponseFinished = Function<void(u64 decoded_body_size, Requests::RequestTimingInfo const*,
         Optional<StringView> error)>;
     u64 adopt_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size, HTTP::Cookie::SameSiteContext, int request_server_client_id, u64 request_server_request_id, int owner_client_id, ReadonlyBytes initial_data = {}, ResponseFinished = {}, Optional<DownloadRequestContext> = {});

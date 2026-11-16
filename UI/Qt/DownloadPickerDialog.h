@@ -17,6 +17,7 @@
 #include <QDialog>
 #include <QPointer>
 #include <QSet>
+#include <QStringList>
 
 class QCheckBox;
 class QComboBox;
@@ -51,6 +52,8 @@ private:
     void schedule_collection_batch(u64 generation);
     void receive_collection(u64 generation, u64 view_id, JsonValue);
     void finish_collection(u64 generation);
+    void append_collection_detail(QString);
+    void show_collection_details();
     void import_pasted_text();
     void apply_filter();
     void update_name_preview();
@@ -90,6 +93,9 @@ private:
     u64 m_batch_count { 0 };
     u32 m_next_batch { 1 };
     QString m_collection_errors;
+    QStringList m_collection_detail_messages;
+    size_t m_collection_detail_bytes { 0 };
+    size_t m_collection_detail_omitted { 0 };
     Vector<JsonObject> m_all_candidates;
     Vector<JsonObject> m_catalog_presets;
     Vector<JsonObject> m_default_catalog_presets;
@@ -118,6 +124,7 @@ private:
     QComboBox* m_conflict { nullptr };
     QCheckBox* m_start_paused { nullptr };
     QLabel* m_status { nullptr };
+    QPushButton* m_collection_details_button { nullptr };
     QLabel* m_name_preview { nullptr };
     QLabel* m_selection_summary { nullptr };
     QTimer* m_filter_timer { nullptr };

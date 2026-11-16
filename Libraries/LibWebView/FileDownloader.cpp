@@ -136,6 +136,8 @@ struct FileDownloader::ActiveDownload {
     OwnPtr<Core::File> file;
     RefPtr<Core::Timer> stall_timer;
     FileDownloader::RedirectPolicy redirect_policy;
+    FileDownloader::ResponseMetadataCallback response_metadata_callback;
+    bool response_metadata_callback_invoked { false };
 
     // Segments share one file descriptor, so we track where it is currently positioned to avoid seeking when the
     // same segment writes twice in a row (which is every write for an unsegmented download). Empty means we do not
@@ -268,7 +270,7 @@ static String status_to_error_string(Optional<Requests::NetworkError> const& net
     return MUST(String::formatted("Received error response code {} while downloading file", *response_code));
 }
 
-u64 FileDownloader::download_file(IsPrivate is_private, URL::URL const& url, LexicalPath destination, MayReplaceDestination may_replace_destination, RedirectPolicy redirect_policy, DownloadAllocatedCallback on_allocated, Optional<DownloadRequestContext> request_context)
+u64 FileDownloader::download_file(IsPrivate is_private, URL::URL const& url, LexicalPath destination, MayReplaceDestination may_replace_destination, RedirectPolicy redirect_policy, DownloadAllocatedCallback on_allocated, Optional<DownloadRequestContext> request_context, ResponseMetadataCallback response_metadata_callback)
 {
     auto download_id = start_download_with_callback(is_private, url, move(destination), {}, may_replace_destination, move(on_allocated));
     auto* active = active_download(download_id);
@@ -278,6 +280,7 @@ u64 FileDownloader::download_file(IsPrivate is_private, URL::URL const& url, Lex
     active->can_issue_own_requests = true;
     active->can_restart_from_zero = true;
     active->redirect_policy = move(redirect_policy);
+    active->response_metadata_callback = move(response_metadata_callback);
     if (request_context.has_value()) {
         auto serialized_context = serialize_download_request_context(*request_context);
         if (serialized_context.is_error()) {
@@ -673,13 +676,12 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
     if (!active || active->stopped || segment_index >= active->segments.size())
         return;
 
-    auto& segment = active->segments[segment_index];
-    if (segment.request_generation != request_generation)
+    if (active->segments[segment_index].request_generation != request_generation)
         return;
 
-    segment.last_activity = MonotonicTime::now();
+    active->segments[segment_index].last_activity = MonotonicTime::now();
 
-    auto is_ranged = segment.request_is_ranged;
+    auto is_ranged = active->segments[segment_index].request_is_ranged;
 
     if (active->can_issue_own_requests && !is_ranged && response_code.has_value() && Web::Fetch::Infrastructure::is_redirect_status(*response_code)) {
         follow_download_redirect(download_id, response_headers);
@@ -714,10 +716,46 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
 
     download->is_waiting_to_retry = false;
 
+    if (active->can_issue_own_requests
+        && !active->restored_from_disk
+        && !is_ranged
+        && response_code.has_value()
+        && *response_code >= 200 && *response_code < 300
+        && active->segments[segment_index].next_offset == 0
+        && download->downloaded_size == 0
+        && !active->response_metadata_callback_invoked
+        && active->response_metadata_callback) {
+        active->response_metadata_callback_invoked = true;
+        auto callback = move(active->response_metadata_callback);
+        auto response_url = active->effective_url;
+        auto resolved_destination = callback(response_url, response_headers);
+        if (resolved_destination.is_error()) {
+            fail_download(download_id, MUST(String::formatted("Unable to apply response download metadata: {}", resolved_destination.error())));
+            return;
+        }
+
+        // The callback may cancel or otherwise change the transfer. Do not retain references across it.
+        download = mutable_download_or_null(download_id);
+        active = active_download(download_id);
+        if (!download || download->status != DownloadStatus::InProgress || !active || active->stopped || segment_index >= active->segments.size())
+            return;
+        auto& current_segment = active->segments[segment_index];
+        if (current_segment.request_generation != request_generation || current_segment.next_offset != 0 || download->downloaded_size != 0)
+            return;
+
+        auto destination = resolved_destination.release_value();
+        if (destination.has_value() && destination->string() != download->destination.string()) {
+            download->destination = destination.release_value();
+            active->may_replace_destination = false;
+            persist_download_snapshot(download_id, PersistUrgency::Immediate);
+        }
+    }
+
     if (is_ranged) {
         if (validate_range_response(download_id, segment_index, response_headers, response_code)) {
-            segment.response_validated = true;
-            segment.request->resume_body_delivery();
+            auto& current_segment = active->segments[segment_index];
+            current_segment.response_validated = true;
+            current_segment.request->resume_body_delivery();
             maybe_redistribute_segments(download_id);
         }
         return;
@@ -732,9 +770,10 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
     }
 
     if (!active->can_issue_own_requests) {
-        segment.response_validated = true;
+        auto& current_segment = active->segments[segment_index];
+        current_segment.response_validated = true;
         if (!active->awaiting_browser_owned_body_classification)
-            segment.request->resume_body_delivery();
+            current_segment.request->resume_body_delivery();
         notify_download_updated(*download);
         return;
     }

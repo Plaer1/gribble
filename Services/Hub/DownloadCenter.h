@@ -97,6 +97,7 @@ private:
     ErrorOr<void> load_persistent_state();
     ErrorOr<void> persist_normal_state() const;
     void pump(WebView::IsPrivate);
+    ErrorOr<Optional<LexicalPath>> update_job_from_response(StringView job_id, WebView::IsPrivate, URL::URL const&, HTTP::HeaderList const&);
     void changed(WebView::IsPrivate, bool persist);
     void dispatch_pending_change_events();
     void flush_pending_persistence();

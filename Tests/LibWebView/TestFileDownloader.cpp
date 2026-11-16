@@ -100,7 +100,7 @@ enum class StallBehavior {
 
 class TestHttpServer {
 public:
-    TestHttpServer(ByteBuffer body, RangeSupport range_support, RangeRequestBehavior range_request_behavior = RangeRequestBehavior::Serve, Validator validator = Validator::Yes, StallBehavior stall_behavior = StallBehavior::None, Optional<ByteString> redirect_location = {}, Optional<ByteString> content_encoding = {}, Optional<ByteBuffer> subsequent_body = {}, Optional<u16> response_status = {})
+    TestHttpServer(ByteBuffer body, RangeSupport range_support, RangeRequestBehavior range_request_behavior = RangeRequestBehavior::Serve, Validator validator = Validator::Yes, StallBehavior stall_behavior = StallBehavior::None, Optional<ByteString> redirect_location = {}, Optional<ByteString> content_encoding = {}, Optional<ByteBuffer> subsequent_body = {}, Optional<u16> response_status = {}, Optional<ByteString> content_disposition = {})
         : m_body(move(body))
         , m_range_support(range_support)
         , m_range_request_behavior(range_request_behavior)
@@ -111,6 +111,7 @@ public:
         , m_content_encoding(move(content_encoding))
         , m_subsequent_body(move(subsequent_body))
         , m_response_status(move(response_status))
+        , m_content_disposition(move(content_disposition))
     {
         m_socket = MUST(Core::System::socket(AF_INET, SOCK_STREAM, 0));
 
@@ -303,6 +304,8 @@ private:
         auto reason_phrase = status_code == 421 ? "Misdirected Request"sv : (status_code == 206 ? "Partial Content"sv : "OK"sv);
         response.appendff("HTTP/1.1 {} {}\r\n", status_code, reason_phrase);
         response.append("Content-Type: application/octet-stream\r\n"sv);
+        if (m_content_disposition.has_value())
+            response.appendff("Content-Disposition: {}\r\n", *m_content_disposition);
         response.append("Cache-Control: public, max-age=3600\r\n"sv);
         if (m_content_encoding.has_value())
             response.appendff("Content-Encoding: {}\r\n", *m_content_encoding);
@@ -378,6 +381,7 @@ private:
         Optional<ByteString> m_content_encoding;
         Optional<ByteBuffer> m_subsequent_body;
         Optional<u16> m_response_status;
+        Optional<ByteString> m_content_disposition;
 
         Mutex m_mutex;
         Vector<ByteString> m_range_requests;
@@ -573,6 +577,75 @@ private:
         VERIFY(watcher.status() == WebView::FileDownloader::DownloadStatus::Completed);
 
         return destination.string();
+    }
+
+    void expect_file_matches(StringView path, ReadonlyBytes expected);
+
+    void expect_response_metadata_renames_before_body_and_cancels_safely(StringView destination_directory)
+    {
+        auto& downloader = WebView::Application::the().file_downloader();
+        auto response_body = make_body(4 * KiB);
+        auto disposition = ByteString { "attachment; filename=\"server-name.bin\"" };
+        TestHttpServer server { response_body, RangeSupport::No, RangeRequestBehavior::Serve, Validator::Yes, StallBehavior::None, {}, {}, {}, {}, disposition };
+        auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
+        VERIFY(url.has_value());
+
+        DownloadWatcher watcher;
+        auto original = LexicalPath::join(destination_directory, "response-original.bin"sv);
+        auto renamed = LexicalPath::join(destination_directory, "server-name.bin"sv);
+        size_t callback_count = 0;
+        bool saw_content_disposition = false;
+        bool callback_ran_before_body = false;
+        Optional<u64> allocated_id;
+        auto download_id = downloader.download_file(WebView::IsPrivate::No, *url, original, WebView::FileDownloader::MayReplaceDestination::No, {}, [&](u64 id) {
+            allocated_id = id;
+            watcher.watch(id);
+        }, {}, [&](URL::URL const& response_url, HTTP::HeaderList const& headers) -> ErrorOr<Optional<LexicalPath>> {
+            ++callback_count;
+            saw_content_disposition = response_url == *url && headers.get("Content-Disposition"sv).has_value();
+            if (allocated_id.has_value()) {
+                auto current = downloader.download(*allocated_id);
+                callback_ran_before_body = current.has_value() && current->downloaded_size == 0;
+            }
+            return Optional<LexicalPath> { renamed };
+        });
+        watcher.watch(download_id);
+        Core::EventLoop::current().spin_until([&] { return watcher.is_finished(); });
+        VERIFY(watcher.status() == WebView::FileDownloader::DownloadStatus::Completed);
+        VERIFY(callback_count == 1);
+        VERIFY(saw_content_disposition);
+        VERIFY(callback_ran_before_body);
+        VERIFY(server.request_count() == 1);
+        VERIFY(!FileSystem::exists(original.string().view()));
+        expect_file_matches(renamed.string().view(), response_body.bytes());
+
+        TestHttpServer cancel_server { response_body, RangeSupport::No, RangeRequestBehavior::Serve, Validator::Yes, StallBehavior::None, {}, {}, {}, {}, disposition };
+        auto cancel_url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", cancel_server.port()));
+        VERIFY(cancel_url.has_value());
+        DownloadWatcher canceled_watcher;
+        auto canceled_original = LexicalPath::join(destination_directory, "response-canceled-original.bin"sv);
+        auto canceled_renamed = LexicalPath::join(destination_directory, "response-canceled-name.bin"sv);
+        Optional<u64> canceled_id;
+        size_t cancel_callback_count = 0;
+        bool cancel_callback_had_id = false;
+        auto canceled_download_id = downloader.download_file(WebView::IsPrivate::No, *cancel_url, canceled_original, WebView::FileDownloader::MayReplaceDestination::No, {}, [&](u64 id) {
+            canceled_id = id;
+            canceled_watcher.watch(id);
+        }, {}, [&](URL::URL const&, HTTP::HeaderList const&) -> ErrorOr<Optional<LexicalPath>> {
+            ++cancel_callback_count;
+            cancel_callback_had_id = canceled_id.has_value();
+            if (canceled_id.has_value())
+                downloader.cancel_download(*canceled_id);
+            return Optional<LexicalPath> { canceled_renamed };
+        });
+        canceled_watcher.watch(canceled_download_id);
+        Core::EventLoop::current().spin_until([&] { return canceled_watcher.is_finished(); });
+        VERIFY(canceled_watcher.status() == WebView::FileDownloader::DownloadStatus::Canceled);
+        VERIFY(cancel_callback_count == 1);
+        VERIFY(cancel_callback_had_id);
+        VERIFY(cancel_server.request_count() == 1);
+        VERIFY(!FileSystem::exists(canceled_original.string().view()));
+        VERIFY(!FileSystem::exists(canceled_renamed.string().view()));
     }
 
     void expect_download_allocation_callback_precedes_synchronous_failure(StringView destination_directory)
@@ -1786,6 +1859,9 @@ TEST_CASE(file_downloader)
 
     expect_download_allocation_callback_precedes_synchronous_failure(test_directory);
     outln("download allocation callback precedes synchronous failure notification");
+
+    expect_response_metadata_renames_before_body_and_cancels_safely(test_directory);
+    outln("response metadata renames before body delivery and cancellation leaves no final file");
 
     {
         auto response_body = make_body(4 * KiB);

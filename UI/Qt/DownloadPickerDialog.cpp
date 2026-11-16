@@ -23,6 +23,7 @@
 #include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QFont>
 #include <QHash>
 #include <QHeaderView>
@@ -296,12 +297,12 @@ DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, W
 {
     setObjectName(QStringLiteral("LadybirdDownloadPickerDialog"));
     setWindowTitle(tr("Choose downloads"));
-    setMinimumSize(760, 620);
+    setMinimumSize(640, 480);
     resize(1040, 760);
 
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(20, 18, 20, 16);
-    root->setSpacing(10);
+    root->setContentsMargins(16, 14, 16, 12);
+    root->setSpacing(7);
 
     auto* heading = new QLabel(tr("Choose what to download"), this);
     heading->setObjectName(QStringLiteral("DownloadPickerTitle"));
@@ -332,16 +333,32 @@ DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, W
     source_row->addWidget(m_collect_button);
     root->addLayout(source_row);
 
-    auto* pasted_row = new QHBoxLayout;
-    m_pasted_text = new QTextEdit(this);
+    auto* pasted_section = new QWidget(this);
+    auto* pasted_section_layout = new QVBoxLayout(pasted_section);
+    pasted_section_layout->setContentsMargins(0, 0, 0, 0);
+    pasted_section_layout->setSpacing(5);
+    auto* pasted_toggle = new QToolButton(pasted_section);
+    pasted_toggle->setObjectName(QStringLiteral("DownloadPickerPasteToggle"));
+    pasted_toggle->setText(tr("Add URLs manually…"));
+    pasted_toggle->setCheckable(true);
+    pasted_toggle->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    pasted_section_layout->addWidget(pasted_toggle, 0, Qt::AlignLeft);
+    auto* pasted_content = new QWidget(pasted_section);
+    pasted_content->setObjectName(QStringLiteral("DownloadPickerPastedContent"));
+    auto* pasted_row = new QHBoxLayout(pasted_content);
+    pasted_row->setContentsMargins(0, 0, 0, 0);
+    m_pasted_text = new QTextEdit(pasted_content);
     m_pasted_text->setObjectName(QStringLiteral("DownloadPickerPastedText"));
     m_pasted_text->setPlaceholderText(tr("Paste one or more URLs, link lists, or a bounded range such as https://example.test/file[001:010].zip"));
     m_pasted_text->setFixedHeight(76);
     pasted_row->addWidget(m_pasted_text, 1);
-    auto* parse_text = new QPushButton(tr("Add pasted URLs"), this);
+    auto* parse_text = new QPushButton(tr("Add pasted URLs"), pasted_content);
     QObject::connect(parse_text, &QPushButton::clicked, this, [this] { import_pasted_text(); });
     pasted_row->addWidget(parse_text);
-    root->addLayout(pasted_row);
+    pasted_content->hide();
+    pasted_section_layout->addWidget(pasted_content);
+    QObject::connect(pasted_toggle, &QToolButton::toggled, pasted_content, [pasted_content](bool expanded) { pasted_content->setVisible(expanded); });
+    root->addWidget(pasted_section);
 
     auto* filter_row = new QHBoxLayout;
     m_query = new QLineEdit(this);
@@ -362,25 +379,27 @@ DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, W
     type_row->addWidget(type_label);
     m_file_types = new QListWidget(this);
     m_file_types->setObjectName(QStringLiteral("DownloadPickerFileTypes"));
-    m_file_types->setMaximumHeight(88);
+    m_file_types->setMaximumHeight(72);
     m_file_types->setFlow(QListView::LeftToRight);
     m_file_types->setWrapping(true);
     m_file_types->setResizeMode(QListView::Adjust);
     type_row->addWidget(m_file_types, 1);
-    auto* preset_actions = new QVBoxLayout;
+    auto* preset_actions = new QGridLayout;
+    preset_actions->setContentsMargins(0, 0, 0, 0);
+    preset_actions->setHorizontalSpacing(5);
+    preset_actions->setVerticalSpacing(4);
     auto* add_file_type = new QPushButton(tr("Add type…"), this);
     add_file_type->setObjectName(QStringLiteral("DownloadPickerAddFileType"));
-    preset_actions->addWidget(add_file_type);
+    preset_actions->addWidget(add_file_type, 0, 0);
     m_edit_file_type = new QPushButton(tr("Edit…"), this);
     m_edit_file_type->setObjectName(QStringLiteral("DownloadPickerEditFileType"));
-    preset_actions->addWidget(m_edit_file_type);
+    preset_actions->addWidget(m_edit_file_type, 0, 1);
     m_remove_file_type = new QPushButton(tr("Remove"), this);
     m_remove_file_type->setObjectName(QStringLiteral("DownloadPickerRemoveFileType"));
-    preset_actions->addWidget(m_remove_file_type);
+    preset_actions->addWidget(m_remove_file_type, 1, 0);
     m_reset_file_types = new QPushButton(tr("Restore defaults"), this);
     m_reset_file_types->setObjectName(QStringLiteral("DownloadPickerResetFileTypes"));
-    preset_actions->addWidget(m_reset_file_types);
-    preset_actions->addStretch(1);
+    preset_actions->addWidget(m_reset_file_types, 1, 1);
     type_row->addLayout(preset_actions);
     root->addLayout(type_row);
     QObject::connect(add_file_type, &QPushButton::clicked, this, [this] { edit_file_type_preset(true); });
@@ -412,6 +431,7 @@ DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, W
     m_candidates_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_candidates_table->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_candidates_table->setSortingEnabled(true);
+    m_candidates_table->setMinimumHeight(200);
     m_candidates_table->verticalHeader()->hide();
     m_candidates_table->horizontalHeader()->setStretchLastSection(true);
     m_candidates_table->horizontalHeader()->setSectionResizeMode(DownloadCandidateTableModel::Include, QHeaderView::ResizeToContents);
@@ -526,10 +546,19 @@ DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, W
     m_name_preview->setObjectName(QStringLiteral("DownloadPickerNamePreview"));
     m_name_preview->setWordWrap(true);
     root->addWidget(m_name_preview);
-    m_status = new QLabel(this);
+    auto* status_row = new QWidget(this);
+    auto* status_layout = new QHBoxLayout(status_row);
+    status_layout->setContentsMargins(0, 0, 0, 0);
+    m_status = new QLabel(status_row);
     m_status->setObjectName(QStringLiteral("DownloadPickerStatus"));
     m_status->setWordWrap(true);
-    root->addWidget(m_status);
+    status_layout->addWidget(m_status, 1);
+    m_collection_details_button = new QPushButton(tr("Collection details…"), status_row);
+    m_collection_details_button->setObjectName(QStringLiteral("DownloadPickerCollectionDetails"));
+    m_collection_details_button->hide();
+    status_layout->addWidget(m_collection_details_button);
+    QObject::connect(m_collection_details_button, &QPushButton::clicked, this, [this] { show_collection_details(); });
+    root->addWidget(status_row);
 
     auto* footer = new QHBoxLayout;
     footer->addStretch(1);
@@ -787,6 +816,10 @@ void DownloadPickerDialog::collect_candidates()
     m_collection_pending = 0;
     m_collection_skipped_candidates = 0;
     m_collection_errors.clear();
+    m_collection_detail_messages.clear();
+    m_collection_detail_bytes = 0;
+    m_collection_detail_omitted = 0;
+    m_collection_details_button->hide();
     m_model->clear_selection_overrides();
     m_all_candidates.clear();
     m_batch_expansion = false;
@@ -825,9 +858,8 @@ void DownloadPickerDialog::receive_collection(u64 generation, u64 view_id, JsonV
         auto message = result.is_object() ? get_string(result.as_object(), "error"sv) : QString {};
         if (message.isEmpty())
             message = tr("A tab's candidates could not be read.");
-        if (!m_collection_errors.isEmpty())
-            m_collection_errors += QStringLiteral("\n");
-        m_collection_errors += message;
+        append_collection_detail(message);
+        m_collection_errors = tr("Collection returned warnings or could not read some sources.");
     } else {
         auto const& object = result.as_object();
         auto source_url = object.get("sourceUrl"sv);
@@ -849,8 +881,19 @@ void DownloadPickerDialog::receive_collection(u64 generation, u64 view_id, JsonV
             }
         }
         if (auto errors = object.get_array("errors"sv); errors.has_value() && !errors->is_empty()) {
-            auto count = errors->size();
-            m_collection_errors += tr("%1 candidate collection warning(s).").arg(count);
+            for (auto const& error : errors->values()) {
+                QString message;
+                if (error.is_string())
+                    message = qstring_from_ak_string(error.as_string());
+                else if (error.is_object()) {
+                    message = get_string(error.as_object(), "error"sv);
+                    if (message.isEmpty())
+                        message = get_string(error.as_object(), "warning"sv);
+                }
+                if (!message.isEmpty())
+                    append_collection_detail(message);
+            }
+            m_collection_errors = tr("Collection returned warnings or could not read some sources.");
         }
     }
     if (m_collection_pending > 0)
@@ -884,7 +927,12 @@ void DownloadPickerDialog::finish_collection(u64 generation)
     auto summary = tr("Found %1 candidates. Review the list, then enqueue explicitly.").arg(m_all_candidates.size());
     if (m_collection_skipped_candidates)
         summary += tr(" The 10,000-candidate UI limit omitted %1 additional rows; narrow the collection scope to review them.").arg(m_collection_skipped_candidates);
-    m_status->setText(m_collection_errors.isEmpty() ? summary : m_collection_errors + QStringLiteral("\n") + summary);
+    if (!m_collection_errors.isEmpty()) {
+        summary += QStringLiteral(" ") + m_collection_errors;
+        m_collection_details_button->setText(tr("Collection details (%1)").arg(m_collection_detail_messages.size() + m_collection_detail_omitted));
+        m_collection_details_button->setVisible(!m_collection_detail_messages.isEmpty() || m_collection_detail_omitted > 0);
+    }
+    m_status->setText(summary);
     if (!m_quick_download)
         return;
     update_name_preview();
@@ -904,6 +952,47 @@ void DownloadPickerDialog::finish_collection(u64 generation)
     }
     m_quick_confirmation_accepted = true;
     enqueue_selected();
+}
+
+void DownloadPickerDialog::append_collection_detail(QString message)
+{
+    message = message.trimmed();
+    if (message.isEmpty())
+        return;
+    constexpr size_t maximum_messages = 16;
+    constexpr size_t maximum_bytes = 4096;
+    if (m_collection_detail_messages.size() >= static_cast<qsizetype>(maximum_messages) || m_collection_detail_bytes >= maximum_bytes) {
+        ++m_collection_detail_omitted;
+        return;
+    }
+    auto remaining = maximum_bytes - m_collection_detail_bytes;
+    auto encoded = message.toUtf8();
+    if (static_cast<size_t>(encoded.size()) > remaining) {
+        while (!message.isEmpty() && static_cast<size_t>(message.toUtf8().size()) > remaining)
+            message.chop(1);
+        encoded = message.toUtf8();
+        ++m_collection_detail_omitted;
+    }
+    if (message.isEmpty())
+        return;
+    m_collection_detail_bytes += static_cast<size_t>(encoded.size());
+    m_collection_detail_messages.append(message);
+}
+
+void DownloadPickerDialog::show_collection_details()
+{
+    QString details;
+    for (auto const& message : m_collection_detail_messages) {
+        if (!details.isEmpty())
+            details += QStringLiteral("\n");
+        details += QStringLiteral("• ") + message;
+    }
+    if (m_collection_detail_omitted) {
+        if (!details.isEmpty())
+            details += QStringLiteral("\n");
+        details += tr("%1 additional detail(s) omitted by the safety limit.").arg(m_collection_detail_omitted);
+    }
+    QMessageBox::information(this, tr("Collection details"), details);
 }
 
 void DownloadPickerDialog::import_pasted_text()
@@ -1496,15 +1585,34 @@ void DownloadPickerDialog::refresh_theme()
     auto const& panel = Theme::panel();
     auto radius = Theme::chrome_corner_radius(9);
     setStyleSheet(QStringLiteral(R"(
+        QDialog { background:%1; color:%2; }
         QDialog#LadybirdDownloadPickerDialog { background:%1; color:%2; }
+        QMessageBox { background:%1; color:%2; }
+        QMessageBox QLabel { color:%2; }
         QLabel { color:%2; }
         QLineEdit,QTextEdit,QComboBox,QListWidget,QTableView { background:%3; color:%2; border:1px solid %4; border-radius:%5px; padding:5px; }
-        QHeaderView::section { background:%1; color:%6; border:0; border-bottom:1px solid %7; padding:7px; }
+        QDialog#LadybirdDownloadPickerDialog QHeaderView::section { background:%1; color:%2; border:0; border-bottom:1px solid %7; padding:7px; }
+        QDialog#LadybirdDownloadPickerDialog QHeaderView::section:checked { color:%11; }
+        QDialog#LadybirdDownloadPickerDialog QHeaderView::section:hover { background:%9; }
+        QDialog#LadybirdDownloadPickerDialog QHeaderView::down-arrow { width:0; height:0; border-left:4px solid transparent; border-right:4px solid transparent; border-top:5px solid %11; }
+        QDialog#LadybirdDownloadPickerDialog QHeaderView::up-arrow { width:0; height:0; border-left:4px solid transparent; border-right:4px solid transparent; border-bottom:5px solid %11; }
         QPushButton,QToolButton { background:%8; color:%2; border:1px solid %4; border-radius:%5px; padding:6px 10px; }
         QPushButton:hover,QToolButton:hover { background:%9; }
-        QTableView::item:selected { background:%10; color:%2; }
-        QCheckBox { color:%2; }
-    )").arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(radius), panel.muted.name(QColor::HexArgb), panel.separator_soft.name(QColor::HexArgb), panel.control.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.information.name(QColor::HexArgb)));
+        QPushButton:pressed,QToolButton:pressed,QToolButton:checked { background:%10; }
+        QPushButton:focus,QToolButton:focus,QLineEdit:focus,QTextEdit:focus,QComboBox:focus,QListWidget:focus,QTableView:focus { border:2px solid %11; }
+        QCheckBox { color:%2; spacing:7px; }
+        QCheckBox::indicator { width:15px; height:15px; border:1px solid %4; border-radius:3px; background:%3; }
+        QCheckBox::indicator:hover { border-color:%11; }
+        QCheckBox::indicator:checked { background:%11; border-color:%11; }
+        QListWidget::item:selected,QTableView::item:selected { background:%10; color:%2; }
+        QScrollBar:vertical { background:%3; width:12px; margin:0; }
+        QScrollBar:horizontal { background:%3; height:12px; margin:0; }
+        QScrollBar::handle:vertical { min-height:24px; background:%11; border-radius:5px; }
+        QScrollBar::handle:horizontal { min-width:24px; background:%11; border-radius:5px; }
+        QScrollBar::handle:hover { background:%2; }
+        QScrollBar::add-line,QScrollBar::sub-line { width:0; height:0; border:0; }
+        QScrollBar::add-page,QScrollBar::sub-page { background:transparent; }
+    )").arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(radius), panel.muted.name(QColor::HexArgb), panel.separator_soft.name(QColor::HexArgb), panel.control.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.information.name(QColor::HexArgb)).arg(panel.link.name(QColor::HexArgb));
 }
 
 }

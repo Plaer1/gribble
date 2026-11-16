@@ -35,6 +35,8 @@
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Profile.h>
 #include <LibWebCommon/Downloads/DownloadPlanner.h>
+#include <LibWebCommon/Loader/DownloadFilename.h>
+#include <LibWebCommon/MimeSniff/MimeType.h>
 
 namespace Hub {
 
@@ -1088,6 +1090,154 @@ void DownloadCenter::discard_private_queue()
         changed(WebView::IsPrivate::Yes, false);
 }
 
+ErrorOr<Optional<LexicalPath>> DownloadCenter::update_job_from_response(StringView job_id, WebView::IsPrivate is_private, URL::URL const& response_url, HTTP::HeaderList const& headers)
+{
+    auto* job = find_job(job_id, is_private);
+    if (!job || !is_http_url(response_url))
+        return Error::from_string_literal("The queued download changed before its response metadata arrived");
+
+    auto suggested = Web::HTML::suggested_download_filename(response_url, headers, {}, {});
+    auto source_filename = String::from_utf8(suggested.view());
+    if (source_filename.is_error() || source_filename.value().is_empty() || source_filename.value().bytes().size() > 1024)
+        return Error::from_string_literal("The server supplied a filename that cannot be represented safely");
+
+    JsonObject candidate = job->candidate;
+    candidate.set("url"sv, response_url.serialize());
+    candidate.set("sourceFilename"sv, source_filename.value());
+    if (auto content_type = headers.get("Content-Type"sv); content_type.has_value() && content_type->bytes().size() <= 512) {
+        auto essence = content_type->substring_view(0, content_type->find(';').value_or(content_type->length())).trim_whitespace();
+        if (auto mime = Web::MimeSniff::MimeType::parse(essence); mime.has_value())
+            candidate.set("mime"sv, mime->essence());
+    }
+
+    JsonArray candidates;
+    candidates.must_append(candidate);
+    JsonObject rename_request;
+    rename_request.set("operation"sv, "rename"sv);
+    rename_request.set("candidates"sv, move(candidates));
+    auto planned = Web::Downloads::plan(JsonValue { rename_request });
+    if (planned.is_error())
+        return Error::from_string_literal("The response filename could not be applied to the saved download mask");
+    if (!planned.value().is_object())
+        return Error::from_string_literal("The download planner returned an invalid response filename");
+    auto files = planned.value().as_object().get_array("files"sv);
+    if (!files.has_value() || files->size() != 1 || !files->at(0).is_object())
+        return Error::from_string_literal("The download planner returned an invalid response filename");
+    auto planned_candidate = files->at(0).as_object();
+    auto relative_path = planned_candidate.get_string("relativePath"sv);
+    if (!relative_path.has_value() || !is_safe_relative_path(*relative_path))
+        return Error::from_string_literal("The response filename produced an unsafe destination path");
+
+    auto root = FileSystem::real_path(job->destination_root);
+    if (root.is_error() || !FileSystem::is_directory(root.value()) || root.value().view() != job->destination_root.bytes_as_string_view())
+        return Error::from_string_literal("The download destination folder changed before response metadata was applied");
+    auto target = string_from_path_bytes(LexicalPath::join(root.value().view(), relative_path->bytes_as_string_view()).string());
+    auto root_view = root.value().view();
+    if (!is_destination_within_root(root_view, target.bytes_as_string_view()))
+        return Error::from_string_literal("The response filename escaped the selected destination folder");
+
+    auto original_destination = job->destination;
+    bool same_destination = target == original_destination;
+    if (!same_destination) {
+        bool reserved = false;
+        for (auto const& other : m_jobs) {
+            if (other.is_private == is_private && other.id != job->id && other.destination == target
+                && (other.state == "queued"sv || other.state == "paused"sv || other.state == "running"sv)) {
+                reserved = true;
+                break;
+            }
+        }
+        auto native_downloads = WebView::Application::the().file_downloader().downloads_of_session(is_private);
+        for (auto const& download : native_downloads) {
+            if (job->download_id.has_value() && download.id == *job->download_id)
+                continue;
+            if (download.destination.string().view() == target.bytes_as_string_view() && WebView::FileDownloader::status_is_active(download.status)) {
+                reserved = true;
+                break;
+            }
+        }
+        if (reserved || FileSystem::exists(target)) {
+            auto const& prefs = is_private == WebView::IsPrivate::Yes ? m_private_preferences : m_normal_preferences;
+            if (prefs.conflict != "uniquify"sv)
+                return Error::from_string_literal("The response filename conflicts with another queued or existing file");
+            auto target_view = target.bytes_as_string_view();
+            auto slash = target_view.find_last('/');
+            auto filename_start = slash.has_value() ? *slash + 1 : 0;
+            auto extension_start = target_view.find_last('.');
+            auto suffix_at = extension_start.has_value() && *extension_start > filename_start ? *extension_start : target_view.length();
+            auto original = target;
+            bool found = false;
+            for (u32 suffix = 2; suffix < 10000; ++suffix) {
+                target = MUST(String::formatted("{} ({}){}", original.bytes_as_string_view().substring_view(0, suffix_at), suffix, original.bytes_as_string_view().substring_view(suffix_at)));
+                bool is_reserved = FileSystem::exists(target);
+                for (auto const& other : m_jobs) {
+                    if (other.is_private == is_private && other.id != job->id && other.destination == target
+                        && (other.state == "queued"sv || other.state == "paused"sv || other.state == "running"sv)) {
+                        is_reserved = true;
+                        break;
+                    }
+                }
+                if (!is_reserved) {
+                    for (auto const& download : native_downloads) {
+                        if (job->download_id.has_value() && download.id == *job->download_id)
+                            continue;
+                        if (download.destination.string().view() == target.bytes_as_string_view() && WebView::FileDownloader::status_is_active(download.status)) {
+                            is_reserved = true;
+                            break;
+                        }
+                    }
+                }
+                if (!is_reserved) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                return Error::from_string_literal("No unused destination name is available for the response filename");
+            relative_path = MUST(String::from_utf8(target.bytes_as_string_view().substring_view(root_view.ends_with('/') ? root_view.length() : root_view.length() + 1)));
+        }
+    }
+
+    auto parent_path = lexical_path(target.bytes_as_string_view()).parent();
+    auto existing_ancestor = parent_path;
+    while (existing_ancestor.string().view() != root_view && !FileSystem::exists(existing_ancestor.string().view()))
+        existing_ancestor = existing_ancestor.parent();
+    auto canonical_ancestor = FileSystem::real_path(existing_ancestor.string().view());
+    if (canonical_ancestor.is_error() || !is_destination_within_root(root_view, canonical_ancestor.value().view()))
+        return Error::from_string_literal("The response destination resolves outside the selected folder");
+    auto create_parent = Core::Directory::create(parent_path, Core::Directory::CreateDirectories::Yes);
+    if (create_parent.is_error())
+        return Error::from_string_literal("Unable to create the response destination folder");
+    auto canonical_parent = FileSystem::real_path(parent_path.string().view());
+    if (canonical_parent.is_error() || !is_destination_within_root(root_view, canonical_parent.value().view()))
+        return Error::from_string_literal("The response destination folder changed outside the selected folder");
+
+    auto previous_candidate = job->candidate;
+    auto previous_destination = job->destination;
+    auto previous_relative_path = job->relative_path;
+    auto previous_may_replace = job->may_replace_destination;
+    planned_candidate.set("relativePath"sv, *relative_path);
+    planned_candidate.set("filename"sv, lexical_path(target.bytes_as_string_view()).basename());
+    job->candidate = move(planned_candidate);
+    job->destination = target;
+    job->relative_path = relative_path.release_value();
+    if (!same_destination)
+        job->may_replace_destination = false;
+    if (is_private == WebView::IsPrivate::No) {
+        if (auto persisted = persist_normal_state(); persisted.is_error()) {
+            job->candidate = move(previous_candidate);
+            job->destination = move(previous_destination);
+            job->relative_path = move(previous_relative_path);
+            job->may_replace_destination = previous_may_replace;
+            return Error::from_string_literal("Unable to save the response filename update");
+        }
+    }
+    changed(is_private, false);
+    if (!same_destination)
+        return Optional<LexicalPath> { lexical_path(target.bytes_as_string_view()) };
+    return Optional<LexicalPath> {};
+}
+
 void DownloadCenter::pump(WebView::IsPrivate is_private)
 {
     if (m_pump_suppression_depth > 0) {
@@ -1198,7 +1348,9 @@ void DownloadCenter::pump(WebView::IsPrivate is_private)
                     pending->download_id = id;
                     index_job_download(job_id, id, is_private);
                 }
-            }, move(request_context));
+            }, move(request_context), [this, job_id, is_private](URL::URL const& response_url, HTTP::HeaderList const& headers) {
+                return update_job_from_response(job_id, is_private, response_url, headers);
+            });
             if (auto* started = find_job(job_id, is_private); started && !started->download_id.has_value()) {
                 started->download_id = native_id;
                 index_job_download(job_id, native_id, is_private);
@@ -1560,11 +1712,11 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             JsonObject metadata;
             bool invalid_metadata = false;
             StringView metadata_error;
-            for (auto key : { "kind"sv, "filename"sv, "title"sv, "description"sv, "pageTitle"sv, "mime"sv, "referrer"sv, "mask"sv, "subfolder"sv, "name"sv }) {
+            for (auto key : { "kind"sv, "filename"sv, "sourceFilename"sv, "title"sv, "description"sv, "pageTitle"sv, "mime"sv, "referrer"sv, "mask"sv, "subfolder"sv, "name"sv }) {
                 if (!item.has(key))
                     continue;
                 auto field = item.get_string(key);
-                auto max_bytes = key == "description"sv ? 2048uz : key == "title"sv || key == "pageTitle"sv || key == "filename"sv || key == "subfolder"sv || key == "name"sv ? 1024uz : key == "referrer"sv ? 8192uz : key == "mask"sv ? 2048uz : 256uz;
+                auto max_bytes = key == "description"sv ? 2048uz : key == "title"sv || key == "pageTitle"sv || key == "filename"sv || key == "sourceFilename"sv || key == "subfolder"sv || key == "name"sv ? 1024uz : key == "referrer"sv ? 8192uz : key == "mask"sv ? 2048uz : 256uz;
                 bool allow_newlines = key == "title"sv || key == "description"sv || key == "pageTitle"sv;
                 if (!field.has_value() || !bounded_import_text(*field, max_bytes, allow_newlines)) {
                     invalid_metadata = true;

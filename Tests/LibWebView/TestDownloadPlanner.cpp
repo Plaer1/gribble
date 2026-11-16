@@ -18,20 +18,24 @@ TEST_CASE(download_planner_uses_numeric_view_ids_and_native_public_suffix_data)
         "candidates":[
             {"url":"https://www.example.co.uk/files/item.bin","viewId":101,"sourceUrl":"about:newtab"},
             {"url":"https://www.example.co.uk/files/item.bin","viewId":202,"sourceUrl":"https://other.example.co.uk/page"},
+            {"url":"https://www.example.co.uk/files/item.bin","viewId":101,"sourceUrl":"https://www.example.co.uk/page"},
             {"url":"https://www.example.co.uk/files/item.bin","viewId":101,"sourceUrl":"https://www.example.co.uk/page"}
         ]
     })"sv));
     auto filtered = MUST(Web::Downloads::plan(filter_request));
     auto const& filtered_object = filtered.as_object();
     EXPECT_EQ(filtered_object.get_bool("ok"sv).value_or(false), true);
-    EXPECT_EQ(filtered_object.get_u64("count"sv).value_or(0), 2u);
+    EXPECT_EQ(filtered_object.get_u64("count"sv).value_or(0), 3u);
     auto candidates = filtered_object.get_array("candidates"sv);
     EXPECT(candidates.has_value());
     if (!candidates.has_value())
         return;
     EXPECT_EQ(candidates->at(0).as_object().get_u64("viewId"sv).value_or(0), 101u);
     EXPECT_EQ(candidates->at(1).as_object().get_u64("viewId"sv).value_or(0), 202u);
+    EXPECT_EQ(candidates->at(2).as_object().get_u64("viewId"sv).value_or(0), 101u);
     EXPECT_EQ(candidates->at(0).as_object().get_string("sourceUrl"sv).value(), "about:newtab"_string);
+    EXPECT_EQ(candidates->at(1).as_object().get_string("sourceUrl"sv).value(), "https://other.example.co.uk/page"_string);
+    EXPECT_EQ(candidates->at(2).as_object().get_string("sourceUrl"sv).value(), "https://www.example.co.uk/page"_string);
 
     auto rename_request = MUST(JsonValue::from_string(R"({
         "operation":"rename",

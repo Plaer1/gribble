@@ -2367,7 +2367,10 @@ void DownloadCenterWindow::refresh_appearance()
     auto const& panel = Theme::panel();
     auto radius = Theme::chrome_corner_radius(10);
     auto css = QStringLiteral(R"(
+        QDialog { background: %1; color: %2; }
         QDialog#LadybirdDownloadCenterWindow { background: %1; color: %2; }
+        QMessageBox { background: %1; color: %2; }
+        QMessageBox QLabel { color: %2; }
         QLabel#DownloadCenterTitle { color: %2; }
         QLabel#DownloadCenterSummary, QLabel#DownloadCenterFeedback { color: %3; }
         QLineEdit#DownloadCenterSearch, QComboBox#DownloadCenterStateFilter {
@@ -2375,12 +2378,31 @@ void DownloadCenterWindow::refresh_appearance()
         }
         QTableView#DownloadCenterTable { background: %4; alternate-background-color: %1; color: %2; border: 1px solid %5; border-radius: %6px; gridline-color: %7; }
         QTableView#DownloadCenterTable::item:selected { background: %8; color: %2; }
-        QHeaderView::section { background: %1; color: %3; border: 0; border-bottom: 1px solid %7; padding: 8px; }
-        QPushButton { background: %4; color: %2; border: 1px solid %5; border-radius: %6px; padding: 7px 12px; }
-        QPushButton:hover { background: %9; }
-        QPushButton:pressed { background: %8; }
+        QHeaderView::section { background: %1; color: %2; border: 0; border-bottom: 1px solid %7; padding: 8px; }
+        QHeaderView::section:hover { background: %9; }
+        QHeaderView::section:checked { color: %10; }
+        QHeaderView::down-arrow { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid %10; }
+        QHeaderView::up-arrow { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-bottom: 5px solid %10; }
+        QPushButton, QToolButton { background: %4; color: %2; border: 1px solid %5; border-radius: %6px; padding: 7px 12px; }
+        QPushButton:hover, QToolButton:hover { background: %9; }
+        QPushButton:pressed, QToolButton:pressed, QToolButton:checked { background: %8; }
+        QPushButton:focus, QToolButton:focus, QLineEdit:focus, QComboBox:focus, QTableView:focus { border: 2px solid %10; }
+        QCheckBox { color: %2; spacing: 7px; }
+        QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid %5; border-radius: 3px; background: %4; }
+        QCheckBox::indicator:hover { border-color: %10; }
+        QCheckBox::indicator:checked { background: %10; border-color: %10; }
+        QListWidget, QTableWidget { background: %4; alternate-background-color: %1; color: %2; border: 1px solid %5; border-radius: %6px; gridline-color: %7; }
+        QListWidget::item:selected, QTableWidget::item:selected { background: %8; color: %2; }
+        QScrollBar:vertical { background: %11; width: 12px; margin: 0; }
+        QScrollBar:horizontal { background: %11; height: 12px; margin: 0; }
+        QScrollBar::handle:vertical { min-height: 24px; background: %10; border-radius: 5px; }
+        QScrollBar::handle:horizontal { min-width: 24px; background: %10; border-radius: 5px; }
+        QScrollBar::handle:hover { background: %2; }
+        QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; border: 0; }
+        QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
     )")
-                       .arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.muted.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(radius), panel.separator_soft.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.control.name(QColor::HexArgb));
+                       .arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.muted.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(radius), panel.separator_soft.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.control.name(QColor::HexArgb))
+                       .arg(panel.link.name(QColor::HexArgb), panel.page.name(QColor::HexArgb));
     setStyleSheet(css);
 }
 

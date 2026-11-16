@@ -248,7 +248,7 @@ void DownloadCandidateCollector::collect(View& view, bool selection_only, bool t
     HashMap<WebView::WebContentPage*, Vector<CandidateDocumentIdentity>> pages;
     Vector<RefPtr<WebView::WebContentPage>> page_order;
     auto root_host = root_navigable.active_document().host();
-    view.traversable().for_each_in_subtree([&](WebView::CanonicalNavigable& navigable) {
+    view.traversable().for_each_in_inclusive_subtree([&](WebView::CanonicalNavigable& navigable) {
         auto& document = navigable.active_document();
         if (auto host = document.host(); host) {
             CandidateDocumentIdentity identity {
