@@ -299,7 +299,7 @@ if (NOT WIN32)
 
     add_executable(TestCustomizationSnapshotIssueIntegration TestCustomizationSnapshotIssueIntegration.cpp)
     add_dependencies(TestCustomizationSnapshotIssueIntegration ladybird_build_resource_files ${ladybird_helper_processes})
-    target_link_libraries(TestCustomizationSnapshotIssueIntegration PRIVATE AK LibCore LibDatabase LibDiff LibFileSystem LibGfx LibHTTP LibImageDecoders LibImageDecoderClient LibIPC LibJS LibMain LibRequests LibURL LibWeb LibWebCommon LibWebView)
+    target_link_libraries(TestCustomizationSnapshotIssueIntegration PRIVATE AK LibCore LibDatabase LibDiff LibFileSystem LibGC LibGfx LibHTTP LibImageDecoders LibImageDecoderClient LibIPC LibJS LibMain LibRequests LibURL LibWeb LibWebCommon LibWebView)
     if (APPLE)
         target_compile_definitions(TestCustomizationSnapshotIssueIntegration PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
     endif()
