@@ -231,6 +231,7 @@ public:
     static BrowsingSession& default_session() { return *the().m_default_session; }
     ErrorOr<void> save_identity_remote_source_settings(BrowsingSession&, IdentityRemoteSourceSettings, u64 expected_generation);
     static NonnullRefPtr<BrowsingSession> session_for_new_view(IsPrivate);
+    static RefPtr<BrowsingSession> existing_session(IsPrivate);
 
     // Whether the windows and tabs of this run are kept for the next one. A headless run, a browser that WebDriver drives,
     // and one that logs process statistics never join a browser already running on their profile, so they keep none.

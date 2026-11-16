@@ -2041,6 +2041,11 @@ NonnullRefPtr<BrowsingSession> Application::session_for_new_view(IsPrivate is_pr
     return session;
 }
 
+RefPtr<BrowsingSession> Application::existing_session(IsPrivate is_private)
+{
+    return is_private == IsPrivate::Yes ? the().m_private_session.strong_ref() : the().m_default_session;
+}
+
 void Application::did_connect_request_server_client(int client_id, BrowsingSession& session, RequestServer::SiteBinding site_binding)
 {
     m_request_server_client_sessions.set(client_id, session.make_weak_ptr());

@@ -629,7 +629,7 @@ void NavigationLoader::move_response_body_to(WebContentClient& host_client, Func
         return;
     }
 
-    auto const* body_handle = response_body_handle(*m_result);
+    auto* body_handle = response_body_handle(*m_result);
     if (!body_handle) {
         did_acquire(true);
         return;
