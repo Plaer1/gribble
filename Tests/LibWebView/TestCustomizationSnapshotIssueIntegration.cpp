@@ -65,7 +65,7 @@ public:
 
     virtual bool should_coordinate_browser_process() const override { return false; }
 
-    virtual Optional<WebView::ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab) const override { return {}; }
+    virtual Optional<WebView::ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab, WebView::ViewImplementation const*) const override { return {}; }
 };
 
 struct IssuedScript {
