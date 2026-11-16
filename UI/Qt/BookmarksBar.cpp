@@ -1589,7 +1589,9 @@ void BookmarksBarContainer::set_sidebar(QWidget& sidebar)
 
 bool BookmarksBarContainer::shows_over_page() const
 {
-    return Application::settings().appearance().show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover;
+    auto const& appearance = Application::settings().appearance();
+    auto forced_new_tab_row = appearance.bookmarks_bar_only_on_new_tab && is_trusted_new_tab_page(m_tab);
+    return !forced_new_tab_row && appearance.show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover;
 }
 
 bool BookmarksBarContainer::can_expand_on_hover() const
@@ -1671,7 +1673,9 @@ void BookmarksBarContainer::update_geometry()
     auto const& appearance = Application::settings().appearance();
     auto show_bookmarks_bar = appearance.show_bookmarks_bar;
     auto on_hover = show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover;
-    auto is_allowed_page = !appearance.bookmarks_bar_only_on_new_tab || is_trusted_new_tab_page(m_tab);
+    auto is_trusted_new_tab = is_trusted_new_tab_page(m_tab);
+    auto is_allowed_page = !appearance.bookmarks_bar_only_on_new_tab || is_trusted_new_tab;
+    auto is_forced_new_tab_bar = appearance.bookmarks_bar_only_on_new_tab && is_trusted_new_tab;
     if (!is_allowed_page && on_hover && m_hover_expanded) {
         m_hover_expand_timer->stop();
         m_hover_collapse_timer->stop();
@@ -1680,22 +1684,26 @@ void BookmarksBarContainer::update_geometry()
         m_hover_expand_progress = 0;
     }
     auto visible = !window()->isFullScreen() && is_allowed_page
-        && (show_bookmarks_bar == WebView::ShowBookmarksBar::Always
+        && (is_forced_new_tab_bar
+            || show_bookmarks_bar == WebView::ShowBookmarksBar::Always
             || (show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover && m_hover_expanded));
 
-    auto full_height = m_bar->sizeHint().height();
-    auto height = on_hover
+    // An empty QToolBar can report a zero-height size hint. Keep a real row on the trusted new-tab page
+    // without adding a placeholder bookmark or changing the bar's contents.
+    auto full_height = max(m_bar->sizeHint().height(), is_forced_new_tab_bar ? BOOKMARK_BUTTON_HEIGHT + 6 : 0);
+    auto use_hover_geometry = on_hover && !is_forced_new_tab_bar;
+    auto height = use_hover_geometry
         ? min(qRound(full_height * m_hover_expand_progress), m_page_stack.height())
         : full_height;
 
     // Clip the full-height toolbar as it slides down, keeping its buttons at their normal size throughout the reveal.
     setFixedHeight(height);
-    if (on_hover)
+    if (use_hover_geometry)
         setGeometry(m_page_stack.x(), m_page_stack.y(), m_page_stack.width(), height);
     m_bar->setGeometry(0, height - full_height, width(), full_height);
-    set_view_overlay_height(on_hover && visible ? height : 0);
+    set_view_overlay_height(use_hover_geometry && visible ? height : 0);
     setVisible(visible);
-    if (on_hover && visible)
+    if (use_hover_geometry && visible)
         raise();
 
 #if defined(AK_OS_MACOS)

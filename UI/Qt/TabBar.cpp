@@ -3975,6 +3975,7 @@ void TabWidget::handle_current_tab_changed(int index)
     }
 
     m_bookmarks_bar->bind(as_if<Tab>(m_stacked_widget->widget(index)));
+    update_bookmarks_bar_visibility();
     emit current_tab_changed(index);
 
     // The all-tabs list closes as another tab is selected, such as a new tab opened in front of it. Tabs opened or

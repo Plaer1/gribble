@@ -51,6 +51,7 @@ static constexpr auto BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY = "bookmarksBarOnlyOnNew
 static constexpr auto INTERFACE_THEME_KEY = "interfaceTheme"sv;
 static constexpr auto WEBSITE_COLOR_SCHEME_KEY = "websiteColorScheme"sv;
 static constexpr auto COLOR_THEME_KEY = "colorTheme"sv;
+static constexpr auto REDUCED_EMOJIS_KEY = "reducedEmojis"sv;
 static constexpr auto UI_DENSITY_KEY = "density"sv;
 static constexpr auto COMPACT_TAB_TITLES_KEY = "compactTabTitles"sv;
 static constexpr auto BROWSER_FONT_FAMILY_KEY = "browserFontFamily"sv;
@@ -995,7 +996,7 @@ static JsonObject copy_unknown_settings_members(JsonObject const& object, IsKnow
 static bool is_known_appearance_key(StringView key)
 {
     return key.is_one_of(SHOW_MENU_BAR_KEY, SHOW_BOOKMARKS_BAR_KEY, INTERFACE_THEME_KEY, WEBSITE_COLOR_SCHEME_KEY,
-        COLOR_THEME_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY, CHROME_ROUNDNESS_KEY, LOW_MOTION_KEY, BRAND_BAND_BELOW_TABS_KEY, SHOW_STATUS_BAR_KEY, NEW_TAB_BACKGROUND_KEY);
+        COLOR_THEME_KEY, REDUCED_EMOJIS_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY, CHROME_ROUNDNESS_KEY, LOW_MOTION_KEY, BRAND_BAND_BELOW_TABS_KEY, SHOW_STATUS_BAR_KEY, NEW_TAB_BACKGROUND_KEY);
 }
 
 static bool is_known_customization_site_key(StringView key)
@@ -1987,6 +1988,7 @@ JsonValue Settings::serialize_json() const
     appearance.set(INTERFACE_THEME_KEY, theme_preference_to_string(m_appearance.interface_theme));
     appearance.set(WEBSITE_COLOR_SCHEME_KEY, theme_preference_to_string(m_appearance.website_color_scheme));
     appearance.set(COLOR_THEME_KEY, color_theme_to_string(m_appearance.color_theme));
+    appearance.set(REDUCED_EMOJIS_KEY, m_appearance.reduced_emojis);
     appearance.set(UI_DENSITY_KEY, m_appearance.density == BrowserUIDensity::Compact ? "compact"sv : "regular"sv);
     appearance.set(COMPACT_TAB_TITLES_KEY, m_appearance.compact_tab_titles);
     if (m_appearance.browser_font_family.has_value() && !m_appearance.browser_font_family->is_empty())
@@ -2499,6 +2501,8 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
         if (auto parsed = color_theme_from_string(*color_theme); parsed.has_value())
             appearance.color_theme = *parsed;
     }
+    if (auto reduced_emojis = settings.as_object().get_bool(REDUCED_EMOJIS_KEY); reduced_emojis.has_value())
+        appearance.reduced_emojis = *reduced_emojis;
     if (auto density = settings.as_object().get_string(UI_DENSITY_KEY); density.has_value()) {
         if (*density == "compact"sv)
             appearance.density = BrowserUIDensity::Compact;
@@ -2560,6 +2564,8 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
 
 void Settings::set_appearance(Appearance appearance)
 {
+    if (m_appearance.color_theme != ColorTheme::OpenClank && appearance.color_theme == ColorTheme::OpenClank)
+        appearance.reduced_emojis = false;
     if (appearance.new_tab_background.has_value())
         appearance.new_tab_background->controls = normalize_background_controls(appearance.new_tab_background->controls);
     m_appearance = appearance;

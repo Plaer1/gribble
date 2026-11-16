@@ -86,6 +86,7 @@ public:
         bool stacking_enabled { true };
         u64 stacking_drop_delay_ms { 450 };
         bool dim_hibernated_tabs { true };
+        bool reduced_emojis { true };
         bool show_unread_indicators { true };
         WebView::TabUnreadIndicatorStyle unread_indicator_style { WebView::TabUnreadIndicatorStyle::Dot };
         bool show_tab_thumbnails { false };

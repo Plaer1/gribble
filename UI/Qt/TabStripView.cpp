@@ -467,6 +467,7 @@ void TabStripView::set_presentation_options(PresentationOptions options)
         && m_presentation_options.stacking_enabled == options.stacking_enabled
         && m_presentation_options.stacking_drop_delay_ms == options.stacking_drop_delay_ms
         && m_presentation_options.dim_hibernated_tabs == options.dim_hibernated_tabs
+        && m_presentation_options.reduced_emojis == options.reduced_emojis
         && m_presentation_options.show_unread_indicators == options.show_unread_indicators
         && m_presentation_options.unread_indicator_style == options.unread_indicator_style
         && m_presentation_options.show_tab_thumbnails == options.show_tab_thumbnails
@@ -1368,6 +1369,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
     painter.setFont(font());
     painter.fillRect(event->rect(), palette().brush(QPalette::Base));
     m_last_painted_count = 0;
+    auto reduced_emojis = m_presentation_options.reduced_emojis;
     auto range = visible_range();
     auto first = range.first > PAINT_OVERSCAN_ITEMS ? range.first - PAINT_OVERSCAN_ITEMS : 0;
     auto end = min(m_projection.size(), range.end + PAINT_OVERSCAN_ITEMS);
@@ -1463,7 +1465,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
             hibernated = tab->lifecycle == WebView::TabLifecycle::Hibernated || tab->lifecycle == WebView::TabLifecycle::Dormant;
             loading = m_loading_provider && m_loading_provider(tab->id);
             if (tab->lifecycle == WebView::TabLifecycle::Hibernated)
-                label.prepend(QStringLiteral("zZ "));
+                label.prepend(reduced_emojis ? QStringLiteral("zZ ") : QStringLiteral("💤 "));
             if (m_icon_provider)
                 icon = m_icon_provider(tab->id);
         }

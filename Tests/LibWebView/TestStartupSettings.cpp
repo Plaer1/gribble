@@ -452,6 +452,53 @@ TEST_CASE(appearance_chrome_motion_flags_default_false_validate_and_roundtrip)
     remove_settings_file();
 }
 
+TEST_CASE(open_clank_reduced_emojis_default_transition_and_manual_preference)
+{
+    remove_settings_file();
+    auto defaults = WebView::Settings::create(settings_path());
+    EXPECT(defaults.appearance().reduced_emojis);
+
+    // Loading an already selected Open Clank theme does not apply the entry transition.
+    write_settings_file(R"({"appearance":{"colorTheme":"open-clank"}})"sv);
+    auto existing_theme = WebView::Settings::create(settings_path());
+    EXPECT_EQ(existing_theme.appearance().color_theme, WebView::ColorTheme::OpenClank);
+    EXPECT(existing_theme.appearance().reduced_emojis);
+
+    // Entering Open Clank from another theme initializes the option to its un-reduced state once.
+    remove_settings_file();
+    auto settings = WebView::Settings::create(settings_path());
+    auto appearance = settings.appearance();
+    appearance.color_theme = WebView::ColorTheme::OpenClank;
+    settings.set_appearance(appearance);
+    auto entered_theme = WebView::Settings::create(settings_path());
+    EXPECT(!entered_theme.appearance().reduced_emojis);
+
+    // A manual choice survives unrelated saves and settings reload.
+    appearance = entered_theme.appearance();
+    appearance.reduced_emojis = true;
+    entered_theme.set_appearance(appearance);
+    auto manually_enabled = WebView::Settings::create(settings_path());
+    EXPECT(manually_enabled.appearance().reduced_emojis);
+    appearance = manually_enabled.appearance();
+    appearance.chrome_roundness = 73;
+    manually_enabled.set_appearance(appearance);
+    auto after_unrelated_edit = WebView::Settings::create(settings_path());
+    EXPECT(after_unrelated_edit.appearance().reduced_emojis);
+    EXPECT_EQ(after_unrelated_edit.appearance().chrome_roundness, 73);
+
+    // Leaving and later re-entering applies the one-time entry default again.
+    appearance = after_unrelated_edit.appearance();
+    appearance.color_theme = WebView::ColorTheme::Neutral;
+    after_unrelated_edit.set_appearance(appearance);
+    auto neutral = WebView::Settings::create(settings_path());
+    EXPECT(neutral.appearance().reduced_emojis);
+    appearance = neutral.appearance();
+    appearance.color_theme = WebView::ColorTheme::OpenClank;
+    neutral.set_appearance(appearance);
+    EXPECT(!WebView::Settings::create(settings_path()).appearance().reduced_emojis);
+    remove_settings_file();
+}
+
 TEST_CASE(removed_builtin_search_engine_stays_removed_until_search_settings_reset)
 {
     remove_settings_file();

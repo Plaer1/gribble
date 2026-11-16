@@ -91,6 +91,7 @@ struct Appearance {
     ThemePreference interface_theme { ThemePreference::System };
     ThemePreference website_color_scheme { ThemePreference::System };
     ColorTheme color_theme { ColorTheme::Neutral };
+    bool reduced_emojis { true };
     BrowserUIDensity density { BrowserUIDensity::Regular };
     bool compact_tab_titles { false };
     Optional<String> browser_font_family;

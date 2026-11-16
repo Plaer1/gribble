@@ -7473,6 +7473,43 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
             finish_tab_cycler(false);
         }
     }
+    auto find_tab_strip = [](QWidget* source) -> TabStripView* {
+        for (auto* ancestor = source; ancestor; ancestor = ancestor->parentWidget()) {
+            if (auto* strip = as_if<TabStripView>(ancestor))
+                return source == strip || source == strip->viewport() ? strip : nullptr;
+        }
+        return nullptr;
+    };
+    if (event->type() == QEvent::MouseButtonPress) {
+        auto* mouse_event = static_cast<QMouseEvent*>(event);
+        if (mouse_event->button() == Qt::LeftButton && (!m_have_tab_strip_press_timestamp || mouse_event->timestamp() != m_last_tab_strip_press_timestamp)) {
+            m_have_tab_strip_press_timestamp = true;
+            m_last_tab_strip_press_timestamp = mouse_event->timestamp();
+            auto* strip = find_tab_strip(widget);
+            m_last_left_press_tab_strip = strip;
+            m_last_left_press_tab_strip_item.clear();
+            if (strip)
+                m_last_left_press_tab_strip_item = strip->item_at_global(mouse_event->globalPosition().toPoint());
+        }
+    } else if (event->type() == QEvent::MouseButtonDblClick) {
+        auto* mouse_event = static_cast<QMouseEvent*>(event);
+        auto* strip = mouse_event->button() == Qt::LeftButton ? find_tab_strip(widget) : nullptr;
+        auto first_click_was_blank_in_same_strip = strip
+            && m_last_left_press_tab_strip == strip
+            && !m_last_left_press_tab_strip_item.has_value();
+        m_last_left_press_tab_strip.clear();
+        m_last_left_press_tab_strip_item.clear();
+        if (strip && strip->isVisible() && !strip->item_at_global(mouse_event->globalPosition().toPoint()).has_value()) {
+            if (first_click_was_blank_in_same_strip && !isFullScreen()) {
+                toggle_window_maximized();
+                return true;
+            }
+            // Keep a tab-to-blank double click from bubbling to a surrounding strip and being
+            // misclassified as a window maximize gesture.
+            return true;
+        }
+    }
+
     if (!has_chrome_in_titlebar())
         return QMainWindow::eventFilter(object, event);
 
@@ -8219,6 +8256,8 @@ void BrowserWindow::add_hibernate_submenu(QMenu& menu, Optional<WebView::Session
     auto run_batch = [this](Vector<WebView::SessionTabId> ids) {
         hibernate_tabs(ids, HibernationRequest::Manual);
     };
+    Vector<WebView::SessionTabId> background_tab_ids;
+    bool add_background_tab_action = false;
 
     if (tab_id.has_value()) {
         auto id = tab_id.value();
@@ -8270,12 +8309,9 @@ void BrowserWindow::add_hibernate_submenu(QMenu& menu, Optional<WebView::Session
         }
         }
 
-        auto others = live_tab_ids_in({});
-        others.remove_all_matching([&](auto other) { return other == id; });
-        auto* hibernate_others = hibernate_menu->addAction(qformatted("Hibernate Other Tabs ({} awake)", others.size()));
-        hibernate_others->setObjectName("HibernateOtherTabsAction");
-        hibernate_others->setEnabled(!others.is_empty());
-        QObject::connect(hibernate_others, &QAction::triggered, this, [run_batch, others = AK::move(others)] { run_batch(others); });
+        background_tab_ids = live_tab_ids_in({});
+        background_tab_ids.remove_all_matching([&](auto other) { return other == id; });
+        add_background_tab_action = true;
 
         if (record->parent_stack.has_value()) {
             auto parent = record->parent_stack.value();
@@ -8424,6 +8460,14 @@ void BrowserWindow::add_hibernate_submenu(QMenu& menu, Optional<WebView::Session
         if (url.has_value())
             (void)try_new_tab_from_url(url.release_value(), Web::HTML::ActivateTab::Yes, TabLocation::after_current_tab());
     });
+
+    if (add_background_tab_action) {
+        hibernate_menu->addSeparator();
+        auto* hibernate_background_tabs = hibernate_menu->addAction(qformatted("Hibernate Background Tabs ({} awake)", background_tab_ids.size()));
+        hibernate_background_tabs->setObjectName("HibernateOtherTabsAction");
+        hibernate_background_tabs->setEnabled(!background_tab_ids.is_empty());
+        QObject::connect(hibernate_background_tabs, &QAction::triggered, this, [run_batch, ids = AK::move(background_tab_ids)] { run_batch(ids); });
+    }
 }
 
 void BrowserWindow::note_tab_entered_background(WebView::SessionTabId id)
@@ -8883,6 +8927,7 @@ void BrowserWindow::apply_tab_presentation_settings()
     options.vertical_item_height = max(ChromeStyle::density_metric(32, 28), strip_font_height + 8);
     options.align_next_close_button = settings.align_next_close_button;
     options.remove_tab_spacing_when_maximized = settings.remove_tab_spacing_maximized && isMaximized();
+    options.reduced_emojis = Application::settings().appearance().reduced_emojis;
     options.tabs_on_top = settings.tabs_on_top;
     options.stacking_enabled = settings.stacking_enabled;
     options.stacking_drop_delay_ms = settings.stacking_drop_delay_ms;

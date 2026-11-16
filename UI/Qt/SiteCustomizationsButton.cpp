@@ -149,9 +149,9 @@ void SiteCustomizationsButton::paintEvent(QPaintEvent*)
     auto style_text = badge(m_active_styles);
     auto badge_width = [](QString const& text) { return text.size() > 1 ? 17.0 : 13.0; };
     if (m_site_supported && !script_text.isEmpty())
-        draw_badge(QRectF(0.5, 0.5, badge_width(script_text), 11), script_text, script_badge, script_active ? QColor(Qt::white) : colors.icon);
+        draw_badge(QRectF(2.5, 2.5, badge_width(script_text), 11), script_text, script_badge, script_active ? QColor(Qt::white) : colors.icon);
     if (m_site_supported && !style_text.isEmpty())
-        draw_badge(QRectF(width() - badge_width(style_text) - 0.5, height() - 11.5, badge_width(style_text), 11), style_text, style_badge, style_active ? QColor(Qt::white) : colors.icon);
+        draw_badge(QRectF(width() - badge_width(style_text) - 2.5, height() - 13.5, badge_width(style_text), 11), style_text, style_badge, style_active ? QColor(Qt::white) : colors.icon);
 
     if (hasFocus()) {
         QStyleOptionFocusRect focus;

@@ -7,6 +7,7 @@ const bookmarksBarOnlyOnNewTab = document.querySelector("#bookmarks-bar-only-on-
 const interfaceTheme = document.querySelector("#interface-theme");
 const websiteColorScheme = document.querySelector("#website-color-scheme");
 const colorTheme = document.querySelector("#color-theme");
+const reducedEmojis = document.querySelector("#reduced-emojis");
 const browserUIFontFamily = document.querySelector("#browser-ui-font-family");
 const browserUIFontSize = document.querySelector("#browser-ui-font-size");
 const browserUIDensity = document.querySelector("#browser-ui-density");
@@ -38,6 +39,10 @@ function segmentedValue(control) {
 
 function setSegmentedValue(control, value) {
     for (const input of control.querySelectorAll("input")) input.checked = input.value === value;
+}
+
+function syncReducedEmojisControl() {
+    reducedEmojis.checked = APPEARANCE.reducedEmojis !== false;
 }
 
 const BACKGROUND_GAIN_BASELINES = Object.freeze({ intensity: 0.65, size: 2.3 });
@@ -372,6 +377,7 @@ const loadSettings = settings => {
     setSegmentedValue(interfaceTheme, APPEARANCE.interfaceTheme || "system");
     setSegmentedValue(websiteColorScheme, APPEARANCE.websiteColorScheme || "system");
     setSegmentedValue(colorTheme, APPEARANCE.colorTheme || "neutral");
+    syncReducedEmojisControl();
     if (Object.hasOwn(settings, "availableBrowserFontFamilies")) {
         const families = settings.availableBrowserFontFamilies;
         AVAILABLE_BROWSER_FONT_FAMILIES = Array.isArray(families) ? families.filter(family => typeof family === "string") : [];
@@ -469,7 +475,16 @@ interfaceTheme.addEventListener("change", () => {
 });
 
 colorTheme.addEventListener("change", () => {
+    const previousTheme = APPEARANCE.colorTheme || "neutral";
     APPEARANCE.colorTheme = segmentedValue(colorTheme);
+    if (previousTheme !== "open-clank" && APPEARANCE.colorTheme === "open-clank")
+        APPEARANCE.reducedEmojis = false;
+    syncReducedEmojisControl();
+    saveAppearance();
+});
+
+reducedEmojis.addEventListener("change", () => {
+    APPEARANCE.reducedEmojis = reducedEmojis.checked;
     saveAppearance();
 });
 

@@ -53,6 +53,7 @@ class BrowserWindow;
 class DevToolsBanner;
 class LocationEdit;
 class TabStripAddressEditor;
+class TabStripView;
 class BrowserCommandDispatcher;
 class RadialMenuWidget;
 class ExitFullscreenButton : public QPushButton {
@@ -619,6 +620,10 @@ private:
     // The widget the last left button press in the window landed on, so a double click can tell whether its first
     // click landed on the same widget as its second.
     QPointer<QWidget> m_last_left_press_widget;
+    QPointer<QWidget> m_last_left_press_tab_strip;
+    Optional<WebView::ModelItemId> m_last_left_press_tab_strip_item;
+    u64 m_last_tab_strip_press_timestamp { 0 };
+    bool m_have_tab_strip_press_timestamp { false };
     u64 m_last_left_press_timestamp { 0 };
     u64 m_last_double_click_timestamp { 0 };
     bool m_double_click_started_elsewhere { false };
