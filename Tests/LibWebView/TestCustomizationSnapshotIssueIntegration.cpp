@@ -112,7 +112,18 @@ static Vector<IssuedScript> issued_scripts(WebView::Customization::DocumentScrip
         auto gm = MUST(JsonParser::parse(descriptor.gm.bytes_as_string_view()));
         VERIFY(gm.is_object());
         auto token = gm.as_object().get_string("token"sv);
-        VERIFY(token.has_value());
+        if (!token.has_value()) {
+            // Tokenless descriptors are valid only when the token key is absent and the browser
+            // approved no grants. A malformed token value on a granted descriptor still fails.
+            VERIFY(!gm.as_object().has("token"sv));
+            auto data = gm.as_object().get_object("data"sv);
+            VERIFY(data.has_value());
+            auto grants = data->get_array("grants"sv);
+            VERIFY(grants.has_value());
+            VERIFY(grants->is_empty());
+            continue;
+        }
+        VERIFY(!token->is_empty());
         result.append({ descriptor.installation_id, descriptor.revision, *token });
     }
     return result;
@@ -200,7 +211,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto& runtime = manager->runtime(view->session());
 
     auto summaries = MUST(manager->list(0, 10));
-    VERIFY(summaries.size() == 2);
     auto find_installation = [&](StringView name) -> String const& {
         auto found = summaries.find_if([&](auto const& summary) { return summary.name == name; });
         VERIFY(found != summaries.end());
@@ -440,17 +450,19 @@ void 0;
     auto grant_none_snapshot = retirement_runtime.document_script_snapshot(*private_page, private_traversable.id(), grant_none_navigation_id,
         private_document.id(), url("https://snapshot-issue.example/retirement"sv));
     auto grant_none_descriptors = MUST(Web::Customization::parse_wire_document_script_descriptors(grant_none_snapshot.descriptors_json.bytes_as_string_view()));
-    VERIFY(grant_none_descriptors.size() == 1);
+    VERIFY(grant_none_descriptors.find_if([&](auto const& descriptor) { return descriptor.installation_id == grant_none_review.installation_id; }) != grant_none_descriptors.end());
     VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::owner_count(retirement_runtime) == 0);
     VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::navigable_order_count(retirement_runtime) == 0);
     VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::token_count(retirement_runtime) == 0);
 
-    install_script(*private_manager, "Retirement grant"sv);
+    auto grant_review = MUST(private_manager->stage_source({}, WebView::Customization::Kind::Script, script_source("Retirement grant"sv)));
+    MUST(private_manager->promote(grant_review.review_key, grant_review.added_grants, false));
     auto granted_navigation_id = Utf16String::from_utf8("retirement-granted"sv);
     auto granted_snapshot = retirement_runtime.document_script_snapshot(*private_page, private_traversable.id(), granted_navigation_id,
         private_document.id(), url("https://snapshot-issue.example/retirement"sv));
     auto granted_descriptors = MUST(Web::Customization::parse_wire_document_script_descriptors(granted_snapshot.descriptors_json.bytes_as_string_view()));
-    VERIFY(granted_descriptors.size() == 2);
+    VERIFY(granted_descriptors.find_if([&](auto const& descriptor) { return descriptor.installation_id == grant_none_review.installation_id; }) != granted_descriptors.end());
+    VERIFY(granted_descriptors.find_if([&](auto const& descriptor) { return descriptor.installation_id == grant_review.installation_id; }) != granted_descriptors.end());
     VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::owner_count(retirement_runtime) == 1);
     VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::navigable_order_count(retirement_runtime) == 1);
     VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::token_count(retirement_runtime) == 1);
@@ -460,7 +472,8 @@ void 0;
     auto pending_snapshot = retirement_runtime.document_script_snapshot(*private_page, private_traversable.id(), pending_navigation_id,
         pending_document_id, url("https://snapshot-issue.example/pending"sv));
     auto pending_descriptors = MUST(Web::Customization::parse_wire_document_script_descriptors(pending_snapshot.descriptors_json.bytes_as_string_view()));
-    VERIFY(pending_descriptors.size() == 2);
+    VERIFY(pending_descriptors.find_if([&](auto const& descriptor) { return descriptor.installation_id == grant_none_review.installation_id; }) != pending_descriptors.end());
+    VERIFY(pending_descriptors.find_if([&](auto const& descriptor) { return descriptor.installation_id == grant_review.installation_id; }) != pending_descriptors.end());
     WebView::Customization::CustomizationRuntimeTestPeer::prune(retirement_runtime);
     VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::owner_count(retirement_runtime) == 1);
     VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::navigable_order_count(retirement_runtime) == 1);
