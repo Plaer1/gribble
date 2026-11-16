@@ -153,7 +153,7 @@ struct DownloadCandidateCollectionState final
                 candidate.set("sourceUrl"sv, trusted_source_url.value());
                 JsonObject identity;
                 identity.set("viewId"sv, source_view_id);
-                identity.set("sourceDocumentId"sv, candidate.get("sourceDocumentId").value());
+                identity.set("sourceDocumentId"sv, candidate.get("sourceDocumentId"sv).value());
                 if (auto kind = candidate.get_string("kind"sv); kind.has_value())
                     identity.set("kind"sv, kind.value());
                 identity.set("url"sv, maybe_url.value());
@@ -259,9 +259,9 @@ void DownloadCandidateCollector::collect(View& view, bool selection_only, bool t
             if (auto identities = pages.get(host.ptr()); identities.has_value()) {
                 identities->append(move(identity));
             } else {
-                Vector<CandidateDocumentIdentity> identities;
-                identities.append(move(identity));
-                pages.set(host.ptr(), move(identities));
+                Vector<CandidateDocumentIdentity> page_identities;
+                page_identities.append(move(identity));
+                pages.set(host.ptr(), move(page_identities));
                 page_order.append(host);
             }
         }

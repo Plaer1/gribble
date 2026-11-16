@@ -205,7 +205,7 @@ Messages::HubServer::DownloadCenterRequestResponse ConnectionFromUI::download_ce
             error.set("error"sv, "The Download Center items are missing or exceed the 10000-item request bound."sv);
             return { JsonValue { move(error) } };
         }
-        for (auto const& value : *items) {
+        for (auto const& value : items->values()) {
             if (!value.is_object())
                 continue;
             auto const& item = value.as_object();

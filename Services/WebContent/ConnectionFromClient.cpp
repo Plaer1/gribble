@@ -3343,6 +3343,12 @@ static Utf16String bounded_attribute(Web::DOM::Element const& element, StringVie
     return value;
 }
 
+static String bounded_attribute_utf8(Web::DOM::Element const& element, StringView name, size_t max_bytes)
+{
+    auto value = bounded_attribute(element, name, max_bytes);
+    return bounded_utf16_to_utf8(value.utf16_view(), max_bytes);
+}
+
 static bool text_is_in_noncontent_element(Web::DOM::Text const& text)
 {
     size_t ancestor_depth = 0;
@@ -3380,7 +3386,8 @@ static String bounded_visible_link_text(Web::DOM::Element& element, size_t& text
         units += count;
         return units >= max_bytes ? Web::TraversalDecision::Break : Web::TraversalDecision::Continue;
     });
-    return bounded_utf16_to_utf8(text_builder.to_string().utf16_view(), max_bytes);
+    auto text = text_builder.to_string();
+    return bounded_utf16_to_utf8(text.utf16_view(), max_bytes);
 }
 
 template<typename Callback>
@@ -3501,11 +3508,11 @@ void ConnectionFromClient::collect_download_candidates(Web::PageId page_id, u64 
     };
 
     if (auto page = this->page(page_id); page.has_value()) {
-        auto navigable = page->page().local_traversable();
-        if (!navigable) {
+        if (!page->page().has_local_traversable()) {
             fatal_error = true;
             warnings.must_append("The page has no active traversable"_string);
         } else {
+            auto navigable = page->page().local_traversable();
             bool found_document = false;
             size_t text_budget_remaining = max_text_code_units;
             for (auto& local_navigable : navigable->hosted_inclusive_descendant_navigables()) {
@@ -3519,7 +3526,8 @@ void ConnectionFromClient::collect_download_candidates(Web::PageId page_id, u64 
                     continue;
                 }
                 auto candidate_source_url = serialized_source_url;
-                auto candidate_page_title = bounded_utf16_to_utf8(document->title().utf16_view(), max_field_page_title);
+                auto document_title = document->title();
+                auto candidate_page_title = bounded_utf16_to_utf8(document_title.utf16_view(), max_field_page_title);
                 if (source_url.is_empty()) {
                     source_url = candidate_source_url;
                     page_title = sanitized_metadata(candidate_page_title, max_field_page_title);
@@ -3542,7 +3550,7 @@ void ConnectionFromClient::collect_download_candidates(Web::PageId page_id, u64 
                         --metadata_nodes_remaining;
                         if (element.local_name().to_utf16_string().to_utf8() == "meta"sv
                             && bounded_attribute(element, "name"sv, 32).to_utf8().equals_ignoring_ascii_case("description"sv)) {
-                            page_description = bounded_utf16_to_utf8(bounded_attribute(element, "content"sv, max_field_description).utf16_view(), max_field_description);
+                            page_description = bounded_attribute_utf8(element, "content"sv, max_field_description);
                             return Web::TraversalDecision::Break;
                         }
                         return Web::TraversalDecision::Continue;
@@ -3562,7 +3570,7 @@ void ConnectionFromClient::collect_download_candidates(Web::PageId page_id, u64 
                         if (description16.is_empty() && element.local_name().to_utf16_string().to_utf8() == "img"sv)
                             description16 = bounded_attribute(element, "alt"sv, max_field_description);
                         auto description = description16.is_empty() ? page_description : bounded_utf16_to_utf8(description16.utf16_view(), max_field_description);
-                        add_candidate_with_policy(move(url), "media"_string, {}, bounded_utf16_to_utf8(bounded_attribute(element, "title"sv, max_field_title).utf16_view(), max_field_title), move(description), bounded_utf16_to_utf8(bounded_attribute(element, "type"sv, max_field_mime).utf16_view(), max_field_mime), policy);
+                        add_candidate_with_policy(move(url), "media"_string, {}, bounded_attribute_utf8(element, "title"sv, max_field_title), move(description), bounded_attribute_utf8(element, "type"sv, max_field_mime), policy);
                     });
                 };
 
@@ -3576,9 +3584,9 @@ void ConnectionFromClient::collect_download_candidates(Web::PageId page_id, u64 
                     auto tag = element.local_name().to_utf16_string().to_utf8();
                     if (tag == "a"sv || tag == "area"sv) {
                         auto href = checked_url_attribute(element, "href"sv, max_field_url, skipped).value_or(String {});
-                        auto title = bounded_utf16_to_utf8(bounded_attribute(element, "title"sv, max_field_title).utf16_view(), max_field_title);
-                        auto description = bounded_utf16_to_utf8(bounded_attribute(element, "aria-description"sv, max_field_description).utf16_view(), max_field_description);
-                        auto filename = bounded_utf16_to_utf8(bounded_attribute(element, "download"sv, max_field_filename).utf16_view(), max_field_filename);
+                        auto title = bounded_attribute_utf8(element, "title"sv, max_field_title);
+                        auto description = bounded_attribute_utf8(element, "aria-description"sv, max_field_description);
+                        auto filename = bounded_attribute_utf8(element, "download"sv, max_field_filename);
                         if (title.is_empty())
                             title = bounded_visible_link_text(element, text_node_budget, max_field_title);
                         if (description.is_empty())
@@ -3586,22 +3594,24 @@ void ConnectionFromClient::collect_download_candidates(Web::PageId page_id, u64 
                         add_candidate_with_policy(move(href), "link"_string, move(filename), move(title), move(description), {}, effective_download_referrer_policy(*document, element));
                     } else if (tag == "img"sv || tag == "source"sv || tag == "audio"sv || tag == "video"sv) {
                         auto media_referrer_policy = effective_download_referrer_policy(*document, element);
-                        auto title = bounded_utf16_to_utf8(bounded_attribute(element, "title"sv, max_field_title).utf16_view(), max_field_title);
-                        auto description = bounded_utf16_to_utf8(bounded_attribute(element, "aria-description"sv, max_field_description).utf16_view(), max_field_description);
+                        auto title = bounded_attribute_utf8(element, "title"sv, max_field_title);
+                        auto description = bounded_attribute_utf8(element, "aria-description"sv, max_field_description);
                         if (tag == "img"sv && description.is_empty())
-                            description = bounded_utf16_to_utf8(bounded_attribute(element, "alt"sv, max_field_description).utf16_view(), max_field_description);
+                            description = bounded_attribute_utf8(element, "alt"sv, max_field_description);
                         if (description.is_empty())
                             description = page_description;
-                        auto mime = bounded_utf16_to_utf8(bounded_attribute(element, "type"sv, max_field_mime).utf16_view(), max_field_mime);
+                        auto mime = bounded_attribute_utf8(element, "type"sv, max_field_mime);
                         if (auto source = checked_url_attribute(element, "src"sv, max_field_url, skipped); source.has_value())
                             add_candidate_with_policy(move(*source), "media"_string, {}, title, description, mime, media_referrer_policy);
                         if (auto* image = as_if<Web::HTML::HTMLImageElement>(element); image) {
-                            if (auto current_source = checked_url_value(image->current_src().utf16_view(), max_field_url, skipped); current_source.has_value())
-                                add_candidate_with_policy(move(*current_source), "media"_string, {}, title, description, mime, media_referrer_policy);
+                            auto current_source = image->current_src();
+                            if (auto checked_source = checked_url_value(current_source.utf16_view(), max_field_url, skipped); checked_source.has_value())
+                                add_candidate_with_policy(move(*checked_source), "media"_string, {}, title, description, mime, media_referrer_policy);
                         }
                         if (auto* media = as_if<Web::HTML::HTMLMediaElement>(element); media) {
-                            if (auto current_source = checked_url_value(media->current_src().utf16_view(), max_field_url, skipped); current_source.has_value())
-                                add_candidate_with_policy(move(*current_source), "media"_string, {}, title, description, mime, media_referrer_policy);
+                            auto const& current_source = media->current_src();
+                            if (auto checked_source = checked_url_value(current_source.utf16_view(), max_field_url, skipped); checked_source.has_value())
+                                add_candidate_with_policy(move(*checked_source), "media"_string, {}, title, description, mime, media_referrer_policy);
                         }
                         for (auto lazy_name : { "data-src"sv, "data-original"sv, "data-original-src"sv, "data-lazy-src"sv }) {
                             if (auto lazy_source = checked_url_attribute(element, lazy_name, max_field_url, skipped); lazy_source.has_value())

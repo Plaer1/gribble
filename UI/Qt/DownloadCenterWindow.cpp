@@ -11,6 +11,7 @@
 #include <AK/HashMap.h>
 #include <AK/StdLibExtras.h>
 #include <LibWebCommon/Downloads/DownloadPlanner.h>
+#include <LibURL/Parser.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/DownloadCenterWindow.h>
@@ -41,6 +42,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMap>
 #include <QPushButton>
 #include <QSortFilterProxyModel>
 #include <QSet>
@@ -59,6 +61,17 @@
 #include <cmath>
 
 namespace Ladybird {
+
+static QString registrable_site_key(QUrl const& url)
+{
+    auto host_text = ak_string_from_qstring(url.host());
+    auto host = URL::Parser::parse_host(host_text.bytes_as_string_view());
+    if (!host.has_value())
+        return {};
+    if (auto registrable_domain = host->registrable_domain(); registrable_domain.has_value())
+        return qstring_from_ak_string(registrable_domain->bytes_as_string_view());
+    return qstring_from_ak_string(host->serialize().bytes_as_string_view());
+}
 
 static QString json_string(JsonObject const& object, StringView key)
 {
@@ -907,12 +920,14 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     auto* remove_all_queue = remove_menu->addAction(tr("Remove all managed queue entries…"));
     auto* remove_batch = remove_menu->addAction(tr("Remove a queue batch…"));
     auto* remove_host = remove_menu->addAction(tr("Remove downloads from a host…"));
+    auto* remove_site = remove_menu->addAction(tr("Remove downloads from a site (registrable domain)…"));
     QObject::connect(remove_completed, &QAction::triggered, this, [this] { remove_terminal_queue_entries({ QStringLiteral("complete") }); });
     QObject::connect(remove_failed, &QAction::triggered, this, [this] { remove_terminal_queue_entries({ QStringLiteral("failed"), QStringLiteral("canceled") }); });
     QObject::connect(remove_visible, &QAction::triggered, this, [this] { remove_visible_matches(); });
     QObject::connect(remove_all_queue, &QAction::triggered, this, [this] { remove_all_managed_queue_entries(); });
     QObject::connect(remove_batch, &QAction::triggered, this, [this] { remove_queue_batch(); });
     QObject::connect(remove_host, &QAction::triggered, this, [this] { remove_by_host(); });
+    QObject::connect(remove_site, &QAction::triggered, this, [this] { remove_by_site(); });
     footer->addWidget(remove_scopes);
     auto* delete_files = new QPushButton(tr("Delete files…"), this);
     QObject::connect(delete_files, &QPushButton::clicked, this, [this] { perform_action("deleteFiles"sv, true, true); });
@@ -1756,6 +1771,39 @@ void DownloadCenterWindow::remove_by_host()
             ids.must_append(*id);
     }
     remove_ids(move(ids), tr("host %1").arg(host));
+}
+
+void DownloadCenterWindow::remove_by_site()
+{
+    QMap<QString, JsonArray> ids_by_site;
+    for (int row_index = 0; row_index < m_model->rowCount(); ++row_index) {
+        auto const* row = m_model->row(row_index);
+        if (!row)
+            continue;
+        auto site = registrable_site_key(QUrl(json_string(*row, "url"sv)));
+        if (site.isEmpty())
+            continue;
+        if (auto id = row->get("id"sv); id.has_value())
+            ids_by_site[site].must_append(*id);
+    }
+    if (ids_by_site.isEmpty()) {
+        m_feedback->setText(tr("No downloads with a registrable site are available."));
+        return;
+    }
+
+    QStringList labels;
+    QHash<QString, QString> site_for_label;
+    for (auto it = ids_by_site.cbegin(); it != ids_by_site.cend(); ++it) {
+        auto label = tr("%1 (%2 downloads)").arg(it.key()).arg(it.value().size());
+        labels.append(label);
+        site_for_label.insert(label, it.key());
+    }
+    bool accepted = false;
+    auto label = QInputDialog::getItem(this, tr("Remove downloads by site"), tr("Choose a registrable domain (subdomains are included):"), labels, 0, false, &accepted);
+    if (!accepted || !site_for_label.contains(label))
+        return;
+    auto selected_site = site_for_label.value(label);
+    remove_ids(ids_by_site.take(selected_site), tr("site %1, including its subdomains").arg(selected_site));
 }
 
 void DownloadCenterWindow::edit_queue_preferences()

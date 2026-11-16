@@ -37,6 +37,7 @@ class DownloadCandidateTableModel;
 class DownloadPickerDialog final : public QDialog {
 public:
     static void open_for(BrowserWindow&, u64 view_id, WebView::IsPrivate);
+    static void open_selection_for(BrowserWindow&, u64 view_id, WebView::IsPrivate);
     static void open_quick_for(BrowserWindow&, u64 view_id, WebView::IsPrivate);
     static void open_for_candidate(BrowserWindow&, u64 view_id, WebView::IsPrivate, JsonObject candidate);
 

@@ -25,7 +25,7 @@ namespace WebView {
 
 struct WEBVIEW_API DownloadRequestContext {
     Vector<HTTP::Header> headers;
-    Optional<URL::URL> referrer;
+    Optional<URL::URL> referrer {};
     HTTP::Cookie::IncludeCredentials include_credentials { HTTP::Cookie::IncludeCredentials::Yes };
     // Retry cap is per range segment; the delay is the initial exponential-backoff base.
     u8 maximum_retries { 5 };

@@ -64,6 +64,7 @@ private:
     void remove_all_managed_queue_entries();
     void remove_queue_batch();
     void remove_by_host();
+    void remove_by_site();
     void remove_ids(JsonArray ids, QString const& scope);
     void show_context_menu(QPoint const&);
     Vector<JsonValue> selected_ids() const;

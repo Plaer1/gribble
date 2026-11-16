@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include <AK/ErrorOr.h>
+#include <AK/Error.h>
 #include <AK/JsonValue.h>
 #include <LibWebCommon/Export.h>
 

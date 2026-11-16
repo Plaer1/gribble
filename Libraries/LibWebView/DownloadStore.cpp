@@ -161,8 +161,8 @@ ErrorOr<DownloadRequestContext> parse_download_request_context(StringView serial
         if (!referrer_text.has_value() || referrer_text->bytes().size() > maximum_request_referrer_bytes)
             return Error::from_string_literal("Invalid serialized download referrer");
         if (!referrer_text->is_empty()) {
-            auto referrer = URL::Parser::parse(*referrer_text);
-            if (referrer.is_error() || !is_valid_request_referrer(referrer.value()))
+            auto referrer = URL::Parser::basic_parse(*referrer_text);
+            if (!referrer.has_value() || !is_valid_request_referrer(*referrer))
                 return Error::from_string_literal("Invalid serialized download referrer");
             context.referrer = referrer.release_value();
         }

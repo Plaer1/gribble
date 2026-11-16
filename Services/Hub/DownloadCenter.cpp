@@ -196,7 +196,7 @@ static bool string_array_has_unique_bounded_values(JsonArray const& values, size
     if (values.size() > maximum_count)
         return false;
     HashTable<String> seen;
-    for (auto const& value : values) {
+    for (auto const& value : values.values()) {
         if (!value.is_string())
             return false;
         auto const& text = value.as_string();
@@ -213,7 +213,7 @@ static Optional<Vector<String>> parse_string_array(JsonArray const& values, size
         return {};
     Vector<String> parsed;
     parsed.ensure_capacity(values.size());
-    for (auto const& value : values)
+    for (auto const& value : values.values())
         parsed.append(value.as_string());
     return parsed;
 }
@@ -357,7 +357,7 @@ ErrorOr<void> DownloadCenter::load_persistent_state()
     if (!jobs.has_value() || jobs->size() > maximum_queue_jobs)
         return Error::from_string_literal("Download Center queue has invalid job count");
     HashTable<String> seen_job_ids;
-    for (auto const& value : *jobs) {
+    for (auto const& value : jobs->values()) {
         if (!value.is_object())
             continue;
         auto const& object = value.as_object();
@@ -370,8 +370,8 @@ ErrorOr<void> DownloadCenter::load_persistent_state()
         auto candidate = object.get_object("candidate"sv);
         if (!id.has_value() || id->bytes().size() > 128 || seen_job_ids.contains(*id) || !url_text.has_value() || url_text->bytes().size() > 8192 || !destination.has_value() || destination->bytes().size() > 4096 || !destination_root.has_value() || destination_root->bytes().size() > 4096 || !relative_path.has_value() || !order.has_value() || !is_safe_relative_path(*relative_path))
             continue;
-        auto url = URL::Parser::parse(*url_text);
-        if (url.is_error() || !is_http_url(url.value()))
+        auto url = URL::Parser::basic_parse(*url_text);
+        if (!url.has_value() || !is_http_url(*url))
             continue;
         auto canonical_root = FileSystem::real_path(*destination_root);
         if (canonical_root.is_error() || !FileSystem::is_directory(canonical_root.value()))
@@ -1068,8 +1068,8 @@ void DownloadCenter::pump(WebView::IsPrivate is_private)
             request_context.maximum_retries = prefs.retry_count;
             request_context.retry_delay_ms = prefs.retry_delay_ms;
             if (auto referrer_text = m_jobs[index].candidate.get_string("referrer"sv); referrer_text.has_value()) {
-                auto parsed_referrer = URL::Parser::parse(*referrer_text);
-                if (!parsed_referrer.is_error() && is_http_url(parsed_referrer.value()))
+                auto parsed_referrer = URL::Parser::basic_parse(*referrer_text);
+                if (parsed_referrer.has_value() && is_http_url(*parsed_referrer))
                     request_context.referrer = parsed_referrer.release_value();
             }
             auto native_id = WebView::Application::the().file_downloader().download_file(is_private, url, LexicalPath { destination }, may_replace ? WebView::FileDownloader::MayReplaceDestination::Yes : WebView::FileDownloader::MayReplaceDestination::No, {}, [this, job_id, is_private](u64 id) {
@@ -1414,8 +1414,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                 report_skip(item_index, "Item URL or relative path is invalid."sv);
                 continue;
             }
-            auto url = URL::Parser::parse(*url_text);
-            if (url.is_error() || !is_http_url(url.value())) {
+            auto url = URL::Parser::basic_parse(*url_text);
+            if (!url.has_value() || !is_http_url(*url)) {
                 report_skip(item_index, "Only credential-free HTTP and HTTPS URLs can be queued."sv);
                 continue;
             }
@@ -1441,8 +1441,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                 continue;
             }
             if (auto referrer = metadata.get_string("referrer"sv); referrer.has_value() && !referrer->is_empty()) {
-                auto parsed_referrer = URL::Parser::parse(*referrer);
-                if (parsed_referrer.is_error() || !is_http_url(parsed_referrer.value())) {
+                auto parsed_referrer = URL::Parser::basic_parse(*referrer);
+                if (!parsed_referrer.has_value() || !is_http_url(*parsed_referrer)) {
                     report_skip(item_index, "The optional referrer must be a credential-free HTTP or HTTPS URL."sv);
                     continue;
                 }
@@ -1498,8 +1498,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                     continue;
                 }
                 if (!source_url->is_empty()) {
-                    auto parsed_source = URL::Parser::parse(*source_url);
-                    if (parsed_source.is_error() || (parsed_source->scheme() != "http"sv && parsed_source->scheme() != "https"sv && parsed_source->scheme() != "about"sv) || parsed_source->includes_credentials()) {
+                    auto parsed_source = URL::Parser::basic_parse(*source_url);
+                    if (!parsed_source.has_value() || (parsed_source->scheme() != "http"sv && parsed_source->scheme() != "https"sv && parsed_source->scheme() != "about"sv) || parsed_source->includes_credentials()) {
                         report_skip(item_index, "Item source URL is invalid."sv);
                         continue;
                     }
@@ -1507,8 +1507,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                 }
             }
             if (auto referrer = metadata.get_string("referrer"sv); referrer.has_value() && !referrer->is_empty()) {
-                auto parsed_referrer = URL::Parser::parse(*referrer);
-                if (parsed_referrer.is_error() || !is_http_url(parsed_referrer.value()) || referrer->bytes().size() > 8192) {
+                auto parsed_referrer = URL::Parser::basic_parse(*referrer);
+                if (!parsed_referrer.has_value() || !is_http_url(*parsed_referrer) || referrer->bytes().size() > 8192) {
                     report_skip(item_index, "Item referrer URL is invalid."sv);
                     continue;
                 }
@@ -1735,7 +1735,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         bool mutated = false;
         HashTable<String> selected_jobs_to_remove;
         if (*action == "remove"sv && !request.get_bool("confirmed"sv).value_or(false)) {
-            for (auto const& value : *ids) {
+            for (auto const& value : ids->values()) {
                 if (!value.is_string())
                     continue;
                 auto id = value.as_string().bytes_as_string_view();
@@ -1763,7 +1763,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             if (!request.get_bool("confirmed"sv).value_or(false))
                 return error_result("Deleting completed files requires a separate confirmation.");
             Vector<String> deletable_paths;
-            for (auto const& value : *ids) {
+            for (auto const& value : ids->values()) {
                 if (!value.is_string())
                     continue;
                 auto id = value.as_string().bytes_as_string_view();
@@ -1824,7 +1824,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                 mutated = downloader.remove_inactive_download(id, is_private) || mutated;
         } else if (*action == "moveTop"sv || *action == "moveBottom"sv || *action == "moveUp"sv || *action == "moveDown"sv) {
             HashTable<String> selected;
-            for (auto const& value : *ids) {
+            for (auto const& value : ids->values()) {
                 if (value.is_string())
                     selected.set(value.as_string());
             }
@@ -1880,7 +1880,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         ++m_pump_suppression_depth;
         ScopeGuard unsuppress_pumping = [&] { --m_pump_suppression_depth; };
         if (*action != "clearCompleted"sv && *action != "clearMissing"sv && *action != "deleteFiles"sv && *action != "moveTop"sv && *action != "moveBottom"sv && *action != "moveUp"sv && *action != "moveDown"sv) {
-        for (auto const& value : *ids) {
+        for (auto const& value : ids->values()) {
             if (!value.is_string())
                 continue;
             auto id = value.as_string();

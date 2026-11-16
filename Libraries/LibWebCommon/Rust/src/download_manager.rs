@@ -2274,7 +2274,7 @@ mod tests {
             {"url":"https://cdn.test/file.bin","kind":"link","viewId":17,"sourceUrl":"https://site.test/a","referrer":"https://site.test/a"},
             {"url":"https://cdn.test/file.bin","kind":"link","viewId":17,"sourceUrl":"https://site.test/a","referrer":"https://site.test/a"},
             {"url":"https://cdn.test/file.bin","kind":"link","viewId":17,"sourceUrl":"https://site.test/b","referrer":"https://site.test/b"},
-            {"url":"https://cdn.test/file.bin","kind":"media","viewId":17,"sourceUrl":"https://site.test/a","referrer":"https://site.test/a"}
+            {"url":"https://cdn.test/file.bin","kind":"media","mime":"video/mp4; codecs=avc1.4d401f","viewId":17,"sourceUrl":"https://site.test/a","referrer":"https://site.test/a"}
         ]);
         let filtered = call(json!({"operation":"filter","candidates":candidates.clone()}));
         assert_eq!(filtered["count"], 3);

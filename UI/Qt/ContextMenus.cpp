@@ -103,6 +103,16 @@ static BrowserWindow* browser_window_for_view(RemoteView& view)
     return nullptr;
 }
 
+static void add_queue_selection_action(Menu& menu, u64 view_id)
+{
+    menu.add_action(Action::create("Collect Links from Selection…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view_id, [](RemoteView& source_view) {
+        auto* window = browser_window_for_view(source_view);
+        if (!window)
+            return;
+        DownloadPickerDialog::open_selection_for(*window, source_view.view_id(), source_view.is_private());
+    })));
+}
+
 static void add_link_actions(Menu& menu, RemoteView& view, Web::HTML::PreparedNavigationDescriptor const& navigation)
 {
     auto url = navigation.url;
@@ -276,6 +286,8 @@ static NonnullRefPtr<Menu> create_page_context_menu(RemoteView& view, ContextMen
     add_text_edit_actions(*menu, view_id, request.is_editable, request.selected_text.has_value());
     menu->add_separator();
     add_search_action(*menu, view, request.selected_text);
+    if (request.selected_text.has_value())
+        add_queue_selection_action(*menu, view_id);
     add_copy_link_to_highlight_action(*menu, view, request);
     add_content_blocking_actions(*menu, view);
     menu->add_separator();
@@ -311,6 +323,7 @@ static NonnullRefPtr<Menu> create_selected_text_link_context_menu(RemoteView& vi
     add_open_url_actions(*menu, view, url, {});
     menu->add_separator();
     add_text_edit_actions(*menu, view_id, request.is_editable, true);
+    add_queue_selection_action(*menu, view_id);
     menu->add_separator();
     add_search_action(*menu, view, request.selected_text);
     add_copy_link_to_highlight_action(*menu, view, request);
@@ -360,6 +373,18 @@ static NonnullRefPtr<Menu> create_image_context_menu(RemoteView& view, ContextMe
     menu->add_action(create_copy_url_action("Copy Image Address"sv, url));
     menu->add_action(Action::create("Save Image As…"sv, ActionID::SaveImage, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& view) {
         view.download_url(url, RemoteView::PromptForPath::Yes, image_mime_type);
+    })));
+    menu->add_action(Action::create("Queue Image in Download Center…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& source_view) {
+        auto* window = browser_window_for_view(source_view);
+        if (!window)
+            return;
+        JsonObject candidate;
+        candidate.set("kind"sv, "media"_string);
+        candidate.set("url"sv, url.serialize());
+        candidate.set("sourceUrl"sv, source_view.url().serialize());
+        if (image_mime_type.has_value())
+            candidate.set("mime"sv, *image_mime_type);
+        DownloadPickerDialog::open_for_candidate(*window, source_view.view_id(), source_view.is_private(), move(candidate));
     })));
     auto image_engine = Application::settings().image_search_engine();
     if (image_engine.has_value()) {
@@ -453,6 +478,17 @@ static NonnullRefPtr<Menu> create_media_context_menu(RemoteView& view, ContextMe
             })));
         }
         menu->add_action(create_copy_url_action(media.is_video ? "Copy Video Address"sv : "Copy Audio Address"sv, url));
+        menu->add_action(Action::create(media.is_video ? "Queue Video in Download Center…"sv : "Queue Audio in Download Center…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view_id, [url, is_video = media.is_video](RemoteView& source_view) {
+            auto* window = browser_window_for_view(source_view);
+            if (!window)
+                return;
+            JsonObject candidate;
+            candidate.set("kind"sv, "media"_string);
+            candidate.set("url"sv, url.serialize());
+            candidate.set("sourceUrl"sv, source_view.url().serialize());
+            candidate.set("mediaKind"sv, is_video ? "video"_string : "audio"_string);
+            DownloadPickerDialog::open_for_candidate(*window, source_view.view_id(), source_view.is_private(), move(candidate));
+        })));
     }
     add_inspect_element_action(*menu, view_id, request);
     return menu;
