@@ -33,10 +33,50 @@
 #include <effects/SkDashPathEffect.h>
 #include <effects/SkGradient.h>
 #include <effects/SkImageFilters.h>
+#include <gpu/ganesh/SkImageGanesh.h>
 
 namespace Compositor {
 
 using namespace Compositing;
+
+static constexpr size_t max_cached_image_frames = 256;
+static constexpr size_t max_cached_image_bytes = 32 * 1024 * 1024;
+
+struct Canvas2DCommandPlayer::CachedImage {
+    CachedImage(Gfx::DecodedImageFrame frame, sk_sp<SkImage> image, size_t bytes, u64 last_used)
+        : frame(move(frame))
+        , image(move(image))
+        , bytes(bytes)
+        , last_used(last_used)
+    {
+    }
+
+    // The image is declared after its backing frame so it is destroyed first.
+    Gfx::DecodedImageFrame frame;
+    sk_sp<SkImage> image;
+    size_t bytes { 0 };
+    u64 last_used { 0 };
+};
+
+static bool color_spaces_match(Gfx::ColorSpace const& a, Gfx::ColorSpace const& b)
+{
+    return a.data().visit([&](auto const& a_data) {
+        return b.data().visit([&](auto const& b_data) {
+            using A = RemoveCVReference<decltype(a_data)>;
+            using B = RemoveCVReference<decltype(b_data)>;
+            if constexpr (!IsSame<A, B>) {
+                return false;
+            } else if constexpr (IsSame<A, Empty>) {
+                return true;
+            } else if constexpr (IsSame<A, Gfx::ColorSpace::CICP>) {
+                return a_data.color_primaries == b_data.color_primaries
+                    && a_data.transfer_characteristics == b_data.transfer_characteristics;
+            } else {
+                return a_data.ptr() == b_data.ptr();
+            }
+        });
+    });
+}
 
 ErrorOr<NonnullOwnPtr<Canvas2DCommandPlayer>> Canvas2DCommandPlayer::create(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, Gfx::IntSize size, Gfx::BitmapFormat format, Gfx::AlphaType alpha_type, Gfx::ColorSpace const& color_space, Resolvers resolvers)
 {
@@ -56,11 +96,62 @@ Canvas2DCommandPlayer::~Canvas2DCommandPlayer() = default;
 
 sk_sp<SkImage> Canvas2DCommandPlayer::image_of_frame(Gfx::DecodedImageFrame const& frame) const
 {
-    if (auto skia_backend_context = m_surface->skia_backend_context()) {
-        if (auto image = Gfx::sk_texture_image_sharing_pixels_of_decoded_image_frame(frame, *skia_backend_context))
-            return image;
+    auto frame_id = frame.id();
+    if (auto cached = m_cached_images.get(frame_id); cached.has_value()) {
+        auto& entry = *cached.value();
+        // A decoded frame ID may be reused for different pixel storage. Retain the frame itself and check its
+        // pixel identity before reusing the SkImage, which borrows those pixels on the raster path.
+        if (entry.frame.has_same_pixels_as(frame)
+            && entry.frame.size() == frame.size()
+            && entry.frame.pitch() == frame.pitch()
+            && entry.frame.format() == frame.format()
+            && entry.frame.alpha_type() == frame.alpha_type()
+            && color_spaces_match(entry.frame.color_space(), frame.color_space())) {
+            entry.last_used = ++m_image_cache_clock;
+            return entry.image;
+        }
+        m_cached_image_bytes -= entry.bytes;
+        m_cached_images.remove(frame_id);
     }
-    return Gfx::sk_image_from_decoded_image_frame(frame);
+
+    sk_sp<SkImage> image;
+    if (auto skia_backend_context = m_surface->skia_backend_context()) {
+        image = Gfx::sk_texture_image_sharing_pixels_of_decoded_image_frame(frame, *skia_backend_context);
+        if (!image) {
+            auto raster_image = Gfx::sk_image_from_decoded_image_frame(frame);
+            if (auto* gr_context = skia_backend_context->sk_context()) {
+                auto texture_image = SkImages::TextureFromImage(gr_context, raster_image.get(), skgpu::Mipmapped::kNo, skgpu::Budgeted::kYes);
+                if (texture_image)
+                    image = move(texture_image);
+            }
+            if (!image)
+                image = move(raster_image);
+        }
+    } else {
+        image = Gfx::sk_image_from_decoded_image_frame(frame);
+    }
+
+    if (!image)
+        return nullptr;
+
+    auto frame_bytes = frame.size_in_bytes();
+    if (frame_bytes > max_cached_image_bytes)
+        return image;
+
+    while (m_cached_images.size() >= max_cached_image_frames || m_cached_image_bytes > max_cached_image_bytes - frame_bytes) {
+        VERIFY(!m_cached_images.is_empty());
+        auto oldest = m_cached_images.begin();
+        for (auto it = m_cached_images.begin(); it != m_cached_images.end(); ++it) {
+            if (it->value->last_used < oldest->value->last_used)
+                oldest = it;
+        }
+        m_cached_image_bytes -= oldest->value->bytes;
+        m_cached_images.remove(oldest->key);
+    }
+
+    m_cached_images.set(frame_id, make<CachedImage>(frame, move(image), frame_bytes, ++m_image_cache_clock));
+    m_cached_image_bytes += frame_bytes;
+    return m_cached_images.get(frame_id).value()->image;
 }
 
 NonnullRefPtr<Gfx::PaintingSurface> Canvas2DCommandPlayer::surface() const
