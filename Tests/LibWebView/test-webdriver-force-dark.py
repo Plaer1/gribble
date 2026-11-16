@@ -239,8 +239,9 @@ def run_test(default):
             wait_for_condition(f"return document.querySelector('#fd-theme-brightness')?.value === '{changed_brightness}'")
             evaluate("const engine=document.querySelector('#fd-theme-engine'); engine.value='dynamicTheme'; engine.dispatchEvent(new Event('change',{bubbles:true}))")
             wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            wait_for_condition("return [...document.querySelector('#fd-theme-darkColorScheme').options].some(option => option.value === 'Catppuccin')")
 
-            scheme_values = evaluate("""(() => {
+            scheme_values = evaluate("""return (() => {
                 const select = document.querySelector('#fd-theme-darkColorScheme');
                 const option = [...select.options].find(candidate => candidate.value === 'Catppuccin');
                 if (!option) return null;
