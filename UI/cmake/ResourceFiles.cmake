@@ -219,13 +219,6 @@ set(CONTENT_BLOCKING_RESOURCES
 )
 list(TRANSFORM CONTENT_BLOCKING_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/content-blocking/")
 
-set(SITE_COMPATIBILITY_RESOURCES
-    cnn.com.json
-    nytimes.com.json
-    twitch.tv.json
-)
-list(TRANSFORM SITE_COMPATIBILITY_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/WebCompat/")
-
 set(ABOUT_PAGES
     about.html
     blocking.html
@@ -609,10 +602,6 @@ function(copy_resources_to_build base_directory bundle_target)
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
 
-    copy_resource_set(ladybird/site-compatibility RESOURCES ${SITE_COMPATIBILITY_RESOURCES}
-        DESTINATION ${base_directory} TARGET ${bundle_target}
-    )
-
     copy_resource_set(ladybird/content-blocking RESOURCES ${CONTENT_BLOCKING_RESOURCES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
@@ -682,7 +671,6 @@ function(install_ladybird_resources destination component)
     install(FILES ${BUNDLED_USERSCRIPT_RESOURCES} DESTINATION "${destination}/ladybird/userscripts" COMPONENT ${component})
     install(FILES ${LADYBIRD_BRAND_RESOURCES} DESTINATION "${destination}/ladybird/icons" COMPONENT ${component})
     install(FILES ${RADIAL_COMMAND_ICONS} DESTINATION "${destination}/ladybird/icons/commands" COMPONENT ${component})
-    install(FILES ${SITE_COMPATIBILITY_RESOURCES} DESTINATION "${destination}/ladybird/site-compatibility" COMPONENT ${component})
     install(FILES ${CONTENT_BLOCKING_RESOURCES} DESTINATION "${destination}/ladybird/content-blocking" COMPONENT ${component})
     install(FILES ${ABOUT_PAGES} DESTINATION "${destination}/ladybird/about-pages" COMPONENT ${component})
     install(FILES ${ABOUT_SETTINGS_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/settings" COMPONENT ${component})
