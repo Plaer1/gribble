@@ -61,6 +61,7 @@
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/NotificationsAPI/Notification.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/ScreenshotCaptureLimits.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
@@ -441,19 +442,19 @@ void Page::process_screenshot_requests()
             }
             // Node bounds are in document coordinates. Shift the screenshot's viewport transform to the node's
             // border-box origin so the allocated image is exactly the selected box, even when the page is scrolled.
-            auto rect = enclosing_device_rect(Painting::border_box_rect_of_fragments(*layout_node)).to_type<int>();
-            if (rect.is_empty()) {
+            auto rect = ScreenshotCaptureLimits::checked_capture_rect(Painting::border_box_rect_of_fragments(*layout_node), client.device_pixels_per_css_pixel());
+            if (!rect.has_value()) {
                 client.page_did_take_screenshot({});
                 continue;
             }
-            auto viewport_device_offset = Gfx::FloatPoint { -static_cast<float>(rect.x()), -static_cast<float>(rect.y()) };
-            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size());
+            auto viewport_device_offset = Gfx::FloatPoint { -static_cast<float>(rect->x()), -static_cast<float>(rect->y()) };
+            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect->size());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
                 continue;
             }
             auto bitmap = bitmap_or_error.release_value();
-            HTML::PaintConfig paint_config { .canvas_fill_rect = rect };
+            HTML::PaintConfig paint_config { .canvas_fill_rect = rect.value() };
             navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});
@@ -467,17 +468,21 @@ void Page::process_screenshot_requests()
             auto const* layout_node = navigable->active_document()->layout_node(read);
             VERIFY(layout_node && Painting::has_committed_box(*layout_node));
             auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node);
-            auto rect = enclosing_device_rect(scrollable_overflow_rect.value());
-            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size().to_type<int>());
+            auto rect = ScreenshotCaptureLimits::checked_capture_rect(scrollable_overflow_rect.value(), client.device_pixels_per_css_pixel());
+            if (!rect.has_value()) {
+                client.page_did_take_screenshot({});
+                continue;
+            }
+            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect->size());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
                 continue;
             }
             auto bitmap = bitmap_or_error.release_value();
-            HTML::PaintConfig paint_config { .paint_overlay = true, .canvas_fill_rect = rect.to_type<int>() };
+            HTML::PaintConfig paint_config { .paint_overlay = true, .canvas_fill_rect = rect.value() };
             // Scroll snapshots store the inverse of the CSS scroll offset as the compositor translation. Translate
             // the document's scrollable-overflow origin to (0, 0) for this screenshot without changing live scroll.
-            auto viewport_device_offset = Gfx::FloatPoint { -static_cast<float>(rect.x().value()), -static_cast<float>(rect.y().value()) };
+            auto viewport_device_offset = Gfx::FloatPoint { -static_cast<float>(rect->x()), -static_cast<float>(rect->y()) };
             navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});

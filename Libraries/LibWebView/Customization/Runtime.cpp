@@ -621,6 +621,56 @@ void Runtime::revoke_navigable(WebContentClient const& client, Web::HTML::CrossP
     });
 }
 
+void Runtime::web_content_client_disconnected(WebContentClient& client)
+{
+    auto owner = m_owners.get(client.child_id());
+    if (!owner.has_value())
+        return;
+
+    auto owner_ref = owner.value();
+    Vector<String> tokens;
+    for (auto const& entry : m_tokens) {
+        if (entry.value.owner.ptr() == owner_ref.ptr())
+            tokens.append(entry.key);
+    }
+    for (auto const& token : tokens)
+        revoke_token(token);
+
+    m_navigable_order.remove_all_matching([&](auto const& key) {
+        return key.owner.ptr() == owner_ref.ptr();
+    });
+
+    Vector<Web::PageId> page_ids;
+    client.for_each_page([&](WebContentPage& page) {
+        page_ids.append(page.id());
+        return IterationDecision::Continue;
+    });
+    m_document_script_snapshot_statuses.remove_all_matching([&](auto const& status) {
+        return page_ids.contains(status.page_id);
+    });
+    m_document_script_execution_statuses.remove_all_matching([&](auto const& status) {
+        return page_ids.contains(status.page_id);
+    });
+    m_document_user_style_activity_statuses.remove_all_matching([&](auto const& status) {
+        return page_ids.contains(status.page_id);
+    });
+
+    m_document_script_snapshot_issues.clear();
+    for (auto const& status : m_document_script_snapshot_statuses) {
+        for (auto const& issue : status.issues) {
+            if (m_document_script_snapshot_issues.size() >= 128)
+                break;
+            m_document_script_snapshot_issues.append(issue);
+        }
+        if (m_document_script_snapshot_issues.size() >= 128)
+            break;
+    }
+
+    // Drop the map's owning reference only after tokens and LRU keys have stopped retaining it.
+    if (auto current_owner = m_owners.get(client.child_id()); current_owner.has_value() && current_owner->ptr() == owner_ref.ptr())
+        m_owners.remove(client.child_id());
+}
+
 void Runtime::document_did_commit(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId displaced_document_id)
 {
     Vector<String> tokens;
@@ -691,21 +741,36 @@ void Runtime::navigation_population_failed(WebContentPage& host, Web::HTML::Cros
 
 void Runtime::prune_registry_if_needed()
 {
-    // Drop tokens of closed pages first, then the least recently populated navigables.
+    // Do not use is_context_current() here: a destination token may be issued before its commit
+    // while another frame populates. Retire only tokens whose page or navigable is demonstrably gone.
     Vector<String> closed;
     for (auto const& entry : m_tokens) {
-        if (!entry.value.page->is_open())
+        auto const& page = *entry.value.page;
+        if (!page.is_open()) {
+            closed.append(entry.key);
+            continue;
+        }
+        bool navigable_is_gone = !page.view().has_traversable()
+            || !page.view().traversable().find(entry.value.navigable_id).has_value();
+        if (navigable_is_gone)
             closed.append(entry.key);
     }
     for (auto const& token : closed)
         revoke_token(token);
+    m_navigable_order.remove_all_matching([&](auto const& key) {
+        return m_tokens.find_if([&](auto const& entry) {
+            return key.owner.ptr() == entry.value.owner.ptr()
+                && key.navigable_id == entry.value.navigable_id
+                && (!key.document_id.has_value() || key.document_id.value() == entry.value.context.document_id);
+        }) == m_tokens.end();
+    });
     while (m_registry.live_handle_count() > registry_prune_threshold && !m_navigable_order.is_empty()) {
         auto oldest = m_navigable_order.take_first();
         Vector<String> tokens;
         for (auto const& entry : m_tokens) {
             if (entry.value.owner.ptr() == oldest.owner.ptr()
                 && entry.value.navigable_id == oldest.navigable_id
-                && (!oldest.document_id.has_value() || entry.value.context.document_id == oldest.document_id.value()))
+                && (!oldest.document_id.has_value() || oldest.document_id.value() == entry.value.context.document_id))
                 tokens.append(entry.key);
         }
         for (auto const& token : tokens)
@@ -1261,7 +1326,16 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
         remember_status();
         return snapshot;
     }
-    m_navigable_order.append({ owner_for(host.client()), navigable_id, document_id });
+    if (document_id.has_value()) {
+        auto token = m_tokens.find_if([&](auto const& entry) {
+            return entry.value.page.ptr() == &host
+                && entry.value.navigable_id == navigable_id
+                && entry.value.context.document_id == document_id.value()
+                && entry.value.navigation_id == navigation_id;
+        });
+        if (token != m_tokens.end())
+            m_navigable_order.append({ token->value.owner, navigable_id, document_id });
+    }
     snapshot.descriptors_json = encoded.release_value();
     snapshot.stored_values = encoded_values.release_value();
     remember_status();

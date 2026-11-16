@@ -464,7 +464,7 @@ function appendResourceTrend(content) {
 
     const metrics = [
         { key: "cpuPercent", name: "CPU", color: "currentColor", format: value => `${value.toFixed(1)}%` },
-        { key: "memoryBytes", name: "Process memory", color: "Highlight", format: formatBytes },
+        { key: "memoryBytes", name: "Process memory (not total GPU usage)", color: "Highlight", format: formatBytes },
     ];
     for (const metric of metrics) {
         const values = resourceSamples.filter(sample => Number.isFinite(sample[metric.key]));
@@ -526,7 +526,14 @@ function appendStats(content) {
     const count = value => (Number.isInteger(value) ? String(value) : "Not available");
     const entries = [
         ["CPU", validResourceMetric(stats.cpuPercent) ? `${stats.cpuPercent.toFixed(1)}%` : "Unavailable"],
-        ["Process memory", formatBytes(stats.memoryBytes)],
+        ["Process memory (not total GPU usage)", formatBytes(stats.memoryBytes)],
+        ["Process PSS", stats.pssAvailable ? `${formatBytes(stats.pssBytes)} (${stats.pssComplete ? "complete" : "partial"}, ${count(stats.pssProcessCount)} processes)` : "Unavailable (unsupported, restricted, or budget-limited)"],
+        ["DRM VRAM estimate", stats.vramAvailable ? `${formatBytes(stats.vramBytes)} (${stats.vramComplete ? "complete" : "partial"}, ${count(stats.vramClientCount)} clients)` : "Unavailable (DRM stats unsupported or restricted)"],
+        ["DRM GTT estimate", stats.gttAvailable ? `${formatBytes(stats.gttBytes)} (${stats.gttComplete ? "complete" : "partial"}, ${count(stats.gttClientCount)} clients)` : "Unavailable (DRM stats unsupported or restricted)"],
+        ["Host available RAM", formatBytes(stats.hostAvailableBytes)],
+        ["Host free swap", formatBytes(stats.swapFreeBytes)],
+        ["Host memory PSI some avg10", Number.isFinite(stats.psiMemorySomeAvg10) ? `${stats.psiMemorySomeAvg10.toFixed(2)}%` : "Unavailable"],
+        ["Host memory PSI full avg10", Number.isFinite(stats.psiMemoryFullAvg10) ? `${stats.psiMemoryFullAvg10.toFixed(2)}%` : "Unavailable"],
         ["Live views", Number.isInteger(stats.liveViewCount) ? String(stats.liveViewCount) : "Unavailable"],
         ["Logical tabs", count(stats.logicalTabCount)],
         ["Dormant tabs", count(stats.dormantTabCount)],
@@ -547,6 +554,10 @@ function appendStats(content) {
         list.append(term, data);
     }
     content.append(list);
+    const caveat = document.createElement("p");
+    caveat.className = "muted memory-diagnostics-caveat";
+    caveat.textContent = "Process memory and PSS do not capture all GPU allocations. VRAM and GTT are separate DRM client estimates; shared or imported resources can overlap and are not added to RAM. Samples cover only owned browser processes, and inaccessible entries make coverage partial.";
+    content.append(caveat);
     appendResourceTrend(content);
 }
 

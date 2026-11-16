@@ -4916,7 +4916,7 @@ static ErrorOr<void> write_screenshot_to_path(ReadonlyBytes encoded, LexicalPath
 static NonnullRefPtr<Core::Promise<LexicalPath>> write_screenshot(Gfx::Bitmap const* bitmap)
 {
     if (!bitmap)
-        return Core::Promise<LexicalPath>::rejected(Error::from_string_literal("Failed to take a screenshot"));
+        return Core::Promise<LexicalPath>::rejected(Error::from_string_literal("Could not capture this page; it may be too large. Try a smaller selection."));
 
     // NB: The bitmap may be gone, or show something else, by the time a path is chosen.
     auto encoded = Gfx::PNGWriter::encode(*bitmap);

@@ -35,6 +35,7 @@ add_library(ladybird_impl STATIC
     ChromeStyle.cpp
     ContextMenus.cpp
     CrashReportReviewWidget.cpp
+    DashboardMemoryDiagnostics.cpp
     DevToolsBanner.cpp
     EventLoopImplementationQt.cpp
     EventLoopImplementationQtEventTarget.cpp

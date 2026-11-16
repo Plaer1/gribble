@@ -18,11 +18,14 @@
 #include <LibURL/Parser.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/DashboardMemoryDiagnostics.h>
 #include <UI/Qt/NewTabPage.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/SuggestionProvider.h>
 #include <UI/Qt/Tab.h>
 #include <cmath>
+#include <algorithm>
+#include <vector>
 
 #include <QApplication>
 
@@ -730,10 +733,32 @@ void NewTabPage::get_dashboard_stats(bool include_resource_stats, bool include_s
     double cpu_percent = 0;
     u64 memory_bytes = 0;
     bool process_stats_available = false;
+    DashboardMemoryDiagnostics memory_diagnostics;
     if (include_resource_stats) {
         HashTable<u64> seen_processes;
         auto process_snapshots = Application::the().process_snapshots_for_dashboard();
         process_stats_available = !process_snapshots.is_empty();
+        std::vector<int> owned_pids;
+        auto append_pids_for_type = [&](WebView::ProcessType type) {
+            for (auto const& process : process_snapshots) {
+                if (process.type != type || process.pid <= 0)
+                    continue;
+                if (seen_processes.set(static_cast<u64>(process.child_id)) != HashSetResult::InsertedNewEntry)
+                    continue;
+                if (std::find(owned_pids.begin(), owned_pids.end(), process.pid) == owned_pids.end())
+                    owned_pids.push_back(process.pid);
+            }
+        };
+        append_pids_for_type(WebView::ProcessType::Compositor);
+        for (auto const& process : process_snapshots) {
+            if (process.type == WebView::ProcessType::Compositor || process.pid <= 0)
+                continue;
+            if (seen_processes.set(static_cast<u64>(process.child_id)) != HashSetResult::InsertedNewEntry)
+                continue;
+            if (std::find(owned_pids.begin(), owned_pids.end(), process.pid) == owned_pids.end())
+                owned_pids.push_back(process.pid);
+        }
+        seen_processes.clear();
         for (auto const& process : process_snapshots) {
             if (seen_processes.set(static_cast<u64>(process.child_id)) != HashSetResult::InsertedNewEntry)
                 continue;
@@ -744,6 +769,7 @@ void NewTabPage::get_dashboard_stats(bool include_resource_stats, bool include_s
             }
             memory_bytes = process.memory_usage_bytes > NumericLimits<u64>::max() - memory_bytes ? NumericLimits<u64>::max() : memory_bytes + process.memory_usage_bytes;
         }
+        memory_diagnostics = collect_dashboard_memory_diagnostics(owned_pids);
     }
     auto counts = model.lifecycle_counts();
     size_t enabled_lists = 0;
@@ -751,10 +777,27 @@ void NewTabPage::get_dashboard_stats(bool include_resource_stats, bool include_s
         enabled_lists += list.enabled;
 
     JsonObject stats;
-    stats.set("label"sv, "Whole-browser process usage (shared estimate), not per-tab memory"sv);
+    stats.set("label"sv, "Whole-browser process usage (shared estimate), not per-tab memory; process memory is not total GPU usage"sv);
     stats.set("processStatsAvailable"sv, process_stats_available);
     stats.set("cpuPercent"sv, process_stats_available ? JsonValue(cpu_percent) : JsonValue {});
     stats.set("memoryBytes"sv, process_stats_available ? JsonValue(memory_bytes) : JsonValue {});
+    stats.set("pssAvailable"sv, memory_diagnostics.pss_available);
+    stats.set("pssComplete"sv, memory_diagnostics.pss_complete);
+    stats.set("pssBytes"sv, memory_diagnostics.pss_available ? JsonValue(memory_diagnostics.pss_bytes) : JsonValue {});
+    stats.set("pssProcessCount"sv, memory_diagnostics.pss_process_count);
+    stats.set("vramAvailable"sv, memory_diagnostics.vram_available);
+    stats.set("vramComplete"sv, memory_diagnostics.vram_complete);
+    stats.set("vramBytes"sv, memory_diagnostics.vram_available ? JsonValue(memory_diagnostics.vram_bytes) : JsonValue {});
+    stats.set("vramClientCount"sv, memory_diagnostics.vram_client_count);
+    stats.set("gttAvailable"sv, memory_diagnostics.gtt_available);
+    stats.set("gttComplete"sv, memory_diagnostics.gtt_complete);
+    stats.set("gttBytes"sv, memory_diagnostics.gtt_available ? JsonValue(memory_diagnostics.gtt_bytes) : JsonValue {});
+    stats.set("gttClientCount"sv, memory_diagnostics.gtt_client_count);
+    stats.set("drmCoverageComplete"sv, memory_diagnostics.drm_coverage_complete);
+    stats.set("hostAvailableBytes"sv, memory_diagnostics.host_available_bytes.has_value() ? JsonValue(*memory_diagnostics.host_available_bytes) : JsonValue {});
+    stats.set("swapFreeBytes"sv, memory_diagnostics.swap_free_bytes.has_value() ? JsonValue(*memory_diagnostics.swap_free_bytes) : JsonValue {});
+    stats.set("psiMemorySomeAvg10"sv, memory_diagnostics.psi_memory_some_avg10.has_value() ? JsonValue(*memory_diagnostics.psi_memory_some_avg10) : JsonValue {});
+    stats.set("psiMemoryFullAvg10"sv, memory_diagnostics.psi_memory_full_avg10.has_value() ? JsonValue(*memory_diagnostics.psi_memory_full_avg10) : JsonValue {});
     stats.set("tabCountsScope"sv, m_is_private == WebView::IsPrivate::Yes ? "Private session"sv : "Normal session"sv);
     stats.set("liveViewCount"sv, JsonValue {});
     stats.set("logicalTabCount"sv, counts.logical_tab_count);

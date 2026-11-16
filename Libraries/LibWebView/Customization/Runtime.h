@@ -36,6 +36,7 @@ namespace WebView::Customization {
 
 class Manager;
 class NetworkFetch;
+struct CustomizationRuntimeTestPeer;
 
 struct WEBVIEW_API CurrentDocumentScriptActivity {
     String installation_id;
@@ -194,6 +195,7 @@ public:
     void publish_site_activity_for_view(u64 view_id);
     void publish_site_activity_for_session();
     void navigation_population_failed(WebContentPage&, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id);
+    void web_content_client_disconnected(WebContentClient&);
     Vector<Web::Customization::WireDocumentScriptSnapshotIssue> const& document_script_snapshot_issues() const { return m_document_script_snapshot_issues; }
     void document_did_commit(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId displaced_document_id);
     void send_user_styles_before_population(WebContentPage& host);
@@ -230,6 +232,8 @@ public:
     void forget_logical_tab_identity(LogicalTabIdentity const&);
 
 private:
+    friend struct CustomizationRuntimeTestPeer;
+
     struct TokenRecord {
         String installation_id;
         String script_name;

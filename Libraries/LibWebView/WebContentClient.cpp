@@ -35,6 +35,8 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/Customization/Manager.h>
+#include <LibWebView/Customization/Runtime.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
@@ -55,6 +57,14 @@
 #include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
+
+static void retire_customization_execution_owner(WebContentClient& client)
+{
+    if (auto* manager = client.session().customization_manager_if_initialized()) {
+        if (auto* runtime = manager->runtime_if_exists())
+            runtime->web_content_client_disconnected(client);
+    }
+}
 
 Messages::WebContentClient::DidAddBlobUrlEntryResponse WebContentClient::did_add_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry)
 {
@@ -294,6 +304,7 @@ void WebContentClient::retire_hibernation_prepare(u64 operation_nonce)
 
 WebContentClient::~WebContentClient()
 {
+    retire_customization_execution_owner(*this);
     cancel_content_blocker_snapshot_retry();
     cancel_content_blocker_snapshot_ack_timeout();
     // The tree can still hold a page of a process that is gone; it reads as closed from now on.
@@ -759,6 +770,7 @@ void WebContentClient::did_lose_process(bool expected_hibernation_release)
     Application::the().content_blocker_validator_did_lose(*this);
     // Removing pages can release the last reference to this client.
     RefPtr self = this;
+    retire_customization_execution_owner(*this);
     // A close request the client made before the loss; one its lost pages' release makes now is not one.
     auto requested_close = m_requested_close;
 

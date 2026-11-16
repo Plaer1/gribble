@@ -27,6 +27,18 @@
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebContentPage.h>
 
+namespace WebView::Customization {
+
+struct CustomizationRuntimeTestPeer {
+    static size_t owner_count(Runtime const& runtime) { return runtime.m_owners.size(); }
+    static size_t navigable_order_count(Runtime const& runtime) { return runtime.m_navigable_order.size(); }
+    static size_t token_count(Runtime const& runtime) { return runtime.m_tokens.size(); }
+    static size_t live_handle_count(Runtime const& runtime) { return runtime.m_registry.live_handle_count(); }
+    static void prune(Runtime& runtime) { runtime.prune_registry_if_needed(); }
+};
+
+}
+
 namespace {
 
 static URL::URL url(StringView input)
@@ -353,6 +365,12 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     // A report routed with a normal-session host cannot populate a private session's manager.
     auto private_theme = TRY(Gfx::load_system_theme(theme_path.string()));
     auto private_view = WebView::HeadlessWebView::create(move(private_theme), { 800, 600 }, WebView::IsPrivate::Yes);
+    size_t private_load_count = 0;
+    private_view->on_load_finish = [&](auto const&) { ++private_load_count; };
+    Core::EventLoop::current().spin_until([&] { return private_load_count >= 1; });
+    private_load_count = 0;
+    private_view->load(url("data:text/html,retirement"sv));
+    Core::EventLoop::current().spin_until([&] { return private_load_count >= 1; });
     auto private_manager = TRY(private_view->session().ensure_customization_manager(WebView::Application::profile().paths().data));
     auto& private_runtime = private_manager->runtime(private_view->session());
     auto cross_session_report = execution_report(0, first_a.installation_id, first_a.revision, "script-threw"sv);
@@ -395,6 +413,65 @@ void 0;
     };
     verify_clipboard_item(1, "text/html"sv, "<b>stored HTML</b>"sv);
     verify_clipboard_item(2, "text/plain"sv, "stored plain text"sv);
+
+    // Exercise actual Runtime owner/order bookkeeping in the existing headless session fixture.
+    // Grant-none snapshots must not allocate owner metadata. A pending document token must survive
+    // the next registry prune while its navigable remains in the canonical tree.
+    auto retire_grant_none_source = R"~~~(// ==UserScript==
+// @name Retirement grant none
+// @namespace snapshot-issue-test
+// @version 1
+// @match https://snapshot-issue.example/*
+// @grant none
+// ==/UserScript==
+void 0;
+)~~~"_string;
+    auto grant_none_review = MUST(private_manager->stage_source({}, WebView::Customization::Kind::Script, retire_grant_none_source));
+    MUST(private_manager->promote(grant_none_review.review_key, grant_none_review.added_grants, false));
+    auto& private_traversable = private_view->traversable();
+    auto& private_document = private_traversable.active_document();
+    auto private_page = private_document.host();
+    VERIFY(private_page);
+    auto& retirement_runtime = private_manager->runtime(private_view->session());
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::owner_count(retirement_runtime) == 0);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::navigable_order_count(retirement_runtime) == 0);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::token_count(retirement_runtime) == 0);
+    auto grant_none_navigation_id = Utf16String::from_utf8("retirement-grant-none"sv);
+    auto grant_none_snapshot = retirement_runtime.document_script_snapshot(*private_page, private_traversable.id(), grant_none_navigation_id,
+        private_document.id(), url("https://snapshot-issue.example/retirement"sv));
+    auto grant_none_descriptors = MUST(Web::Customization::parse_wire_document_script_descriptors(grant_none_snapshot.descriptors_json.bytes_as_string_view()));
+    VERIFY(grant_none_descriptors.size() == 1);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::owner_count(retirement_runtime) == 0);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::navigable_order_count(retirement_runtime) == 0);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::token_count(retirement_runtime) == 0);
+
+    install_script(*private_manager, "Retirement grant"sv);
+    auto granted_navigation_id = Utf16String::from_utf8("retirement-granted"sv);
+    auto granted_snapshot = retirement_runtime.document_script_snapshot(*private_page, private_traversable.id(), granted_navigation_id,
+        private_document.id(), url("https://snapshot-issue.example/retirement"sv));
+    auto granted_descriptors = MUST(Web::Customization::parse_wire_document_script_descriptors(granted_snapshot.descriptors_json.bytes_as_string_view()));
+    VERIFY(granted_descriptors.size() == 2);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::owner_count(retirement_runtime) == 1);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::navigable_order_count(retirement_runtime) == 1);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::token_count(retirement_runtime) == 1);
+
+    auto pending_document_id = changed_document_id(private_document.id());
+    auto pending_navigation_id = Utf16String::from_utf8("retirement-pending-destination"sv);
+    auto pending_snapshot = retirement_runtime.document_script_snapshot(*private_page, private_traversable.id(), pending_navigation_id,
+        pending_document_id, url("https://snapshot-issue.example/pending"sv));
+    auto pending_descriptors = MUST(Web::Customization::parse_wire_document_script_descriptors(pending_snapshot.descriptors_json.bytes_as_string_view()));
+    VERIFY(pending_descriptors.size() == 2);
+    WebView::Customization::CustomizationRuntimeTestPeer::prune(retirement_runtime);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::owner_count(retirement_runtime) == 1);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::navigable_order_count(retirement_runtime) == 1);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::token_count(retirement_runtime) == 1);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::live_handle_count(retirement_runtime) == 1);
+
+    private_page->client().did_lose_process(true);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::owner_count(retirement_runtime) == 0);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::navigable_order_count(retirement_runtime) == 0);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::token_count(retirement_runtime) == 0);
+    VERIFY(WebView::Customization::CustomizationRuntimeTestPeer::live_handle_count(retirement_runtime) == 0);
 
     return 0;
 }

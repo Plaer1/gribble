@@ -92,6 +92,9 @@ ladybird_import_qt_plugin(TestTabStackStrip QOffscreenIntegrationPlugin)
 ladybird_test("TestTabStackDragIntent.cpp" UI/Qt LIBS LibWebView)
 target_sources(TestTabStackDragIntent PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackDragIntent.cpp")
 
+ladybird_test("TestDashboardMemoryDiagnostics.cpp" UI/Qt)
+target_sources(TestDashboardMemoryDiagnostics PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/DashboardMemoryDiagnostics.cpp")
+
 # Crash reports are only saved on macOS and Linux.
 if (APPLE OR LINUX)
     list(APPEND TEST_SOURCES

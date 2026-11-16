@@ -213,8 +213,8 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
     return controller;
   }
 
-  function finishRequest(requestGeneration) {
-    if (requestGeneration !== generation) return;
+  function finishRequest(requestGeneration, controller) {
+    if (requestGeneration !== generation || activeController !== controller) return;
     if (activeTimeout !== null) clearTimeout(activeTimeout);
     activeTimeout = null;
     activeController = null;
@@ -257,6 +257,7 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
   }
 
   async function searchCities(query) {
+    abortRequest();
     const name = boundedText(query, MAX_LOCATION_BYTES);
     if (name.length < 2) {
       setStatus('Enter at least two characters.', true);
@@ -299,7 +300,7 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
       if (error?.name !== 'AbortError' && requestGeneration === generation)
         setStatus(error?.name === 'TimeoutError' ? 'City search timed out. Try again.' : 'City search is unavailable. Check your connection and try again.', true);
     } finally {
-      finishRequest(requestGeneration);
+      finishRequest(requestGeneration, controller);
     }
   }
 
@@ -340,7 +341,7 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
       if (error?.name !== 'AbortError' && requestGeneration === generation)
         setStatus(error?.name === 'TimeoutError' ? 'Weather request timed out. Try again later.' : 'Weather is unavailable right now. Try again later.', true);
     } finally {
-      finishRequest(requestGeneration);
+      finishRequest(requestGeneration, controller);
     }
   }
 
