@@ -16,6 +16,7 @@
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/DownloadCenterWindow.h>
 #include <UI/Qt/DownloadPickerDialog.h>
+#include <UI/Qt/DownloadHeaderView.h>
 #include <UI/Qt/RemoteDownloadCenter.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
@@ -64,18 +65,6 @@
 #include <cmath>
 
 namespace Ladybird {
-
-static void set_download_header_text_palette(QHeaderView& header, Theme::PanelColors const& panel)
-{
-    auto palette = header.palette();
-    for (auto group : { QPalette::Active, QPalette::Inactive }) {
-        palette.setColor(group, QPalette::ButtonText, panel.text);
-        palette.setColor(group, QPalette::WindowText, panel.text);
-    }
-    palette.setColor(QPalette::Disabled, QPalette::ButtonText, panel.muted);
-    palette.setColor(QPalette::Disabled, QPalette::WindowText, panel.muted);
-    header.setPalette(palette);
-}
 
 static void apply_download_panel_palette(QWidget& widget, Theme::PanelColors const& panel)
 {
@@ -571,8 +560,6 @@ public:
     {
         if (orientation != Qt::Horizontal)
             return {};
-        if (role == Qt::ForegroundRole)
-            return QBrush(Theme::panel().text);
         if (role != Qt::DisplayRole)
             return {};
         switch (section) {
@@ -964,6 +951,7 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     m_table->setSortingEnabled(true);
     m_table->setContextMenuPolicy(Qt::CustomContextMenu);
     m_table->verticalHeader()->hide();
+    m_table->setHorizontalHeader(new DownloadHeaderView(m_table));
     auto* table_header = m_table->horizontalHeader();
     table_header->setSectionsMovable(true);
     table_header->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -2433,9 +2421,6 @@ void DownloadCenterWindow::refresh_appearance()
         QTableView#DownloadCenterTable::item:selected { background: %8; color: %2; }
         QHeaderView::section { background: %1; color: %2; border: 0; border-bottom: 1px solid %7; padding: 8px; }
         QHeaderView::section:hover { background: %9; }
-        QHeaderView::section:checked { color: %10; }
-        QHeaderView::down-arrow { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid %10; }
-        QHeaderView::up-arrow { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-bottom: 5px solid %10; }
         QPushButton, QToolButton { background: %4; color: %2; border: 1px solid %5; border-radius: %6px; padding: 7px 12px; }
         QPushButton:hover, QToolButton:hover { background: %9; }
         QPushButton:pressed, QToolButton:pressed, QToolButton:checked { background: %8; }
@@ -2457,7 +2442,6 @@ void DownloadCenterWindow::refresh_appearance()
                        .arg(panel.surface.name(QColor::HexArgb), panel.text.name(QColor::HexArgb), panel.muted.name(QColor::HexArgb), panel.page.name(QColor::HexArgb), panel.edge.name(QColor::HexArgb), QString::number(radius), panel.separator_soft.name(QColor::HexArgb), panel.pressed.name(QColor::HexArgb), panel.control.name(QColor::HexArgb))
                        .arg(panel.link.name(QColor::HexArgb), panel.page.name(QColor::HexArgb));
     setStyleSheet(css);
-    set_download_header_text_palette(*m_table->horizontalHeader(), panel);
 }
 
 void DownloadCenterWindow::appearance_changed()
