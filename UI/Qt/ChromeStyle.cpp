@@ -1848,6 +1848,18 @@ QFrame#LadybirdSiteSettingsPopover QLabel#LadybirdSiteSettingsDetail {{
     font-size: 12px;
 }}
 
+QWidget#LadybirdSiteCustomizationRow {{
+    background: {6};
+    border: 1px solid {2};
+    border-radius: 7px;
+}}
+
+QLabel#LadybirdSiteCustomizationTitle {{
+    color: {0};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
 QFrame#LadybirdSiteSettingsPopover QLabel#LadybirdSiteSettingsSecurity {{
     color: {5};
     font-size: 12px;

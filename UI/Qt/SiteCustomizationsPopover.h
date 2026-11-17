@@ -17,6 +17,7 @@
 class QLabel;
 class QPushButton;
 class QVBoxLayout;
+class QHBoxLayout;
 
 namespace Ladybird {
 
@@ -44,6 +45,7 @@ private:
     void rebuild_sections();
     void update_summary();
     void fit_to_page(bool rebuild_rows = true);
+    void set_layout_mode(bool columns, bool persist = true);
 
     String m_host;
     String m_url;
@@ -65,6 +67,11 @@ private:
     PopoverSwitch* m_styles_gate { nullptr };
     QWidget* m_scripts_section { nullptr };
     QWidget* m_styles_section { nullptr };
+    QWidget* m_sections_container { nullptr };
+    QHBoxLayout* m_sections_layout { nullptr };
+    QPushButton* m_layout_button { nullptr };
+    QPushButton* m_scripts_tab_button { nullptr };
+    QPushButton* m_styles_tab_button { nullptr };
     QVBoxLayout* m_scripts_rows { nullptr };
     QVBoxLayout* m_styles_rows { nullptr };
     QPushButton* m_previous_button { nullptr };
@@ -80,6 +87,8 @@ private:
     Optional<size_t> m_pending_visible_start;
     bool m_has_received_page { false };
     bool m_retry_page_request { false };
+    bool m_columns_layout { false };
+    bool m_active_tab_is_styles { false };
 };
 
 }
