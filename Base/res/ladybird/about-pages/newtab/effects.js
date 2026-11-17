@@ -1044,6 +1044,10 @@ return createLcarsScanner;
 
 const MAX_DPR = 1.75;
 const MAX_PIXELS = 1_800_000;
+const BACKPRESSURE_PIXELS = 600_000;
+const MAX_BACKPRESSURE_INTERVAL = 300;
+const MAX_FRAME_DELTA = 500;
+const LATE_PAINT_THRESHOLD_MS = 40;
 const MAX_PARTICLES = 180;
 const MAX_GEM_GLOW_SPRITE_PIXELS = 524_288;
 const MAX_EMBER_SPRITE_PIXELS = 450_000;
@@ -1625,7 +1629,7 @@ function sourceDriftFrame(scene, time) {
   const previous = scene.driftRenderTime;
   scene.driftRenderTime = time;
   if (!Number.isFinite(previous) || time <= previous) return { lerp: Number.isFinite(previous) ? 0 : 1, elapsed: 0 };
-  const elapsed = Math.min(250, Math.max(0, time - previous));
+  const elapsed = Math.min(MAX_FRAME_DELTA, Math.max(0, time - previous));
   return { lerp: 1 - Math.exp(-elapsed / 48), elapsed };
 }
 
@@ -1803,11 +1807,17 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
     }
   } else if (scene.kind === 'clanker-matrix-rain' || scene.kind === 'clanker-emoji-rain') {
     const rain = scene.rain;
-    const deltaSeconds = rain.lastTime == null ? 0 : Math.min(50, Math.max(0, time - rain.lastTime)) / 1000;
+    let deltaMs = rain.lastTime == null ? 0 : Math.min(MAX_FRAME_DELTA, Math.max(0, time - rain.lastTime));
     rain.lastTime = time;
     const random = () => rainRandom(scene);
-    stepJunctionRain(rain, { controls: rain.controls, deltaSeconds, reduced: reducedMotion,
-      hitAt: obstacleCache?.hitAt, random });
+    if (reducedMotion) {
+      stepJunctionRain(rain, { controls: rain.controls, reduced: true, hitAt: obstacleCache?.hitAt, random });
+    } else while (deltaMs > 0) {
+      const deltaSeconds = Math.min(50, deltaMs) / 1000;
+      stepJunctionRain(rain, { controls: rain.controls, deltaSeconds, reduced: reducedMotion,
+        hitAt: obstacleCache?.hitAt, random });
+      deltaMs -= deltaSeconds * 1000;
+    }
     const drops = rain.drops;
     context.textBaseline = 'alphabetic'; context.textAlign = 'left';
     context.font = `${Math.max(3, rain.fontSize)}px monospace`;
@@ -1998,6 +2008,10 @@ export function createDashboardEffect({ host, preferences, windowObject = global
   };
   const removeCanvas = () => {
     emojiLoadRepaintGate?.cancel();
+    pixelCeiling = MAX_PIXELS;
+    backpressureActive = false;
+    lateProbeCount = 0;
+    probeCost = 0;
     if (emojiInvalidator) LOCAL_EMOJI_INVALIDATORS.delete(emojiInvalidator);
     emojiInvalidator = null;
     obstacleCache?.dispose(); obstacleCache = null;
@@ -2008,8 +2022,13 @@ export function createDashboardEffect({ host, preferences, windowObject = global
   let visible = true;
   let disposed = false;
   let raf = 0;
+  let probeRaf = 0;
   let frameTimer = 0;
   let lastFrame = 0;
+  let probeCost = 0;
+  let lateProbeCount = 0;
+  let backpressureActive = false;
+  let pixelCeiling = MAX_PIXELS;
   let animationTime = 0;
   let width = 1;
   let height = 1;
@@ -2033,8 +2052,9 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     const kene = current.pattern === 'clanker-kene-weave';
     const auxiliaryReserve = current.pattern === 'clanker-gem-drift' ? MAX_GEM_GLOW_SPRITE_PIXELS
       : current.pattern === 'embers' ? MAX_EMBER_SPRITE_PIXELS : 0;
-    const dpr = Math.min(requestedDpr, Math.sqrt((kene ? MAX_PIXELS * .7 : MAX_PIXELS - auxiliaryReserve) / area));
-    const staticScale = kene ? Math.min(requestedDpr, Math.sqrt(MAX_PIXELS * .3 / area)) : 0;
+    const mainPixelBudget = backpressureActive ? pixelCeiling : Math.max(1, pixelCeiling - auxiliaryReserve);
+    const dpr = Math.min(requestedDpr, Math.sqrt((kene ? pixelCeiling * .7 : mainPixelBudget) / area));
+    const staticScale = kene ? Math.min(requestedDpr, Math.sqrt(pixelCeiling * .3 / area)) : 0;
     const palette = effectPalette(host, documentObject, current.color);
     const patternControls = getBackgroundControls(current.pattern, current.controls);
     const driftControls = current.pattern === 'clanker-gem-drift' || current.pattern === 'clanker-emoji-drift'
@@ -2109,6 +2129,8 @@ export function createDashboardEffect({ host, preferences, windowObject = global
   function stop() {
     if (raf) windowObject.cancelAnimationFrame(raf);
     raf = 0;
+    if (probeRaf) windowObject.cancelAnimationFrame(probeRaf);
+    probeRaf = 0;
     if (frameTimer) windowObject.clearTimeout(frameTimer);
     frameTimer = 0;
     emojiLoadRepaintGate?.cancel();
@@ -2119,17 +2141,36 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     frameTimer = windowObject.setTimeout(() => {
       frameTimer = 0;
       if (shouldRun()) raf = windowObject.requestAnimationFrame(frame);
-    }, frameInterval());
+    }, backpressureActive ? Math.max(frameInterval(), Math.min(MAX_BACKPRESSURE_INTERVAL, probeCost * 3)) : frameInterval());
+  }
+
+  function probePaint(startedAt) {
+    if (probeRaf || !windowObject.performance?.now) return;
+    probeRaf = windowObject.requestAnimationFrame(() => {
+      probeRaf = 0;
+      if (!shouldRun()) return;
+      const elapsed = Math.max(0, windowObject.performance.now() - startedAt);
+      probeCost = probeCost ? probeCost * .7 + elapsed * .3 : elapsed;
+      if (elapsed > LATE_PAINT_THRESHOLD_MS) lateProbeCount += 1;
+      else lateProbeCount = 0;
+      if (!backpressureActive && lateProbeCount >= 2) {
+        backpressureActive = true;
+        pixelCeiling = BACKPRESSURE_PIXELS;
+        resize();
+      }
+    });
   }
 
   function frame(timestamp) {
     raf = 0;
     if (!shouldRun()) return;
-    const elapsed = lastFrame ? Math.min(250, Math.max(0, timestamp - lastFrame)) : FRAME_INTERVAL;
+    const elapsed = lastFrame ? Math.min(MAX_FRAME_DELTA, Math.max(0, timestamp - lastFrame)) : FRAME_INTERVAL;
     lastFrame = timestamp;
     animationTime += elapsed;
+    const submittedAt = windowObject.performance?.now?.() ?? 0;
     drawFrame(context, state, animationTime, false);
-    // The capped delta prevents long background pauses from causing jumps.
+    probePaint(submittedAt);
+    // Keep configured speed under the longer adaptive cadence while bounding pause recovery.
     state.lastDelta = elapsed;
     scheduleFrame();
   }
