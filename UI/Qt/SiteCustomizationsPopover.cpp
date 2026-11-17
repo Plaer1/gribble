@@ -38,11 +38,28 @@ static QString qstring_from_ak_string(String const& value)
     return QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length()));
 }
 
-static QSettings site_customization_ui_settings()
+static QString site_customization_ui_settings_file()
 {
+    if (!WebView::Application::is_initialized())
+        return {};
     auto path = LexicalPath::join(WebView::Application::profile().paths().config, "SiteCustomizationsUI.ini"sv).string();
-    auto file_name = QString::fromUtf8(path.characters(), static_cast<qsizetype>(path.length()));
-    return QSettings(file_name, QSettings::IniFormat);
+    return QString::fromUtf8(path.characters(), static_cast<qsizetype>(path.length()));
+}
+
+static bool read_columns_layout(QString const& settings_file)
+{
+    if (settings_file.isEmpty())
+        return false;
+    QSettings settings(settings_file, QSettings::IniFormat);
+    return settings.value(QStringLiteral("siteCustomizations/columnsLayout"), false).toBool();
+}
+
+static void write_columns_layout(QString const& settings_file, bool columns)
+{
+    if (settings_file.isEmpty())
+        return;
+    QSettings settings(settings_file, QSettings::IniFormat);
+    settings.setValue(QStringLiteral("siteCustomizations/columnsLayout"), columns);
 }
 
 static QPushButton* make_link(QWidget& parent, QString const& title)
@@ -98,8 +115,9 @@ static size_t relevant_customization_count(Vector<WebView::Customization::SiteHo
     return count;
 }
 
-SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent)
+SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString settings_file)
     : Popover(parent)
+    , m_settings_file(settings_file.isEmpty() ? site_customization_ui_settings_file() : settings_file)
 {
     setAccessibleName("Site scripts and user CSS");
     card().setObjectName("LadybirdSiteSettingsPopover");
@@ -175,7 +193,9 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent)
     body_layout->setSpacing(2);
 
     m_scripts_section = new QWidget(body);
+    m_scripts_section->setObjectName("LadybirdSiteScriptsSection");
     m_styles_section = new QWidget(body);
+    m_styles_section->setObjectName("LadybirdSiteStylesSection");
     auto make_section = [&](QWidget& section, QString const& heading, bool is_style, QVBoxLayout*& rows) {
         auto* layout = new QVBoxLayout(&section);
         layout->setContentsMargins(8, 2, 8, 2);
@@ -244,6 +264,8 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent)
     tabs_layout->setSpacing(4);
     m_scripts_tab_button = make_link(*tabs_row, QStringLiteral("Scripts"));
     m_styles_tab_button = make_link(*tabs_row, QStringLiteral("User CSS"));
+    m_scripts_tab_button->setAccessibleName(QStringLiteral("Show scripts tab"));
+    m_styles_tab_button->setAccessibleName(QStringLiteral("Show user CSS tab"));
     QObject::connect(m_scripts_tab_button, &QPushButton::clicked, this, [this] { m_active_tab_is_styles = false; set_layout_mode(m_columns_layout, false); });
     QObject::connect(m_styles_tab_button, &QPushButton::clicked, this, [this] { m_active_tab_is_styles = true; set_layout_mode(m_columns_layout, false); });
     tabs_layout->addWidget(m_scripts_tab_button);
@@ -312,8 +334,7 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent)
     outer->addWidget(body);
 
     set_site({}, {}, false, false);
-    auto settings = site_customization_ui_settings();
-    set_layout_mode(settings.value(QStringLiteral("siteCustomizations/columnsLayout"), false).toBool(), false);
+    set_layout_mode(read_columns_layout(m_settings_file), false);
 }
 
 void SiteCustomizationsPopover::set_layout_mode(bool columns, bool persist)
@@ -328,10 +349,8 @@ void SiteCustomizationsPopover::set_layout_mode(bool columns, bool persist)
     m_styles_tab_button->setVisible(!columns);
     m_scripts_tab_button->setEnabled(m_active_tab_is_styles);
     m_styles_tab_button->setEnabled(!m_active_tab_is_styles);
-    if (persist) {
-        auto settings = site_customization_ui_settings();
-        settings.setValue(QStringLiteral("siteCustomizations/columnsLayout"), columns);
-    }
+    if (persist)
+        write_columns_layout(m_settings_file, columns);
     fit_to_page(false);
 }
 

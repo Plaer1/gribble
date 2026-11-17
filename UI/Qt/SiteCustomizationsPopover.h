@@ -25,7 +25,7 @@ class SiteCustomizationsPopover final : public Popover {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit SiteCustomizationsPopover(QWidget* parent);
+    explicit SiteCustomizationsPopover(QWidget* parent, QString settings_file = {});
 
     void set_site(String host, String url, bool is_private, bool site_supported, QIcon favicon = {});
     void set_page(WebView::Customization::SiteHotlistPage const&);
@@ -89,6 +89,7 @@ private:
     bool m_retry_page_request { false };
     bool m_columns_layout { false };
     bool m_active_tab_is_styles { false };
+    QString m_settings_file;
 };
 
 }

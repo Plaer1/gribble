@@ -29,7 +29,9 @@
 #include <QPushButton>
 #include <QSet>
 #include <QScrollArea>
+#include <QSettings>
 #include <QTimer>
+#include <QTemporaryDir>
 #include <QWidget>
 
 static ByteString settings_path()
@@ -273,6 +275,68 @@ TEST_CASE(browser_pages_disable_site_mutations_and_site_customization_link)
     EXPECT(all_site_settings_enabled);
     EXPECT(filter_settings_enabled);
     EXPECT(!site_customizations->isEnabled());
+}
+
+TEST_CASE(site_customization_flyout_layout_switches_and_persists_per_profile)
+{
+    QTemporaryDir temporary_directory;
+    EXPECT(temporary_directory.isValid());
+    auto profile_a_settings = temporary_directory.filePath(QStringLiteral("profile-a.ini"));
+    auto profile_b_settings = temporary_directory.filePath(QStringLiteral("profile-b.ini"));
+    auto find_button = [](Ladybird::SiteCustomizationsPopover& popover, QString const& accessible_name) -> QPushButton* {
+        for (auto* button : popover.findChildren<QPushButton*>()) {
+            if (button->accessibleName() == accessible_name)
+                return button;
+        }
+        return nullptr;
+    };
+
+    {
+        Ladybird::SiteCustomizationsPopover popover(nullptr, profile_a_settings);
+        auto* scripts = popover.findChild<QWidget*>("LadybirdSiteScriptsSection");
+        auto* styles = popover.findChild<QWidget*>("LadybirdSiteStylesSection");
+        auto* layout_switch = find_button(popover, QStringLiteral("Switch site customizations layout"));
+        EXPECT(scripts);
+        EXPECT(styles);
+        EXPECT(layout_switch);
+        EXPECT(!scripts->isHidden());
+        EXPECT(styles->isHidden());
+        EXPECT_EQ(layout_switch->text(), QStringLiteral("Columns"));
+
+        layout_switch->click();
+        EXPECT(!scripts->isHidden());
+        EXPECT(!styles->isHidden());
+        EXPECT_EQ(layout_switch->text(), QStringLiteral("Tabs"));
+    }
+
+    {
+        QSettings saved(profile_a_settings, QSettings::IniFormat);
+        EXPECT(saved.value(QStringLiteral("siteCustomizations/columnsLayout"), false).toBool());
+        Ladybird::SiteCustomizationsPopover restored(nullptr, profile_a_settings);
+        auto* scripts = restored.findChild<QWidget*>("LadybirdSiteScriptsSection");
+        auto* styles = restored.findChild<QWidget*>("LadybirdSiteStylesSection");
+        auto* layout_switch = find_button(restored, QStringLiteral("Switch site customizations layout"));
+        EXPECT(scripts);
+        EXPECT(styles);
+        EXPECT(layout_switch);
+        EXPECT(!scripts->isHidden());
+        EXPECT(!styles->isHidden());
+        EXPECT_EQ(layout_switch->text(), QStringLiteral("Tabs"));
+
+        Ladybird::SiteCustomizationsPopover separate_profile(nullptr, profile_b_settings);
+        auto* separate_switch = find_button(separate_profile, QStringLiteral("Switch site customizations layout"));
+        EXPECT(separate_switch);
+        EXPECT_EQ(separate_switch->text(), QStringLiteral("Columns"));
+        EXPECT(separate_profile.findChild<QWidget*>("LadybirdSiteStylesSection")->isHidden());
+
+        layout_switch->click();
+        EXPECT_EQ(layout_switch->text(), QStringLiteral("Columns"));
+        auto* styles_tab = find_button(restored, QStringLiteral("Show user CSS tab"));
+        EXPECT(styles_tab);
+        styles_tab->click();
+        EXPECT(scripts->isHidden());
+        EXPECT(!styles->isHidden());
+    }
 }
 
 TEST_CASE(site_customization_flyout_fits_wrapped_rows_and_pages_the_rest)
