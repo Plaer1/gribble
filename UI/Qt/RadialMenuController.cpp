@@ -49,6 +49,8 @@ public:
         });
         QObject::connect(&m_hold_timer, &QTimer::timeout, this, [this] {
             m_hold_elapsed = true;
+            if (m_configuration.mode == Web::Interaction::MouseInteractionMode::Combined && m_view && m_view->on_radial_hold_claim)
+                m_view->on_radial_hold_claim();
             if (m_context_ready)
                 open_radial_menu();
             else if (m_configuration.radial.show_custom_when_page_suppresses_menu)
@@ -75,7 +77,8 @@ public:
     {
         if (event.button() != Qt::MouseButton::RightButton
             || event.modifiers().testFlag(Qt::ShiftModifier)
-            || m_configuration.mode != Web::Interaction::MouseInteractionMode::Radial) {
+            || (m_configuration.mode != Web::Interaction::MouseInteractionMode::Radial
+                && m_configuration.mode != Web::Interaction::MouseInteractionMode::Combined)) {
             if (m_press_active)
                 cancel(true);
             if (event.button() == Qt::MouseButton::RightButton)
@@ -117,7 +120,8 @@ public:
         if (!m_press_active || m_radial_widget)
             return;
         auto position = event.globalPosition().toPoint();
-        if ((position - m_press_global).manhattanLength() > QApplication::startDragDistance())
+        if (m_configuration.mode != Web::Interaction::MouseInteractionMode::Combined
+            && (position - m_press_global).manhattanLength() > QApplication::startDragDistance())
             cancel(true);
     }
 
@@ -130,16 +134,26 @@ public:
         if (m_radial_widget && m_radial_widget->is_open())
             return;
         if (m_context_ready) {
-            if (m_configuration.radial.quick_click == Web::Interaction::RadialQuickClick::Radial) {
+            if (m_configuration.mode == Web::Interaction::MouseInteractionMode::Combined && m_hold_elapsed) {
+                open_radial_menu(true);
+                return;
+            }
+            if (m_configuration.mode != Web::Interaction::MouseInteractionMode::Combined
+                && m_configuration.radial.quick_click == Web::Interaction::RadialQuickClick::Radial) {
                 open_radial_menu(true);
                 return; // Keep the captured transaction alive for the popup callbacks.
             }
             show_native_fallback();
             return;
         }
-        if (m_configuration.radial.quick_click == Web::Interaction::RadialQuickClick::Radial) {
+        if (m_configuration.mode != Web::Interaction::MouseInteractionMode::Combined
+            && m_configuration.radial.quick_click == Web::Interaction::RadialQuickClick::Radial) {
             m_quick_context_timer.start();
             return; // The original context request is asynchronous; keep this press bound until it arrives or times out.
+        }
+        if (m_configuration.mode == Web::Interaction::MouseInteractionMode::Combined && m_hold_elapsed) {
+            m_quick_context_timer.start();
+            return; // A held press waits briefly for the original native context capture before falling back.
         }
         // Native quick-click mode deliberately leaves a late request on the conventional native path.
         clear_pending_press();
@@ -154,13 +168,17 @@ public:
             }
             return false;
         }
-        if (m_configuration.mode != Web::Interaction::MouseInteractionMode::Radial)
+        if (m_configuration.mode != Web::Interaction::MouseInteractionMode::Radial
+            && m_configuration.mode != Web::Interaction::MouseInteractionMode::Combined)
             return false;
         if (m_press_modifiers.testFlag(Qt::ShiftModifier))
             return false;
         if (!m_view || m_view->view_id() != m_view_id || m_view_id == 0)
             return false;
-        if (m_press_released && m_configuration.radial.quick_click != Web::Interaction::RadialQuickClick::Radial) {
+        auto combined_tap = m_configuration.mode == Web::Interaction::MouseInteractionMode::Combined
+            && m_press_released && !m_hold_elapsed;
+        if (combined_tap || (m_press_released && m_configuration.radial.quick_click != Web::Interaction::RadialQuickClick::Radial
+                                && m_configuration.mode != Web::Interaction::MouseInteractionMode::Combined)) {
             clear_pending_press();
             return false;
         }
@@ -178,7 +196,9 @@ public:
             auto* native_menu = create_application_menu(*m_view, *m_source_menu);
             m_native_menu = native_menu;
             m_radial_widget->replace_native_menu(*native_menu);
-        } else if (m_press_released && m_configuration.radial.quick_click == Web::Interaction::RadialQuickClick::Radial) {
+        } else if (m_press_released && ((m_configuration.mode == Web::Interaction::MouseInteractionMode::Combined && m_hold_elapsed)
+                                           || (m_configuration.mode != Web::Interaction::MouseInteractionMode::Combined
+                                               && m_configuration.radial.quick_click == Web::Interaction::RadialQuickClick::Radial))) {
             open_radial_menu(true);
         } else if (m_hold_elapsed) {
             open_radial_menu();

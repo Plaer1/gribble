@@ -98,14 +98,36 @@ def run_test(webdriver_binary):
                     filtered,
                     naturalMultiword,
                     stableId,
-                    hasMouseButtons: !!document.querySelector('#gesture-mouse-left') && !!document.querySelector('#gesture-mouse-right'),
-                    safePad: pad.getAttribute('aria-label').includes('Press Escape to cancel') && document.querySelector('#gesture-recorder-title').textContent === 'Record a path',
-                    rightButton: document.querySelector('#gesture-mouse-right').getAttribute('aria-pressed'),
+                    hasModeOptions: !!document.querySelector('input[name="mouse-mode"][value="combined"]'),
+                    safePad: pad.getAttribute('aria-label').includes('Press Escape to cancel') && document.querySelector('#gesture-recorder-title').textContent === 'Path preview and drawing area',
+                    rightButton: document.querySelector('#gesture-right-enabled').checked,
                 };
             """)
             assert "COMMAND_TAB_REOPEN_RECENTLY_CLOSED" in catalog_surface["filtered"] and "COMMAND_PAGE_BACK" not in catalog_surface["filtered"], catalog_surface
             assert "COMMAND_NEW_TAB" in catalog_surface["naturalMultiword"] and "COMMAND_NEW_TAB" in catalog_surface["stableId"], catalog_surface
-            assert catalog_surface["hasMouseButtons"] and catalog_surface["safePad"] and catalog_surface["rightButton"] == "true", catalog_surface
+            assert catalog_surface["hasModeOptions"] and catalog_surface["safePad"] and catalog_surface["rightButton"] is True, catalog_surface
+
+            add_flow = script("""
+                const exportDraft = () => {
+                    document.querySelector('#gesture-export').click();
+                    return JSON.parse(document.querySelector('#gesture-json').value);
+                };
+                const before = exportDraft();
+                const selectedPathIsDrawn = document.querySelector('#gesture-live-trail').getAttribute('points').length > 0;
+                document.querySelector('#gesture-add-binding').click();
+                const pickerOpened = document.querySelector('#gesture-command-picker').open;
+                const search = document.querySelector('#gesture-command-search');
+                search.value = 'closed tab';
+                search.dispatchEvent(new Event('input', {bubbles: true}));
+                document.querySelector('#gesture-command-list [data-command-id="COMMAND_TAB_REOPEN_RECENTLY_CLOSED"]').click();
+                const recordingStarted = document.querySelector('#gesture-record-pad').dataset.armed === 'true';
+                const countDuringRecord = exportDraft().bindings.length;
+                document.querySelector('#gesture-record-cancel').click();
+                const afterCancel = exportDraft();
+                return { selectedPathIsDrawn, pickerOpened, recordingStarted, countDuringRecord,
+                    cancellationRestoredDraft: JSON.stringify(before) === JSON.stringify(afterCancel) };
+            """)
+            assert add_flow == {"selectedPathIsDrawn": True, "pickerOpened": True, "recordingStarted": True, "countDuringRecord": 15, "cancellationRestoredDraft": True}, add_flow
 
             mouse_loaded = wait_for("document.querySelector('#mouse-radial-status')?.textContent === 'Mouse settings loaded.'")
             assert mouse_loaded.get("result"), f"Mouse settings did not load through the legacy route: {mouse_loaded}"
@@ -134,6 +156,15 @@ def run_test(webdriver_binary):
                 const mode = document.querySelector('input[name="mouse-mode"][value="radial"]');
                 const modeApply = document.querySelector('#mouse-mode-apply');
                 const modeApplyIdCount = document.querySelectorAll('#mouse-mode-apply').length;
+                const combinedMode = document.querySelector('input[name="mouse-mode"][value="combined"]');
+                combinedMode.checked = true;
+                combinedMode.dispatchEvent(new Event('change', {bubbles: true}));
+                const combinedState = {
+                    quickClickDisabled: document.querySelector('#mouse-quick-radial').disabled,
+                    note: document.querySelector('#mouse-mode-note').textContent,
+                };
+                mode.checked = true;
+                mode.dispatchEvent(new Event('change', {bubbles: true}));
                 const fieldGroups = document.querySelectorAll('#mouse-radial-fields .mouse-field-group');
                 const fieldIds = [...document.querySelectorAll('#mouse-radial-fields [id]')].map(element => element.id);
                 const fieldsInitializedOnce = fieldGroups.length === 6
@@ -719,6 +750,7 @@ def run_test(webdriver_binary):
                     modeApplyEnabled: !modeApply.disabled,
                     mainApplyEnabled: !document.querySelector('#mouse-apply').disabled,
                     modeApplyIdCount,
+                    combinedState,
                     folderId,
                     addedURLId: addedURL?.id ?? "",
                     layout: document.querySelector('#mouse-field-layout').value,
@@ -767,6 +799,7 @@ def run_test(webdriver_binary):
             assert mouse_setup["credentialsRejected"] and mouse_setup["credentialsDidNotAdd"], mouse_setup
             assert mouse_setup["fieldsInitializedOnce"] and mouse_setup["fieldGroupCount"] == 6 and mouse_setup["fieldIdsUnique"], mouse_setup
             assert mouse_setup["modeApplyEnabled"] and mouse_setup["modeApplyEnabled"] == mouse_setup["mainApplyEnabled"] and mouse_setup["modeApplyIdCount"] == 1, mouse_setup
+            assert mouse_setup["combinedState"]["quickClickDisabled"] and "quick tap for the native menu" in mouse_setup["combinedState"]["note"], mouse_setup["combinedState"]
             assert mouse_setup["createdIdsUnique"], mouse_setup
             assert mouse_setup["invalidContextsRejected"] and mouse_setup["emptyContextsRejected"], mouse_setup
             assert mouse_setup["previewEntryFound"] and mouse_setup["previewSelectsTree"], mouse_setup
@@ -947,6 +980,7 @@ def run_test(webdriver_binary):
                     && document.querySelector('#gesture-record-pad').dataset.armed === 'false'
                     && !document.querySelector('#gesture-reset-dialog').open;
                 document.querySelector('#gesture-add-binding').click();
+                document.querySelector('#gesture-command-list [data-command-id=\"COMMAND_PAGE_BACK\"]').click();
                 const enabled = document.querySelector('#gesture-enabled');
                 enabled.checked = false;
                 enabled.dispatchEvent(new Event('change', {bubbles: true}));

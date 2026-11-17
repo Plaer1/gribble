@@ -63,6 +63,8 @@ public:
     Result release(Button, QPointF logical_position, u64 monotonic_ms);
     Result wheel(WheelDirection, bool gesture_modifier_pressed, bool right_button_held, u64 monotonic_ms, bool over_link = false);
     Result cancel(CancelReason, u64 monotonic_ms);
+    bool has_traveled() const { return m_traveled; }
+    String current_sequence() const { return recorded_sequence(); }
 
     Configuration const& configuration() const { return m_configuration; }
 

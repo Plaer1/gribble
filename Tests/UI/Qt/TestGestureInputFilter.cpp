@@ -109,6 +109,120 @@ TEST_CASE(right_stroke_drops_press_and_dispatches_once)
     EXPECT_EQ(fixture.commands, 1);
 }
 
+TEST_CASE(combined_right_tap_stays_native_below_sensitivity_and_drag_claims_above)
+{
+    Target target;
+    int commands = 0;
+    int cancellations = 0;
+    int claims = 0;
+    bool combined = true;
+    auto configuration = Recognizer::default_configuration();
+    configuration.threshold = 20;
+    configuration.bindings.clear();
+    configuration.bindings.append({ Web::Interaction::GestureTrigger::Stroke, "R"_string, false, "COMMAND_PAGE_BACK"_string });
+    Filter::Callbacks callbacks;
+    callbacks.is_combined_mode = [&] { return combined; };
+    callbacks.on_combined_right_gesture_claim = [&] { ++claims; };
+    callbacks.cancel_page_press = [&] { ++cancellations; };
+    callbacks.on_command = [&](String, Optional<URL::URL>) { ++commands; };
+    Filter filter(target, move(configuration), move(callbacks));
+
+    send_press(target, Qt::RightButton, Qt::RightButton);
+    QMouseEvent small_move { QEvent::MouseMove, QPointF { 18, 7 }, QPointF { 18, 7 }, Qt::NoButton, Qt::RightButton, Qt::NoModifier };
+    QApplication::sendEvent(&target, &small_move);
+    send_release(target, Qt::RightButton);
+    EXPECT_EQ(target.presses, 1);
+    EXPECT_EQ(target.releases, 1);
+    EXPECT_EQ(commands, 0);
+    EXPECT_EQ(cancellations, 0);
+
+    send_press(target, Qt::RightButton, Qt::RightButton, Qt::ShiftModifier);
+    QMouseEvent shifted_move { QEvent::MouseMove, QPointF { 40, 7 }, QPointF { 40, 7 }, Qt::NoButton, Qt::RightButton, Qt::ShiftModifier };
+    QApplication::sendEvent(&target, &shifted_move);
+    send_release(target, Qt::RightButton, Qt::NoButton, 0, QPointF { 40, 7 });
+    EXPECT_EQ(target.presses, 2);
+    EXPECT_EQ(target.releases, 2);
+    EXPECT_EQ(commands, 0);
+    EXPECT_EQ(cancellations, 0);
+
+    send_press(target, Qt::RightButton, Qt::RightButton);
+    QMouseEvent threshold_move { QEvent::MouseMove, QPointF { 26, 7 }, QPointF { 26, 7 }, Qt::NoButton, Qt::RightButton, Qt::NoModifier };
+    QApplication::sendEvent(&target, &threshold_move);
+    send_release(target, Qt::RightButton, Qt::NoButton, 0, QPointF { 26, 7 });
+    EXPECT_EQ(claims, 1);
+    EXPECT_EQ(target.presses, 3); // The forwarded press is canceled through the callback.
+    EXPECT_EQ(target.releases, 2);
+    EXPECT_EQ(commands, 1);
+    EXPECT_EQ(cancellations, 1);
+}
+
+TEST_CASE(combined_radial_hold_claim_wins_and_mode_change_finishes_forwarded_press)
+{
+    Target target;
+    int commands = 0;
+    bool combined = true;
+    Filter::Callbacks callbacks;
+    callbacks.is_combined_mode = [&] { return combined; };
+    callbacks.on_combined_right_gesture_claim = [] {};
+    callbacks.on_command = [&](String, Optional<URL::URL>) { ++commands; };
+    Filter filter(target, Recognizer::default_configuration(), move(callbacks));
+
+    send_press(target, Qt::RightButton, Qt::RightButton);
+    filter.radial_menu_claimed(); // The radial hold timer claimed this press first.
+    QMouseEvent move_event { QEvent::MouseMove, QPointF { 40, 7 }, QPointF { 40, 7 }, Qt::NoButton, Qt::RightButton, Qt::NoModifier };
+    QApplication::sendEvent(&target, &move_event);
+    send_release(target, Qt::RightButton, Qt::NoButton, 0, QPointF { 40, 7 });
+    EXPECT_EQ(target.presses, 1);
+    EXPECT_EQ(target.releases, 1);
+    EXPECT_EQ(commands, 0);
+
+    send_press(target, Qt::RightButton, Qt::RightButton);
+    combined = false;
+    filter.cancel(); // Changing modes while held clears the candidate without losing the native release.
+    send_release(target, Qt::RightButton);
+    EXPECT_EQ(target.presses, 2);
+    EXPECT_EQ(target.releases, 2);
+    EXPECT_EQ(commands, 0);
+}
+
+TEST_CASE(combined_multidirection_stroke_continues_after_initial_claim)
+{
+    Target target;
+    int commands = 0;
+    int claims = 0;
+    int cancellations = 0;
+    bool saw_full_sequence = false;
+    Filter::Callbacks callbacks;
+    callbacks.is_combined_mode = [] { return true; };
+    callbacks.on_combined_right_gesture_claim = [&] { ++claims; };
+    callbacks.cancel_page_press = [&] { ++cancellations; };
+    callbacks.on_command = [&](String command, Optional<URL::URL>) {
+        EXPECT_EQ(command, "COMMAND_PAGE_BACK"sv);
+        ++commands;
+    };
+    callbacks.on_progress = [&](StringView sequence) { saw_full_sequence |= sequence == "RDL"sv; };
+    auto configuration = Recognizer::default_configuration();
+    configuration.bindings.clear();
+    configuration.bindings.append({ Web::Interaction::GestureTrigger::Stroke, "RDL"_string, false, "COMMAND_PAGE_BACK"_string });
+    Filter filter(target, move(configuration), move(callbacks));
+
+    send_press(target, Qt::RightButton, Qt::RightButton);
+    auto send_move = [&](QPointF position) {
+        QMouseEvent event { QEvent::MouseMove, position, position, Qt::NoButton, Qt::RightButton, Qt::NoModifier };
+        QApplication::sendEvent(&target, &event);
+    };
+    send_move({ 30, 7 });
+    send_move({ 30, 32 });
+    send_move({ 5, 32 });
+    send_release(target, Qt::RightButton, Qt::NoButton, 0, QPointF { 5, 32 });
+
+    EXPECT_EQ(claims, 1);
+    EXPECT_EQ(cancellations, 1);
+    EXPECT_EQ(commands, 1);
+    EXPECT(saw_full_sequence);
+    EXPECT_EQ(target.releases, 0);
+}
+
 TEST_CASE(double_click_press_is_buffered_for_gesture_recognition)
 {
     Fixture fixture;

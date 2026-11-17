@@ -38,6 +38,14 @@ TEST_CASE(mouse_configuration_defaults_and_roundtrips)
     EXPECT(decoded.radial.show_connections);
 }
 
+TEST_CASE(mouse_combined_mode_roundtrips)
+{
+    auto configuration = default_mouse_configuration();
+    configuration.mode = MouseInteractionMode::Combined;
+    auto decoded = MUST(decode_mouse_configuration(MUST(encode_mouse_configuration(configuration))));
+    EXPECT_EQ(decoded.mode, MouseInteractionMode::Combined);
+}
+
 TEST_CASE(mouse_radial_view_mode_migrates_legacy_labels_and_emits_compatibility_field)
 {
     auto legacy_icons_labels = MUST(decode_mouse_configuration(R"({"radial":{"showLabels":true}})"sv));

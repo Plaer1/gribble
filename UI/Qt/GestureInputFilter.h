@@ -34,6 +34,8 @@ public:
         Function<Optional<URL::URL>()> hovered_link;
         Function<bool()> can_handle;
         Function<void()> cancel_page_press;
+        Function<void()> on_combined_right_gesture_claim;
+        Function<bool()> is_combined_mode;
         Function<void(StringView)> on_progress;
     };
 
@@ -42,6 +44,7 @@ public:
 
     void cancel();
     void reconfigure(GestureRecognizer::Configuration);
+    void radial_menu_claimed();
 
 private:
     virtual bool eventFilter(QObject*, QEvent*) override;
@@ -81,6 +84,9 @@ private:
     bool m_swallow_left_release { false };
     bool m_swallow_right_release { false };
     bool m_forwarded_left_press { false };
+    bool m_combined_right_tracking { false };
+    bool m_combined_right_claimed { false };
+    Optional<URL::URL> m_combined_right_link;
     bool m_replaying { false };
     bool m_ignore_mouse_context_menu { false };
     u64 m_ignore_mouse_context_menu_before_ms { 0 };

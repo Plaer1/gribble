@@ -65,7 +65,7 @@ const FIELD_MENUS = [
     { id: "more", title: "More" },
 ];
 const FIELD_GROUPS = [
-    { id: "activation", menu: "more", title: "Activation and selection", fields: ["holdDelayMs", "quickClick", "selectionMode", "includeChromeMenus"] },
+    { id: "activation", menu: "more", title: "Activation and selection", fields: ["holdDelayMs", "selectionMode", "includeChromeMenus"] },
     { id: "layout", menu: "more", title: "Layout and placement", fields: ["layout", "radius", "nodeSize", "itemsPerRing", "startAngle", "clockwise", "edgePolicy"] },
     { id: "submenus", menu: "more", title: "Submenus and targeting", fields: ["submenuLayout", "ringGap", "fanSweep", "submenuCurve", "submenuDistance", "submenuDelayMs", "deadZone", "hysteresis", "centerAction"] },
     { id: "appearance", menu: "view", title: "Items and labels", fields: ["viewMode", "showConnections", "labelWidth", "showDisabled", "menuOpacity", "hoverScale"] },
@@ -341,7 +341,7 @@ function normalizeConfiguration(configuration)
 
 function validateConfiguration(config)
 {
-    if (!config || typeof config !== "object" || Array.isArray(config) || config.version !== 1 || !["native", "gestures", "radial"].includes(config.mode))
+    if (!config || typeof config !== "object" || Array.isArray(config) || config.version !== 1 || !["native", "gestures", "radial", "combined"].includes(config.mode))
         return "Mouse settings have an unsupported version or mode.";
     const radial = config.radial;
     if (!radial || typeof radial !== "object" || Array.isArray(radial))
@@ -402,12 +402,16 @@ function renderModeStatus()
     for (const input of modeInputs)
         input.checked = input.value === draft.mode;
     quickRadialToggle.checked = draft.radial.quickClick === "radial";
+    quickRadialToggle.disabled = draft.mode !== "radial";
     previewAnchor.disabled = draft.radial.edgePolicy !== "flow";
-    const label = draft.mode === "radial" ? "Radial menu" : draft.mode === "native" ? "Native context menus" : "Mouse gestures";
+    const label = draft.mode === "radial" ? "Radial menu" : draft.mode === "native" ? "Native context menus" : draft.mode === "combined" ? "Combined gestures and radial menu" : "Mouse gestures";
     modeStatus.textContent = `Active mode: ${label}. Gesture bindings stay saved and available when you switch modes.`;
-    document.querySelector("#mouse-mode-note").textContent = draft.mode === "radial"
-        ? "Shift + right-click bypasses the radial menu and opens the native context menu."
-        : "Switching modes does not delete or rewrite saved gesture mappings.";
+    const note = draft.mode === "combined"
+        ? "Combined uses a quick tap for the native menu, a hold for Radial, and movement during the hold for a gesture. Shift + right-click always opens the native menu."
+        : draft.mode === "radial"
+            ? "Radial mode uses the quick-click option above. Shift + right-click bypasses the radial menu and opens the native context menu."
+            : "Switching modes does not delete or rewrite saved gesture mappings.";
+    document.querySelector("#mouse-mode-note").textContent = note;
 }
 
 function fieldContainer(groupId)

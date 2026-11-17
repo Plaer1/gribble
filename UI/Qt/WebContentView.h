@@ -175,6 +175,7 @@ public:
 
     // A Tab binds these to its exact active view/window. The link URL is from the original context-menu request.
     Function<bool()> on_can_open_radial_menu;
+    Function<void()> on_radial_hold_claim;
     Function<bool(Web::Interaction::RadialMenuEntry const&, Optional<URL::URL>)> on_radial_shortcut;
     void reconfigure_mouse_interactions();
     void cancel_radial_menu();

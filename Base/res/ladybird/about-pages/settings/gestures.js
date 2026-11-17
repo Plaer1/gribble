@@ -25,6 +25,7 @@ const recordPad = document.querySelector("#gesture-record-pad");
 const recordPreview = document.querySelector("#gesture-record-preview");
 const recordSave = document.querySelector("#gesture-record-save");
 const resetDialog = document.querySelector("#gesture-reset-dialog");
+const commandPicker = document.querySelector("#gesture-command-picker");
 const commandSearch = document.querySelector("#gesture-command-search");
 const commandList = document.querySelector("#gesture-command-list");
 const commandStatus = document.querySelector("#gesture-command-status");
@@ -34,8 +35,6 @@ const recordOpen = document.querySelector("#gesture-record-open");
 const recordCancel = document.querySelector("#gesture-record-cancel");
 const recordHint = document.querySelector("#gesture-record-hint");
 const liveTrail = document.querySelector("#gesture-live-trail");
-const mouseLeft = document.querySelector("#gesture-mouse-left");
-const mouseRight = document.querySelector("#gesture-mouse-right");
 
 const MAX_CONFIG_BYTES = 64 * 1024;
 const MAX_BINDINGS = 256;
@@ -194,17 +193,18 @@ function renderCommandCatalog()
         option.append(label, category, context);
         option.addEventListener("click", () => {
             selectedCommandId = command.id;
-            const binding = draft.bindings[selectedIndex];
+            if (commandPicker.open) {
+                addBindingForCommand(command.id);
+                return;
+            }
             const context = command.contexts.length ? ` Needs: ${commandContextSummary(command.contexts)}.` : "";
-            commandDetail.textContent = binding
-                ? `${command.description}${context} Selected for a new mapping; use the command field above to change this mapping.`
-                : `${command.description}${context} Add a gesture to assign it.`;
+            commandDetail.textContent = `${command.description}${context}`;
             renderCommandCatalog();
-            showStatus(`${command.label} selected. Add a gesture to assign it.`);
+            showStatus(`${command.label} selected.`);
         });
         commandList.appendChild(option);
     }
-    addBindingButton.disabled = !commandCatalogLoaded || !commandCatalogById.has(selectedCommandId) || recordingIndex !== null;
+    addBindingButton.disabled = !commandCatalogLoaded || recordingIndex !== null;
     if (commandCatalogLoaded)
         commandStatus.textContent = `${commandCatalog.length} available commands. Saved unknown commands remain visible and are not executable.`;
 }
@@ -394,10 +394,13 @@ function renderSelectedBinding()
         previewPath.replaceChildren();
         previewPath.dataset.sequence = "";
         previewDescription.textContent = "Choose a mapping to preview its path.";
+        recordPreview.textContent = "Select a stroke gesture to preview its path.";
+        recordHint.textContent = "Select a stroke mapping to preview or edit its path";
+        updateLiveTrail();
         commandDetail.textContent = selectedCommandId ? "Selected command will be used for the next mapping." : "Choose a command from the list.";
         recordOpen.disabled = true;
         recordCancel.disabled = true;
-        addBindingButton.disabled = !commandCatalogLoaded || !commandCatalogById.has(selectedCommandId) || recordingIndex !== null;
+        addBindingButton.disabled = !commandCatalogLoaded || recordingIndex !== null;
         renderCommandCatalog();
         return;
     }
@@ -428,6 +431,11 @@ function renderSelectedBinding()
     renderPath(previewPath, binding);
     previewPath.dataset.sequence = binding.sequence;
     previewDescription.textContent = bindingSummary(binding);
+    recordPreview.textContent = binding.trigger === "stroke"
+        ? `Previewing ${directionName(binding.sequence)}.`
+        : "Only stroke gestures have a drawable path preview.";
+    recordHint.textContent = binding.trigger === "stroke" ? "Selected path · use Edit path to redraw" : triggerLabel(binding);
+    updateLiveTrail();
     recordOpen.disabled = binding.trigger !== "stroke";
     recordCancel.disabled = !recordArmed && !recordedSequence;
     syncRockerControls();
@@ -440,8 +448,6 @@ function renderConfig()
     rightButtonInput.checked = draft.rightButtonEnabled;
     altLeftInput.checked = draft.altLeftEnabled;
     rockerInput.checked = draft.rockerEnabled;
-    mouseLeft.setAttribute("aria-pressed", String(draft.altLeftEnabled));
-    mouseRight.setAttribute("aria-pressed", String(draft.rightButtonEnabled));
     thresholdInput.value = String(draft.threshold);
     thresholdSlider.value = String(draft.threshold);
     thresholdValue.textContent = String(draft.threshold);
@@ -506,8 +512,6 @@ function updateBasicInputs()
     draft.rightButtonEnabled = rightButtonInput.checked;
     draft.altLeftEnabled = altLeftInput.checked;
     draft.rockerEnabled = rockerInput.checked;
-    mouseLeft.setAttribute("aria-pressed", String(draft.altLeftEnabled));
-    mouseRight.setAttribute("aria-pressed", String(draft.rightButtonEnabled));
     markDirty();
     syncRockerControls();
 }
@@ -560,9 +564,34 @@ function recordPointFromClient(clientX, clientY)
     };
 }
 
+function pointsForSequence(sequence)
+{
+    const positions = [{ x: 0, y: 0 }];
+    const delta = { R: [1, 0], L: [-1, 0], D: [0, 1], U: [0, -1] };
+    for (const direction of sequence) {
+        const [dx, dy] = delta[direction];
+        const previous = positions.at(-1);
+        positions.push({ x: previous.x + dx, y: previous.y + dy });
+    }
+    const xs = positions.map(point => point.x);
+    const ys = positions.map(point => point.y);
+    const minX = Math.min(...xs), maxX = Math.max(...xs);
+    const minY = Math.min(...ys), maxY = Math.max(...ys);
+    const span = Math.max(maxX - minX, maxY - minY, 1);
+    const scale = 640 / span;
+    return positions.map(point => ({
+        x: Math.round(500 + (point.x - (minX + maxX) / 2) * scale),
+        y: Math.round(500 + (point.y - (minY + maxY) / 2) * scale),
+    }));
+}
+
 function updateLiveTrail()
 {
-    liveTrail.setAttribute("points", recordPathPoints.map(point => `${point.x},${point.y}`).join(" "));
+    const binding = draft.bindings[selectedIndex];
+    const points = recordingIndex !== null
+        ? recordPathPoints
+        : binding?.trigger === "stroke" ? pointsForSequence(binding.sequence) : [];
+    liveTrail.setAttribute("points", points.map(point => `${point.x},${point.y}`).join(" "));
 }
 
 function endRecording(event, apply = true)
@@ -577,7 +606,7 @@ function endRecording(event, apply = true)
     recordAnchor = null;
     recordArmed = false;
     recordPad.dataset.armed = "false";
-    recordOpen.textContent = "Start recording";
+    recordOpen.textContent = "Edit path";
     recordOpen.disabled = false;
     recordHint.textContent = recordedSequence ? "Path captured. Use it or cancel this draft." : "No direction reached the sensitivity threshold.";
     recordCancel.disabled = false;
@@ -618,7 +647,7 @@ function openRecorder(newMapping = null)
     recordArmed = true;
     recordPad.dataset.armed = "true";
     recordHint.textContent = "Drag with the left button. Escape or Cancel discards the draft.";
-    recordOpen.textContent = "Recording armed";
+    recordOpen.textContent = "Recording…";
     recordOpen.disabled = true;
     recordCancel.disabled = false;
     recordSave.disabled = true;
@@ -640,14 +669,14 @@ function closeRecorder(cancelled = false)
     recordPathPoints = [];
     updateLiveTrail();
     recordPad.dataset.armed = "false";
-    recordOpen.textContent = "Start recording";
+    recordOpen.textContent = "Edit path";
     recordSave.disabled = true;
     recordCancel.disabled = true;
     recordingIndex = null;
     recordingTarget = null;
     if (cancelled && pendingNewMapping) {
         draft = pendingNewMapping.previousDraft;
-        dirty = JSON.stringify(draft) !== JSON.stringify(savedConfig);
+        dirty = pendingNewMapping.previousDirty;
         selectedIndex = pendingNewMapping.previousSelection;
         renderConfig();
     }
@@ -670,16 +699,6 @@ for (const input of [enabledInput, rightButtonInput, altLeftInput, rockerInput])
     input.addEventListener("change", updateBasicInputs);
 
 commandSearch.addEventListener("input", renderCommandCatalog);
-mouseLeft.addEventListener("click", () => {
-    altLeftInput.checked = !altLeftInput.checked;
-    updateBasicInputs();
-    showStatus(altLeftInput.checked ? "Alt + left-button strokes enabled in the draft." : "Alt + left-button strokes disabled in the draft.");
-});
-mouseRight.addEventListener("click", () => {
-    rightButtonInput.checked = !rightButtonInput.checked;
-    updateBasicInputs();
-    showStatus(rightButtonInput.checked ? "Right-button strokes enabled in the draft." : "Right-button strokes disabled in the draft.");
-});
 bindingCommand.addEventListener("change", () => {
     if (cancelRecorderBeforeDraftMutation())
         return;
@@ -690,6 +709,7 @@ bindingCommand.addEventListener("change", () => {
         return;
     selectedCommandId = chosen.id;
     draft.bindings[selectedIndex].command = chosen.id;
+    commandDetail.textContent = chosen.description;
     markDirty();
     renderBindings();
 });
@@ -760,31 +780,49 @@ bindingOverLink.addEventListener("change", () => {
 rockerLeft.addEventListener("change", updateRockerBindings);
 rockerRight.addEventListener("change", updateRockerBindings);
 
-addBindingButton.addEventListener("click", () => {
+function addBindingForCommand(commandId)
+{
     if (cancelRecorderBeforeDraftMutation())
         return;
-    if (!commandCatalogById.has(selectedCommandId)) {
+    if (!commandCatalogById.has(commandId)) {
         showStatus("Choose an available browser command first.", true);
         return;
     }
     if (draft.bindings.length >= MAX_BINDINGS) {
         showStatus("The gesture mapping limit has been reached.", true);
+        commandPicker.close();
         return;
     }
     const sequence = freeStrokeSequence();
     if (!sequence) {
         showStatus("No unused short stroke is available. Edit or remove a mapping first.", true);
+        commandPicker.close();
         return;
     }
     const previousDraft = cloneConfig(draft);
     const previousDirty = dirty;
     const previousSelection = selectedIndex;
-    draft.bindings.push({ trigger: "stroke", sequence, overLink: false, command: selectedCommandId });
+    draft.bindings.push({ trigger: "stroke", sequence, overLink: false, command: commandId });
     selectedIndex = draft.bindings.length - 1;
     dirty = true;
+    commandPicker.close();
     renderConfig();
     openRecorder({ previousDraft, previousDirty, previousSelection });
+}
+
+addBindingButton.addEventListener("click", () => {
+    if (recordingIndex !== null)
+        return;
+    if (!commandCatalogLoaded) {
+        showStatus("The browser command catalog is not available yet.", true);
+        return;
+    }
+    commandSearch.value = "";
+    renderCommandCatalog();
+    commandPicker.showModal();
+    commandSearch.focus();
 });
+document.querySelector("#gesture-command-picker-close").addEventListener("click", () => commandPicker.close());
 
 document.querySelector("#gesture-add-wheel-binding").addEventListener("click", () => {
     if (cancelRecorderBeforeDraftMutation())

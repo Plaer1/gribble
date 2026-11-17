@@ -29,6 +29,7 @@ static StringView mode_name(MouseInteractionMode value)
     case MouseInteractionMode::Native: return "native"sv;
     case MouseInteractionMode::Gestures: return "gestures"sv;
     case MouseInteractionMode::Radial: return "radial"sv;
+    case MouseInteractionMode::Combined: return "combined"sv;
     }
     VERIFY_NOT_REACHED();
 }
@@ -38,6 +39,7 @@ static Optional<MouseInteractionMode> parse_mode(StringView value)
     if (value == "native"sv) return MouseInteractionMode::Native;
     if (value == "gestures"sv) return MouseInteractionMode::Gestures;
     if (value == "radial"sv) return MouseInteractionMode::Radial;
+    if (value == "combined"sv) return MouseInteractionMode::Combined;
     return {};
 }
 
@@ -288,6 +290,7 @@ ErrorOr<void> validate_mouse_configuration(MouseConfiguration const& configurati
     case MouseInteractionMode::Native:
     case MouseInteractionMode::Gestures:
     case MouseInteractionMode::Radial:
+    case MouseInteractionMode::Combined:
         break;
     default:
         return invalid_configuration();

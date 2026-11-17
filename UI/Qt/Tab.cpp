@@ -96,7 +96,8 @@ static bool radial_shortcut_url_is_allowed(URL::URL const& url)
 static GestureRecognizer::Configuration runtime_gesture_configuration()
 {
     auto configuration = Application::settings().gesture_settings();
-    if (Application::settings().mouse_settings().mode != Web::Interaction::MouseInteractionMode::Gestures)
+    auto mode = Application::settings().mouse_settings().mode;
+    if (mode != Web::Interaction::MouseInteractionMode::Gestures && mode != Web::Interaction::MouseInteractionMode::Combined)
         configuration.enabled = false;
     configuration.bindings.remove_all_matching([](auto const& binding) {
         return !Web::Interaction::browser_command_by_id(binding.command).has_value();
@@ -485,11 +486,22 @@ void Tab::initialize(Optional<u64> hub_view_id)
         if (weak_tab && weak_tab->m_view)
             weak_tab->m_view->cancel_mouse_press();
     };
+    gesture_callbacks.is_combined_mode = [weak_tab] {
+        return weak_tab && Application::settings().mouse_settings().mode == Web::Interaction::MouseInteractionMode::Combined;
+    };
+    gesture_callbacks.on_combined_right_gesture_claim = [weak_tab] {
+        if (weak_tab && weak_tab->m_view)
+            weak_tab->m_view->cancel_radial_menu();
+    };
     m_gesture_input_filter = new GestureInputFilter(*m_view, AK::move(gesture_configuration), AK::move(gesture_callbacks));
     m_view->on_can_open_radial_menu = [weak_tab] {
         auto* tab = weak_tab.data();
         return tab && tab->m_view && tab->m_window && tab->isVisible() && tab->m_window->isActiveWindow()
             && tab->m_window->current_tab() == tab && Application::the().active_tab() == tab;
+    };
+    m_view->on_radial_hold_claim = [weak_tab] {
+        if (weak_tab && weak_tab->m_gesture_input_filter)
+            weak_tab->m_gesture_input_filter->radial_menu_claimed();
     };
     m_view->on_radial_shortcut = [weak_tab](Web::Interaction::RadialMenuEntry const& entry, Optional<URL::URL> captured_link) {
         auto* tab = weak_tab.data();

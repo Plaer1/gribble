@@ -125,6 +125,17 @@ void GestureInputFilter::cancel()
         cancel_active_gesture(GestureRecognizer::CancelReason::Explicit, true);
 }
 
+void GestureInputFilter::radial_menu_claimed()
+{
+    if (!m_combined_right_tracking)
+        return;
+    clear_trail();
+    m_recognizer.cancel(GestureRecognizer::CancelReason::Explicit, monotonic_time_ms());
+    m_combined_right_tracking = false;
+    m_combined_right_claimed = false;
+    m_combined_right_link.clear();
+}
+
 void GestureInputFilter::reconfigure(GestureRecognizer::Configuration configuration)
 {
     QPointer<GestureInputFilter> self(this);
@@ -144,7 +155,7 @@ u64 GestureInputFilter::monotonic_time_ms() const
 
 bool GestureInputFilter::has_capture_state() const
 {
-    return m_buffered_press || m_swallow_left_release || m_swallow_right_release || m_forwarded_left_press;
+    return m_buffered_press || m_swallow_left_release || m_swallow_right_release || m_forwarded_left_press || m_combined_right_tracking;
 }
 
 GestureRecognizer::Button GestureInputFilter::button_for(Qt::MouseButton button)
@@ -258,6 +269,9 @@ bool GestureInputFilter::cancel_active_gesture(GestureRecognizer::CancelReason r
 
     auto should_cancel_page_press = cancel_forwarded_press && m_forwarded_left_press;
     m_forwarded_left_press = false;
+    m_combined_right_tracking = false;
+    m_combined_right_claimed = false;
+    m_combined_right_link.clear();
     if (should_cancel_page_press) {
         m_swallow_left_release = true;
         return invoke_cancel_page_press();
@@ -289,8 +303,10 @@ bool GestureInputFilter::handle_press(QMouseEvent& event)
     auto configuration = m_recognizer.configuration();
     auto is_alt_left_gesture = button == GestureRecognizer::Button::Left
         && configuration.enabled && configuration.alt_left_enabled && event.modifiers().testFlag(Qt::AltModifier);
+    auto combined_shift_native = button == GestureRecognizer::Button::Right && m_callbacks.is_combined_mode
+        && m_callbacks.is_combined_mode() && event.modifiers().testFlag(Qt::ShiftModifier);
     auto qualifies_for_buffer = (button == GestureRecognizer::Button::Right
-                                    && configuration.enabled && (configuration.right_button_enabled || configuration.rocker_enabled))
+                                    && !combined_shift_native && configuration.enabled && (configuration.right_button_enabled || configuration.rocker_enabled))
         || is_alt_left_gesture;
     auto link = qualifies_for_buffer ? hovered_link() : Optional<URL::URL> {};
     auto result = m_recognizer.press(button, point, monotonic_time_ms(), event.modifiers().testFlag(Qt::AltModifier), link.has_value());
@@ -326,6 +342,15 @@ bool GestureInputFilter::handle_press(QMouseEvent& event)
     }
 
     if (qualifies_for_buffer) {
+        // Combined mode lets the press reach the page and the radial controller. The gesture
+        // filter observes it until movement crosses the recognizer's configured threshold.
+        if (button == GestureRecognizer::Button::Right && m_callbacks.is_combined_mode && m_callbacks.is_combined_mode()) {
+            m_combined_right_tracking = true;
+            m_combined_right_claimed = false;
+            m_combined_right_link = move(link);
+            start_trail(event.position());
+            return false;
+        }
         begin_buffered_press(event, button, move(link));
         return true;
     }
@@ -337,6 +362,40 @@ bool GestureInputFilter::handle_press(QMouseEvent& event)
 
 bool GestureInputFilter::handle_move(QMouseEvent& event)
 {
+    if (m_combined_right_tracking && !m_combined_right_claimed) {
+        m_recognizer.move(event.position(), monotonic_time_ms());
+        auto sequence = m_recognizer.current_sequence();
+        auto gesture_claimed = m_recognizer.has_traveled();
+        extend_trail(event.position(), gesture_claimed || !sequence.is_empty());
+        if (gesture_claimed) {
+            m_combined_right_claimed = true;
+            m_swallow_right_release = true;
+            suppress_next_mouse_context_menu();
+            QPointer<GestureInputFilter> self(this);
+            if (self->m_callbacks.on_combined_right_gesture_claim) {
+                auto callback = move(self->m_callbacks.on_combined_right_gesture_claim);
+                callback();
+                if (!self)
+                    return true;
+                self->m_callbacks.on_combined_right_gesture_claim = move(callback);
+            }
+            if (!self->invoke_cancel_page_press())
+                return true;
+            if (!sequence.is_empty())
+                if (!self->invoke_progress(sequence.bytes_as_string_view()))
+                    return true;
+            return true;
+        }
+        return false;
+    }
+    if (m_combined_right_tracking && m_combined_right_claimed) {
+        m_recognizer.move(event.position(), monotonic_time_ms());
+        auto sequence = m_recognizer.current_sequence();
+        extend_trail(event.position(), true);
+        if (!sequence.is_empty() && !invoke_progress(sequence.bytes_as_string_view()))
+            return true;
+        return true;
+    }
     if (!has_capture_state())
         return false;
 
@@ -390,6 +449,21 @@ bool GestureInputFilter::handle_release(QMouseEvent& event)
 {
     clear_trail();
     auto button = button_for(event.button());
+    if (button == GestureRecognizer::Button::Right && m_combined_right_tracking) {
+        m_combined_right_tracking = false;
+        auto result = m_recognizer.release(button, event.position(), monotonic_time_ms());
+        if (m_combined_right_claimed) {
+            m_combined_right_claimed = false;
+            m_swallow_right_release = false;
+            stop_timeout_if_idle();
+            if (result.command.has_value())
+                dispatch_command(result.command.release_value(), move(m_combined_right_link));
+            return true;
+        }
+        m_combined_right_claimed = false;
+        m_combined_right_link.clear();
+        return false;
+    }
     if (m_buffered_press && m_buffered_button == button) {
         auto result = m_recognizer.release(button, event.position(), monotonic_time_ms());
         if (!result.consumed && !result.command.has_value()) {

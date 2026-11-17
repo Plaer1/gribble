@@ -1576,7 +1576,8 @@ bool BrowserWindow::handle_chrome_radial_input(QObject* object, QEvent* event)
 
     auto const& mouse = Application::settings().mouse_settings();
     auto const& radial = mouse.radial;
-    if (mouse.mode != Web::Interaction::MouseInteractionMode::Radial || !radial.include_chrome_menus)
+    auto is_combined = mouse.mode == Web::Interaction::MouseInteractionMode::Combined;
+    if ((mouse.mode != Web::Interaction::MouseInteractionMode::Radial && !is_combined) || !radial.include_chrome_menus)
         return false;
 
     if (event->type() == QEvent::MouseButtonPress) {
@@ -1591,12 +1592,28 @@ bool BrowserWindow::handle_chrome_radial_input(QObject* object, QEvent* event)
         return true;
     }
 
-    if (event->type() == QEvent::MouseMove && m_chrome_radial_press_source) {
+    if (event->type() == QEvent::MouseMove && m_chrome_radial_press_source && !m_chrome_radial_gesture_cancelled) {
         auto* mouse_event = static_cast<QMouseEvent*>(event);
         if ((mouse_event->globalPosition().toPoint() - m_chrome_radial_press_position).manhattanLength() > QApplication::startDragDistance()) {
             m_chrome_radial_hold_timer->stop();
-            m_suppressed_context_source = m_chrome_radial_press_source;
-            m_suppressed_context_position = m_chrome_radial_press_position;
+            if (is_combined) {
+                QPointer<BrowserWindow> window_guard(this);
+                auto source = m_chrome_radial_press_source;
+                auto global = m_chrome_radial_press_position;
+                if (source) {
+                    QMouseEvent press(QEvent::MouseButtonPress, source->mapFromGlobal(global), global,
+                        Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+                    m_replayed_chrome_context_event = &press;
+                    QCoreApplication::sendEvent(source, &press);
+                    if (!window_guard)
+                        return true;
+                    m_replayed_chrome_context_event = nullptr;
+                }
+            }
+            if (!is_combined) {
+                m_suppressed_context_source = m_chrome_radial_press_source;
+                m_suppressed_context_position = m_chrome_radial_press_position;
+            }
             m_chrome_radial_gesture_cancelled = true;
         }
         return false;
@@ -1610,9 +1627,10 @@ bool BrowserWindow::handle_chrome_radial_input(QObject* object, QEvent* event)
         if (m_chrome_radial_gesture_cancelled) {
             m_chrome_radial_press_source.clear();
             m_chrome_radial_gesture_cancelled = false;
-            return true;
+            return !is_combined;
         }
-        auto should_open_radial = m_chrome_radial_hold_fired || radial.quick_click == Web::Interaction::RadialQuickClick::Radial;
+        auto should_open_radial = m_chrome_radial_hold_fired
+            || (!is_combined && radial.quick_click == Web::Interaction::RadialQuickClick::Radial);
         QPointer<BrowserWindow> window_guard(this);
         dispatch_chrome_radial_press(should_open_radial);
         if (!window_guard)

@@ -2507,7 +2507,8 @@ QPoint WebContentView::map_point_to_global_position(Gfx::IntPoint position) cons
 void WebContentView::reconfigure_mouse_interactions()
 {
     auto const& configuration = Application::settings().mouse_settings();
-    if (!m_radial_menu_controller && configuration.mode != Web::Interaction::MouseInteractionMode::Radial)
+    if (!m_radial_menu_controller && configuration.mode != Web::Interaction::MouseInteractionMode::Radial
+        && configuration.mode != Web::Interaction::MouseInteractionMode::Combined)
         return;
     if (!m_radial_menu_controller)
         m_radial_menu_controller = make<RadialMenuController>(*this);

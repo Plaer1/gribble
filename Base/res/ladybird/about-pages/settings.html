@@ -277,6 +277,10 @@
                 text-align: right;
             }
 
+            .gesture-path-preview[hidden] {
+                display: none;
+            }
+
             .gesture-path-preview {
                 display: flex;
                 align-items: center;
@@ -334,9 +338,47 @@
 
             .gesture-editor-layout {
                 display: grid;
-                grid-template-columns: minmax(260px, 0.85fr) minmax(0, 1.35fr);
-                gap: 16px;
-                align-items: start;
+                grid-template-columns: minmax(250px, 0.7fr) minmax(0, 1.3fr);
+                gap: 14px;
+                align-items: stretch;
+            }
+
+            .gesture-list-actions {
+                display: flex;
+                gap: 6px;
+            }
+
+            .gesture-icon-button {
+                width: 34px;
+                min-width: 34px;
+                height: 34px;
+                padding: 0;
+                font-size: 20px;
+                line-height: 1;
+            }
+
+            .gesture-command-picker {
+                width: min(560px, calc(100vw - 32px));
+                max-height: min(78vh, 700px);
+            }
+
+            .gesture-command-picker .dialog-body {
+                max-height: calc(78vh - 110px);
+                overflow: auto;
+            }
+
+            .gesture-selected-command {
+                max-width: 40rem;
+                margin-bottom: 8px;
+            }
+
+            #gesture-binding-list {
+                max-height: 520px;
+                min-height: 190px;
+            }
+
+            #gesture-record-pad {
+                min-height: 210px;
             }
 
             .gesture-section-heading,
@@ -407,11 +449,6 @@
                 outline-offset: 2px;
             }
 
-            .gesture-mappings-section {
-                margin-top: 20px;
-                border-top: 1px solid var(--separator-soft);
-                padding-top: 14px;
-            }
 
             .gesture-workbench-top {
                 display: grid;
@@ -523,10 +560,14 @@
             }
 
             #gesture-record-hint {
-                z-index: 1;
-                padding: 6px 10px;
+                position: absolute;
+                left: 50%;
+                bottom: 8px;
+                max-width: calc(100% - 20px);
+                padding: 4px 8px;
                 border-radius: 6px;
                 background: color-mix(in srgb, var(--surface) 88%, transparent);
+                transform: translateX(-50%);
                 pointer-events: none;
             }
 
@@ -1808,16 +1849,17 @@
             </div>
 
             <div class="tab-panel" id="tab-mouse" data-title="Mouse">
-                <p class="description">Choose how mouse input works. Gesture mappings are preserved when another mode is selected and only run in Gestures mode.</p>
+                <p class="description">Choose how mouse input works. Gesture mappings stay saved in every mode and run in Gestures or Combined mode.</p>
                 <section class="mouse-mode-card" aria-labelledby="mouse-mode-heading">
                     <div><h3 id="mouse-mode-heading">Mouse input mode</h3><p class="description">Right-click behavior is controlled by the selected mode. Hold Shift with right-click to open the native menu.</p></div>
                     <fieldset class="mouse-mode-options"><legend>Choose a mode</legend>
                         <label><input type="radio" name="mouse-mode" value="native"><span><strong>Native</strong><small>Use the browser and page context menus.</small></span></label>
                         <label><input type="radio" name="mouse-mode" value="gestures"><span><strong>Gestures</strong><small>Use saved mouse paths and button gestures.</small></span></label>
                         <label><input type="radio" name="mouse-mode" value="radial"><span><strong>Radial</strong><small>Open a customizable shortcut menu with right-click.</small></span></label>
+                        <label><input type="radio" name="mouse-mode" value="combined"><span><strong>Combined</strong><small>Tap for the native menu; hold for Radial; move while holding for a gesture.</small></span></label>
                     </fieldset>
-                    <label class="mouse-inline-control"><input id="mouse-quick-radial" type="checkbox" />Replace regular right-click with the radial menu</label>
-                    <p class="description">When Radial mode is active, an ordinary right-click opens the menu immediately; holding right-click still opens it, and Shift keeps the native menu.</p>
+                    <label class="mouse-inline-control" id="mouse-quick-radial-row"><input id="mouse-quick-radial" type="checkbox" />In Radial mode, open the radial menu on a quick click</label>
+                    <p id="mouse-mode-help" class="description">Radial mode uses the quick-click option below. Combined mode uses a quick tap for the native menu, a stationary hold for Radial, and movement during the hold for a gesture. Shift + right-click always opens the native menu.</p>
                     <div class="mouse-apply-row"><button id="mouse-mode-apply" type="button" class="primary-button" disabled>Apply Mouse settings</button><span class="description">Saves the selected mode and radial settings.</span></div>
                     <p id="mouse-mode-status" class="description" role="status" aria-live="polite">Loading Mouse settings…</p>
                     <p id="mouse-mode-note" class="description">Gesture mappings remain available below while another mode is selected.</p>
@@ -1898,93 +1940,38 @@
                 </section>
                 <dialog id="mouse-delete-dialog" class="mouse-delete-dialog"><form method="dialog"><h3>Remove shortcut?</h3><p id="mouse-delete-entry-description"></p><div class="mouse-action-row"><button id="mouse-delete-cancel" type="button" class="secondary-button">Keep item</button><button id="mouse-delete-confirm" type="button" class="danger-button">Remove from draft</button></div></form></dialog>
                 <dialog id="mouse-reset-dialog" class="mouse-delete-dialog"><form method="dialog"><h3>Restore all Mouse defaults?</h3><p>This replaces the Mouse draft with the built-in Gestures mode, radial values, and shortcut tree. Nothing is saved until you select Apply.</p><div class="mouse-action-row"><button id="mouse-reset-cancel" type="button" class="secondary-button">Cancel</button><button id="mouse-reset-confirm" type="button" class="danger-button">Restore draft defaults</button></div></form></dialog>
-                <section class="gesture-settings-section"><h3>Gesture mappings</h3><p class="description">These saved mappings run only while Gestures mode is selected. You can edit them without changing the selected mouse mode.</p>
+                <section class="gesture-settings-section"><div class="gesture-section-heading"><div><h3>Gesture mappings</h3><p class="description">Mappings stay available in all modes. Choose one to preview, edit, or draw its path.</p></div></div>
                 <div class="gesture-editor-layout">
-                    <section class="gesture-card gesture-command-card" aria-labelledby="gesture-command-title">
+                    <section class="gesture-card gesture-command-card" aria-labelledby="gesture-mappings-title">
                         <div class="gesture-section-heading">
-                            <div>
-                                <h3 id="gesture-command-title">Browser commands</h3>
-                                <p class="description">Search the available actions and choose one for a gesture.</p>
-                            </div>
-                            <button id="gesture-add-binding" class="primary-button" type="button" disabled>Add gesture</button>
+                            <h3 id="gesture-mappings-title">Defined gestures</h3>
+                            <div class="gesture-list-actions"><button id="gesture-add-binding" class="secondary-button gesture-icon-button" type="button" aria-label="Add gesture" title="Add gesture">+</button><button id="gesture-mapping-remove" class="secondary-button gesture-icon-button" type="button" aria-label="Remove selected gesture" title="Remove selected gesture" disabled>−</button></div>
                         </div>
-                        <label for="gesture-command-search">Search commands</label>
-                        <input id="gesture-command-search" type="search" autocomplete="off" placeholder="Find an action" />
-                        <p id="gesture-command-status" class="description" role="status" aria-live="polite">Loading available commands…</p>
-                        <div id="gesture-command-list" class="gesture-command-list" role="listbox" aria-label="Available browser commands"></div>
-                        <div class="gesture-mappings-section">
-                            <div class="gesture-section-heading">
-                                <h4>Gesture mappings</h4>
-                                <button id="gesture-mapping-remove" class="secondary-button" type="button" disabled>Remove selected</button>
-                            </div>
-                            <div id="gesture-binding-list" role="listbox" aria-label="Gesture mappings"></div>
-                        </div>
+                        <div id="gesture-binding-list" role="listbox" aria-label="Defined gesture mappings"></div>
+                        <button id="gesture-restore-mappings" class="secondary-button" type="button">Restore defaults</button>
                     </section>
 
                     <section class="gesture-card gesture-workbench" aria-labelledby="gesture-workbench-title">
-                        <h3 id="gesture-workbench-title">Mouse and path editor</h3>
-                        <div class="gesture-workbench-top">
-                            <div class="gesture-mouse-wrap">
-                                <p class="description">Select a button to enable its gesture type.</p>
-                                <div class="gesture-mouse" role="group" aria-label="Mouse gesture controls">
-                                    <button id="gesture-mouse-left" class="gesture-mouse-button" type="button" aria-pressed="false">
-                                        <span>Left</span><small>Alt + drag</small>
-                                    </button>
-                                    <button id="gesture-mouse-right" class="gesture-mouse-button" type="button" aria-pressed="true">
-                                        <span>Right</span><small>Draw path</small>
-                                    </button>
-                                    <span class="gesture-mouse-wheel" aria-hidden="true"></span>
-                                </div>
-                            </div>
-                            <div class="gesture-selected-command">
-                                <label for="gesture-binding-command">Command for this mapping</label>
-                                <select id="gesture-binding-command"></select>
-                                <p id="gesture-command-detail" class="description">Choose a command from the list.</p>
-                            </div>
-                        </div>
+                        <div class="gesture-section-heading"><div><h3 id="gesture-workbench-title">Selected gesture</h3><p id="gesture-command-detail" class="description">Select a mapping or add a gesture.</p></div><button id="gesture-record-open" class="secondary-button" type="button" disabled>Edit path</button></div>
+                        <div class="gesture-selected-command"><label for="gesture-binding-command">Command</label><select id="gesture-binding-command"></select></div>
                         <div id="gesture-selected-mapping" class="gesture-selected-mapping">
-                            <div class="gesture-mapping-fields">
-                                <label for="gesture-binding-trigger">Gesture type</label>
-                                <select id="gesture-binding-trigger">
-                                    <option value="stroke">Direction path</option>
-                                    <option value="rocker">Button rocker</option>
-                                    <option value="wheel">Mouse wheel</option>
-                                </select>
-                                <label for="gesture-binding-sequence">Direction</label>
-                                <select id="gesture-binding-sequence"></select>
-                                <label class="inline-container" for="gesture-binding-over-link">
-                                    <span>Apply when starting over a link</span>
-                                    <input id="gesture-binding-over-link" type="checkbox" />
-                                </label>
-                            </div>
-                            <figure>
-                                <figcaption>Path preview</figcaption>
-                                <ol id="gesture-preview-path" class="gesture-path-preview" aria-label="Gesture path"></ol>
-                                <p id="gesture-preview-description" class="description">Choose a mapping to preview its path.</p>
-                            </figure>
+                            <p id="gesture-preview-description" class="description">Choose a mapping to preview its path.</p>
+                            <ol id="gesture-preview-path" class="gesture-path-preview" aria-label="Gesture path" hidden></ol>
                         </div>
                         <div class="gesture-recorder" aria-labelledby="gesture-recorder-title">
-                            <div class="gesture-section-heading">
-                                <div>
-                                    <h4 id="gesture-recorder-title">Record a path</h4>
-                                    <p class="description">Choose a stroke mapping, select Start, then drag with the left button in the pad. This records a draft only; it never runs a browser command.</p>
-                                </div>
-                                <button id="gesture-record-open" class="secondary-button" type="button" disabled>Start recording</button>
-                            </div>
-                            <div id="gesture-record-pad" tabindex="0" role="group" aria-label="Gesture recording pad. Start recording, then drag with the left mouse button. Press Escape to cancel.">
+                            <div class="gesture-section-heading"><div><h4 id="gesture-recorder-title">Path preview and drawing area</h4><p class="description">Select Edit path or add a mapping, then drag here. Commands never run while editing.</p></div></div>
+                            <div id="gesture-record-pad" tabindex="0" role="group" aria-label="Gesture path preview and recording pad. Start recording, then drag with the left mouse button. Press Escape to cancel.">
                                 <svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true"><polyline id="gesture-live-trail" points="" /></svg>
-                                <span id="gesture-record-hint">Select a stroke mapping and Start recording</span>
+                                <span id="gesture-record-hint">Select a stroke mapping to preview or edit its path</span>
                             </div>
-                            <div class="gesture-recorder-footer">
-                                <p id="gesture-record-preview" role="status" aria-live="polite">No path recorded yet</p>
-                                <div class="button-container">
-                                    <button id="gesture-record-cancel" class="secondary-button" type="button" disabled>Cancel recording</button>
-                                    <button id="gesture-record-save" class="primary-button" type="button" disabled>Use this path</button>
-                                </div>
-                            </div>
+                            <div class="gesture-recorder-footer"><p id="gesture-record-preview" role="status" aria-live="polite">Select a stroke gesture to preview its path.</p><div class="button-container"><button id="gesture-record-cancel" class="secondary-button" type="button" disabled>Cancel</button><button id="gesture-record-save" class="primary-button" type="button" disabled>Use this path</button></div></div>
                         </div>
                     </section>
                 </div>
+                <dialog id="gesture-command-picker" class="gesture-command-picker" aria-labelledby="gesture-command-title">
+                    <div class="dialog-header"><h2 id="gesture-command-title">Add a gesture</h2><button id="gesture-command-picker-close" class="secondary-button" type="button">Cancel</button></div>
+                    <div class="dialog-body"><p class="description">Search for a command. Choosing one starts path recording immediately.</p><label for="gesture-command-search">Search commands</label><input id="gesture-command-search" type="search" autocomplete="off" placeholder="Find an action" /><p id="gesture-command-status" class="description" role="status" aria-live="polite">Loading available commands…</p><div id="gesture-command-list" class="gesture-command-list" role="listbox" aria-label="Available browser commands"></div></div>
+                </dialog>
 
                 <details class="gesture-options" id="gesture-advanced">
                     <summary>Gesture behavior, wheel mappings, and import/export</summary>
@@ -2046,7 +2033,6 @@
                                 </div>
                             </div>
                             <div class="button-container">
-                                <button id="gesture-restore-mappings" class="secondary-button" type="button">Restore default mappings</button>
                                 <button id="gesture-reset-all" class="secondary-button" type="button">Reset all Mouse settings</button>
                             </div>
                         </section>

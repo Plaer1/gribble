@@ -17,6 +17,7 @@ enum class MouseInteractionMode : u8 {
     Native,
     Gestures,
     Radial,
+    Combined,
 };
 
 enum class RadialMenuViewMode : u8 {
