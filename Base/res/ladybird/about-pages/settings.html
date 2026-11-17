@@ -372,6 +372,26 @@
                 margin-bottom: 8px;
             }
 
+            .gesture-mapping-options {
+                margin: 8px 0 12px;
+                padding: 8px 10px;
+                border: 1px solid var(--separator-soft);
+                border-radius: 8px;
+            }
+
+            .gesture-mapping-options > summary {
+                cursor: pointer;
+                color: var(--muted);
+            }
+
+            .gesture-mapping-options[open] > .gesture-mapping-fields {
+                margin-top: 10px;
+            }
+
+            #gesture-binding-sequence[hidden] {
+                display: none;
+            }
+
             #gesture-binding-list {
                 max-height: 520px;
                 min-height: 190px;
@@ -1958,6 +1978,23 @@
                             <p id="gesture-preview-description" class="description">Choose a mapping to preview its path.</p>
                             <ol id="gesture-preview-path" class="gesture-path-preview" aria-label="Gesture path" hidden></ol>
                         </div>
+                        <details id="gesture-mapping-options" class="gesture-mapping-options">
+                            <summary>Mapping options · type and link context</summary>
+                            <div class="gesture-mapping-fields">
+                                <label for="gesture-binding-trigger">Gesture type</label>
+                                <select id="gesture-binding-trigger">
+                                    <option value="stroke">Direction path</option>
+                                    <option value="rocker">Button rocker</option>
+                                    <option value="wheel">Mouse wheel</option>
+                                </select>
+                                <label for="gesture-binding-sequence">Direction or button order</label>
+                                <select id="gesture-binding-sequence" hidden></select>
+                                <label class="inline-container" for="gesture-binding-over-link">
+                                    <span>Apply when starting over a link</span>
+                                    <input id="gesture-binding-over-link" type="checkbox" />
+                                </label>
+                            </div>
+                        </details>
                         <div class="gesture-recorder" aria-labelledby="gesture-recorder-title">
                             <div class="gesture-section-heading"><div><h4 id="gesture-recorder-title">Path preview and drawing area</h4><p class="description">Select Edit path or add a mapping, then drag here. Commands never run while editing.</p></div></div>
                             <div id="gesture-record-pad" tabindex="0" role="group" aria-label="Gesture path preview and recording pad. Start recording, then drag with the left mouse button. Press Escape to cancel.">

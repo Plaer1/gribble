@@ -9,6 +9,7 @@ const timeoutInput = document.querySelector("#gesture-timeout");
 const bindingList = document.querySelector("#gesture-binding-list");
 const wheelBindingList = document.querySelector("#gesture-wheel-list");
 const advancedDetails = document.querySelector("#gesture-advanced");
+const mappingOptions = document.querySelector("#gesture-mapping-options");
 const bindingCommand = document.querySelector("#gesture-binding-command");
 const bindingTrigger = document.querySelector("#gesture-binding-trigger");
 const bindingSequence = document.querySelector("#gesture-binding-sequence");
@@ -385,6 +386,8 @@ function renderSelectedBinding()
     const binding = draft.bindings[selectedIndex];
     if (binding?.trigger === "wheel")
         advancedDetails.open = true;
+    if (binding && binding.trigger !== "stroke")
+        mappingOptions.open = true;
     const empty = !binding;
     for (const control of [bindingCommand, bindingTrigger, bindingSequence, bindingOverLink, recordOpen, recordCancel, document.querySelector("#gesture-mapping-remove")])
         control.disabled = empty;
