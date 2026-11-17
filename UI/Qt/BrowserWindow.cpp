@@ -67,6 +67,7 @@
 #include <QAbstractButton>
 #include <QActionGroup>
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QColor>
 #include <QContextMenuEvent>
@@ -7953,13 +7954,24 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
             && static_cast<size_t>(tab_count()) >= tab_settings.confirm_close_tab_threshold) {
             m_close_many_tabs_confirmation_in_progress = true;
             QPointer<BrowserWindow> weak_this = this;
-            auto response = QMessageBox::question(this, "Close Tabs", qformatted("Close this window and its {} tabs?", tab_count()), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+            auto* confirmation = new QMessageBox(QMessageBox::Question, "Close Tabs", qformatted("Close this window and its {} tabs?", tab_count()), QMessageBox::Yes | QMessageBox::Cancel, this);
+            confirmation->setDefaultButton(QMessageBox::Cancel);
+            auto* never_ask_again = new QCheckBox("Never ask me again");
+            confirmation->setCheckBox(never_ask_again);
+            auto response = confirmation->exec();
             if (!weak_this)
                 return;
+            auto disable_future_confirmations = never_ask_again->isChecked();
+            delete confirmation;
             weak_this->m_close_many_tabs_confirmation_in_progress = false;
             if (response != QMessageBox::Yes) {
                 event->ignore();
                 return;
+            }
+            if (disable_future_confirmations) {
+                auto updated_tab_settings = Application::settings().tab_settings();
+                updated_tab_settings.confirm_close_tabs = false;
+                Application::settings().set_tab_settings(updated_tab_settings);
             }
             weak_this->m_close_many_tabs_confirmed = true;
         }

@@ -1132,6 +1132,7 @@ TEST_CASE(tab_state_settings_preserve_legacy_defaults_and_roundtrip_new_modes)
     input.set("includeActiveTabInInitialSelection"sv, false);
     input.set("tilingEnabled"sv, true);
     input.set("showTitleBarOnEachTile"sv, false);
+    input.set("confirmCloseTabs"sv, false);
     parsed = WebView::Settings::parse_tab_settings(JsonValue { input }, legacy);
     EXPECT_EQ(parsed.audio_policy, WebView::TabAudioPolicy::PrioritizeActive);
     EXPECT_EQ(parsed.cycle_order, WebView::TabCycleOrder::RecentlyUsed);
@@ -1154,6 +1155,7 @@ TEST_CASE(tab_state_settings_preserve_legacy_defaults_and_roundtrip_new_modes)
     EXPECT(!parsed.include_active_tab_in_initial_selection);
     EXPECT(parsed.tiling_enabled);
     EXPECT(!parsed.show_title_bar_on_each_tile);
+    EXPECT(!parsed.confirm_close_tabs);
 
     remove_settings_file();
     {
@@ -1166,6 +1168,7 @@ TEST_CASE(tab_state_settings_preserve_legacy_defaults_and_roundtrip_new_modes)
     EXPECT_EQ(reloaded.tab_settings().cycler_presentation, WebView::TabCyclerPresentation::Thumbnails);
     EXPECT_EQ(reloaded.tab_settings().load_progress_mode, WebView::TabLoadProgressMode::ProgressBar);
     EXPECT_EQ(reloaded.tab_settings().inactive_tab_days, 12);
+    EXPECT(!reloaded.tab_settings().confirm_close_tabs);
     remove_settings_file();
 }
 
