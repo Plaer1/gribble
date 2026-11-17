@@ -188,6 +188,7 @@ function localEmojiAssetList() {
 function createEmojiSpriteCache(documentObject, spriteCache = new Map()) {
   const ImageClass = documentObject?.defaultView?.Image;
   let loading = 0;
+  let lastActivity = -Infinity;
   let spritePixels = 0;
   let closed = false;
   const glowSprites = new Map();
@@ -222,8 +223,10 @@ function createEmojiSpriteCache(documentObject, spriteCache = new Map()) {
     const image = new ImageClass();
     image.decoding = 'async';
     loading += 1;
+    lastActivity = documentObject.defaultView?.performance?.now?.() ?? Date.now();
     image.onload = () => {
       loading -= 1;
+      lastActivity = documentObject.defaultView?.performance?.now?.() ?? Date.now();
       if (closed) return;
       if (spriteCache.get(asset.key) !== entry || !image.naturalWidth || !image.naturalHeight) {
         LOCAL_EMOJI_INVALIDATORS.forEach(invalidate => invalidate());
@@ -251,6 +254,7 @@ function createEmojiSpriteCache(documentObject, spriteCache = new Map()) {
     };
     image.onerror = () => {
       loading -= 1;
+      lastActivity = documentObject.defaultView?.performance?.now?.() ?? Date.now();
       if (closed) return;
       entry.status = 'failed';
       LOCAL_EMOJI_INVALIDATORS.forEach(invalidate => invalidate());
@@ -294,6 +298,10 @@ function createEmojiSpriteCache(documentObject, spriteCache = new Map()) {
     },
     get pixelCount() { return spritePixels; },
     get entryCount() { return spriteCache.size; },
+    get isWarming() {
+      const now = documentObject.defaultView?.performance?.now?.() ?? Date.now();
+      return loading > 0 || now - lastActivity < 250;
+    },
   };
 }
 
@@ -2152,6 +2160,10 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     probeRaf = windowObject.requestAnimationFrame(() => {
       probeRaf = 0;
       if (!shouldRun()) return;
+      if (emojiSprites?.isWarming) {
+        lateProbeCount = 0;
+        return;
+      }
       const elapsed = Math.max(0, windowObject.performance.now() - startedAt);
       probeCost = probeCost ? probeCost * .7 + elapsed * .3 : elapsed;
       if (elapsed > LATE_PAINT_THRESHOLD_MS) lateProbeCount += 1;
