@@ -750,7 +750,9 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     stack_strip->set_icon_provider([this](WebView::SessionTabId id) -> QIcon {
         if (auto icon = m_tab_favicons.get(id); icon.has_value())
             return icon.value();
-        return {};
+        // A sleeping tab with no saved favicon still gets the browser's local globe
+        // icon. This provider never looks up history or materializes the tab.
+        return m_tab_favicon_fallback;
     });
     stack_strip->set_audio_provider([this](WebView::SessionTabId id) -> Optional<TabStripView::AudioState> {
         auto* tab = tab_host_for_id(id);
@@ -2816,6 +2818,8 @@ void BrowserWindow::initialize_tab(Tab* tab)
     QObject::connect(tab, &QObject::destroyed, this, [this, tab, tab_id] {
         m_logical_id_by_tab.remove(tab);
         m_opener_by_tab.remove(tab_id);
+        if (!tab_host_for_id(tab_id))
+            m_tab_favicons.remove(tab_id);
         m_background_tabs_from_related_tab.remove(tab_id);
         m_recently_used_tab_ids.remove_all_matching([&](auto candidate) { return candidate == tab_id; });
         fullscreen_mode().tab_destroyed(tab);
@@ -2840,6 +2844,12 @@ void BrowserWindow::initialize_tab(Tab* tab)
         if (auto* popup = m_tabs_container->tab_strip().compact_stack_popup_strip())
             popup->refresh_loading_activity();
     });
+
+    // Deferred hosts are initialized before insertion and do not emit favicon_changed
+    // from their constructor. Seed the projection cache directly so restored and
+    // hibernated tabs keep their last known icon while their pages stay asleep.
+    if (!tab->tab_icon().isNull())
+        m_tab_favicons.set(tab_id, tab->tab_icon());
 
     if (tab->is_loaded())
         initialize_tab_view(tab);
@@ -5071,6 +5081,7 @@ void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, 
     if (tab->is_loaded())
         tab->view().finish_window_move();
     target_window.initialize_tab(tab);
+    m_tab_favicons.remove(*id);
     auto new_index = target_order_after.find_first_index(*id);
     VERIFY(new_index.has_value());
     target_window.m_tabs_container->insert_tab(static_cast<int>(*new_index), tab, tab->title());
@@ -5397,6 +5408,7 @@ void BrowserWindow::move_root_stack_to_window(WebView::StackId stack_id, Browser
         if (tab->is_loaded())
             tab->view().finish_window_move();
         target_window.initialize_tab(tab);
+        m_tab_favicons.remove(id);
         auto target_index = target_tabs_after.find_first_index(id);
         VERIFY(target_index.has_value());
         target_window.m_tabs_container->insert_tab(static_cast<int>(*target_index), tab, tab->title());
@@ -6553,7 +6565,9 @@ void BrowserWindow::tab_favicon_changed(int index, QIcon const& icon)
 
 void BrowserWindow::update_chrome_style()
 {
-    auto const& chrome = Theme::chrome(Theme::chrome_palette(*this));
+    auto const& chrome_palette = Theme::chrome_palette(*this);
+    auto const& chrome = Theme::chrome(chrome_palette);
+    m_tab_favicon_fallback = create_chrome_icon(ChromeIcon::Globe, chrome_palette);
     statusBar()->setVisible(Application::settings().appearance().show_status_bar);
     auto status_palette = statusBar()->palette();
     status_palette.setColor(QPalette::Window, chrome.toolbar);
@@ -6563,6 +6577,10 @@ void BrowserWindow::update_chrome_style()
     statusBar()->setAutoFillBackground(true);
     menuBar()->setStyleSheet(ChromeStyle::menu_bar_style_sheet(Theme::chrome_palette(*this)));
     update_tab_cycler_chrome();
+    if (m_tabs_container) {
+        for (auto* strip : m_tabs_container->tab_strip().visible_projection_views())
+            strip->viewport()->update();
+    }
     if (m_ladybird_menu_zoom_row)
         m_ladybird_menu_zoom_row->setStyleSheet(ChromeStyle::menu_zoom_row_style_sheet());
     update_ladybird_menu_zoom_icons();

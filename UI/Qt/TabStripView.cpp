@@ -1426,6 +1426,12 @@ void TabStripView::paintEvent(QPaintEvent* event)
             auto* stack = m_model.stack({ item.id.value });
             if (!stack)
                 continue;
+            // A stack header stands in for its last active tab when the group is collapsed.
+            // Mirror that tab's sleep cue so the state remains visible without expanding the stack.
+            if (stack->last_active_tab.has_value()) {
+                if (auto const* active = m_model.tab(stack->last_active_tab.value()); active && active->window_id == m_window_id)
+                    hibernated = active->lifecycle == WebView::TabLifecycle::Hibernated || active->lifecycle == WebView::TabLifecycle::Dormant;
+            }
             stack_accent = palette().color(QPalette::Highlight);
             if (!stack->color.is_empty()) {
                 auto color_bytes = stack->color.bytes_as_string_view();
@@ -1464,8 +1470,6 @@ void TabStripView::paintEvent(QPaintEvent* event)
             }
             hibernated = tab->lifecycle == WebView::TabLifecycle::Hibernated || tab->lifecycle == WebView::TabLifecycle::Dormant;
             loading = m_loading_provider && m_loading_provider(tab->id);
-            if (tab->lifecycle == WebView::TabLifecycle::Hibernated)
-                label.prepend(reduced_emojis ? QStringLiteral("zZ ") : QStringLiteral("💤 "));
             if (m_icon_provider)
                 icon = m_icon_provider(tab->id);
         }
@@ -1501,18 +1505,26 @@ void TabStripView::paintEvent(QPaintEvent* event)
         auto minimum_title_width = painter.fontMetrics().horizontalAdvance(QStringLiteral("M"));
         bool compact_icon_only = m_axis == Axis::Horizontal && m_presentation_options.compact_tab_titles
             && !horizontal_item_is_active(index) && !icon.isNull();
-        bool prefer_dense_title = item.id.kind == WebView::ModelItemId::Kind::Tab && m_axis == Axis::Horizontal && !compact_icon_only && !loading
+        bool draw_sleep_indicator = hibernated;
+        bool prefer_dense_title = item.id.kind == WebView::ModelItemId::Kind::Tab && m_axis == Axis::Horizontal && !compact_icon_only && !loading && !draw_sleep_indicator
             && !label.isEmpty() && !icon.isNull()
             && text_rect.width() < icon_size + 6 + minimum_title_width;
         bool draw_favicon = !icon.isNull() && !prefer_dense_title;
+        bool sleep_indicator_has_own_slot = draw_sleep_indicator && draw_favicon
+            && text_rect.width() >= icon_size * 2 + 12 + minimum_title_width;
+        bool overlay_sleep_indicator = draw_sleep_indicator && draw_favicon && !sleep_indicator_has_own_slot;
         bool draw_stack_fallback = is_stack_header && icon.isNull();
         painter.save();
         painter.setClipRect(rect);
-        if (draw_favicon || draw_stack_fallback || (loading && (m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress
+        if (draw_sleep_indicator || draw_favicon || draw_stack_fallback || (loading && (m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconProgress
                                              || m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner))) {
             QRect icon_rect { text_rect.left(), text_rect.center().y() - icon_size / 2, icon_size, icon_size };
             if (draw_favicon) {
                 icon.paint(&painter, icon_rect, Qt::AlignCenter, hibernated && m_presentation_options.dim_hibernated_tabs && !selected ? QIcon::Disabled : QIcon::Normal);
+            } else if (draw_sleep_indicator) {
+                // Without a favicon, use the leading icon slot so the cue remains visible in narrow rows.
+                painter.setPen(foreground);
+                painter.drawText(icon_rect, Qt::AlignCenter, reduced_emojis ? QStringLiteral("zZ") : QStringLiteral("💤"));
             } else if (draw_stack_fallback) {
                 painter.save();
                 painter.setPen(QPen(palette().color(QPalette::Mid), 1.3));
@@ -1530,7 +1542,28 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 auto span = m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner ? 245 : 110;
                 painter.drawArc(icon_rect.adjusted(1, 1, -1, -1), start_angle * 16, span * 16);
             }
-            if (draw_favicon || draw_stack_fallback)
+            if (sleep_indicator_has_own_slot) {
+                auto sleep_rect = icon_rect.translated(icon_size + 6, 0);
+                painter.setPen(foreground);
+                painter.drawText(sleep_rect, Qt::AlignCenter, reduced_emojis ? QStringLiteral("zZ") : QStringLiteral("💤"));
+            } else if (overlay_sleep_indicator) {
+                // In a tight row, retain the favicon and put a compact, high-contrast cue over its corner.
+                QRect badge_rect(icon_rect.right() - 10, icon_rect.bottom() - 8, 12, 9);
+                auto badge_background = selected ? palette().color(QPalette::Highlight) : palette().color(QPalette::Base);
+                auto badge_foreground = selected ? palette().color(QPalette::HighlightedText) : foreground;
+                painter.save();
+                painter.setPen(QPen(badge_foreground, 0.8));
+                painter.setBrush(badge_background);
+                painter.drawRoundedRect(badge_rect, 3, 3);
+                auto badge_font = painter.font();
+                badge_font.setPixelSize(7);
+                painter.setFont(badge_font);
+                painter.drawText(badge_rect.adjusted(0, -1, 0, 0), Qt::AlignCenter, reduced_emojis ? QStringLiteral("zZ") : QStringLiteral("💤"));
+                painter.restore();
+            }
+            if (draw_favicon || draw_sleep_indicator || draw_stack_fallback)
+                text_rect.adjust(icon_size + 6, 0, 0, 0);
+            if (sleep_indicator_has_own_slot)
                 text_rect.adjust(icon_size + 6, 0, 0, 0);
         }
         if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_tab_thumbnails) {

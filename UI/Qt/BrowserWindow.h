@@ -618,6 +618,7 @@ private:
     static constexpr size_t AUTOMATIC_HIBERNATIONS_PER_TICK = 4;
     // Favicons outlive a tab's live host so a hibernated or dormant tab keeps its icon in the strip.
     HashMap<WebView::SessionTabId, QIcon> m_tab_favicons;
+    QIcon m_tab_favicon_fallback;
     // The widget the last left button press in the window landed on, so a double click can tell whether its first
     // click landed on the same widget as its second.
     QPointer<QWidget> m_last_left_press_widget;
