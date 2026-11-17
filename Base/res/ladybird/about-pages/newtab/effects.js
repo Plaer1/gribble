@@ -1045,6 +1045,7 @@ return createLcarsScanner;
 const MAX_DPR = 1.75;
 const MAX_PIXELS = 1_800_000;
 const BACKPRESSURE_PIXELS = 600_000;
+const BACKPRESSURE_MIN_INTERVAL = 200;
 const MAX_BACKPRESSURE_INTERVAL = 300;
 const MAX_FRAME_DELTA = 500;
 const LATE_PAINT_THRESHOLD_MS = 40;
@@ -2142,7 +2143,8 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     frameTimer = windowObject.setTimeout(() => {
       frameTimer = 0;
       if (shouldRun()) raf = windowObject.requestAnimationFrame(frame);
-    }, backpressureActive ? Math.max(frameInterval(), Math.min(MAX_BACKPRESSURE_INTERVAL, probeCost * 3)) : frameInterval());
+    }, backpressureActive ? Math.max(frameInterval(), BACKPRESSURE_MIN_INTERVAL,
+      Math.min(MAX_BACKPRESSURE_INTERVAL, probeCost * 3)) : frameInterval());
   }
 
   function probePaint(startedAt) {
