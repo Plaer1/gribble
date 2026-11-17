@@ -2225,7 +2225,9 @@ export function createDashboardEffect({ host, preferences, windowObject = global
   return {
     updatePreferences(next) {
       const normalized = normalizePreferences(next);
-      if (JSON.stringify(normalized) === JSON.stringify(current)) return;
+      const palette = effectPalette(host, documentObject, normalized.color);
+      if (JSON.stringify(normalized) === JSON.stringify(current)
+          && (!state || JSON.stringify(palette) === JSON.stringify(state.palette))) return;
       current = normalized;
       reconcile();
     },
