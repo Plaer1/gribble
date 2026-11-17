@@ -1547,18 +1547,15 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 painter.setPen(foreground);
                 painter.drawText(sleep_rect, Qt::AlignCenter, reduced_emojis ? QStringLiteral("zZ") : QStringLiteral("💤"));
             } else if (overlay_sleep_indicator) {
-                // In a tight row, retain the favicon and put a compact, high-contrast cue over its corner.
-                QRect badge_rect(icon_rect.right() - 10, icon_rect.bottom() - 8, 12, 9);
-                auto badge_background = selected ? palette().color(QPalette::Highlight) : palette().color(QPalette::Base);
-                auto badge_foreground = selected ? palette().color(QPalette::HighlightedText) : foreground;
+                // Keep the favicon visible and let the sleep glyph sit directly over it, like a nap cue.
+                // Constrain it to the icon slot so narrow tabs do not lose title space or clip at the row edge.
+                auto sleep_rect = QRect(icon_rect.right() - 12, icon_rect.bottom() - 12, 13, 13);
                 painter.save();
-                painter.setPen(QPen(badge_foreground, 0.8));
-                painter.setBrush(badge_background);
-                painter.drawRoundedRect(badge_rect, 3, 3);
                 auto badge_font = painter.font();
-                badge_font.setPixelSize(7);
+                badge_font.setPixelSize(reduced_emojis ? 11 : 13);
                 painter.setFont(badge_font);
-                painter.drawText(badge_rect.adjusted(0, -1, 0, 0), Qt::AlignCenter, reduced_emojis ? QStringLiteral("zZ") : QStringLiteral("💤"));
+                painter.setPen(foreground);
+                painter.drawText(sleep_rect, Qt::AlignCenter, reduced_emojis ? QStringLiteral("zZ") : QStringLiteral("💤"));
                 painter.restore();
             }
             if (draw_favicon || draw_sleep_indicator || draw_stack_fallback)
