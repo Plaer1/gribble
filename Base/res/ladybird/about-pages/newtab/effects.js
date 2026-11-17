@@ -1813,10 +1813,11 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
     if (reducedMotion) {
       stepJunctionRain(rain, { controls: rain.controls, reduced: true, hitAt: obstacleCache?.hitAt, random });
     } else while (deltaMs > 0) {
-      const deltaSeconds = Math.min(50, deltaMs) / 1000;
+      const stepMs = Math.min(50, deltaMs);
+      const deltaSeconds = stepMs / 1000;
       stepJunctionRain(rain, { controls: rain.controls, deltaSeconds, reduced: reducedMotion,
         hitAt: obstacleCache?.hitAt, random });
-      deltaMs -= deltaSeconds * 1000;
+      deltaMs -= stepMs;
     }
     const drops = rain.drops;
     context.textBaseline = 'alphabetic'; context.textAlign = 'left';
