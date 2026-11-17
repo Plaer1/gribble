@@ -1541,11 +1541,10 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 painter.drawArc(icon_rect.adjusted(1, 1, -1, -1), start_angle * 16, span * 16);
             }
             if (overlay_sleep_indicator) {
-                // Keep the favicon visible and place the sleep glyph over its top-right corner.
-                // Constrain it to the icon slot so narrow tabs retain their title space.
-                auto sleep_rect = QRect(icon_rect.right() - 12, icon_rect.top(), 13, 13);
+                // Let the transparent sleep glyph peek out from the favicon's top-right corner.
+                // Its right edge stays within the six-pixel icon/title gap, even in narrow tabs.
+                auto sleep_rect = QRect(icon_rect.right() - 7, icon_rect.top() - 4, 14, 13);
                 painter.save();
-                painter.setClipRect(icon_rect);
                 auto badge_font = painter.font();
                 badge_font.setPixelSize(reduced_emojis ? 11 : 13);
                 painter.setFont(badge_font);

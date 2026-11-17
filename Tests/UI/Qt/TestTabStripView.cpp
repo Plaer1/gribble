@@ -1075,6 +1075,58 @@ TEST_CASE(drag_preview_uses_leaf_favicon_and_stack_count)
     EXPECT_EQ(image.pixelColor(qRound(212 * device_ratio), card_center_y), view.palette().color(QPalette::Highlight));
 }
 
+TEST_CASE(sleep_glyph_peeks_out_of_favicon_top_right_in_normal_and_narrow_tabs)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "Sleeping page"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Dormant },
+        { .id = 2, .window_id = 1, .title = "Live page"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+    }));
+
+    Ladybird::TabStripView view(model, 1);
+    Ladybird::TabStripView::PresentationOptions options;
+    options.preferred_horizontal_item_width = 140;
+    options.active_tab_minimum_width = 50;
+    options.reduced_emojis = true;
+    view.set_presentation_options(options);
+    QPixmap favicon(16, 16);
+    favicon.fill(Qt::red);
+    view.set_icon_provider([&](auto) { return QIcon(favicon); });
+    view.set_projection(Ladybird::TabStripView::Axis::Horizontal, {}, false);
+    view.show();
+
+    for (auto width : { 280, 90 }) {
+        view.resize(width, 32);
+        QApplication::processEvents();
+        auto global_rect = view.item_rect_global(ModelItemId::tab(1));
+        ASSERT(global_rect.has_value());
+        QRect item_rect { view.viewport()->mapFromGlobal(global_rect->topLeft()), global_rect->size() };
+        auto image = QImage(view.viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+        view.viewport()->render(&image);
+
+        // The leading icon begins after the card's two-pixel inset and the text's eight-pixel inset.
+        auto icon_left = item_rect.left() + 10;
+        auto icon_top = item_rect.center().y() - 8;
+        auto base = view.palette().color(QPalette::Base);
+        bool glyph_peeks_above_icon = false;
+        bool glyph_peeks_right_of_icon = false;
+        for (int y = max(0, icon_top - 4); y < icon_top; ++y) {
+            for (int x = icon_left + 8; x <= icon_left + 21; ++x) {
+                if (image.rect().contains(x, y) && image.pixelColor(x, y) != base)
+                    glyph_peeks_above_icon = true;
+            }
+        }
+        for (int y = max(0, icon_top - 4); y <= icon_top + 8; ++y) {
+            for (int x = icon_left + 16; x <= icon_left + 21; ++x) {
+                if (image.rect().contains(x, y) && image.pixelColor(x, y) != base)
+                    glyph_peeks_right_of_icon = true;
+            }
+        }
+        EXPECT(glyph_peeks_above_icon);
+        EXPECT(glyph_peeks_right_of_icon);
+    }
+}
+
 TEST_CASE(selection_keyboard_and_close_callbacks_use_stable_ids)
 {
     TabModel model;
