@@ -309,7 +309,11 @@ bool GestureInputFilter::handle_press(QMouseEvent& event)
                                     && !combined_shift_native && configuration.enabled && (configuration.right_button_enabled || configuration.rocker_enabled))
         || is_alt_left_gesture;
     auto link = qualifies_for_buffer ? hovered_link() : Optional<URL::URL> {};
-    auto result = m_recognizer.press(button, point, monotonic_time_ms(), event.modifiers().testFlag(Qt::AltModifier), link.has_value());
+    GestureRecognizer::Result result;
+    if (combined_shift_native)
+        m_recognizer.cancel(GestureRecognizer::CancelReason::Explicit, monotonic_time_ms());
+    else
+        result = m_recognizer.press(button, point, monotonic_time_ms(), event.modifiers().testFlag(Qt::AltModifier), link.has_value());
 
     if (result.command.has_value() || result.consumed) {
         auto should_cancel_page_press = m_forwarded_left_press;

@@ -223,6 +223,31 @@ TEST_CASE(combined_multidirection_stroke_continues_after_initial_claim)
     EXPECT_EQ(target.releases, 0);
 }
 
+TEST_CASE(combined_shift_right_does_not_complete_pending_rocker_or_cancel_left_click)
+{
+    Target target;
+    int commands = 0;
+    int cancellations = 0;
+    Filter::Callbacks callbacks;
+    callbacks.is_combined_mode = [] { return true; };
+    callbacks.cancel_page_press = [&] { ++cancellations; };
+    callbacks.on_command = [&](String, Optional<URL::URL>) { ++commands; };
+    auto configuration = Recognizer::default_configuration();
+    configuration.bindings.clear();
+    configuration.bindings.append({ Web::Interaction::GestureTrigger::Rocker, "LR"_string, false, "COMMAND_PAGE_BACK"_string });
+    Filter filter(target, move(configuration), move(callbacks));
+
+    send_press(target, Qt::LeftButton, Qt::LeftButton);
+    send_press(target, Qt::RightButton, Qt::LeftButton | Qt::RightButton, Qt::ShiftModifier);
+    send_release(target, Qt::RightButton, Qt::LeftButton);
+    send_release(target, Qt::LeftButton);
+
+    EXPECT_EQ(commands, 0);
+    EXPECT_EQ(cancellations, 0);
+    EXPECT_EQ(target.presses, 2);
+    EXPECT_EQ(target.releases, 2);
+}
+
 TEST_CASE(double_click_press_is_buffered_for_gesture_recognition)
 {
     Fixture fixture;
