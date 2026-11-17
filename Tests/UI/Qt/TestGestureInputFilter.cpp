@@ -248,6 +248,43 @@ TEST_CASE(combined_shift_right_does_not_complete_pending_rocker_or_cancel_left_c
     EXPECT_EQ(target.releases, 2);
 }
 
+TEST_CASE(combined_right_left_rocker_cancels_radial_hold_and_right_page_press)
+{
+    auto run_case = [](bool bind_rocker) {
+        Target target;
+        int commands = 0;
+        int cancellations = 0;
+        int radial_claim_cancellations = 0;
+        Filter::Callbacks callbacks;
+        callbacks.is_combined_mode = [] { return true; };
+        callbacks.on_combined_right_gesture_claim = [&] { ++radial_claim_cancellations; };
+        callbacks.cancel_page_press = [&] { ++cancellations; };
+        callbacks.on_command = [&](String command, Optional<URL::URL>) {
+            EXPECT_EQ(command, "COMMAND_PAGE_BACK"sv);
+            ++commands;
+        };
+        auto configuration = Recognizer::default_configuration();
+        configuration.bindings.clear();
+        if (bind_rocker)
+            configuration.bindings.append({ Web::Interaction::GestureTrigger::Rocker, "RL"_string, false, "COMMAND_PAGE_BACK"_string });
+        Filter filter(target, move(configuration), move(callbacks));
+
+        send_press(target, Qt::RightButton, Qt::RightButton);
+        send_press(target, Qt::LeftButton, Qt::LeftButton | Qt::RightButton);
+        send_release(target, Qt::LeftButton, Qt::RightButton);
+        send_release(target, Qt::RightButton);
+
+        EXPECT_EQ(commands, bind_rocker ? 1 : 0);
+        EXPECT_EQ(radial_claim_cancellations, 1);
+        EXPECT_EQ(cancellations, 1);
+        EXPECT_EQ(target.presses, 1);
+        EXPECT_EQ(target.releases, 0);
+    };
+
+    run_case(true);
+    run_case(false);
+}
+
 TEST_CASE(double_click_press_is_buffered_for_gesture_recognition)
 {
     Fixture fixture;

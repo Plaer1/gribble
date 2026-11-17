@@ -316,6 +316,7 @@ bool GestureInputFilter::handle_press(QMouseEvent& event)
         result = m_recognizer.press(button, point, monotonic_time_ms(), event.modifiers().testFlag(Qt::AltModifier), link.has_value());
 
     if (result.command.has_value() || result.consumed) {
+        auto combined_right_rocker = m_combined_right_tracking && button == GestureRecognizer::Button::Left;
         auto should_cancel_page_press = m_forwarded_left_press;
         auto command = move(result.command);
         auto command_link = m_buffered_link;
@@ -329,7 +330,23 @@ bool GestureInputFilter::handle_press(QMouseEvent& event)
         m_forwarded_left_press = false;
         m_swallow_left_release = true;
         m_swallow_right_release = true;
+        if (combined_right_rocker) {
+            m_combined_right_tracking = false;
+            m_combined_right_claimed = false;
+            m_combined_right_link.clear();
+            clear_trail();
+        }
         m_recognizer.cancel(GestureRecognizer::CancelReason::Explicit, monotonic_time_ms());
+        QPointer<GestureInputFilter> self(this);
+        if (combined_right_rocker && self->m_callbacks.on_combined_right_gesture_claim) {
+            auto callback = move(self->m_callbacks.on_combined_right_gesture_claim);
+            callback();
+            if (!self)
+                return true;
+            self->m_callbacks.on_combined_right_gesture_claim = move(callback);
+        }
+        if (combined_right_rocker && !self->invoke_cancel_page_press())
+            return true;
         if (should_cancel_page_press && !invoke_cancel_page_press())
             return true;
         suppress_next_mouse_context_menu();
