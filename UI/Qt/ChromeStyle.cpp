@@ -1850,14 +1850,82 @@ QFrame#LadybirdSiteSettingsPopover QLabel#LadybirdSiteSettingsDetail {{
 
 QWidget#LadybirdSiteCustomizationRow {{
     background: {6};
+    border: 1px solid {10};
+    border-radius: 6px;
+}}
+
+QWidget#LadybirdSiteScriptsSection,
+QWidget#LadybirdSiteStylesSection {{
+    background: {9};
     border: 1px solid {2};
-    border-radius: 7px;
+    border-radius: 9px;
+}}
+
+QLabel#LadybirdSiteCustomizationSectionTitle {{
+    color: {0};
+    font-size: 13px;
+    font-weight: 700;
 }}
 
 QLabel#LadybirdSiteCustomizationTitle {{
     color: {0};
     font-size: 12px;
     font-weight: 600;
+}}
+
+QPushButton#LadybirdSiteCustomizationTab {{
+    color: {0};
+    background: {6};
+    border: 1px solid {2};
+    border-radius: 7px;
+    min-height: 27px;
+    max-height: 27px;
+    padding: 0 11px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton#LadybirdSiteCustomizationTab[active="true"] {{
+    color: white;
+    background: {8};
+    border-color: {8};
+}}
+
+QPushButton#LadybirdSiteCustomizationTab:hover {{
+    border-color: {8};
+}}
+
+QPushButton#LadybirdSiteCustomizationLayoutSwitch {{
+    color: {0};
+    background: {6};
+    border: 1px solid {8};
+    border-radius: 7px;
+    min-height: 28px;
+    max-height: 28px;
+    padding: 0 10px;
+    font-size: 11px;
+    font-weight: 650;
+}}
+
+QPushButton#LadybirdSiteCustomizationLayoutSwitch:hover {{
+    background: {7};
+}}
+
+QPushButton#LadybirdSiteSectionAction {{
+    color: {0};
+    background: {6};
+    border: 1px solid {2};
+    border-radius: 5px;
+    min-height: 23px;
+    max-height: 23px;
+    padding: 0 7px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton#LadybirdSiteSectionAction:hover {{
+    border-color: {8};
+    background: {7};
 }}
 
 QFrame#LadybirdSiteSettingsPopover QLabel#LadybirdSiteSettingsSecurity {{
@@ -1927,7 +1995,8 @@ QToolButton#LadybirdPopoverIconButton {{
 }}
 )",
         style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
-        style_sheet_color(panel.separator), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(panel.pressed));
+        style_sheet_color(panel.separator), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(panel.pressed),
+        style_sheet_color(Theme::selected_row()), style_sheet_color(panel.page), style_sheet_color(panel.separator_soft));
 }
 
 QString open_clank_scrollbar_style_sheet()

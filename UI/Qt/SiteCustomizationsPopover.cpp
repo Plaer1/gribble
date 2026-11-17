@@ -23,13 +23,14 @@
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSizePolicy>
+#include <QStyle>
 #include <QToolButton>
 #include <QVBoxLayout>
 
 namespace Ladybird {
 
 static constexpr int CUSTOMIZATIONS_POPOVER_WIDTH = 368;
-static constexpr int CUSTOMIZATIONS_POPOVER_COLUMNS_WIDTH = 680;
+static constexpr int CUSTOMIZATIONS_POPOVER_COLUMNS_WIDTH = 600;
 static constexpr int CUSTOMIZATIONS_POPOVER_MAX_HEIGHT = 520;
 
 static QString qstring_from_ak_string(String const& value)
@@ -69,6 +70,13 @@ static QPushButton* make_link(QWidget& parent, QString const& title)
     button->setCursor(Qt::PointingHandCursor);
     button->setAttribute(Qt::WA_LayoutUsesWidgetRect);
     return button;
+}
+
+static void refresh_button_style(QPushButton& button)
+{
+    button.style()->unpolish(&button);
+    button.style()->polish(&button);
+    button.update();
 }
 
 static QString script_activity_label(String const& state)
@@ -150,6 +158,7 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
     title_stack->addWidget(m_host_label);
     header_layout->addLayout(title_stack, 1);
     m_layout_button = make_link(*header, QStringLiteral("Columns"));
+    m_layout_button->setObjectName("LadybirdSiteCustomizationLayoutSwitch");
     m_layout_button->setAccessibleName(QStringLiteral("Switch site customizations layout"));
     QObject::connect(m_layout_button, &QPushButton::clicked, this, [this] { set_layout_mode(!m_columns_layout); });
     header_layout->addWidget(m_layout_button);
@@ -197,17 +206,19 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
     m_styles_section = new QWidget(body);
     m_styles_section->setObjectName("LadybirdSiteStylesSection");
     auto make_section = [&](QWidget& section, QString const& heading, bool is_style, QVBoxLayout*& rows) {
+        section.setAttribute(Qt::WA_StyledBackground, true);
         auto* layout = new QVBoxLayout(&section);
-        layout->setContentsMargins(8, 2, 8, 2);
-        layout->setSpacing(2);
+        layout->setContentsMargins(7, 6, 7, 6);
+        layout->setSpacing(4);
         auto* header_row = new QHBoxLayout;
         header_row->setContentsMargins(0, 0, 0, 0);
         auto* section_title = new QLabel(heading, &section);
-        section_title->setObjectName("LadybirdSiteSettingsHost");
+        section_title->setObjectName("LadybirdSiteCustomizationSectionTitle");
         section_title->setMinimumWidth(0);
         section_title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         header_row->addWidget(section_title, 1);
         auto* new_button = make_link(section, QStringLiteral("New"));
+        new_button->setObjectName("LadybirdSiteSectionAction");
         new_button->setAccessibleName(QStringLiteral("Create a new %1").arg(is_style ? QStringLiteral("user style") : QStringLiteral("user script")));
         QObject::connect(new_button, &QPushButton::clicked, this, [this, is_style] {
             close();
@@ -216,6 +227,7 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
         });
         header_row->addWidget(new_button);
         auto* manage_button = make_link(section, QStringLiteral("Manage"));
+        manage_button->setObjectName("LadybirdSiteSectionAction");
         manage_button->setAccessibleName(QStringLiteral("Manage %1").arg(is_style ? QStringLiteral("user styles") : QStringLiteral("userscripts")));
         QObject::connect(manage_button, &QPushButton::clicked, this, [this, is_style] {
             close();
@@ -226,6 +238,7 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
         layout->addLayout(header_row);
 
         auto* gate_row = new QHBoxLayout;
+        gate_row->setContentsMargins(0, 2, 0, 2);
         auto* gate_label = new QLabel(is_style ? QStringLiteral("Allow user CSS on this site") : QStringLiteral("Allow scripts on this site"), &section);
         gate_label->setObjectName("LadybirdPopoverDetail");
         gate_label->setWordWrap(true);
@@ -264,6 +277,8 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
     tabs_layout->setSpacing(4);
     m_scripts_tab_button = make_link(*tabs_row, QStringLiteral("Scripts"));
     m_styles_tab_button = make_link(*tabs_row, QStringLiteral("User CSS"));
+    m_scripts_tab_button->setObjectName("LadybirdSiteCustomizationTab");
+    m_styles_tab_button->setObjectName("LadybirdSiteCustomizationTab");
     m_scripts_tab_button->setAccessibleName(QStringLiteral("Show scripts tab"));
     m_styles_tab_button->setAccessibleName(QStringLiteral("Show user CSS tab"));
     QObject::connect(m_scripts_tab_button, &QPushButton::clicked, this, [this] { m_active_tab_is_styles = false; set_layout_mode(m_columns_layout, false); });
@@ -347,8 +362,12 @@ void SiteCustomizationsPopover::set_layout_mode(bool columns, bool persist)
     m_styles_section->setVisible(columns || m_active_tab_is_styles);
     m_scripts_tab_button->setVisible(!columns);
     m_styles_tab_button->setVisible(!columns);
-    m_scripts_tab_button->setEnabled(m_active_tab_is_styles);
-    m_styles_tab_button->setEnabled(!m_active_tab_is_styles);
+    m_scripts_tab_button->setProperty("active", !m_active_tab_is_styles);
+    m_styles_tab_button->setProperty("active", m_active_tab_is_styles);
+    m_layout_button->setProperty("columnsMode", columns);
+    refresh_button_style(*m_scripts_tab_button);
+    refresh_button_style(*m_styles_tab_button);
+    refresh_button_style(*m_layout_button);
     if (persist)
         write_columns_layout(m_settings_file, columns);
     fit_to_page(false);

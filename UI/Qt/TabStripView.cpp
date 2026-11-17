@@ -1510,9 +1510,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
             && !label.isEmpty() && !icon.isNull()
             && text_rect.width() < icon_size + 6 + minimum_title_width;
         bool draw_favicon = !icon.isNull() && !prefer_dense_title;
-        bool sleep_indicator_has_own_slot = draw_sleep_indicator && draw_favicon
-            && text_rect.width() >= icon_size * 2 + 12 + minimum_title_width;
-        bool overlay_sleep_indicator = draw_sleep_indicator && draw_favicon && !sleep_indicator_has_own_slot;
+        bool overlay_sleep_indicator = draw_sleep_indicator && draw_favicon;
         bool draw_stack_fallback = is_stack_header && icon.isNull();
         painter.save();
         painter.setClipRect(rect);
@@ -1542,15 +1540,12 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 auto span = m_presentation_options.load_progress_mode == WebView::TabLoadProgressMode::FaviconSpinner ? 245 : 110;
                 painter.drawArc(icon_rect.adjusted(1, 1, -1, -1), start_angle * 16, span * 16);
             }
-            if (sleep_indicator_has_own_slot) {
-                auto sleep_rect = icon_rect.translated(icon_size + 6, 0);
-                painter.setPen(foreground);
-                painter.drawText(sleep_rect, Qt::AlignCenter, reduced_emojis ? QStringLiteral("zZ") : QStringLiteral("💤"));
-            } else if (overlay_sleep_indicator) {
-                // Keep the favicon visible and let the sleep glyph sit directly over it, like a nap cue.
-                // Constrain it to the icon slot so narrow tabs do not lose title space or clip at the row edge.
-                auto sleep_rect = QRect(icon_rect.right() - 12, icon_rect.bottom() - 12, 13, 13);
+            if (overlay_sleep_indicator) {
+                // Keep the favicon visible and place the sleep glyph over its top-right corner.
+                // Constrain it to the icon slot so narrow tabs retain their title space.
+                auto sleep_rect = QRect(icon_rect.right() - 12, icon_rect.top(), 13, 13);
                 painter.save();
+                painter.setClipRect(icon_rect);
                 auto badge_font = painter.font();
                 badge_font.setPixelSize(reduced_emojis ? 11 : 13);
                 painter.setFont(badge_font);
@@ -1559,8 +1554,6 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 painter.restore();
             }
             if (draw_favicon || draw_sleep_indicator || draw_stack_fallback)
-                text_rect.adjust(icon_size + 6, 0, 0, 0);
-            if (sleep_indicator_has_own_slot)
                 text_rect.adjust(icon_size + 6, 0, 0, 0);
         }
         if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_tab_thumbnails) {

@@ -283,6 +283,10 @@ TEST_CASE(site_customization_flyout_layout_switches_and_persists_per_profile)
     EXPECT(temporary_directory.isValid());
     auto profile_a_settings = temporary_directory.filePath(QStringLiteral("profile-a.ini"));
     auto profile_b_settings = temporary_directory.filePath(QStringLiteral("profile-b.ini"));
+    auto popover_style = Ladybird::ChromeStyle::site_settings_popover_style_sheet(QPalette {});
+    EXPECT(popover_style.contains(QStringLiteral("QPushButton#LadybirdSiteCustomizationTab[active=\"true\"]")));
+    EXPECT(popover_style.contains(QStringLiteral("QWidget#LadybirdSiteStylesSection")));
+    EXPECT(popover_style.contains(QStringLiteral("QPushButton#LadybirdSiteCustomizationLayoutSwitch")));
     auto find_button = [](Ladybird::SiteCustomizationsPopover& popover, QString const& accessible_name) -> QPushButton* {
         for (auto* button : popover.findChildren<QPushButton*>()) {
             if (button->accessibleName() == accessible_name)
@@ -296,9 +300,15 @@ TEST_CASE(site_customization_flyout_layout_switches_and_persists_per_profile)
         auto* scripts = popover.findChild<QWidget*>("LadybirdSiteScriptsSection");
         auto* styles = popover.findChild<QWidget*>("LadybirdSiteStylesSection");
         auto* layout_switch = find_button(popover, QStringLiteral("Switch site customizations layout"));
+        auto* scripts_tab = find_button(popover, QStringLiteral("Show scripts tab"));
+        auto* styles_tab = find_button(popover, QStringLiteral("Show user CSS tab"));
         EXPECT(scripts);
         EXPECT(styles);
         EXPECT(layout_switch);
+        EXPECT(scripts_tab);
+        EXPECT(styles_tab);
+        EXPECT(scripts_tab->property("active").toBool());
+        EXPECT(!styles_tab->property("active").toBool());
         EXPECT(!scripts->isHidden());
         EXPECT(styles->isHidden());
         EXPECT_EQ(layout_switch->text(), QStringLiteral("Columns"));
@@ -307,6 +317,7 @@ TEST_CASE(site_customization_flyout_layout_switches_and_persists_per_profile)
         EXPECT(!scripts->isHidden());
         EXPECT(!styles->isHidden());
         EXPECT_EQ(layout_switch->text(), QStringLiteral("Tabs"));
+        EXPECT(popover.card().width() < 680);
     }
 
     {
@@ -334,6 +345,7 @@ TEST_CASE(site_customization_flyout_layout_switches_and_persists_per_profile)
         auto* styles_tab = find_button(restored, QStringLiteral("Show user CSS tab"));
         EXPECT(styles_tab);
         styles_tab->click();
+        EXPECT(styles_tab->property("active").toBool());
         EXPECT(scripts->isHidden());
         EXPECT(!styles->isHidden());
     }
