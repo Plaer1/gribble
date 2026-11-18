@@ -176,10 +176,14 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     m_host_label = new QLabel(m_site_page);
     m_host_label->setObjectName("LadybirdSiteSettingsHost");
     m_host_label->setTextFormat(Qt::PlainText);
+    m_host_label->setMinimumWidth(0);
+    m_host_label->setMaximumWidth(NO_SITE_TITLE_WIDTH);
+    m_host_label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     heading_text->addWidget(m_host_label);
     m_security_label = new QLabel(m_site_page);
     m_security_label->setObjectName("LadybirdSiteSettingsSecurity");
     m_security_label->setTextFormat(Qt::PlainText);
+    m_security_label->setWordWrap(true);
     heading_text->addWidget(m_security_label);
     heading->addLayout(heading_text, 1);
     layout->addLayout(heading);
@@ -339,6 +343,9 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     force_dark_row->addWidget(force_dark_label, 1);
     m_force_dark_override = new QComboBox(m_site_page);
     m_force_dark_override->setAccessibleName("Website dark appearance override for this site");
+    m_force_dark_override->setMinimumContentsLength(10);
+    m_force_dark_override->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_force_dark_override->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_force_dark_override->addItem("Use global rule", -1);
     m_force_dark_override->addItem("Always request dark", 1);
     m_force_dark_override->addItem("Never request dark", 0);
@@ -357,10 +364,12 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
 
     add_separator(*m_site_page, *layout, 6, 2);
 
-    auto* links = new QHBoxLayout;
+    auto* links = new QVBoxLayout;
     links->setContentsMargins(4, 0, 4, 0);
+    links->setSpacing(2);
     // What can be set for the site is reset to the defaults.
     m_reset_permissions_link = create_link(*m_site_page, "Reset permissions");
+    m_reset_permissions_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(m_reset_permissions_link, &QPushButton::clicked, this, [this] {
         if (!m_site_specific_settings_available)
             return;
@@ -372,8 +381,8 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
             on_reset_permissions();
     });
     links->addWidget(m_reset_permissions_link);
-    links->addStretch(1);
     auto* force_dark_settings_link = create_link(*m_site_page, "Appearance settings…");
+    force_dark_settings_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(force_dark_settings_link, &QPushButton::clicked, this, [this] {
         close();
         if (on_open_force_dark_settings)
@@ -381,6 +390,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     });
     links->addWidget(force_dark_settings_link);
     auto* site_settings_link = create_link(*m_site_page, "All site settings");
+    site_settings_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(site_settings_link, &QPushButton::clicked, this, [this] {
         close();
         if (on_open_all_site_settings)
@@ -503,7 +513,11 @@ void SiteSettingsPopover::set_site(Site site)
     m_page_url = AK::move(site.page_url);
     m_site_customizations_link->setEnabled(m_site_specific_settings_available);
     content_settings_changed();
-    m_host_label->setText(m_site_specific_settings_available ? qstring_from_ak_string(site.origin.host().serialize()) : (m_is_browser_page ? QStringLiteral("Browser page") : QStringLiteral("Page settings")));
+    auto host_label_text = m_site_specific_settings_available ? qstring_from_ak_string(site.origin.host().serialize()) : (m_is_browser_page ? QStringLiteral("Browser page") : QStringLiteral("Page settings"));
+    m_host_label->ensurePolished();
+    m_host_label->setText(m_host_label->fontMetrics().elidedText(host_label_text, Qt::ElideMiddle, NO_SITE_TITLE_WIDTH));
+    m_host_label->setToolTip(host_label_text);
+    m_host_label->setAccessibleName(host_label_text);
     // Only HTTP pages receive a security warning; pages without a site origin have no connection to label.
     m_security_label->setText(m_site_specific_settings_available ? "Connection is not secure" : (m_is_browser_page ? "Site-specific controls are unavailable on browser pages." : "Site-specific controls are unavailable for this page."));
     m_security_label->setVisible(!m_site_specific_settings_available || site.origin.scheme() != "https"sv);

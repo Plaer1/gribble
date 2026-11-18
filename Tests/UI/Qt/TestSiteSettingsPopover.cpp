@@ -21,6 +21,7 @@
 #include <UI/Qt/SiteSettingsPopover.h>
 
 #include <QCheckBox>
+#include <QCoreApplication>
 #include <QEventLoop>
 #include <QFont>
 #include <QLabel>
@@ -275,6 +276,42 @@ TEST_CASE(browser_pages_disable_site_mutations_and_site_customization_link)
     EXPECT(all_site_settings_enabled);
     EXPECT(filter_settings_enabled);
     EXPECT(!site_customizations->isEnabled());
+}
+
+TEST_CASE(site_settings_popover_keeps_long_labels_and_controls_inside_card_width)
+{
+    remove_settings();
+    ScopeGuard cleanup { remove_settings };
+    auto settings = WebView::Settings::create(settings_path());
+    QWidget window;
+    window.resize(800, 700);
+    Ladybird::SiteSettingsPopover popover(&window, settings);
+    auto font = popover.font();
+    font.setPixelSize(18);
+    popover.setFont(font);
+
+    auto site = site_for("long-subdomain-with-many-labels-to-exercise-the-popover-width-guard.example.com"_string);
+    popover.set_site(move(site));
+    popover.show();
+    QCoreApplication::processEvents();
+
+    auto* scroll_area = popover.findChild<QScrollArea*>();
+    VERIFY(scroll_area);
+    auto* page = scroll_area->widget();
+    VERIFY(page);
+    EXPECT_EQ(page->width(), scroll_area->viewport()->width());
+
+    auto* host_label = page->findChild<QLabel*>("LadybirdSiteSettingsHost");
+    VERIFY(host_label);
+    EXPECT(host_label->text().contains(QChar(0x2026)));
+    EXPECT(host_label->accessibleName().contains(QStringLiteral("long-subdomain-with-many-labels")));
+
+    for (auto* child : page->findChildren<QWidget*>()) {
+        if (!child->isVisible())
+            continue;
+        auto position = child->mapTo(page, QPoint {});
+        EXPECT(position.x() + child->width() <= page->width());
+    }
 }
 
 TEST_CASE(site_customization_flyout_layout_switches_and_persists_per_profile)

@@ -89,17 +89,18 @@ void WindowControlButton::paintEvent(QPaintEvent* event)
 
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
-    QRectF circle { static_cast<qreal>(width() - ROUND_BUTTON_SIZE), (height() - ROUND_BUTTON_SIZE) / 2.0, ROUND_BUTTON_SIZE, ROUND_BUTTON_SIZE };
+    QRectF button_surface { static_cast<qreal>(width() - ROUND_BUTTON_SIZE), (height() - ROUND_BUTTON_SIZE) / 2.0, ROUND_BUTTON_SIZE, ROUND_BUTTON_SIZE };
+    auto corner_radius = min(Theme::chrome_corner_radius(ROUND_BUTTON_SIZE / 2.0), ROUND_BUTTON_SIZE / 2.0);
     auto const& chrome = Theme::chrome(*this);
     auto is_hovered = isDown() || underMouse();
     auto is_close_hovered = m_type == ControlButton::Close && is_hovered;
     painter.setPen(Qt::NoPen);
     painter.setBrush(chrome.field);
-    painter.drawEllipse(circle);
+    painter.drawRoundedRect(button_surface, corner_radius, corner_radius);
     if (is_hovered) {
         painter.setBrush(is_close_hovered ? ChromeStyle::chrome_destructive_hover() : isDown() ? Theme::panel().pressed
                                                                                                : chrome.hover);
-        painter.drawEllipse(circle);
+        painter.drawRoundedRect(button_surface, corner_radius, corner_radius);
     }
 
     QPainterPath glyph;
@@ -122,7 +123,7 @@ void WindowControlButton::paintEvent(QPaintEvent* event)
     auto glyph_color = inactive ? chrome.muted : chrome.icon;
     if (is_close_hovered)
         glyph_color = ChromeStyle::chrome_destructive_text();
-    painter.translate(circle.center() - QPointF(ROUND_BUTTON_GLYPH_SIZE / 2, ROUND_BUTTON_GLYPH_SIZE / 2));
+    painter.translate(button_surface.center() - QPointF(ROUND_BUTTON_GLYPH_SIZE / 2, ROUND_BUTTON_GLYPH_SIZE / 2));
     painter.setPen(QPen(glyph_color, ROUND_BUTTON_GLYPH_STROKE_WIDTH, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     painter.setBrush(Qt::NoBrush);
     painter.drawPath(glyph);

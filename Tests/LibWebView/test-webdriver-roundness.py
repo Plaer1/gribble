@@ -146,7 +146,47 @@ def run_test(webdriver_binary):
             assert not overlap["timedOut"] and overlap["receivedOlderReply"], overlap
             assert overlap["latest"]["chromeRoundness"] == 80 and overlap["paired"] == "80", overlap
             assert overlap["latest"]["showBookmarksBar"] == "always", overlap
-            print("PASS: range input persists without change, coalesces, and survives an older settings reply")
+
+            command("url", {"url": "about:newtab"})
+            dashboard_ready = command(
+                "execute/async",
+                {
+                    "script": "const done=arguments[0];const poll=()=>document.querySelector('.favorite-quick-add')&&document.querySelector('.dashboard-customize')?done():setTimeout(poll,20);poll();",
+                    "args": [],
+                },
+            )
+            assert dashboard_ready is None
+
+            def verify_live_dashboard_roundness(value):
+                return command(
+                    "execute/async",
+                    {
+                        "script": """
+                        const [value, done] = arguments;
+                        document.documentElement.style.setProperty('--browser-ui-card-radius', value === 0 ? '0px' : '24px');
+                        document.documentElement.style.setProperty('--browser-ui-control-radius', value === 0 ? '0px' : '14px');
+                        const started = Date.now();
+                        const poll = () => {
+                            const card = document.querySelector('.dashboard-customize');
+                            const add = document.querySelector('.favorite-quick-add');
+                            const cardRadius = parseFloat(window.getComputedStyle(card).borderTopLeftRadius);
+                            const addRadius = parseFloat(window.getComputedStyle(add).borderTopLeftRadius);
+                            const matched = value === 0 ? cardRadius === 0 && addRadius === 0 : cardRadius > 0 && addRadius > 0;
+                            if (matched) return done({ cardRadius, addRadius });
+                            if (Date.now() - started > 3000) return done({ timedOut: true, cardRadius, addRadius });
+                            setTimeout(poll, 20);
+                        };
+                        poll();
+                        """,
+                        "args": [value],
+                    },
+                )
+
+            square = verify_live_dashboard_roundness(0)
+            rounded = verify_live_dashboard_roundness(100)
+            assert square.get("cardRadius") == 0 and square.get("addRadius") == 0, square
+            assert rounded.get("cardRadius", 0) > 0 and rounded.get("addRadius", 0) > 0, rounded
+            print("PASS: range setting persists; new-tab cards and controls follow live radius tokens")
         finally:
             try:
                 if session is not None:

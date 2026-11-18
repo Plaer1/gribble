@@ -512,14 +512,24 @@ static QRectF horizontal_tab_card_shape_rect(QRectF const& rect, HorizontalTabEn
 
 // The selected horizontal tab's outline, from the bottom of its left foot, over the top of its body, to the bottom of its
 // right foot. Filling it closes it along the bottom edge, where the tab meets the toolbar.
+static qreal horizontal_tab_corner_radius(QRectF const& body)
+{
+    return min(Theme::chrome_corner_radius(HORIZONTAL_SELECTED_TAB_RADIUS), min(body.width(), body.height()) / 2.0);
+}
+
 static QPainterPath horizontal_selected_tab_path(QRectF const& body)
 {
-    auto top_radius = Theme::chrome_corner_radius(HORIZONTAL_SELECTED_TAB_RADIUS);
-    auto flare = Theme::chrome_corner_radius(HORIZONTAL_TAB_FOOT_RADIUS);
+    auto top_radius = horizontal_tab_corner_radius(body);
+    // The tab row reserves only HORIZONTAL_TAB_END_ROOM outside its endpoints for these feet.
+    auto flare = min(Theme::chrome_corner_radius(HORIZONTAL_TAB_FOOT_RADIUS), min(static_cast<qreal>(HORIZONTAL_TAB_END_ROOM), min(body.width(), body.height()) / 2.0));
     auto left = body.left();
     auto right = body.right();
 
     QPainterPath path;
+    if (top_radius == 0 || flare == 0) {
+        path.addRect(body);
+        return path;
+    }
     path.moveTo(left - flare, body.bottom());
     path.arcTo(QRectF(left - (2 * flare), body.bottom() - (2 * flare), 2 * flare, 2 * flare), 270, 90);
     path.lineTo(left, body.top() + top_radius);
@@ -534,11 +544,15 @@ static QPainterPath horizontal_selected_tab_path(QRectF const& body)
 // The hovered horizontal tab's outline: the selected tab's body, with its rounded top corners but without its feet.
 static QPainterPath horizontal_hovered_tab_path(QRectF const& body)
 {
-    auto top_radius = Theme::chrome_corner_radius(HORIZONTAL_SELECTED_TAB_RADIUS);
+    auto top_radius = horizontal_tab_corner_radius(body);
     auto left = body.left();
     auto right = body.right();
 
     QPainterPath path;
+    if (top_radius == 0) {
+        path.addRect(body);
+        return path;
+    }
     path.moveTo(left, body.bottom());
     path.lineTo(left, body.top() + top_radius);
     path.arcTo(QRectF(left, body.top(), 2 * top_radius, 2 * top_radius), 180, -90);
@@ -641,9 +655,10 @@ static void paint_selected_vertical_tab(QPainter& painter, QPalette const& palet
         painter.setBrush(QColor(255, 255, 255, 38));
         painter.drawRoundedRect(shape_rect, radius, radius);
         if (auto edge = Theme::chrome(palette).active_tab_edge; edge.alpha() > 0) {
+            auto edge_radius = qMax(0.0, radius - 0.5);
             painter.setPen(QPen(edge, 1));
             painter.setBrush(Qt::NoBrush);
-            painter.drawRoundedRect(shape_rect.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5, radius - 0.5);
+            painter.drawRoundedRect(shape_rect.adjusted(0.5, 0.5, -0.5, -0.5), edge_radius, edge_radius);
         }
         return;
     }
@@ -1539,7 +1554,7 @@ void TabBar::paintEvent(QPaintEvent*)
             if (!tab_rect.isValid() || tab_rect.right() < 0 || tab_rect.left() > width())
                 return;
             auto body_rect = horizontal_selected_tab_body_rect(QRectF(tab_rect), horizontal_tab_end_room(index));
-            if (body_rect.width() < 2 * Theme::chrome_corner_radius(HORIZONTAL_SELECTED_TAB_RADIUS))
+            if (body_rect.width() < 2 * horizontal_tab_corner_radius(body_rect))
                 return;
             painter.setBrush(horizontal_tab_hover_surface(Theme::chrome_palette(*this), hover_progress));
             painter.setPen(Qt::NoPen);
@@ -1594,7 +1609,7 @@ void TabBar::paintEvent(QPaintEvent*)
             horizontal_body_rect = horizontal_selected_tab_body_rect(QRectF(tab_rect), horizontal_tab_end_room(index));
         QPainterPath tab_path;
         // NB: A tab too narrow for the selected tab's rounded corners, such as one just opening, has no room for its shape.
-        if (!is_vertical && selection > 0.0 && horizontal_body_rect.width() < 2 * Theme::chrome_corner_radius(HORIZONTAL_SELECTED_TAB_RADIUS))
+        if (!is_vertical && selection > 0.0 && horizontal_body_rect.width() < 2 * horizontal_tab_corner_radius(horizontal_body_rect))
             selection = 0.0;
         if (!is_vertical && selection > 0.0)
             tab_path = horizontal_selected_tab_path(horizontal_body_rect);

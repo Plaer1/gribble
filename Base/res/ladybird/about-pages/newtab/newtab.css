@@ -11,7 +11,7 @@
     --border: color-mix(in srgb, var(--text-color, CanvasText) 20%, transparent);
     --muted: color-mix(in srgb, var(--text-color, CanvasText) 68%, transparent);
     --accent: var(--link, LinkText);
-    --radius: 1.1rem;
+    --radius: var(--browser-ui-card-radius, 1.1rem);
 }
 
 * { box-sizing: border-box; }
@@ -114,11 +114,11 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visi
 .empty-state { grid-column: 1 / -1; padding: 1rem; color: var(--muted); text-align: center; }
 
 .layout-tools { margin: 1.25rem 0 0.5rem; }
-.dashboard-customize { border: 1px solid var(--border); border-radius: 0.8rem; background: var(--surface); }
+.dashboard-customize { border: 1px solid var(--border); border-radius: var(--browser-ui-card-radius, 0.8rem); background: var(--surface); }
 .dashboard-customize > summary { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; padding: 0.7rem 0.85rem; cursor: pointer; font-weight: 650; list-style-position: inside; }
 .dashboard-customize > summary small { color: var(--muted); font-weight: 400; }
 .dashboard-customize-content { padding: 0 0.85rem 0.8rem; }
-.widget-visibility-settings { margin-block: 0.55rem; padding: 0.55rem 0.7rem; border: 1px solid var(--border); border-radius: 0.65rem; }
+.widget-visibility-settings { margin-block: 0.55rem; padding: 0.55rem 0.7rem; border: 1px solid var(--border); border-radius: var(--browser-ui-card-radius, 0.65rem); }
 .widget-visibility-settings > summary { cursor: pointer; font-weight: 600; }
 .widget-visibility { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; margin-top: 0.8rem; }
 .widget-toggle { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--muted); }
@@ -257,10 +257,10 @@ html[data-browser-ui-density="compact"] .widget { padding: 0.6rem; }
 .favorites-band { position: relative; z-index: 4; display: flex; align-items: center; gap: 0.35rem; min-height: 2.8rem; }
 .favorites-strip-compact { flex: 0 1 auto; min-width: 0; width: max-content; max-width: calc(100vw - 8rem); margin: 0; justify-content: flex-start; }
 .favorites-strip-compact .empty-state { margin: 0; padding: 0.25rem 0.4rem; text-align: left; white-space: nowrap; }
-.favorite-quick-add { flex: 0 0 2.3rem; width: 2.3rem; min-height: 2.3rem; height: 2.3rem; margin: 0; padding: 0; border-radius: 50%; font-size: 1.35rem; line-height: 1; }
+.favorite-quick-add { flex: 0 0 2.3rem; width: 2.3rem; min-height: 2.3rem; height: 2.3rem; margin: 0; padding: 0; border-radius: var(--browser-ui-control-radius, 0.7rem); font-size: 1.35rem; line-height: 1; }
 .favorites-customize { position: static; flex: 0 0 auto; margin: 0; border: 0; padding: 0; }
 .favorites-customize > summary { display: grid; place-items: center; min-height: 2.3rem; padding: 0.35rem 0.55rem; border: 1px solid var(--border); border-radius: var(--browser-ui-control-radius, 0.65rem); background: var(--surface-raised); cursor: pointer; list-style: none; font-size: 0.85rem; }
 .favorites-customize > summary::-webkit-details-marker { display: none; }
-.favorites-customize-panel { position: absolute; z-index: 10; top: calc(100% + 0.45rem); left: 0; right: auto; width: min(38rem, calc(100vw - 2rem)); max-height: min(70vh, 34rem); overflow: auto; padding: 0.85rem; border: 1px solid var(--border); border-radius: 0.85rem; background: var(--browser-ui-opaque-surface, var(--surface-raised)); box-shadow: 0 0.8rem 2.4rem color-mix(in srgb, var(--text-color, CanvasText) 20%, transparent); }
+.favorites-customize-panel { position: absolute; z-index: 10; top: calc(100% + 0.45rem); left: 0; right: auto; width: min(38rem, calc(100vw - 2rem)); max-height: min(70vh, 34rem); overflow: auto; padding: 0.85rem; border: 1px solid var(--border); border-radius: var(--browser-ui-card-radius, 0.85rem); background: var(--browser-ui-opaque-surface, var(--surface-raised)); box-shadow: 0 0.8rem 2.4rem color-mix(in srgb, var(--text-color, CanvasText) 20%, transparent); }
 #favorites-summary { margin: 0; }
 @media (max-width: 38rem) { .favorites-band { gap: 0.25rem; } .favorite-quick-add { flex-basis: 2rem; width: 2rem; height: 2rem; min-height: 2rem; } .favorites-customize > summary { min-height: 2rem; padding-inline: 0.4rem; } }
